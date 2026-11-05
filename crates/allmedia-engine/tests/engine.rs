@@ -2,8 +2,6 @@
 
 #![allow(clippy::unwrap_used)]
 
-mod support;
-
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -18,7 +16,7 @@ use allmedia_engine::{
     ResumeState, Source, SourceRequest, UrlSource,
 };
 use allmedia_net::{Net, NetConfig, RetryPolicy, Url};
-use support::{ServerConfig, serve};
+use allmedia_testkit::{ServerConfig, serve};
 
 const KIB: usize = 1024;
 const MIB: usize = 1024 * KIB;

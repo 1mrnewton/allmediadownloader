@@ -1,0 +1,23 @@
+[package]
+name = "allmedia-desktop"
+description = "All Media Downloader desktop app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "allmedia"
+path = "src/main.rs"
+
+[dependencies]
+allmedia-core.workspace = true
+gpui = "0.2.2"
+# Only for the broadcast receiver error type `CoreHandle::subscribe` returns.
+tokio = { workspace = true, features = ["sync"] }
+
+[lints]
+workspace = true

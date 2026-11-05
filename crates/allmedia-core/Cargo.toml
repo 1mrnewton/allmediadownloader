@@ -1,0 +1,25 @@
+[package]
+name = "allmedia-core"
+description = "All Media Downloader's job queue, persistence and events (app-specific)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+allmedia-engine.workspace = true
+allmedia-net.workspace = true
+allmedia-store.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+allmedia-testkit.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
+
+[lints]
+workspace = true

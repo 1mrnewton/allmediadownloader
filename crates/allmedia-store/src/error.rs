@@ -1,0 +1,48 @@
+use std::{error::Error, fmt};
+
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum StoreError {
+    Sqlite(rusqlite::Error),
+    Io(String),
+    /// A row couldn't be read back (bad JSON, bad id). Usually a bug or a
+    /// hand-edited database.
+    Corrupt(String),
+    /// The database was written by a newer version of the app.
+    TooNew {
+        found: usize,
+        supported: usize,
+    },
+    /// The database thread is gone (the store was shut down).
+    Closed,
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sqlite(e) => write!(f, "database error: {e}"),
+            Self::Io(e) => write!(f, "couldn't open the database: {e}"),
+            Self::Corrupt(e) => write!(f, "unreadable database entry: {e}"),
+            Self::TooNew { found, supported } => write!(
+                f,
+                "the database is from a newer version of the app (schema {found}, this version supports {supported})"
+            ),
+            Self::Closed => f.write_str("the database was closed"),
+        }
+    }
+}
+
+impl Error for StoreError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Sqlite(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Sqlite(e)
+    }
+}

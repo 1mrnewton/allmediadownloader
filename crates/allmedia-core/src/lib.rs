@@ -1,0 +1,284 @@
+//! The All Media Downloader core: the job list, the download queue, settings
+//! and events. Every UI (desktop, CLI, a future daemon) talks to the app only
+//! through [`CoreHandle`].
+//!
+//! ## Threading
+//!
+//! The core runs on its own tokio runtime ([`Core::start`]) or inside an
+//! existing one ([`Core::spawn`]). [`CoreHandle`]'s methods are `async` but
+//! only use tokio's channels, which work from any executor, so a gpui view
+//! can `await` them directly.
+//!
+//! ## Events
+//!
+//! [`CoreHandle::subscribe`] returns a broadcast receiver. Job changes arrive
+//! as they happen; progress for all running jobs arrives as one batched
+//! [`CoreEvent::Progress`] about 10 times a second. If a receiver falls behind
+//! it gets `RecvError::Lagged`; call [`CoreHandle::list`] to resync.
+
+mod actor;
+mod error;
+mod naming;
+
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use allmedia_net::NetConfig;
+pub use allmedia_store::{JobId, JobState};
+pub use error::CoreError;
+use tokio::{
+    runtime::Runtime,
+    sync::{broadcast, mpsc, oneshot},
+};
+
+/// How the core is set up. Built by the app from its config/paths.
+#[derive(Debug, Clone)]
+pub struct CoreConfig {
+    /// SQLite file. `None` keeps everything in memory (tests, one-shot CLI use).
+    pub database: Option<PathBuf>,
+    /// Default folder for new downloads.
+    pub download_dir: PathBuf,
+    /// Downloads running at the same time; the rest wait in the queue.
+    pub max_active: usize,
+    /// Connections per download.
+    pub connections: usize,
+    pub net: NetConfig,
+    /// Continue downloads that were running when the app last quit.
+    pub resume_on_start: bool,
+    /// How often progress events are sent.
+    pub progress_interval: Duration,
+    /// How often running downloads' progress is saved to the database.
+    pub save_interval: Duration,
+}
+
+impl CoreConfig {
+    pub fn new(download_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            database: None,
+            download_dir: download_dir.into(),
+            max_active: 3,
+            connections: 8,
+            net: NetConfig::default(),
+            resume_on_start: true,
+            progress_interval: Duration::from_millis(100),
+            save_interval: Duration::from_secs(2),
+        }
+    }
+}
+
+/// A new download.
+#[derive(Debug, Clone, Default)]
+pub struct AddRequest {
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    /// Folder; defaults to [`CoreConfig::download_dir`].
+    pub dir: Option<PathBuf>,
+    /// Filename; defaults to the server's.
+    pub filename: Option<String>,
+    /// Add it paused instead of queued.
+    pub paused: bool,
+}
+
+impl AddRequest {
+    pub fn new(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            ..Self::default()
+        }
+    }
+}
+
+/// What a UI shows for one job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobView {
+    pub id: JobId,
+    pub url: String,
+    /// Filename if known, otherwise something readable from the URL.
+    pub name: String,
+    pub dest: Option<PathBuf>,
+    pub state: JobState,
+    pub total: Option<u64>,
+    pub downloaded: u64,
+    /// Unix milliseconds.
+    pub created_at: i64,
+}
+
+/// Live numbers for one running job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobProgress {
+    pub id: JobId,
+    pub downloaded: u64,
+    pub total: Option<u64>,
+    /// Smoothed bytes per second.
+    pub speed: u64,
+    pub connections: u16,
+    pub eta_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CoreEvent {
+    Added(JobView),
+    /// State, name, size or destination changed.
+    Changed(JobView),
+    Removed(JobId),
+    /// Batched progress for every running job.
+    Progress(Vec<JobProgress>),
+    Settings(Settings),
+}
+
+/// User-adjustable settings, persisted in the database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Settings {
+    /// Bytes per second across all downloads; 0 = unlimited.
+    pub speed_limit: u64,
+    pub max_active: usize,
+}
+
+pub(crate) enum Command {
+    Add(AddRequest, oneshot::Sender<Result<JobId, CoreError>>),
+    Pause(JobId, oneshot::Sender<Result<(), CoreError>>),
+    Resume(JobId, oneshot::Sender<Result<(), CoreError>>),
+    Remove {
+        id: JobId,
+        delete_files: bool,
+        reply: oneshot::Sender<Result<(), CoreError>>,
+    },
+    List(oneshot::Sender<Vec<JobView>>),
+    Settings(oneshot::Sender<Settings>),
+    SetSpeedLimit(u64, oneshot::Sender<Result<(), CoreError>>),
+    SetMaxActive(usize, oneshot::Sender<Result<(), CoreError>>),
+    PauseAll(oneshot::Sender<()>),
+    ResumeAll(oneshot::Sender<()>),
+    Shutdown(oneshot::Sender<()>),
+}
+
+/// Starts the core.
+#[derive(Debug)]
+pub struct Core;
+
+impl Core {
+    /// Starts the core on its own runtime threads. Use this from apps whose
+    /// UI has its own event loop (gpui). The runtime stops when the last
+    /// [`CoreHandle`] is dropped.
+    pub fn start(config: CoreConfig) -> Result<CoreHandle, CoreError> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("allmedia-core")
+            .enable_all()
+            .build()
+            .map_err(|e| CoreError::Io(e.to_string()))?;
+        let mut handle = runtime.block_on(Self::spawn(config))?;
+        handle.runtime = Some(Arc::new(RuntimeGuard(Mutex::new(Some(runtime)))));
+        Ok(handle)
+    }
+
+    /// Starts the core inside the current tokio runtime.
+    pub async fn spawn(config: CoreConfig) -> Result<CoreHandle, CoreError> {
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (events, _) = broadcast::channel(4096);
+        let actor = actor::Actor::load(config, events.clone()).await?;
+        tokio::spawn(actor.run(cmd_rx));
+        Ok(CoreHandle {
+            tx: cmd_tx,
+            events,
+            runtime: None,
+        })
+    }
+}
+
+/// Owns the core's runtime; shuts it down without blocking when dropped.
+#[derive(Debug)]
+struct RuntimeGuard(Mutex<Option<Runtime>>);
+
+impl Drop for RuntimeGuard {
+    fn drop(&mut self) {
+        let runtime = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(rt) = runtime {
+            rt.shutdown_background();
+        }
+    }
+}
+
+/// The app's remote control for the core. Cheap to clone.
+#[derive(Debug, Clone)]
+pub struct CoreHandle {
+    tx: mpsc::UnboundedSender<Command>,
+    events: broadcast::Sender<CoreEvent>,
+    runtime: Option<Arc<RuntimeGuard>>,
+}
+
+impl CoreHandle {
+    pub fn subscribe(&self) -> broadcast::Receiver<CoreEvent> {
+        self.events.subscribe()
+    }
+
+    async fn ask<T>(
+        &self,
+        make: impl FnOnce(oneshot::Sender<T>) -> Command,
+    ) -> Result<T, CoreError> {
+        let (tx, rx) = oneshot::channel();
+        self.tx.send(make(tx)).map_err(|_| CoreError::Shutdown)?;
+        rx.await.map_err(|_| CoreError::Shutdown)
+    }
+
+    /// Adds a download. It starts when a queue slot is free.
+    pub async fn add(&self, request: AddRequest) -> Result<JobId, CoreError> {
+        self.ask(|r| Command::Add(request, r)).await?
+    }
+
+    pub async fn pause(&self, id: JobId) -> Result<(), CoreError> {
+        self.ask(|r| Command::Pause(id, r)).await?
+    }
+
+    /// Re-queues a paused or failed job.
+    pub async fn resume(&self, id: JobId) -> Result<(), CoreError> {
+        self.ask(|r| Command::Resume(id, r)).await?
+    }
+
+    /// Removes a job from the list. With `delete_files`, also deletes the
+    /// downloaded file and any partial data.
+    pub async fn remove(&self, id: JobId, delete_files: bool) -> Result<(), CoreError> {
+        self.ask(|reply| Command::Remove {
+            id,
+            delete_files,
+            reply,
+        })
+        .await?
+    }
+
+    /// All jobs in queue order.
+    pub async fn list(&self) -> Result<Vec<JobView>, CoreError> {
+        self.ask(Command::List).await
+    }
+
+    pub async fn settings(&self) -> Result<Settings, CoreError> {
+        self.ask(Command::Settings).await
+    }
+
+    /// Bytes per second across all downloads; 0 = unlimited. Applies live.
+    pub async fn set_speed_limit(&self, bytes_per_sec: u64) -> Result<(), CoreError> {
+        self.ask(|r| Command::SetSpeedLimit(bytes_per_sec, r))
+            .await?
+    }
+
+    pub async fn set_max_active(&self, n: usize) -> Result<(), CoreError> {
+        self.ask(|r| Command::SetMaxActive(n, r)).await?
+    }
+
+    pub async fn pause_all(&self) -> Result<(), CoreError> {
+        self.ask(Command::PauseAll).await
+    }
+
+    pub async fn resume_all(&self) -> Result<(), CoreError> {
+        self.ask(Command::ResumeAll).await
+    }
+
+    /// Pauses running downloads, saves their progress and stops the core.
+    /// Call before the app quits so nothing is lost.
+    pub async fn shutdown(&self) -> Result<(), CoreError> {
+        self.ask(Command::Shutdown).await
+    }
+}

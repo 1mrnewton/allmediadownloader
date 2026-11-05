@@ -1,8 +1,8 @@
-//! A small HTTP/1.1 file server for engine tests. Supports `Range`, and can be
+//! A small HTTP/1.1 file server for AMD tests. Supports `Range`, and can be
 //! told to throttle, drop connections, change its ETag, or expire links.
 //! Written by hand to avoid a mock-server dependency.
 
-#![allow(clippy::unwrap_used, dead_code, unreachable_pub)]
+#![allow(clippy::unwrap_used, missing_debug_implementations)]
 
 use std::{
     sync::{

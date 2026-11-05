@@ -177,6 +177,47 @@ pub struct DownloadHandle {
 }
 
 impl DownloadHandle {
+    /// A cloneable remote for this download: progress, pause and resume
+    /// state, usable while another task awaits [`DownloadHandle::wait`].
+    pub fn control(&self) -> DownloadControl {
+        DownloadControl {
+            shared: self.shared.clone(),
+        }
+    }
+
+    pub fn progress(&self) -> Progress {
+        self.control().progress()
+    }
+
+    /// See [`DownloadControl::resume_state`].
+    pub fn resume_state(&self) -> Option<ResumeState> {
+        self.shared.resume_state()
+    }
+
+    /// See [`DownloadControl::pause`].
+    pub fn pause(&self) {
+        self.control().pause();
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.task.is_finished()
+    }
+
+    /// Waits for the download to finish, pause or fail.
+    pub async fn wait(self) -> Result<Outcome, EngineError> {
+        self.task
+            .await
+            .map_err(|e| EngineError::Io(std::io::Error::other(e)))?
+    }
+}
+
+/// Progress and pause for a running download, without owning it.
+#[derive(Debug, Clone)]
+pub struct DownloadControl {
+    shared: Arc<Shared>,
+}
+
+impl DownloadControl {
     pub fn progress(&self) -> Progress {
         let total = self.shared.total.load(Ordering::Relaxed);
         Progress {
@@ -197,17 +238,6 @@ impl DownloadHandle {
     /// then ends with [`Outcome::Paused`].
     pub fn pause(&self) {
         self.shared.signal.send_replace(Signal::Pause);
-    }
-
-    pub fn is_finished(&self) -> bool {
-        self.task.is_finished()
-    }
-
-    /// Waits for the download to finish, pause or fail.
-    pub async fn wait(self) -> Result<Outcome, EngineError> {
-        self.task
-            .await
-            .map_err(|e| EngineError::Io(std::io::Error::other(e)))?
     }
 }
 

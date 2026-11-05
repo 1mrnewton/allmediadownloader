@@ -14,7 +14,6 @@ categories = ["multimedia", "data-structures"]
 [dependencies]
 serde.workspace = true
 url.workspace = true
-uuid.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

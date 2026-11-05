@@ -7,12 +7,8 @@
 //! that move between the engine, the extractors, the store and the UIs, so
 //! everything here is `Clone + Serialize + Deserialize`.
 
-mod ids;
-mod job;
 mod media;
 
-pub use ids::JobId;
-pub use job::{JobKind, JobState};
 pub use media::{
     Author, Format, FormatKind, MediaInfo, Playlist, PlaylistEntry, Protocol, Subtitle, Thumbnail,
 };

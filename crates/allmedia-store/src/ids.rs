@@ -33,6 +33,14 @@ impl From<Uuid> for JobId {
     }
 }
 
+impl std::str::FromStr for JobId {
+    type Err = uuid::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Uuid::parse_str(s).map(Self)
+    }
+}
+
 impl fmt::Display for JobId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
@@ -49,6 +57,13 @@ mod tests {
         let b = JobId::new();
         assert_ne!(a, b);
         assert!(a < b, "v7 ids created later must sort later");
+    }
+
+    #[test]
+    fn display_and_parse_roundtrip() {
+        let id = JobId::new();
+        assert_eq!(id.to_string().parse::<JobId>().unwrap(), id);
+        assert!("not-a-uuid".parse::<JobId>().is_err());
     }
 
     #[test]

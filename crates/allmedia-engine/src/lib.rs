@@ -42,7 +42,7 @@ mod segments;
 mod source;
 
 pub use download::{
-    DownloadHandle, DownloadOptions, DownloadRequest, Engine, Outcome, ResumeState,
+    DownloadControl, DownloadHandle, DownloadOptions, DownloadRequest, Engine, Outcome, ResumeState,
 };
 pub use error::EngineError;
 pub use probe::{ProbeInfo, sanitize_filename};

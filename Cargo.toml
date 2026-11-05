@@ -1,6 +1,15 @@
 [workspace]
 resolver = "3"
-members = ["crates/allmedia-types", "crates/allmedia-net", "crates/allmedia-engine", "apps/allmedia-cli"]
+members = [
+    "crates/allmedia-types",
+    "crates/allmedia-net",
+    "crates/allmedia-engine",
+    "crates/allmedia-store",
+    "crates/allmedia-core",
+    "crates/allmedia-testkit",
+    "apps/allmedia-cli",
+    "apps/allmedia-desktop",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -15,6 +24,9 @@ repository = "https://github.com/1mrnewton/allmediadownloader"
 allmedia-types = { path = "crates/allmedia-types", version = "0.1.0" }
 allmedia-net = { path = "crates/allmedia-net", version = "0.1.0" }
 allmedia-engine = { path = "crates/allmedia-engine", version = "0.1.0" }
+allmedia-store = { path = "crates/allmedia-store" }
+allmedia-core = { path = "crates/allmedia-core" }
+allmedia-testkit = { path = "crates/allmedia-testkit" }
 
 # Dependency policy: see docs/ARCHITECTURE.md §2.2. Every entry here needs a
 # reason; prefer writing small things ourselves over pulling in a crate.
@@ -35,6 +47,11 @@ bytes = "1"                                      # body chunks; already in the t
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2", "gzip"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+
+# storage
+# SQLite, compiled in ("bundled") so every OS gets the same version and no
+# system library is needed. The `cc` build step uses the platform C compiler.
+rusqlite = { version = "0.41", default-features = false, features = ["bundled"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"
