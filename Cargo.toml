@@ -1,0 +1,52 @@
+[workspace]
+resolver = "3"
+members = ["crates/allmedia-types", "crates/allmedia-net"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+authors = ["1MrNewton"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/1mrnewton/allmediadownloader"
+
+[workspace.dependencies]
+# internal
+allmedia-types = { path = "crates/allmedia-types", version = "0.1.0" }
+allmedia-net = { path = "crates/allmedia-net", version = "0.1.0" }
+
+# Dependency policy: see docs/ARCHITECTURE.md §2.2. Every entry here needs a
+# reason; prefer writing small things ourselves over pulling in a crate.
+
+# shared
+serde = { version = "1", features = ["derive"] } # serialization for every boundary type
+serde_json = "1"                                 # site APIs and patch files are JSON
+tracing = "0.1"                                  # structured logs, zero-cost when off
+url = { version = "2", features = ["serde"] }    # WHATWG URL parsing; not worth rewriting
+uuid = { version = "1", default-features = false, features = ["std", "v7", "serde"] }
+
+# async + http
+bytes = "1"                                      # body chunks; already in the tree via reqwest
+# reqwest with only what we use: rustls TLS (never hand-roll TLS), HTTP/2, gzip.
+# No cookie/json/stream features: cookies get our own jar, bodies are read by chunk.
+# TLS crypto is `ring`, not the default aws-lc (which needs CMake + a C toolchain,
+# painful on Windows). `allmedia-net` installs the provider when building the client.
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2", "gzip"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

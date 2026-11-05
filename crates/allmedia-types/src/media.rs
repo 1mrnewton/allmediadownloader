@@ -1,0 +1,300 @@
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+use crate::Headers;
+
+/// Everything an extractor knows about one piece of media.
+///
+/// Extractors fill in what the site exposes and leave the rest as `None`.
+/// Picking a format is not the extractor's job. The format selector does that
+/// from `formats`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MediaInfo {
+    /// Extractor that produced this, e.g. `"youtube"`.
+    pub extractor: String,
+    /// The site's own id for the media.
+    pub id: String,
+    pub title: String,
+    /// The page the user gave us (after redirects).
+    pub webpage_url: Url,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uploader: Option<Author>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Upload/publish time as a Unix timestamp in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thumbnails: Vec<Thumbnail>,
+    pub formats: Vec<Format>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subtitles: Vec<Subtitle>,
+    /// Headers every request for this media needs (on top of per-format ones).
+    #[serde(default, skip_serializing_if = "Headers::is_empty")]
+    pub http_headers: Headers,
+    /// The content is DRM-protected. Downloaders must not try to fetch it; show
+    /// a clear message instead.
+    #[serde(default)]
+    pub drm: bool,
+    #[serde(default)]
+    pub is_live: bool,
+}
+
+impl MediaInfo {
+    /// Largest thumbnail by area, falling back to the first one listed.
+    pub fn best_thumbnail(&self) -> Option<&Thumbnail> {
+        self.thumbnails
+            .iter()
+            .max_by_key(|t| t.width.unwrap_or(0) as u64 * t.height.unwrap_or(0) as u64)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Author {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<Url>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Thumbnail {
+    pub url: Url,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+}
+
+/// How a format's bytes are delivered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Protocol {
+    /// A single file over HTTP(S); the accelerator can segment it.
+    Http,
+    /// HLS playlist (`.m3u8`).
+    Hls,
+    /// MPEG-DASH manifest (`.mpd`).
+    Dash,
+}
+
+/// Which tracks a format carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FormatKind {
+    /// Video and audio in one stream.
+    Muxed,
+    VideoOnly,
+    AudioOnly,
+}
+
+impl FormatKind {
+    pub fn has_video(self) -> bool {
+        matches!(self, Self::Muxed | Self::VideoOnly)
+    }
+
+    pub fn has_audio(self) -> bool {
+        matches!(self, Self::Muxed | Self::AudioOnly)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Format {
+    /// Unique within one `MediaInfo`. Must stay stable across re-extraction,
+    /// because link refresh looks the format up again by this id.
+    pub id: String,
+    pub kind: FormatKind,
+    pub protocol: Protocol,
+    pub url: Url,
+    /// Container extension without the dot, e.g. `"mp4"`, `"webm"`, `"m4a"`.
+    pub ext: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vcodec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acodec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fps: Option<f32>,
+    /// Total bitrate in kbit/s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tbr_kbps: Option<u32>,
+    /// Exact size in bytes, when the site says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filesize: Option<u64>,
+    /// Audio language (BCP 47), for sites with multiple audio tracks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    /// Short human label from the site, e.g. `"HD"` or `"Original"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Headers::is_empty")]
+    pub http_headers: Headers,
+}
+
+impl Format {
+    /// Approximate size: the exact size if known, otherwise bitrate × duration.
+    pub fn estimated_size(&self, duration_ms: Option<u64>) -> Option<u64> {
+        self.filesize.or_else(|| {
+            let kbps = u64::from(self.tbr_kbps?);
+            let ms = duration_ms?;
+            // kbit/s * ms = bits / 1000 * 1000 → bits; / 8 → bytes.
+            Some(kbps * ms / 8)
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Subtitle {
+    /// BCP 47 language tag, e.g. `"en"`, `"pt-BR"`.
+    pub lang: String,
+    pub url: Url,
+    /// `"vtt"`, `"srt"`, `"ttml"`, ...
+    pub ext: String,
+    /// Machine-generated captions (e.g. YouTube auto-captions).
+    #[serde(default)]
+    pub auto_generated: bool,
+}
+
+/// A list of items, such as a channel, an album or a carousel post.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Playlist {
+    pub extractor: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub webpage_url: Url,
+    pub entries: Vec<PlaylistEntry>,
+}
+
+/// One playlist item. Sites often list only links, which are then extracted
+/// one by one; some (like carousels) give full media up front.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PlaylistEntry {
+    Url { url: Url },
+    Media(Box<MediaInfo>),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn url(s: &str) -> Url {
+        Url::parse(s).unwrap()
+    }
+
+    fn format(id: &str) -> Format {
+        Format {
+            id: id.into(),
+            kind: FormatKind::Muxed,
+            protocol: Protocol::Http,
+            url: url("https://cdn.example.com/v.mp4"),
+            ext: "mp4".into(),
+            vcodec: Some("avc1.64001F".into()),
+            acodec: Some("mp4a.40.2".into()),
+            width: Some(1280),
+            height: Some(720),
+            fps: Some(30.0),
+            tbr_kbps: None,
+            filesize: None,
+            language: None,
+            note: None,
+            http_headers: Headers::new(),
+        }
+    }
+
+    #[test]
+    fn format_kind_tracks() {
+        assert!(FormatKind::Muxed.has_video() && FormatKind::Muxed.has_audio());
+        assert!(FormatKind::VideoOnly.has_video() && !FormatKind::VideoOnly.has_audio());
+        assert!(!FormatKind::AudioOnly.has_video() && FormatKind::AudioOnly.has_audio());
+    }
+
+    #[test]
+    fn estimated_size_prefers_exact_size() {
+        let mut f = format("a");
+        f.filesize = Some(1234);
+        f.tbr_kbps = Some(1000);
+        assert_eq!(f.estimated_size(Some(60_000)), Some(1234));
+    }
+
+    #[test]
+    fn estimated_size_from_bitrate_and_duration() {
+        let mut f = format("a");
+        f.tbr_kbps = Some(1000); // 1000 kbit/s = 125_000 B/s
+        assert_eq!(f.estimated_size(Some(60_000)), Some(7_500_000));
+        assert_eq!(f.estimated_size(None), None);
+    }
+
+    #[test]
+    fn best_thumbnail_is_largest() {
+        let info = MediaInfo {
+            extractor: "test".into(),
+            id: "1".into(),
+            title: "t".into(),
+            webpage_url: url("https://example.com/watch/1"),
+            uploader: None,
+            description: None,
+            timestamp: None,
+            duration_ms: None,
+            thumbnails: vec![
+                Thumbnail {
+                    url: url("https://i.example.com/s.jpg"),
+                    width: Some(120),
+                    height: Some(90),
+                },
+                Thumbnail {
+                    url: url("https://i.example.com/l.jpg"),
+                    width: Some(1280),
+                    height: Some(720),
+                },
+            ],
+            formats: vec![format("a")],
+            subtitles: vec![],
+            http_headers: Headers::new(),
+            drm: false,
+            is_live: false,
+        };
+        assert_eq!(info.best_thumbnail().unwrap().url.path(), "/l.jpg");
+    }
+
+    #[test]
+    fn media_info_json_roundtrip_skips_empty_fields() {
+        let info = MediaInfo {
+            extractor: "test".into(),
+            id: "1".into(),
+            title: "t".into(),
+            webpage_url: url("https://example.com/watch/1"),
+            uploader: None,
+            description: None,
+            timestamp: None,
+            duration_ms: Some(1000),
+            thumbnails: vec![],
+            formats: vec![format("a")],
+            subtitles: vec![],
+            http_headers: Headers::new(),
+            drm: false,
+            is_live: false,
+        };
+        let json = serde_json::to_string(&info).unwrap();
+        assert!(!json.contains("uploader"));
+        assert!(!json.contains("thumbnails"));
+        let back: MediaInfo = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, info);
+    }
+
+    #[test]
+    fn playlist_entry_is_tagged() {
+        let e = PlaylistEntry::Url {
+            url: url("https://example.com/v/2"),
+        };
+        let json = serde_json::to_string(&e).unwrap();
+        assert_eq!(json, r#"{"type":"url","url":"https://example.com/v/2"}"#);
+    }
+}

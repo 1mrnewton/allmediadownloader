@@ -1,0 +1,170 @@
+use bytes::Bytes;
+use reqwest::{Method, Request, RequestBuilder, Response, StatusCode, header::HeaderMap, redirect};
+use tracing::{debug, warn};
+use url::Url;
+
+use crate::{HostLimiter, HostPermit, NetConfig, NetError, RetryPolicy};
+
+/// The shared HTTP client. Cheap to clone; clones share connections and limits.
+#[derive(Debug, Clone)]
+pub struct Net {
+    client: reqwest::Client,
+    limiter: HostLimiter,
+    retry: RetryPolicy,
+}
+
+impl Net {
+    pub fn new(config: &NetConfig) -> Result<Self, NetError> {
+        install_crypto_provider();
+        let mut builder = reqwest::Client::builder()
+            .user_agent(&config.user_agent)
+            .connect_timeout(config.connect_timeout)
+            .read_timeout(config.read_timeout)
+            .redirect(redirect::Policy::limited(config.max_redirects))
+            // Per-host limits are enforced by `HostLimiter`; keep enough idle
+            // connections around to reuse them all.
+            .pool_max_idle_per_host(config.max_connections_per_host);
+
+        if let Some(proxy) = &config.proxy {
+            let proxy = reqwest::Proxy::all(proxy.as_str())
+                .map_err(|e| NetError::Config(format!("proxy {proxy}: {e}")))?;
+            builder = builder.proxy(proxy);
+        }
+
+        let client = builder
+            .build()
+            .map_err(|e| NetError::Config(e.to_string()))?;
+        Ok(Self {
+            client,
+            limiter: HostLimiter::new(config.max_connections_per_host),
+            retry: config.retry,
+        })
+    }
+
+    /// The underlying client, for building requests.
+    pub fn client(&self) -> &reqwest::Client {
+        &self.client
+    }
+
+    pub fn limiter(&self) -> &HostLimiter {
+        &self.limiter
+    }
+
+    pub fn request(&self, method: Method, url: Url) -> RequestBuilder {
+        self.client.request(method, url)
+    }
+
+    pub fn get(&self, url: Url) -> RequestBuilder {
+        self.request(Method::GET, url)
+    }
+
+    /// Builds and sends a request. See [`Net::send`].
+    pub async fn send_builder(&self, builder: RequestBuilder) -> Result<NetResponse, NetError> {
+        self.send(builder.build()?).await
+    }
+
+    /// Sends a request through the host limiter, retrying transient failures.
+    ///
+    /// Returns only 2xx responses; anything else becomes [`NetError::Status`].
+    /// Requests with a streaming body can't be cloned and are sent once.
+    pub async fn send(&self, request: Request) -> Result<NetResponse, NetError> {
+        let url = request.url().clone();
+        let permit = self.limiter.acquire(&url).await?;
+
+        let mut current = request;
+        let mut attempt = 1;
+        loop {
+            // Keep a copy for the next attempt; `None` means this is the last
+            // try (out of attempts, or the body can't be cloned).
+            let next = if attempt < self.retry.max_attempts {
+                current.try_clone()
+            } else {
+                None
+            };
+
+            let wait_headers: Option<HeaderMap> = match self.client.execute(current).await {
+                Ok(response) if response.status().is_success() => {
+                    return Ok(NetResponse {
+                        response,
+                        _permit: permit,
+                    });
+                }
+                Ok(response) => {
+                    let status = response.status();
+                    if next.is_none() || !RetryPolicy::is_retryable_status(status) {
+                        return Err(NetError::Status {
+                            status,
+                            url: response.url().clone(),
+                        });
+                    }
+                    debug!(%url, %status, attempt, "retryable status");
+                    Some(response.headers().clone())
+                }
+                Err(err) => {
+                    if next.is_none() || !RetryPolicy::is_retryable_error(&err) {
+                        return Err(NetError::Transport(err));
+                    }
+                    warn!(%url, error = %err, attempt, "retryable transport error");
+                    None
+                }
+            };
+
+            let Some(next) = next else {
+                unreachable!("checked above: no retry copy means we already returned");
+            };
+            tokio::time::sleep(self.retry.delay(attempt, wait_headers.as_ref())).await;
+            current = next;
+            attempt += 1;
+        }
+    }
+}
+
+/// Makes `ring` the process-wide rustls crypto provider. Safe to call many
+/// times; if a provider is already installed (by us or by another crate), that
+/// one stays.
+fn install_crypto_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
+/// A successful response. Holds its host slot until dropped.
+#[derive(Debug)]
+pub struct NetResponse {
+    response: Response,
+    _permit: HostPermit,
+}
+
+impl NetResponse {
+    pub fn status(&self) -> StatusCode {
+        self.response.status()
+    }
+
+    pub fn headers(&self) -> &HeaderMap {
+        self.response.headers()
+    }
+
+    /// Final URL after redirects.
+    pub fn url(&self) -> &Url {
+        self.response.url()
+    }
+
+    /// `Content-Length`, if the server sent one.
+    pub fn content_length(&self) -> Option<u64> {
+        self.response.content_length()
+    }
+
+    /// Next piece of the body, or `None` at the end. This is how the engine
+    /// streams large files without holding them in memory.
+    pub async fn chunk(&mut self) -> Result<Option<Bytes>, NetError> {
+        Ok(self.response.chunk().await?)
+    }
+
+    /// Whole body. Only for small responses (pages, API JSON).
+    pub async fn bytes(self) -> Result<Bytes, NetError> {
+        Ok(self.response.bytes().await?)
+    }
+
+    /// Whole body as text, decoded using the response charset.
+    pub async fn text(self) -> Result<String, NetError> {
+        Ok(self.response.text().await?)
+    }
+}

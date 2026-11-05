@@ -1,0 +1,30 @@
+//! A small async HTTP layer for download tools, built on `reqwest`.
+//!
+//! Used by All Media Downloader, but has no AMD-specific code: use it in any
+//! tokio project that fetches lots of files from lots of hosts.
+//!
+//! - [`Net`] builds one shared `reqwest` client from a [`NetConfig`].
+//! - [`HostLimiter`] caps open connections per host, so one site never gets
+//!   hammered (and the user never gets banned) no matter how many jobs run.
+//! - [`RetryPolicy`] retries transient failures (timeouts, 429, 5xx) with
+//!   exponential backoff and honours `Retry-After`.
+//!
+//! A [`NetResponse`] keeps its host permit until it is dropped, so a slot stays
+//! taken for the whole time a body is being downloaded, not only while headers
+//! arrive.
+
+mod client;
+mod config;
+mod error;
+mod limiter;
+mod retry;
+
+pub use client::{Net, NetResponse};
+pub use config::{DEFAULT_USER_AGENT, NetConfig};
+pub use error::NetError;
+pub use limiter::{HostLimiter, HostPermit};
+pub use retry::RetryPolicy;
+
+// Re-exported so downstream crates don't need their own reqwest dependency.
+pub use reqwest::{Method, Request, RequestBuilder, StatusCode, header};
+pub use url::Url;

@@ -1,0 +1,23 @@
+[package]
+name = "allmedia-types"
+description = "Media model types (media info, formats, playlists) for downloaders and extractors. No I/O."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["media", "downloader", "video", "extractor"]
+categories = ["multimedia", "data-structures"]
+
+[dependencies]
+serde.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

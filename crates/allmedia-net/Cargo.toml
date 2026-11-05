@@ -1,0 +1,26 @@
+[package]
+name = "allmedia-net"
+description = "Small async HTTP layer: per-host connection limits, retries with backoff, Retry-After, streaming bodies."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["http", "retry", "rate-limit", "download"]
+categories = ["network-programming", "web-programming::http-client"]
+
+[dependencies]
+bytes.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["net", "io-util"] }
+
+[lints]
+workspace = true

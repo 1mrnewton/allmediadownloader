@@ -1,0 +1,266 @@
+//! End-to-end tests for `Net` against a tiny scripted HTTP server.
+//! No mock-server crate: a 50-line TCP server is enough and keeps the
+//! dependency tree small.
+
+// Test helpers (not only #[test] fns) may panic on setup failures.
+#![allow(clippy::unwrap_used)]
+
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use allmedia_net::{Net, NetConfig, NetError, RetryPolicy, StatusCode, Url};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
+
+/// One canned reply: status line + extra headers + body, sent after `delay`.
+#[derive(Clone)]
+struct Reply {
+    status: &'static str,
+    headers: &'static str,
+    body: &'static str,
+    delay: Duration,
+}
+
+impl Reply {
+    fn ok(body: &'static str) -> Self {
+        Self {
+            status: "200 OK",
+            headers: "",
+            body,
+            delay: Duration::ZERO,
+        }
+    }
+
+    fn status(status: &'static str) -> Self {
+        Self {
+            status,
+            headers: "",
+            body: "",
+            delay: Duration::ZERO,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Stats {
+    requests: AtomicUsize,
+    active: AtomicUsize,
+    max_active: AtomicUsize,
+}
+
+/// Serves `script` in order (the last reply repeats once the script runs out).
+async fn serve(script: Vec<Reply>) -> (Url, Arc<Stats>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = Url::parse(&format!("http://{}/file", listener.local_addr().unwrap())).unwrap();
+    let script = Arc::new(Mutex::new(VecDeque::from(script)));
+    let stats = Arc::new(Stats::default());
+
+    let server_stats = stats.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let script = script.clone();
+            let stats = server_stats.clone();
+            tokio::spawn(async move {
+                // Read until the end of the request headers.
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = socket.read(&mut chunk).await.unwrap();
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+
+                stats.requests.fetch_add(1, Ordering::SeqCst);
+                let now = stats.active.fetch_add(1, Ordering::SeqCst) + 1;
+                stats.max_active.fetch_max(now, Ordering::SeqCst);
+
+                let reply = {
+                    let mut s = script.lock().unwrap();
+                    if s.len() > 1 {
+                        s.pop_front().unwrap()
+                    } else {
+                        s.front().unwrap().clone()
+                    }
+                };
+                tokio::time::sleep(reply.delay).await;
+                let response = format!(
+                    "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n{}\r\n{}",
+                    reply.status,
+                    reply.body.len(),
+                    reply.headers,
+                    reply.body
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.shutdown().await.ok();
+                stats.active.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    });
+
+    (url, stats)
+}
+
+fn fast_retry_config() -> NetConfig {
+    NetConfig {
+        retry: RetryPolicy {
+            max_attempts: 3,
+            base_delay: Duration::from_millis(10),
+            max_delay: Duration::from_millis(50),
+        },
+        ..NetConfig::default()
+    }
+}
+
+#[tokio::test]
+async fn returns_body_on_success() {
+    let (url, stats) = serve(vec![Reply::ok("hello")]).await;
+    let net = Net::new(&fast_retry_config()).unwrap();
+
+    let res = net.send_builder(net.get(url)).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.content_length(), Some(5));
+    assert_eq!(res.text().await.unwrap(), "hello");
+    assert_eq!(stats.requests.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn retries_transient_status_then_succeeds() {
+    let (url, stats) = serve(vec![
+        Reply::status("503 Service Unavailable"),
+        Reply {
+            status: "429 Too Many Requests",
+            headers: "Retry-After: 0\r\n",
+            body: "",
+            delay: Duration::ZERO,
+        },
+        Reply::ok("finally"),
+    ])
+    .await;
+    let net = Net::new(&fast_retry_config()).unwrap();
+
+    let res = net.send_builder(net.get(url)).await.unwrap();
+    assert_eq!(res.text().await.unwrap(), "finally");
+    assert_eq!(stats.requests.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn gives_up_after_max_attempts() {
+    let (url, stats) = serve(vec![Reply::status("503 Service Unavailable")]).await;
+    let net = Net::new(&fast_retry_config()).unwrap();
+
+    let err = net.send_builder(net.get(url)).await.unwrap_err();
+    assert_eq!(err.status(), Some(StatusCode::SERVICE_UNAVAILABLE));
+    assert_eq!(stats.requests.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn does_not_retry_client_errors() {
+    let (url, stats) = serve(vec![Reply::status("403 Forbidden")]).await;
+    let net = Net::new(&fast_retry_config()).unwrap();
+
+    let err = net.send_builder(net.get(url)).await.unwrap_err();
+    assert!(matches!(
+        err,
+        NetError::Status {
+            status: StatusCode::FORBIDDEN,
+            ..
+        }
+    ));
+    assert!(
+        err.is_link_expired(),
+        "403 should trigger a link refresh upstream"
+    );
+    assert_eq!(stats.requests.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn host_limit_caps_concurrent_requests() {
+    let (url, stats) = serve(vec![Reply {
+        status: "200 OK",
+        headers: "",
+        body: "x",
+        delay: Duration::from_millis(100),
+    }])
+    .await;
+    let config = NetConfig {
+        max_connections_per_host: 2,
+        ..fast_retry_config()
+    };
+    let net = Net::new(&config).unwrap();
+
+    let tasks: Vec<_> = (0..6)
+        .map(|_| {
+            let net = net.clone();
+            let url = url.clone();
+            // Read the body inside the task so the permit is held until done.
+            tokio::spawn(async move { net.send_builder(net.get(url)).await.unwrap().bytes().await })
+        })
+        .collect();
+    for t in tasks {
+        t.await.unwrap().unwrap();
+    }
+
+    assert_eq!(stats.requests.load(Ordering::SeqCst), 6);
+    assert_eq!(
+        stats.max_active.load(Ordering::SeqCst),
+        2,
+        "never more than 2 at once"
+    );
+}
+
+#[tokio::test]
+async fn streams_body_in_chunks() {
+    let (url, _) = serve(vec![Reply::ok("0123456789")]).await;
+    let net = Net::new(&fast_retry_config()).unwrap();
+
+    let mut res = net.send_builder(net.get(url)).await.unwrap();
+    let mut body = Vec::new();
+    while let Some(chunk) = res.chunk().await.unwrap() {
+        body.extend_from_slice(&chunk);
+    }
+    assert_eq!(body, b"0123456789");
+}
+
+#[tokio::test]
+async fn connection_refused_is_a_transport_error() {
+    // Bind then drop to get a port that is (almost certainly) closed.
+    let port = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
+    let net = Net::new(&NetConfig {
+        retry: RetryPolicy::NONE,
+        ..NetConfig::default()
+    })
+    .unwrap();
+
+    let err = net.send_builder(net.get(url)).await.unwrap_err();
+    assert!(matches!(err, NetError::Transport(_)), "got {err:?}");
+}
+
+/// Real HTTPS through rustls + ring. Needs the internet, so it only runs with
+/// `cargo test -- --ignored`.
+#[tokio::test]
+#[ignore = "needs network"]
+async fn real_https_request() {
+    let net = Net::new(&NetConfig::default()).unwrap();
+    let res = net
+        .send_builder(net.get(Url::parse("https://example.com/").unwrap()))
+        .await
+        .unwrap();
+    assert!(res.text().await.unwrap().contains("Example Domain"));
+}
