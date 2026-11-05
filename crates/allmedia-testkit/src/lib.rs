@@ -286,3 +286,57 @@ fn take_one(n: &AtomicUsize) -> bool {
     }
     false
 }
+
+/// One fixed response for [`serve_pages`].
+pub struct Page {
+    pub path: String,
+    pub content_type: String,
+    pub body: Vec<u8>,
+}
+
+impl Page {
+    pub fn new(path: &str, content_type: &str, body: impl Into<Vec<u8>>) -> Self {
+        Self {
+            path: path.into(),
+            content_type: content_type.into(),
+            body: body.into(),
+        }
+    }
+}
+
+/// Serves fixed pages by path (no ranges); anything else is 404. For tests
+/// of code that reads pages and APIs, such as extractors. Returns the base
+/// URL, e.g. `http://127.0.0.1:1234`.
+pub async fn serve_pages(pages: Vec<Page>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let pages = Arc::new(pages);
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let pages = pages.clone();
+            tokio::spawn(async move {
+                let Some(req) = read_request(&mut socket).await else {
+                    return;
+                };
+                let head = match pages.iter().find(|p| p.path == req.path) {
+                    Some(p) => {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            p.content_type,
+                            p.body.len()
+                        );
+                        let _ = socket.write_all(head.as_bytes()).await;
+                        let _ = socket.write_all(&p.body).await;
+                        return;
+                    }
+                    None => {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    }
+                };
+                let _ = socket.write_all(head.as_bytes()).await;
+            });
+        }
+    });
+    base
+}

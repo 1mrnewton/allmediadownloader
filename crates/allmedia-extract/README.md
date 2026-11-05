@@ -1,0 +1,49 @@
+# allmedia-extract
+
+A framework for media extractors: code that turns a link to a page into the
+media files behind it.
+
+- **`Extractor`**: the contract a site implements (`id`, `matches`, `extract`).
+  **`Registry`** routes a link to the right extractor and follows hand-offs
+  between sites (an embedded player, a short link), with loop protection.
+- **`Selector`**: picks formats with a small yt-dlp-style language. Pure
+  logic, no I/O, usable on its own.
+
+  ```text
+  bv*+ba/b                    best video + best audio, else best single file
+  bv*[height<=1080]+ba/b      the same, at most 1080p
+  bv[ext=mp4]+ba[ext=m4a]     MP4 video with M4A audio
+  ba[filesize<20M]            best audio under 20 MB
+  ```
+
+  `Preset` (`Best`, `MaxHeight(h)`, `Compatible`, `Audio`) covers the usual choices.
+- **`Generic`**: the fallback extractor. Handles direct media links and pages
+  that describe their media with Open Graph, Twitter cards, JSON-LD or HTML5
+  `<video>`/`<audio>` tags, plus HLS/DASH manifests linked from the page.
+- **`html`** and **`util`**: tolerant tag/attribute/`<meta>` reading, entity
+  decoding, ISO 8601 durations, MIME and extension helpers.
+- **`PatchSet`**: site constants that change over time, read with a
+  compiled-in default so they can be updated without a rebuild.
+
+DRM-protected media is never downloaded; extractors report it as
+`ExtractError::Drm`.
+
+```rust
+use allmedia_extract::{ExtractCx, Extraction, Generic, Registry, Selector, Url};
+use allmedia_net::{Net, NetConfig};
+
+# async fn run() -> Result<(), Box<dyn std::error::Error>> {
+let mut registry = Registry::new();
+registry.set_fallback(Generic);
+let cx = ExtractCx::new(Net::new(&NetConfig::default())?);
+
+let url = Url::parse("https://example.com/video-page")?;
+if let Extraction::Media(info) = registry.extract(&cx, &url).await? {
+    let pick = Selector::parse("bv*+ba/b")?.select(&info.formats, info.duration_ms);
+    println!("{}: {pick:?}", info.title);
+}
+# Ok(()) }
+```
+
+Part of [All Media Downloader](https://github.com/1mrnewton/allmediadownloader).
+Licensed under MIT or Apache-2.0, at your option.

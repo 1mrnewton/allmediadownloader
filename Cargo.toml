@@ -4,6 +4,7 @@ members = [
     "crates/allmedia-types",
     "crates/allmedia-net",
     "crates/allmedia-engine",
+    "crates/allmedia-extract",
     "crates/allmedia-store",
     "crates/allmedia-core",
     "crates/allmedia-testkit",
@@ -24,6 +25,7 @@ repository = "https://github.com/1mrnewton/allmediadownloader"
 allmedia-types = { path = "crates/allmedia-types", version = "0.1.0" }
 allmedia-net = { path = "crates/allmedia-net", version = "0.1.0" }
 allmedia-engine = { path = "crates/allmedia-engine", version = "0.1.0" }
+allmedia-extract = { path = "crates/allmedia-extract", version = "0.1.0" }
 allmedia-store = { path = "crates/allmedia-store" }
 allmedia-core = { path = "crates/allmedia-core" }
 allmedia-testkit = { path = "crates/allmedia-testkit" }

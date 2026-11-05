@@ -67,11 +67,12 @@ quality the user picks. Every extractor is written from scratch (§5); other
 projects are used only as a reference for how a site works.
 
 **Framework**
-- [ ] `allmedia-extract`: the `Extractor` trait, `Extraction` (media / playlist / redirect), `ExtractCx`
-- [ ] Format selector: small yt-dlp-like language (`bv*+ba/b`, `res:1080`, `ext:mp4`) plus presets ("Best", "1080p MP4", "Audio only")
-- [ ] Volatile values read from a `PatchSet` with compiled-in defaults, so M8 can override them later
-- [ ] Generic extractor (last fallback): direct media links, `og:video`, JSON-LD
-- [ ] Recorded-fixture tests offline; live tests per site behind `--ignored`
+- [x] `allmedia-extract`: the `Extractor` trait, `Extraction` (media / playlist / redirect), `ExtractCx`, `Registry` with hand-offs between sites
+- [x] Format selector: small yt-dlp-like language (`bv*+ba/b`, `b[height<=720]`, `ba[ext=m4a]`) plus presets (Best, max height, Compatible, Audio)
+- [x] Volatile values read from a `PatchSet` with compiled-in defaults, so M8 can override them later
+- [x] Generic extractor (last fallback): direct media links, Open Graph, Twitter cards, JSON-LD, `<video>`/`<audio>`, linked HLS/DASH manifests
+- [x] Offline tests (inline fixtures and a local page server)
+- [ ] Live tests per site behind `--ignored`
 
 **Sites** (each starts with `docs/extractors/<site>.md`)
 - [ ] TikTok

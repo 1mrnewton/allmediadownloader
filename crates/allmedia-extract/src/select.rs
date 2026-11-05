@@ -1,0 +1,709 @@
+//! Picking formats with a small selector language, similar to yt-dlp's
+//! `-f` syntax. Pure functions, no I/O.
+//!
+//! ```text
+//! selector  := alt ("/" alt)*            first alternative that matches wins
+//! alt       := spec ("+" spec)?          "+" merges a video and an audio format
+//! spec      := base filter*
+//! base      := b | bv | bv* | ba | ba* | w | wv | wv* | wa | wa* | <format id>
+//!              (also the long forms best, bestvideo, bestaudio, worst, ...)
+//! filter    := "[" key op "?"? value "]"   "?" also accepts formats missing the key
+//! key       := height | width | fps | tbr | filesize          (numbers)
+//!            | ext | vcodec | acodec | protocol | language | id | note  (text)
+//! op        := < <= > >= = !=   (numbers)
+//!            | = != ^= $= *=    (text: equals, not, starts, ends, contains)
+//! ```
+//!
+//! `b` is the best format with both video and audio, `bv` the best
+//! video-only one, `bv*` the best with any video, `ba`/`ba*` the same for
+//! audio. Numbers accept `k`/`M`/`G` suffixes (`filesize<50M`).
+
+use std::{cmp::Ordering, fmt};
+
+use allmedia_types::{Format, FormatKind, Protocol};
+
+/// The default: best video and audio merged, else the best single file.
+pub const DEFAULT_SELECTOR: &str = "bv*+ba/b";
+
+/// Choices offered in the UI, each backed by a selector string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Preset {
+    /// Highest quality available.
+    Best,
+    /// Best at or below this height, e.g. 1080.
+    MaxHeight(u32),
+    /// Best that is MP4 video with M4A audio (plays everywhere).
+    Compatible,
+    /// Audio only.
+    Audio,
+}
+
+impl Preset {
+    pub fn selector(self) -> String {
+        match self {
+            Self::Best => DEFAULT_SELECTOR.to_owned(),
+            Self::MaxHeight(h) => format!("bv*[height<=?{h}]+ba/b[height<=?{h}]/wv*+ba/w"),
+            Self::Compatible => "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b".to_owned(),
+            Self::Audio => "ba/b".to_owned(),
+        }
+    }
+}
+
+/// What a selector picked.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Selection<'a> {
+    /// Download this one format as is.
+    Single(&'a Format),
+    /// Download both and merge: the video track from `video`, the audio
+    /// track from `audio`.
+    Merge {
+        video: &'a Format,
+        audio: &'a Format,
+    },
+}
+
+/// A parse error, with the byte offset where it happened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectorError {
+    pub at: usize,
+    pub message: String,
+}
+
+impl fmt::Display for SelectorError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "invalid format selector at {}: {}",
+            self.at, self.message
+        )
+    }
+}
+
+impl std::error::Error for SelectorError {}
+
+/// A parsed selector. Parse once, use for many items (a whole playlist).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Selector {
+    alts: Vec<Vec<Spec>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Spec {
+    base: Base,
+    filters: Vec<Filter>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Base {
+    /// `b`/`w` and the video/audio variants.
+    Rank {
+        best: bool,
+        want: Want,
+    },
+    Id(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Want {
+    /// Video and audio together.
+    Muxed,
+    VideoOnly,
+    AnyVideo,
+    AudioOnly,
+    AnyAudio,
+}
+
+impl Want {
+    fn accepts(self, kind: FormatKind) -> bool {
+        match self {
+            Self::Muxed => kind == FormatKind::Muxed,
+            Self::VideoOnly => kind == FormatKind::VideoOnly,
+            Self::AnyVideo => kind.has_video(),
+            Self::AudioOnly => kind == FormatKind::AudioOnly,
+            Self::AnyAudio => kind.has_audio(),
+        }
+    }
+
+    fn audio_first(self) -> bool {
+        matches!(self, Self::AudioOnly | Self::AnyAudio)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Filter {
+    key: Key,
+    op: Op,
+    value: Value,
+    /// `?`: formats without this field pass.
+    lenient: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Key {
+    Height,
+    Width,
+    Fps,
+    Tbr,
+    Filesize,
+    Ext,
+    Vcodec,
+    Acodec,
+    Protocol,
+    Language,
+    Id,
+    Note,
+}
+
+impl Key {
+    fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "height" => Self::Height,
+            "width" => Self::Width,
+            "fps" => Self::Fps,
+            "tbr" => Self::Tbr,
+            "filesize" => Self::Filesize,
+            "ext" => Self::Ext,
+            "vcodec" => Self::Vcodec,
+            "acodec" => Self::Acodec,
+            "protocol" => Self::Protocol,
+            "language" => Self::Language,
+            "id" | "format_id" => Self::Id,
+            "note" => Self::Note,
+            _ => return None,
+        })
+    }
+
+    fn numeric(self) -> bool {
+        matches!(
+            self,
+            Self::Height | Self::Width | Self::Fps | Self::Tbr | Self::Filesize
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Op {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+    Ne,
+    Starts,
+    Ends,
+    Contains,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Value {
+    Num(f64),
+    Text(String),
+}
+
+impl Selector {
+    pub fn parse(input: &str) -> Result<Self, SelectorError> {
+        Parser { input, pos: 0 }.selector()
+    }
+
+    /// Picks from `formats`. `duration_ms` lets `filesize` filters use an
+    /// estimate when the exact size isn't known. `None` if nothing matches.
+    pub fn select<'a>(
+        &self,
+        formats: &'a [Format],
+        duration_ms: Option<u64>,
+    ) -> Option<Selection<'a>> {
+        self.alts.iter().find_map(|alt| match alt.as_slice() {
+            [one] => pick(one, formats, duration_ms).map(Selection::Single),
+            [video, audio] => {
+                let video = pick(video, formats, duration_ms)?;
+                let audio = pick(audio, formats, duration_ms)?;
+                // The same format twice (e.g. `b+b`) is just that format.
+                if std::ptr::eq(video, audio) {
+                    Some(Selection::Single(video))
+                } else {
+                    Some(Selection::Merge { video, audio })
+                }
+            }
+            _ => None,
+        })
+    }
+}
+
+impl std::str::FromStr for Selector {
+    type Err = SelectorError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+fn pick<'a>(spec: &Spec, formats: &'a [Format], duration_ms: Option<u64>) -> Option<&'a Format> {
+    let mut candidates = formats
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| spec.filters.iter().all(|flt| flt.passes(f, duration_ms)));
+    match &spec.base {
+        Base::Id(id) => candidates.find(|(_, f)| f.id == *id).map(|(_, f)| f),
+        Base::Rank { best, want } => {
+            let ranked =
+                candidates
+                    .filter(|(_, f)| want.accepts(f.kind))
+                    .max_by(|(ia, a), (ib, b)| {
+                        let order = quality(a, *want, duration_ms)
+                            .partial_cmp(&quality(b, *want, duration_ms))
+                            .unwrap_or(Ordering::Equal)
+                            // Sites tend to list formats worst to best: on a tie,
+                            // the later one wins.
+                            .then(ia.cmp(ib));
+                        if *best { order } else { order.reverse() }
+                    });
+            ranked.map(|(_, f)| f)
+        }
+    }
+}
+
+/// A sortable score. Video: size of the picture first; audio: bitrate first.
+fn quality(f: &Format, want: Want, duration_ms: Option<u64>) -> [f64; 5] {
+    let n = |v: Option<u32>| f64::from(v.unwrap_or(0));
+    let size = f.estimated_size(duration_ms).unwrap_or(0) as f64;
+    // Prefer plain HTTP files over streams, and MP4/M4A at equal quality.
+    let delivery = match f.protocol {
+        Protocol::Http => 2.0,
+        Protocol::Dash => 1.0,
+        Protocol::Hls => 0.0,
+    } + if matches!(f.ext.as_str(), "mp4" | "m4a") {
+        0.5
+    } else {
+        0.0
+    };
+    if want.audio_first() {
+        [n(f.tbr_kbps), size, delivery, 0.0, 0.0]
+    } else {
+        let pixels = n(f.width) * n(f.height);
+        [
+            n(f.height).max(pixels.sqrt()),
+            f64::from(f.fps.unwrap_or(0.0)),
+            n(f.tbr_kbps),
+            size,
+            delivery,
+        ]
+    }
+}
+
+impl Filter {
+    fn passes(&self, f: &Format, duration_ms: Option<u64>) -> bool {
+        match &self.value {
+            Value::Num(want) => {
+                let have = match self.key {
+                    Key::Height => f.height.map(f64::from),
+                    Key::Width => f.width.map(f64::from),
+                    Key::Fps => f.fps.map(f64::from),
+                    Key::Tbr => f.tbr_kbps.map(f64::from),
+                    Key::Filesize => f.estimated_size(duration_ms).map(|s| s as f64),
+                    _ => None,
+                };
+                let Some(have) = have else {
+                    return self.lenient;
+                };
+                match self.op {
+                    Op::Lt => have < *want,
+                    Op::Le => have <= *want,
+                    Op::Gt => have > *want,
+                    Op::Ge => have >= *want,
+                    Op::Eq => have == *want,
+                    Op::Ne => have != *want,
+                    _ => false,
+                }
+            }
+            Value::Text(want) => {
+                let have = match self.key {
+                    Key::Ext => Some(f.ext.as_str()),
+                    Key::Vcodec => f.vcodec.as_deref(),
+                    Key::Acodec => f.acodec.as_deref(),
+                    Key::Protocol => Some(match f.protocol {
+                        Protocol::Http => "http",
+                        Protocol::Hls => "hls",
+                        Protocol::Dash => "dash",
+                    }),
+                    Key::Language => f.language.as_deref(),
+                    Key::Id => Some(f.id.as_str()),
+                    Key::Note => f.note.as_deref(),
+                    _ => None,
+                };
+                let Some(have) = have else {
+                    return self.lenient;
+                };
+                let (have, want) = (have.to_ascii_lowercase(), want.to_ascii_lowercase());
+                match self.op {
+                    Op::Eq => have == want,
+                    Op::Ne => have != want,
+                    Op::Starts => have.starts_with(&want),
+                    Op::Ends => have.ends_with(&want),
+                    Op::Contains => have.contains(&want),
+                    _ => false,
+                }
+            }
+        }
+    }
+}
+
+// ---- parser ----------------------------------------------------------------
+
+struct Parser<'a> {
+    input: &'a str,
+    pos: usize,
+}
+
+impl Parser<'_> {
+    fn err<T>(&self, message: impl Into<String>) -> Result<T, SelectorError> {
+        Err(SelectorError {
+            at: self.pos,
+            message: message.into(),
+        })
+    }
+
+    fn rest(&self) -> &str {
+        &self.input[self.pos..]
+    }
+
+    fn skip_spaces(&mut self) {
+        let trimmed = self.rest().trim_start();
+        self.pos = self.input.len() - trimmed.len();
+    }
+
+    fn eat(&mut self, s: &str) -> bool {
+        self.skip_spaces();
+        if self.rest().starts_with(s) {
+            self.pos += s.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn selector(mut self) -> Result<Selector, SelectorError> {
+        let mut alts = vec![self.alt()?];
+        while self.eat("/") {
+            alts.push(self.alt()?);
+        }
+        self.skip_spaces();
+        if !self.rest().is_empty() {
+            return self.err(format!("unexpected {:?}", self.rest()));
+        }
+        Ok(Selector { alts })
+    }
+
+    fn alt(&mut self) -> Result<Vec<Spec>, SelectorError> {
+        let mut specs = vec![self.spec()?];
+        if self.eat("+") {
+            specs.push(self.spec()?);
+            if self.eat("+") {
+                return self.err("only two formats can be merged");
+            }
+        }
+        Ok(specs)
+    }
+
+    fn spec(&mut self) -> Result<Spec, SelectorError> {
+        self.skip_spaces();
+        let word_len = self
+            .rest()
+            .find(|c: char| matches!(c, '/' | '+' | '[' | ']') || c.is_whitespace())
+            .unwrap_or(self.rest().len());
+        let word = &self.rest()[..word_len];
+        if word.is_empty() {
+            return self.err("expected a format");
+        }
+        let base = match word {
+            "b" | "best" => Base::Rank {
+                best: true,
+                want: Want::Muxed,
+            },
+            "w" | "worst" => Base::Rank {
+                best: false,
+                want: Want::Muxed,
+            },
+            "bv" | "bestvideo" => Base::Rank {
+                best: true,
+                want: Want::VideoOnly,
+            },
+            "wv" | "worstvideo" => Base::Rank {
+                best: false,
+                want: Want::VideoOnly,
+            },
+            "bv*" | "bestvideo*" | "b*" | "best*" => Base::Rank {
+                best: true,
+                want: Want::AnyVideo,
+            },
+            "wv*" | "worstvideo*" | "w*" | "worst*" => Base::Rank {
+                best: false,
+                want: Want::AnyVideo,
+            },
+            "ba" | "bestaudio" => Base::Rank {
+                best: true,
+                want: Want::AudioOnly,
+            },
+            "wa" | "worstaudio" => Base::Rank {
+                best: false,
+                want: Want::AudioOnly,
+            },
+            "ba*" | "bestaudio*" => Base::Rank {
+                best: true,
+                want: Want::AnyAudio,
+            },
+            "wa*" | "worstaudio*" => Base::Rank {
+                best: false,
+                want: Want::AnyAudio,
+            },
+            id => Base::Id(id.to_owned()),
+        };
+        self.pos += word_len;
+        let mut filters = Vec::new();
+        while self.rest().starts_with('[') {
+            filters.push(self.filter()?);
+        }
+        Ok(Spec { base, filters })
+    }
+
+    fn filter(&mut self) -> Result<Filter, SelectorError> {
+        self.pos += 1; // '['
+        let Some(end) = self.rest().find(']') else {
+            return self.err("missing ']'");
+        };
+        let body = &self.rest()[..end];
+        let start = self.pos;
+        let op_at = body
+            .find(['<', '>', '=', '!', '^', '$', '*'])
+            .unwrap_or(body.len());
+        let key_text = body[..op_at].trim();
+        let Some(key) = Key::parse(key_text) else {
+            return self.err(format!("unknown field {key_text:?}"));
+        };
+        let after = &body[op_at..];
+        let (op, op_len) = [
+            ("<=", Op::Le),
+            (">=", Op::Ge),
+            ("!=", Op::Ne),
+            ("^=", Op::Starts),
+            ("$=", Op::Ends),
+            ("*=", Op::Contains),
+            ("<", Op::Lt),
+            (">", Op::Gt),
+            ("=", Op::Eq),
+        ]
+        .iter()
+        .find(|(s, _)| after.starts_with(s))
+        .map(|(s, op)| (*op, s.len()))
+        .ok_or_else(|| SelectorError {
+            at: start + op_at,
+            message: "expected a comparison".into(),
+        })?;
+        let mut value_text = &after[op_len..];
+        let lenient = value_text.starts_with('?');
+        if lenient {
+            value_text = &value_text[1..];
+        }
+        let value_text = value_text.trim();
+        if value_text.is_empty() {
+            return self.err("missing value");
+        }
+        let value = if key.numeric() {
+            if matches!(op, Op::Starts | Op::Ends | Op::Contains) {
+                return self.err("text comparison on a number field");
+            }
+            match parse_number(value_text) {
+                Some(n) => Value::Num(n),
+                None => return self.err(format!("not a number: {value_text:?}")),
+            }
+        } else {
+            if matches!(op, Op::Lt | Op::Le | Op::Gt | Op::Ge) {
+                return self.err("number comparison on a text field");
+            }
+            Value::Text(value_text.to_owned())
+        };
+        self.pos += end + 1;
+        Ok(Filter {
+            key,
+            op,
+            value,
+            lenient,
+        })
+    }
+}
+
+/// `720`, `1.5`, `50M`, `2G`, `500k` (decimal multipliers, plus `Ki`/`Mi`/`Gi`).
+fn parse_number(s: &str) -> Option<f64> {
+    let split = s
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(s.len());
+    let (num, unit) = s.split_at(split);
+    let n: f64 = num.parse().ok()?;
+    let unit = unit.trim_end_matches(['B', 'b']);
+    let mult = match unit {
+        "" => 1.0,
+        "k" | "K" => 1e3,
+        "M" | "m" => 1e6,
+        "G" | "g" => 1e9,
+        "Ki" => 1024.0,
+        "Mi" => 1024.0 * 1024.0,
+        "Gi" => 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    Some(n * mult)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use allmedia_types::Headers;
+    use url::Url;
+
+    fn f(id: &str, kind: FormatKind, ext: &str, height: Option<u32>, tbr: u32) -> Format {
+        Format {
+            id: id.into(),
+            kind,
+            protocol: Protocol::Http,
+            url: Url::parse("https://cdn.example/x").expect("url"),
+            ext: ext.into(),
+            vcodec: kind.has_video().then(|| "avc1".into()),
+            acodec: kind.has_audio().then(|| "mp4a".into()),
+            width: height.map(|h| h * 16 / 9),
+            height,
+            fps: kind.has_video().then_some(30.0),
+            tbr_kbps: Some(tbr),
+            filesize: None,
+            language: None,
+            note: None,
+            http_headers: Headers::new(),
+        }
+    }
+
+    /// A typical site: two muxed files, three video-only, two audio-only.
+    fn formats() -> Vec<Format> {
+        use FormatKind::*;
+        vec![
+            f("360", Muxed, "mp4", Some(360), 600),
+            f("720", Muxed, "mp4", Some(720), 2000),
+            f("v480", VideoOnly, "mp4", Some(480), 900),
+            f("v1080", VideoOnly, "mp4", Some(1080), 4000),
+            f("v2160", VideoOnly, "webm", Some(2160), 12000),
+            f("a64", AudioOnly, "m4a", None, 64),
+            f("a128", AudioOnly, "webm", None, 128),
+        ]
+    }
+
+    fn pick(sel: &str) -> Option<String> {
+        let fs = formats();
+        let s = Selector::parse(sel).expect("parses");
+        s.select(&fs, Some(60_000)).map(|s| match s {
+            Selection::Single(f) => f.id.clone(),
+            Selection::Merge { video, audio } => format!("{}+{}", video.id, audio.id),
+        })
+    }
+
+    #[test]
+    fn bases() {
+        assert_eq!(pick("b").as_deref(), Some("720"));
+        assert_eq!(pick("w").as_deref(), Some("360"));
+        assert_eq!(pick("bv").as_deref(), Some("v2160"));
+        assert_eq!(pick("wv").as_deref(), Some("v480"));
+        assert_eq!(pick("ba").as_deref(), Some("a128"));
+        assert_eq!(pick("wa").as_deref(), Some("a64"));
+        // "Any audio" includes muxed files; ranked by total bitrate.
+        assert_eq!(pick("ba*").as_deref(), Some("720"));
+        assert_eq!(pick("bv*+ba").as_deref(), Some("v2160+a128"));
+        assert_eq!(pick("v480+a64").as_deref(), Some("v480+a64"));
+        assert_eq!(pick("b+b").as_deref(), Some("720"));
+    }
+
+    #[test]
+    fn filters_and_fallbacks() {
+        assert_eq!(pick("bv*[height<=1080]+ba").as_deref(), Some("v1080+a128"));
+        assert_eq!(
+            pick("bv[ext=mp4]+ba[ext=m4a]").as_deref(),
+            Some("v1080+a64")
+        );
+        assert_eq!(pick("b[height>720]").as_deref(), None);
+        assert_eq!(pick("b[height>720]/w").as_deref(), Some("360"));
+        assert_eq!(
+            pick("bv[vcodec^=AVC][height<1000]").as_deref(),
+            Some("v480")
+        );
+        assert_eq!(pick("ba[ext!=webm]").as_deref(), Some("a64"));
+        // 128 kbit/s for 60 s = 960 kB.
+        assert_eq!(pick("ba[filesize<900k]").as_deref(), Some("a64"));
+        // Audio has no height: excluded unless lenient.
+        assert_eq!(pick("ba*[height<=480]").as_deref(), Some("360"));
+        assert_eq!(pick("ba[height<=?480]").as_deref(), Some("a128"));
+        assert_eq!(pick("nope/720").as_deref(), Some("720"));
+    }
+
+    #[test]
+    fn presets_parse_and_pick() {
+        let fs = formats();
+        for (preset, want) in [
+            (Preset::Best, "v2160+a128"),
+            (Preset::MaxHeight(1080), "v1080+a128"),
+            (Preset::MaxHeight(240), "360+a128"), // nothing that small: smallest
+            (Preset::Compatible, "v1080+a64"),
+            (Preset::Audio, "a128"),
+        ] {
+            let sel = Selector::parse(&preset.selector()).expect("preset parses");
+            let got = match sel.select(&fs, None).expect("picks") {
+                Selection::Single(f) => f.id.clone(),
+                Selection::Merge { video, audio } => format!("{}+{}", video.id, audio.id),
+            };
+            assert_eq!(got, want, "{preset:?}");
+        }
+    }
+
+    #[test]
+    fn muxed_only_site_falls_back_to_best_file() {
+        let fs: Vec<Format> = formats()
+            .into_iter()
+            .filter(|f| f.kind == FormatKind::Muxed)
+            .collect();
+        let sel = Selector::parse(DEFAULT_SELECTOR).expect("parses");
+        assert!(matches!(sel.select(&fs, None), Some(Selection::Single(f)) if f.id == "720"));
+    }
+
+    #[test]
+    fn ties_prefer_later_and_http() {
+        let mut a = f("hls", FormatKind::Muxed, "mp4", Some(720), 2000);
+        a.protocol = Protocol::Hls;
+        let b = f("http", FormatKind::Muxed, "mp4", Some(720), 2000);
+        let fs = vec![b, a];
+        let sel = Selector::parse("b").expect("parses");
+        assert!(matches!(sel.select(&fs, None), Some(Selection::Single(f)) if f.id == "http"));
+    }
+
+    #[test]
+    fn parse_errors() {
+        for bad in [
+            "",
+            "b+",
+            "b+b+b",
+            "b[",
+            "b[height]",
+            "b[size<3]",
+            "b[height^=1]",
+            "b[ext>3]",
+            "b[height<abc]",
+            "b]",
+        ] {
+            assert!(Selector::parse(bad).is_err(), "{bad:?} should fail");
+        }
+        let e = Selector::parse("b[colour=red]").expect_err("unknown field");
+        assert!(e.to_string().contains("colour"));
+    }
+
+    #[test]
+    fn numbers() {
+        assert_eq!(parse_number("720"), Some(720.0));
+        assert_eq!(parse_number("1.5k"), Some(1500.0));
+        assert_eq!(parse_number("50M"), Some(50e6));
+        assert_eq!(parse_number("50MB"), Some(50e6));
+        assert_eq!(parse_number("1Mi"), Some(1_048_576.0));
+        assert_eq!(parse_number("5x"), None);
+    }
+}

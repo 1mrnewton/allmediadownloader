@@ -1,0 +1,77 @@
+use std::{error::Error, fmt};
+
+use allmedia_net::NetError;
+use url::Url;
+
+/// Why extraction failed. Messages are written for end users.
+///
+/// Hand-written instead of using `thiserror`, like the other crates.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ExtractError {
+    /// No extractor handles this link.
+    Unsupported(Url),
+    /// The page loaded but has no media we can find.
+    NoMedia(Url),
+    /// The site answered in a shape the extractor doesn't understand; usually
+    /// the site changed and the extractor needs an update.
+    Parse {
+        extractor: &'static str,
+        what: String,
+    },
+    /// The media exists but needs the user to be signed in.
+    LoginRequired,
+    /// The media is private, deleted, or the link is wrong.
+    NotFound,
+    /// Not available in the user's country.
+    GeoBlocked,
+    /// DRM-protected. Never downloaded; reported instead.
+    Drm,
+    /// Extractors handed the link to each other in a loop.
+    RedirectLoop(Url),
+    Net(NetError),
+}
+
+impl ExtractError {
+    /// Shorthand for [`ExtractError::Parse`].
+    pub fn parse(extractor: &'static str, what: impl Into<String>) -> Self {
+        Self::Parse {
+            extractor,
+            what: what.into(),
+        }
+    }
+}
+
+impl fmt::Display for ExtractError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unsupported(url) => write!(f, "this link isn't supported: {url}"),
+            Self::NoMedia(url) => write!(f, "no video or audio found on {url}"),
+            Self::Parse { extractor, what } => write!(
+                f,
+                "{extractor}: unexpected response from the site ({what}); the extractor may need an update"
+            ),
+            Self::LoginRequired => f.write_str("this media requires signing in"),
+            Self::NotFound => f.write_str("this media is private, deleted or doesn't exist"),
+            Self::GeoBlocked => f.write_str("this media isn't available in your country"),
+            Self::Drm => f.write_str("this content is DRM-protected and can't be downloaded"),
+            Self::RedirectLoop(url) => write!(f, "too many redirects between sites at {url}"),
+            Self::Net(e) => e.fmt(f),
+        }
+    }
+}
+
+impl Error for ExtractError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Net(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<NetError> for ExtractError {
+    fn from(e: NetError) -> Self {
+        Self::Net(e)
+    }
+}

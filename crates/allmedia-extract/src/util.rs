@@ -1,0 +1,191 @@
+//! Small helpers most extractors need.
+
+use allmedia_types::{FormatKind, Protocol};
+use url::Url;
+
+const AUDIO_EXTS: &[&str] = &["mp3", "m4a", "aac", "opus", "ogg", "oga", "flac", "wav"];
+const VIDEO_EXTS: &[&str] = &[
+    "mp4", "m4v", "webm", "mkv", "mov", "avi", "flv", "ts", "3gp",
+];
+
+/// The lowercase extension of the URL's last path segment, if it looks like
+/// one (1–5 letters or digits).
+pub fn ext_from_url(url: &Url) -> Option<String> {
+    let last = url.path_segments()?.next_back()?;
+    let (_, ext) = last.rsplit_once('.')?;
+    (!ext.is_empty() && ext.len() <= 5 && ext.chars().all(|c| c.is_ascii_alphanumeric()))
+        .then(|| ext.to_ascii_lowercase())
+}
+
+/// A file extension for a media MIME type (parameters like `; codecs=` ignored).
+pub fn ext_from_mime(mime: &str) -> Option<&'static str> {
+    let essence = mime.split(';').next()?.trim().to_ascii_lowercase();
+    Some(match essence.as_str() {
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        "video/quicktime" => "mov",
+        "video/x-matroska" => "mkv",
+        "video/mp2t" => "ts",
+        "video/x-flv" => "flv",
+        "audio/mpeg" | "audio/mp3" => "mp3",
+        "audio/mp4" | "audio/x-m4a" => "m4a",
+        "audio/aac" => "aac",
+        "audio/ogg" => "ogg",
+        "audio/opus" => "opus",
+        "audio/webm" => "webm",
+        "audio/flac" | "audio/x-flac" => "flac",
+        "audio/wav" | "audio/x-wav" | "audio/wave" => "wav",
+        "application/vnd.apple.mpegurl" | "application/x-mpegurl" | "audio/mpegurl" => "m3u8",
+        "application/dash+xml" => "mpd",
+        _ => return None,
+    })
+}
+
+/// Whether a `Content-Type` is audio, video or a stream manifest.
+pub fn is_media_mime(mime: &str) -> bool {
+    let essence = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    essence.starts_with("video/")
+        || essence.starts_with("audio/")
+        || ext_from_mime(&essence).is_some()
+}
+
+/// HLS, DASH or a plain file, from the URL's extension.
+pub fn protocol_from_ext(ext: &str) -> Protocol {
+    match ext {
+        "m3u8" => Protocol::Hls,
+        "mpd" => Protocol::Dash,
+        _ => Protocol::Http,
+    }
+}
+
+/// Audio-only for audio extensions, otherwise video with audio (the safe
+/// guess for a single file).
+pub fn kind_from_ext(ext: &str) -> FormatKind {
+    if AUDIO_EXTS.contains(&ext) {
+        FormatKind::AudioOnly
+    } else {
+        FormatKind::Muxed
+    }
+}
+
+/// True for extensions that are audio or video files or stream manifests.
+pub fn is_media_ext(ext: &str) -> bool {
+    AUDIO_EXTS.contains(&ext) || VIDEO_EXTS.contains(&ext) || matches!(ext, "m3u8" | "mpd")
+}
+
+/// ISO 8601 durations as used by JSON-LD and schema.org: `PT1H2M3.5S`,
+/// `P1DT2H`, `PT45S`. Returns milliseconds.
+pub fn parse_iso_duration(s: &str) -> Option<u64> {
+    let rest = s.trim().strip_prefix('P')?;
+    let (date, time) = match rest.split_once('T') {
+        Some((d, t)) => (d, t),
+        None => (rest, ""),
+    };
+    let mut total = 0.0f64;
+    let mut any = false;
+    for (part, units) in [
+        (date, &[('W', 604_800.0), ('D', 86_400.0)][..]),
+        (time, &[('H', 3_600.0), ('M', 60.0), ('S', 1.0)][..]),
+    ] {
+        let mut num = String::new();
+        for c in part.chars() {
+            if c.is_ascii_digit() || c == '.' || c == ',' {
+                num.push(if c == ',' { '.' } else { c });
+            } else {
+                let (_, secs) = units.iter().find(|(u, _)| *u == c)?;
+                total += num.parse::<f64>().ok()? * secs;
+                num.clear();
+                any = true;
+            }
+        }
+        if !num.is_empty() {
+            return None;
+        }
+    }
+    any.then(|| (total * 1000.0).round() as u64)
+}
+
+/// A readable name from a URL: the last path segment without its extension,
+/// percent-decoded, or the host.
+pub fn name_from_url(url: &Url) -> String {
+    let last = url
+        .path_segments()
+        .and_then(|mut s| s.next_back())
+        .filter(|s| !s.is_empty())
+        .map(percent_decode);
+    match last {
+        Some(name) => match name.rsplit_once('.') {
+            Some((stem, _)) if !stem.is_empty() => stem.to_owned(),
+            _ => name,
+        },
+        None => url.host_str().unwrap_or("media").to_owned(),
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        if bytes[i] == b'%'
+            && let (Some(h), Some(l)) = (
+                bytes.get(i + 1).and_then(|b| hex(*b)),
+                bytes.get(i + 2).and_then(|b| hex(*b)),
+            )
+        {
+            out.push((h * 16 + l) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn url(s: &str) -> Url {
+        Url::parse(s).expect("url")
+    }
+
+    #[test]
+    fn extensions() {
+        assert_eq!(
+            ext_from_url(&url("https://x/a/b.MP4?x=1")).as_deref(),
+            Some("mp4")
+        );
+        assert_eq!(ext_from_url(&url("https://x/a/b")), None);
+        assert_eq!(ext_from_url(&url("https://x/a.b/c")), None);
+        assert_eq!(ext_from_mime("video/mp4; codecs=avc1"), Some("mp4"));
+        assert_eq!(ext_from_mime("application/vnd.apple.mpegURL"), Some("m3u8"));
+        assert!(is_media_mime("audio/x-anything"));
+        assert!(!is_media_mime("text/html; charset=utf-8"));
+        assert_eq!(protocol_from_ext("m3u8"), Protocol::Hls);
+        assert_eq!(kind_from_ext("m4a"), FormatKind::AudioOnly);
+    }
+
+    #[test]
+    fn durations() {
+        assert_eq!(parse_iso_duration("PT1M30S"), Some(90_000));
+        assert_eq!(parse_iso_duration("PT1H2M3.5S"), Some(3_723_500));
+        assert_eq!(parse_iso_duration("P1DT1S"), Some(86_401_000));
+        assert_eq!(parse_iso_duration("PT"), None);
+        assert_eq!(parse_iso_duration("90"), None);
+        assert_eq!(parse_iso_duration("PT5X"), None);
+    }
+
+    #[test]
+    fn names() {
+        assert_eq!(name_from_url(&url("https://x/v/My%20Clip.mp4")), "My Clip");
+        assert_eq!(name_from_url(&url("https://cdn.example/")), "cdn.example");
+    }
+}

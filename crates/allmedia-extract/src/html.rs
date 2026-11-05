@@ -1,0 +1,257 @@
+//! Just enough HTML reading for extractors: tags and their attributes,
+//! `<meta>` values, `<title>`, `<script>` contents and entity decoding.
+//!
+//! Not a full HTML parser, on purpose. Extractors look for a few well-known
+//! tags in pages that are mostly machine-generated, and a tolerant scanner
+//! does that in a few hundred lines without a dependency.
+
+use std::borrow::Cow;
+
+/// One start tag: lowercase attribute names, decoded values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tag {
+    pub attrs: Vec<(String, String)>,
+}
+
+impl Tag {
+    /// The value of attribute `name` (lowercase), if present.
+    pub fn attr(&self, name: &str) -> Option<&str> {
+        self.attrs
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// Every `<name ...>` start tag, in document order. `name` is lowercase.
+pub fn tags(html: &str, name: &str) -> Vec<Tag> {
+    let lower = html.to_ascii_lowercase();
+    let open = format!("<{name}");
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(i) = lower[from..].find(&open) {
+        let start = from + i + open.len();
+        from = start;
+        // `<metadata>` is not `<meta>`.
+        match lower.as_bytes().get(start) {
+            Some(b) if b.is_ascii_whitespace() || *b == b'>' || *b == b'/' => {}
+            _ => continue,
+        }
+        let (attrs, end) = attributes(html, start);
+        out.push(Tag { attrs });
+        from = end;
+    }
+    out
+}
+
+/// Parses attributes from `start` up to the closing `>`. Returns them and
+/// the offset just past the tag.
+fn attributes(html: &str, start: usize) -> (Vec<(String, String)>, usize) {
+    let bytes = html.as_bytes();
+    let mut attrs = Vec::new();
+    let mut i = start;
+    loop {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return (attrs, i);
+        }
+        if bytes[i] == b'>' {
+            return (attrs, i + 1);
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b'=' | b'>' | b'/')
+        {
+            i += 1;
+        }
+        let name = html[name_start..i].to_ascii_lowercase();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let mut value = String::new();
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
+                let quote = bytes[i];
+                let value_start = i + 1;
+                let value_end = html[value_start..]
+                    .bytes()
+                    .position(|b| b == quote)
+                    .map_or(bytes.len(), |p| value_start + p);
+                value = unescape(&html[value_start..value_end]).into_owned();
+                i = (value_end + 1).min(bytes.len());
+            } else {
+                let value_start = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                value = unescape(&html[value_start..i]).into_owned();
+            }
+        }
+        if !name.is_empty() {
+            attrs.push((name, value));
+        }
+    }
+}
+
+/// `<meta>` values as `(key, content)`, where the key is the tag's
+/// `property`, `name` or `itemprop`, lowercased (`og:video`, `twitter:title`).
+pub fn meta(html: &str) -> Vec<(String, String)> {
+    tags(html, "meta")
+        .into_iter()
+        .filter_map(|tag| {
+            let key = tag
+                .attr("property")
+                .or_else(|| tag.attr("name"))
+                .or_else(|| tag.attr("itemprop"))?
+                .to_ascii_lowercase();
+            let content = tag.attr("content")?.trim().to_owned();
+            Some((key, content))
+        })
+        .collect()
+}
+
+/// The first non-empty value for `key` in [`meta`] output.
+pub fn meta_value<'a>(meta: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    meta.iter()
+        .find(|(k, v)| k == key && !v.is_empty())
+        .map(|(_, v)| v.as_str())
+}
+
+/// The page's `<title>`, decoded and trimmed.
+pub fn title(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let open = lower.find("<title")?;
+    let start = open + lower[open..].find('>')? + 1;
+    let end = start + lower[start..].find("</title")?;
+    let text = unescape(html[start..end].trim()).trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+/// Contents of every `<script>` whose `type` is `script_type` (for example
+/// `application/ld+json`).
+pub fn scripts(html: &str, script_type: &str) -> Vec<String> {
+    let lower = html.to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(i) = lower[from..].find("<script") {
+        let start = from + i + "<script".len();
+        let (attrs, body_start) = attributes(html, start);
+        let Some(len) = lower[body_start..].find("</script") else {
+            break;
+        };
+        let tag = Tag { attrs };
+        if tag
+            .attr("type")
+            .is_some_and(|t| t.eq_ignore_ascii_case(script_type))
+        {
+            out.push(html[body_start..body_start + len].to_owned());
+        }
+        from = body_start + len;
+    }
+    out
+}
+
+/// Decodes HTML character references (`&amp;`, `&#39;`, `&#x2F;`, ...).
+/// Unknown named references are left as they are.
+pub fn unescape(s: &str) -> Cow<'_, str> {
+    if !s.contains('&') {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        rest = &rest[amp..];
+        let Some(semi) = rest[..rest.len().min(12)].find(';') else {
+            out.push('&');
+            rest = &rest[1..];
+            continue;
+        };
+        let entity = &rest[1..semi];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "nbsp" => Some('\u{a0}'),
+            _ => entity
+                .strip_prefix("#x")
+                .or_else(|| entity.strip_prefix("#X"))
+                .and_then(|h| u32::from_str_radix(h, 16).ok())
+                .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse().ok()))
+                .and_then(char::from_u32),
+        };
+        match decoded {
+            Some(c) => {
+                out.push(c);
+                rest = &rest[semi + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PAGE: &str = r#"<!doctype html><html><head>
+        <TITLE> Cats &amp; dogs </TITLE>
+        <meta property="og:title" content="A &quot;great&quot; video">
+        <meta name=twitter:card content=player>
+        <META PROPERTY='og:video' CONTENT='https://cdn.example/v.mp4?a=1&amp;b=2' />
+        <metadata property="og:video" content="nope">
+        <script type="application/ld+json">{"@type":"VideoObject","name":"x"}</script>
+        <script>var a = "<meta property='og:video' content='inline'>";</script>
+        </head><body><video src="/clip.webm" controls></video></body></html>"#;
+
+    #[test]
+    fn reads_meta() {
+        let m = meta(PAGE);
+        assert_eq!(meta_value(&m, "og:title"), Some(r#"A "great" video"#));
+        assert_eq!(meta_value(&m, "twitter:card"), Some("player"));
+        assert_eq!(
+            meta_value(&m, "og:video"),
+            Some("https://cdn.example/v.mp4?a=1&b=2")
+        );
+        assert!(!m.iter().any(|(_, v)| v == "nope"));
+    }
+
+    #[test]
+    fn reads_title_scripts_and_tags() {
+        assert_eq!(title(PAGE).as_deref(), Some("Cats & dogs"));
+        let ld = scripts(PAGE, "application/ld+json");
+        assert_eq!(ld, [r#"{"@type":"VideoObject","name":"x"}"#]);
+        let video = tags(PAGE, "video");
+        assert_eq!(video.len(), 1);
+        assert_eq!(video[0].attr("src"), Some("/clip.webm"));
+        assert_eq!(video[0].attr("controls"), Some(""));
+    }
+
+    #[test]
+    fn entities() {
+        assert_eq!(unescape("a &lt;b&gt; &#39;c&#x27; &#47;"), "a <b> 'c' /");
+        assert_eq!(unescape("AT&T &unknown; & ;"), "AT&T &unknown; & ;");
+        assert!(matches!(unescape("plain"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn tolerates_broken_markup() {
+        assert!(tags("<meta content=\"unterminated", "meta").len() == 1);
+        assert!(title("<title>no end").is_none());
+        assert!(scripts("<script type=x>no end", "x").is_empty());
+    }
+}
