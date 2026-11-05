@@ -83,7 +83,7 @@ impl CoreConfig {
             resume_on_start: true,
             progress_interval: Duration::from_millis(100),
             save_interval: Duration::from_secs(2),
-            extractors: Registry::builtin(),
+            extractors: allmedia_extractors::registry(),
             format: DEFAULT_FORMAT.to_owned(),
         }
     }

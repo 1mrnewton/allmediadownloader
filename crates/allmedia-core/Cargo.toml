@@ -12,6 +12,7 @@ publish = false
 [dependencies]
 allmedia-engine.workspace = true
 allmedia-extract.workspace = true
+allmedia-extractors.workspace = true
 allmedia-net.workspace = true
 allmedia-store.workspace = true
 serde_json.workspace = true

@@ -72,10 +72,10 @@ projects are used only as a reference for how a site works.
 - [x] Volatile values read from a `PatchSet` with compiled-in defaults, so M8 can override them later
 - [x] Generic extractor (last fallback): direct media links, Open Graph, Twitter cards, JSON-LD, `<video>`/`<audio>`, linked HLS/DASH manifests
 - [x] Offline tests (inline fixtures and a local page server)
-- [ ] Live tests per site behind `--ignored`
+- [x] Live tests per site behind `--ignored` (`tests/<site>_live.rs`; nightly CI job still to add)
 
 **Sites** (each starts with `docs/extractors/<site>.md`)
-- [ ] TikTok
+- [x] TikTok: videos, short links, embeds; every encoded quality (H.264/H.265) plus the sound. Photo posts and profiles later
 - [ ] X / Twitter
 - [ ] Bluesky
 - [ ] Reddit

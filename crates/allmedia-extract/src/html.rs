@@ -137,6 +137,21 @@ pub fn title(html: &str) -> Option<String> {
 /// Contents of every `<script>` whose `type` is `script_type` (for example
 /// `application/ld+json`).
 pub fn scripts(html: &str, script_type: &str) -> Vec<String> {
+    scripts_where(html, |tag| {
+        tag.attr("type")
+            .is_some_and(|t| t.eq_ignore_ascii_case(script_type))
+    })
+}
+
+/// Contents of the `<script>` with this `id`, where many sites keep their
+/// page state as JSON.
+pub fn script_by_id(html: &str, id: &str) -> Option<String> {
+    scripts_where(html, |tag| tag.attr("id") == Some(id))
+        .into_iter()
+        .next()
+}
+
+fn scripts_where(html: &str, wanted: impl Fn(&Tag) -> bool) -> Vec<String> {
     let lower = html.to_ascii_lowercase();
     let mut out = Vec::new();
     let mut from = 0;
@@ -146,11 +161,7 @@ pub fn scripts(html: &str, script_type: &str) -> Vec<String> {
         let Some(len) = lower[body_start..].find("</script") else {
             break;
         };
-        let tag = Tag { attrs };
-        if tag
-            .attr("type")
-            .is_some_and(|t| t.eq_ignore_ascii_case(script_type))
-        {
+        if wanted(&Tag { attrs }) {
             out.push(html[body_start..body_start + len].to_owned());
         }
         from = body_start + len;

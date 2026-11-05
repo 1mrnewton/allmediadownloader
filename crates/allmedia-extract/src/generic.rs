@@ -2,15 +2,15 @@
 //! their media in standard markup (Open Graph, Twitter cards, JSON-LD,
 //! `<video>`/`<audio>` tags) or link an HLS/DASH manifest.
 
-use allmedia_types::{Format, Headers, MediaInfo, Thumbnail};
+use allmedia_types::{Format, MediaInfo, Thumbnail};
 use serde_json::{Map, Value};
 use url::Url;
 
 use crate::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, html,
     util::{
-        ext_from_mime, ext_from_url, is_media_ext, is_media_mime, kind_from_ext, name_from_url,
-        parse_iso_duration, protocol_from_ext,
+        ext_from_mime, ext_from_url, is_media_ext, is_media_mime, name_from_url, new_format,
+        new_media, parse_iso_duration, protocol_from_ext,
     },
 };
 
@@ -252,42 +252,11 @@ impl<'a> Found<'a> {
 }
 
 fn format(id: &str, url: Url, ext: &str) -> Format {
-    Format {
-        id: id.to_owned(),
-        kind: kind_from_ext(ext),
-        protocol: protocol_from_ext(ext),
-        url,
-        ext: ext.to_owned(),
-        vcodec: None,
-        acodec: None,
-        width: None,
-        height: None,
-        fps: None,
-        tbr_kbps: None,
-        filesize: None,
-        language: None,
-        note: None,
-        http_headers: Headers::new(),
-    }
+    new_format(id, url, ext)
 }
 
 fn media(url: &Url, title: String, formats: Vec<Format>) -> MediaInfo {
-    MediaInfo {
-        extractor: ID.to_owned(),
-        id: name_from_url(url),
-        title,
-        webpage_url: url.clone(),
-        uploader: None,
-        description: None,
-        timestamp: None,
-        duration_ms: None,
-        thumbnails: Vec::new(),
-        formats,
-        subtitles: Vec::new(),
-        http_headers: Headers::new(),
-        drm: false,
-        is_live: false,
-    }
+    new_media(ID, name_from_url(url), title, url.clone(), formats)
 }
 
 /// Every `VideoObject`, `AudioObject` or `MediaObject` in the page's JSON-LD,

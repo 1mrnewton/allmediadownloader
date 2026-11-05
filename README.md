@@ -22,6 +22,7 @@ From the creator of the All Media Downloader iOS Shortcut (1MrNewton on RoutineH
 | `crates/allmedia-net` | Shared HTTP client, per-host connection limits, retries |
 | `crates/allmedia-engine` | The download accelerator: segments, resume, link refresh, speed limits |
 | `crates/allmedia-extract` | Extractor framework: registry, format selector, generic page extractor |
+| `crates/allmedia-extractors` | Site extractors (TikTok so far); notes in `docs/extractors/` |
 | `crates/allmedia-store` | SQLite storage for jobs and settings |
 | `crates/allmedia-core` | The download queue: one actor, events, persistence, crash recovery |
 | `crates/allmedia-testkit` | Local test server used by the tests |

@@ -66,6 +66,7 @@ version = "0.1.0"
 dependencies = [
  "allmedia-engine",
  "allmedia-extract",
+ "allmedia-extractors",
  "allmedia-net",
  "serde_json",
  "tokio",
@@ -77,6 +78,7 @@ version = "0.1.0"
 dependencies = [
  "allmedia-engine",
  "allmedia-extract",
+ "allmedia-extractors",
  "allmedia-net",
  "allmedia-store",
  "allmedia-testkit",
@@ -118,6 +120,16 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "allmedia-extractors"
+version = "0.1.0"
+dependencies = [
+ "allmedia-extract",
+ "allmedia-net",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

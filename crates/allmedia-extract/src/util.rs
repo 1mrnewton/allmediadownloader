@@ -1,6 +1,7 @@
 //! Small helpers most extractors need.
 
-use allmedia_types::{FormatKind, Protocol};
+use allmedia_net::header::{self, HeaderMap};
+use allmedia_types::{Format, FormatKind, Headers, MediaInfo, Protocol};
 use url::Url;
 
 const AUDIO_EXTS: &[&str] = &["mp3", "m4a", "aac", "opus", "ogg", "oga", "flac", "wav"];
@@ -149,6 +150,97 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// A format with only the essentials set; kind and protocol are guessed
+/// from the extension. Fill in the rest with struct update syntax.
+pub fn new_format(id: impl Into<String>, url: Url, ext: &str) -> Format {
+    Format {
+        id: id.into(),
+        kind: kind_from_ext(ext),
+        protocol: protocol_from_ext(ext),
+        url,
+        ext: ext.to_owned(),
+        vcodec: None,
+        acodec: None,
+        width: None,
+        height: None,
+        fps: None,
+        tbr_kbps: None,
+        filesize: None,
+        language: None,
+        note: None,
+        http_headers: Headers::new(),
+    }
+}
+
+/// A `MediaInfo` with only the essentials set.
+pub fn new_media(
+    extractor: &str,
+    id: impl Into<String>,
+    title: impl Into<String>,
+    webpage_url: Url,
+    formats: Vec<Format>,
+) -> MediaInfo {
+    MediaInfo {
+        extractor: extractor.to_owned(),
+        id: id.into(),
+        title: title.into(),
+        webpage_url,
+        uploader: None,
+        description: None,
+        timestamp: None,
+        duration_ms: None,
+        thumbnails: Vec::new(),
+        formats,
+        subtitles: Vec::new(),
+        http_headers: Headers::new(),
+        drm: false,
+        is_live: false,
+    }
+}
+
+/// A short title from a caption or post text: the first non-empty line,
+/// without trailing hashtags, cut at a word boundary to about `max` chars.
+pub fn title_from_text(text: &str, max: usize) -> Option<String> {
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let mut words: Vec<&str> = line.split_whitespace().collect();
+    while words.len() > 1 && words.last().is_some_and(|w| w.starts_with('#')) {
+        words.pop();
+    }
+    let mut out = String::new();
+    for word in words {
+        let len = out.chars().count() + word.chars().count() + 1;
+        if !out.is_empty() && len > max {
+            out.push('…');
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    if out.chars().count() > max + 1 {
+        out = out.chars().take(max).collect::<String>() + "…";
+    }
+    Some(out)
+}
+
+/// The cookies a response set, as a `Cookie` header value (`a=1; b=2`).
+/// Attributes such as `Path` and `Expires` are dropped.
+pub fn cookies_set_by(headers: &HeaderMap) -> Option<String> {
+    let pairs: Vec<&str> = headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .filter_map(|v| v.split(';').next())
+        .map(str::trim)
+        .filter(|pair| {
+            pair.split_once('=')
+                .is_some_and(|(name, _)| !name.is_empty())
+        })
+        .collect();
+    (!pairs.is_empty()).then(|| pairs.join("; "))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,6 +273,36 @@ mod tests {
         assert_eq!(parse_iso_duration("PT"), None);
         assert_eq!(parse_iso_duration("90"), None);
         assert_eq!(parse_iso_duration("PT5X"), None);
+    }
+
+    #[test]
+    fn titles_from_captions() {
+        assert_eq!(
+            title_from_text("\n  Guess my name 😍 #fyp #pets\nsecond line", 80).as_deref(),
+            Some("Guess my name 😍")
+        );
+        assert_eq!(
+            title_from_text("#onlytags", 80).as_deref(),
+            Some("#onlytags")
+        );
+        assert_eq!(
+            title_from_text("one two three four", 9).as_deref(),
+            Some("one two…")
+        );
+        assert_eq!(title_from_text("   ", 80), None);
+    }
+
+    #[test]
+    fn cookies() {
+        let mut h = HeaderMap::new();
+        h.append(header::SET_COOKIE, "a=1; Path=/; Secure".parse().unwrap());
+        h.append(
+            header::SET_COOKIE,
+            "tok=x==; domain=.example".parse().unwrap(),
+        );
+        h.append(header::SET_COOKIE, "junk".parse().unwrap());
+        assert_eq!(cookies_set_by(&h).as_deref(), Some("a=1; tok=x=="));
+        assert_eq!(cookies_set_by(&HeaderMap::new()), None);
     }
 
     #[test]

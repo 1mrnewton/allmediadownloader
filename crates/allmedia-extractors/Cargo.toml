@@ -1,0 +1,23 @@
+[package]
+name = "allmedia-extractors"
+description = "Site extractors for allmedia-extract (TikTok, ...), written from scratch."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["media", "extractor", "downloader", "tiktok"]
+categories = ["multimedia"]
+
+[dependencies]
+allmedia-extract.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+allmedia-net.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

@@ -20,7 +20,7 @@ use allmedia_engine::{
     SpeedMeter, UrlSource,
 };
 use allmedia_extract::{
-    DEFAULT_SELECTOR, ExtractCx, ExtractError, Extraction, Registry, Selection, Selector,
+    ExtractCx, ExtractError, Extraction, Selection, Selector,
     types::{FormatKind, MediaInfo, Protocol},
 };
 use allmedia_net::{Net, NetConfig, Url};
@@ -88,7 +88,7 @@ fn parse_url(s: &str) -> Result<Url> {
 async fn info(url: &str) -> Result<()> {
     let url = parse_url(url)?;
     let cx = ExtractCx::new(Net::new(&NetConfig::default())?);
-    match Registry::builtin().extract(&cx, &url).await {
+    match allmedia_extractors::registry().extract(&cx, &url).await {
         Ok(Extraction::Media(media)) => {
             print_media(&media);
             Ok(())
@@ -104,6 +104,10 @@ async fn info(url: &str) -> Result<()> {
     }
 }
 
+/// The app's default pick (`allmedia_core::DEFAULT_FORMAT`): single files
+/// only until merging lands.
+const PICK: &str = "b/ba";
+
 fn print_media(m: &MediaInfo) {
     println!("title:       {}", m.title);
     println!("site:        {}", m.extractor);
@@ -113,7 +117,7 @@ fn print_media(m: &MediaInfo) {
     if m.drm {
         println!("drm:         yes (can't be downloaded)");
     }
-    let pick = Selector::parse(DEFAULT_SELECTOR)
+    let pick = Selector::parse(PICK)
         .ok()
         .and_then(|s| s.select(&m.formats, m.duration_ms));
     let picked = |id: &str| match &pick {
@@ -123,7 +127,7 @@ fn print_media(m: &MediaInfo) {
     };
     println!();
     println!(
-        "  {:<14} {:<5} {:<11} {:<6} {:>9}  note",
+        "  {:<20} {:<5} {:<11} {:<6} {:>9}  note",
         "id", "ext", "resolution", "proto", "size"
     );
     for f in &m.formats {
@@ -142,7 +146,7 @@ fn print_media(m: &MediaInfo) {
             .estimated_size(m.duration_ms)
             .map_or_else(|| "?".to_owned(), ui::bytes);
         println!(
-            "{} {:<14} {:<5} {:<11} {:<6} {:>9}  {}",
+            "{} {:<20} {:<5} {:<11} {:<6} {:>9}  {}",
             if picked(&f.id) { "*" } else { " " },
             f.id,
             f.ext,
@@ -152,7 +156,7 @@ fn print_media(m: &MediaInfo) {
             f.note.as_deref().unwrap_or("")
         );
     }
-    println!("\n* = best ({DEFAULT_SELECTOR})");
+    println!("\n* = what the app downloads by default ({PICK})");
 }
 
 async fn file_info(url: Url) -> Result<()> {
