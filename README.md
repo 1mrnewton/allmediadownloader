@@ -10,7 +10,8 @@ A native download manager for Windows, macOS and Linux, written in Rust:
 
 From the creator of the All Media Downloader iOS Shortcut (1MrNewton on RoutineHub).
 
-> Status: early development (milestone M0). Nothing usable yet.
+> Status: early development. M1 done: the `amd` CLI downloads files with
+> multiple connections, pause and resume. No media extraction or GUI yet.
 
 ## Layout
 
@@ -18,9 +19,21 @@ From the creator of the All Media Downloader iOS Shortcut (1MrNewton on RoutineH
 |---|---|
 | `crates/allmedia-types` | Plain data types shared by every crate |
 | `crates/allmedia-net` | Shared HTTP client, per-host connection limits, retries |
+| `crates/allmedia-engine` | The download accelerator: segments, resume, link refresh, speed limits |
+| `apps/allmedia-cli` | The `amd` command-line tool |
 | `docs/ARCHITECTURE.md` | Full design, dependency policy and roadmap |
 
 More crates arrive milestone by milestone; see the roadmap in the architecture doc.
+
+## Try it
+
+```bash
+cargo run --release -p allmedia-cli -- get https://example.com/big.iso
+cargo run --release -p allmedia-cli -- info https://example.com/big.iso
+```
+
+Ctrl-C pauses and saves progress; run the same command again to resume.
+Options: `-o FILE`, `-d DIR`, `-c CONNECTIONS`, `-l 2M` (speed limit), `-H 'Name: value'`.
 
 ## Develop
 

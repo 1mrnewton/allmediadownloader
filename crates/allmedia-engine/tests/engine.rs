@@ -1,0 +1,483 @@
+//! End-to-end engine tests against the local test server in `support/`.
+
+#![allow(clippy::unwrap_used)]
+
+mod support;
+
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use allmedia_engine::{
+    BoxFuture, DownloadOptions, DownloadRequest, Engine, EngineError, Outcome, RateLimiter,
+    ResumeState, Source, SourceRequest, UrlSource,
+};
+use allmedia_net::{Net, NetConfig, RetryPolicy, Url};
+use support::{ServerConfig, serve};
+
+const KIB: usize = 1024;
+const MIB: usize = 1024 * KIB;
+
+fn engine() -> Engine {
+    let config = NetConfig {
+        retry: RetryPolicy {
+            max_attempts: 2,
+            base_delay: Duration::from_millis(10),
+            max_delay: Duration::from_millis(50),
+        },
+        ..NetConfig::default()
+    };
+    Engine::new(Net::new(&config).unwrap())
+}
+
+fn options() -> DownloadOptions {
+    DownloadOptions {
+        connections: 4,
+        min_split: 256 * KIB as u64,
+        write_buffer: 64 * KIB,
+        ..DownloadOptions::default()
+    }
+}
+
+/// A fresh temp dir per test, removed when dropped.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "allmedia-engine-{name}-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn request(url: Url, dest: &Path) -> DownloadRequest {
+    let mut r = DownloadRequest::new(Arc::new(UrlSource::new(url)), dest);
+    r.options = options();
+    r
+}
+
+fn part_path(dest: &Path) -> PathBuf {
+    let mut p = dest.as_os_str().to_owned();
+    p.push(".part");
+    p.into()
+}
+
+async fn wait_for_bytes(handle: &allmedia_engine::DownloadHandle, bytes: u64) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while handle.progress().downloaded < bytes {
+        assert!(
+            Instant::now() < deadline,
+            "download stalled: {:?}",
+            handle.progress()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn multi_connection_download_is_byte_exact() {
+    let server = serve(ServerConfig::new(5 * MIB + 321)).await;
+    let dir = TempDir::new("multi");
+    let dest = dir.path("out.bin");
+
+    let outcome = engine()
+        .start(request(server.url(), &dest))
+        .wait()
+        .await
+        .unwrap();
+
+    assert_eq!(
+        outcome,
+        Outcome::Completed {
+            path: dest.clone(),
+            bytes: server.body.len() as u64
+        }
+    );
+    assert_eq!(std::fs::read(&dest).unwrap(), *server.body);
+    assert!(!part_path(&dest).exists(), "part file renamed away");
+    // Probe + at least one request per connection.
+    assert!(server.state.range_requests.load(Ordering::SeqCst) >= 5);
+    assert!(
+        server.state.max_active.load(Ordering::SeqCst) >= 2,
+        "ran in parallel"
+    );
+}
+
+#[tokio::test]
+async fn idle_connections_steal_work_from_slow_ones() {
+    // 4 segments of 1 MiB; the connection on the first one is 10x slower.
+    // The fast ones must finish and then split up the slow one's leftover.
+    let server = serve(ServerConfig {
+        chunk_delay: Duration::from_millis(1),
+        ..ServerConfig::new(4 * MIB)
+    })
+    .await;
+    server.state.slow_first_ms.store(10, Ordering::SeqCst);
+    let dir = TempDir::new("steal");
+    let dest = dir.path("out.bin");
+    let mut req = request(server.url(), &dest);
+    req.options.connections = 4;
+    req.options.min_split = 128 * KIB as u64;
+
+    let start = Instant::now();
+    engine().start(req).wait().await.unwrap();
+    let elapsed = start.elapsed();
+
+    assert_eq!(std::fs::read(&dest).unwrap(), *server.body);
+    let log = server.state.range_log.lock().unwrap().clone();
+    // probe + 4 initial ranges; anything more came from steals.
+    assert!(log.len() > 5, "expected steals, got {log:?}");
+    // Without stealing, the slow 1 MiB (64 chunks × 11 ms) would take ~0.7 s.
+    assert!(
+        elapsed < Duration::from_millis(650),
+        "stealing didn't help: {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn server_without_ranges_uses_one_connection() {
+    let server = serve(ServerConfig {
+        ranges: false,
+        ..ServerConfig::new(MIB + 7)
+    })
+    .await;
+    let dir = TempDir::new("noranges");
+    let dest = dir.path("out.bin");
+
+    let engine = engine();
+    let info = engine.probe(&UrlSource::new(server.url())).await.unwrap();
+    assert!(!info.ranges);
+    assert_eq!(info.total, Some(MIB as u64 + 7));
+
+    engine
+        .start(request(server.url(), &dest))
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), *server.body);
+    assert_eq!(server.state.max_active.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn pause_then_resume_continues_where_it_stopped() {
+    let server = serve(ServerConfig {
+        chunk_delay: Duration::from_millis(5),
+        ..ServerConfig::new(4 * MIB)
+    })
+    .await;
+    let dir = TempDir::new("resume");
+    let dest = dir.path("out.bin");
+    let engine = engine();
+
+    let handle = engine.start(request(server.url(), &dest));
+    wait_for_bytes(&handle, MIB as u64).await;
+    handle.pause();
+    let Outcome::Paused(Some(state)) = handle.wait().await.unwrap() else {
+        panic!("expected a resumable pause");
+    };
+    assert!(part_path(&dest).exists());
+    assert!(!dest.exists());
+    let done = state.downloaded();
+    assert!(done >= MIB as u64 && done < 4 * MIB as u64, "{done}");
+
+    // The state survives a trip through JSON (how an app would store it).
+    let state: ResumeState = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+
+    server.state.chunk_delay_ms.store(0, Ordering::SeqCst);
+    let first_run = server.state.range_log.lock().unwrap().len();
+    let saved = state.segments.clone();
+    let mut req = request(server.url(), &dest);
+    req.resume = Some(state);
+    engine.start(req).wait().await.unwrap();
+
+    assert_eq!(std::fs::read(&dest).unwrap(), *server.body);
+    // No range asked for on resume may start inside bytes we already had.
+    // (Bytes the server pushed into socket buffers for a connection later cut
+    // short by a steal are normal in-flight waste, so we check requests, not
+    // byte counts.)
+    let resumed: Vec<u64> = server.state.range_log.lock().unwrap()[first_run..]
+        .iter()
+        .filter(|r| *r != "bytes=0-0")
+        .map(|r| {
+            r["bytes=".len()..]
+                .split('-')
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap()
+        })
+        .collect();
+    assert!(!resumed.is_empty());
+    for start in resumed {
+        for seg in &saved {
+            assert!(
+                !(start >= seg.start && start < seg.cursor()),
+                "resume re-requested downloaded bytes at {start} (segment {seg:?})"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn pause_interrupts_connections_waiting_for_headers() {
+    let server = serve(ServerConfig::new(2 * MIB)).await;
+    server.state.header_delay_ms.store(5_000, Ordering::SeqCst);
+    let dir = TempDir::new("pause-headers");
+    let dest = dir.path("out.bin");
+
+    let handle = engine().start(request(server.url(), &dest));
+    tokio::time::sleep(Duration::from_millis(300)).await; // probe done, ranges pending
+    let paused_at = Instant::now();
+    handle.pause();
+    let outcome = handle.wait().await.unwrap();
+
+    assert!(
+        paused_at.elapsed() < Duration::from_secs(1),
+        "pause waited for the server: {:?}",
+        paused_at.elapsed()
+    );
+    let Outcome::Paused(Some(state)) = outcome else {
+        panic!("expected a resumable pause, got {outcome:?}");
+    };
+    assert_eq!(state.downloaded(), 0);
+}
+
+#[tokio::test]
+async fn connection_cap_reduces_connections_instead_of_failing() {
+    // The server allows only 2 parallel transfers and answers the rest with
+    // 429. We ask for 8; the download must finish with the 2 that got in.
+    let server = serve(ServerConfig {
+        chunk_delay: Duration::from_millis(1),
+        ..ServerConfig::new(3 * MIB)
+    })
+    .await;
+    server.state.max_conns.store(2, Ordering::SeqCst);
+    let dir = TempDir::new("cap");
+    let dest = dir.path("out.bin");
+    let mut req = request(server.url(), &dest);
+    req.options.connections = 8;
+
+    let start = Instant::now();
+    engine().start(req).wait().await.unwrap();
+
+    assert_eq!(std::fs::read(&dest).unwrap(), *server.body);
+    assert!(
+        server.state.rejected.load(Ordering::SeqCst) > 0,
+        "cap was exercised"
+    );
+    assert!(server.state.max_active.load(Ordering::SeqCst) <= 2);
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "took {:?}",
+        start.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn resume_restarts_when_the_file_changed() {
+    let server = serve(ServerConfig {
+        chunk_delay: Duration::from_millis(5),
+        ..ServerConfig::new(2 * MIB)
+    })
+    .await;
+    let dir = TempDir::new("changed");
+    let dest = dir.path("out.bin");
+    let engine = engine();
+
+    let handle = engine.start(request(server.url(), &dest));
+    wait_for_bytes(&handle, 256 * KIB as u64).await;
+    handle.pause();
+    let Outcome::Paused(Some(state)) = handle.wait().await.unwrap() else {
+        panic!("expected a resumable pause");
+    };
+
+    *server.state.etag.lock().unwrap() = "\"v2\"".into();
+    server.state.chunk_delay_ms.store(0, Ordering::SeqCst);
+    let served_before = server.state.bytes_served.load(Ordering::SeqCst);
+    let mut req = request(server.url(), &dest);
+    req.resume = Some(state);
+    engine.start(req).wait().await.unwrap();
+
+    assert_eq!(std::fs::read(&dest).unwrap(), *server.body);
+    let served = server.state.bytes_served.load(Ordering::SeqCst) - served_before;
+    assert!(
+        served >= 2 * MIB as u64,
+        "should re-download everything, got {served}"
+    );
+}
+
+#[tokio::test]
+async fn dropped_connections_are_retried() {
+    let server = serve(ServerConfig::new(3 * MIB)).await;
+    // Cut the next 4 range responses after 100 KiB (the probe's 1 byte included).
+    server.state.drops_left.store(4, Ordering::SeqCst);
+    server.state.drop_after.store(100 * KIB, Ordering::SeqCst);
+    let dir = TempDir::new("drops");
+    let dest = dir.path("out.bin");
+
+    engine()
+        .start(request(server.url(), &dest))
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), *server.body);
+}
+
+/// A source whose link can expire: refresh hands out the server's new path.
+#[derive(Debug)]
+struct RotatingSource {
+    base: String,
+    next_path: Mutex<String>,
+    refreshes: AtomicUsize,
+}
+
+impl Source for RotatingSource {
+    fn request(&self) -> BoxFuture<'_, Result<SourceRequest, EngineError>> {
+        let url = Url::parse(&format!("{}/file.bin", self.base)).unwrap();
+        Box::pin(async move { Ok(SourceRequest::new(url)) })
+    }
+
+    fn refresh(&self) -> BoxFuture<'_, Result<SourceRequest, EngineError>> {
+        self.refreshes.fetch_add(1, Ordering::SeqCst);
+        let path = self.next_path.lock().unwrap().clone();
+        let url = Url::parse(&format!("{}{path}", self.base)).unwrap();
+        Box::pin(async move { Ok(SourceRequest::new(url)) })
+    }
+}
+
+#[tokio::test]
+async fn expired_link_is_refreshed_mid_download() {
+    let server = serve(ServerConfig {
+        chunk_delay: Duration::from_millis(3),
+        ..ServerConfig::new(3 * MIB)
+    })
+    .await;
+    let dir = TempDir::new("refresh");
+    let dest = dir.path("out.bin");
+    let source = Arc::new(RotatingSource {
+        base: server.base.clone(),
+        next_path: Mutex::new("/file.bin?sig=fresh".into()),
+        refreshes: AtomicUsize::new(0),
+    });
+    let mut req = DownloadRequest::new(source.clone(), &dest);
+    req.options = options();
+
+    let handle = engine().start(req);
+    wait_for_bytes(&handle, 512 * KIB as u64).await;
+    // The old link dies: open connections are cut, new ones get 403.
+    *server.state.valid_path.lock().unwrap() = "/file.bin?sig=fresh".into();
+    server.state.chunk_delay_ms.store(0, Ordering::SeqCst);
+
+    handle.wait().await.unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), *server.body);
+    assert_eq!(
+        source.refreshes.load(Ordering::SeqCst),
+        1,
+        "refreshed exactly once"
+    );
+}
+
+#[tokio::test]
+async fn expired_link_without_refresh_fails_cleanly() {
+    let server = serve(ServerConfig {
+        chunk_delay: Duration::from_millis(3),
+        ..ServerConfig::new(2 * MIB)
+    })
+    .await;
+    let dir = TempDir::new("expired");
+    let dest = dir.path("out.bin");
+
+    let handle = engine().start(request(server.url(), &dest));
+    wait_for_bytes(&handle, 256 * KIB as u64).await;
+    *server.state.valid_path.lock().unwrap() = "/elsewhere".into();
+
+    let err = handle.wait().await.unwrap_err();
+    assert!(matches!(err, EngineError::LinkExpired), "got {err:?}");
+    assert!(!dest.exists());
+}
+
+#[tokio::test]
+async fn speed_limit_is_respected() {
+    let server = serve(ServerConfig::new(600 * KIB)).await;
+    let dir = TempDir::new("limit");
+    let dest = dir.path("out.bin");
+    let mut req = request(server.url(), &dest);
+    req.options.limit = RateLimiter::new(400 * KIB as u64);
+    req.options.write_buffer = 16 * KIB;
+
+    let start = Instant::now();
+    engine().start(req).wait().await.unwrap();
+    let elapsed = start.elapsed();
+
+    assert_eq!(std::fs::read(&dest).unwrap(), *server.body);
+    // 600 KiB at 400 KiB/s, minus a 100 KiB burst allowance ≈ 1.25 s.
+    assert!(
+        elapsed >= Duration::from_millis(1100),
+        "too fast: {elapsed:?}"
+    );
+    assert!(elapsed < Duration::from_secs(5), "too slow: {elapsed:?}");
+}
+
+#[tokio::test]
+async fn empty_file_downloads() {
+    let server = serve(ServerConfig::new(0)).await;
+    let dir = TempDir::new("empty");
+    let dest = dir.path("empty.bin");
+
+    let outcome = engine()
+        .start(request(server.url(), &dest))
+        .wait()
+        .await
+        .unwrap();
+    assert!(matches!(outcome, Outcome::Completed { bytes: 0, .. }));
+    assert_eq!(std::fs::read(&dest).unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn missing_file_is_an_error() {
+    let server = serve(ServerConfig::new(10)).await;
+    let dir = TempDir::new("missing");
+    let dest = dir.path("x.bin");
+
+    let err = engine()
+        .start(request(server.url_for("/nope"), &dest))
+        .wait()
+        .await
+        .unwrap_err();
+    // The test server answers unknown paths with 403.
+    assert!(matches!(err, EngineError::Net(_)), "got {err:?}");
+}
+
+#[tokio::test]
+async fn probe_reads_filename_from_content_disposition() {
+    let server = serve(ServerConfig {
+        content_disposition: Some("attachment; filename*=UTF-8''r%C3%A9sum%C3%A9.pdf".into()),
+        ..ServerConfig::new(100)
+    })
+    .await;
+    let info = engine().probe(&UrlSource::new(server.url())).await.unwrap();
+    assert_eq!(info.filename, "résumé.pdf");
+    assert!(info.ranges);
+    assert_eq!(info.total, Some(100));
+    assert_eq!(info.etag.as_deref(), Some("\"v1\""));
+}

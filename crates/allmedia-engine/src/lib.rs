@@ -1,0 +1,52 @@
+//! A multi-connection HTTP download engine (an "accelerator").
+//!
+//! - **Dynamic segmentation**: a file is split across several connections, and
+//!   a connection that finishes early takes over half of the slowest
+//!   remaining range, so every connection stays busy to the end.
+//! - **Resume** across restarts: [`ResumeState`] is plain serde data you can
+//!   store anywhere. If the file changed on the server, the download starts
+//!   over instead of producing a corrupt file.
+//! - **Link refresh**: downloads come from a [`Source`]. When a signed link
+//!   expires mid-download (401/403/410), the source is asked for a new one and
+//!   the same file continues.
+//! - **Speed limits**: a [`RateLimiter`] per download and one engine-wide,
+//!   both adjustable live.
+//! - Falls back to one connection when the server doesn't support ranges.
+//!
+//! ```no_run
+//! use std::sync::Arc;
+//! use allmedia_engine::{DownloadRequest, Engine, Outcome, UrlSource};
+//! use allmedia_net::{Net, NetConfig, Url};
+//!
+//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+//! let engine = Engine::new(Net::new(&NetConfig::default())?);
+//! let source = Arc::new(UrlSource::new(Url::parse("https://example.com/big.iso")?));
+//! let handle = engine.start(DownloadRequest::new(source, "big.iso"));
+//! match handle.wait().await? {
+//!     Outcome::Completed { bytes, .. } => println!("done, {bytes} bytes"),
+//!     Outcome::Paused(state) => println!("paused, resumable: {}", state.is_some()),
+//! }
+//! # Ok(()) }
+//! ```
+//!
+//! The engine has no global state and no AMD-specific types; it only needs
+//! a tokio runtime and an [`allmedia_net::Net`].
+
+mod download;
+mod error;
+mod file;
+mod probe;
+mod progress;
+mod rate;
+mod segments;
+mod source;
+
+pub use download::{
+    DownloadHandle, DownloadOptions, DownloadRequest, Engine, Outcome, ResumeState,
+};
+pub use error::EngineError;
+pub use probe::{ProbeInfo, sanitize_filename};
+pub use progress::{Progress, SpeedMeter};
+pub use rate::RateLimiter;
+pub use segments::{Segment, SegmentIdx, SegmentTable};
+pub use source::{BoxFuture, Source, SourceRequest, UrlSource};

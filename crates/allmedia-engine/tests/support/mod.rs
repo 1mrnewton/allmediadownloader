@@ -1,0 +1,288 @@
+//! A small HTTP/1.1 file server for engine tests. Supports `Range`, and can be
+//! told to throttle, drop connections, change its ETag, or expire links.
+//! Written by hand to avoid a mock-server dependency.
+
+#![allow(clippy::unwrap_used, dead_code, unreachable_pub)]
+
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use allmedia_net::Url;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
+
+/// Deterministic test content: byte `i` is `(i * 31 + 7) % 251`.
+pub fn body(len: usize) -> Vec<u8> {
+    (0..len).map(|i| ((i * 31 + 7) % 251) as u8).collect()
+}
+
+pub struct ServerConfig {
+    pub len: usize,
+    pub ranges: bool,
+    /// Delay after each 16 KiB written.
+    pub chunk_delay: Duration,
+    pub content_disposition: Option<String>,
+}
+
+impl ServerConfig {
+    pub fn new(len: usize) -> Self {
+        Self {
+            len,
+            ranges: true,
+            chunk_delay: Duration::ZERO,
+            content_disposition: None,
+        }
+    }
+}
+
+/// Live knobs and counters, shared with the test.
+#[derive(Default)]
+pub struct State {
+    pub etag: Mutex<String>,
+    /// Only this path is served; anything else gets 403. Connections on an
+    /// old path are cut at their next chunk.
+    pub valid_path: Mutex<String>,
+    /// The next N range responses are cut after `drop_after` bytes.
+    pub drops_left: AtomicUsize,
+    pub drop_after: AtomicUsize,
+    pub chunk_delay_ms: AtomicU64,
+    pub requests: AtomicUsize,
+    pub range_requests: AtomicUsize,
+    pub bytes_served: AtomicU64,
+    pub active: AtomicUsize,
+    pub max_active: AtomicUsize,
+    pub ranges: AtomicBool,
+    /// Every `Range` header received, in order.
+    pub range_log: Mutex<Vec<String>>,
+    /// Extra delay per chunk for responses whose range starts at byte 0
+    /// (other than the 1-byte probe): simulates one slow connection.
+    pub slow_first_ms: AtomicU64,
+    /// Delay before sending headers of any non-probe response: simulates a
+    /// server that is slow to answer.
+    pub header_delay_ms: AtomicU64,
+    /// If set, range requests beyond this many concurrent body transfers get
+    /// 429, like servers that cap connections per client.
+    pub max_conns: AtomicUsize,
+    pub rejected: AtomicUsize,
+}
+
+pub struct Server {
+    pub base: String,
+    pub state: Arc<State>,
+    pub body: Arc<Vec<u8>>,
+}
+
+impl Server {
+    pub fn url(&self) -> Url {
+        let path = self.state.valid_path.lock().unwrap().clone();
+        Url::parse(&format!("{}{}", self.base, path)).unwrap()
+    }
+
+    pub fn url_for(&self, path: &str) -> Url {
+        Url::parse(&format!("{}{}", self.base, path)).unwrap()
+    }
+}
+
+pub async fn serve(config: ServerConfig) -> Server {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let body = Arc::new(body(config.len));
+    let state = Arc::new(State::default());
+    *state.etag.lock().unwrap() = "\"v1\"".into();
+    *state.valid_path.lock().unwrap() = "/file.bin".into();
+    state
+        .chunk_delay_ms
+        .store(config.chunk_delay.as_millis() as u64, Ordering::SeqCst);
+    state.ranges.store(config.ranges, Ordering::SeqCst);
+    let disposition = Arc::new(config.content_disposition);
+
+    let (s, b) = (state.clone(), body.clone());
+    tokio::spawn(async move {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (s, b, d) = (s.clone(), b.clone(), disposition.clone());
+            tokio::spawn(async move {
+                let _ = handle(socket, s, b, d).await;
+            });
+        }
+    });
+    Server { base, state, body }
+}
+
+struct Request {
+    path: String,
+    range: Option<String>,
+}
+
+async fn read_request(socket: &mut TcpStream) -> Option<Request> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 2048];
+    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = socket.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines = text.split("\r\n");
+    let path = lines.next()?.split(' ').nth(1)?.to_owned();
+    let range = lines
+        .filter_map(|l| l.split_once(':'))
+        .find(|(k, _)| k.eq_ignore_ascii_case("range"))
+        .map(|(_, v)| v.trim().to_owned());
+    Some(Request { path, range })
+}
+
+/// `bytes=a-b` or `bytes=a-` → inclusive (start, end), clamped to the body.
+fn parse_range(value: &str, len: usize) -> Option<(usize, usize)> {
+    let (a, b) = value.strip_prefix("bytes=")?.split_once('-')?;
+    if len == 0 {
+        return None;
+    }
+    let start: usize = a.parse().ok()?;
+    let end: usize = if b.is_empty() {
+        len - 1
+    } else {
+        b.parse().ok()?
+    };
+    (start < len && start <= end).then_some((start, end.min(len - 1)))
+}
+
+async fn handle(
+    mut socket: TcpStream,
+    state: Arc<State>,
+    body: Arc<Vec<u8>>,
+    disposition: Arc<Option<String>>,
+) -> std::io::Result<()> {
+    let Some(req) = read_request(&mut socket).await else {
+        return Ok(());
+    };
+    state.requests.fetch_add(1, Ordering::SeqCst);
+
+    if req.path != *state.valid_path.lock().unwrap() {
+        let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        return socket.write_all(resp.as_bytes()).await;
+    }
+
+    let etag = state.etag.lock().unwrap().clone();
+    let len = body.len();
+    let ranged = state.ranges.load(Ordering::SeqCst) && req.range.is_some();
+    let cap = state.max_conns.load(Ordering::SeqCst);
+    let is_probe = req.range.as_deref() == Some("bytes=0-0");
+    if ranged && !is_probe && cap > 0 && state.active.load(Ordering::SeqCst) >= cap {
+        state.rejected.fetch_add(1, Ordering::SeqCst);
+        let resp =
+            "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        return socket.write_all(resp.as_bytes()).await;
+    }
+    let (status, start, end) = if ranged {
+        state.range_requests.fetch_add(1, Ordering::SeqCst);
+        state
+            .range_log
+            .lock()
+            .unwrap()
+            .push(req.range.clone().unwrap());
+        match parse_range(req.range.as_deref().unwrap(), len) {
+            Some((s, e)) => ("206 Partial Content", s, e),
+            None => {
+                let resp = format!(
+                    "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{len}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                return socket.write_all(resp.as_bytes()).await;
+            }
+        }
+    } else {
+        ("200 OK", 0, len.saturating_sub(1))
+    };
+    let slice: &[u8] = if len == 0 { &[] } else { &body[start..=end] };
+    let header_delay = state.header_delay_ms.load(Ordering::SeqCst);
+    if header_delay > 0 && slice.len() > 1 {
+        tokio::time::sleep(Duration::from_millis(header_delay)).await;
+    }
+
+    let mut head = format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nETag: {etag}\r\nConnection: close\r\n",
+        slice.len()
+    );
+    if ranged {
+        head.push_str(&format!(
+            "Content-Range: bytes {start}-{end}/{len}\r\nAccept-Ranges: bytes\r\n"
+        ));
+    }
+    if let Some(d) = disposition.as_ref() {
+        head.push_str(&format!("Content-Disposition: {d}\r\n"));
+    }
+    head.push_str("\r\n");
+    socket.write_all(head.as_bytes()).await?;
+
+    let now = state.active.fetch_add(1, Ordering::SeqCst) + 1;
+    state.max_active.fetch_max(now, Ordering::SeqCst);
+    let slow = ranged && start == 0 && slice.len() > 1;
+    let result = stream_body(&mut socket, &state, &req.path, slice, ranged, slow).await;
+    state.active.fetch_sub(1, Ordering::SeqCst);
+    result
+}
+
+async fn stream_body(
+    socket: &mut TcpStream,
+    state: &State,
+    path: &str,
+    slice: &[u8],
+    ranged: bool,
+    slow: bool,
+) -> std::io::Result<()> {
+    let cut_at = if ranged && take_one(&state.drops_left) {
+        Some(state.drop_after.load(Ordering::SeqCst))
+    } else {
+        None
+    };
+
+    let mut sent = 0;
+    for piece in slice.chunks(16 * 1024) {
+        if *state.valid_path.lock().unwrap() != path {
+            return Ok(()); // link "expired": cut the connection
+        }
+        let piece = match cut_at {
+            Some(cut) if sent + piece.len() > cut => {
+                let keep = cut.saturating_sub(sent);
+                socket.write_all(&piece[..keep]).await?;
+                state.bytes_served.fetch_add(keep as u64, Ordering::SeqCst);
+                return Ok(()); // drop mid-body
+            }
+            _ => piece,
+        };
+        socket.write_all(piece).await?;
+        sent += piece.len();
+        state
+            .bytes_served
+            .fetch_add(piece.len() as u64, Ordering::SeqCst);
+        let mut delay = state.chunk_delay_ms.load(Ordering::SeqCst);
+        if slow {
+            delay += state.slow_first_ms.load(Ordering::SeqCst);
+        }
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+    }
+    socket.flush().await
+}
+
+/// Decrements `n` if it's above zero. Returns whether it did.
+fn take_one(n: &AtomicUsize) -> bool {
+    let mut cur = n.load(Ordering::SeqCst);
+    while cur > 0 {
+        match n.compare_exchange(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+    false
+}

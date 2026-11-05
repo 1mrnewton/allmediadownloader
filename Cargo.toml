@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/allmedia-types", "crates/allmedia-net"]
+members = ["crates/allmedia-types", "crates/allmedia-net", "crates/allmedia-engine", "apps/allmedia-cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -14,6 +14,7 @@ repository = "https://github.com/1mrnewton/allmediadownloader"
 # internal
 allmedia-types = { path = "crates/allmedia-types", version = "0.1.0" }
 allmedia-net = { path = "crates/allmedia-net", version = "0.1.0" }
+allmedia-engine = { path = "crates/allmedia-engine", version = "0.1.0" }
 
 # Dependency policy: see docs/ARCHITECTURE.md §2.2. Every entry here needs a
 # reason; prefer writing small things ourselves over pulling in a crate.

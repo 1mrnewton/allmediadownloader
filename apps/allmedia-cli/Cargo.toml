@@ -1,0 +1,24 @@
+[package]
+name = "allmedia-cli"
+description = "All Media Downloader command-line tool."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+# The app itself isn't a library; only the crates in `crates/` are published.
+publish = false
+
+[[bin]]
+name = "amd"
+path = "src/main.rs"
+
+[dependencies]
+allmedia-engine.workspace = true
+allmedia-net.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["signal"] }
+
+[lints]
+workspace = true

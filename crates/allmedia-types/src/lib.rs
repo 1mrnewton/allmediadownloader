@@ -12,7 +12,7 @@ mod job;
 mod media;
 
 pub use ids::JobId;
-pub use job::{JobKind, JobState, Progress, Segment};
+pub use job::{JobKind, JobState};
 pub use media::{
     Author, Format, FormatKind, MediaInfo, Playlist, PlaylistEntry, Protocol, Subtitle, Thumbnail,
 };
