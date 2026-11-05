@@ -1,0 +1,193 @@
+# Roadmap
+
+All Media Downloader for the desktop is built in milestones. Each milestone
+ends with something that runs and has been checked against real downloads,
+not just tests. The design behind every item is in
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); section numbers (§) below point there.
+
+Status legend: ✅ done · 🚧 in progress · ⏳ next · ○ planned
+
+| | Milestone | In one line |
+|---|---|---|
+| ✅ | [M0 Foundation](#m0-foundation-) | Workspace, shared types, HTTP client, CI |
+| ✅ | [M1 Accelerator](#m1-accelerator-) | Multi-connection downloads with resume, and the `amd` CLI |
+| ✅ | [M2 Core + desktop window](#m2-core--desktop-window-) | Queue, persistence and crash recovery behind a gpui window |
+| ⏳ | [M3 Extractors I](#m3-extractors-i-) | Paste a TikTok/X/Reddit link, get the video |
+| ○ | [M4 Streams + YouTube](#m4-streams--youtube-) | HLS/DASH, merging on Cutlass, YouTube |
+| ○ | [M5 Browser](#m5-browser-) | Extension, native host, single instance, clipboard |
+| ○ | [M6 Torrents](#m6-torrents-) | BitTorrent engine written from scratch |
+| ○ | [M7 Polish & ship](#m7-polish--ship-) | Scheduler, tray, installers, signed releases, updates |
+| ○ | [M8 Live fixes](#m8-live-fixes-) | Fix broken sites without a new release |
+| ○ | [Ongoing: Cutlass swap](#ongoing-cutlass-swap) | Move each media operation from ffmpeg to Cutlass |
+
+The order matters: M3 doesn't need streams, M4 needs M3's contract, M5 needs
+the core from M2, and M6 is independent enough to start any time after M2.
+
+---
+
+## M0 Foundation ✅
+
+- [x] Cargo workspace (Rust 2024, resolver 3), shared lints, `rustfmt`/`clippy` config
+- [x] `allmedia-types`: plain data shared by every crate
+- [x] `allmedia-net`: one HTTP client (reqwest + rustls/ring), per-host connection limits, retries
+- [x] CI: fmt, clippy (`-D warnings`) and tests on Windows, macOS and Linux
+- [x] Dual license MIT OR Apache-2.0; dependency policy (§2.2)
+
+## M1 Accelerator ✅
+
+- [x] `allmedia-engine`: probe, dynamic segmentation (IDM-style splitting), positional writes
+- [x] Resume that survives restarts; link refresh when a URL expires
+- [x] Global speed limiter; handling for servers that cap connections
+- [x] `amd get` / `amd info` in `allmedia-cli`
+- [x] `allmedia-testkit`: local test server (ranges, throttling, failures)
+
+**Verified:** a real 70 MiB download, paused and resumed, SHA-256 matching the official sum.
+
+## M2 Core + desktop window ✅
+
+- [x] `allmedia-store`: SQLite on its own thread, WAL, numbered migrations
+- [x] `allmedia-core`: one actor owning all jobs; queue with `max_active`; progress events (~10 Hz); saves every ~2 s
+- [x] Crash recovery: running jobs come back queued; graceful shutdown pauses and saves
+- [x] Persisted settings (speed limit, max active downloads)
+- [x] gpui window: link input, live list (virtualized), pause/resume/remove, reveal in folder, Pause all / Resume all
+
+**Verified:** two real downloads (20 MB and 270 MB) survived two hard kills,
+both SHA-256 sums matched the official ones.
+
+**Carried over** (small, do alongside M3):
+- [ ] Check Cmd-Q / window close end to end in the real app (covered by tests only so far)
+- [ ] "…" on truncated names; a larger reveal-in-folder icon
+- [ ] Move `allmedia-cli` onto `allmedia-core` so the CLI and the app share one path
+- [x] Update the README status and layout table for M2
+
+## M3 Extractors I ⏳
+
+Goal: paste a link from a supported site and get the media file, at the
+quality the user picks. Every extractor is written from scratch (§5); other
+projects are used only as a reference for how a site works.
+
+**Framework**
+- [ ] `allmedia-extract`: the `Extractor` trait, `Extraction` (media / playlist / redirect), `ExtractCx`
+- [ ] Format selector: small yt-dlp-like language (`bv*+ba/b`, `res:1080`, `ext:mp4`) plus presets ("Best", "1080p MP4", "Audio only")
+- [ ] Volatile values read from a `PatchSet` with compiled-in defaults, so M8 can override them later
+- [ ] Generic extractor (last fallback): direct media links, `og:video`, JSON-LD
+- [ ] Recorded-fixture tests offline; live tests per site behind `--ignored`
+
+**Sites** (each starts with `docs/extractors/<site>.md`)
+- [ ] TikTok
+- [ ] X / Twitter
+- [ ] Bluesky
+- [ ] Reddit
+- [ ] Pinterest
+- [ ] Instagram (public posts; login-gated posts wait for cookie import in M5)
+- [ ] Cloud links: Google Drive (incl. the virus-scan confirm page), Dropbox, OneDrive, MediaFire, GitHub/GitLab releases
+
+**Core + UI**
+- [ ] New job kind in `allmedia-core`: extract → pick format → hand off to the engine
+- [ ] Add flow: a "Probing" row appears at once, then a format sheet (presets first, full list on demand)
+- [ ] Titles and thumbnails in the list; sensible file names from the title
+- [ ] Playlists / folders expand into one job per entry
+- [ ] `amd info <link>` lists formats; `amd get -f <selector>` uses them
+
+**Done when:** a link from each listed site downloads in the app and the
+CLI, and the formats offered match what the site actually serves.
+
+**Not in M3:** anything that needs merging video + audio or HLS/DASH (that's M4).
+Sites that only serve those get "needs M4" until then.
+
+## M4 Streams + YouTube ○
+
+- [ ] `allmedia-media`: operations as data, the backend trait and the router (§7.2–7.4)
+- [ ] HLS and DASH fetchers on the accelerator (parallel segments, AES-128 HLS)
+- [ ] `allmedia-media-cutlass`: MP4 + AAC paths (merge, fMP4 → MP4, audio to M4A/AAC)
+- [ ] `allmedia-media-ffmpeg`: everything Cutlass doesn't cover yet, using the user's installed ffmpeg; "Needs ffmpeg" when it's missing (§7.5.1)
+- [ ] Conformance suite: the same inputs through both backends, outputs compared (§7.5)
+- [ ] `allmedia-js`: sandboxed JS for the YouTube player's signature / n transforms
+- [ ] YouTube: fast innertube path, plus the full player-JS path and PO tokens
+- [ ] Sites from M3 that needed merging or streams switched on
+- [ ] DRM detected and reported, never bypassed
+
+**Done when:** YouTube up to 4K and the HLS/DASH sites download and play,
+with MP4 output produced by Cutlass and no ffmpeg installed.
+
+## M5 Browser ○
+
+- [ ] `allmedia-ipc`: single instance; a second launch forwards its links to the running app
+- [ ] `allmedia-native-host` + manifests for Chrome, Edge, Firefox
+- [ ] MV3 extension: take over browser downloads, "Download with AMD" menu, detect page media
+- [ ] Link refresh through the browser for expired, session-bound links
+- [ ] Opt-in cookie import from the user's browser for login-gated media
+- [ ] Opt-in clipboard monitor
+
+**Note:** Chrome Web Store policy doesn't allow extensions that download
+from YouTube, so the extension stays generic and all site-specific logic
+lives in the app (§15).
+
+## M6 Torrents ○
+
+Written from scratch on tokio (§9). Likely split in two:
+
+**M6a: trackers + peers**
+- [ ] `bencode` (keeps raw `info` bytes for the infohash), `metainfo`, `magnet`
+- [ ] HTTP and UDP trackers
+- [ ] Peer wire protocol, extension protocol, fast extension
+- [ ] Piece picker (rarest first, endgame, sequential), SHA-1 checks, multi-file storage
+- [ ] Choking and upload slots
+- [ ] Torrents as a job kind in the core; file selection in the UI
+
+**M6b: trackerless + extras**
+- [ ] DHT (BEP 5) with a saved node cache, magnet metadata from peers (BEP 9)
+- [ ] PEX, web seeds
+- [ ] Seed ratio / time limits, port setting, per-torrent speed limits
+- [ ] `magnet:` and `.torrent` handlers
+
+**Done when:** two AMD instances swap a torrent over localhost, and AMD
+downloads a public Linux ISO by magnet alongside a real client (interop test).
+
+**Later:** uTP, UPnP/NAT-PMP, v2/hybrid torrents, encryption, IPv6 DHT.
+
+## M7 Polish & ship ○
+
+- [ ] Sidebar (All / Downloading / Completed / Queues / Categories / Torrents) and a details pane with the segment bar and speed graph
+- [ ] Settings window; scheduler; categories (rules → folder); post-download actions
+- [ ] Tray / menu bar and notifications
+- [ ] Installers: signed and notarized `.dmg`, signed `.msi` (SignPath), AppImage and `.deb`
+- [ ] Installers register the native host, `magnet:`, `.torrent` and `amd://`
+- [ ] Self-update from GitHub Releases with a signed manifest
+- [ ] Local crash reports → prefilled GitHub issue
+- [ ] Publish the reusable `allmedia-*` crates to crates.io
+
+**Done when:** a 1.0 release a non-developer can install and use on all three OSes.
+
+## M8 Live fixes ○
+
+- [ ] `allmedia-patches`: fetch `patches.json` from GitHub, check its ed25519 signature, cache it (§6)
+- [ ] Offline signing tool for the maintainer
+- [ ] If constants aren't enough: signed JS extractors running in `allmedia-js`
+
+**Done when:** a broken site's `doc_id` or client version can be fixed by
+publishing a patch file, with no app release.
+
+## Ongoing: Cutlass swap
+
+Each time Cutlass ships something on this list, implement it in
+`allmedia-media-cutlass`, pass the conformance suite, and route it away from
+ffmpeg (§7.6):
+
+- [ ] Opus (`cutlass-opus`)
+- [ ] MP3 conversion (`cutlass-mp3`, `cutlass-aac`)
+- [ ] WebM / MKV (`cutlass-matroska`)
+- [ ] HLS with MPEG-TS segments (`cutlass-mpegts`)
+- [ ] MP4 tags and cover art (`ilst` / `covr`)
+- [ ] Embedded subtitles
+- [ ] Publish Cutlass's format crates to crates.io (needed before `allmedia-media-cutlass` can be published)
+
+When nothing routes to ffmpeg any more, delete `allmedia-media-ffmpeg`.
+
+---
+
+## Never
+
+- DRM circumvention (Widevine, FairPlay, PlayReady)
+- A hosted backend, accounts, telemetry or a paid tier
+- Bundled third-party API keys or a bundled ffmpeg

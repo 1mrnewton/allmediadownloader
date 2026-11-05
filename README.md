@@ -10,8 +10,9 @@ A native download manager for Windows, macOS and Linux, written in Rust:
 
 From the creator of the All Media Downloader iOS Shortcut (1MrNewton on RoutineHub).
 
-> Status: early development. M1 done: the `amd` CLI downloads files with
-> multiple connections, pause and resume. No media extraction or GUI yet.
+> Status: early development. M2 done: a desktop window with a download queue
+> that survives restarts, on top of the multi-connection accelerator. No media
+> extraction yet; that's M3. See [ROADMAP.md](ROADMAP.md).
 
 ## Layout
 
@@ -20,14 +21,20 @@ From the creator of the All Media Downloader iOS Shortcut (1MrNewton on RoutineH
 | `crates/allmedia-types` | Plain data types shared by every crate |
 | `crates/allmedia-net` | Shared HTTP client, per-host connection limits, retries |
 | `crates/allmedia-engine` | The download accelerator: segments, resume, link refresh, speed limits |
+| `crates/allmedia-store` | SQLite storage for jobs and settings |
+| `crates/allmedia-core` | The download queue: one actor, events, persistence, crash recovery |
+| `crates/allmedia-testkit` | Local test server used by the tests |
+| `apps/allmedia-desktop` | The gpui desktop app (`allmedia`) |
 | `apps/allmedia-cli` | The `amd` command-line tool |
-| `docs/ARCHITECTURE.md` | Full design, dependency policy and roadmap |
+| `docs/ARCHITECTURE.md` | Full design and dependency policy |
+| `ROADMAP.md` | Milestones and what's next |
 
-More crates arrive milestone by milestone; see the roadmap in the architecture doc.
+More crates arrive milestone by milestone; see [ROADMAP.md](ROADMAP.md).
 
 ## Try it
 
 ```bash
+cargo run --release -p allmedia-desktop
 cargo run --release -p allmedia-cli -- get https://example.com/big.iso
 cargo run --release -p allmedia-cli -- info https://example.com/big.iso
 ```
