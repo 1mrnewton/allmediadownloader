@@ -8,7 +8,7 @@ use gpui::{
     EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, KeyBinding,
     LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
     ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div,
-    fill, point, prelude::*, px, relative, rgba, size,
+    fill, point, prelude::*, px, relative, size,
 };
 
 use crate::theme;
@@ -548,7 +548,7 @@ impl Element for TextElement {
                         bounds.bottom(),
                     ),
                 ),
-                rgba(0x4f8cff55),
+                theme::selection(),
             );
             (Some(quad), None)
         };
@@ -595,8 +595,8 @@ impl Element for TextElement {
 }
 
 impl Render for TextInput {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let focused = self.focus_handle.is_focused(window);
+    /// Draws only the text; the caller supplies the field around it.
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
             .flex_1()
@@ -621,17 +621,8 @@ impl Render for TextInput {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .h(px(32.))
-            .px_2()
+            .h_full()
             .items_center()
-            .rounded_md()
-            .bg(theme::bg())
-            .border_1()
-            .border_color(if focused {
-                theme::accent()
-            } else {
-                theme::border()
-            })
             .text_color(theme::text())
             .overflow_hidden()
             .child(TextElement { input: cx.entity() })

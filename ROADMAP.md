@@ -56,7 +56,7 @@ both SHA-256 sums matched the official ones.
 
 **Carried over** (small, do alongside M3):
 - [ ] Check Cmd-Q / window close end to end in the real app (covered by tests only so far)
-- [ ] "…" on truncated names; a larger reveal-in-folder icon
+- [x] Redesigned window: sidebar with filters and a live speed graph, card rows with file-type icons, "…" on long names, pop-up errors
 - [ ] Move `allmedia-cli` onto `allmedia-core` so the CLI and the app share one path
 - [x] Update the README status and layout table for M2
 
