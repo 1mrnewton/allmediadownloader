@@ -9,8 +9,12 @@ use std::{
 };
 
 use allmedia_engine::{
-    DownloadControl, DownloadRequest, Engine, EngineError, Outcome, ProbeInfo, ResumeState, Source,
+    DownloadControl, DownloadRequest, Engine, Outcome, ProbeInfo, ResumeState, Source,
     SourceRequest, SpeedMeter, UrlSource, sanitize_filename,
+};
+use allmedia_extract::{
+    ExtractCx, ExtractError, Extraction, Registry, Selection, Selector,
+    types::{Format, MediaInfo, Protocol},
 };
 use allmedia_net::{Net, Url};
 use allmedia_store::{JobId, JobRecord, JobState, ProgressUpdate, Store};
@@ -40,6 +44,8 @@ enum Internal {
         id: JobId,
         generation: u64,
         probe: ProbeInfo,
+        /// Filename from the media's title, when the link was a page.
+        name: Option<String>,
         reply: oneshot::Sender<Option<PathBuf>>,
     },
     Started {
@@ -50,7 +56,8 @@ enum Internal {
     Finished {
         id: JobId,
         generation: u64,
-        result: Result<Outcome, EngineError>,
+        /// The error is already a message for the user.
+        result: Result<Outcome, String>,
     },
 }
 
@@ -75,7 +82,8 @@ struct Run {
 }
 
 enum Phase {
-    /// Probing; nothing written yet, so the task can simply be aborted.
+    /// Finding the media and probing; nothing written yet, so the task can
+    /// simply be aborted.
     Probing,
     /// Destination handed out; the engine is about to start.
     Starting,
@@ -86,6 +94,7 @@ pub(crate) struct Actor {
     config: CoreConfig,
     store: Store,
     engine: Engine,
+    media: Media,
     events: broadcast::Sender<CoreEvent>,
     order: Vec<JobId>,
     jobs: HashMap<JobId, Entry>,
@@ -107,7 +116,16 @@ impl Actor {
             Some(path) => Store::open(path)?,
             None => Store::in_memory()?,
         };
-        let engine = Engine::new(Net::new(&config.net)?);
+        let net = Net::new(&config.net)?;
+        let media = Media {
+            cx: ExtractCx::new(net.clone()),
+            registry: config.extractors.clone(),
+            selector: Arc::new(
+                Selector::parse(&config.format)
+                    .map_err(|e| CoreError::InvalidFormat(e.to_string()))?,
+            ),
+        };
+        let engine = Engine::new(net);
 
         let speed_limit = parse_setting(store.setting(SETTING_SPEED_LIMIT).await?).unwrap_or(0);
         engine.global_limit().set_rate(speed_limit);
@@ -154,6 +172,7 @@ impl Actor {
             config,
             store,
             engine,
+            media,
             events,
             order,
             jobs,
@@ -443,14 +462,15 @@ impl Actor {
             .resume
             .as_deref()
             .and_then(|json| serde_json::from_str::<ResumeState>(json).ok());
-        let mut source = SourceRequest::new(url);
-        source.headers = entry.rec.headers.clone();
+        let mut link = SourceRequest::new(url);
+        link.headers = entry.rec.headers.clone();
         let job = JobTask {
             id,
             generation: self.next_generation,
             engine: self.engine.clone(),
+            media: self.media.clone(),
             itx: self.itx.clone(),
-            source: Arc::new(UrlSource(source)),
+            link,
             connections: usize::from(entry.rec.connections.max(1)),
             resume,
         };
@@ -478,9 +498,10 @@ impl Actor {
                 id,
                 generation,
                 probe,
+                name,
                 reply,
             } => {
-                let dest = self.assign_dest(id, generation, &probe).await;
+                let dest = self.assign_dest(id, generation, &probe, name).await;
                 let _ = reply.send(dest);
             }
             Internal::Started {
@@ -515,6 +536,7 @@ impl Actor {
         id: JobId,
         generation: u64,
         probe: &ProbeInfo,
+        media_name: Option<String>,
     ) -> Option<PathBuf> {
         if self.shutdown.is_some() {
             return None;
@@ -530,10 +552,16 @@ impl Actor {
             // Resuming: keep the file we started.
             Some(dest) => dest.clone(),
             None => {
-                let name = rec.filename.clone().unwrap_or_else(|| {
-                    let n = sanitize_filename(&probe.filename);
-                    if n.is_empty() { "download".into() } else { n }
-                });
+                let name = [
+                    rec.filename.clone(),
+                    media_name,
+                    Some(probe.filename.clone()),
+                ]
+                .into_iter()
+                .flatten()
+                .map(|n| sanitize_filename(&n))
+                .find(|n| !n.is_empty())
+                .unwrap_or_else(|| "download".into());
                 let taken: Vec<&Path> = self
                     .jobs
                     .values()
@@ -580,7 +608,7 @@ impl Actor {
         Some(dest)
     }
 
-    async fn finished(&mut self, id: JobId, result: Result<Outcome, EngineError>) {
+    async fn finished(&mut self, id: JobId, result: Result<Outcome, String>) {
         let Some(entry) = self.jobs.get_mut(&id) else {
             return;
         };
@@ -617,7 +645,7 @@ impl Actor {
                     info!(%id, "download failed: {e}");
                     (
                         resume_update(entry.rec.total, last_resume.as_ref()),
-                        failed(e.to_string()),
+                        failed(e),
                     )
                 }
             };
@@ -805,13 +833,98 @@ impl Actor {
     }
 }
 
-/// One download's life: probe, get a destination, download.
+/// What the core needs to find media behind links. Cheap to clone.
+#[derive(Clone)]
+struct Media {
+    cx: ExtractCx,
+    registry: Registry,
+    selector: Arc<Selector>,
+}
+
+impl Media {
+    /// What to download for `link`: the chosen format of the media on the
+    /// page, or the link itself if it's an ordinary file. Also returns a
+    /// filename from the media's title.
+    async fn resolve(
+        &self,
+        link: SourceRequest,
+    ) -> Result<(SourceRequest, Option<String>), String> {
+        match self.registry.extract(&self.cx, &link.url).await {
+            Ok(Extraction::Media(info)) => self.pick(&info),
+            Ok(Extraction::Playlist(_)) => {
+                Err("playlists and profiles aren't supported yet".into())
+            }
+            // The registry follows these itself.
+            Ok(Extraction::Redirect(url)) => Err(ExtractError::RedirectLoop(url).to_string()),
+            Err(ExtractError::PlainFile(_)) => Ok((link, None)),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    fn pick(&self, info: &MediaInfo) -> Result<(SourceRequest, Option<String>), String> {
+        if info.drm {
+            return Err(ExtractError::Drm.to_string());
+        }
+        let format = choose_format(info, &self.selector)?;
+        let mut source = SourceRequest::new(format.url.clone());
+        source.headers = info
+            .http_headers
+            .iter()
+            .chain(&format.http_headers)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        // A link straight to a file: the server's filename is better than
+        // one made up from the URL.
+        let name = (format.url != info.webpage_url && !info.title.trim().is_empty())
+            .then(|| format!("{}.{}", info.title.trim(), format.ext));
+        Ok((source, name))
+    }
+}
+
+/// The format to download. Until the media backend lands, only single files
+/// can be downloaded: no streams (HLS/DASH) and no merging video with audio.
+fn choose_format<'a>(info: &'a MediaInfo, selector: &Selector) -> Result<&'a Format, String> {
+    let files: Vec<Format> = info
+        .formats
+        .iter()
+        .filter(|f| f.protocol == Protocol::Http)
+        .cloned()
+        .collect();
+    if files.is_empty() {
+        return Err(if info.formats.is_empty() {
+            ExtractError::NoMedia(info.webpage_url.clone()).to_string()
+        } else {
+            "this media is only offered as a stream (HLS/DASH), which isn't supported yet".into()
+        });
+    }
+    let single = |s: &Selector| match s.select(&files, info.duration_ms) {
+        Some(Selection::Single(f)) => Some(f.id.clone()),
+        _ => None,
+    };
+    let id = match selector.select(&files, info.duration_ms) {
+        Some(Selection::Single(f)) => Some(f.id.clone()),
+        // Merging needs the media backend; take the best single file.
+        Some(Selection::Merge { .. }) => Selector::parse(crate::DEFAULT_FORMAT)
+            .ok()
+            .and_then(|s| single(&s)),
+        None => None,
+    }
+    .ok_or("no format matches the chosen quality")?;
+    info.formats
+        .iter()
+        .find(|f| f.id == id)
+        .ok_or_else(|| "no format matches the chosen quality".into())
+}
+
+/// One download's life: find the media, probe, get a destination, download.
 struct JobTask {
     id: JobId,
     generation: u64,
     engine: Engine,
+    media: Media,
     itx: mpsc::UnboundedSender<Internal>,
-    source: Arc<dyn Source>,
+    /// The link the user added.
+    link: SourceRequest,
     connections: usize,
     resume: Option<ResumeState>,
 }
@@ -827,15 +940,21 @@ impl JobTask {
             });
         };
 
-        let probe = match self.engine.probe(&*self.source).await {
-            Ok(p) => p,
+        let (request, name) = match self.media.resolve(self.link.clone()).await {
+            Ok(r) => r,
             Err(e) => return finish(Err(e)),
+        };
+        let source: Arc<dyn Source> = Arc::new(UrlSource(request));
+        let probe = match self.engine.probe(&*source).await {
+            Ok(p) => p,
+            Err(e) => return finish(Err(e.to_string())),
         };
         let (tx, rx) = oneshot::channel();
         let asked = self.itx.send(Internal::NeedDest {
             id,
             generation,
             probe: probe.clone(),
+            name,
             reply: tx,
         });
         if asked.is_err() {
@@ -847,7 +966,7 @@ impl JobTask {
             return;
         };
 
-        let mut request = DownloadRequest::new(self.source.clone(), dest.clone());
+        let mut request = DownloadRequest::new(source, dest.clone());
         request.options.connections = self.connections;
         request.options.part_path = Some(part_path(&dest));
         request.resume = self.resume.clone();
@@ -858,7 +977,7 @@ impl JobTask {
             generation,
             control: handle.control(),
         });
-        finish(handle.wait().await);
+        finish(handle.wait().await.map_err(|e| e.to_string()));
     }
 }
 

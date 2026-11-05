@@ -65,6 +65,7 @@ name = "allmedia-cli"
 version = "0.1.0"
 dependencies = [
  "allmedia-engine",
+ "allmedia-extract",
  "allmedia-net",
  "serde_json",
  "tokio",
@@ -75,6 +76,7 @@ name = "allmedia-core"
 version = "0.1.0"
 dependencies = [
  "allmedia-engine",
+ "allmedia-extract",
  "allmedia-net",
  "allmedia-store",
  "allmedia-testkit",

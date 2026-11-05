@@ -131,7 +131,7 @@ pub(crate) struct MainView {
 
 impl MainView {
     pub(crate) fn new(core: CoreHandle, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| TextInput::new("Paste a link to download", cx));
+        let input = cx.new(|cx| TextInput::new("Paste a link to a video, song or file", cx));
         let submit = cx.subscribe(&input, |this, _, _: &Submit, cx| this.add(cx));
         window.focus(&input.focus_handle(cx));
 
@@ -643,7 +643,7 @@ impl MainView {
         let (title, body, icon_name) = if self.rows.is_empty() {
             (
                 "No downloads yet",
-                "Paste a link above and press Enter. Files are saved to your Downloads folder.",
+                "Paste a link to a file, or to a page with a video or song. Downloads are saved to your Downloads folder.",
                 "download",
             )
         } else {
@@ -996,7 +996,7 @@ impl Status {
                 theme::text_tertiary(),
                 Some(theme::text_tertiary()),
             ),
-            JobState::Probing => ("Connecting", theme::accent(), None),
+            JobState::Probing => ("Finding media", theme::accent(), None),
             JobState::Downloading => ("Downloading", theme::accent(), None),
             JobState::Paused => ("Paused", theme::warning(), Some(theme::warning())),
             JobState::Finalizing => ("Finishing", theme::accent(), None),

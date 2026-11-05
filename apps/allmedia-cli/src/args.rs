@@ -8,7 +8,7 @@ amd: All Media Downloader
 
 USAGE:
     amd get <URL> [OPTIONS]     Download a file (resumes automatically)
-    amd info <URL>              Show size, name and range support
+    amd info <URL>              Show the formats on a page, or a file's size and name
     amd --help | --version
 
 GET OPTIONS:

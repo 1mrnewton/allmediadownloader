@@ -2,6 +2,13 @@
 //! and events. Every UI (desktop, CLI, a future daemon) talks to the app only
 //! through [`CoreHandle`].
 //!
+//! ## Links to pages
+//!
+//! Every new job first goes through the extractors ([`CoreConfig::extractors`]).
+//! A link to a page with video or audio downloads the format picked by
+//! [`CoreConfig::format`], named after the media's title; a link to an
+//! ordinary file downloads as it is.
+//!
 //! ## Threading
 //!
 //! The core runs on its own tokio runtime ([`Core::start`]) or inside an
@@ -26,6 +33,7 @@ use std::{
     time::Duration,
 };
 
+pub use allmedia_extract::Registry;
 use allmedia_net::NetConfig;
 pub use allmedia_store::{JobId, JobState};
 pub use error::CoreError;
@@ -52,7 +60,17 @@ pub struct CoreConfig {
     pub progress_interval: Duration,
     /// How often running downloads' progress is saved to the database.
     pub save_interval: Duration,
+    /// Extractors that find the media behind a link.
+    pub extractors: Registry,
+    /// Which format to download, in the selector language of
+    /// [`allmedia_extract::Selector`].
+    pub format: String,
 }
+
+/// The default format: the best single file with video and audio, else the
+/// best audio. Formats that need merging or a stream (HLS/DASH) wait for the
+/// media backend.
+pub const DEFAULT_FORMAT: &str = "b/ba";
 
 impl CoreConfig {
     pub fn new(download_dir: impl Into<PathBuf>) -> Self {
@@ -65,6 +83,8 @@ impl CoreConfig {
             resume_on_start: true,
             progress_interval: Duration::from_millis(100),
             save_interval: Duration::from_secs(2),
+            extractors: Registry::builtin(),
+            format: DEFAULT_FORMAT.to_owned(),
         }
     }
 }

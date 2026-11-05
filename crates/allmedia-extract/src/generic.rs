@@ -60,7 +60,7 @@ impl Extractor for Generic {
                 return Ok(Extraction::Media(Box::new(direct(&final_url, &mime, size))));
             }
             if !html_page {
-                return Err(ExtractError::NoMedia(final_url));
+                return Err(ExtractError::PlainFile(final_url));
             }
             let (page_url, page) = cx.read_text(response).await?;
             from_page(&page_url, &page)

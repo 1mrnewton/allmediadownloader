@@ -9,6 +9,8 @@ pub enum CoreError {
     Net(allmedia_net::NetError),
     Io(String),
     InvalidUrl(String),
+    /// [`crate::CoreConfig::format`] isn't a valid selector.
+    InvalidFormat(String),
     NoSuchJob(JobId),
     /// The action doesn't apply in the job's current state (e.g. resuming a
     /// completed download).
@@ -24,6 +26,7 @@ impl fmt::Display for CoreError {
             Self::Net(e) => e.fmt(f),
             Self::Io(e) => write!(f, "{e}"),
             Self::InvalidUrl(e) => write!(f, "invalid link: {e}"),
+            Self::InvalidFormat(e) => write!(f, "invalid format selector: {e}"),
             Self::NoSuchJob(id) => write!(f, "no download with id {id}"),
             Self::NotAllowed(why) => f.write_str(why),
             Self::Shutdown => f.write_str("the downloader has stopped"),

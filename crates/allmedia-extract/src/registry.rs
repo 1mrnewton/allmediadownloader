@@ -35,6 +35,13 @@ impl Registry {
         Self::default()
     }
 
+    /// Every extractor in this crate, with [`crate::Generic`] as the fallback.
+    pub fn builtin() -> Self {
+        let mut r = Self::new();
+        r.set_fallback(crate::Generic);
+        r
+    }
+
     pub fn add(&mut self, extractor: impl Extractor + 'static) -> &mut Self {
         self.extractors.push(Arc::new(extractor));
         self

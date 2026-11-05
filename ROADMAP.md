@@ -84,11 +84,15 @@ projects are used only as a reference for how a site works.
 - [ ] Cloud links: Google Drive (incl. the virus-scan confirm page), Dropbox, OneDrive, MediaFire, GitHub/GitLab releases
 
 **Core + UI**
-- [ ] New job kind in `allmedia-core`: extract → pick format → hand off to the engine
-- [ ] Add flow: a "Probing" row appears at once, then a format sheet (presets first, full list on demand)
-- [ ] Titles and thumbnails in the list; sensible file names from the title
+- [x] `allmedia-core` runs every new link through the extractors: page → pick format (`CoreConfig::format`) → engine; plain files download as before. Re-extracts on resume, so expired media links refresh
+- [x] Clear failures for streams-only media, DRM and pages without media
+- [ ] Add flow: a "Finding media" row appears at once (done), then a format sheet (presets first, full list on demand)
+- [ ] Remember the chosen format per job, so a resume can't switch formats if the site's list changes
+- [x] File names from the media's title
+- [ ] Titles and thumbnails in the list
 - [ ] Playlists / folders expand into one job per entry
-- [ ] `amd info <link>` lists formats; `amd get -f <selector>` uses them
+- [x] `amd info <link>` lists formats and marks the default pick
+- [ ] `amd get -f <selector>` (comes with moving the CLI onto the core)
 
 **Done when:** a link from each listed site downloads in the app and the
 CLI, and the formats offered match what the site actually serves.

@@ -13,6 +13,9 @@ pub enum ExtractError {
     Unsupported(Url),
     /// The page loaded but has no media we can find.
     NoMedia(Url),
+    /// The link is an ordinary file (not a web page, not audio or video).
+    /// Callers that also download plain files can fetch it as it is.
+    PlainFile(Url),
     /// The site answered in a shape the extractor doesn't understand; usually
     /// the site changed and the extractor needs an update.
     Parse {
@@ -47,6 +50,7 @@ impl fmt::Display for ExtractError {
         match self {
             Self::Unsupported(url) => write!(f, "this link isn't supported: {url}"),
             Self::NoMedia(url) => write!(f, "no video or audio found on {url}"),
+            Self::PlainFile(url) => write!(f, "{url} is a file, not video or audio"),
             Self::Parse { extractor, what } => write!(
                 f,
                 "{extractor}: unexpected response from the site ({what}); the extractor may need an update"

@@ -19,6 +19,10 @@ use allmedia_engine::{
     DownloadOptions, DownloadRequest, Engine, Outcome, ProbeInfo, RateLimiter, SourceRequest,
     SpeedMeter, UrlSource,
 };
+use allmedia_extract::{
+    DEFAULT_SELECTOR, ExtractCx, ExtractError, Extraction, Registry, Selection, Selector,
+    types::{FormatKind, MediaInfo, Protocol},
+};
 use allmedia_net::{Net, NetConfig, Url};
 use args::{Command, GetArgs};
 
@@ -82,7 +86,77 @@ fn parse_url(s: &str) -> Result<Url> {
 }
 
 async fn info(url: &str) -> Result<()> {
-    let source = UrlSource::new(parse_url(url)?);
+    let url = parse_url(url)?;
+    let cx = ExtractCx::new(Net::new(&NetConfig::default())?);
+    match Registry::builtin().extract(&cx, &url).await {
+        Ok(Extraction::Media(media)) => {
+            print_media(&media);
+            Ok(())
+        }
+        Ok(Extraction::Playlist(list)) => {
+            println!("playlist:    {}", list.title.as_deref().unwrap_or(&list.id));
+            println!("entries:     {}", list.entries.len());
+            Ok(())
+        }
+        Ok(Extraction::Redirect(to)) => Err(format!("redirected to {to}").into()),
+        Err(ExtractError::PlainFile(_)) => file_info(url).await,
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn print_media(m: &MediaInfo) {
+    println!("title:       {}", m.title);
+    println!("site:        {}", m.extractor);
+    if let Some(ms) = m.duration_ms {
+        println!("duration:    {}", ui::duration(ms / 1000));
+    }
+    if m.drm {
+        println!("drm:         yes (can't be downloaded)");
+    }
+    let pick = Selector::parse(DEFAULT_SELECTOR)
+        .ok()
+        .and_then(|s| s.select(&m.formats, m.duration_ms));
+    let picked = |id: &str| match &pick {
+        Some(Selection::Single(f)) => f.id == id,
+        Some(Selection::Merge { video, audio }) => video.id == id || audio.id == id,
+        None => false,
+    };
+    println!();
+    println!(
+        "  {:<14} {:<5} {:<11} {:<6} {:>9}  note",
+        "id", "ext", "resolution", "proto", "size"
+    );
+    for f in &m.formats {
+        let res = match (f.width, f.height, f.kind) {
+            (_, _, FormatKind::AudioOnly) => "audio only".to_owned(),
+            (Some(w), Some(h), _) => format!("{w}x{h}"),
+            (None, Some(h), _) => format!("{h}p"),
+            _ => "?".to_owned(),
+        };
+        let proto = match f.protocol {
+            Protocol::Http => "http",
+            Protocol::Hls => "hls",
+            Protocol::Dash => "dash",
+        };
+        let size = f
+            .estimated_size(m.duration_ms)
+            .map_or_else(|| "?".to_owned(), ui::bytes);
+        println!(
+            "{} {:<14} {:<5} {:<11} {:<6} {:>9}  {}",
+            if picked(&f.id) { "*" } else { " " },
+            f.id,
+            f.ext,
+            res,
+            proto,
+            size,
+            f.note.as_deref().unwrap_or("")
+        );
+    }
+    println!("\n* = best ({DEFAULT_SELECTOR})");
+}
+
+async fn file_info(url: Url) -> Result<()> {
+    let source = UrlSource::new(url.clone());
     let p = engine()?.probe(&source).await?;
     println!("name:        {}", p.filename);
     println!(
@@ -106,7 +180,7 @@ async fn info(url: &str) -> Result<()> {
     if let Some(lm) = &p.last_modified {
         println!("modified:    {lm}");
     }
-    if p.url.as_str() != url {
+    if p.url != url {
         println!("final url:   {}", p.url);
     }
     Ok(())

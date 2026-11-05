@@ -82,7 +82,7 @@ async fn pages_files_and_failures() {
 
     for (path, want) in [
         ("/blog", "no video or audio"),
-        ("/data.json", "no video or audio"),
+        ("/data.json", "is a file"),
         ("/gone", "404"),
     ] {
         let err = registry.extract(&cx, &url(path)).await.expect_err(path);

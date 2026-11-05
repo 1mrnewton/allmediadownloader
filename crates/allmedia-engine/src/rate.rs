@@ -103,9 +103,11 @@ mod tests {
 
     #[test]
     fn waits_off_debt_at_the_set_rate() {
-        let r = RateLimiter::new(1000);
+        // t0 before the bucket's own clock, so no time passes in between
+        // (on a busy machine even a millisecond would add tokens).
         let t0 = Instant::now();
-        r.debit(0, t0); // sync the bucket's clock to t0
+        let r = RateLimiter::new(1000);
+        r.debit(0, t0);
         // Empty bucket: 500 bytes at 1000 B/s → wait 0.5 s.
         let w = r.debit(500, t0);
         assert!((w.as_secs_f64() - 0.5).abs() < 1e-6, "{w:?}");

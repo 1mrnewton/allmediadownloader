@@ -12,7 +12,7 @@ use allmedia_core::{
     AddRequest, Core, CoreConfig, CoreEvent, CoreHandle, JobId, JobState, JobView,
 };
 use allmedia_net::{NetConfig, RetryPolicy};
-use allmedia_testkit::{ServerConfig, serve};
+use allmedia_testkit::{Page, ServerConfig, serve, serve_pages};
 
 const KIB: usize = 1024;
 
@@ -364,4 +364,63 @@ async fn settings_persist() {
     let s = core.settings().await.unwrap();
     assert_eq!((s.speed_limit, s.max_active), (500 * KIB as u64, 5));
     core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pages_download_their_media() {
+    let server = serve(ServerConfig::new(300 * KIB)).await;
+    let video = server.url();
+    let pages = serve_pages(vec![
+        Page::new(
+            "/watch",
+            "text/html",
+            format!(
+                r#"<meta property="og:title" content="Sunset: Part 1">
+                   <meta property="og:video" content="{video}">
+                   <meta property="og:video:type" content="video/mp4">"#
+            ),
+        ),
+        Page::new(
+            "/live",
+            "text/html",
+            r#"<video src="/stream/index.m3u8"></video>"#,
+        ),
+        Page::new("/blog", "text/html", "<p>just words</p>"),
+    ])
+    .await;
+    let dir = temp_dir("pages");
+    let core = Core::spawn(config(&dir)).await.unwrap();
+
+    // The media's title names the file; the bytes come from the video link.
+    let id = core
+        .add(AddRequest::new(format!("{pages}/watch")))
+        .await
+        .unwrap();
+    let done = wait_for(&core, id, "completion", is(JobState::Completed)).await;
+    assert_eq!(done.name, "Sunset_ Part 1.mp4");
+    assert_eq!(std::fs::read(done.dest.unwrap()).unwrap(), *server.body);
+
+    for (path, want) in [("/live", "stream"), ("/blog", "no video or audio")] {
+        let id = core
+            .add(AddRequest::new(format!("{pages}{path}")))
+            .await
+            .unwrap();
+        let failed = wait_for(&core, id, "failure", |j| {
+            matches!(j.state, JobState::Failed { .. })
+        })
+        .await;
+        let JobState::Failed { reason } = failed.state else {
+            unreachable!()
+        };
+        assert!(reason.contains(want), "{path}: {reason}");
+    }
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bad_format_selectors_are_rejected() {
+    let dir = temp_dir("selector");
+    let mut c = config(&dir);
+    c.format = "b[height<=".into();
+    assert!(Core::spawn(c).await.is_err());
 }
