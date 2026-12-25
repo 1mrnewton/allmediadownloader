@@ -317,6 +317,26 @@ mod tests {
     }
 
     #[test]
+    fn an_hls_format_named_mp4_names_no_container() {
+        // Sites' playlists are written down with the extension of the file
+        // the user ends up with; the pieces may well be a transport stream.
+        let mut hls = format(
+            FormatKind::Muxed,
+            "mp4",
+            Some("avc1.64001F"),
+            Some("mp4a.40.2"),
+        );
+        hls.protocol = Protocol::Hls;
+        assert_eq!(
+            StreamDesc::from_format(&hls),
+            [
+                StreamDesc::video(VideoCodec::H264),
+                StreamDesc::audio(AudioCodec::Aac),
+            ]
+        );
+    }
+
+    #[test]
     fn the_language_goes_to_the_audio() {
         let mut both = format(FormatKind::Muxed, "mp4", Some("h265"), Some("aac"));
         both.language = Some("pt-BR".into());
