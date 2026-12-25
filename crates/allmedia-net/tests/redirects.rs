@@ -214,6 +214,12 @@ async fn a_login_in_the_new_link_is_not_sent() {
         "{asked}"
     );
     assert_eq!(second.last().header("authorization"), None);
+
+    // A link without a host is meant relative to this one, login included.
+    let to = with_login(second.redirect(302, "/file"));
+    let request = net.get(first.redirect(302, to.as_str()));
+    let reply = net.send_builder(request).await.unwrap();
+    assert_eq!(reply.url(), &with_login(second.file()));
 }
 
 #[tokio::test]

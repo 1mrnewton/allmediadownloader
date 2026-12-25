@@ -62,8 +62,9 @@ pub(crate) async fn execute(
     FOLLOWED.scope(followed, client.execute(request)).await
 }
 
-/// The link `reply` redirects to, whatever its scheme.
-pub(crate) fn target(reply: &Response) -> Option<Url> {
+/// The link `reply` redirects to, whatever its scheme. `from` is the link it
+/// was asked for with.
+pub(crate) fn target(reply: &Response, from: &Url) -> Option<Url> {
     match reply.status() {
         StatusCode::MOVED_PERMANENTLY
         | StatusCode::FOUND
@@ -74,7 +75,7 @@ pub(crate) fn target(reply: &Response) -> Option<Url> {
     }
     let location = reply.headers().get(LOCATION)?;
     let location = std::str::from_utf8(location.as_bytes()).ok()?;
-    reply.url().join(location).ok()
+    from.join(location).ok()
 }
 
 /// A request that is about to be sent, kept in case it is redirected.

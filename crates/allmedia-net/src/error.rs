@@ -9,7 +9,7 @@ use url::Url;
 
 use crate::{
     ProxyFailure,
-    link::{ShortUrl, shown},
+    link::{ShortUrl, remove_login, shown},
     proxy::TunnelError,
 };
 
@@ -185,9 +185,7 @@ impl From<reqwest::Error> for NetError {
         if let Some(url) = e.url_mut() {
             url.set_query(None);
             url.set_fragment(None);
-            // These fail only for links without a host, which have no login.
-            let _ = url.set_username("");
-            let _ = url.set_password(None);
+            remove_login(url);
         }
         Self::Transport(e)
     }

@@ -66,7 +66,7 @@ Both take one host slot and follow the same retry rules.
 
 - Four tries in all by default, with waits of 0.5 s, 1 s and 2 s between them.
 - A proxy that wants another login (407) is not asked again, whatever the method.
-  Its other failures are failed connections: nothing reached the site.
+  Its other failures are failed connections: the request never reached the site.
 - `Retry-After` replaces those waits, in seconds or as a date. No wait is longer
   than `RetryPolicy::max_delay` (30 s by default).
 - A request with a streaming body is sent once, because it can't be copied.

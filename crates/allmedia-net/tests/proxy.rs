@@ -26,6 +26,9 @@ const LINKS: [&str; 2] = [
 const WANTS_LOGIN: &[u8] =
     b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n";
 
+/// The header with the login of [`through`], in lower case.
+const LOGIN: &str = "\r\nproxy-authorization: basic c29tzw9uztpodw50zxiy\r\n";
+
 /// The heads of the requests a proxy got.
 type Heads = Arc<Mutex<Vec<String>>>;
 
@@ -210,6 +213,7 @@ async fn a_proxy_that_refuses_the_tunnel() {
             heads[0].starts_with("CONNECT files.example:443 "),
             "{heads:?}"
         );
+        assert!(heads[0].to_lowercase().contains(LOGIN), "{heads:?}");
     }
 }
 
@@ -285,7 +289,7 @@ async fn a_post_is_repeated_when_the_proxy_did_not_pass_it_on() {
 #[tokio::test]
 async fn the_proxy_gets_its_login_again_after_a_redirect() {
     let (addr, heads) = proxy_saying(
-        b"HTTP/1.1 302 Found\r\nLocation: http://cdn.example/f\r\n\
+        b"HTTP/1.1 302 Found\r\nLocation: http://me:pass@cdn.example/f\r\n\
           Content-Length: 0\r\nConnection: close\r\n\r\n",
     )
     .await;
@@ -301,9 +305,7 @@ async fn the_proxy_gets_its_login_again_after_a_redirect() {
         .zip(["http://files.example/", "http://cdn.example/"])
     {
         assert!(head.starts_with(&format!("GET {link}")), "{head}");
-        // Basic, someone:hunter2
-        let login = "proxy-authorization: Basic c29tZW9uZTpodW50ZXIy\r\n";
-        assert!(head.contains(login), "{head}");
+        assert!(head.to_lowercase().contains(LOGIN), "{head}");
     }
     assert_eq!(heads.len(), 2);
 }

@@ -19,6 +19,13 @@ pub fn shown(url: &Url) -> String {
     ShortUrl(url).to_string()
 }
 
+/// Takes the user name and password out of `url`.
+pub(crate) fn remove_login(url: &mut Url) {
+    // These fail only for links that can't have one.
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+}
+
 /// Prints a link as [`shown`] does, also as `Debug`.
 pub(crate) struct ShortUrl<'a>(pub(crate) &'a Url);
 

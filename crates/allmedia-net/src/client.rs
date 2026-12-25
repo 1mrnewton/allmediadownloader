@@ -7,7 +7,7 @@ use url::Url;
 
 use crate::{
     HostLimiter, HostPermit, NetConfig, NetError, ProxyFailure, RetryPolicy,
-    link::ShortUrl,
+    link::{ShortUrl, remove_login},
     proxy::Proxies,
     redirect::{self, Kept},
     retry::retry_after,
@@ -150,11 +150,12 @@ impl Net {
                 next.filter(|_| RetryPolicy::repeats_after_redirect(&method) || followed == 0);
 
             let wait_headers: Option<HeaderMap> = match result {
-                Ok(response) => {
+                Ok((response, link)) => {
                     let status = response.status();
                     if next.is_none() || !RetryPolicy::repeats_after_status(&method, status) {
                         return Ok(NetResponse {
                             response,
+                            url: link,
                             _permit: permit,
                         });
                     }
@@ -179,29 +180,35 @@ impl Net {
         }
     }
 
-    /// Sends `request` once, and on to wherever redirects lead. `followed`
-    /// counts them, also when the result is an error.
+    /// Sends `request` once, and on to wherever redirects lead. Returns the
+    /// reply and the link it is from. `followed` counts the redirects, also
+    /// when the result is an error.
     async fn follow(
         &self,
         mut request: Request,
         followed: &mut usize,
-    ) -> Result<Response, NetError> {
+    ) -> Result<(Response, Url), NetError> {
         loop {
             let kept = Kept::of(&request);
+            let mut link = request.url().clone();
+            link.set_fragment(None);
+            // A login a redirect put there. For an `http` link, the proxy
+            // would get to read it.
+            remove_login(request.url_mut());
             let response = redirect::execute(&self.client, request, *followed)
                 .await
                 .map_err(|e| self.transport_error(e))?;
             if let Some(err) = self.proxy_login_error(&response) {
                 return Err(err);
             }
-            let Some(to) = redirect::target(&response) else {
-                return Ok(response);
+            let Some(to) = redirect::target(&response, &link) else {
+                return Ok((response, link));
             };
             if !matches!(to.scheme(), "http" | "https") {
                 return Err(NetError::BadRedirect { to });
             }
             let Some(next) = kept.redirected(response.status(), to) else {
-                return Ok(response);
+                return Ok((response, link));
             };
             request = next;
             *followed += 1;
@@ -256,6 +263,7 @@ fn body_error(e: reqwest::Error, url: &Url) -> NetError {
 /// headers, which can set cookies.
 pub struct NetResponse {
     response: Response,
+    url: Url,
     _permit: HostPermit,
 }
 
@@ -277,9 +285,10 @@ impl NetResponse {
         self.response.headers()
     }
 
-    /// Final URL after redirects.
+    /// Final URL after redirects. If the last redirect named a login
+    /// (`https://user:password@host/`), it is in here. It was not sent.
     pub fn url(&self) -> &Url {
-        self.response.url()
+        &self.url
     }
 
     /// The error [`Net::send`] gives for this reply, or `None` if it is a 2xx.
@@ -309,21 +318,21 @@ impl NetResponse {
     pub async fn chunk(&mut self) -> Result<Option<Bytes>, NetError> {
         match self.response.chunk().await {
             Ok(chunk) => Ok(chunk),
-            Err(e) => Err(body_error(e, self.url())),
+            Err(e) => Err(body_error(e, &self.url)),
         }
     }
 
     /// Whole body. Only for small responses (pages, API JSON).
     pub async fn bytes(self) -> Result<Bytes, NetError> {
-        let url = self.url().clone();
-        self.response.bytes().await.map_err(|e| body_error(e, &url))
+        let bytes = self.response.bytes().await;
+        bytes.map_err(|e| body_error(e, &self.url))
     }
 
     /// Whole body as text, read as UTF-8 whatever charset the server names.
     /// Bytes that aren't valid UTF-8 become `U+FFFD`.
     pub async fn text(self) -> Result<String, NetError> {
-        let url = self.url().clone();
-        self.response.text().await.map_err(|e| body_error(e, &url))
+        let text = self.response.text().await;
+        text.map_err(|e| body_error(e, &self.url))
     }
 
     /// What arrives of the body within `wait`, as text, up to `limit` bytes.
