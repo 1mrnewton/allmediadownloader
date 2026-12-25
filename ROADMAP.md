@@ -90,6 +90,10 @@ projects are used only as a reference for how a site works.
 - [x] Generic extractor (last fallback): direct media links, Open Graph, Twitter cards, JSON-LD, `<video>`/`<audio>`, linked HLS/DASH manifests
 - [x] Offline tests (inline fixtures and a local page server)
 - [x] Live tests per site behind `--ignored` (`tests/<site>_live.rs`; nightly CI job still to add)
+- [ ] An extractor can hand back a plain file (name, size, link, headers), so cloud links download through the accelerator
+- [ ] Requests beyond GET for API sites (POST, JSON bodies), and error replies whose body and headers can be read
+- [ ] Selector fixes: a portrait video counts by its short side, a file that already has sound is not merged with a second audio track, silent video can be picked
+- [ ] `html::unescape` no longer panics on text with multi-byte characters
 
 **Sites** (each starts with `docs/extractors/<site>.md`)
 - [x] TikTok: videos, short links, embeds; every encoded quality (H.264/H.265) plus the sound. Photo posts and profiles later
@@ -110,6 +114,9 @@ projects are used only as a reference for how a site works.
 - [ ] Playlists / folders expand into one job per entry
 - [x] `amd info <link>` lists formats and marks the default pick
 - [ ] `amd get -f <selector>` (comes with moving the CLI onto the core)
+- [ ] The headers that came with a link (Referer, cookies) reach the extractor and the download
+- [ ] A link that expires in the middle of a download is refreshed by extracting again
+- [ ] Failures carry a kind (sign-in needed, not found, blocked in this country, DRM, needs M4, no network), not only text
 
 **Done when:** a link from each listed site downloads in the app and the
 CLI, and the formats offered match what the site actually serves.
