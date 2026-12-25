@@ -1,6 +1,10 @@
 //! Pinterest pins (pinterest.com, pin.it). See `docs/extractors/pinterest.md`.
 
-use allmedia_extract::{BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url};
+use allmedia_extract::{
+    BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url,
+    types::FileInfo,
+    util::{ext_from_url, link},
+};
 use serde_json::{Value, json};
 
 const ID: &str = "pinterest";
@@ -150,7 +154,27 @@ fn from_reply(reply: &Value, id: &str) -> Result<Extraction, ExtractError> {
     }
     let page = Url::parse(&format!("https://www.pinterest.com/pin/{id}/"))
         .map_err(|e| ExtractError::parse(ID, format!("pin id: {e}")))?;
+    if let Some(url) = largest_picture(&pin["images"]) {
+        let ext = ext_from_url(&url).unwrap_or_else(|| "jpg".into());
+        let name = format!("Pinterest pin {id}.{ext}");
+        return Ok(Extraction::File(Box::new(FileInfo::new(
+            ID, name, url, page,
+        ))));
+    }
     Err(ExtractError::NoMedia(page))
+}
+
+/// The biggest of a set of copies of one picture.
+fn largest_picture(images: &Value) -> Option<Url> {
+    images
+        .as_object()?
+        .values()
+        .filter_map(|i| {
+            let area = i["width"].as_u64()?.saturating_mul(i["height"].as_u64()?);
+            Some((area, link(&i["url"])?))
+        })
+        .max_by_key(|(area, url)| (*area, url.path().starts_with("/originals/")))
+        .map(|(_, url)| url)
 }
 
 #[cfg(test)]
@@ -221,11 +245,21 @@ mod tests {
         }
     }
 
+    const PICTURE: &str = include_str!("../tests/fixtures/pinterest-picture.json");
     const GONE: &str = include_str!("../tests/fixtures/pinterest-not-found.json");
     const PIN: &str = "1000000000000001";
 
     fn reply(s: &str) -> Value {
         serde_json::from_str(s).expect("json")
+    }
+
+    #[test]
+    fn a_picture_is_a_file() {
+        let Ok(Extraction::File(file)) = from_reply(&reply(PICTURE), PIN) else {
+            panic!("expected a file");
+        };
+        assert_eq!(file.name, "Pinterest pin 1000000000000001.png");
+        assert!(file.url.path().starts_with("/originals/"), "{}", file.url);
     }
 
     #[test]
@@ -246,5 +280,12 @@ mod tests {
 
         let err = from_reply(&reply("{}"), PIN).expect_err("unknown shape");
         assert!(err.to_string().contains("may need an update"), "{err}");
+
+        let mut empty = reply(PICTURE);
+        empty["resource_response"]["data"]["images"] = Value::Null;
+        assert!(matches!(
+            from_reply(&empty, PIN),
+            Err(ExtractError::NoMedia(_))
+        ));
     }
 }
