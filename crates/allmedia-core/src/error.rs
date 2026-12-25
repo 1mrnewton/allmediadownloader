@@ -2,6 +2,8 @@ use std::{error::Error, fmt};
 
 use allmedia_store::{JobId, StoreError};
 
+use crate::Failure;
+
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum CoreError {
@@ -9,12 +11,24 @@ pub enum CoreError {
     Net(allmedia_net::NetError),
     Io(String),
     InvalidUrl(String),
-    /// [`crate::CoreConfig::format`] isn't a valid selector.
+    /// [`crate::CoreConfig::format`] or [`crate::AddRequest::format`] isn't
+    /// a valid selector.
     InvalidFormat(String),
     NoSuchJob(JobId),
     /// The action doesn't apply in the job's current state (e.g. resuming a
     /// completed download).
     NotAllowed(&'static str),
+    /// Pause all or resume all could not change every download it should
+    /// have: `refused` of `of` stayed as they were (the log names each).
+    /// The others were changed. `action` is `paused` or `resumed`.
+    SomeRefused {
+        action: &'static str,
+        refused: usize,
+        of: usize,
+    },
+    /// Looking at a link failed ([`crate::CoreHandle::inspect`]): what kind
+    /// of failure it was, and the words for the user.
+    Failed(Failure),
     /// The core has stopped.
     Shutdown,
 }
@@ -29,6 +43,12 @@ impl fmt::Display for CoreError {
             Self::InvalidFormat(e) => write!(f, "invalid format selector: {e}"),
             Self::NoSuchJob(id) => write!(f, "no download with id {id}"),
             Self::NotAllowed(why) => f.write_str(why),
+            Self::SomeRefused {
+                action,
+                refused,
+                of,
+            } => write!(f, "{refused} of {of} downloads couldn't be {action}"),
+            Self::Failed(e) => e.fmt(f),
             Self::Shutdown => f.write_str("the downloader has stopped"),
         }
     }
@@ -39,6 +59,7 @@ impl Error for CoreError {
         match self {
             Self::Store(e) => Some(e),
             Self::Net(e) => Some(e),
+            Self::Failed(e) => Some(e),
             _ => None,
         }
     }

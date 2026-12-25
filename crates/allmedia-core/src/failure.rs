@@ -1,0 +1,259 @@
+//! Why a download failed, as a kind a UI can act on plus words for the user.
+
+use std::{error::Error, fmt};
+
+use allmedia_engine::EngineError;
+use allmedia_extract::ExtractError;
+use allmedia_net::{NetError, StatusCode};
+use serde::{Deserialize, Serialize};
+
+/// What went wrong, in the terms a UI needs to choose what to offer: sign
+/// in, try again later, pick another format, or nothing at all.
+///
+/// The words for the user are in [`Failure::message`] and in
+/// [`crate::JobState::Failed`]; the kind of a job's last failure is in
+/// [`crate::JobDetails::failure`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum FailureKind {
+    /// The media is there but only for a signed-in user.
+    SignInNeeded,
+    /// Private, deleted, or the link is wrong.
+    NotFound,
+    /// Not available in the user's country.
+    GeoBlocked,
+    /// DRM-protected. Never downloaded.
+    Drm,
+    /// The media is only offered as a stream (HLS/DASH), or its video and
+    /// sound are separate streams. Both need parts of the app that are not
+    /// built yet.
+    NeedsStreams,
+    /// A link or a kind of post the app does not handle.
+    Unsupported,
+    /// The page has no video or audio.
+    NoMedia,
+    /// The site is limiting how often it may be asked; later works.
+    RateLimited,
+    /// The site said no for a reason of its own (a quota, an age check).
+    Refused,
+    /// The server could not be reached: no connection, a timeout, TLS.
+    Network,
+    /// The server answered with an HTTP error, or broke the protocol.
+    Server,
+    /// The file could not be written: no space, no permission, no folder.
+    Disk,
+    /// The server now has another file behind the link than the one the
+    /// download started with.
+    FileChanged,
+    /// The download link stopped working and no fresh one could be had.
+    LinkExpired,
+    /// The format this download started with is no longer offered.
+    FormatGone,
+    /// The app got something wrong: a crash, or a site whose answer an
+    /// extractor no longer understands. The log has the details.
+    Internal,
+    /// Anything else. Also what a kind written by a newer version of the
+    /// app reads as.
+    #[serde(other)]
+    Other,
+}
+
+/// A failure: its kind and the words for the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub kind: FailureKind,
+    /// A sentence for the user, without a full stop.
+    pub message: String,
+}
+
+impl Failure {
+    pub(crate) fn new(kind: FailureKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl Error for Failure {}
+
+/// The kind of a failure to talk to a server.
+fn net_kind(e: &NetError) -> FailureKind {
+    // A status first: a transport error can carry one too.
+    if let Some(status) = e.status() {
+        return if status == StatusCode::TOO_MANY_REQUESTS {
+            FailureKind::RateLimited
+        } else {
+            FailureKind::Server
+        };
+    }
+    match e {
+        NetError::Transport(_) => FailureKind::Network,
+        // The server answered; `status()` covered it above.
+        NetError::Status { .. } => FailureKind::Server,
+        // A proxy setting or a link without a host got past the checks that
+        // should have stopped them: that is ours to fix.
+        NetError::Config(_) | NetError::NoHost(_) => FailureKind::Internal,
+        _ => FailureKind::Other,
+    }
+}
+
+impl From<NetError> for Failure {
+    fn from(e: NetError) -> Self {
+        Self::new(net_kind(&e), e.to_string())
+    }
+}
+
+impl From<ExtractError> for Failure {
+    fn from(e: ExtractError) -> Self {
+        let kind = match &e {
+            ExtractError::Unsupported(_) | ExtractError::NotSupported(_) => {
+                FailureKind::Unsupported
+            }
+            ExtractError::NoMedia(_) => FailureKind::NoMedia,
+            // The job path downloads a plain file as it is and never gets
+            // here with one. Where it does end here, video or audio was
+            // wanted and the link has none.
+            ExtractError::PlainFile(_) => FailureKind::NoMedia,
+            ExtractError::LoginRequired => FailureKind::SignInNeeded,
+            ExtractError::NotFound => FailureKind::NotFound,
+            ExtractError::GeoBlocked => FailureKind::GeoBlocked,
+            ExtractError::Drm => FailureKind::Drm,
+            ExtractError::RateLimited => FailureKind::RateLimited,
+            ExtractError::Refused(_) => FailureKind::Refused,
+            // The site changed under an extractor, or extractors handed a
+            // link round in a circle: both are fixed in the app, not by the
+            // user.
+            ExtractError::Parse { .. } | ExtractError::RedirectLoop(_) => FailureKind::Internal,
+            ExtractError::Net(e) => net_kind(e),
+            _ => FailureKind::Other,
+        };
+        Self::new(kind, e.to_string())
+    }
+}
+
+impl From<EngineError> for Failure {
+    fn from(e: EngineError) -> Self {
+        let kind = match &e {
+            EngineError::Net(e) => net_kind(e),
+            // The engine reports a crash of its own task as an I/O error
+            // that wraps the task's end.
+            EngineError::Io(e)
+                if e.get_ref()
+                    .is_some_and(|inner| inner.is::<tokio::task::JoinError>()) =>
+            {
+                FailureKind::Internal
+            }
+            EngineError::Io(_) => FailureKind::Disk,
+            EngineError::Protocol(_) => FailureKind::Server,
+            EngineError::LinkExpired => FailureKind::LinkExpired,
+            EngineError::FileChanged(_) => FailureKind::FileChanged,
+            _ => FailureKind::Other,
+        };
+        Self::new(kind, e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use allmedia_net::Url;
+
+    use super::*;
+
+    fn url() -> Url {
+        Url::parse("https://site.example/watch/1").unwrap()
+    }
+
+    fn status(code: u16) -> NetError {
+        NetError::Status {
+            status: StatusCode::from_u16(code).unwrap(),
+            url: url(),
+        }
+    }
+
+    #[test]
+    fn every_extractor_error_has_its_kind() {
+        use FailureKind as K;
+        let cases = [
+            (ExtractError::Unsupported(url()), K::Unsupported),
+            (ExtractError::NotSupported("photo posts"), K::Unsupported),
+            (ExtractError::NoMedia(url()), K::NoMedia),
+            (ExtractError::PlainFile(url()), K::NoMedia),
+            (ExtractError::parse("site", "no player data"), K::Internal),
+            (ExtractError::RedirectLoop(url()), K::Internal),
+            (ExtractError::LoginRequired, K::SignInNeeded),
+            (ExtractError::NotFound, K::NotFound),
+            (ExtractError::GeoBlocked, K::GeoBlocked),
+            (ExtractError::Drm, K::Drm),
+            (ExtractError::RateLimited, K::RateLimited),
+            (
+                ExtractError::Refused("the daily quota is used up".into()),
+                K::Refused,
+            ),
+            (ExtractError::Net(status(500)), K::Server),
+            (ExtractError::Net(status(429)), K::RateLimited),
+        ];
+        for (error, kind) in cases {
+            let text = error.to_string();
+            let failure = Failure::from(error);
+            assert_eq!(failure.kind, kind, "{text}");
+            assert_eq!(failure.message, text, "the words stay the error's own");
+        }
+    }
+
+    #[test]
+    fn every_engine_error_has_its_kind() {
+        use FailureKind as K;
+        let disk = std::io::Error::new(std::io::ErrorKind::StorageFull, "no space left");
+        let cases = [
+            (EngineError::Net(status(404)), K::Server),
+            (EngineError::Net(status(429)), K::RateLimited),
+            (
+                EngineError::Net(NetError::Config("bad proxy".into())),
+                K::Internal,
+            ),
+            (EngineError::Net(NetError::NoHost(url())), K::Internal),
+            (EngineError::Io(disk), K::Disk),
+            (
+                EngineError::Protocol("wrong Content-Range".into()),
+                K::Server,
+            ),
+            (EngineError::LinkExpired, K::LinkExpired),
+            (
+                EngineError::FileChanged("size was 1, is now 2".into()),
+                K::FileChanged,
+            ),
+        ];
+        for (error, kind) in cases {
+            let text = error.to_string();
+            assert_eq!(Failure::from(error).kind, kind, "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_crashed_engine_task_is_an_internal_failure() {
+        let crashed = tokio::spawn(async { panic!("made up for this test") })
+            .await
+            .unwrap_err();
+        let error = EngineError::Io(std::io::Error::other(crashed));
+        assert_eq!(Failure::from(error).kind, FailureKind::Internal);
+    }
+
+    #[test]
+    fn kinds_are_stored_by_name_and_unknown_ones_read_as_other() {
+        let json = serde_json::to_string(&FailureKind::SignInNeeded).unwrap();
+        assert_eq!(json, r#""sign_in_needed""#);
+        let read = |s: &str| serde_json::from_str::<FailureKind>(s).unwrap();
+        assert_eq!(read(r#""format_gone""#), FailureKind::FormatGone);
+        assert_eq!(read(r#""from_a_newer_version""#), FailureKind::Other);
+    }
+}

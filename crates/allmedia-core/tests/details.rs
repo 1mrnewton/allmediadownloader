@@ -1,0 +1,198 @@
+//! What `JobView::details` tells about a job, and that it is still there
+//! after a restart.
+
+#![allow(clippy::unwrap_used)]
+
+mod support;
+
+use std::sync::atomic::Ordering;
+
+use allmedia_core::{AddRequest, Core, CoreEvent, JobDetails, JobState};
+use allmedia_extract::{Extraction, types::Thumbnail};
+use allmedia_store::{JobRecord, Store};
+use allmedia_testkit::{ServerConfig, serve};
+use support::*;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_media_job_keeps_what_the_page_told() {
+    let server = serve(ServerConfig::new(300 * KIB)).await;
+    let file = server.url();
+    let thumbnail = server.url_for("/thumb.jpg");
+    let site = Site::new({
+        let thumbnail = thumbnail.clone();
+        move |url| {
+            let mut info = media(url, "Sunset: Part 1", vec![mp4("hd", 1080, file.clone())]);
+            info.duration_ms = Some(61_000);
+            info.thumbnails = vec![Thumbnail {
+                url: thumbnail.clone(),
+                width: Some(640),
+                height: Some(360),
+            }];
+            Ok(Extraction::Media(Box::new(info)))
+        }
+    });
+    let dir = temp_dir("details");
+    let mut cfg = config(&dir);
+    cfg.database = Some(dir.join("amd.sqlite3"));
+    cfg.extractors = site.registry();
+    let core = Core::spawn(cfg.clone()).await.unwrap();
+    let mut events = core.subscribe();
+
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let id = core
+        .add(AddRequest::new(format!("{}/watch/1", server.base)))
+        .await
+        .unwrap();
+    let done = wait_for(&core, id, "completion", is(JobState::Completed)).await;
+    assert_eq!(done.name, "Sunset_ Part 1.mp4");
+    let d = &done.details;
+    assert_eq!(d.title.as_deref(), Some("Sunset: Part 1"));
+    assert_eq!(d.site.as_deref(), Some(Site::ID));
+    assert_eq!(d.host.as_deref(), Some("127.0.0.1"));
+    assert_eq!(d.thumbnail.as_deref(), Some(thumbnail.as_str()));
+    assert_eq!(d.duration_ms, Some(61_000));
+    assert_eq!(d.format.as_deref(), Some("1080p mp4"));
+    assert_eq!(d.failure, None);
+    assert_eq!(d.queue_position, None);
+    let completed_at = d.completed_at.unwrap();
+    assert!(completed_at >= started, "{completed_at} < {started}");
+
+    // The title is shown as soon as the page has been read, before the
+    // download starts.
+    let mut titled_while_probing = false;
+    while let Ok(event) = events.try_recv() {
+        if let CoreEvent::Changed(j) = event
+            && j.state == JobState::Probing
+            && j.details.title.is_some()
+        {
+            titled_while_probing = true;
+            assert_eq!(j.details.format.as_deref(), Some("1080p mp4"));
+        }
+    }
+    assert!(titled_while_probing);
+    core.shutdown().await.unwrap();
+    drop(core);
+
+    // Nothing of it is asked of the site again: it comes from the database.
+    let looked = site.extractions();
+    let core = Core::spawn(cfg).await.unwrap();
+    let again = job(&core, id).await;
+    assert_eq!(again, done);
+    assert_eq!(site.extractions(), looked);
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn queued_jobs_know_their_place() {
+    let server = serve(ServerConfig::new(64 * KIB)).await;
+    // The server is slow to answer: the first job holds the only slot.
+    server.state.header_delay_ms.store(30_000, Ordering::SeqCst);
+    let dir = temp_dir("queue-position");
+    let mut cfg = config(&dir);
+    cfg.max_active = 1;
+    let core = Core::spawn(cfg).await.unwrap();
+
+    let mut ids = Vec::new();
+    for _ in 0..4 {
+        ids.push(
+            core.add(AddRequest::new(server.url().as_str()))
+                .await
+                .unwrap(),
+        );
+    }
+    let places = |jobs: Vec<allmedia_core::JobView>| -> Vec<Option<usize>> {
+        jobs.iter().map(|j| j.details.queue_position).collect()
+    };
+    assert_eq!(job(&core, ids[0]).await.state, JobState::Probing);
+    assert_eq!(
+        places(core.list().await.unwrap()),
+        [None, Some(1), Some(2), Some(3)],
+        "the running job has no place; the one behind two others is third"
+    );
+    assert_eq!(job(&core, ids[3]).await.details.queue_position, Some(3));
+
+    // A job ahead leaves the queue: the ones behind it move up, and the UIs
+    // are told about each of them although their state did not change.
+    let mut events = core.subscribe();
+    core.pause(ids[1]).await.unwrap();
+    assert_eq!(
+        places(core.list().await.unwrap()),
+        [None, None, Some(1), Some(2)]
+    );
+    let mut told = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let CoreEvent::Changed(j) = event {
+            told.push((j.id, j.state, j.details.queue_position));
+        }
+    }
+    assert_eq!(
+        told,
+        [
+            (ids[1], JobState::Paused, None),
+            (ids[2], JobState::Queued, Some(1)),
+            (ids[3], JobState::Queued, Some(2)),
+        ]
+    );
+
+    // Back in the queue, it keeps its place in the list's order.
+    core.resume(ids[1]).await.unwrap();
+    assert_eq!(
+        places(core.list().await.unwrap()),
+        [None, Some(1), Some(2), Some(3)]
+    );
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_from_before_the_details_loads_and_its_jobs_run() {
+    let server = serve(ServerConfig::new(64 * KIB)).await;
+    let dir = temp_dir("old-database");
+    let mut cfg = config(&dir);
+    cfg.database = Some(dir.join("amd.sqlite3"));
+
+    // Jobs as the app wrote them before it kept anything about them, and
+    // one whose saved knowledge cannot be read at all.
+    let store = Store::open(&dir.join("amd.sqlite3")).unwrap();
+    let queued = JobRecord::new(server.url().as_str(), dir.join("downloads"));
+    let mut paused = JobRecord::new(server.url().as_str(), dir.join("downloads"));
+    paused.state = JobState::Paused;
+    let mut failed = JobRecord::new(server.url().as_str(), dir.join("downloads"));
+    failed.state = JobState::Failed {
+        reason: "server returned 500".into(),
+    };
+    let mut garbled = JobRecord::new(server.url().as_str(), dir.join("downloads"));
+    garbled.meta = Some("{not json".into());
+    for rec in [&queued, &paused, &failed, &garbled] {
+        assert!(rec.meta.is_none() || rec.id == garbled.id);
+        store.insert_job(rec.clone()).await.unwrap();
+    }
+    drop(store);
+
+    let core = Core::spawn(cfg).await.unwrap();
+    let jobs = core.list().await.unwrap();
+    assert_eq!(jobs.len(), 4);
+    let old = job(&core, failed.id).await;
+    assert_eq!(
+        old.details,
+        {
+            let mut d = JobDetails::default();
+            d.host = Some("127.0.0.1".into());
+            d
+        },
+        "a failure from before has words but no kind"
+    );
+    assert!(matches!(old.state, JobState::Failed { .. }));
+
+    core.resume_all().await.unwrap();
+    core.resume(failed.id).await.unwrap();
+    for id in [queued.id, paused.id, failed.id, garbled.id] {
+        let done = wait_for(&core, id, "completion", is(JobState::Completed)).await;
+        assert_eq!(std::fs::read(done.dest.unwrap()).unwrap(), *server.body);
+        assert!(done.details.completed_at.is_some());
+        assert_eq!(done.details.title, None, "a plain file has no title");
+    }
+    core.shutdown().await.unwrap();
+}

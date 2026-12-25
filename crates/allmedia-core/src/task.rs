@@ -4,7 +4,7 @@
 use std::{path::PathBuf, sync::Arc};
 
 use allmedia_engine::{
-    DownloadControl, DownloadRequest, Engine, Outcome, ProbeInfo, ResumeState, Source,
+    DownloadControl, DownloadRequest, Engine, EngineError, Outcome, ProbeInfo, ResumeState, Source,
     SourceRequest, UrlSource,
 };
 use allmedia_store::JobId;
@@ -14,10 +14,24 @@ use tokio::{
 };
 use tracing::error;
 
-use crate::{media::Media, naming::part_path};
+use crate::{
+    Failure,
+    media::{Download, Facts, Looked, Media, Plan},
+    naming::part_path,
+    source::{PageSource, RefreshFailure},
+};
 
 /// Messages from download tasks back to the actor.
 pub(crate) enum Internal {
+    /// The link was a page, and this is what it told: the title, the site,
+    /// the format chosen. Sent before anything else, so a job that fails
+    /// later (no format to download, a probe that is refused) still has its
+    /// title.
+    Learned {
+        id: JobId,
+        generation: u64,
+        facts: Facts,
+    },
     /// The probe finished; the actor decides where the file goes (it knows
     /// every other job's destination). `None` means "stop quietly".
     NeedDest {
@@ -36,8 +50,7 @@ pub(crate) enum Internal {
     Finished {
         id: JobId,
         generation: u64,
-        /// The error is already a message for the user.
-        result: Result<Outcome, String>,
+        result: Result<Outcome, Failure>,
     },
     /// The task panicked, so no `Finished` will come. Sent by the watcher
     /// that [`JobTask::spawn`] starts.
@@ -53,6 +66,8 @@ pub(crate) struct JobTask {
     pub(crate) itx: mpsc::UnboundedSender<Internal>,
     /// The link the user added.
     pub(crate) link: SourceRequest,
+    /// How the job chooses its format.
+    pub(crate) plan: Plan,
     pub(crate) connections: usize,
     pub(crate) resume: Option<ResumeState>,
 }
@@ -90,14 +105,39 @@ impl JobTask {
             });
         };
 
-        let (request, name) = match self.media.resolve(self.link.clone()).await {
-            Ok(r) => r,
+        let Looked { facts, download } = self.media.resolve(&self.link, &self.plan).await;
+        // An ordinary file has nothing to tell, and its link is all there
+        // is. What was found on a page can be found there again when the
+        // link stops working; the format is the one this run chose.
+        let again = facts.as_ref().map(|facts| Plan {
+            selector: self.plan.selector.clone(),
+            remembered: facts.format.clone(),
+        });
+        if let Some(facts) = facts {
+            let _ = self.itx.send(Internal::Learned {
+                id,
+                generation,
+                facts,
+            });
+        }
+        let Download { request, name } = match download {
+            Ok(download) => download,
             Err(e) => return finish(Err(e)),
         };
-        let source: Arc<dyn Source> = Arc::new(UrlSource(request));
+        let no_fresh_link = RefreshFailure::default();
+        let source: Arc<dyn Source> = match again {
+            None => Arc::new(UrlSource(request)),
+            Some(plan) => Arc::new(PageSource::new(
+                self.media.clone(),
+                self.link.clone(),
+                plan,
+                request,
+                no_fresh_link.clone(),
+            )),
+        };
         let probe = match self.engine.probe(&*source).await {
             Ok(p) => p,
-            Err(e) => return finish(Err(e.to_string())),
+            Err(e) => return finish(Err(e.into())),
         };
         let (tx, rx) = oneshot::channel();
         let asked = self.itx.send(Internal::NeedDest {
@@ -127,6 +167,17 @@ impl JobTask {
             generation,
             control: handle.control(),
         });
-        finish(handle.wait().await.map_err(|e| e.to_string()));
+        finish(handle.wait().await.map_err(|e| {
+            // The engine only says that the link expired; the source knows
+            // why there was no other.
+            let why = match e {
+                EngineError::LinkExpired => no_fresh_link
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take(),
+                _ => None,
+            };
+            why.unwrap_or_else(|| Failure::from(e))
+        }));
     }
 }

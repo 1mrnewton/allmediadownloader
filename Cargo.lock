@@ -82,6 +82,7 @@ dependencies = [
  "allmedia-net",
  "allmedia-store",
  "allmedia-testkit",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",

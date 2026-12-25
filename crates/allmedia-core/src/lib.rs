@@ -5,9 +5,30 @@
 //! ## Links to pages
 //!
 //! Every new job first goes through the extractors ([`CoreConfig::extractors`]).
-//! A link to a page with video or audio downloads the format picked by
-//! [`CoreConfig::format`], named after the media's title; a link to an
-//! ordinary file downloads as it is.
+//! A link to a page with video or audio downloads one format, named after
+//! the media's title; a link to an ordinary file downloads as it is.
+//!
+//! The format is picked by the job's own selector ([`AddRequest::format`])
+//! or by [`CoreConfig::format`]. The first pick stays with the job: a
+//! resume, a restart of the app and a refreshed link all take the same
+//! format again, and a job whose format the page no longer offers fails
+//! ([`FailureKind::FormatGone`]) instead of quietly taking another.
+//!
+//! Download links found on a page expire. When a server refuses one in the
+//! middle of a download, the page is looked at again and the download goes
+//! on with the fresh link, if it leads to the same file.
+//!
+//! ## What a job knows
+//!
+//! [`JobView::details`] carries what the core has learned about a job: the
+//! title, the site, a thumbnail, the chosen format, its place in the queue,
+//! and for a failed job the [`FailureKind`], which tells a UI what to offer
+//! (sign in, try later, nothing). It is saved with the job.
+//!
+//! [`CoreHandle::inspect`] looks at a link without downloading it: the
+//! media and its formats, with the one a download would take. The types it
+//! answers with are re-exported here, so an app needs no other crate to
+//! read them.
 //!
 //! ## Threading
 //!
@@ -25,8 +46,11 @@
 
 mod actor;
 mod error;
+mod failure;
 mod media;
+mod meta;
 mod naming;
+mod source;
 mod task;
 
 use std::{
@@ -35,10 +59,19 @@ use std::{
     time::Duration,
 };
 
-pub use allmedia_extract::Registry;
+pub use allmedia_extract::{
+    Registry, Url,
+    types::{
+        Author, FileInfo, Format, FormatKind, Headers, MediaInfo, Playlist, PlaylistEntry,
+        Protocol, Subtitle, Thumbnail,
+    },
+};
 use allmedia_net::NetConfig;
 pub use allmedia_store::{JobId, JobState};
 pub use error::CoreError;
+pub use failure::{Failure, FailureKind};
+pub use media::Inspection;
+pub use meta::FormatPick;
 use tokio::{
     runtime::Runtime,
     sync::{broadcast, mpsc, oneshot},
@@ -72,6 +105,12 @@ pub struct CoreConfig {
 /// The default format: the best single file with video and audio, else the
 /// best audio. Formats that need merging or a stream (HLS/DASH) wait for the
 /// media backend.
+///
+/// Two cases are decided by what the media is, not by this text. A media
+/// with no sound in any format (a GIF post) downloads its best video file.
+/// A media whose video exists but can't be had as one file with its sound
+/// fails ([`FailureKind::NeedsStreams`]) and is not replaced by its sound
+/// alone.
 pub const DEFAULT_FORMAT: &str = "b/ba";
 
 impl CoreConfig {
@@ -102,6 +141,11 @@ pub struct AddRequest {
     pub filename: Option<String>,
     /// Add it paused instead of queued.
     pub paused: bool,
+    /// Which format to download when the link is a page with media, in the
+    /// selector language of [`allmedia_extract::Selector`]. `None` uses
+    /// [`CoreConfig::format`]. The format chosen at the first look at the
+    /// page stays the job's format for good.
+    pub format: Option<String>,
 }
 
 impl AddRequest {
@@ -138,7 +182,29 @@ pub struct JobView {
 /// that builds a [`JobView`] (tests of a UI, mostly).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct JobDetails {}
+pub struct JobDetails {
+    /// The media's title, once an extractor has found it.
+    pub title: Option<String>,
+    /// Id of the extractor that handled the link, such as `tiktok` or
+    /// `generic`. `None` for a link straight to a file.
+    pub site: Option<String>,
+    /// Host of the job's link, without a leading `www.`.
+    pub host: Option<String>,
+    /// Link to the media's largest thumbnail.
+    pub thumbnail: Option<String>,
+    /// Length of the media in milliseconds.
+    pub duration_ms: Option<u64>,
+    /// The chosen format in a few words, such as `1080p mp4`.
+    pub format: Option<String>,
+    /// What kind of failure [`JobState::Failed`] is. Cleared when the job
+    /// is tried again.
+    pub failure: Option<FailureKind>,
+    /// The job's place among the queued jobs, 1 for the next to start.
+    /// `None` for a job that is not waiting in the queue.
+    pub queue_position: Option<usize>,
+    /// When the download completed, in Unix milliseconds.
+    pub completed_at: Option<i64>,
+}
 
 /// Live numbers for one running job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,7 +221,7 @@ pub struct JobProgress {
 #[derive(Debug, Clone, PartialEq)]
 pub enum CoreEvent {
     Added(JobView),
-    /// State, name, size or destination changed.
+    /// State, name, size, destination or details changed.
     Changed(JobView),
     Removed(JobId),
     /// Batched progress for every running job.
@@ -181,11 +247,12 @@ pub(crate) enum Command {
         reply: oneshot::Sender<Result<(), CoreError>>,
     },
     List(oneshot::Sender<Vec<JobView>>),
+    Inspect(String, oneshot::Sender<Result<Inspection, CoreError>>),
     Settings(oneshot::Sender<Settings>),
     SetSpeedLimit(u64, oneshot::Sender<Result<(), CoreError>>),
     SetMaxActive(usize, oneshot::Sender<Result<(), CoreError>>),
-    PauseAll(oneshot::Sender<()>),
-    ResumeAll(oneshot::Sender<()>),
+    PauseAll(oneshot::Sender<Result<(), CoreError>>),
+    ResumeAll(oneshot::Sender<Result<(), CoreError>>),
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -259,6 +326,10 @@ impl CoreHandle {
     }
 
     /// Adds a download. It starts when a queue slot is free.
+    ///
+    /// Fails with [`CoreError::InvalidUrl`] for a link that isn't `http` or
+    /// `https`, and with [`CoreError::InvalidFormat`] for a selector in
+    /// [`AddRequest::format`] that doesn't parse.
     pub async fn add(&self, request: AddRequest) -> Result<JobId, CoreError> {
         self.ask(|r| Command::Add(request, r)).await?
     }
@@ -288,6 +359,19 @@ impl CoreHandle {
         self.ask(Command::List).await
     }
 
+    /// What is behind a link, without adding a download: the media on a
+    /// page with its formats and the one a download would take, a file a
+    /// site shares, a list of items, or an ordinary file as its server
+    /// describes it.
+    ///
+    /// Nothing is added to the list and no event is sent. A link that
+    /// can't be looked at fails with [`CoreError::Failed`], which carries
+    /// the same kind and words a download of it would fail with.
+    pub async fn inspect(&self, url: &str) -> Result<Inspection, CoreError> {
+        let url = url.to_owned();
+        self.ask(|r| Command::Inspect(url, r)).await?
+    }
+
     pub async fn settings(&self) -> Result<Settings, CoreError> {
         self.ask(Command::Settings).await
     }
@@ -302,12 +386,19 @@ impl CoreHandle {
         self.ask(|r| Command::SetMaxActive(n, r)).await?
     }
 
+    /// Pauses every download that is waiting or under way.
+    ///
+    /// If some of them refuse, the others are paused all the same and the
+    /// call fails with [`CoreError::SomeRefused`], which says how many.
     pub async fn pause_all(&self) -> Result<(), CoreError> {
-        self.ask(Command::PauseAll).await
+        self.ask(Command::PauseAll).await?
     }
 
+    /// Puts every paused download back in the queue. Like
+    /// [`CoreHandle::pause_all`], it fails with [`CoreError::SomeRefused`]
+    /// when some of them could not be resumed.
     pub async fn resume_all(&self) -> Result<(), CoreError> {
-        self.ask(Command::ResumeAll).await
+        self.ask(Command::ResumeAll).await?
     }
 
     /// Pauses running downloads, saves their progress and stops the core.
