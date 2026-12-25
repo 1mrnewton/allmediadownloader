@@ -360,6 +360,7 @@
 
 mod begun;
 mod choker;
+mod doubt;
 mod order;
 mod pieces;
 mod random;

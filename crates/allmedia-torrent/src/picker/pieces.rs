@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use super::PeerKey;
 use super::begun::{Begun, MOST_ASKED};
+use super::doubt::{Doubt, Sharing};
 use super::order::{Fit, Key, Order, Stage, Walk};
 use super::random::shuffled;
 use super::rate::Rate;
@@ -31,20 +32,6 @@ const SUGGESTED_LIMIT: usize = 16;
 /// How many pieces are remembered that a peer lets us have while it chokes
 /// us.
 const ALLOWED_LIMIT: usize = 128;
-
-/// So many times a piece that is to come from one peer is started over by
-/// another because the first could not go on. After that any number of peers
-/// may share it.
-const PASSED_LIMIT: u8 = 3;
-
-/// A slow peer keeps a piece for so long at least, and also if it needs no
-/// longer for the rest.
-const PATIENCE: Duration = Duration::from_secs(10);
-
-/// After a piece was started over so many times because somebody was slow,
-/// [`PATIENCE`] doubles with each further time. So a peer that goes on sending
-/// gets the piece done, however many others come.
-const OVERTAKEN_LIMIT: u8 = 2;
 
 /// If nothing has come for so long of a piece that several peers share, they
 /// count as slow, however much of it is here.
@@ -149,6 +136,8 @@ struct Peer {
     /// So many whole pieces it has to send by itself before it may share one
     /// again.
     probation: u32,
+    /// The open piece it was last asked for a part of while on probation.
+    shared: Option<u32>,
     banned: bool,
 }
 
@@ -171,6 +160,7 @@ impl Peer {
             queue_limit: None,
             failures: 0,
             probation: 0,
+            shared: None,
             banned: false,
         }
     }
@@ -209,6 +199,14 @@ impl Peer {
         }
     }
 
+    /// What it may be asked for together with others, going by the pieces in
+    /// `begun`.
+    fn sharing(&self, begun: &BTreeMap<u32, Begun>) -> Sharing {
+        // One that is done or was given up does not count any more.
+        let shared = self.shared.filter(|index| begun.contains_key(index));
+        Sharing::new(self.probation, self.failures, shared)
+    }
+
     /// How long it would need for so many bytes.
     fn time_for(&self, bytes: u32) -> Duration {
         let speed = match self.best_speed {
@@ -221,38 +219,6 @@ impl Peer {
     /// True if the peer can be asked for the piece.
     fn can_send(&self, index: u32, now: Duration) -> bool {
         self.pieces.get(index) && self.may_ask(index, now) && self.is_usable(now)
-    }
-}
-
-/// What is special about fetching a piece after it went wrong.
-#[derive(Debug, Clone, Copy, Default)]
-struct Doubt {
-    /// So many times it failed with blocks from several peers, none of which
-    /// is known to be bad.
-    failed: u32,
-    /// How often the one peer could not go on with it since it last failed.
-    passed: u8,
-    /// How often it was started over because somebody was slow. Not forgotten
-    /// when it fails.
-    overtaken: u8,
-    /// One of those times it went to a peer of unknown speed.
-    guessed: bool,
-}
-
-impl Doubt {
-    /// True if the piece is to come from one peer.
-    fn is_from_one(&self) -> bool {
-        self.failed > 0 && !self.is_open_to_all()
-    }
-
-    /// How long a slow peer has the piece before another may start it over.
-    fn patience(&self) -> Duration {
-        let doubled = self.overtaken.saturating_sub(OVERTAKEN_LIMIT);
-        PATIENCE.saturating_mul(1 << doubled.min(20))
-    }
-
-    fn is_open_to_all(&self) -> bool {
-        self.passed >= PASSED_LIMIT
     }
 }
 
@@ -485,6 +451,9 @@ impl Picker {
             let peers = &self.peers;
             self.suspicions
                 .retain(|suspicion| suspicion.senders.iter().any(|p| peers.contains_key(p)));
+            for doubt in self.doubts.values_mut() {
+                doubt.forget(peer);
+            }
         }
     }
 
@@ -673,20 +642,26 @@ impl Picker {
         Some(suggestion.unwrap_or(best.index))
     }
 
-    /// The last resort before the endgame: a piece that is reserved for
-    /// somebody who cannot go on with it, or who is slow. It is started over
-    /// for `peer`.
+    /// The last resort before the endgame: a piece that somebody has who
+    /// cannot go on with it, or who is slow. It is started over for `peer`.
     fn take_over(&mut self, peer: PeerKey, now: Duration) -> Option<u32> {
         let known = self.peers.get(&peer)?;
+        let sharing = known.sharing(&self.begun);
         let mut looked = 0;
         let mut look = |index: &u32| {
             looked += 1;
             known.pieces.get(*index) && known.may_ask(*index, now)
         };
+        // Nobody is asked for any of it. Once it has gone from hand to hand,
+        // it is left alone for a while: whoever has it may come back, and
+        // would never get it done if it were started over each time.
         let is_idle = |index: &u32| {
-            self.begun
-                .get(index)
-                .is_some_and(|begun| begun.has_free() && !begun.is_waiting())
+            self.begun.get(index).is_some_and(|begun| {
+                let doubt = self.doubts.get(index).filter(|doubt| doubt.is_open());
+                begun.has_free()
+                    && !begun.is_waiting()
+                    && doubt.is_none_or(|doubt| begun.quiet(now) >= doubt.wait(peer))
+            })
         };
 
         // From a peer that chokes us, or did not send what it was asked for.
@@ -706,37 +681,42 @@ impl Picker {
             .find(|index| look(index) && is_idle(index) && is_stuck(index));
         let mut start_over = true;
 
-        // A peer on probation may not add to what others have begun, but it
-        // may do the whole piece if none of the others can.
+        // A peer on probation may not add to what others have begun, unless
+        // that is open, but it may do the whole piece if none of the others
+        // can.
         if found.is_none() && known.probation > 0 {
+            let may_add = |index: &u32| sharing.allows(*index, self.doubts.get(index));
             let others_can = |index: u32| {
-                self.peers
-                    .values()
-                    .any(|other| other.probation == 0 && other.can_send(index, now))
+                self.peers.values().any(|other| {
+                    other.can_send(index, now)
+                        && other
+                            .sharing(&self.begun)
+                            .allows(index, self.doubts.get(&index))
+                })
             };
-            let is_open = |index: &u32| self.doubts.get(index).is_some_and(Doubt::is_open_to_all);
             found = self
                 .order
                 .in_stage(Stage::Begun)
                 .map(|key| key.index)
                 .find(|index| {
-                    look(index) && (is_open(index) || is_idle(index) && !others_can(*index))
+                    look(index) && (may_add(index) || is_idle(index) && !others_can(*index))
                 });
-            start_over = found.is_some_and(|index| !is_open(&index));
+            start_over = found.is_some_and(|index| !may_add(&index));
         }
 
         // From a peer that is slow, if this one needs half the time for all of
         // it that the other needs for the rest. Peers that are about equal
-        // would only take it from each other. To somebody on probation, all
+        // would only take it from each other. To somebody on probation, most
         // pieces that others have begun are out of reach, so any of them may
         // be slow.
         if found.is_none() {
             let shared = (known.probation > 0)
                 .then(|| [Stage::Begun, Stage::Asked].map(|stage| self.order.in_stage(stage)));
             let shared = shared.into_iter().flatten().flatten().map(|key| key.index);
-            let is_open = |index: &u32| self.doubts.get(index).is_some_and(Doubt::is_open_to_all);
+            let shared = shared.filter(|index| !sharing.allows(*index, self.doubts.get(index)));
+            let unknown = Doubt::default();
             let is_slow = |index: &u32| {
-                let doubt = self.doubts.get(index).copied().unwrap_or_default();
+                let doubt = self.doubts.get(index).unwrap_or(&unknown);
                 if doubt.guessed && known.best_speed == 0 {
                     // One try for each piece, or peers that never send could
                     // take turns.
@@ -747,7 +727,7 @@ impl Picker {
                 self.begun.get(index).is_some_and(|begun| {
                     let is_stalled = begun.owner.is_none() && begun.quiet(now) >= STALLED;
                     begun.owner != Some(peer)
-                        && begun.age(now) >= patience
+                        && begun.age(now) >= doubt.wait(peer)
                         && (is_stalled
                             || begun.time_left(now) >= patience.max(needed.saturating_mul(2)))
                 })
@@ -757,14 +737,12 @@ impl Picker {
                 .iter()
                 .copied()
                 .chain(shared)
-                .filter(|index| self.table.is_wanted(*index) && !is_open(index))
+                .filter(|index| self.table.is_wanted(*index))
                 .find(|index| look(index) && is_slow(index) && !known.is_asked(*index));
             if let Some(index) = found {
                 self.looked += looked;
                 let guessed = known.best_speed == 0;
-                let doubt = self.doubts.entry(index).or_default();
-                doubt.overtaken = doubt.overtaken.saturating_add(1);
-                doubt.guessed |= guessed;
+                self.doubts.entry(index).or_default().guessed |= guessed;
                 self.take_from_slow(index, now);
                 return found;
             }
@@ -773,14 +751,13 @@ impl Picker {
         if let Some(index) = found
             && start_over
         {
-            self.pass_on(index);
+            self.take_from_stuck(index);
         }
         found
     }
 
     /// In the endgame, the best piece of which a block can be asked from
-    /// this peer as well. One on probation may share only those that are open
-    /// to everyone.
+    /// this peer as well. One on probation may share only what is open.
     fn choose_again(&mut self, peer: PeerKey, now: Duration) -> Option<u32> {
         if !self.is_endgame() {
             return None;
@@ -790,13 +767,11 @@ impl Picker {
         if !known.is_usable(now) {
             return None;
         }
-        let on_probation = known.probation > 0;
+        let sharing = known.sharing(begun);
         let most = known.most_asked();
         let doubts = &self.doubts;
-        let may_share =
-            |index| !on_probation || doubts.get(&index).is_some_and(Doubt::is_open_to_all);
         let can_ask = |index: u32| {
-            may_share(index)
+            sharing.allows(index, doubts.get(&index))
                 && begun
                     .get(&index)
                     .is_some_and(|begun| begun.can_ask_again(peer, most))
@@ -843,16 +818,19 @@ impl Picker {
         let Some(known) = self.peers.get_mut(&peer) else {
             return;
         };
+        let sharing = known.sharing(&self.begun);
         let begun = self.begun.entry(index).or_insert_with(|| {
-            let doubt = self.doubts.get(&index).copied().unwrap_or_default();
             let mut begun = Begun::new(index, size, now);
-            if doubt.is_from_one() || (known.probation > 0 && !doubt.is_open_to_all()) {
+            if !sharing.allows(index, self.doubts.get(&index)) {
                 begun.owner = Some(peer);
                 known.own.push(index);
                 self.owned.insert(index);
             }
             begun
         });
+        if known.probation > 0 && begun.owner.is_none() {
+            known.shared = Some(index);
+        }
         while blocks.len() < how_many
             && let Some(block) = begun.ask_free(peer)
         {
@@ -869,6 +847,9 @@ impl Picker {
         let (Some(known), Some(begun)) = (known, self.begun.get_mut(&index)) else {
             return;
         };
+        if known.probation > 0 {
+            known.shared = Some(index);
+        }
         let most = known.most_asked();
         while blocks.len() < how_many
             && let Some(block) = begun.ask_again(peer, most)
@@ -1042,9 +1023,7 @@ impl Picker {
                     peer.walk.restart(true);
                 }
             }
-            let doubt = self.doubts.entry(index).or_default();
-            doubt.failed += 1;
-            doubt.passed = 0;
+            self.doubts.entry(index).or_default().failed += 1;
             failed.suspects = senders.iter().copied().collect();
             self.suspicions.push(Suspicion { index, senders });
         }
@@ -1327,12 +1306,24 @@ impl Picker {
         }
     }
 
-    /// Drops what there is of a begun piece that was to come from one peer,
-    /// or now is to, because nobody can go on with it.
+    /// Drops what there is of a begun piece because the peer it was to come
+    /// from is gone.
     fn pass_on(&mut self, index: u32) {
         self.forget(index);
+        self.doubts.entry(index).or_default().pass();
+        self.restage(index);
+    }
+
+    /// Drops what there is of a begun piece because nobody who may go on with
+    /// it can.
+    fn take_from_stuck(&mut self, index: u32) {
+        let owner = self.forget(index).and_then(|begun| begun.owner);
         let doubt = self.doubts.entry(index).or_default();
-        doubt.passed = doubt.passed.saturating_add(1);
+        if doubt.is_open() {
+            doubt.take(owner);
+        } else {
+            doubt.pass();
+        }
         self.restage(index);
     }
 
@@ -1340,6 +1331,7 @@ impl Picker {
     /// and closes the requests for it.
     fn take_from_slow(&mut self, index: u32, now: Duration) {
         if let Some(begun) = self.forget(index) {
+            self.doubts.entry(index).or_default().take(begun.owner);
             for (peer, block) in begun.waiting() {
                 if let Some(known) = self.peers.get_mut(&peer) {
                     known.requests.remove(&block);
