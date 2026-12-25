@@ -307,6 +307,9 @@ pub(crate) const TEXT_MD_STRONG: TextToken = t(13., 20., FontWeight::MEDIUM);
 pub(crate) const TEXT_MD_HEAVY: TextToken = t(13., 20., FontWeight::SEMIBOLD);
 pub(crate) const TEXT_LG: TextToken = t(15., 22., FontWeight::SEMIBOLD);
 pub(crate) const TEXT_XL: TextToken = t(22., 28., FontWeight::SEMIBOLD);
+/// How much wider than its box a text may be before it is cut (§3.5): layout
+/// rounds sizes, and no text is cut for that.
+pub(crate) const TEXT_FIT_SLACK: f32 = 1.001;
 
 /// The only way text is sized: `.text(TEXT_MD)` sets size, line height and weight.
 pub(crate) trait TextExt: Styled + Sized {

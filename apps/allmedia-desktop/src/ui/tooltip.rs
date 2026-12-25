@@ -20,8 +20,8 @@ use gpui::{
 
 use super::surface::floating;
 use crate::theme::{
-    FONT_UI, FeaturesExt, R_MD, SP_4, SP_8, SP_16, TEXT_SM, TOOLTIP_MAX_LINES, TOOLTIP_MAX_W,
-    TextExt, Theme, features_ui,
+    FONT_UI, FeaturesExt, R_MD, SP_4, SP_8, SP_16, TEXT_FIT_SLACK, TEXT_SM, TOOLTIP_MAX_LINES,
+    TOOLTIP_MAX_W, TextExt, Theme, features_ui,
 };
 
 /// Gives any element with an id a tooltip.
@@ -88,9 +88,6 @@ pub(crate) fn cut_text(
     with_tooltip(line, move || cut.get().then(|| text.clone()))
 }
 
-/// See [`fitted`].
-const WIDTH_SLACK: f32 = 1.001;
-
 /// Text of at most `lines` lines, ended by "…" where it does not fit. `cut`
 /// is set to whether that was needed.
 ///
@@ -110,7 +107,7 @@ fn fitted(text: SharedString, lines: usize, cut: Rc<Cell<bool>>) -> Div {
             // of `whole`: gpui keeps shaped lines by their width and forgets
             // that they were clamped, so at the same width the line count
             // would never be over `lines`.
-            let width = bounds.size.width.ceil() * WIDTH_SLACK;
+            let width = bounds.size.width.ceil() * TEXT_FIT_SLACK;
             let fits = |text| line_count(&shape(text, width, window)) <= lines;
             let shown = fit(&text, fits);
             cut.set(shown != text);
