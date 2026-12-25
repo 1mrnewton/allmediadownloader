@@ -13,6 +13,11 @@ categories = ["network-programming", "web-programming::http-client"]
 
 [dependencies]
 bytes.workspace = true
+# `http` and `hyper` are in the tree already, below reqwest. They are named here
+# for their error types: reqwest wraps them without saying which one it holds,
+# and the alternative is to compare the words of a message.
+http = "1"
+hyper = { version = "1", default-features = false, features = ["client", "http1"] }
 reqwest.workspace = true
 rustls.workspace = true
 tokio.workspace = true

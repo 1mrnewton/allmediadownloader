@@ -1,6 +1,9 @@
 use std::{error::Error, fmt, io};
 
-use reqwest::StatusCode;
+use reqwest::{
+    StatusCode,
+    header::{InvalidHeaderName, InvalidHeaderValue},
+};
 use url::Url;
 
 /// Errors from the HTTP layer. Written by hand instead of with `thiserror` to
@@ -135,13 +138,14 @@ fn cause(e: &reqwest::Error) -> Option<String> {
         return Some(format!("the secure connection (TLS) failed: {tls}"));
     }
     if e.is_builder() {
-        // The header types of the `http` crate are wrapped out of reach, so
-        // their wording is all there is to go by.
-        return chain(e).find_map(|e| match e.to_string().as_str() {
-            "invalid HTTP header name" => Some("invalid header name in the request".into()),
-            "failed to parse header value" => Some("invalid header value in the request".into()),
-            _ => None,
-        });
+        let header = chain(e).find_map(|e| e.downcast_ref::<http::Error>())?;
+        return if header.is::<InvalidHeaderName>() {
+            Some("invalid header name in the request".into())
+        } else if header.is::<InvalidHeaderValue>() {
+            Some("invalid header value in the request".into())
+        } else {
+            None
+        };
     }
 
     // The innermost one: the layers above wrap it as `ErrorKind::Other`.
@@ -170,9 +174,12 @@ fn cause(e: &reqwest::Error) -> Option<String> {
         )
     );
     // A connection closed before the first byte of a reply has no `io::Error`
-    // behind it, only hyper's own error, whose type is not at hand here.
-    let no_reply =
-        || chain(e).any(|e| e.to_string() == "connection closed before message completed");
+    // behind it, only hyper's own error.
+    let no_reply = || {
+        chain(e)
+            .filter_map(|e| e.downcast_ref::<hyper::Error>())
+            .any(hyper::Error::is_incomplete_message)
+    };
     (cut || no_reply()).then(|| "the connection closed before the reply was complete".into())
 }
 

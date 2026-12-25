@@ -162,6 +162,8 @@ name = "allmedia-net"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "http",
+ "hyper",
  "reqwest",
  "rustls",
  "tokio",
