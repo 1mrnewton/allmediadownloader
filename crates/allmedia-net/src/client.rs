@@ -5,7 +5,9 @@ use reqwest::{Method, Request, RequestBuilder, Response, StatusCode, header::Hea
 use tracing::{debug, warn};
 use url::Url;
 
-use crate::{HostLimiter, HostPermit, NetConfig, NetError, RetryPolicy, retry::retry_after};
+use crate::{
+    HostLimiter, HostPermit, NetConfig, NetError, RetryPolicy, error::ShortUrl, retry::retry_after,
+};
 
 tokio::task_local! {
     /// Set when the request being sent in this task follows a redirect.
@@ -141,14 +143,16 @@ impl Net {
                             _permit: permit,
                         });
                     }
-                    debug!(%url, %status, attempt, "retryable status");
+                    debug!(url = %ShortUrl(&url), %status, attempt, "retryable status");
                     Some(response.headers().clone())
                 }
                 Err(err) => {
                     if next.is_none() || !RetryPolicy::repeats_after_error(&method, &err) {
                         return Err(err.into());
                     }
-                    warn!(%url, error = %err, attempt, "retryable transport error");
+                    // As `NetError`, the message leaves out the link's query.
+                    let err = NetError::from(err);
+                    warn!(url = %ShortUrl(&url), error = %err, attempt, "retryable transport error");
                     None
                 }
             };
