@@ -50,7 +50,6 @@ impl DetailsPane {
         // of files.
         div()
             .size_full()
-            .key_context("Files")
             .track_focus(&self.files_focus)
             .on_key_down(cx.listener(Self::file_key))
             .child(table)
