@@ -1916,6 +1916,73 @@ fn files_that_are_not_what_was_said() {
     }
 }
 
+/// Breaks the header of a frame of AAC in the second half of a file: after
+/// the sync word nothing in it makes sense.
+fn break_a_header(file: &Path) {
+    let mut bytes = fs::read(file).expect("read");
+    let half = bytes.len() / 2;
+    let at = (half..bytes.len() - 7)
+        .find(|at| bytes[*at..].starts_with(&[0xff, 0xf1, 0x4c]))
+        .expect("a frame at 48 kHz");
+    bytes[at + 2] = 0xff;
+    fs::write(file, bytes).expect("write");
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn damage_that_stops_ffmpeg_is_the_inputs() {
+    let folder = scratch("damaged");
+    let video = mux(&folder, "h264", "v.mp4", "");
+    let raw = mux(&folder, "aac", "a.aac", "");
+    let ts = mux(&folder, "h264+aac", "clip.ts", "");
+    let damaged = "it is damaged".to_owned();
+    for (file, streams) in [
+        (&raw, vec![stream(AudioCodec::Aac, Container::Aac)]),
+        (
+            &ts,
+            vec![
+                stream(VideoCodec::H264, Container::Ts),
+                stream(AudioCodec::Aac, Container::Ts),
+            ],
+        ),
+    ] {
+        let remux = || MediaOp::Remux {
+            input: Input::new(file, streams.clone()),
+            out: Output::new(folder.join("out.mkv"), Container::Mkv),
+        };
+        fs::remove_file(run(remux()).expect("it is sound").path).expect("removed");
+        break_a_header(file);
+        assert_eq!(refused(remux()), (file.clone(), damaged.clone()));
+    }
+    // One of two.
+    let merge = MediaOp::Merge {
+        video: Input::new(&video, vec![h264()]),
+        audio: vec![Input::new(
+            &raw,
+            vec![stream(AudioCodec::Aac, Container::Aac)],
+        )],
+        subtitles: vec![],
+        out: Output::new(folder.join("out.mp4"), Container::Mp4),
+    };
+    assert_eq!(refused(merge), (raw.clone(), damaged));
+    // One of the pieces of a stream, and nobody can say which.
+    let whole = fs::read(mux(&folder, "aac", "b.aac", "")).expect("read");
+    let first = folder.join("first.aac");
+    fs::write(&first, whole).expect("write");
+    let error = run(MediaOp::JoinSegments {
+        init: None,
+        segments: vec![first, raw],
+        streams: vec![stream(AudioCodec::Aac, Container::Aac)],
+        out: Output::new(folder.join("out.m4a"), Container::M4a),
+    })
+    .expect_err("it is damaged");
+    let text = error.to_string();
+    assert!(
+        text.starts_with("ffmpeg failed: Error parsing ADTS frame header!"),
+        "{text}"
+    );
+}
+
 #[test]
 #[ignore = "needs ffmpeg"]
 fn raw_audio_of_every_rate_and_what_is_none() {
