@@ -1,4 +1,4 @@
-use std::{cell::RefCell, time::Duration};
+use std::{cell::RefCell, fmt, time::Duration};
 
 use bytes::Bytes;
 use reqwest::{Method, Request, RequestBuilder, Response, StatusCode, header::HeaderMap, redirect};
@@ -201,10 +201,21 @@ fn body_error(e: reqwest::Error, url: &Url) -> NetError {
 
 /// A server's reply: always 2xx from [`Net::send`], any status from
 /// [`Net::send_any`]. Holds its host slot until dropped.
-#[derive(Debug)]
+///
+/// `Debug` names the link as [`shown`](crate::shown) does and leaves out the
+/// headers, which can set cookies.
 pub struct NetResponse {
     response: Response,
     _permit: HostPermit,
+}
+
+impl fmt::Debug for NetResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NetResponse")
+            .field("status", &self.status())
+            .field("url", &ShortUrl(self.url()))
+            .finish_non_exhaustive()
+    }
 }
 
 impl NetResponse {
