@@ -4,8 +4,8 @@ use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url,
     types::{Author, Format, FormatKind, MediaInfo, Protocol, Thumbnail},
     util::{
-        ext_from_mime, link, new_format, new_media, number, query_value, rfc3339, small_number,
-        text,
+        ext_from_mime, link, new_format, new_media, number, percent_decode, query_value, rfc3339,
+        small_number, text,
     },
 };
 use serde_json::Value;
@@ -40,7 +40,13 @@ fn classify(url: &Url) -> Option<Link> {
         return None;
     }
     let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
-    let parts: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
+    // The `@` of a channel's name may come escaped (`/%40name`).
+    let parts: Vec<String> = url
+        .path_segments()?
+        .filter(|s| !s.is_empty())
+        .map(percent_decode)
+        .collect();
+    let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
     if matches!(host.as_str(), "youtu.be" | "www.youtu.be") {
         return match parts.as_slice() {
             [id] => video(id),
@@ -59,6 +65,8 @@ fn classify(url: &Url) -> Option<Link> {
         ["embed", "videoseries" | "live_stream"] => Some(Link::List),
         ["shorts" | "embed" | "live" | "v" | "e", id] => video(id),
         ["playlist" | "results"] => Some(Link::List),
+        // The music site has a search page of its own.
+        ["search"] if host == "music.youtube.com" => Some(Link::List),
         [
             "channel" | "c" | "user" | "feed" | "hashtag" | "browse",
             _,
@@ -638,6 +646,14 @@ mod tests {
             "https://www.youtube.com/hashtag/zoo",
             "https://music.youtube.com/playlist?list=PL0123456789",
             "https://music.youtube.com/browse/MPREb_0123456789",
+            "https://music.youtube.com/search?q=zoo",
+            "https://music.youtube.com/search?q=zoo+sounds&params=abc",
+            "https://music.youtube.com/@jawed",
+            "https://www.youtube.com/%40jawed",
+            "https://www.youtube.com/%40jawed/videos",
+            "https://m.youtube.com/%40jawed?si=abc",
+            // A name in another script.
+            "https://www.youtube.com/%40%E3%81%82%E3%81%84",
         ] {
             assert_eq!(classify(&url(link)), Some(Link::List), "{link}");
         }
@@ -656,6 +672,12 @@ mod tests {
             "https://www.youtube.com/shorts/",
             "https://www.youtube.com/feed",
             "https://www.youtube.com/@",
+            "https://www.youtube.com/%40",
+            // Escaped twice, it names nobody.
+            "https://www.youtube.com/%2540jawed",
+            // Only the music site has this page.
+            "https://www.youtube.com/search?q=zoo",
+            "https://music.youtube.com/search/zoo",
             "https://www.youtube.com/clip/UgkxjNQXAC9IVRw",
             "https://notyoutube.com/watch?v=jNQXAC9IVRw",
             "https://youtube.com.example.org/watch?v=jNQXAC9IVRw",

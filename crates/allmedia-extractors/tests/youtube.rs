@@ -98,6 +98,8 @@ fn every_link_form_is_this_extractors() {
         "https://www.youtube.com/user/jawed",
         "https://www.youtube.com/results?search_query=zoo",
         "https://www.youtube.com/feed/trending",
+        "https://www.youtube.com/%40jawed",
+        "https://music.youtube.com/search?q=zoo",
     ] {
         assert_eq!(site(link), Some("youtube"), "{link}");
     }
@@ -126,6 +128,8 @@ async fn lists_are_answered_without_a_request() {
         "https://www.youtube.com/@jawed/videos",
         "https://www.youtube.com/results?search_query=zoo",
         "https://www.youtube.com/feed/subscriptions",
+        "https://www.youtube.com/%40jawed/videos",
+        "https://music.youtube.com/search?q=zoo",
     ] {
         let err = extract(&cx, link).await.expect_err("list");
         assert!(
