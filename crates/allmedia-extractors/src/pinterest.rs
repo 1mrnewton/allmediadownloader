@@ -2,8 +2,8 @@
 
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url,
-    types::{Author, FileInfo},
-    util::{ext_from_url, link, text, title_from_text},
+    types::{Author, FileInfo, Format, MediaInfo, Protocol, Thumbnail},
+    util::{ext_from_url, link, new_format, new_media, text, title_from_text},
 };
 use serde_json::{Value, json};
 
@@ -142,6 +142,13 @@ fn refusal(status: u16) -> Option<ExtractError> {
     })
 }
 
+#[derive(Debug)]
+struct Video {
+    formats: Vec<Format>,
+    duration_ms: Option<u64>,
+    thumbnail: Option<Url>,
+}
+
 /// Reads the pin from the reply to a pin request. No I/O.
 fn from_reply(reply: &Value, id: &str) -> Result<Extraction, ExtractError> {
     let response = &reply["resource_response"];
@@ -158,6 +165,10 @@ fn from_reply(reply: &Value, id: &str) -> Result<Extraction, ExtractError> {
     let page = Url::parse(&format!("https://www.pinterest.com/pin/{id}/"))
         .map_err(|e| ExtractError::parse(ID, format!("pin id: {e}")))?;
     let title = title(pin).unwrap_or_else(|| format!("Pinterest pin {id}"));
+    if let Some(video) = video(&pin["videos"]["video_list"]) {
+        let media = media(pin, id.to_owned(), title, page, video);
+        return Ok(Extraction::Media(Box::new(media)));
+    }
     if let Some(url) = largest_picture(&pin["images"]) {
         let ext = ext_from_url(&url).unwrap_or_else(|| "jpg".into());
         let name = format!("{title}.{ext}");
@@ -166,6 +177,65 @@ fn from_reply(reply: &Value, id: &str) -> Result<Extraction, ExtractError> {
         ))));
     }
     Err(ExtractError::NoMedia(page))
+}
+
+fn video(list: &Value) -> Option<Video> {
+    let mut variants: Vec<(&String, &Value, Url)> = list
+        .as_object()?
+        .iter()
+        .filter_map(|(key, v)| Some((key, v, link(&v["url"])?)))
+        .collect();
+    // Worst to best. Streams come before files, which download today. The
+    // numbered V_EXP encodings get better with the number, and state the size
+    // of the upload whatever their own, so on a tie the full one goes last.
+    variants.sort_by_key(|(key, v, url)| {
+        (
+            !is_stream(key, url),
+            v["height"].as_u64(),
+            !key.starts_with("V_EXP"),
+            key.as_str(),
+        )
+    });
+
+    let mut formats: Vec<Format> = Vec::new();
+    for (key, v, url) in &variants {
+        // Two names for one file: keep the later, better one.
+        formats.retain(|f| f.url != *url);
+        let id = key.to_ascii_lowercase();
+        formats.push(if is_stream(key, url) {
+            // The stream's own ladder has the sizes; the ones stated here are
+            // those of the upload.
+            Format {
+                ext: "mp4".into(),
+                protocol: if ext_from_url(url).as_deref() == Some("mpd") {
+                    Protocol::Dash
+                } else {
+                    Protocol::Hls
+                },
+                ..new_format(id, url.clone(), "mp4")
+            }
+        } else {
+            let ext = ext_from_url(url).unwrap_or_else(|| "mp4".into());
+            Format {
+                width: size(&v["width"]),
+                height: size(&v["height"]),
+                ..new_format(id, url.clone(), &ext)
+            }
+        });
+    }
+    (!formats.is_empty()).then(|| Video {
+        formats,
+        duration_ms: variants
+            .iter()
+            .find_map(|(_, v, _)| v["duration"].as_f64())
+            .filter(|d| *d > 0.0)
+            .map(|d| d.round() as u64),
+        thumbnail: variants.iter().find_map(|(_, v, _)| link(&v["thumbnail"])),
+    })
+}
+
+fn is_stream(key: &str, url: &Url) -> bool {
+    key.contains("HLS") || matches!(ext_from_url(url).as_deref(), Some("m3u8" | "mpd"))
 }
 
 /// The biggest of a set of copies of one picture.
@@ -201,9 +271,33 @@ fn uploader(pin: &Value) -> Option<Author> {
     })
 }
 
+fn media(pin: &Value, id: String, title: String, page: Url, video: Video) -> MediaInfo {
+    let mut info = new_media(ID, id, title, page, video.formats);
+    info.description = text(&pin["description"]);
+    info.duration_ms = video.duration_ms;
+    info.uploader = uploader(pin);
+    info.thumbnails = video
+        .thumbnail
+        .map(|url| Thumbnail {
+            url,
+            width: None,
+            height: None,
+        })
+        .into_iter()
+        .collect();
+    info
+}
+
+fn size(v: &Value) -> Option<u32> {
+    v.as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|n| *n > 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use allmedia_extract::types::FormatKind;
 
     fn url(s: &str) -> Url {
         Url::parse(s).expect("url")
@@ -269,12 +363,49 @@ mod tests {
         }
     }
 
+    const VIDEO: &str = include_str!("../tests/fixtures/pinterest-video.json");
     const PICTURE: &str = include_str!("../tests/fixtures/pinterest-picture.json");
     const GONE: &str = include_str!("../tests/fixtures/pinterest-not-found.json");
     const PIN: &str = "1000000000000001";
 
     fn reply(s: &str) -> Value {
         serde_json::from_str(s).expect("json")
+    }
+
+    fn ids(info: &MediaInfo) -> Vec<&str> {
+        info.formats.iter().map(|f| f.id.as_str()).collect()
+    }
+
+    #[test]
+    fn reads_a_video_pin() {
+        let Ok(Extraction::Media(info)) = from_reply(&reply(VIDEO), PIN) else {
+            panic!("expected media");
+        };
+        assert_eq!(info.id, PIN);
+        assert_eq!(info.title, "Paper boat");
+        assert_eq!(
+            info.webpage_url.as_str(),
+            "https://www.pinterest.com/pin/1000000000000001/"
+        );
+        assert_eq!(
+            info.description.as_deref(),
+            Some("How to fold a paper boat.")
+        );
+        assert_eq!(info.duration_ms, Some(57_700));
+        let uploader = info.uploader.as_ref().expect("uploader");
+        assert_eq!(uploader.name, "Sample Pinner");
+        assert_eq!(uploader.id.as_deref(), Some("samplepinner"));
+        assert_eq!(info.thumbnails.len(), 1);
+
+        // Both HLS variants are the same stream, so it is listed once.
+        assert_eq!(ids(&info), ["v_hlsv4", "v_720p"]);
+        assert_eq!(info.formats[0].protocol, Protocol::Hls);
+        assert_eq!(info.formats[0].kind, FormatKind::Muxed);
+        let file = &info.formats[1];
+        assert_eq!(file.protocol, Protocol::Http);
+        assert_eq!(file.kind, FormatKind::Muxed);
+        assert_eq!(file.ext, "mp4");
+        assert_eq!((file.width, file.height), (Some(1080), Some(1920)));
     }
 
     #[test]
