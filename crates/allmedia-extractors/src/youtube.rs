@@ -1,7 +1,9 @@
 //! Videos on YouTube (youtube.com, youtu.be). See `docs/extractors/youtube.md`.
 
 use allmedia_extract::{
-    BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, util::text,
+    BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url,
+    types::{Author, MediaInfo, Thumbnail},
+    util::{link, new_media, number, text},
 };
 use serde_json::Value;
 
@@ -118,7 +120,7 @@ impl Extractor for YouTube {
                 let host = landed.host_str().unwrap_or_default();
                 ExtractError::parse(ID, format!("no player data in the page from {host}"))
             })?;
-            from_reply(&reply)
+            from_reply(&reply, &id)
         })
     }
 }
@@ -170,9 +172,118 @@ fn player_data(page: &str, marker: &str) -> Option<Value> {
 }
 
 /// Reads a player reply. No I/O.
-fn from_reply(reply: &Value) -> Result<Extraction, ExtractError> {
-    refusal(&reply["playabilityStatus"])?;
+fn from_reply(reply: &Value, id: &str) -> Result<Extraction, ExtractError> {
+    let media = read(reply, id)?;
+    if media.is_live {
+        return Err(ExtractError::NotSupported("YouTube live streams"));
+    }
     Err(ExtractError::NotSupported("YouTube videos"))
+}
+
+/// Everything a player reply says about a video the site lets play.
+fn read(reply: &Value, id: &str) -> Result<MediaInfo, ExtractError> {
+    refusal(&reply["playabilityStatus"])?;
+    let details = &reply["videoDetails"];
+    let micro = &reply["microformat"]["playerMicroformatRenderer"];
+    let page = Url::parse(&format!("https://www.youtube.com/watch?v={id}"))
+        .map_err(|e| ExtractError::parse(ID, format!("video id: {e}")))?;
+    let title = text(&details["title"])
+        .or_else(|| text(&micro["title"]["simpleText"]))
+        .unwrap_or_else(|| format!("YouTube video {id}"));
+
+    let mut media = new_media(ID, id, title, page, Vec::new());
+    media.uploader = uploader(details, micro);
+    media.description = text(&details["shortDescription"]);
+    media.timestamp = [&micro["uploadDate"], &micro["publishDate"]]
+        .into_iter()
+        .find_map(|time| unix_time(time.as_str()?));
+    // A running live stream says 0.
+    media.duration_ms = number(&details["lengthSeconds"])
+        .filter(|seconds| *seconds > 0)
+        .map(|seconds| seconds * 1000);
+    media.thumbnails = thumbnails(&[&details["thumbnail"], &micro["thumbnail"]]);
+    media.is_live = details["isLive"] == true || micro["liveBroadcastDetails"]["isLiveNow"] == true;
+    Ok(media)
+}
+
+/// The channel, with its page.
+fn uploader(details: &Value, micro: &Value) -> Option<Author> {
+    let name = text(&details["author"]).or_else(|| text(&micro["ownerChannelName"]))?;
+    let id = text(&details["channelId"]).or_else(|| text(&micro["externalChannelId"]));
+    // The site writes its own page with `http:`.
+    let own_page = link(&micro["ownerProfileUrl"]).and_then(|mut url| {
+        url.set_scheme("https").ok()?;
+        Some(url)
+    });
+    let by_id = || Url::parse(&format!("https://www.youtube.com/channel/{}", id.as_ref()?)).ok();
+    let url = own_page.or_else(by_id);
+    Some(Author { name, id, url })
+}
+
+/// The pictures of every list given, each link once, in the site's order
+/// (small to large).
+fn thumbnails(lists: &[&Value]) -> Vec<Thumbnail> {
+    let mut found: Vec<Thumbnail> = Vec::new();
+    for entry in lists
+        .iter()
+        .filter_map(|list| list["thumbnails"].as_array())
+        .flatten()
+    {
+        let side = |name: &str| number(&entry[name]).and_then(|n| u32::try_from(n).ok());
+        if let Some(url) = link(&entry["url"])
+            && !found.iter().any(|t| t.url == url)
+        {
+            found.push(Thumbnail {
+                url,
+                width: side("width"),
+                height: side("height"),
+            });
+        }
+    }
+    found
+}
+
+/// Unix seconds from a time such as `2005-04-23T20:31:52-07:00`.
+fn unix_time(s: &str) -> Option<i64> {
+    let (date, clock) = s.trim().split_once('T')?;
+    let zone_at = clock.find(['Z', '+', '-'])?;
+    let (clock, zone) = clock.split_at(zone_at);
+    let numbers = |text: &str, by: char| -> Option<Vec<i64>> {
+        text.split(by).map(|n| n.parse::<i64>().ok()).collect()
+    };
+    let (date, clock) = (numbers(date, '-')?, numbers(clock, ':')?);
+    let (&[year, month, day], &[hour, minute, second]) = (date.as_slice(), clock.as_slice()) else {
+        return None;
+    };
+    let offset = match zone {
+        "Z" => 0,
+        _ => {
+            let (sign, rest) = zone.split_at(1);
+            let &[hours, minutes] = numbers(rest, ':')?.as_slice() else {
+                return None;
+            };
+            (hours * 3600 + minutes * 60) * if sign == "-" { -1 } else { 1 }
+        }
+    };
+    let in_range = (1970..=9999).contains(&year)
+        && (1..=12).contains(&month)
+        && (1..=31).contains(&day)
+        && (0..24).contains(&hour)
+        && (0..60).contains(&minute)
+        && (0..=60).contains(&second);
+    if !in_range {
+        return None;
+    }
+    // Days before this month, with the year starting in March so that the
+    // leap day comes last.
+    let (year, month) = if month > 2 {
+        (year, month - 3)
+    } else {
+        (year - 1, month + 9)
+    };
+    let days =
+        year * 365 + year / 4 - year / 100 + year / 400 + (month * 153 + 2) / 5 + day - 1 - 719_468;
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second - offset)
 }
 
 /// Whether the site lets the video play, and if not, why not.
@@ -248,9 +359,11 @@ mod tests {
     const AGE: &str = include_str!("../tests/fixtures/youtube/age.json");
     const COUNTRY: &str = include_str!("../tests/fixtures/youtube/country.json");
     const GONE: &str = include_str!("../tests/fixtures/youtube/gone.json");
+    const LIVE: &str = include_str!("../tests/fixtures/youtube/live.json");
     const LIVE_ENDED: &str = include_str!("../tests/fixtures/youtube/live-ended.json");
     const PRIVATE: &str = include_str!("../tests/fixtures/youtube/private.json");
     const REMOVED: &str = include_str!("../tests/fixtures/youtube/removed.json");
+    const SHORT: &str = include_str!("../tests/fixtures/youtube/short.json");
     const SIGN_IN_CHECK: &str = include_str!("../tests/fixtures/youtube/sign-in-check.json");
     const VIDEO: &str = include_str!("../tests/fixtures/youtube/video.json");
 
@@ -447,5 +560,123 @@ mod tests {
             refused(json!({ "status": "UNPLAYABLE" })),
             ExtractError::Refused(why) if why == "YouTube answered UNPLAYABLE"
         ));
+    }
+
+    #[test]
+    fn what_the_reply_says_about_a_video() {
+        let media = read(&reply(VIDEO), "jNQXAC9IVRw").expect("video");
+        assert_eq!(media.extractor, "youtube");
+        assert_eq!(media.id, "jNQXAC9IVRw");
+        assert_eq!(media.title, "Me at the zoo");
+        assert_eq!(
+            media.webpage_url.as_str(),
+            "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+        );
+        let uploader = media.uploader.expect("uploader");
+        assert_eq!(uploader.name, "jawed");
+        assert_eq!(uploader.id.as_deref(), Some("UC4QobU6STFB0P71PMvOGN5A"));
+        assert_eq!(
+            uploader.url.as_ref().map(Url::as_str),
+            Some("https://www.youtube.com/@jawed")
+        );
+        assert_eq!(media.duration_ms, Some(19_000));
+        // 2005-04-23T20:31:52-07:00
+        assert_eq!(media.timestamp, Some(1_114_313_512));
+        assert!(media.description.is_some_and(|d| !d.is_empty()));
+        assert!(!media.is_live);
+
+        assert_eq!(media.thumbnails.len(), 5);
+        let largest = media.thumbnails.last().expect("thumbnail");
+        assert_eq!((largest.width, largest.height), (Some(480), Some(360)));
+        assert!(largest.url.as_str().starts_with("https://i.ytimg.com/vi/"));
+        let links: Vec<&Url> = media.thumbnails.iter().map(|t| &t.url).collect();
+        for (i, link) in links.iter().enumerate() {
+            assert!(!links[..i].contains(link), "{link} twice");
+        }
+    }
+
+    #[test]
+    fn a_short_reads_like_any_video() {
+        let media = read(&reply(SHORT), "BGQWPY4IigY").expect("short");
+        assert!(media.title.starts_with("MET THE LOVE OF MY LIFE"));
+        assert_eq!(media.duration_ms, Some(14_000));
+        assert_eq!(media.timestamp, Some(1_623_262_967));
+        assert_eq!(
+            media.uploader.map(|u| u.name).as_deref(),
+            Some("Allie Schnacky")
+        );
+        // Asked by its watch page, named by its watch page.
+        assert_eq!(
+            media.webpage_url.as_str(),
+            "https://www.youtube.com/watch?v=BGQWPY4IigY"
+        );
+    }
+
+    #[test]
+    fn a_running_live_stream() {
+        let media = read(&reply(LIVE), "4t4AQ15yj1M").expect("live");
+        assert!(media.is_live);
+        assert_eq!(media.duration_ms, None);
+        assert_eq!(media.uploader.map(|u| u.name).as_deref(), Some("Lofi Girl"));
+        assert!(matches!(
+            from_reply(&reply(LIVE), "4t4AQ15yj1M"),
+            Err(ExtractError::NotSupported("YouTube live streams"))
+        ));
+        // Either sign is enough.
+        let mut one = reply(LIVE);
+        one["videoDetails"]["isLive"] = Value::Null;
+        assert!(read(&one, "4t4AQ15yj1M").expect("live").is_live);
+        let mut other = reply(LIVE);
+        other["microformat"] = Value::Null;
+        assert!(read(&other, "4t4AQ15yj1M").expect("live").is_live);
+    }
+
+    #[test]
+    fn a_reply_with_little_in_it() {
+        let media = read(
+            &json!({ "playabilityStatus": { "status": "OK" } }),
+            "jNQXAC9IVRw",
+        )
+        .expect("video");
+        assert_eq!(media.title, "YouTube video jNQXAC9IVRw");
+        assert_eq!(media.uploader, None);
+        assert_eq!(media.timestamp, None);
+        assert!(media.thumbnails.is_empty());
+
+        // No page of its own stated: the channel's page by its id.
+        let reply = json!({ "playabilityStatus": { "status": "OK" },
+            "microformat": { "playerMicroformatRenderer": {
+                "title": { "simpleText": "From the page's own description" },
+                "ownerChannelName": "Someone", "externalChannelId": "UC123",
+                "publishDate": "2024-02-29T00:00:00Z" } } });
+        let media = read(&reply, "jNQXAC9IVRw").expect("video");
+        assert_eq!(media.title, "From the page's own description");
+        assert_eq!(media.timestamp, Some(1_709_164_800));
+        let uploader = media.uploader.expect("uploader");
+        assert_eq!(
+            uploader.url.as_ref().map(Url::as_str),
+            Some("https://www.youtube.com/channel/UC123")
+        );
+    }
+
+    #[test]
+    fn times() {
+        assert_eq!(unix_time("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(unix_time("2005-04-23T20:31:52-07:00"), Some(1_114_313_512));
+        assert_eq!(unix_time("2026-11-03T01:54:25-08:00"), Some(1_793_699_665));
+        assert_eq!(unix_time("2024-03-01T05:30:00+05:30"), Some(1_709_251_200));
+        assert_eq!(unix_time("2000-12-31T23:59:59Z"), Some(978_307_199));
+        for bad in [
+            "",
+            "2005-04-23",
+            "2005-04-23T20:31:52",
+            "2005-13-23T20:31:52Z",
+            "2005-04-23T25:31:52Z",
+            "2005-04-23T20:31Z",
+            "2005-04-23T20:31:52+07",
+            "yesterday",
+        ] {
+            assert_eq!(unix_time(bad), None, "{bad}");
+        }
     }
 }
