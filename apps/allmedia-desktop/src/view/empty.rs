@@ -1,11 +1,14 @@
 //! What the list area shows when it has no rows.
 
-use gpui::{Div, div, prelude::*, px, relative};
+use gpui::{
+    Div, Font, FontFeatures, FontStyle, SharedString, StyledText, TextRun, div, prelude::*, px,
+    relative,
+};
 
 use super::MainView;
 use crate::{
     theme::{
-        COL_PROGRESS_W, EMPTY_FROM_TOP, EMPTY_TEXT_W, SP_8, SP_32, TEXT_LG, TEXT_MD, TEXT_SM,
+        self, COL_PROGRESS_W, EMPTY_FROM_TOP, EMPTY_TEXT_W, SP_8, SP_32, TEXT_LG, TEXT_MD, TEXT_SM,
         TextExt, Theme,
     },
     ui,
@@ -47,6 +50,7 @@ impl MainView {
 
         // Nothing at all: the mark at the size of a row bar, a heading and
         // two lines. It does not move and has no colour.
+        let (text, runs) = self.saved_to(&self.folder, t);
         frame
             .child(above)
             .child(
@@ -81,8 +85,38 @@ impl MainView {
                     .text(TEXT_SM)
                     .text_color(t.text_tertiary)
                     .text_center()
-                    .child(format!("Files are saved to {}.", self.folder)),
+                    .child(StyledText::new(text).with_runs(runs)),
             )
             .child(below)
     }
+
+    /// Where files go, as one text in two feature sets: the sentence is
+    /// interface text, and the folder in it is a machine string, set with
+    /// the slashed zero like every path.
+    fn saved_to(&self, folder: &str, t: &Theme) -> (SharedString, Vec<TextRun>) {
+        let run = |text: &str, features: FontFeatures| TextRun {
+            len: text.len(),
+            font: Font {
+                family: self.font.clone(),
+                features,
+                fallbacks: None,
+                weight: TEXT_SM.weight,
+                style: FontStyle::Normal,
+            },
+            color: t.text_tertiary,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let runs = vec![
+            run(SAVED_TO.0, theme::features_ui()),
+            run(folder, theme::features_data()),
+            run(SAVED_TO.1, theme::features_ui()),
+        ];
+        let text = format!("{}{folder}{}", SAVED_TO.0, SAVED_TO.1);
+        (text.into(), runs)
+    }
 }
+
+/// The words before and after the folder files are saved to.
+const SAVED_TO: (&str, &str) = ("Files are saved to ", ".");
