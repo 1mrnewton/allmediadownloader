@@ -1,0 +1,222 @@
+{
+  "data": {
+    "tweetResult": {
+      "result": {
+        "__typename": "TweetWithVisibilityResults",
+        "tweet": {
+          "__typename": "Tweet",
+          "rest_id": "1700000000000000011",
+          "core": {
+            "user_results": {
+              "result": {
+                "__typename": "User",
+                "rest_id": "1000001",
+                "legacy": {
+                  "name": "Sample Creator",
+                  "screen_name": "sample_creator"
+                }
+              }
+            }
+          },
+          "is_translatable": false,
+          "legacy": {
+            "created_at": "Wed May 15 06:53:20 +0000 2024",
+            "conversation_id_str": "1700000000000000011",
+            "full_text": "RT @other_creator: Whoopsie-daisy https://t.co/AbCdEfGh11",
+            "id_str": "1700000000000000011",
+            "is_quote_status": false,
+            "lang": "en",
+            "possibly_sensitive": false,
+            "user_id_str": "1000001",
+            "entities": {
+              "hashtags": [],
+              "symbols": [],
+              "urls": [],
+              "user_mentions": []
+            },
+            "extended_entities": {
+              "media": [
+                {
+                  "display_url": "pic.x.com/AbCdEfGh11",
+                  "expanded_url": "https://x.com/other_creator/status/1690000000000000011/video/1",
+                  "ext_media_availability": {
+                    "status": "Available"
+                  },
+                  "id_str": "1690000000000001101",
+                  "media_key": "7_1690000000000001101",
+                  "media_url_https": "https://pbs.twimg.com/ext_tw_video_thumb/1690000000000001101/pu/img/Th1101eeeeFFFF.jpg",
+                  "original_info": {
+                    "height": 1278,
+                    "width": 720
+                  },
+                  "sizes": {
+                    "large": {
+                      "h": 1278,
+                      "resize": "fit",
+                      "w": 720
+                    },
+                    "medium": {
+                      "h": 1278,
+                      "resize": "fit",
+                      "w": 720
+                    },
+                    "small": {
+                      "h": 639,
+                      "resize": "fit",
+                      "w": 360
+                    }
+                  },
+                  "type": "video",
+                  "url": "https://t.co/AbCdEfGh11",
+                  "video_info": {
+                    "aspect_ratio": [
+                      720,
+                      1278
+                    ],
+                    "duration_millis": 8033,
+                    "variants": [
+                      {
+                        "content_type": "application/x-mpegURL",
+                        "url": "https://video.twimg.com/ext_tw_video/1690000000000001101/pu/pl/Pl1101aaaaBBBB.m3u8?tag=14&v=cfc"
+                      },
+                      {
+                        "bitrate": 2176000,
+                        "content_type": "video/mp4",
+                        "url": "https://video.twimg.com/ext_tw_video/1690000000000001101/pu/vid/720x1278/Vd11010cccDDDD.mp4?tag=14"
+                      },
+                      {
+                        "bitrate": 632000,
+                        "content_type": "video/mp4",
+                        "url": "https://video.twimg.com/ext_tw_video/1690000000000001101/pu/vid/320x568/Vd11011cccDDDD.mp4?tag=14"
+                      },
+                      {
+                        "bitrate": 950000,
+                        "content_type": "video/mp4",
+                        "url": "https://video.twimg.com/ext_tw_video/1690000000000001101/pu/vid/480x852/Vd11012cccDDDD.mp4?tag=14"
+                      }
+                    ]
+                  }
+                }
+              ]
+            },
+            "retweeted_status_result": {
+              "result": {
+                "__typename": "Tweet",
+                "rest_id": "1690000000000000011",
+                "core": {
+                  "user_results": {
+                    "result": {
+                      "__typename": "User",
+                      "rest_id": "1000002",
+                      "legacy": {
+                        "name": "Other Creator",
+                        "screen_name": "other_creator"
+                      }
+                    }
+                  }
+                },
+                "is_translatable": false,
+                "legacy": {
+                  "created_at": "Wed Feb 08 11:20:00 +0000 2023",
+                  "conversation_id_str": "1690000000000000011",
+                  "full_text": "Whoopsie-daisy https://t.co/AbCdEfGh11",
+                  "id_str": "1690000000000000011",
+                  "is_quote_status": false,
+                  "lang": "en",
+                  "possibly_sensitive": false,
+                  "user_id_str": "1000001",
+                  "entities": {
+                    "hashtags": [],
+                    "symbols": [],
+                    "urls": [],
+                    "user_mentions": []
+                  },
+                  "extended_entities": {
+                    "media": [
+                      {
+                        "display_url": "pic.x.com/AbCdEfGh11",
+                        "expanded_url": "https://x.com/other_creator/status/1690000000000000011/video/1",
+                        "ext_media_availability": {
+                          "status": "Available"
+                        },
+                        "id_str": "1690000000000001101",
+                        "media_key": "7_1690000000000001101",
+                        "media_url_https": "https://pbs.twimg.com/ext_tw_video_thumb/1690000000000001101/pu/img/Th1101eeeeFFFF.jpg",
+                        "original_info": {
+                          "height": 1278,
+                          "width": 720
+                        },
+                        "sizes": {
+                          "large": {
+                            "h": 1278,
+                            "resize": "fit",
+                            "w": 720
+                          },
+                          "medium": {
+                            "h": 1278,
+                            "resize": "fit",
+                            "w": 720
+                          },
+                          "small": {
+                            "h": 639,
+                            "resize": "fit",
+                            "w": 360
+                          }
+                        },
+                        "type": "video",
+                        "url": "https://t.co/AbCdEfGh11",
+                        "video_info": {
+                          "aspect_ratio": [
+                            720,
+                            1278
+                          ],
+                          "duration_millis": 8033,
+                          "variants": [
+                            {
+                              "content_type": "application/x-mpegURL",
+                              "url": "https://video.twimg.com/ext_tw_video/1690000000000001101/pu/pl/Pl1101aaaaBBBB.m3u8?tag=14&v=cfc"
+                            },
+                            {
+                              "bitrate": 2176000,
+                              "content_type": "video/mp4",
+                              "url": "https://video.twimg.com/ext_tw_video/1690000000000001101/pu/vid/720x1278/Vd11010cccDDDD.mp4?tag=14"
+                            },
+                            {
+                              "bitrate": 632000,
+                              "content_type": "video/mp4",
+                              "url": "https://video.twimg.com/ext_tw_video/1690000000000001101/pu/vid/320x568/Vd11011cccDDDD.mp4?tag=14"
+                            },
+                            {
+                              "bitrate": 950000,
+                              "content_type": "video/mp4",
+                              "url": "https://video.twimg.com/ext_tw_video/1690000000000001101/pu/vid/480x852/Vd11012cccDDDD.mp4?tag=14"
+                            }
+                          ]
+                        }
+                      }
+                    ]
+                  }
+                },
+                "views": {
+                  "count": "1234",
+                  "state": "EnabledWithCount"
+                }
+              }
+            }
+          },
+          "views": {
+            "count": "1234",
+            "state": "EnabledWithCount"
+          }
+        },
+        "limitedActionResults": {
+          "limited_actions": [
+            {
+              "action": "Reply"
+            }
+          ]
+        }
+      }
+    }
+  }
+}

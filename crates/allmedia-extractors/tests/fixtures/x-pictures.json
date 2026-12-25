@@ -1,0 +1,113 @@
+{
+  "data": {
+    "tweetResult": {
+      "result": {
+        "__typename": "Tweet",
+        "rest_id": "1700000000000000005",
+        "core": {
+          "user_results": {
+            "result": {
+              "__typename": "User",
+              "rest_id": "1000001",
+              "legacy": {
+                "name": "Sample Creator",
+                "screen_name": "sample_creator"
+              }
+            }
+          }
+        },
+        "is_translatable": false,
+        "legacy": {
+          "created_at": "Wed May 15 06:53:20 +0000 2024",
+          "conversation_id_str": "1700000000000000005",
+          "full_text": "Two from today https://t.co/AbCdEfGh05",
+          "id_str": "1700000000000000005",
+          "is_quote_status": false,
+          "lang": "en",
+          "possibly_sensitive": false,
+          "user_id_str": "1000001",
+          "entities": {
+            "hashtags": [],
+            "symbols": [],
+            "urls": [],
+            "user_mentions": []
+          },
+          "extended_entities": {
+            "media": [
+              {
+                "display_url": "pic.x.com/AbCdEfGh05",
+                "expanded_url": "https://x.com/sample_creator/status/1700000000000000005/photo/1",
+                "ext_media_availability": {
+                  "status": "Available"
+                },
+                "id_str": "1700000000000000501",
+                "media_key": "3_1700000000000000501",
+                "media_url_https": "https://pbs.twimg.com/media/Pc0501iiiiJJJJ.jpg",
+                "original_info": {
+                  "height": 1536,
+                  "width": 2048
+                },
+                "sizes": {
+                  "large": {
+                    "h": 1536,
+                    "resize": "fit",
+                    "w": 2048
+                  },
+                  "medium": {
+                    "h": 960,
+                    "resize": "fit",
+                    "w": 1280
+                  },
+                  "small": {
+                    "h": 576,
+                    "resize": "fit",
+                    "w": 768
+                  }
+                },
+                "type": "photo",
+                "url": "https://t.co/AbCdEfGh05"
+              },
+              {
+                "display_url": "pic.x.com/AbCdEfGh05",
+                "expanded_url": "https://x.com/sample_creator/status/1700000000000000005/photo/2",
+                "ext_media_availability": {
+                  "status": "Available"
+                },
+                "id_str": "1700000000000000502",
+                "media_key": "3_1700000000000000502",
+                "media_url_https": "https://pbs.twimg.com/media/Pc0502iiiiJJJJ.jpg",
+                "original_info": {
+                  "height": 2048,
+                  "width": 2048
+                },
+                "sizes": {
+                  "large": {
+                    "h": 2048,
+                    "resize": "fit",
+                    "w": 2048
+                  },
+                  "medium": {
+                    "h": 1280,
+                    "resize": "fit",
+                    "w": 1280
+                  },
+                  "small": {
+                    "h": 768,
+                    "resize": "fit",
+                    "w": 768
+                  }
+                },
+                "type": "photo",
+                "url": "https://t.co/AbCdEfGh05"
+              }
+            ]
+          }
+        },
+        "views": {
+          "count": "1234",
+          "state": "EnabledWithCount"
+        }
+      }
+    }
+  }
+}

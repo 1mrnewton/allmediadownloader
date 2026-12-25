@@ -1,0 +1,8 @@
+{
+  "id": "did:plc:sampleauthor000000000001",
+  "alsoKnownAs": ["at://sample.example"],
+  "service": [
+    { "id": "#other", "type": "SomethingElse", "serviceEndpoint": "https://other.example" },
+    { "id": "#atproto_pds", "type": "AtprotoPersonalDataServer", "serviceEndpoint": "https://data.example" }
+  ]
+}

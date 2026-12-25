@@ -1,0 +1,104 @@
+{
+  "data": {
+    "tweetResult": {
+      "result": {
+        "__typename": "Tweet",
+        "rest_id": "1700000000000000008",
+        "core": {
+          "user_results": {
+            "result": {
+              "__typename": "User",
+              "rest_id": "1000001",
+              "legacy": {
+                "name": "Sample Creator",
+                "screen_name": "sample_creator"
+              }
+            }
+          }
+        },
+        "is_translatable": false,
+        "legacy": {
+          "created_at": "Wed May 15 06:53:20 +0000 2024",
+          "conversation_id_str": "1700000000000000008",
+          "full_text": "Finished my short film\nhttps://t.co/AbCdEfGh08",
+          "id_str": "1700000000000000008",
+          "is_quote_status": false,
+          "lang": "en",
+          "possibly_sensitive": false,
+          "user_id_str": "1000001",
+          "entities": {
+            "hashtags": [],
+            "symbols": [],
+            "urls": [
+              {
+                "display_url": "videos.example/watch/551",
+                "expanded_url": "https://videos.example/watch/551",
+                "indices": [
+                  23,
+                  46
+                ],
+                "url": "https://t.co/AbCdEfGh08"
+              }
+            ],
+            "user_mentions": []
+          }
+        },
+        "views": {
+          "count": "1234",
+          "state": "EnabledWithCount"
+        },
+        "card": {
+          "rest_id": "https://t.co/AbCdEfGh08",
+          "legacy": {
+            "binding_values": [
+              {
+                "key": "player_url",
+                "value": {
+                  "string_value": "https://player.videos.example/video/551?h=abc",
+                  "type": "STRING"
+                }
+              },
+              {
+                "key": "player_width",
+                "value": {
+                  "string_value": "1280",
+                  "type": "STRING"
+                }
+              },
+              {
+                "key": "player_height",
+                "value": {
+                  "string_value": "720",
+                  "type": "STRING"
+                }
+              },
+              {
+                "key": "title",
+                "value": {
+                  "string_value": "A short film",
+                  "type": "STRING"
+                }
+              },
+              {
+                "key": "domain",
+                "value": {
+                  "string_value": "videos.example",
+                  "type": "STRING"
+                }
+              },
+              {
+                "key": "card_url",
+                "value": {
+                  "string_value": "https://t.co/AbCdEfGh08",
+                  "type": "STRING"
+                }
+              }
+            ],
+            "name": "player",
+            "url": "https://t.co/AbCdEfGh08"
+          }
+        }
+      }
+    }
+  }
+}

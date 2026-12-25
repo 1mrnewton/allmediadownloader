@@ -1,0 +1,31 @@
+{
+  "thread": {
+    "$type": "app.bsky.feed.defs#threadViewPost",
+    "post": {
+      "uri": "at://did:plc:sampleauthor000000000001/app.bsky.feed.post/3kpictures001",
+      "author": {
+        "did": "did:plc:sampleauthor000000000001",
+        "handle": "sample.example",
+        "displayName": "Sample Author",
+        "labels": []
+      },
+      "record": { "$type": "app.bsky.feed.post", "createdAt": "2025-01-02T03:04:05Z", "text": "" },
+      "embed": {
+        "$type": "app.bsky.embed.images#view",
+        "images": [
+          {
+            "thumb": "https://cdn.bsky.app/img/feed_thumbnail/plain/did:plc:sampleauthor000000000001/bafkreipicone",
+            "fullsize": "https://cdn.bsky.app/img/feed_fullsize/plain/did:plc:sampleauthor000000000001/bafkreipicone",
+            "alt": ""
+          },
+          {
+            "thumb": "https://cdn.bsky.app/img/feed_thumbnail/plain/did:plc:sampleauthor000000000001/bafkreipictwo",
+            "fullsize": "https://cdn.bsky.app/img/feed_fullsize/plain/did:plc:sampleauthor000000000001/bafkreipictwo",
+            "alt": ""
+          }
+        ]
+      },
+      "labels": []
+    }
+  }
+}
