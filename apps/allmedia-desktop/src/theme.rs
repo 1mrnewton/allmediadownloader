@@ -568,6 +568,8 @@ pub(crate) const MS_TOAST_IN: u64 = 160;
 pub(crate) const MS_TOAST_OUT: u64 = 120;
 pub(crate) const MS_TOOLTIP_DELAY: u64 = 500;
 pub(crate) const MS_SCROLLBAR_HIDE: u64 = 800;
+/// Letters typed in a menu within this time of one another are one word (§5.9).
+pub(crate) const MS_TYPE_SELECT: u64 = 1000;
 pub(crate) const MS_TOAST: u64 = 4000;
 pub(crate) const MS_TOAST_ACTION: u64 = 8000;
 /// How far a sheet, dialog or toast rises as it appears, in px.
