@@ -14,13 +14,15 @@ use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tracing::debug;
 
 use super::{
-    AddressRules, Event, LookupId, MAX_PACKET, MAX_PEERS, Node, NodeOptions, Report, Saved, Stats,
-    SystemBytes,
+    AddressRules, Event, LookupId, MAX_PEERS, Node, NodeOptions, Report, Saved, Stats, SystemBytes,
 };
 use crate::InfoHash;
 
 /// Requests to the task that wait to be taken up.
 const COMMANDS: usize = 64;
+
+/// No UDP packet has more bytes than its length field can say.
+const LARGEST_DATAGRAM: usize = u16::MAX as usize;
 
 /// How long the system may take to find the address of one bootstrap node.
 const RESOLVE_LIMIT: Duration = Duration::from_secs(10);
@@ -289,9 +291,10 @@ struct Task {
 
 impl Task {
     async fn run(mut self, mut requests: mpsc::Receiver<Command>) {
-        // One byte more, to tell a packet that is too large from one that
-        // just fits.
-        let mut buffer = vec![0; MAX_PACKET + 1];
+        // Far more than a node reads, so that no packet is larger. Windows
+        // reports one that does not fit as an error, and the pause below is
+        // not for errors strangers can bring about.
+        let mut buffer = vec![0; LARGEST_DATAGRAM];
         loop {
             self.settle().await;
             let next_tick = self.started + self.node.next_tick();
