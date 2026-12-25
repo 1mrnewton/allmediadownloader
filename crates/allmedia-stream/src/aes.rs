@@ -1,9 +1,8 @@
 //! Decrypting streams under ordinary HLS encryption: `METHOD=AES-128`, the
 //! 16 key bytes served openly from the link in the playlist.
 //!
-//! [`Aes128`] is the [`Decryptor`](crate::Decryptor) for such streams. This
-//! is not DRM: a stream under DRM ends in
-//! [`StreamError::Drm`](crate::StreamError::Drm) before a decryptor hears of
+//! [`Aes128`] is the [`Decryptor`] for such streams. This is not DRM: a
+//! stream under DRM ends in [`StreamError::Drm`] before a decryptor hears of
 //! it, and no other method is handled here.
 
 use std::{
