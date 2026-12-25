@@ -4,7 +4,7 @@
 use std::{path::PathBuf, sync::Arc};
 
 use allmedia_engine::{
-    DownloadControl, DownloadRequest, Engine, Outcome, ProbeInfo, ResumeState, Source,
+    DownloadControl, DownloadRequest, Engine, EngineError, Outcome, ProbeInfo, ResumeState, Source,
     SourceRequest, UrlSource,
 };
 use allmedia_store::JobId;
@@ -14,10 +14,23 @@ use tokio::{
 };
 use tracing::error;
 
-use crate::{Failure, media::Media, naming::part_path};
+use crate::{
+    Failure,
+    media::{Facts, Found, Media, Plan},
+    naming::part_path,
+    source::{PageSource, RefreshFailure},
+};
 
 /// Messages from download tasks back to the actor.
 pub(crate) enum Internal {
+    /// The link was a page, and this is what it told: the title, the site,
+    /// the format chosen. Sent before the probe, so a job that fails there
+    /// still has its title.
+    Learned {
+        id: JobId,
+        generation: u64,
+        facts: Facts,
+    },
     /// The probe finished; the actor decides where the file goes (it knows
     /// every other job's destination). `None` means "stop quietly".
     NeedDest {
@@ -52,6 +65,8 @@ pub(crate) struct JobTask {
     pub(crate) itx: mpsc::UnboundedSender<Internal>,
     /// The link the user added.
     pub(crate) link: SourceRequest,
+    /// How the job chooses its format.
+    pub(crate) plan: Plan,
     pub(crate) connections: usize,
     pub(crate) resume: Option<ResumeState>,
 }
@@ -89,11 +104,40 @@ impl JobTask {
             });
         };
 
-        let (request, name) = match self.media.resolve(self.link.clone()).await {
-            Ok(r) => r,
+        let Found {
+            request,
+            name,
+            facts,
+        } = match self.media.resolve(&self.link, &self.plan).await {
+            Ok(found) => found,
             Err(e) => return finish(Err(e)),
         };
-        let source: Arc<dyn Source> = Arc::new(UrlSource(request));
+        let no_fresh_link = RefreshFailure::default();
+        let source: Arc<dyn Source> = match facts {
+            // An ordinary file: its link is all there is.
+            None => Arc::new(UrlSource(request)),
+            // Found on a page, where it can be found again when the link
+            // stops working. The format is the one this run chose.
+            Some(facts) => {
+                let plan = Plan {
+                    selector: self.plan.selector.clone(),
+                    remembered: facts.format.clone(),
+                };
+                let source = PageSource::new(
+                    self.media.clone(),
+                    self.link.clone(),
+                    plan,
+                    request,
+                    no_fresh_link.clone(),
+                );
+                let _ = self.itx.send(Internal::Learned {
+                    id,
+                    generation,
+                    facts,
+                });
+                Arc::new(source)
+            }
+        };
         let probe = match self.engine.probe(&*source).await {
             Ok(p) => p,
             Err(e) => return finish(Err(e.into())),
@@ -126,6 +170,17 @@ impl JobTask {
             generation,
             control: handle.control(),
         });
-        finish(handle.wait().await.map_err(Failure::from));
+        finish(handle.wait().await.map_err(|e| {
+            // The engine only says that the link expired; the source knows
+            // why there was no other.
+            let why = match e {
+                EngineError::LinkExpired => no_fresh_link
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take(),
+                _ => None,
+            };
+            why.unwrap_or_else(|| Failure::from(e))
+        }));
     }
 }

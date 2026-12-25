@@ -29,6 +29,7 @@ mod failure;
 mod media;
 mod meta;
 mod naming;
+mod source;
 mod task;
 
 use std::{

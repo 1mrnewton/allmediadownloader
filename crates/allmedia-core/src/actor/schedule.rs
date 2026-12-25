@@ -1,11 +1,15 @@
 //! The queue and the life of a run: starting queued jobs, and the messages a
 //! job's task sends back until it has finished.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use allmedia_engine::{
     Outcome, ProbeInfo, ResumeState, SourceRequest, SpeedMeter, sanitize_filename,
 };
+use allmedia_extract::Selector;
 use allmedia_net::Url;
 use allmedia_store::{JobId, JobState, ProgressUpdate};
 use tracing::{info, warn};
@@ -13,6 +17,7 @@ use tracing::{info, warn};
 use super::{Actor, Phase, Run, progress::resume_update};
 use crate::{
     Failure, FailureKind,
+    media::{Facts, Plan},
     naming::unique_dest,
     task::{Internal, JobTask},
 };
@@ -60,6 +65,24 @@ impl Actor {
             .resume
             .as_deref()
             .and_then(|json| serde_json::from_str::<ResumeState>(json).ok());
+        let selector = match &entry.meta.selector {
+            None => self.media.default_selector(),
+            Some(text) => match Selector::parse(text) {
+                Ok(selector) => Arc::new(selector),
+                Err(e) => {
+                    // `add` checks it; a selector from another version of
+                    // the app may not read here.
+                    let reason = format!("invalid format selector: {e}");
+                    self.fail(id, Failure::new(FailureKind::Other, reason))
+                        .await;
+                    return;
+                }
+            },
+        };
+        let plan = Plan {
+            selector,
+            remembered: entry.meta.format.clone(),
+        };
         let mut link = SourceRequest::new(url);
         link.headers = entry.rec.headers.clone();
         let job = JobTask {
@@ -69,6 +92,7 @@ impl Actor {
             media: self.media.clone(),
             itx: self.itx.clone(),
             link,
+            plan,
             connections: usize::from(entry.rec.connections.max(1)),
             resume,
         };
@@ -92,6 +116,15 @@ impl Actor {
 
     pub(super) async fn internal(&mut self, msg: Internal) {
         match msg {
+            Internal::Learned {
+                id,
+                generation,
+                facts,
+            } => {
+                if self.run_mut(id, generation).is_some() {
+                    self.learned(id, facts).await;
+                }
+            }
             Internal::NeedDest {
                 id,
                 generation,
@@ -142,6 +175,28 @@ impl Actor {
                 let crashed = Failure::new(FailureKind::Internal, CRASHED);
                 self.finished(id, Err(crashed)).await;
             }
+        }
+    }
+
+    /// Keeps what a page told about a job and shows it to the UIs.
+    async fn learned(&mut self, id: JobId, facts: Facts) {
+        let Some(entry) = self.jobs.get_mut(&id) else {
+            return;
+        };
+        let before = entry.meta.clone();
+        let meta = &mut entry.meta;
+        meta.title = facts.title;
+        meta.site = Some(facts.site);
+        meta.thumbnail = facts.thumbnail;
+        meta.duration_ms = facts.duration_ms;
+        // The first choice stays for the life of the job; the task was told
+        // to take it again, so this is the same format.
+        if facts.format.is_some() {
+            meta.format = facts.format;
+        }
+        if *meta != before {
+            self.save_meta(id).await;
+            self.announce(id);
         }
     }
 
