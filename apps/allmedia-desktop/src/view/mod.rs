@@ -12,11 +12,12 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crate::{
     input::{Submit, TextInput},
-    theme::{self, FeaturesExt},
+    theme::{self, FeaturesExt, TEXT_MD, TextExt, Theme},
 };
 
 mod empty;
 mod list;
+mod meter;
 mod model;
 mod row;
 mod sidebar;
@@ -28,7 +29,6 @@ use toast::Toast;
 
 /// Height of one list item, including the gap below it.
 const ROW_HEIGHT: f32 = 72.;
-const SIDEBAR_WIDTH: f32 = 236.;
 /// Seconds of history in the sidebar's speed graph.
 const SPEED_SAMPLES: usize = 40;
 /// How long an error message stays up.
@@ -52,7 +52,9 @@ pub(crate) struct MainView {
     focus: FocusHandle,
     _events: Task<()>,
     _sampler: Task<()>,
-    _submit: Subscription,
+    /// Enter in the link field, the field's edits, and the window coming to
+    /// the front or leaving it.
+    _subscriptions: [Subscription; 3],
 }
 
 impl MainView {
@@ -63,7 +65,13 @@ impl MainView {
         cx: &mut Context<Self>,
     ) -> Self {
         let input = cx.new(|cx| TextInput::new("Paste a link to a video, song or file", cx));
-        let submit = cx.subscribe(&input, |this, _, _: &Submit, cx| this.add(cx));
+        let subscriptions = [
+            cx.subscribe(&input, |this, _, _: &Submit, cx| this.add(cx)),
+            // The Download button follows whether the field holds anything.
+            cx.observe(&input, |_, _, cx| cx.notify()),
+            // The selection marker is neutral while another window is in front.
+            cx.observe_window_activation(window, |_, _, cx| cx.notify()),
+        ];
         window.focus(&input.focus_handle(cx));
 
         let events = cx.spawn({
@@ -93,7 +101,7 @@ impl MainView {
             focus: cx.focus_handle(),
             _events: events,
             _sampler: sampler,
-            _submit: submit,
+            _subscriptions: subscriptions,
         }
     }
 
@@ -228,6 +236,7 @@ impl Focusable for MainView {
 
 impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = Theme::of(cx);
         self.visible = self.list.visible(self.filter);
 
         let main = div()
@@ -236,9 +245,6 @@ impl Render for MainView {
             .h_full()
             .flex()
             .flex_col()
-            .bg(theme::bg())
-            .border_l_1()
-            .border_color(theme::border())
             .child(self.render_header(cx))
             .child(self.render_add_bar(window, cx))
             .child(self.render_list(cx));
@@ -250,10 +256,10 @@ impl Render for MainView {
             .flex()
             .font_family(self.font.clone())
             .features(theme::features_ui())
-            .when(!cfg!(target_os = "macos"), |d| d.bg(theme::sidebar()))
-            .text_color(theme::text())
-            .text_sm()
-            .child(self.render_sidebar(cx))
+            .bg(t.bg_sheet)
+            .text(TEXT_MD)
+            .text_color(t.text_primary)
+            .child(self.render_sidebar(window, cx))
             .child(main)
             .children(self.render_toast(cx))
     }

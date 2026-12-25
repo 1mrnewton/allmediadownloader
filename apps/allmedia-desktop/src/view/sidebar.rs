@@ -1,212 +1,132 @@
-//! The sidebar: the filters and the speed card.
+//! The sidebar: the filters and, at its foot, the speed meter.
 
-use gpui::{Context, Div, FontWeight, SharedString, div, prelude::*, px, relative};
+use gpui::{Context, Div, Stateful, Window, div, prelude::*, px};
 
-use super::{MainView, SIDEBAR_WIDTH, model::Filter};
-use crate::{format, theme, ui};
+use super::{
+    MainView,
+    model::{Counts, Filter},
+};
+use crate::{
+    format,
+    theme::{
+        BORDER, GROUP_LABEL_H, NAV_ITEM_H, NAV_MARKER, OneLine, R_BAR, R_MD, SIDEBAR_TOP,
+        SIDEBAR_TOP_MAC, SIDEBAR_W, SP_8, SP_16, TEXT_MD, TEXT_MD_STRONG, TEXT_SM, TEXT_SM_STRONG,
+        TextExt, Theme,
+    },
+    ui,
+};
 
 impl MainView {
-    pub(super) fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        // Room for the macOS window buttons, which sit over the sidebar.
-        let top = if cfg!(target_os = "macos") { 52. } else { 20. };
+    pub(super) fn render_sidebar(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = Theme::of(cx);
+        let counts = self.list.counts();
+        let in_front = window.is_window_active();
+        // On macOS the window's buttons sit in the sidebar's top corner.
+        let top = if cfg!(target_os = "macos") {
+            SIDEBAR_TOP_MAC
+        } else {
+            SIDEBAR_TOP
+        };
         div()
-            .w(px(SIDEBAR_WIDTH))
             .flex_none()
+            .w(px(SIDEBAR_W))
             .h_full()
             .flex()
             .flex_col()
-            .px_3()
-            .pb_3()
-            .bg(theme::sidebar())
-            .child(div().h(px(top)).flex_none())
-            .child(brand())
-            .child(
-                div()
-                    .px_2()
-                    .pt_6()
-                    .pb_2()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme::text_tertiary())
-                    .child("LIBRARY"),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .children(Filter::EVERY.map(|f| self.render_nav_item(f, cx))),
+            .pt(px(top))
+            .bg(t.bg_chrome)
+            .border_r(px(BORDER))
+            .border_color(t.border_hairline)
+            .child(group_label("Downloads", &t))
+            .children(
+                Filter::EVERY.map(|filter| self.render_nav_item(filter, counts, in_front, &t, cx)),
             )
             .child(div().flex_1())
             .child(self.render_speed_card())
     }
 
-    fn render_nav_item(&self, filter: Filter, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let count = self.list.counts().of(filter);
+    fn render_nav_item(
+        &self,
+        filter: Filter,
+        counts: Counts,
+        in_front: bool,
+        t: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let count = counts.of(filter);
         let selected = self.filter == filter;
-        let label = filter.label();
-        let attention = filter == Filter::NeedsAttention && count > 0;
+        let (hover, pressed, primary) = (t.fill_hover, t.fill_pressed, t.text_primary);
+        // Two counts carry colour: they are the two answers people look for.
+        let (count_text, count_color) = match filter {
+            Filter::Active => (TEXT_SM_STRONG, t.accent_text),
+            Filter::NeedsAttention => (TEXT_SM_STRONG, t.state_failed),
+            _ if selected => (TEXT_SM, t.text_secondary),
+            _ => (TEXT_SM, t.text_tertiary),
+        };
         div()
-            .id(SharedString::from(label))
+            .id(filter.label())
+            .relative()
             .flex()
+            .flex_none()
             .items_center()
-            .gap_2p5()
-            .h(px(34.))
-            .px_2p5()
-            .rounded_lg()
-            .cursor_pointer()
-            .text_sm()
-            .when(selected, |d| {
-                d.bg(theme::alpha(gpui::white().into(), 0.07))
-                    .text_color(theme::text())
-                    .font_weight(FontWeight::MEDIUM)
-            })
-            .when(!selected, |d| {
-                d.text_color(theme::text_secondary())
-                    .hover(|s| s.bg(theme::alpha(gpui::white().into(), 0.04)))
-            })
-            .on_click(cx.listener(move |this, _, _, cx| this.set_filter(filter, cx)))
-            .child(ui::old::icon(
-                filter.icon(),
-                16.,
+            .gap(px(SP_8))
+            .h(px(NAV_ITEM_H))
+            .mx(px(SP_8))
+            .px(px(SP_8))
+            .rounded(px(R_MD))
+            .map(|item| {
                 if selected {
-                    theme::accent()
+                    let marker = if in_front { t.accent } else { t.border_strong };
+                    item.bg(pressed)
+                        .text(TEXT_MD_STRONG)
+                        .text_color(primary)
+                        .child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top(px((NAV_ITEM_H - NAV_MARKER.1) / 2.))
+                                .w(px(NAV_MARKER.0))
+                                .h(px(NAV_MARKER.1))
+                                .rounded(px(R_BAR))
+                                .bg(marker),
+                        )
+                        .child(ui::icon(filter.icon(), primary))
                 } else {
-                    theme::text_tertiary()
-                },
-            ))
-            .child(div().flex_1().child(label))
-            .when(count > 0, |d| {
-                d.child(
+                    item.text(TEXT_MD)
+                        .text_color(t.text_secondary)
+                        .hover(move |s| s.bg(hover).text_color(primary))
+                        .active(move |s| s.bg(pressed).text_color(primary))
+                        .child(ui::icon(filter.icon(), t.text_secondary))
+                }
+            })
+            .child(div().flex_1().min_w_0().one_line().child(filter.label()))
+            // Like every count, hidden at zero.
+            .when(count > 0, |item| {
+                item.child(
                     div()
-                        .px_1p5()
-                        .min_w(px(20.))
-                        .h(px(18.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded_md()
-                        .text_xs()
-                        .when(attention, |d| {
-                            d.bg(theme::alpha(theme::danger(), 0.15))
-                                .text_color(theme::danger())
-                        })
-                        .when(!attention, |d| {
-                            d.bg(theme::alpha(gpui::white().into(), 0.06))
-                                .text_color(theme::text_secondary())
-                        })
+                        .flex_none()
+                        .text(count_text)
+                        .text_color(count_color)
                         .child(format::count(count)),
                 )
             })
-    }
-
-    fn render_speed_card(&self) -> impl IntoElement {
-        let speed = self.list.total_speed();
-        let active = self
-            .list
-            .rows()
-            .iter()
-            .filter(|r| r.job.state.is_active())
-            .count();
-        let peak = self.speeds.iter().copied().max().unwrap_or(0).max(1);
-        let n = self.speeds.len();
-        let bars = self.speeds.iter().enumerate().map(move |(i, &s)| {
-            let h = if s == 0 {
-                0.06
-            } else {
-                (s as f32 / peak as f32).max(0.1)
-            };
-            // Older samples fade out to the left.
-            let age = (i + 1) as f32 / n as f32;
-            div()
-                .flex_1()
-                .h(relative(h))
-                .rounded_t(px(2.))
-                .bg(theme::alpha(theme::accent(), 0.2 + 0.8 * age))
-        });
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_3()
-            .rounded_xl()
-            .bg(theme::surface())
-            .border_1()
-            .border_color(theme::border())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_xs()
-                    .text_color(theme::text_tertiary())
-                    .child("Speed")
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .when(active > 0, |d| d.child(ui::old::dot(theme::success())))
-                            .child(if active == 1 {
-                                "1 active".to_owned()
-                            } else {
-                                format!("{active} active")
-                            }),
-                    ),
-            )
-            .child(
-                div()
-                    .text_lg()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::text())
-                    .child(format::speed(speed)),
-            )
-            .child(
-                div()
-                    .h(px(34.))
-                    .flex()
-                    .items_end()
-                    .gap(px(2.))
-                    .children(bars),
-            )
+            .on_click(cx.listener(move |this, _, _, cx| this.set_filter(filter, cx)))
     }
 }
 
-/// The tiny brand mark at the top of the sidebar.
-fn brand() -> Div {
+/// The name above a group of filters.
+fn group_label(label: &'static str, t: &Theme) -> Div {
     div()
         .flex()
+        .flex_none()
         .items_center()
-        .gap_2p5()
-        .px_2()
-        .child(
-            div()
-                .size(px(30.))
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .rounded_lg()
-                .bg(theme::accent_gradient())
-                .shadow(theme::glow(theme::accent(), 0.5))
-                .child(ui::old::icon("download", 16., gpui::white())),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::text())
-                        .child("All Media"),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::text_tertiary())
-                        .child("Downloader"),
-                ),
-        )
+        .h(px(GROUP_LABEL_H))
+        .pl(px(SP_16))
+        .text(TEXT_SM_STRONG)
+        .text_color(t.text_tertiary)
+        .child(label)
 }
