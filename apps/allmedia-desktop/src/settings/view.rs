@@ -342,8 +342,9 @@ impl SettingsView {
         cx.notify();
     }
 
-    /// Takes a reported change back and says why, in one sentence. If the
-    /// user has changed the same setting again since, that one stays.
+    /// Takes a reported change back and says why, in one sentence. The answer
+    /// may come late: if the user has changed the same setting again since,
+    /// that one stays, and so does what they are typing.
     pub(crate) fn refuse(
         &mut self,
         id: ChangeId,
@@ -356,7 +357,7 @@ impl SettingsView {
         };
         let (row, reason) = (back.row(), reason.into());
         self.values.apply(back);
-        self.sync(row, window, cx);
+        self.sync_behind(row, window, cx);
         match self.fields.get(&row) {
             Some(field) => field.update(cx, |field, cx| field.set_error(reason, cx)),
             None => {
@@ -413,6 +414,21 @@ impl SettingsView {
             Row::Categories => self.sync_categories(),
             _ => {}
         }
+    }
+
+    /// As [`Self::sync`], but what the user is typing stays.
+    fn sync_behind(&mut self, row: Row, window: &mut Window, cx: &mut Context<Self>) {
+        let is_on = self.limit(row).is_none_or(|limit| limit.on);
+        if let (Some(text), Some(field)) = (self.field_text(row), self.fields.get(&row))
+            && is_on
+            && field.update(cx, |field, cx| field.settle_behind(&text, window, cx))
+        {
+            return;
+        }
+        if row == Row::Times {
+            self.settle_times_behind(window, cx);
+        }
+        self.sync(row, window, cx);
     }
 
     // ---- fields -----------------------------------------------------------------

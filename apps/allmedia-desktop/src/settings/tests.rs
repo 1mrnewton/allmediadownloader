@@ -619,6 +619,56 @@ fn an_answer_that_comes_late_leaves_the_newer_value(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn an_answer_that_comes_late_leaves_what_is_being_typed(cx: &mut TestAppContext) {
+    let mut window = open(Row::SaveTo, cx);
+    window.click("connections");
+    window.keys("secondary-a 2 0 enter secondary-a 1");
+    window.refuse("Too many.");
+    let typing = ("1".into(), Some("Too many.".into()));
+    assert_eq!(window.field(Row::Connections), typing);
+    assert_eq!(window.values().connections, 8);
+    window.keys("2 tab");
+    assert_eq!(window.changes(), [Change::Connections(12)]);
+    // Escape brings back what is in force, not what was refused.
+    window.click("connections");
+    window.keys("secondary-a 2 0 enter secondary-a 1");
+    window.refuse("Too many.");
+    window.keys("escape");
+    assert_eq!(window.field(Row::Connections), ("12".into(), None));
+    // What was left there and is wrong is not being typed.
+    window.keys("secondary-a 2 0 enter secondary-a 9 9 tab");
+    window.refuse("Too many.");
+    let back = ("12".into(), Some("Too many.".into()));
+    assert_eq!(window.field(Row::Connections), back);
+}
+
+#[gpui::test]
+fn a_limit_that_may_not_be_switched_on_keeps_no_number(cx: &mut TestAppContext) {
+    let mut window = open(Row::LimitDownload, cx);
+    window.keys("tab space tab 5");
+    window.refuse("Not now.");
+    let off = ("1024".into(), Some("Not now.".into()));
+    assert_eq!(window.field(Row::LimitDownload), off);
+    window
+        .view
+        .update_in(window.cx, |view, window, cx| view.settle(window, cx));
+    assert_eq!(window.changes(), []);
+}
+
+#[gpui::test]
+fn a_late_answer_leaves_the_time_that_is_being_typed(cx: &mut TestAppContext) {
+    let mut window = open_with(Row::Times, with_times(vec![Slot::NEW]), Vec::new(), cx);
+    window.click("start");
+    window.keys("secondary-a 7 enter secondary-a 8");
+    window.refuse("Not now.");
+    assert_eq!(window.values().times, [Slot::NEW]);
+    assert_eq!(window.start(), ("8".into(), None));
+    window.keys("tab");
+    let eight = slot(Slot::NEW.days, "8", "6", None);
+    assert_eq!(window.changes(), [Change::Times(vec![eight])]);
+}
+
+#[gpui::test]
 fn what_the_owner_sets_is_shown_and_not_reported(cx: &mut TestAppContext) {
     let mut window = open(Row::LimitDownload, cx);
     let limit = Limit { on: true, kbs: 512 };

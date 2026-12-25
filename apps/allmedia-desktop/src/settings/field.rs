@@ -127,6 +127,17 @@ impl Field {
         cx.notify();
     }
 
+    /// Another value has come into force. If the user is typing the next one
+    /// just now, that stays, to be looked at when they are done. Says whether
+    /// it is so; if not, nothing has changed.
+    pub(super) fn settle_behind(&mut self, text: &str, window: &Window, cx: &App) -> bool {
+        let is_typing = self.is_edited(cx) && self.focus_handle(cx).is_focused(window);
+        if is_typing {
+            self.settled = text.to_owned().into();
+        }
+        is_typing
+    }
+
     fn write(&self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.input.update(cx, |input, cx| {
             input.clear(cx);

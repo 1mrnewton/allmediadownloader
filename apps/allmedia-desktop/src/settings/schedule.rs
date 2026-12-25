@@ -204,6 +204,22 @@ impl SettingsView {
         }
     }
 
+    /// Before [`Self::sync_times`]: a time that is being typed stays, though
+    /// the one in force is another now.
+    pub(super) fn settle_times_behind(&mut self, window: &Window, cx: &mut Context<Self>) {
+        // Rows have come or gone. The field may be that of another time.
+        if self.schedule.rows.len() != self.values.times.len() {
+            return;
+        }
+        for (row, slot) in self.schedule.rows.iter().zip(&self.values.times) {
+            for (field, time) in [(&row.start, slot.start), (&row.stop, slot.stop)] {
+                field.update(cx, |field, cx| {
+                    field.settle_behind(&time.to_string(), window, cx)
+                });
+            }
+        }
+    }
+
     /// Drops what was typed and is wrong.
     pub(super) fn reset_times(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for (row, slot) in self.schedule.rows.iter().zip(&self.values.times) {
