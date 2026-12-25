@@ -195,23 +195,28 @@ pub(super) fn subtitle_name(subtitle: &SubtitleOffer) -> SharedString {
     }
 }
 
-/// The name of a language from its BCP 47 tag. One that is not in the list
-/// shows its tag, which still tells it from the others.
+/// The name of a language from its BCP 47 tag, with everything the tag says
+/// after it: "Chinese (Traditional, Taiwan)". A part that is not in the lists
+/// shows as it is, so two languages never get one name.
 fn language_name(tag: &str) -> String {
     let mut parts = tag.split(['-', '_']);
     let language = parts.next().unwrap_or_default().to_ascii_lowercase();
     let Some((_, name)) = LANGUAGES.iter().find(|(code, _)| *code == language) else {
         return tag.to_owned();
     };
-    let place = parts.next().map(|part| {
-        PLACES
-            .iter()
-            .find(|(code, _)| code.eq_ignore_ascii_case(part))
-            .map_or(part, |(_, name)| name)
-    });
-    match place {
-        Some(place) => format!("{name} ({place})"),
-        None => (*name).to_owned(),
+    let more: Vec<&str> = parts
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            PLACES
+                .iter()
+                .find(|(code, _)| code.eq_ignore_ascii_case(part))
+                .map_or(part, |(_, name)| name)
+        })
+        .collect();
+    if more.is_empty() {
+        (*name).to_owned()
+    } else {
+        format!("{name} ({})", more.join(", "))
     }
 }
 
@@ -268,19 +273,27 @@ const LANGUAGES: [(&str, &str); 49] = [
 ];
 
 /// The regions and scripts that most often tell two of a language apart.
-const PLACES: [(&str, &str); 14] = [
+const PLACES: [(&str, &str); 22] = [
     ("419", "Latin America"),
+    ("AR", "Argentina"),
+    ("AU", "Australia"),
+    ("Arab", "Arabic script"),
     ("BR", "Brazil"),
     ("CA", "Canada"),
     ("CN", "China"),
+    ("Cyrl", "Cyrillic"),
     ("ES", "Spain"),
     ("FR", "France"),
     ("GB", "United Kingdom"),
+    ("HK", "Hong Kong"),
     ("Hans", "Simplified"),
     ("Hant", "Traditional"),
     ("IN", "India"),
+    ("Latn", "Latin"),
+    ("MO", "Macao"),
     ("MX", "Mexico"),
     ("PT", "Portugal"),
+    ("SG", "Singapore"),
     ("TW", "Taiwan"),
     ("US", "United States"),
 ];
@@ -341,7 +354,28 @@ mod tests {
         assert_eq!(language_name("en"), "English");
         assert_eq!(language_name("pt-BR"), "Portuguese (Brazil)");
         assert_eq!(language_name("zh-Hans"), "Chinese (Simplified)");
+        assert_eq!(language_name("sr-Latn"), "Serbian (Latin)");
         assert_eq!(language_name("en-ZZ"), "English (ZZ)");
         assert_eq!(language_name("qaa"), "qaa");
+    }
+
+    #[test]
+    fn two_languages_never_share_a_name() {
+        for (tag, name) in [
+            ("zh-Hant", "Chinese (Traditional)"),
+            ("zh-Hant-HK", "Chinese (Traditional, Hong Kong)"),
+            ("zh_Hant_TW", "Chinese (Traditional, Taiwan)"),
+            ("zh-TW", "Chinese (Taiwan)"),
+            ("de-DE-1996", "German (DE, 1996)"),
+            ("de-DE-1901", "German (DE, 1901)"),
+        ] {
+            assert_eq!(language_name(tag), name);
+        }
+        for (ix, (_, name)) in PLACES.iter().enumerate() {
+            assert!(
+                PLACES[..ix].iter().all(|(_, other)| other != name),
+                "{name}"
+            );
+        }
     }
 }
