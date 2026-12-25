@@ -101,8 +101,8 @@ fn net_kind(e: &NetError) -> FailureKind {
     }
     match e {
         NetError::Transport(_) | NetError::Proxy { .. } => FailureKind::Network,
-        // The server answered; `status()` covered it above.
-        NetError::Status { .. } => FailureKind::Server,
+        // The server answered; `status()` covered the first above.
+        NetError::Status { .. } | NetError::BadRedirect { .. } => FailureKind::Server,
         // A proxy setting or a link without a host got past the checks that
         // should have stopped them: that is ours to fix.
         NetError::Config(_) | NetError::NoHost(_) => FailureKind::Internal,
@@ -235,6 +235,10 @@ mod tests {
                     source: None,
                 }),
                 K::Network,
+            ),
+            (
+                EngineError::Net(NetError::BadRedirect { to: url() }),
+                K::Server,
             ),
             (EngineError::Io(disk), K::Disk),
             (
