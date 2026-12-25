@@ -1,6 +1,7 @@
 //! The blocks of a piece that is being downloaded.
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use super::PeerKey;
 use crate::peer::{BLOCK_SIZE, Block};
@@ -52,6 +53,7 @@ enum State {
 pub(super) struct Begun {
     index: u32,
     size: u32,
+    since: Duration,
     blocks: Vec<State>,
     /// How many blocks are free.
     free: u32,
@@ -67,12 +69,13 @@ pub(super) struct Begun {
 }
 
 impl Begun {
-    /// Piece `index` of `size` bytes, with every block free.
-    pub(super) fn new(index: u32, size: u32) -> Self {
+    /// Piece `index` of `size` bytes, begun at `now`, with every block free.
+    pub(super) fn new(index: u32, size: u32, now: Duration) -> Self {
         let blocks = size.div_ceil(BLOCK_SIZE);
         Self {
             index,
             size,
+            since: now,
             blocks: vec![State::Free; blocks as usize],
             free: blocks,
             missing: blocks,
@@ -118,6 +121,18 @@ impl Begun {
     /// True if some block is asked for.
     pub(super) fn is_waiting(&self) -> bool {
         self.missing > self.free
+    }
+
+    /// How long the piece has been on its way.
+    pub(super) fn age(&self, now: Duration) -> Duration {
+        now.saturating_sub(self.since)
+    }
+
+    /// How much longer it will take at least, going by what has arrived so
+    /// far.
+    pub(super) fn time_left(&self, now: Duration) -> Duration {
+        let arrived = self.blocks.len() as u32 - self.missing;
+        self.age(now).saturating_mul(self.missing) / arrived.max(1)
     }
 
     /// Asks `peer` for the first free block.
@@ -251,7 +266,7 @@ mod tests {
 
     #[test]
     fn blocks_are_asked_in_order_and_the_last_one_is_short() {
-        let mut piece = Begun::new(7, 2 * BLOCK_SIZE + 5);
+        let mut piece = Begun::new(7, 2 * BLOCK_SIZE + 5, Duration::ZERO);
         assert!(piece.is_untouched());
         assert_eq!(piece.ask_free(A), Some(block(0, BLOCK_SIZE)));
         assert_eq!(piece.ask_free(A), Some(block(BLOCK_SIZE, BLOCK_SIZE)));
@@ -267,7 +282,7 @@ mod tests {
 
     #[test]
     fn only_blocks_as_the_piece_is_cut_have_a_place() {
-        let piece = Begun::new(7, BLOCK_SIZE + 5);
+        let piece = Begun::new(7, BLOCK_SIZE + 5, Duration::ZERO);
         assert_eq!(piece.place(block(0, BLOCK_SIZE)), Some(0));
         assert_eq!(piece.place(block(BLOCK_SIZE, 5)), Some(1));
         for wrong in [
@@ -283,7 +298,7 @@ mod tests {
 
     #[test]
     fn a_block_is_asked_again_from_three_peers_at_most() {
-        let mut piece = Begun::new(7, 2 * BLOCK_SIZE);
+        let mut piece = Begun::new(7, 2 * BLOCK_SIZE, Duration::ZERO);
         piece.ask_free(A);
         piece.ask_free(A);
         assert!(!piece.can_ask_again(A) && piece.can_ask_again(B));
@@ -302,7 +317,7 @@ mod tests {
 
     #[test]
     fn an_arrival_says_who_else_was_asked() {
-        let mut piece = Begun::new(7, 2 * BLOCK_SIZE);
+        let mut piece = Begun::new(7, 2 * BLOCK_SIZE, Duration::ZERO);
         piece.ask_free(A);
         piece.ask_again(B);
         let asked = piece
@@ -318,5 +333,27 @@ mod tests {
         );
         assert!(piece.is_complete() && !piece.has_free());
         assert_eq!(piece.senders(), BTreeSet::from([A, B]));
+    }
+
+    #[test]
+    fn what_has_arrived_says_how_long_the_rest_takes() {
+        let s = Duration::from_secs;
+        let mut piece = Begun::new(7, 4 * BLOCK_SIZE, s(100));
+        for _ in 0..4 {
+            piece.ask_free(A);
+        }
+        assert_eq!(piece.age(s(110)), s(10));
+        // At least one block every ten seconds would have been seen.
+        assert_eq!(piece.time_left(s(110)), s(40));
+        piece.arrive(0, A);
+        piece.arrive(1, A);
+        assert_eq!(piece.time_left(s(112)), s(12));
+        piece.arrive(2, A);
+        assert_eq!(piece.time_left(s(112)), s(4));
+        // The last one does not come.
+        assert_eq!(piece.time_left(s(130)), s(10));
+        piece.arrive(3, A);
+        assert_eq!(piece.time_left(s(130)), s(0));
+        assert_eq!(piece.age(s(0)), s(0));
     }
 }

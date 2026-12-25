@@ -80,6 +80,8 @@ struct Swarm {
     sent: u64,
     /// Every request ever made: when, by whom, to whom.
     requests: Vec<(Duration, usize, usize, Block)>,
+    /// Requests that were closed because the peer was slow.
+    taken_from_slow: usize,
 }
 
 fn key(peer: usize) -> PeerKey {
@@ -164,6 +166,7 @@ impl Swarm {
             wire: BTreeMap::new(),
             sent: 0,
             requests: Vec::new(),
+            taken_from_slow: 0,
         }
     }
 
@@ -361,12 +364,17 @@ impl Swarm {
             .next(key(from), wanted.saturating_sub(open), now);
         let asking = open + blocks.len() > 0;
         peer.choker.asking(key(from), asking, now);
+        let cancel = peer.picker.to_cancel();
         for block in blocks {
             self.requests.push((now, at, from, block));
             if let Some(link) = self.peers[at].links.get_mut(&key(from)) {
                 link.asked.insert(block, now);
             }
             self.send(at, from, &Message::Request(block));
+        }
+        for (other, block) in cancel {
+            self.taken_from_slow += 1;
+            self.send(at, number(other), &Message::Cancel(block));
         }
     }
 
@@ -501,9 +509,10 @@ fn every_peer_that_stays_gets_every_piece_right() {
         let wanted = swarm.peers.len() * PIECES as usize * 3;
         println!(
             "seed {seed}: done after {:?}, {} requests for {wanted} blocks, bad peers named {named} times, \
-             after at most {worst} failed pieces",
+             after at most {worst} failed pieces, {} requests taken from slow ones",
             swarm.now,
             swarm.requests.len(),
+            swarm.taken_from_slow,
         );
         assert!(named > 20, "{named}");
         assert!(LEAVING.iter().all(|(_, at)| swarm.now.as_secs() > *at));

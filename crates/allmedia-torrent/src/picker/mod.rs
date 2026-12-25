@@ -62,13 +62,24 @@
 //! such pieces that makes at most **`2 + n` failed pieces**, however many
 //! good peers there are.
 //!
-//! A piece that is reserved for one peer is started over by another if the
-//! first one leaves, or if it chokes us or sends nothing and there is nothing
-//! else left to do. The blocks that had come are then asked for again, also
-//! those that [`Picker::received`] had called new. After the third time the
-//! piece is open to everyone, those on probation included, so that a swarm of
-//! slow peers gets it done. That is the one exception to the bound: such a
-//! piece can fail once more, and then the count starts anew.
+//! A piece that is reserved for one peer is started over by another that has
+//! nothing else left to do:
+//!
+//! - if the first one leaves, chokes us or does not send what it was asked
+//!   for. After the third time the piece is open to everyone, those on
+//!   probation included, so that a swarm of peers that come and go gets it
+//!   done. That is the one exception to the bound: such a piece can fail once
+//!   more, and then the count starts anew.
+//! - if the first one is slow: it has had the piece for ten seconds, and will
+//!   need ten more and twice as long for the rest as the other for all of it.
+//!   So one slow peer does not hold up the end of a download. This is as often
+//!   as there is a peer that is so much faster, and the piece still comes from
+//!   one peer. A peer on probation does the same with pieces that others
+//!   share, because it may not add to those.
+//!
+//! The blocks that had come are then asked for again, also those that
+//! [`Picker::received`] had called new. The requests that are still open at a
+//! slow peer are closed, and [`Picker::to_cancel`] names them.
 //!
 //! # What it costs
 //!

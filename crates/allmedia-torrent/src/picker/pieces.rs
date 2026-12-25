@@ -32,9 +32,14 @@ const SUGGESTED_LIMIT: usize = 16;
 /// us.
 const ALLOWED_LIMIT: usize = 128;
 
-/// A piece that is to come from one peer is started over by another so many
-/// times at most. After that any number of peers may share it.
+/// So many times a piece that is to come from one peer is started over by
+/// another because the first could not go on. After that any number of peers
+/// may share it.
 const PASSED_LIMIT: u8 = 3;
+
+/// A piece that is reserved for a slow peer is left to it for so long at
+/// least, and also if it needs no longer for the rest.
+const PATIENCE: Duration = Duration::from_secs(10);
 
 /// The requests to keep open at a peer, whatever its speed.
 const FEWEST_REQUESTS: usize = 4;
@@ -117,6 +122,9 @@ struct Peer {
     own: Vec<u32>,
     walk: Walk,
     speed: Rate<SPEED_WINDOW>,
+    /// The most it has sent in a second, which is what it can be expected to
+    /// do again after it had nothing to do. 0 if it has not sent anything.
+    best_speed: u64,
     /// How many requests it keeps in its queue.
     queue_limit: Option<u32>,
     /// It had a part in so many failed pieces that came from several peers,
@@ -142,6 +150,7 @@ impl Peer {
             own: Vec::new(),
             walk: Walk::new(),
             speed: Rate::new(),
+            best_speed: 0,
             queue_limit: None,
             failures: 0,
             probation: 0,
@@ -161,6 +170,24 @@ impl Peer {
         !self.banned && avoided.count() < AVOID_LIMIT
     }
 
+    /// True if a request for a block of the piece is open.
+    fn is_asked(&self, index: u32) -> bool {
+        let first = Block {
+            index,
+            begin: 0,
+            length: 0,
+        };
+        let next = self.requests.range(first..).next();
+        next.is_some_and(|block| block.index == index)
+    }
+
+    /// How long it would need for so many bytes. No time at all if that is
+    /// not known, so that a new peer gets to show it.
+    fn time_for(&self, bytes: u32) -> Duration {
+        let seconds = u64::from(bytes).checked_div(self.best_speed);
+        Duration::from_secs(seconds.unwrap_or(0))
+    }
+
     /// True if the peer can be asked for the piece.
     fn can_send(&self, index: u32, now: Duration) -> bool {
         self.pieces.get(index) && self.may_ask(index, now) && self.is_usable(now)
@@ -173,8 +200,7 @@ struct Doubt {
     /// So many times it failed with blocks from several peers, none of which
     /// is known to be bad.
     failed: u32,
-    /// How often it was taken from one peer and started over since it last
-    /// failed.
+    /// How often the one peer could not go on with it since it last failed.
     passed: u8,
 }
 
@@ -227,6 +253,8 @@ pub struct Picker {
     /// Peers that sent a bad piece, also those that have left: blocks of
     /// theirs may still be in pieces that are not complete.
     banned: BTreeSet<PeerKey>,
+    /// Requests that were closed and have not been cancelled yet.
+    closed: Vec<(PeerKey, Block)>,
     looked: u64,
 }
 
@@ -283,6 +311,7 @@ impl Picker {
             suspicions: Vec::new(),
             peers: BTreeMap::new(),
             banned: BTreeSet::new(),
+            closed: Vec::new(),
             looked: 0,
         };
         picker.apply_files();
@@ -493,7 +522,12 @@ impl Picker {
     /// They count as asked for from here on.
     ///
     /// Nothing is left to ask of this peer if there are fewer. That can
-    /// change with every other call, also with one about another peer.
+    /// change with every other call, also with one about another peer, and as
+    /// time passes. So call this for every peer once a second or so, not only
+    /// when something has come from it.
+    ///
+    /// It may close requests of other peers; see
+    /// [`to_cancel`](Self::to_cancel).
     pub fn next(&mut self, peer: PeerKey, how_many: usize, now: Duration) -> Vec<Block> {
         let mut blocks = Vec::new();
         if let Some(known) = self.peers.get_mut(&peer) {
@@ -502,7 +536,7 @@ impl Picker {
         while blocks.len() < how_many {
             let before = blocks.len();
             if let Some(index) = self.choose(peer, now) {
-                self.ask_free(peer, index, how_many, &mut blocks);
+                self.ask_free(peer, index, how_many, now, &mut blocks);
             } else if let Some(index) = self.choose_again(peer, now) {
                 self.ask_again(peer, index, how_many, &mut blocks);
             }
@@ -511,6 +545,19 @@ impl Picker {
             }
         }
         blocks
+    }
+
+    /// The requests that [`next`](Self::next) has closed since the last call
+    /// of this method, because it gave a piece from a slow peer to another
+    /// one. Send the peers a [`Cancel`](crate::peer::Message::Cancel).
+    pub fn to_cancel(&mut self) -> Vec<(PeerKey, Block)> {
+        let mut closed = std::mem::take(&mut self.closed);
+        // A peer that has left needs none, nor one that was asked again.
+        closed.retain(|(peer, block)| {
+            let known = self.peers.get(peer);
+            known.is_some_and(|known| !known.requests.contains(block))
+        });
+        closed
     }
 
     /// The best piece with a free block for the peer.
@@ -586,7 +633,8 @@ impl Picker {
     }
 
     /// The last resort before the endgame: a piece that is reserved for
-    /// somebody who cannot go on with it. It is started over for `peer`.
+    /// somebody who cannot go on with it, or who is slow. It is started over
+    /// for `peer`.
     fn take_over(&mut self, peer: PeerKey, now: Duration) -> Option<u32> {
         let known = self.peers.get(&peer)?;
         let mut looked = 0;
@@ -635,30 +683,68 @@ impl Picker {
                 });
             start_over = found.is_some_and(|index| !is_open(&index));
         }
+
+        // From a peer that is slow, if this one needs half the time for all of
+        // it that the other needs for the rest. Peers that are about equal
+        // would only take it from each other. To somebody on probation, all
+        // pieces that others have begun are out of reach, so any of them may
+        // be slow.
+        if found.is_none() {
+            let shared = (known.probation > 0)
+                .then(|| [Stage::Begun, Stage::Asked].map(|stage| self.order.in_stage(stage)));
+            let shared = shared.into_iter().flatten().flatten().map(|key| key.index);
+            let is_open = |index: &u32| self.doubts.get(index).is_some_and(Doubt::is_open_to_all);
+            let is_slow = |index: &u32| {
+                let needed = known.time_for(self.piece_size(*index));
+                self.begun.get(index).is_some_and(|begun| {
+                    begun.owner != Some(peer)
+                        && begun.age(now) >= PATIENCE
+                        && begun.time_left(now) >= PATIENCE.max(needed.saturating_mul(2))
+                })
+            };
+            found = self
+                .owned
+                .iter()
+                .copied()
+                .chain(shared)
+                .filter(|index| self.table.is_wanted(*index) && !is_open(index))
+                .find(|index| look(index) && is_slow(index) && !known.is_asked(*index));
+            if let Some(index) = found {
+                self.looked += looked;
+                self.take_from_slow(index, now);
+                return found;
+            }
+        }
         self.looked += looked;
         if let Some(index) = found
             && start_over
         {
-            self.start_over(index);
+            self.pass_on(index);
         }
         found
     }
 
     /// In the endgame, the best piece of which a block can be asked from
-    /// this peer as well.
+    /// this peer as well. One on probation may share only those that are open
+    /// to everyone.
     fn choose_again(&mut self, peer: PeerKey, now: Duration) -> Option<u32> {
         if !self.is_endgame() {
             return None;
         }
         let (table, begun, looked) = (&self.table, &self.begun, &mut self.looked);
         let known = self.peers.get_mut(&peer)?;
-        if known.probation > 0 || !known.is_usable(now) {
+        if !known.is_usable(now) {
             return None;
         }
+        let on_probation = known.probation > 0;
+        let doubts = &self.doubts;
+        let may_share =
+            |index| !on_probation || doubts.get(&index).is_some_and(Doubt::is_open_to_all);
         let can_ask = |index: u32| {
-            begun
-                .get(&index)
-                .is_some_and(|begun| begun.can_ask_again(peer))
+            may_share(index)
+                && begun
+                    .get(&index)
+                    .is_some_and(|begun| begun.can_ask_again(peer))
         };
         if known.choking {
             *looked += known.allowed.len() as u64;
@@ -690,14 +776,21 @@ impl Picker {
 
     /// Asks the peer for free blocks of piece `index`, until there are
     /// `how_many` in `blocks`.
-    fn ask_free(&mut self, peer: PeerKey, index: u32, how_many: usize, blocks: &mut Vec<Block>) {
+    fn ask_free(
+        &mut self,
+        peer: PeerKey,
+        index: u32,
+        how_many: usize,
+        now: Duration,
+        blocks: &mut Vec<Block>,
+    ) {
         let size = self.piece_size(index);
         let Some(known) = self.peers.get_mut(&peer) else {
             return;
         };
         let begun = self.begun.entry(index).or_insert_with(|| {
             let doubt = self.doubts.get(&index).copied().unwrap_or_default();
-            let mut begun = Begun::new(index, size);
+            let mut begun = Begun::new(index, size, now);
             if doubt.is_from_one() || (known.probation > 0 && !doubt.is_open_to_all()) {
                 begun.owner = Some(peer);
                 known.own.push(index);
@@ -742,6 +835,7 @@ impl Picker {
             return Received::Unwanted;
         };
         known.speed.add(u64::from(block.length), now);
+        known.best_speed = known.best_speed.max(known.speed.per_second(now));
         let was_open = known.requests.remove(&block);
         let on_probation = known.probation > 0;
         if known.banned || !self.is_missing(index) {
@@ -751,7 +845,7 @@ impl Picker {
         if !self.begun.contains_key(&index) {
             // Late, and the piece has been given up since.
             let doubted = self.doubts.get(&index).is_some_and(Doubt::is_from_one);
-            let begun = Begun::new(index, self.piece_size(index));
+            let begun = Begun::new(index, self.piece_size(index), now);
             if on_probation || doubted || begun.place(block).is_none() {
                 return Received::Unwanted;
             }
@@ -1170,17 +1264,36 @@ impl Picker {
         for index in own.unwrap_or_default() {
             // One that is complete is being checked, and that goes on.
             if !self.begun.get(&index).is_some_and(Begun::is_complete) {
-                self.start_over(index);
+                self.pass_on(index);
             }
         }
     }
 
     /// Drops what there is of a begun piece that was to come from one peer,
-    /// or now is to.
-    fn start_over(&mut self, index: u32) {
+    /// or now is to, because nobody can go on with it.
+    fn pass_on(&mut self, index: u32) {
         self.forget(index);
         let doubt = self.doubts.entry(index).or_default();
         doubt.passed = doubt.passed.saturating_add(1);
+        self.restage(index);
+    }
+
+    /// Drops what there is of a begun piece because somebody else is faster,
+    /// and closes the requests for it.
+    ///
+    /// This is not counted: every time the piece is with a peer that is twice
+    /// as fast, so it ends by itself. Whoever has lost it is no longer taken
+    /// to be as fast as it once was, or it would get it back.
+    fn take_from_slow(&mut self, index: u32, now: Duration) {
+        if let Some(begun) = self.forget(index) {
+            for (peer, block) in begun.waiting() {
+                if let Some(known) = self.peers.get_mut(&peer) {
+                    known.requests.remove(&block);
+                    known.best_speed = known.speed.per_second(now).max(1);
+                    self.closed.push((peer, block));
+                }
+            }
+        }
         self.restage(index);
     }
 
