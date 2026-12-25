@@ -56,7 +56,8 @@ impl Map {
     /// under DRM.
     ///
     /// The IV is always the key tag's own. A section has no sequence number
-    /// to stand in for a missing one.
+    /// to stand in for a missing one, so the parser refuses a playlist whose
+    /// AES-128 key over an `EXT-X-MAP` has no IV.
     pub fn aes128(&self) -> Option<Aes128<'_>> {
         let key = ordinary_key(&self.keys)?;
         Some(Aes128 {

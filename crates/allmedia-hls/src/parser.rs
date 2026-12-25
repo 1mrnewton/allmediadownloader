@@ -363,13 +363,21 @@ impl<'a> Reader<'a> {
                 Some(ByteRange { length, offset })
             }
         };
-        self.map = Some(Arc::new(Map {
+        let map = Map {
             uri,
             byte_range,
             // A key applies to the sections declared after it, just as it
             // applies to the segments after it.
             keys: self.keys.clone(),
-        }));
+        };
+        // A segment whose key has no IV uses its sequence number. A section
+        // has no number, so the format requires the IV to be written
+        // (RFC 8216, section 4.3.2.5). Any IV made up here would decrypt the
+        // first block of the section to the wrong bytes.
+        if map.protection() == Protection::Aes128 && map.aes128().is_none() {
+            return Err(invalid("the AES-128 key that applies to it has no IV"));
+        }
+        self.map = Some(Arc::new(map));
         Ok(())
     }
 

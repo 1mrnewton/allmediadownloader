@@ -179,6 +179,34 @@ fn a_map_that_cannot_be_used() {
 }
 
 #[test]
+fn a_map_under_an_aes_128_key_that_has_no_iv() {
+    let reason = "the AES-128 key that applies to it has no IV";
+    let key = "#EXT-X-KEY:METHOD=AES-128,URI=\"k.bin\"";
+    let map = "#EXT-X-MAP:URI=\"init.mp4\"";
+    let text = format!("#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:5\n{key}\n{map}\n#EXTINF:4,\na.m4s\n");
+    assert_eq!(refused(&text), invalid(4, "EXT-X-MAP", reason));
+
+    // The key came earlier and segments have used it since.
+    let text = format!("#EXTM3U\n{key}\n#EXTINF:4,\na.ts\n#EXT-X-DISCONTINUITY\n{map}\n");
+    assert_eq!(refused(&text), invalid(6, "EXT-X-MAP", reason));
+
+    // With the IV written, with the map first, after METHOD=NONE, and under
+    // a key that is DRM anyway, the same lines are read.
+    for text in [
+        format!("#EXTM3U\n{key},IV=0x1\n{map}\n#EXTINF:4,\na.m4s\n"),
+        format!("#EXTM3U\n{map}\n{key}\n#EXTINF:4,\na.m4s\n"),
+        format!("#EXTM3U\n{key}\n#EXT-X-KEY:METHOD=NONE\n{map}\n#EXTINF:4,\na.m4s\n"),
+        format!("#EXTM3U\n{key},KEYFORMAT=\"com.widevine\"\n{map}\n#EXTINF:4,\na.m4s\n"),
+        format!(
+            "#EXTM3U\n{key}\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://v/a\",\
+             KEYFORMAT=\"com.apple.streamingkeydelivery\"\n{map}\n#EXTINF:4,\na.m4s\n"
+        ),
+    ] {
+        assert!(read(&text).is_ok(), "{text}");
+    }
+}
+
+#[test]
 fn a_key_that_cannot_be_used() {
     let tag = "EXT-X-KEY";
     let with = |attributes: &str| {
