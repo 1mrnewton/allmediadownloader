@@ -205,9 +205,10 @@ pub(crate) fn without_link_secrets(text: &str, keep: Keep) -> String {
     while let Some(colon) = rest.find(':') {
         let (before, after) = rest.split_at(colon + 1);
         out.push_str(before);
-        rest = if let Some(link) = after.strip_prefix("//") {
+        rest = if let Some(slashes) = two_slashes(after) {
+            let (slashes, link) = after.split_at(slashes);
             let (link, after) = link.split_at(link_end(link));
-            out.push_str("//");
+            out.push_str(slashes);
             push_link(link, keep, &mut out);
             after
         } else if after.starts_with('?') {
@@ -257,6 +258,23 @@ pub fn bare_link(link: &str) -> String {
     out
 }
 
+/// The length of the two slashes at the start of a text that follows a scheme's
+/// colon, if they are there. In the JSON of a page they may be `\/` or `\u002F`,
+/// with more backslashes where that was quoted again.
+fn two_slashes(text: &str) -> Option<usize> {
+    let after_slash = |text: &str| -> Option<usize> {
+        let bare = text.trim_start_matches('\\');
+        let escapes = text.len() - bare.len();
+        let encoded = bare
+            .get(..5)
+            .is_some_and(|start| escapes > 0 && start.eq_ignore_ascii_case("u002f"));
+        let slash = if encoded { 5 } else { 1 };
+        (encoded || bare.starts_with('/')).then_some(escapes + slash)
+    };
+    let first = after_slash(text)?;
+    Some(first + after_slash(&text[first..])?)
+}
+
 /// Where a link at the start of `text` ends. Brackets and commas may be part
 /// of a query, so they do not end it: losing a bracket after a link is better
 /// than keeping a token.
@@ -288,12 +306,16 @@ fn push_link(link: &str, keep: Keep, out: &mut String) {
             return;
         }
         // The path may hold another link, with a login of its own.
-        let Some(inner) = path.find("://") else {
+        let inner = path.match_indices(':').find_map(|(colon, _)| {
+            let start = colon + 1;
+            Some(start + two_slashes(&path[start..])?)
+        });
+        let Some(inner) = inner else {
             out.push_str(path);
             return;
         };
-        out.push_str(&path[..inner + 3]);
-        link = &path[inner + 3..];
+        out.push_str(&path[..inner]);
+        link = &path[inner..];
     }
 }
 
@@ -418,6 +440,21 @@ mod tests {
                 "magnet: n=1",
             ),
             ("MAGNET:?xt=1", "MAGNET:"),
+            // As JSON writes them, and that quoted again.
+            (
+                r#"{"url":"https:\/\/u:p@a.test\/v?t=1","n":1}"#,
+                r#"{"url":"https:\/\/a.test\/v","n":1}"#,
+            ),
+            (
+                r#"\"https:\\/\\/a.test\\/web\\/https:\\/\\/u:p@a.test\\/v?t=1\""#,
+                r#"\"https:\\/\\/a.test\\/web\\/https:\\/\\/a.test\\/v""#,
+            ),
+            (
+                r"https:\u002F\u002fu:p@a.test\u002Fv?t=1\u0026k=2 n=1",
+                r"https:\u002F\u002fa.test\u002Fv n=1",
+            ),
+            // No links.
+            (r"C:\\a\u002Fb?c D:\/a?b", r"C:\\a\u002Fb?c D:\/a?b"),
         ] {
             assert_eq!(without_link_secrets(given, Keep::Path), kept);
         }
@@ -447,6 +484,14 @@ mod tests {
                 "magnet: n=1",
             ),
             ("http://[::1]:80/a", "http://[::1]:80"),
+            (
+                r#""https:\/\/u:p@a.test\/v\/w?sig=1", "n""#,
+                r#""https:\/\/a.test", "n""#,
+            ),
+            (
+                r"https:\\u002F\\u002Fa.test\\u002Fv",
+                r"https:\\u002F\\u002Fa.test",
+            ),
         ] {
             assert_eq!(without_link_secrets(given, Keep::Host), kept);
         }
@@ -563,6 +608,8 @@ mod tests {
             "https://a.test/?q ",
             "Url {",
             "Url {scheme}",
+            ":\\",
+            "a://b/:\\",
         ] {
             let text = part.repeat(200_000);
             let start = std::time::Instant::now();

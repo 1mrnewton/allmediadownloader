@@ -411,6 +411,8 @@ mod tests {
             "https://h.test/v?next=https://u:SECRET@h.test/SECRET",
             "https://u:1/SECRET@h.test/v?a=SECRET",
             "magnet:?xt=urn:btih:SECRET&tr=http://t.test/SECRET",
+            r#"{"src":"https:\/\/u:SECRET@h.test\/SECRET\/v.mp4?SECRET"}"#,
+            r"https:\u002F\u002Fh.test\u002FSECRET\u002Fv.mp4?a=1\u0026b=SECRET",
             "https%3A%2F%2Fu%3ASECRET%40h.test%2Fv%3Fa%3DSECRET",
             "h.test/v?a=SECRET&b=SECRET",
             "u:SECRET@h.test/v",

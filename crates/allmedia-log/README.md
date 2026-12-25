@@ -68,6 +68,7 @@ the form `scheme://…` the user name, the password, the query and the fragment
 are left out, also of a link inside another one's path. If what stands for the
 host cannot be one (a password with a `/` in it does that), nothing of the
 link stays. Of a link that is only a query, like `magnet:?…`, the scheme stays.
+The slashes may be written as in JSON, `\/` or `\u002F`.
 In the `Debug` form of a `Url` each part of the link has a field of its own, and
 the password is one of them: `…` stands for all of it. The net knows nothing
 about other secrets, nor about a link written without its scheme.
@@ -172,7 +173,8 @@ The user may post it in public, so it holds less than the log:
 - paths outside the home folder, and on Windows the home folder's short name
   (`C:\Users\AMAOWU~1`);
 - the names of sites, and the path of a link that was written without its
-  scheme (`site.example/private/page`);
+  scheme (`site.example/private/page`) or with its slashes encoded in another
+  way than in JSON (`https:&#47;&#47;…`);
 - any other secret, such as what follows `password=`. Keep those out of panic
   messages, as out of the log.
 
