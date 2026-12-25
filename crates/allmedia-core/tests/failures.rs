@@ -206,6 +206,49 @@ async fn a_file_replaced_during_the_download() {
     core.shutdown().await.unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_partial_file_that_cannot_be_opened_keeps_its_progress() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = serve(ServerConfig::new(2048 * KIB)).await;
+    hold_back(&server);
+    let dir = temp_dir("fail-read-only");
+    let mut cfg = config(&dir);
+    cfg.connections = 1;
+    let core = Core::spawn(cfg).await.unwrap();
+    let id = core
+        .add(AddRequest::new(server.url().as_str()))
+        .await
+        .unwrap();
+    wait_for(&core, id, "saved progress", |j| j.downloaded > 0).await;
+    core.pause(id).await.unwrap();
+    let paused = wait_for(&core, id, "pause", is(JobState::Paused)).await;
+    let_through(&server);
+
+    let part = dir.join("downloads/file.bin.amdpart");
+    let writable = |on| {
+        let mode = if on { 0o644 } else { 0o444 };
+        std::fs::set_permissions(&part, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    writable(false);
+    core.resume(id).await.unwrap();
+    expect_failure(&core, id, FailureKind::Disk).await;
+    assert_eq!(job(&core, id).await.downloaded, paused.downloaded);
+
+    writable(true);
+    let before = server.state.range_log.lock().unwrap().len();
+    core.resume(id).await.unwrap();
+    let done = wait_for(&core, id, "completion", is(JobState::Completed)).await;
+    assert_eq!(std::fs::read(done.dest.unwrap()).unwrap(), *server.body);
+    let asked = ranges_since(&server, before);
+    assert!(
+        asked.iter().all(|r| range_start(r) > 0),
+        "it carried on ({asked:?})"
+    );
+    core.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn trying_again_clears_the_kind() {
     let server = serve(ServerConfig::new(64 * KIB)).await;

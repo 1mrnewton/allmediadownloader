@@ -175,6 +175,23 @@ async fn a_pause_while_a_fresh_link_is_looked_for() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_pause_that_is_taken_back_at_once() {
+    let s = setup("pause-resume").await;
+    hold_back(&s.server);
+    let id = s.add().await;
+    wait_for(&s.core, id, "saved progress", |j| j.downloaded > 0).await;
+
+    // Nothing in between: the download has had no time to stop.
+    s.core.pause(id).await.unwrap();
+    s.core.resume(id).await.unwrap();
+    s.core.pause_all().await.unwrap();
+    s.core.resume_all().await.unwrap();
+    let_through(&s.server);
+    s.completes(&s.core, id).await;
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_removal_while_a_fresh_link_is_looked_for() {
     let s = setup("remove-refresh").await;
     let id = s.refreshing().await;
