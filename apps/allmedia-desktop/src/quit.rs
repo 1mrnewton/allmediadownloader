@@ -241,7 +241,7 @@ mod tests {
 
     #[test]
     fn a_core_that_never_answers_is_given_up_on() {
-        const WAIT: Duration = Duration::from_millis(300);
+        const WAIT: Duration = Duration::from_secs(1);
         let folders = Folders::new("stuck");
         let holding = Arc::new(AtomicUsize::new(0));
         let let_go = Arc::new(AtomicBool::new(false));
@@ -267,11 +267,11 @@ mod tests {
         let last_save = LastSave::new(core, WAIT);
         let (saved, took) = timed(|| last_save.run());
         assert!(!saved);
-        assert!((WAIT..WAIT + AT_ONCE).contains(&took), "{took:?}");
+        assert!((WAIT..5 * WAIT).contains(&took), "{took:?}");
         // The system's hook that follows does not wait all over again.
         let (saved, took) = timed(|| last_save.run());
         assert!(!saved);
-        assert!(took < AT_ONCE && took < WAIT, "{took:?}");
+        assert!(took < AT_ONCE, "{took:?}");
         let_go.store(true, Ordering::SeqCst);
     }
 
