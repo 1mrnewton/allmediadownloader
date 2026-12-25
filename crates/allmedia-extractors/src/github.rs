@@ -26,6 +26,10 @@ const FOLDERS: &str = "GitHub folders; open a file and copy the link of its Raw 
 const FILE_PAGES: &str = "GitHub file pages; copy the link of the Raw button";
 const ISSUES: &str = "GitHub issues and pull requests; copy the link of an attached file";
 
+/// What turns the link of an issue, a pull request or a commit into the link
+/// of a file: `/pull/1.patch`.
+const EXPORTS: [&str; 3] = [".patch", ".diff", ".json"];
+
 /// First parts of an address that are pages of the site and not accounts, so
 /// that `/features/actions` is not called a repository. GitHub publishes no
 /// list of them. One that is missing here only gets the wrong name.
@@ -141,9 +145,16 @@ fn classify(url: &Url) -> Option<Link> {
         ["blob", ..] if !url.query_pairs().any(|(key, _)| key == "raw") => {
             Some(Link::Page(FILE_PAGES))
         }
-        ["issues" | "pulls" | "pull", ..] => Some(Link::Page(ISSUES)),
+        ["issues" | "pulls" | "pull", ..] if !is_export(&rest) => Some(Link::Page(ISSUES)),
         _ => None,
     }
+}
+
+/// Whether a path ends as one of [`EXPORTS`].
+pub(crate) fn is_export(parts: &[&str]) -> bool {
+    parts
+        .last()
+        .is_some_and(|last| EXPORTS.iter().any(|ext| last.ends_with(ext)))
 }
 
 /// `v1.0.zip` in `repo` becomes `repo-v1.0.zip`.
@@ -457,6 +468,11 @@ mod tests {
             "https://github.com/o/r/releases/download/v1",
             "https://github.com/o/r/blob/main/a.zip?raw=true",
             "https://github.com/o/r/raw/main/a.zip",
+            "https://github.com/o/r/pull/1.patch",
+            "https://github.com/o/r/pull/1.diff",
+            "https://github.com/o/r/pull/1/commits/0a1b2c3.patch",
+            "https://github.com/o/r/commit/0a1b2c3.patch",
+            "https://github.com/o/r/issues/1.json",
             "https://github.com/o/r/archive/main.exe",
             "https://github.com/o/r/archive/.zip",
             "https://gist.github.com/o/r/releases/latest",

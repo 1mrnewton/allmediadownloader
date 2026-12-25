@@ -7,7 +7,7 @@ use allmedia_extract::{
 };
 use serde_json::Value;
 
-use crate::github::{file_link, release_title, url_with};
+use crate::github::{file_link, is_export, release_title, url_with};
 
 const ID: &str = "gitlab";
 
@@ -57,6 +57,7 @@ const OLD_ROUTES: &[&str] = &[
     "blame",
     "blob",
     "builds",
+    "commit",
     "commits",
     "edit",
     "files",
@@ -200,11 +201,13 @@ fn page(parts: &[&str]) -> Option<&'static str> {
         return None;
     }
     match rest {
+        // The feed of what happened in a project. No project has such a name.
+        [] if project[project.len() - 1].ends_with(".atom") => None,
         [] => Some(PROJECTS),
         ["releases"] => Some(RELEASE_LISTS),
         ["tree", ..] => Some(FOLDERS),
         ["blob", ..] => Some(FILE_PAGES),
-        ["issues" | "work_items" | "merge_requests", ..] => Some(ISSUES),
+        ["issues" | "work_items" | "merge_requests", ..] if !is_export(rest) => Some(ISSUES),
         _ => None,
     }
 }
@@ -599,6 +602,13 @@ mod tests {
             "https://gitlab.com/g/p/raw/main/a.zip",
             "https://gitlab.com/g/p/uploads/0123abc/a.mp4",
             "https://gitlab.com/g/p/-/raw/main/a.zip",
+            "https://gitlab.com/g/p/-/merge_requests/1.patch",
+            "https://gitlab.com/g/p/-/merge_requests/1.diff",
+            "https://gitlab.com/g/p/merge_requests/1.patch",
+            "https://gitlab.com/g/p/-/commit/0a1b2c3.patch",
+            "https://gitlab.com/g/p/commit/0a1b2c3.patch",
+            "https://gitlab.com/g/p/-/issues/1.json",
+            "https://gitlab.com/g/p.atom",
             "https://gitlab.com/p/-/releases/v1",
             "https://gitlab.com/g/p/-/archive/main",
             "https://gitlab.com/g/p/-/package_files/12",
