@@ -364,8 +364,11 @@ async fn real_run(backend: &dyn MediaBackend, case: &Case, folder: &Path) -> Res
     let after = snapshot(&dir)?;
     match after.get(&out_in_dir) {
         None => return Err("the run succeeded but the output file is not there".into()),
-        Some(bytes) if bytes.is_empty() => return Err("the output file is empty".into()),
-        Some(_) => {}
+        Some(Entry::Folder) => return Err("the output is a folder, not a file".into()),
+        Some(Entry::File(bytes)) if bytes.is_empty() => {
+            return Err("the output file is empty".into());
+        }
+        Some(Entry::File(_)) => {}
     }
     let changed = changes(&before, &after, Some(&out_in_dir));
     if !changed.is_empty() {
@@ -389,46 +392,63 @@ fn set_up(case: &Case, dir: &Path) -> Result<MediaOp, String> {
     fresh().map_err(|e| format!("could not set the case up in {}: {e}", dir.display()))
 }
 
-/// Every file below a folder with its bytes, by path inside the folder.
-/// Fixture files are small, so holding them all is fine.
-type Snapshot = BTreeMap<PathBuf, Vec<u8>>;
+/// What sits at one path below a folder.
+#[derive(Debug, PartialEq, Eq)]
+enum Entry {
+    /// A file, with its bytes. Fixture files are small, so holding them all
+    /// is fine.
+    File(Vec<u8>),
+    /// A folder. Recorded for itself, so that an empty one a backend made
+    /// and forgot is seen too.
+    Folder,
+}
+
+/// Everything below a folder, files and folders, by path inside it.
+type Snapshot = BTreeMap<PathBuf, Entry>;
 
 fn snapshot(dir: &Path) -> Result<Snapshot, String> {
-    fn walk(root: &Path, dir: &Path, files: &mut Snapshot) -> io::Result<()> {
+    fn walk(root: &Path, dir: &Path, entries: &mut Snapshot) -> io::Result<()> {
         for entry in fs::read_dir(dir)? {
             let path = entry?.path();
+            let inside = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
             if path.is_dir() {
-                walk(root, &path, files)?;
+                entries.insert(inside, Entry::Folder);
+                walk(root, &path, entries)?;
             } else {
-                let inside = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
-                files.insert(inside, fs::read(&path)?);
+                entries.insert(inside, Entry::File(fs::read(&path)?));
             }
         }
         Ok(())
     }
-    let mut files = Snapshot::new();
-    walk(dir, dir, &mut files)
+    let mut entries = Snapshot::new();
+    walk(dir, dir, &mut entries)
         .map_err(|e| format!("could not read the folder {}: {e}", dir.display()))?;
-    Ok(files)
+    Ok(entries)
 }
 
 /// What differs between two snapshots, in words, leaving out the one file
-/// that is allowed to be new or different.
+/// that is allowed to be new or different. A folder is named as one
+/// (`the folder tmp`), so it is not taken for a file.
 fn changes(before: &Snapshot, after: &Snapshot, allowed: Option<&Path>) -> Vec<String> {
+    let named = |path: &Path, entry: &Entry| match entry {
+        Entry::File(_) => path.display().to_string(),
+        Entry::Folder => format!("the folder {}", path.display()),
+    };
     let mut changed = Vec::new();
-    for (path, bytes) in after {
+    for (path, entry) in after {
         if Some(path.as_path()) == allowed {
             continue;
         }
         match before.get(path) {
-            None => changed.push(format!("{} was left behind", path.display())),
-            Some(old) if old != bytes => changed.push(format!("{} was changed", path.display())),
+            None => changed.push(format!("{} was left behind", named(path, entry))),
+            // Other bytes, or a file where a folder was and the reverse.
+            Some(old) if old != entry => changed.push(format!("{} was changed", path.display())),
             Some(_) => {}
         }
     }
-    for path in before.keys() {
+    for (path, entry) in before {
         if Some(path.as_path()) != allowed && !after.contains_key(path) {
-            changed.push(format!("{} was removed", path.display()));
+            changed.push(format!("{} was removed", named(path, entry)));
         }
     }
     changed
@@ -463,7 +483,7 @@ mod tests {
     fn changes_between_snapshots() {
         let files = |list: &[(&str, &str)]| -> Snapshot {
             list.iter()
-                .map(|(path, bytes)| (PathBuf::from(path), bytes.as_bytes().to_vec()))
+                .map(|(path, bytes)| (PathBuf::from(path), Entry::File(bytes.as_bytes().to_vec())))
                 .collect()
         };
         let before = files(&[("in.ts", "abc"), ("cover.jpg", "j")]);
