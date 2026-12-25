@@ -296,10 +296,13 @@ fn formats(streaming: &Value) -> (Vec<Format>, LeftOut) {
 
 /// The link of one encoding, if it can be fetched as it is.
 fn entry_link(entry: &Value) -> Result<Url, Missing> {
-    if entry["drmFamilies"]
-        .as_array()
-        .is_some_and(|f| !f.is_empty())
-    {
+    // The DRM systems an encoding is under. Anything but "none" counts.
+    let protected = match &entry["drmFamilies"] {
+        Value::Null => false,
+        Value::Array(systems) => !systems.is_empty(),
+        _ => true,
+    };
+    if protected {
         return Err(Missing::Protected);
     }
     if let Some(url) = link(&entry["url"]) {
@@ -458,7 +461,7 @@ fn rank(entry: &Value, format: &Format) -> Rank {
         kind,
         as_uploaded,
         format.height.unwrap_or(0),
-        format.fps.map_or(0, |fps| (fps * 100.0) as u32),
+        format.fps.map_or(0, |fps| fps as u32),
         format.tbr_kbps.unwrap_or(0),
     )
 }
@@ -1238,10 +1241,12 @@ mod tests {
         }
         assert_eq!(state(json!({ "itag": 18 })), Err(Missing::NoLink));
         assert_eq!(state(json!({ "url": "not a link" })), Err(Missing::NoLink));
-        assert_eq!(
-            state(json!({ "url": "https://media.example/v", "drmFamilies": ["WIDEVINE"] })),
-            Err(Missing::Protected)
-        );
+        for systems in [json!(["WIDEVINE"]), json!("FAIRPLAY"), json!({ "a": 1 })] {
+            assert_eq!(
+                state(json!({ "url": "https://media.example/v", "drmFamilies": systems })),
+                Err(Missing::Protected)
+            );
+        }
         assert!(state(json!({ "url": "https://media.example/v", "drmFamilies": [] })).is_ok());
 
         let manifest = |link: &str| manifest_link(&json!(link));

@@ -357,6 +357,9 @@ async fn a_reply_with_links_gives_formats() {
     assert_eq!(pick("b/ba"), "18");
     assert_eq!(pick("ba"), "140");
     assert_eq!(pick("bv"), "133");
+    for id in &ids {
+        assert_eq!(&pick(id), id);
+    }
 }
 
 #[tokio::test]
