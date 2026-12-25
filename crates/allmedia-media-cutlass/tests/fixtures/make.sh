@@ -62,4 +62,21 @@ ff $PICTURE $TONE $H264 $AAC $PLAIN \
     segments/index.m3u8
 rm segments/index.m3u8
 
+# The files below are made from the ones above with nothing re-encoded.
+
+# The picture marked as turned a quarter, the way a phone writes a video it
+# held upright: only the track's display matrix differs.
+ff -display_rotation 90 -i av.mp4 -c copy $PLAIN rotated.mp4
+
+# A second audio track, marked as French.
+ff -i av.mp4 -i aac.m4a -map 0 -map 1 -c copy $PLAIN \
+    -metadata:s:a:1 language=fra two-audio.mp4
+
+# The samples encrypted (common encryption, AES-CTR), to test that
+# protected media is recognised and refused. The key is made up for this
+# file and protects a test pattern. Nothing in the crate decrypts.
+ff -i av.mp4 -c copy $PLAIN -encryption_scheme cenc-aes-ctr \
+    -encryption_key 00112233445566778899aabbccddeeff \
+    -encryption_kid 0123456789abcdef0123456789abcdef protected.mp4
+
 ls -l . segments

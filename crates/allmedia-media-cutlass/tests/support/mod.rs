@@ -191,17 +191,8 @@ impl Track {
 
     /// The moment the track stops playing, in seconds from the start of
     /// the file: where its edit list ends, or its last sample when the
-    /// list leaves that open.
+    /// list leaves that open or runs past it.
     pub(crate) fn ends(&self) -> f64 {
-        let stated: u64 = self
-            .edits
-            .iter()
-            .filter(|edit| edit.media_time.is_some())
-            .map(|edit| edit.segment_duration)
-            .sum();
-        if stated > 0 {
-            return self.dwell() + stated as f64 / f64::from(self.movie_timescale);
-        }
         let start = self.media_start();
         let end = self
             .samples
@@ -209,7 +200,20 @@ impl Track {
             .map(|sample| sample.pts + i64::from(sample.duration))
             .max()
             .unwrap_or(start);
-        self.dwell() + (end - start) as f64 / f64::from(self.timescale)
+        let media = (end - start) as f64 / f64::from(self.timescale);
+        let stated: u64 = self
+            .edits
+            .iter()
+            .filter(|edit| edit.media_time.is_some())
+            .map(|edit| edit.segment_duration)
+            .sum();
+        let stated = stated as f64 / f64::from(self.movie_timescale);
+        self.dwell()
+            + if stated > 0.0 {
+                stated.min(media)
+            } else {
+                media
+            }
     }
 
     /// All sample bytes together.
