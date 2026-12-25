@@ -23,7 +23,7 @@ use crate::{
     choice::Offer,
     list::{became_list, choose_again, empty},
     media::{Download, Facts, Looked, Media, Part, Plan, stream_request},
-    naming::{part_path, work_path},
+    naming::{Place, part_path, work_path},
     pick::choice_gone,
     saved::Saved,
     source::{NoFreshLink, PageLinks, PageSource},
@@ -77,14 +77,14 @@ pub(crate) enum Internal {
         total: Option<u64>,
         /// Filenames for it, the best first.
         names: Vec<String>,
-        reply: oneshot::Sender<Option<PathBuf>>,
+        reply: oneshot::Sender<Option<Place>>,
     },
     /// Something else has got the destination since it was given out. The
     /// actor finds another one beside it. `None`: this is not the time, stop.
     DestTaken {
         id: JobId,
         generation: u64,
-        reply: oneshot::Sender<Option<PathBuf>>,
+        reply: oneshot::Sender<Result<Option<Place>, Failure>>,
     },
     /// The download runs. It comes again when a run starts its download
     /// again, under another name.
@@ -165,6 +165,12 @@ impl RunControl {
             Running::File(_) => false,
             Running::Parts(control) => control.progress().phase == Phase::Finishing,
         }
+    }
+
+    /// Whether the data is in a work folder, and the partial file only keeps
+    /// the name.
+    pub(crate) fn has_parts(&self) -> bool {
+        matches!(self.download, Running::Parts(_))
     }
 
     /// What the next run can go on from, if this one ended now.
@@ -365,7 +371,7 @@ impl JobTask {
     /// Asks the actor where the file goes. `None`: the actor has already
     /// dealt with this job (paused, removed, failed to create the folder,
     /// shutting down).
-    async fn destination(&self, names: Vec<String>, total: Option<u64>) -> Option<PathBuf> {
+    async fn destination(&self, names: Vec<String>, total: Option<u64>) -> Option<Place> {
         let (reply, answer) = oneshot::channel();
         let asked = self.itx.send(Internal::NeedDest {
             id: self.id,
@@ -380,15 +386,15 @@ impl JobTask {
 
     /// Asks the actor for another place, because there is a file at the one
     /// it gave out. `None`: the job is to stop.
-    async fn other_destination(&self) -> Option<PathBuf> {
+    async fn other_destination(&self) -> Result<Option<Place>, Failure> {
         let (reply, answer) = oneshot::channel();
-        let asked = self.itx.send(Internal::DestTaken {
+        // An actor that is gone answers nothing.
+        let _ = self.itx.send(Internal::DestTaken {
             id: self.id,
             generation: self.generation,
             reply,
         });
-        asked.ok()?;
-        answer.await.ok()?
+        answer.await.unwrap_or(Ok(None))
     }
 
     fn started(&self, download: Running, stop: watch::Sender<bool>) {
@@ -426,13 +432,14 @@ impl JobTask {
         };
         let probe = self.engine.probe(&*source).await?;
         let names = name.into_iter().chain([probe.filename.clone()]).collect();
-        let Some(dest) = self.destination(names, probe.total).await else {
+        let Some(Place { dest, replace }) = self.destination(names, probe.total).await else {
             return Ok(None);
         };
 
         let mut request = DownloadRequest::new(source, dest.clone());
         request.options.connections = self.connections;
         request.options.part_path = Some(part_path(&dest));
+        request.options.replace = replace;
         request.resume = match &self.resume {
             Some(Saved::File(state)) => Some(state.clone()),
             Some(Saved::Parts(_)) | None => None,
@@ -468,7 +475,7 @@ impl JobTask {
         name: String,
         again: Option<Plan>,
     ) -> Result<Option<Ended>, Failure> {
-        let Some(dest) = self.destination(vec![name], None).await else {
+        let Some(Place { dest, replace }) = self.destination(vec![name], None).await else {
             return Ok(None);
         };
         let kit = self.media.tools().kit().await;
@@ -492,6 +499,7 @@ impl JobTask {
         assembly.options.files.connections = self.connections;
         assembly.options.guessed = guessed;
         assembly.options.other_containers = containers_instead(&shapes);
+        assembly.options.overwrite = replace && !has_others(&assembly);
         // The actor removes the folder once it has stored the success.
         assembly.options.keep_note = true;
         let mut resume = match &self.resume {
@@ -515,10 +523,11 @@ impl JobTask {
                     names_left -= 1;
                     info!(id = %self.id, "there is a file at {} by now", path.display());
                     let record = control.resume_record();
-                    let Some(dest) = self.other_destination().await else {
+                    let Some(Place { dest, replace }) = self.other_destination().await? else {
                         return Ok(Some(Ended::Paused(Some(Saved::Parts(record)))));
                     };
                     assembly.dest = dest;
+                    assembly.options.overwrite = replace;
                     resume = Some(record);
                 }
                 Err(e) => break e,
@@ -589,6 +598,17 @@ impl JobTask {
             .decrypt_with(Arc::new(aes));
         Ok(allmedia_assemble::Part::stream(Arc::new(stream), streams))
     }
+}
+
+/// Whether there is a file that has the name of the result but for its
+/// extension, in one of the containers the result may turn out to need.
+/// Leave to overwrite would count for that file too, and nobody has given it.
+fn has_others(assembly: &Assembly) -> bool {
+    let mut others = assembly.options.other_containers.iter();
+    others.any(|container| {
+        let other = assembly.dest.with_extension(container.extension());
+        other != assembly.dest && std::fs::symlink_metadata(other).is_ok()
+    })
 }
 
 /// Whether a tool that knows more formats could do something with the part

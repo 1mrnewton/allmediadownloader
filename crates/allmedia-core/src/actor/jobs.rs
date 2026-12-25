@@ -18,7 +18,7 @@ use crate::{
     list::checked,
     media::parse_selector,
     meta::JobMeta,
-    naming::{part_path, work_path},
+    naming::{is_empty_file, part_path, work_path},
     pick::{Offered, ids_alone},
 };
 
@@ -228,7 +228,8 @@ impl Actor {
         self.order.retain(|j| *j != id);
         if let Some(dest) = &entry.rec.dest {
             let work = work_path(dest, id);
-            let file = if just_completed || entry.rec.state == JobState::Completed {
+            let is_complete = just_completed || entry.rec.state == JobState::Completed;
+            let file = if is_complete {
                 Some(dest.clone())
             } else {
                 // It may have been finished without anybody hearing of it.
@@ -237,7 +238,11 @@ impl Actor {
                 placed.ok().flatten().map(|(file, _)| file)
             };
             // Partial data is useless without its record, so it always goes.
-            remove_file_quietly(&part_path(dest));
+            // A job that is complete has none, and one that gave its name
+            // back has none either: what is there is another download's.
+            if !is_complete && !entry.meta.released {
+                remove_file_quietly(&part_path(dest));
+            }
             remove_work_folder(work).await;
             if let Some(file) = file.filter(|_| delete_files) {
                 remove_file_quietly(&file);
@@ -274,7 +279,12 @@ impl Actor {
             info!(%id, "it was complete already");
             entry.meta.failure = None;
             entry.rec.filename = file.file_name().map(|n| n.to_string_lossy().into_owned());
-            entry.rec.dest = Some(file);
+            // It kept the name while there was no file yet.
+            if let Some(dest) = entry.rec.dest.replace(file)
+                && !entry.meta.released
+            {
+                remove_if_empty(&part_path(&dest));
+            }
             entry.rec.total = Some(bytes);
             entry.rec.downloaded = bytes;
             // Says that there is a work folder: see `drop_work`. The app may
@@ -337,7 +347,14 @@ async fn remove_work_folder(work: PathBuf) {
     let _ = tokio::time::timeout(REMOVAL, removal).await;
 }
 
-fn remove_file_quietly(path: &Path) {
+/// Takes back a partial file with nothing in it, which only kept a name.
+pub(super) fn remove_if_empty(path: &Path) {
+    if is_empty_file(path) {
+        remove_file_quietly(path);
+    }
+}
+
+pub(super) fn remove_file_quietly(path: &Path) {
     match std::fs::remove_file(path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

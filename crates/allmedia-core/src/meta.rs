@@ -77,6 +77,12 @@ pub(crate) struct JobMeta {
     /// memory.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) items: Option<Vec<usize>>,
+    /// The job has given its name back: there was nothing in its partial
+    /// file, which is gone. One that is there now is another download's.
+    /// Without this mark the partial file at the job's destination is its
+    /// own.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) released: bool,
 }
 
 impl JobMeta {
@@ -115,6 +121,7 @@ impl JobMeta {
             no_expand: field(id, &mut map, "no_expand").unwrap_or_default(),
             list_len: field(id, &mut map, "list_len"),
             items: field(id, &mut map, "items"),
+            released: field(id, &mut map, "released").unwrap_or_default(),
         }
     }
 
@@ -181,6 +188,7 @@ mod tests {
             no_expand: true,
             list_len: Some(3),
             items: Some(vec![0, 2]),
+            released: true,
         };
         let text = meta.to_json().unwrap();
         assert_eq!(read(&text), meta);

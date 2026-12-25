@@ -27,9 +27,15 @@
 //!    download has started it runs in tasks of its own; stop it through its
 //!    control.
 //! 6. Once `rec.dest` is set it stays, and no other job may take it. It
-//!    changes only when a file that is not the job's turns up there before
-//!    the job's own is complete (`other_dest`, and the engine's numbering).
-//!    The folder never changes, because the parts are in it.
+//!    changes only when something that is not the job's turns up there
+//!    before the job's own file is complete (`other_dest`, `reserve_place`
+//!    and the engine's numbering). The folder never changes, because the
+//!    parts are in it.
+//!    What keeps the name from other processes is the partial file: it is
+//!    there from the moment the name is chosen, also for a download made of
+//!    parts, and no run goes without it. A job that stops with nothing in
+//!    it gives the name back (`release`); its partial file is then not the
+//!    job's to touch until the name is reserved again.
 //! 7. A job with `removing` set is gone as far as the user knows: use
 //!    `visible_mut` for anything a user asks for.
 //! 8. What the core learns about a job lives in `entry.meta`; whoever
@@ -100,6 +106,9 @@ struct Entry {
     offer: Offer,
     run: Option<Run>,
     meter: SpeedMeter,
+    /// A file at the place the user named is to be replaced
+    /// ([`crate::AddRequest::replace`]).
+    replace: bool,
     /// The user removed this job while it was downloading; the removal
     /// completes once the download has stopped. `true` = delete files too.
     /// Such jobs are already gone as far as UIs know.
@@ -118,6 +127,7 @@ impl Entry {
             offer: Offer::default(),
             run: None,
             meter: SpeedMeter::new(),
+            replace: false,
             removing: None,
             told_position: None,
             is_told: true,

@@ -2,6 +2,7 @@
 //! job's task sends back until it has finished.
 
 use std::{
+    io,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -12,13 +13,18 @@ use allmedia_net::Url;
 use allmedia_store::{JobId, JobState, ProgressUpdate};
 use tracing::{info, warn};
 
-use super::{Actor, Entry, Phase, Run, progress::resume_update, save::Part};
+use super::{
+    Actor, Entry, Phase, Run,
+    jobs::{remove_file_quietly, remove_if_empty},
+    progress::resume_update,
+    save::Part,
+};
 use crate::{
     Failure, FailureKind,
     choice::Offer,
     failure::CRASHED,
     media::{Facts, Plan, link_request},
-    naming::{next_dest, unique_dest},
+    naming::{Place, is_empty_file, next_dest, part_path, reserve_again, reserve_dest},
     saved::Saved,
     task::{Ended, Internal, JobTask, Lists},
 };
@@ -297,7 +303,7 @@ impl Actor {
         generation: u64,
         total: Option<u64>,
         names: Vec<String>,
-    ) -> Option<PathBuf> {
+    ) -> Option<Place> {
         if self.shutdown.is_some() {
             return None;
         }
@@ -306,11 +312,66 @@ impl Actor {
         if !matches!(run.phase, Phase::Probing) {
             return None;
         }
-        let rec = &entry.rec;
+        let place = match self.reserve_place(entry, names) {
+            Ok(place) => place,
+            Err(failure) => {
+                if let Some(entry) = self.jobs.get_mut(&id) {
+                    entry.run = None;
+                }
+                self.fail(id, failure).await;
+                self.schedule().await;
+                return None;
+            }
+        };
 
-        let dest = match &rec.dest {
-            // Resuming: keep the file we started.
-            Some(dest) => dest.clone(),
+        let entry = self.jobs.get_mut(&id)?;
+        let name = place.dest.file_name();
+        entry.rec.filename = Some(name.unwrap_or_default().to_string_lossy().into_owned());
+        entry.rec.dest = Some(place.dest.clone());
+        entry.replace = place.replace;
+        entry.meta.released = false;
+        if total.is_some() {
+            entry.rec.total = total;
+        }
+        if let Some(run) = &mut entry.run {
+            run.phase = Phase::Starting;
+        }
+        self.save(id, Part::Destination).await;
+        // After the file is there: until this is written, the next start
+        // takes the file for somebody else's and leaves it alone.
+        self.save_meta(id).await;
+        self.set_state(id, JobState::Downloading).await;
+        Some(place)
+    }
+
+    /// Reserves the place the job has already, or its first one, which is
+    /// named after the first of `names` that is good for a file.
+    fn reserve_place(&self, entry: &Entry, names: Vec<String>) -> Result<Place, Failure> {
+        let rec = &entry.rec;
+        let folder = rec.dest.as_deref().map_or(Some(&*rec.dir), Path::parent);
+        let failed = |what: &Path, e: &io::Error| {
+            let reason = format!("couldn't create {}: {e}", what.display());
+            Failure::new(FailureKind::Disk, reason)
+        };
+        if let Some(folder) = folder {
+            std::fs::create_dir_all(folder).map_err(|e| failed(folder, &e))?;
+        }
+        let others = self.dests_of_others(rec.id, entry.replace);
+        let (wanted, place) = match &rec.dest {
+            // Resuming: keep the file we started. It is there, or was
+            // deleted, or was given back to be made again.
+            Some(dest) => {
+                let place = match reserve_again(dest) {
+                    // Another download has got the name in the meantime.
+                    Ok(false) if entry.meta.released => next_dest(dest, &others),
+                    Ok(_) => Ok(Place {
+                        dest: dest.clone(),
+                        replace: entry.replace,
+                    }),
+                    Err(e) => Err(e),
+                };
+                (dest.clone(), place)
+            }
             None => {
                 let own = rec.filename.clone();
                 let name = own
@@ -319,59 +380,42 @@ impl Actor {
                     .map(|n| sanitize_filename(&n))
                     .find(|n| !n.is_empty())
                     .unwrap_or_else(|| "download".into());
-                unique_dest(&rec.dir, &name, &self.dests_of_others(id))
+                let place = reserve_dest(&rec.dir, &name, &others, entry.replace);
+                (rec.dir.join(name), place)
             }
         };
-        let name = dest
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-
-        if let Some(parent) = dest.parent()
-            && let Err(e) = std::fs::create_dir_all(parent)
-        {
-            let reason = format!("couldn't create {}: {e}", parent.display());
-            if let Some(entry) = self.jobs.get_mut(&id) {
-                entry.run = None;
-            }
-            self.fail(id, Failure::new(FailureKind::Disk, reason)).await;
-            self.schedule().await;
-            return None;
-        }
-
-        let entry = self.jobs.get_mut(&id)?;
-        entry.rec.filename = Some(name);
-        entry.rec.dest = Some(dest.clone());
-        if total.is_some() {
-            entry.rec.total = total;
-        }
-        if let Some(run) = &mut entry.run {
-            run.phase = Phase::Starting;
-        }
-        self.save(id, Part::Destination).await;
-        self.set_state(id, JobState::Downloading).await;
-        Some(dest)
+        place.map_err(|e| failed(&part_path(&wanted), &e))
     }
 
     /// Another place for a file whose own was taken while it was downloaded.
     /// `None` for a job that is to stop anyway.
-    async fn other_dest(&mut self, id: JobId, generation: u64) -> Option<PathBuf> {
-        if self.shutdown.is_some() {
-            return None;
+    async fn other_dest(&mut self, id: JobId, generation: u64) -> Result<Option<Place>, Failure> {
+        if self.shutdown.is_some() || self.run_mut(id, generation).is_none() {
+            return Ok(None);
         }
-        self.run_mut(id, generation)?;
-        let entry = self.jobs.get(&id).filter(|e| e.removing.is_none())?;
-        let old = entry.rec.dest.as_deref()?;
-        let dest = next_dest(old, &self.dests_of_others(id));
-        self.moved(id, dest.clone()).await;
-        Some(dest)
+        let entry = self.jobs.get(&id).filter(|e| e.removing.is_none());
+        let Some(old) = entry.and_then(|e| e.rec.dest.clone()) else {
+            return Ok(None);
+        };
+        let place = next_dest(&old, &self.dests_of_others(id, false)).map_err(|e| {
+            let reason = format!("couldn't find another name for {}: {e}", old.display());
+            Failure::new(FailureKind::Disk, reason)
+        })?;
+        self.moved(id, place.dest.clone()).await;
+        if let Some(entry) = self.jobs.get_mut(&id) {
+            entry.replace = place.replace;
+        }
+        remove_if_empty(&part_path(&old));
+        Ok(Some(place))
     }
 
-    /// The places of all jobs but this one.
-    fn dests_of_others(&self, id: JobId) -> Vec<&Path> {
+    /// The places of all jobs but this one. For a job that is to `replace`
+    /// what is there, only of those that are going to put a file there.
+    fn dests_of_others(&self, id: JobId, replace: bool) -> Vec<&Path> {
         self.jobs
             .values()
             .filter(|e| e.rec.id != id)
+            .filter(|e| !(replace && e.rec.state == JobState::Completed))
             .filter_map(|e| e.rec.dest.as_deref())
             .collect()
     }
@@ -391,9 +435,20 @@ impl Actor {
     pub(super) async fn finished(&mut self, id: JobId, result: Result<Ended, Failure>) {
         if let Ok(Ended::Completed { path, .. }) = &result
             && let Some(entry) = self.jobs.get(&id)
-            && entry.rec.dest.as_ref() != Some(path)
+            && let Some(dest) = entry.rec.dest.clone()
         {
-            self.moved(id, path.clone()).await;
+            let has_parts = matches!(
+                &entry.run,
+                Some(Run { phase: Phase::Downloading(control), .. }) if control.has_parts()
+            );
+            if dest != *path {
+                self.moved(id, path.clone()).await;
+            }
+            // The engine makes the partial file the finished one. Of parts
+            // it has only kept the name, and the file has that by now.
+            if has_parts {
+                remove_if_empty(&part_path(&dest));
+            }
         }
         let Some(entry) = self.jobs.get_mut(&id) else {
             return;
@@ -467,6 +522,9 @@ impl Actor {
                 entry.rec.resume = update.resume;
                 self.save(id, Part::Progress).await;
             }
+            if end.as_ref().ok() != Some(&JobState::Completed) {
+                self.release(id).await;
+            }
             match end {
                 Ok(state) => self.set_state(id, state).await,
                 Err(failure) => self.fail(id, failure).await,
@@ -475,5 +533,33 @@ impl Actor {
 
         self.schedule().await;
         self.check_shutdown().await;
+    }
+
+    /// Gives the name of a job that has stopped back, if there is nothing in
+    /// its partial file: the next run reserves a name again. The file that
+    /// kept it goes, so nothing is left lying about for a job that may never
+    /// run again.
+    async fn release(&mut self, id: JobId) {
+        let Some(entry) = self.jobs.get_mut(&id) else {
+            return;
+        };
+        let Some(part) = entry.rec.dest.as_deref().map(part_path) else {
+            return;
+        };
+        if entry.meta.released || (entry.rec.downloaded > 0 && !is_empty_file(&part)) {
+            return;
+        }
+        // The mark first. If the app were cut off before it was saved, and
+        // another download took the name, the next run would write into that
+        // one's file.
+        entry.meta.released = true;
+        self.save_meta(id).await;
+        if self.unsaved.has(id, Part::Meta) {
+            if let Some(entry) = self.jobs.get_mut(&id) {
+                entry.meta.released = false;
+            }
+            return;
+        }
+        remove_file_quietly(&part);
     }
 }
