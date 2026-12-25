@@ -99,8 +99,10 @@ pub struct SpeedMeter {
     /// The round before the one still running. For the first one, a guess from
     /// the wait before it, without bytes.
     pace: Pace,
-    /// The last silence that was a stall.
-    stall: Option<Gap>,
+    /// Whether the last reading saw a stall.
+    stalled: bool,
+    /// The last silence that was a stall, and the start of the round after it.
+    stall: Option<(Gap, Point)>,
     /// When bytes started arriving, at first or after a stall. The time left
     /// does not look further back.
     flowing_since: Duration,
@@ -123,6 +125,7 @@ impl SpeedMeter {
             latest: Point::default(),
             usual_gap: Gap::default(),
             pace: Pace::default(),
+            stalled: false,
             stall: None,
             flowing_since: Duration::ZERO,
             speed: 0,
@@ -151,7 +154,8 @@ impl SpeedMeter {
         };
 
         let window = (self.pace.length * 2).clamp(SPEED_WINDOW, LONGEST_WINDOW);
-        self.speed = if now.saturating_sub(self.latest.at) >= window {
+        self.stalled = now.saturating_sub(self.latest.at) >= window;
+        self.speed = if self.stalled {
             0
         } else {
             // A round's bytes count until one round after they arrived. The
@@ -203,7 +207,8 @@ impl SpeedMeter {
             at: now,
             bytes: self.latest.bytes,
         };
-        let stalled = self.round.is_some() && self.speed == 0 && !self.is_second_stall(gap);
+        // A silence no reading saw is one in which the meter was not fed.
+        let stalled = self.stalled && !self.join_second_stall(gap, next);
         match self.round {
             None => {
                 self.usual_gap = gap;
@@ -240,10 +245,20 @@ impl SpeedMeter {
     }
 
     /// Whether the silence that just ended followed another one so closely
-    /// that this is how the transfer runs now, and not a stall.
-    fn is_second_stall(&mut self, gap: Gap) -> bool {
-        let before = self.stall.replace(gap);
-        before.is_some_and(|b| self.latest.at - b.ended <= b.length)
+    /// that this is how the transfer runs now, and not a stall. If so, all
+    /// that arrived between the two was one round.
+    fn join_second_stall(&mut self, gap: Gap, next: Point) -> bool {
+        let Some((before, start)) = self.stall.replace((gap, next)) else {
+            return false;
+        };
+        if self.latest.at - before.ended > before.length {
+            return false;
+        }
+        while self.points.back().is_some_and(|p| p.at >= start.at) {
+            self.points.pop_back();
+        }
+        self.round = Some(start);
+        true
     }
 
     /// Whether a gap is at least half the longest of late: readings a second

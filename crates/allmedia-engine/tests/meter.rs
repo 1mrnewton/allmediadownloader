@@ -228,26 +228,24 @@ fn doubled_rate_is_half_followed_in_3_s_and_fully_in_5_5_s() {
 }
 
 #[test]
-fn limited_clumps_every_2_6_s_keep_speed_within_25_and_time_left_within_15_percent() {
-    // 200 KB/s: eight connections write 64 KiB each within 400 ms, then all
-    // wait off the debt until the next round 2.6 s later.
-    let round = 8 * 64 * KIB;
-    let period = 2600;
-    let rate = round * 1000 / period;
-    let counter = |ms: u64| {
-        let (rounds, into) = (ms / period, ms % period);
-        rounds * round + (into / 50).min(8) * 64 * KIB
-    };
-    let total = 300 * round;
-    let readings = feed(every(100, 120_000), total, counter);
-    for r in readings.iter().filter(|r| r.ms >= 5000) {
-        assert!(off_by(r.speed, rate) < 0.25, "{r:?}, wanted {rate}");
-    }
-    for pair in readings.windows(2).filter(|p| p[0].ms >= 10_000) {
-        let (a, b) = (pair[0].eta.unwrap(), pair[1].eta.unwrap());
-        let truth = (total - pair[1].downloaded) / rate;
-        assert!(off_by(b, truth) < 0.15, "{pair:?}, wanted {truth}");
-        assert!(off_by(b, a) < 0.10, "{pair:?}");
+fn limited_clumps_keep_speed_within_5_and_time_left_within_15_percent_after_two_rounds() {
+    // 200 KB/s: eight connections write one after another within 400 ms, then
+    // all wait off the debt until the next round. Rounds of small writes and
+    // of the engine's own.
+    for (write, period) in [(64 * KIB, 2600), (256 * KIB, 10_500)] {
+        let round = 8 * write;
+        let rate = round * 1000 / period;
+        let counter = |ms: u64| ms / period * round + (ms % period / 50).min(8) * write;
+        let total = 300 * round;
+        let readings = feed(every(100, 120_000), total, counter);
+        for pair in readings.windows(2).filter(|p| p[0].ms >= 2 * period + 2600) {
+            let r = pair[1];
+            assert!(off_by(r.speed, rate) < 0.05, "{r:?}, wanted {rate}");
+            let (a, b) = (pair[0].eta.unwrap(), r.eta.unwrap());
+            let truth = (total - r.downloaded) / rate;
+            assert!(off_by(b, truth) < 0.15, "{pair:?}, wanted {truth}");
+            assert!(off_by(b, a) < 0.10, "{pair:?}");
+        }
     }
 }
 
