@@ -4,6 +4,8 @@
 
 #![allow(dead_code)] // each test file uses its own part
 
+pub(crate) mod media;
+
 use std::{
     fs,
     future::Future,

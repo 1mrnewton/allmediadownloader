@@ -1,0 +1,954 @@
+//! Operations with the real program. They need ffmpeg and ffprobe, so they
+//! run only when asked for: `cargo test -- --ignored`.
+
+mod support;
+
+use std::{
+    fs,
+    net::TcpListener,
+    path::{Path, PathBuf},
+    sync::Mutex,
+    thread,
+    time::{Duration, Instant},
+};
+
+use allmedia_media::{
+    AudioCodec, AudioTarget, CancelToken, Codec, Container, Input, MediaBackend, MediaError,
+    MediaOp, MediaOutput, NoProgress, Output, Progress, ProgressSink, StreamDesc, SubtitleFormat,
+    SubtitleInput, Tags, VideoCodec,
+    conformance::{self, Case},
+};
+use std::sync::Arc;
+use support::{
+    block_on,
+    media::{SECONDS, backend, ffmpeg, is_running, masters, mux, plays, probe},
+    names, poll_for, scratch, wait_until,
+};
+
+fn run(op: MediaOp) -> Result<MediaOutput, MediaError> {
+    run_with(op, &NoProgress)
+}
+
+fn run_with(op: MediaOp, progress: &dyn ProgressSink) -> Result<MediaOutput, MediaError> {
+    let supported = backend().supports(&op.spec());
+    assert!(supported.is_yes(), "{}: {supported:?}", op.spec());
+    block_on(backend().run(op, progress, CancelToken::new()))
+}
+
+fn stream(codec: impl Into<Codec>, container: Container) -> StreamDesc {
+    match codec.into() {
+        Codec::Video(codec) => StreamDesc::video(codec),
+        Codec::Audio(codec) => StreamDesc::audio(codec),
+        Codec::Subtitle(format) => StreamDesc::subtitle(format),
+    }
+    .in_container(container)
+}
+
+fn h264() -> StreamDesc {
+    stream(VideoCodec::H264, Container::Mp4)
+}
+
+fn aac() -> StreamDesc {
+    stream(AudioCodec::Aac, Container::M4a)
+}
+
+/// Checks a file's codecs and its length.
+#[track_caller]
+fn holds(file: &Path, codecs: &[&str], seconds: f64) {
+    let probe = probe(file);
+    assert_eq!(probe.codecs(), codecs, "{}", file.display());
+    let duration = probe.duration();
+    assert!(
+        (duration - seconds).abs() < 0.15,
+        "{}: {duration} s, not {seconds}",
+        file.display()
+    );
+    plays(file);
+}
+
+/// The reason an input was refused, and that nothing was left behind.
+#[track_caller]
+fn refused(op: MediaOp) -> (PathBuf, String) {
+    let folder = op.out().path.parent().expect("a folder").to_owned();
+    let before = names(&folder);
+    let result = run(op);
+    assert_eq!(names(&folder), before);
+    match result {
+        Err(MediaError::InputUnreadable { path, reason }) => (path, reason),
+        other => panic!("not refused: {other:?}"),
+    }
+}
+
+fn two_files(folder: &Path) -> (PathBuf, PathBuf) {
+    (
+        mux(folder, "h264", "v.mp4", ""),
+        mux(folder, "aac", "a.m4a", ""),
+    )
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn h264_and_aac_into_mp4() {
+    let folder = scratch("merge-mp4");
+    let (video, audio) = two_files(&folder);
+    let out = folder.join("clip.mp4");
+    let seen = Mutex::new(Vec::new());
+    let sink = |progress| seen.lock().expect("lock").push(progress);
+    let done = run_with(
+        MediaOp::Merge {
+            video: Input::new(video, vec![h264()]),
+            audio: vec![Input::new(audio, vec![aac().with_language("en-GB")])],
+            subtitles: vec![],
+            out: Output::new(&out, Container::Mp4),
+        },
+        &sink,
+    )
+    .expect("merged");
+    holds(&out, &["h264", "aac"], SECONDS);
+    assert_eq!(probe(&out).stream(1, "tags/language"), Some("eng"));
+    assert_eq!(
+        done.streams,
+        [
+            h264(),
+            aac().in_container(Container::Mp4).with_language("en-GB")
+        ]
+    );
+    for progress in seen.into_inner().expect("lock") {
+        assert!(matches!(progress, Progress::Fraction(_)), "{progress:?}");
+    }
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn vp9_and_opus_into_webm() {
+    let folder = scratch("merge-webm");
+    let out = folder.join("clip.webm");
+    run(MediaOp::Merge {
+        video: Input::new(
+            mux(&folder, "vp9", "v.webm", ""),
+            vec![stream(VideoCodec::Vp9, Container::WebM)],
+        ),
+        audio: vec![Input::new(
+            mux(&folder, "opus", "a.webm", ""),
+            vec![stream(AudioCodec::Opus, Container::WebM)],
+        )],
+        subtitles: vec![],
+        out: Output::new(&out, Container::WebM),
+    })
+    .expect("merged");
+    holds(&out, &["vp9", "opus"], SECONDS);
+}
+
+/// The files of an HLS stream, by the numbers in their names.
+fn segments(folder: &Path, start: &str) -> Vec<PathBuf> {
+    let mut found: Vec<(usize, PathBuf)> = names(folder)
+        .iter()
+        .filter_map(|name| {
+            let number = name.strip_prefix(start)?.split('.').next()?;
+            Some((number.parse().ok()?, folder.join(name)))
+        })
+        .collect();
+    found.sort();
+    found.into_iter().map(|(_, path)| path).collect()
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn ts_pieces_into_mp4() {
+    let folder = scratch("join-ts");
+    mux(
+        &folder,
+        "h264+aac",
+        "ts.m3u8",
+        "-f hls -hls_time 0.4 -hls_list_size 0 -hls_segment_filename ts%d.ts",
+    );
+    let segments = segments(&folder, "ts");
+    assert!(segments.len() >= 4, "{segments:?}");
+    let out = folder.join("clip.mp4");
+    run(MediaOp::JoinSegments {
+        init: None,
+        segments,
+        streams: vec![
+            stream(VideoCodec::H264, Container::Ts),
+            stream(AudioCodec::Aac, Container::Ts),
+        ],
+        out: Output::new(&out, Container::Mp4),
+    })
+    .expect("joined");
+    holds(&out, &["h264", "aac"], SECONDS);
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn fragmented_mp4_pieces_into_mp4() {
+    let folder = scratch("join-fmp4");
+    mux(
+        &folder,
+        "h264+aac",
+        "f.m3u8",
+        "-f hls -hls_time 0.4 -hls_list_size 0 -hls_segment_type fmp4 \
+         -hls_fmp4_init_filename init.mp4 -hls_segment_filename f%d.m4s",
+    );
+    let segments = segments(&folder, "f");
+    assert!(segments.len() >= 4, "{segments:?}");
+    let join = |init: Option<PathBuf>, out: &Path| MediaOp::JoinSegments {
+        init,
+        segments: segments.clone(),
+        streams: vec![h264(), aac().in_container(Container::Mp4)],
+        out: Output::new(out, Container::Mp4),
+    };
+    let out = folder.join("clip.mp4");
+    run(join(Some(folder.join("init.mp4")), &out)).expect("joined");
+    holds(&out, &["h264", "aac"], SECONDS);
+
+    let (path, reason) = refused(join(None, &folder.join("none.mp4")));
+    assert_eq!(path, segments[0]);
+    assert!(reason.starts_with("it is a piece of a stream"), "{reason}");
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn five_hundred_pieces() {
+    let folder = scratch("join-500");
+    let source = "-f lavfi -i testsrc2=s=64x48:r=5:d=100 -f lavfi -i sine=440:r=16000:d=100 \
+                  -c:v libx264 -preset ultrafast -g 1 -c:a aac -b:a 16k \
+                  -f hls -hls_time 0.2 -hls_list_size 0";
+    ffmpeg(
+        &folder,
+        &format!("{source} -hls_segment_filename t%d.ts t.m3u8"),
+    );
+    let segments = segments(&folder, "t");
+    assert_eq!(segments.len(), 500);
+    let out = folder.join("clip.mp4");
+    run(MediaOp::JoinSegments {
+        init: None,
+        segments,
+        streams: vec![
+            stream(VideoCodec::H264, Container::Ts),
+            stream(AudioCodec::Aac, Container::Ts),
+        ],
+        out: Output::new(&out, Container::Mp4),
+    })
+    .expect("joined");
+    holds(&out, &["h264", "aac"], 100.0);
+    assert_eq!(probe(&out).stream(0, "nb_frames"), Some("500"));
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn raw_aac_pieces_with_tags_between() {
+    // HLS puts an ID3 tag with the time before each piece of raw audio.
+    let folder = scratch("join-aac");
+    let whole = mux(&folder, "aac", "a.aac", "");
+    let bytes = fs::read(&whole).expect("read");
+    let mut frames = Vec::new();
+    let mut at = 0;
+    while at + 7 <= bytes.len() {
+        let len = usize::from(bytes[at + 3] & 3) << 11
+            | usize::from(bytes[at + 4]) << 3
+            | usize::from(bytes[at + 5]) >> 5;
+        frames.push(&bytes[at..at + len]);
+        at += len;
+    }
+    let tag = b"ID3\x04\0\0\0\0\0\x17PRIV\0\0\0\x0d\0\0a.time\0\0\0\0\0\0\0";
+    let segments: Vec<PathBuf> = frames
+        .chunks(20)
+        .enumerate()
+        .map(|(n, frames)| {
+            let path = folder.join(format!("{n}.aac"));
+            let mut piece = tag.to_vec();
+            frames.iter().for_each(|frame| piece.extend(*frame));
+            fs::write(&path, piece).expect("write");
+            path
+        })
+        .collect();
+    let out = folder.join("clip.m4a");
+    run(MediaOp::JoinSegments {
+        init: None,
+        segments,
+        streams: vec![stream(AudioCodec::Aac, Container::Aac)],
+        out: Output::new(&out, Container::M4a),
+    })
+    .expect("joined");
+    holds(&out, &["aac"], SECONDS);
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn aac_into_mp3() {
+    let folder = scratch("to-mp3");
+    let input = mux(&folder, "h264+aac", "clip.mp4", "-metadata title=Kept");
+    for (kbps, name) in [(None, "vbr.mp3"), (Some(128), "cbr.mp3")] {
+        let out = folder.join(name);
+        let done = run(MediaOp::ExtractAudio {
+            input: Input::new(&input, vec![h264(), aac().in_container(Container::Mp4)]),
+            out: Output::new(&out, Container::Mp3),
+            convert: Some(AudioTarget {
+                codec: AudioCodec::Mp3,
+                bitrate_kbps: kbps,
+            }),
+        })
+        .expect("converted");
+        holds(&out, &["mp3"], SECONDS);
+        assert_eq!(done.streams, [stream(AudioCodec::Mp3, Container::Mp3)]);
+        let probe = probe(&out);
+        assert_eq!(probe.tag("title"), Some("Kept"));
+        assert_eq!(probe.tag("major_brand"), None);
+        if kbps.is_some() {
+            assert_eq!(probe.stream(0, "bit_rate"), Some("128000"));
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn audio_copied_into_m4a() {
+    let folder = scratch("copy-m4a");
+    let input = mux(&folder, "h264+aac", "clip.mp4", "");
+    let out = folder.join("clip.m4a");
+    run(MediaOp::ExtractAudio {
+        input: Input::new(input, vec![h264(), aac().in_container(Container::Mp4)]),
+        out: Output::new(&out, Container::M4a),
+        convert: None,
+    })
+    .expect("copied");
+    holds(&out, &["aac"], SECONDS);
+    assert_eq!(probe(&out).tag("major_brand"), Some("M4A "));
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn film_sound_can_be_made_opus() {
+    // The usual layout of six channels is one the encoder does not take,
+    // and 256 kbit/s is the most it takes for one.
+    let folder = scratch("to-opus");
+    ffmpeg(
+        &folder,
+        "-f lavfi -i sine=440:r=48000:d=2 \
+         -af pan=5.1(side)|c0=c0|c1=c0|c2=c0|c3=c0|c4=c0|c5=c0 -c:a ac3 six.mkv",
+    );
+    ffmpeg(
+        &folder,
+        "-f lavfi -i sine=440:r=8000:d=2 -c:a libmp3lame one.mkv",
+    );
+    for (name, kbps, channels) in [("six.mkv", None, "6"), ("one.mkv", Some(256), "1")] {
+        let out = folder.join(name).with_extension("opus");
+        run(MediaOp::ExtractAudio {
+            input: Input::new(
+                folder.join(name),
+                vec![StreamDesc::audio(None).in_container(Container::Mkv)],
+            ),
+            out: Output::new(&out, Container::Ogg),
+            convert: Some(AudioTarget {
+                codec: AudioCodec::Opus,
+                bitrate_kbps: kbps,
+            }),
+        })
+        .expect("converted");
+        holds(&out, &["opus"], SECONDS);
+        assert_eq!(probe(&out).stream(0, "channels"), Some(channels));
+    }
+}
+
+fn some_tags() -> Tags {
+    let mut tags = Tags::default();
+    tags.title = Some("A = b; #c \\ 'd' \"e\" ö \u{1f600}".into());
+    tags.artist = Some("-i /etc/passwd".into());
+    tags.album = Some("[CHAPTER]\nSTART=0".into());
+    tags.date = Some("2024-05-17".into());
+    tags.comment = Some("one\r\ntwo\n\nfour ".repeat(3000));
+    tags
+}
+
+fn tag(input: &Path, streams: Vec<StreamDesc>, out: &Path, cover: Option<PathBuf>) -> MediaOp {
+    let container = streams[0].container.expect("known");
+    MediaOp::Tag {
+        input: Input::new(input, streams),
+        out: Output::new(out, container),
+        tags: some_tags(),
+        cover,
+    }
+}
+
+#[track_caller]
+fn has_some_tags(file: &Path) {
+    let probe = probe(file);
+    let tags = some_tags();
+    // ffprobe writes line breaks and backslashes as C does.
+    let shown = |text: &Option<String>| {
+        let text = text.as_deref().expect("set").replace("\r\n", "\n");
+        text.replace('\\', "\\\\").replace('\n', "\\n")
+    };
+    assert_eq!(probe.tag("title"), Some(shown(&tags.title).as_str()));
+    assert_eq!(probe.tag("artist"), Some(shown(&tags.artist).as_str()));
+    assert_eq!(probe.tag("album"), Some(shown(&tags.album).as_str()));
+    assert_eq!(probe.tag("date"), Some("2024-05-17"));
+    assert_eq!(probe.tag("comment"), Some(shown(&tags.comment).as_str()));
+}
+
+/// The picture in a file, byte for byte.
+fn cover_of(file: &Path, stream: usize) -> Vec<u8> {
+    let folder = file.parent().expect("a folder");
+    let name = file.file_name().expect("a name").to_string_lossy();
+    ffmpeg(
+        folder,
+        &format!("-i {name} -map 0:{stream} -c copy -f image2pipe {name}.cover"),
+    );
+    fs::read(folder.join(format!("{name}.cover"))).expect("read")
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn tags_and_a_cover() {
+    let folder = scratch("tags");
+    for (codecs, name, streams) in [
+        ("h264+aac", "clip.mp4", vec![h264()]),
+        ("aac", "song.m4a", vec![aac()]),
+        (
+            "mp3",
+            "song.mp3",
+            vec![stream(AudioCodec::Mp3, Container::Mp3)],
+        ),
+        (
+            "h264+aac",
+            "clip.mkv",
+            vec![stream(VideoCodec::H264, Container::Mkv)],
+        ),
+    ] {
+        let input = mux(&folder, codecs, name, "-metadata composer=Someone");
+        let n = codecs.split('+').count();
+        for (picture, codec) in [("cover.jpg", "mjpeg"), ("cover.png", "png")] {
+            let picture = masters().join(picture);
+            let out = folder.join(format!("{codec}-{name}"));
+            run(tag(&input, streams.clone(), &out, Some(picture.clone()))).expect("tagged");
+            let cover = format!("cover:{codec}");
+            let mut expected: Vec<&str> = codecs.split('+').collect();
+            expected.push(&cover);
+            holds(&out, &expected, SECONDS);
+            has_some_tags(&out);
+            assert_eq!(probe(&out).tag("composer"), Some("Someone"), "{name}");
+            assert!(
+                cover_of(&out, n) == fs::read(&picture).expect("read"),
+                "{name}"
+            );
+
+            // In place, without a cover: the one that is there stays.
+            let before = fs::read(&out).expect("read");
+            run(tag(&out, streams.clone(), &out, None)).expect("tagged again");
+            holds(&out, &expected, SECONDS);
+            assert!(
+                cover_of(&out, n) == fs::read(&picture).expect("read"),
+                "{name}"
+            );
+            assert!(!before.is_empty());
+
+            // Another cover takes its place.
+            let other = masters().join("cover.jpg");
+            let last = folder.join(format!("again-{codec}-{name}"));
+            run(tag(&out, streams.clone(), &last, Some(other))).expect("a new cover");
+            assert_eq!(probe(&last).codecs()[n..], ["cover:mjpeg"], "{name}");
+        }
+    }
+    let left: Vec<String> = names(&folder)
+        .into_iter()
+        .filter(|name| name.starts_with('.'))
+        .collect();
+    assert_eq!(left, [""; 0]);
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn text_tags_where_covers_do_not_go() {
+    let folder = scratch("text-tags");
+    for (codecs, name, stream) in [
+        (
+            "vp9+opus",
+            "clip.webm",
+            stream(VideoCodec::Vp9, Container::WebM),
+        ),
+        (
+            "opus",
+            "song.opus",
+            stream(AudioCodec::Opus, Container::Ogg),
+        ),
+        (
+            "vorbis",
+            "song.ogg",
+            stream(AudioCodec::Vorbis, Container::Ogg),
+        ),
+        ("flac", "song.oga", stream(AudioCodec::Flac, Container::Ogg)),
+    ] {
+        let options = "-metadata title=Old -metadata composer=Someone";
+        let input = mux(&folder, codecs, name, options);
+        let out = folder.join(format!("new-{name}"));
+        run(tag(&input, vec![stream], &out, None)).expect("tagged");
+        holds(&out, &codecs.split('+').collect::<Vec<_>>(), SECONDS);
+        has_some_tags(&out);
+        assert_eq!(probe(&out).tag("composer"), Some("Someone"), "{name}");
+    }
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn chapters_and_languages_survive_tagging() {
+    let folder = scratch("chapters");
+    fs::write(
+        folder.join("chapters.txt"),
+        ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1\nSTART=0\nEND=1\ntitle=One\n\
+         [CHAPTER]\nTIMEBASE=1/1\nSTART=1\nEND=2\ntitle=Two\n",
+    )
+    .expect("write");
+    let plain = mux(
+        &folder,
+        "h264+aac+aac",
+        "plain.mp4",
+        "-metadata:s:1 language=fre -metadata:s:2 language=jpn",
+    );
+    ffmpeg(
+        &folder,
+        "-i plain.mp4 -i chapters.txt -map 0 -map_metadata 1 -c copy in.mp4",
+    );
+    drop(plain);
+    let out = folder.join("out.mp4");
+    let done = run(tag(&folder.join("in.mp4"), vec![h264()], &out, None)).expect("tagged");
+    let probe = probe(&out);
+    assert_eq!(probe.chapters(), 2);
+    let languages: Vec<Option<&str>> = done
+        .streams
+        .iter()
+        .map(|stream| stream.language.as_deref())
+        .collect();
+    assert_eq!(languages, [None, Some("fr"), Some("ja")]);
+    assert_eq!(probe.stream(2, "tags/language"), Some("jpn"));
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn names_that_look_like_something_else() {
+    let folder = scratch("evil");
+    let (video, audio) = two_files(&folder);
+    let mut evil = vec!["-i evil:name.mp4", "100%d 'a' \"b\" $(c) `d` ;e\\f.mp4"];
+    if cfg!(unix) {
+        evil.extend(["two\nlines.mp4", "http:\\\\x|y*?.mp4", "-y"]);
+    }
+    for (n, name) in evil.iter().enumerate() {
+        let strange = folder.join(name);
+        fs::copy(&video, &strange).expect("copy");
+        // The name of the output is as strange.
+        let inside = folder.join(format!("out{n}"));
+        fs::create_dir(&inside).expect("a folder");
+        let out = inside.join(name);
+        run(MediaOp::Merge {
+            video: Input::new(&strange, vec![h264()]),
+            audio: vec![Input::new(&audio, vec![aac()])],
+            subtitles: vec![],
+            out: Output::new(&out, Container::Mp4),
+        })
+        .unwrap_or_else(|error| panic!("{name:?}: {error}"));
+        holds(&out, &["h264", "aac"], SECONDS);
+        assert_eq!(names(&inside), [*name]);
+    }
+}
+
+/// Listens on this machine and counts who comes.
+struct Server {
+    listener: TcpListener,
+    url: String,
+}
+
+impl Server {
+    fn new() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
+        let port = listener.local_addr().expect("an address").port();
+        listener.set_nonblocking(true).expect("no waiting");
+        Self {
+            listener,
+            url: format!("http://127.0.0.1:{port}/a.ts"),
+        }
+    }
+
+    fn was_asked(&self) -> bool {
+        thread::sleep(Duration::from_millis(100));
+        self.listener.accept().is_ok()
+    }
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn a_playlist_does_not_open_the_network() {
+    let folder = scratch("playlist");
+    let server = Server::new();
+    let url = &server.url;
+    let hls = format!("#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\n{url}\n#EXT-X-ENDLIST\n");
+    let dash = format!(
+        "<!-- --><MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" type=\"static\" \
+         mediaPresentationDuration=\"PT2S\" profiles=\"urn:mpeg:dash:profile:isoff-main:2011\">\
+         <Period><AdaptationSet mimeType=\"video/mp4\"><Representation id=\"1\" bandwidth=\"1\">\
+         <BaseURL>{url}</BaseURL></Representation></AdaptationSet></Period></MPD>"
+    );
+    let concat = format!("ffconcat version 1.0\nfile '{url}'\n");
+    let texts = [
+        ("hls", hls.clone()),
+        ("dash", dash),
+        ("concat", concat),
+        // With something before it, so that only ffmpeg could know it.
+        ("late", format!("\0{hls}")),
+    ];
+    // The server does notice someone who comes.
+    std::net::TcpStream::connect(&url[7..url.len() - 5]).expect("connected");
+    assert!(server.was_asked());
+
+    for (name, text) in &texts {
+        let path = folder.join(format!("{name}.m3u8"));
+        fs::write(&path, text).expect("write");
+        for container in [
+            None,
+            Some(Container::Mp4),
+            Some(Container::Ts),
+            Some(Container::Mkv),
+        ] {
+            let mut stream = StreamDesc::video(VideoCodec::H264);
+            stream.container = container;
+            let out = Output::new(folder.join("out.mp4"), Container::Mp4);
+            let error = run(MediaOp::Remux {
+                input: Input::new(&path, vec![stream.clone()]),
+                out: out.clone(),
+            })
+            .expect_err("a playlist is no video");
+            assert_eq!(error.path(), Some(path.as_path()), "{error}");
+            let error = run(MediaOp::JoinSegments {
+                init: None,
+                segments: vec![path.clone()],
+                streams: vec![stream],
+                out,
+            })
+            .expect_err("a playlist is no piece");
+            assert_eq!(error.path(), Some(path.as_path()), "{error}");
+        }
+    }
+    assert!(!server.was_asked(), "something asked for {url}");
+}
+
+/// Two hours of silence, which take a while to convert and no time to make.
+fn long_sound(folder: &Path) -> PathBuf {
+    let data: u32 = 2 * 3600 * 48000 * 4;
+    let mut header = b"RIFF".to_vec();
+    header.extend((data + 36).to_le_bytes());
+    header.extend(b"WAVEfmt \x10\0\0\0\x01\0\x02\0");
+    header.extend(48000u32.to_le_bytes());
+    header.extend(192_000u32.to_le_bytes());
+    header.extend(b"\x04\0\x10\0data");
+    header.extend(data.to_le_bytes());
+    let path = folder.join("long.wav");
+    fs::write(&path, header).expect("write");
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("open");
+    file.set_len(u64::from(data) + 44).expect("a sparse file");
+    path
+}
+
+fn convert_long_sound(input: PathBuf, out: &Path) -> MediaOp {
+    MediaOp::ExtractAudio {
+        input: Input::new(input, vec![StreamDesc::audio(None)]),
+        out: Output::new(out, Container::Mp3),
+        convert: Some(AudioTarget::new(AudioCodec::Mp3)),
+    }
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn a_cancel_in_the_middle_of_a_long_run() {
+    let folder = scratch("cancel-real");
+    let input = long_sound(&folder);
+    let out = folder.join("cancelled-in-the-middle.mp3");
+    let cancel = CancelToken::new();
+    let canceller = cancel.clone();
+    let when = Arc::new(Mutex::new(None));
+    let noted = Arc::clone(&when);
+    // The third report is well into the work.
+    let reports = Mutex::new(0);
+    let sink = move |progress| {
+        assert!(matches!(progress, Progress::Fraction(done) if done < 0.9));
+        let mut reports = reports.lock().expect("lock");
+        *reports += 1;
+        if *reports == 3 {
+            *noted.lock().expect("lock") = Some(Instant::now());
+            canceller.cancel();
+        }
+    };
+    let error = block_on(backend().run(convert_long_sound(input, &out), &sink, cancel))
+        .expect_err("cancelled");
+    let took = when.lock().expect("lock").expect("cancelled").elapsed();
+    assert!(error.is_cancelled(), "{error}");
+    assert!(took < Duration::from_secs(1), "it took {took:?}");
+    assert_eq!(names(&folder), ["long.wav"]);
+    assert!(!is_running("cancelled-in-the-middle".as_ref()));
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn a_future_dropped_in_the_middle_of_a_long_run() {
+    let folder = scratch("drop-real");
+    let input = long_sound(&folder);
+    let out = folder.join("dropped-in-the-middle.mp3");
+    let mut run = backend().run(
+        convert_long_sound(input, &out),
+        &NoProgress,
+        CancelToken::new(),
+    );
+    while !is_running("dropped-in-the-middle".as_ref()) {
+        poll_for(&mut run, Duration::from_millis(50)).expect_err("it is long");
+    }
+    drop(run);
+    let dropped = Instant::now();
+    wait_until("the temporary file is gone", || {
+        names(&folder) == ["long.wav"]
+    });
+    assert!(!is_running("dropped-in-the-middle".as_ref()));
+    assert!(dropped.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn picture_and_sound_stay_in_step() {
+    let folder = scratch("step");
+    // The picture starts a second later than the sound.
+    let video = mux(&folder, "h264", "v.mkv", "-output_ts_offset 1");
+    let audio = mux(&folder, "aac", "a.m4a", "");
+    for (name, container) in [("clip.mkv", Container::Mkv), ("clip.mp4", Container::Mp4)] {
+        let out = folder.join(name);
+        run(MediaOp::Merge {
+            video: Input::new(&video, vec![h264().in_container(Container::Mkv)]),
+            audio: vec![Input::new(&audio, vec![aac()])],
+            subtitles: vec![],
+            out: Output::new(&out, container),
+        })
+        .expect("merged");
+        let probe = probe(&out);
+        let start = |n| -> f64 {
+            let text = probe.stream(n, "start_time").expect("a start");
+            text.parse().expect("a number")
+        };
+        let apart = start(0) - start(1);
+        assert!((apart - 1.0).abs() < 0.05, "{name}: {apart}");
+    }
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn subtitles_in_three_forms() {
+    let folder = scratch("subtitles");
+    let write = |name: &str, text: &str| {
+        let path = folder.join(name);
+        fs::write(&path, text).expect("write");
+        path
+    };
+    let files = [
+        SubtitleInput::new(
+            write("s.vtt", "WEBVTT\n\n00:00.500 --> 00:01.500\nHello\n"),
+            SubtitleFormat::WebVtt,
+        )
+        .with_language("en"),
+        SubtitleInput::new(
+            write("s.srt", "1\n00:00:00,500 --> 00:00:01,500\nBonjour\n"),
+            SubtitleFormat::Srt,
+        )
+        .with_language("fr-CA"),
+        SubtitleInput::new(
+            write(
+                "s.ass",
+                "[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\nFormat: Name, Fontname\n\
+                 Style: Default,Arial\n\n[Events]\nFormat: Layer, Start, End, Style, Text\n\
+                 Dialogue: 0,0:00:00.50,0:00:01.50,Default,Akwaaba\n",
+            ),
+            SubtitleFormat::Ass,
+        )
+        .with_language("tw"),
+    ];
+    for (container, video, expected) in [
+        (Container::Mp4, "h264", ["mov_text"; 3]),
+        (Container::Mkv, "h264", ["webvtt", "subrip", "ass"]),
+        (Container::WebM, "vp9", ["webvtt"; 3]),
+    ] {
+        let input = mux(&folder, video, &format!("{video}.mkv"), "");
+        let codec = if video == "vp9" {
+            VideoCodec::Vp9
+        } else {
+            VideoCodec::H264
+        };
+        let out = folder.join(format!("out-{container}"));
+        run(MediaOp::Merge {
+            video: Input::new(input, vec![stream(codec, Container::Mkv)]),
+            audio: vec![],
+            subtitles: files.to_vec(),
+            out: Output::new(&out, container),
+        })
+        .expect("merged");
+        let probe = probe(&out);
+        assert_eq!(probe.codecs()[1..], expected, "{container}");
+        for (n, language) in [(1, "eng"), (2, "fra"), (3, "twi")] {
+            let found = probe.stream(n, "tags/language").expect("a language");
+            assert_eq!(found, language, "{container}");
+            // Nobody turned them on.
+            if container != Container::Mp4 {
+                assert_eq!(probe.stream(n, "disposition/default"), Some("0"));
+            }
+        }
+        // The words are there, at their time.
+        ffmpeg(
+            &folder,
+            &format!("-i {} -map 0:1 -f srt words.srt", out.display()),
+        );
+        let words = fs::read_to_string(folder.join("words.srt")).expect("read");
+        assert!(
+            words.contains("00:00:00,500 --> 00:00:01,500\nHello"),
+            "{container}: {words}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn protected_media_is_refused() {
+    let folder = scratch("protected");
+    let clear = mux(&folder, "h264+aac", "clear.mp4", "");
+    let encryption = "-encryption_scheme cenc-aes-ctr \
+                      -encryption_key 00112233445566778899aabbccddeeff \
+                      -encryption_kid 112233445566778899aabbccddeeff00";
+    ffmpeg(
+        &folder,
+        &format!("-i clear.mp4 -c copy {encryption} cenc.mp4"),
+    );
+    drop(clear);
+    let input = Input::new(
+        folder.join("cenc.mp4"),
+        vec![h264(), aac().in_container(Container::Mp4)],
+    );
+    let out = |name: &str, container| Output::new(folder.join(name), container);
+    for op in [
+        MediaOp::Merge {
+            video: input.clone(),
+            audio: vec![],
+            subtitles: vec![],
+            out: out("a.mp4", Container::Mp4),
+        },
+        MediaOp::Remux {
+            input: input.clone(),
+            out: out("a.mkv", Container::Mkv),
+        },
+        MediaOp::JoinSegments {
+            init: None,
+            segments: vec![input.path.clone()],
+            streams: input.streams.clone(),
+            out: out("a.mp4", Container::Mp4),
+        },
+        MediaOp::ExtractAudio {
+            input: input.clone(),
+            out: out("a.mp3", Container::Mp3),
+            convert: Some(AudioTarget::new(AudioCodec::Mp3)),
+        },
+        MediaOp::Tag {
+            input: input.clone(),
+            out: out("a.mp4", Container::Mp4),
+            tags: some_tags(),
+            cover: None,
+        },
+    ] {
+        let (path, reason) = refused(op);
+        assert_eq!(path, input.path);
+        assert!(reason.starts_with("it is protected (DRM, "), "{reason}");
+    }
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn files_that_are_not_what_was_said() {
+    let folder = scratch("wrong");
+    let whole = mux(&folder, "h264+aac", "whole.mp4", "-movflags +faststart");
+    let bytes = fs::read(&whole).expect("read");
+    let short = folder.join("short.mp4");
+    fs::write(&short, &bytes[..bytes.len() / 2]).expect("write");
+    let vp9 = mux(&folder, "vp9", "vp9.mp4", "");
+    let noise = folder.join("noise.mp4");
+    fs::write(&noise, vec![0xa5; 5000]).expect("write");
+    let remux = |path: &Path, streams| MediaOp::Remux {
+        input: Input::new(path, streams),
+        out: Output::new(folder.join("out.mkv"), Container::Mkv),
+    };
+    let both = || vec![h264(), aac().in_container(Container::Mp4)];
+    assert_eq!(refused(remux(&short, both())).1, "it is cut short");
+    assert_eq!(
+        refused(remux(&vp9, vec![h264()])).1,
+        "its video is VP9, not H.264"
+    );
+    assert_eq!(refused(remux(&vp9, vec![aac()])).1, "it has no audio track");
+    let (path, reason) = refused(remux(&noise, vec![h264()]));
+    assert_eq!(path, noise);
+    assert!(!reason.is_empty());
+    println!("noise: {reason}");
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn the_shared_suite() {
+    let folder = scratch("conformance");
+    let input =
+        |folder: &Path, codecs, name, streams| Input::new(mux(folder, codecs, name, ""), streams);
+    let cases = vec![
+        Case::new("merge", move |folder: &Path| {
+            Ok(MediaOp::Merge {
+                video: input(folder, "h264", "v.mp4", vec![h264()]),
+                audio: vec![input(folder, "aac", "a.m4a", vec![aac()])],
+                subtitles: vec![],
+                out: Output::new(folder.join("out.mp4"), Container::Mp4),
+            })
+        }),
+        Case::new("remux", move |folder: &Path| {
+            Ok(MediaOp::Remux {
+                input: input(
+                    folder,
+                    "h264+aac",
+                    "in.ts",
+                    vec![
+                        stream(VideoCodec::H264, Container::Ts),
+                        stream(AudioCodec::Aac, Container::Ts),
+                    ],
+                ),
+                out: Output::new(folder.join("out.mkv"), Container::Mkv),
+            })
+        }),
+        Case::new("join", move |folder: &Path| {
+            let whole = mux(folder, "aac", "in.ts", "");
+            Ok(MediaOp::JoinSegments {
+                init: None,
+                segments: vec![whole],
+                streams: vec![stream(AudioCodec::Aac, Container::Ts)],
+                out: Output::new(folder.join("out.m4a"), Container::M4a),
+            })
+        }),
+        Case::new("extract", move |folder: &Path| {
+            Ok(MediaOp::ExtractAudio {
+                input: input(folder, "aac", "in.m4a", vec![aac()]),
+                out: Output::new(folder.join("out.mp3"), Container::Mp3),
+                convert: Some(AudioTarget::new(AudioCodec::Mp3)),
+            })
+        }),
+        Case::new("tag with a cover", move |folder: &Path| {
+            let cover = folder.join("cover.png");
+            fs::copy(masters().join("cover.png"), &cover).expect("copy");
+            let file = mux(folder, "h264+aac", "in.mkv", "");
+            Ok(MediaOp::Tag {
+                out: Output::new(&file, Container::Mkv),
+                input: Input::new(file, vec![stream(VideoCodec::H264, Container::Mkv)]),
+                tags: some_tags(),
+                cover: Some(cover),
+            })
+        }),
+    ];
+    let backends: Vec<Arc<dyn MediaBackend>> = vec![Arc::new(backend().clone())];
+    let report = block_on(conformance::run(&backends, &cases, &folder));
+    println!("{report}");
+    assert!(report.all_passed(), "{report}");
+}
