@@ -11,9 +11,11 @@ A multi-connection HTTP download engine ("download accelerator") for tokio apps.
 - **Link refresh**: implement `Source::refresh` and an expired signed URL
   (401/403/410) is replaced mid-download without losing progress.
 - **One file, start to end**: every range response is checked against the
-  size, ETag and date of the first one, and asked for with `If-Range`. A file
-  replaced in mid-download, or a fresh link that leads to another file, ends
-  with `EngineError::FileChanged` rather than a mix of two files.
+  size, ETag and date of the first one, and asked for with `If-Range` when the
+  probe returned a strong ETag. A file replaced in mid-download, or a fresh
+  link that leads to another file, ends with `EngineError::FileChanged` rather
+  than a mix of two files. A server that sends no ETag for the same file, on
+  resume or after a link refresh, is not mistaken for one.
 - **Retries count failures in a row**: a connection that keeps breaking but
   keeps delivering is retried until the file is complete; `max_retries`
   failures without a new byte end the download.

@@ -12,8 +12,10 @@
 //!   the same file continues.
 //! - **One file, start to end**: every range response is checked against
 //!   the size, ETag and date of the first one (and asked for with
-//!   `If-Range`). A file replaced in mid-download, or a fresh link to
-//!   another file, ends with [`EngineError::FileChanged`].
+//!   `If-Range` when the probe returned a strong ETag). A file replaced in
+//!   mid-download, or a fresh link to another file, ends with
+//!   [`EngineError::FileChanged`]. A server that sends no ETag for the
+//!   same file, on resume or after a link refresh, is not mistaken for one.
 //! - **Retries** count failures in a row: a connection that keeps breaking
 //!   but keeps delivering is retried until the file is complete.
 //! - **Credentials stay home**: cookies and `Authorization` given for a link
