@@ -274,6 +274,7 @@ async fn a_crash_at_the_very_end_loses_nothing() {
         total: LEN as u64,
         etag: Some("\"v1\"".into()),
         last_modified: None,
+        etag_varies: false,
         segments: vec![Segment {
             start: 0,
             end: LEN as u64 - 1,

@@ -12,10 +12,11 @@ use std::{
 };
 
 use allmedia_engine::{
-    DownloadHandle, DownloadOptions, DownloadRequest, Engine, EngineError, Outcome, UrlSource,
+    DownloadHandle, DownloadOptions, DownloadRequest, Engine, EngineError, Outcome, ResumeState,
+    Segment, UrlSource,
 };
 use allmedia_net::{Net, NetConfig, RetryPolicy, Url};
-use odd::{Asked, IfRange, Manners, Odd, TempDir};
+use odd::{Asked, Etag, IfRange, Manners, Odd, TempDir};
 
 const KIB: usize = 1024;
 const MIB: usize = 1024 * KIB;
@@ -108,12 +109,11 @@ fn parts(log: &[Asked]) -> Vec<&Asked> {
         .collect()
 }
 
-/// Downloads the file with a pause in the middle and a new start, and checks
-/// that the bytes from before the pause were not fetched again. Returns the
-/// requests, and how many there were before the new start.
-async fn paused_and_resumed(server: &Odd, dir: &TempDir) -> (Vec<Asked>, usize) {
-    let dest = dir.path("out.bin");
-    let handle = engine().start(request(server.url("/file.bin"), &dest));
+/// Pauses a download of `dest` in the middle and starts it anew, as after a
+/// restart of the app. Returns whether it went on where it was: nothing that
+/// was there already is asked for again.
+async fn goes_on_after_a_pause(server: &Odd, dest: &Path) -> (bool, ResumeState) {
+    let handle = engine().start(request(server.url("/file.bin"), dest));
     until("some progress", || {
         handle.progress().downloaded > 512 * 1024
     })
@@ -122,16 +122,23 @@ async fn paused_and_resumed(server: &Odd, dir: &TempDir) -> (Vec<Asked>, usize) 
         panic!("expected a pause that can be resumed");
     };
     let before = server.log().len();
-    // As it is kept by the apps.
-    let state = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+    // As the apps keep it.
+    let saved = serde_json::to_string(&state).unwrap();
 
-    let mut again = request(server.url("/file.bin"), &dest);
-    again.resume = Some(state);
-    let handle = engine().start(again);
-    until("the new start", || handle.progress().downloaded > 0).await;
-    assert!(handle.progress().downloaded > 512 * 1024, "it went on");
-    assert_complete(handle.wait().await, &dest, &server.content());
-    (server.log(), before)
+    let mut again = request(server.url("/file.bin"), dest);
+    again.resume = Some(serde_json::from_str(&saved).unwrap());
+    let ended = engine().start(again).wait().await;
+    assert_complete(ended, dest, &server.content());
+
+    let log = server.log();
+    let asked_again = parts(&log[before..]).iter().any(|asked| {
+        let range = asked.range.as_deref().unwrap();
+        let (start, _) = range[6..].split_once('-').unwrap();
+        let start: u64 = start.parse().unwrap();
+        let had = |s: &Segment| (s.start..s.cursor()).contains(&start);
+        state.segments.iter().any(had)
+    });
+    (!asked_again, state)
 }
 
 #[tokio::test]
@@ -156,5 +163,119 @@ async fn a_server_that_answers_if_range_with_the_whole_file_is_asked_without_it(
     let whole = log.iter().filter(|asked| asked.status == 200).count();
     assert!((1..=8).contains(&whole), "{whole} answers for nothing");
 
-    paused_and_resumed(&server, &dir).await;
+    let dest = dir.path("paused.bin");
+    assert!(goes_on_after_a_pause(&server, &dest).await.0);
+}
+
+const DATE: &str = "Wed, 21 Oct 2015 07:28:00 GMT";
+
+#[tokio::test]
+async fn another_etag_with_every_reply_is_done_without() {
+    let dir = TempDir::new("etag-per-reply");
+    for last_modified in [None, Some(DATE)] {
+        for if_range in [IfRange::Honoured, IfRange::WholeFile, IfRange::Ignored] {
+            for connections in [1, 8] {
+                let what = format!("{last_modified:?}, {if_range:?}, {connections}");
+                let manners = Manners {
+                    etag: Etag::PerReply,
+                    last_modified,
+                    if_range,
+                    ..Manners::default()
+                };
+                let server = Odd::serve(2 * MIB + 77, manners).await;
+                let dest = dir.path("out.bin");
+                let mut request = request(server.url("/file.bin"), &dest);
+                request.options.connections = connections;
+                request.options.replace = true;
+
+                let handle = engine().start(request);
+                assert_complete(handle.wait().await, &dest, &server.content());
+
+                let parts = parts(&server.log()).len();
+                assert!(parts >= connections, "{what}: {parts} parts");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_resume_without_a_usable_etag_goes_by_the_date_or_starts_over() {
+    let dir = TempDir::new("etag-per-reply-resume");
+    for last_modified in [None, Some(DATE)] {
+        let manners = Manners {
+            etag: Etag::PerReply,
+            last_modified,
+            chunk_delay: Duration::from_millis(5),
+            ..Manners::default()
+        };
+        let len = 4 * MIB + 77;
+        let server = Odd::serve(len, manners).await;
+        let dest = dir.path(&format!("dated-{}.bin", last_modified.is_some()));
+
+        let (went_on, state) = goes_on_after_a_pause(&server, &dest).await;
+
+        assert!(state.etag_varies && state.etag.is_none(), "it is noted");
+        assert_eq!(went_on, last_modified.is_some());
+    }
+}
+
+/// The server has another file of the same length since the probe, or since
+/// the download began. Nothing of it may get into the old one.
+#[tokio::test]
+async fn a_file_that_changed_is_refused_however_the_server_treats_if_range() {
+    let dir = TempDir::new("changed");
+    for if_range in [IfRange::Honoured, IfRange::WholeFile, IfRange::Ignored] {
+        for under_way in [false, true] {
+            for connections in [1, 8] {
+                let what = format!("{if_range:?}, {under_way}, {connections}");
+                let manners = Manners {
+                    if_range,
+                    chunk_delay: Duration::from_millis(5),
+                    first_delay: Duration::from_millis(20),
+                    ..Manners::default()
+                };
+                let server = Odd::serve(2 * MIB, manners).await;
+                let url = server.url("/file.bin");
+                let publish = || {
+                    server.change(|m| {
+                        m.version = 100;
+                        m.etag = Etag::Fixed("\"v2\"");
+                        // The connections have to ask again.
+                        m.cut_after = 64 * KIB;
+                    });
+                };
+                let dest = dir.path("out.bin");
+                let engine = engine();
+                let mut request = request(url.clone(), &dest);
+                request.options.connections = connections;
+                request.probe = Some(engine.probe(&UrlSource::new(url)).await.unwrap());
+                if under_way {
+                    server.change(|m| m.cut_after = 256 * KIB);
+                } else {
+                    publish();
+                }
+
+                let handle = engine.start(request);
+                if under_way {
+                    until("the first bytes", || handle.progress().downloaded > 0).await;
+                    publish();
+                }
+                let control = handle.control();
+                let error = handle.wait().await.unwrap_err();
+
+                assert!(matches!(error, EngineError::FileChanged(_)), "{error:?}");
+                assert!(!dest.exists(), "{what}");
+                // What is there is of the old file only.
+                let state = control.resume_state().unwrap();
+                let part = std::fs::read(dir.path("out.bin.part")).unwrap();
+                let old = odd::content(0, 2 * MIB);
+                for segment in &state.segments {
+                    let there = segment.start as usize..segment.cursor() as usize;
+                    assert!(part[there.clone()] == old[there], "{what}: mixed");
+                }
+                assert_eq!(state.downloaded() > 0, under_way, "{what}");
+                std::fs::remove_file(dir.path("out.bin.part")).unwrap();
+            }
+        }
+    }
 }

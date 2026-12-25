@@ -140,6 +140,7 @@ mod tests {
                     total: 1000,
                     etag: Some("\"v1\"".into()),
                     last_modified: None,
+                    etag_varies: false,
                     segments: vec![Segment {
                         start: 0,
                         end: 999,

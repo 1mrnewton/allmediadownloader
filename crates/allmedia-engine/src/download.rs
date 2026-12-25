@@ -84,6 +84,11 @@ pub struct ResumeState {
     /// ones on resume, the file changed and the download starts over.
     pub etag: Option<String>,
     pub last_modified: Option<String>,
+    /// The server sends another ETag with every reply, so `etag` is `None`
+    /// and says nothing. The file is then known by its size and date alone,
+    /// and without a date the download starts over.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub etag_varies: bool,
     pub segments: Vec<Segment>,
 }
 
@@ -94,6 +99,12 @@ impl ResumeState {
 
     /// Same file on the server as when this state was saved?
     fn matches(&self, info: &ProbeInfo) -> bool {
+        if self.etag_varies {
+            let dated = self.last_modified.is_some();
+            return info.total == Some(self.total)
+                && dated
+                && self.last_modified == info.last_modified;
+        }
         let same = |a: &Option<String>, b: &Option<String>| match (a, b) {
             (Some(a), Some(b)) => a == b,
             _ => true, // a server that never sent one can't contradict us
@@ -317,11 +328,44 @@ enum Signal {
 #[derive(Debug, Clone)]
 struct FileMeta {
     total: u64,
+    /// `None` also if it turned out to be [`EtagTrust::Useless`].
     etag: Option<String>,
     last_modified: Option<String>,
+    trust: EtagTrust,
 }
 
-/// The validators of one response, for [`FileMeta::difference`].
+/// How far another ETag proves that the file is another one.
+///
+/// Most servers send one ETag for one file. Some make up a new one for every
+/// reply, and there it proves nothing. The two are told apart by the first
+/// answers of a download. As soon as one repeats the known ETag, the server
+/// is of the first kind for good.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EtagTrust {
+    /// Only one answer has named the ETag so far. `other` is one that a
+    /// later answer named instead.
+    New { other: Option<String> },
+    /// Two answers agreed on it, or there are bytes of the file it names
+    /// from before a pause. Another one means another file.
+    Proven,
+    /// The server sends another one with every reply.
+    Useless,
+}
+
+/// What [`FileMeta::compare`] finds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Compared {
+    /// Nothing says that it is another file.
+    Same,
+    /// The server has another file now; the text says what differs.
+    Changed(String),
+    /// Another ETag, and it can't be told yet whether that means anything.
+    /// The next answer decides: if it has the other ETag again, the file
+    /// changed, which the text says.
+    Unsure(String),
+}
+
+/// The validators of one response, for [`FileMeta::compare`].
 #[derive(Debug, Default, Clone, Copy)]
 struct Seen<'a> {
     total: Option<u64>,
@@ -333,14 +377,38 @@ struct Seen<'a> {
 }
 
 impl FileMeta {
-    /// Compares a range response with the file this download started with.
-    /// `Some(what differs)` means the server now has another file. Only what
-    /// both sides sent is compared: a missing header proves nothing.
-    fn difference(&self, seen: Seen<'_>) -> Option<String> {
+    /// The file as the probe saw it. With `resumed`, there are bytes of it
+    /// from before a pause: a validator the server didn't repeat this time
+    /// is kept, for the checks below and for the next pause.
+    fn new(total: u64, info: &ProbeInfo, resumed: Option<&ResumeState>) -> Self {
+        let saved =
+            |pick: fn(&ResumeState) -> &Option<String>| resumed.and_then(|r| pick(r).clone());
+        let last_modified = info
+            .last_modified
+            .clone()
+            .or_else(|| saved(|r| &r.last_modified));
+        let etag = info.etag.clone().or_else(|| saved(|r| &r.etag));
+        let (etag, trust) = match resumed {
+            Some(r) if r.etag_varies => (None, EtagTrust::Useless),
+            Some(r) if r.etag.is_some() => (etag, EtagTrust::Proven),
+            _ => (etag, EtagTrust::New { other: None }),
+        };
+        Self {
+            total,
+            etag,
+            last_modified,
+            trust,
+        }
+    }
+
+    /// Compares a range response with the file this download started with,
+    /// and learns from it what the server's ETags are worth. Only what both
+    /// sides sent is compared: a missing header proves nothing.
+    fn compare(&mut self, seen: Seen<'_>) -> Compared {
         if let Some(total) = seen.total
             && total != self.total
         {
-            return Some(format!(
+            return Compared::Changed(format!(
                 "its size was {} bytes and is now {total}",
                 self.total
             ));
@@ -349,8 +417,30 @@ impl FileMeta {
             // The ETag is the better validator: when it's there it decides,
             // and the date isn't looked at (mirrors of one file often
             // agree on the ETag but not on the date).
-            return (!same_etag(ours, theirs))
-                .then(|| format!("its ETag was {ours} and is now {theirs}"));
+            if same_etag(ours, theirs) {
+                self.trust = EtagTrust::Proven;
+                return Compared::Same;
+            }
+            let what = format!("its ETag was {ours} and is now {theirs}");
+            let EtagTrust::New { other } = &mut self.trust else {
+                return Compared::Changed(what);
+            };
+            match self.last_modified.as_deref() {
+                // A date from before this answer that stayed the same: it is
+                // the ETag that means nothing.
+                Some(date) if seen.last_modified == Some(date) && seen.date != Some(date) => {}
+                _ => match other {
+                    // Three answers, three ETags.
+                    Some(other) if !same_etag(other, theirs) => {}
+                    _ => {
+                        *other = Some(theirs.to_owned());
+                        return Compared::Unsure(what);
+                    }
+                },
+            }
+            info!("server sends another ETag with every reply; going by size and date");
+            self.etag = None;
+            self.trust = EtagTrust::Useless;
         }
         if let (Some(ours), Some(theirs)) = (self.last_modified.as_deref(), seen.last_modified)
             && ours != theirs
@@ -358,11 +448,11 @@ impl FileMeta {
             // date says nothing about the file, so it can't condemn it.
             && seen.date != Some(theirs)
         {
-            return Some(format!(
+            return Compared::Changed(format!(
                 "it was last modified {ours} and is now dated {theirs}"
             ));
         }
-        None
+        Compared::Same
     }
 }
 
@@ -385,7 +475,8 @@ fn same_etag(a: &str, b: &str) -> bool {
 #[derive(Debug)]
 struct Shared {
     table: Mutex<Option<SegmentTable>>,
-    /// Size and validators from the probe, for building a `ResumeState`.
+    /// The file as the probe saw it, and what range responses have shown
+    /// about it since. Each of them is checked against this.
     meta: Mutex<Option<FileMeta>>,
     /// Bytes written to disk.
     downloaded: AtomicU64,
@@ -423,14 +514,31 @@ impl Shared {
             total,
             etag,
             last_modified,
+            trust,
         } = meta?;
         let segments = self.table().as_ref()?.segments();
         Some(ResumeState {
             total,
             etag,
             last_modified,
+            etag_varies: trust == EtagTrust::Useless,
             segments,
         })
+    }
+
+    /// Whether an answer comes from the file this download started with
+    /// ([`check_partial`]).
+    fn check(
+        &self,
+        answer: &Answer<'_>,
+        expected_start: u64,
+        sent_if_range: bool,
+    ) -> Result<(), FetchError> {
+        let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+        let meta = meta
+            .as_mut()
+            .expect("the file is known before workers start");
+        check_partial(answer, expected_start, meta, sent_if_range)
     }
 
     fn signal(&self) -> Signal {
@@ -543,10 +651,8 @@ struct Ctx {
     options: DownloadOptions,
     /// This download's part of the engine-wide speed limit.
     global: RateShare,
-    /// The file as the probe saw it (on a resume, with the validators saved
-    /// at the pause where the probe had none). Every range response is
-    /// checked against it.
-    meta: FileMeta,
+    /// The size of the file.
+    total: u64,
 }
 
 /// The request connections use now. `generation` goes up on each refresh,
@@ -602,6 +708,10 @@ enum FetchError {
     /// said about that file differs from ours: it has no ETag for it, or it
     /// doesn't compare. Not a changed file; ask again without `If-Range`.
     Unconfirmed,
+    /// The answer has another ETag than the first one, and nothing shows yet
+    /// whether the file changed or the server sends another one every time.
+    /// Asking again tells ([`Compared::Unsure`]).
+    AnotherEtag(String),
     Other(EngineError),
 }
 
@@ -669,18 +779,9 @@ async fn run_segmented(
         .downloaded
         .store(table.downloaded(), Ordering::Relaxed);
     *shared.table() = Some(table);
-    // A resumed download keeps a validator the server didn't repeat this
-    // time, so it isn't lost for the checks below or for the next pause.
-    let saved = |pick: fn(&ResumeState) -> &Option<String>| resumed.and_then(|r| pick(r).clone());
-    let meta = FileMeta {
-        total,
-        etag: info.etag.clone().or_else(|| saved(|r| &r.etag)),
-        last_modified: info
-            .last_modified
-            .clone()
-            .or_else(|| saved(|r| &r.last_modified)),
-    };
-    *shared.meta.lock().unwrap_or_else(|e| e.into_inner()) = Some(meta.clone());
+    let meta = FileMeta::new(total, info, resumed);
+    let etag_varies = meta.trust == EtagTrust::Useless;
+    *shared.meta.lock().unwrap_or_else(|e| e.into_inner()) = Some(meta);
 
     let ctx = Arc::new(Ctx {
         engine: engine.clone(),
@@ -693,6 +794,7 @@ async fn run_segmented(
             if_range: info
                 .etag
                 .as_deref()
+                .filter(|_| !etag_varies)
                 .and_then(strong_etag)
                 .map(str::to_owned),
             seat: Arc::new(Seat::take(&engine.net, &info.url)?),
@@ -702,7 +804,7 @@ async fn run_segmented(
         shared: shared.clone(),
         options: opts.clone(),
         global: engine.global_limit.share(),
-        meta,
+        total,
     });
 
     let mut connections = opts.connections.max(1);
@@ -864,6 +966,7 @@ async fn drive_segment(ctx: &Ctx, idx: SegmentIdx, slot: Slot) -> Result<Segment
     let mut doubts = 0;
     let mut cursor_at_doubt = cursor();
     let mut signal = ctx.shared.signal.subscribe();
+    let mut asked_about_etag = false;
     loop {
         let expired = match fetch_segment(ctx, idx, slot.take()).await {
             Ok(end) => return Ok(end),
@@ -901,7 +1004,21 @@ async fn drive_segment(ctx: &Ctx, idx: SegmentIdx, slot: Slot) -> Result<Segment
             // only an answer to that header ends here.
             Err(FetchError::Unconfirmed) => {
                 info!("server can't confirm the ETag; range requests go on without If-Range");
-                ctx.current.lock().await.if_range = None;
+                if without_if_range(ctx, &mut signal).await {
+                    return Ok(SegmentEnd::Stopped);
+                }
+                continue;
+            }
+            // Not again: two answers with the other ETag are what a changed
+            // file looks like.
+            Err(FetchError::AnotherEtag(what)) if asked_about_etag => {
+                return Err(EngineError::file_changed(what));
+            }
+            Err(FetchError::AnotherEtag(_)) => {
+                asked_about_etag = true;
+                if without_if_range(ctx, &mut signal).await {
+                    return Ok(SegmentEnd::Stopped);
+                }
                 continue;
             }
             Err(FetchError::Other(e)) if e.is_transient() => {
@@ -941,6 +1058,20 @@ async fn drive_segment(ctx: &Ctx, idx: SegmentIdx, slot: Slot) -> Result<Segment
             biased;
             _ = stopped(&mut signal) => return Ok(SegmentEnd::Stopped),
             refreshed = refresh(ctx, expired) => refreshed?,
+        }
+    }
+}
+
+/// Leaves `If-Range` out of the requests from now on. Returns `true` if the
+/// download was stopped first: another connection can hold the lock for as
+/// long as the source takes to find a fresh link.
+async fn without_if_range(ctx: &Ctx, signal: &mut watch::Receiver<Signal>) -> bool {
+    tokio::select! {
+        biased;
+        _ = stopped(signal) => true,
+        mut current = ctx.current.lock() => {
+            current.if_range = None;
+            false
         }
     }
 }
@@ -1131,7 +1262,8 @@ async fn fetch_segment(
     };
     // Before a single byte of the body is read: is this still our file?
     let answer = Answer::of(&res);
-    check_partial(&answer, seg.cursor(), &ctx.meta, if_range.is_some())?;
+    ctx.shared
+        .check(&answer, seg.cursor(), if_range.is_some())?;
     debug!(segment = idx, %range, "connection open");
 
     let mut buf = Vec::with_capacity(ctx.options.write_buffer);
@@ -1271,7 +1403,7 @@ async fn flush(ctx: &Ctx, idx: SegmentIdx, buf: &mut Vec<u8>) -> Result<bool, En
         if let Err(e) = ctx.file.write_at(offset, data).await {
             ctx.shared.with_table(|t| t.release(idx));
             let written = ctx.shared.downloaded.load(Ordering::Relaxed);
-            let missing = ctx.meta.total.saturating_sub(written);
+            let missing = ctx.total.saturating_sub(written);
             return Err(room::write_error(e, ctx.file.path(), missing));
         }
         ctx.shared.with_table(|t| t.commit(idx, len));
@@ -1323,17 +1455,20 @@ impl<'a> Answer<'a> {
 fn check_partial(
     answer: &Answer<'_>,
     expected_start: u64,
-    meta: &FileMeta,
+    meta: &mut FileMeta,
     sent_if_range: bool,
 ) -> Result<(), FetchError> {
+    let mut same_file = |total| match meta.compare(answer.seen(total)) {
+        Compared::Same => Ok(()),
+        Compared::Changed(what) => Err(EngineError::file_changed(what).into()),
+        Compared::Unsure(what) => Err(FetchError::AnotherEtag(what)),
+    };
     if answer.status != StatusCode::PARTIAL_CONTENT {
         if sent_if_range && answer.status == StatusCode::OK {
             // A 200 to a request with `If-Range` should be the server saying
             // "I have another version, here it is". The whole file is in the
             // body, so its length is the file's size.
-            if let Some(what) = meta.difference(answer.seen(answer.content_length)) {
-                return Err(EngineError::file_changed(what).into());
-            }
+            same_file(answer.content_length)?;
             // Nothing it sent differs from our file, so the header is of no
             // use here. With no ETag in the answer the server has none for
             // this file, and could not have matched ours. With our own ETag
@@ -1348,9 +1483,7 @@ fn check_partial(
         .into());
     }
     let total = answer.content_range.and_then(content_range_total);
-    if let Some(what) = meta.difference(answer.seen(total)) {
-        return Err(EngineError::file_changed(what).into());
-    }
+    same_file(total)?;
     let start = answer.content_range.and_then(content_range_start);
     if start != Some(expected_start) {
         return Err(EngineError::protocol(match start {
@@ -1581,11 +1714,30 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
 mod tests {
     use super::*;
 
+    /// A file whose ETag has been seen twice.
     fn meta(etag: Option<&str>, last_modified: Option<&str>) -> FileMeta {
         FileMeta {
             total: 1000,
             etag: etag.map(str::to_owned),
             last_modified: last_modified.map(str::to_owned),
+            trust: EtagTrust::Proven,
+        }
+    }
+
+    /// The same, as it is right after the probe.
+    fn probed(etag: Option<&str>, last_modified: Option<&str>) -> FileMeta {
+        FileMeta {
+            trust: EtagTrust::New { other: None },
+            ..meta(etag, last_modified)
+        }
+    }
+
+    /// What condemns the file in this answer.
+    fn difference(m: &FileMeta, seen: Seen<'_>) -> Option<String> {
+        match m.clone().compare(seen) {
+            Compared::Same => None,
+            Compared::Changed(what) => Some(what),
+            Compared::Unsure(what) => panic!("undecided: {what}"),
         }
     }
 
@@ -1601,10 +1753,10 @@ mod tests {
             last_modified: Some(OLD),
             date: Some(NEW),
         };
-        assert_eq!(m.difference(seen), None);
+        assert_eq!(difference(&m, seen), None);
         // A server that sends nothing to compare can't contradict us.
-        assert_eq!(m.difference(Seen::default()), None);
-        assert_eq!(meta(None, None).difference(seen), None);
+        assert_eq!(difference(&m, Seen::default()), None);
+        assert_eq!(difference(&meta(None, None), seen), None);
     }
 
     #[test]
@@ -1614,7 +1766,7 @@ mod tests {
             etag: Some("\"a\""),
             ..Seen::default()
         };
-        let what = meta(Some("\"a\""), None).difference(seen).unwrap();
+        let what = difference(&meta(Some("\"a\""), None), seen).unwrap();
         assert!(what.contains("1000") && what.contains("1001"), "{what}");
     }
 
@@ -1627,10 +1779,13 @@ mod tests {
             last_modified: Some(OLD),
             date: None,
         };
-        assert!(m.difference(seen("\"b\"")).is_some());
+        assert!(difference(&m, seen("\"b\"")).is_some());
         // Weak and strong forms of one tag name the same bytes.
-        assert_eq!(m.difference(seen("W/\"a\"")), None);
-        assert_eq!(meta(Some("W/\"a\""), None).difference(seen("\"a\"")), None);
+        assert_eq!(difference(&m, seen("W/\"a\"")), None);
+        assert_eq!(
+            difference(&meta(Some("W/\"a\""), None), seen("\"a\"")),
+            None
+        );
     }
 
     #[test]
@@ -1640,7 +1795,7 @@ mod tests {
             last_modified: Some(NEW),
             ..Seen::default()
         };
-        assert_eq!(meta(Some("\"a\""), Some(OLD)).difference(seen), None);
+        assert_eq!(difference(&meta(Some("\"a\""), Some(OLD)), seen), None);
     }
 
     #[test]
@@ -1651,13 +1806,13 @@ mod tests {
             date: Some("Fri, 23 Oct 2015 10:00:00 GMT"),
             ..Seen::default()
         };
-        assert!(m.difference(seen).is_some());
+        assert!(difference(&m, seen).is_some());
         // Only one side has an ETag: the dates still decide.
         let with_etag = Seen {
             etag: Some("\"a\""),
             ..seen
         };
-        assert!(m.difference(with_etag).is_some());
+        assert!(difference(&m, with_etag).is_some());
     }
 
     #[test]
@@ -1667,7 +1822,122 @@ mod tests {
             date: Some(NEW),
             ..Seen::default()
         };
-        assert_eq!(meta(None, Some(OLD)).difference(seen), None);
+        assert_eq!(difference(&meta(None, Some(OLD)), seen), None);
+    }
+
+    /// An answer with this ETag, at some later time.
+    fn named<'a>(etag: &'a str, last_modified: Option<&'a str>) -> Seen<'a> {
+        Seen {
+            total: Some(1000),
+            etag: Some(etag),
+            last_modified,
+            date: Some("Fri, 23 Oct 2015 10:00:00 GMT"),
+        }
+    }
+
+    #[test]
+    fn three_etags_in_three_answers_mean_nothing() {
+        let mut m = probed(Some("\"a\""), None);
+        assert!(matches!(
+            m.compare(named("\"b\"", None)),
+            Compared::Unsure(_)
+        ));
+        assert_eq!(m.compare(named("\"c\"", None)), Compared::Same);
+        assert_eq!(
+            (m.trust.clone(), m.etag.clone()),
+            (EtagTrust::Useless, None)
+        );
+        // From now on the size and the date decide.
+        assert_eq!(m.compare(named("\"d\"", None)), Compared::Same);
+        let longer = Seen {
+            total: Some(1001),
+            ..named("\"e\"", None)
+        };
+        assert!(matches!(m.compare(longer), Compared::Changed(_)));
+    }
+
+    #[test]
+    fn the_same_other_etag_twice_stays_undecided_until_it_is_asked_again() {
+        // Two connections that start together both meet the new file. What
+        // makes it a changed one is the second answer to one of them.
+        let mut m = probed(Some("\"a\""), None);
+        for _ in 0..2 {
+            assert!(matches!(
+                m.compare(named("\"b\"", None)),
+                Compared::Unsure(_)
+            ));
+        }
+        assert_eq!(m.etag.as_deref(), Some("\"a\""));
+    }
+
+    #[test]
+    fn a_date_that_stays_the_same_outvotes_an_etag_seen_once() {
+        let mut m = probed(Some("\"a\""), Some(OLD));
+        assert_eq!(m.compare(named("\"b\"", Some(OLD))), Compared::Same);
+        assert_eq!(m.trust, EtagTrust::Useless);
+        // Another date is still another file.
+        assert!(matches!(
+            m.compare(named("\"c\"", Some(NEW))),
+            Compared::Changed(_)
+        ));
+        // The time of the answer is no such date.
+        let mut m = probed(Some("\"a\""), Some(OLD));
+        let now = Seen {
+            date: Some(OLD),
+            ..named("\"b\"", Some(OLD))
+        };
+        assert!(matches!(m.compare(now), Compared::Unsure(_)));
+    }
+
+    #[test]
+    fn an_etag_seen_twice_is_believed_for_good() {
+        let mut m = probed(Some("\"a\""), Some(OLD));
+        assert_eq!(m.compare(named("\"a\"", Some(OLD))), Compared::Same);
+        assert!(matches!(
+            m.compare(named("\"b\"", Some(OLD))),
+            Compared::Changed(_)
+        ));
+    }
+
+    #[test]
+    fn a_resume_goes_by_the_date_where_the_etag_varies() {
+        let state = |etag: Option<&str>, last_modified: Option<&str>, etag_varies| ResumeState {
+            total: 1000,
+            etag: etag.map(str::to_owned),
+            last_modified: last_modified.map(str::to_owned),
+            etag_varies,
+            segments: Vec::new(),
+        };
+        let info = |last_modified: Option<&str>| ProbeInfo {
+            url: Url::parse("http://site.example/f").unwrap(),
+            total: Some(1000),
+            ranges: true,
+            etag: Some("\"new\"".into()),
+            last_modified: last_modified.map(str::to_owned),
+            filename: "f".into(),
+        };
+        let varying = state(None, Some(OLD), true);
+        assert!(varying.matches(&info(Some(OLD))));
+        assert!(!varying.matches(&info(Some(NEW))));
+        assert!(!varying.matches(&info(None)));
+        assert!(!state(None, None, true).matches(&info(None)), "no evidence");
+        // A server that never sent an ETag is trusted as before.
+        assert!(state(None, None, false).matches(&info(None)));
+
+        // The new ETag is not taken up again, and the note is kept.
+        let meta = FileMeta::new(1000, &info(Some(OLD)), Some(&varying));
+        assert_eq!((meta.etag, meta.trust), (None, EtagTrust::Useless));
+        // Bytes from before a pause make the saved ETag binding.
+        let saved = state(Some("\"new\""), None, false);
+        let meta = FileMeta::new(1000, &info(None), Some(&saved));
+        assert_eq!(meta.trust, EtagTrust::Proven);
+
+        // Records from before there was a note can still be read.
+        let old = r#"{"total":1,"etag":null,"last_modified":null,"segments":[]}"#;
+        let old: ResumeState = serde_json::from_str(old).unwrap();
+        assert!(!old.etag_varies);
+        assert!(!serde_json::to_string(&old).unwrap().contains("varies"));
+        assert!(serde_json::to_string(&varying).unwrap().contains("varies"));
     }
 
     /// A `200` with the whole 1000-byte file, as a server sends when it
@@ -1688,7 +1958,7 @@ mod tests {
         let m = meta(Some("\"a\""), Some(OLD));
         let unconfirmed = |answer| {
             matches!(
-                check_partial(&answer, 0, &m, true),
+                check_partial(&answer, 0, &mut m.clone(), true),
                 Err(FetchError::Unconfirmed)
             )
         };
@@ -1713,7 +1983,7 @@ mod tests {
         let m = meta(Some("\"a\""), Some(OLD));
         let changed = |answer| {
             matches!(
-                check_partial(&answer, 0, &m, true),
+                check_partial(&answer, 0, &mut m.clone(), true),
                 Err(FetchError::Other(EngineError::FileChanged(_)))
             )
         };
@@ -1736,7 +2006,7 @@ mod tests {
         let m = meta(Some("\"a\""), None);
         let refused = |answer, sent_if_range| {
             matches!(
-                check_partial(&answer, 0, &m, sent_if_range),
+                check_partial(&answer, 0, &mut m.clone(), sent_if_range),
                 Err(FetchError::Other(EngineError::Protocol(_)))
             )
         };
@@ -1760,19 +2030,19 @@ mod tests {
             etag: Some("\"a\""),
             ..Answer::default()
         };
-        assert!(check_partial(&range, 100, &m, true).is_ok());
+        assert!(check_partial(&range, 100, &mut m.clone(), true).is_ok());
         // A server without an ETag can't contradict us.
         let bare = Answer {
             etag: None,
             ..range
         };
-        assert!(check_partial(&bare, 100, &m, false).is_ok());
+        assert!(check_partial(&bare, 100, &mut m.clone(), false).is_ok());
         assert!(matches!(
-            check_partial(&range, 200, &m, true),
+            check_partial(&range, 200, &mut m.clone(), true),
             Err(FetchError::Other(EngineError::Protocol(_)))
         ));
         // The words are read by users.
-        let words = |answer: Answer<'_>| match check_partial(&answer, 200, &m, true) {
+        let words = |answer: Answer<'_>| match check_partial(&answer, 200, &mut m.clone(), true) {
             Err(FetchError::Other(e)) => e.to_string(),
             other => panic!("expected an error, got {other:?}"),
         };
@@ -1793,7 +2063,7 @@ mod tests {
             ..range
         };
         assert!(matches!(
-            check_partial(&other, 100, &m, true),
+            check_partial(&other, 100, &mut m.clone(), true),
             Err(FetchError::Other(EngineError::FileChanged(_)))
         ));
     }
