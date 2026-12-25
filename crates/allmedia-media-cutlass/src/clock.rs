@@ -68,6 +68,10 @@ const SECOND: Time = 1_000_000_000_000;
 /// The longest stretch without a sample of any track that is taken as a
 /// hole and held. A longer one is a break in the clock. Tracks further apart
 /// than this may also have clocks of their own.
+///
+/// It is the same for pictures alone, where nothing says whether one stood for
+/// that long between two files or the clock jumped: the gap is closed up, and
+/// the picture before it lasts no longer than its file says.
 const LONGEST_HOLE: Time = 10 * SECOND;
 
 /// A step back of up to this much is rounding in the input's times.
