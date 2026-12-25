@@ -93,8 +93,8 @@ pub enum About {
     Entry,
     /// What a decoder is told before the first sample.
     Settings,
-    /// The size of the picture, the shape of its pixels, the colours, the
-    /// channels of the sound.
+    /// The size of the picture, how it is turned, the shape of its pixels, the
+    /// colours, the channels of the sound.
     Looks,
     Language,
     /// The number of samples.

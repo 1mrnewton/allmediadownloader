@@ -9,6 +9,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::Arc,
+    thread,
 };
 
 use allmedia_media::{
@@ -19,7 +20,7 @@ use allmedia_media_cutlass::CutlassBackend;
 use allmedia_media_ffmpeg::Status;
 use allmedia_media_parity::{
     compare::{About, Allowed, Samples, Side, compare},
-    jobs::{self, Job, Known},
+    jobs::{self, Job, Known, Wrong},
     probe::{Ffprobe, Kind},
     sources::Sources,
     suite::{self, Cell, Compared, Row},
@@ -69,6 +70,10 @@ enum Damage {
     Reworded,
     /// The subtitles say the same at another time.
     Retimed,
+    /// The picture lies on its side.
+    Turned,
+    /// There is no output at all.
+    Refused,
 }
 
 /// Another backend, and then the damage.
@@ -115,6 +120,9 @@ impl Spoiler {
                 "copy",
             ]),
             Damage::Late => ffmpeg(&["-itsoffset", "10", "-i", "IN", "-map", "0", "-c", "copy"]),
+            Damage::Turned => ffmpeg(&["-display_rotation", "90", "-i", "IN", "-c", "copy"]),
+            // Before there was anything to spoil.
+            Damage::Refused => {}
             Damage::Reworded => self.subtitle(file, "00:00:00,200 --> 00:00:00,800\nWRONG WORDS\n"),
             Damage::Retimed => self.subtitle(file, "00:00:00,200 --> 00:00:00,300\nHello\n"),
         }
@@ -170,6 +178,10 @@ impl MediaBackend for Spoiler {
     ) -> BoxFuture<'a, Result<MediaOutput, MediaError>> {
         Box::pin(async move {
             let output = self.inner.run(op, progress, cancel).await?;
+            if self.damage == Damage::Refused {
+                fs::remove_file(&output.path).expect("take it back");
+                return Err(MediaError::backend("spoiler", "it is on its side"));
+            }
             self.spoil(&output.path);
             Ok(output)
         })
@@ -184,7 +196,9 @@ fn run(damage: Damage, known: Vec<Known>) -> Option<Row> {
 /// The same with any job that Cutlass does and whose files are all fixtures.
 fn run_job(name: &str, damage: Damage, known: Vec<Known>) -> Option<Row> {
     let (program, probe) = tools()?;
-    let folder = Folder::new(&format!("damage-{damage:?}-{}", known.len()));
+    // Named after the test, since tests run side by side.
+    let test = thread::current();
+    let folder = Folder::new(&format!("damage-{}", test.name().unwrap_or_default()));
     let sources = Arc::new(Sources::prepare(folder.0.join("sources"), None).expect("prepared"));
     let mut jobs = jobs::all().into_iter();
     let mut job: Job = jobs.find(|job| job.name == name).expect("such a job");
@@ -286,6 +300,26 @@ fn a_file_that_begins_with_nothing_is_found() {
     );
 }
 
+#[test]
+fn a_picture_that_is_turned_is_found() {
+    found(Damage::Turned, "the picture: rotation ");
+
+    // And one that is turned no more. The two fixtures differ in that alone.
+    let Some((_, probe)) = tools() else {
+        return;
+    };
+    let folder = Folder::new("turned");
+    let sources = Sources::prepare(folder.0.join("sources"), None).expect("prepared");
+    let read = |name| probe.read(&sources.file(name)).expect("read");
+    let (turned, upright) = (read("rotated.mp4"), read("av.mp4"));
+    let sides = (Side::new("it", &upright), Side::new("the other", &turned));
+    let found = compare(sides.0, sides.1, Samples::Same).expect("compared");
+    assert_eq!(
+        found.to_string(),
+        "the picture: rotation none in it, 90 in the other"
+    );
+}
+
 /// Only ffmpeg puts subtitles into a file, so these are held against the
 /// inputs alone.
 #[test]
@@ -337,7 +371,7 @@ const LATE: &[About] = &[About::Hidden, About::Sync, About::Length];
 fn knows(about: &'static [About]) -> Vec<Known> {
     vec![Known {
         backend: "spoiler",
-        about,
+        wrong: Wrong::Output(about),
         reason: "it is late",
     }]
 }
@@ -370,6 +404,45 @@ fn a_mark_covers_what_it_names_and_goes_when_it_is_out_of_date() {
     );
     // Nothing is wrong any more.
     let row = run(Damage::None, knows(LATE)).expect("ffmpeg was there");
+    assert!(
+        matches!(&row.cells[1], Cell::Fail { why } if why.contains("take that out of the job")),
+        "{row:?}"
+    );
+}
+
+/// A backend can say that it does a job and then fail in it. The mark for that
+/// has some of the words of the failure, and holds for no other.
+#[test]
+fn a_run_that_is_known_to_fail_is_marked_and_does_not_fail_the_suite() {
+    let fails = |words| {
+        vec![Known {
+            backend: "spoiler",
+            wrong: Wrong::Run(words),
+            reason: "it can't turn pictures",
+        }]
+    };
+    let Some(row) = run(Damage::Refused, fails("on its side")) else {
+        return;
+    };
+    assert!(
+        matches!(&row.cells[1], Cell::Known { reason, seen, .. }
+            if *reason == "it can't turn pictures" && seen.contains("it is on its side")),
+        "{row:?}"
+    );
+    assert!(
+        matches!(&row.compared, Some(Compared::Known { seen, .. })
+            if seen == "there is no output of spoiler"),
+        "{row:?}"
+    );
+
+    // It fails in another way than what is known, and then not at all.
+    let row = run(Damage::Refused, fails("upside down")).expect("ffmpeg was there");
+    assert!(
+        matches!(&row.cells[1], Cell::Fail { why } if why.contains("it is on its side")),
+        "{row:?}"
+    );
+    assert_eq!(row.compared, None);
+    let row = run(Damage::None, fails("on its side")).expect("ffmpeg was there");
     assert!(
         matches!(&row.cells[1], Cell::Fail { why } if why.contains("take that out of the job")),
         "{row:?}"

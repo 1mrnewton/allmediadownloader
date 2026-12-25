@@ -30,6 +30,7 @@ join DASH pieces (sound) into M4A                         pass     pass    same
 remux fragmented MP4 into MP4                             pass     pass    same
 remux MP4 into MP4                                        pass     pass    same
 remux MP4 whose pixels are not square into MP4            known    pass    known
+remux MP4 whose picture is turned into MP4                known    pass    known
 remux MP4 with a title into MP4                           known    pass    known
 remux fragmented M4A into M4A                             pass     pass    same
 extract AAC from MP4 into M4A                             pass     pass    same
@@ -49,8 +50,8 @@ merge VP9 + Opus + SRT into MKV                           -        pass    -
 ```
 
 - `pass`: the output is what its inputs say it should be.
-- `known`: it is not, in a way that is written down with the job. The reason is
-  printed under the table.
+- `known`: it is not, or there is no output, in a way that is written down with
+  the job. The reason is printed under the table.
 - `-`: the backend says that it does not do this. Its reason is printed too.
 - `same`: the outputs of the two backends agree.
 
@@ -65,8 +66,8 @@ date, and passes.
 - the number of tracks, their order, codecs and languages, and the four letters
   an MP4 has for each codec
 - what the decoder is told before the first sample, by its hash
-- the size of the picture, the shape of its pixels, its colours, the rate and
-  the channels of the sound
+- the size of the picture, how it is turned, the shape of its pixels, its
+  colours, the rate and the channels of the sound
 - the number of samples, the MD5 of each, and which of them playing can begin
   at
 - when each sample is shown, and which are decoded and not shown
@@ -105,14 +106,17 @@ reason and the first job they were seen in, never passed over in silence:
 ## What is known to be wrong
 
 A job can carry a mark that says which backend gets it wrong, in what, and why.
-The mark covers what it names and nothing else, and it fails the test on the
-day the backend gets it right, so it cannot outlive its reason. The marks are
-in [`src/jobs.rs`](src/jobs.rs).
+What it names is something about the output, or words of the error when the
+backend says that it does the job and then fails in it. The mark covers what it
+names and nothing else, and it fails the test on the day the backend gets it
+right, so it cannot outlive its reason. The marks are in
+[`src/jobs.rs`](src/jobs.rs).
 
 | Job | Wrong in | What happens |
 | --- | --- | --- |
 | merge HEVC named `hev1` | Cutlass | It keeps the name, and Apple's players do not open the file. |
 | remux a picture whose pixels are not square | Cutlass | The shape of the pixels is lost, and the picture is stretched. |
+| remux a picture that is stored on its side | Cutlass | It says that it does this, and fails when it has opened the file. |
 | remux a file with a title | Cutlass | The title is lost. |
 | merge a picture in CMAF fragments | ffmpeg | The picture comes a frame or more late. |
 | merge tracks that start late and apart | ffmpeg | The first packet of sound, some 20 ms, is not heard. |

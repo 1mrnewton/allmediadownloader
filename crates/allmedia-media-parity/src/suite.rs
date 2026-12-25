@@ -22,7 +22,7 @@ use allmedia_media_ffmpeg::{FfmpegBackend, Status};
 
 use crate::{
     compare::{About, Allowed, Comparison, Difference, Side, compare},
-    jobs::{Job, Known, Wanted},
+    jobs::{Job, Known, Wanted, Wrong},
     probe::{Ffprobe, Kind, Reading, Track},
     sources::Sources,
 };
@@ -59,7 +59,8 @@ pub enum Cell {
     Pass {
         allowed: LetPass,
     },
-    /// It is not, and that is known: the reason, and what was seen.
+    /// It is not, or there is none, and that is known: the reason, and what
+    /// was seen.
     Known {
         reason: &'static str,
         seen: String,
@@ -80,7 +81,8 @@ pub enum Compared {
     Same {
         allowed: LetPass,
     },
-    /// They differ where one of them is known to be wrong.
+    /// They differ where one of them is known to be wrong, or there is only
+    /// one, because the other run is known to fail.
     Known {
         seen: String,
         allowed: LetPass,
@@ -319,6 +321,8 @@ struct Read<'a> {
 
 fn row(job: &Job, report: &Report, sources: &Sources, probe: Option<&Ffprobe>) -> Row {
     let mut read: Vec<Read<'_>> = Vec::new();
+    // Those that are known to write nothing.
+    let mut absent = Vec::new();
     let mut cells = Vec::new();
     for backend in report.backends() {
         let cell = match (
@@ -328,9 +332,20 @@ fn row(job: &Job, report: &Report, sources: &Sources, probe: Option<&Ffprobe>) -
             (Some(Outcome::Unsupported { reason }), _) => Cell::Unsupported {
                 reason: reason.clone(),
             },
-            (Some(Outcome::Failed { reason }), _) => Cell::Fail {
-                why: reason.clone(),
-            },
+            (Some(Outcome::Failed { reason: error }), _) => {
+                let mut known = job.known.iter().filter(|k| k.backend == *backend);
+                match known.find(|known| known.fails(error)) {
+                    Some(known) => {
+                        absent.push(*backend);
+                        Cell::Known {
+                            reason: known.reason,
+                            seen: error.clone(),
+                            allowed: vec![],
+                        }
+                    }
+                    None => Cell::Fail { why: error.clone() },
+                }
+            }
             (Some(Outcome::Passed), Some(output)) => match probe {
                 None => Cell::Pass { allowed: vec![] },
                 Some(probe) => match probe.read(&output.path) {
@@ -352,8 +367,12 @@ fn row(job: &Job, report: &Report, sources: &Sources, probe: Option<&Ffprobe>) -
         };
         cells.push(cell);
     }
-    let compared = match &read[..] {
-        [a, b, ..] => Some(against_each_other(job, a, b)),
+    let compared = match (&read[..], &absent[..]) {
+        ([a, b, ..], _) => Some(against_each_other(job, a, b)),
+        ([_], [other, ..]) => Some(Compared::Known {
+            seen: format!("there is no output of {other}"),
+            allowed: vec![],
+        }),
         _ => None,
     };
     Row {
@@ -387,12 +406,11 @@ fn against_inputs(
         };
     }
     for entry in &known {
-        let gone = |about: &&About| !found.differences.iter().any(|d| d.about == **about);
-        if let Some(about) = entry.about.iter().find(gone) {
+        if let Some(gone) = outdated(entry, &found) {
             return Cell::Fail {
                 why: format!(
-                    "it is said to be wrong about {about:?} (\"{}\"), and it is not any more: \
-                     take that out of the job",
+                    "it is said to {gone} (\"{}\"), and it does not any more: take that out of \
+                     the job",
                     entry.reason
                 ),
             };
@@ -407,6 +425,17 @@ fn against_inputs(
         None => Cell::Pass {
             allowed: found.allowed,
         },
+    }
+}
+
+/// What a mark says of a backend that is no longer true of this output.
+fn outdated(entry: &Known, found: &Comparison) -> Option<String> {
+    match entry.wrong {
+        Wrong::Run(words) => Some(format!("fail with {words:?}")),
+        Wrong::Output(all) => all
+            .iter()
+            .find(|about| !found.differences.iter().any(|d| d.about == **about))
+            .map(|about| format!("get {about:?} wrong")),
     }
 }
 
@@ -452,7 +481,7 @@ fn against_each_other(job: &Job, a: &Read<'_>, b: &Read<'_>) -> Compared {
 }
 
 fn unknown<'a>(found: &'a Comparison, known: &[&Known]) -> Vec<&'a Difference> {
-    let is_known = |d: &&Difference| known.iter().any(|k| k.about.contains(&d.about));
+    let is_known = |d: &&Difference| known.iter().any(|k| k.covers(d.about));
     found.differences.iter().filter(|d| !is_known(d)).collect()
 }
 

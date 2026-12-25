@@ -25,13 +25,18 @@ const ENTRIES: &str = "format=format_name,duration:format_tags\
      :stream=index,codec_type,codec_name,codec_tag_string,time_base,extradata_hash,\
      width,height,sample_aspect_ratio,color_range,color_space,color_transfer,color_primaries,\
      sample_rate,channels\
+     :stream_side_data=rotation\
      :stream_tags=language,handler_name:stream_disposition=attached_pic\
      :packet=stream_index,pts_time,duration_time,size,pos,flags,data,data_hash";
 
 /// Those of a stream that say what is to be shown, whatever the samples are.
-const LOOKS: [&str; 9] = [
+///
+/// The rotation is in degrees. A picture that is mirrored has one too, of 0 or
+/// of 180, and one that is shown as it is stored has none.
+const LOOKS: [&str; 10] = [
     "width",
     "height",
+    "rotation",
     "sample_aspect_ratio",
     "color_range",
     "color_space",
@@ -118,8 +123,8 @@ pub struct Track {
     pub clock: String,
     /// A hash of what a decoder has to be told before the first sample.
     pub settings: Option<String>,
-    /// The size of the picture, the shape of its pixels, its colours, how
-    /// many channels the sound has. By ffprobe's names, and only what is
+    /// The size of the picture, how it is turned, the shape of its pixels, its
+    /// colours, how many channels the sound has. By ffprobe's names, and only what is
     /// known.
     pub looks: BTreeMap<String, String>,
     pub language: Option<String>,
@@ -220,7 +225,10 @@ impl Reading {
                 }
             } else if let Some(name) = mark {
                 open.push(name);
-            } else if let (1, Some((key, value))) = (open.len(), line.split_once('=')) {
+            } else if let Some((key, value)) = line.split_once('=')
+                // What there is beside the samples belongs to the stream.
+                && (open.len() == 1 || open == ["STREAM", "SIDE_DATA"])
+            {
                 section.insert(key, value);
             }
         }
@@ -471,6 +479,9 @@ width=64
 sample_aspect_ratio=4:3
 color_range=unknown
 extradata_hash=MD5:dd
+[SIDE_DATA]
+rotation=-90
+[/SIDE_DATA]
 DISPOSITION:attached_pic=0
 TAG:language=und
 TAG:handler_name=VideoHandler
@@ -507,7 +518,11 @@ TAG:Title=a = b
         assert_eq!((video.kind, video.codec.as_str()), (Kind::Video, "h264"));
         assert_eq!(video.entry.as_deref(), Some("avc1"));
         assert_eq!((&cover.entry, &video.language), (&None, &None));
-        let looks = [("sample_aspect_ratio", "4:3"), ("width", "64")];
+        let looks = [
+            ("rotation", "-90"),
+            ("sample_aspect_ratio", "4:3"),
+            ("width", "64"),
+        ];
         let looks = looks.map(|(key, value)| (key.to_owned(), value.to_owned()));
         assert_eq!(video.looks, looks.into());
         assert_eq!(video.settings.as_deref(), Some("MD5:dd"));

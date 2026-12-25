@@ -63,10 +63,31 @@ pub(crate) struct Wanted {
 #[derive(Debug, Clone)]
 pub struct Known {
     pub backend: &'static str,
-    /// What is wrong with its output. All of it has to be, or the entry is
-    /// out of date.
-    pub about: &'static [About],
+    pub wrong: Wrong,
     pub reason: &'static str,
+}
+
+/// What a backend gets wrong.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wrong {
+    /// These things about its output. All of them have to be wrong, or the
+    /// entry is out of date.
+    Output(&'static [About]),
+    /// It says that it does the job, and then the run fails. These words are
+    /// in its error, so that no other failure passes for this one.
+    Run(&'static str),
+}
+
+impl Known {
+    /// Whether it says that the output is wrong about this.
+    pub(crate) fn covers(&self, about: About) -> bool {
+        matches!(self.wrong, Wrong::Output(all) if all.contains(&about))
+    }
+
+    /// Whether it says that the run fails like this.
+    pub(crate) fn fails(&self, error: &str) -> bool {
+        matches!(self.wrong, Wrong::Run(words) if error.contains(words))
+    }
 }
 
 impl Job {
@@ -154,7 +175,17 @@ impl Job {
     ) -> Self {
         self.known.push(Known {
             backend,
-            about,
+            wrong: Wrong::Output(about),
+            reason,
+        });
+        self
+    }
+
+    /// The run is known to fail, with these words.
+    fn fails(mut self, backend: &'static str, words: &'static str, reason: &'static str) -> Self {
+        self.known.push(Known {
+            backend,
+            wrong: Wrong::Run(words),
             reason,
         });
         self
@@ -492,6 +523,20 @@ pub fn all() -> Vec<Job> {
             "cutlass",
             &[About::Looks],
             "it writes no shape of the pixels, so the picture is shown too narrow or too wide",
+        ),
+        remux(
+            "remux MP4 whose picture is turned into MP4",
+            "rotated.mp4",
+            vec![h264(), aac()],
+            Mp4,
+        )
+        .picture("rotated.mp4")
+        .sound("rotated.mp4")
+        .fails(
+            "cutlass",
+            "the turn can't be carried over yet",
+            "it says that it does this, since nobody tells it of the turn beforehand, and refuses \
+             when it has opened the file",
         ),
         remux(
             "remux MP4 with a title into MP4",
