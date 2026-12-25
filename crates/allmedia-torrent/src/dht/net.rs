@@ -261,7 +261,7 @@ pub struct Search {
 
 impl Search {
     /// The next peer, each of them once and at most
-    /// [`MAX_PEERS`](super::MAX_PEERS) in all. `None` at the end.
+    /// [`MAX_PEERS`] in all. `None` at the end.
     ///
     /// Peers are what strangers say: they may be gone, or never have been
     /// there. The peer this node announced can be among them.
