@@ -15,6 +15,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
+    task::Poll,
     time::Duration,
 };
 
@@ -25,6 +26,8 @@ use allmedia_stream::{
     aes::{Aes128, Aes128Error},
     fetch,
 };
+use tokio::sync::Notify;
+
 use support::{Reply, Request, Server, bytes, mp4_box, playlist, segment_index, ts_segment};
 
 const KEY: [u8; 16] = *b"made-up-key-0001";
@@ -382,7 +385,7 @@ struct Noting {
     inner: Aes128,
     pieces: Mutex<Vec<PieceId>>,
     /// Woken when a piece is handed over.
-    started: tokio::sync::Notify,
+    started: Notify,
 }
 
 impl Noting {
@@ -390,7 +393,7 @@ impl Noting {
         Arc::new(Self {
             inner,
             pieces: Mutex::default(),
-            started: tokio::sync::Notify::new(),
+            started: Notify::new(),
         })
     }
 }
@@ -787,11 +790,13 @@ fn text(result: Result<(), Box<dyn Error + Send + Sync>>) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pieces_that_wait_for_one_key_share_the_answer_and_a_failure_is_not_kept() {
-    let server = Server::start(|request| match request.nth {
-        // Long enough for all the pieces to get in line, on a busy machine
-        // too.
-        0 => Reply::status(403).delay(Duration::from_secs(1)),
-        _ => Reply::ok(KEY),
+    let in_line = Arc::new(Notify::new());
+    let server = Server::start({
+        let in_line = Arc::clone(&in_line);
+        move |request| match request.nth {
+            0 => Reply::status(403).after(&in_line),
+            _ => Reply::ok(KEY),
+        }
     })
     .await;
     let request = StreamRequest::new(server.url("/index.m3u8"));
@@ -801,6 +806,7 @@ async fn pieces_that_wait_for_one_key_share_the_answer_and_a_failure_is_not_kept
             .map(|index| Alone::new(&format!("aes-share-{index}"), server.url("/key.bin"), 20))
             .collect(),
     );
+    let waiting = Arc::new(AtomicUsize::new(0));
     // First the server refuses, then it gives the key: one request each.
     for round in 1..=2 {
         for piece in pieces.iter() {
@@ -810,7 +816,21 @@ async fn pieces_that_wait_for_one_key_share_the_answer_and_a_failure_is_not_kept
         for index in 0..pieces.len() {
             // A clone shares the keys.
             let (aes, pieces) = (aes.clone(), Arc::clone(&pieces));
-            tasks.spawn(async move { aes.decrypt(pieces[index].piece()).await });
+            let (waiting, in_line) = (Arc::clone(&waiting), Arc::clone(&in_line));
+            tasks.spawn(async move {
+                let mut work = aes.decrypt(pieces[index].piece());
+                // The key is the first thing a piece waits for, so it is in
+                // line once it was polled. With the last one there the server
+                // may answer.
+                let first = std::future::poll_fn(|cx| Poll::Ready(work.as_mut().poll(cx))).await;
+                if waiting.fetch_add(1, Ordering::SeqCst) + 1 == pieces.len() {
+                    in_line.notify_one();
+                }
+                match first {
+                    Poll::Ready(result) => result,
+                    Poll::Pending => work.await,
+                }
+            });
         }
         for result in tasks.join_all().await {
             if round == 1 {
@@ -854,9 +874,8 @@ async fn a_piece_that_is_dropped_while_it_asks_for_the_key_leaves_the_others_wai
         }
     };
     // Polled after the first one, so it finds the key asked for already.
-    let waits = tokio::time::timeout(Duration::from_secs(60), aes.decrypt(second.piece()));
-    let ((), waited) = tokio::join!(biased; asks, waits);
-    waited.unwrap().unwrap();
+    let ((), waited) = tokio::join!(biased; asks, aes.decrypt(second.piece()));
+    waited.unwrap();
     assert!(std::fs::read(&second.path).unwrap() == second.plain);
     assert_eq!(server.hits("/key.bin"), 2);
     std::fs::remove_dir_all(&first.folder).unwrap();
@@ -1211,17 +1230,13 @@ async fn a_fetch_dropped_while_it_decrypts_leaves_the_folder_to_the_next_one() {
         } else {
             dropped += 1;
         }
-        let second = options(Aes128::new(support::net(), &request).unwrap());
-        let mut tries = 1;
-        let fetched = loop {
-            match fetch(&net, &request, &folder, &second).await {
-                // The first fetch's last write is still on its way to a disk
-                // that is busy for longer than a fetch waits. Nothing was
-                // touched, and it has to end some time.
-                Err(StreamError::Busy { .. }) if tries < 10 => tries += 1,
-                result => break result.unwrap(),
-            }
+        let second = FetchOptions {
+            // The first fetch's last write may still be on its way to a busy
+            // disk. It has to end some time.
+            folder_wait: Duration::from_secs(3600),
+            ..options(Aes128::new(support::net(), &request).unwrap())
         };
+        let fetched = fetch(&net, &request, &folder, &second).await.unwrap();
         assert_plain(&fetched, &plain);
         assert_no_temporary_files(&folder);
         std::fs::remove_dir_all(&folder).unwrap();

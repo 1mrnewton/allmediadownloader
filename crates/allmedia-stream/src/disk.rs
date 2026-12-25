@@ -298,13 +298,14 @@ mod tests {
         let (disk, idle) = Disk::new(FolderLock::of(&folder).await);
         let started = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicBool::new(false));
+        let (go, wait) = std::sync::mpsc::channel::<()>();
         let caller = tokio::spawn({
             let disk = disk.clone();
             let (started, finished) = (Arc::clone(&started), Arc::clone(&finished));
             async move {
                 disk.run(move || {
                     started.store(true, Ordering::SeqCst);
-                    std::thread::sleep(Duration::from_millis(150));
+                    wait.recv().expect("the test lets it go on");
                     finished.store(true, Ordering::SeqCst);
                     Ok(())
                 })
@@ -320,7 +321,11 @@ mod tests {
         assert!(!finished.load(Ordering::SeqCst));
 
         drop(disk);
-        idle.wait().await;
+        let mut idle = std::pin::pin!(idle.wait());
+        let early = tokio::time::timeout(Duration::from_millis(50), idle.as_mut()).await;
+        assert!(early.is_err(), "nobody waited for the work");
+        go.send(()).expect("the work waits");
+        idle.await;
         assert!(finished.load(Ordering::SeqCst));
         std::fs::remove_dir_all(&folder).expect("cleaned up");
     }

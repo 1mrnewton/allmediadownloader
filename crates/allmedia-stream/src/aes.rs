@@ -747,7 +747,11 @@ mod tests {
                 // A rename that takes its time, with the drop in the middle.
                 let renamed = work.step(|files| {
                     started.send(()).expect("the test waits");
-                    std::thread::sleep(Duration::from_millis(150));
+                    while !work.stopped.load(Ordering::SeqCst) {
+                        std::thread::yield_now();
+                    }
+                    // Time for a drop that does not wait to come back.
+                    std::thread::sleep(Duration::from_millis(50));
                     fs::rename(&work.plain_path, &work.path)?;
                     files.plain_exists = false;
                     Ok(())

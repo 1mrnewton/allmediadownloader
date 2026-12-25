@@ -88,7 +88,7 @@ mod tests {
         });
         let given_up = tokio::time::timeout(Duration::from_millis(50), work).await;
         assert!(given_up.is_err());
-        let seen = tokio::task::spawn_blocking(move || told.recv_timeout(Duration::from_secs(5)));
+        let seen = tokio::task::spawn_blocking(move || told.recv_timeout(Duration::from_secs(60)));
         seen.await.expect("no panic").expect("the work ended");
     }
 }

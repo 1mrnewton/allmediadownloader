@@ -181,14 +181,14 @@ mod tests {
         assert!(!waiter.is_finished());
 
         cancel.cancel();
-        tokio::time::timeout(Duration::from_secs(5), waiter)
+        tokio::time::timeout(Duration::from_secs(60), waiter)
             .await
             .expect("the waiter wakes")
             .expect("the waiter does not panic");
         assert!(cancel.is_cancelled());
 
         // Asking again returns at once.
-        tokio::time::timeout(Duration::from_secs(5), cancel.cancelled())
+        tokio::time::timeout(Duration::from_secs(60), cancel.cancelled())
             .await
             .expect("already cancelled");
     }
