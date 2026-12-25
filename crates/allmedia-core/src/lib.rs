@@ -5,9 +5,25 @@
 //! ## Links to pages
 //!
 //! Every new job first goes through the extractors ([`CoreConfig::extractors`]).
-//! A link to a page with video or audio downloads the format picked by
-//! [`CoreConfig::format`], named after the media's title; a link to an
-//! ordinary file downloads as it is.
+//! A link to a page with video or audio downloads one format, named after
+//! the media's title; a link to an ordinary file downloads as it is.
+//!
+//! The format is picked by the job's own selector ([`AddRequest::format`])
+//! or by [`CoreConfig::format`]. The first pick stays with the job: a
+//! resume, a restart of the app and a refreshed link all take the same
+//! format again, and a job whose format the page no longer offers fails
+//! ([`FailureKind::FormatGone`]) instead of quietly taking another.
+//!
+//! Download links found on a page expire. When a server refuses one in the
+//! middle of a download, the page is looked at again and the download goes
+//! on with the fresh link, if it leads to the same file.
+//!
+//! ## What a job knows
+//!
+//! [`JobView::details`] carries what the core has learned about a job: the
+//! title, the site, a thumbnail, the chosen format, its place in the queue,
+//! and for a failed job the [`FailureKind`], which tells a UI what to offer
+//! (sign in, try later, nothing). It is saved with the job.
 //!
 //! [`CoreHandle::inspect`] looks at a link without downloading it: the
 //! media and its formats, with the one a download would take. The types it
@@ -89,6 +105,12 @@ pub struct CoreConfig {
 /// The default format: the best single file with video and audio, else the
 /// best audio. Formats that need merging or a stream (HLS/DASH) wait for the
 /// media backend.
+///
+/// Two cases are decided by what the media is, not by this text. A media
+/// with no sound in any format (a GIF post) downloads its best video file.
+/// A media whose video exists but can't be had as one file with its sound
+/// fails ([`FailureKind::NeedsStreams`]) and is not replaced by its sound
+/// alone.
 pub const DEFAULT_FORMAT: &str = "b/ba";
 
 impl CoreConfig {
