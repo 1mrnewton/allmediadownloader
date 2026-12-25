@@ -352,7 +352,10 @@ fn the_outputs_are_left_to_look_at() {
     let toy = Toy::good("toy");
     let work = scratch("kept");
     let backends: Vec<Arc<dyn MediaBackend>> = vec![toy];
-    let report = block_on(conformance::run(&backends, &[join_case()], &work));
+    let cases = [join_case()];
+    // The run can be handed to an executor that moves it between threads.
+    let run: BoxFuture<'_, Report> = Box::pin(conformance::run(&backends, &cases, &work));
+    let report = block_on(run);
     assert!(report.all_passed(), "{report}");
     let output = work.join("01-join-pieces-into-mp4/toy/clip.mp4");
     assert_eq!(fs::read(output).expect("the output"), b"init;one;two;");
