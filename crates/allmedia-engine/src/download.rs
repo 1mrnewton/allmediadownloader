@@ -125,8 +125,10 @@ pub enum Outcome {
         path: PathBuf,
         bytes: u64,
     },
-    /// Stopped by [`DownloadHandle::pause`]. `None` means the server doesn't
-    /// support ranges, so the next attempt starts from zero.
+    /// Stopped by [`DownloadHandle::pause`]. `None` means the next attempt
+    /// starts from zero: the server doesn't support ranges, or the pause came
+    /// before anything was known about the file. A pause that early returns
+    /// the state the download was to resume from, if it was given one.
     Paused(Option<ResumeState>),
 }
 
@@ -199,6 +201,11 @@ impl Engine {
     }
 
     /// Size, range support and filename, without downloading the file.
+    ///
+    /// If the server refuses (403, 429 or 503) it is asked again after 0.5,
+    /// 1 and 2 seconds, because it may allow one connection only and still
+    /// count the last one. So a link that is really dead takes 3.5 seconds.
+    /// Drop the future to stop waiting.
     pub async fn probe(&self, source: &dyn Source) -> Result<ProbeInfo, EngineError> {
         let req = source.request().await?;
         probe::probe(&self.net, &req).await
@@ -608,10 +615,20 @@ async fn run(
     request: DownloadRequest,
     shared: Arc<Shared>,
 ) -> Result<Outcome, EngineError> {
-    let req = request.source.request().await?;
-    let info = match request.probe.clone() {
-        Some(info) => info,
-        None => probe::probe(&engine.net, &req).await?,
+    let look = async {
+        let req = request.source.request().await?;
+        let info = match request.probe.clone() {
+            Some(info) => info,
+            None => probe::probe(&engine.net, &req).await?,
+        };
+        Ok::<_, EngineError>((req, info))
+    };
+    let mut signal = shared.signal.subscribe();
+    let (req, info) = tokio::select! {
+        biased;
+        // Nothing was done yet: what there was to resume is still there.
+        _ = stopped(&mut signal) => return Ok(Outcome::Paused(request.resume)),
+        found = look => found?,
     };
     if let Some(total) = info.total {
         shared.total.store(total, Ordering::Relaxed);

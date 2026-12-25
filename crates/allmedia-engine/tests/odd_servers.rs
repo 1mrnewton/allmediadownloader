@@ -33,6 +33,15 @@ fn engine() -> Engine {
     Engine::new(Net::new(&config).unwrap())
 }
 
+/// With an HTTP layer that asks once, so each request is the engine's.
+fn engine_without_retries() -> Engine {
+    let config = NetConfig {
+        retry: RetryPolicy::NONE,
+        ..NetConfig::default()
+    };
+    Engine::new(Net::new(&config).unwrap())
+}
+
 fn request(url: Url, dest: &Path) -> DownloadRequest {
     let mut request = DownloadRequest::new(Arc::new(UrlSource::new(url)), dest);
     request.options = DownloadOptions {
@@ -278,4 +287,82 @@ async fn a_file_that_changed_is_refused_however_the_server_treats_if_range() {
             }
         }
     }
+}
+
+/// The server allows one connection, says `403` to more, and still counts
+/// one for 300 ms after it was closed. So it refuses the first request after
+/// each connection: the probe, if somebody has just looked at the link, the
+/// first range after the probe, and the next range after that.
+#[tokio::test]
+async fn a_cap_of_one_that_also_counts_the_last_connection_is_kept_to() {
+    let manners = Manners {
+        cap: 1,
+        linger: Duration::from_millis(300),
+        chunk_delay: Duration::from_millis(1),
+        ..Manners::default()
+    };
+    let downloads = (0..10).map(|n| {
+        let manners = manners.clone();
+        tokio::spawn(async move {
+            let server = Odd::serve(MIB + 77, manners).await;
+            let dir = TempDir::new(&format!("cap-of-one-{n}"));
+            let dest = dir.path("out.bin");
+            let engine = engine();
+            let url = server.url("/file.bin");
+            engine.probe(&UrlSource::new(url.clone())).await.unwrap();
+
+            let mut request = request(url, &dest);
+            request.options.retry_delay = DownloadOptions::default().retry_delay;
+            let ended = engine.start(request).wait().await;
+
+            assert_complete(ended, &dest, &server.content());
+            assert_eq!(server.log()[1].status, 403, "the second probe was refused");
+        })
+    });
+    for download in downloads.collect::<Vec<_>>() {
+        download.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_refused_probe_is_repeated_three_times_and_no_more() {
+    for (status, requests) in [(403, 4), (429, 4), (503, 4), (404, 1), (401, 1)] {
+        let manners = Manners {
+            dead_status: status,
+            ..Manners::default()
+        };
+        let server = Odd::serve(KIB, manners).await;
+        let engine = engine_without_retries();
+        let started = Instant::now();
+        let source = UrlSource::new(server.url("/gone.bin"));
+
+        let error = engine.probe(&source).await.unwrap_err();
+
+        assert!(matches!(error, EngineError::Net(_)), "{error:?}");
+        assert_eq!(server.log().len(), requests, "{status}");
+        assert!(started.elapsed() < Duration::from_millis(4500), "{status}");
+    }
+}
+
+#[tokio::test]
+async fn a_pause_ends_the_wait_for_a_refused_probe_and_loses_nothing() {
+    let server = Odd::serve(KIB, Manners::default()).await;
+    let dir = TempDir::new("probe-pause");
+    let mut request = request(server.url("/gone.bin"), &dir.path("out.bin"));
+    let state = ResumeState {
+        total: KIB as u64,
+        etag: None,
+        last_modified: None,
+        etag_varies: false,
+        segments: vec![Segment {
+            downloaded: 100,
+            ..Segment::new(0, KIB as u64 - 1)
+        }],
+    };
+    request.resume = Some(state.clone());
+    let handle = engine().start(request);
+    // In the second wait, which takes a whole second.
+    until("a repeat", || server.log().len() == 2).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(pause(handle).await.unwrap(), Outcome::Paused(Some(state)));
 }

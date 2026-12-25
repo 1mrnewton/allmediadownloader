@@ -1,8 +1,11 @@
 //! The first request of every download: how big is it, can it be split into
 //! ranges, what is it called, and has it changed since last time.
 
+use std::time::Duration;
+
 use allmedia_net::{Net, NetError, NetResponse, StatusCode, Url, header};
 use percent_encoding::percent_decode_str;
+use tracing::debug;
 
 use crate::{EngineError, SourceRequest, source::is_credential};
 
@@ -128,9 +131,41 @@ fn same_host(a: &Url, b: &Url) -> bool {
         && a.port_or_known_default() == b.port_or_known_default()
 }
 
+/// How long to wait before a refused probe is repeated.
+const PROBE_WAITS: [Duration; 3] = [
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+];
+
+/// Finds out what a file is ([`ask`]). A server that turns the request away
+/// is asked again up to three times: one that allows a single connection may
+/// still count the one that has just ended, from a look at the link or from
+/// the download before this one.
+pub(crate) async fn probe(net: &Net, req: &SourceRequest) -> Result<ProbeInfo, EngineError> {
+    for wait in PROBE_WAITS {
+        match ask(net, req).await {
+            Err(EngineError::Net(e)) if e.status().is_some_and(may_be_a_cap) => {
+                debug!(error = %e, ?wait, "refused at first sight; asking again");
+                tokio::time::sleep(wait).await;
+            }
+            result => return result,
+        }
+    }
+    ask(net, req).await
+}
+
+/// The statuses servers use for a connection beyond the number they allow.
+fn may_be_a_cap(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+    )
+}
+
 /// Asks for the first byte only (`Range: bytes=0-0`). A `206` reveals range
 /// support and the full size in one round trip; a `200` means no ranges.
-pub(crate) async fn probe(net: &Net, req: &SourceRequest) -> Result<ProbeInfo, EngineError> {
+async fn ask(net: &Net, req: &SourceRequest) -> Result<ProbeInfo, EngineError> {
     let res = match net
         .send_builder(build(net, req, &req.url, Some("bytes=0-0")))
         .await
