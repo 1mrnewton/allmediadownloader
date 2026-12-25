@@ -95,6 +95,8 @@ pub(crate) async fn get(args: GetArgs) -> Result<()> {
     request.headers = args.headers;
     request.dir = Some(run.dest.folder().to_owned());
     request.filename = run.dest.filename();
+    // This follows one job. A list fails and says how many items it has.
+    request.expand = false;
     let end = run.drive(request, args.limit.unwrap_or(0)).await;
     run.close().await;
     let (keep, result) = match end {
