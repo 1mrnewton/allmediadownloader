@@ -3,7 +3,7 @@
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, host_matches, html,
     types::{Author, Format, FormatKind, MediaInfo, Thumbnail},
-    util::{cookies_set_by, new_format, new_media, title_from_text},
+    util::{cookies_set_by, link, new_format, new_media, number, text, title_from_text},
 };
 use serde_json::Value;
 
@@ -253,29 +253,6 @@ fn codec_name(codec: &str) -> &str {
     } else {
         codec
     }
-}
-
-/// A number, or a string holding one (TikTok uses both).
-fn number(v: &Value) -> Option<u64> {
-    match v {
-        Value::Number(n) => n.as_u64().or_else(|| n.as_f64().map(|f| f as u64)),
-        Value::String(s) => s.trim().parse().ok(),
-        _ => None,
-    }
-}
-
-/// A non-empty string, or a number written as one.
-fn text(v: &Value) -> Option<String> {
-    match v {
-        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
-        Value::Number(n) => Some(n.to_string()),
-        _ => None,
-    }
-}
-
-fn link(v: &Value) -> Option<Url> {
-    let url = Url::parse(v.as_str()?).ok()?;
-    matches!(url.scheme(), "http" | "https").then_some(url)
 }
 
 #[cfg(test)]
