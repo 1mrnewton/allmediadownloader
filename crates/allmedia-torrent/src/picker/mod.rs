@@ -57,12 +57,19 @@
 //! Once a peer is named, what failed with a block from it is explained. It no
 //! longer counts against the other senders, and they share pieces again.
 //!
-//! So a peer whose blocks are always bad is named by the **first piece it
-//! completes after its first failure**. Besides these two, only pieces can
-//! fail because of it in which it already had a part at the time of that
-//! first failure: it had sent a block of them or been asked for one. With `n`
-//! such pieces that makes at most **`2 + n` failed pieces**, however many
-//! good peers there are.
+//! So a single peer among good ones whose blocks are always bad is named by
+//! the **first piece it completes after its first failure**. Besides these
+//! two, only pieces can fail because of it in which it already had a part at
+//! the time of that first failure: it had sent a block of them or been asked
+//! for one. With `n` such pieces that makes at most **`2 + n` failed pieces**,
+//! however many good peers there are.
+//!
+//! The bound is for one bad peer. With several, naming one also clears the
+//! others of the pieces that they spoiled together with it, and a piece that
+//! fails later with a block of the named one counts against nobody else. So
+//! another bad peer may share pieces again, and spoil them, until one of them
+//! puts it back on probation. For that peer the count then starts anew, but
+//! only once for each other bad one, because each is named only once.
 //!
 //! A piece that is reserved for one peer is started over by another that has
 //! nothing else left to do:
