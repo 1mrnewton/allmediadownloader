@@ -8,7 +8,13 @@
 
 mod support;
 
-use std::{fs, ops::RangeInclusive, path::Path};
+use std::{
+    fs,
+    ops::RangeInclusive,
+    path::Path,
+    sync::atomic::{AtomicUsize, Ordering},
+    thread,
+};
 
 use allmedia_media::{Container, Input, MediaError, MediaOp, Output};
 
@@ -31,6 +37,21 @@ fn ticks(track: u32, milliseconds: i64) -> i64 {
         SOUND_SCALE
     };
     milliseconds * scale / 1000
+}
+
+/// Checks many cases, a few at a time. A join waits for the file system most
+/// of its time, so this helps on any machine.
+fn each<T: Sync>(cases: &[T], check: impl Fn(&T) + Sync) {
+    let next = AtomicUsize::new(0);
+    thread::scope(|scope| {
+        for _ in 0..16 {
+            scope.spawn(|| {
+                while let Some(case) = cases.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    check(case);
+                }
+            });
+        }
+    });
 }
 
 /// What a join gave, next to what went in.
@@ -598,6 +619,7 @@ const STEPS: [(&str, Step); 6] = [
 fn sound_with_a_constant_offset_keeps_it_over_any_step() {
     const PIECES: usize = 8;
     let made = stream(PIECES, everywhere);
+    let mut cases = Vec::new();
     for offset in OFFSETS {
         for (what, step) in STEPS {
             for (when, at) in [("once", 4..5), ("always", 1..PIECES)] {
@@ -612,17 +634,21 @@ fn sound_with_a_constant_offset_keeps_it_over_any_step() {
                     .collect();
                 for layout in Layout::ALL {
                     let name = format!("offset-{offset}-{what}-{when}");
-                    Clocked::new(offset, &steps).join(&name, &made, layout, |_, _| true);
+                    cases.push((name, Clocked::new(offset, &steps), layout));
                 }
             }
         }
     }
+    each(&cases, |(name, clocked, layout)| {
+        clocked.join(name, &made, *layout, |_, _| true);
+    });
 }
 
 #[test]
 fn a_piece_without_one_track_changes_nothing() {
     const PIECES: usize = 8;
     let made = stream(PIECES, everywhere);
+    let mut cases = Vec::new();
     // The piece without the track is the first, the one before the step, the
     // one with it, and the one after it.
     for (without, missing) in [PICTURE, SOUND]
@@ -635,12 +661,15 @@ fn a_piece_without_one_track_changes_nothing() {
                     .map(|piece| if piece == 4 { step } else { Step::By(0) })
                     .collect();
                 let name = format!("without-{without}-{missing}-{offset}-{what}");
-                Clocked::new(offset, &steps).join(&name, &made, Layout::Apart, |piece, track| {
-                    (piece, track) != (missing, without)
-                });
+                cases.push((name, Clocked::new(offset, &steps), (missing, without)));
             }
         }
     }
+    each(&cases, |(name, clocked, lacks)| {
+        clocked.join(name, &made, Layout::Apart, |piece, track| {
+            (piece, track) != *lacks
+        });
+    });
 }
 
 #[test]
@@ -648,6 +677,7 @@ fn a_thousand_random_streams_stay_in_step() {
     const MOST: usize = 10;
     let made = stream(MOST, everywhere);
     let mut random = Random::new();
+    let mut cases = Vec::new();
     for number in 0..1000 {
         let pieces = random.next(3..=MOST as i64) as usize;
         let steps: Vec<Step> = (0..pieces)
@@ -674,10 +704,13 @@ fn a_thousand_random_streams_stay_in_step() {
         let offset = random.next(-400..=300);
         let layout = Layout::ALL[random.next(0..=3) as usize];
         let name = format!("random-{number}");
-        Clocked::new(offset, &steps).join(&name, &made, layout, |piece, track| {
+        cases.push((name, Clocked::new(offset, &steps), layout, lacks));
+    }
+    each(&cases, |(name, clocked, layout, lacks)| {
+        clocked.join(name, &made, *layout, |piece, track| {
             lacks[piece] != Some(track)
         });
-    }
+    });
 }
 
 #[test]
