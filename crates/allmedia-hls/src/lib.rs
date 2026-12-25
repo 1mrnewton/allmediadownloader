@@ -5,8 +5,7 @@
 //! from. Every link in the result is resolved against that URL.
 //!
 //! ```
-//! use allmedia_hls::{Playlist, parse};
-//! use url::Url;
+//! use allmedia_hls::{Playlist, Url, parse};
 //!
 //! let text = "#EXTM3U\n\
 //!     #EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720,CODECS=\"avc1.64001f,mp4a.40.2\"\n\
@@ -57,7 +56,8 @@ mod master;
 mod media;
 mod parser;
 
-use url::Url;
+/// The URL type of this crate's API, from the `url` crate.
+pub use url::Url;
 
 pub use attributes::{AttributeList, AttributeValue, Resolution};
 pub use error::HlsError;
@@ -153,3 +153,8 @@ pub fn parse(text: &str, base: &Url) -> Result<Playlist, HlsError> {
 pub fn parse_with(text: &str, base: &Url, limits: &Limits) -> Result<Playlist, HlsError> {
     parser::parse(text, base, limits)
 }
+
+/// The examples in the README are compiled and run with the doc tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod readme {}
