@@ -25,8 +25,12 @@ pub(crate) enum Kind {
 /// The demuxers a file of a kind that is not known may be read with. All of
 /// them read one file and nothing else: no playlist is among them, no list
 /// of files, and no script.
-pub(crate) const OTHERS: &str = "mov,matroska,mp3,ogg,mpegts,aac,flv,flac,wav,avi,asf,mpeg,\
-                                 aiff,caf,ac3,eac3,amr";
+///
+/// MP4, Matroska and MPEG-TS are not among them either. They are what
+/// protected media comes in, and are looked through for it before ffmpeg
+/// gets them. A file of theirs that was not recognised was not looked
+/// through, so ffmpeg must not recognise it.
+pub(crate) const OTHERS: &str = "mp3,ogg,aac,flv,flac,wav,avi,asf,mpeg,aiff,caf,ac3,eac3,amr";
 
 impl Kind {
     /// The family a container belongs to; `None` for a container added to

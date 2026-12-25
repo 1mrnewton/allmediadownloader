@@ -15,6 +15,7 @@
 //! guess only among those of [`OTHERS`](crate::kind::OTHERS): a text file
 //! with a playlist in it stays a damaged video.
 
+mod asf;
 mod bytes;
 mod frames;
 mod matroska;
@@ -205,7 +206,8 @@ pub(crate) fn media(
         Kind::Matroska => matroska::look(&mut bytes, false),
         Kind::Ts => ts::look(&mut bytes, &mut ts::Stream::default()),
         Kind::Ogg => ogg::look(&mut bytes, id3_length(&head).unwrap_or(0), false),
-        Kind::Aac | Kind::Mp3 | Kind::Other => announced(&head),
+        Kind::Aac | Kind::Mp3 => announced(&head),
+        Kind::Other => announced(&head).and_then(|()| asf::look(&mut bytes)),
     }
     .map_err(|fault| fault.of(path, kind))?;
     Ok(kind)

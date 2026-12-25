@@ -1133,6 +1133,17 @@ fn protection_that_is_easily_missed() {
         }
     }
     run(remux(&ts, None)).expect("nothing wrong with it");
+    fs::remove_file(&out.path).expect("removed");
+
+    // MP4 that is not recognised before ffmpeg gets it stays unread.
+    let mut bytes = fs::read(folder.join("cenc.mp4")).expect("read");
+    for n in 0..20u8 {
+        bytes.splice(0..0, [0, 0, 0, 8, b'x', b'x', b'x', b'a' + n]);
+    }
+    let hidden = folder.join("hidden");
+    fs::write(&hidden, bytes).expect("write");
+    let (path, reason) = refused(remux(&hidden, None));
+    assert_eq!(path, hidden, "{reason}");
 }
 
 #[test]

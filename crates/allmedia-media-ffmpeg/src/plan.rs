@@ -1296,9 +1296,11 @@ mod tests {
     #[test]
     fn a_file_of_no_known_kind_is_guessed_among_safe_ones() {
         let args = line(&look(&[source("/dl/x", Kind::Other, vec![])]), 5);
-        assert!(args.starts_with("-protocol_whitelist file -format_whitelist mov,"));
-        for reads_other_files in ["hls", "concat", "dash", "applehttp", "image2", "lavfi"] {
-            assert!(!OTHERS.split(',').any(|name| name == reads_other_files));
+        assert!(args.starts_with("-protocol_whitelist file -format_whitelist mp3,"));
+        let reads_other_files = ["hls", "concat", "dash", "applehttp", "image2", "lavfi"];
+        let may_be_protected = ["mov", "mp4", "matroska", "webm", "mpegts"];
+        for name in reads_other_files.into_iter().chain(may_be_protected) {
+            assert!(!OTHERS.split(',').any(|other| other == name), "{name}");
         }
     }
 
