@@ -1074,10 +1074,11 @@ mod tests {
 
     #[test]
     fn a_refused_redirect_still_says_where_it_led() {
-        let post = "https://www.reddit.com/r/aww/comments/1abc23/a_slug/?share_id=x";
+        // Error messages leave out the query; the path is what matters.
+        let post = "https://www.reddit.com/r/aww/comments/1abc23/a_slug/";
         let refused = ExtractError::from(allmedia_net::NetError::Status {
             status: allmedia_net::StatusCode::FORBIDDEN,
-            url: url(post),
+            url: url(&format!("{post}?share_id=x")),
         });
         assert_eq!(refused_at(&refused), Some(url(post)));
         assert!(matches!(refusal(refused), ExtractError::LoginRequired));
