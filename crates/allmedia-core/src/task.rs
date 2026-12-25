@@ -16,7 +16,7 @@ use tokio::{
     sync::{mpsc, oneshot, watch},
     task::AbortHandle,
 };
-use tracing::{error, warn};
+use tracing::{error, info, warn};
 
 use crate::{
     Failure, FailureKind,
@@ -27,6 +27,10 @@ use crate::{
     source::{NoFreshLink, PageLinks, PageSource},
     tools::{Kit, finish as finish_as},
 };
+
+/// How many names one run tries for its file. Each one but the last was free
+/// when it was chosen, so more than one is rare.
+const MOST_NAMES: usize = 20;
 
 /// Messages from download tasks back to the actor.
 pub(crate) enum Internal {
@@ -64,6 +68,15 @@ pub(crate) enum Internal {
         names: Vec<String>,
         reply: oneshot::Sender<Option<PathBuf>>,
     },
+    /// Something else has got the destination since it was given out. The
+    /// actor finds another one beside it. `None`: this is not the time, stop.
+    DestTaken {
+        id: JobId,
+        generation: u64,
+        reply: oneshot::Sender<Option<PathBuf>>,
+    },
+    /// The download runs. It comes again when a run starts its download
+    /// again, under another name.
     Started {
         id: JobId,
         generation: u64,
@@ -83,7 +96,12 @@ pub(crate) enum Internal {
 #[derive(Debug)]
 pub(crate) enum Ended {
     /// The file is at its place.
-    Completed { bytes: u64 },
+    Completed {
+        /// Not always where it was to be: the engine numbers a file whose
+        /// name was taken in the meantime.
+        path: PathBuf,
+        bytes: u64,
+    },
     /// Stopped by a pause. `None`: the next run starts from zero.
     Paused(Option<Saved>),
 }
@@ -286,6 +304,19 @@ impl JobTask {
         answer.await.ok()?
     }
 
+    /// Asks the actor for another place, because there is a file at the one
+    /// it gave out. `None`: the job is to stop.
+    async fn other_destination(&self) -> Option<PathBuf> {
+        let (reply, answer) = oneshot::channel();
+        let asked = self.itx.send(Internal::DestTaken {
+            id: self.id,
+            generation: self.generation,
+            reply,
+        });
+        asked.ok()?;
+        answer.await.ok()?
+    }
+
     fn started(&self, download: Running, stop: watch::Sender<bool>) {
         let _ = self.itx.send(Internal::Started {
             id: self.id,
@@ -336,8 +367,8 @@ impl JobTask {
         let handle = self.engine.start(request);
         self.started(Running::File(handle.control()), stop);
         match handle.wait().await {
-            Ok(allmedia_engine::Outcome::Completed { bytes, .. }) => {
-                Ok(Some(Ended::Completed { bytes }))
+            Ok(allmedia_engine::Outcome::Completed { path, bytes }) => {
+                Ok(Some(Ended::Completed { path, bytes }))
             }
             Ok(allmedia_engine::Outcome::Paused(state)) => {
                 Ok(Some(Ended::Paused(state.map(Saved::File))))
@@ -385,51 +416,65 @@ impl JobTask {
         let mut assembly = Assembly::new(inputs, how, dest, work.clone());
         assembly.options.files.connections = self.connections;
         assembly.options.guessed = guessed;
-        let resume = match &self.resume {
+        let mut resume = match &self.resume {
             Some(Saved::Parts(record)) => Some(record.clone()),
             Some(Saved::File(_)) | None => None,
         };
-        let handle = kit.assembler.start(assembly, resume);
-        self.started(Running::Parts(handle.control()), stop);
-        match handle.wait().await {
-            Ok(allmedia_assemble::Outcome::Completed { bytes, .. }) => {
-                Ok(Some(Ended::Completed { bytes }))
+        let mut names_left = MOST_NAMES;
+        let error = loop {
+            let handle = kit.assembler.start(assembly.clone(), resume.take());
+            let control = handle.control();
+            self.started(Running::Parts(control.clone()), stop.clone());
+            match handle.wait().await {
+                Ok(allmedia_assemble::Outcome::Completed { path, bytes }) => {
+                    return Ok(Some(Ended::Completed { path, bytes }));
+                }
+                Ok(allmedia_assemble::Outcome::Paused(record)) => {
+                    return Ok(Some(Ended::Paused(Some(Saved::Parts(record)))));
+                }
+                // The parts are as good for a file with another name.
+                Err(AssembleError::DestinationExists { path }) if names_left > 0 => {
+                    names_left -= 1;
+                    info!(id = %self.id, "there is a file at {} by now", path.display());
+                    let record = control.resume_record();
+                    let Some(dest) = self.other_destination().await else {
+                        return Ok(Some(Ended::Paused(Some(Saved::Parts(record)))));
+                    };
+                    assembly.dest = dest;
+                    resume = Some(record);
+                }
+                Err(e) => break e,
             }
-            Ok(allmedia_assemble::Outcome::Paused(record)) => {
-                Ok(Some(Ended::Paused(Some(Saved::Parts(record)))))
+        };
+        let why = match &error {
+            e if e.is_expired() => links.take_failure(),
+            AssembleError::Unsupported(_) => Some(kit.cannot(merging)),
+            // Found out only from the media: the site had not said, or had
+            // said something else.
+            AssembleError::Finish { part, cause }
+                if kit.lacks_ffmpeg
+                    && is_for_another_tool(
+                        cause,
+                        part.map_or(&[], |part| &said[part.index]),
+                        guessed,
+                    ) =>
+            {
+                warn!(id = %self.id, "needs ffmpeg: {cause}");
+                Some(kit.cannot(merging))
             }
-            Err(e) => {
-                let why = match &e {
-                    e if e.is_expired() => links.take_failure(),
-                    AssembleError::Unsupported(_) => Some(kit.cannot(merging)),
-                    // Found out only from the media: the site had not said,
-                    // or had said something else.
-                    AssembleError::Finish { part, cause }
-                        if kit.lacks_ffmpeg
-                            && is_for_another_tool(
-                                cause,
-                                part.map_or(&[], |part| &said[part.index]),
-                                guessed,
-                            ) =>
-                    {
-                        warn!(id = %self.id, "needs ffmpeg: {cause}");
-                        Some(kit.cannot(merging))
-                    }
-                    AssembleError::Finish { cause, .. }
-                        if matches!(**cause, MediaError::InputUnreadable { .. }) =>
-                    {
-                        // What was downloaded is no use to anybody, and with
-                        // it every new try would end the same way.
-                        if let Err(e) = allmedia_assemble::discard(&work).await {
-                            warn!(id = %self.id, "couldn't delete the unusable parts: {e}");
-                        }
-                        None
-                    }
-                    _ => None,
-                };
-                Err(why.unwrap_or_else(|| e.into()))
+            AssembleError::Finish { cause, .. }
+                if matches!(**cause, MediaError::InputUnreadable { .. }) =>
+            {
+                // What was downloaded is no use to anybody, and with it every
+                // new try would end the same way.
+                if let Err(e) = allmedia_assemble::discard(&work).await {
+                    warn!(id = %self.id, "couldn't delete the unusable parts: {e}");
+                }
+                None
             }
-        }
+            _ => None,
+        };
+        Err(why.unwrap_or_else(|| error.into()))
     }
 
     /// Part `index` of the download, with its bytes from `links`.

@@ -23,19 +23,53 @@ pub(crate) fn work_path(dest: &Path, id: JobId) -> PathBuf {
 /// `dir/name`, or `dir/name (1).ext`, `(2)`, … if that's taken on disk or by
 /// another job (`taken`).
 pub(crate) fn unique_dest(dir: &Path, name: &str, taken: &[&Path]) -> PathBuf {
-    let free = |p: &Path| !p.exists() && !part_path(p).exists() && !taken.contains(&p);
+    let free = |p: &Path| !is_taken(p) && !taken.contains(&p);
     let first = dir.join(name);
     if free(&first) {
         return first;
     }
-    let (stem, ext) = match name.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
-        _ => (name, String::new()),
-    };
+    let (stem, ext) = split(name);
     (1..)
         .map(|n| dir.join(format!("{stem} ({n}){ext}")))
         .find(|p| free(p))
         .unwrap_or(first)
+}
+
+/// Another name for a download whose place `old` has been taken since it was
+/// given one: `x (2).ext` for `x (1).ext`, when that has its number because
+/// `x.ext` is taken too.
+pub(crate) fn next_dest(old: &Path, taken: &[&Path]) -> PathBuf {
+    let dir = old.parent().unwrap_or(Path::new(""));
+    let name = old.file_name().unwrap_or_default().to_string_lossy();
+    let whole = without_number(&name).filter(|whole| {
+        let whole = dir.join(whole);
+        is_taken(&whole) || taken.contains(&whole.as_path())
+    });
+    // Whatever has the name now may be gone again in a moment. It was there.
+    let taken: Vec<&Path> = taken.iter().copied().chain([old]).collect();
+    unique_dest(dir, whole.as_deref().unwrap_or(&name), &taken)
+}
+
+/// Whether a file has this name, or a download that is under way will. A link
+/// that leads nowhere is something too.
+fn is_taken(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok() || part_path(path).exists()
+}
+
+/// `x` and `.ext`.
+fn split(name: &str) -> (&str, String) {
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem, format!(".{ext}")),
+        _ => (name, String::new()),
+    }
+}
+
+/// `x.ext` for `x (3).ext`. `None` for a name without a number.
+fn without_number(name: &str) -> Option<String> {
+    let (stem, ext) = split(name);
+    let (stem, number) = stem.strip_suffix(')')?.rsplit_once(" (")?;
+    let is_number = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
+    (is_number && !stem.is_empty()).then(|| format!("{stem}{ext}"))
 }
 
 /// Something readable for a job whose filename isn't known yet: the last
@@ -81,6 +115,26 @@ mod tests {
         assert_eq!(got, dir.join("a (2).zip"));
         assert_eq!(unique_dest(dir, "b.zip", &[]), dir.join("b.zip"));
         assert_eq!(unique_dest(dir, "README", &[]), dir.join("README"));
+
+        // One that has a number gets the next, not a second one.
+        let next = |old: &str, taken: &[&Path]| next_dest(&dir.join(old), taken);
+        assert_eq!(next("a (1).zip", &[]), dir.join("a (2).zip"));
+        assert_eq!(next("a.zip", &[&reserved]), dir.join("a (2).zip"));
+        assert_eq!(next("b.zip", &[]), dir.join("b (1).zip"));
+        // Unless the number is part of its name.
+        assert_eq!(next("Part (3).zip", &[]), dir.join("Part (3) (1).zip"));
+        assert_eq!(next("a (x).zip", &[]), dir.join("a (x) (1).zip"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_leads_nowhere_has_its_name() {
+        let dir = std::env::temp_dir().join(format!("amd-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(dir.join("gone"), dir.join("a.zip")).unwrap();
+        let got = unique_dest(&dir, "a.zip", &[]);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(got, dir.join("a (1).zip"));
     }
 
     #[test]

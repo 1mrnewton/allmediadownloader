@@ -399,6 +399,71 @@ async fn a_crash_during_the_finish_costs_only_the_finish() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_name_that_is_taken_on_the_way_is_left_alone() {
+    let gate = Gate::shut();
+    let s = Setup::new("parts-taken", gated(&gate)).await;
+    s.offer_pair(200 * KIB);
+    let downloads = s.dir.join("downloads");
+    let read = |name: &str| std::fs::read(downloads.join(name)).unwrap();
+
+    // While the file is being made.
+    let id = s.add().await;
+    wait_until("the finish has begun", || gate.begun() == 1).await;
+    std::fs::write(downloads.join("Sunset.mp4"), "mine").unwrap();
+    gate.open();
+    let done = s.completes(id).await;
+    assert_eq!(done.name, "Sunset (1).mp4");
+    assert_eq!(done.dest, Some(downloads.join("Sunset (1).mp4")));
+    assert_eq!(movie(&read("Sunset (1).mp4")), joined());
+    assert_eq!(read("Sunset.mp4"), b"mine");
+    assert_eq!(s.files(), ["Sunset (1).mp4", "Sunset.mp4"]);
+
+    // While a job is paused that has a number already.
+    s.offer_pair(LONG);
+    hold_back(&s.server);
+    let id = s.add().await;
+    wait_for(&s.core, id, "some of the video", |j| j.downloaded > 0).await;
+    s.core.pause(id).await.unwrap();
+    let paused = wait_for(&s.core, id, "pause", is(JobState::Paused)).await;
+    assert_eq!(paused.name, "Sunset (2).mp4");
+    std::fs::write(downloads.join("Sunset (2).mp4"), "mine too").unwrap();
+    let_through(&s.server);
+    s.core.resume(id).await.unwrap();
+    let done = s.completes(id).await;
+    assert_eq!(done.name, "Sunset (3).mp4");
+    assert_eq!(movie(&read("Sunset (3).mp4")), joined());
+
+    // Its own file goes with it, and nobody else's.
+    s.core.remove(id, true).await.unwrap();
+    wait_until("the file to go", || s.files().len() == 3).await;
+    assert_eq!(read("Sunset (2).mp4"), b"mine too");
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_single_file_that_got_another_name_is_known_by_it() {
+    let mut s = Setup::new("parts-taken-file", |_| {}).await;
+    let body = s.server.add_file("/360.mp4", LONG, "\"f\"");
+    hold_back(&s.server);
+    s.offer(vec![mp4("360", 360, s.server.url_for("/360.mp4"))]);
+    let id = s.add().await;
+    wait_for(&s.core, id, "some of it", |j| j.downloaded > 0).await;
+    let taken = s.dir.join("downloads/Sunset.mp4");
+    std::fs::write(&taken, "mine").unwrap();
+    let_through(&s.server);
+    let done = s.completes(id).await;
+    assert_eq!(done.name, "Sunset (1).mp4");
+    assert_eq!(std::fs::read(done.dest.unwrap()).unwrap(), *body);
+
+    s.restart().await;
+    assert_eq!(job(&s.core, id).await.name, "Sunset (1).mp4");
+    s.core.remove(id, true).await.unwrap();
+    wait_until("the file to go", || s.files() == ["Sunset.mp4"]).await;
+    assert_eq!(std::fs::read(taken).unwrap(), b"mine");
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_finish_that_could_not_read_a_part_keeps_all_of_them() {
     let gate = Gate::default();
     let s = Setup::new("parts-unread", gated(&gate)).await;

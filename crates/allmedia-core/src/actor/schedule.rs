@@ -18,7 +18,7 @@ use crate::{
     choice::Offer,
     failure::CRASHED,
     media::{Facts, Plan, link_request},
-    naming::unique_dest,
+    naming::{next_dest, unique_dest},
     saved::Saved,
     task::{Ended, Internal, JobTask},
 };
@@ -167,6 +167,14 @@ impl Actor {
                 let dest = self.assign_dest(id, generation, total, names).await;
                 let _ = reply.send(dest);
             }
+            Internal::DestTaken {
+                id,
+                generation,
+                reply,
+            } => {
+                let dest = self.other_dest(id, generation).await;
+                let _ = reply.send(dest);
+            }
             Internal::Started {
                 id,
                 generation,
@@ -290,13 +298,7 @@ impl Actor {
                     .map(|n| sanitize_filename(&n))
                     .find(|n| !n.is_empty())
                     .unwrap_or_else(|| "download".into());
-                let taken: Vec<&Path> = self
-                    .jobs
-                    .values()
-                    .filter(|e| e.rec.id != id)
-                    .filter_map(|e| e.rec.dest.as_deref())
-                    .collect();
-                unique_dest(&rec.dir, &name, &taken)
+                unique_dest(&rec.dir, &name, &self.dests_of_others(id))
             }
         };
         let name = dest
@@ -330,7 +332,48 @@ impl Actor {
         Some(dest)
     }
 
+    /// Another place for a file whose own was taken while it was downloaded.
+    /// `None` for a job that is to stop anyway.
+    async fn other_dest(&mut self, id: JobId, generation: u64) -> Option<PathBuf> {
+        if self.shutdown.is_some() {
+            return None;
+        }
+        self.run_mut(id, generation)?;
+        let entry = self.jobs.get(&id).filter(|e| e.removing.is_none())?;
+        let old = entry.rec.dest.as_deref()?;
+        let dest = next_dest(old, &self.dests_of_others(id));
+        self.moved(id, dest.clone()).await;
+        Some(dest)
+    }
+
+    /// The places of all jobs but this one.
+    fn dests_of_others(&self, id: JobId) -> Vec<&Path> {
+        self.jobs
+            .values()
+            .filter(|e| e.rec.id != id)
+            .filter_map(|e| e.rec.dest.as_deref())
+            .collect()
+    }
+
+    /// The job's file is, or will be, at `dest` and not where it was to be.
+    async fn moved(&mut self, id: JobId, dest: PathBuf) {
+        let Some(entry) = self.jobs.get_mut(&id) else {
+            return;
+        };
+        let name = dest.file_name().map(|n| n.to_string_lossy().into_owned());
+        entry.rec.filename = name.or(entry.rec.filename.take());
+        entry.rec.dest = Some(dest);
+        self.save(id, Part::Destination).await;
+        self.announce(id);
+    }
+
     async fn finished(&mut self, id: JobId, result: Result<Ended, Failure>) {
+        if let Ok(Ended::Completed { path, .. }) = &result
+            && let Some(entry) = self.jobs.get(&id)
+            && entry.rec.dest.as_ref() != Some(path)
+        {
+            self.moved(id, path.clone()).await;
+        }
         let Some(entry) = self.jobs.get_mut(&id) else {
             return;
         };
@@ -352,7 +395,7 @@ impl Actor {
             .or(entry.rec.total);
             // `None` leaves the saved progress as it is.
             let (update, end) = match result {
-                Ok(Ended::Completed { bytes }) => (
+                Ok(Ended::Completed { bytes, .. }) => (
                     Some(ProgressUpdate {
                         total: Some(bytes),
                         downloaded: bytes,

@@ -25,8 +25,10 @@
 //! 5. A job's task may be aborted only in [`Phase::Probing`]. Once the
 //!    download has started it runs in tasks of its own; stop it through its
 //!    control.
-//! 6. Once `rec.dest` is set it is never worked out again, and no other job
-//!    may take it.
+//! 6. Once `rec.dest` is set it stays, and no other job may take it. It
+//!    changes only when a file that is not the job's turns up there before
+//!    the job's own is complete (`other_dest`, and the engine's numbering).
+//!    The folder never changes, because the parts are in it.
 //! 7. A job with `removing` set is gone as far as the user knows: use
 //!    `visible_mut` for anything a user asks for.
 //! 8. What the core learns about a job lives in `entry.meta`; whoever
