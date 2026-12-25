@@ -11,27 +11,22 @@ use gpui::{
 
 use crate::{
     theme::{MS_PANEL_IN, MS_PANEL_OUT, PANEL_RISE, R_LG, ReduceMotion, SP_20, Theme},
-    ui::{DIALOG, panel},
+    ui::{DIALOG, FocusBack, panel},
 };
 
 pub(super) struct Overlay {
     /// Holds the focus of everything in the panel.
     panel: FocusHandle,
-    back: Option<FocusHandle>,
+    back: FocusBack,
     closing: bool,
 }
 
 impl Overlay {
     /// Moves the focus to `first`, which is in the panel.
     pub(super) fn open(first: &FocusHandle, window: &mut Window, cx: &mut App) -> Self {
-        let back = window.focused(cx);
-        // When a mouse press opens it, the element under the pointer would
-        // take the focus back.
-        window.prevent_default();
-        window.focus(first);
         Self {
             panel: cx.focus_handle(),
-            back,
+            back: FocusBack::take(first, window, cx),
             closing: false,
         }
     }
@@ -53,10 +48,7 @@ impl Overlay {
         if std::mem::replace(&mut self.closing, true) {
             return;
         }
-        match self.back.take() {
-            Some(back) => window.focus(&back),
-            None => window.blur(),
-        }
+        self.back.give_back(window);
         if ReduceMotion::is_on(cx) {
             cx.emit(DismissEvent);
             return;

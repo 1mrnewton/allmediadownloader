@@ -176,11 +176,11 @@ fn keep_focus(
 }
 
 /// What had the focus before a menu or a dialog took it, and gets it back.
-pub(super) struct FocusBack(Option<FocusHandle>);
+pub(crate) struct FocusBack(Option<FocusHandle>);
 
 impl FocusBack {
     /// Gives the focus to `to` and remembers what had it.
-    pub(super) fn take(to: &FocusHandle, window: &mut Window, cx: &mut App) -> Self {
+    pub(crate) fn take(to: &FocusHandle, window: &mut Window, cx: &mut App) -> Self {
         let back = window.focused(cx);
         // When a mouse press opens it, the element under the pointer would
         // take the focus back.
@@ -199,7 +199,7 @@ impl FocusBack {
 
     /// Gives the focus back. The caller has made sure that it is still there
     /// to be given: when it has gone somewhere else, it stays there.
-    pub(super) fn give_back(&mut self, window: &mut Window) {
+    pub(crate) fn give_back(&mut self, window: &mut Window) {
         match self.0.take() {
             Some(back) => window.focus(&back),
             None => window.blur(),

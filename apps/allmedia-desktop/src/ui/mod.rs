@@ -33,7 +33,7 @@ pub(crate) use {
     field::{Field, FieldEvent, FieldLook, path_field},
     fitted::{fitted_line, path_line},
     focus::{
-        DIALOG, MENU, cycle_focus, is_keyboard_nav, is_press, keyboard_root, shows_ring,
+        DIALOG, FocusBack, MENU, cycle_focus, is_keyboard_nav, is_press, keyboard_root, shows_ring,
         tab_direction,
     },
     highlight::{Typed, named_item, next_item, typed_letter},
