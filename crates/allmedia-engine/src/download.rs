@@ -513,10 +513,13 @@ struct Ctx {
     engine: Engine,
     source: Arc<dyn Source>,
     current: tokio::sync::Mutex<Current>,
-    /// Counts the times a fresh link moved the download to another host
-    /// ([`Current::seat`] changed). A connection that waits for a slot on
-    /// the old host watches it, and goes on waiting on the new one.
-    moved: watch::Sender<u64>,
+    /// Whether the source is being asked for a fresh link ([`refresh`]).
+    /// Until it is there, nobody has a use for a slot on the old link's
+    /// host, and asking for the link may need one itself. So connections
+    /// that hold or wait for a slot watch this and let go of it. Afterwards
+    /// they wait where the download is then: a fresh link can be on another
+    /// host.
+    refreshing: watch::Sender<bool>,
     file: PartFile,
     shared: Arc<Shared>,
     options: DownloadOptions,
@@ -656,7 +659,7 @@ async fn run_segmented(
                 .map(str::to_owned),
             seat: Arc::new(Seat::take(&engine.net, &info.url)?),
         }),
-        moved: watch::Sender::new(0),
+        refreshing: watch::Sender::new(false),
         file: file.clone(),
         shared: shared.clone(),
         options: opts.clone(),
@@ -762,18 +765,18 @@ async fn worker(ctx: Arc<Ctx>, id: usize) -> Result<(), EngineError> {
     }
 }
 
-/// Waits for a connection slot on the host the download fetches from. If a
-/// fresh link moves the download to another host meanwhile, it leaves the
-/// old host's queue and waits on the new one. `None`: paused or aborted.
+/// Waits for a connection slot on the host the download fetches from. When a
+/// fresh link is asked for meanwhile, it leaves that host's queue, and waits
+/// again on the host of the new link. `None`: paused or aborted.
 async fn connection(
     ctx: &Ctx,
     signal: &mut watch::Receiver<Signal>,
 ) -> Result<Option<Slot>, EngineError> {
-    let mut moved = ctx.moved.subscribe();
+    let mut refreshing = ctx.refreshing.subscribe();
     loop {
-        // Marked as seen before the seat is read: a move after this point
-        // ends the wait below, and one before it is already in the seat.
-        moved.borrow_and_update();
+        // Marked as seen before the seat is read: a refresh that starts
+        // after this point ends the wait below, even if it is over by then.
+        refreshing.borrow_and_update();
         // A refresh holds the lock while it asks the source for a link,
         // which can take a while. A pause doesn't sit that out.
         let seat = tokio::select! {
@@ -784,7 +787,7 @@ async fn connection(
         tokio::select! {
             biased;
             _ = stopped(signal) => return Ok(None),
-            _ = changed(&mut moved) => {}
+            _ = changed(&mut refreshing) => {}
             permit = seat.connection() => {
                 let permit = permit?;
                 return Ok(Some(Slot { seat, permit }));
@@ -807,7 +810,15 @@ async fn drive_segment(ctx: &Ctx, idx: SegmentIdx, slot: Slot) -> Result<Segment
     loop {
         match fetch_segment(ctx, idx, slot.take()).await {
             Ok(end) => return Ok(end),
-            Err(FetchError::Expired { generation }) => refresh(ctx, generation).await?,
+            Err(FetchError::Expired { generation }) => {
+                // Asking the source can take a while. A pause ends it.
+                let mut signal = ctx.shared.signal.subscribe();
+                tokio::select! {
+                    biased;
+                    _ = stopped(&mut signal) => return Ok(SegmentEnd::Stopped),
+                    refreshed = refresh(ctx, generation) => refreshed?,
+                }
+            }
             // Can't loop: the next request goes out without `If-Range`, and
             // only an answer to that header ends here.
             Err(FetchError::Unconfirmed) => {
@@ -872,12 +883,36 @@ async fn changed<T>(rx: &mut watch::Receiver<T>) {
     }
 }
 
+/// Resolves while the source is being asked for a fresh link.
+async fn asking_for_a_link(rx: &mut watch::Receiver<bool>) {
+    if rx.wait_for(|refreshing| *refreshing).await.is_err() {
+        // The download is gone, and so is whoever would have waited.
+        std::future::pending::<()>().await;
+    }
+}
+
 /// Sleeps, but wakes early on pause/abort. Returns `true` if stopped.
 async fn wait_or_stop(ctx: &Ctx, wait: Duration) -> bool {
     let mut rx = ctx.shared.signal.subscribe();
     tokio::select! {
         _ = tokio::time::sleep(wait) => false,
         _ = stopped(&mut rx) => true,
+    }
+}
+
+/// Says that the source is being asked for a link, for as long as it's alive.
+struct RefreshGuard<'a>(&'a watch::Sender<bool>);
+
+impl<'a> RefreshGuard<'a> {
+    fn new(refreshing: &'a watch::Sender<bool>) -> Self {
+        refreshing.send_replace(true);
+        Self(refreshing)
+    }
+}
+
+impl Drop for RefreshGuard<'_> {
+    fn drop(&mut self) {
+        self.0.send_replace(false);
     }
 }
 
@@ -890,12 +925,12 @@ async fn refresh(ctx: &Ctx, seen: u64) -> Result<(), EngineError> {
         return Err(EngineError::LinkExpired);
     }
     info!("download link expired; asking the source for a fresh one");
+    // Dropped before the lock is: whoever gets the lock finds it over.
+    let _refreshing = RefreshGuard::new(&ctx.refreshing);
     let fresh = ctx.source.refresh().await?;
     if !cur.seat.is_at(&fresh.url) {
-        // The fresh link is on another host: the download moves there, and
-        // so do its connections that wait for a slot on the old one.
+        // The fresh link is on another host: the download moves there.
         cur.seat = Arc::new(Seat::take(&ctx.engine.net, &fresh.url)?);
-        ctx.moved.send_modify(|moves| *moves += 1);
     }
     cur.url = fresh.url.clone();
     cur.req = fresh;
@@ -913,6 +948,7 @@ async fn fetch_segment(
         return Ok(SegmentEnd::Done);
     }
     let mut signal = ctx.shared.signal.subscribe();
+    let mut refreshing = ctx.refreshing.subscribe();
     // The link and a slot on its host, as one: the slot has to be from the
     // seat that belongs to the link the request goes to. A slot that was
     // waited for on a host the download has left since (a refresh can come
@@ -920,28 +956,34 @@ async fn fetch_segment(
     // where the download is now. Otherwise the request would take a slot
     // of the new host that isn't counted as this download's.
     let (req, url, generation, if_range, Slot { seat, permit }) = loop {
-        let (req, url, generation, if_range, seat) = {
-            let cur = ctx.current.lock().await;
-            (
+        // From here to the end of the round the slot is held; a round that
+        // doesn't end in a request gives it back.
+        let held = match slot.take() {
+            Some(held) => held,
+            None => match connection(ctx, &mut signal).await? {
+                Some(slot) => slot,
+                None => return Ok(SegmentEnd::Stopped),
+            },
+        };
+        let cur = tokio::select! {
+            biased;
+            _ = stopped(&mut signal) => return Ok(SegmentEnd::Stopped),
+            cur = ctx.current.lock() => cur,
+            // The lock is taken for as long as the source is asked for a
+            // fresh link. The slot is not kept for that long: the source
+            // may need one on this very host, and if this download held
+            // them all, the two would wait for each other for ever.
+            _ = asking_for_a_link(&mut refreshing) => continue,
+        };
+        if Arc::ptr_eq(&held.seat, &cur.seat) {
+            break (
                 cur.req.clone(),
                 cur.url.clone(),
                 cur.generation,
                 cur.if_range.clone(),
-                cur.seat.clone(),
-            )
-        };
-        if let Some(held) = slot.take() {
-            if Arc::ptr_eq(&held.seat, &seat) {
-                break (req, url, generation, if_range, held);
-            }
-            // From a host the download has left: given back before the
-            // wait for the next one starts.
-            drop(held);
+                held,
+            );
         }
-        slot = match connection(ctx, &mut signal).await? {
-            Some(slot) => Some(slot),
-            None => return Ok(SegmentEnd::Stopped),
-        };
     };
     // Read after the wait: another connection may have taken the end of
     // this range meanwhile.

@@ -841,6 +841,128 @@ async fn a_download_that_moves_to_another_host_takes_every_connection_along() {
     }
 }
 
+/// A source that asks the file's own host for a fresh link, as one that
+/// reads the link from a page there: that request needs a connection slot
+/// of the host too.
+#[derive(Debug)]
+struct AskingTheHost {
+    net: Net,
+    page: Url,
+    first: Url,
+    then: Url,
+}
+
+impl Source for AskingTheHost {
+    fn request(&self) -> BoxFuture<'_, Result<SourceRequest, EngineError>> {
+        let req = SourceRequest::new(self.first.clone());
+        Box::pin(async move { Ok(req) })
+    }
+
+    fn refresh(&self) -> BoxFuture<'_, Result<SourceRequest, EngineError>> {
+        Box::pin(async move {
+            // It has something else to do first, such as a request to
+            // another host. The download's connections go on meanwhile.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let page = self.net.send_builder(self.net.get(self.page.clone()));
+            page.await?.bytes().await?;
+            Ok(SourceRequest::new(self.then.clone()))
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_fresh_link_can_be_fetched_from_a_host_the_download_fills() {
+    // Two slots, eight connections: whenever one lets go of its slot, the
+    // next of its download has it. When the link expires, the page with the
+    // fresh one is on the same host. The connections have no use for a slot
+    // until that link is there, so they must not keep the page from it.
+    let server = serve(ServerConfig {
+        chunk_delay: Duration::from_millis(10),
+        ..ServerConfig::new(4 * MIB)
+    })
+    .await;
+    server.add_file("/page", 100, "\"page\"");
+    let net = Net::new(&NetConfig {
+        max_connections_per_host: 2,
+        ..NetConfig::default()
+    })
+    .unwrap();
+    let dir = TempDir::new("refresh-full-host");
+    let dest = dir.path("out.bin");
+    let source = Arc::new(AskingTheHost {
+        net: net.clone(),
+        page: server.url_for("/page"),
+        first: server.url(),
+        then: server.url_for("/fresh.bin"),
+    });
+    let mut req = DownloadRequest::new(source, &dest);
+    req.options = options();
+
+    let handle = Engine::new(net.clone()).start(req);
+    eventually(Duration::from_secs(20), "both slots taken", || {
+        (server.state.active_on("/file.bin") == 2).then_some(())
+    })
+    .await;
+    *server.state.valid_path.lock().unwrap() = "/fresh.bin".into();
+
+    let outcome = tokio::time::timeout(Duration::from_secs(60), handle.wait())
+        .await
+        .expect("the download gets its fresh link")
+        .unwrap();
+    assert!(matches!(outcome, Outcome::Completed { .. }), "{outcome:?}");
+    assert_file(&dest, &server.body);
+    assert_eq!(server.state.requests_to("/page").len(), 1);
+    assert_eq!(net.limiter().available(&server.url()).unwrap(), 2);
+}
+
+/// A source whose fresh link never comes.
+#[derive(Debug)]
+struct NeverAgain(Url);
+
+impl Source for NeverAgain {
+    fn request(&self) -> BoxFuture<'_, Result<SourceRequest, EngineError>> {
+        let req = SourceRequest::new(self.0.clone());
+        Box::pin(async move { Ok(req) })
+    }
+
+    fn refresh(&self) -> BoxFuture<'_, Result<SourceRequest, EngineError>> {
+        Box::pin(std::future::pending())
+    }
+}
+
+#[tokio::test]
+async fn a_pause_does_not_wait_for_a_fresh_link() {
+    let server = serve(ServerConfig {
+        chunk_delay: Duration::from_millis(20),
+        ..ServerConfig::new(8 * MIB)
+    })
+    .await;
+    let dir = TempDir::new("pause-refresh");
+    let engine = engine(4);
+    let source = Arc::new(NeverAgain(server.url()));
+    let mut req = DownloadRequest::new(source, dir.path("out.bin"));
+    req.options = options();
+
+    let handle = engine.start(req);
+    eventually(Duration::from_secs(20), "four connections", || {
+        (handle.progress().connections == 4).then_some(())
+    })
+    .await;
+    *server.state.valid_path.lock().unwrap() = "/gone".into();
+    eventually(Duration::from_secs(20), "every connection is gone", || {
+        (handle.progress().connections == 0).then_some(())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    handle.pause();
+    let outcome = tokio::time::timeout(Duration::from_secs(10), handle.wait())
+        .await
+        .expect("the pause ends the wait for the link")
+        .unwrap();
+    assert!(matches!(outcome, Outcome::Paused(Some(_))), "{outcome:?}");
+}
+
 // ---------------------------------------------------------------------------
 // The engine-wide speed limit
 // ---------------------------------------------------------------------------
