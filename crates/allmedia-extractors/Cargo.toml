@@ -14,6 +14,8 @@ categories = ["multimedia"]
 [dependencies]
 allmedia-extract.workspace = true
 serde_json.workspace = true
+# Says in the log when a list of files is not complete.
+tracing.workspace = true
 
 [dev-dependencies]
 allmedia-net.workspace = true
