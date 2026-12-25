@@ -3,7 +3,7 @@
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, host_matches,
     types::{Author, FileInfo, Format, MediaInfo, Playlist, PlaylistEntry, Protocol, Thumbnail},
-    util::{ext_from_url, link, new_format, new_media, text, title_from_text},
+    util::{ext_from_url, link, new_format, new_media, text, title_from_text, unix_time},
 };
 use serde_json::{Value, json};
 
@@ -400,7 +400,7 @@ fn uploader(pin: &Value) -> Option<Author> {
 fn media(pin: &Value, id: String, title: String, page: Url, video: Video) -> MediaInfo {
     let mut info = new_media(ID, id, title, page, video.formats);
     info.description = text(&pin["description"]);
-    info.timestamp = pin["created_at"].as_str().and_then(unix_time);
+    info.timestamp = pin["created_at"].as_str().and_then(mail_time);
     info.duration_ms = video.duration_ms;
     info.uploader = uploader(pin);
     info.thumbnails = video
@@ -416,11 +416,10 @@ fn media(pin: &Value, id: String, title: String, page: Url, video: Video) -> Med
 }
 
 /// Unix seconds from a mail-style time: `Thu, 25 Jun 2020 08:27:02 +0000`.
-fn unix_time(s: &str) -> Option<i64> {
+fn mail_time(s: &str) -> Option<i64> {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
-    let small = |s: &str, max: i64| s.parse::<i64>().ok().filter(|n| (0..=max).contains(n));
     let (_, rest) = s.split_once(',')?;
     let [day, month, year, clock, zone] = *rest.split_whitespace().collect::<Vec<_>>() else {
         return None;
@@ -429,24 +428,12 @@ fn unix_time(s: &str) -> Option<i64> {
     if !matches!(zone, "+0000" | "GMT" | "UTC") {
         return None;
     }
-    let day = small(day, 31)?;
+    let day = day.parse().ok()?;
     let month = MONTHS.iter().position(|m| *m == month)? as i64 + 1;
-    let year = small(year, 9999)?;
-    let mut clock = clock.splitn(3, ':').map(|n| small(n, 60));
+    let year = year.parse().ok()?;
+    let mut clock = clock.splitn(3, ':').map(|n| n.parse().ok());
     let (hour, minute, second) = (clock.next()??, clock.next()??, clock.next()??);
-
-    // Days since 1970-01-01, counting years from March so that a leap day
-    // comes last.
-    let (y, m) = if month > 2 {
-        (year, month - 3)
-    } else {
-        (year - 1, month + 9)
-    };
-    let days =
-        365 * y + y.div_euclid(4) - y.div_euclid(100) + y.div_euclid(400) + (153 * m + 2) / 5 + day
-            - 1
-            - 719_468;
-    Some(days * 86_400 + hour * 3600 + minute * 60 + second)
+    unix_time((year, month, day), (hour, minute, second))
 }
 
 fn size(v: &Value) -> Option<u32> {
@@ -739,7 +726,7 @@ mod tests {
             ("Thu, 29 Foo 2024 12:00:00 +0000", None),
             ("2024-02-29T12:00:00Z", None),
         ] {
-            assert_eq!(unix_time(s), want, "{s}");
+            assert_eq!(mail_time(s), want, "{s}");
         }
     }
 }
