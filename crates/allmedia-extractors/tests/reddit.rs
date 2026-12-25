@@ -223,6 +223,47 @@ async fn links_to_a_post_whose_page_breaks_off() {
     }
 }
 
+/// A share link that leads nowhere says what Reddit answered, not always that
+/// it takes signing in.
+#[tokio::test]
+async fn share_links_that_lead_nowhere() {
+    let answer = async |status, body: &str| {
+        let page = Page::new(SHARE, "text/html", body).with_status(status);
+        let Err(error) = extract_share(vec![page]).await else {
+            panic!("{status}: expected an error");
+        };
+        error
+    };
+    let blocked = "<p>You've been blocked by network security.</p>";
+    for (status, body, words) in [
+        (401, "", "without signing in"),
+        (403, "", "without signing in"),
+        (403, blocked, "from this network"),
+        (200, "<html>", "which post this share link leads to"),
+    ] {
+        let got = answer(status, body).await;
+        assert!(
+            matches!(&got, ExtractError::Refused(why) if why.contains(words)),
+            "{status}: {got:?}"
+        );
+    }
+    assert!(matches!(answer(404, "").await, ExtractError::NotFound));
+    assert!(matches!(answer(429, "").await, ExtractError::RateLimited));
+    let got = answer(500, "").await;
+    assert_eq!(got.http_status(), Some(500), "{got:?}");
+
+    // An unknown code leads to the community, whose page may be refused.
+    for status in [200, 403] {
+        let front = "http://www.reddit.com/r/aww/";
+        let pages = vec![
+            Page::redirect(SHARE, front),
+            Page::new(front, "text/html", blocked).with_status(status),
+        ];
+        let got = extract_share(pages).await;
+        assert!(matches!(got, Err(ExtractError::NotFound)), "{got:?}");
+    }
+}
+
 /// A refusal counts whatever becomes of its body.
 #[tokio::test]
 async fn refusals_with_a_body_that_breaks_off() {

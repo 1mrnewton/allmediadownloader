@@ -232,20 +232,34 @@ async fn share(cx: &ExtractCx, url: &Url) -> Result<Extraction, ExtractError> {
     if response.status().as_u16() == 429 {
         return Err(ExtractError::RateLimited);
     }
-    // Where it leads is all we need, so the page there is not read, and may be
-    // refused.
-    let link = landed(response.url(), cx.patches());
-    drop(response);
-    match link {
-        Some(Link::Post { community, id }) => post(cx, community.as_deref(), &id).await,
+    match landed(response.url(), cx.patches()) {
+        // Where it leads is all we need, so the page there is not read, and
+        // may be refused.
+        Some(Link::Post { community, id }) => {
+            drop(response);
+            return post(cx, community.as_deref(), &id).await;
+        }
         // An unknown code leads to the community's front page.
-        Some(Link::Listing) | None => Err(ExtractError::NotFound),
-        Some(_) => Err(ExtractError::Refused(
+        Some(Link::Listing) => return Err(ExtractError::NotFound),
+        // Not redirected, or to a page that is no post.
+        _ => {}
+    }
+    let Some(error) = response.status_error() else {
+        return Err(ExtractError::Refused(
+            "it doesn't say which post this share link leads to; \
+             use the post's full link instead"
+                .into(),
+        ));
+    };
+    let body = cx.read_refusal(response).await;
+    Err(match refusal(error.into(), &body, cx.patches()) {
+        ExtractError::LoginRequired => ExtractError::Refused(
             "it doesn't open this share link without signing in; \
              use the post's full link instead"
                 .into(),
-        )),
-    }
+        ),
+        e => e,
+    })
 }
 
 /// What the address a redirect led to stands for.
