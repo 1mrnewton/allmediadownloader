@@ -89,10 +89,10 @@ version = "0.1.0"
 dependencies = [
  "allmedia-core",
  "allmedia-extract",
- "allmedia-extractors",
- "allmedia-net",
+ "allmedia-log",
  "allmedia-testkit",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

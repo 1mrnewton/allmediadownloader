@@ -19,11 +19,10 @@ use std::{
 };
 
 use allmedia_core::{
-    AddRequest, Core, CoreConfig, CoreError, CoreEvent, CoreHandle, DEFAULT_FORMAT, JobProgress,
-    JobState, JobView,
+    AddRequest, Core, CoreConfig, CoreError, CoreEvent, CoreHandle, DEFAULT_FORMAT, JobId,
+    JobProgress, JobState, JobView,
 };
 use allmedia_extract::Selector;
-use allmedia_net::header::{HeaderName, HeaderValue};
 use tokio::sync::{
     broadcast::{self, error::RecvError, error::TryRecvError},
     mpsc,
@@ -33,13 +32,13 @@ use crate::{
     Result,
     args::GetArgs,
     dest::{Dest, options_key},
-    headers::WithHeaders,
     parse_url, paths, ui,
 };
 
-/// How often the status line is drawn on a terminal, and in a log.
-const DRAW_TTY: Duration = Duration::from_millis(200);
-const DRAW_LOG: Duration = Duration::from_secs(5);
+/// How often the status is drawn: in place on a terminal, and as a line of
+/// its own.
+const DRAW_LIVE: Duration = Duration::from_millis(200);
+const DRAW_LINES: Duration = Duration::from_secs(5);
 /// How long to wait for the core to close its database.
 const CLOSE_WAIT: Duration = Duration::from_secs(2);
 
@@ -47,7 +46,6 @@ pub(crate) async fn get(args: GetArgs) -> Result<()> {
     let url = parse_url(&args.url)?;
     let format = args.format.as_deref().unwrap_or(DEFAULT_FORMAT);
     Selector::parse(format).map_err(|e| format!("invalid format selector `{format}`: {e}"))?;
-    check_headers(&args.headers)?;
     let default = match paths::downloads() {
         Some(dir) => dir,
         None => std::env::current_dir()?,
@@ -73,12 +71,6 @@ pub(crate) async fn get(args: GetArgs) -> Result<()> {
     // Saved work waits for `resume`, so the speed limit is set and the
     // saved progress read before anything runs.
     config.resume_on_start = false;
-    if !args.headers.is_empty() {
-        config.extractors.set_fallback(WithHeaders {
-            link: url.clone(),
-            headers: args.headers.clone(),
-        });
-    }
     if let Some(n) = args.connections {
         config.connections = n;
     }
@@ -88,11 +80,14 @@ pub(crate) async fn get(args: GetArgs) -> Result<()> {
     let events = core.subscribe();
     let mut run = Run {
         core,
+        stopped: false,
         events,
         interrupts,
         dest,
         options,
-        tty: std::io::stderr().is_terminal(),
+        // Lines of the log would land in the middle of a status line that
+        // redraws in place.
+        live: std::io::stderr().is_terminal() && !args.verbose,
         line_open: false,
         last_draw: None,
     };
@@ -107,25 +102,11 @@ pub(crate) async fn get(args: GetArgs) -> Result<()> {
         Ok(End::Kept(result)) => (true, result),
         Err(e) => (true, Err(e.to_string())),
     };
-    log_is_gone(&database, Instant::now() + CLOSE_WAIT).await;
+    wal_is_gone(&database, Instant::now() + CLOSE_WAIT).await;
     if !keep {
         delete_database(&database).await;
     }
     result.map_err(Into::into)
-}
-
-/// A header the HTTP client would refuse is a typing mistake; say so before
-/// starting.
-fn check_headers(headers: &[(String, String)]) -> Result<()> {
-    for (name, value) in headers {
-        if HeaderName::from_bytes(name.as_bytes()).is_err() {
-            return Err(format!("`{name}` isn't a valid header name").into());
-        }
-        if HeaderValue::from_str(value).is_err() {
-            return Err(format!("the value of the header `{name}` isn't valid").into());
-        }
-    }
-    Ok(())
 }
 
 /// Every Ctrl-C from now on, as a message.
@@ -175,11 +156,16 @@ impl Options {
 
 struct Run {
     core: CoreHandle,
+    /// The core has stopped. Nothing may be asked of it from then on: a
+    /// question that arrives while it goes away may never be answered.
+    stopped: bool,
     events: broadcast::Receiver<CoreEvent>,
     interrupts: mpsc::UnboundedReceiver<()>,
     dest: Dest,
     options: Options,
-    tty: bool,
+    /// The status line redraws in place. If not, it is a new line now and
+    /// then.
+    live: bool,
     /// The cursor is at the end of a status line.
     line_open: bool,
     last_draw: Option<Instant>,
@@ -274,7 +260,7 @@ impl Run {
         }
     }
 
-    async fn find(&self, id: allmedia_core::JobId) -> std::result::Result<JobView, CoreError> {
+    async fn find(&self, id: JobId) -> std::result::Result<JobView, CoreError> {
         let jobs = self.core.list().await?;
         jobs.into_iter()
             .find(|j| j.id == id)
@@ -287,7 +273,7 @@ impl Run {
         self.end_line();
         eprintln!("Pausing… (press Ctrl-C again to stop immediately)");
         tokio::select! {
-            _ = self.core.shutdown() => {}
+            _ = self.core.shutdown() => self.stopped = true,
             Some(()) = self.interrupts.recv() => {
                 eprintln!("Stopped immediately. Run the same command again to resume from the last save.");
                 std::process::exit(130);
@@ -336,7 +322,7 @@ impl Run {
             Ok(path) => {
                 eprintln!("Saved {} ({})", path.display(), ui::bytes(job.downloaded));
                 // The database is deleted next; this is for when it can't be.
-                let _ = self.core.remove(job.id, false).await;
+                self.forget(job.id).await;
                 End::Nothing(Ok(()))
             }
             // The record stays, so the same command (with `--force`, say)
@@ -357,18 +343,27 @@ impl Run {
             // Nothing to continue, so nothing to keep. After Ctrl-C the core
             // has stopped and can't take the partial file away; then the
             // record that names it stays too.
-            self.core.remove(job.id, false).await.is_err()
+            !self.forget(job.id).await
         };
         End::new(keep, Err(reason))
+    }
+
+    /// Takes a job off the core's list, and says whether that worked.
+    async fn forget(&self, id: JobId) -> bool {
+        !self.stopped && self.core.remove(id, false).await.is_ok()
     }
 
     /// Stops the core and waits until it has let go of its database.
     async fn close(self) {
         let Self {
-            core, mut events, ..
+            core,
+            stopped,
+            mut events,
+            ..
         } = self;
-        // An error means it has stopped already.
-        let _ = core.shutdown().await;
+        if !stopped {
+            let _ = core.shutdown().await;
+        }
         drop(core);
         // The core holds the other end of the events for as long as it lives.
         let closed = async { while !matches!(events.recv().await, Err(RecvError::Closed)) {} };
@@ -402,7 +397,7 @@ impl Run {
     }
 
     fn draw(&mut self, p: &JobProgress) {
-        let every = if self.tty { DRAW_TTY } else { DRAW_LOG };
+        let every = if self.live { DRAW_LIVE } else { DRAW_LINES };
         let now = Instant::now();
         if self
             .last_draw
@@ -410,9 +405,9 @@ impl Run {
         {
             return;
         }
-        ui::draw(p, self.tty);
+        ui::draw(p, self.live);
         self.last_draw = Some(now);
-        self.line_open = self.tty;
+        self.line_open = self.live;
     }
 
     /// Moves off the status line, so a message doesn't land on it.
@@ -454,10 +449,10 @@ fn of_total(job: &JobView) -> String {
 
 /// Waits until SQLite has removed its write-ahead log, the last step of
 /// closing the database. A process that ends before that leaves the log.
-async fn log_is_gone(database: &Path, deadline: Instant) {
-    let mut log = database.as_os_str().to_owned();
-    log.push("-wal");
-    while Path::new(&log).exists() && Instant::now() < deadline {
+async fn wal_is_gone(database: &Path, deadline: Instant) {
+    let mut wal = database.as_os_str().to_owned();
+    wal.push("-wal");
+    while Path::new(&wal).exists() && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }

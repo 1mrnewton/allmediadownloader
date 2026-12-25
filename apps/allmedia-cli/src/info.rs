@@ -1,50 +1,48 @@
 //! `amd info`: what is behind a link, without downloading it.
+//!
+//! Links are printed whole, queries and all: they are what was asked for.
 
-use std::fmt::Write;
+use std::{fmt::Write, path::PathBuf};
 
-use allmedia_core::DEFAULT_FORMAT;
-use allmedia_extract::{
-    ExtractCx, ExtractError, Extraction, Selection, Selector,
-    types::{FileInfo, Format, FormatKind, MediaInfo, Playlist, PlaylistEntry, Protocol},
+use allmedia_core::{
+    Core, CoreConfig, DEFAULT_FORMAT, Failure, FileInfo, Format, FormatKind, Inspection, MediaInfo,
+    Playlist, PlaylistEntry, Protocol, Url,
 };
-use allmedia_net::{Net, NetConfig, NetError, NetResponse, StatusCode, Url, header};
 
 use crate::{Result, parse_url, ui};
+
+/// How many entries of a playlist are printed.
+const MAX_ENTRIES: usize = 20;
 
 /// Looks at the link and returns the text to print.
 pub(crate) async fn info(url: &str) -> Result<String> {
     let url = parse_url(url)?;
-    let net = Net::new(&NetConfig::default())?;
-    let cx = ExtractCx::new(net.clone());
-    match allmedia_extractors::registry().extract(&cx, &url).await {
-        Ok(Extraction::Media(m)) => Ok(media(&m)),
-        Ok(Extraction::File(f)) => Ok(site_file(&f)),
-        Ok(Extraction::Playlist(list)) => Ok(playlist(&list)),
-        Ok(Extraction::Redirect(to)) => Err(format!("redirected to {to}").into()),
-        Err(ExtractError::PlainFile(_)) => Ok(plain_file(&url, &probe(&net, &url).await?)),
-        Err(e) => Err(e.into()),
-    }
+    // Everything stays in memory, and the download folder is never used:
+    // this core only looks.
+    let core = Core::spawn(CoreConfig::new(PathBuf::new())).await?;
+    let found = core.inspect(url.as_str()).await;
+    // An error means it has stopped already.
+    let _ = core.shutdown().await;
+    Ok(match found? {
+        Inspection::Media { info, pick, .. } => {
+            media(&info, pick.as_ref().map(|p| p.ids.as_slice()))
+        }
+        Inspection::File(file) => site_file(&file),
+        Inspection::Playlist(list) => playlist(&list),
+        Inspection::Plain {
+            name,
+            size,
+            resumable,
+            url: last,
+            ..
+        } => plain_file(&url, &name, size, resumable, &last),
+        _ => return Err("this version of amd can't describe what is behind this link".into()),
+    })
 }
 
-/// The format the app downloads by default. The same choice as the core
-/// makes: only single files count, until streams and merging are supported.
-fn default_pick(m: &MediaInfo) -> Option<String> {
-    let files: Vec<Format> = m
-        .formats
-        .iter()
-        .filter(|f| f.protocol == Protocol::Http)
-        .cloned()
-        .collect();
-    match Selector::parse(DEFAULT_FORMAT)
-        .ok()?
-        .select(&files, m.duration_ms)?
-    {
-        Selection::Single(f) => Some(f.id.clone()),
-        Selection::Merge { .. } => None,
-    }
-}
-
-fn media(m: &MediaInfo) -> String {
+/// `pick` holds the ids of the formats a download takes, or why there is
+/// nothing to download.
+fn media(m: &MediaInfo, pick: std::result::Result<&[String], &Failure>) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "title:       {}", ui::one_line(&m.title));
     let _ = writeln!(out, "site:        {}", m.extractor);
@@ -54,14 +52,14 @@ fn media(m: &MediaInfo) -> String {
     if m.drm {
         out.push_str("drm:         yes (can't be downloaded)\n");
     }
-    let pick = if m.drm { None } else { default_pick(m) };
     let _ = writeln!(
         out,
         "\n  {:<20} {:<5} {:<11} {:<6} {:>10}  note",
         "id", "ext", "resolution", "proto", "size"
     );
     for f in &m.formats {
-        let mark = if pick.as_ref() == Some(&f.id) {
+        // By id: the tracks of one manifest all have its link.
+        let mark = if pick.is_ok_and(|ids| ids.contains(&f.id)) {
             "*"
         } else {
             " "
@@ -79,31 +77,28 @@ fn media(m: &MediaInfo) -> String {
         };
         let line = format!(
             "{mark} {:<20} {:<5} {res:<11} {proto:<6} {:>10}  {}",
-            f.id,
-            f.ext,
+            ui::one_line(&f.id),
+            ui::one_line(&f.ext),
             size(f, m.duration_ms),
             ui::one_line(f.note.as_deref().unwrap_or(""))
         );
         let _ = writeln!(out, "{}", line.trim_end());
     }
-    if m.drm {
-        return out;
-    }
     out.push('\n');
-    if pick.is_some() {
-        let _ = writeln!(
-            out,
-            "* = what the app downloads by default ({DEFAULT_FORMAT})"
-        );
-    } else if m.formats.iter().any(|f| f.protocol == Protocol::Http) {
-        let _ = writeln!(
-            out,
-            "No format matches the default ({DEFAULT_FORMAT}); pick one with `amd get -f <id>`."
-        );
-    } else {
-        out.push_str(
-            "This media is only offered as a stream (HLS/DASH) and can't be downloaded yet.\n",
-        );
+    match pick {
+        Ok(_) => {
+            let _ = writeln!(
+                out,
+                "* = what the app downloads by default ({DEFAULT_FORMAT})"
+            );
+        }
+        Err(why) => {
+            let _ = writeln!(out, "{}", ui::sentence(&why.message));
+            // One file can be had even when the default finds none.
+            if !m.drm && m.formats.iter().any(|f| f.protocol == Protocol::Http) {
+                out.push_str("`amd get -f <id>` downloads the format you name.\n");
+            }
+        }
     }
     out
 }
@@ -134,149 +129,59 @@ fn site_file(f: &FileInfo) -> String {
     )
 }
 
-/// One line per entry: its number, then its title, or its link when the site
-/// gives only that.
+/// One line per entry: its number, its title when the site gives one, and
+/// its link.
 fn playlist(list: &Playlist) -> String {
     let title = list.title.as_deref().unwrap_or(&list.id);
+    let count = list.entries.len();
     let mut out = format!(
-        "playlist:    {}\nsite:        {}\nentries:     {}\n\n",
+        "playlist:    {}\nsite:        {}\nentries:     {count}\n\n",
         ui::one_line(title),
         list.extractor,
-        list.entries.len()
     );
-    let width = list.entries.len().to_string().len();
-    for (n, entry) in (1..).zip(&list.entries) {
-        let what = match entry {
-            PlaylistEntry::Media(m) if !m.title.trim().is_empty() => ui::one_line(&m.title),
-            PlaylistEntry::Media(m) => m.webpage_url.to_string(),
-            PlaylistEntry::Url { url } => url.to_string(),
+    let width = count.min(MAX_ENTRIES).to_string().len();
+    for (n, entry) in (1..).zip(list.entries.iter().take(MAX_ENTRIES)) {
+        let (title, link) = match entry {
+            PlaylistEntry::Media(m) => (ui::one_line(&m.title), &m.webpage_url),
+            PlaylistEntry::Url { url } => (String::new(), url),
         };
-        let _ = writeln!(out, "  {n:>width$}  {what}");
+        let gap = if title.is_empty() { "" } else { "  " };
+        let _ = writeln!(out, "  {n:>width$}  {title}{gap}{link}");
+    }
+    if count > MAX_ENTRIES {
+        let _ = writeln!(out, "\nand {} more", count - MAX_ENTRIES);
     }
     out
 }
 
-/// What the server says about an ordinary file.
-struct Probe {
-    /// After redirects.
-    url: Url,
-    name: String,
-    total: Option<u64>,
-    /// It answers range requests, so the file can be split and resumed.
-    ranges: bool,
-    etag: Option<String>,
-    last_modified: Option<String>,
-}
-
-/// Asks for the first byte only: a `206` shows range support and the full
-/// size in one answer.
-async fn probe(net: &Net, url: &Url) -> std::result::Result<Probe, NetError> {
-    let request = || {
-        net.get(url.clone())
-            .header(header::ACCEPT_ENCODING, "identity")
-    };
-    let first_byte = request().header(header::RANGE, "bytes=0-0");
-    let response = match net.send_builder(first_byte).await {
-        // An empty file has no first byte.
-        Err(e) if e.status() == Some(StatusCode::RANGE_NOT_SATISFIABLE) => {
-            net.send_builder(request()).await?
-        }
-        answer => answer?,
-    };
-    Ok(read_probe(&response))
-}
-
-fn read_probe(response: &NetResponse) -> Probe {
-    let text = |name: header::HeaderName| {
-        let value = response.headers().get(name)?.to_str().ok()?;
-        Some(value.to_owned())
-    };
-    let ranges = response.status() == StatusCode::PARTIAL_CONTENT;
-    let total = if ranges {
-        // `bytes 0-0/12345`
-        text(header::CONTENT_RANGE).and_then(|v| v.rsplit_once('/')?.1.trim().parse().ok())
-    } else {
-        response.content_length()
-    };
-    let url = response.url().clone();
-    let name = text(header::CONTENT_DISPOSITION)
-        .and_then(|v| disposition_name(&v))
-        .or_else(|| {
-            let last = url.path_segments()?.rev().find(|s| !s.is_empty())?;
-            percent_decode(last)
-        })
-        .unwrap_or_else(|| "download".to_owned());
-    Probe {
-        name,
-        total,
-        ranges: ranges && total.is_some(),
-        etag: text(header::ETAG),
-        last_modified: text(header::LAST_MODIFIED),
-        url,
-    }
-}
-
-/// The filename in a `Content-Disposition` header. `filename*` carries names
-/// that aren't plain ASCII, so it goes first.
-fn disposition_name(value: &str) -> Option<String> {
-    let param = |name: &str| {
-        // ASCII lowercase keeps every offset.
-        let at = value.to_ascii_lowercase().find(name)? + name.len();
-        let rest = value[at..].trim_start();
-        Some(match rest.strip_prefix('"') {
-            Some(quoted) => quoted.split('"').next().unwrap_or(quoted),
-            None => rest.split(';').next().unwrap_or(rest).trim_end(),
-        })
-    };
-    param("filename*=utf-8'")
-        .and_then(|v| percent_decode(v.split_once('\'')?.1))
-        .or_else(|| param("filename=").map(str::to_owned))
-        .filter(|n| !n.is_empty())
-}
-
-/// `None` if the result isn't UTF-8.
-fn percent_decode(text: &str) -> Option<String> {
-    let mut out = Vec::with_capacity(text.len());
-    let mut rest = text.as_bytes();
-    while let [first, tail @ ..] = rest {
-        let digit = |i: usize| char::from(*tail.get(i)?).to_digit(16);
-        if *first == b'%'
-            && let (Some(high), Some(low)) = (digit(0), digit(1))
-        {
-            out.push((high * 16 + low) as u8);
-            rest = &tail[2..];
-        } else {
-            out.push(*first);
-            rest = tail;
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
-fn plain_file(url: &Url, p: &Probe) -> String {
+/// `last` is where the link led after redirects.
+///
+/// A file whose size nobody knows is fetched on one connection, from the
+/// start each time, even if the server honours ranges.
+fn plain_file(url: &Url, name: &str, size: Option<u64>, resumable: bool, last: &Url) -> String {
     let mut out = format!(
         "name:        {}\nsize:        {}\nresumable:   {}\n",
-        ui::one_line(&p.name),
-        exact_size(p.total),
-        if p.ranges {
+        ui::one_line(name),
+        exact_size(size),
+        if resumable && size.is_some() {
             "yes (multi-connection)"
         } else {
             "no (single connection)"
         }
     );
-    for (label, value) in [("etag:", &p.etag), ("modified:", &p.last_modified)] {
-        if let Some(value) = value {
-            let _ = writeln!(out, "{label:<12} {value}");
-        }
-    }
-    if p.url != *url {
-        let _ = writeln!(out, "final url:   {}", p.url);
+    // A login is sent as a header and is not in the address that answered.
+    let mut asked = url.clone();
+    let _ = asked.set_username("");
+    let _ = asked.set_password(None);
+    if *last != asked {
+        let _ = writeln!(out, "final url:   {last}");
     }
     out
 }
 
 #[cfg(test)]
 mod tests {
+    use allmedia_core::FailureKind;
     use allmedia_extract::util::{new_format, new_media};
 
     use super::*;
@@ -302,34 +207,50 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn a_better_stream_does_not_take_the_mark() {
-        let mut stream = new_format("hls-1080", url("https://x.test/a.m3u8"), "m3u8");
-        stream.height = Some(1080);
-        let mut file = new_format("mp4-480", url("https://x.test/a.mp4"), "mp4");
-        file.height = Some(480);
-        let text = media(&sample(vec![stream, file]));
-        assert_eq!(marked(&text), ["mp4-480"]);
-        assert!(text.contains("* = what the app downloads by default"));
+    fn failure(message: &str) -> Failure {
+        Failure {
+            kind: FailureKind::NeedsStreams,
+            message: message.to_owned(),
+        }
     }
 
     #[test]
-    fn nothing_to_mark_is_said() {
+    fn the_mark_goes_by_id_not_by_link() {
+        // Two tracks of one manifest, which is the link of both.
+        let track = |id: &str, height| {
+            let mut f = new_format(id, url("https://x.test/a.mpd"), "mpd");
+            f.track = Some(id.to_owned());
+            f.height = Some(height);
+            f
+        };
+        let info = sample(vec![track("v-1080", 1080), track("v-480", 480)]);
+        let text = media(&info, Ok(&["v-480".to_owned()]));
+        assert_eq!(marked(&text), ["v-480"]);
+        assert!(text.contains("v-1080"), "{text}");
+        assert!(text.contains("* = what the app downloads by default"));
+        // A video and the sound that goes with it.
+        let both = ["v-1080".to_owned(), "v-480".to_owned()];
+        assert_eq!(marked(&media(&info, Ok(&both))), both);
+    }
+
+    #[test]
+    fn nothing_to_download_is_said_below_the_list() {
         let stream = new_format("hls", url("https://x.test/a.m3u8"), "m3u8");
-        let text = media(&sample(vec![stream]));
+        let text = media(&sample(vec![stream]), Err(&failure("only a stream")));
         assert!(marked(&text).is_empty());
-        assert!(text.contains("only offered as a stream"));
-        assert!(!text.contains("* ="));
+        assert!(text.ends_with("\n\nOnly a stream.\n"), "{text}");
 
-        let mut silent = new_format("v", url("https://x.test/a.mp4"), "mp4");
-        silent.kind = FormatKind::VideoOnly;
-        let text = media(&sample(vec![silent.clone()]));
+        // Here the user can still take a file by its id.
+        let file = new_format("v", url("https://x.test/a.mp4"), "mp4");
+        let mut info = sample(vec![file]);
+        let text = media(&info, Err(&failure("no sound")));
         assert!(marked(&text).is_empty());
-        assert!(text.contains("No format matches the default"));
+        assert!(text.contains("\nNo sound.\n`amd get -f <id>`"), "{text}");
 
-        let mut protected = sample(vec![new_format("a", url("https://x.test/a.mp4"), "mp4")]);
-        protected.drm = true;
-        assert!(marked(&media(&protected)).is_empty());
+        info.drm = true;
+        let text = media(&info, Err(&failure("protected")));
+        assert!(text.contains("drm:         yes (can't be downloaded)"));
+        assert!(text.ends_with("\nProtected.\n"), "{text}");
     }
 
     #[test]
@@ -343,10 +264,10 @@ mod tests {
     }
 
     #[test]
-    fn a_playlist_prints_every_entry_on_one_line() {
+    fn a_playlist_prints_titles_and_links() {
         let mut titled = sample(vec![]);
         titled.title = "First\nof two".into();
-        let list = Playlist {
+        let mut list = Playlist {
             extractor: "test".into(),
             id: "p".into(),
             title: None,
@@ -354,33 +275,50 @@ mod tests {
             entries: vec![
                 PlaylistEntry::Media(Box::new(titled)),
                 PlaylistEntry::Url {
-                    url: url("https://x.test/2"),
+                    url: url("https://x.test/2?key=1"),
                 },
             ],
         };
+        assert_eq!(
+            playlist(&list),
+            "playlist:    p\nsite:        test\nentries:     2\n\n  \
+             1  First of two  https://x.test/watch\n  \
+             2  https://x.test/2?key=1\n"
+        );
+
+        // A long one is cut, and says so.
+        list.title = Some("Many".into());
+        list.entries = (1..=23)
+            .map(|n| PlaylistEntry::Url {
+                url: url(&format!("https://x.test/{n}")),
+            })
+            .collect();
         let text = playlist(&list);
-        let lines: Vec<&str> = text.lines().skip(4).collect();
-        assert_eq!(lines, ["  1  First of two", "  2  https://x.test/2"]);
+        assert!(text.contains("entries:     23\n"), "{text}");
+        assert!(text.contains("\n   1  https://x.test/1\n"), "{text}");
+        assert!(
+            text.ends_with("\n  20  https://x.test/20\n\nand 3 more\n"),
+            "{text}"
+        );
     }
 
     #[test]
-    fn names_from_headers() {
-        let name = |v: &str| disposition_name(v);
-        assert_eq!(name("attachment"), None);
+    fn a_plain_file_names_another_address_only_if_there_is_one() {
+        let asked = url("https://u:p@x.test/a.zip?key=1");
+        let same = url("https://x.test/a.zip?key=1");
+        let text = plain_file(&asked, "a.zip", Some(2048), true, &same);
         assert_eq!(
-            name("attachment; filename=\"a; b.zip\"").as_deref(),
-            Some("a; b.zip")
+            text,
+            "name:        a.zip\nsize:        2.0 KiB (2048 bytes)\n\
+             resumable:   yes (multi-connection)\n"
         );
+        let moved = url("https://cdn.x.test/a.zip?key=2");
+        let text = plain_file(&asked, "a.zip", None, true, &moved);
         assert_eq!(
-            name("attachment; filename=a.zip; size=3").as_deref(),
-            Some("a.zip")
+            text,
+            "name:        a.zip\nsize:        unknown\n\
+             resumable:   no (single connection)\n\
+             final url:   https://cdn.x.test/a.zip?key=2\n"
         );
-        assert_eq!(
-            name("attachment; filename=\"x.zip\"; filename*=UTF-8''na%C3%AFve.zip").as_deref(),
-            Some("naïve.zip")
-        );
-        assert_eq!(percent_decode("100%"), Some("100%".into()));
-        assert_eq!(percent_decode("a%20b%2"), Some("a b%2".into()));
-        assert_eq!(percent_decode("%ff"), None);
     }
 }
