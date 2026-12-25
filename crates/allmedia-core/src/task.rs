@@ -21,6 +21,7 @@ use tracing::{error, info, warn};
 use crate::{
     Failure, FailureKind,
     choice::Offer,
+    failure::{Data, RunFailure},
     list::{became_list, choose_again, empty},
     media::{Download, Facts, Looked, Media, Part, Plan, stream_request},
     naming::{Place, part_path, work_path},
@@ -96,7 +97,7 @@ pub(crate) enum Internal {
     Finished {
         id: JobId,
         generation: u64,
-        result: Result<Ended, Failure>,
+        result: Result<Ended, RunFailure>,
     },
     /// The task panicked, so no `Finished` will come. Sent by the watcher
     /// that [`JobTask::spawn`] starts.
@@ -309,7 +310,7 @@ impl JobTask {
             Err(e) if self.chosen && (has_others || e.kind == FailureKind::FormatGone) => {
                 return self.choice_gone(choice_gone(e));
             }
-            Err(e) => return finish(Err(e)),
+            Err(e) => return finish(Err(e.into())),
         };
         let ended = match download {
             Download::File { request, name } => self.run_file(request, name, again).await,
@@ -346,7 +347,7 @@ impl JobTask {
             Internal::Finished {
                 id,
                 generation,
-                result: Err(failure),
+                result: Err(failure.into()),
             }
         } else if self.ask {
             Internal::Offered {
@@ -423,7 +424,7 @@ impl JobTask {
         request: SourceRequest,
         name: Option<String>,
         again: Option<Plan>,
-    ) -> Result<Option<Ended>, Failure> {
+    ) -> Result<Option<Ended>, RunFailure> {
         let (stop, stopped) = watch::channel(false);
         let links = again.map(|plan| self.page_links(plan, vec![request.clone()], stopped));
         let source: Arc<dyn Source> = match &links {
@@ -461,7 +462,8 @@ impl JobTask {
                     (EngineError::LinkExpired, Some(links)) => links.take_failure(),
                     _ => None,
                 };
-                Err(why.unwrap_or_else(|| e.into()))
+                let failed = RunFailure::from(e);
+                Err(why.map_or(failed, RunFailure::from))
             }
         }
     }
@@ -474,7 +476,7 @@ impl JobTask {
         container: Container,
         name: String,
         again: Option<Plan>,
-    ) -> Result<Option<Ended>, Failure> {
+    ) -> Result<Option<Ended>, RunFailure> {
         let Some(Place { dest, replace }) = self.destination(vec![name], None).await else {
             return Ok(None);
         };
@@ -503,8 +505,10 @@ impl JobTask {
         // The actor removes the folder once it has stored the success.
         assembly.options.keep_note = true;
         let mut resume = match &self.resume {
-            Some(Saved::Parts(record)) => Some(record.clone()),
-            Some(Saved::File(_)) | None => None,
+            // Without the folder it describes nothing, and a run that ended
+            // before it noticed would hand it on.
+            Some(Saved::Parts(record)) if work.exists() => Some(record.clone()),
+            Some(_) | None => None,
         };
         let mut names_left = MOST_NAMES;
         let error = loop {
@@ -549,19 +553,25 @@ impl JobTask {
                 warn!(id = %self.id, "needs ffmpeg: {cause}");
                 Some(kit.cannot(merging))
             }
-            AssembleError::Finish { cause, .. }
-                if matches!(**cause, MediaError::InputUnreadable { .. }) =>
-            {
-                // What was downloaded is no use to anybody, and with it every
-                // new try would end the same way.
-                if let Err(e) = allmedia_assemble::discard(&work).await {
-                    warn!(id = %self.id, "couldn't delete the unusable parts: {e}");
-                }
-                None
-            }
             _ => None,
         };
-        Err(why.unwrap_or_else(|| error.into()))
+        let mut failed = RunFailure::from(error);
+        if let Some(why) = why {
+            failed.failure = why;
+        }
+        if failed.data == Data::Kept && !work.exists() {
+            failed.data = Data::Gone;
+        }
+        // One part that is lost costs the others too: the numbers are those
+        // of all together, and nobody could tell what they still mean.
+        if failed.data != Data::Kept {
+            if let Err(e) = allmedia_assemble::discard(&work).await {
+                warn!(id = %self.id, "couldn't delete the unusable parts: {e}");
+            }
+            // The file that keeps the name has none of the data.
+            failed.data = Data::Useless;
+        }
+        Err(failed)
     }
 
     /// Part `index` of the download, with its bytes from `links`.

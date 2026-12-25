@@ -1,8 +1,13 @@
 //! What a stopped download leaves in the database to go on from.
 
+use std::{io::ErrorKind, path::Path};
+
 use allmedia_assemble::ResumeRecord;
 use allmedia_engine::ResumeState;
+use allmedia_store::JobId;
 use serde::{Deserialize, Serialize};
+
+use crate::naming::{part_path, work_path};
 
 /// How far a download is. The store keeps it as text in its `resume`
 /// column.
@@ -43,6 +48,29 @@ impl Saved {
         match self {
             Self::File(state) => state.downloaded(),
             Self::Parts(record) => record.downloaded(),
+        }
+    }
+
+    /// Whether the data this describes is not there any more: the partial
+    /// file at `dest` was deleted or is another one, or the work folder of
+    /// the job is gone.
+    ///
+    /// `false` if the folder of the download is not there. It may be on a
+    /// disk that is, with everything in it, only not connected.
+    pub(crate) fn is_gone(&self, dest: &Path, id: JobId) -> bool {
+        if !dest.parent().is_some_and(Path::is_dir) {
+            return false;
+        }
+        match self {
+            // The engine gives the file its full length at once.
+            Self::File(state) => match std::fs::metadata(part_path(dest)) {
+                Ok(part) => !part.is_file() || part.len() != state.total,
+                Err(e) => e.kind() == ErrorKind::NotFound,
+            },
+            Self::Parts(_) => match std::fs::metadata(work_path(dest, id)) {
+                Ok(work) => !work.is_dir(),
+                Err(e) => e.kind() == ErrorKind::NotFound,
+            },
         }
     }
 

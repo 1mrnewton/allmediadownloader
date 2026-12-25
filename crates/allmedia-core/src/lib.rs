@@ -288,6 +288,14 @@ pub struct JobView {
     pub dest: Option<PathBuf>,
     pub state: JobState,
     pub total: Option<u64>,
+    /// Bytes that are on disk.
+    ///
+    /// For a job that is paused or has failed it is what the next try goes
+    /// on from: more than 0 means that there is progress to speak of, and 0
+    /// that a try begins at the start. A failure that costs what was
+    /// downloaded sets it to 0, whatever it was: the server has another file
+    /// by now ([`FailureKind::FileChanged`]), or the partial file was
+    /// deleted, alone or with its folder.
     pub downloaded: u64,
     /// Unix milliseconds.
     pub created_at: i64,

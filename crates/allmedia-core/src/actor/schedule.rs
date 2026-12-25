@@ -10,7 +10,7 @@ use std::{
 use allmedia_engine::{SpeedMeter, sanitize_filename};
 use allmedia_extract::Selector;
 use allmedia_net::Url;
-use allmedia_store::{JobId, JobState, ProgressUpdate};
+use allmedia_store::{JobId, JobRecord, JobState, ProgressUpdate};
 use tracing::{info, warn};
 
 use super::{
@@ -22,12 +22,64 @@ use super::{
 use crate::{
     Failure, FailureKind,
     choice::Offer,
-    failure::CRASHED,
+    failure::{CRASHED, Data, RunFailure},
     media::{Facts, Plan, link_request},
     naming::{Place, is_empty_file, next_dest, part_path, reserve_again, reserve_dest},
     saved::Saved,
     task::{Ended, Internal, JobTask, Lists},
 };
+
+/// What a run that did not complete has left on disk.
+struct Left {
+    /// What was saved about the download describes nothing any more.
+    is_lost: bool,
+    /// The partial file, if there is one, is the job's.
+    is_ours: bool,
+}
+
+impl Default for Left {
+    fn default() -> Self {
+        Self {
+            is_lost: false,
+            is_ours: true,
+        }
+    }
+}
+
+impl Left {
+    /// `phase` is how far the run got, and `resume` what is to be saved
+    /// about the job `rec`.
+    fn after(phase: &Phase, rec: &JobRecord, resume: Option<&str>, data: Data) -> Self {
+        if data == Data::Gone {
+            return Self {
+                is_lost: true,
+                is_ours: false,
+            };
+        }
+        let saved = resume.and_then(|json| Saved::read(json).ok());
+        // One that has no bytes has no use for its file.
+        let saved = saved.filter(|saved| saved.downloaded() > 0);
+        let is_gone = rec
+            .dest
+            .as_deref()
+            .zip(saved)
+            .is_some_and(|(dest, saved)| saved.is_gone(dest, rec.id));
+        let is_ours = match phase {
+            Phase::Probing => !is_gone,
+            // Reserved a moment ago.
+            Phase::Starting => true,
+            // A server that knows no ranges any more had the file written
+            // anew. It is not what was saved, and still the job's.
+            Phase::Downloading(control) => {
+                !is_gone || control.has_parts() || control.saved().is_none()
+            }
+        };
+        Self {
+            is_lost: is_gone || data == Data::Useless,
+            is_ours,
+        }
+    }
+}
 
 impl Actor {
     /// Starts queued jobs, oldest first, while there are free slots.
@@ -177,7 +229,7 @@ impl Actor {
             } => {
                 if self.run_mut(id, generation).is_some() {
                     self.ask_again(id);
-                    self.finished(id, Err(failure)).await;
+                    self.finished(id, Err(failure.into())).await;
                 }
             }
             Internal::NeedDest {
@@ -236,7 +288,7 @@ impl Actor {
                     control.pause();
                 }
                 let crashed = Failure::new(FailureKind::Internal, CRASHED);
-                self.finished(id, Err(crashed)).await;
+                self.finished(id, Err(crashed.into())).await;
             }
         }
     }
@@ -432,7 +484,7 @@ impl Actor {
         self.announce(id);
     }
 
-    pub(super) async fn finished(&mut self, id: JobId, result: Result<Ended, Failure>) {
+    pub(super) async fn finished(&mut self, id: JobId, result: Result<Ended, RunFailure>) {
         if let Ok(Ended::Completed { path, .. }) = &result
             && let Some(entry) = self.jobs.get(&id)
             && let Some(dest) = entry.rec.dest.clone()
@@ -457,7 +509,9 @@ impl Actor {
             return;
         };
 
+        let data = result.as_ref().err().map_or(Data::Kept, |e| e.data);
         if let Some(delete_files) = entry.removing {
+            entry.meta.released |= data == Data::Gone;
             // The file may have been finished before the pause that the
             // removal sent could stop it.
             let completed = matches!(result, Ok(Ended::Completed { .. }));
@@ -470,7 +524,7 @@ impl Actor {
             }
             .or(entry.rec.total);
             // `None` leaves the saved progress as it is.
-            let (update, end) = match result {
+            let (mut update, end) = match result {
                 Ok(Ended::Completed { bytes, .. }) => {
                     // Kept for as long as there is a work folder: see
                     // `drop_work`.
@@ -496,7 +550,7 @@ impl Actor {
                     };
                     (Some(resume_update(total, saved.as_ref())), Ok(next))
                 }
-                Err(e) => {
+                Err(RunFailure { failure: e, .. }) => {
                     info!(%id, kind = ?e.kind, "download failed: {e}");
                     let update = match &run.phase {
                         // The engine has no state when it could not even
@@ -516,14 +570,24 @@ impl Actor {
                     (update, Err(e))
                 }
             };
+            let mut left = Left::default();
+            if end != Ok(JobState::Completed) {
+                let resume = update.as_ref().map_or(&entry.rec.resume, |u| &u.resume);
+                left = Left::after(&run.phase, &entry.rec, resume.as_deref(), data);
+                if left.is_lost {
+                    // Nobody may be told that there is something to go on
+                    // from when there is not.
+                    update = Some(resume_update(total, None));
+                }
+            }
             if let Some(update) = update {
                 entry.rec.total = update.total;
                 entry.rec.downloaded = update.downloaded;
                 entry.rec.resume = update.resume;
                 self.save(id, Part::Progress).await;
             }
-            if end.as_ref().ok() != Some(&JobState::Completed) {
-                self.release(id).await;
+            if end != Ok(JobState::Completed) {
+                self.release(id, left.is_ours).await;
             }
             match end {
                 Ok(state) => self.set_state(id, state).await,
@@ -538,15 +602,16 @@ impl Actor {
     /// Gives the name of a job that has stopped back, if there is nothing in
     /// its partial file: the next run reserves a name again. The file that
     /// kept it goes, so nothing is left lying about for a job that may never
-    /// run again.
-    async fn release(&mut self, id: JobId) {
+    /// run again. One that is not the job's (`is_ours`) stays.
+    async fn release(&mut self, id: JobId, is_ours: bool) {
         let Some(entry) = self.jobs.get_mut(&id) else {
             return;
         };
         let Some(part) = entry.rec.dest.as_deref().map(part_path) else {
             return;
         };
-        if entry.meta.released || (entry.rec.downloaded > 0 && !is_empty_file(&part)) {
+        let is_in_use = entry.rec.downloaded > 0 && !is_empty_file(&part);
+        if entry.meta.released || (is_ours && is_in_use) {
             return;
         }
         // The mark first. If the app were cut off before it was saved, and
@@ -560,6 +625,8 @@ impl Actor {
             }
             return;
         }
-        remove_file_quietly(&part);
+        if is_ours {
+            remove_file_quietly(&part);
+        }
     }
 }

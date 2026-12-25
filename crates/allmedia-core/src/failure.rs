@@ -54,7 +54,8 @@ pub enum FailureKind {
     /// The file could not be written: no space, no permission, no folder.
     Disk,
     /// The server now has another file behind the link than the one the
-    /// download started with.
+    /// download started with. What there was of the old one is gone; trying
+    /// again downloads the new one from its start.
     FileChanged,
     /// The download link stopped working and no fresh one could be had.
     LinkExpired,
@@ -84,6 +85,77 @@ impl Failure {
         Self {
             kind,
             message: shorten_links(&message.into()),
+        }
+    }
+}
+
+/// What a run that failed tells the actor.
+#[derive(Debug)]
+pub(crate) struct RunFailure {
+    /// For the user.
+    pub(crate) failure: Failure,
+    pub(crate) data: Data,
+}
+
+/// What a failure means for the bytes that were downloaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Data {
+    /// They are there, and the next run goes on from them.
+    Kept,
+    /// They are there and no use to anybody.
+    Useless,
+    /// The partial file went away while it was written. If there is one now,
+    /// it is another download's.
+    Gone,
+}
+
+impl From<Failure> for RunFailure {
+    fn from(failure: Failure) -> Self {
+        Self {
+            failure,
+            data: Data::Kept,
+        }
+    }
+}
+
+impl From<EngineError> for RunFailure {
+    fn from(e: EngineError) -> Self {
+        Self {
+            data: Data::after(&e),
+            failure: e.into(),
+        }
+    }
+}
+
+impl From<AssembleError> for RunFailure {
+    fn from(e: AssembleError) -> Self {
+        let data = match &e {
+            AssembleError::Part { cause, .. } => match &**cause {
+                PartError::File(e) => Data::after(e),
+                _ => Data::Kept,
+            },
+            // Every new try would end the same way.
+            AssembleError::Finish { cause, .. }
+                if matches!(**cause, MediaError::InputUnreadable { .. }) =>
+            {
+                Data::Useless
+            }
+            _ => Data::Kept,
+        };
+        Self {
+            data,
+            failure: e.into(),
+        }
+    }
+}
+
+impl Data {
+    fn after(e: &EngineError) -> Self {
+        match e {
+            // They are the beginning of a file that no longer exists.
+            EngineError::FileChanged(_) => Self::Useless,
+            e if e.is_partial_file_gone() => Self::Gone,
+            _ => Self::Kept,
         }
     }
 }
