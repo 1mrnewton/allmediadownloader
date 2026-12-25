@@ -37,7 +37,8 @@ allmedia-extract.workspace = true
 # A server to download from while the app quits.
 allmedia-testkit.workspace = true
 # Windows that are never on screen, with a keyboard and a mouse for the tests
-# of the views. Only tests are built with it.
+# of the views. Cargo builds the examples with it too, and it brings git2 and
+# with that some C to compile. The app itself is built without.
 gpui = { version = "0.2.2", features = ["test-support"] }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 
