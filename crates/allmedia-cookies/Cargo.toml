@@ -1,0 +1,23 @@
+[package]
+name = "allmedia-cookies"
+description = "A small jar for cookies the user hands over: cookies.txt files and a browser extension's JSON in, the Cookie header for a link out (RFC 6265)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["cookies", "cookie-jar", "netscape", "rfc6265", "http"]
+categories = ["web-programming", "parser-implementations"]
+
+[dependencies]
+# The extension's cookies and the saved jar are JSON.
+serde.workspace = true
+serde_json.workspace = true
+# Links to pick cookies for, and one way to write a host name: lower case,
+# punycode, IP addresses in their usual form.
+url.workspace = true
+
+[lints]
+workspace = true
