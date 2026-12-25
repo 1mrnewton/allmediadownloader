@@ -95,12 +95,15 @@ impl MediaOp {
     }
 
     /// The operation without its files: its kind, the streams that go in and
-    /// the container that comes out.
+    /// the container that comes out, and the two things that change what a
+    /// backend has to be able to do: an audio conversion, and a cover image.
     ///
     /// The inputs are the streams of every file the operation reads, in the
     /// order the operation names them; subtitle files count as one subtitle
     /// stream each. [`MediaOp::ExtractAudio`] lists every stream of its
     /// input, the video included, because the backend has to read past it.
+    /// The cover of a [`MediaOp::Tag`] is not a stream: the spec says only
+    /// that there is one.
     pub fn spec(&self) -> OpSpec {
         let out = self.out().container;
         match self {
@@ -123,7 +126,10 @@ impl MediaOp {
                 convert: *convert,
                 ..OpSpec::new(OpKind::ExtractAudio, input.streams.clone(), out)
             },
-            Self::Tag { input, .. } => OpSpec::new(OpKind::Tag, input.streams.clone(), out),
+            Self::Tag { input, cover, .. } => OpSpec {
+                cover: cover.is_some(),
+                ..OpSpec::new(OpKind::Tag, input.streams.clone(), out)
+            },
         }
     }
 
@@ -215,6 +221,10 @@ pub struct OpSpec {
     /// What the audio is converted to. Only [`OpKind::ExtractAudio`] sets
     /// it; `None` means the audio is copied as it is.
     pub convert: Option<AudioTarget>,
+    /// Whether a cover image is written into the file. Only [`OpKind::Tag`]
+    /// sets it. Writing text tags and embedding a picture are different
+    /// work, so a backend can say yes to one and no to the other.
+    pub cover: bool,
 }
 
 impl OpSpec {
@@ -224,12 +234,19 @@ impl OpSpec {
             inputs,
             out,
             convert: None,
+            cover: false,
         }
     }
 
     /// Says the audio is converted, not copied.
     pub fn converting_to(mut self, target: AudioTarget) -> Self {
         self.convert = Some(target);
+        self
+    }
+
+    /// Says a cover image is written into the file.
+    pub fn with_cover(mut self) -> Self {
+        self.cover = true;
         self
     }
 }
@@ -414,6 +431,7 @@ mod tests {
                 vec![aac().in_container(Container::M4a)],
                 Container::M4a
             )
+            .with_cover()
         );
     }
 
