@@ -17,7 +17,8 @@ pub struct NetConfig {
     /// Longest gap allowed between two reads of a response body. There is no
     /// total timeout, because large downloads legitimately take hours.
     pub read_timeout: Duration,
-    /// `http://`, `https://` or `socks5://` proxy for all traffic.
+    /// `http://` or `https://` proxy for all traffic. Any other scheme is
+    /// refused by [`Net::new`](crate::Net::new); SOCKS is not supported yet.
     pub proxy: Option<Url>,
     pub max_redirects: usize,
     /// Open connections allowed per host across all jobs.

@@ -480,6 +480,25 @@ async fn http1_only_does_not_offer_http2() {
     }
 }
 
+#[test]
+fn unsupported_proxy_schemes_are_refused_up_front() {
+    let with_proxy = |proxy: &str| {
+        Net::new(&NetConfig {
+            proxy: Some(Url::parse(proxy).unwrap()),
+            ..NetConfig::default()
+        })
+    };
+    for scheme in ["socks4", "socks4a", "socks5", "socks5h", "ftp"] {
+        let err = with_proxy(&format!("{scheme}://user:hunter2@127.0.0.1:1080")).unwrap_err();
+        assert!(matches!(err, NetError::Config(_)), "got {err:?}");
+        let text = err.to_string();
+        assert!(text.contains(&format!("{scheme}://")), "{text}");
+        assert!(!text.contains("hunter2"), "{text}");
+    }
+    with_proxy("http://127.0.0.1:8080").unwrap();
+    with_proxy("https://127.0.0.1:8080").unwrap();
+}
+
 #[tokio::test]
 async fn stops_after_max_redirects() {
     let (url, stats) = serve(vec![Reply {

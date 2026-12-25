@@ -37,6 +37,13 @@ impl Net {
             builder = builder.http1_only();
         }
         if let Some(proxy) = &config.proxy {
+            // reqwest accepts others here, then fails every request.
+            if !matches!(proxy.scheme(), "http" | "https") {
+                return Err(NetError::Config(format!(
+                    "{}:// proxies are not supported, only http:// and https://",
+                    proxy.scheme()
+                )));
+            }
             let proxy = reqwest::Proxy::all(proxy.as_str())
                 .map_err(|e| NetError::Config(format!("proxy {proxy}: {e}")))?;
             builder = builder.proxy(proxy);
