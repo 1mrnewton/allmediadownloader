@@ -1,0 +1,237 @@
+//! Assemblies that run from the start to the end.
+
+mod support;
+
+use std::{fs, sync::Arc, sync::atomic::Ordering, time::Duration};
+
+use allmedia_assemble::{
+    AssembleError, Assembly, Finish, Outcome, Part, Phase, StreamFetch, discard,
+};
+use allmedia_media::Container;
+use allmedia_stream::{BoxFuture, FetchOptions, Fetched, StreamError};
+use support::*;
+
+const MP4: Container = Container::Mp4;
+
+#[tokio::test]
+async fn two_files_are_merged() {
+    let world = World::new("two-files", 700_000, Duration::from_millis(2)).await;
+    let assembly = world.merge(vec![world.video(), world.sound()]);
+    let handle = world.assembler.start(assembly, None);
+    let control = handle.control();
+
+    // As one download: one size, and one row of ranges that covers it.
+    let now = until(&control, |now| now.ranges.is_some() && now.downloaded > 0).await;
+    assert_eq!((now.total, now.estimated), (Some(1_000_000), false));
+    let ranges = now.ranges.expect("both are files");
+    let mut next = 0;
+    for range in &ranges {
+        assert_eq!(range.start, next);
+        next = range.end + 1;
+    }
+    assert_eq!(next, 1_000_000);
+
+    let made = result(handle.wait().await.expect("finished"));
+    let wanted = Tape::of("merge", MP4, &[&world.server.body, &world.sound]);
+    assert!(made == wanted, "the bytes are the ones served, in order");
+    assert_eq!(
+        world.tape.done(),
+        ["merge H.264 (MP4) + AAC (M4A) into MP4"]
+    );
+    let now = control.progress();
+    assert_eq!((now.phase, now.finished), (Phase::Finishing, Some(1.0)));
+    assert_eq!((now.downloaded, now.connections), (1_000_000, 0));
+    assert_eq!(world.results(), ["clip.mp4"]);
+    world.clean_up();
+}
+
+#[tokio::test]
+async fn a_stream_and_a_file_are_merged() {
+    let world = World::new("stream-and-file", 10, Duration::from_millis(1)).await;
+    let assembly = world.merge(vec![world.stream(h264()), world.sound()]);
+    let handle = world.assembler.start(assembly, None);
+    let control = handle.control();
+
+    let now = until(&control, |now| now.total.is_some()).await;
+    assert!(now.ranges.is_none(), "a stream has none");
+
+    let made = result(handle.wait().await.expect("finished"));
+    let wanted = Tape::of("merge", MP4, &[&world.joined(MP4), &world.sound]);
+    assert!(made == wanted, "the bytes are the ones served, in order");
+    let all: usize = world.pieces.iter().map(|piece| piece.len()).sum();
+    let now = control.progress();
+    assert_eq!(now.total, Some((all + world.sound.len()) as u64));
+    assert!(!now.estimated);
+    assert_eq!(world.results(), ["clip.mp4"]);
+    world.clean_up();
+}
+
+#[tokio::test]
+async fn a_single_stream_is_joined_straight_into_the_result() {
+    let world = World::new("one-stream", 10, Duration::ZERO).await;
+    let finish = Finish::Remux { container: MP4 };
+    let parts = vec![world.stream(h264())];
+    let assembly = world.tune(Assembly::new(parts, finish, world.dest(), world.work()));
+    let handle = world.assembler.start(assembly, None);
+    let made = result(handle.wait().await.expect("finished"));
+    assert!(made == world.joined(MP4));
+    assert_eq!(world.tape.done(), ["join segments of H.264 (MP4) into MP4"]);
+    world.clean_up();
+}
+
+#[tokio::test]
+async fn an_operation_nobody_can_do_is_refused_before_any_request() {
+    let world = World::new("refused", 1000, Duration::ZERO).await;
+    let mut assembly = world.merge(vec![world.video(), world.stream(aac())]);
+    assert!(world.assembler.check(&assembly).is_ok());
+    assembly.finish = Finish::Merge {
+        container: Container::Ogg,
+    };
+    let refused = world.assembler.check(&assembly).expect_err("refused");
+    assert_eq!(refused.refusals[0].reason, "Can't write Ogg");
+
+    // Starting it all the same does nothing either.
+    let ended = world.assembler.start(assembly, None).wait().await;
+    assert!(matches!(ended, Err(AssembleError::Unsupported(_))));
+    assert_eq!(world.requests(), Vec::<String>::new());
+    world.clean_up();
+}
+
+#[tokio::test]
+async fn a_file_at_the_destination_is_not_overwritten() {
+    let world = World::new("taken", 400_000, Duration::from_millis(5)).await;
+    let assembly = || world.merge(vec![world.video(), world.sound()]);
+    fs::write(world.dest(), "mine").expect("write");
+
+    // Seen at once: nothing is downloaded.
+    let ended = world.assembler.start(assembly(), None).wait().await;
+    assert!(matches!(
+        ended,
+        Err(AssembleError::DestinationExists { .. })
+    ));
+    assert_eq!(world.requests(), Vec::<String>::new());
+    assert!(!world.work().exists());
+
+    // It appears while the parts are on their way.
+    fs::remove_file(world.dest()).expect("removed");
+    let handle = world.assembler.start(assembly(), None);
+    let control = handle.control();
+    until(&control, |now| now.downloaded > 0).await;
+    fs::write(world.dest(), "mine").expect("write");
+    let ended = handle.wait().await;
+    assert!(matches!(
+        ended,
+        Err(AssembleError::DestinationExists { .. })
+    ));
+    assert_eq!(fs::read(world.dest()).expect("read"), b"mine");
+    assert_eq!(world.results(), ["clip.mp4"], "and nothing beside it");
+
+    // Under another name it is finished from the parts that are there.
+    world.forget();
+    let mut renamed = assembly();
+    renamed.dest = world.dest().with_file_name("clip (1).mp4");
+    let handle = world
+        .assembler
+        .start(renamed, Some(control.resume_record()));
+    let made = result(handle.wait().await.expect("finished"));
+    assert_eq!(world.requests(), Vec::<String>::new());
+    assert_eq!(fs::read(world.dest()).expect("read"), b"mine");
+
+    // And with the caller's word it is replaced.
+    let mut replacing = assembly();
+    replacing.options.overwrite = true;
+    let handle = world.assembler.start(replacing, None);
+    assert!(result(handle.wait().await.expect("finished")) == made);
+    assert!(fs::read(world.dest()).expect("read") == made);
+    world.clean_up();
+}
+
+#[tokio::test]
+async fn an_expired_stream_carries_on_with_a_fresh_link() {
+    let world = World::new("fresh-link", 10, Duration::ZERO).await;
+    // The server knows no such path and answers 403.
+    let mut old = world.request();
+    old.url = world.server.url_for("/old/index.m3u8");
+    let fresh = world.request();
+
+    let stale = Arc::new(world.assembler.hls(old.clone()));
+    let merge = |stream| world.merge(vec![Part::stream(stream, vec![h264()]), world.sound()]);
+    let ended = world.assembler.start(merge(stale), None).wait().await;
+    let error = ended.expect_err("expired");
+    assert!(error.is_expired(), "{error}");
+
+    let again = world.assembler.hls(old).refresh_with(move || {
+        let fresh = fresh.clone();
+        Box::pin(async move { Ok(fresh) })
+    });
+    let handle = world.assembler.start(merge(Arc::new(again)), None);
+    let made = result(handle.wait().await.expect("finished"));
+    assert!(made == Tape::of("merge", MP4, &[&world.joined(MP4), &world.sound]));
+    world.clean_up();
+}
+
+/// A stream whose folder is held by somebody else for the first few times.
+#[derive(Debug)]
+struct Held {
+    stream: Arc<dyn StreamFetch>,
+    times: std::sync::atomic::AtomicUsize,
+}
+
+impl StreamFetch for Held {
+    fn fetch<'a>(
+        &'a self,
+        folder: &'a std::path::Path,
+        options: FetchOptions,
+    ) -> BoxFuture<'a, Result<Fetched, StreamError>> {
+        if self.times.load(Ordering::SeqCst) == 0 {
+            return self.stream.fetch(folder, options);
+        }
+        self.times.fetch_sub(1, Ordering::SeqCst);
+        let folder = folder.to_owned();
+        Box::pin(async move { Err(StreamError::Busy { folder }) })
+    }
+}
+
+#[tokio::test]
+async fn a_folder_that_is_about_to_be_free_is_waited_for() {
+    let world = World::new("held", 10, Duration::ZERO).await;
+    let held = Held {
+        stream: Arc::new(world.assembler.hls(world.request())),
+        times: 3.into(),
+    };
+    let assembly = world.merge(vec![Part::stream(Arc::new(held), vec![h264()])]);
+    let handle = world.assembler.start(assembly, None);
+    assert!(result(handle.wait().await.expect("finished")) == world.joined(MP4));
+    world.clean_up();
+}
+
+#[tokio::test]
+async fn a_file_and_a_stream_share_the_speed_limit() {
+    const LIMIT: u64 = 400_000;
+    let world = World::new("limit", 8_000_000, Duration::ZERO).await;
+    world.engine.global_limit().set_rate(LIMIT);
+    let assembly = world.merge(vec![world.video(), world.stream(aac())]);
+    let started = std::time::Instant::now();
+    let handle = world.assembler.start(assembly, None);
+    // Until the stream has come some way, however long the disk took to get
+    // it going. Had it to wait for the file, that would be complete by then.
+    until_record(&handle.control(), |record| stream_pieces(record, 1) >= 5).await;
+    handle.pause();
+    let Ok(Outcome::Paused(record)) = handle.wait().await else {
+        panic!("it was paused");
+    };
+    let seconds = started.elapsed().as_secs_f64();
+
+    let stream = saved(&record, 1)["stream"]["bytes"].as_u64();
+    let stream = stream.expect("the stream's progress");
+    let file = file_bytes(&record, 0);
+    assert!(file > LIMIT / 4, "the file got {file}");
+    assert!(file < 8_000_000, "the file did not go first");
+    assert!(stream > LIMIT / 4, "the stream got {stream}");
+    // A burst, and what the connections held when they were stopped.
+    let most = LIMIT as f64 * seconds * 1.5 + 300_000.0;
+    let all = file + stream;
+    assert!((all as f64) < most, "{all} bytes in {seconds} s");
+    discard(&world.work()).await.expect("removed");
+    world.clean_up();
+}
