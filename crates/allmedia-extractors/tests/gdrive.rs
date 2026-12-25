@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use allmedia_extract::{
-    ExtractCx, ExtractError, Extraction, PatchSet, Url,
+    DEFAULT_PAGE_LIMIT, ExtractCx, ExtractError, Extraction, PatchSet, Url,
     types::{FileInfo, Playlist, PlaylistEntry},
 };
 use allmedia_net::{Net, NetConfig};
@@ -34,11 +34,17 @@ fn confirm_page() -> String {
 
 /// Extracts `link` with everything Google Drive serves under `base`.
 async fn extract_from(base: &str, link: &str) -> Result<Extraction, ExtractError> {
+    extract_reading(DEFAULT_PAGE_LIMIT, base, link).await
+}
+
+/// The same, with only the first `limit` bytes of a page read.
+async fn extract_reading(limit: usize, base: &str, link: &str) -> Result<Extraction, ExtractError> {
     let mut patches = PatchSet::new();
     patches.set("gdrive", "download_url", format!("{base}/download").into());
     patches.set("gdrive", "folder_url", format!("{base}/folder").into());
     let cx = ExtractCx::new(Net::new(&NetConfig::default()).expect("net"))
-        .with_patches(Arc::new(patches));
+        .with_patches(Arc::new(patches))
+        .with_page_limit(limit);
     let url = Url::parse(link).expect("url");
     let registry = allmedia_extractors::registry();
     assert_eq!(registry.find(&url).map(|e| e.id()), Some("gdrive"));
@@ -256,6 +262,25 @@ async fn a_folder_with_too_many_files_is_cut_and_says_so() {
     let found = list(page(1000), FOLDER_LINK).await.expect("list");
     assert_eq!(found.entries.len(), 1000);
     assert_eq!(found.title.as_deref(), Some("Many"));
+}
+
+/// Of a page longer than an extractor reads, the rest is missing.
+#[tokio::test]
+async fn a_folder_page_that_is_too_long_is_cut_and_says_so() {
+    let files = (0..20).map(|n| {
+        let link = format!("https://drive.google.com/file/d/1SampleSampleSampleSample{n:09}/view");
+        (format!("{n}.txt"), link)
+    });
+    let page = folder_page("Long", files);
+    let half = page.len() / 2;
+    let base = serve_pages(vec![Page::new(TOP, HTML, page)]).await;
+    let got = extract_reading(half, &base, FOLDER_LINK).await;
+    let Ok(Extraction::Playlist(list)) = got else {
+        panic!("expected a list: {got:?}");
+    };
+    let count = list.entries.len();
+    assert!((1..20).contains(&count), "{count}");
+    assert_eq!(list.title, Some(format!("Long (first {count} files)")));
 }
 
 #[tokio::test]

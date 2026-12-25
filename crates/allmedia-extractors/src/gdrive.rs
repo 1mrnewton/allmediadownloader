@@ -18,6 +18,8 @@ const FOLDER_URL: &str = "https://drive.google.com/embeddedfolderview";
 /// The class of the element around that list, which an empty folder has too.
 const FOLDER_LIST: &str = "flip-entries";
 const FOLDER_ENTRY: &str = "flip-entry";
+/// What a folder's page ends with, if all of it arrived.
+const FOLDER_END: &str = "</html>";
 const FORM_ID: &str = "download-form";
 const QUOTA_TITLE: &str = "Quota exceeded";
 const QUOTA_TEXT: &str = "Too many users have viewed or downloaded this file";
@@ -350,13 +352,21 @@ fn from_folder_page(page: &str, patches: &PatchSet) -> Result<Contents<Shared>, 
     {
         return Err(ExtractError::parse(ID, "no list on the folder's page"));
     }
+    // There are no further pages: this one holds everything. But of a very
+    // long one only the start is read.
     let mut found = Contents {
         name: html::title(page),
+        cut: !page.contains(patches.str(ID, "folder_end", FOLDER_END)),
         ..Contents::default()
     };
     let class = patches.str(ID, "folder_entry", FOLDER_ENTRY);
-    for entry in page.split(&format!("class=\"{class}\"")).skip(1) {
-        // There are no further pages: this one holds everything.
+    let class = format!("class=\"{class}\"");
+    let mut entries: Vec<&str> = page.split(&class).skip(1).collect();
+    if found.cut {
+        // The last one may have lost its link, or a part of it.
+        entries.pop();
+    }
+    for entry in entries {
         if found.files.len() + found.folders.len() + found.others == MAX_FILES {
             found.cut = true;
             break;
@@ -576,6 +586,24 @@ mod tests {
         let empty = from_folder_page(EMPTY, &none).expect("empty folder");
         assert_eq!(empty.name.as_deref(), Some("Nothing yet"));
         assert_eq!(empty.files.len() + empty.folders.len() + empty.others, 0);
+    }
+
+    /// Wherever the page breaks off, its list is known not to be all, and no
+    /// entry is made up from half a link.
+    #[test]
+    fn a_folder_page_that_breaks_off() {
+        let none = PatchSet::new();
+        let whole = from_folder_page(FOLDER, &none).expect("folder").files;
+        let start = FOLDER.find("<div class=\"flip-entry\"").expect("entry");
+        let end = FOLDER.find("</html>").expect("end");
+        let mut most = 0;
+        for at in start..end {
+            let found = from_folder_page(&FOLDER[..at], &none).expect("folder");
+            assert!(found.cut, "{at}");
+            assert!(whole.starts_with(&found.files), "{at}: {:?}", found.files);
+            most = most.max(found.files.len());
+        }
+        assert_eq!(most, 1);
     }
 
     #[test]

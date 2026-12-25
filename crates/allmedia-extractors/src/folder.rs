@@ -195,6 +195,8 @@ impl Found {
         if self.files.is_empty() {
             return Err(match self.reason {
                 Some(why) => why,
+                // There may be files in what was not looked at.
+                None if self.full => ExtractError::NotSupported("folders this large"),
                 None if self.others > 0 => ExtractError::NotSupported(S::OTHERS),
                 None if self.too_deep + self.too_many > 0 => {
                     ExtractError::NotSupported("folders with this many folders in them")
@@ -490,6 +492,11 @@ mod tests {
 
         let got = err(empty().and("a", |c| c.others = 1)).await;
         assert_eq!(got.to_string(), "notebooks aren't supported yet");
+
+        // Not all of it was read: there may be more than notebooks.
+        let cut = |c: &mut Contents<String>| c.cut = true;
+        let got = err(empty().and("a", |c| c.others = 1).and("a", cut)).await;
+        assert_eq!(got.to_string(), "folders this large aren't supported yet");
 
         let got = err(Fake::default().with("top", 0, &["gone"])).await;
         assert!(matches!(got, ExtractError::NotFound), "{got:?}");
