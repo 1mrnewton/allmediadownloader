@@ -96,7 +96,7 @@ impl Extractor for Reddit {
             match classify(url) {
                 Some(Link::Post { community, id }) => post(cx, community.as_deref(), &id).await,
                 Some(Link::Video(id)) => video(cx, &id, url).await,
-                Some(Link::Share) => Err(ExtractError::NotSupported("Reddit share links")),
+                Some(Link::Share) => share(cx, url).await,
                 None => Err(ExtractError::Unsupported(url.clone())),
             }
         })
@@ -176,6 +176,39 @@ async fn video(cx: &ExtractCx, id: &str, link: &Url) -> Result<Extraction, Extra
         link.clone(),
         formats,
     ))))
+}
+
+/// Follows a share link to its post.
+async fn share(cx: &ExtractCx, url: &Url) -> Result<Extraction, ExtractError> {
+    let landed = match cx.get(url, &[]).await {
+        Ok(response) => response.url().clone(),
+        // The redirect works even where the post's page behind it is
+        // refused, and where it leads is all we need.
+        Err(e) => match (refused_at(&e), refusal(e)) {
+            (_, e @ ExtractError::RateLimited) => return Err(e),
+            (Some(landed), _) => landed,
+            (None, e) => return Err(e),
+        },
+    };
+    match classify(&landed) {
+        Some(Link::Post { community, id }) => post(cx, community.as_deref(), &id).await,
+        Some(_) => Err(ExtractError::Refused(
+            "it doesn't open this share link without signing in; \
+             use the post's full link instead"
+                .into(),
+        )),
+        // An unknown code leads to the community's front page.
+        None => Err(ExtractError::NotFound),
+    }
+}
+
+/// The address, after redirects, that answered with an error status. The
+/// error carries it, but only its message can be read from here.
+fn refused_at(e: &ExtractError) -> Option<Url> {
+    e.http_status()?;
+    let message = e.to_string();
+    let (_, url) = message.rsplit_once(" for ")?;
+    Url::parse(url).ok()
 }
 
 fn address(url: &str) -> Result<Url, ExtractError> {
