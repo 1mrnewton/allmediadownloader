@@ -175,47 +175,36 @@ async fn downloads_and_reports_events() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn pause_and_resume_continue_the_same_file() {
-    let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(5),
-        ..ServerConfig::new(2048 * KIB)
-    })
-    .await;
+    let server = serve(ServerConfig::new(2048 * KIB)).await;
+    hold_back(&server);
     let dir = temp_dir("pause");
-    let core = Core::spawn(config(&dir)).await.unwrap();
+    let mut cfg = config(&dir);
+    cfg.connections = 1;
+    let core = Core::spawn(cfg).await.unwrap();
 
     let id = core
         .add(AddRequest::new(server.url().as_str()))
         .await
         .unwrap();
-    wait_for(&core, id, "some progress", |j| {
-        j.state == JobState::Downloading
-    })
-    .await;
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    wait_for(&core, id, "saved progress", |j| j.downloaded > 0).await;
     core.pause(id).await.unwrap();
     let paused = wait_for(&core, id, "pause", is(JobState::Paused)).await;
     assert!(paused.downloaded > 0, "paused with saved progress");
     assert!(paused.downloaded < 2048 * KIB as u64);
 
-    server.state.chunk_delay_ms.store(0, Ordering::Relaxed);
-    let first_run = server.state.range_log.lock().unwrap().len();
+    let_through(&server);
+    let before = server.state.range_log.lock().unwrap().len();
     core.resume(id).await.unwrap();
     let done = wait_for(&core, id, "completion", is(JobState::Completed)).await;
     assert_eq!(std::fs::read(done.dest.unwrap()).unwrap(), *server.body);
-    // A resume asks for the rest of each piece; starting over would ask for
-    // the file from byte 0 again. The check is on the ranges asked for, not
-    // on bytes served: looking at the link again before a resume opens a
-    // plain request whose body is dropped, and how much of it the server had
-    // already written by then differs from run to run.
-    let resumed: Vec<String> = server.state.range_log.lock().unwrap()[first_run..]
-        .iter()
-        .filter(|r| *r != "bytes=0-0")
-        .cloned()
-        .collect();
-    assert!(!resumed.is_empty());
-    assert!(
-        resumed.iter().all(|r| !r.starts_with("bytes=0-")),
-        "resume fetched only the rest ({resumed:?})"
+    // With one connection a resume is one request, from the first missing
+    // byte to the end; starting over would ask from byte 0. The check is on
+    // the ranges asked for, not on bytes served: looking at the link again
+    // before a resume opens a plain request whose body is dropped, and how
+    // much of it the server had already written differs from run to run.
+    assert_eq!(
+        ranges_since(&server, before),
+        [format!("bytes={}-{}", paused.downloaded, 2048 * KIB - 1)]
     );
     core.shutdown().await.unwrap();
 }
