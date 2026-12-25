@@ -2,9 +2,10 @@
 
 use std::fmt;
 use std::ops::Range;
+use std::path::PathBuf;
 
-use super::error::Error;
-use super::path::check_part;
+use super::error::{Error, PathProblem};
+use super::path::{PathTree, check_part, safe_part};
 use crate::InfoHash;
 use crate::bencode::{self, Dict, Value};
 
@@ -29,6 +30,7 @@ pub struct Info {
     files: Vec<File>,
     total_length: u64,
     private: bool,
+    single_file: bool,
 }
 
 /// One file of a torrent.
@@ -91,13 +93,27 @@ impl Info {
             return Err(Error::PiecesLength(pieces.len()));
         }
 
-        let length = file_length(dict)?;
-        let files = vec![File {
-            path: vec![name.clone()],
-            length,
-            offset: 0,
-        }];
-        let total_length = length;
+        let (mut files, single_file) = match (dict.get("length"), dict.get("files")) {
+            (Some(_), Some(_)) => return Err(Error::LengthAndFiles),
+            (None, None) => return Err(Error::Missing("length")),
+            (Some(_), None) => {
+                let file = File {
+                    path: vec![name.clone()],
+                    length: file_length(dict)?,
+                    offset: 0,
+                };
+                (vec![file], true)
+            }
+            (None, Some(list)) => (files(list)?, false),
+        };
+        // The data of the torrent is its files laid end to end.
+        let mut total_length: u64 = 0;
+        for file in &mut files {
+            file.offset = total_length;
+            total_length = total_length
+                .checked_add(file.length)
+                .ok_or(Error::LengthOverflow)?;
+        }
 
         let expected = total_length.div_ceil(piece_length);
         let found = (pieces.len() / HASH_LEN) as u64;
@@ -120,6 +136,7 @@ impl Info {
             files,
             total_length,
             private,
+            single_file,
         })
     }
 
@@ -176,6 +193,29 @@ impl Info {
         &self.files
     }
 
+    /// True if the torrent is one file saved under the torrent's name; false
+    /// if it is a folder of that name with the files in it.
+    pub fn is_single_file(&self) -> bool {
+        self.single_file
+    }
+
+    /// Where file `index` belongs on disk: a relative path to join onto the
+    /// download folder. `None` if there is no such file.
+    ///
+    /// For a single-file torrent it is the torrent's name; otherwise the name
+    /// as a folder, then the file's own path. Every part is a plain name on
+    /// every system (see the [module](super) on paths), so the result never
+    /// is absolute, never holds `..` and cannot leave the folder it is joined
+    /// onto. No two files of a torrent have the same safe path.
+    pub fn safe_path(&self, index: usize) -> Option<PathBuf> {
+        let file = self.files.get(index)?;
+        let mut path = PathBuf::from(safe_part(&self.name));
+        if !self.single_file {
+            path.extend(file.path.iter().map(|part| safe_part(part)));
+        }
+        Some(path)
+    }
+
     /// Bytes in all files together.
     pub fn total_length(&self) -> u64 {
         self.total_length
@@ -198,6 +238,7 @@ impl fmt::Debug for Info {
             .field("piece_count", &self.piece_count())
             .field("total_length", &self.total_length)
             .field("private", &self.private)
+            .field("single_file", &self.single_file)
             .field("files", &self.files)
             .finish_non_exhaustive()
     }
@@ -215,6 +256,54 @@ fn integer(dict: &Dict<'_>, key: &'static str) -> Result<i64, Error> {
 fn file_length(dict: &Dict<'_>) -> Result<u64, Error> {
     let length = integer(dict, "length")?;
     u64::try_from(length).map_err(|_| Error::NegativeLength(length))
+}
+
+/// The files of a multi-file torrent, without their offsets.
+fn files(list: &Value<'_>) -> Result<Vec<File>, Error> {
+    let entries = list.as_list().ok_or(Error::WrongType("files"))?;
+    if entries.is_empty() {
+        return Err(Error::NoFiles);
+    }
+    let mut tree = PathTree::new();
+    let mut files = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let dict = entry.as_dict().ok_or(Error::WrongType("file"))?;
+        let length = file_length(dict)?;
+        let path = file_path(dict, index)?;
+        // Compared as they will be on disk: two names that differ only in
+        // characters a disk cannot hold would be one file.
+        let on_disk: Vec<String> = path.iter().map(|part| safe_part(part)).collect();
+        if !tree.add_file(&on_disk) {
+            return Err(Error::PathConflict(index));
+        }
+        files.push(File {
+            path,
+            length,
+            offset: 0,
+        });
+    }
+    Ok(files)
+}
+
+/// The path of file number `file`, each part checked.
+fn file_path(dict: &Dict<'_>, file: usize) -> Result<Vec<String>, Error> {
+    let parts = dict
+        .get("path")
+        .ok_or(Error::Missing("path"))?
+        .as_list()
+        .ok_or(Error::WrongType("path"))?;
+    let unsafe_path = |problem| Error::UnsafePath { file, problem };
+    let Some(last) = parts.len().checked_sub(1) else {
+        return Err(unsafe_path(PathProblem::Empty));
+    };
+    let mut path = Vec::new();
+    for (index, part) in parts.iter().enumerate() {
+        let bytes = part.as_bytes().ok_or(Error::WrongType("path"))?;
+        let part = String::from_utf8_lossy(bytes).into_owned();
+        check_part(&part, index == 0, index == last).map_err(unsafe_path)?;
+        path.push(part);
+    }
+    Ok(path)
 }
 
 /// The text under `key`.
@@ -236,7 +325,6 @@ fn offset_in(whole: &[u8], part: &[u8]) -> Option<Range<usize>> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::error::PathProblem;
     use super::*;
     use crate::bencode::Item;
 
@@ -286,6 +374,312 @@ mod tests {
         assert_eq!(file.path(), ["file.bin"]);
         assert_eq!(file.length(), 10);
         assert_eq!(file.offset(), 0);
+        assert!(info.is_single_file());
+        assert_eq!(info.safe_path(0), Some(PathBuf::from("file.bin")));
+        assert_eq!(info.safe_path(1), None);
+    }
+
+    /// One entry of `files`.
+    fn file(length: i64, path: &[&str]) -> Item {
+        Item::dict([
+            ("length", Item::from(length)),
+            (
+                "path",
+                Item::list(path.iter().map(|part| Item::from(*part))),
+            ),
+        ])
+    }
+
+    /// The entries of a valid multi-file info dictionary holding `files`,
+    /// with the number of piece hashes their lengths need.
+    fn multi(files: Vec<Item>) -> Vec<(&'static str, Item)> {
+        let total: u128 = files
+            .iter()
+            .filter_map(|file| match file {
+                Item::Dict(entries) => match entries.get(&b"length"[..]) {
+                    Some(Item::Int(length)) => u128::try_from(*length).ok(),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .sum();
+        // Tests whose lengths need more hashes than this set their own.
+        let count = u8::try_from(total.div_ceil(4)).unwrap_or(0);
+        vec![
+            ("name", Item::from("folder")),
+            ("piece length", Item::from(4)),
+            ("pieces", Item::from(hashes(count))),
+            ("files", Item::list(files)),
+        ]
+    }
+
+    /// A multi-file torrent with one file at `path`.
+    fn with_path(path: &[&str]) -> Result<Info, Error> {
+        parse(multi(vec![file(3, &["ok.txt"]), file(5, path)]))
+    }
+
+    #[test]
+    fn a_multi_file_torrent() {
+        let entries = multi(vec![
+            file(3, &["a.txt"]),
+            file(0, &["empty"]),
+            file(6, &["sub", "deeper", "b.bin"]),
+        ]);
+        let info = parse(entries).unwrap();
+        assert!(!info.is_single_file());
+        assert_eq!(info.name(), "folder");
+        assert_eq!(info.total_length(), 9);
+        assert_eq!(info.piece_count(), 3);
+        assert_eq!(info.piece_size(2), Some(1));
+        let files = info.files();
+        assert_eq!(files.len(), 3);
+        assert_eq!(files[0].path(), ["a.txt"]);
+        assert_eq!((files[0].offset(), files[0].length()), (0, 3));
+        assert_eq!((files[1].offset(), files[1].length()), (3, 0));
+        assert_eq!(files[2].path(), ["sub", "deeper", "b.bin"]);
+        assert_eq!((files[2].offset(), files[2].length()), (3, 6));
+    }
+
+    #[test]
+    fn safe_paths_sit_inside_a_folder_named_after_the_torrent() {
+        let info = parse(multi(vec![
+            file(3, &["a.txt"]),
+            file(6, &["sub", "deeper", "b.bin"]),
+        ]))
+        .unwrap();
+        assert_eq!(info.safe_path(0), Some(PathBuf::from("folder/a.txt")));
+        let expected: PathBuf = ["folder", "sub", "deeper", "b.bin"].iter().collect();
+        assert_eq!(info.safe_path(1), Some(expected));
+        assert_eq!(info.safe_path(2), None);
+    }
+
+    #[test]
+    fn safe_paths_are_plain_relative_paths_whatever_the_names() {
+        use std::path::Component;
+
+        let entries = multi(vec![
+            file(1, &["C:file", "nul.txt"]),
+            file(1, &["...", "trailing. "]),
+            file(1, &["a:b*c?", "<x>|\"y\""]),
+            file(1, &["~", "-rf", "$HOME"]),
+        ]);
+        let entries = with(entries, "name", Some(Item::from("CON")));
+        let info = parse(entries).unwrap();
+        let paths: Vec<PathBuf> = (0..4).map(|index| info.safe_path(index).unwrap()).collect();
+        for path in &paths {
+            assert!(path.is_relative());
+            assert!(
+                path.components()
+                    .all(|part| matches!(part, Component::Normal(_))),
+                "{path:?}"
+            );
+        }
+        assert_eq!(
+            paths[0],
+            ["_CON", "C_file", "_nul.txt"].iter().collect::<PathBuf>()
+        );
+        assert_eq!(
+            paths[1],
+            ["_CON", "___", "trailing__"].iter().collect::<PathBuf>()
+        );
+        assert_eq!(
+            paths[2],
+            ["_CON", "a_b_c_", "_x___y_"].iter().collect::<PathBuf>()
+        );
+        assert_eq!(
+            paths[3],
+            ["_CON", "~", "-rf", "$HOME"].iter().collect::<PathBuf>()
+        );
+        // What the torrent said is still there to show.
+        assert_eq!(info.files()[0].path(), ["C:file", "nul.txt"]);
+        assert_eq!(info.name(), "CON");
+    }
+
+    #[test]
+    fn a_path_with_dot_dot_is_rejected() {
+        for path in [&[".."][..], &["..", "x"], &["a", "..", "x"], &["a", ".."]] {
+            assert_eq!(
+                with_path(path),
+                Err(Error::UnsafePath {
+                    file: 1,
+                    problem: PathProblem::ParentDir
+                })
+            );
+        }
+        assert_eq!(
+            with_path(&["a", ".", "x"]),
+            Err(Error::UnsafePath {
+                file: 1,
+                problem: PathProblem::CurrentDir
+            })
+        );
+    }
+
+    #[test]
+    fn an_absolute_path_is_rejected() {
+        for path in [
+            &["", "etc", "passwd"][..],
+            &["/etc/passwd"],
+            &["/", "etc"],
+            &["a", "/etc/passwd"],
+            &["C:", "Windows"],
+            &["C:\\Windows\\system32"],
+            &["\\\\server\\share"],
+        ] {
+            assert_eq!(
+                with_path(path),
+                Err(Error::UnsafePath {
+                    file: 1,
+                    problem: PathProblem::Absolute
+                }),
+                "{path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_path_with_an_empty_part_is_rejected() {
+        for path in [&[][..], &[""], &["a", ""], &["a", "", "b"]] {
+            assert_eq!(
+                with_path(path),
+                Err(Error::UnsafePath {
+                    file: 1,
+                    problem: PathProblem::Empty
+                }),
+                "{path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_path_with_a_separator_inside_a_part_is_rejected() {
+        for path in [
+            &["a/b"][..],
+            &["a\\b"],
+            &["../../etc/passwd"],
+            &["..\\..\\x"],
+            &["dir", "x/../../y"],
+        ] {
+            assert_eq!(
+                with_path(path),
+                Err(Error::UnsafePath {
+                    file: 1,
+                    problem: PathProblem::Separator
+                }),
+                "{path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_path_with_a_nul_byte_is_rejected() {
+        assert_eq!(
+            with_path(&["a\0.txt"]),
+            Err(Error::UnsafePath {
+                file: 1,
+                problem: PathProblem::Nul
+            })
+        );
+    }
+
+    #[test]
+    fn a_torrent_must_have_a_file() {
+        assert_eq!(parse(multi(vec![])), Err(Error::NoFiles));
+    }
+
+    #[test]
+    fn a_torrent_cannot_be_both_one_file_and_many() {
+        let entries = with(single(), "files", Some(Item::list([file(10, &["a"])])));
+        assert_eq!(parse(entries), Err(Error::LengthAndFiles));
+    }
+
+    #[test]
+    fn files_must_be_well_formed() {
+        let files = |value| parse(with(multi(vec![file(1, &["a"])]), "files", Some(value)));
+        assert_eq!(files(Item::from("a")), Err(Error::WrongType("files")));
+        assert_eq!(
+            files(Item::list([Item::from("a")])),
+            Err(Error::WrongType("file"))
+        );
+        let no_length = Item::dict([("path", Item::list([Item::from("a")]))]);
+        assert_eq!(
+            files(Item::list([no_length])),
+            Err(Error::Missing("length"))
+        );
+        let no_path = Item::dict([("length", Item::from(1))]);
+        assert_eq!(files(Item::list([no_path])), Err(Error::Missing("path")));
+        let path_is_text = Item::dict([("length", Item::from(1)), ("path", Item::from("a"))]);
+        assert_eq!(
+            files(Item::list([path_is_text])),
+            Err(Error::WrongType("path"))
+        );
+        let part_is_number = Item::dict([
+            ("length", Item::from(1)),
+            ("path", Item::list([Item::from(1)])),
+        ]);
+        assert_eq!(
+            files(Item::list([part_is_number])),
+            Err(Error::WrongType("path"))
+        );
+    }
+
+    #[test]
+    fn a_negative_file_length_is_rejected() {
+        let entries = multi(vec![file(4, &["a"]), file(-4, &["b"])]);
+        assert_eq!(parse(entries), Err(Error::NegativeLength(-4)));
+    }
+
+    #[test]
+    fn lengths_that_overflow_are_rejected() {
+        // Two of these still fit in 64 bits without a sign; three do not.
+        let huge = |name| file(i64::MAX, &[name]);
+        let entries = multi(vec![huge("a"), huge("b"), huge("c")]);
+        assert_eq!(parse(entries), Err(Error::LengthOverflow));
+        let entries = with(
+            multi(vec![huge("a"), huge("b")]),
+            "piece length",
+            Some(Item::from(i64::MAX)),
+        );
+        let entries = with(entries, "pieces", Some(Item::from(hashes(2))));
+        let info = parse(entries).unwrap();
+        assert_eq!(info.total_length(), u64::MAX - 1);
+        assert_eq!(info.files()[1].offset(), i64::MAX as u64);
+    }
+
+    #[test]
+    fn the_piece_count_must_match_the_sum_of_the_files() {
+        let entries = multi(vec![file(3, &["a"]), file(6, &["b"])]);
+        let entries = with(entries, "pieces", Some(Item::from(hashes(2))));
+        assert_eq!(
+            parse(entries),
+            Err(Error::PieceCount {
+                expected: 3,
+                found: 2
+            })
+        );
+    }
+
+    #[test]
+    fn two_files_on_one_path_are_rejected() {
+        let entries = multi(vec![
+            file(1, &["d", "a"]),
+            file(1, &["b"]),
+            file(1, &["d", "a"]),
+        ]);
+        assert_eq!(parse(entries), Err(Error::PathConflict(2)));
+        // The same once made safe for the disk.
+        let entries = multi(vec![file(1, &["a:b"]), file(1, &["a_b"])]);
+        assert_eq!(parse(entries), Err(Error::PathConflict(1)));
+        // Letter case makes two names; the disk may disagree, the torrent does not.
+        assert!(parse(multi(vec![file(1, &["README"]), file(1, &["readme"])])).is_ok());
+    }
+
+    #[test]
+    fn a_file_cannot_also_be_a_folder() {
+        let entries = multi(vec![file(1, &["a"]), file(1, &["a", "b"])]);
+        assert_eq!(parse(entries), Err(Error::PathConflict(1)));
+        let entries = multi(vec![file(1, &["a", "b"]), file(1, &["a"])]);
+        assert_eq!(parse(entries), Err(Error::PathConflict(1)));
     }
 
     #[test]
