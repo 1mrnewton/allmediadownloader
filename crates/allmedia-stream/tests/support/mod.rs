@@ -6,7 +6,12 @@
 //! and counts how many it is answering at the same moment.
 
 // Each test file uses a part of this module.
-#![allow(dead_code, clippy::unwrap_used)]
+#![allow(
+    dead_code,
+    unreachable_pub,
+    missing_debug_implementations,
+    clippy::unwrap_used
+)]
 
 use std::{
     path::Path,
