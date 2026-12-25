@@ -5,5 +5,7 @@
 
 mod id;
 pub mod krpc;
+mod rules;
 
 pub use id::{Contact, NodeId};
+pub use rules::AddressRules;
