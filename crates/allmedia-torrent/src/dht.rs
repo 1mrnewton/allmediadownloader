@@ -6,9 +6,12 @@
 mod id;
 pub mod krpc;
 mod lookup;
+mod random;
 mod routing;
 mod rules;
+mod tokens;
 
 pub use id::{Contact, NodeId};
 pub use lookup::{MAX_PEERS, MAX_QUERIES};
+pub use random::{RandomBytes, SystemBytes};
 pub use rules::AddressRules;
