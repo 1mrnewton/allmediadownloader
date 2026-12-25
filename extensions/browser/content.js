@@ -55,27 +55,42 @@ globalThis.AllMedia.watch = (window, runtime, dom) => {
   const listened = new WeakSet();
   let observed = new WeakSet();
 
+  /** Closed roots that Chrome has opened for us, by their element. A root stays for as long as the element does. */
+  const opened = new WeakMap();
+  /** Besides the elements that a page makes up, these can have a shadow root. */
+  const HOSTS = new Set(
+    ["article", "aside", "blockquote", "body", "div", "footer", "h1", "h2", "h3", "h4", "h5", "h6"].concat(
+      ["header", "main", "nav", "p", "section", "span"],
+    ),
+  );
+
   /** The shadow root of an element, a closed one too where the browser lets us. */
-  function rootOf(element) {
+  function rootOf(element, thorough) {
     if (element === button.host) return null;
+    // Firefox has it on the element.
     if (element.openOrClosedShadowRoot !== undefined) return element.openOrClosedShadowRoot;
-    // Asking Chrome costs more, so only for elements that the page has made up.
-    if (dom && element.localName.includes("-")) {
-      try {
-        return dom.openOrClosedShadowRoot(element);
-      } catch {
-        // Not an element of HTML.
-      }
+    const root = element.shadowRoot ?? opened.get(element);
+    if (root || !dom) return root ?? null;
+    // Asking Chrome costs more, so while the page runs only for elements that it has made up.
+    if (!element.localName.includes("-") && !(thorough && HOSTS.has(element.localName))) return null;
+    try {
+      const closed = dom.openOrClosedShadowRoot(element);
+      if (closed) opened.set(element, closed);
+      return closed;
+    } catch {
+      // Not an element of HTML.
+      return null;
     }
-    return element.shadowRoot ?? null;
   }
 
   /**
    * All players of the page. Out of a shadow root comes no change and none of
    * the players' events, so each root that is found is watched like the
-   * document.
+   * document. A `thorough` search asks every element that can have a root; it
+   * is made once for a click, before anything is sent, and what it finds is
+   * known from then on.
    */
-  function findPlayers() {
+  function findPlayers({ thorough = false } = {}) {
     const found = [];
     inside = [];
     const search = (root) => {
@@ -84,7 +99,7 @@ globalThis.AllMedia.watch = (window, runtime, dom) => {
           found.push(element);
           if (root !== document) inside.push(element);
         }
-        const shadow = rootOf(element);
+        const shadow = rootOf(element, thorough);
         if (!shadow) continue;
         if (!listened.has(shadow)) {
           listened.add(shadow);
@@ -343,7 +358,7 @@ globalThis.AllMedia.watch = (window, runtime, dom) => {
   function onMessage(message, from, reply) {
     if (from.id !== runtime.id || document.prerendering) return;
     if (message.type === "players") {
-      const players = findPlayers();
+      const players = findPlayers({ thorough: true });
       const locked = players.filter(isLocked).map((player) => sourceOf(player) ?? { stream: true });
       reply({ alone: alone(players), locked });
     }

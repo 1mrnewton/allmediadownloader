@@ -243,6 +243,56 @@ describe("a player inside a shadow root", () => {
     expect(tab.browser.badges.get(1)).toBe("");
   });
 
+  for (const name of ["div", "section", "span", "main"]) {
+    test(`that is a closed one of a <${name}> is seen before anything is sent, by the popup and by the menu`, async () => {
+      for (const way of ["popup", "menu"]) {
+        const tab = await open();
+        // One closed root in another, both of ordinary elements.
+        const { root } = hidden(tab.page, { name });
+        root.replaceChildren();
+        hidden(tab.page, { name, parent: root }).player.mediaKeys = {};
+        tab.page.changed();
+        await tab.later(600);
+        await tab.browser.request(1, "https://cdn.test/1/master.m3u8", HLS);
+        const [{ id }] = await tab.browser.rows(1);
+        if (way === "popup") expect(await tab.browser.popup(1, { type: "download", id })).toEqual({ state: "protected" });
+        else await tab.browser.choose(1, { mediaType: "video", srcUrl: "blob:https://site.test/1" });
+        expect(tab.browser.sent).toEqual([]);
+        // From now on it is known like any other.
+        await tab.later(NOTICE);
+        await nothingGoes(tab);
+      }
+    });
+  }
+
+  test("that a click has found is listened to from then on", async () => {
+    const tab = await open();
+    const { root, player } = hidden(tab.page, { name: "div" });
+    await tab.browser.request(1, "https://cdn.test/1/master.m3u8", HLS);
+    const [{ id }] = await tab.browser.rows(1);
+    expect(await tab.browser.popup(1, { type: "download", id })).toEqual({ state: "sent" });
+    tab.browser.sent.length = 0;
+    root.fire("encrypted", { target: player });
+    await tab.browser.settle();
+    await tab.later(600);
+    await nothingGoes(tab);
+  });
+
+  test("costs Chrome no question for an ordinary element until there is a click, and none for others", async () => {
+    const { browser, page, later } = await open();
+    const asked = [];
+    const { openOrClosedShadowRoot } = page.dom;
+    page.dom.openOrClosedShadowRoot = (element) => (asked.push(element.localName), openOrClosedShadowRoot(element));
+    for (const name of ["div", "a", "table", "my-player"]) page.document.documentElement.append(page.document.createElement(name));
+    page.changed();
+    await later(600);
+    expect(asked).toEqual(["my-player"]);
+    await browser.request(1, "https://cdn.test/1/master.m3u8", HLS);
+    asked.length = 0;
+    await browser.popup(1, { type: "download", id: (await browser.rows(1))[0].id });
+    expect(asked).toEqual(["div", "my-player"]);
+  });
+
   test("is seen by the menu where catching is off", async () => {
     const { browser, page } = await open();
     await browser.popup(1, { type: "set", name: "catchVideos", on: false });
