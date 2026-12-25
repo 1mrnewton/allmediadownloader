@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use allmedia_extract::{ExtractCx, ExtractError, Extraction, PatchSet, Url, types::MediaInfo};
 use allmedia_net::{Net, NetConfig};
-use allmedia_testkit::{Page, ServerConfig, serve, serve_pages};
+use allmedia_testkit::{Page, ServerConfig, serve, serve_pages, serve_pages_logged};
 
 const EMBED: &str = include_str!("fixtures/reddit-embed-video.html");
 const GONE: &str = include_str!("fixtures/reddit-embed-gone.html");
@@ -167,30 +167,50 @@ async fn rate_limit_on_a_video_link_is_reported() {
 }
 
 #[tokio::test]
-async fn listings_are_recognised() {
+async fn listings_are_recognised_without_a_request() {
+    // Every request of this client would arrive here, whatever its host.
+    let proxy = serve_pages_logged(Vec::new()).await;
+    let config = NetConfig {
+        proxy: Some(Url::parse(&proxy.base).expect("url")),
+        ..NetConfig::default()
+    };
+    let cx = ExtractCx::new(Net::new(&config).expect("net"));
     for link in [
+        "https://www.reddit.com/",
         "https://www.reddit.com/r/aww/",
+        "https://old.reddit.com/r/aww/top/?t=all",
         "https://www.reddit.com/user/sample_user/submitted/",
     ] {
-        let got = from_pages(link, Vec::new()).await;
-        assert!(
-            matches!(got, Err(ExtractError::NotSupported("Reddit listings"))),
-            "{link}: {got:?}"
-        );
+        let url = Url::parse(link).expect("url");
+        let got = allmedia_extractors::registry().extract(&cx, &url).await;
+        let Err(error @ ExtractError::NotSupported(_)) = got else {
+            panic!("{link}: {got:?}");
+        };
+        assert_eq!(error.to_string(), "Reddit listings aren't supported yet");
     }
+    assert!(proxy.request_log.lock().expect("log").is_empty());
 }
 
 /// The JSON form says why it refuses; the embed page only that it does.
 #[tokio::test]
-async fn refusal_with_a_reason() {
-    let body = r#"{"reason":"private","message":"Forbidden","error":403}"#;
-    let pages = vec![
-        Page::new(EMBED_PATH, "text/html", GONE),
-        Page::new(JSON_PATH, "application/json", body).with_status(403),
-    ];
-    let got = from_pages(LINK, pages).await;
-    assert!(
-        matches!(&got, Err(ExtractError::Refused(why)) if why.contains("private")),
-        "{got:?}"
-    );
+async fn refusals_with_a_reason() {
+    let mut seen = Vec::new();
+    for (reason, status, words) in [
+        ("private", 403, "this community is private"),
+        ("quarantined", 403, "this community is quarantined"),
+        ("banned", 404, "Reddit has banned this community"),
+    ] {
+        let body = format!(r#"{{"reason":"{reason}","message":"No","error":{status}}}"#);
+        let pages = vec![
+            Page::new(EMBED_PATH, "text/html", GONE),
+            Page::new(JSON_PATH, "application/json", body).with_status(status),
+        ];
+        let got = from_pages(LINK, pages).await;
+        let Err(ExtractError::Refused(why)) = got else {
+            panic!("{reason}: {got:?}");
+        };
+        assert!(why.starts_with(words), "{reason}: {why}");
+        assert!(!seen.contains(&why), "{reason} reads like another: {why}");
+        seen.push(why);
+    }
 }
