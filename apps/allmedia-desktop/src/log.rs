@@ -124,8 +124,12 @@ mod tests {
         // The reason, as the log may hold it: without the link's query.
         let reason = reason.replace("?token=t0psecret", "");
         let text = fs::read_to_string(&file).unwrap();
-        let line = text.lines().find(|line| line.contains("download failed"));
-        assert!(line.unwrap().contains(&reason), "{reason}: {text}");
+        // Downloads of the tests beside this one may have failed as well.
+        let mut failed = text.lines().filter(|line| line.contains("download failed"));
+        assert!(
+            failed.any(|line| line.contains(&reason)),
+            "{reason}: {text}"
+        );
         assert!(!text.contains("token"), "{text}");
         assert!(!text.contains("t0psecret"), "{text}");
     }
