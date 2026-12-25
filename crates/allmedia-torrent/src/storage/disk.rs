@@ -116,9 +116,9 @@ impl DiskStorage {
             paths,
             lengths: info.files().iter().map(|file| file.length()).collect(),
             parts,
-            selection: RwLock::new(Selection::only([])),
+            selection: RwLock::new(selection),
         };
-        files.select(pieces.layout(), selection)?;
+        files.unpark(pieces.layout(), &files.selection())?;
         Ok(Self {
             info_hash: info.info_hash(),
             pieces,
@@ -248,8 +248,7 @@ impl Storage for DiskStorage {
     }
 
     fn set_selection(&self, selection: Selection) -> Result<(), Error> {
-        self.files.select(self.pieces.layout(), selection)?;
-        self.create_empty_files()
+        self.files.select(self.pieces.layout(), selection)
     }
 
     fn write_block(&self, block: Block, data: &[u8]) -> Result<(), Error> {
@@ -344,17 +343,27 @@ impl Disk {
         Ok(())
     }
 
-    /// Changes which files are wanted. Those that are now and were parked
-    /// get their bytes. If that fails, the old selection stays.
+    /// Changes which files are wanted. Those that are now and have no bytes
+    /// are made, and those that were parked get theirs. If that fails, the
+    /// old selection stays.
     fn select(&self, layout: &Layout, new: Selection) -> Result<(), Error> {
         let mut selection = self
             .selection
             .write()
             .unwrap_or_else(PoisonError::into_inner);
+        self.create_empty_files(&new)?;
+        self.unpark(layout, &new)?;
+        *selection = new;
+        Ok(())
+    }
+
+    /// Moves the bytes of the files that are `selected` out of the side file.
+    /// Nobody else may use the files meanwhile.
+    fn unpark(&self, layout: &Layout, selected: &Selection) -> Result<(), Error> {
         if let Some(parts) = &self.parts {
             let parked = parts.parked().into_iter().enumerate();
             let moving: HashSet<usize> = parked
-                .filter(|(file, parked)| *parked && new.is_selected(*file))
+                .filter(|(file, parked)| *parked && selected.is_selected(*file))
                 .map(|(file, _)| file)
                 .collect();
             if !moving.is_empty() {
@@ -363,7 +372,6 @@ impl Disk {
                 })?;
             }
         }
-        *selection = new;
         Ok(())
     }
 

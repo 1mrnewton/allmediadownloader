@@ -94,7 +94,8 @@ pub trait Storage: fmt::Debug + Send + Sync {
     ///
     /// Pieces that are there stay. When a file is selected whose first or
     /// last bytes came along with a neighbour, they need not be asked for
-    /// again. If this fails, the old selection stays.
+    /// again. If this fails, the old selection stays, though files of the new
+    /// one may have been made already.
     fn set_selection(&self, selection: Selection) -> Result<(), Error>;
 
     /// Writes one block, at the place it has in the files.

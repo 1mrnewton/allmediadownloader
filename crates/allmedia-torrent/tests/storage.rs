@@ -949,6 +949,38 @@ fn a_state_covers_the_side_file() {
 /// Runs as an ordinary user only: nothing is forbidden to the root user.
 #[cfg(unix)]
 #[test]
+fn a_selection_that_cannot_be_made_is_not_taken() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // No piece has bytes of two files, so the empty one is all there is to do.
+    let files = [("a", 32 * KIB), ("x/empty", 0), ("b", 20 * KIB)];
+    let torrent = Torrent::new("t", 16 * KIB, &files);
+    let folder = Folder::new();
+    let storage = DiskStorage::open(folder.root(), &torrent.info, Selection::only([0])).unwrap();
+    torrent.fetch_wanted(&storage);
+    let before = (storage.wanted(), folder.files());
+    assert_eq!(before.0.count(), 2);
+
+    let inner = folder.root().join("t");
+    let set_mode = |mode| fs::set_permissions(&inner, fs::Permissions::from_mode(mode)).unwrap();
+    set_mode(0o555);
+    let may_write_anyway = fs::create_dir(inner.join("probe")).is_ok();
+    let result = storage.set_selection(Selection::all());
+    set_mode(0o755);
+    if !may_write_anyway {
+        assert!(matches!(&result, Err(Error::NoPermission(_))), "{result:?}");
+        assert_eq!((storage.wanted(), folder.files()), before);
+    }
+
+    // It works once the folder can be written to.
+    storage.set_selection(Selection::all()).unwrap();
+    assert_eq!(torrent.fetch_wanted(&storage), [2, 3]);
+    assert_eq!(folder.files(), ["t/a", "t/b", "t/x/empty"]);
+}
+
+/// Runs as an ordinary user only: nothing is forbidden to the root user.
+#[cfg(unix)]
+#[test]
 fn a_folder_without_permission_is_named() {
     use std::os::unix::fs::PermissionsExt;
 
