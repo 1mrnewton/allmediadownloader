@@ -112,9 +112,101 @@ fn from_json(
 ) -> Result<Extraction, ExtractError> {
     let result = &reply["data"]["tweetResult"]["result"];
     if !result.is_object() {
-        return Err(ExtractError::parse(ID, "no post in the reply"));
+        return Err(no_post(reply));
     }
-    hand_back(read_post(result)?, pick, patches)
+    hand_back(read_post(visible(result)?)?, pick, patches)
+}
+
+/// The post inside a result, or why there is none to read.
+fn visible(result: &Value) -> Result<&Value, ExtractError> {
+    match result["__typename"].as_str() {
+        // The post, wrapped with a note on what a reader may do to it.
+        Some("TweetWithVisibilityResults") if result["tweet"].is_object() => Ok(&result["tweet"]),
+        Some("TweetTombstone") => Err(tombstone(result)),
+        Some("TweetUnavailable") => Err(unavailable(text(&result["reason"]))),
+        Some("Tweet") | None if result["legacy"].is_object() => Ok(result),
+        _ if result["tombstone"].is_object() => Err(tombstone(result)),
+        kind => Err(ExtractError::parse(
+            ID,
+            format!("a result of kind {}", kind.unwrap_or("unknown")),
+        )),
+    }
+}
+
+/// A tombstone stands where a post cannot be shown. To a signed-out reader
+/// the site sends it without words for a post that exists but is only shown
+/// after signing in (an age-restricted one); a post that is gone has no
+/// result at all. With words, the words say why.
+fn tombstone(result: &Value) -> ExtractError {
+    let Some(words) = text(&result["tombstone"]["text"]["text"]) else {
+        return ExtractError::LoginRequired;
+    };
+    let lower = words.to_lowercase();
+    let says = |any: &[&str]| any.iter().any(|w| lower.contains(w));
+    if says(&["age-restricted", "adult content", "log in", "sign in"]) {
+        ExtractError::LoginRequired
+    } else if says(&["withheld", "country"]) {
+        ExtractError::GeoBlocked
+    } else if says(&[
+        "deleted",
+        "suspended",
+        "no longer exists",
+        "unavailable",
+        "doesn\u{2019}t exist",
+        "doesn't exist",
+        "limits who can view",
+    ]) {
+        ExtractError::NotFound
+    } else {
+        ExtractError::Refused(site_words(words))
+    }
+}
+
+/// Why the site says a post is unavailable.
+fn unavailable(reason: Option<&str>) -> ExtractError {
+    let Some(reason) = reason else {
+        return ExtractError::NotFound;
+    };
+    let lower = reason.to_ascii_lowercase();
+    if lower.starts_with("nsfw") || lower.contains("age") {
+        ExtractError::LoginRequired
+    } else if lower.contains("withheld") || lower.contains("geo") {
+        ExtractError::GeoBlocked
+    } else if ["suspended", "protected", "deleted", "deactivated"]
+        .iter()
+        .any(|gone| lower.contains(gone))
+    {
+        ExtractError::NotFound
+    } else {
+        ExtractError::Refused(format!("the post is unavailable ({reason})"))
+    }
+}
+
+/// The reply holds no post. An empty result is the site's answer for a post
+/// that was deleted or never existed; otherwise it may say what went wrong.
+fn no_post(reply: &Value) -> ExtractError {
+    let errors: Vec<&Value> = reply["errors"].as_array().into_iter().flatten().collect();
+    let messages: Vec<&str> = errors.iter().filter_map(|e| text(&e["message"])).collect();
+    let lower = messages.join(" ").to_lowercase();
+    if errors.iter().any(|e| number(&e["code"]) == Some(88)) || lower.contains("rate limit") {
+        ExtractError::RateLimited
+    } else if lower.contains("not authorized") || lower.contains("authenticat") {
+        ExtractError::LoginRequired
+    } else if let Some(first) = messages.first() {
+        ExtractError::Refused(site_words(first))
+    } else if reply["data"]["tweetResult"].is_object() {
+        ExtractError::NotFound
+    } else {
+        ExtractError::parse(ID, "no post in the reply")
+    }
+}
+
+/// The site's own words for a refusal, without the link text that follows
+/// them and without a full stop.
+fn site_words(words: &str) -> String {
+    let words = words.trim();
+    let words = words.strip_suffix("Learn more").unwrap_or(words).trim();
+    words.strip_suffix('.').unwrap_or(words).to_owned()
 }
 
 /// What the post's attachments come to.
@@ -490,6 +582,10 @@ mod tests {
     const MIXED: &str = include_str!("../tests/fixtures/x-mixed.json");
     const PICTURE: &str = include_str!("../tests/fixtures/x-picture.json");
     const PICTURES: &str = include_str!("../tests/fixtures/x-pictures.json");
+    const GONE: &str = include_str!("../tests/fixtures/x-gone.json");
+    const SIGN_IN: &str = include_str!("../tests/fixtures/x-sign-in.json");
+    const SUSPENDED: &str = include_str!("../tests/fixtures/x-suspended.json");
+    const TOMBSTONE: &str = include_str!("../tests/fixtures/x-tombstone.json");
     const VIDEO: &str = include_str!("../tests/fixtures/x-video.json");
     const VIDEOS: &str = include_str!("../tests/fixtures/x-videos.json");
 
@@ -1035,5 +1131,106 @@ mod tests {
             panic!("expected media");
         };
         assert_eq!(picked, *video);
+    }
+
+    #[test]
+    fn posts_that_cannot_be_read() {
+        // Signed out, a post kept for signed-in readers is a bare tombstone.
+        assert!(matches!(
+            parse(SIGN_IN, None),
+            Err(ExtractError::LoginRequired)
+        ));
+        // A tombstone with words says why.
+        assert!(matches!(
+            parse(TOMBSTONE, None),
+            Err(ExtractError::NotFound)
+        ));
+        assert!(matches!(
+            parse(SUSPENDED, None),
+            Err(ExtractError::NotFound)
+        ));
+        // Deleted, or never there: a reply without a result.
+        assert!(matches!(parse(GONE, None), Err(ExtractError::NotFound)));
+
+        let tombstone = |words: &str| {
+            let reply = json!({"data": {"tweetResult": {"result": {
+                "__typename": "TweetTombstone",
+                "tombstone": {"text": {"text": words}}
+            }}}});
+            from_json(&reply, None, &PatchSet::new()).expect_err("tombstone")
+        };
+        assert!(matches!(
+            tombstone(
+                "Age-restricted adult content. This content might not be appropriate for \
+                 people under 18 years old. To view this media, you\u{2019}ll need to log in to X. \
+                 Learn more"
+            ),
+            ExtractError::LoginRequired
+        ));
+        assert!(matches!(
+            tombstone("This Post was deleted by the Post author. Learn more"),
+            ExtractError::NotFound
+        ));
+        assert!(matches!(
+            tombstone("This Post has been withheld in your country. Learn more"),
+            ExtractError::GeoBlocked
+        ));
+        // Words we have no kind for are passed on as the site wrote them.
+        match tombstone("This Post violated the X Rules. Learn more") {
+            ExtractError::Refused(why) => assert_eq!(why, "This Post violated the X Rules"),
+            other => panic!("expected a refusal, got {other}"),
+        }
+
+        let unavailable = |reason: Value| {
+            let reply = json!({"data": {"tweetResult": {"result": {
+                "__typename": "TweetUnavailable", "reason": reason
+            }}}});
+            from_json(&reply, None, &PatchSet::new()).expect_err("unavailable")
+        };
+        assert!(matches!(
+            unavailable(json!("NsfwLoggedOut")),
+            ExtractError::LoginRequired
+        ));
+        assert!(matches!(
+            unavailable(json!("Protected")),
+            ExtractError::NotFound
+        ));
+        assert!(matches!(unavailable(json!(null)), ExtractError::NotFound));
+        match unavailable(json!("SomethingNew")) {
+            ExtractError::Refused(why) => assert_eq!(why, "the post is unavailable (SomethingNew)"),
+            other => panic!("expected a refusal, got {other}"),
+        }
+    }
+
+    #[test]
+    fn replies_that_are_not_a_post() {
+        let read = |reply: Value| from_json(&reply, None, &PatchSet::new()).expect_err("no post");
+        assert!(matches!(
+            read(json!({"errors": [{"message": "Rate limit exceeded", "code": 88}]})),
+            ExtractError::RateLimited
+        ));
+        assert!(matches!(
+            read(json!({"errors": [{"message": "Not authorized to view this post."}], "data": {}})),
+            ExtractError::LoginRequired
+        ));
+        match read(json!({"errors": [{"message": "Dependency: Unspecified."}], "data": {}})) {
+            ExtractError::Refused(why) => assert_eq!(why, "Dependency: Unspecified"),
+            other => panic!("expected a refusal, got {other}"),
+        }
+        // Shapes we do not know are a parse failure, never a guess.
+        for odd in [
+            json!({}),
+            json!({"data": null}),
+            json!({"data": {"tweetResult": {"result": {"__typename": "SomethingNew"}}}}),
+            json!({"data": {"tweetResult": {"result": {"__typename": "Tweet"}}}}),
+        ] {
+            let err = read(odd.clone());
+            assert!(matches!(err, ExtractError::Parse { .. }), "{odd}: {err}");
+            assert!(err.to_string().contains("may need an update"), "{err}");
+        }
+        // Errors beside a post that did arrive are ignored.
+        let mut both: Value = serde_json::from_str(VIDEO).expect("json");
+        both["errors"] = json!([{"message": "Dependency: Unspecified"}]);
+        assert!(from_json(&both, None, &PatchSet::new()).is_ok());
     }
 }
