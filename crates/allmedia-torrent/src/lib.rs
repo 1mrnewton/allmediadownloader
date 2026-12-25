@@ -5,6 +5,7 @@
 
 pub mod bencode;
 mod info_hash;
+pub mod magnet;
 pub mod metainfo;
 
 pub use info_hash::{InfoHash, ParseInfoHashError};
