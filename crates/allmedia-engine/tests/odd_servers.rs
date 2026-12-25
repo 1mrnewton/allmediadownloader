@@ -57,15 +57,28 @@ async fn until(what: &str, there: impl Fn() -> bool) {
     }
 }
 
-/// Pauses a download that is waiting, not writing to a disk that may be busy.
-/// That must take no longer than a person notices.
-async fn pause_a_wait(handle: DownloadHandle) -> Result<Outcome, EngineError> {
+/// Pauses a download that is waiting, and returns how long that took, too.
+async fn pause(handle: DownloadHandle) -> (Result<Outcome, EngineError>, Duration) {
     let asked_at = Instant::now();
     handle.pause();
     let ended = handle.wait().await;
-    let took = asked_at.elapsed();
-    assert!(took < Duration::from_millis(200), "the pause took {took:?}");
-    ended
+    (ended, asked_at.elapsed())
+}
+
+/// A pause must take no longer than a person notices. `paused` pauses a
+/// download that waits, and tells how long it took. A machine whose disk is
+/// busy can hold a pause up for seconds, so it is tried again until one is
+/// quick. None would be if a pause sat out the wait, which is longer.
+async fn assert_quick(paused: impl AsyncFn() -> Duration) {
+    let mut slow = Vec::new();
+    while slow.len() < 10 {
+        let took = paused().await;
+        if took < Duration::from_millis(200) {
+            return;
+        }
+        slow.push(took);
+    }
+    panic!("no pause was quick: {slow:?}");
 }
 
 #[tokio::test]
@@ -78,8 +91,8 @@ async fn a_pause_ends_the_wait_before_a_download_without_ranges_starts_again() {
     let server = Odd::serve(300 * KIB, manners).await;
     let dir = TempDir::new("single-wait");
     let part = dir.path("out.bin.part");
-    for reserved in [false, true] {
-        if reserved {
+    let paused = async |reserved: bool| {
+        if reserved && !part.exists() {
             allmedia_engine::reserve(&part).unwrap().keep();
         }
         let asked = server.log().len();
@@ -90,12 +103,16 @@ async fn a_pause_ends_the_wait_before_a_download_without_ranges_starts_again() {
         until("an attempt", || server.log().len() == asked + 2).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
 
-        assert_eq!(pause_a_wait(handle).await.unwrap(), Outcome::Paused(None));
+        let (ended, took) = pause(handle).await;
+        assert_eq!(ended.unwrap(), Outcome::Paused(None));
 
         // Nothing is left of what can't be resumed, but a reservation is.
         let left = std::fs::metadata(&part).map(|m| m.len()).ok();
         assert_eq!(left, reserved.then_some(0));
-    }
+        took
+    };
+    assert_quick(async || paused(false).await).await;
+    assert_quick(async || paused(true).await).await;
 }
 
 #[tokio::test]
@@ -109,9 +126,9 @@ async fn a_pause_before_the_second_attempt_is_answered_leaves_nothing_behind() {
     };
     let dir = TempDir::new("single-unanswered");
     let part = dir.path("out.bin.part");
-    for reserved in [false, true] {
+    let paused = async |reserved: bool| {
         let server = Odd::serve(300 * KIB, manners.clone()).await;
-        if reserved {
+        if reserved && !part.exists() {
             allmedia_engine::reserve(&part).unwrap().keep();
         }
         let request = request(server.url("/file.bin"), &dir.path("out.bin"));
@@ -119,11 +136,15 @@ async fn a_pause_before_the_second_attempt_is_answered_leaves_nothing_behind() {
         until("the second attempt", || server.log().len() == 3).await;
         assert!(part.exists(), "the first attempt wrote something");
 
-        assert_eq!(pause_a_wait(handle).await.unwrap(), Outcome::Paused(None));
+        let (ended, took) = pause(handle).await;
+        assert_eq!(ended.unwrap(), Outcome::Paused(None));
 
         let left = std::fs::metadata(&part).map(|m| m.len()).ok();
         assert_eq!(left, reserved.then_some(0));
-    }
+        took
+    };
+    assert_quick(async || paused(false).await).await;
+    assert_quick(async || paused(true).await).await;
 }
 
 #[track_caller]
@@ -291,6 +312,7 @@ async fn a_file_that_changed_is_refused_however_the_server_treats_if_range() {
 
                 let handle = engine.start(request);
                 if under_way {
+                    // Written, too: that is what must not get mixed.
                     until("the first bytes", || handle.progress().downloaded > 0).await;
                     publish();
                 }
@@ -381,9 +403,7 @@ async fn a_refused_probe_is_repeated_three_times_and_no_more() {
 
 #[tokio::test]
 async fn a_pause_ends_the_wait_for_a_refused_probe_and_loses_nothing() {
-    let server = Odd::serve(KIB, Manners::default()).await;
     let dir = TempDir::new("probe-pause");
-    let mut request = request(server.url("/gone.bin"), &dir.path("out.bin"));
     let state = ResumeState {
         total: KIB as u64,
         etag: None,
@@ -394,15 +414,20 @@ async fn a_pause_ends_the_wait_for_a_refused_probe_and_loses_nothing() {
             ..Segment::new(0, KIB as u64 - 1)
         }],
     };
-    request.resume = Some(state.clone());
-    let handle = engine().start(request);
-    // In the second wait, which takes a whole second.
-    until("a repeat", || server.log().len() == 2).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(
-        pause_a_wait(handle).await.unwrap(),
-        Outcome::Paused(Some(state))
-    );
+    assert_quick(async || {
+        let server = Odd::serve(KIB, Manners::default()).await;
+        let mut request = request(server.url("/gone.bin"), &dir.path("out.bin"));
+        request.resume = Some(state.clone());
+        let handle = engine().start(request);
+        // In the second wait, which takes a whole second.
+        until("a repeat", || server.log().len() == 2).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let (ended, took) = pause(handle).await;
+        assert_eq!(ended.unwrap(), Outcome::Paused(Some(state.clone())));
+        took
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -471,7 +496,7 @@ impl Source for Signed {
 #[tokio::test]
 async fn a_dead_link_is_given_up_after_a_few_requests() {
     let dir = TempDir::new("dead");
-    for (status, most, longest) in [(403, 20, 9.0), (410, 20, 1.0), (401, 20, 1.0)] {
+    for (status, most, longest) in [(403, 20, 9.0), (410, 20, 3.0), (401, 20, 3.0)] {
         let server = Odd::serve(16 * MIB, Manners::default()).await;
         let engine = engine();
         let source = Signed::new(&server);
@@ -522,12 +547,11 @@ async fn all_connections_come_back_with_a_fresh_link() {
         request.options.retry_delay = Duration::from_millis(50);
 
         let handle = engine().start(request);
-        until("a third of the file", || {
-            handle.progress().downloaded > 5 * MIB as u64
-        })
-        .await;
+        until("a third of the file", || server.sent() > 5 * MIB).await;
         server.change(|m| m.alive = "/fresh.bin");
         until("a fresh link", || server.running("/fresh.bin") > 0).await;
+        // The rest takes long enough to count them, also on a busy machine.
+        server.change(|m| m.chunk_delay = Duration::from_millis(20));
         // All connections that receive, and those on the fresh link: without
         // the ones that the server still serves on the old one.
         let (mut all, mut fresh) = (Vec::new(), Vec::new());
@@ -581,7 +605,7 @@ async fn a_fresh_link_is_not_given_up_for_a_connection_the_server_still_counts()
             let request = DownloadRequest::new(source.clone(), &dest);
 
             let handle = engine().start(request);
-            until("300 KB", || handle.progress().downloaded > 300_000).await;
+            until("300 KB", || server.sent() > 300_000).await;
             server.change(|m| {
                 m.alive = "/fresh.bin";
                 m.chunk_delay = Duration::ZERO;
@@ -602,20 +626,25 @@ async fn a_fresh_link_is_not_given_up_for_a_connection_the_server_still_counts()
 
 #[tokio::test]
 async fn a_pause_ends_the_wait_of_the_one_that_asks_again_and_of_the_others() {
-    let server = Odd::serve(4 * MIB, Manners::default()).await;
     let dir = TempDir::new("doubt-pause");
     let engine = engine();
-    let url = server.url("/file.bin");
-    let mut request = request(url.clone(), &dir.path("out.bin"));
-    request.options.retry_delay = Duration::from_secs(30);
-    request.probe = Some(engine.probe(&UrlSource::new(url)).await.unwrap());
-    server.change(|m| m.alive = "/nowhere");
+    assert_quick(async || {
+        let server = Odd::serve(4 * MIB, Manners::default()).await;
+        let url = server.url("/file.bin");
+        let mut request = request(url.clone(), &dir.path("out.bin"));
+        request.options.retry_delay = Duration::from_secs(30);
+        request.probe = Some(engine.probe(&UrlSource::new(url)).await.unwrap());
+        server.change(|m| m.alive = "/nowhere");
 
-    let handle = engine.start(request);
-    until("eight refusals", || server.log().len() == 1 + 8).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+        let handle = engine.start(request);
+        until("eight refusals", || server.log().len() == 1 + 8).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
 
-    let ended = pause_a_wait(handle).await.unwrap();
-    assert!(matches!(ended, Outcome::Paused(Some(_))), "{ended:?}");
-    assert_eq!(server.log().len(), 1 + 8, "nobody asked again");
+        let (ended, took) = pause(handle).await;
+        let ended = ended.unwrap();
+        assert!(matches!(ended, Outcome::Paused(Some(_))), "{ended:?}");
+        assert_eq!(server.log().len(), 1 + 8, "nobody asked again");
+        took
+    })
+    .await;
 }

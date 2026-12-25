@@ -117,6 +117,8 @@ struct State {
     /// The transfers that run now, by path.
     transfers: Mutex<HashMap<String, usize>>,
     replies: AtomicUsize,
+    /// Bytes of bodies.
+    sent: AtomicUsize,
     /// Connections that count for the cap.
     counted: Arc<AtomicUsize>,
 }
@@ -139,6 +141,7 @@ impl Odd {
             bodies: Mutex::default(),
             transfers: Mutex::default(),
             replies: AtomicUsize::new(0),
+            sent: AtomicUsize::new(0),
             counted: Arc::default(),
         });
         let serving = state.clone();
@@ -172,6 +175,12 @@ impl Odd {
     pub(crate) fn running(&self, path: &str) -> usize {
         let transfers = self.state.transfers.lock().unwrap();
         transfers.get(path).copied().unwrap_or_default()
+    }
+
+    /// The bytes of the file sent so far, also those the download has not
+    /// written yet: that takes a while when the disk is busy.
+    pub(crate) fn sent(&self) -> usize {
+        self.state.sent.load(Ordering::SeqCst)
     }
 
     /// The file as it is served now.
@@ -306,6 +315,7 @@ async fn handle(mut socket: TcpStream, state: &State) -> std::io::Result<()> {
     }
     for piece in body.chunks(16 * 1024) {
         socket.write_all(piece).await?;
+        state.sent.fetch_add(piece.len(), Ordering::SeqCst);
         // Looked up again each time: a test can speed the server up.
         let delay = {
             let manners = state.manners.lock().unwrap();
