@@ -1,0 +1,205 @@
+//! What a caller holds while a fetch runs: progress, cancellation, a speed
+//! limit, and the place where decryption plugs in.
+
+use std::{error::Error, fmt, future::Future, path::Path, pin::Pin, sync::Arc};
+
+use tokio::sync::watch;
+use url::Url;
+
+use crate::PieceId;
+
+/// A boxed future, so [`Throttle`] and [`Decryptor`] work as trait objects
+/// without a helper crate.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// How far a fetch is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Progress {
+    /// Pieces complete on disk, counting those an earlier fetch left.
+    pub pieces_done: usize,
+    /// Pieces the stream has: its segments, and its initialization section
+    /// if it has one.
+    pub pieces_total: usize,
+    /// Bytes of the complete pieces, plus what has arrived of the pieces on
+    /// their way. A piece that fails and is asked for again gives its bytes
+    /// back first, so this can step down.
+    pub bytes: u64,
+}
+
+/// A function that is told how far a fetch is.
+///
+/// It is called from the task that runs the fetch, one call at a time and in
+/// order: once at the start (with what an earlier fetch left), after every
+/// piece, and about ten times a second while bytes arrive. Keep it short;
+/// send to a channel from it if the work is long.
+#[derive(Clone)]
+pub struct ProgressFn(Arc<dyn Fn(Progress) + Send + Sync>);
+
+impl ProgressFn {
+    /// Wraps a function or closure.
+    pub fn new(function: impl Fn(Progress) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(function))
+    }
+
+    pub(crate) fn call(&self, progress: Progress) {
+        (self.0)(progress);
+    }
+}
+
+impl fmt::Debug for ProgressFn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ProgressFn")
+    }
+}
+
+/// Stops a fetch from outside. Cheap to clone; clones stop the same fetch.
+///
+/// A cancelled fetch ends with [`StreamError::Cancelled`] within moments,
+/// also in the middle of a piece. Every complete piece stays in the folder
+/// and in the state file, so the next fetch into that folder carries on.
+/// Dropping the future of a fetch stops it just the same.
+///
+/// [`StreamError::Cancelled`]: crate::StreamError::Cancelled
+#[derive(Debug, Clone)]
+pub struct Cancel {
+    flag: Arc<watch::Sender<bool>>,
+}
+
+impl Cancel {
+    /// A handle that has not been used yet.
+    pub fn new() -> Self {
+        Self {
+            flag: Arc::new(watch::channel(false).0),
+        }
+    }
+
+    /// Stops every fetch that holds a clone of this handle, and every fetch
+    /// started with it later.
+    pub fn cancel(&self) {
+        self.flag.send_replace(true);
+    }
+
+    /// True once [`Cancel::cancel`] was called.
+    pub fn is_cancelled(&self) -> bool {
+        *self.flag.borrow()
+    }
+
+    /// Waits until [`Cancel::cancel`] is called. Returns at once if it
+    /// already was.
+    pub async fn cancelled(&self) {
+        let mut flag = self.flag.subscribe();
+        // The sender lives in `self`, so the wait can only end with `true`.
+        let _ = flag.wait_for(|cancelled| *cancelled).await;
+    }
+}
+
+impl Default for Cancel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A speed limit the fetch reports to.
+///
+/// The fetch calls [`Throttle::consume`] for every chunk of a piece it
+/// receives, before the chunk is written, and waits for it to return. An
+/// implementation that shares one budget with other downloads sleeps in it
+/// for as long as the budget asks.
+pub trait Throttle: Send + Sync + fmt::Debug {
+    /// Accounts for `bytes` just received and returns when the download may
+    /// go on.
+    fn consume(&self, bytes: u64) -> BoxFuture<'_, ()>;
+}
+
+/// One encrypted piece, handed to a [`Decryptor`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncryptedPiece<'a> {
+    /// Which piece of the stream this is.
+    pub piece: PieceId,
+    /// Where the piece's bytes are: complete, still encrypted, under the
+    /// temporary name. The decryptor replaces the content of this file.
+    pub path: &'a Path,
+    /// Where the 16 key bytes are served, resolved against the playlist.
+    pub key_uri: &'a Url,
+    /// The initialization vector: the key tag's own, or for a segment whose
+    /// key tag has none, the segment's media sequence number.
+    pub iv: [u8; 16],
+    /// The segment's media sequence number. `None` for the initialization
+    /// section, which has no number.
+    pub sequence: Option<u64>,
+}
+
+/// Decrypts the pieces of a stream under ordinary HLS encryption
+/// (`METHOD=AES-128`, the key served openly from the link in the playlist).
+///
+/// This is the one place where decryption plugs into a fetch. It is called
+/// once for every encrypted piece, after the piece is complete on disk under
+/// its temporary name and before it gets its final name, so a piece under
+/// its final name is always decrypted. A piece an earlier fetch completed is
+/// not handed over again.
+///
+/// A fetch without a decryptor refuses an encrypted stream before it
+/// downloads anything. DRM is never handed to a decryptor: a stream under
+/// DRM ends in [`StreamError::Drm`].
+///
+/// [`StreamError::Drm`]: crate::StreamError::Drm
+pub trait Decryptor: Send + Sync + fmt::Debug {
+    /// Replaces the content of `piece.path` with the decrypted bytes.
+    ///
+    /// # Errors
+    ///
+    /// Any error fails the fetch, naming the piece.
+    fn decrypt<'a>(
+        &'a self,
+        piece: EncryptedPiece<'a>,
+    ) -> BoxFuture<'a, Result<(), Box<dyn Error + Send + Sync>>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn cancel_wakes_a_waiter_and_stays_set() {
+        let cancel = Cancel::new();
+        assert!(!cancel.is_cancelled());
+
+        let waiter = tokio::spawn({
+            let cancel = cancel.clone();
+            async move { cancel.cancelled().await }
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!waiter.is_finished());
+
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("the waiter wakes")
+            .expect("the waiter does not panic");
+        assert!(cancel.is_cancelled());
+
+        // Asking again returns at once.
+        tokio::time::timeout(Duration::from_secs(5), cancel.cancelled())
+            .await
+            .expect("already cancelled");
+    }
+
+    #[test]
+    fn the_progress_function_is_called_with_what_it_is_given() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let function = ProgressFn::new({
+            let seen = Arc::clone(&seen);
+            move |progress| seen.lock().expect("lock").push(progress)
+        });
+        let progress = Progress {
+            pieces_done: 3,
+            pieces_total: 40,
+            bytes: 1200,
+        };
+        function.call(progress);
+        assert_eq!(*seen.lock().expect("lock"), [progress]);
+        assert_eq!(format!("{function:?}"), "ProgressFn");
+    }
+}
