@@ -258,7 +258,7 @@ fn is_host(text: &str) -> bool {
 }
 
 /// A time as `2026-12-25T09:55:19.123Z`.
-struct Utc(SystemTime);
+pub(crate) struct Utc(pub(crate) SystemTime);
 
 impl fmt::Display for Utc {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

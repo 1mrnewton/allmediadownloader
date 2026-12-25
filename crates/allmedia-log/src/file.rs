@@ -101,9 +101,7 @@ fn append_to(path: &Path) -> io::Result<(File, u64)> {
 fn open_or_make(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.create(true).append(true).read(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, OWNER_ONLY);
-    let file = options.open(path)?;
+    let file = for_owner_only(&mut options).open(path)?;
     #[cfg(unix)]
     close_to_others(&file);
     Ok(file)
@@ -129,6 +127,14 @@ fn end_last_line(file: &mut File) -> io::Result<u64> {
 /// Read and write for the file's owner. A log names what somebody downloads.
 #[cfg(unix)]
 const OWNER_ONLY: u32 = 0o600;
+
+/// Whatever these options make, nobody but its owner can read. On Windows it
+/// has the rights of its folder.
+pub(crate) fn for_owner_only(options: &mut OpenOptions) -> &mut OpenOptions {
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(options, OWNER_ONLY);
+    options
+}
 
 /// For a file that was there before with other rights. If it cannot be done
 /// (the file is somebody else's), a log is still better than none.

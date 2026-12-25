@@ -206,6 +206,7 @@ name = "allmedia-log"
 version = "0.1.0"
 dependencies = [
  "tracing",
+ "url",
 ]
 
 [[package]]
