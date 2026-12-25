@@ -458,6 +458,7 @@ mod tests {
     use allmedia_extract::types::Protocol;
     use serde_json::json;
 
+    const GIF: &str = include_str!("../tests/fixtures/x-gif.json");
     const VIDEO: &str = include_str!("../tests/fixtures/x-video.json");
     const VIDEOS: &str = include_str!("../tests/fixtures/x-videos.json");
 
@@ -867,5 +868,28 @@ mod tests {
             parse(VIDEOS, Some(3)).expect("past the end"),
             Extraction::Playlist(list)
         );
+    }
+
+    #[test]
+    fn a_gif_is_a_silent_video() {
+        let Extraction::Media(info) = parse(GIF, None).expect("extraction") else {
+            panic!("expected media");
+        };
+        assert_eq!(info.id, "1700000000000000003");
+        // The post is nothing but the GIF, so the title names who posted it.
+        assert_eq!(info.title, "Sample Creator on X");
+        assert_eq!(info.description, None);
+        assert_eq!(info.duration_ms, None);
+        let [only] = info.formats.as_slice() else {
+            panic!("expected one format, got {:?}", info.formats);
+        };
+        assert_eq!(only.id, "http");
+        assert_eq!(only.kind, FormatKind::VideoOnly);
+        assert_eq!(only.protocol, Protocol::Http);
+        assert_eq!(only.ext, "mp4");
+        assert_eq!(only.tbr_kbps, None);
+        // Its link carries no frame size; the attachment's own is used.
+        assert_eq!((only.width, only.height), (Some(350), Some(262)));
+        assert!(only.url.path().starts_with("/tweet_video/"));
     }
 }
