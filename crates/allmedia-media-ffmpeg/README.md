@@ -97,9 +97,11 @@ the other, so five hundred of them make no longer a command than two.
   1.5 KB in a piece of raw AAC or MP3. Whole packets of MPEG-TS and whole
   frames of raw audio that were left out leave no trace that is looked for.
 - MPEG-TS and raw AAC and MP3 do not say how long they are. A single file of
-  these that is cut short is taken as it is. A piece of a stream that is cut
-  short is refused, unless it is MPEG-TS and the cut is exactly between two
-  packets, or it is the last piece of raw AAC or MP3.
+  these that is cut short is taken as it is. So is a piece of a stream when
+  the cut is exactly between two packets or two frames. A piece of MPEG-TS
+  with any other cut is refused. One of raw AAC or MP3 is refused, for a cut
+  inside a frame's header too, when the piece after it begins with a frame:
+  after the last piece nothing comes that would show it.
 - A single raw AAC or MP3 file has to begin with a few sound frames, and the
   rest of it is not looked at. Nor are the kinds of files that have no name
   here, such as FLV and WAV.

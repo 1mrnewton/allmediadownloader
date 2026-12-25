@@ -83,9 +83,11 @@ pub(super) fn piece(bytes: &mut Bytes<'_, impl Read + Seek>, kind: Frames) -> Re
                 begins &= found || skip == 0;
                 (at, found) = (at + skip as u64, true);
             }
-            // A tag at the end.
+            // A tag at the end, unless it is the first bytes of a frame.
             None if found && rest <= SCRAP => {
-                at = len;
+                if !kind.is_cut_header(near) {
+                    at = len;
+                }
                 break;
             }
             None => return Err(Fault::Damaged(at)),
@@ -120,12 +122,27 @@ impl Frames {
             if at > rest {
                 return count > 1;
             }
-            let Some(length) = near.get(at..).and_then(|header| self.length(header)) else {
-                return false;
+            let header = near.get(at..).unwrap_or_default();
+            let Some(length) = self.length(header) else {
+                return count > 0 && self.is_cut_header(header);
             };
             at += length;
         }
         true
+    }
+
+    /// Whether these last bytes are too few for a header, and a header could
+    /// begin with them.
+    fn is_cut_header(self, end: &[u8]) -> bool {
+        // Where one is cut off, it goes on as these do.
+        let sound: &[u8] = match self {
+            Self::Aac => &[0xff, 0xf1, 0x50, 0x80, 0x19, 0x1f],
+            Self::Mp3 => &[0xff, 0xfb, 0x90, 0x64],
+        };
+        !end.is_empty()
+            && sound
+                .get(end.len()..)
+                .is_some_and(|missing| self.length(&[end, missing].concat()).is_some())
     }
 }
 
@@ -279,6 +296,44 @@ pub(super) mod tests {
             assert_eq!(edges(&[tag, &frames[..len - 50]].concat()), (true, false));
             assert_eq!(edges(&frames[50..]), (false, true));
             assert_eq!(edges(&frames[50..len - 50]), (false, false));
+        }
+    }
+
+    #[test]
+    fn a_cut_at_every_byte_of_a_header() {
+        // Other headers than those a cut one is filled up with.
+        let mut low_aac = vec![0xff, 0xf9, 0x6c, 0x40, 0x0d, 0x7f, 0xfc];
+        low_aac.resize(107, 0x21);
+        let mut low_mp3 = vec![0xff, 0xf3, 0x80, 0xc4];
+        low_mp3.resize(208, 0x55);
+        for (kind, frames, one, header) in [
+            (Frames::Aac, aac_frames(40), 200, 7),
+            (Frames::Aac, low_aac.repeat(40), 107, 7),
+            (Frames::Mp3, mp3_frames(40), 417, 4),
+            (Frames::Mp3, low_mp3.repeat(40), 208, 4),
+        ] {
+            let edges = |piece: &[u8]| {
+                super::piece(&mut bytes(piece), kind).unwrap_or_else(|fault| panic!("{fault:?}"))
+            };
+            for whole in [1, 2, 3, 20, 39] {
+                // Between two frames there is nothing to notice.
+                assert!(edges(&frames[..whole * one]).ends);
+                for cut in 1..=header {
+                    let found = edges(&frames[..whole * one + cut]);
+                    let expected = Edges {
+                        begins: true,
+                        ends: false,
+                    };
+                    assert_eq!(found, expected, "{kind:?}, {whole} frames and {cut} bytes");
+                }
+            }
+            // What no header begins with is somebody's tag.
+            for end in [&b"T"[..], b"TAG", &[0xff, 0x00], &[0, 0xff], &[0xff, 0xef]] {
+                assert!(
+                    edges(&[&frames[..], end].concat()).ends,
+                    "{kind:?}, {end:x?}"
+                );
+            }
         }
     }
 

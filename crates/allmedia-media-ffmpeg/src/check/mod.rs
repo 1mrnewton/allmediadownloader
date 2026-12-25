@@ -904,6 +904,35 @@ mod tests {
     }
 
     #[test]
+    fn a_piece_that_ends_inside_a_header() {
+        let folder = folder("check-ends-in-a-header");
+        let paths = ["a", "b", "c"].map(|name| folder.join(name));
+        for (container, piece, one, header) in [
+            (Container::Aac, frames::tests::aac_frames(30), 200, 7),
+            (Container::Mp3, frames::tests::mp3_frames(20), 417, 4),
+        ] {
+            for cut in 0..=header {
+                for (n, whole) in [(0, 1), (1, 2), (1, 9), (2, 9)] {
+                    for path in &paths {
+                        fs::write(path, &piece).expect("write");
+                    }
+                    fs::write(&paths[n], &piece[..whole * one + cut]).expect("write");
+                    let found = pieces(&paths, Some(container), &go_on);
+                    // A whole number of frames is a piece, and nothing comes
+                    // after the last one that would show it.
+                    if cut == 0 || n == 2 {
+                        assert_eq!(verdict(found), "fine", "{container}, {cut}");
+                        continue;
+                    }
+                    let error = found.expect_err("it is cut short");
+                    assert_eq!(error.path(), Some(paths[n].as_path()), "{error}");
+                    assert_eq!(verdict::<()>(Err(error)), "it is cut short");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn raw_audio_may_be_cut_anywhere() {
         let folder = folder("check-cut-anywhere");
         for (container, whole) in [
