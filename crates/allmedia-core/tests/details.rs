@@ -7,7 +7,7 @@ mod support;
 
 use std::sync::atomic::Ordering;
 
-use allmedia_core::{AddRequest, Core, CoreEvent, JobDetails, JobState};
+use allmedia_core::{AddRequest, Core, CoreEvent, FailureKind, JobDetails, JobState};
 use allmedia_extract::{Extraction, types::Thumbnail};
 use allmedia_store::{JobRecord, Store};
 use allmedia_testkit::{ServerConfig, serve};
@@ -194,5 +194,35 @@ async fn a_database_from_before_the_details_loads_and_its_jobs_run() {
         assert!(done.details.completed_at.is_some());
         assert_eq!(done.details.title, None, "a plain file has no title");
     }
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_without_a_file_yet_has_a_readable_name() {
+    // Takes connections and never says a word, so no server names the file.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", silent.local_addr().unwrap());
+    let dir = temp_dir("readable-name");
+    let mut cfg = config(&dir);
+    cfg.max_active = 1;
+    cfg.net.read_timeout = std::time::Duration::from_millis(300);
+    let core = Core::spawn(cfg).await.unwrap();
+
+    // The first job holds the only slot while the second waits.
+    let first = core
+        .add(AddRequest::new(format!("{base}/first.bin")))
+        .await
+        .unwrap();
+    let id = core
+        .add(AddRequest::new(format!("{base}/A%20long%20title.mp4")))
+        .await
+        .unwrap();
+    let queued = job(&core, id).await;
+    assert_eq!(queued.state, JobState::Queued);
+    assert_eq!(queued.name, "A long title.mp4");
+
+    core.remove(first, false).await.unwrap();
+    expect_failure(&core, id, FailureKind::Network).await;
+    assert_eq!(job(&core, id).await.name, "A long title.mp4");
     core.shutdown().await.unwrap();
 }
