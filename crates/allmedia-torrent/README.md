@@ -144,7 +144,9 @@ the worst of its input.
 | A string longer than the data left, bytes after the top value | Rejected |
 | Dictionary keys out of order | Accepted; the bytes are kept as they are, because such files exist and their info-hash is that of those bytes. `Dict::is_sorted` tells |
 | The same dictionary key twice | Rejected: two readers could pick different values |
-| Names that are not UTF-8 | The `name.utf-8` / `path.utf-8` variant is used when present; otherwise bytes that are not UTF-8 become U+FFFD. The hashes do not depend on names, so the torrent still downloads |
+| Names that are not UTF-8 | The `name.utf-8` / `path.utf-8` variant is used when present. Otherwise the name is shown with U+FFFD for every byte that is not UTF-8 and written to disk with those bytes as `%XX`, so names that differ stay different files. The hashes do not depend on names, so the torrent still downloads |
+| A `\` in a name that is not UTF-8 | Accepted as half of a character (0x5C is the second byte of many characters in Shift-JIS, GBK and Big5); written to disk as `%5C`. In a name that is UTF-8 it is a separator and the torrent is refused |
+| Padding files (BEP 47) | Accepted, also several on one path and without a path. They are not written to disk: `Info::safe_path` gives `None` for them |
 | Piece length of zero or less, `pieces` not a multiple of 20 bytes, a piece count that does not match the lengths, a negative length, no files, both `length` and `files` | Rejected |
 | Malformed keys around `info` (trackers, web seeds, comment, dates) | Skipped; they are hints |
 | A version 2 torrent or magnet link without a version 1 hash | `Unsupported`. A hybrid is read as version 1 |
@@ -169,6 +171,17 @@ control characters, dots and spaces at the end of a name) with `_` and puts a
 rules are the same on every system, so a torrent lands on the same paths
 everywhere. Two files that would land on one path, or a file standing where
 another needs a folder, make the torrent invalid.
+
+A name that is not UTF-8 keeps every byte on its way to the disk: what is
+plain stays, and the rest (the bytes that are not UTF-8, the characters above
+and `%`) is written as `%XX`. `Песня.mp3` and `Слово.mp3` in Windows-1251
+both show as `�����.mp3`, and are `%CF%E5%F1%ED%FF.mp3` and
+`%D1%EB%EE%E2%EE.mp3` on disk.
+
+Padding files (BEP 47) are zeros between files that exist in the pieces only.
+`safe_path` has no path for them, so they are never created. Their own
+paths cannot conflict with anything (BEP 47 recommends `.pad/<length>`, the
+same for every padding file of one length) and may be missing.
 
 Left to the code that writes files, because it depends on the disk: names
 that differ only in letter case, and names too long for the file system.
