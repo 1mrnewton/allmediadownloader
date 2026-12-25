@@ -3,13 +3,15 @@
 //! One pass over the lines. A tag either applies to the whole playlist, or
 //! is held until the link it describes comes along.
 
+use std::sync::Arc;
+
 use url::Url;
 
 use crate::attributes::{AttributeList, Resolution, decimal_float, decimal_integer};
 use crate::error::HlsError;
 use crate::key::{Key, Protection, read_key};
 use crate::master::{IFrameVariant, MasterPlaylist, MediaType, Rendition, Variant};
-use crate::media::{ByteRange, MediaPlaylist, PlaylistType, Segment};
+use crate::media::{ByteRange, Map, MediaPlaylist, PlaylistType, Segment};
 use crate::{Limits, Playlist};
 
 /// The two kinds of playlist. The first tag that belongs to one of them
@@ -184,6 +186,9 @@ struct Reader<'a> {
     i_frames_only: bool,
     segments: Vec<Segment>,
     open_segment: OpenSegment,
+    /// The `EXT-X-MAP` in force: it applies to every segment after it,
+    /// until the next one.
+    map: Option<Arc<Map>>,
 }
 
 impl<'a> Reader<'a> {
@@ -207,6 +212,7 @@ impl<'a> Reader<'a> {
             i_frames_only: false,
             segments: Vec::new(),
             open_segment: OpenSegment::default(),
+            map: None,
         }
     }
 
@@ -255,6 +261,7 @@ impl<'a> Reader<'a> {
                 self.open_segment.byte_range = Some((line, length, offset));
             }
             "EXT-X-DISCONTINUITY" => self.open_segment.discontinuity = true,
+            "EXT-X-MAP" => self.map(line, value)?,
             "EXT-X-PROGRAM-DATE-TIME" => {
                 let stamp = value.trim_end();
                 self.open_segment.program_date_time = (!stamp.is_empty()).then(|| stamp.to_owned());
@@ -326,6 +333,33 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
+    fn map(&mut self, line: usize, value: &str) -> Result<(), HlsError> {
+        const TAG: &str = "EXT-X-MAP";
+        let invalid = |reason| HlsError::InvalidTag {
+            line,
+            tag: TAG,
+            reason,
+        };
+        let attributes = AttributeList::parse(value);
+        let link = attributes.text("URI").filter(|link| !link.is_empty());
+        let uri = self.resolve(link.ok_or_else(|| invalid("URI is missing"))?, line)?;
+        let byte_range = match attributes.text("BYTERANGE") {
+            None => None,
+            Some(text) => {
+                let (length, offset) = length_and_offset(text)
+                    .ok_or_else(|| invalid("BYTERANGE is not length[@offset] in whole numbers"))?;
+                // A map has no segment before it to carry on from.
+                let offset = offset.unwrap_or(0);
+                if offset.checked_add(length).is_none() {
+                    return Err(invalid("the range ends past what 64 bits can count"));
+                }
+                Some(ByteRange { length, offset })
+            }
+        };
+        self.map = Some(Arc::new(Map { uri, byte_range }));
+        Ok(())
+    }
+
     /// A link in a media playlist: the segment its `EXTINF` announced.
     fn segment(&mut self, line: usize, link: &str) -> Result<(), HlsError> {
         let Some((_, duration, title)) = self.open_segment.extinf.take() else {
@@ -372,7 +406,7 @@ impl<'a> Reader<'a> {
             byte_range,
             discontinuity: open.discontinuity,
             program_date_time: open.program_date_time,
-            map: None,
+            map: self.map.clone(),
             keys: Vec::new(),
         });
         Ok(())
