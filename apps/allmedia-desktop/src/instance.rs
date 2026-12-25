@@ -186,7 +186,7 @@ fn failure(why: NotTaken, links: usize, data: &Path) -> Failure {
         NotTaken::Error(Error::NoReply) if links > 0 => Failure::not_answered(links),
         NotTaken::Error(Error::Request(problem)) => Failure::not_added(
             links,
-            "They can’t be handed to the running app.",
+            "This can’t be handed to the running app.",
             Some(problem.to_string()),
         ),
         NotTaken::Error(e @ Error::Version { .. }) => {
@@ -701,7 +701,7 @@ mod tests {
         let too_many = Request::add(["a"; allmedia_ipc::MAX_LINKS + 1]).check();
         assert_eq!(
             said(error(Error::Request(too_many.unwrap_err())), 1001),
-            "The links weren’t added. They can’t be handed to the running app. \
+            "The links weren’t added. This can’t be handed to the running app. \
              (more than 1000 links)"
         );
         let no_answer = "All Media Downloader can’t start. The app is already running, but it \
