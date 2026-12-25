@@ -15,6 +15,9 @@ pub(super) struct Row {
     pub(super) speed: u64,
     pub(super) eta: Option<u64>,
     pub(super) connections: u16,
+    /// The download completed while the window was watching it: its bar
+    /// shows the completion step until the view ends it.
+    pub(super) completing: bool,
 }
 
 impl Row {
@@ -24,6 +27,7 @@ impl Row {
             speed: 0,
             eta: None,
             connections: 0,
+            completing: false,
         }
     }
 
@@ -66,6 +70,9 @@ impl Row {
                 moving: true,
                 head: false,
             },
+            // The moment a row turns from live to record is marked on
+            // the bar, once; after it a record has no bar.
+            State::Done if self.completing => Bar::Completed,
             State::Done | State::Failed => Bar::None,
         }
     }
@@ -221,6 +228,9 @@ pub(super) enum Bar {
     Empty,
     /// Work is going on and there is no number for it.
     Indeterminate,
+    /// The whole track in the colour of a finished download, held and then
+    /// faded out: the download has just completed.
+    Completed,
     /// One range from the start of the file.
     Range {
         fraction: f32,
@@ -480,6 +490,10 @@ impl Downloads {
                         row.eta = None;
                         row.connections = 0;
                     }
+                    // Completing starts with the change to done and lasts
+                    // while the row stays done, until the view ends it.
+                    row.completing = job.state == JobState::Completed
+                        && (row.completing || row.job.state != JobState::Completed);
                     row.job = JobView { downloaded, ..job };
                 }
             }
@@ -507,6 +521,27 @@ impl Downloads {
         match &job.state {
             JobState::Failed { reason } if !known => Some((&job.name, reason)),
             _ => None,
+        }
+    }
+
+    /// The download an event reports as done, if it was not done before:
+    /// the one whose completion step starts with this event. Asked before
+    /// the event is applied. A download that was already done when the
+    /// window first heard of it does not count.
+    pub(super) fn newly_done(&self, event: &CoreEvent) -> Option<JobId> {
+        let CoreEvent::Changed(job) = event else {
+            return None;
+        };
+        let was = &self.rows[self.position(job.id)?].job.state;
+        (job.state == JobState::Completed && *was != JobState::Completed).then_some(job.id)
+    }
+
+    /// Ends the completion step of a download: its row is a record from now
+    /// on. Returns whether anything on screen changed.
+    pub(super) fn end_completion(&mut self, id: JobId) -> bool {
+        match self.position(id) {
+            Some(i) => std::mem::take(&mut self.rows[i].completing),
+            None => false,
         }
     }
 
@@ -983,6 +1018,82 @@ mod tests {
         );
         assert_eq!(row(JobState::Completed, 1000, Some(1000)).bar(), Bar::None);
         assert_eq!(row(failed(), 10, Some(1000)).bar(), Bar::None);
+    }
+
+    fn changed(job: &JobView, state: JobState) -> CoreEvent {
+        CoreEvent::Changed(JobView {
+            state,
+            downloaded: 1000,
+            ..job.clone()
+        })
+    }
+
+    #[test]
+    fn a_download_that_completes_shows_the_completion_step_once() {
+        let mut list = Downloads::default();
+        let j = job(JobState::Downloading);
+        list.reset(vec![j.clone()]);
+        let done = changed(&j, JobState::Completed);
+        assert_eq!(list.newly_done(&done), Some(j.id));
+        list.apply(done.clone());
+        assert_eq!(list.rows()[0].bar(), Bar::Completed);
+        // The same news again neither restarts the step nor ends it.
+        assert_eq!(list.newly_done(&done), None);
+        list.apply(done.clone());
+        assert_eq!(list.rows()[0].bar(), Bar::Completed);
+        // The view ends it after the hold and the fade: a record has no bar.
+        assert!(list.end_completion(j.id));
+        assert_eq!(list.rows()[0].bar(), Bar::None);
+        assert!(!list.end_completion(j.id));
+        list.apply(done);
+        assert_eq!(list.rows()[0].bar(), Bar::None);
+    }
+
+    #[test]
+    fn finishing_then_done_completes_too() {
+        let mut list = Downloads::default();
+        let j = job(JobState::Downloading);
+        list.reset(vec![j.clone()]);
+        let finishing = changed(&j, JobState::Finalizing);
+        assert_eq!(list.newly_done(&finishing), None);
+        list.apply(finishing);
+        assert!(!list.rows()[0].completing);
+        let done = changed(&j, JobState::Completed);
+        assert_eq!(list.newly_done(&done), Some(j.id));
+        list.apply(done);
+        assert_eq!(list.rows()[0].bar(), Bar::Completed);
+    }
+
+    #[test]
+    fn a_download_found_done_is_a_record_from_the_start() {
+        let mut list = Downloads::default();
+        let j = job(JobState::Completed);
+        list.reset(vec![j.clone()]);
+        assert_eq!(list.rows()[0].bar(), Bar::None);
+        assert_eq!(list.newly_done(&changed(&j, JobState::Completed)), None);
+        // Nor does one the window first hears of when it is already done.
+        let other = job(JobState::Completed);
+        assert_eq!(list.newly_done(&CoreEvent::Added(other.clone())), None);
+        list.apply(CoreEvent::Added(other));
+        assert_eq!(list.rows()[1].bar(), Bar::None);
+        // A download the list does not hold completes nothing.
+        let unknown = job(JobState::Downloading);
+        assert_eq!(
+            list.newly_done(&changed(&unknown, JobState::Completed)),
+            None
+        );
+        assert!(!list.end_completion(unknown.id));
+    }
+
+    #[test]
+    fn a_download_started_again_stops_completing() {
+        let mut list = Downloads::default();
+        let j = job(JobState::Downloading);
+        list.reset(vec![j.clone()]);
+        list.apply(changed(&j, JobState::Completed));
+        list.apply(changed(&j, JobState::Queued));
+        assert!(!list.rows()[0].completing);
+        assert_ne!(list.rows()[0].bar(), Bar::Completed);
     }
 
     #[test]

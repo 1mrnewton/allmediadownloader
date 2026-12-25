@@ -229,6 +229,8 @@ fn progress_column(row: &Row, ix: usize, columns: Columns, t: &Theme) -> Div {
         Bar::None => None,
         Bar::Empty => Some(BarFill::Empty),
         Bar::Indeterminate => Some(BarFill::Indeterminate),
+        // Drawn by the bar once it has the completion step.
+        Bar::Completed => None,
         Bar::Range {
             fraction,
             moving,

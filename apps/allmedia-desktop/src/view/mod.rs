@@ -13,8 +13,8 @@ use tokio::sync::broadcast::error::RecvError;
 use crate::{
     input::{Submit, TextInput},
     theme::{
-        self, FeaturesExt, MS_SPEED_SAMPLE, MS_TOAST, SIDEBAR_W, SPEED_SAMPLES_METER, TEXT_MD,
-        TextExt, Theme,
+        self, FeaturesExt, MS_DONE_FADE, MS_DONE_HOLD, MS_SPEED_SAMPLE, MS_TOAST, SIDEBAR_W,
+        SPEED_SAMPLES_METER, TEXT_MD, TextExt, Theme,
     },
 };
 
@@ -136,9 +136,29 @@ impl MainView {
         if let Some((name, reason)) = self.list.newly_failed(&event) {
             eprintln!("{name}: failed: {reason}");
         }
+        let done = self.list.newly_done(&event);
         if self.list.apply(event) {
             cx.notify();
         }
+        if let Some(id) = done {
+            self.end_completion_later(id, cx);
+        }
+    }
+
+    /// A download that has just completed shows it on its bar for the hold
+    /// and the fade of the completion step. After them the row is a record.
+    fn end_completion_later(&mut self, id: JobId, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(MS_DONE_HOLD + MS_DONE_FADE))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.list.end_completion(id) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn sample_speed(&mut self, cx: &mut Context<Self>) {
