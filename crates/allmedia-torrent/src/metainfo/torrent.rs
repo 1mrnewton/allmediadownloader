@@ -1,9 +1,12 @@
 //! The whole `.torrent` file: the info dictionary and what stands around it.
 
+use std::collections::HashSet;
+
 use super::error::Error;
 use super::info::Info;
 use crate::InfoHash;
 use crate::bencode::{self, Dict, Value};
+use crate::magnet::Magnet;
 
 /// A `.torrent` file.
 ///
@@ -107,6 +110,24 @@ impl Metainfo {
     /// The program that made the torrent.
     pub fn created_by(&self) -> Option<&str> {
         self.created_by.as_deref()
+    }
+
+    /// A magnet link for this torrent: its info-hash, name and size, the
+    /// trackers of every tier (each once, tiers in order) and the web seeds.
+    pub fn magnet(&self) -> Magnet {
+        let mut magnet = Magnet::new(self.info_hash())
+            .with_name(self.info.name())
+            .with_length(self.info.total_length());
+        let mut seen = HashSet::new();
+        for tracker in self.tracker_tiers().into_iter().flatten() {
+            if seen.insert(tracker) {
+                magnet = magnet.with_tracker(tracker);
+            }
+        }
+        for web_seed in &self.web_seeds {
+            magnet = magnet.with_web_seed(web_seed);
+        }
+        magnet
     }
 }
 
@@ -343,6 +364,45 @@ mod tests {
         ]);
         assert_eq!(torrent.comment(), Some("café"));
         assert_eq!(torrent.created_by(), Some("caf\u{fffd}"));
+    }
+
+    #[test]
+    fn a_magnet_link_carries_the_hash_name_size_trackers_and_web_seeds() {
+        let tiers = Item::list([
+            list(&["http://one.example/a", "udp://two.example:6969"]),
+            list(&["http://one.example/a", "http://three.example/a"]),
+        ]);
+        let torrent = torrent(vec![
+            ("announce", Item::from("http://old.example/a")),
+            ("announce-list", tiers),
+            ("url-list", list(&["http://mirror.example/pub/"])),
+        ]);
+        let magnet = torrent.magnet();
+        assert_eq!(magnet.info_hash(), torrent.info_hash());
+        assert_eq!(magnet.name(), Some("file.bin"));
+        assert_eq!(magnet.length(), Some(10));
+        assert_eq!(
+            magnet.trackers(),
+            [
+                "http://one.example/a",
+                "udp://two.example:6969",
+                "http://three.example/a"
+            ]
+        );
+        assert_eq!(magnet.web_seeds(), ["http://mirror.example/pub/"]);
+        assert_eq!(magnet.to_string().parse::<Magnet>().unwrap(), magnet);
+    }
+
+    #[test]
+    fn a_magnet_link_for_a_torrent_with_one_tracker_or_none() {
+        let one = torrent(vec![("announce", Item::from("http://t.example/a"))]);
+        assert_eq!(one.magnet().trackers(), ["http://t.example/a"]);
+        let none = torrent(vec![]);
+        assert!(none.magnet().trackers().is_empty());
+        assert_eq!(
+            none.magnet().to_string(),
+            format!("magnet:?xt=urn:btih:{}&dn=file.bin&xl=10", none.info_hash())
+        );
     }
 
     #[test]
