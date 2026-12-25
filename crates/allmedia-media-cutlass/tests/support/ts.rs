@@ -1,0 +1,286 @@
+//! Transport streams for the tests: the fixtures, ways to change them packet
+//! by packet, and what has to come out of them.
+//!
+//! The packets are read and written here with a few lines of their own, apart
+//! from the crate and from Cutlass. What a stream holds is not read from it at
+//! all: each fixture was cut from an MP4 with nothing re-encoded, and that
+//! MP4 says it.
+
+use std::{
+    fs,
+    ops::Range,
+    path::{Path, PathBuf},
+};
+
+use allmedia_media::{Container, MediaError, MediaOp, MediaOutput, Output, StreamDesc, VideoCodec};
+
+use super::{Movie, ONE_FRAME, Track, aac, fixture, h264, read, run};
+
+pub(crate) const PACKET: usize = 188;
+
+/// The numbers of the fixtures' packets: the list of programs, the table of
+/// the one they have, its picture and its sound.
+pub(crate) const PAT: u16 = 0;
+pub(crate) const PMT: u16 = 0x1000;
+pub(crate) const PICTURE: u16 = 0x100;
+pub(crate) const SOUND: u16 = 0x101;
+
+/// Ticks of a transport stream's clock in a second, and in all.
+pub(crate) const SECOND: i64 = 90_000;
+pub(crate) const TURN: i64 = 1 << 33;
+
+/// A stream as pieces, each a row of packets.
+#[derive(Clone, PartialEq)]
+pub(crate) struct Pieces(pub(crate) Vec<Vec<u8>>);
+
+/// The number of a packet: which stream it is of.
+pub(crate) fn pid(packet: &[u8]) -> u16 {
+    u16::from_be_bytes([packet[1] & 0x1F, packet[2]])
+}
+
+/// Whether a PES packet or a table starts in a packet.
+pub(crate) fn starts(packet: &[u8]) -> bool {
+    packet[1] & 0x40 != 0
+}
+
+/// Where the contents of a packet start.
+fn contents(packet: &[u8]) -> usize {
+    match packet[3] & 0x30 {
+        0x10 => 4,
+        0x30 => 5 + usize::from(packet[4]),
+        _ => PACKET,
+    }
+}
+
+fn timestamp(bytes: &[u8]) -> i64 {
+    let part = |at: usize| i64::from(bytes[at]);
+    ((part(0) >> 1) & 7) << 30 | part(1) << 22 | (part(2) >> 1) << 15 | part(3) << 7 | part(4) >> 1
+}
+
+fn set_timestamp(bytes: &mut [u8], time: i64) {
+    let time = time.rem_euclid(TURN);
+    let low = |shift: u32| u8::try_from((time >> shift) & 0xFF).expect("a byte");
+    bytes[0] = (bytes[0] & 0xF1) | ((low(29)) & 0x0E);
+    bytes[1] = low(22);
+    bytes[2] = (low(14) & 0xFE) | 1;
+    bytes[3] = low(7);
+    bytes[4] = (low(0) << 1) | 1;
+}
+
+impl Pieces {
+    /// The fixture of this name.
+    pub(crate) fn of(name: &str) -> Self {
+        Self(
+            (0..3)
+                .map(|number| fixture(&format!("ts/{name}-{number}.ts")))
+                .map(|path| fs::read(path).expect("read a piece"))
+                .collect(),
+        )
+    }
+
+    /// All packets, one after the other, with the number of their piece.
+    pub(crate) fn each(&mut self, mut change: impl FnMut(usize, &mut [u8])) {
+        for (number, piece) in self.0.iter_mut().enumerate() {
+            for packet in piece.chunks_exact_mut(PACKET) {
+                change(number, packet);
+            }
+        }
+    }
+
+    /// Leaves out the packets that `keep` does not want.
+    pub(crate) fn keep(&mut self, keep: impl Fn(usize, &[u8]) -> bool) {
+        for (number, piece) in self.0.iter_mut().enumerate() {
+            let packets = piece.chunks_exact(PACKET);
+            *piece = packets
+                .filter(|p| keep(number, p))
+                .flatten()
+                .copied()
+                .collect();
+        }
+    }
+
+    /// Changes every time in the stream. `to` is given the number of the
+    /// piece and the time.
+    pub(crate) fn retime(&mut self, to: impl Fn(usize, i64) -> i64) {
+        self.each(|number, packet| {
+            if !starts(packet) || !matches!(pid(packet), PICTURE | SOUND) {
+                return;
+            }
+            let header = contents(packet);
+            let flags = packet[header + 7] >> 6;
+            for (bit, at) in [(2, header + 9), (1, header + 14)] {
+                if flags & bit != 0 {
+                    let time = &mut packet[at..at + 5];
+                    let new = to(number, timestamp(time));
+                    set_timestamp(time, new);
+                }
+            }
+        });
+    }
+
+    /// Counts the packets of each stream on through all pieces, or from
+    /// zero in every piece.
+    pub(crate) fn recount(&mut self, through: bool) {
+        let mut counts = std::collections::HashMap::new();
+        let mut piece = 0;
+        self.each(|number, packet| {
+            if number != piece && !through {
+                counts.clear();
+            }
+            piece = number;
+            let count = counts.entry(pid(packet)).or_insert(0u8);
+            packet[3] = (packet[3] & 0xF0) | *count;
+            if packet[3] & 0x10 != 0 {
+                *count = (*count + 1) & 0x0F;
+            }
+        });
+    }
+
+    /// The whole stream as one piece.
+    pub(crate) fn whole(&self) -> Vec<u8> {
+        self.0.concat()
+    }
+
+    /// The same packets, cut into pieces at these packets.
+    pub(crate) fn cut_at(&self, cuts: &[usize]) -> Self {
+        let whole = self.whole();
+        let mut pieces = Vec::new();
+        let mut from = 0;
+        for cut in cuts {
+            pieces.push(whole[from..cut * PACKET].to_vec());
+            from = cut * PACKET;
+        }
+        pieces.push(whole[from..].to_vec());
+        Self(pieces)
+    }
+
+    /// Writes the pieces into a folder.
+    pub(crate) fn write(&self, dir: &Path) -> Vec<PathBuf> {
+        let write = |(number, piece)| {
+            let path = dir.join(format!("piece-{number}.ts"));
+            fs::write(&path, piece).expect("write a piece");
+            path
+        };
+        self.0.iter().enumerate().map(write).collect()
+    }
+
+    /// Joins the pieces with the picture and the sound of a fixture.
+    pub(crate) fn join(&self, dir: &Path) -> Result<MediaOutput, MediaError> {
+        run(join(self.write(dir), dir, Container::Mp4))
+    }
+}
+
+/// The streams of a transport stream with a picture and sound.
+pub(crate) fn both(codec: VideoCodec) -> Vec<StreamDesc> {
+    let ts = Container::Ts;
+    vec![StreamDesc::video(codec).in_container(ts), aac(ts)]
+}
+
+/// A join of these files into `dir`. For an M4A, of the sound alone.
+pub(crate) fn join(segments: Vec<PathBuf>, dir: &Path, container: Container) -> MediaOp {
+    let ts = Container::Ts;
+    let (name, streams) = match container {
+        Container::M4a => ("out.m4a", vec![aac(ts)]),
+        _ => ("out.mp4", vec![h264(ts), aac(ts)]),
+    };
+    MediaOp::JoinSegments {
+        init: None,
+        segments,
+        streams,
+        out: Output::new(dir.join(name), container),
+    }
+}
+
+/// The MP4 a fixture was cut from.
+pub(crate) fn origin(name: &str) -> Movie {
+    read(&fixture(&format!("ts/{name}.mp4"))).expect("read the origin")
+}
+
+/// The units of a picture without what a transport stream adds in front of
+/// it: the mark that a picture starts, and what the origin has in the
+/// description of the track, which are the parameter sets and for HEVC also a
+/// note of the encoder.
+pub(crate) fn units(origin: &Track, sample: &[u8]) -> Vec<Vec<u8>> {
+    let hevc = matches!(&origin.entry, b"hvc1" | b"hev1");
+    let described = |unit: &[u8]| {
+        origin
+            .extradata
+            .windows(unit.len())
+            .any(|part| part == unit)
+    };
+    all_units(sample)
+        .into_iter()
+        .filter(|unit| match hevc {
+            false => unit[0] & 0x1F != 9,
+            true => unit[0] >> 1 != 35,
+        })
+        .filter(|unit| !described(unit))
+        .collect()
+}
+
+/// All units of a sample.
+pub(crate) fn all_units(mut sample: &[u8]) -> Vec<Vec<u8>> {
+    let mut units = Vec::new();
+    while !sample.is_empty() {
+        let (len, rest) = sample.split_first_chunk().expect("a length");
+        let len = usize::try_from(u32::from_be_bytes(*len)).expect("small");
+        let (unit, rest) = rest.split_at(len);
+        units.push(unit.to_vec());
+        sample = rest;
+    }
+    units
+}
+
+/// Checks that these samples of a track are those of its origin: the same
+/// pictures and the same sound, byte for byte.
+pub(crate) fn same_samples(got: &Track, origin: &Track, which: Range<usize>, name: &str) {
+    let want = &origin.samples[which];
+    assert_eq!(got.samples.len(), want.len(), "{name}: how many samples");
+    for (number, (sample, wanted)) in got.samples.iter().zip(want).enumerate() {
+        if got.is_video() {
+            assert_eq!(
+                units(origin, &sample.payload),
+                all_units(&wanted.payload),
+                "{name}: picture {number}"
+            );
+        } else {
+            assert_eq!(sample.payload, wanted.payload, "{name}: sound {number}");
+        }
+        assert_eq!(sample.keyframe, wanted.keyframe, "{name}: {number}");
+    }
+}
+
+/// How much later each of these samples is shown than in the origin.
+pub(crate) fn shifts(got: &Track, want: &Track, which: Range<usize>) -> Vec<f64> {
+    let want = &want.shown()[which];
+    let shown = got.shown();
+    shown
+        .iter()
+        .zip(want)
+        .map(|(got, want)| got - want)
+        .collect()
+}
+
+/// Checks that the whole of a fixture came out, and that picture and sound
+/// are shown when they were, to the rounding of the stream's clock.
+pub(crate) fn is_whole(got: &Movie, name: &str) {
+    let want = origin(name);
+    assert_eq!(got.tracks.len(), 2, "{name}");
+    let mut all = Vec::new();
+    for (got, want) in [(got.video(), want.video()), (got.audio(), want.audio())] {
+        let every = 0..want.samples.len();
+        same_samples(got, want, every.clone(), name);
+        all.extend(shifts(got, want, every));
+    }
+    let start = all[0];
+    for shift in all {
+        assert!(
+            (shift - start).abs() < 0.0005,
+            "{name}: {shift}, not {start}"
+        );
+    }
+    assert!(
+        (got.ends() - want.ends() - start).abs() < ONE_FRAME,
+        "{name}"
+    );
+}

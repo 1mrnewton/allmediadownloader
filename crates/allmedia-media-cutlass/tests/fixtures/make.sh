@@ -62,6 +62,32 @@ ff $PICTURE $TONE $H264 $AAC $PLAIN \
     segments/index.m3u8
 rm segments/index.m3u8
 
+# The same as MPEG transport streams, the way many sites serve HLS. Each
+# stream is encoded into an MP4 first and cut into pieces from there with
+# nothing re-encoded, so that the MP4 says what has to come out again.
+# Three seconds each, in pieces of one: H.264 with B-frames and without,
+# and HEVC with them.
+mkdir -p ts
+THREE="-f lavfi -i testsrc=size=64x48:rate=25 -f lavfi -i sine=frequency=440:sample_rate=44100 -t 3"
+SECOND="-g 25 -x264-params keyint=25:min-keyint=25:scenecut=0"
+pieces() {
+    ff -i "ts/$1.mp4" -c copy $PLAIN \
+        -f hls -hls_segment_type mpegts -hls_time 1 -hls_playlist_type vod \
+        -hls_segment_filename "ts/$1-%d.ts" "ts/$1.m3u8"
+    rm "ts/$1.m3u8"
+}
+ff $THREE -c:v libx264 -preset veryslow -crf 40 -pix_fmt yuv420p -bf 2 $SECOND $AAC $PLAIN ts/h264.mp4
+pieces h264
+ff $THREE -c:v libx264 -preset veryslow -crf 40 -pix_fmt yuv420p -profile:v baseline $SECOND $AAC $PLAIN ts/plain.mp4
+pieces plain
+ff $THREE -c:v libx265 -preset medium -crf 40 -pix_fmt yuv420p -tag:v hvc1 \
+    -x265-params keyint=25:min-keyint=25:log-level=error $AAC $PLAIN ts/hevc.mp4
+pieces hevc
+
+# Sound a transport stream can have and this crate does not copy.
+ff $PICTURE $TONE -t 0.2 $H264 -c:a libmp3lame -b:a 32k -ac 1 $PLAIN ts/mp3.ts
+ff $PICTURE $TONE -t 0.2 $H264 -c:a ac3 -b:a 64k -ac 1 $PLAIN ts/ac3.ts
+
 # The files below are made from the ones above with nothing re-encoded.
 
 # The picture marked as turned a quarter, the way a phone writes a video it
@@ -79,4 +105,4 @@ ff -i av.mp4 -c copy $PLAIN -encryption_scheme cenc-aes-ctr \
     -encryption_key 00112233445566778899aabbccddeeff \
     -encryption_kid 0123456789abcdef0123456789abcdef protected.mp4
 
-ls -l . segments
+ls -l . segments ts
