@@ -11,12 +11,40 @@ pub(crate) const MAX_STACK_BYTES: usize = 16 * 1024 * 1024;
 /// No field can switch a limit off. Zero does not mean "unlimited": zero
 /// memory or zero stack leaves a script nothing to run with, and zero time
 /// stops it at its first check.
+///
+/// [`Limits::default`] is the preset for a site's player code. What each
+/// limit promises is said at its field, and it is not the same for all
+/// three: the stack limit and the caller's time limit always hold, the
+/// memory limit holds for a script that is not written to break it, and a
+/// few built-in operations run on past the time limit on the sandbox's
+/// thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     /// The most memory the engine may hold for this sandbox, in bytes. It
     /// counts everything the engine allocates: the script's values, its
     /// compiled code and the engine's own built-in objects (about 100 KiB
     /// before any script runs).
+    ///
+    /// **What is promised.** A script that is not written to break the
+    /// limit, and needs more than it, ends in
+    /// [`JsError::MemoryLimit`](crate::JsError::MemoryLimit) and the process
+    /// carries on: a script larger than expected, an array, object or string
+    /// that grows without end, one huge request.
+    ///
+    /// **What is not.** The engine does not recover from running out of
+    /// memory in every place, so a script written to run out in the wrong
+    /// one can end the whole process. For example, a loop that keeps the
+    /// result of `f.bind(f, 0, 0, ...)` with four thousand arguments runs
+    /// out halfway through making a bound function, and the process dies
+    /// with a segmentation fault (`tests/known_abort.rs`). Run only scripts
+    /// from a source you have a reason to rely on.
+    ///
+    /// **How much a script needs.** Far more than its text while it is being
+    /// loaded, because the engine holds every function of it half-compiled
+    /// until the whole script is read. Measured on aarch64 macOS: real
+    /// minified bundles of 1 to 6 MB needed 3.5 to 11.3 times their size,
+    /// and the 2.6 MB script of `tests/large_script.rs`, which has many more
+    /// small functions than real code, 17.8 times.
     ///
     /// A value handed back to Rust is copied, and the copy may not be larger
     /// than this either. Text that is not plain ASCII is first written out
@@ -29,7 +57,8 @@ pub struct Limits {
     /// the scripts need.
     pub memory_bytes: usize,
     /// How much native stack a script may use, in bytes. This is what stops
-    /// runaway recursion.
+    /// runaway recursion, and it always holds: the script gets the
+    /// language's own `RangeError`, which it may catch.
     ///
     /// The sandbox's own thread is created with this much stack and working
     /// room on top, so the limit holds whatever thread the caller is on. One
@@ -41,31 +70,36 @@ pub struct Limits {
     /// How long one [`eval`](crate::Sandbox::eval), [`run`](crate::Sandbox::run)
     /// or [`call`](crate::Sandbox::call) may take, start to finish.
     ///
-    /// Two things enforce it, and they promise different things.
+    /// Two things enforce it, and they promise different things. This is the
+    /// design as decided, not a gap waiting to be closed.
     ///
-    /// The caller is always released: it gets
-    /// [`JsError::TimeLimit`](crate::JsError) no later than half as long
-    /// again as the limit (at least 50 ms, at most a second) after the limit.
+    /// **The caller is always released.** It gets
+    /// [`JsError::TimeLimit`](crate::JsError::TimeLimit) no later than half
+    /// as long again as the limit (at least 50 ms, at most a second) after
+    /// the limit.
     ///
-    /// The script itself is stopped by the engine, which looks at the clock
-    /// once in every 10,000 loop turns and function calls, and inside its
-    /// regular expressions and most of its long-running built-ins. An endless
-    /// loop, endless recursion, a runaway regular expression and a promise
-    /// chain that never ends are all stopped at the limit. What the engine
-    /// cannot stop is a built-in operation that does all its work without
-    /// looking at the clock. Measured: searching a large string for a large
-    /// piece of text (`indexOf`, `includes`, `split`, `replace`), sorting a
-    /// large typed array, turning a large big integer into text. A script
-    /// inside one of those, or looping over one, keeps the sandbox's thread
-    /// and a processor core busy after the caller has its error: for the
-    /// string search the time grows with the square of the string's size
-    /// (0.7 s at 400,000 characters, 11 s at 1.6 million, measured), so a
-    /// script built for it can go on for hours within the default memory. The
-    /// thread ends by itself when the script does.
-    /// [`Sandbox::runaway_threads`](crate::Sandbox::runaway_threads) counts
-    /// such threads. A lower `memory_bytes` shortens the worst case; only
-    /// running the engine in a process of its own, which this crate does not
-    /// do, would remove it.
+    /// **The script is stopped where the engine can stop it.** The engine
+    /// looks at the clock once in every 10,000 loop turns and function
+    /// calls, and inside its regular expressions and most of its
+    /// long-running built-ins. An endless loop, endless recursion, a runaway
+    /// regular expression and a promise chain that never ends are all
+    /// stopped at the limit.
+    ///
+    /// **Some built-ins cannot be interrupted.** Measured: searching a large
+    /// string for a large piece of text (`indexOf`, `includes`, `split`,
+    /// `replace`), sorting a large typed array, turning a large big integer
+    /// into text. For example, `hay.indexOf(needle)` with 1.6 million
+    /// characters of `a` in `hay` and 800,000 of them and a `b` in `needle`
+    /// takes eleven seconds (0.7 s at a quarter of the size: the time grows
+    /// with the square). A script inside one of those, or looping over one,
+    /// keeps the sandbox's thread, a processor core and its memory after the
+    /// caller has its error, and a script built for it can go on for hours
+    /// within the default memory (worked out from these two measurements,
+    /// not run to the end). The thread ends by itself when the script does.
+    /// [`Sandbox::runaway_threads`](crate::Sandbox::runaway_threads)
+    /// counts such threads. A lower `memory_bytes` shortens the worst case;
+    /// only running the engine in a process of its own, which this crate
+    /// does not do, would remove it.
     pub time_per_call: Duration,
 }
 
@@ -83,16 +117,20 @@ impl Limits {
     }
 }
 
-/// Room for a site's player code, a script of a few megabytes of minified
-/// source: 64 MiB of memory, 1 MiB of stack and two seconds per call.
+/// The preset for a site's player code, a script of a few megabytes of
+/// minified source: 64 MiB of memory, 1 MiB of stack and two seconds per
+/// call.
 ///
-/// Loading a script costs far more memory than its text, because the engine
-/// holds every function of it half-compiled until the whole script is read.
-/// Measured on aarch64 macOS: real minified bundles of 1 to 6 MB needed 3.5
-/// to 11.3 times their size, and the 2.6 MB script the tests generate, which
-/// is made of many more small functions than real code, needs 44.2 MiB (17.8
-/// times its size) and loads in about a third of a second in a debug build.
-/// The default leaves that script 40 % of headroom.
+/// The memory is chosen by measurement (aarch64 macOS, the same in debug and
+/// release builds). The 2.6 MB script that `tests/large_script.rs` generates
+/// loads under 44.2 MiB and no less, 17.8 times its size, so the default
+/// leaves it 45 % of headroom; real minified bundles of 1 to 6 MB needed 3.5
+/// to 11.3 times their size, which for 2.5 MB is 9 to 28 MiB. Loading the
+/// generated script takes 0.1 s in a release build and 0.35 s in a debug
+/// build, well inside the two seconds.
+///
+/// For small scripts a lower `memory_bytes` is the better choice: it bounds
+/// what a mistake can cost.
 impl Default for Limits {
     fn default() -> Self {
         Self {
