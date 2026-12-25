@@ -5,6 +5,29 @@
 //! first and gets an answer. The browser's native host uses a [`Client`]
 //! without claiming anything.
 //!
+//! ```no_run
+//! use std::{path::Path, time::Duration};
+//! use allmedia_ipc::{Claim, Endpoint, Event, Reply, Request, claim};
+//!
+//! # async fn run(data: &Path, args: Vec<String>) -> Result<(), allmedia_ipc::Error> {
+//! match claim(&Endpoint::new(data)?).await? {
+//!     Claim::Primary(mut listener) => {
+//!         while let Some(event) = listener.next().await {
+//!             if let Event::Request { request, answer } = event {
+//!                 println!("{request:?}");
+//!                 answer.accept();
+//!             }
+//!         }
+//!     }
+//!     Claim::Secondary(app) => {
+//!         let reply = app.send(&Request::add(args), Duration::from_secs(10)).await?;
+//!         assert_eq!(reply, Reply::Accepted);
+//!     }
+//! }
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! The crate knows nothing about downloads or windows. See the README for the
 //! protocol, the limits and what is promised.
 

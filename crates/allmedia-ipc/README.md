@@ -1,0 +1,150 @@
+# allmedia-ipc
+
+One running instance of the app, and links handed to it. A second launch, and
+the browser's native host, reach the app that is already running over a local
+socket: a Unix socket, or a named pipe on Windows. Not published.
+
+```rust
+match claim(&Endpoint::new(&data_folder)?).await? {
+    // This process is the app, until the listener is closed or dropped.
+    Claim::Primary(mut listener) => {
+        while let Some(event) = listener.next().await {
+            if let Event::Request { request, answer } = event {
+                // Show the window, add the links, then:
+                answer.accept(); // or answer.refuse("the disk is full")
+            }
+        }
+    }
+    // Another one is. Give it the links and leave.
+    Claim::Secondary(app) => {
+        app.send(&Request::add(links), Duration::from_secs(10)).await?;
+    }
+}
+```
+
+`claim` needs a tokio runtime with I/O and time, which then serves the
+clients. `Listener::next` can be awaited anywhere. A process that never is the
+app itself uses `Client::new(&endpoint)` and gets `Error::NotRunning` when
+there is none.
+
+## Who is the app
+
+The one that holds the operating system's lock on `<data folder>/ipc/lock`.
+The lock ends with the process however the process ends, so after a crash the
+next start is the app at once, although the old socket is still there. Only
+the holder of the lock removes a socket. The lock file is never deleted.
+
+- Two data folders are two apps. One folder is one app, however its path is
+  written.
+- A process that finds the lock taken and nobody listening waits: the other
+  one is just starting, or just quitting. After 5 seconds it gives up with
+  `Error::Unresponsive`; it never takes the place of an app that hangs.
+- `Listener::close` removes the socket, refuses what nobody has answered,
+  gives the replies under way a second, and lets go of the lock. Dropping the
+  listener does the same without waiting for replies.
+
+## Where the socket is
+
+On Unix, `<data folder>/ipc/socket`. The path of a socket may have 103 bytes
+on macOS and 107 on Linux. If it would be longer, the socket is in
+`allmedia-<hash of the data folder>` under the system's temporary folder, or
+under `/tmp` if that is too long as well. The lock stays in the data folder
+all the same: temporary folders are cleaned, and two processes may be told
+different ones.
+
+On Windows, a pipe whose name is a hash of the data folder and the user's
+name.
+
+## Security
+
+Any program that runs as the same user may connect. Others may not:
+
+- The folder of the socket has mode 0700 and the socket 0600. A folder that
+  is a symbolic link, is no folder or belongs to another user is refused, by
+  clients too, so nobody else can put a socket there and collect cookies.
+- The listener asks the system who the client is, and drops other users.
+- On Windows the pipe refuses clients from other machines, and is only opened
+  if no pipe of that name exists. Its rights are the system's defaults: other
+  users may open it for reading, which gets them nothing, because a client is
+  told nothing before it has greeted.
+- There is no TCP port.
+
+Headers can hold cookies, and links can hold logins and tokens. `Debug`
+output, errors and log lines show the names of headers without their values,
+and of a link its scheme and host. Titles and file names are not shown. Links
+in the message of a refusal are shortened the same way.
+
+What comes in is checked against the limits below and otherwise left as it
+is. **A suggested file name is only a suggestion**: it may contain `../`.
+
+## Protocol
+
+Each message is its length, four bytes little-endian, and that many bytes of
+JSON, at most 1 MiB. One connection carries one request:
+
+```text
+client  {"protocol":"allmedia-ipc","version":1}
+app     {"protocol":"allmedia-ipc","version":1}
+client  {"request":"add","links":[{"url":"https://…","page_url":"https://…",
+         "page_title":"…","headers":[{"name":"Referer","value":"…"}],
+         "file_name":"…"}]}
+app     {"reply":"accepted"}
+```
+
+- The other requests are `{"request":"show"}`, which brings the window to the
+  front, and `{"request":"ping"}`, which the listener answers without the app.
+- Of a link only `url` is required.
+- A request that is not taken gets
+  `{"reply":"refused","reason":"…","message":"…"}`. The reasons are `declined`
+  (the app said no), `invalid` (it breaks a limit or lacks something),
+  `unknown` (a request that this build does not know) and `unanswered`.
+- Unknown fields are ignored, so new ones need no new version. The version
+  changes only for what a partner can't skip. Then both sides get an error
+  that names the two versions, and no request is sent. The greeting itself
+  must never change.
+
+`Client::send` fails with `Error::NoReply` when the request was sent and it is
+not known what became of it. With every other error the app did not get it.
+
+## Limits
+
+| What | At most |
+|---|---|
+| A message | 1 MiB |
+| Links in a request | 1000 |
+| A link, a page link | 16 KiB |
+| A page title | 2 KiB |
+| A file name | 1 KiB |
+| Headers of a link | 64 |
+| A header's name, value | 256 bytes, 32 KiB |
+| Clients at once | 64; more wait in the system's queue |
+| Time for a greeting and a request | 3 s together |
+| Time for the app to answer | 30 s |
+
+A client that breaks off, sends something else or runs out of time is dropped
+and reported as `Event::Dropped`; the others are served meanwhile.
+
+Links, file names and header names may not contain control characters, nor
+header values line breaks.
+
+## Known limits
+
+- With a data folder whose path is too long for a socket, a cleaner of
+  temporary files may take the socket away while the app runs for days. A
+  second launch then gets `Error::Unresponsive`. There are still never two
+  apps.
+- The data folder must be on a disk that supports file locks and, on Unix,
+  sockets and modes. Otherwise `claim` fails with `Error::Io`.
+- The Windows code is compiled and has never been run.
+
+## Try it
+
+```text
+cargo run -p allmedia-ipc --example hand-over
+cargo run -p allmedia-ipc --example hand-over -- https://example.com/file.zip
+```
+
+The first one is the app. The second hands it the link and leaves.
+
+Part of [All Media Downloader](https://github.com/1mrnewton/allmediadownloader).
+Licensed under MIT or Apache-2.0, at your option.
