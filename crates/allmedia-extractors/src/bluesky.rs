@@ -2,8 +2,11 @@
 
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url,
-    types::{Author, FileInfo, Format, MediaInfo, Playlist, PlaylistEntry, Subtitle, Thumbnail},
-    util::{ext_from_mime, link, new_format, new_media, rfc3339, text, title_from_text},
+    types::{Author, FileInfo, Format, MediaInfo, Playlist, PlaylistEntry, Subtitle},
+    util::{
+        TITLE_CHARS, ext_from_mime, link, new_format, new_media, new_thumbnail, rfc3339,
+        small_number, text, title_from_text,
+    },
 };
 use serde_json::Value;
 
@@ -15,8 +18,6 @@ const DID_DIRECTORY: &str = "https://plc.directory";
 const SIGNED_IN_LABEL: &str = "!no-unauthenticated";
 const PICTURE_EXT: &str = "webp";
 
-/// Longest title made from a post's text.
-const TITLE_CHARS: usize = 80;
 /// An aspect ratio with a side below this is a ratio (`16:9`), not a size.
 const MIN_PIXELS: u32 = 100;
 
@@ -311,11 +312,7 @@ fn video(
             .and_then(|did| Url::parse(&format!("https://bsky.app/profile/{did}")).ok()),
     });
     info.thumbnails = link(&view["thumbnail"])
-        .map(|url| Thumbnail {
-            url,
-            width: None,
-            height: None,
-        })
+        .map(new_thumbnail)
         .into_iter()
         .collect();
     let info = Box::new(info);
@@ -327,12 +324,7 @@ fn video(
     ) else {
         return Ok(Found::Done(Extraction::Media(info)));
     };
-    let side = |name: &str| {
-        view["aspectRatio"][name]
-            .as_u64()
-            .and_then(|n| u32::try_from(n).ok())
-            .filter(|n| *n >= MIN_PIXELS)
-    };
+    let side = |name: &str| small_number(&view["aspectRatio"][name]).filter(|n| *n >= MIN_PIXELS);
     let upload = Upload {
         did,
         cid,

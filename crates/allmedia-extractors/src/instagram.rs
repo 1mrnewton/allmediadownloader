@@ -4,8 +4,9 @@ use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, html,
     types::{Author, FileInfo, Format, FormatKind, MediaInfo, Playlist, PlaylistEntry, Thumbnail},
     util::{
-        ext_from_mime, ext_from_url, from_base64, link, new_format, new_media, number,
-        parse_iso_duration, query_value, scaled_side, text, title_from_text,
+        TITLE_CHARS, ext_from_mime, ext_from_url, from_base64, link, new_format, new_media,
+        new_thumbnail, number, parse_iso_duration, query_value, scaled_side, small_number, text,
+        title_from_text,
     },
 };
 use serde_json::Value;
@@ -37,9 +38,6 @@ const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleW
 /// site answers with its "not available" view and no post in the page.
 const FETCH_MODE_HEADER: &str = "Sec-Fetch-Mode";
 const FETCH_MODE: &str = "navigate";
-
-/// Longest title made from a caption.
-const TITLE_CHARS: usize = 80;
 
 /// The most that is read of a post's DASH manifest. The ones seen are 3 to
 /// 15 kB with up to six encodings.
@@ -371,7 +369,7 @@ impl<'a> Post<'a> {
         }
 
         let alone = files.len() == 1;
-        let size = |name: &str| number(&item[name]).and_then(|n| u32::try_from(n).ok());
+        let size = |name: &str| small_number(&item[name]);
         let post = size("original_width").zip(size("original_height"));
         let mut formats: Vec<Format> = files
             .into_iter()
@@ -509,7 +507,6 @@ fn encoded_short_side(url: &Url, patches: &PatchSet) -> Option<u32> {
 /// The cover pictures of a video. Unlike a picture's, their candidates
 /// carry sizes; whole frames and square cuts are listed together.
 fn covers(item: &Value) -> Vec<Thumbnail> {
-    let size = |v: &Value| number(v).and_then(|n| u32::try_from(n).ok());
     let listed: Vec<Thumbnail> = item["image_versions2"]["candidates"]
         .as_array()
         .into_iter()
@@ -517,8 +514,8 @@ fn covers(item: &Value) -> Vec<Thumbnail> {
         .filter_map(|candidate| {
             Some(Thumbnail {
                 url: link(&candidate["url"])?,
-                width: size(&candidate["width"]),
-                height: size(&candidate["height"]),
+                width: small_number(&candidate["width"]),
+                height: small_number(&candidate["height"]),
             })
         })
         .collect();
@@ -526,11 +523,7 @@ fn covers(item: &Value) -> Vec<Thumbnail> {
         return listed;
     }
     link(&item["display_uri"])
-        .map(|url| Thumbnail {
-            url,
-            width: None,
-            height: None,
-        })
+        .map(new_thumbnail)
         .into_iter()
         .collect()
 }

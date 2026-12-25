@@ -3,7 +3,10 @@
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url,
     types::{Author, Format, FormatKind, MediaInfo, Protocol, Thumbnail},
-    util::{ext_from_mime, link, new_format, new_media, number, query_value, rfc3339, text},
+    util::{
+        ext_from_mime, link, new_format, new_media, number, query_value, rfc3339, small_number,
+        text,
+    },
 };
 use serde_json::Value;
 
@@ -436,7 +439,7 @@ fn positive(v: &Value) -> Option<u64> {
 }
 
 fn small(v: &Value) -> Option<u32> {
-    positive(v).and_then(|n| u32::try_from(n).ok())
+    small_number(v).filter(|n| *n > 0)
 }
 
 /// Where a format stands among the others, worst first.

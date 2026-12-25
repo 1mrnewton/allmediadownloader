@@ -3,7 +3,10 @@
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, host_matches, html,
     types::{Author, FileInfo, Format, FormatKind, MediaInfo, Playlist, PlaylistEntry, Thumbnail},
-    util::{ext_from_url, is_media_ext, new_format, new_media, text, title_from_text},
+    util::{
+        TITLE_CHARS, ext_from_url, is_media_ext, new_format, new_media, new_thumbnail,
+        small_number, text, title_from_text,
+    },
 };
 use serde_json::Value;
 
@@ -23,9 +26,6 @@ const BLOCKED_TEXT: &str = "blocked by network security";
 /// The note on the formats of a video whose post is unknown. Only the post
 /// lists the plain files.
 const POST_HAS_FILES: &str = "the post's own link offers files with sound";
-
-/// Longest file name (without extension) made from a post title.
-const NAME_CHARS: usize = 80;
 
 /// Reddit posts: hosted videos, GIFs, pictures, galleries and link posts.
 #[derive(Debug, Clone, Copy, Default)]
@@ -392,7 +392,7 @@ impl Post {
     /// A picture, named after the post: its own name is only an id.
     fn picture(&self, url: Url) -> Extraction {
         let ext = ext_from_url(&url).unwrap_or_else(|| "jpg".into());
-        let name = title_from_text(&self.title, NAME_CHARS).unwrap_or_else(|| self.id.clone());
+        let name = title_from_text(&self.title, TITLE_CHARS).unwrap_or_else(|| self.id.clone());
         Extraction::File(Box::new(FileInfo::new(
             ID,
             format!("{name}.{ext}"),
@@ -520,11 +520,7 @@ fn from_embed(page: &str, patches: &PatchSet) -> Result<Extraction, ExtractError
         thumbnails: players
             .iter()
             .filter_map(|p| Url::parse(p.attr("poster")?).ok())
-            .map(|url| Thumbnail {
-                url,
-                width: None,
-                height: None,
-            })
+            .map(new_thumbnail)
             .collect(),
         id,
         page: permalink,
@@ -576,16 +572,16 @@ fn player_video(post: &Post, player: &html::Tag, patches: &PatchSet) -> Option<M
         let Some(url) = link(&file["url"]) else {
             continue;
         };
-        let height = dimension(&file["dimensions"]["height"]);
+        let height = small_number(&file["dimensions"]["height"]);
         let id = format!("mp4-{}", height.unwrap_or(0));
         if files.iter().any(|f| f.id == id) {
             continue;
         }
         files.push(Format {
             kind,
-            width: dimension(&file["dimensions"]["width"]),
+            width: small_number(&file["dimensions"]["width"]),
             height,
-            tbr_kbps: dimension(&file["bitrateBps"]).map(|b| b / 1000),
+            tbr_kbps: small_number(&file["bitrateBps"]).map(|b| b / 1000),
             vcodec: text(&file["videoCodec"]).map(|c| c.to_ascii_lowercase()),
             ..new_format(id, url, "mp4")
         });
@@ -733,7 +729,7 @@ fn from_json(json: &Value, patches: &PatchSet) -> Result<Extraction, ExtractErro
 fn video_formats(video: &Value) -> Vec<Format> {
     let silent =
         video["is_gif"].as_bool() == Some(true) || video["has_audio"].as_bool() == Some(false);
-    let size = dimension(&video["width"]).zip(dimension(&video["height"]));
+    let size = small_number(&video["width"]).zip(small_number(&video["height"]));
     let mut out = Vec::new();
     if let Some(url) = link(&video["fallback_url"]) {
         let height = size.map_or(0, |s| s.1);
@@ -742,7 +738,7 @@ fn video_formats(video: &Value) -> Vec<Format> {
             kind: FormatKind::VideoOnly,
             width: size.map(|s| s.0),
             height: size.map(|s| s.1),
-            tbr_kbps: dimension(&video["bitrate_kbps"]),
+            tbr_kbps: small_number(&video["bitrate_kbps"]),
             vcodec: Some("h264".into()),
             note: (!silent).then(|| "without sound".into()),
             ..new_format(format!("fallback-{height}"), url, "mp4")
@@ -773,7 +769,7 @@ fn item(post: &Post, id: &str, item: &Value, patches: &PatchSet) -> Option<Playl
         } else {
             FormatKind::Muxed
         };
-        let size = dimension(&item["x"]).zip(dimension(&item["y"]));
+        let size = small_number(&item["x"]).zip(small_number(&item["y"]));
         let formats = manifest_formats(link(&item["hlsUrl"]), link(&item["dashUrl"]), kind, size);
         return (!formats.is_empty())
             .then(|| PlaylistEntry::Media(Box::new(post.media(id, None, formats))));
@@ -823,15 +819,11 @@ fn thumbnails(image: &Value) -> Vec<Thumbnail> {
         .filter_map(|t| {
             Some(Thumbnail {
                 url: link(&t["url"])?,
-                width: dimension(&t["width"]),
-                height: dimension(&t["height"]),
+                width: small_number(&t["width"]),
+                height: small_number(&t["height"]),
             })
         })
         .collect()
-}
-
-fn dimension(v: &Value) -> Option<u32> {
-    v.as_u64().and_then(|n| u32::try_from(n).ok())
 }
 
 /// An http(s) link. `raw_json=1` asks for links without HTML escapes, but

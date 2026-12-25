@@ -1,7 +1,7 @@
 //! Small helpers most extractors need.
 
 use allmedia_net::header::{self, HeaderMap};
-use allmedia_types::{Format, FormatKind, Headers, MediaInfo, Protocol};
+use allmedia_types::{Format, FormatKind, Headers, MediaInfo, Protocol, Thumbnail};
 use serde_json::Value;
 use url::Url;
 
@@ -324,6 +324,18 @@ pub fn new_media(
     }
 }
 
+/// A picture whose size the site doesn't say.
+pub fn new_thumbnail(url: Url) -> Thumbnail {
+    Thumbnail {
+        url,
+        width: None,
+        height: None,
+    }
+}
+
+/// How long a title made from a caption may be, for [`title_from_text`].
+pub const TITLE_CHARS: usize = 80;
+
 /// A short title from a caption or post text: the first non-empty line,
 /// without trailing hashtags, cut at a word boundary to about `max` chars.
 pub fn title_from_text(text: &str, max: usize) -> Option<String> {
@@ -379,6 +391,11 @@ pub fn number(v: &Value) -> Option<u64> {
     }
 }
 
+/// Like [`number`], for what fits in 32 bits: a width, a height, a bitrate.
+pub fn small_number(v: &Value) -> Option<u32> {
+    number(v)?.try_into().ok()
+}
+
 /// A non-empty string from JSON, trimmed, or a number written as one (ids).
 pub fn text(v: &Value) -> Option<String> {
     match v {
@@ -430,6 +447,15 @@ pub fn unix_time(date: (i64, i64, i64), clock: (i64, i64, i64)) -> Option<i64> {
     // 719468 days lie between 0000-03-01 and 1970-01-01.
     let days = 365 * y + leap_days + (153 * m + 2) / 5 + day - 1 - 719_468;
     Some(days * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+/// The number of a month from its short English name (`Jan` is 1), as mail and
+/// some sites write dates. For [`unix_time`].
+pub fn month_number(name: &str) -> Option<i64> {
+    let names = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    (1..).zip(names).find(|(_, n)| *n == name).map(|(i, _)| i)
 }
 
 /// Unix seconds of an RFC 3339 time such as `2024-10-21T15:06:12.244+02:00`.
@@ -568,6 +594,12 @@ mod tests {
             assert_eq!(number(&none), None, "{none}");
         }
 
+        assert_eq!(small_number(&json!("1080")), Some(1080));
+        assert_eq!(small_number(&json!(u32::MAX)), Some(u32::MAX));
+        for none in [json!(4_294_967_296_u64), json!(-1), json!(null)] {
+            assert_eq!(small_number(&none), None, "{none}");
+        }
+
         assert_eq!(text(&json!(" a b ")).as_deref(), Some("a b"));
         assert_eq!(text(&json!(42)).as_deref(), Some("42"));
         for none in [json!("  "), json!(null), json!(true), json!(["a"])] {
@@ -626,6 +658,15 @@ mod tests {
             ((2024, 1, 1), (0, i64::MAX, 0)),
         ] {
             assert_eq!(unix_time(date, clock), None, "{date:?} {clock:?}");
+        }
+    }
+
+    #[test]
+    fn months() {
+        assert_eq!(month_number("Jan"), Some(1));
+        assert_eq!(month_number("Dec"), Some(12));
+        for none in ["", "jan", "January", "Foo"] {
+            assert_eq!(month_number(none), None, "{none}");
         }
     }
 

@@ -2,8 +2,11 @@
 
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, host_matches,
-    types::{Author, FileInfo, Format, MediaInfo, Playlist, PlaylistEntry, Protocol, Thumbnail},
-    util::{ext_from_url, link, new_format, new_media, text, title_from_text, unix_time},
+    types::{Author, FileInfo, Format, MediaInfo, Playlist, PlaylistEntry, Protocol},
+    util::{
+        TITLE_CHARS, ext_from_url, link, month_number, new_format, new_media, new_thumbnail,
+        small_number, text, title_from_text, unix_time,
+    },
 };
 use serde_json::{Value, json};
 
@@ -16,9 +19,6 @@ const FIELD_SET: &str = "unauth_react_main_pin";
 /// Without one the site answers 403.
 const HANDLER: &str = "www/pin/[id].js";
 const HANDLER_HEADER: &str = "X-Pinterest-PWS-Handler";
-
-/// Longest title made from a description.
-const TITLE_CHARS: usize = 80;
 
 /// Pinterest pins (pinterest.com, pin.it): videos, pictures and players of
 /// other sites.
@@ -438,23 +438,12 @@ fn media(pin: &Value, id: String, title: String, page: Url, video: Video) -> Med
     info.timestamp = pin["created_at"].as_str().and_then(mail_time);
     info.duration_ms = video.duration_ms;
     info.uploader = uploader(pin);
-    info.thumbnails = video
-        .thumbnail
-        .map(|url| Thumbnail {
-            url,
-            width: None,
-            height: None,
-        })
-        .into_iter()
-        .collect();
+    info.thumbnails = video.thumbnail.map(new_thumbnail).into_iter().collect();
     info
 }
 
 /// Unix seconds from a mail-style time: `Thu, 25 Jun 2020 08:27:02 +0000`.
 fn mail_time(s: &str) -> Option<i64> {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
     let (_, rest) = s.split_once(',')?;
     let [day, month, year, clock, zone] = *rest.split_whitespace().collect::<Vec<_>>() else {
         return None;
@@ -464,7 +453,7 @@ fn mail_time(s: &str) -> Option<i64> {
         return None;
     }
     let day = day.parse().ok()?;
-    let month = MONTHS.iter().position(|m| *m == month)? as i64 + 1;
+    let month = month_number(month)?;
     let year = year.parse().ok()?;
     let mut clock = clock.splitn(3, ':').map(|n| n.parse().ok());
     let (hour, minute, second) = (clock.next()??, clock.next()??, clock.next()??);
@@ -472,9 +461,7 @@ fn mail_time(s: &str) -> Option<i64> {
 }
 
 fn size(v: &Value) -> Option<u32> {
-    v.as_u64()
-        .and_then(|n| u32::try_from(n).ok())
-        .filter(|n| *n > 0)
+    small_number(v).filter(|n| *n > 0)
 }
 
 #[cfg(test)]
