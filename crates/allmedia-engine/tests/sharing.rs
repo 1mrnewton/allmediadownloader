@@ -1,0 +1,372 @@
+//! What downloads share, tested end to end against the local test server
+//! from `allmedia-testkit`: a host's connections, the engine-wide speed
+//! limit, and the credentials of a link, which belong to every request for
+//! its file.
+//!
+//! Nothing here asserts how long something took, only what happened within
+//! a generous bound: the suite must pass on a machine that is busy with
+//! other work.
+
+#![allow(clippy::unwrap_used)]
+
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, atomic::Ordering},
+    time::{Duration, Instant},
+};
+
+use allmedia_engine::{
+    BoxFuture, DownloadOptions, DownloadRequest, Engine, EngineError, Outcome, Source,
+    SourceRequest, UrlSource,
+};
+use allmedia_net::{Net, NetConfig, RetryPolicy, Url};
+use allmedia_testkit::{RequestRecord, Server, ServerConfig, serve};
+
+const KIB: usize = 1024;
+const MIB: usize = 1024 * KIB;
+
+/// An engine whose HTTP client allows `per_host` connections to one host.
+fn engine(per_host: usize) -> Engine {
+    let config = NetConfig {
+        max_connections_per_host: per_host,
+        retry: RetryPolicy {
+            max_attempts: 2,
+            base_delay: Duration::from_millis(10),
+            max_delay: Duration::from_millis(50),
+        },
+        ..NetConfig::default()
+    };
+    Engine::new(Net::new(&config).unwrap())
+}
+
+/// The app's defaults (8 connections), with a small `min_split` so that
+/// test-sized files still use all of them.
+fn options() -> DownloadOptions {
+    DownloadOptions {
+        min_split: 64 * KIB as u64,
+        retry_delay: Duration::from_millis(10),
+        ..DownloadOptions::default()
+    }
+}
+
+/// A fresh temp dir per test, removed when dropped.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "allmedia-sharing-{name}-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn request(url: Url, dest: &Path) -> DownloadRequest {
+    let mut r = DownloadRequest::new(Arc::new(UrlSource::new(url)), dest);
+    r.options = options();
+    r
+}
+
+#[track_caller]
+fn assert_file(path: &Path, expected: &[u8]) {
+    let got = std::fs::read(path).unwrap();
+    assert_eq!(got.len(), expected.len(), "file length");
+    if let Some(i) = got.iter().zip(expected).position(|(a, b)| a != b) {
+        panic!("byte {i} is {} but the server has {}", got[i], expected[i]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Credentials inside a link
+// ---------------------------------------------------------------------------
+
+const USER: &str = "user";
+const PASSWORD: &str = "s3cr3t-pw";
+/// `Basic` and base64 of `user:s3cr3t-pw`.
+const BASIC: &str = "Basic dXNlcjpzM2NyM3QtcHc=";
+
+/// `url` with a user name and password in it, as a person pastes it.
+fn with_login(url: &Url, user: &str, password: &str) -> Url {
+    let mut url = url.clone();
+    url.set_username(user).unwrap();
+    url.set_password(Some(password)).unwrap();
+    url
+}
+
+/// Every request must carry the link's credentials, and none was refused.
+#[track_caller]
+fn assert_all_authorized(server: &Server, requests: &[RequestRecord]) {
+    for r in requests {
+        assert_eq!(r.header("authorization"), Some(BASIC), "{r:?}");
+    }
+    assert_eq!(server.state.unauthorized.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+#[ignore = "reproduces the fault; the fix follows"]
+async fn credentials_in_a_link_go_with_every_request() {
+    let server = serve(ServerConfig::new(4 * MIB + 17)).await;
+    let plain = server.require_basic_auth("/file.bin", USER, PASSWORD);
+    let dir = TempDir::new("login");
+    let dest = dir.path("out.bin");
+
+    let outcome = engine(16)
+        .start(request(with_login(&plain, USER, PASSWORD), &dest))
+        .wait()
+        .await
+        .unwrap();
+
+    assert!(matches!(outcome, Outcome::Completed { .. }), "{outcome:?}");
+    assert_file(&dest, &server.body);
+    let seen = server.state.requests_to("/file.bin");
+    // The probe and one range per connection, at least.
+    assert!(seen.len() >= 9, "{} requests", seen.len());
+    assert!(server.state.max_active.load(Ordering::SeqCst) >= 2);
+    assert_all_authorized(&server, &seen);
+}
+
+#[tokio::test]
+#[ignore = "reproduces the fault; the fix follows"]
+async fn credentials_in_a_link_go_with_a_single_connection_download() {
+    let server = serve(ServerConfig {
+        ranges: false,
+        ..ServerConfig::new(MIB)
+    })
+    .await;
+    let plain = server.require_basic_auth("/file.bin", USER, PASSWORD);
+    let dir = TempDir::new("login-single");
+    let dest = dir.path("out.bin");
+
+    engine(16)
+        .start(request(with_login(&plain, USER, PASSWORD), &dest))
+        .wait()
+        .await
+        .unwrap();
+
+    assert_file(&dest, &server.body);
+    let seen = server.state.requests_to("/file.bin");
+    assert_eq!(seen.len(), 2, "the probe and the download");
+    assert_all_authorized(&server, &seen);
+}
+
+#[tokio::test]
+#[ignore = "reproduces the fault; the fix follows"]
+async fn escaped_characters_in_credentials_are_sent_as_typed() {
+    // `@` and `:` can only be written escaped inside a link. The server must
+    // get the characters the user meant.
+    let server = serve(ServerConfig::new(MIB)).await;
+    let plain = server.require_basic_auth("/file.bin", "us@er", "p:ss w/rd");
+    let link = with_login(&plain, "us@er", "p:ss w/rd");
+    assert!(link.as_str().contains("us%40er:p%3Ass%20w%2Frd@"), "{link}");
+    let dir = TempDir::new("login-escaped");
+    let dest = dir.path("out.bin");
+
+    engine(16).start(request(link, &dest)).wait().await.unwrap();
+
+    assert_file(&dest, &server.body);
+    assert_eq!(server.state.unauthorized.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn credentials_in_a_link_are_not_sent_on_to_another_host() {
+    // The link is on `site` and wants a password; it redirects to `cdn`, a
+    // different host (same address, another port).
+    let site = serve(ServerConfig::new(16)).await;
+    let cdn = serve(ServerConfig::new(3 * MIB)).await;
+    site.redirect("/download", cdn.url().as_str());
+    let plain = site.require_basic_auth("/download", USER, PASSWORD);
+    let dir = TempDir::new("login-cross-host");
+    let dest = dir.path("out.bin");
+
+    engine(16)
+        .start(request(with_login(&plain, USER, PASSWORD), &dest))
+        .wait()
+        .await
+        .unwrap();
+    assert_file(&dest, &cdn.body);
+
+    let asked = site.state.requests_to("/download");
+    assert_eq!(asked.len(), 1, "only the probe goes through the redirect");
+    assert_all_authorized(&site, &asked);
+    let seen = cdn.state.request_log.lock().unwrap().clone();
+    assert!(seen.len() >= 9, "probe and ranges: {}", seen.len());
+    for r in &seen {
+        assert_eq!(r.header("authorization"), None, "{r:?}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "reproduces the fault; the fix follows"]
+async fn credentials_in_a_link_stay_after_a_redirect_on_the_same_host() {
+    let server = serve(ServerConfig::new(3 * MIB)).await;
+    server.redirect("/download", "/file.bin");
+    server.require_basic_auth("/file.bin", USER, PASSWORD);
+    let plain = server.require_basic_auth("/download", USER, PASSWORD);
+    let dir = TempDir::new("login-same-host");
+    let dest = dir.path("out.bin");
+
+    engine(16)
+        .start(request(with_login(&plain, USER, PASSWORD), &dest))
+        .wait()
+        .await
+        .unwrap();
+
+    assert_file(&dest, &server.body);
+    let seen = server.state.requests_to("/file.bin");
+    assert!(seen.len() >= 9, "probe and ranges: {}", seen.len());
+    assert_all_authorized(&server, &seen);
+}
+
+/// A source whose link expires: `refresh` hands out the server's current
+/// link, with the same credentials in it.
+struct Relinking {
+    first: Url,
+    base: String,
+    state: Arc<allmedia_testkit::State>,
+}
+
+impl std::fmt::Debug for Relinking {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Relinking")
+    }
+}
+
+impl Source for Relinking {
+    fn request(&self) -> BoxFuture<'_, Result<SourceRequest, EngineError>> {
+        let req = SourceRequest::new(self.first.clone());
+        Box::pin(async move { Ok(req) })
+    }
+
+    fn refresh(&self) -> BoxFuture<'_, Result<SourceRequest, EngineError>> {
+        let path = self.state.valid_path.lock().unwrap().clone();
+        let url = Url::parse(&format!("{}{path}", self.base)).unwrap();
+        let req = SourceRequest::new(with_login(&url, USER, PASSWORD));
+        Box::pin(async move { Ok(req) })
+    }
+}
+
+#[tokio::test]
+#[ignore = "reproduces the fault; the fix follows"]
+async fn credentials_in_a_link_go_with_requests_after_a_refresh() {
+    let server = serve(ServerConfig {
+        chunk_delay: Duration::from_millis(5),
+        ..ServerConfig::new(3 * MIB)
+    })
+    .await;
+    let plain = server.require_basic_auth("/file.bin", USER, PASSWORD);
+    server.require_basic_auth("/fresh.bin", USER, PASSWORD);
+    let dir = TempDir::new("login-refresh");
+    let dest = dir.path("out.bin");
+    let source = Arc::new(Relinking {
+        first: with_login(&plain, USER, PASSWORD),
+        base: server.base.clone(),
+        state: server.state.clone(),
+    });
+    let mut req = DownloadRequest::new(source, &dest);
+    req.options = options();
+
+    let handle = engine(16).start(req);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while handle.progress().downloaded < 300 * KIB as u64 {
+        assert!(
+            Instant::now() < deadline,
+            "stalled: {:?}",
+            handle.progress()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // The link expires: the old path now answers 403.
+    *server.state.valid_path.lock().unwrap() = "/fresh.bin".into();
+    handle.wait().await.unwrap();
+
+    assert_file(&dest, &server.body);
+    let fresh = server.state.requests_to("/fresh.bin");
+    assert!(!fresh.is_empty(), "nothing was fetched from the new link");
+    assert_all_authorized(&server, &fresh);
+    assert_all_authorized(&server, &server.state.requests_to("/file.bin"));
+}
+
+/// Everything a failure can show a user or a log: the message, and the
+/// debug form with its sources.
+fn all_text(e: &EngineError) -> String {
+    let mut text = format!("{e} | {e:?}");
+    let mut source = std::error::Error::source(e);
+    while let Some(s) = source {
+        text.push_str(&format!(" | {s} | {s:?}"));
+        source = s.source();
+    }
+    text
+}
+
+#[tokio::test]
+#[ignore = "reproduces the fault; the fix follows"]
+async fn a_password_in_a_link_appears_in_no_error_text() {
+    // Refused by the server: the password is wrong.
+    let server = serve(ServerConfig::new(MIB)).await;
+    let plain = server.require_basic_auth("/file.bin", USER, "another");
+    let dir = TempDir::new("login-errors");
+    let link = with_login(&plain, USER, PASSWORD);
+    let err = engine(16)
+        .start(request(link.clone(), &dir.path("a.bin")))
+        .wait()
+        .await
+        .unwrap_err();
+    let text = all_text(&err);
+    assert!(text.contains("401"), "{text}");
+    assert!(!text.contains(PASSWORD), "{text}");
+
+    // Refused in mid-download: the probe is let through, the ranges are not.
+    let server = serve(ServerConfig::new(MIB)).await;
+    let plain = server.url();
+    let link_ok = with_login(&plain, USER, PASSWORD);
+    let handle_dir = dir.path("b.bin");
+    server.state.header_delay_ms.store(50, Ordering::SeqCst);
+    let handle = engine(16).start(request(link_ok, &handle_dir));
+    server.require_basic_auth("/file.bin", USER, "another");
+    let err = handle.wait().await.unwrap_err();
+    assert!(!all_text(&err).contains(PASSWORD), "{}", all_text(&err));
+
+    // Never reached: nothing listens on the port.
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let dead = Url::parse(&format!("http://{USER}:{PASSWORD}@127.0.0.1:{port}/f.bin")).unwrap();
+    let err = engine(16)
+        .start(request(dead.clone(), &dir.path("c.bin")))
+        .wait()
+        .await
+        .unwrap_err();
+    let text = all_text(&err);
+    assert!(
+        text.contains(&port.to_string()),
+        "names the address: {text}"
+    );
+    assert!(!text.contains(PASSWORD), "{text}");
+
+    // And the request itself, printed for a log.
+    let printed = format!(
+        "{:?}",
+        SourceRequest::new(link).header("Cookie", "sid=abc123")
+    );
+    assert!(!printed.contains(PASSWORD), "{printed}");
+    assert!(!printed.contains("abc123"), "{printed}");
+    assert!(
+        printed.contains(USER) && printed.contains("/file.bin"),
+        "{printed}"
+    );
+}
