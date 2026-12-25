@@ -148,6 +148,12 @@ impl From<&[u8]> for Item {
     }
 }
 
+impl<const N: usize> From<&[u8; N]> for Item {
+    fn from(bytes: &[u8; N]) -> Self {
+        Self::Bytes(bytes.to_vec())
+    }
+}
+
 impl From<Vec<u8>> for Item {
     fn from(bytes: Vec<u8>) -> Self {
         Self::Bytes(bytes)
@@ -186,6 +192,7 @@ mod tests {
         assert_eq!(Item::from("spam").encode(), b"4:spam");
         assert_eq!(Item::from("").encode(), b"0:");
         assert_eq!(Item::from(&b"\x00\xff"[..]).encode(), b"2:\x00\xff");
+        assert_eq!(Item::from(b"\x00\xff").encode(), b"2:\x00\xff");
         assert_eq!(
             Item::from(String::from("ten bytes!")).encode(),
             b"10:ten bytes!"
