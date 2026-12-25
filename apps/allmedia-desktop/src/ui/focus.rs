@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use gpui::{
     App, ClickEvent, DispatchPhase, Div, ElementId, FocusHandle, KeyDownEvent, Keystroke,
-    MouseDownEvent, Window, canvas, prelude::*,
+    MouseDownEvent, Window, canvas, prelude::*, px,
 };
 
 use crate::theme::{KeyboardNav, Ring, focus_ring};
@@ -36,15 +36,20 @@ pub(super) fn control_focus(
 /// The ring of a control, while it should be seen: the control has the focus,
 /// the user is moving with the keyboard, and the window is the active one.
 /// The control is `relative()` and adds this as its last child.
+///
+/// `border` is the width of the control's own border, or 0. An absolute child
+/// is placed from the inside of that border, and the ring's distance counts
+/// from the outside, so without it the gap would be a pixel short.
 pub(super) fn ring(
     focus: &FocusHandle,
     placement: Ring,
     radius: f32,
+    border: f32,
     window: &Window,
     cx: &App,
 ) -> Option<Div> {
     (focus.is_focused(window) && window.is_window_active() && keyboard_nav(cx))
-        .then(|| focus_ring(placement, radius, cx))
+        .then(|| focus_ring(placement, radius, cx).m(px(-border)))
 }
 
 /// Whether the last move was made with the keyboard.

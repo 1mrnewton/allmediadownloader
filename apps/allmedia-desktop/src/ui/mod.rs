@@ -9,6 +9,8 @@ mod bar;
 #[allow(dead_code)] // `Button` and `IconButton`, for the next round.
 mod button;
 #[allow(dead_code)] // For the next round.
+mod choice;
+#[allow(dead_code)] // For the next round.
 mod focus;
 mod icon;
 #[allow(dead_code)] // For the next round.
@@ -24,6 +26,7 @@ pub(crate) use icon::{icon, mark, spinner};
 pub(crate) use {
     badge::{TagKind, count, state_dot, tag},
     button::{Button, ButtonKind, ButtonSize, IconButton},
+    choice::{Check, Checkbox, RadioGroup, Segmented},
     focus::keyboard_root,
     tooltip::{TooltipExt, cut_text, tip_text},
 };

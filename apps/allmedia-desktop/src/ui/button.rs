@@ -297,7 +297,11 @@ impl RenderOnce for Button {
         } else {
             ink
         };
-        let radius = if kind == ButtonKind::Link { 0. } else { R_MD };
+        let (radius, border) = match kind {
+            ButtonKind::Link => (0., 0.),
+            ButtonKind::Quiet => (R_MD, 0.),
+            _ => (R_MD, BORDER),
+        };
 
         let content = div()
             .flex()
@@ -342,7 +346,7 @@ impl RenderOnce for Button {
                 self.on_press.filter(|_| phase == Phase::Ready),
                 |b, press| on_press(b, is_press, press),
             )
-            .children(ring(&focus, Ring::Outside, radius, window, cx))
+            .children(ring(&focus, Ring::Outside, radius, border, window, cx))
     }
 }
 
@@ -423,7 +427,7 @@ impl RenderOnce for IconButton {
             .when_some(self.on_press.filter(|_| enabled), |b, press| {
                 on_press(b, is_press, press)
             })
-            .children(ring(&focus, Ring::Outside, R_MD, window, cx))
+            .children(ring(&focus, Ring::Outside, R_MD, 0., window, cx))
     }
 }
 
