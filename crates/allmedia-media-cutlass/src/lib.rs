@@ -1,1 +1,175 @@
-//! A media backend written on Cutlass's container crates.
+//! A media backend written on Cutlass's container crates: the MP4 work of a
+//! download done in pure Rust, with no external program.
+//!
+//! [`CutlassBackend`] implements [`allmedia_media::MediaBackend`] under the
+//! name `cutlass`. It copies streams from MP4 files into a plain MP4 or M4A
+//! file without decoding them:
+//!
+//! - **Merge**: one video file (H.264, HEVC or AV1) and one AAC audio file,
+//!   plain or fragmented, into one MP4.
+//! - **Join segments**: the init piece and the fragmented MP4 pieces of an
+//!   HLS or DASH stream into one MP4.
+//! - **Remux**: a fragmented MP4 into a plain one.
+//! - **Extract audio**: the AAC track of an MP4 into an M4A, unconverted.
+//!
+//! Everything else gets a reason in plain words from
+//! [`supports`](allmedia_media::MediaBackend::supports): WebM, Opus, MP3,
+//! MPEG-TS, tags, subtitles, any conversion. The answer comes from the
+//! operation's shape alone; no file is opened to give it.
+//!
+//! ```
+//! use allmedia_media::{
+//!     AudioCodec, Container, MediaBackend, OpKind, OpSpec, StreamDesc, Support, VideoCodec,
+//! };
+//! use allmedia_media_cutlass::CutlassBackend;
+//!
+//! let backend = CutlassBackend::new();
+//! let merge = OpSpec::new(
+//!     OpKind::Merge,
+//!     vec![
+//!         StreamDesc::video(VideoCodec::H264).in_container(Container::Mp4),
+//!         StreamDesc::audio(AudioCodec::Aac).in_container(Container::M4a),
+//!     ],
+//!     Container::Mp4,
+//! );
+//! assert_eq!(backend.supports(&merge), Support::Yes);
+//!
+//! let webm = OpSpec::new(
+//!     OpKind::Merge,
+//!     vec![
+//!         StreamDesc::video(VideoCodec::Vp9).in_container(Container::WebM),
+//!         StreamDesc::audio(AudioCodec::Opus).in_container(Container::WebM),
+//!     ],
+//!     Container::WebM,
+//! );
+//! assert_eq!(backend.supports(&webm), Support::no("Can't write WebM yet"));
+//! ```
+//!
+//! # How a run goes
+//!
+//! The copy runs on a thread of its own, so the future `run` returns never
+//! blocks the thread that polls it, and needs no async runtime. The output
+//! is written to a temporary file beside its final place and renamed when
+//! it is whole. A cancel is seen between two samples and inside every read;
+//! the run then removes the temporary file and returns
+//! [`MediaError::Cancelled`]. Dropping the future does the same.
+//!
+//! What the output keeps of an input: every sample byte for byte, each
+//! track's codec configuration, timescale, language and colour tags, the
+//! decode order and the time every sample is shown. What changes is the
+//! layout: one index at the end of the file and the media in one piece
+//! before it.
+//!
+//! Protected media is recognised and refused by name. Nothing here
+//! decrypts.
+
+mod copy;
+mod fault;
+mod files;
+mod job;
+mod language;
+mod support;
+mod timing;
+
+use allmedia_media::{
+    BoxFuture, CancelToken, MediaBackend, MediaError, MediaOp, MediaOutput, OpSpec, ProgressSink,
+    Support, Unsupported,
+};
+
+use crate::copy::{Input, Job, Take};
+
+/// The backend's name, as a router and the settings know it.
+const NAME: &str = "cutlass";
+
+/// The MP4 paths of a download on Cutlass's reader and writer.
+///
+/// It holds nothing: make one and hand it to a
+/// [`MediaRouter`](allmedia_media::MediaRouter).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CutlassBackend;
+
+impl CutlassBackend {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl MediaBackend for CutlassBackend {
+    fn name(&self) -> &'static str {
+        NAME
+    }
+
+    fn supports(&self, op: &OpSpec) -> Support {
+        support::supports(op)
+    }
+
+    fn run<'a>(
+        &'a self,
+        op: MediaOp,
+        progress: &'a dyn ProgressSink,
+        cancel: CancelToken,
+    ) -> BoxFuture<'a, Result<MediaOutput, MediaError>> {
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(MediaError::Cancelled);
+            }
+            // Asked directly for something it says no to, it says no again.
+            let spec = op.spec();
+            if let Support::No { reason } = support::supports(&spec) {
+                return Err(Unsupported::by(NAME, spec, reason).into());
+            }
+            let job = job(op).ok_or_else(|| {
+                MediaError::backend(NAME, "an operation was taken that is not written")
+            })?;
+            job::start(move |control| copy::run(&job, control), progress, cancel)?.await
+        })
+    }
+}
+
+/// The copy an operation asks for, or `None` for one this backend does not
+/// do; [`support::supports`] has refused those before this is asked.
+fn job(op: MediaOp) -> Option<Job> {
+    let whole = |input: allmedia_media::Input, take| Input {
+        paths: vec![input.path],
+        streams: input.streams,
+        take,
+        bare_pieces: false,
+    };
+    match op {
+        MediaOp::Merge {
+            video, audio, out, ..
+        } => {
+            let mut inputs = vec![whole(video, Take::All)];
+            inputs.extend(audio.into_iter().map(|input| whole(input, Take::All)));
+            Some(Job { inputs, out })
+        }
+        MediaOp::Remux { input, out } => Some(Job {
+            inputs: vec![whole(input, Take::All)],
+            out,
+        }),
+        MediaOp::JoinSegments {
+            init,
+            segments,
+            streams,
+            out,
+        } => {
+            let bare_pieces = init.is_none();
+            let mut paths: Vec<_> = init.into_iter().collect();
+            paths.extend(segments);
+            Some(Job {
+                inputs: vec![Input {
+                    paths,
+                    streams,
+                    take: Take::All,
+                    bare_pieces,
+                }],
+                out,
+            })
+        }
+        MediaOp::ExtractAudio { input, out, .. } => Some(Job {
+            inputs: vec![whole(input, Take::FirstAudio)],
+            out,
+        }),
+        MediaOp::Tag { .. } => None,
+    }
+}
