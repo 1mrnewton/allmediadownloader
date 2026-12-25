@@ -147,6 +147,21 @@ fn time_left_on_bursts_moves_under_10_percent_and_is_within_15_percent_of_the_tr
 }
 
 #[test]
+fn time_left_is_never_more_than_2_s_off_in_the_last_15_s() {
+    let total = 100 * RATE;
+    for phase in [100, 300, 500] {
+        let end = 99_500 + phase;
+        for r in feed(every(100, end), total, bursts(phase)) {
+            if r.ms >= 85_000 {
+                let truth = (end - r.ms) as f64 / 1000.0;
+                let off = r.eta.unwrap() as f64 - truth;
+                assert!(off.abs() <= 2.0, "phase {phase}: {r:?}, wanted {truth}");
+            }
+        }
+    }
+}
+
+#[test]
 fn stall_reads_0_with_no_time_left_within_5_s_and_never_rises() {
     let last = 20_000;
     let arrive = bursts(500);
