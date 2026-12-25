@@ -1,8 +1,9 @@
 # allmedia-stream
 
-Brings an HLS stream's pieces to disk: it reads the playlist, downloads the
-initialization section and every segment into a folder, and hands back the
-files in playback order. It does not join them. A muxer takes it from there.
+Brings the pieces of an HLS or DASH stream to disk: it reads the playlist or
+manifest, downloads the initialization section and every segment into a
+folder, and hands back the files in playback order. It does not join them. A
+muxer takes it from there.
 
 - **In parallel**: six pieces at a time unless you say otherwise, through
   one shared [`allmedia-net`](../allmedia-net) client, so its per-host
@@ -23,8 +24,12 @@ files in playback order. It does not join them. A muxer takes it from there.
   and a stream under DRM each end in their own error before a single piece
   is asked for.
 
-Playlists are parsed by [`allmedia-hls`](../allmedia-hls). Needs a tokio
-runtime. No global state, no logger.
+Playlists are parsed by [`allmedia-hls`](../allmedia-hls) and manifests by
+[`allmedia-dash`](../allmedia-dash), both off the task that waits, so a cancel
+is heard at once. Needs a tokio runtime. No global state, no logger.
+
+What follows is about HLS and holds for DASH as well, unless [DASH](#dash)
+says otherwise.
 
 ## Example
 
@@ -81,13 +86,80 @@ A playlist whose keys belong to a DRM system is not planned: it ends in
 |---|---|
 | `init` | The initialization section (`EXT-X-MAP`), when the stream has one |
 | `segments` | Every segment, in playback order |
-| `container` | `MpegTs`, `FragmentedMp4` or `Unknown`, read from the first bytes of the first piece |
+| `container` | `MpegTs`, `FragmentedMp4`, `WebM` or `Unknown`, read from the first bytes of the first piece |
 | `duration` | The sum of the segments' durations |
 | `discontinuities` | Indexes into `segments`: the first segment after each `EXT-X-DISCONTINUITY` |
 | `bytes` | The size of all pieces together |
 
 The files are named by this crate (`init.mp4`, `seg-000000.ts`, ...). Only
 the extension is taken from a link, and only when it is short and plain.
+
+## DASH
+
+```rust,no_run
+use std::path::Path;
+
+use allmedia_net::{Net, NetConfig};
+use allmedia_stream::{FetchOptions, Limits, StreamRequest, Url, dash};
+
+# async fn run() -> Result<(), Box<dyn std::error::Error>> {
+let net = Net::new(&NetConfig::default())?;
+let link = Url::parse("https://media.example/show/manifest.mpd")?;
+let request = StreamRequest::new(link).identity("job 42");
+
+let plan = dash::plan(&net, &request, &Limits::default()).await?;
+let best = plan.tracks.iter().max_by_key(|track| track.bandwidth).ok_or("no track")?;
+let options = FetchOptions::default();
+let fetched = dash::fetch(&net, &request, &best.id, Path::new("show-v"), &options).await?;
+println!("{} segments of {:?}", fetched.segments.len(), best.kind);
+# Ok(()) }
+```
+
+A manifest keeps pictures and sound apart as a rule, so a video is two
+fetches, each into a folder of its own. `dash::plan` says how long the stream
+is, whether it is live, and which tracks there are: id, pictures or sound,
+codecs, picture size, frame rate, bandwidth, channels, language, container and
+about how many bytes. `dash::fetch` makes the promises `fetch` makes, with the
+same options. One identity text serves all tracks of a stream.
+
+**What a track is.** A track goes by the id of its `Representation`. When the
+manifest has several periods, the id must be there exactly once in each of
+them, always as pictures or always as sound. Anything else is not in the plan,
+and fetching it ends in `StreamError::Track`, which says why. Also left out:
+subtitles, preview pictures, tracks for fast forward, and tracks that depend
+on another.
+
+**Where the pieces are.** `SegmentTemplate` with numbers or a timeline,
+`SegmentList`, `SegmentBase` and a plain `BaseURL` are all fetched. The whole
+list of links is made and checked before the first piece is asked for; one bad
+link ends the fetch with the segment's number.
+
+- For `SegmentBase` the index in the file is read first, and the file comes in
+  the pieces it lists. The index itself is not among them: it means nothing
+  outside the file. When it cannot be used (not there, damaged, or not for a
+  file of this size), the file comes whole, as one segment without an
+  initialization section. A server that cannot be reached is an error instead,
+  because the pieces already on disk would be lost for nothing.
+- A `BaseURL` that leads to a folder brings a web page. That is refused by its
+  content type.
+- Numbered segments with nothing but a duration are counted from the length of
+  the period, which manifests round up. A 404 for the very last one, after the
+  usual retries, is therefore the end of the stream. A 404 for any other is an
+  error.
+- When a manifest names several servers (more than one `BaseURL`), only the
+  first is used.
+
+**Periods.** Their pieces come one after the other, and the first piece of each
+later period is in `discontinuities`. `init` holds one initialization section
+for all of them. If the periods name it at different addresses, each is
+fetched and they are compared: when they differ, the fetch ends in
+`StreamError::Unsupported`. So does a stream whose periods are a complete file
+each.
+
+**Not fetched**: live manifests and those that do not say where the stream ends
+(`StreamError::Live`), and tracks under any `ContentProtection`
+(`StreamError::Drm`), which is looked at before anything else in the manifest
+and before any segment is asked for.
 
 ## Stopping and carrying on
 
@@ -170,6 +242,9 @@ A failed or cancelled fetch keeps the complete pieces for the next one.
 - A playlist whose initialization section changes part way through:
   `StreamError::Unsupported`.
 
+`aes::Aes128` decrypts ordinary HLS encryption (`METHOD=AES-128`): it is a
+`Decryptor` to put into `FetchOptions::decryptor`.
+
 `Decryptor` is the one place where decryption plugs in. It is called once
 for every encrypted piece, after the piece is complete under its temporary
 name and before the rename, with the key's link, the IV (the key tag's own,
@@ -184,11 +259,15 @@ numbers; these are the defaults.
 
 | What | Limit | Past it |
 |---|---|---|
-| Playlist text | 16 MiB (`max_playlist_bytes`), counted as it is read, whatever the server declares | `PlaylistTooLarge` |
+| Playlist or manifest text | 16 MiB (`max_playlist_bytes`), counted as it is read, whatever the server declares | `PlaylistTooLarge` |
 | One link: the playlist's address, as given and after redirects, a piece's, and that of a piece's key | 8 KiB (`max_link_bytes`) | `LinkTooLong` |
 | One link as it stands in the playlist's text | the same 8 KiB, before the playlist is parsed | `PlaylistLinkTooLong` |
 | The memory the playlist's text and its links take, each link written out in full | 64 MiB (`max_resolved_bytes`), counted from the text before it is parsed | `LinksTooLarge` |
 | Segments in a media playlist | 100 000 (`max_segments`) | `TooManySegments` |
+| The segments of a DASH track and their links, all periods together | the same `max_segments` and `max_resolved_bytes`; each link counts twice its length | `TooManySegments`, `LinksTooLarge` |
+| Links of all representations in a manifest | `max_resolved_bytes` | `LinksTooLarge` |
+| Elements, depth and entries of a manifest | the parser's own limits: 500 000, 64 and 10 000 | `Manifest` |
+| The index of a DASH file | 4 MiB | the file is fetched whole |
 | Entries in a master playlist | 10 000 (the parser's own limit) | `Playlist` |
 | One piece | 4 GiB (`max_piece_bytes`); for a byte-range piece also never more than its range says | `Piece` with `TooLarge`: the download stops before the extra bytes reach the disk |
 | The whole stream | none by default (`max_total_bytes`) | `TooLarge` |
@@ -211,6 +290,11 @@ fourteen different ways and has each read in a process of its own: measured
 on macOS on 2026-12-25, in debug and release builds, the whole process
 stayed below 125 MB for a plan and below 150 MB for a fetch up to its first
 piece. The test fails at 200 MB.
+
+For DASH it does the same with eight manifests. On the same day seven of them
+stayed below 145 MB, plan or fetch. The eighth is 16 MiB of elements with
+nothing but attributes, which are all kept until the manifest is read: up to
+200 MB for a plan and 290 MB for a fetch. The test fails at 350 MB there.
 
 A whole-file piece must be answered with status 200 and at least one byte.
 Another status that is no error (204, say) and an empty body are failed

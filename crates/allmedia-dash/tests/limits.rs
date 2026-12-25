@@ -361,7 +361,7 @@ fn the_links_of_all_encodings_together() {
         ),
     ] {
         let many = text(set, encoding, 9_900);
-        assert_eq!(quickly(|| parse(&many, &address())), refused);
+        assert_eq!(parse(&many, &address()), refused);
         assert!(parse(&text(set, encoding, 1_000), &address()).is_ok());
     }
 

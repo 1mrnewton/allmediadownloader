@@ -1,4 +1,4 @@
-//! Fetching: every piece of a media playlist into a folder.
+//! Fetching: every piece of a stream into a folder.
 
 use std::{
     io::{self, BufRead},
@@ -88,7 +88,8 @@ impl Default for FetchOptions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Fetched {
-    /// The initialization section, when the stream has one (`EXT-X-MAP`).
+    /// The initialization section, when the stream has one (`EXT-X-MAP`, or
+    /// `Initialization` in a DASH manifest).
     /// It goes before the first segment.
     pub init: Option<PathBuf>,
     /// Every segment, in the order the playlist lists them.
@@ -98,8 +99,8 @@ pub struct Fetched {
     /// How long the stream plays: the sum of its segments' durations.
     pub duration: Duration,
     /// Indexes into `segments`. Each names the first segment after an
-    /// `EXT-X-DISCONTINUITY`: its encoding or timestamps do not carry on
-    /// from the segment before.
+    /// `EXT-X-DISCONTINUITY`, or of a later period of a DASH manifest: its
+    /// encoding or timestamps do not carry on from the segment before.
     pub discontinuities: Vec<usize>,
     /// The size of all the pieces together.
     pub bytes: u64,

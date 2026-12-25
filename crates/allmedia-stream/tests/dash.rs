@@ -575,6 +575,23 @@ async fn periods_are_joined_in_order() {
 }
 
 #[tokio::test]
+async fn a_section_all_periods_share_is_fetched_once() {
+    let (init, segments) = media(20, 4);
+    let period = |first: usize| {
+        let numbers = BY_NUMBER.replace("duration", &format!("startNumber='{first}' duration"));
+        format!("<Period duration='PT8S'>{}</Period>", video("v", &numbers))
+    };
+    let manifest = on_demand(16, &[period(1), period(3)].concat());
+    let server = serve(&manifest, numbered("/v/", &init, &segments)).await;
+    let folder = folder("dash-shared-init");
+    let fetched = fetch(&server, "v", &folder).await.unwrap();
+    assert_eq!(joined(&fetched), [init, segments.concat()].concat());
+    assert_eq!(fetched.discontinuities, [2]);
+    assert_eq!(server.hits("/v/init.mp4"), 1);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[tokio::test]
 async fn periods_that_start_differently_are_refused() {
     let (init, segments) = media(13, 4);
     // The same length, and another byte at the end.
@@ -1015,11 +1032,23 @@ fn a_cancel_is_heard_while_a_hostile_text_is_read() {
                 while !served.load(Ordering::SeqCst) {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(300)).await;
+                // The longest this thread was kept from looking at its clock.
+                let mut longest = Duration::ZERO;
+                let mut last = Instant::now();
+                for _ in 0..60 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    longest = longest.max(last.elapsed());
+                    last = Instant::now();
+                }
                 cancel.cancel();
-                Instant::now()
+                (Instant::now(), longest)
             };
-            let ((result, ended), asked) = tokio::join!(fetching, stopping);
+            let ((result, ended), (asked, longest)) = tokio::join!(fetching, stopping);
+            // Read on this thread, either text would keep it for longer.
+            assert!(
+                longest < Duration::from_millis(500),
+                "{is_dash}: {longest:?}"
+            );
             assert!(
                 matches!(result, Err(StreamError::Cancelled)),
                 "{is_dash}: {result:?}"

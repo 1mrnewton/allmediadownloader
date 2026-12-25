@@ -1,6 +1,6 @@
-//! Brings an HLS stream's pieces to disk.
+//! Brings the pieces of an HLS or DASH stream to disk.
 //!
-//! This crate reads a stream's playlist and downloads its pieces into a
+//! This crate reads a stream's playlist or manifest and downloads its pieces into a
 //! folder: the initialization section and every segment, several at a time,
 //! each under a temporary name until it is complete. It does not join them:
 //! what comes back is the list of files in playback order, for a muxer to
@@ -11,6 +11,8 @@
 //! - [`fetch`] downloads every piece of a media playlist into a folder and
 //!   returns a [`Fetched`]. A fetch into a folder an earlier one left asks
 //!   only for what is missing.
+//! - [`dash`] does both for a DASH manifest: [`dash::plan`] lists its tracks
+//!   and [`dash::fetch`] downloads one.
 //!
 //! [`FetchOptions`] holds what can be changed: how many pieces at a time,
 //! the retries, the [`Limits`], a [`ProgressFn`], a [`Cancel`], a
