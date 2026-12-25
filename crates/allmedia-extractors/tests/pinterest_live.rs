@@ -10,6 +10,23 @@ const VIDEO: &str = "https://www.pinterest.com/pin/142567144447870085/";
 /// A code that leads nowhere: the redirects end on the front page.
 const DEAD_SHORT_LINK: &str = "https://pin.it/zzzzzzzzz";
 
+/// The frame size in an MP4's header: the last two fields of the first track
+/// header (`tkhd`) that has a frame, as 16.16 fixed point numbers.
+fn frame_in_header(file: &[u8]) -> Option<(u32, u32)> {
+    let boxes = file.windows(4).enumerate().filter(|(_, w)| *w == b"tkhd");
+    boxes
+        .filter_map(|(at, _)| {
+            // Version 1 has three 64-bit fields where version 0 has 32 bits.
+            let sizes = at + 80 + if *file.get(at + 4)? == 1 { 12 } else { 0 };
+            let field = |from: usize| {
+                let bytes = file.get(from..from + 2)?;
+                Some(u32::from(u16::from_be_bytes(bytes.try_into().ok()?)))
+            };
+            Some((field(sizes)?, field(sizes + 4)?))
+        })
+        .find(|(w, h)| *w > 0 && *h > 0)
+}
+
 #[tokio::test]
 #[ignore = "talks to pinterest.com"]
 async fn public_video_and_its_file() {
@@ -32,10 +49,17 @@ async fn public_video_and_its_file() {
         panic!("no single best format");
     };
     let response = cx
-        .get(&best.url, &[("Range", "bytes=0-99")])
+        .get(&best.url, &[("Range", "bytes=0-65535")])
         .await
         .expect("file");
     assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    let head = response.bytes().await.expect("first bytes");
+    println!("{}: listed {:?}x{:?}", best.id, best.width, best.height);
+    assert_eq!(
+        best.width.zip(best.height),
+        frame_in_header(&head),
+        "the listed size is the file's"
+    );
 
     let short = Url::parse(DEAD_SHORT_LINK).expect("url");
     let err = registry.extract(&cx, &short).await.expect_err("dead link");

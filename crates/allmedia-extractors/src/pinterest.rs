@@ -3,7 +3,9 @@
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, host_matches,
     types::{Author, FileInfo, Format, MediaInfo, Playlist, PlaylistEntry, Protocol, Thumbnail},
-    util::{ext_from_url, link, new_format, new_media, text, title_from_text, unix_time},
+    util::{
+        ext_from_url, link, new_format, new_media, scaled_side, text, title_from_text, unix_time,
+    },
 };
 use serde_json::{Value, json};
 
@@ -329,10 +331,14 @@ fn video(list: &Value) -> Option<Video> {
         } else {
             let ext = ext_from_url(url).unwrap_or_else(|| "mp4".into());
             // The numbered encodings state the size of the upload, not theirs.
-            let stated = |side: &str| size(&v[side]).filter(|_| encoding(key).is_none());
+            let (width, height) = size(&v["width"])
+                .zip(size(&v["height"]))
+                .filter(|_| encoding(key).is_none())
+                .map(|upload| file_size(url, upload))
+                .unzip();
             Format {
-                width: stated("width"),
-                height: stated("height"),
+                width,
+                height,
                 ..new_format(id, url.clone(), &ext)
             }
         });
@@ -346,6 +352,26 @@ fn video(list: &Value) -> Option<Video> {
             .map(|d| d.round() as u64),
         thumbnail: variants.iter().find_map(|(_, v, _)| link(&v["thumbnail"])),
     })
+}
+
+/// The pixel size of the file behind `url`. `upload` is the size the site
+/// states, which is that of what was uploaded. A file scaled down from it
+/// says so at the end of its name: `<hash>_720w.mp4` is 720 pixels wide.
+/// The key of the entry is no help, `V_720P` is also given to files in full
+/// size.
+fn file_size(url: &Url, upload: (u32, u32)) -> (u32, u32) {
+    let (width, height) = upload;
+    match width_in_name(url) {
+        Some(to) if to > 0 && to < width => (to, scaled_side(height, width, to)),
+        _ => upload,
+    }
+}
+
+/// The number in `<name>_<number>w.<ext>`.
+fn width_in_name(url: &Url) -> Option<u32> {
+    let (stem, _) = url.path_segments()?.next_back()?.rsplit_once('.')?;
+    let (_, tag) = stem.rsplit_once('_')?;
+    tag.strip_suffix('w')?.parse().ok()
 }
 
 /// The number of a `V_EXP<n>` encoding.
@@ -512,6 +538,7 @@ mod tests {
     }
 
     const VIDEO: &str = include_str!("../tests/fixtures/pinterest-video.json");
+    const SCALED: &str = include_str!("../tests/fixtures/pinterest-video-scaled.json");
     const STORY: &str = include_str!("../tests/fixtures/pinterest-story.json");
     const CAROUSEL: &str = include_str!("../tests/fixtures/pinterest-carousel.json");
     const PICTURE: &str = include_str!("../tests/fixtures/pinterest-picture.json");
@@ -579,6 +606,40 @@ mod tests {
         assert_eq!(file.kind, FormatKind::Muxed);
         assert_eq!(file.ext, "mp4");
         assert_eq!((file.width, file.height), (Some(1080), Some(1920)));
+    }
+
+    #[test]
+    fn a_scaled_file_is_listed_in_its_own_size() {
+        let Ok(Extraction::Media(info)) = from_reply(&reply(SCALED), PIN) else {
+            panic!("expected media");
+        };
+        assert_eq!(ids(&info), ["v_hlsv4", "v_720p"]);
+        // The site states 1080 by 1920 for every entry. The file's own
+        // header says 720 by 1280.
+        let file = &info.formats[1];
+        assert_eq!((file.width, file.height), (Some(720), Some(1280)));
+    }
+
+    #[test]
+    fn sizes_from_file_names() {
+        let file = |name: &str| url(&format!("https://v1.pinimg.com/videos/{name}"));
+        let upload = (1080, 1920);
+        assert_eq!(file_size(&file("aa0002_720w.mp4"), upload), (720, 1280));
+        // Wide and odd frames keep their shape; both sides stay even.
+        assert_eq!(file_size(&file("a_720w.mp4"), (1920, 1080)), (720, 406));
+        // Nothing in the name, or nothing that scales down: as stated.
+        for name in [
+            "aa0001.mp4",
+            "a_t4.mp4",
+            "a_w.mp4",
+            "a_0w.mp4",
+            "a_1080w.mp4",
+            "a_9999999999w.mp4",
+            "_é.mp4",
+            "",
+        ] {
+            assert_eq!(file_size(&file(name), upload), upload, "{name}");
+        }
     }
 
     #[test]
