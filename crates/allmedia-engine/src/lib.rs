@@ -59,6 +59,6 @@ pub use download::{
 pub use error::EngineError;
 pub use probe::{MAX_FILENAME_BYTES, ProbeInfo, sanitize_filename};
 pub use progress::{Progress, SpeedMeter};
-pub use rate::RateLimiter;
+pub use rate::{RateLimiter, RateShare};
 pub use segments::{Segment, SegmentIdx, SegmentTable};
 pub use source::{BoxFuture, Source, SourceRequest, UrlSource};
