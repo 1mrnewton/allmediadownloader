@@ -70,6 +70,56 @@ impl Line {
     }
 }
 
+/// Whether the packets of the stream are counted on from one file to the
+/// next. Many writers do that, and then the count shows what is missing where
+/// one file ends and the next starts. Others start anew in every file.
+#[derive(Default)]
+pub(crate) struct Counting {
+    /// In how many places it went on, since the last where it did not.
+    on: u32,
+    /// Whether it did not at the start of this file.
+    broke: bool,
+    /// Whether it was known before this file.
+    known: bool,
+}
+
+impl Counting {
+    /// The number of streams or files that have to agree. That one follows
+    /// on by chance is not rare: the counts go to 16.
+    const PROOF: u32 = 2;
+
+    /// Takes the first packet that one of the streams has in a file.
+    pub(crate) fn joins(&mut self, follows: bool) {
+        self.on += u32::from(follows);
+        self.broke |= !follows;
+    }
+
+    pub(crate) fn next_file(&mut self) {
+        if std::mem::take(&mut self.broke) {
+            self.on = 0;
+        }
+        self.known = self.on >= Self::PROOF;
+    }
+
+    /// Whether a packet that does not follow on at the start of this file
+    /// has others missing before it.
+    fn goes_on(&self) -> bool {
+        self.known || (self.on >= Self::PROOF && !self.broke)
+    }
+}
+
+/// Whether a packet with this count comes next after one with that.
+pub(crate) fn follows(last: u8, count: u8) -> bool {
+    (last + 1) & 0x0F == count
+}
+
+/// What the streams of a program share.
+#[derive(Default)]
+pub(crate) struct Common {
+    line: Line,
+    pub(crate) counting: Counting,
+}
+
 pub(crate) struct Lane {
     pub(crate) media: Media,
     pub(crate) kind: Kind,
@@ -78,6 +128,8 @@ pub(crate) struct Lane {
     assembler: Assembler,
     /// The last packet and the number in it that counts them.
     last: Option<(u8, [u8; TS_PACKET_BYTES])>,
+    /// Whether the last packet had filling in it.
+    filled: bool,
     /// Goes up by [`CLEAR`] with every scrambled packet, and down by one with
     /// every clear one.
     scrambled: u32,
@@ -102,6 +154,7 @@ impl Lane {
             pid: Some(pid),
             assembler: Assembler::default(),
             last: None,
+            filled: false,
             scrambled: 0,
             in_file: false,
             quiet: true,
@@ -153,7 +206,7 @@ impl Lane {
         parsed: &Parsed,
         bytes: &[u8; TS_PACKET_BYTES],
         file: usize,
-        line: &mut Line,
+        common: &mut Common,
     ) -> Result<(), Refused> {
         let header = parsed.header;
         if header.scrambling != 0 {
@@ -172,15 +225,20 @@ impl Lane {
             if !first_in_file && *number == header.continuity && last == bytes {
                 return Ok(());
             }
-            let follows = (number + 1) & 0x0F == header.continuity;
+            let follows = follows(*number, header.continuity);
             // Many writers count from zero in every file, or start a new
             // count on purpose. Then this has to be a new PES packet.
-            let anew = header.start && (first_in_file || parsed.adaptation.discontinuity);
+            let may_break = first_in_file && !common.counting.goes_on();
+            let anew = header.start && (may_break || parsed.adaptation.discontinuity);
+            if first_in_file {
+                common.counting.joins(follows);
+            }
             if !follows && !anew {
-                self.lose(line)?;
+                self.lose(false, common)?;
             }
         }
         self.last = Some((header.continuity, *bytes));
+        self.filled = is_filled(bytes);
         self.quiet = false;
 
         let payload = bytes.get(parsed.payload_at..).unwrap_or_default();
@@ -193,13 +251,13 @@ impl Lane {
             });
         whole
             .into_iter()
-            .try_for_each(|pes| self.contents(pes, line))
+            .try_for_each(|pes| self.contents(pes, common))
     }
 
-    fn contents(&mut self, pes: RawPes, line: &mut Line) -> Result<(), Refused> {
+    fn contents(&mut self, pes: RawPes, common: &mut Common) -> Result<(), Refused> {
         self.heard = true;
         let is_short = pes.short;
-        let pes = timed(pes, line);
+        let pes = timed(pes, &mut common.line);
         let done = match &mut self.media {
             Media::Picture(picture) if is_short => picture.break_off(Some(pes), &mut self.out),
             Media::Picture(picture) => picture.push(pes, &mut self.out),
@@ -225,15 +283,19 @@ impl Lane {
 
     /// Something of the stream is missing here. A picture that is not whole
     /// is left out. A PES packet of sound has many frames, and those that
-    /// came are whole.
-    pub(crate) fn lose(&mut self, line: &mut Line) -> Result<(), Refused> {
+    /// came are whole. `damaged` says that the last packet may be so too.
+    pub(crate) fn lose(&mut self, damaged: bool, common: &mut Common) -> Result<(), Refused> {
+        if self.filled && !damaged {
+            // The PES packet was over, and what is missing came after it.
+            self.flush(common)?;
+        }
         let mut part = None;
         self.assembler.flush(&mut |pes| part = pes.ok());
         if let Some(pes) = &mut part {
             pes.short = true;
         }
         match (part, &mut self.media) {
-            (Some(pes), _) => return self.contents(pes, line),
+            (Some(pes), _) => return self.contents(pes, common),
             (None, Media::Picture(picture)) => picture.break_off(None, &mut self.out)?,
             (None, Media::Sound(sound)) => sound.cut(),
         }
@@ -242,18 +304,18 @@ impl Lane {
     }
 
     /// The PES packet that is on its way is over.
-    fn flush(&mut self, line: &mut Line) -> Result<(), Refused> {
+    fn flush(&mut self, common: &mut Common) -> Result<(), Refused> {
         let mut whole = Vec::new();
         self.assembler.flush(&mut |pes| whole.extend(pes));
         whole
             .into_iter()
-            .try_for_each(|pes| self.contents(pes, line))
+            .try_for_each(|pes| self.contents(pes, common))
     }
 
     /// The stream ends here, or stays away for a while: everything that is
     /// on its way becomes ready.
-    pub(crate) fn finish(&mut self, line: &mut Line) -> Result<(), Refused> {
-        self.flush(line)?;
+    pub(crate) fn finish(&mut self, common: &mut Common) -> Result<(), Refused> {
+        self.flush(common)?;
         match &mut self.media {
             Media::Picture(picture) => picture.finish(&mut self.out)?,
             Media::Sound(sound) => sound.cut(),
@@ -265,13 +327,13 @@ impl Lane {
     }
 
     /// The stream goes on in packets with another number, or in none.
-    pub(crate) fn move_to(&mut self, pid: Option<u16>, line: &mut Line) -> Result<(), Refused> {
+    pub(crate) fn move_to(&mut self, pid: Option<u16>, common: &mut Common) -> Result<(), Refused> {
         if pid == self.pid {
             return Ok(());
         }
         self.pid = pid;
         self.last = None;
-        self.flush(line)
+        self.flush(common)
     }
 
     /// What this kind of stream is called.
@@ -282,6 +344,21 @@ impl Lane {
             "audio"
         }
     }
+}
+
+/// Whether a packet has filling in it. A packet has to be full, and what
+/// comes after a PES packet starts in a new one, so its last has some unless
+/// it fits by chance. None of the others needs any.
+fn is_filled(packet: &[u8; TS_PACKET_BYTES]) -> bool {
+    let [_, _, _, control, length, flags, ..] = *packet;
+    if control & 0x20 == 0 {
+        return false;
+    }
+    // The flags, two clocks and a countdown. What else there may be says
+    // itself how long it is, and is left alone.
+    let has = |bit: u8| usize::from(flags & bit != 0);
+    let used = 1 + 6 * has(0x10) + 6 * has(0x08) + has(0x04);
+    length == 0 || (flags & 0x03 == 0 && usize::from(length) > used)
 }
 
 /// A PES packet with its times on the line.
@@ -301,6 +378,47 @@ mod tests {
     use super::*;
 
     const START: i64 = time::WRAP;
+
+    #[test]
+    fn filling_is_told_from_the_fields_of_a_packet() {
+        let packet = |head: &[u8]| {
+            let mut bytes = [0xFF; TS_PACKET_BYTES];
+            bytes[..3].copy_from_slice(&[0x47, 0, 0x50]);
+            bytes[3..3 + head.len()].copy_from_slice(head);
+            is_filled(&bytes)
+        };
+        // No room for any, a byte, two bytes, and many.
+        assert!(!packet(&[0x10]));
+        assert!(packet(&[0x30, 0]));
+        assert!(packet(&[0x30, 2, 0]));
+        assert!(packet(&[0x30, 90, 0x40]));
+        // A key picture's mark, and that with a clock, alone and filled up.
+        assert!(!packet(&[0x30, 1, 0x40]));
+        assert!(!packet(&[0x30, 7, 0x50]));
+        assert!(packet(&[0x30, 8, 0x50]));
+        // Data of the writer's own.
+        assert!(!packet(&[0x30, 20, 0x02]));
+    }
+
+    #[test]
+    fn counting_on_is_known_when_two_agree_and_none_does_not() {
+        let mut counting = Counting::default();
+        counting.joins(true);
+        assert!(!counting.goes_on());
+        counting.next_file();
+        counting.joins(true);
+        assert!(counting.goes_on());
+        counting.next_file();
+        // It is known from the files before, and not from this one on.
+        counting.joins(false);
+        assert!(counting.goes_on());
+        counting.next_file();
+        assert!(!counting.goes_on());
+        counting.joins(false);
+        counting.joins(true);
+        counting.joins(true);
+        assert!(!counting.goes_on());
+    }
 
     #[test]
     fn times_go_on_over_the_turn_of_the_clock() {

@@ -221,6 +221,15 @@ order than they are stored in, that can't be told, and the input is refused.
 | The first pieces do not start with a key picture | Pictures before the first key picture are left out, sound is not |
 | A later piece does not | Copied as it is |
 
+**A piece that ends early, exactly between two packets**, looks like a piece
+that is whole. Its last picture is known to be cut when its PES packet says how
+long it is, which writers do for small pictures, or when the packets are
+counted on through the pieces, which shows at the start of the next one. It
+can't be seen, and the picture is written as far as it goes, in the last piece
+of a stream, in a stream that counts anew in every piece, and when a multiple of
+16 packets is missing, because the count goes to 16. Two streams or tables have
+to agree that the count goes on before it is relied on.
+
 **Sound.** AAC frames are taken out of their ADTS headers, which make the
 description of the track. HE-AAC (v1 and v2) that is signalled only inside the
 stream is copied with it and described as the AAC it is built on; players find

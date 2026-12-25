@@ -15,11 +15,11 @@
 use std::path::Path;
 
 use allmedia_media::MediaError;
-use cutlass_mpegts::packet;
+use cutlass_mpegts::packet::{self, Header};
 
 use super::{
     LARGEST,
-    lane::{Lane, Line, Media},
+    lane::{Common, Lane, Media, follows},
     packets::{Event, Packets},
     sets::Refused,
     tables::{self, Tables},
@@ -42,7 +42,12 @@ pub(crate) struct Stream<'a> {
     /// The number of the program that is copied.
     program: u16,
     pub(crate) lanes: Vec<Lane>,
-    line: Line,
+    common: Common,
+    /// The packets of tables: their number, the last count, and whether the
+    /// file that is read has had one.
+    counts: Vec<(u16, u8, bool)>,
+    /// The number of the last packet.
+    last: u16,
     /// The file whose frames go to the copy at present.
     entered: Option<usize>,
     /// Whether everything has been read.
@@ -57,7 +62,9 @@ impl<'a> Stream<'a> {
             tables: Tables::default(),
             program,
             lanes,
-            line: Line::default(),
+            common: Common::default(),
+            counts: Vec::new(),
+            last: packet::NULL_PID,
             entered: None,
             over: false,
         }
@@ -74,17 +81,24 @@ impl<'a> Stream<'a> {
                 let bytes = *bytes;
                 self.packet(&bytes)
             }
-            Some(Event::Lost) => {
+            Some(Event::Lost { damaged }) => {
                 let mut lanes = self.lanes.iter_mut();
-                lanes.try_for_each(|lane| lane.lose(&mut self.line))
+                lanes.try_for_each(|lane| {
+                    let damaged = damaged && lane.pid == Some(self.last);
+                    lane.lose(damaged, &mut self.common)
+                })
             }
             Some(Event::Ended(_)) => {
                 // A track that was not in the file does not go on in the
                 // next as if it had been.
+                self.common.counting.next_file();
+                for (.., in_file) in &mut self.counts {
+                    *in_file = false;
+                }
                 let mut lanes = self.lanes.iter_mut();
                 lanes.try_for_each(|lane| match std::mem::replace(&mut lane.in_file, false) {
                     true => Ok(()),
-                    false => lane.finish(&mut self.line),
+                    false => lane.finish(&mut self.common),
                 })
             }
             None => {
@@ -100,7 +114,7 @@ impl<'a> Stream<'a> {
 
     fn finish(&mut self, which: impl Fn(&Lane) -> bool) -> Result<(), Refused> {
         let mut lanes = self.lanes.iter_mut().filter(|lane| which(lane));
-        lanes.try_for_each(|lane| lane.finish(&mut self.line))
+        lanes.try_for_each(|lane| lane.finish(&mut self.common))
     }
 
     fn refused(&self, refused: Refused) -> Stop {
@@ -127,18 +141,38 @@ impl<'a> Stream<'a> {
         if header.error || !header.payload {
             return Ok(());
         }
+        self.last = header.pid;
         if let Some(lane) = self
             .lanes
             .iter_mut()
             .find(|lane| lane.pid == Some(header.pid))
         {
-            return lane.packet(&parsed, bytes, self.packets.file(), &mut self.line);
+            return lane.packet(&parsed, bytes, self.packets.file(), &mut self.common);
         }
+        if !self.tables.has(header.pid) {
+            return Ok(());
+        }
+        self.count(header);
         let payload = bytes.get(parsed.payload_at..).unwrap_or_default();
-        if self.tables.has(header.pid) && self.tables.take(header.pid, payload, header.start) {
+        if self.tables.take(header.pid, payload, header.start) {
             return self.assign();
         }
         Ok(())
+    }
+
+    /// Takes note of the count in a packet of a table. The first of every
+    /// file says whether the packets are counted on from the file before.
+    fn count(&mut self, header: Header) {
+        let known = self.counts.iter_mut().find(|(pid, ..)| *pid == header.pid);
+        let Some((_, last, in_file)) = known else {
+            self.counts.push((header.pid, header.continuity, true));
+            return;
+        };
+        if !std::mem::replace(in_file, true) {
+            let follows = follows(*last, header.continuity);
+            self.common.counting.joins(follows);
+        }
+        *last = header.continuity;
     }
 
     /// Follows the tables: finds the packets each track is in from here on.
@@ -172,7 +206,7 @@ impl<'a> Stream<'a> {
                     )));
                 }
             }
-            lane.move_to(to, &mut self.line)?;
+            lane.move_to(to, &mut self.common)?;
         }
         Ok(())
     }

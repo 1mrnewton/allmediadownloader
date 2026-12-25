@@ -329,12 +329,8 @@ fn a_packet_lost_from_a_picture_in_several_pes_packets_loses_that_picture() {
             let lost = inside_a_picture(&pieces.0[1]);
             pieces.0[1].drain(lost * ts::PACKET..(lost + 1) * ts::PACKET);
             let missing = lost_pictures("ts-lost-spread", name, &pieces);
-            // For HEVC the first PES packet has no more than what stands in
-            // front of the picture, so the one before may not be whole.
             let key = if name == "hevc" { 22 } else { 25 };
-            let doubtful = usize::from(name == "hevc" && stated);
-            let want = Vec::from_iter(key - doubtful..=key);
-            assert_eq!(missing, want, "{name}, {stated}");
+            assert_eq!(missing, [key], "{name}, {stated}");
         }
     }
 }
@@ -355,6 +351,87 @@ fn a_piece_that_ends_inside_a_stated_length_loses_that_picture() {
         let missing = missing(got.video(), all.video(), start, name);
         let second = if name == "hevc" { 22..47 } else { 25..50 };
         assert_eq!(missing, Vec::from_iter(second), "{name}");
+    }
+}
+
+#[test]
+fn whichever_packet_is_lost_no_picture_comes_out_in_part() {
+    // How the pictures are packed: as they are, and in several PES packets.
+    for name in ["h264", "plain", "hevc"] {
+        for spread in [None, Some((150, false)), Some((150, true))] {
+            let mut whole = Pieces::of(name);
+            if let Some((size, stated)) = spread {
+                whole.spread_pictures(size, stated);
+            }
+            whole.recount(true);
+            let packets = ts::packets_of(&whole.0[1]).iter().enumerate();
+            let pictures = packets.filter(|(_, packet)| pid(packet.as_slice()) == ts::PICTURE);
+            for (lost, _) in pictures {
+                let mut pieces = whole.clone();
+                pieces.0[1].drain(lost * ts::PACKET..(lost + 1) * ts::PACKET);
+                let missing = lost_pictures("ts-lost-any", name, &pieces);
+                // The one it was of, and at the border of two maybe both.
+                assert!(
+                    (1..=2).contains(&missing.len()),
+                    "{name}, {spread:?}, packet {lost}: {missing:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn wherever_a_piece_is_cut_no_picture_comes_out_in_part() {
+    // The packets are counted on through the pieces, so the third shows
+    // what the second lacks.
+    for name in ["h264", "plain", "hevc"] {
+        for spread in [None, Some((150, false)), Some((150, true))] {
+            let mut whole = Pieces::of(name);
+            if let Some((size, stated)) = spread {
+                whole.spread_pictures(size, stated);
+            }
+            whole.recount(true);
+            let want = origin(name);
+            let packets = whole.0[1].len() / ts::PACKET;
+            for cut in 3..packets {
+                // The count goes to 16, so it can't tell of so many.
+                let lost = ts::packets_of(&whole.0[1])[cut..].iter();
+                let lost = lost.filter(|packet| pid(packet.as_slice()) == ts::PICTURE);
+                if lost.count() % 16 == 0 {
+                    continue;
+                }
+                let mut pieces = whole.clone();
+                pieces.0[1].truncate(cut * ts::PACKET);
+                let got = joined("ts-cut-any", &pieces);
+                let start = shifts(got.audio(), want.audio(), 0..10)[0];
+                let missing = missing(got.video(), want.video(), start, name);
+                // All of the third piece is there.
+                let third = if name == "hevc" { 47 } else { 50 };
+                assert!(
+                    missing.iter().all(|at| *at < third),
+                    "{name}, {spread:?}, cut at {cut}: {missing:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_missing_piece_takes_nothing_of_its_neighbours() {
+    // Two pieces that are there say that the packets are counted on.
+    for name in ["h264", "plain", "hevc"] {
+        let mut pieces = Pieces::of(name);
+        pieces.recount(true);
+        let cuts: Vec<usize> = [20, 40, 60, 80].into();
+        let mut pieces = pieces.cut_at(&cuts);
+        pieces.0.remove(3);
+        let got = joined("ts-counted-hole", &pieces);
+        let (video, audio) = (got.video(), got.audio());
+        let want = origin(name);
+        let start = shifts(audio, want.audio(), 0..10)[0];
+        let pictures = missing(video, want.video(), start, name);
+        // 20 packets, and no more pictures than start in them.
+        assert!((1..=20).contains(&pictures.len()), "{name}: {pictures:?}");
     }
 }
 

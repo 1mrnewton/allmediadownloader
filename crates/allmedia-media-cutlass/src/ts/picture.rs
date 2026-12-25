@@ -51,6 +51,9 @@ pub(crate) struct Picture {
     sets: Sets,
     /// Room for what the framer gives.
     units: Vec<Unit>,
+    /// A PES packet with no more than what stands in front of a picture. It
+    /// is kept back, because it shows that the picture before is whole.
+    lead: Option<Pes>,
     /// Whether nothing is of use until a picture starts.
     adrift: bool,
     /// Whether a picture has gone on in a PES packet after its first.
@@ -74,6 +77,7 @@ impl Picture {
             framer: Framer::new(codec.kind(), None, LARGEST),
             sets: Sets::new(codec, place),
             units: Vec::new(),
+            lead: None,
             adrift: true,
             spread: false,
             started: false,
@@ -97,17 +101,34 @@ impl Picture {
     #[cfg(test)]
     pub(crate) fn held(&self) -> usize {
         let last = self.last.as_ref();
-        self.framer.buffered() + last.map_or(0, |frame| frame.packet.payload.len())
+        let lead = self.lead.as_ref().map_or(0, |pes| pes.payload.len());
+        self.framer.buffered() + lead + last.map_or(0, |frame| frame.packet.payload.len())
     }
 
     /// Takes the contents of the next PES packet, whose `position` is the
     /// number of its file, and adds the pictures that are complete to `out`.
     pub(crate) fn push(&mut self, pes: Pes, out: &mut Vec<Frame>) -> Result<(), Refused> {
-        if let Some((pes, _)) = self.fitting(pes) {
-            // A picture that is larger than any is damaged, and is dropped.
-            self.adrift = self.framer.push(pes, &mut self.units).is_err();
+        if let Some((pes, start)) = self.fitting(pes) {
+            self.adrift = false;
+            let lead = match start {
+                Some(Start { at: 0, seen: false }) => self.lead.replace(pes),
+                _ => {
+                    let lead = self.lead.take();
+                    self.frame(lead);
+                    Some(pes)
+                }
+            };
+            self.frame(lead);
         }
         self.collect(out)
+    }
+
+    /// Hands a PES packet to the finder of pictures. A picture that is
+    /// larger than any is damaged, and is dropped.
+    fn frame(&mut self, pes: Option<Pes>) {
+        if let Some(pes) = pes {
+            self.adrift |= self.framer.push(pes, &mut self.units).is_err();
+        }
     }
 
     /// The stream breaks off after what came so far, or inside `part`, a PES
@@ -119,11 +140,13 @@ impl Picture {
         out: &mut Vec<Frame>,
     ) -> Result<(), Refused> {
         let part = part.filter(|pes| !pes.payload.is_empty());
-        match part.and_then(|pes| self.fitting(pes)) {
+        let part = part.and_then(|pes| self.fitting(pes));
+        match part {
             // The next picture has started, with nothing in it yet.
+            _ if self.lead.take().is_some() => self.framer.flush(&mut self.units),
             Some((_, Some(Start { at: 0, seen: false }))) => self.framer.flush(&mut self.units),
             Some((pes, _)) => {
-                let _ = self.framer.push(pes, &mut self.units);
+                self.frame(Some(pes));
                 self.framer.reset();
             }
             None if self.spread => self.framer.reset(),
@@ -135,6 +158,8 @@ impl Picture {
 
     /// The track ends, or stays away for a while.
     pub(crate) fn finish(&mut self, out: &mut Vec<Frame>) -> Result<(), Refused> {
+        let lead = self.lead.take();
+        self.frame(lead);
         self.framer.flush(&mut self.units);
         self.adrift = true;
         self.collect(out)?;
@@ -423,6 +448,15 @@ mod tests {
         let rest = || [vec![more(&[later])], after()].concat();
         let part = more(&[later]);
         assert_eq!(broken(whole(), Some(part), rest()), [0, 10800]);
+        // After what stands in front of the next one.
+        let ahead = Pes {
+            payload: payload(&[&[9, 0xF0]]),
+            ..picture(false, at(2))
+        };
+        let led = [whole(), vec![ahead.clone()]].concat();
+        for part in [None, Some(more(&[later])), Some(more(&[&[0x41, 0x9A]]))] {
+            assert_eq!(broken(led.clone(), part, rest()), [0, 3600, 10800]);
+        }
         // Between two of them, when that is how they come.
         let spread = [whole(), vec![more(&[later]), picture(false, at(2))]].concat();
         assert_eq!(broken(spread, None, rest()), [0, 3600, 10800]);

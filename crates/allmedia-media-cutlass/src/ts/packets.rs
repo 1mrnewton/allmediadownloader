@@ -36,7 +36,11 @@ pub(crate) enum Event<'a> {
     Packet(&'a [u8; TS_PACKET_BYTES]),
     /// Something is missing here or is not a packet: what comes next does
     /// not follow on from what came last.
-    Lost,
+    Lost {
+        /// Whether the last packet may be damaged as well, because the next
+        /// was not where it should be.
+        damaged: bool,
+    },
     /// This file is over.
     Ended(usize),
 }
@@ -108,7 +112,7 @@ impl Packets {
                     let bytes = bytes.ok_or_else(|| not_ts(pieces, self.file))?;
                     Ok(Some(Event::Packet(bytes)))
                 }
-                Step::Lost => Ok(Some(Event::Lost)),
+                Step::Lost { damaged } => Ok(Some(Event::Lost { damaged })),
                 Step::Ended if self.end > self.start && !self.found => {
                     Err(not_ts(pieces, self.file))
                 }
@@ -133,7 +137,10 @@ impl Packets {
                 // than its packets.
                 let is_packet = self.buffer[from] == SYNC_BYTE;
                 self.at = self.end;
-                return Ok(if is_packet { Step::Lost } else { Step::Ended });
+                return Ok(match is_packet {
+                    true => Step::Lost { damaged: false },
+                    false => Step::Ended,
+                });
             }
             if self.buffer[from] == SYNC_BYTE {
                 self.at += size.stride() as u64;
@@ -151,7 +158,7 @@ impl Packets {
         }
         self.search(pieces)?;
         Ok(match self.size {
-            _ if before.is_some() && !self.is_filling(due) => Step::Lost,
+            _ if before.is_some() && !self.is_filling(due) => Step::Lost { damaged: true },
             Some(_) => return self.step(pieces),
             None => Step::Ended,
         })
@@ -236,7 +243,9 @@ impl Packets {
 enum Step {
     /// A packet at this place in the buffer.
     Packet(usize),
-    Lost,
+    Lost {
+        damaged: bool,
+    },
     Ended,
 }
 
@@ -296,7 +305,7 @@ mod tests {
         while let Some(event) = reader.next(&mut pieces, &control)? {
             seen.push(match event {
                 Event::Packet(bytes) => i32::from(bytes[100]),
-                Event::Lost => -1,
+                Event::Lost { .. } => -1,
                 Event::Ended(_) => -2,
             });
         }
