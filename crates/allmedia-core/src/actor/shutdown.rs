@@ -4,22 +4,35 @@ use std::time::{Duration, Instant};
 
 use allmedia_store::JobState;
 use tokio::sync::oneshot;
-use tracing::info;
+use tracing::{info, warn};
 
 use super::{Actor, Phase};
+use crate::CoreError;
 
 /// How long shutdown waits for downloads to flush before giving up.
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+pub(super) const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+/// A shutdown that has begun.
+pub(super) struct Closing {
+    replies: Vec<oneshot::Sender<Result<(), CoreError>>>,
+    /// When to stop waiting for downloads.
+    pub(super) deadline: Instant,
+}
 
 impl Actor {
-    pub(super) async fn begin_shutdown(&mut self, reply: Option<oneshot::Sender<()>>) {
+    pub(super) async fn begin_shutdown(
+        &mut self,
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    ) {
         match &mut self.shutdown {
-            Some((replies, _)) => replies.extend(reply),
+            Some(closing) => closing.replies.extend(reply),
             None => {
                 info!("core shutting down");
                 self.closing.send_replace(true);
-                self.shutdown =
-                    Some((reply.into_iter().collect(), Instant::now() + SHUTDOWN_GRACE));
+                self.shutdown = Some(Closing {
+                    replies: reply.into_iter().collect(),
+                    deadline: Instant::now() + self.grace,
+                });
                 for entry in self.jobs.values_mut() {
                     let Some(run) = &mut entry.run else {
                         continue;
@@ -34,10 +47,22 @@ impl Actor {
                         Phase::Downloading(control) => control.pause(),
                     }
                 }
+                // Only in case the app is killed while it waits: every
+                // download is saved again when it stops, or when time is up.
+                self.save_progress().await;
             }
         }
+        self.check_shutdown().await;
+    }
+
+    /// Downloads didn't stop in time: saves what there is of them and stops
+    /// the core.
+    pub(super) async fn give_up_waiting(&mut self) {
+        warn!("shutdown: downloads didn't stop in time; saving what we have");
+        let running = self.jobs.values().filter(|e| e.run.is_some()).count();
         self.save_progress().await;
-        self.check_shutdown();
+        self.settle_unstopped().await;
+        self.finish_shutdown(running).await;
     }
 
     /// Time is up for the downloads that are still running. What the user
@@ -60,16 +85,33 @@ impl Actor {
         }
     }
 
-    pub(super) fn check_shutdown(&mut self) {
+    pub(super) async fn check_shutdown(&mut self) {
         if self.shutdown.is_some() && self.jobs.values().all(|e| e.run.is_none()) {
-            self.finish_shutdown();
+            self.finish_shutdown(0).await;
         }
     }
 
-    pub(super) fn finish_shutdown(&mut self) {
-        if let Some((replies, _)) = self.shutdown.take() {
-            for r in replies {
-                let _ = r.send(());
+    /// Writes what the database still lacks and answers whoever asked for the
+    /// shutdown. `running` downloads had not stopped when the time was up.
+    async fn finish_shutdown(&mut self, running: usize) {
+        let mut lost = Vec::new();
+        match running {
+            0 => {}
+            1 => lost.push("a download did not stop in time".to_owned()),
+            n => lost.push(format!("{n} downloads did not stop in time")),
+        }
+        // Whenever it was that a write failed: this is the last chance.
+        if let Err(e) = self.save_the_rest().await {
+            lost.push(e.to_string());
+        }
+        let lost = lost.join("; ");
+        if let Some(closing) = self.shutdown.take() {
+            for r in closing.replies {
+                let _ = r.send(if lost.is_empty() {
+                    Ok(())
+                } else {
+                    Err(CoreError::NotSaved(lost.clone()))
+                });
             }
         }
         for entry in self.jobs.values() {

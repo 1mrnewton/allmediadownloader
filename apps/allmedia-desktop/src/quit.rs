@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use allmedia_core::CoreHandle;
+use allmedia_core::{CoreError, CoreHandle};
 use tracing::{error, info};
 
 /// The longest a way out waits for the core. The core gives its downloads 5
@@ -43,7 +43,7 @@ impl LastSave {
     ///
     /// That is no promise that every download was saved: the core stops just
     /// the same when its database refuses the last writes, or when a download
-    /// takes too long to end. It logs either before it answers.
+    /// takes too long to end. It says so, and the log has its words.
     ///
     /// Our own quit is followed by the system's hook, so this is called twice
     /// on most ways out. A call that comes while another one waits gets the
@@ -57,9 +57,13 @@ impl LastSave {
                     info!("the core has stopped");
                     true
                 }
+                Some(Err(e @ CoreError::NotSaved(_))) => {
+                    error!("the core has stopped: {e}");
+                    true
+                }
                 // It stops only when asked, and that was just now.
-                Some(Err(_)) => {
-                    error!("quitting without a last save: the core had stopped before");
+                Some(Err(e)) => {
+                    error!("quitting without a last save: {e}");
                     false
                 }
                 None => {
@@ -297,5 +301,31 @@ mod tests {
         let core = start_core(&folders.0).unwrap();
         wait_for(core.shutdown(), PATIENCE).unwrap().unwrap();
         assert!(!LastSave::new(core, QUIT_WAIT).run());
+    }
+
+    /// Takes new downloads and refuses every change to one, like a disk that
+    /// has run full.
+    const REFUSES_CHANGES: &[u8] =
+        include_bytes!("../../../crates/allmedia-core/tests/fixtures/refuses-changes.sqlite3");
+
+    #[test]
+    fn a_core_that_could_not_save_everything_has_stopped_all_the_same() {
+        let server_runtime = Runtime::new().unwrap();
+        let server = server_runtime.block_on(serve(ServerConfig::new(1024)));
+        let folders = Folders::new("full-disk");
+        fs::write(folders.0.data.join("downloads.sqlite3"), REFUSES_CHANGES).unwrap();
+        let core = start_core(&folders.0).unwrap();
+        wait_for(core.add(AddRequest::new(server.url())), PATIENCE)
+            .unwrap()
+            .unwrap();
+        wait_until("the download to end", || {
+            only_job(&core).state == JobState::Completed
+        });
+
+        assert!(LastSave::new(core.clone(), QUIT_WAIT).run());
+        assert!(matches!(
+            wait_for(core.shutdown(), PATIENCE),
+            Some(Err(CoreError::Shutdown))
+        ));
     }
 }

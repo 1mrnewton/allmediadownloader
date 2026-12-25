@@ -20,10 +20,10 @@ pub enum Inspection {
     #[non_exhaustive]
     Media {
         info: Box<MediaInfo>,
-        /// The format a download of this link would take with the app's
-        /// default selector ([`crate::CoreConfig::format`]), or the failure
-        /// it would end in. A job with a selector of its own may choose
-        /// another.
+        /// The format a download would take if nobody chose one, or the
+        /// failure it would end in. [`crate::CoreHandle::inspect`] answers
+        /// for the app's default selector ([`crate::CoreConfig::format`]),
+        /// [`crate::CoreHandle::choices`] for the job's own if it has one.
         pick: Result<FormatPick, Failure>,
     },
     /// An ordinary file that a site shares on a page of its own.
@@ -44,6 +44,13 @@ pub enum Inspection {
         /// The link after redirects.
         url: Url,
     },
+}
+
+impl Inspection {
+    pub(crate) fn of_media(info: Box<MediaInfo>, selector: &Selector) -> Self {
+        let pick = pick(&info, selector).map(FormatPick::of);
+        Self::Media { info, pick }
+    }
 }
 
 /// What the core needs to find media behind links. Cheap to clone.
@@ -71,7 +78,13 @@ pub(crate) struct Looked {
     /// link is an ordinary file (looking again would find nothing new), or
     /// the look itself failed.
     pub(crate) facts: Option<Facts>,
+    /// The media on the page, with all its formats. `None` where there is
+    /// nothing to choose from.
+    pub(crate) media: Option<Box<MediaInfo>>,
     pub(crate) download: Result<Download, Failure>,
+    /// The look itself was refused with a status that an expired link gets
+    /// (401, 403, 410).
+    pub(crate) refused: bool,
 }
 
 /// What to download for a job.
@@ -86,7 +99,9 @@ impl From<Failure> for Looked {
     fn from(failure: Failure) -> Self {
         Self {
             facts: None,
+            media: None,
             download: Err(failure),
+            refused: false,
         }
     }
 }
@@ -123,9 +138,9 @@ impl Media {
     /// media on the page, the file a site shares there, or the link itself
     /// if it is an ordinary file.
     pub(crate) async fn resolve(&self, link: &SourceRequest, plan: &Plan) -> Looked {
-        let looked = match self.registry.extract(&self.cx, &link.url).await {
-            Ok(Extraction::Media(info)) => return media(&info, plan),
-            Ok(Extraction::File(file)) => shared_file(*file),
+        let looked = match self.extract(link).await {
+            Ok(Extraction::Media(info)) => return media(info, plan, link),
+            Ok(Extraction::File(file)) => shared_file(*file, link),
             Ok(Extraction::Playlist(_)) => {
                 return Failure::new(
                     FailureKind::Unsupported,
@@ -139,12 +154,20 @@ impl Media {
             }
             Err(ExtractError::PlainFile(_)) => Looked {
                 facts: None,
+                media: None,
                 download: Ok(Download {
                     request: link.clone(),
                     name: None,
                 }),
+                refused: false,
             },
-            Err(e) => return Failure::from(e).into(),
+            Err(e) => {
+                let refused = matches!(&e, ExtractError::Net(e) if e.is_link_expired());
+                return Looked {
+                    refused,
+                    ..Failure::from(e).into()
+                };
+            }
         };
         // The job started as one format of a media; a file is not that.
         match &plan.remembered {
@@ -153,18 +176,27 @@ impl Media {
         }
     }
 
-    /// What is behind `url`, without downloading it.
-    pub(crate) async fn inspect(&self, engine: &Engine, url: Url) -> Result<Inspection, Failure> {
-        match self.registry.extract(&self.cx, &url).await {
-            Ok(Extraction::Media(info)) => {
-                let pick = pick(&info, &self.selector).map(FormatPick::of);
-                Ok(Inspection::Media { info, pick })
-            }
+    /// Looks at `link` with the headers that came with it.
+    async fn extract(&self, link: &SourceRequest) -> Result<Extraction, ExtractError> {
+        let cx = self.cx.with_link_headers(&link.url, &link.headers);
+        self.registry.extract(&cx, &link.url).await
+    }
+
+    /// What is behind `link`, without downloading it, and what `selector`
+    /// would take of it.
+    pub(crate) async fn inspect(
+        &self,
+        engine: &Engine,
+        link: SourceRequest,
+        selector: &Selector,
+    ) -> Result<Inspection, Failure> {
+        match self.extract(&link).await {
+            Ok(Extraction::Media(info)) => Ok(Inspection::of_media(info, selector)),
             Ok(Extraction::File(file)) => Ok(Inspection::File(file)),
             Ok(Extraction::Playlist(list)) => Ok(Inspection::Playlist(list)),
             Ok(Extraction::Redirect(url)) => Err(ExtractError::RedirectLoop(url).into()),
             Err(ExtractError::PlainFile(_)) => {
-                let probe = engine.probe(&UrlSource::new(url)).await?;
+                let probe = engine.probe(&UrlSource(link)).await?;
                 Ok(Inspection::Plain {
                     name: probe.filename,
                     size: probe.total,
@@ -182,6 +214,36 @@ impl std::fmt::Debug for Media {
         f.debug_struct("Media")
             .field("registry", &self.registry)
             .finish_non_exhaustive()
+    }
+}
+
+/// The request for a link the user gave. Of the headers that came with it,
+/// those that were only about the request they are from stay out.
+pub(crate) fn link_request(url: Url, headers: &[(String, String)]) -> SourceRequest {
+    headers
+        .iter()
+        .filter(|(name, _)| ExtractCx::forwards(name))
+        .fold(SourceRequest::new(url), |request, (name, value)| {
+            request.header(name.trim(), value)
+        })
+}
+
+/// Adds the headers that came with the user's link to the request for a file
+/// that was found behind it, if the file is on the link's own origin (scheme,
+/// host and port). What a user has for one site never goes to another because
+/// a page pointed there. A header the extractor set stays as it set it.
+fn add_link_headers(request: &mut SourceRequest, link: &SourceRequest) {
+    if request.url.origin() != link.url.origin() {
+        return;
+    }
+    let own = request.headers.len();
+    for (name, value) in &link.headers {
+        let set = request.headers[..own]
+            .iter()
+            .any(|(k, _)| k.trim().eq_ignore_ascii_case(name));
+        if !set {
+            request.headers.push((name.clone(), value.clone()));
+        }
     }
 }
 
@@ -222,25 +284,30 @@ fn label(format: &Format) -> String {
     label
 }
 
-/// A file a site shares on a page: its own link, headers and name.
-fn shared_file(file: FileInfo) -> Looked {
+/// A file a site shares on the page at `link`: its own link, headers and
+/// name.
+fn shared_file(file: FileInfo, link: &SourceRequest) -> Looked {
     let mut request = SourceRequest::new(file.url);
     request.headers = file.http_headers.into_iter().collect();
+    add_link_headers(&mut request, link);
     let name = file.name.trim();
     Looked {
         facts: Some(Facts {
             site: file.extractor,
             ..Facts::default()
         }),
+        media: None,
         download: Ok(Download {
             request,
             name: (!name.is_empty()).then(|| name.to_owned()),
         }),
+        refused: false,
     }
 }
 
-/// The download of one format of `info`, chosen by `plan`.
-fn media(info: &MediaInfo, plan: &Plan) -> Looked {
+/// The download of one format of `info`, the media at `link`, chosen by
+/// `plan`.
+fn media(info: Box<MediaInfo>, plan: &Plan, link: &SourceRequest) -> Looked {
     let title = info.title.trim();
     let mut facts = Facts {
         title: (!title.is_empty()).then(|| title.to_owned()),
@@ -250,8 +317,8 @@ fn media(info: &MediaInfo, plan: &Plan) -> Looked {
         format: None,
     };
     let chosen = match &plan.remembered {
-        Some(remembered) => same_format(info, remembered),
-        None => pick(info, &plan.selector),
+        Some(remembered) => same_format(&info, remembered),
+        None => pick(&info, &plan.selector),
     };
     let download = chosen.map(|format| {
         facts.format = Some(FormatPick::of(format));
@@ -262,6 +329,7 @@ fn media(info: &MediaInfo, plan: &Plan) -> Looked {
             .chain(&format.http_headers)
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
+        add_link_headers(&mut request, link);
         // A link straight to a file: the server's filename is better than
         // one made up from the URL.
         let name = (format.url != info.webpage_url && !title.is_empty())
@@ -270,7 +338,51 @@ fn media(info: &MediaInfo, plan: &Plan) -> Looked {
     });
     Looked {
         facts: Some(facts),
+        media: Some(info),
         download,
+        refused: false,
+    }
+}
+
+/// Whether there is anything to choose from: `Err` is why no format of
+/// `info` can be downloaded, whichever was chosen.
+pub(crate) fn can_choose(info: &MediaInfo) -> Result<(), Failure> {
+    if info.drm {
+        return Err(ExtractError::Drm.into());
+    }
+    if info.formats.is_empty() {
+        return Err(ExtractError::NoMedia(info.webpage_url.clone()).into());
+    }
+    if info.formats.iter().all(|f| f.protocol != Protocol::Http) {
+        return Err(stream_only());
+    }
+    Ok(())
+}
+
+/// The formats a user picked by their ids. `info` is what the page offered;
+/// without it only the run can tell whether it has them.
+pub(crate) fn pick_ids(
+    info: Option<&MediaInfo>,
+    ids: Vec<String>,
+) -> Result<FormatPick, CoreError> {
+    let id = match ids.as_slice() {
+        [] => return Err(CoreError::InvalidFormat("no format was chosen".into())),
+        [id] => id,
+        _ => return Err(CoreError::Failed(needs_merging())),
+    };
+    if info.is_some_and(|info| info.formats.iter().all(|f| f.id != *id)) {
+        let unknown = format!("this download has no format {id:?}");
+        return Err(CoreError::InvalidFormat(unknown));
+    }
+    let picked = FormatPick {
+        ids,
+        label: String::new(),
+    };
+    match info {
+        Some(info) => same_format(info, &picked)
+            .map(FormatPick::of)
+            .map_err(CoreError::Failed),
+        None => Ok(picked),
     }
 }
 
@@ -314,21 +426,13 @@ fn same_format<'a>(info: &'a MediaInfo, remembered: &FormatPick) -> Result<&'a F
 ///   cannot be had yet. A selector that asks for the picture alone (`bv`)
 ///   still gets it.
 pub(crate) fn pick<'a>(info: &'a MediaInfo, selector: &Selector) -> Result<&'a Format, Failure> {
-    if info.drm {
-        return Err(ExtractError::Drm.into());
-    }
-    if info.formats.is_empty() {
-        return Err(ExtractError::NoMedia(info.webpage_url.clone()).into());
-    }
+    can_choose(info)?;
     let files: Vec<Format> = info
         .formats
         .iter()
         .filter(|f| f.protocol == Protocol::Http)
         .cloned()
         .collect();
-    if files.is_empty() {
-        return Err(stream_only());
-    }
     let has_sound = info.formats.iter().any(|f| f.kind.has_audio());
     let has_video = info.formats.iter().any(|f| f.kind.has_video());
     let duration = info.duration_ms;
@@ -431,6 +535,17 @@ fn format_gone(remembered: &FormatPick) -> Failure {
         FailureKind::FormatGone,
         format!("the format this download started with{which} is no longer offered"),
     )
+}
+
+/// The failure of a job that never got as far as a file, because what the
+/// user chose for it cannot be had. Trying again asks for another choice.
+pub(crate) fn choice_gone(why: Failure) -> Failure {
+    let words = match why.kind {
+        // Nothing has started with this format, whatever `why` says.
+        FailureKind::FormatGone => "the format you chose is not offered here".to_owned(),
+        _ => why.message,
+    };
+    Failure::new(why.kind, format!("{words}; try again to choose another"))
 }
 
 #[cfg(test)]
@@ -646,6 +761,53 @@ mod tests {
             failure.message,
             "the format this download started with (360p mp4) is no longer offered"
         );
+    }
+
+    #[test]
+    fn link_headers_join_a_request_to_the_links_origin() {
+        let given = |list: &[(&str, &str)]| -> Vec<(String, String)> {
+            list.iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let link = link_request(
+            Url::parse("https://site.example/watch/1").unwrap(),
+            &given(&[
+                ("Cookie", "a=1"),
+                (" cookie", "b=2"),
+                ("referer", "https://site.example/"),
+                ("Host", "site.example"),
+                ("Range", "bytes=5-"),
+            ]),
+        );
+        assert_eq!(
+            link.headers,
+            given(&[
+                ("Cookie", "a=1"),
+                ("cookie", "b=2"),
+                ("referer", "https://site.example/"),
+            ])
+        );
+
+        let file = |url: &str| {
+            let mut request = SourceRequest::new(Url::parse(url).unwrap())
+                .header("Referer", "https://site.example/player");
+            add_link_headers(&mut request, &link);
+            request.headers
+        };
+        let own = ("Referer", "https://site.example/player");
+        assert_eq!(
+            file("https://site.example/clip.mp4"),
+            given(&[own, ("Cookie", "a=1"), ("cookie", "b=2")]),
+            "the extractor's own Referer stays"
+        );
+        for elsewhere in [
+            "https://cdn.example/clip.mp4",
+            "http://site.example/clip.mp4",
+            "https://site.example:8443/clip.mp4",
+        ] {
+            assert_eq!(file(elsewhere), given(&[own]), "{elsewhere}");
+        }
     }
 
     #[test]

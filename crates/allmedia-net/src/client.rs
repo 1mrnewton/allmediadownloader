@@ -1,24 +1,23 @@
-use std::{cell::RefCell, time::Duration};
+use std::{fmt, time::Duration};
 
 use bytes::Bytes;
-use reqwest::{Method, Request, RequestBuilder, Response, StatusCode, header::HeaderMap, redirect};
+use reqwest::{Method, Request, RequestBuilder, Response, StatusCode, header::HeaderMap};
 use tracing::{debug, warn};
 use url::Url;
 
 use crate::{
-    HostLimiter, HostPermit, NetConfig, NetError, RetryPolicy, error::ShortUrl, retry::retry_after,
+    HostLimiter, HostPermit, NetConfig, NetError, ProxyFailure, RetryPolicy,
+    link::{ShortUrl, remove_login},
+    proxy::Proxies,
+    redirect::{self, Kept},
+    retry::retry_after,
 };
-
-tokio::task_local! {
-    /// The link the last redirect led to, if the request being sent in this
-    /// task was redirected. An error of `reqwest` names the first link only.
-    static REDIRECTED_TO: RefCell<Option<Url>>;
-}
 
 /// The shared HTTP client. Cheap to clone; clones share connections and limits.
 #[derive(Debug, Clone)]
 pub struct Net {
     client: reqwest::Client,
+    proxies: Proxies,
     limiter: HostLimiter,
     retry: RetryPolicy,
 }
@@ -30,7 +29,10 @@ impl Net {
             .user_agent(&config.user_agent)
             .connect_timeout(config.connect_timeout)
             .read_timeout(config.read_timeout)
-            .redirect(redirect_policy(config.max_redirects))
+            .redirect(redirect::policy(config.max_redirects))
+            // It would be the previous link with its query, which can hold a
+            // key, and in place of the one the caller set.
+            .referer(false)
             // Per-host limits are enforced by `HostLimiter`; keep enough idle
             // connections around to reuse them all.
             .pool_max_idle_per_host(config.max_connections_per_host);
@@ -39,6 +41,12 @@ impl Net {
             builder = builder.http1_only();
         }
         if let Some(proxy) = &config.proxy {
+            // `user:password@host:port` is read as a link of the scheme `user`.
+            if proxy.cannot_be_a_base() {
+                return Err(NetError::Config(
+                    "the proxy must be a link such as http://proxy.example:8080".into(),
+                ));
+            }
             // reqwest accepts others here, then fails every request.
             if !matches!(proxy.scheme(), "http" | "https") {
                 return Err(NetError::Config(format!(
@@ -56,12 +64,17 @@ impl Net {
             .map_err(|e| NetError::Config(e.to_string()))?;
         Ok(Self {
             client,
+            proxies: Proxies::new(config.proxy.as_ref()),
             limiter: HostLimiter::new(config.max_connections_per_host),
             retry: config.retry,
         })
     }
 
     /// The underlying client, for building requests.
+    ///
+    /// One that is also sent with it, and not with [`Net::send`], goes out
+    /// without a host slot and is not retried. A `Referer` it carries then
+    /// also goes to other sites it is redirected to.
     pub fn client(&self) -> &reqwest::Client {
         &self.client
     }
@@ -89,6 +102,12 @@ impl Net {
     /// Use [`Net::send_any`] to read what the server says when it refuses.
     /// Requests with a streaming body can't be cloned and are sent once.
     /// [`RetryPolicy`] says which failures are retried for which method.
+    ///
+    /// Redirects are followed, up to [`NetConfig::max_redirects`]. A redirect
+    /// to another origin (scheme, host or port) leaves behind what the first
+    /// one was given: `Cookie`, `Authorization`, a login in the link and
+    /// `Referer`. All other headers go along. Within the same origin nothing
+    /// is left behind, and no `Referer` is added in either case.
     pub async fn send(&self, request: Request) -> Result<NetResponse, NetError> {
         let response = self.send_any(request).await?;
         match response.status_error() {
@@ -106,8 +125,9 @@ impl Net {
     /// returns the last reply whatever its status, so the caller can read the
     /// headers and body of a refusal. Check [`NetResponse::status`] first.
     ///
-    /// An `Err` means no reply was reached: the connection failed, or there
-    /// were too many redirects.
+    /// An `Err` means there is no such reply: the connection or the proxy
+    /// failed, or the redirects were too many or led to a link that can't be
+    /// fetched ([`NetError::BadRedirect`]).
     pub async fn send_any(&self, request: Request) -> Result<NetResponse, NetError> {
         let url = request.url().clone();
         let method = request.method().clone();
@@ -124,22 +144,18 @@ impl Net {
                 None
             };
 
-            let (result, redirected_to) = REDIRECTED_TO
-                .scope(RefCell::new(None), async {
-                    let result = self.client.execute(current).await;
-                    (result, REDIRECTED_TO.with(RefCell::take))
-                })
-                .await;
-            let next = next.filter(|_| {
-                RetryPolicy::repeats_after_redirect(&method) || redirected_to.is_none()
-            });
+            let mut followed = 0;
+            let result = self.follow(current, &mut followed).await;
+            let next =
+                next.filter(|_| RetryPolicy::repeats_after_redirect(&method) || followed == 0);
 
             let wait_headers: Option<HeaderMap> = match result {
-                Ok(response) => {
+                Ok((response, link)) => {
                     let status = response.status();
                     if next.is_none() || !RetryPolicy::repeats_after_status(&method, status) {
                         return Ok(NetResponse {
                             response,
+                            url: link,
                             _permit: permit,
                         });
                     }
@@ -147,17 +163,9 @@ impl Net {
                     Some(response.headers().clone())
                 }
                 Err(err) => {
-                    let err = match redirected_to {
-                        // Not the first link: that one did answer. One redirect
-                        // too many already names the link that sent it.
-                        Some(url) if !err.is_redirect() => err.with_url(url),
-                        _ => err,
-                    };
                     if next.is_none() || !RetryPolicy::repeats_after_error(&method, &err) {
-                        return Err(err.into());
+                        return Err(err);
                     }
-                    // As `NetError`, the message leaves out the link's query.
-                    let err = NetError::from(err);
                     warn!(url = %ShortUrl(&url), error = %err, attempt, "retryable transport error");
                     None
                 }
@@ -171,16 +179,65 @@ impl Net {
             attempt += 1;
         }
     }
-}
 
-/// Follows up to `max` redirects and notes the last one in [`REDIRECTED_TO`].
-fn redirect_policy(max: usize) -> redirect::Policy {
-    let limited = redirect::Policy::limited(max);
-    redirect::Policy::custom(move |attempt| {
-        // Not set for requests sent through `Net::client` directly.
-        let _ = REDIRECTED_TO.try_with(|to| to.replace(Some(attempt.url().clone())));
-        limited.redirect(attempt)
-    })
+    /// Sends `request` once, and on to wherever redirects lead. Returns the
+    /// reply and the link it is from. `followed` counts the redirects, also
+    /// when the result is an error.
+    async fn follow(
+        &self,
+        mut request: Request,
+        followed: &mut usize,
+    ) -> Result<(Response, Url), NetError> {
+        loop {
+            let kept = Kept::of(&request);
+            let mut link = request.url().clone();
+            link.set_fragment(None);
+            // A login a redirect put there. For an `http` link, the proxy
+            // would get to read it.
+            remove_login(request.url_mut());
+            let response = redirect::execute(&self.client, request, *followed)
+                .await
+                .map_err(|e| self.transport_error(e))?;
+            if let Some(err) = self.proxy_login_error(&response) {
+                return Err(err);
+            }
+            let Some(to) = redirect::target(&response, &link) else {
+                return Ok((response, link));
+            };
+            if !matches!(to.scheme(), "http" | "https") {
+                return Err(NetError::BadRedirect { to });
+            }
+            let Some(next) = kept.redirected(response.status(), to) else {
+                return Ok((response, link));
+            };
+            request = next;
+            *followed += 1;
+        }
+    }
+
+    /// A request that got no reply: the proxy's failure or the site's.
+    fn transport_error(&self, e: reqwest::Error) -> NetError {
+        match e.url().and_then(|url| self.proxies.of(url)) {
+            Some(proxy) => NetError::through_proxy(e, proxy),
+            None => e.into(),
+        }
+    }
+
+    /// For an `http` link the proxy answers in place of the site when it wants
+    /// a login. (For `https` it is asked for a connection first, and a 407 to
+    /// that is a transport error.) Other refusals look the same as the site's.
+    fn proxy_login_error(&self, response: &Response) -> Option<NetError> {
+        if response.status() != StatusCode::PROXY_AUTHENTICATION_REQUIRED
+            || response.url().scheme() != "http"
+        {
+            return None;
+        }
+        Some(NetError::Proxy {
+            failure: ProxyFailure::LoginRequired,
+            proxy: Box::new(self.proxies.of(response.url())?),
+            source: None,
+        })
+    }
 }
 
 /// Makes `ring` the process-wide rustls crypto provider. Safe to call many
@@ -201,10 +258,22 @@ fn body_error(e: reqwest::Error, url: &Url) -> NetError {
 
 /// A server's reply: always 2xx from [`Net::send`], any status from
 /// [`Net::send_any`]. Holds its host slot until dropped.
-#[derive(Debug)]
+///
+/// `Debug` names the link as [`shown`](crate::shown) does and leaves out the
+/// headers, which can set cookies.
 pub struct NetResponse {
     response: Response,
+    url: Url,
     _permit: HostPermit,
+}
+
+impl fmt::Debug for NetResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NetResponse")
+            .field("status", &self.status())
+            .field("url", &ShortUrl(self.url()))
+            .finish_non_exhaustive()
+    }
 }
 
 impl NetResponse {
@@ -216,9 +285,10 @@ impl NetResponse {
         self.response.headers()
     }
 
-    /// Final URL after redirects.
+    /// Final URL after redirects. If the last redirect named a login
+    /// (`https://user:password@host/`), it is in here. It was not sent.
     pub fn url(&self) -> &Url {
-        self.response.url()
+        &self.url
     }
 
     /// The error [`Net::send`] gives for this reply, or `None` if it is a 2xx.
@@ -248,21 +318,21 @@ impl NetResponse {
     pub async fn chunk(&mut self) -> Result<Option<Bytes>, NetError> {
         match self.response.chunk().await {
             Ok(chunk) => Ok(chunk),
-            Err(e) => Err(body_error(e, self.url())),
+            Err(e) => Err(body_error(e, &self.url)),
         }
     }
 
     /// Whole body. Only for small responses (pages, API JSON).
     pub async fn bytes(self) -> Result<Bytes, NetError> {
-        let url = self.url().clone();
-        self.response.bytes().await.map_err(|e| body_error(e, &url))
+        let bytes = self.response.bytes().await;
+        bytes.map_err(|e| body_error(e, &self.url))
     }
 
     /// Whole body as text, read as UTF-8 whatever charset the server names.
     /// Bytes that aren't valid UTF-8 become `U+FFFD`.
     pub async fn text(self) -> Result<String, NetError> {
-        let url = self.url().clone();
-        self.response.text().await.map_err(|e| body_error(e, &url))
+        let text = self.response.text().await;
+        text.map_err(|e| body_error(e, &self.url))
     }
 
     /// What arrives of the body within `wait`, as text, up to `limit` bytes.

@@ -7,6 +7,7 @@
 //! - `jobs`: what the user does to one job (add, pause, resume, remove)
 //! - `schedule`: the queue, and a run from its start to its result
 //! - `progress`: progress events and the periodic save
+//! - `save`: writing jobs to the database, and what did not get there
 //! - `shutdown`: stopping without losing progress
 //!
 //! Rules every part keeps:
@@ -16,7 +17,8 @@
 //! 2. Every `Internal` message carries the generation of its run; a message
 //!    from an earlier run is ignored.
 //! 3. State changes go through `set_state`, which updates memory, saves and
-//!    tells the UIs.
+//!    tells the UIs. What is written about a job after it was added goes
+//!    through `save`, which remembers what failed.
 //! 4. A job holds a queue slot exactly while `entry.run` is set. Whatever
 //!    clears `run` is followed by `schedule()` (by the command dispatcher,
 //!    for commands) and, during shutdown, by `check_shutdown()`.
@@ -29,17 +31,22 @@
 //!    `visible_mut` for anything a user asks for.
 //! 8. What the core learns about a job lives in `entry.meta`; whoever
 //!    changes it calls `save_meta`. Views are sent with `announce`, which
-//!    remembers the queue position it told, so `announce_queue` can tell
-//!    the UIs about the jobs whose place moved.
+//!    remembers the queue position it told. `schedule()` notes that places
+//!    may have moved, and `announce_queue` tells the UIs which, a few on
+//!    each progress tick.
+//! 9. A job that waits for its user's choice is `Paused` with a mark in its
+//!    meta (`awaits_choice`) and has no run. Only `choose` ends the wait;
+//!    whatever resumes jobs leaves it alone.
 
 mod jobs;
 mod progress;
+mod save;
 mod schedule;
 mod shutdown;
 
 use std::{
     collections::HashMap,
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use allmedia_engine::{Engine, SpeedMeter};
@@ -53,10 +60,14 @@ use tokio::{
 };
 use tracing::{debug, error, info, warn};
 
+use save::{Part, Unsaved};
+use shutdown::{Closing, SHUTDOWN_GRACE};
+
 use crate::{
     Command, CoreConfig, CoreError, CoreEvent, Failure, FailureKind, Inspection, JobDetails,
     JobView, Settings,
-    media::Media,
+    choice::Offer,
+    media::{Media, link_request},
     meta::JobMeta,
     naming::name_from_url,
     source::raised,
@@ -66,11 +77,16 @@ use crate::{
 const SETTING_SPEED_LIMIT: &str = "speed_limit";
 const SETTING_MAX_ACTIVE: &str = "max_active";
 
+/// The most jobs whose new place in the queue is told at one time.
+const PLACES_PER_TICK: usize = 200;
+
 struct Entry {
     rec: JobRecord,
     /// What the core has learned about the job. `rec.meta` is its saved
     /// form.
     meta: JobMeta,
+    /// What there is to choose, while the job waits for that choice.
+    offer: Offer,
     run: Option<Run>,
     meter: SpeedMeter,
     /// The user removed this job while it was downloading; the removal
@@ -86,6 +102,7 @@ impl Entry {
         Self {
             rec,
             meta,
+            offer: Offer::default(),
             run: None,
             meter: SpeedMeter::new(),
             removing: None,
@@ -96,6 +113,11 @@ impl Entry {
     /// Waiting in the queue for a free slot.
     fn is_waiting(&self) -> bool {
         self.removing.is_none() && self.rec.state == JobState::Queued
+    }
+
+    /// Paused until the user has chosen a format.
+    fn awaits_choice(&self) -> bool {
+        self.meta.awaiting_choice && self.rec.state == JobState::Paused
     }
 
     /// Told to pause, and its download has not stopped yet.
@@ -134,11 +156,16 @@ pub(crate) struct Actor {
     order: Vec<JobId>,
     jobs: HashMap<JobId, Entry>,
     max_active: usize,
+    /// Some jobs' place in the queue may not be the one the UIs were told.
+    queue_moved: bool,
     next_generation: u64,
     itx: mpsc::UnboundedSender<Internal>,
     irx: mpsc::UnboundedReceiver<Internal>,
-    /// Waiting shutdown callers and the time we stop waiting for downloads.
-    shutdown: Option<(Vec<oneshot::Sender<()>>, Instant)>,
+    shutdown: Option<Closing>,
+    /// How long a shutdown waits: [`SHUTDOWN_GRACE`], less in tests.
+    grace: Duration,
+    /// What the database lacks because writing it failed.
+    unsaved: Unsaved,
     /// Raised when a shutdown begins, for the looks at links that belong to
     /// no job ([`Actor::inspect`]).
     closing: watch::Sender<bool>,
@@ -172,14 +199,16 @@ impl Actor {
         let mut order = Vec::new();
         let mut jobs = HashMap::new();
         for mut rec in store.list_jobs().await? {
+            let meta = JobMeta::read(rec.id, rec.meta.as_deref());
             // Anything that was in flight when the app stopped goes back in
-            // the queue (or is paused, if the user turned that off).
+            // the queue (or is paused, if the user turned that off). A job
+            // that waits for a choice goes on waiting.
             let was_running = matches!(
                 rec.state,
                 JobState::Queued | JobState::Probing | JobState::Downloading | JobState::Finalizing
             );
             if was_running {
-                let next = if config.resume_on_start {
+                let next = if config.resume_on_start && !meta.awaiting_choice {
                     JobState::Queued
                 } else {
                     JobState::Paused
@@ -190,7 +219,6 @@ impl Actor {
                 }
             }
             order.push(rec.id);
-            let meta = JobMeta::read(rec.id, rec.meta.as_deref());
             jobs.insert(rec.id, Entry::new(rec, meta));
         }
         // The first `list` tells these places; only later moves are news.
@@ -215,10 +243,13 @@ impl Actor {
             order,
             jobs,
             max_active,
+            queue_moved: false,
             next_generation: 0,
             itx,
             irx,
             shutdown: None,
+            grace: SHUTDOWN_GRACE,
+            unsaved: Unsaved::default(),
             closing: watch::Sender::new(false),
             done: false,
         })
@@ -233,7 +264,7 @@ impl Actor {
 
         self.schedule().await;
         while !self.done {
-            let deadline = self.shutdown.as_ref().map(|(_, d)| *d);
+            let deadline = self.shutdown.as_ref().map(|closing| closing.deadline);
             tokio::select! {
                 cmd = commands.recv(), if commands_open => match cmd {
                     Some(cmd) => self.command(cmd).await,
@@ -244,13 +275,13 @@ impl Actor {
                     }
                 },
                 Some(msg) = self.irx.recv() => self.internal(msg).await,
-                _ = progress.tick() => self.emit_progress(),
+                _ = progress.tick() => {
+                    self.emit_progress();
+                    self.announce_queue();
+                }
                 _ = save.tick() => self.save_progress().await,
                 () = sleep_until(deadline), if deadline.is_some() => {
-                    warn!("shutdown: downloads didn't stop in time; saving what we have");
-                    self.save_progress().await;
-                    self.settle_unstopped().await;
-                    self.finish_shutdown();
+                    self.give_up_waiting().await;
                 }
             }
         }
@@ -297,7 +328,17 @@ impl Actor {
             Command::List(reply) => {
                 let _ = reply.send(self.views());
             }
-            Command::Inspect(url, reply) => self.inspect(&url, reply),
+            Command::Inspect {
+                url,
+                headers,
+                reply,
+            } => self.inspect(&url, &headers, reply),
+            Command::Choices(id, reply) => self.choices(id, reply),
+            Command::Choose(id, choice, reply) => {
+                let r = self.choose(id, choice).await;
+                self.schedule().await;
+                let _ = reply.send(r);
+            }
             Command::Settings(reply) => {
                 let _ = reply.send(self.settings());
             }
@@ -342,9 +383,11 @@ impl Actor {
                 let _ = reply.send(all_or_some("paused", refused, ids.len()));
             }
             Command::ResumeAll(reply) => {
-                // One that is still on its way to paused counts too.
-                let ids =
-                    self.visible_where(|e| e.rec.state == JobState::Paused || e.is_stopping());
+                // One that is still on its way to paused counts too. One
+                // that waits for a choice was not paused by anybody.
+                let ids = self.visible_where(|e| {
+                    (e.rec.state == JobState::Paused && !e.awaits_choice()) || e.is_stopping()
+                });
                 let mut refused = 0;
                 for id in &ids {
                     if let Err(e) = self.resume(*id).await {
@@ -359,21 +402,63 @@ impl Actor {
         }
     }
 
-    /// Looks at a link in a task of its own: the site may take seconds to
-    /// answer, and the actor has jobs to mind. Nothing here touches a job.
-    fn inspect(&self, url: &str, mut reply: oneshot::Sender<Result<Inspection, CoreError>>) {
-        let url = match jobs::parse_link(url) {
-            Ok(url) => url,
+    /// Looks at a link that belongs to no job.
+    fn inspect(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        reply: oneshot::Sender<Result<Inspection, CoreError>>,
+    ) {
+        let link = match jobs::parse_link(url) {
+            Ok(url) => link_request(url, headers),
             Err(e) => {
                 let _ = reply.send(Err(e));
                 return;
             }
         };
         let (media, engine) = (self.media.clone(), self.engine.clone());
+        let selector = media.default_selector();
+        self.look(reply, async move {
+            media.inspect(&engine, link, &selector).await
+        });
+    }
+
+    /// Answers with what a waiting job offers, from memory if it can.
+    fn choices(&self, id: JobId, reply: oneshot::Sender<Result<Inspection, CoreError>>) {
+        let waiting = match self.jobs.get(&id).filter(|e| e.removing.is_none()) {
+            None => Err(CoreError::NoSuchJob(id)),
+            Some(entry) if !entry.awaits_choice() => Err(jobs::NOT_WAITING),
+            Some(entry) => jobs::parse_link(&entry.rec.url).and_then(|url| {
+                let selector = self.selector_of(entry).map_err(CoreError::Failed)?;
+                Ok((link_request(url, &entry.rec.headers), selector, entry))
+            }),
+        };
+        let (link, selector, entry) = match waiting {
+            Ok(found) => found,
+            Err(e) => {
+                let _ = reply.send(Err(e));
+                return;
+            }
+        };
+        let offer = entry.offer.clone();
+        let (media, engine) = (self.media.clone(), self.engine.clone());
+        self.look(reply, async move {
+            offer.inspect(&media, &engine, link, &selector).await
+        });
+    }
+
+    /// Runs a look at a link in a task of its own and sends its answer: the
+    /// site may take seconds, and the actor has jobs to mind. A look changes
+    /// no job.
+    fn look(
+        &self,
+        mut reply: oneshot::Sender<Result<Inspection, CoreError>>,
+        look: impl Future<Output = Result<Inspection, Failure>> + Send + 'static,
+    ) {
         let mut closing = self.closing.subscribe();
         tokio::spawn(async move {
             // A second task, so that an extractor's crash is an answer too.
-            let look = tokio::spawn(async move { media.inspect(&engine, url).await });
+            let look = tokio::spawn(look);
             let stop = look.abort_handle();
             let looked = tokio::select! {
                 looked = look => looked,
@@ -453,10 +538,18 @@ impl Actor {
         }
     }
 
-    /// Tells the UIs about every job whose place in the queue is no longer
+    /// Tells the UIs about the jobs whose place in the queue is no longer
     /// the one they were told. A job that starts, pauses or goes away moves
     /// all the jobs behind it, and none of those changed state.
+    ///
+    /// Runs on the progress tick and tells at most [`PLACES_PER_TICK`] jobs,
+    /// from the front of the queue: thousands at once would push other
+    /// events out of the channel before a UI has read them. The rest follow
+    /// on the next ticks.
     fn announce_queue(&mut self) {
+        if !std::mem::take(&mut self.queue_moved) {
+            return;
+        }
         let mut place = 0;
         let mut moved = Vec::new();
         for id in &self.order {
@@ -468,6 +561,10 @@ impl Actor {
                 place
             });
             if entry.told_position != position {
+                if moved.len() == PLACES_PER_TICK {
+                    self.queue_moved = true;
+                    break;
+                }
                 entry.told_position = position;
                 moved.push(view(entry, position));
             }
@@ -483,14 +580,11 @@ impl Actor {
             return;
         };
         let text = entry.meta.to_json();
-        if entry.rec.meta == text {
+        if entry.rec.meta == text && !self.unsaved.has(id, Part::Meta) {
             return;
         }
-        match self.store.set_meta(id, text.clone()).await {
-            Ok(()) => entry.rec.meta = text,
-            // Left as it was, so the next change tries again.
-            Err(e) => warn!(%id, "couldn't save what is known about the download: {e}"),
-        }
+        entry.rec.meta = text;
+        self.save(id, Part::Meta).await;
     }
 
     /// Ends a job as failed: the kind goes into its details, the words into
@@ -540,11 +634,9 @@ impl Actor {
         if entry.rec.state == state {
             return;
         }
-        entry.rec.state = state.clone();
         let completed = state == JobState::Completed;
-        if let Err(e) = self.store.set_state(id, state).await {
-            warn!(%id, "couldn't save state: {e}");
-        }
+        entry.rec.state = state;
+        self.save(id, Part::State).await;
         if completed {
             // The store stamps the time; read it back so the view shows
             // the same moment now as after a restart.
@@ -552,7 +644,9 @@ impl Actor {
                 Ok(job) => job.and_then(|j| j.completed_at),
                 Err(_) => None,
             };
-            entry.rec.completed_at = saved.or_else(|| Some(now_ms()));
+            if let Some(entry) = self.jobs.get_mut(&id) {
+                entry.rec.completed_at = saved.or_else(|| Some(now_ms()));
+            }
         }
         self.announce(id);
     }
@@ -589,6 +683,7 @@ fn view(entry: &Entry, queue_position: Option<usize>) -> JobView {
                 .failure
                 .filter(|_| matches!(rec.state, JobState::Failed { .. })),
             queue_position,
+            awaiting_choice: entry.awaits_choice(),
             completed_at: rec.completed_at,
         },
     }
@@ -639,14 +734,14 @@ mod tests {
     use allmedia_extract::Registry;
 
     use super::*;
-    use crate::AddRequest;
+    use crate::{AddRequest, CoreHandle};
 
     /// An actor nobody runs: the test hands it commands one at a time. It
     /// knows no site and no link is fetched, so its jobs go nowhere.
     async fn actor_with_paused_jobs(n: usize) -> (Actor, Vec<JobId>) {
         let mut config = CoreConfig::new(std::env::temp_dir().join("amd-never-written"));
         config.extractors = Registry::new();
-        let (events, _) = broadcast::channel(64);
+        let (events, _) = broadcast::channel(1024);
         let mut actor = Actor::load(config, events).await.unwrap();
         let mut ids = Vec::new();
         for i in 0..n {
@@ -740,6 +835,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn new_places_are_told_a_few_at_a_time_from_the_front() {
+        let (mut actor, ids) = actor_with_paused_jobs(1).await;
+        // A run that stays holds the only slot.
+        actor.max_active = 1;
+        let holding = tokio::spawn(std::future::pending::<()>());
+        actor.jobs.get_mut(&ids[0]).unwrap().run = Some(Run {
+            generation: u64::MAX,
+            task: holding.abort_handle(),
+            phase: Phase::Starting,
+            pause_requested: false,
+        });
+        let mut queued = Vec::new();
+        for i in 0..500 {
+            let request = AddRequest::new(format!("http://127.0.0.1:9/{i}.bin"));
+            queued.push(actor.add(request).await.unwrap());
+        }
+        actor.announce_queue();
+
+        let mut events = actor.events.subscribe();
+        let mut told = move || {
+            let mut told = Vec::new();
+            while let Ok(event) = events.try_recv() {
+                if let CoreEvent::Changed(j) = event {
+                    told.push((j.id, j.details.queue_position));
+                }
+            }
+            told
+        };
+        // An added job is told its place with the job itself.
+        assert_eq!(told(), []);
+
+        actor.remove(queued[0], false).await.unwrap();
+        actor.schedule().await;
+        let want: Vec<_> = queued[1..].iter().copied().zip((1..).map(Some)).collect();
+        assert_eq!(told(), [], "nothing before the tick");
+        for part in [&want[..200], &want[200..400], &want[400..], &[]] {
+            actor.announce_queue();
+            assert_eq!(told(), part);
+        }
+
+        // The queue moves again while some have not been told yet: the
+        // front is told first, and nobody is told a place that is over.
+        actor.remove(queued[1], false).await.unwrap();
+        actor.schedule().await;
+        actor.announce_queue();
+        assert_eq!(told().len(), 200);
+        actor.remove(queued[2], false).await.unwrap();
+        actor.schedule().await;
+        let mut last = HashMap::new();
+        for _ in 0..3 {
+            actor.announce_queue();
+            last.extend(told());
+        }
+        assert_eq!(told(), []);
+        for (i, id) in queued[3..].iter().enumerate() {
+            assert_eq!(last.get(id), Some(&Some(i + 1)));
+        }
+        holding.abort();
+    }
+
+    #[tokio::test]
     async fn resume_all_resumes_the_others_and_names_how_many_refused() {
         let (mut actor, ids) = actor_with_paused_jobs(3).await;
         // One job's last run has not let go of it yet.
@@ -771,6 +927,38 @@ mod tests {
             [JobState::Queued, JobState::Paused, JobState::Queued]
         );
         lingering.abort();
+    }
+
+    #[tokio::test]
+    async fn a_shutdown_that_runs_out_of_time_says_so_and_stops_the_core() {
+        let (mut actor, ids) = actor_with_paused_jobs(2).await;
+        let stuck = tokio::spawn(std::future::pending::<()>());
+        actor.set_state(ids[0], JobState::Downloading).await;
+        actor.jobs.get_mut(&ids[0]).unwrap().run = Some(Run {
+            generation: u64::MAX,
+            task: stuck.abort_handle(),
+            phase: Phase::Starting,
+            pause_requested: false,
+        });
+        actor.grace = Duration::from_millis(50);
+        let (tx, commands) = mpsc::unbounded_channel();
+        let handle = CoreHandle {
+            tx,
+            events: actor.events.clone(),
+            runtime: None,
+        };
+        let core = tokio::spawn(actor.run(commands));
+
+        // Everyone who asked is told.
+        let (first, second) = tokio::join!(handle.shutdown(), handle.shutdown());
+        for answer in [first, second] {
+            let Err(CoreError::NotSaved(why)) = answer else {
+                panic!("{answer:?}");
+            };
+            assert_eq!(why, "a download did not stop in time");
+        }
+        core.await.unwrap();
+        assert!(matches!(handle.shutdown().await, Err(CoreError::Shutdown)));
     }
 
     #[tokio::test]

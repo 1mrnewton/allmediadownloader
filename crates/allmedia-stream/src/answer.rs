@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use allmedia_hls::ByteRange;
 use allmedia_net::{
-    NetError, NetResponse,
+    NetError, NetResponse, ProxyFailure,
     header::{CONTENT_RANGE, CONTENT_TYPE},
 };
 
@@ -180,6 +180,10 @@ pub(crate) fn refused(piece: PieceId, error: NetError) -> Failure {
     match error {
         NetError::Status { status, .. } => Failure::Retry(PieceError::Status(status.as_u16())),
         NetError::Transport(_) => Failure::Retry(transport(error)),
+        // It wants the same login the next time.
+        NetError::Proxy { failure, .. } if failure != ProxyFailure::LoginRequired => {
+            Failure::Retry(PieceError::Transport(error))
+        }
         // The client cannot send this request at all.
         other => Failure::Final(PieceError::Transport(other)),
     }
@@ -222,6 +226,22 @@ mod tests {
         }
         for media in ["video/mp4", "", "application/octet-stream", "text/plain"] {
             assert!(!names_a_web_page(media), "{media}");
+        }
+    }
+
+    #[test]
+    fn a_proxy_is_tried_again_unless_it_wants_another_login() {
+        for (failure, again) in [
+            (ProxyFailure::Unreachable, true),
+            (ProxyFailure::LoginRequired, false),
+        ] {
+            let error = NetError::Proxy {
+                failure,
+                proxy: Box::new("http://proxy.example:3128".parse().unwrap()),
+                source: None,
+            };
+            let refused = refused(PieceId::Init, error);
+            assert_eq!(matches!(refused, Failure::Retry(_)), again, "{failure:?}");
         }
     }
 }

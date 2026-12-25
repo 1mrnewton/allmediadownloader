@@ -6,19 +6,18 @@ use std::{
     sync::Arc,
 };
 
-use allmedia_engine::{
-    Outcome, ProbeInfo, ResumeState, SourceRequest, SpeedMeter, sanitize_filename,
-};
-use allmedia_extract::Selector;
+use allmedia_engine::{Outcome, ProbeInfo, ResumeState, SpeedMeter, sanitize_filename};
+use allmedia_extract::{Selector, types::MediaInfo};
 use allmedia_net::Url;
 use allmedia_store::{JobId, JobState, ProgressUpdate};
 use tracing::{info, warn};
 
-use super::{Actor, Phase, Run, progress::resume_update};
+use super::{Actor, Entry, Phase, Run, progress::resume_update, save::Part};
 use crate::{
     Failure, FailureKind,
+    choice::Offer,
     failure::CRASHED,
-    media::{Facts, Plan},
+    media::{Facts, Plan, link_request},
     naming::unique_dest,
     task::{Internal, JobTask},
 };
@@ -47,7 +46,8 @@ impl Actor {
                 }
             }
         }
-        self.announce_queue();
+        // Told on the next progress tick.
+        self.queue_moved = true;
     }
 
     async fn start(&mut self, id: JobId) {
@@ -70,25 +70,18 @@ impl Actor {
                 })
                 .ok()
         });
-        let selector = match &entry.meta.selector {
-            None => self.media.default_selector(),
-            Some(text) => match Selector::parse(text) {
-                Ok(selector) => Arc::new(selector),
-                Err(e) => {
-                    // `add` checks it; a selector from another version of
-                    // the app may not read here.
-                    let failure = Failure::new(FailureKind::Other, e.to_string());
-                    self.fail(id, failure).await;
-                    return;
-                }
-            },
+        let selector = match self.selector_of(entry) {
+            Ok(selector) => selector,
+            Err(failure) => {
+                self.fail(id, failure).await;
+                return;
+            }
         };
         let plan = Plan {
             selector,
             remembered: entry.meta.format.clone(),
         };
-        let mut link = SourceRequest::new(url);
-        link.headers = entry.rec.headers.clone();
+        let link = link_request(url, &entry.rec.headers);
         let job = JobTask {
             id,
             generation: self.next_generation,
@@ -97,6 +90,9 @@ impl Actor {
             itx: self.itx.clone(),
             link,
             plan,
+            // A job that has a file already is past the question.
+            ask: entry.meta.ask && entry.rec.dest.is_none(),
+            chosen: entry.meta.chosen && entry.rec.dest.is_none(),
             connections: usize::from(entry.rec.connections.max(1)),
             resume,
         };
@@ -116,6 +112,18 @@ impl Actor {
         self.set_state(id, JobState::Probing).await;
     }
 
+    /// The job's own selector, or the app's.
+    pub(super) fn selector_of(&self, entry: &Entry) -> Result<Arc<Selector>, Failure> {
+        match &entry.meta.selector {
+            None => Ok(self.media.default_selector()),
+            // It was checked when it was given; one from another version of
+            // the app may not read here.
+            Some(text) => Selector::parse(text)
+                .map(Arc::new)
+                .map_err(|e| Failure::new(FailureKind::Other, e.to_string())),
+        }
+    }
+
     // ---- messages from download tasks -------------------------------------
 
     pub(super) async fn internal(&mut self, msg: Internal) {
@@ -127,6 +135,25 @@ impl Actor {
             } => {
                 if self.run_mut(id, generation).is_some() {
                     self.learned(id, facts).await;
+                }
+            }
+            Internal::Offered {
+                id,
+                generation,
+                info,
+            } => {
+                if self.run_mut(id, generation).is_some() {
+                    self.offered(id, *info).await;
+                }
+            }
+            Internal::ChoiceGone {
+                id,
+                generation,
+                failure,
+            } => {
+                if self.run_mut(id, generation).is_some() {
+                    self.ask_again(id);
+                    self.finished(id, Err(failure)).await;
                 }
             }
             Internal::NeedDest {
@@ -203,6 +230,37 @@ impl Actor {
         }
     }
 
+    /// The run has ended with a choice for the user: the job waits, out of
+    /// the queue, until [`Actor::choose`].
+    async fn offered(&mut self, id: JobId, info: MediaInfo) {
+        let Some(entry) = self.jobs.get_mut(&id) else {
+            return;
+        };
+        entry.run = None;
+        entry.offer = Offer::new(info);
+        entry.meta.awaiting_choice = true;
+        // The mark first: a job that is saved as under way with the mark on
+        // it loads as waiting.
+        self.save_meta(id).await;
+        self.set_state(id, JobState::Paused).await;
+        self.schedule().await;
+        self.check_shutdown().await;
+    }
+
+    /// What the user chose cannot be had, and nothing was downloaded yet:
+    /// the next try asks again instead of failing the same way for ever.
+    fn ask_again(&mut self, id: JobId) {
+        let Some(entry) = self.jobs.get_mut(&id) else {
+            return;
+        };
+        entry.meta.ask = true;
+        entry.meta.chosen = false;
+        if entry.meta.format.take().is_none() {
+            // They chose with a selector, which is no suggestion any more.
+            entry.meta.selector = None;
+        }
+    }
+
     async fn assign_dest(
         &mut self,
         id: JobId,
@@ -260,13 +318,6 @@ impl Actor {
             return None;
         }
 
-        if let Err(e) = self
-            .store
-            .set_destination(id, name.clone(), dest.clone())
-            .await
-        {
-            warn!(%id, "couldn't save destination: {e}");
-        }
         let entry = self.jobs.get_mut(&id)?;
         entry.rec.filename = Some(name);
         entry.rec.dest = Some(dest.clone());
@@ -276,6 +327,7 @@ impl Actor {
         if let Some(run) = &mut entry.run {
             run.phase = Phase::Starting;
         }
+        self.save(id, Part::Destination).await;
         self.set_state(id, JobState::Downloading).await;
         Some(dest)
     }
@@ -340,10 +392,8 @@ impl Actor {
             if let Some(update) = update {
                 entry.rec.total = update.total;
                 entry.rec.downloaded = update.downloaded;
-                entry.rec.resume.clone_from(&update.resume);
-                if let Err(e) = self.store.save_progress(vec![(id, update)]).await {
-                    warn!(%id, "couldn't save progress: {e}");
-                }
+                entry.rec.resume = update.resume;
+                self.save(id, Part::Progress).await;
             }
             match end {
                 Ok(state) => self.set_state(id, state).await,
@@ -352,6 +402,6 @@ impl Actor {
         }
 
         self.schedule().await;
-        self.check_shutdown();
+        self.check_shutdown().await;
     }
 }

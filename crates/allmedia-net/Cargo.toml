@@ -16,7 +16,7 @@ bytes.workspace = true
 # `http`, `hyper`, `hyper-util` and `tower-service` are in the tree already,
 # below reqwest. They are named here for their error types: reqwest wraps them
 # without saying which one it holds, and the alternative is to compare the words
-# of a message.
+# of a message. `hyper-util` also has the rules by which reqwest picks a proxy.
 http = "1"
 hyper = { version = "1", default-features = false, features = ["client", "http1"] }
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy", "http1", "tokio"] }

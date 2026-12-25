@@ -1,0 +1,333 @@
+//! What goes along when a server redirects, seen from the servers' side.
+
+// Test helpers (not only #[test] fns) may panic on setup failures.
+#![allow(clippy::unwrap_used)]
+
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use allmedia_net::{Method, Net, NetConfig, NetError, RetryPolicy, StatusCode, Url};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
+
+const PAGE: &str = "https://page.example/watch?v=1";
+
+/// A server for one test. `/to/<status>/<link>` redirects to the link, any
+/// other path is a file.
+struct Server {
+    url: Url,
+    /// Every request in full.
+    asked: Arc<Mutex<Vec<String>>>,
+}
+
+impl Server {
+    async fn start() -> Self {
+        Self::slow(Duration::ZERO).await
+    }
+
+    /// Waits before each answer.
+    async fn slow(wait: Duration) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let asked = Arc::<Mutex<Vec<String>>>::default();
+        let requests = asked.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                // Small requests to this machine arrive in one piece.
+                let mut buf = vec![0; 16 * 1024];
+                let n = socket.read(&mut buf).await.unwrap();
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let path = request.split(' ').nth(1).unwrap().to_owned();
+                requests.lock().unwrap().push(request);
+                tokio::time::sleep(wait).await;
+
+                let head = match path.strip_prefix("/to/").and_then(|p| p.split_once('/')) {
+                    Some((status, to)) => format!("{status} Elsewhere\r\nLocation: {to}"),
+                    None => "200 OK".into(),
+                };
+                let reply =
+                    format!("HTTP/1.1 {head}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = socket.write_all(reply.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        Self { url, asked }
+    }
+
+    fn file(&self) -> Url {
+        self.url.join("/file").unwrap()
+    }
+
+    /// A link on this server that redirects to `to`.
+    fn redirect(&self, status: u16, to: &str) -> Url {
+        Url::parse(&format!("{}to/{status}/{to}", self.url)).unwrap()
+    }
+
+    /// The last request, and the value of each header in it.
+    fn last(&self) -> Asked {
+        Asked(self.asked.lock().unwrap().last().unwrap().clone())
+    }
+
+    fn count(&self) -> usize {
+        self.asked.lock().unwrap().len()
+    }
+}
+
+struct Asked(String);
+
+impl Asked {
+    fn method(&self) -> &str {
+        self.0.split(' ').next().unwrap()
+    }
+
+    fn header(&self, name: &str) -> Option<&str> {
+        let (head, _) = self.0.split_once("\r\n\r\n").unwrap();
+        head.lines()
+            .filter_map(|line| line.split_once(": "))
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value)
+    }
+
+    fn body(&self) -> &str {
+        self.0.split_once("\r\n\r\n").unwrap().1
+    }
+}
+
+fn net() -> Net {
+    Net::new(&NetConfig {
+        retry: RetryPolicy::NONE,
+        ..NetConfig::default()
+    })
+    .unwrap()
+}
+
+fn with_login(mut url: Url) -> Url {
+    url.set_username("someone").unwrap();
+    url.set_password(Some("hunter2")).unwrap();
+    url
+}
+
+#[tokio::test]
+async fn another_server_gets_no_referer_cookie_or_login() {
+    let (first, second) = (Server::start().await, Server::start().await);
+    let net = net();
+    for status in [301, 302, 303, 307, 308] {
+        let link = with_login(first.redirect(status, second.file().as_str()));
+        let request = net
+            .get(link)
+            .header("Referer", PAGE)
+            .header("Cookie", "session=1")
+            .header("X-Client", "mine");
+        let reply = net.send_builder(request).await.unwrap();
+        assert_eq!(reply.url(), &second.file());
+
+        let asked = first.last();
+        assert_eq!(asked.header("referer"), Some(PAGE));
+        assert_eq!(asked.header("cookie"), Some("session=1"));
+        assert!(asked.header("authorization").is_some());
+
+        let asked = second.last();
+        for name in ["referer", "cookie", "authorization"] {
+            assert_eq!(asked.header(name), None, "{name} after a {status}");
+        }
+        assert_eq!(asked.header("x-client"), Some("mine"));
+        assert_eq!(
+            asked.header("user-agent"),
+            Some(allmedia_net::DEFAULT_USER_AGENT)
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_same_server_gets_everything_again() {
+    let server = Server::start().await;
+    let net = net();
+    let request = net
+        .get(with_login(server.redirect(302, "/file")))
+        .header("Referer", PAGE)
+        .header("Cookie", "session=1");
+    net.send_builder(request).await.unwrap();
+    assert_eq!(server.count(), 2);
+    let asked = server.last();
+    assert_eq!(asked.header("referer"), Some(PAGE));
+    assert_eq!(asked.header("cookie"), Some("session=1"));
+    // Basic, someone:hunter2
+    assert_eq!(
+        asked.header("authorization"),
+        Some("Basic c29tZW9uZTpodW50ZXIy")
+    );
+}
+
+/// The previous link can hold a key in its query.
+#[tokio::test]
+async fn no_referer_is_made_up() {
+    let (first, second) = (Server::start().await, Server::start().await);
+    let net = net();
+    for to in ["/file", second.file().as_str()] {
+        let link = first.redirect(302, to);
+        net.send_builder(net.get(link.clone())).await.unwrap();
+        // Also not for a request that goes around `Net::send`.
+        net.client().get(link).send().await.unwrap();
+    }
+    let asked = [first.asked, second.asked].map(|asked| asked.lock().unwrap().clone());
+    assert_eq!(asked.concat().len(), 8);
+    for request in asked.concat() {
+        assert_eq!(Asked(request).header("referer"), None);
+    }
+}
+
+#[tokio::test]
+async fn a_way_back_does_not_bring_the_cookie_back() {
+    let (first, second) = (Server::start().await, Server::start().await);
+    let back = second.redirect(302, first.file().as_str());
+    let net = net();
+    let request = net
+        .get(first.redirect(302, back.as_str()))
+        .header("Referer", PAGE)
+        .header("Cookie", "session=1");
+    net.send_builder(request).await.unwrap();
+    assert_eq!((first.count(), second.count()), (2, 1));
+    let asked = first.last();
+    assert_eq!(
+        (asked.header("cookie"), asked.header("referer")),
+        (None, None)
+    );
+}
+
+/// The caller may use it (it is in the final link), but nobody asked us to.
+#[tokio::test]
+async fn a_login_in_the_new_link_is_not_sent() {
+    let (first, second) = (Server::start().await, Server::start().await);
+    let to = with_login(second.file());
+    let net = net();
+    let request = net.get(first.redirect(302, to.as_str()));
+    let reply = net.send_builder(request).await.unwrap();
+    assert_eq!(reply.url(), &to);
+    let asked = second.last().0;
+    assert!(
+        !asked.contains("someone") && !asked.contains("hunter2"),
+        "{asked}"
+    );
+    assert_eq!(second.last().header("authorization"), None);
+
+    // A link without a host is meant relative to this one, login included.
+    let to = with_login(second.redirect(302, "/file"));
+    let request = net.get(first.redirect(302, to.as_str()));
+    let reply = net.send_builder(request).await.unwrap();
+    assert_eq!(reply.url(), &with_login(second.file()));
+}
+
+#[tokio::test]
+async fn a_post_is_turned_into_a_get_or_sent_again_as_it_is() {
+    let (first, second) = (Server::start().await, Server::start().await);
+    let net = net();
+    for (status, method, body) in [
+        (301, "GET", ""),
+        (302, "GET", ""),
+        (303, "GET", ""),
+        (307, "POST", "a=1"),
+        (308, "POST", "a=1"),
+    ] {
+        for to in ["/file", second.file().as_str()] {
+            let request = net
+                .request(Method::POST, first.redirect(status, to))
+                .header("Content-Type", "text/form")
+                .body("a=1");
+            net.send_builder(request).await.unwrap();
+            let asked = if to == "/file" { &first } else { &second }.last();
+            assert_eq!((asked.method(), asked.body()), (method, body), "{status}");
+            assert_eq!(
+                asked.header("content-type"),
+                (method == "POST").then_some("text/form")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_redirect_to_a_link_that_is_not_http() {
+    let server = Server::start().await;
+    // Would try again if there were any use.
+    let net = Net::new(&NetConfig::default()).unwrap();
+    for (to, shown) in [
+        (
+            "ftp://someone:hunter2@files.example/f?key=s3cr3t",
+            "ftp://files.example/f",
+        ),
+        ("magnet:?xt=urn:btih:1&tr=s3cr3t", "magnet:"),
+        ("file:///etc/passwd", "file:/etc/passwd"),
+        ("mailto:someone@site.example?body=s3cr3t", "…@site.example"),
+        ("market://details?id=s3cr3t", "market://details"),
+    ] {
+        let before = server.count();
+        let link = server.redirect(302, to);
+        let err = net.send_builder(net.get(link.clone())).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "network error: the server redirected to a link that can't be fetched ({shown})"
+            )
+        );
+        let debug = format!("{err:?}");
+        for secret in ["someone", "hunter2", "s3cr3t"] {
+            assert!(!debug.contains(secret), "{debug}");
+        }
+        assert_eq!(server.count(), before + 1, "not tried again");
+
+        // The caller can go on with the link in full.
+        match net.send_builder_any(net.get(link)).await {
+            Err(NetError::BadRedirect { to: found }) => assert_eq!(found.as_str(), to),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_redirect_to_nowhere_is_a_reply_like_any_other() {
+    let server = Server::start().await;
+    let net = net();
+    let link = server.redirect(302, "http://[broken/");
+    let reply = net.send_builder_any(net.get(link)).await.unwrap();
+    assert_eq!(reply.status(), StatusCode::FOUND);
+}
+
+#[tokio::test]
+async fn redirects_are_counted_across_servers() {
+    let (first, second) = (Server::start().await, Server::start().await);
+    // Three in all: first, second, first, and then the file.
+    let link = second.redirect(302, first.file().as_str());
+    let link = first.redirect(302, link.as_str());
+    let link = second.redirect(302, link.as_str());
+    for (max_redirects, enough) in [(3, true), (2, false), (0, false)] {
+        let net = Net::new(&NetConfig {
+            max_redirects,
+            retry: RetryPolicy::NONE,
+            ..NetConfig::default()
+        })
+        .unwrap();
+        let before = first.count() + second.count();
+        let result = net.send_builder(net.get(link.clone())).await;
+        assert_eq!(result.is_ok(), enough, "{max_redirects} allowed");
+        if let Err(err) = result {
+            assert!(err.to_string().contains("too many redirects"), "{err}");
+        }
+        let asked = first.count() + second.count() - before;
+        assert_eq!(asked, max_redirects + 1);
+    }
+}
+
+#[tokio::test]
+async fn the_time_for_a_request_is_for_all_of_its_redirects() {
+    let server = Server::slow(Duration::from_millis(200)).await;
+    let link = server.redirect(302, server.redirect(302, "/file").as_str());
+    let net = net();
+    // Enough for each of the three requests, but not for two.
+    let request = net.get(link).timeout(Duration::from_millis(300));
+    let err = net.send_builder(request).await.unwrap_err();
+    assert!(err.to_string().contains("timed out"), "{err}");
+}

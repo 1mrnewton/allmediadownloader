@@ -3,18 +3,19 @@
 
 #![allow(clippy::unwrap_used)]
 
+mod support;
+
 use std::time::Duration;
 
 use allmedia_core::{AddRequest, Core, CoreConfig, Inspection, JobState};
+use support::temp_dir;
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "downloads a TikTok video (about 2 MB)"]
 async fn tiktok_link_downloads_the_video() {
-    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("core-live-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = temp_dir("live");
     const LINK: &str = "https://www.tiktok.com/@scout2015/video/6718335390845095173";
-    let core = Core::spawn(CoreConfig::new(&dir)).await.unwrap();
+    let core = Core::spawn(CoreConfig::new(&*dir)).await.unwrap();
 
     // A look first: the format it names is the one the download takes.
     let Inspection::Media { info, pick, .. } = core.inspect(LINK).await.unwrap() else {
@@ -57,5 +58,4 @@ async fn tiktok_link_downloads_the_video() {
     assert_eq!(&bytes[4..8], b"ftyp");
     println!("{} ({} bytes)", job.name, bytes.len());
     core.shutdown().await.unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
 }
