@@ -1,7 +1,9 @@
 //! A sandboxed JavaScript runtime for running small untrusted scripts.
 
+mod limits;
 mod value;
 
+pub use limits::Limits;
 pub use value::Value;
 
 #[cfg(test)]
