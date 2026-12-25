@@ -59,6 +59,7 @@ mod shutdown;
 
 use std::{
     collections::{HashMap, VecDeque},
+    path::Path,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -86,6 +87,7 @@ use crate::{
     meta::JobMeta,
     naming::name_from_url,
     pick::Playlists,
+    saved::Saved,
     source::raised,
     task::{Internal, RunControl},
     tools::Tools,
@@ -148,6 +150,13 @@ impl Entry {
     /// Complete, and what it was made with is there still.
     fn has_leftovers(&self) -> bool {
         self.rec.state == JobState::Completed && self.rec.resume.is_some()
+    }
+
+    /// Whether a file at `part`, where the partial file of this job goes, is
+    /// the job's own. If not, it is another download's.
+    fn owns(&self, part: &Path) -> bool {
+        let saved = || Saved::read(self.rec.resume.as_deref()?).ok();
+        !self.meta.released && !saved().is_some_and(|saved| saved.is_not_at(part))
     }
 
     /// Told to pause, and its download has not stopped yet.

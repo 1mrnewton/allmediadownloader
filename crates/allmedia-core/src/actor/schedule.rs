@@ -414,9 +414,10 @@ impl Actor {
             // Resuming: keep the file we started. It is there, or was
             // deleted, or was given back to be made again.
             Some(dest) => {
+                let is_others = !entry.owns(&part_path(dest));
                 let place = match reserve_again(dest) {
                     // Another download has got the name in the meantime.
-                    Ok(false) if entry.meta.released => next_dest(dest, &others),
+                    Ok(false) if is_others => next_dest(dest, &others),
                     Ok(_) => Ok(Place {
                         dest: dest.clone(),
                         replace: entry.replace,
@@ -513,6 +514,9 @@ impl Actor {
         let data = result.as_ref().err().map_or(Data::Kept, |e| e.data);
         if let Some(delete_files) = entry.removing {
             entry.meta.released |= data == Data::Gone;
+            if let Phase::Downloading(control) = &run.phase {
+                entry.rec.resume = control.saved().and_then(|saved| saved.to_json());
+            }
             // The file may have been finished before the pause that the
             // removal sent could stop it.
             let completed = matches!(result, Ok(Ended::Completed { .. }));

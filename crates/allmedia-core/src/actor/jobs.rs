@@ -243,10 +243,10 @@ impl Actor {
                 placed.ok().flatten().map(|(file, _)| file)
             };
             // Partial data is useless without its record, so it always goes.
-            // A job that is complete has none, and one that gave its name
-            // back has none either: what is there is another download's.
-            if !is_complete && !entry.meta.released {
-                remove_file_quietly(&part_path(dest));
+            // A job that is complete has none.
+            let part = part_path(dest);
+            if !is_complete && entry.owns(&part) {
+                remove_file_quietly(&part);
             }
             remove_work_folder(work).await;
             if let Some(file) = file.filter(|_| delete_files) {

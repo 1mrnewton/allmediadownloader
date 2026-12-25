@@ -83,7 +83,7 @@ pub(crate) struct JobMeta {
     /// The job has given its name back: there was nothing in its partial
     /// file, which is gone. One that is there now is another download's.
     /// Without this mark the partial file at the job's destination is its
-    /// own.
+    /// own, unless its length says otherwise ([`crate::saved::Saved`]).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) released: bool,
 }

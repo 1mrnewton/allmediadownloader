@@ -925,20 +925,6 @@ async fn a_part_one_backend_calls_damaged_is_left_to_the_next() {
     s.core.shutdown().await.unwrap();
 }
 
-/// Copies a folder with everything in it, over what is there.
-fn copy(from: &std::path::Path, to: &std::path::Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let to = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy(&entry.path(), &to);
-        } else {
-            std::fs::copy(entry.path(), to).unwrap();
-        }
-    }
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn what_only_ffmpeg_can_join_is_passed_over_without_it() {
     let s = Setup::new("parts-vp9", |_| {}).await;

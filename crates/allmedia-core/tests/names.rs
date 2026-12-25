@@ -232,6 +232,66 @@ async fn a_name_that_was_given_back_can_be_gone() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_partial_file_that_took_the_place_of_the_jobs_is_not_its_own() {
+    let s = Setup::new("names-swapped").await;
+    let swapped = async || {
+        let id = s.half_way().await;
+        assert!(s.pauses(id).await.downloaded > 0);
+        let_through(&s.server);
+        // The user deletes it, and another app downloads something else.
+        std::fs::remove_file(s.path("file.bin.amdpart")).unwrap();
+        std::fs::write(s.path("file.bin.amdpart"), "theirs").unwrap();
+        id
+    };
+    let id = swapped().await;
+    s.core.remove(id, true).await.unwrap();
+    assert_eq!(s.read("file.bin.amdpart"), b"theirs");
+    std::fs::remove_file(s.path("file.bin.amdpart")).unwrap();
+
+    let id = swapped().await;
+    s.core.resume(id).await.unwrap();
+    let done = s.completes(id).await;
+    assert_eq!(done.name, "file (1).bin");
+    assert!(s.read(&done.name) == *s.server.body);
+    assert_eq!(s.read("file.bin.amdpart"), b"theirs");
+    s.core.shutdown().await.unwrap();
+}
+
+/// The file is the job's own, and not what was saved about it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_is_written_anew_stays_the_jobs_after_a_crash() {
+    let s = Setup::new("names-anew").await;
+    let id = s.half_way().await;
+    assert!(s.pauses(id).await.downloaded > 0);
+    // From now on the server knows no ranges.
+    let_through(&s.server);
+    s.server.state.ranges.store(false, Ordering::SeqCst);
+    s.server.state.chunk_delay_ms.store(20, Ordering::SeqCst);
+    s.core.resume(id).await.unwrap();
+    let part = s.path("file.bin.amdpart");
+    let size = || std::fs::metadata(&part).map_or(0, |m| m.len());
+    wait_until("the old data is gone", || size() < LONG as u64).await;
+    wait_until("new data", || size() > 0).await;
+    wait_for(&s.core, id, "a save", |j| j.downloaded == 0).await;
+
+    // What is on disk at this moment is what a crash leaves.
+    let after = temp_dir("names-anew-after");
+    copy(&s.dir, &after);
+    s.core.shutdown().await.unwrap();
+    std::fs::remove_dir_all(s.dir.join("downloads")).unwrap();
+    std::fs::rename(after.join("downloads"), s.dir.join("downloads")).unwrap();
+    s.server.state.chunk_delay_ms.store(0, Ordering::SeqCst);
+    let mut cfg = s.cfg.clone();
+    cfg.database = Some(after.join("amd.sqlite3"));
+    let core = Core::spawn(cfg).await.unwrap();
+    let done = wait_for(&core, id, "completion", is(JobState::Completed)).await;
+    assert_eq!(done.name, "file.bin");
+    assert!(s.read("file.bin") == *s.server.body);
+    assert_eq!(s.files(), ["file.bin"]);
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_file_is_replaced_only_when_asked_and_only_by_a_complete_one() {
     let s = Setup::new("names-replace").await;
     let (dest, body) = (s.path("a.bin"), s.server.body.clone());
