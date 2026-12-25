@@ -117,8 +117,9 @@ fn parse_get(mut args: impl Iterator<Item = String>) -> Result<Command, String> 
                 let (k, val) = v
                     .split_once(':')
                     .ok_or(format!("header `{v}` must look like 'Name: value'"))?;
-                out.headers
-                    .push((k.trim().to_owned(), val.trim().to_owned()));
+                let (k, val) = (k.trim(), val.trim());
+                check_header(k, val)?;
+                out.headers.push((k.to_owned(), val.to_owned()));
             }
             flag if flag.starts_with('-') => return Err(format!("unknown option `{flag}`")),
             url if out.url.is_empty() => out.url = url.to_owned(),
@@ -135,6 +136,19 @@ fn parse_get(mut args: impl Iterator<Item = String>) -> Result<Command, String> 
         return Err("--force only goes with --output".into());
     }
     Ok(Command::Get(out))
+}
+
+/// Refuses a header that HTTP has no way to send (RFC 9110, sections 5.1 and
+/// 5.5), which is a typing mistake.
+fn check_header(name: &str, value: &str) -> Result<(), String> {
+    let in_name = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+    if name.is_empty() || !name.bytes().all(in_name) {
+        return Err(format!("`{name}` isn't a valid header name"));
+    }
+    if value.bytes().any(|b| b.is_ascii_control() && b != b'\t') {
+        return Err(format!("the value of the header `{name}` isn't valid"));
+    }
+    Ok(())
 }
 
 /// `500`, `500K`, `2M`, `1.5MB`, `1G` → bytes per second (binary units).
@@ -192,6 +206,19 @@ mod tests {
     }
 
     #[test]
+    fn headers_may_hold_what_http_can_send() {
+        let Ok(Command::Get(g)) = p(&["get", "u", "-H", "x_a.b: é\t=:;", "-H", "Empty:"]) else {
+            panic!()
+        };
+        let headers: Vec<(&str, &str)> = g
+            .headers
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(headers, [("x_a.b", "é\t=:;"), ("Empty", "")]);
+    }
+
+    #[test]
     fn errors() {
         assert!(p(&["get"]).is_err());
         assert!(p(&["get", "u", "-c", "0"]).is_err());
@@ -201,6 +228,9 @@ mod tests {
         assert!(p(&["get", "u", "-f"]).is_err());
         assert!(p(&["get", "u", "--force"]).is_err(), "needs --output");
         assert!(p(&["get", "u", "-l", "0.0001K"]).is_err());
+        for header in ["Bad Name: x", ": x", "Näme: x", "X: a\nb", "no colon"] {
+            assert!(p(&["get", "u", "-H", header]).is_err(), "{header:?}");
+        }
         assert!(p(&["info"]).is_err());
         assert!(p(&["info", "u", "v"]).is_err());
         assert!(p(&["info", "--bogus"]).is_err());

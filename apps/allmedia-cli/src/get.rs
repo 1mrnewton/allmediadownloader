@@ -23,7 +23,6 @@ use allmedia_core::{
     JobState, JobView,
 };
 use allmedia_extract::Selector;
-use allmedia_net::header::{HeaderName, HeaderValue};
 use tokio::sync::{
     broadcast::{self, error::RecvError, error::TryRecvError},
     mpsc,
@@ -47,7 +46,6 @@ pub(crate) async fn get(args: GetArgs) -> Result<()> {
     let url = parse_url(&args.url)?;
     let format = args.format.as_deref().unwrap_or(DEFAULT_FORMAT);
     Selector::parse(format).map_err(|e| format!("invalid format selector `{format}`: {e}"))?;
-    check_headers(&args.headers)?;
     let default = match paths::downloads() {
         Some(dir) => dir,
         None => std::env::current_dir()?,
@@ -112,20 +110,6 @@ pub(crate) async fn get(args: GetArgs) -> Result<()> {
         delete_database(&database).await;
     }
     result.map_err(Into::into)
-}
-
-/// A header the HTTP client would refuse is a typing mistake; say so before
-/// starting.
-fn check_headers(headers: &[(String, String)]) -> Result<()> {
-    for (name, value) in headers {
-        if HeaderName::from_bytes(name.as_bytes()).is_err() {
-            return Err(format!("`{name}` isn't a valid header name").into());
-        }
-        if HeaderValue::from_str(value).is_err() {
-            return Err(format!("the value of the header `{name}` isn't valid").into());
-        }
-    }
-    Ok(())
 }
 
 /// Every Ctrl-C from now on, as a message.

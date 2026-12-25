@@ -16,11 +16,9 @@ path = "src/main.rs"
 
 [dependencies]
 allmedia-core.workspace = true
-# `amd info` still asks the extractors itself, until the core can look at a
-# link without adding a download.
+# Only for `-H` (src/headers.rs), until the core itself sends a job's headers
+# while it looks at the link, and to check `-f` before anything starts.
 allmedia-extract.workspace = true
-allmedia-extractors.workspace = true
-allmedia-net.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 
 [dev-dependencies]

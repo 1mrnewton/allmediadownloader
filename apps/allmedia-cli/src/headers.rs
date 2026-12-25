@@ -12,11 +12,10 @@
 //! `Generic` does: a protected stream is refused as a stream, like any other.
 
 use allmedia_extract::{
-    BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Generic, from_page,
+    BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Generic, Url, from_page,
     types::Protocol,
     util::{ext_from_mime, ext_from_url, name_from_url, new_format, new_media, protocol_from_ext},
 };
-use allmedia_net::{Url, header::CONTENT_TYPE};
 
 /// What a browser asks for when it opens a link; some servers choose between
 /// a page and something else by it.
@@ -61,7 +60,7 @@ impl Extractor for WithHeaders {
             let last = response.url().clone();
             let mime = response
                 .headers()
-                .get(CONTENT_TYPE)
+                .get("content-type")
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("");
             if !mime.contains("html") {

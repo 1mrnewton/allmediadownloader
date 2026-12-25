@@ -66,8 +66,6 @@ version = "0.1.0"
 dependencies = [
  "allmedia-core",
  "allmedia-extract",
- "allmedia-extractors",
- "allmedia-net",
  "allmedia-testkit",
  "tokio",
 ]

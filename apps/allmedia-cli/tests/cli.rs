@@ -421,14 +421,12 @@ async fn help_and_refused_arguments() {
     for args in [
         &["get", "http://127.0.0.1:9/a", "-l", "0.0001K"][..],
         &["get", "http://127.0.0.1:9/a", "--force"],
+        &["get", "http://127.0.0.1:9/a", "-H", "Bad Name: x"],
         &["info", "http://127.0.0.1:9/a", "extra"],
     ] {
         let ran = sandbox.run(args);
         assert_eq!(ran.code, Some(2), "{args:?}: {}", ran.err);
     }
-    sandbox
-        .run(&["get", "http://127.0.0.1:9/a", "-H", "Bad Name: x"])
-        .fails_with("`Bad Name` isn't a valid header name");
     assert!(sandbox.files("").is_empty());
 }
 
