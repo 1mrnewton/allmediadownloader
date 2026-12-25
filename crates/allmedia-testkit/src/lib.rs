@@ -497,51 +497,136 @@ pub struct Page {
     pub path: String,
     pub content_type: String,
     pub body: Vec<u8>,
+    /// The status code; 200 unless changed with [`Page::with_status`].
+    pub status: u16,
+    /// Extra response headers, sent as given ([`Page::with_header`]).
+    pub headers: Vec<(String, String)>,
 }
 
 impl Page {
+    /// A `200` page with this body.
     pub fn new(path: &str, content_type: &str, body: impl Into<Vec<u8>>) -> Self {
         Self {
             path: path.into(),
             content_type: content_type.into(),
             body: body.into(),
+            status: 200,
+            headers: Vec::new(),
         }
+    }
+
+    /// Answers with another status, e.g. 404 with a JSON error body, or 429.
+    pub fn with_status(mut self, status: u16) -> Self {
+        self.status = status;
+        self
+    }
+
+    /// Adds a response header, e.g. `Set-Cookie` or `Retry-After`. May be
+    /// called several times, also with the same name.
+    pub fn with_header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+    }
+
+    /// A `302` from `path` to `location` (a path on the same server or an
+    /// absolute URL).
+    pub fn redirect(path: &str, location: &str) -> Self {
+        Self::new(path, "text/plain", "")
+            .with_status(302)
+            .with_header("Location", location)
+    }
+}
+
+/// The reason phrase for a status line. Clients ignore it; it is here so the
+/// responses read well in a packet dump.
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        206 => "Partial Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        410 => "Gone",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "Status",
+    }
+}
+
+/// A running pages server: see [`serve_pages_logged`].
+pub struct PageServer {
+    /// The base URL, e.g. `http://127.0.0.1:1234`.
+    pub base: String,
+    /// Every request received, in order, found or not.
+    pub request_log: Arc<Mutex<Vec<RequestRecord>>>,
+}
+
+impl PageServer {
+    /// The logged requests for one path (including its query string).
+    pub fn requests_to(&self, path: &str) -> Vec<RequestRecord> {
+        let log = self.request_log.lock().unwrap();
+        log.iter().filter(|r| r.path == path).cloned().collect()
     }
 }
 
 /// Serves fixed pages by path (no ranges); anything else is 404. For tests
 /// of code that reads pages and APIs, such as extractors. Returns the base
 /// URL, e.g. `http://127.0.0.1:1234`.
+///
+/// The path is matched exactly, query string included, whatever the method.
+/// A page answers 200 unless it was given another status
+/// ([`Page::with_status`]), and may carry extra headers
+/// ([`Page::with_header`]).
 pub async fn serve_pages(pages: Vec<Page>) -> String {
+    serve_pages_logged(pages).await.base
+}
+
+/// [`serve_pages`], also recording every request (method, path, headers and
+/// body), for tests that assert what a client sent.
+pub async fn serve_pages_logged(pages: Vec<Page>) -> PageServer {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let pages = Arc::new(pages);
+    let request_log = Arc::new(Mutex::new(Vec::new()));
+    let log = request_log.clone();
     tokio::spawn(async move {
         loop {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let pages = pages.clone();
+            let (pages, log) = (pages.clone(), log.clone());
             tokio::spawn(async move {
                 let Some(req) = read_request(&mut socket).await else {
                     return;
                 };
-                let head = match pages.iter().find(|p| p.path == req.path) {
-                    Some(p) => {
-                        let head = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            p.content_type,
-                            p.body.len()
-                        );
-                        let _ = socket.write_all(head.as_bytes()).await;
-                        let _ = socket.write_all(&p.body).await;
-                        return;
-                    }
-                    None => {
-                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    }
+                let found = pages.iter().find(|p| p.path == req.path);
+                log.lock().unwrap().push(req);
+                let Some(page) = found else {
+                    let head =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    return;
                 };
+                let mut head = format!(
+                    "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    page.status,
+                    reason(page.status),
+                    page.content_type,
+                    page.body.len()
+                );
+                for (name, value) in &page.headers {
+                    head.push_str(&format!("{name}: {value}\r\n"));
+                }
+                head.push_str("\r\n");
                 let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(&page.body).await;
             });
         }
     });
-    base
+    PageServer { base, request_log }
 }

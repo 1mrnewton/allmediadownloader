@@ -5,7 +5,7 @@
 use std::{sync::atomic::Ordering, time::Duration};
 
 use allmedia_net::{Method, Net, NetConfig, RetryPolicy, StatusCode, Url, header};
-use allmedia_testkit::{ServerConfig, serve};
+use allmedia_testkit::{Page, ServerConfig, serve, serve_pages, serve_pages_logged};
 
 fn net() -> Net {
     let config = NetConfig {
@@ -179,4 +179,76 @@ async fn replacing_the_main_file_cuts_open_transfers() {
         "bytes 5-9/1000"
     );
     assert_eq!(res.bytes().await.unwrap(), new[5..10]);
+}
+
+#[tokio::test]
+async fn pages_answer_200_by_exact_path_and_404_otherwise() {
+    let base = serve_pages(vec![Page::new("/a?x=1", "text/html", "<p>hi</p>")]).await;
+    let net = net();
+    let url = |path: &str| Url::parse(&format!("{base}{path}")).unwrap();
+
+    let res = net.send_builder(net.get(url("/a?x=1"))).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        res.headers().get(header::CONTENT_TYPE).unwrap(),
+        "text/html"
+    );
+    assert_eq!(res.text().await.unwrap(), "<p>hi</p>");
+
+    let err = net.send_builder(net.get(url("/a"))).await.unwrap_err();
+    assert_eq!(err.status(), Some(StatusCode::NOT_FOUND));
+}
+
+#[tokio::test]
+async fn pages_can_have_a_status_and_extra_headers() {
+    let server = serve_pages_logged(vec![
+        Page::new("/limited", "application/json", r#"{"error":"slow down"}"#)
+            .with_status(429)
+            .with_header("Retry-After", "7"),
+        Page::new("/login", "text/html", "ok")
+            .with_header("Set-Cookie", "a=1")
+            .with_header("Set-Cookie", "b=2"),
+        Page::redirect("/old", "/login"),
+    ])
+    .await;
+    let net = net();
+    let url = |path: &str| Url::parse(&format!("{}{path}", server.base)).unwrap();
+
+    // The client reports error statuses as errors; ask the server directly
+    // to see the headers and the body.
+    let err = net
+        .send_builder(net.get(url("/limited")))
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), Some(StatusCode::TOO_MANY_REQUESTS));
+    let raw = raw_get(&server.base, "/limited").await;
+    assert!(
+        raw.starts_with("HTTP/1.1 429 Too Many Requests\r\n"),
+        "{raw}"
+    );
+    assert!(raw.contains("\r\nRetry-After: 7\r\n"), "{raw}");
+    assert!(raw.ends_with(r#"{"error":"slow down"}"#), "{raw}");
+
+    let get = net.get(url("/old")).header("X-Test", "1");
+    let res = net.send_builder(get).await.unwrap();
+    assert_eq!(res.url().path(), "/login");
+    let cookies: Vec<_> = res.headers().get_all(header::SET_COOKIE).iter().collect();
+    assert_eq!(cookies, ["a=1", "b=2"]);
+
+    // The log has every request, found or not, with its headers.
+    assert_eq!(server.requests_to("/old")[0].header("x-test"), Some("1"));
+    assert_eq!(server.requests_to("/login").len(), 1);
+    assert_eq!(server.requests_to("/limited").len(), 2);
+}
+
+/// One `GET` over a plain socket; returns the whole response as text.
+async fn raw_get(base: &str, path: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let addr = base.strip_prefix("http://").unwrap();
+    let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let request = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n\r\n");
+    socket.write_all(request.as_bytes()).await.unwrap();
+    let mut out = String::new();
+    socket.read_to_string(&mut out).await.unwrap();
+    out
 }
