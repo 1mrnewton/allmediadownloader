@@ -1,0 +1,408 @@
+//! The real program between a browser and an app, both played by the test.
+#![allow(clippy::unwrap_used)]
+
+mod support;
+
+use std::{
+    env, fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::Command,
+    thread::sleep,
+    time::{Duration, Instant},
+};
+
+use allmedia_ipc::{Claim, Client, Endpoint, Event, Header, Link, Listener, Reply, Request, claim};
+use serde_json::{Value, json};
+use support::{Folder, Host, LIMIT, add, assert_failed};
+use tokio::{sync::mpsc, time::timeout};
+
+/// What the helper does after it was started.
+const PART: &str = "HOST_TEST_PART";
+/// It is the app until its data folder is gone.
+const APP: &str = "app";
+/// It never listens.
+const MUTE: &str = "mute";
+
+/// The helper that the host starts as the app. As a test of its own it does
+/// nothing. It writes a line to `started`, and the links it gets to `got`.
+#[tokio::test]
+async fn the_app() {
+    let Ok(part) = env::var(PART) else {
+        return;
+    };
+    let data = PathBuf::from(env::var_os("ALLMEDIA_DATA_DIR").unwrap());
+    // Into the browser's pipes, if the host let us have them.
+    println!("this must not reach the browser");
+    eprintln!("this must not reach the browser");
+    note(&data, "started", "started");
+    if part == MUTE {
+        while data.exists() {
+            sleep(Duration::from_millis(50));
+        }
+        return;
+    }
+    let Claim::Primary(mut listener) = claim(&Endpoint::new(&data).unwrap()).await.unwrap() else {
+        return;
+    };
+    while data.join("started").exists() {
+        let next = timeout(Duration::from_millis(50), listener.next()).await;
+        if let Ok(Some(Event::Request { request, answer })) = next {
+            if let Request::Add { links } = request {
+                links.iter().for_each(|link| note(&data, "got", &link.url));
+            }
+            answer.accept();
+        }
+    }
+}
+
+fn note(data: &Path, file: &str, line: &str) {
+    let mut options = fs::OpenOptions::new();
+    let mut file = options
+        .append(true)
+        .create(true)
+        .open(data.join(file))
+        .unwrap();
+    // In one piece: two of them may write at once.
+    file.write_all(format!("{line}\n").as_bytes()).unwrap();
+}
+
+fn helper() -> PathBuf {
+    let script = if cfg!(windows) { "app.cmd" } else { "app.sh" };
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/helper")
+        .join(script)
+}
+
+/// The host with a helper to start.
+fn with_helper(folder: &Folder, part: &str) -> Command {
+    let mut command = Host::command(folder);
+    command
+        .env("ALLMEDIA_APP", helper())
+        .env("HOST_TEST_PROGRAM", env::current_exe().unwrap())
+        .env(PART, part);
+    command
+}
+
+fn ping(id: i64) -> Value {
+    json!({"v": 1, "id": id, "type": "ping"})
+}
+
+fn pong(id: i64, running: bool) -> Value {
+    json!({"id": id, "ok": true, "running": running, "version": env!("CARGO_PKG_VERSION")})
+}
+
+/// Accepts all requests and hands them to the test.
+fn accept_all(mut listener: Listener) -> mpsc::UnboundedReceiver<Request> {
+    let (sender, requests) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(event) = listener.next().await {
+            if let Event::Request { request, answer } = event {
+                let _ = sender.send(request);
+                answer.accept();
+            }
+        }
+    });
+    requests
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_arrive_unchanged_and_answers_have_their_ids() {
+    let folder = Folder::new();
+    let mut requests = accept_all(folder.listen().await);
+    // Started, if at all, where the helper is.
+    let mut host = Host::run(with_helper(&folder, APP));
+    assert_eq!(host.ask(&ping(7)), pong(7, true));
+    let show = json!({"v": 1, "id": 8, "type": "show"});
+    assert_eq!(host.ask(&show), json!({"id": 8, "ok": true}));
+    assert_eq!(host.ask(&add(9)), json!({"id": 9, "ok": true}));
+
+    let mut link =
+        Link::new("https://user:s3cr3t@files.example/s3cr3t-path/f.zip?sig=s3cr3t-query");
+    link.page_url = Some("https://page.example/s3cr3t-page?a=1".into());
+    link.page_title = Some("A title: s3cr3t \u{1f600}\n\"quoted\"".into());
+    link.file_name = Some("s3cr3t.zip".into());
+    link.headers = vec![
+        Header::new("Referer", "https://page.example/s3cr3t-page"),
+        Header::new("Cookie", "session=s3cr3t; b=\"1\""),
+    ];
+    // The ping is answered by the listener itself.
+    assert_eq!(requests.recv().await, Some(Request::Show));
+    assert_eq!(
+        requests.recv().await,
+        Some(Request::Add { links: vec![link] })
+    );
+    assert_eq!(host.finish(), "");
+    assert!(requests.try_recv().is_err());
+    assert!(folder.lines("started").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_that_come_at_once_are_answered_in_order() {
+    let folder = Folder::new();
+    let mut requests = accept_all(folder.listen().await);
+    let mut host = Host::start(&folder);
+    for id in 0..20 {
+        host.send(&add(id));
+    }
+    for id in 0..20 {
+        assert_eq!(host.answer(), json!({"id": id, "ok": true}));
+    }
+    host.finish();
+    let mut arrived = 0;
+    while requests.try_recv().is_ok() {
+        arrived += 1;
+    }
+    assert_eq!(arrived, 20);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_says_why() {
+    let folder = Folder::new();
+    let mut listener = folder.listen().await;
+    let app = tokio::spawn(async move {
+        for reason in ["The disk is full.", ""] {
+            if let Some(Event::Request { answer, .. }) = listener.next().await {
+                answer.refuse(reason);
+            }
+        }
+        listener
+    });
+    let mut host = Host::start(&folder);
+    let answer = host.ask(&add(1));
+    assert_failed(&answer, 1, "refused");
+    assert_eq!(answer["message"], json!("The disk is full."));
+    assert_failed(&host.ask(&add(2)), 2, "refused");
+    host.finish();
+    app.await.unwrap().close().await;
+}
+
+#[test]
+fn a_ping_starts_nothing() {
+    let folder = Folder::new();
+    let mut host = Host::run(with_helper(&folder, APP));
+    assert_eq!(host.ask(&ping(1)), pong(1, false));
+    host.finish();
+    sleep(Duration::from_millis(500));
+    assert!(folder.lines("started").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_that_is_not_running_is_started_and_gets_the_link_once() {
+    let folder = Folder::new();
+    let mut host = Host::run(with_helper(&folder, APP));
+    assert_eq!(host.ask(&add(1)), json!({"id": 1, "ok": true}));
+    // This returns although the app runs on: it has none of the pipes.
+    assert_eq!(host.finish(), "");
+    let client = Client::new(&folder.endpoint());
+    assert_eq!(
+        client.send(&Request::Ping, LIMIT).await.unwrap(),
+        Reply::Accepted
+    );
+    assert_eq!(folder.lines("started").len(), 1);
+    assert_eq!(
+        folder.lines("got"),
+        ["https://user:s3cr3t@files.example/s3cr3t-path/f.zip?sig=s3cr3t-query"]
+    );
+}
+
+#[test]
+fn show_starts_the_app_too() {
+    let folder = Folder::new();
+    let mut host = Host::run(with_helper(&folder, APP));
+    let show = json!({"v": 1, "id": 1, "type": "show"});
+    assert_eq!(host.ask(&show), json!({"id": 1, "ok": true}));
+    assert_eq!(host.ask(&ping(2)), pong(2, true));
+    host.finish();
+    assert_eq!(folder.lines("started").len(), 1);
+}
+
+#[test]
+fn two_hosts_that_start_the_app_at_once_both_get_their_link_through() {
+    let folder = Folder::new();
+    let mut hosts = [0, 1].map(|_| Host::run(with_helper(&folder, APP)));
+    for (id, host) in hosts.iter_mut().enumerate() {
+        let url = format!("https://a.example/{id}");
+        host.send(&json!({"v": 1, "id": id, "type": "add", "links": [{"url": url}]}));
+    }
+    for (id, host) in hosts.into_iter().enumerate() {
+        assert_eq!(host.answer(), json!({"id": id, "ok": true}));
+        host.finish();
+    }
+    let mut got = folder.lines("got");
+    got.sort();
+    assert_eq!(got, ["https://a.example/0", "https://a.example/1"]);
+}
+
+/// What Firefox does on Unix when the extension disconnects.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_app_outlives_the_process_group_of_the_host() {
+    use std::os::unix::process::CommandExt;
+
+    let folder = Folder::new();
+    let mut command = with_helper(&folder, APP);
+    command.process_group(0);
+    let mut host = Host::run(command);
+    assert_eq!(host.ask(&add(1)), json!({"id": 1, "ok": true}));
+    let group = format!("-{}", host.pid());
+    let killed = Command::new("kill").args(["-TERM", "--", &group]).status();
+    assert!(killed.unwrap().success());
+    host.gone();
+    let client = Client::new(&folder.endpoint());
+    assert_eq!(
+        client.send(&Request::Ping, LIMIT).await.unwrap(),
+        Reply::Accepted
+    );
+}
+
+#[test]
+fn an_app_that_never_listens_is_not_waited_for_longer_than_promised() {
+    let folder = Folder::new();
+    let mut host = Host::run(with_helper(&folder, MUTE));
+    let started = Instant::now();
+    assert_failed(&host.ask(&add(1)), 1, "not_running");
+    let took = started.elapsed();
+    assert!(took >= Duration::from_secs(14), "{took:?}");
+    assert!(took < Duration::from_secs(20), "{took:?}");
+    assert_eq!(folder.lines("started").len(), 1);
+    let log = host.finish();
+    assert_eq!(log.lines().count(), 1, "{log}");
+}
+
+/// The lock is taken and nobody listens: an app that hangs. A second one
+/// would not help.
+#[test]
+fn an_app_that_hangs_is_not_started_again() {
+    let folder = Folder::new();
+    let ipc = folder.path().join("ipc");
+    fs::create_dir(&ipc).unwrap();
+    let lock = fs::File::create(ipc.join("lock")).unwrap();
+    lock.lock().unwrap();
+    let mut host = Host::run(with_helper(&folder, APP));
+    let answer = host.ask(&add(1));
+    assert_failed(&answer, 1, "not_running");
+    assert!(
+        answer["message"]
+            .as_str()
+            .unwrap()
+            .contains("does not respond")
+    );
+    host.finish();
+    assert!(folder.lines("started").is_empty());
+}
+
+#[test]
+fn an_app_that_cannot_be_started_is_said_to_be_so_at_once() {
+    let folder = Folder::new();
+    let mut host = Host::start(&folder);
+    let started = Instant::now();
+    assert_failed(&host.ask(&add(1)), 1, "not_running");
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(host.finish().lines().count(), 1);
+}
+
+/// Without `ALLMEDIA_APP`, as a user has it.
+#[cfg(unix)]
+#[test]
+fn the_app_is_found_beside_the_host() {
+    let (folder, installed) = (Folder::new(), Folder::new());
+    let program = installed.path().join("allmedia-native-host");
+    fs::hard_link(support::HOST, &program).unwrap();
+    let run = || {
+        let mut command = Command::new(&program);
+        command
+            .env("ALLMEDIA_DATA_DIR", folder.path())
+            .env_remove("ALLMEDIA_APP")
+            .env("HOST_TEST_PROGRAM", env::current_exe().unwrap())
+            .env(PART, APP);
+        Host::run(command)
+    };
+    let mut host = run();
+    assert_failed(&host.ask(&add(1)), 1, "not_running");
+    host.finish();
+
+    std::os::unix::fs::symlink(helper(), installed.path().join("allmedia")).unwrap();
+    let mut host = run();
+    assert_eq!(host.ask(&add(2)), json!({"id": 2, "ok": true}));
+    host.finish();
+    assert_eq!(folder.lines("got").len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_with_an_unknown_outcome_is_not_sent_again() {
+    let folder = Folder::new();
+    let mut listener = folder.listen().await;
+    let mut host = Host::run(with_helper(&folder, APP));
+    host.send(&add(1));
+    let Some(Event::Request { answer, .. }) = listener.next().await else {
+        panic!("no request came");
+    };
+    // The app is gone before it answers, and another one is there at once.
+    drop(listener);
+    let mut listener = folder.listen().await;
+    assert_failed(&host.answer(), 1, "unknown_outcome");
+    assert!(!answer.accept(), "nobody waits for this any more");
+    let again = timeout(Duration::from_secs(1), listener.next()).await;
+    assert!(again.is_err(), "{again:?}");
+    host.finish();
+    assert!(folder.lines("started").is_empty());
+}
+
+/// An app of another version, as far as it can be told now: the note and the
+/// greeting keep their form.
+#[cfg(unix)]
+#[test]
+fn an_app_of_another_version_is_told_apart() {
+    use std::{
+        io::Read,
+        os::unix::{
+            fs::DirBuilderExt,
+            net::{UnixListener, UnixStream},
+        },
+        thread,
+    };
+
+    fn read_frame(stream: &mut UnixStream) -> Vec<u8> {
+        let mut length = [0; 4];
+        stream.read_exact(&mut length).unwrap();
+        let mut body = vec![0; u32::from_le_bytes(length) as usize];
+        stream.read_exact(&mut body).unwrap();
+        body
+    }
+
+    let folder = Folder::new();
+    let ipc = folder.path().join("ipc");
+    fs::DirBuilder::new().mode(0o700).create(&ipc).unwrap();
+    fs::write(ipc.join("app"), r#"{"token":"abc"}"#).unwrap();
+    let listener = UnixListener::bind(ipc.join("socket")).unwrap();
+    let app = thread::spawn(move || {
+        for version in [0, 2, 2] {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_frame(&mut stream);
+            let hello =
+                json!({"protocol": "allmedia-ipc", "version": version, "token": "abc"}).to_string();
+            let length = u32::try_from(hello.len()).unwrap().to_le_bytes();
+            stream.write_all(&length).unwrap();
+            stream.write_all(hello.as_bytes()).unwrap();
+            // It leaves without having been asked anything.
+            assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+        }
+    });
+    let mut host = Host::run(with_helper(&folder, APP));
+    for (id, message, age) in [
+        (1, add(1), "older"),
+        (2, add(2), "newer"),
+        (3, ping(3), "newer"),
+    ] {
+        let answer = host.ask(&message);
+        assert_failed(&answer, id, "version");
+        assert!(
+            answer["message"].as_str().unwrap().contains(age),
+            "{answer}"
+        );
+    }
+    host.finish();
+    app.join().unwrap();
+    assert!(folder.lines("started").is_empty());
+}

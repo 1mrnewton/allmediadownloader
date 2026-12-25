@@ -1,0 +1,355 @@
+//! What the extension and this program say to each other. The README has the
+//! contract.
+
+use allmedia_ipc::{Header, Link, MAX_TITLE, Request};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::value::RawValue;
+
+/// The version of these messages.
+const VERSION: u32 = 1;
+
+/// The headers that a download can need. The others are about the browser's
+/// own connection, and the app makes its own.
+const HEADERS: [&str; 7] = [
+    "Referer",
+    "Origin",
+    "Cookie",
+    "Authorization",
+    "User-Agent",
+    "Accept",
+    "Accept-Language",
+];
+
+/// The longest text of an answer, in characters. The app keeps to it already;
+/// one of another build might not, and the browser takes no long messages.
+const MAX_TEXT: usize = 500;
+
+/// A message from the extension.
+#[derive(Debug)]
+pub(crate) struct Incoming {
+    /// `None` if the message is too broken to have one.
+    pub(crate) id: Option<i64>,
+    /// What it asks for, or why it can't be understood.
+    pub(crate) request: Result<Request, String>,
+}
+
+/// The parts of a message as they stand in it. Each is read on its own, so
+/// that a broken one leaves the id readable.
+#[derive(Deserialize)]
+struct Parts<'a> {
+    #[serde(borrow)]
+    v: Option<&'a RawValue>,
+    #[serde(borrow)]
+    id: Option<&'a RawValue>,
+    #[serde(borrow, rename = "type")]
+    kind: Option<&'a RawValue>,
+    #[serde(borrow)]
+    links: Option<&'a RawValue>,
+}
+
+/// A link as the extension writes it. It has the fields of [`Link`], except
+/// that any optional one may be `null`.
+#[derive(Deserialize)]
+struct Found {
+    url: String,
+    page_url: Option<String>,
+    page_title: Option<String>,
+    file_name: Option<String>,
+    headers: Option<Vec<Header>>,
+}
+
+/// Reads a message. No text that comes back repeats what is in it.
+pub(crate) fn read(body: &[u8]) -> Incoming {
+    let Ok(parts) = serde_json::from_slice::<Parts>(body) else {
+        return Incoming {
+            id: None,
+            request: Err("The message is not valid.".to_owned()),
+        };
+    };
+    Incoming {
+        id: parse(parts.id),
+        request: request(&parts).map_err(str::to_owned),
+    }
+}
+
+fn request(parts: &Parts) -> Result<Request, &'static str> {
+    if parse::<i64>(parts.id).is_none() {
+        return Err("The message has no valid id.");
+    }
+    if parse(parts.v) != Some(VERSION) {
+        return Err(
+            "The browser extension and All Media Downloader are of versions \
+             that don't fit together. Update both.",
+        );
+    }
+    match parse::<String>(parts.kind).as_deref() {
+        Some("ping") => Ok(Request::Ping),
+        Some("show") => Ok(Request::Show),
+        Some("add") => {
+            let links: Vec<Found> = parse(parts.links).ok_or("The links are not valid.")?;
+            let links = links.into_iter().map(link).collect();
+            Ok(Request::Add { links })
+        }
+        _ => Err("This kind of message is not known."),
+    }
+}
+
+/// `None` if it is missing or something else. The parser's own message is
+/// dropped: it quotes what it found.
+fn parse<T: DeserializeOwned>(part: Option<&RawValue>) -> Option<T> {
+    serde_json::from_str(part?.get()).ok()
+}
+
+fn link(found: Found) -> Link {
+    let mut link = Link::new(found.url);
+    link.page_url = found.page_url;
+    link.page_title = found.page_title.map(shortened);
+    link.file_name = found.file_name;
+    link.headers = found.headers.unwrap_or_default();
+    link.headers
+        .retain(|header| HEADERS.iter().any(|h| h.eq_ignore_ascii_case(&header.name)));
+    link
+}
+
+/// Some pages have a whole post as their title. That is no reason to lose the
+/// link.
+fn shortened(mut title: String) -> String {
+    let mut end = title.len().min(MAX_TITLE);
+    while !title.is_char_boundary(end) {
+        end -= 1;
+    }
+    title.truncate(end);
+    title
+}
+
+/// What went wrong, for the extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Code {
+    /// The app did not get the request.
+    NotRunning,
+    /// The app said no.
+    Refused,
+    BadRequest,
+    /// The running app is of a build that this one can't talk to.
+    Version,
+    /// The app may or may not have taken the request.
+    UnknownOutcome,
+}
+
+/// The answer to one message.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct Answer {
+    /// `null` for a message without a readable one.
+    id: Option<i64>,
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    running: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<Code>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+}
+
+impl Answer {
+    pub(crate) fn taken(id: Option<i64>) -> Self {
+        Self {
+            id,
+            ok: true,
+            running: None,
+            version: None,
+            error: None,
+            message: None,
+        }
+    }
+
+    /// To a ping.
+    pub(crate) fn running(id: Option<i64>, running: bool) -> Self {
+        Self {
+            running: Some(running),
+            version: Some(env!("CARGO_PKG_VERSION")),
+            ..Self::taken(id)
+        }
+    }
+
+    pub(crate) fn failed(id: Option<i64>, error: Code, message: &str) -> Self {
+        Self {
+            ok: false,
+            error: Some(error),
+            message: Some(message.chars().take(MAX_TEXT).collect()),
+            ..Self::taken(id)
+        }
+    }
+
+    pub(crate) fn json(&self) -> serde_json::Result<Vec<u8>> {
+        serde_json::to_vec(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn links(message: &str) -> Vec<Link> {
+        match read(message.as_bytes()).request {
+            Ok(Request::Add { links }) => links,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_messages_of_the_contract_are_understood() {
+        for (message, id, request) in [
+            (r#"{"v":1,"id":7,"type":"ping"}"#, 7, Request::Ping),
+            (r#"{"v":1,"id":8,"type":"show"}"#, 8, Request::Show),
+            (
+                r#"{"v":1,"id":9,"type":"add","links":[{"url":"https://a.example/f"}]}"#,
+                9,
+                Request::add(["https://a.example/f"]),
+            ),
+            // Fields of a newer extension.
+            (
+                r#"{"new":[{}],"type":"ping","id":-1,"v":1}"#,
+                -1,
+                Request::Ping,
+            ),
+        ] {
+            let incoming = read(message.as_bytes());
+            assert_eq!(incoming.id, Some(id));
+            assert_eq!(incoming.request, Ok(request), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_link_keeps_what_the_browser_knows_about_it() {
+        let found = links(
+            r#"{"v":1,"id":1,"type":"add","links":[
+                {"url":"https://a.example/f?a=1","page_url":"https://a.example/","page_title":"A \"b\"\n\u00e9",
+                 "file_name":"f.zip","headers":[{"name":"Referer","value":"https://a.example/"}],"new":1},
+                {"url":"magnet:?xt=urn:btih:a","page_url":null,"page_title":null,"file_name":null,"headers":null}]}"#,
+        );
+        let mut first = Link::new("https://a.example/f?a=1");
+        first.page_url = Some("https://a.example/".into());
+        first.page_title = Some("A \"b\"\n\u{e9}".into());
+        first.file_name = Some("f.zip".into());
+        first.headers = vec![Header::new("Referer", "https://a.example/")];
+        assert_eq!(found, [first, Link::new("magnet:?xt=urn:btih:a")]);
+    }
+
+    #[test]
+    fn only_headers_that_a_download_needs_go_on() {
+        let names = [
+            "cookie",
+            "Range",
+            "Host",
+            "REFERER",
+            "Accept-Encoding",
+            "bad name",
+            "Accept-Language",
+            "Sec-Fetch-Mode",
+        ];
+        let headers: Vec<Header> = names.iter().map(|n| Header::new(*n, "x")).collect();
+        let headers = serde_json::to_string(&headers).unwrap();
+        let found = links(&format!(
+            r#"{{"v":1,"id":1,"type":"add","links":[{{"url":"a","headers":{headers}}}]}}"#
+        ));
+        let kept: Vec<&str> = found[0].headers.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(kept, ["cookie", "REFERER", "Accept-Language"]);
+    }
+
+    #[test]
+    fn a_long_title_is_cut_between_characters() {
+        let title = "é".repeat(MAX_TITLE);
+        let found = links(&format!(
+            r#"{{"v":1,"id":1,"type":"add","links":[{{"url":"a","page_title":"x{title}"}}]}}"#
+        ));
+        let title = found[0].page_title.as_ref().unwrap();
+        assert_eq!(title.len(), MAX_TITLE - 1);
+        assert!(title.starts_with("xé"));
+    }
+
+    #[test]
+    fn a_broken_message_keeps_its_id() {
+        let deep = "[".repeat(10_000) + &"]".repeat(10_000);
+        for message in [
+            r#"{"id":5,"type":"ping"}"#.to_owned(),
+            r#"{"v":2,"id":5,"type":"ping"}"#.to_owned(),
+            r#"{"v":"1","id":5,"type":"ping"}"#.to_owned(),
+            r#"{"v":1,"id":5}"#.to_owned(),
+            r#"{"v":1,"id":5,"type":"dance"}"#.to_owned(),
+            r#"{"v":1,"id":5,"type":["ping"]}"#.to_owned(),
+            r#"{"v":1,"id":5,"type":"add"}"#.to_owned(),
+            r#"{"v":1,"id":5,"type":"add","links":{}}"#.to_owned(),
+            r#"{"v":1,"id":5,"type":"add","links":[{}]}"#.to_owned(),
+            r#"{"v":1,"id":5,"type":"add","links":[{"url":7}]}"#.to_owned(),
+            format!(r#"{{"v":1,"id":5,"type":"add","links":{deep}}}"#),
+            format!(r#"{{"v":1,"id":5,"type":{deep}}}"#),
+        ] {
+            let incoming = read(message.as_bytes());
+            assert_eq!(incoming.id, Some(5), "{message}");
+            assert!(incoming.request.is_err(), "{message}");
+        }
+    }
+
+    #[test]
+    fn without_a_readable_id_nothing_is_asked_of_the_app() {
+        let deep = "[".repeat(10_000) + &"]".repeat(10_000);
+        for message in [
+            "",
+            "no",
+            "null",
+            "{",
+            "\u{feff}{}",
+            r#"{"v":1,"type":"show"}"#,
+            r#"{"v":1,"id":null,"type":"show"}"#,
+            r#"{"v":1,"id":"7","type":"show"}"#,
+            r#"{"v":1,"id":1.5,"type":"show"}"#,
+            r#"{"v":1,"id":7,"type":"show"} x"#,
+            &format!(r#"{{"v":1,"id":{deep},"type":"show"}}"#),
+            &deep,
+            &"[".repeat(10_000),
+        ] {
+            let incoming = read(message.as_bytes());
+            assert_eq!(incoming.id, None, "{message}");
+            assert!(incoming.request.is_err(), "{message}");
+        }
+        assert!(
+            read(b"{\"v\":1,\"id\":7,\"type\":\"\xff\"}")
+                .request
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn answers_have_the_form_of_the_contract() {
+        let json = |answer: Answer| String::from_utf8(answer.json().unwrap()).unwrap();
+        assert_eq!(json(Answer::taken(Some(9))), r#"{"id":9,"ok":true}"#);
+        assert_eq!(
+            json(Answer::running(Some(7), false)),
+            format!(
+                r#"{{"id":7,"ok":true,"running":false,"version":"{}"}}"#,
+                env!("CARGO_PKG_VERSION")
+            )
+        );
+        for (code, name) in [
+            (Code::NotRunning, "not_running"),
+            (Code::Refused, "refused"),
+            (Code::BadRequest, "bad_request"),
+            (Code::Version, "version"),
+            (Code::UnknownOutcome, "unknown_outcome"),
+        ] {
+            assert_eq!(
+                json(Answer::failed(Some(9), code, "No.")),
+                format!(r#"{{"id":9,"ok":false,"error":"{name}","message":"No."}}"#)
+            );
+        }
+        let long = json(Answer::failed(
+            None,
+            Code::Refused,
+            &"\u{1}".repeat(1 << 20),
+        ));
+        assert!(long.len() < 4096 && long.starts_with(r#"{"id":null,"#));
+    }
+}
