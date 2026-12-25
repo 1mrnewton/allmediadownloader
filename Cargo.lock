@@ -281,6 +281,7 @@ name = "allmedia-torrent"
 version = "0.1.0"
 dependencies = [
  "allmedia-net",
+ "icu_normalizer",
  "ring",
  "tokio",
  "tracing",

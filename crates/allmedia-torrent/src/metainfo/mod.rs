@@ -83,7 +83,8 @@
 //! the same for every padding file of one length.
 //!
 //! Not covered here, because it depends on the disk: names that differ only
-//! in letter case, and names too long for the file system.
+//! in letter case, which [`DiskStorage`](crate::storage::DiskStorage)
+//! refuses, and names too long for the file system.
 
 mod error;
 mod info;
@@ -92,4 +93,5 @@ mod torrent;
 
 pub use error::{Error, PathProblem, Unsupported};
 pub use info::{File, Info};
+pub(crate) use path::PathTree;
 pub use torrent::Metainfo;
