@@ -2,7 +2,8 @@
 
 #![warn(missing_docs)]
 
-mod domain error;
+mod domain;
+mod error;
 
 /// The URL type of this crate's API, from the `url` crate.
 pub use url::Url;
