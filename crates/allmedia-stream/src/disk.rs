@@ -47,28 +47,31 @@ impl FolderLock {
     /// it.
     pub(crate) async fn take(folder: &Path) -> io::Result<Option<Self>> {
         let path = folder.join(LOCK_FILE);
-        let taken = tokio::task::spawn_blocking(move || {
+        let taken = tokio::task::spawn_blocking(move || -> io::Result<_> {
             let file = File::options()
                 .create(true)
                 .truncate(false)
                 .write(true)
                 .open(path)?;
-            match file.try_lock() {
-                Ok(()) => Ok(Some(file)),
-                Err(TryLockError::WouldBlock) => Ok(None),
-                // Some network file systems have no locks. A download there
-                // is worth more than the protection.
-                Err(TryLockError::Error(error)) if error.kind() == io::ErrorKind::Unsupported => {
-                    Ok(Some(file))
-                }
-                Err(TryLockError::Error(error)) => Err(error),
-            }
+            Ok(may_write(&file.try_lock()).then_some(file))
         });
         let file = taken.await.map_err(io::Error::other)??;
         Ok(file.map(|file| Self {
             _file: Arc::new(file),
         }))
     }
+}
+
+/// What an attempt to lock means: only a lock that somebody holds keeps a
+/// fetch out.
+///
+/// Any other error says that this file system cannot lock. Which error that
+/// is depends on the system: "not supported", or "no locks available" on a
+/// network mount without a lock service. A download there is worth more
+/// than the protection, and a folder with a real fault shows it at the next
+/// write.
+fn may_write(attempt: &Result<(), TryLockError>) -> bool {
+    !matches!(attempt, Err(TryLockError::WouldBlock))
 }
 
 /// Runs disk work on the blocking pool, and keeps count of it.
@@ -285,6 +288,19 @@ mod tests {
         idle.wait().await;
         drop(lock(&folder).await);
         std::fs::remove_dir_all(&folder).expect("cleaned up");
+    }
+
+    #[test]
+    fn only_a_lock_that_is_held_keeps_a_fetch_out() {
+        assert!(may_write(&Ok(())));
+        assert!(!may_write(&Err(TryLockError::WouldBlock)));
+        let unsupported = io::Error::from(io::ErrorKind::Unsupported);
+        assert!(may_write(&Err(TryLockError::Error(unsupported))));
+        // ENOLCK on Linux and on macOS: it has no `ErrorKind` of its own.
+        for code in [37, 77] {
+            let none_available = io::Error::from_raw_os_error(code);
+            assert!(may_write(&Err(TryLockError::Error(none_available))));
+        }
     }
 
     #[tokio::test]

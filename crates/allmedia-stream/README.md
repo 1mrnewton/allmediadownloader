@@ -142,8 +142,9 @@ fetch too, but nobody waits for the disk work then.
 One fetch at a time writes into a folder, across all processes: it holds a
 system lock on `stream.lock` until its last disk work has ended. Another
 fetch waits up to two seconds for it, which covers one that was just dropped,
-and then ends with `StreamError::Busy`. On a file system without locks this
-protection is missing.
+and then ends with `StreamError::Busy`. On a file system that cannot
+lock, such as a network mount without a lock service, this protection is
+missing.
 
 ## When pieces fail
 
