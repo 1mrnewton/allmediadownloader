@@ -1,13 +1,15 @@
-//! Finds out whether a stream is under DRM, from its manifest: an HLS
-//! playlist or a DASH MPD. Protected streams are only reported, never
-//! downloaded.
+//! Tells what is a stream manifest, and names the DRM system of one that
+//! cannot be parsed. Protected streams are only reported, never downloaded.
+//!
+//! The check of a manifest that parses is part of reading it, in `manifest`:
+//! it is the only place that turns a manifest into formats, and it offers
+//! none that are protected.
 //!
 //! Text goes in as fetched and may be anything at all. Nothing here panics,
 //! and the time taken grows with the length of the text and no faster.
 
-use allmedia_hls::{DrmSystem, HlsError, Playlist, Protection};
+use allmedia_hls::{DrmSystem, HlsError, Protection};
 use allmedia_types::Protocol;
-use tracing::debug;
 use url::Url;
 
 use crate::{
@@ -43,63 +45,6 @@ pub(crate) fn is_manifest(text: &str) -> bool {
     is_hls(text) || is_dash(text)
 }
 
-/// Fetches the manifest at `url` and looks for DRM in it. A manifest that
-/// cannot be fetched counts as clear: a network fault is not DRM.
-pub(crate) async fn is_protected_at(cx: &ExtractCx, url: &Url, headers: &[(&str, &str)]) -> bool {
-    match cx.get_text(url, headers).await {
-        Ok((base, text)) => is_protected(cx, &base, &text, headers).await,
-        Err(error) => {
-            debug!(%url, %error, "manifest not checked for DRM");
-            false
-        }
-    }
-}
-
-/// Whether the manifest `text`, fetched from `base`, is under DRM.
-///
-/// A master playlist need not announce its keys, so when it names no DRM
-/// system the media playlist of its first variant is fetched too, with the
-/// same `headers`.
-pub(crate) async fn is_protected(
-    cx: &ExtractCx,
-    base: &Url,
-    text: &str,
-    headers: &[(&str, &str)],
-) -> bool {
-    let mut system = system_in(text, base);
-    if system.is_none()
-        && let Some(variant) = first_variant(text, base)
-    {
-        match cx.get_text(&variant, headers).await {
-            Ok((base, text)) => system = system_in(&text, &base),
-            Err(error) => debug!(url = %variant, %error, "variant not checked for DRM"),
-        }
-    }
-    if let Some(system) = &system {
-        debug!(url = %base, %system, "protected stream");
-    }
-    system.is_some()
-}
-
-/// The DRM system this one manifest names, if any. No I/O.
-fn system_in(text: &str, base: &Url) -> Option<DrmSystem> {
-    if !is_hls(text) {
-        return dash_system(text);
-    }
-    match allmedia_hls::parse(text, base) {
-        Ok(playlist) => drm(playlist.protection()),
-        // Broken, or cut off at the page limit. A key that names a DRM
-        // system still says what it says.
-        Err(_) => text
-            .lines()
-            .map(str::trim)
-            .filter(|line| {
-                line.starts_with("#EXT-X-KEY:") || line.starts_with("#EXT-X-SESSION-KEY:")
-            })
-            .find_map(|line| drm(key_protection(line, base).ok()?)),
-    }
-}
-
 /// The DRM system named in a manifest its parser refuses, if any. No I/O.
 ///
 /// One that parses says more: `manifest` asks it, for each format. This is
@@ -125,18 +70,6 @@ fn drm(protection: Protection) -> Option<DrmSystem> {
         Protection::Drm(system) => Some(system),
         _ => None,
     }
-}
-
-/// The media playlist of a master playlist's first variant.
-fn first_variant(text: &str, base: &Url) -> Option<Url> {
-    if !is_hls(text) {
-        return None;
-    }
-    let Ok(Playlist::Master(master)) = allmedia_hls::parse(text, base) else {
-        return None;
-    };
-    let variant = master.variants.into_iter().next()?;
-    matches!(variant.uri.scheme(), "http" | "https").then_some(variant.uri)
 }
 
 /// Whether `text` starts as an HLS playlist does.
@@ -347,10 +280,10 @@ mod tests {
         let key = |method: &str| format!("#EXT-X-KEY:METHOD={method},URI=\"k\"");
         let broken = |key: String| format!("#EXTM3U\n{key}\n#EXTINF:soon,\na.ts\n");
         assert!(allmedia_hls::parse(&broken(key("AES-128")), &base()).is_err());
-        assert_eq!(system_in(&broken(key("AES-128")), &base()), None);
+        assert_eq!(system_in_broken(&broken(key("AES-128")), &base()), None);
         let fairplay = key("SAMPLE-AES") + ",KEYFORMAT=\"com.apple.streamingkeydelivery\"";
         assert_eq!(
-            system_in(&broken(fairplay), &base()),
+            system_in_broken(&broken(fairplay), &base()),
             Some(DrmSystem::FairPlay)
         );
     }
@@ -372,8 +305,7 @@ mod tests {
         let whole = mpd(&(protection(CENC) + &protection(WIDEVINE)));
         let read = |bytes: &[u8]| {
             let text = String::from_utf8_lossy(bytes);
-            let _ = (is_manifest(&text), system_in(&text, &base()));
-            let _ = first_variant(&text, &base());
+            let _ = (is_manifest(&text), system_in_broken(&text, &base()));
         };
         // Cut off at every byte.
         for end in 0..whole.len() {

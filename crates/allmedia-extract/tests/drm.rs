@@ -43,8 +43,9 @@ fn master(session_key: &str) -> String {
 
 fn mpd(protection: &str) -> String {
     format!(
-        "<?xml version=\"1.0\"?><MPD><Period><AdaptationSet>{protection}\
-         <Representation id=\"1\"/></AdaptationSet></Period></MPD>"
+        "<?xml version=\"1.0\"?><MPD><Period><AdaptationSet mimeType=\"video/mp4\">{protection}\
+         <Representation id=\"1\"><BaseURL>1.mp4</BaseURL></Representation>\
+         </AdaptationSet></Period></MPD>"
     )
 }
 
@@ -185,20 +186,40 @@ async fn links_straight_to_a_manifest() {
 }
 
 #[tokio::test]
-async fn manifests_that_cannot_be_read_are_offered() {
+async fn only_a_network_fault_leaves_a_stream_as_it_was_found() {
     let page = r#"<video src="/gone.m3u8"></video><video src="/junk.m3u8"></video>
-                  <video src="/junk.mpd"></video><video src="/master.m3u8"></video>"#;
-    let server = site(
-        page,
+                  <video src="/junk.mpd"></video><video src="/broken.mpd"></video>
+                  <video src="/master.m3u8"></video>"#;
+    let junk = || {
         vec![
             Page::new("/junk.m3u8", HLS, "sorry"),
             Page::new("/junk.mpd", DASH, vec![0xff, 0xfe, b'<', b'M']),
-            Page::new("/master.m3u8", HLS, master("")), // its variants are gone
-        ],
+            Page::new("/broken.mpd", DASH, "<MPD/>"),
+        ]
+    };
+    let mut pages = junk();
+    pages.push(Page::new("/master.m3u8", HLS, master(""))); // its variants are gone
+    let server = site(page, pages).await;
+    let info = extract(&cx(), &server, "/watch").await.expect("offered");
+    let paths: Vec<_> = info.formats.iter().map(|f| f.url.path()).collect();
+    assert_eq!(paths, ["/gone.m3u8", "/high/index.m3u8", "/low/index.m3u8"]);
+    assert_eq!(info.formats[0].id, "html-0");
+
+    // Links straight to what only claims to be a manifest.
+    let server = site(
+        r#"<video src="/junk.m3u8"></video><video src="/junk.mpd"></video>"#,
+        junk(),
     )
     .await;
-    let info = extract(&cx(), &server, "/watch").await.expect("offered");
-    assert_eq!(info.formats.len(), 4);
+    for path in ["/watch", "/junk.m3u8", "/junk.mpd"] {
+        let got = extract(&cx(), &server, path).await;
+        let Err(ExtractError::NoMedia(url)) = &got else {
+            panic!("{path}: {got:?}");
+        };
+        assert_eq!(url.path(), path);
+    }
+    let got = extract(&cx(), &server, "/broken.mpd").await;
+    assert!(matches!(got, Err(ExtractError::Parse { .. })), "{got:?}");
 }
 
 #[tokio::test]
