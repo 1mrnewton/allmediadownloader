@@ -455,13 +455,13 @@ fn short_side(width: Option<u32>, height: Option<u32>) -> Option<u32> {
 /// `avc1.64001f, mp4a.40.2`. Codecs of subtitles and unknown ones are passed
 /// over.
 #[derive(Debug, Default, PartialEq)]
-struct Codecs {
-    video: Option<String>,
-    audio: Option<String>,
+pub(crate) struct Codecs {
+    pub(crate) video: Option<String>,
+    pub(crate) audio: Option<String>,
 }
 
 impl Codecs {
-    fn of(list: &[String]) -> Self {
+    pub(crate) fn of(list: &[String]) -> Self {
         let mut found = Self::default();
         for codec in list {
             let slot = match codec_kind(codec) {
@@ -478,15 +478,14 @@ impl Codecs {
 }
 
 /// What a codec is for, from the four letters its name starts with.
-fn codec_kind(codec: &str) -> Option<FormatKind> {
+pub(crate) fn codec_kind(codec: &str) -> Option<FormatKind> {
     let name = codec.split('.').next()?.trim().to_ascii_lowercase();
     match name.as_str() {
         "avc1" | "avc2" | "avc3" | "avc4" | "hvc1" | "hev1" | "vvc1" | "vvi1" | "dvh1" | "dvhe"
-        | "dva1" | "dvav" | "dav1" | "av01" | "vp08" | "vp09" | "vp8" | "vp9" | "mp4v" => {
-            Some(FormatKind::VideoOnly)
-        }
-        "mp4a" | "ac-3" | "ec-3" | "ac-4" | "opus" | "vorbis" | "flac" | "alac" | "mp3"
-        | "dtsc" | "dtse" | "dtsh" | "dtsl" | "dtsx" | "mha1" | "mhm1" | "iamf" => {
+        | "dva1" | "dvav" | "dav1" | "av01" | "vp08" | "vp09" | "vp8" | "vp9" | "mp4v" | "h264"
+        | "h265" | "hevc" | "theora" => Some(FormatKind::VideoOnly),
+        "mp4a" | "aac" | "ac-3" | "ec-3" | "ac-4" | "opus" | "vorbis" | "flac" | "alac" | "mp3"
+        | "speex" | "dtsc" | "dtse" | "dtsh" | "dtsl" | "dtsx" | "mha1" | "mhm1" | "iamf" => {
             Some(FormatKind::AudioOnly)
         }
         _ => None,

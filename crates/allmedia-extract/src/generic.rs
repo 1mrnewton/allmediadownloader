@@ -2,12 +2,13 @@
 //! their media in standard markup (Open Graph, Twitter cards, JSON-LD,
 //! `<video>`/`<audio>` tags) or link an HLS/DASH manifest.
 //!
-//! `players` finds the media elements of a page, `videos` decides which links
-//! are of the same video, and `page` puts names and formats to them. The
-//! requests are made here.
+//! `players` finds the media elements of a page, `stated` reads what they say
+//! of their files, `videos` decides which links are of the same video, and
+//! `page` puts names and formats to them. The requests are made here.
 
 mod page;
 mod players;
+mod stated;
 mod videos;
 
 use allmedia_types::{Format, FormatKind, MediaInfo, Protocol};
@@ -35,6 +36,9 @@ const PAGE_EXTS: &[&str] = &[
     "html", "htm", "xhtml", "shtml", "phtml", "php", "php3", "php5", "asp", "aspx", "ashx", "jsp",
     "jspx", "jsf", "do", "cgi", "cfm",
 ];
+
+/// The extension of Ogg files with a picture.
+const OGG_VIDEO: &str = "ogv";
 
 /// Handles any `http(s)` link. Register it as the registry's fallback.
 #[derive(Debug, Clone, Copy, Default)]
@@ -121,6 +125,8 @@ impl Extractor for Generic {
 /// Puts what the manifests of the videos offer in the place of the streams
 /// that stand for them. A video left without formats says why.
 ///
+/// The best link of a video is read first, so that the limit costs the least.
+///
 /// Manifests can show that several videos are one: when the players of some
 /// have a quality that the manifest of another lists.
 async fn read_streams(cx: &ExtractCx, page: &Url, videos: Vec<Video>) -> Vec<Video> {
@@ -132,7 +138,7 @@ async fn read_streams(cx: &ExtractCx, page: &Url, videos: Vec<Video>) -> Vec<Vid
     for mut video in videos {
         let mut list = Listing::default();
         let mut named = Vec::new();
-        for found in std::mem::take(&mut video.formats) {
+        for found in std::mem::take(&mut video.formats).into_iter().rev() {
             if found.protocol == Protocol::Http {
                 list.add_file(found);
                 continue;
@@ -205,6 +211,7 @@ async fn direct_stream(
 /// The formats of a page while its manifests are read.
 #[derive(Default)]
 struct Listing {
+    /// Best to worst, in the order in which their links are read.
     formats: Vec<Format>,
     duration_ms: Option<u64>,
     /// A format is not from a live stream, or not known to be.
@@ -253,7 +260,7 @@ impl Listing {
             several => {
                 self.formats
                     .retain(|f| !several.iter().any(|s| s.url == f.url));
-                self.formats.extend(offer.formats);
+                self.formats.extend(offer.formats.into_iter().rev());
             }
         }
     }
@@ -275,23 +282,30 @@ impl Listing {
         }
     }
 
-    fn put_into(self, video: &mut Video) {
-        video.formats = self.formats;
-        // Two manifests of a video may use the same ids.
-        manifest::unique_ids(&mut video.formats);
+    /// The formats, worst to best. Two manifests of a video may use the same
+    /// ids: those of the better one stay as they are.
+    fn take_formats(&mut self) -> Vec<Format> {
+        let mut formats = std::mem::take(&mut self.formats);
+        manifest::unique_ids(&mut formats);
+        formats.reverse();
+        formats
+    }
+
+    fn put_into(mut self, video: &mut Video) {
+        video.formats = self.take_formats();
         video.duration_ms = self.duration_ms;
         video.is_live = !self.any_recorded;
         video.refusal = self.refusal;
     }
 
-    fn into_media(self, mut info: MediaInfo) -> Result<MediaInfo, ExtractError> {
+    fn into_media(mut self, mut info: MediaInfo) -> Result<MediaInfo, ExtractError> {
         if self.formats.is_empty() {
             return Err(match self.refusal {
                 None | Some(ExtractError::NoMedia(_)) => ExtractError::NoMedia(info.webpage_url),
                 Some(error) => error,
             });
         }
-        info.formats = self.formats;
+        info.formats = self.take_formats();
         info.duration_ms = info.duration_ms.or(self.duration_ms);
         info.is_live = !self.any_recorded;
         Ok(info)
@@ -328,9 +342,8 @@ fn same_host(a: &Url, b: &Url) -> bool {
 
 /// A link straight to a media file or manifest.
 fn direct(url: &Url, mime: &str, size: Option<u64>) -> MediaInfo {
-    let ext = ext_from_url(url)
-        .filter(|e| is_media_ext(e))
-        .or_else(|| ext_from_mime(mime).map(str::to_owned))
+    let ext = media_ext(url)
+        .or_else(|| ext_from_type(mime).map(str::to_owned))
         .unwrap_or_else(|| fallback_ext(mime).to_owned());
     let protocol = protocol_from_ext(&ext);
     let format = Format {
@@ -348,11 +361,35 @@ fn fallback_ext(mime: &str) -> &'static str {
     }
 }
 
+/// The extension of a link to audio, video or a stream manifest.
+fn media_ext(url: &Url) -> Option<String> {
+    ext_from_url(url).filter(|ext| is_media_ext(ext) || ext == OGG_VIDEO)
+}
+
+/// The extension for the type a page gives a link.
+fn ext_from_type(mime: &str) -> Option<&'static str> {
+    ext_from_mime(mime).or_else(|| is_ogg_video(mime).then_some(OGG_VIDEO))
+}
+
+/// Whether a type is that of Ogg video. The ending `.ogg` does not tell: most
+/// such files are sound.
+fn is_ogg_video(mime: &str) -> bool {
+    let essence = mime.split(';').next().unwrap_or_default();
+    essence.trim().eq_ignore_ascii_case("video/ogg")
+}
+
 fn format(id: &str, url: Url, ext: &str, mime: &str) -> Format {
-    Format {
-        kind: kind_from_mime(mime, ext),
+    let kind = if is_ogg_video(mime) {
+        FormatKind::Muxed
+    } else {
+        kind_from_mime(mime, ext)
+    };
+    let mut format = Format {
+        kind,
         ..new_format(id, url, ext)
-    }
+    };
+    stated::add_codecs(&mut format, mime);
+    format
 }
 
 fn media(url: &Url, title: String, formats: Vec<Format>) -> MediaInfo {

@@ -727,10 +727,7 @@ async fn live_is_said_only_when_everything_is() {
         let info = page(&server).await.expect("media");
         assert_eq!(info.is_live, live);
         // One quality: the entry the page gave it.
-        assert_eq!(
-            (info.formats[0].id.as_str(), info.formats[0].ext.as_str()),
-            ("html-0", "mp4")
-        );
+        assert_eq!(by_id(&info.formats, "html-0").ext, "mp4");
     }
 }
 
@@ -769,11 +766,8 @@ async fn players_that_turn_out_to_show_one_video() {
             other => panic!("{other:?}"),
         })
         .collect();
-    let mut first = ids(&hls(&master("")))
-        .iter()
-        .map(|id| id.to_string())
-        .collect::<Vec<_>>();
-    first.push("html-1".to_owned());
+    let mut first = vec!["html-1".to_owned()];
+    first.extend(ids(&hls(&master(""))).iter().map(|id| id.to_string()));
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0].0, "First part");
     assert_eq!(entries[0].1, first);

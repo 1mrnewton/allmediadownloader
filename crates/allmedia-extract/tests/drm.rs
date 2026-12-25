@@ -229,8 +229,8 @@ async fn only_a_network_fault_leaves_a_stream_as_it_was_found() {
     let server = site(page, pages).await;
     let info = extract(&cx(), &server, "/watch").await.expect("offered");
     let paths: Vec<_> = info.formats.iter().map(|f| f.url.path()).collect();
-    assert_eq!(paths, ["/gone.m3u8", "/high/index.m3u8", "/low/index.m3u8"]);
-    assert_eq!(info.formats[0].id, "html-0");
+    assert_eq!(paths, ["/high/index.m3u8", "/low/index.m3u8", "/gone.m3u8"]);
+    assert_eq!(info.formats[2].id, "html-0", "the one the page names first");
 
     // Links straight to what only claims to be a manifest.
     let server = site(
