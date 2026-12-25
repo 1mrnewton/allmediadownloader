@@ -21,8 +21,13 @@
 //! - **Credentials stay home**: cookies and `Authorization` given for a link
 //!   are not sent to another host it redirects to. A user name and password
 //!   inside a link go with every request for the file, under the same rule.
+//! - **Downloads share a host's connections**: the connections one host
+//!   allows are divided evenly between the downloads on it. A download that
+//!   starts gets one at once and its even part soon after, and when one ends
+//!   the others grow back.
 //! - **Speed limits**: a [`RateLimiter`] per download and one engine-wide,
-//!   both adjustable live.
+//!   both adjustable live. The engine-wide one is divided evenly between the
+//!   running downloads (each holds a [`RateShare`]), not between connections.
 //! - Falls back to one connection when the server doesn't support ranges.
 //!
 //! ```no_run
