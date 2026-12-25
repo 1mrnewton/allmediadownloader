@@ -1,0 +1,30 @@
+{
+  "@odata.context": "https://my.microsoftpersonalcontent.com/_api/v2.0/$metadata#items/$entity",
+  "createdDateTime": "2026-06-03T09:15:05Z",
+  "id": "0123456789ABCDEF!105",
+  "name": "Field notes",
+  "parentReference": {
+    "driveType": "personal",
+    "driveId": "0123456789ABCDEF",
+    "id": "0123456789ABCDEF!101",
+    "name": "Documents",
+    "path": "/drives/0123456789ABCDEF/root:"
+  },
+  "webUrl": "https://onedrive.live.com?cid=0123456789ABCDEF&id=0123456789ABCDEF!105",
+  "folder": {
+    "childCount": 4,
+    "folderType": "documents",
+    "folderView": {
+      "sortBy": "name",
+      "sortOrder": "ascending",
+      "viewType": "thumbnails"
+    }
+  },
+  "shared": {
+    "effectiveRoles": [
+      "read"
+    ],
+    "scope": "users"
+  },
+  "size": 1014932035
+}

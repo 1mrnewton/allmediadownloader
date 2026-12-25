@@ -1,0 +1,46 @@
+{
+  "@odata.context": "https://my.microsoftpersonalcontent.com/_api/v2.0/$metadata#items",
+  "value": [
+    {
+      "@odata.etag": "\"{00000001-0000-4000-8000-000000000000},2\"",
+      "id": "0123456789ABCDEF!s00000000000000000000000000000001",
+      "folder": {
+        "childCount": 1,
+        "folderType": "documents"
+      }
+    },
+    {
+      "@odata.etag": "\"{00000002-0000-4000-8000-000000000000},2\"",
+      "id": "0123456789ABCDEF!s00000000000000000000000000000002",
+      "file": {
+        "fileExtension": ".txt",
+        "hashes": {
+          "quickXorHash": "AAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        },
+        "irmEffectivelyEnabled": false,
+        "irmEnabled": false,
+        "mimeType": "text/plain"
+      }
+    },
+    {
+      "@odata.etag": "\"{00000003-0000-4000-8000-000000000000},2\"",
+      "id": "0123456789ABCDEF!s00000000000000000000000000000003",
+      "file": {
+        "fileExtension": ".txt",
+        "hashes": {
+          "quickXorHash": "AAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        },
+        "irmEffectivelyEnabled": false,
+        "irmEnabled": false,
+        "mimeType": "text/plain"
+      }
+    },
+    {
+      "@odata.etag": "\"{00000004-0000-4000-8000-000000000000},2\"",
+      "id": "0123456789ABCDEF!s00000000000000000000000000000004",
+      "package": {
+        "type": "oneNote"
+      }
+    }
+  ]
+}
