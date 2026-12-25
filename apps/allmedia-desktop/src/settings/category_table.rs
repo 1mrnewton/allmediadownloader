@@ -286,6 +286,12 @@ impl SettingsView {
         }
     }
 
+    /// The gap that a dragged row would fall into, if that moves it.
+    pub(super) fn landing_line(&self) -> Option<usize> {
+        let Drag { from, gap } = self.categories.drag?;
+        gap.filter(|gap| landing(from, *gap).is_some())
+    }
+
     /// The pointer let go, wherever it was.
     fn drop_category(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(drag) = self.categories.drag.take() else {
@@ -373,18 +379,14 @@ impl SettingsView {
                 .part((Row::Categories, ix), div().child(row), window, cx);
             rows.push(self.reveal.show(listed && here, row));
         }
-        let line = self.categories.drag.and_then(|drag| {
-            let at = drag.gap.filter(|at| landing(drag.from, *at).is_some())?;
-            Some(
-                div()
-                    .debug_selector(|| "landing".into())
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .top(px(PRESET_ROW_H * at as f32 - MARKER / 2.))
-                    .h(px(MARKER))
-                    .bg(t.accent),
-            )
+        let line = self.landing_line().map(|at| {
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .top(px(PRESET_ROW_H * at as f32 - MARKER / 2.))
+                .h(px(MARKER))
+                .bg(t.accent)
         });
         let list = div()
             .id("categories")

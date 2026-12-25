@@ -314,14 +314,6 @@ impl SettingsView {
             lines.push(row.into_any_element());
         }
         let refusal = self.refusal(Row::Times);
-        let clash = clash(&self.values.times).filter(|_| on).map(|(a, b)| {
-            SharedString::from(format!(
-                "Rows {} and {} overlap. Where they do, row {} counts.",
-                a + 1,
-                b + 1,
-                a + 1
-            ))
-        });
         let add = div().flex().child(
             Button::new("add time", "Add time")
                 .disabled(!on)
@@ -337,9 +329,7 @@ impl SettingsView {
             .flex_col()
             .children(lines)
             .children(refusal.map(|text| note(text, t.state_failed)))
-            .children(
-                clash.map(|text| note(text, t.text_secondary).debug_selector(|| "clash".into())),
-            )
+            .children(self.clash_note().map(|text| note(text, t.text_secondary)))
             .child(add.mt(px(SP_12)))
             .child(
                 div()
@@ -349,6 +339,20 @@ impl SettingsView {
                     .text_color(t.text_tertiary)
                     .child(HELP),
             )
+    }
+
+    /// What there is to know when two rows want different things at the same
+    /// time. It is no mistake: a rule for the evenings can have an exception
+    /// above it.
+    pub(super) fn clash_note(&self) -> Option<SharedString> {
+        let (a, b) = clash(&self.values.times).filter(|_| self.values.scheduled)?;
+        let (a, b) = (a + 1, b + 1);
+        Some(format!("Rows {a} and {b} overlap. Where they do, row {a} counts.").into())
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_open_days(&self, ix: usize, cx: &App) -> bool {
+        self.schedule.rows[ix].days.read(cx).is_open()
     }
 
     /// The controls of one time, and under them what is wrong with it.

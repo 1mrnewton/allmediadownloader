@@ -1,0 +1,932 @@
+//! The window as a person uses it: with keys and a mouse, in a window that is
+//! never on screen.
+
+use std::{
+    cell::{Cell, RefCell},
+    path::PathBuf,
+    rc::Rc,
+};
+
+use gpui::{
+    Bounds, Entity, FocusHandle, Modifiers, MouseButton, Pixels, Point, Task, TestAppContext,
+    VisualTestContext, point, px, size,
+};
+
+use super::{dialog::CategoryDialog, values::ChangeId, *};
+use crate::{
+    input,
+    sheet::Preset,
+    theme::{
+        FONT_UI, KeyboardNav, ReduceMotion, SETTINGS_DEFAULT, SETTINGS_MIN, Theme, ThemeChoice,
+    },
+};
+
+struct Harness<'a> {
+    cx: &'a mut VisualTestContext,
+    view: Entity<SettingsView>,
+    events: Rc<RefCell<Vec<SettingsEvent>>>,
+    /// What the next picker gives back.
+    picks: Rc<RefCell<Option<PathBuf>>>,
+    /// How often a picker was opened.
+    pickers: Rc<Cell<usize>>,
+}
+
+fn values() -> SettingsValues {
+    SettingsValues::new("/downloads".into())
+}
+
+fn facts() -> Facts {
+    Facts {
+        version: "1.0".into(),
+        update: Update::NotChecked,
+        ffmpeg: Ffmpeg::NotFound,
+    }
+}
+
+fn open(row: Row, cx: &mut TestAppContext) -> Harness<'_> {
+    open_with(row, values(), Vec::new(), cx)
+}
+
+/// A window at the section of `row`, and the first Tab in it: the nav has the
+/// focus.
+fn open_with(
+    row: Row,
+    values: SettingsValues,
+    hidden: Vec<Row>,
+    cx: &mut TestAppContext,
+) -> Harness<'_> {
+    cx.update(|cx| {
+        cx.set_global(Theme::dark());
+        cx.set_global(ReduceMotion(true));
+        input::bind_keys(cx);
+    });
+    let picks: Rc<RefCell<Option<PathBuf>>> = Rc::default();
+    let pickers: Rc<Cell<usize>> = Rc::default();
+    let options = Options {
+        font: FONT_UI,
+        hidden,
+        pick_path: Rc::new({
+            let (picks, pickers) = (picks.clone(), pickers.clone());
+            move |_, _, _| {
+                pickers.set(pickers.get() + 1);
+                Task::ready(picks.take())
+            }
+        }),
+    };
+    let (view, cx) =
+        cx.add_window_view(|window, cx| SettingsView::new(values, facts(), options, window, cx));
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let heard = events.clone();
+    cx.update(|window, cx| {
+        cx.subscribe(&view, move |_, event: &SettingsEvent, _| {
+            heard.borrow_mut().push(event.clone());
+        })
+        .detach();
+        window.activate_window();
+        view.update(cx, |view, cx| view.show(row, window, cx));
+    });
+    let mut harness = Harness {
+        cx,
+        view,
+        events,
+        picks,
+        pickers,
+    };
+    harness.resize(SETTINGS_DEFAULT);
+    harness.keys("tab");
+    harness
+}
+
+impl Harness<'_> {
+    fn resize(&mut self, (width, height): (f32, f32)) {
+        self.cx.simulate_resize(size(px(width), px(height)));
+        self.cx.run_until_parked();
+    }
+
+    /// Presses one key after the other. Each has settled before the next.
+    fn keys(&mut self, keys: &str) {
+        for key in keys.split(' ') {
+            self.cx.simulate_keystrokes(key);
+        }
+    }
+
+    fn bounds(&mut self, name: &'static str) -> Bounds<Pixels> {
+        let found = self.cx.debug_bounds(name);
+        found.unwrap_or_else(|| panic!("{name} is not drawn"))
+    }
+
+    fn rows(&mut self) -> Vec<Row> {
+        let groups = self.view.read_with(self.cx, |view, _| view.shown_groups());
+        groups.concat()
+    }
+
+    fn has_open_days(&mut self) -> bool {
+        self.view
+            .read_with(self.cx, |view, cx| view.has_open_days(0, cx))
+    }
+
+    fn landing_line(&mut self) -> Option<usize> {
+        self.view.read_with(self.cx, |view, _| view.landing_line())
+    }
+
+    fn clash(&mut self) -> Option<String> {
+        let note = self.view.read_with(self.cx, |view, _| view.clash_note());
+        note.map(|note| note.to_string())
+    }
+
+    fn click(&mut self, name: &'static str) {
+        let at = self.bounds(name).center();
+        self.cx.simulate_click(at, Modifiers::default());
+    }
+
+    fn focused(&mut self) -> Option<FocusHandle> {
+        self.cx.update(|window, cx| window.focused(cx))
+    }
+
+    fn events(&mut self) -> Vec<SettingsEvent> {
+        self.events.take()
+    }
+
+    /// The changes that were reported since the last time.
+    fn changes(&mut self) -> Vec<Change> {
+        self.reported().into_iter().map(|(_, it)| it).collect()
+    }
+
+    fn reported(&mut self) -> Vec<(ChangeId, Change)> {
+        let changes = self.events().into_iter().map(|event| match event {
+            SettingsEvent::Changed { id, change } => (id, change),
+            other => panic!("a change, not {other:?}"),
+        });
+        changes.collect()
+    }
+
+    /// The one change that was reported, taken back by the owner.
+    fn refuse(&mut self, reason: &'static str) {
+        let reported = self.reported();
+        let [(id, _)] = reported.as_slice() else {
+            panic!("one change, not {reported:?}");
+        };
+        self.refuse_id(*id, reason);
+    }
+
+    fn refuse_id(&mut self, id: ChangeId, reason: &'static str) {
+        self.view.update_in(self.cx, |view, window, cx| {
+            view.refuse(id, reason, window, cx);
+        });
+        self.cx.run_until_parked();
+    }
+
+    fn values(&mut self) -> SettingsValues {
+        self.view
+            .read_with(self.cx, |view, _| view.values().clone())
+    }
+
+    fn field(&mut self, row: Row) -> (String, Option<String>) {
+        self.view.read_with(self.cx, |view, cx| {
+            let field = view.field(row).read(cx);
+            let error = field.error().map(ToString::to_string);
+            (field.text(cx).to_owned(), error)
+        })
+    }
+
+    fn names(&mut self) -> Vec<String> {
+        let list = self.values().categories;
+        list.into_iter().map(|category| category.name).collect()
+    }
+
+    fn dialog(&mut self) -> Option<Entity<CategoryDialog>> {
+        self.view.read_with(self.cx, |view, _| match &view.over {
+            Some((view::Over::Category(dialog), _)) => Some(dialog.clone()),
+            _ => None,
+        })
+    }
+
+    fn has_dialog(&mut self) -> bool {
+        self.view.read_with(self.cx, |view, _| view.over.is_some())
+    }
+
+    /// Takes the pointer from one place to another with the button down.
+    fn drag(&mut self, from: Point<Pixels>, to: Point<Pixels>) {
+        let (button, none) = (MouseButton::Left, Modifiers::default());
+        self.cx.simulate_mouse_down(from, button, none);
+        // The first move begins it, the next one says where it is.
+        let between = point(from.x, from.y + (to.y - from.y) / 2.);
+        self.cx.simulate_mouse_move(between, Some(button), none);
+        self.cx.simulate_mouse_move(to, Some(button), none);
+    }
+
+    fn drop(&mut self, at: Point<Pixels>) {
+        self.cx
+            .simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
+    }
+}
+
+fn slot(days: Days, start: &str, stop: &str, limit: Option<u32>) -> Slot {
+    Slot {
+        days,
+        start: Time::parse(start).unwrap(),
+        stop: Time::parse(stop).unwrap(),
+        limit,
+    }
+}
+
+fn with_times(times: Vec<Slot>) -> SettingsValues {
+    SettingsValues {
+        scheduled: true,
+        times,
+        ..values()
+    }
+}
+
+// ---- keyboard -------------------------------------------------------------------
+
+/// Every section, how many stops Tab makes in it with everything switched on,
+/// and the nav's one.
+#[gpui::test]
+fn tab_reaches_every_control_and_comes_round(cx: &mut TestAppContext) {
+    let mut all = with_times(vec![Slot::NEW]);
+    all.limit_download.on = true;
+    all.limit_upload.on = true;
+    all.ffmpeg = Some("/opt/ffmpeg".into());
+    let mut window = open_with(Row::Theme, all, Vec::new(), cx);
+    window.resize(SETTINGS_MIN);
+    let nav = window.focused();
+    for (section, stops) in [
+        ("General", 7),
+        ("Downloads", 7),
+        ("Speed", 5),
+        ("Media", 6),
+        ("Schedule", 8),
+        ("Categories", 9),
+        ("About", 6),
+    ] {
+        let mut seen = vec![window.focused()];
+        assert_eq!(seen[0], nav, "{section} begins at the nav");
+        let content = window.bounds("content");
+        for _ in 1..stops {
+            window.keys("tab");
+            let now = window.focused();
+            assert!(
+                now.is_some() && !seen.contains(&now),
+                "{section}: a new stop"
+            );
+            seen.push(now);
+        }
+        assert!(window.cx.update(|_, cx| cx.global::<KeyboardNav>().0));
+        window.keys("tab");
+        assert_eq!(window.focused(), nav, "{section}: after the last, the nav");
+        for before in seen.iter().rev() {
+            window.keys("shift-tab");
+            assert_eq!(window.focused(), *before, "{section}: and back");
+        }
+        assert_eq!(window.bounds("content"), content);
+        window.keys("down enter");
+    }
+    assert_eq!(window.changes(), [], "to look at things changes nothing");
+}
+
+#[gpui::test]
+fn the_nav_goes_to_a_section_with_the_arrows_and_return(cx: &mut TestAppContext) {
+    let mut window = open(Row::Theme, cx);
+    window.keys("down down");
+    assert_eq!(
+        window.rows()[0],
+        Row::Theme,
+        "the arrows only move the ring"
+    );
+    window.keys("enter");
+    assert_eq!(window.rows(), [Row::LimitDownload, Row::LimitUpload]);
+    window.keys("up space");
+    assert_eq!(window.rows()[0], Row::SaveTo);
+    window.click("nav About");
+    assert_eq!(window.rows()[0], Row::Version);
+}
+
+#[gpui::test]
+fn general_is_set_with_keys_alone(cx: &mut TestAppContext) {
+    let mut window = open(Row::Theme, cx);
+    window.keys("tab right");
+    assert_eq!(window.changes(), [Change::Theme(ThemeChoice::Light)]);
+    window.keys("tab right");
+    assert_eq!(window.changes(), [Change::Density(Density::Compact)]);
+    window.keys("tab space");
+    assert_eq!(window.changes(), [Change::ReduceMotion(true)]);
+    window.keys("tab enter down enter");
+    assert_eq!(window.changes(), [Change::OnClose(OnClose::Quit)]);
+    window.keys("tab space");
+    assert_eq!(window.changes(), [Change::Notify(false)]);
+    window.keys("tab space");
+    assert_eq!(window.changes(), [Change::WatchClipboard(true)]);
+}
+
+#[gpui::test]
+fn downloads_are_set_with_keys_alone(cx: &mut TestAppContext) {
+    let mut window = open(Row::SaveTo, cx);
+    window.picks.replace(Some("/media".into()));
+    window.keys("tab enter");
+    assert_eq!(window.changes(), [Change::SaveTo("/media".into())]);
+    // Tab selects what is there, so typing replaces it.
+    window.keys("tab 5 tab");
+    assert_eq!(window.changes(), [Change::DownloadsAtOnce(5)]);
+    window.keys("1 6 enter");
+    assert_eq!(window.changes(), [Change::Connections(16)]);
+    window.keys("tab enter down enter");
+    assert_eq!(window.changes(), [Change::WhenDone(WhenDone::Show)]);
+    window.keys("tab enter down down enter");
+    assert_eq!(
+        window.changes(),
+        [Change::WhenAllDone(WhenAllDone::ShutDown)]
+    );
+    window.keys("tab");
+    window.cx.simulate_input("tag --all");
+    assert_eq!(window.changes(), [], "not while it is typed");
+    window.keys("tab");
+    assert_eq!(window.changes(), [Change::ThenRun("tag --all".into())]);
+}
+
+#[gpui::test]
+fn media_and_speed_are_set_with_keys_alone(cx: &mut TestAppContext) {
+    let mut window = open(Row::AskQuality, cx);
+    window.keys("tab enter down enter");
+    assert_eq!(
+        window.changes(),
+        [Change::AskQuality(AskQuality::Playlists)]
+    );
+    window.keys("tab enter down enter");
+    assert_eq!(
+        window.changes(),
+        [Change::DefaultQuality(Preset::UpTo(2160))]
+    );
+    window.keys("tab enter down enter");
+    let [Change::Subtitles(Some(first))] = &window.changes()[..] else {
+        panic!("the first language");
+    };
+    assert_eq!(first, words::LANGUAGES[0].0);
+    window.picks.replace(Some("/opt/ffmpeg".into()));
+    window.keys("tab enter");
+    assert_eq!(
+        window.changes(),
+        [Change::Ffmpeg(Some("/opt/ffmpeg".into()))]
+    );
+    // Back to the one that the app finds.
+    window.keys("tab enter");
+    assert_eq!(window.changes(), [Change::Ffmpeg(None)]);
+
+    let mut window = open(Row::LimitDownload, window.cx);
+    window.keys("tab space");
+    let limit = |on, kbs| Change::LimitDownload(Limit { on, kbs });
+    assert_eq!(window.changes(), [limit(true, 1024)]);
+    window.keys("tab up shift-up");
+    assert_eq!(window.changes(), [limit(true, 1088), limit(true, 1728)]);
+    window.keys("down");
+    assert_eq!(window.changes(), [limit(true, 1664)]);
+}
+
+#[gpui::test]
+fn about_passes_every_wish_on(cx: &mut TestAppContext) {
+    let mut window = open(Row::Version, cx);
+    window.keys("tab enter");
+    assert_eq!(window.events(), [SettingsEvent::CheckForUpdates]);
+    window.keys("tab space");
+    assert_eq!(window.changes(), [Change::CheckUpdates(false)]);
+    window.keys("tab enter tab enter");
+    let folders = [
+        SettingsEvent::OpenDataFolder,
+        SettingsEvent::OpenCrashReports,
+    ];
+    assert_eq!(window.events(), folders);
+    window.keys("tab");
+    let button = window.focused();
+    window.keys("enter");
+    assert!(window.has_dialog());
+    window.keys("pagedown end tab tab escape");
+    assert!(!window.has_dialog());
+    assert_eq!(window.focused(), button, "the focus comes back");
+}
+
+#[gpui::test]
+fn the_buttons_of_an_update_tell_the_owner(cx: &mut TestAppContext) {
+    let mut window = open(Row::Version, cx);
+    let version = || "2.0".into();
+    for (update, wish) in [
+        (
+            Update::Available { version: version() },
+            SettingsEvent::DownloadUpdate,
+        ),
+        (Update::Ready { version: version() }, SettingsEvent::Restart),
+    ] {
+        window.view.update(window.cx, |view, cx| {
+            view.set_facts(Facts { update, ..facts() }, cx);
+        });
+        window.keys("tab enter shift-tab");
+        assert_eq!(window.events(), [wish]);
+    }
+}
+
+#[gpui::test]
+fn what_tab_reaches_is_scrolled_into_sight(cx: &mut TestAppContext) {
+    let mut window = open(Row::SaveTo, cx);
+    // Half as high as the smallest window.
+    window.resize((SETTINGS_MIN.0, SETTINGS_MIN.1 / 2.));
+    let in_sight = |window: &mut Harness, name| {
+        let (content, row) = (window.bounds("content"), window.bounds(name));
+        content.top() <= row.top() && row.bottom() <= content.bottom()
+    };
+    assert!(!in_sight(&mut window, "row ThenRun"));
+    window.keys("shift-tab");
+    assert!(in_sight(&mut window, "row ThenRun"));
+    assert!(!in_sight(&mut window, "row SaveTo"));
+    window.keys("tab tab");
+    assert!(in_sight(&mut window, "row SaveTo"));
+}
+
+// ---- numbers --------------------------------------------------------------------
+
+#[gpui::test]
+fn a_bad_number_stays_in_its_field_and_goes_nowhere(cx: &mut TestAppContext) {
+    let mut window = open(Row::SaveTo, cx);
+    for text in ["0", "11", "a", "-", "9 9"] {
+        window.click("at once");
+        window.keys("secondary-a backspace");
+        window.cx.simulate_input(text);
+        window.keys("tab");
+        let (now, error) = window.field(Row::DownloadsAtOnce);
+        assert_eq!(now, text);
+        assert_eq!(
+            error.as_deref(),
+            Some("Enter a number from 1 to 10."),
+            "{text}"
+        );
+        assert_eq!(window.values().downloads_at_once, 3);
+    }
+    assert_eq!(window.changes(), []);
+    // The next letter takes the message away; Escape, what was typed.
+    window.click("at once");
+    window.keys("1");
+    assert_eq!(window.field(Row::DownloadsAtOnce).1, None);
+    window.keys("enter");
+    assert!(window.field(Row::DownloadsAtOnce).1.is_some());
+    window.keys("escape");
+    assert_eq!(window.field(Row::DownloadsAtOnce), ("3".into(), None));
+    window.keys("tab");
+    assert_eq!(window.changes(), []);
+}
+
+#[gpui::test]
+fn a_number_is_reported_once_and_only_when_it_is_another(cx: &mut TestAppContext) {
+    let mut window = open(Row::SaveTo, cx);
+    window.click("at once");
+    window.keys("secondary-a 7 enter enter tab");
+    assert_eq!(window.changes(), [Change::DownloadsAtOnce(7)]);
+    window.click("at once");
+    window.keys("secondary-a 0 7 tab");
+    assert_eq!(window.field(Row::DownloadsAtOnce), ("7".into(), None));
+    assert_eq!(window.changes(), [], "the same number, written otherwise");
+}
+
+#[gpui::test]
+fn what_is_typed_counts_when_the_window_closes_or_goes_on(cx: &mut TestAppContext) {
+    let mut window = open(Row::SaveTo, cx);
+    window.click("at once");
+    window.keys("secondary-a 7");
+    window
+        .view
+        .update_in(window.cx, |view, window, cx| view.settle(window, cx));
+    assert_eq!(window.changes(), [Change::DownloadsAtOnce(7)]);
+    window.keys("secondary-a 9");
+    window.click("nav Speed");
+    assert_eq!(window.changes(), [Change::DownloadsAtOnce(9)]);
+    // What is wrong is not there any more when the section is seen again.
+    window.click("nav Downloads");
+    window.click("at once");
+    window.keys("secondary-a 9 9");
+    window.click("nav Speed");
+    window.click("nav Downloads");
+    assert_eq!(window.field(Row::DownloadsAtOnce), ("9".into(), None));
+    assert_eq!(window.changes(), []);
+}
+
+#[gpui::test]
+fn a_number_that_was_typed_goes_with_the_checkbox(cx: &mut TestAppContext) {
+    let mut window = open_with(
+        Row::LimitDownload,
+        SettingsValues {
+            limit_download: Limit {
+                on: true,
+                kbs: 1024,
+            },
+            ..values()
+        },
+        Vec::new(),
+        cx,
+    );
+    window.click("download limit");
+    window.keys("secondary-a 5 0 0 shift-tab space");
+    let limit = |on, kbs| Change::LimitDownload(Limit { on, kbs });
+    assert_eq!(window.changes(), [limit(true, 500), limit(false, 500)]);
+}
+
+// ---- the owner's answers --------------------------------------------------------
+
+#[gpui::test]
+fn a_refused_change_is_taken_back_with_its_reason(cx: &mut TestAppContext) {
+    let mut window = open(Row::SaveTo, cx);
+    // A field says it itself.
+    window.click("connections");
+    window.keys("secondary-a 2 0 tab");
+    window.refuse("Not more than 16 here.");
+    let wrong = ("8".into(), Some("Not more than 16 here.".into()));
+    assert_eq!(window.field(Row::Connections), wrong);
+    assert_eq!(window.values().connections, 8);
+    // Passing through it again changes nothing.
+    window.click("connections");
+    window.keys("tab");
+    assert_eq!(window.field(Row::Connections), wrong);
+    assert_eq!(window.changes(), []);
+    // A folder, a select and a choice of two.
+    window.picks.replace(Some("/readonly".into()));
+    window.keys("shift-tab shift-tab shift-tab enter");
+    window.refuse("Nothing can be saved in this folder.");
+    assert_eq!(window.values().save_to, PathBuf::from("/downloads"));
+    let shown = |window: &mut Harness, row| {
+        let reason = window
+            .view
+            .read_with(window.cx, |view, _| view.refusal(row));
+        reason.map(|reason| reason.to_string())
+    };
+    let reason = shown(&mut window, Row::SaveTo);
+    assert_eq!(
+        reason.as_deref(),
+        Some("Nothing can be saved in this folder.")
+    );
+    window.keys("tab tab tab enter down enter");
+    window.refuse("Not possible here.");
+    assert_eq!(window.values().when_done, WhenDone::Nothing);
+    let place = window.view.read_with(window.cx, |view, cx| {
+        view.select(Row::WhenDone).read(cx).chosen()
+    });
+    assert_eq!(place, 0, "the select shows the old value");
+    // It still has the focus, and the next try is a change like any other.
+    window.keys("enter down enter");
+    assert_eq!(window.changes(), [Change::WhenDone(WhenDone::Show)]);
+    assert_eq!(shown(&mut window, Row::WhenDone), None);
+}
+
+#[gpui::test]
+fn an_answer_that_comes_late_leaves_the_newer_value(cx: &mut TestAppContext) {
+    let mut window = open(Row::SaveTo, cx);
+    window.click("connections");
+    window.keys("secondary-a 2 0 enter secondary-a 1 2 enter");
+    let ids: Vec<_> = window.reported().into_iter().map(|(id, _)| id).collect();
+    window.refuse_id(ids[0], "Too many.");
+    assert_eq!(window.values().connections, 12);
+    window.refuse_id(ids[1], "Still too many.");
+    assert_eq!(window.values().connections, 8, "neither of the two");
+}
+
+#[gpui::test]
+fn what_the_owner_sets_is_shown_and_not_reported(cx: &mut TestAppContext) {
+    let mut window = open(Row::LimitDownload, cx);
+    let limit = Limit { on: true, kbs: 512 };
+    window.view.update_in(window.cx, |view, window, cx| {
+        view.set(Change::LimitDownload(limit), window, cx);
+        view.set(Change::DefaultQuality(Preset::Audio), window, cx);
+    });
+    window.cx.run_until_parked();
+    assert_eq!(window.field(Row::LimitDownload), ("512".into(), None));
+    assert_eq!(window.values().limit_download, limit);
+    let place = window.view.read_with(window.cx, |view, cx| {
+        view.select(Row::DefaultQuality).read(cx).chosen()
+    });
+    assert_eq!(place, words::Choices::place(Preset::Audio));
+    assert_eq!(window.changes(), []);
+}
+
+#[gpui::test]
+fn one_picker_at_a_time(cx: &mut TestAppContext) {
+    let mut window = open(Row::SaveTo, cx);
+    window
+        .view
+        .update(window.cx, |view, _| view.is_picking = true);
+    window.keys("tab enter");
+    assert_eq!(window.pickers.get(), 0);
+    window
+        .view
+        .update(window.cx, |view, _| view.is_picking = false);
+    window.keys("enter enter");
+    assert_eq!(window.pickers.get(), 2, "the first one was closed again");
+    assert_eq!(window.changes(), [], "nothing was chosen");
+}
+
+// ---- what is there --------------------------------------------------------------
+
+#[gpui::test]
+fn a_hidden_row_is_gone_and_an_empty_section_with_it(cx: &mut TestAppContext) {
+    let hidden = vec![Row::Theme, Row::LimitDownload, Row::LimitUpload];
+    let mut window = open_with(Row::Density, values(), hidden, cx);
+    assert_eq!(window.rows()[..2], [Row::Density, Row::ReduceMotion]);
+    let sections = window
+        .view
+        .read_with(window.cx, |view, _| view.section_names());
+    assert_eq!(sections[..3], ["General", "Downloads", "Media"]);
+    // The arrows pass over it.
+    window.keys("down down enter");
+    assert_eq!(window.rows()[0], Row::AskQuality);
+}
+
+#[gpui::test]
+fn an_app_that_the_system_updates_does_not_look_for_updates(cx: &mut TestAppContext) {
+    let mut window = open(Row::Version, cx);
+    assert!(window.rows().contains(&Row::CheckUpdates));
+    window.view.update(window.cx, |view, cx| {
+        let update = Update::BySystem;
+        view.set_facts(Facts { update, ..facts() }, cx);
+    });
+    window.cx.run_until_parked();
+    assert_eq!(window.rows(), [Row::Version, Row::Data, Row::Licences]);
+}
+
+// ---- times ----------------------------------------------------------------------
+
+#[gpui::test]
+fn a_time_is_added_set_and_removed_with_keys(cx: &mut TestAppContext) {
+    let mut window = open(Row::Scheduled, cx);
+    window.keys("tab space");
+    assert_eq!(window.changes(), [Change::Scheduled(true)]);
+    window.keys("tab enter");
+    assert_eq!(window.changes(), [Change::Times(vec![Slot::NEW])]);
+    // The focus is on the days of the new row. The menu stays open while
+    // days are ticked, and has each change at once.
+    window.keys("enter down down down space down space");
+    let days = |days| slot(days, "0", "6", None);
+    let (six, five) = (Days::of(1..7), Days::of(2..7));
+    let expected = [
+        Change::Times(vec![days(six)]),
+        Change::Times(vec![days(five)]),
+    ];
+    assert_eq!(window.changes(), expected);
+    assert!(window.has_open_days());
+    window.keys("escape");
+    assert!(!window.has_open_days());
+    // A preset closes it.
+    window.keys("enter up up up up up enter");
+    window.changes();
+    assert!(!window.has_open_days());
+    window.keys("tab");
+    window.cx.simulate_input("22:30");
+    window.keys("tab");
+    let [Change::Times(times)] = &window.changes()[..] else {
+        panic!("one change");
+    };
+    assert_eq!(times[0].start.to_string(), "22:30");
+    window.keys("tab enter down enter");
+    let [Change::Times(times)] = &window.changes()[..] else {
+        panic!("one change");
+    };
+    assert_eq!(times[0].limit, words::TIME_LIMITS[1]);
+    window.keys("tab enter");
+    assert_eq!(window.changes(), [Change::Times(Vec::new())]);
+    // The focus is on "Add time" now.
+    window.keys("enter");
+    assert_eq!(window.changes(), [Change::Times(vec![Slot::NEW])]);
+}
+
+#[gpui::test]
+fn the_last_day_cannot_be_taken_away(cx: &mut TestAppContext) {
+    let one = with_times(vec![slot(Days::of([2]), "8", "9", None)]);
+    let mut window = open_with(Row::Times, one, Vec::new(), cx);
+    // The menu opens at the day that is ticked.
+    window.keys("tab tab enter space space");
+    assert!(window.has_open_days());
+    assert_eq!(window.changes(), []);
+    assert_eq!(window.values().times[0].days, Days::of([2]));
+}
+
+#[gpui::test]
+fn what_is_no_time_stays_in_its_field_and_goes_nowhere(cx: &mut TestAppContext) {
+    let mut window = open_with(Row::Times, with_times(vec![Slot::NEW]), Vec::new(), cx);
+    window.click("start");
+    window.keys("secondary-a");
+    window.cx.simulate_input("25:00");
+    window.keys("tab");
+    assert_eq!(window.changes(), []);
+    assert_eq!(window.values().times, [Slot::NEW]);
+    // The other controls of the row go on as if it had not been typed.
+    window.keys("tab enter down enter");
+    let [Change::Times(times)] = &window.changes()[..] else {
+        panic!("one change");
+    };
+    assert_eq!(times[0].start, Slot::NEW.start);
+    // And it is still there to be put right.
+    window.click("start");
+    window.keys("secondary-a 7 enter");
+    let [Change::Times(times)] = &window.changes()[..] else {
+        panic!("one change");
+    };
+    assert_eq!(times[0].start.to_string(), "07:00");
+}
+
+#[gpui::test]
+fn times_that_overlap_and_disagree_say_which_one_counts(cx: &mut TestAppContext) {
+    let (night, noon) = (
+        slot(Days::EVERY, "22", "7", None),
+        slot(Days::of([5]), "6", "12", Some(512)),
+    );
+    let mut window = open_with(Row::Times, with_times(vec![night, noon]), Vec::new(), cx);
+    let note = "Rows 1 and 2 overlap. Where they do, row 1 counts.";
+    assert_eq!(window.clash().as_deref(), Some(note));
+    window.click("remove 0");
+    assert_eq!(window.changes(), [Change::Times(vec![noon])]);
+    assert_eq!(window.clash(), None);
+}
+
+#[gpui::test]
+fn the_table_is_off_with_its_checkbox(cx: &mut TestAppContext) {
+    let off = SettingsValues {
+        scheduled: false,
+        ..with_times(vec![Slot::NEW])
+    };
+    let mut window = open_with(Row::Times, off, Vec::new(), cx);
+    for name in ["days 0", "start", "remove 0", "add time"] {
+        window.click(name);
+    }
+    assert_eq!(window.changes(), []);
+    // Tab goes from the checkbox out of the section.
+    window.click("nav Schedule");
+    let nav = window.focused();
+    window.keys("tab tab");
+    assert_eq!(window.focused(), nav);
+    assert!(!window.has_open_days());
+}
+
+#[gpui::test]
+fn the_times_of_a_refused_change_come_back(cx: &mut TestAppContext) {
+    let mut window = open_with(Row::Times, with_times(vec![Slot::NEW]), Vec::new(), cx);
+    window.click("remove 0");
+    window.refuse("Not while something is scheduled.");
+    assert_eq!(window.values().times, [Slot::NEW]);
+    window.click("days 0");
+    assert!(window.has_open_days(), "the row works as before");
+}
+
+// ---- categories -----------------------------------------------------------------
+
+const STANDARD: [&str; 6] = [
+    "Video",
+    "Audio",
+    "Images",
+    "Archives",
+    "Documents",
+    "Programs",
+];
+
+#[gpui::test]
+fn categories_change_their_order_by_menu(cx: &mut TestAppContext) {
+    let mut window = open(Row::Categories, cx);
+    assert_eq!(window.names(), STANDARD);
+    // The menu of the second row: Edit, Move up, Move down.
+    window.keys("tab down alt-enter down enter");
+    assert_eq!(window.names()[..3], ["Audio", "Video", "Images"]);
+    assert_eq!(window.changes().len(), 1);
+    // The row that moved keeps the ring.
+    window.keys("alt-enter down enter");
+    assert_eq!(
+        window.names()[..3],
+        ["Video", "Audio", "Images"],
+        "down again"
+    );
+    assert_eq!(window.changes().len(), 1);
+}
+
+#[gpui::test]
+fn categories_change_their_order_by_dragging(cx: &mut TestAppContext) {
+    let mut window = open(Row::Categories, cx);
+    let row = |window: &mut Harness, name| window.bounds(name).center();
+    let (first, third) = (
+        row(&mut window, "category 0"),
+        row(&mut window, "category 2"),
+    );
+    let below = point(third.x, third.y + px(4.));
+    window.drag(first, below);
+    assert_eq!(window.landing_line(), Some(3));
+    window.drop(below);
+    assert_eq!(window.names()[..3], ["Audio", "Images", "Video"]);
+    assert_eq!(window.changes().len(), 1);
+    assert_eq!(window.landing_line(), None);
+    // Beside itself it stays, and outside the table as well.
+    window.drag(first, point(first.x, first.y + px(8.)));
+    assert_eq!(window.landing_line(), None);
+    window.drop(point(first.x, first.y + px(8.)));
+    let outside = point(first.x, px(4.));
+    window.drag(third, outside);
+    window.drop(outside);
+    // Escape lets go of it.
+    window.drag(third, first);
+    window.keys("escape");
+    assert_eq!(window.landing_line(), None);
+    window.drop(first);
+    assert_eq!(window.changes(), []);
+    assert_eq!(window.names()[..3], ["Audio", "Images", "Video"]);
+}
+
+#[gpui::test]
+fn a_category_is_edited_in_a_dialog(cx: &mut TestAppContext) {
+    let mut window = open(Row::Categories, cx);
+    window.keys("tab down");
+    let table = window.focused();
+    window.keys("enter");
+    assert!(window.dialog().is_some());
+    // The name of another one is not taken.
+    window.keys("secondary-a");
+    window.cx.simulate_input("video");
+    window.keys("enter");
+    assert!(window.dialog().is_some());
+    assert_eq!(window.changes(), []);
+    window.keys("secondary-a");
+    window.cx.simulate_input("Music");
+    window.keys("tab");
+    window.cx.simulate_input("mp3 .FLAC");
+    window.keys("tab");
+    window.cx.simulate_input("https://music.example.com/top");
+    window.picks.replace(Some("/music".into()));
+    // Return is Save, wherever the focus is. Space presses the button.
+    window.keys("tab space enter");
+    assert!(window.dialog().is_none());
+    let [Change::Categories(list)] = &window.changes()[..] else {
+        panic!("one change");
+    };
+    let music = &list[1];
+    assert_eq!((music.name.as_str(), list.len()), ("Music", 6));
+    assert_eq!(music.types, ["mp3", "flac"]);
+    assert_eq!(music.sites, ["music.example.com"]);
+    assert_eq!(music.folder, Some("/music".into()));
+    assert_eq!(window.focused(), table);
+    // Double-click opens it as well, and Escape leaves it as it was.
+    let at = window.bounds("category 3").center();
+    for count in [1, 2] {
+        let none = Modifiers::default();
+        window.cx.simulate_event(gpui::MouseDownEvent {
+            position: at,
+            modifiers: none,
+            button: MouseButton::Left,
+            click_count: count,
+            first_mouse: false,
+        });
+        window.cx.simulate_event(gpui::MouseUpEvent {
+            position: at,
+            modifiers: none,
+            button: MouseButton::Left,
+            click_count: count,
+        });
+    }
+    assert!(window.dialog().is_some());
+    window.keys("x escape");
+    assert!(window.dialog().is_none());
+    assert_eq!(window.changes(), []);
+}
+
+#[gpui::test]
+fn a_new_category_needs_a_name_and_something_to_match(cx: &mut TestAppContext) {
+    let mut window = open(Row::Categories, cx);
+    window.keys("shift-tab enter");
+    assert!(window.dialog().is_some());
+    window.keys("enter");
+    assert!(window.dialog().is_some(), "it has no name");
+    window.cx.simulate_input("Talks");
+    window.keys("enter");
+    assert!(window.dialog().is_some(), "nothing would go there");
+    // The focus went to the file types, which are the first to fill in.
+    window.cx.simulate_input("mkv");
+    window.keys("enter");
+    assert!(window.dialog().is_none());
+    assert_eq!(window.changes().len(), 1);
+    assert_eq!(window.names().last().map(String::as_str), Some("Talks"));
+}
+
+#[gpui::test]
+fn a_category_goes_only_after_a_question(cx: &mut TestAppContext) {
+    let mut window = open(Row::Categories, cx);
+    window.keys("tab");
+    let table = window.focused();
+    window.keys("alt-enter up enter");
+    assert!(window.has_dialog());
+    window.keys("escape");
+    assert!(!window.has_dialog());
+    assert_eq!(window.changes(), []);
+    window.keys("alt-enter up enter enter");
+    assert_eq!(window.changes().len(), 1);
+    assert_eq!(window.names(), STANDARD[1..]);
+    assert_eq!(window.focused(), table);
+}
+
+#[gpui::test]
+fn without_categories_the_standard_ones_can_come_back(cx: &mut TestAppContext) {
+    let mut one = values();
+    one.categories.truncate(1);
+    let mut window = open_with(Row::Categories, one, Vec::new(), cx);
+    window.keys("tab alt-enter up enter enter");
+    assert_eq!(window.changes(), [Change::Categories(Vec::new())]);
+    // "Add category" has the focus, and after it comes the way back.
+    window.keys("tab enter");
+    assert_eq!(window.names(), STANDARD);
+}

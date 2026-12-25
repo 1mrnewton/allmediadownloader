@@ -714,6 +714,18 @@ impl SettingsView {
             .map(|(ix, _)| ix)
     }
 
+    /// The rows of the section on show, group by group.
+    pub(super) fn shown_groups(&self) -> Vec<Vec<Row>> {
+        let groups = SECTIONS[self.section].groups.iter();
+        groups
+            .map(|group| {
+                let rows = group.iter().copied();
+                rows.filter(|row| self.is_shown(*row)).collect()
+            })
+            .filter(|rows: &Vec<_>| !rows.is_empty())
+            .collect()
+    }
+
     /// Goes to a section. What was typed in the last one and is wrong is not
     /// kept.
     fn show_section(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -873,17 +885,8 @@ impl SettingsView {
     }
 
     fn content(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let section = &SECTIONS[self.section];
         let mut groups = Vec::new();
-        for group in section.groups {
-            let rows: Vec<_> = group
-                .iter()
-                .copied()
-                .filter(|row| self.is_shown(*row))
-                .collect();
-            if rows.is_empty() {
-                continue;
-            }
+        for rows in self.shown_groups() {
             let rows: Vec<_> = rows
                 .into_iter()
                 .map(|row| self.row(row, t, window, cx))
@@ -906,7 +909,7 @@ impl SettingsView {
                     .mb(px(SP_16))
                     .text(TEXT_LG)
                     .text_color(t.text_primary)
-                    .child(section.name),
+                    .child(SECTIONS[self.section].name),
             )
             .children(groups);
         // The scrollbar lies over the edge of what scrolls and stays.
@@ -930,6 +933,11 @@ impl SettingsView {
             )
             .child(self.scrollbar.clone())
             .child(self.reveal.keeper(&self.scroll, &self.scrollbar))
+    }
+
+    #[cfg(test)]
+    pub(super) fn section_names(&self) -> Vec<&'static str> {
+        self.shown_sections().map(|ix| SECTIONS[ix].name).collect()
     }
 
     /// Why the last change of a row was refused.

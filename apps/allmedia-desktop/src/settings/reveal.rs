@@ -79,11 +79,11 @@ impl Reveal {
         let (found, scroll, scrollbar) = (self.found.clone(), scroll.clone(), scrollbar.clone());
         let keeper = canvas(
             |_, _, _| (),
-            move |_, (), window, _| {
+            move |_, (), window, cx| {
                 let Some(part) = found.take().filter(|_| due) else {
                     return;
                 };
-                window.on_next_frame(move |window, cx| {
+                window.defer(cx, move |window, cx| {
                     let to = shift(part, scroll.bounds());
                     if to != px(0.) {
                         let at = scroll.offset();
@@ -92,7 +92,6 @@ impl Reveal {
                         window.refresh();
                     }
                 });
-                window.refresh();
             },
         );
         div().absolute().child(keeper)

@@ -87,6 +87,11 @@ impl Pick {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn is_open(&self) -> bool {
+        self.open.is_some()
+    }
+
     pub(super) fn set(&mut self, label: SharedString, lines: Vec<Line>, cx: &mut Context<Self>) {
         self.label = label;
         self.lines = lines;
