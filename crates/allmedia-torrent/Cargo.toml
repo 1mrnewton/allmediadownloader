@@ -22,8 +22,9 @@ ring.workspace = true
 # HTTP trackers: one client, with its proxy and connection limits, for the
 # whole app.
 allmedia-net = { workspace = true, optional = true }
-# UDP trackers: `net` has the socket and the name lookup.
-tokio = { workspace = true, optional = true, features = ["net"] }
+# `net` has the sockets and the name lookup, `io-util` reads and writes
+# what peers say over TCP.
+tokio = { workspace = true, optional = true, features = ["io-util", "net"] }
 tracing = { workspace = true, optional = true }
 
 [dev-dependencies]

@@ -40,12 +40,17 @@
 //! leave its folder is refused. See each module for what is accepted.
 
 pub mod bencode;
+pub mod dht;
 mod info_hash;
 pub mod magnet;
+pub mod metadata;
 pub mod metainfo;
 pub mod peer;
 mod peer_id;
+pub mod pex;
 pub mod picker;
+#[cfg(feature = "net")]
+pub mod session;
 pub mod storage;
 pub mod tracker;
 
