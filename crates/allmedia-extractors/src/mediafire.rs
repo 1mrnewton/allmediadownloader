@@ -3,7 +3,7 @@
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, host_matches, html,
     types::FileInfo,
-    util::{from_base64, percent_decode},
+    util::{from_base64, last_segment, query_value},
 };
 
 use crate::github::url_with;
@@ -135,8 +135,7 @@ fn refusal(error: ExtractError) -> Refusal {
 
 /// The `errno` in the address of an error page.
 fn error_number(url: &Url) -> Option<u32> {
-    let (_, number) = url.query_pairs().find(|(name, _)| name == "errno")?;
-    number.parse().ok()
+    query_value(url, "errno")?.parse().ok()
 }
 
 /// Why a file that exists is held back, from its error page. `None` if the
@@ -237,10 +236,7 @@ fn from_page(url: &Url, page: &str, patches: &PatchSet) -> Result<FileInfo, Extr
         .filter(|n| !n.is_empty())
         .map(str::to_owned);
     let name = shown
-        .or_else(|| {
-            let last = link.path_segments()?.next_back()?;
-            (!last.is_empty()).then(|| percent_decode(last))
-        })
+        .or_else(|| last_segment(&link))
         .ok_or_else(|| ExtractError::parse(ID, "no file name on the file page"))?;
     Ok(FileInfo::new(ID, name, link, url.clone()))
 }

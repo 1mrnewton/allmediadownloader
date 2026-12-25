@@ -5,7 +5,7 @@ use allmedia_extract::{
     types::{Author, FileInfo, Format, FormatKind, MediaInfo, Playlist, PlaylistEntry, Thumbnail},
     util::{
         ext_from_mime, ext_from_url, from_base64, link, new_format, new_media, number,
-        parse_iso_duration, scaled_side, text, title_from_text,
+        parse_iso_duration, query_value, scaled_side, text, title_from_text,
     },
 };
 use serde_json::Value;
@@ -496,7 +496,7 @@ fn file_size(url: &Url, post: (u32, u32), patches: &PatchSet) -> (u32, u32) {
 /// The number in the encoding tag of a video link.
 fn encoded_short_side(url: &Url, patches: &PatchSet) -> Option<u32> {
     let param = patches.str(ID, "encoding_param", ENCODING_PARAM);
-    let (_, packed) = url.query_pairs().find(|(name, _)| name == param)?;
+    let packed = query_value(url, param)?;
     // A plus sign in a query string reads back as a space.
     let packed = from_base64(&packed.replace(' ', "+"))?;
     let about: Value = serde_json::from_slice(&packed).ok()?;

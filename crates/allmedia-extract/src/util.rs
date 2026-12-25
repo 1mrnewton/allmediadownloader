@@ -135,18 +135,27 @@ pub fn parse_iso_duration(s: &str) -> Option<u64> {
 /// A readable name from a URL: the last path segment without its extension,
 /// percent-decoded, or the host.
 pub fn name_from_url(url: &Url) -> String {
-    let last = url
-        .path_segments()
-        .and_then(|mut s| s.next_back())
-        .filter(|s| !s.is_empty())
-        .map(percent_decode);
-    match last {
+    match last_segment(url) {
         Some(name) => match name.rsplit_once('.') {
             Some((stem, _)) if !stem.is_empty() => stem.to_owned(),
             _ => name,
         },
         None => url.host_str().unwrap_or("media").to_owned(),
     }
+}
+
+/// The last segment of a URL's path, percent-decoded. `None` if the path ends
+/// in a slash.
+pub fn last_segment(url: &Url) -> Option<String> {
+    let last = url.path_segments()?.next_back()?;
+    (!last.is_empty()).then(|| percent_decode(last))
+}
+
+/// The first value of query parameter `name` that isn't empty.
+pub fn query_value(url: &Url, name: &str) -> Option<String> {
+    url.query_pairs()
+        .find(|(key, value)| key == name && !value.is_empty())
+        .map(|(_, value)| value.into_owned())
 }
 
 /// Decodes `%XX`. Anything else stays as it is, a `+` and a broken escape
@@ -821,6 +830,23 @@ mod tests {
         // Bytes that aren't UTF-8 don't cost the encoded name.
         let header = b"attachment; filename=\"\xDCbung.pdf\"; filename*=UTF-8''%C3%9Cbung.pdf";
         assert_eq!(name_from_disposition(header).as_deref(), Some("Übung.pdf"));
+    }
+
+    #[test]
+    fn parts_of_links() {
+        let last = |s: &str| last_segment(&url(s));
+        assert_eq!(
+            last("https://x/a/b%2Fc%20d.zip?e=f"),
+            Some("b/c d.zip".into())
+        );
+        assert_eq!(last("https://x/a/"), None);
+        assert_eq!(last("https://x"), None);
+        assert_eq!(last("data:text/plain,a"), None);
+
+        let link = url("https://x/a?id=&ID=1&id=b%26+c&id=d&e");
+        assert_eq!(query_value(&link, "id").as_deref(), Some("b& c"));
+        assert_eq!(query_value(&link, "e"), None);
+        assert_eq!(query_value(&link, "f"), None);
     }
 
     #[test]

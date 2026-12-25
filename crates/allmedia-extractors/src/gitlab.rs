@@ -3,7 +3,7 @@
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Url,
     types::{FileInfo, Playlist, PlaylistEntry},
-    util::{ext_from_url, link, name_from_disposition, percent_decode},
+    util::{ext_from_url, last_segment, link, name_from_disposition, percent_decode},
 };
 use serde_json::Value;
 
@@ -294,11 +294,6 @@ fn is_other_scheme(asset: &Value) -> bool {
             .as_str()
             .and_then(|s| Url::parse(s).ok())
             .is_some_and(|url| !matches!(url.scheme(), "http" | "https"))
-}
-
-fn last_segment(url: &Url) -> Option<String> {
-    let last = url.path_segments()?.next_back()?;
-    (!last.is_empty()).then(|| percent_decode(last))
 }
 
 /// Whether a link on a release plainly leads to a page, such as release notes

@@ -3,7 +3,7 @@
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url,
     types::{Author, Format, FormatKind, MediaInfo, Protocol, Thumbnail},
-    util::{ext_from_mime, link, new_format, new_media, number, rfc3339, text},
+    util::{ext_from_mime, link, new_format, new_media, number, query_value, rfc3339, text},
 };
 use serde_json::Value;
 
@@ -47,16 +47,11 @@ fn classify(url: &Url) -> Option<Link> {
     if !is_site(&host) {
         return None;
     }
-    let param = |name: &str| {
-        url.query_pairs()
-            .find(|(key, value)| key == name && !value.is_empty())
-            .map(|(_, value)| value.into_owned())
-    };
     match parts.as_slice() {
         // A video that is part of a list is still the one video.
-        ["watch"] => match param("v") {
+        ["watch"] => match query_value(url, "v") {
             Some(id) => video(&id),
-            None => param("list").map(|_| Link::List),
+            None => query_value(url, "list").map(|_| Link::List),
         },
         ["embed", "videoseries" | "live_stream"] => Some(Link::List),
         ["shorts" | "embed" | "live" | "v" | "e", id] => video(id),

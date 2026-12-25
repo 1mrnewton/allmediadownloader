@@ -2,7 +2,8 @@
 
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, host_matches, html,
-    types::FileInfo, util::name_from_disposition,
+    types::FileInfo,
+    util::{name_from_disposition, query_value},
 };
 
 const ID: &str = "gdrive";
@@ -59,16 +60,16 @@ fn classify(url: &Url) -> Option<Link> {
     let file = |id: &str| {
         is_file_id(id).then(|| Link::File {
             id: id.to_owned(),
-            resource_key: query(url, "resourcekey"),
+            resource_key: query_value(url, "resourcekey"),
         })
     };
     match parts.as_slice() {
         ["file", "d", id] | ["file", "d", id, "view" | "edit" | "preview"] => file(id),
-        ["open" | "uc" | "download"] => file(&query(url, "id")?),
+        ["open" | "uc" | "download"] => file(&query_value(url, "id")?),
         ["drive", "folders", _id, ..] | ["drive", "mobile", "folders", _id, ..] => {
             Some(Link::Folder)
         }
-        ["folderview" | "embeddedfolderview"] => query(url, "id").map(|_| Link::Folder),
+        ["folderview" | "embeddedfolderview"] => query_value(url, "id").map(|_| Link::Folder),
         _ => None,
     }
 }
@@ -82,13 +83,6 @@ fn is_file_id(s: &str) -> bool {
     s.len() >= 20
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-}
-
-/// The first non-empty value of query parameter `name`.
-fn query(url: &Url, name: &str) -> Option<String> {
-    url.query_pairs()
-        .find(|(k, v)| k == name && !v.is_empty())
-        .map(|(_, v)| v.into_owned())
 }
 
 /// Reads the page Google Drive sends instead of a file. For the "can't scan
