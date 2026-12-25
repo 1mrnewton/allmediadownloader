@@ -364,6 +364,24 @@ fn huge_numbers_read_as_absent() {
 }
 
 #[test]
+fn a_rendition_without_its_type_or_group_is_left_out_and_the_rest_is_read() {
+    let text = "#EXTM3U\n\
+        #EXT-X-MEDIA:GROUP-ID=\"aac\",NAME=\"No type\",URI=\"a/none.m3u8\"\n\
+        #EXT-X-MEDIA:TYPE=AUDIO,NAME=\"No group\",URI=\"a/lost.m3u8\"\n\
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"\",NAME=\"Empty group\"\n\
+        #EXT-X-MEDIA:TYPE=,GROUP-ID=\"aac\",NAME=\"Empty type\"\n\
+        #EXT-X-MEDIA\n\
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aac\",NAME=\"English\",LANGUAGE=\"en\",URI=\"a/en.m3u8\"\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=800000,AUDIO=\"aac\"\n\
+        v/360.m3u8\n";
+    let master = master(text);
+    assert_eq!(master.renditions.len(), 1);
+    assert_eq!(master.variants.len(), 1, "the variant is still there");
+    let joined = master.renditions_for(&master.variants[0]);
+    assert_eq!(names(&joined.audio), ["English"]);
+}
+
+#[test]
 fn renditions_of_kinds_not_known_yet_are_kept() {
     let text = "#EXTM3U\n#EXT-X-MEDIA:TYPE=HAPTICS,GROUP-ID=\"h\",NAME=\"Rumble\"\n";
     let master = master(text);

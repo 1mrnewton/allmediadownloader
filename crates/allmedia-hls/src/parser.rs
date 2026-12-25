@@ -569,17 +569,16 @@ impl<'a> Reader<'a> {
     }
 
     fn media(&mut self, line: usize, value: &str) -> Result<(), HlsError> {
-        const TAG: &str = "EXT-X-MEDIA";
-        let invalid = |reason| HlsError::InvalidTag {
-            line,
-            tag: TAG,
-            reason,
-        };
         self.count_entry()?;
         let attributes = AttributeList::parse(value);
-        let kind = named(&attributes, "TYPE").ok_or_else(|| invalid("TYPE is missing"))?;
-        let group_id =
-            named(&attributes, "GROUP-ID").ok_or_else(|| invalid("GROUP-ID is missing"))?;
+        // A rendition is found by its kind and its group. One that lacks
+        // either belongs to no variant, so it is left out and the rest of
+        // the playlist is read.
+        let (Some(kind), Some(group_id)) =
+            (named(&attributes, "TYPE"), named(&attributes, "GROUP-ID"))
+        else {
+            return Ok(());
+        };
         let uri = match attributes.text("URI").filter(|link| !link.is_empty()) {
             Some(link) => Some(self.resolve(link, line)?),
             None => None,

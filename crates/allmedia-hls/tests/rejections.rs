@@ -360,22 +360,6 @@ fn an_i_frame_variant_without_a_link() {
 }
 
 #[test]
-fn a_rendition_without_its_type_or_group() {
-    assert_eq!(
-        refused("#EXTM3U\n#EXT-X-MEDIA:GROUP-ID=\"a\",NAME=\"English\"\n"),
-        invalid(2, "EXT-X-MEDIA", "TYPE is missing")
-    );
-    assert_eq!(
-        refused("#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,NAME=\"English\"\n"),
-        invalid(2, "EXT-X-MEDIA", "GROUP-ID is missing")
-    );
-    assert_eq!(
-        refused("#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"\"\n"),
-        invalid(2, "EXT-X-MEDIA", "GROUP-ID is missing")
-    );
-}
-
-#[test]
 fn a_link_no_tag_introduces() {
     // Before anything says what kind of playlist this is.
     assert_eq!(
