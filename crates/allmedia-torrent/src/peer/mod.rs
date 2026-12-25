@@ -10,6 +10,7 @@ pub const BLOCK_SIZE: u32 = 16 * 1024;
 
 mod allowed_fast;
 mod bitfield;
+mod connection;
 mod decoder;
 mod extension;
 mod handshake;
@@ -18,6 +19,7 @@ mod metadata;
 
 pub use allowed_fast::{ALLOWED_FAST_COUNT, allowed_fast_set};
 pub use bitfield::{Bitfield, BitfieldError};
+pub use connection::{Connection, Event, Violation};
 pub use decoder::{DecodeError, Decoder};
 pub use extension::{ExtendedHandshake, ExtensionError, Extensions};
 pub use handshake::{Handshake, HandshakeError, HandshakeReader, Reserved};
