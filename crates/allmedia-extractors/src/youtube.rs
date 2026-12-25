@@ -232,7 +232,7 @@ fn read(reply: &Value, id: &str) -> Result<Reading, ExtractError> {
     let page = Url::parse(&format!("https://www.youtube.com/watch?v={id}"))
         .map_err(|e| ExtractError::parse(ID, format!("video id: {e}")))?;
     let title = text(&details["title"])
-        .or_else(|| text(&micro["title"]["simpleText"]))
+        .or_else(|| shown_text(&micro["title"]))
         .unwrap_or_else(|| format!("YouTube video {id}"));
 
     let (formats, left_out) = formats(&reply["streamingData"]);
@@ -500,6 +500,17 @@ fn thumbnails(lists: &[&Value]) -> Vec<Thumbnail> {
     found
 }
 
+/// A text the site shows, which it writes whole (`simpleText`) or, where a
+/// part is a link or stands out, in pieces (`runs`).
+fn shown_text(v: &Value) -> Option<String> {
+    text(&v["simpleText"]).or_else(|| {
+        let pieces = v["runs"].as_array()?.iter();
+        let whole: String = pieces.filter_map(|piece| piece["text"].as_str()).collect();
+        let whole = whole.trim();
+        (!whole.is_empty()).then(|| whole.to_owned())
+    })
+}
+
 /// Whether the site lets the video play, and if not, why not.
 fn refusal(status: &Value) -> Result<(), ExtractError> {
     let Some(state) = status["status"].as_str() else {
@@ -512,7 +523,7 @@ fn refusal(status: &Value) -> Result<(), ExtractError> {
             &screen["playerInterstitialRenderer"]["content"]["interstitialViewModel"]["description"]
                 ["content"],
         )
-        .or_else(|| text(&screen["playerErrorMessageRenderer"]["subreason"]["simpleText"]))
+        .or_else(|| shown_text(&screen["playerErrorMessageRenderer"]["subreason"]))
         .unwrap_or_default();
     let said = |words: &str| {
         [&reason, &detail]
@@ -760,16 +771,46 @@ mod tests {
             ),
             ExtractError::GeoBlocked
         ));
-        // The older place for the longer reason.
-        let screen = json!({ "playerErrorMessageRenderer": { "subreason": { "simpleText":
-            "The uploader has not made this video available in your country" } } });
-        assert!(matches!(
+        // The older place for the longer reason, whole and in pieces.
+        let with_subreason = |subreason: Value| {
             refused(
                 json!({ "status": "UNPLAYABLE", "reason": "Video unavailable",
-                "errorScreen": screen })
-            ),
-            ExtractError::GeoBlocked
+                "errorScreen": { "playerErrorMessageRenderer": { "subreason": subreason } } }),
+            )
+        };
+        for subreason in [
+            json!({ "simpleText":
+                "The uploader has not made this video available in your country" }),
+            json!({ "runs": [
+                { "text": "The uploader has not made this video " },
+                { "text": "available in your country", "bold": true },
+            ] }),
+        ] {
+            assert!(matches!(
+                with_subreason(subreason),
+                ExtractError::GeoBlocked
+            ));
+        }
+        assert!(matches!(
+            with_subreason(json!({ "runs": [
+                { "text": "This video requires payment to watch. " },
+                { "text": "Learn more", "navigationEndpoint": {} },
+                { "text": "." },
+            ] })),
+            ExtractError::Refused(why)
+                if why == "This video requires payment to watch. Learn more"
         ));
+        // Nothing in the pieces: the short reason is all there is.
+        for empty in [
+            json!({ "runs": [] }),
+            json!({ "runs": [{ "text": " " }, { "icon": 1 }] }),
+            json!({ "runs": "This" }),
+        ] {
+            assert!(matches!(
+                with_subreason(empty),
+                ExtractError::Refused(why) if why == "Video unavailable"
+            ));
+        }
         assert!(matches!(
             refused(json!({ "status": "ERROR",
                 "reason": "This video has been removed by the uploader" })),
