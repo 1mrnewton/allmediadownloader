@@ -549,7 +549,13 @@ impl Element for TextElement {
                         bounds.bottom(),
                     ),
                 ),
-                theme.text_selection,
+                // A window behind another keeps its selection, without
+                // the colour that says "typing goes here".
+                if window.is_window_active() {
+                    theme.text_selection
+                } else {
+                    theme.fill_pressed
+                },
             );
             (Some(quad), None)
         };
@@ -583,7 +589,10 @@ impl Element for TextElement {
             return;
         };
         let _ = line.paint(bounds.origin, window.line_height(), window, cx);
+        // No caret in a window that is not the active one: keys do not
+        // arrive there.
         if focus.is_focused(window)
+            && window.is_window_active()
             && let Some(cursor) = prepaint.cursor.take()
         {
             window.paint_quad(cursor);

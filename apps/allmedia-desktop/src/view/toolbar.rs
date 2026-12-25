@@ -42,7 +42,9 @@ impl MainView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let focus = self.input.focus_handle(cx);
-        let focused = focus.is_focused(window);
+        // A window behind another shows no focus: the field is at rest
+        // there, whatever it will have again when the window comes back.
+        let focused = focus.is_focused(window) && window.is_window_active();
         let text = self.input.read(cx).text();
         let (filled, is_link) = (!text.is_empty(), model::looks_like_link(text));
         let strong = t.border_strong;
