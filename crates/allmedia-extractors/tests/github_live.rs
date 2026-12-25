@@ -1,8 +1,9 @@
 //! Against the real site. Run with
 //! `cargo test -p allmedia-extractors --test github_live -- --ignored`.
-//! Three requests; without a token GitHub allows 60 API requests an hour.
+//! Five requests, one of them to the API; without a token GitHub allows 60
+//! API requests an hour.
 
-use allmedia_extract::{ExtractCx, Extraction, Url, types::PlaylistEntry};
+use allmedia_extract::{ExtractCx, ExtractError, Extraction, Url, types::PlaylistEntry};
 use allmedia_net::{Net, NetConfig, StatusCode};
 
 const RELEASE: &str = "https://github.com/BurntSushi/ripgrep/releases/tag/14.1.1";
@@ -29,9 +30,25 @@ async fn public_release_and_its_first_file() {
         panic!("expected a file: {got:?}");
     };
     assert!(file.name.starts_with("ripgrep"), "{}", file.name);
+    assert!(file.size.is_some_and(|size| size > 0), "{:?}", file.size);
     let response = cx
         .get(&file.url, &[("Range", "bytes=0-99")])
         .await
         .expect("file");
     assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+}
+
+#[tokio::test]
+#[ignore = "talks to github.com"]
+async fn missing_files() {
+    let cx = ExtractCx::new(Net::new(&NetConfig::default()).expect("net"));
+    let registry = allmedia_extractors::registry();
+    for link in [
+        "https://github.com/BurntSushi/ripgrep/releases/download/14.1.1/nofile.zip",
+        "https://github.com/BurntSushi/ripgrep/archive/refs/tags/nothing-here.zip",
+    ] {
+        let url = Url::parse(link).expect("url");
+        let got = registry.extract(&cx, &url).await;
+        assert!(matches!(got, Err(ExtractError::NotFound)), "{got:?}");
+    }
 }
