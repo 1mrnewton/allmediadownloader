@@ -29,15 +29,15 @@ media files behind it.
   Several videos on a page are a playlist with an entry for each. Several
   files of one video are its formats, worst to best: by the sound, sizes and
   codecs the page states for them, or else the first one named is the best.
-  Between equals the selector prefers MP4. A reply that the server marks as an
+  Between equals the selector prefers MP4, wherever it stands. A reply that the server marks as an
   attachment is a file to save, even if it is HTML, and a link that ends like
   a file but brings a page is asked for once more as a file.
 - **`manifest`**: turns an HLS playlist or a DASH manifest into ordinary
   formats, one for each quality and each sound track, with ids that stay the
   same when the links are signed anew. `read` fetches the manifest;
   `hls_formats` and `dash_formats` work on a parsed one. What is under DRM is
-  left out, and with every picture of a DASH manifest so is its sound. Subtitle tracks are left out too: they are neither video nor
-  sound.
+  left out, and with every picture of a DASH manifest so is its sound.
+  Subtitle tracks are left out too: they are neither video nor sound.
 - **`html`** and **`util`**: tolerant tag/attribute/`<meta>` reading, entity
   decoding, ISO 8601 durations, MIME and extension helpers.
 - **`PatchSet`**: site constants that change over time, read with a
