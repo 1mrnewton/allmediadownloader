@@ -9,12 +9,13 @@ mod format;
 mod input;
 mod log;
 mod paths;
+mod quit;
 mod startup;
 mod theme;
 mod ui;
 mod view;
 
-use std::{fs, time::Duration};
+use std::{fs, sync::Arc};
 
 use allmedia_core::{AddRequest, Core, CoreConfig, CoreHandle};
 use gpui::{
@@ -25,6 +26,7 @@ use tracing::{error, info, warn};
 
 use crate::{
     paths::Paths,
+    quit::{LastSave, QUIT_WAIT},
     startup::{Cause, Failure},
     theme::{TRAFFIC_LIGHTS, Theme, ThemeChoice, WINDOW_DEFAULT, WINDOW_MIN},
     view::MainView,
@@ -34,10 +36,6 @@ actions!(allmedia, [Quit]);
 
 pub(crate) const APP_NAME: &str = "All Media Downloader";
 pub(crate) const APP_ID: &str = "io.github.1mrnewton.allmediadownloader";
-
-/// The longest a quit that came from the system waits for the core to save.
-/// The core gives its downloads 5 seconds to stop, then saves what it has.
-const QUIT_WAIT: Duration = Duration::from_secs(7);
 
 fn main() {
     let paths = Paths::detect();
@@ -94,7 +92,8 @@ fn open_main(
     cx: &mut App,
 ) {
     input::bind_keys(cx);
-    save_on_every_way_out(&core, cx);
+    let last_save = Arc::new(LastSave::new(core.clone(), QUIT_WAIT));
+    save_on_every_way_out(&last_save, cx);
 
     let (width, height) = WINDOW_DEFAULT;
     let (min_width, min_height) = WINDOW_MIN;
@@ -123,9 +122,8 @@ fn open_main(
         move |window, cx| {
             follow_appearance(choice, window, cx);
             // Closing the main window quits, after saving.
-            let on_close = core.clone();
             window.on_window_should_close(cx, move |_, cx| {
-                quit(on_close.clone(), cx);
+                quit(last_save.clone(), cx);
                 false
             });
             cx.new(|cx| MainView::new(core, font, folder, window, cx))
@@ -166,38 +164,34 @@ fn follow_appearance(choice: ThemeChoice, window: &mut Window, cx: &mut App) {
         .detach();
 }
 
-/// Makes both ways of leaving the app save first: our own [`Quit`], and a
-/// quit that comes from the system (the Dock, logging out).
-fn save_on_every_way_out(core: &CoreHandle, cx: &mut App) {
+/// Makes the ways out of the app that are not a window's save first: our own
+/// [`Quit`], and a quit that comes from the system (the Dock, logging out).
+fn save_on_every_way_out(last_save: &Arc<LastSave>, cx: &mut App) {
     cx.on_action({
-        let core = core.clone();
-        move |_: &Quit, cx| quit(core.clone(), cx)
+        let last_save = last_save.clone();
+        move |_: &Quit, cx| quit(last_save.clone(), cx)
     });
     // A quit from the system never becomes our action: gpui calls this hook
     // and then gives the future it returns only 100 ms. The hook itself may
     // take its time, so the wait is here. The core runs on its own threads
-    // and needs nothing from this one. After our own quit the core has
-    // stopped already and answers at once.
-    let core = core.clone();
-    cx.on_app_quit(move |cx| {
-        let saved = cx
-            .background_executor()
-            .block_with_timeout(QUIT_WAIT, core.shutdown());
-        if saved.is_err() {
-            error!("quit before every download was saved");
-        }
+    // and needs nothing from this one.
+    let last_save = last_save.clone();
+    cx.on_app_quit(move |_| {
+        last_save.run();
         info!("app stopped");
         async {}
     })
     .detach();
 }
 
-/// Pauses and saves every download, then exits. The window stays alive while
-/// the core stops.
-fn quit(core: CoreHandle, cx: &mut App) {
-    info!("quitting");
+/// Pauses and saves every download, then exits. The wait is on another
+/// thread, so the window stays alive while the core stops.
+fn quit(last_save: Arc<LastSave>, cx: &mut App) {
+    let saved = cx
+        .background_executor()
+        .spawn(async move { last_save.run() });
     cx.spawn(async move |cx| {
-        let _ = core.shutdown().await;
+        saved.await;
         let _ = cx.update(|cx| cx.quit());
     })
     .detach();
