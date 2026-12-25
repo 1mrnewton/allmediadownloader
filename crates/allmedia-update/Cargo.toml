@@ -10,6 +10,8 @@ repository.workspace = true
 readme = "README.md"
 
 [dependencies]
+# SHA-256. In the tree already, as the TLS provider.
+ring.workspace = true
 
 [lints]
 workspace = true
