@@ -28,6 +28,7 @@ mod fonts;
 #[allow(dead_code)]
 #[path = "../src/format.rs"]
 mod format;
+#[allow(dead_code)]
 #[path = "../src/input.rs"]
 mod input;
 #[allow(dead_code)]
