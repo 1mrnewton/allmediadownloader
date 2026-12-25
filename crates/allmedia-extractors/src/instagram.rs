@@ -2,7 +2,7 @@
 
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url,
-    types::{Author, FileInfo, Format, MediaInfo, Thumbnail},
+    types::{Author, FileInfo, Format, MediaInfo, Playlist, PlaylistEntry, Thumbnail},
     util::{ext_from_url, new_format, new_media, title_from_text},
 };
 use serde_json::Value;
@@ -123,6 +123,16 @@ fn from_json(reply: &Value, asked: &str, patches: &PatchSet) -> Result<Extractio
         .ok_or_else(|| ExtractError::parse(ID, "no post in the answer of the post query"))?;
     let post = Post::new(node, asked, patches);
 
+    let slides: Vec<&Value> = node["edge_sidecar_to_children"]["edges"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|edge| &edge["node"])
+        .collect();
+    if !slides.is_empty() {
+        return post.carousel(&slides).map(Extraction::Playlist);
+    }
+
     let (code, title, page) = (post.code.clone(), post.title.clone(), post.page.clone());
     if let Some(info) = post.video(node, code, title, page) {
         return Ok(Extraction::Media(Box::new(info)));
@@ -201,6 +211,41 @@ impl<'a> Post<'a> {
         info.http_headers
             .insert("Referer".into(), self.referer.to_owned());
         Some(info)
+    }
+
+    /// A post with several slides, in the post's order. Videos come with
+    /// everything known about them; pictures are plain links to fetch.
+    fn carousel(&self, slides: &[&Value]) -> Result<Playlist, ExtractError> {
+        let mut entries = Vec::new();
+        for (slide, n) in slides.iter().zip(1..) {
+            // The slide's number is its place in the post, so it stays the
+            // same however many pictures stand before a video.
+            let id = format!("{}-{n}", self.code);
+            let title = format!("{} ({n})", self.title);
+            if let Some(info) = self.video(slide, id, title, self.slide_page(n)) {
+                entries.push(PlaylistEntry::Media(Box::new(info)));
+            } else if let Some(url) = picture(slide) {
+                entries.push(PlaylistEntry::Url { url });
+            }
+        }
+        if entries.is_empty() {
+            return Err(ExtractError::NoMedia(self.page.clone()));
+        }
+        Ok(Playlist {
+            extractor: ID.into(),
+            id: self.code.clone(),
+            title: Some(self.title.clone()),
+            webpage_url: self.page.clone(),
+            entries,
+        })
+    }
+
+    /// The site's own link to one slide of a post.
+    fn slide_page(&self, n: usize) -> Url {
+        let mut page = self.page.clone();
+        page.query_pairs_mut()
+            .append_pair("img_index", &n.to_string());
+        page
     }
 
     /// A post that is one picture: an ordinary file, named after the post.
@@ -296,6 +341,7 @@ mod tests {
     const VIDEO: &str = include_str!("../tests/fixtures/instagram-video.json");
     const REEL: &str = include_str!("../tests/fixtures/instagram-reel.json");
     const PICTURE: &str = include_str!("../tests/fixtures/instagram-picture.json");
+    const CAROUSEL: &str = include_str!("../tests/fixtures/instagram-carousel.json");
 
     fn parse(fixture: &str, asked: &str) -> Result<Extraction, ExtractError> {
         let reply: Value = serde_json::from_str(fixture).expect("fixture");
@@ -488,6 +534,71 @@ mod tests {
         let mut reply: Value = serde_json::from_str(VIDEO).expect("fixture");
         reply["data"]["xdt_shortcode_media"]["video_url"] = Value::Null;
         let err = from_json(&reply, "CxAmPlE0001", &PatchSet::new()).expect_err("no media");
+        assert!(matches!(err, ExtractError::NoMedia(_)), "{err}");
+    }
+
+    #[test]
+    fn a_carousel_keeps_the_order_of_the_post() {
+        let Extraction::Playlist(list) = parse(CAROUSEL, "CxAmPlE0004").expect("carousel") else {
+            panic!("expected a playlist");
+        };
+        assert_eq!(list.extractor, "instagram");
+        assert_eq!(list.id, "CxAmPlE0004");
+        assert_eq!(list.title.as_deref(), Some("A weekend at the market"));
+        assert_eq!(
+            list.webpage_url.as_str(),
+            "https://www.instagram.com/p/CxAmPlE0004/"
+        );
+
+        // Picture, video, picture, video.
+        let [
+            PlaylistEntry::Url { url: first },
+            PlaylistEntry::Media(second),
+            PlaylistEntry::Url { url: third },
+            PlaylistEntry::Media(fourth),
+        ] = list.entries.as_slice()
+        else {
+            panic!("entries: {:?}", list.entries);
+        };
+        assert!(first.path().ends_with("/slide-0004-1.jpg"));
+        assert!(third.path().ends_with("/slide-0004-3.webp"));
+
+        // A video is numbered by its place in the post.
+        assert_eq!(second.id, "CxAmPlE0004-2");
+        assert_eq!(second.title, "A weekend at the market (2)");
+        assert_eq!(
+            second.webpage_url.as_str(),
+            "https://www.instagram.com/p/CxAmPlE0004/?img_index=2"
+        );
+        assert_eq!(second.duration_ms, Some(8_500));
+        assert!(second.formats[0].url.path().ends_with("/slide-0004-2.mp4"));
+        assert!(
+            second.thumbnails[0]
+                .url
+                .path()
+                .ends_with("/slide-0004-2.jpg")
+        );
+        // What a slide lacks comes from the post.
+        assert_eq!(second.timestamp, Some(1_790_000_300));
+        assert_eq!(
+            second.uploader.as_ref().and_then(|u| u.id.as_deref()),
+            Some("sample.gallery")
+        );
+        assert_eq!(second.http_headers["Referer"], "https://www.instagram.com/");
+
+        assert_eq!(fourth.id, "CxAmPlE0004-4");
+        let wide = &fourth.formats[0];
+        assert_eq!(wide.id, "video");
+        assert_eq!((wide.width, wide.height), (Some(1280), Some(720)));
+        assert_eq!(fourth.duration_ms, Some(61_200));
+    }
+
+    #[test]
+    fn a_carousel_with_nothing_to_fetch_has_no_media() {
+        let mut reply: Value = serde_json::from_str(CAROUSEL).expect("fixture");
+        let slides = &mut reply["data"]["xdt_shortcode_media"]["edge_sidecar_to_children"];
+        *slides = serde_json::json!({ "edges": [{ "node": { "is_video": true } }] });
+        let err = from_json(&reply, "CxAmPlE0004", &PatchSet::new()).expect_err("no media");
         assert!(matches!(err, ExtractError::NoMedia(_)), "{err}");
     }
 }
