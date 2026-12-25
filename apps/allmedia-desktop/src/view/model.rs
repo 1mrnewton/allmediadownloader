@@ -1,0 +1,1400 @@
+//! What the window shows, as plain data: no gpui types, so it can be tested
+//! without a window.
+
+use allmedia_core::{CoreEvent, JobId, JobProgress, JobState, JobView, Settings};
+
+use crate::{
+    format,
+    theme::{COL_PROGRESS_NARROW_W, COL_PROGRESS_W, ROW_BREAK_ACTIONS, ROW_BREAK_PROGRESS},
+};
+
+/// One line in the list.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Row {
+    pub(super) job: JobView,
+    pub(super) speed: u64,
+    pub(super) eta: Option<u64>,
+    pub(super) connections: u16,
+    /// The download completed while the window was watching it: its bar
+    /// shows the completion step until the view ends it.
+    pub(super) completing: bool,
+}
+
+impl Row {
+    pub(super) fn new(job: JobView) -> Self {
+        Self {
+            job,
+            speed: 0,
+            eta: None,
+            connections: 0,
+            completing: false,
+        }
+    }
+
+    pub(super) fn fraction(&self) -> Option<f32> {
+        match self.job.total {
+            Some(0) => Some(1.0),
+            Some(t) => Some(self.job.downloaded as f32 / t as f32),
+            None => None,
+        }
+    }
+
+    pub(super) fn state(&self) -> State {
+        State::of(&self.job.state)
+    }
+
+    /// What the bar shows. The core gives one figure per download, so what
+    /// is on disk is drawn as one range from the start.
+    pub(super) fn bar(&self) -> Bar {
+        let resting = |fraction: Option<f32>| match fraction {
+            Some(fraction) if self.job.downloaded > 0 => Bar::Range {
+                fraction,
+                moving: false,
+                head: false,
+            },
+            _ => Bar::Empty,
+        };
+        match self.state() {
+            State::FindingMedia => Bar::Indeterminate,
+            State::Downloading => match self.fraction() {
+                Some(fraction) => Bar::Range {
+                    fraction,
+                    moving: true,
+                    head: true,
+                },
+                None => Bar::Indeterminate,
+            },
+            State::Queued | State::Paused => resting(self.fraction()),
+            State::Finishing => Bar::Range {
+                fraction: 1.0,
+                moving: true,
+                head: false,
+            },
+            // The moment a row turns from live to record is marked on
+            // the bar, once; after it a record has no bar.
+            State::Done if self.completing => Bar::Completed,
+            State::Done | State::Failed => Bar::None,
+        }
+    }
+
+    /// The facts after the state word, in order. The last one may be cut.
+    pub(super) fn facts(&self) -> Vec<String> {
+        match self.state() {
+            State::Downloading if self.connections > 1 => {
+                vec![format!("{} connections", self.connections)]
+            }
+            State::Failed => vec![FAILED_MESSAGE.to_owned()],
+            _ => Vec::new(),
+        }
+    }
+
+    /// The technical text of a failure, as the core gave it. It is for a
+    /// log, never for the row.
+    pub(super) fn failure_detail(&self) -> Option<&str> {
+        match &self.job.state {
+            JobState::Failed { reason } => Some(reason),
+            _ => None,
+        }
+    }
+
+    /// Under the bar: the percentage at the left and the bytes at the right.
+    pub(super) fn progress_text(&self) -> (Option<String>, Option<String>) {
+        let (done, total) = (self.job.downloaded, self.job.total);
+        match (self.state(), total) {
+            (State::FindingMedia | State::Failed, _) => (None, None),
+            (State::Done, Some(total)) => (None, Some(format::size(total))),
+            (State::Done, None) => (None, Some(format::size(done))),
+            // Every byte is in and checked: the one state that says 100%.
+            (State::Finishing, Some(total)) => (
+                Some(format::PERCENT_COMPLETE.to_owned()),
+                Some(format::size(total)),
+            ),
+            (State::Finishing, None) => (None, Some(format::size(done))),
+            (_, Some(total)) => (
+                Some(format::percent(done, total)),
+                Some(format::of_total(done, total)),
+            ),
+            // Size unknown: only what has arrived.
+            (_, None) if done > 0 => (None, Some(format::size(done))),
+            (_, None) => (None, None),
+        }
+    }
+
+    /// The speed, and the time left when it is known. Only a transfer has
+    /// them; every other state leaves the column empty.
+    pub(super) fn rate_text(&self) -> (Option<String>, Option<String>) {
+        if self.state() != State::Downloading {
+            return (None, None);
+        }
+        (
+            Some(format::speed(self.speed)),
+            self.eta.map(format::time_left),
+        )
+    }
+
+    /// The first thing to do with this row.
+    pub(super) fn action(&self) -> Option<Action> {
+        match self.state() {
+            State::Queued | State::Downloading => Some(Action::Pause),
+            State::FindingMedia => Some(Action::Cancel),
+            State::Paused => Some(Action::Resume),
+            State::Finishing => None,
+            State::Done => Some(Action::Reveal),
+            State::Failed => Some(Action::Retry),
+        }
+    }
+}
+
+/// The columns a row has room for. Columns leave whole as the window
+/// narrows; the name never gives up its least width.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Columns {
+    /// Name, progress, rate and the actions.
+    #[default]
+    Full,
+    /// The actions leave their column and are drawn over the row's end
+    /// while the pointer is on it.
+    NoActions,
+    /// As `NoActions`, with a narrower bar and only the percentage under it.
+    Narrow,
+}
+
+impl Columns {
+    /// For a width of the main column, the window less the sidebar.
+    pub(super) fn for_width(main_column: f32) -> Self {
+        if main_column >= ROW_BREAK_ACTIONS {
+            Self::Full
+        } else if main_column >= ROW_BREAK_PROGRESS {
+            Self::NoActions
+        } else {
+            Self::Narrow
+        }
+    }
+
+    pub(super) fn has_actions(self) -> bool {
+        self == Self::Full
+    }
+
+    pub(super) fn progress_width(self) -> f32 {
+        match self {
+            Self::Full | Self::NoActions => COL_PROGRESS_W,
+            Self::Narrow => COL_PROGRESS_NARROW_W,
+        }
+    }
+
+    /// Whether the bytes fit under the bar beside the percentage.
+    pub(super) fn shows_bytes(self) -> bool {
+        self != Self::Narrow
+    }
+}
+
+/// The left of the status bar: how many items are listed and how much is
+/// still to come, with a part that is zero left out.
+pub(super) fn status_text(items: usize, bytes_left: u64) -> String {
+    let mut parts = Vec::new();
+    if items > 0 {
+        parts.push(format::items(items));
+    }
+    if bytes_left > 0 {
+        parts.push(format!("{} left", format::size(bytes_left)));
+    }
+    parts.join(SEPARATOR)
+}
+
+/// Between facts on one line.
+pub(super) const SEPARATOR: &str = " · ";
+
+/// Whether the link field holds something that reads as a link, so it is
+/// set as a machine string. Nothing is checked: the core decides what a
+/// link is when it is added.
+pub(super) fn looks_like_link(text: &str) -> bool {
+    let text = text.trim_start();
+    text.contains("://") || text.starts_with("magnet:")
+}
+
+/// What the link field says under text the core does not take for a link.
+pub(super) const NOT_A_LINK: &str =
+    "This isn’t a link. Links start with http://, https:// or magnet:";
+
+/// What a failed row says until the core tells kinds of failure apart.
+pub(super) const FAILED_MESSAGE: &str = "Couldn’t finish this download. Open the log for details.";
+
+/// What a row's bar shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Bar {
+    /// No bar at all: the row is a record.
+    None,
+    /// The track alone: nothing is on disk yet.
+    Empty,
+    /// Work is going on and there is no number for it.
+    Indeterminate,
+    /// The whole track in the colour of a finished download, held and then
+    /// faded out: the download has just completed.
+    Completed,
+    /// One range from the start of the file.
+    Range {
+        fraction: f32,
+        /// Drawn as live (transferring or finishing) or as at rest.
+        moving: bool,
+        /// A connection is writing at the end of the range.
+        head: bool,
+    },
+}
+
+/// The first action of a row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Action {
+    Pause,
+    Resume,
+    Retry,
+    /// Stop reading the page: there is nothing to keep.
+    Cancel,
+    /// Show the finished file in its folder.
+    Reveal,
+}
+
+impl Action {
+    pub(super) fn icon(self) -> &'static str {
+        match self {
+            Self::Pause => "pause",
+            Self::Resume => "play",
+            Self::Retry => "retry",
+            Self::Cancel => "close",
+            Self::Reveal => "folder",
+        }
+    }
+}
+
+/// The sidebar's filters. Every state is in exactly one of the four below
+/// All, so a download can always be found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Filter {
+    All,
+    Active,
+    Paused,
+    Done,
+    NeedsAttention,
+}
+
+impl Filter {
+    pub(super) const EVERY: [Self; 5] = [
+        Self::All,
+        Self::Active,
+        Self::Paused,
+        Self::Done,
+        Self::NeedsAttention,
+    ];
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Active => "Active",
+            Self::Paused => "Paused",
+            Self::Done => "Done",
+            Self::NeedsAttention => "Needs attention",
+        }
+    }
+
+    pub(super) fn icon(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Active => "active",
+            Self::Paused => "paused",
+            Self::Done => "done",
+            Self::NeedsAttention => "warning",
+        }
+    }
+
+    /// What the list says when this filter holds nothing. All has an empty
+    /// state of its own.
+    pub(super) fn empty_text(self) -> Option<&'static str> {
+        match self {
+            Self::All => None,
+            Self::Active => Some("Nothing is downloading."),
+            Self::Paused => Some("No paused downloads."),
+            Self::Done => Some("No finished downloads yet."),
+            Self::NeedsAttention => Some("Nothing needs attention."),
+        }
+    }
+
+    pub(super) fn matches(self, state: &JobState) -> bool {
+        match self {
+            Self::All => true,
+            // Waiting for a slot counts as active: it will start by itself.
+            Self::Active => matches!(
+                state,
+                JobState::Queued | JobState::Probing | JobState::Downloading | JobState::Finalizing
+            ),
+            Self::Paused => *state == JobState::Paused,
+            Self::Done => *state == JobState::Completed,
+            Self::NeedsAttention => matches!(state, JobState::Failed { .. }),
+        }
+    }
+}
+
+/// What a download is doing, in the fixed words the window uses for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum State {
+    Queued,
+    FindingMedia,
+    Downloading,
+    Paused,
+    Finishing,
+    Done,
+    Failed,
+}
+
+/// Which of the state colours a state is written in. The colours themselves
+/// belong to the theme.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Tone {
+    Downloading,
+    Paused,
+    Queued,
+    Done,
+    Failed,
+}
+
+impl State {
+    pub(super) fn of(state: &JobState) -> Self {
+        match state {
+            JobState::Queued => Self::Queued,
+            JobState::Probing => Self::FindingMedia,
+            JobState::Downloading => Self::Downloading,
+            JobState::Paused => Self::Paused,
+            JobState::Finalizing => Self::Finishing,
+            JobState::Completed => Self::Done,
+            JobState::Failed { .. } => Self::Failed,
+        }
+    }
+
+    /// The same word in the row, the sidebar and anywhere else.
+    pub(super) fn word(self) -> &'static str {
+        match self {
+            Self::Queued => "Queued",
+            Self::FindingMedia => "Finding media",
+            Self::Downloading => "Downloading",
+            Self::Paused => "Paused",
+            Self::Finishing => "Finishing",
+            Self::Done => "Done",
+            Self::Failed => "Failed",
+        }
+    }
+
+    /// The 12 px mark before the word. Each has its own outline, so a state
+    /// reads without colour; the two working states share the spinner and
+    /// the word tells them apart.
+    pub(super) fn mark(self) -> &'static str {
+        match self {
+            Self::Queued => "mark-queued",
+            Self::FindingMedia | Self::Finishing => "mark-spinner",
+            Self::Downloading => "mark-down",
+            Self::Paused => "mark-paused",
+            Self::Done => "mark-done",
+            Self::Failed => "mark-failed",
+        }
+    }
+
+    /// Working, with no number to show for it: the mark turns.
+    pub(super) fn is_busy(self) -> bool {
+        matches!(self, Self::FindingMedia | Self::Finishing)
+    }
+
+    pub(super) fn tone(self) -> Tone {
+        match self {
+            Self::FindingMedia | Self::Downloading | Self::Finishing => Tone::Downloading,
+            Self::Paused => Tone::Paused,
+            Self::Queued => Tone::Queued,
+            Self::Done => Tone::Done,
+            Self::Failed => Tone::Failed,
+        }
+    }
+}
+
+/// How many downloads each filter holds, counted in one pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Counts {
+    pub(super) all: usize,
+    pub(super) active: usize,
+    pub(super) paused: usize,
+    pub(super) done: usize,
+    pub(super) attention: usize,
+}
+
+impl Counts {
+    pub(super) fn of(self, filter: Filter) -> usize {
+        match filter {
+            Filter::All => self.all,
+            Filter::Active => self.active,
+            Filter::Paused => self.paused,
+            Filter::Done => self.done,
+            Filter::NeedsAttention => self.attention,
+        }
+    }
+
+    fn add(&mut self, state: &JobState) {
+        self.all += 1;
+        match state {
+            JobState::Queued | JobState::Probing | JobState::Downloading | JobState::Finalizing => {
+                self.active += 1
+            }
+            JobState::Paused => self.paused += 1,
+            JobState::Completed => self.done += 1,
+            JobState::Failed { .. } => self.attention += 1,
+        }
+    }
+}
+
+/// Every download the core knows, oldest first, kept current from its events.
+#[derive(Debug, Default)]
+pub(super) struct Downloads {
+    rows: Vec<Row>,
+    /// Bytes per second over all downloads; 0 is no limit.
+    speed_limit: u64,
+}
+
+impl Downloads {
+    pub(super) fn rows(&self) -> &[Row] {
+        &self.rows
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    /// Replaces everything with a fresh list from the core.
+    pub(super) fn reset(&mut self, jobs: Vec<JobView>) {
+        self.rows = jobs.into_iter().map(Row::new).collect();
+    }
+
+    /// Applies one event. Returns whether anything on screen may have changed.
+    pub(super) fn apply(&mut self, event: CoreEvent) -> bool {
+        match event {
+            CoreEvent::Added(job) => match self.position(job.id) {
+                Some(i) => self.rows[i].job = job,
+                None => self.rows.push(Row::new(job)),
+            },
+            CoreEvent::Changed(job) => {
+                if let Some(i) = self.position(job.id) {
+                    let row = &mut self.rows[i];
+                    // Saved progress lags the live numbers; don't jump back.
+                    let downloaded = if job.state.is_active() {
+                        row.job.downloaded.max(job.downloaded)
+                    } else {
+                        job.downloaded
+                    };
+                    // Only a transfer has a speed. Finding media and
+                    // finishing are work too, and move no bytes.
+                    if job.state != JobState::Downloading {
+                        row.speed = 0;
+                        row.eta = None;
+                        row.connections = 0;
+                    }
+                    // Completing starts with the change to done and lasts
+                    // while the row stays done, until the view ends it.
+                    row.completing = job.state == JobState::Completed
+                        && (row.completing || row.job.state != JobState::Completed);
+                    row.job = JobView { downloaded, ..job };
+                }
+            }
+            CoreEvent::Removed(id) => self.rows.retain(|r| r.job.id != id),
+            CoreEvent::Progress(batch) => {
+                for p in batch {
+                    self.progress(&p);
+                }
+            }
+            CoreEvent::Settings(settings) => return self.set_settings(settings),
+        }
+        true
+    }
+
+    /// The download an event reports as failed, if it had not failed
+    /// before: its name and the technical text of the failure. Asked before
+    /// the event is applied.
+    pub(super) fn newly_failed<'a>(&self, event: &'a CoreEvent) -> Option<(&'a str, &'a str)> {
+        let (CoreEvent::Added(job) | CoreEvent::Changed(job)) = event else {
+            return None;
+        };
+        let known = self
+            .position(job.id)
+            .is_some_and(|i| self.rows[i].failure_detail().is_some());
+        match &job.state {
+            JobState::Failed { reason } if !known => Some((&job.name, reason)),
+            _ => None,
+        }
+    }
+
+    /// The download an event reports as done, if it was not done before:
+    /// the one whose completion step starts with this event. Asked before
+    /// the event is applied. A download that was already done when the
+    /// window first heard of it does not count.
+    pub(super) fn newly_done(&self, event: &CoreEvent) -> Option<JobId> {
+        let CoreEvent::Changed(job) = event else {
+            return None;
+        };
+        let was = &self.rows[self.position(job.id)?].job.state;
+        (job.state == JobState::Completed && *was != JobState::Completed).then_some(job.id)
+    }
+
+    /// Ends the completion step of a download: its row is a record from now
+    /// on. Returns whether anything on screen changed.
+    pub(super) fn end_completion(&mut self, id: JobId) -> bool {
+        match self.position(id) {
+            Some(i) => std::mem::take(&mut self.rows[i].completing),
+            None => false,
+        }
+    }
+
+    /// Takes the core's settings. Returns whether anything shown changed.
+    pub(super) fn set_settings(&mut self, settings: Settings) -> bool {
+        let changed = self.speed_limit != settings.speed_limit;
+        self.speed_limit = settings.speed_limit;
+        changed
+    }
+
+    /// The speed limit over all downloads, if one is set.
+    pub(super) fn speed_limit(&self) -> Option<u64> {
+        (self.speed_limit > 0).then_some(self.speed_limit)
+    }
+
+    fn progress(&mut self, p: &JobProgress) {
+        let Some(i) = self.position(p.id) else {
+            return;
+        };
+        let row = &mut self.rows[i];
+        row.job.downloaded = p.downloaded;
+        if p.total.is_some() {
+            row.job.total = p.total;
+        }
+        row.speed = p.speed;
+        row.eta = p.eta_secs;
+        row.connections = p.connections;
+    }
+
+    pub(super) fn position(&self, id: JobId) -> Option<usize> {
+        self.rows.iter().position(|r| r.job.id == id)
+    }
+
+    /// Bytes per second over the downloads that are transferring. A speed
+    /// reported late for a download that has since stopped is not counted,
+    /// so the meter never draws a speed beside "Idle".
+    pub(super) fn total_speed(&self) -> u64 {
+        self.rows
+            .iter()
+            .filter(|r| r.job.state == JobState::Downloading)
+            .map(|r| r.speed)
+            .sum()
+    }
+
+    /// Bytes still to come for the downloads that are under way or waiting
+    /// for a slot. A download of unknown size adds nothing.
+    pub(super) fn bytes_left(&self) -> u64 {
+        self.rows
+            .iter()
+            .filter(|r| Filter::Active.matches(&r.job.state))
+            .filter_map(|r| Some(r.job.total?.saturating_sub(r.job.downloaded)))
+            .sum()
+    }
+
+    /// Whether anything is transferring: the meter shows a speed, not "Idle".
+    pub(super) fn is_transferring(&self) -> bool {
+        self.rows
+            .iter()
+            .any(|r| r.job.state == JobState::Downloading)
+    }
+
+    /// Whether "pause all" would do anything.
+    pub(super) fn any_can_pause(&self) -> bool {
+        self.rows.iter().any(|r| r.job.state.can_pause())
+    }
+
+    /// Whether "resume all" would do anything. A failed download is not
+    /// resumed with the rest: it is retried on its own.
+    pub(super) fn any_can_resume(&self) -> bool {
+        self.rows.iter().any(|r| r.job.state == JobState::Paused)
+    }
+
+    pub(super) fn counts(&self) -> Counts {
+        let mut counts = Counts::default();
+        for row in &self.rows {
+            counts.add(&row.job.state);
+        }
+        counts
+    }
+
+    /// Indices of the rows a filter holds, newest first.
+    pub(super) fn visible(&self, filter: Filter) -> Vec<usize> {
+        (0..self.rows.len())
+            .rev()
+            .filter(|&i| filter.matches(&self.rows[i].job.state))
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use allmedia_core::JobDetails;
+
+    use super::*;
+
+    fn job(state: JobState) -> JobView {
+        JobView {
+            id: JobId::new(),
+            url: "https://example.com/file.zip".to_owned(),
+            name: "file.zip".to_owned(),
+            dest: None,
+            state,
+            total: Some(1000),
+            downloaded: 250,
+            created_at: 0,
+            details: JobDetails::default(),
+        }
+    }
+
+    fn failed() -> JobState {
+        JobState::Failed {
+            reason: "the server said no".to_owned(),
+        }
+    }
+
+    fn every_state() -> [JobState; 7] {
+        [
+            JobState::Queued,
+            JobState::Probing,
+            JobState::Downloading,
+            JobState::Paused,
+            JobState::Finalizing,
+            JobState::Completed,
+            failed(),
+        ]
+    }
+
+    #[test]
+    fn a_new_row_has_no_live_numbers() {
+        let row = Row::new(job(JobState::Queued));
+        assert_eq!((row.speed, row.eta, row.connections), (0, None, 0));
+    }
+
+    #[test]
+    fn the_fraction_comes_from_the_sizes() {
+        let mut row = Row::new(job(JobState::Downloading));
+        assert_eq!(row.fraction(), Some(0.25));
+        row.job.total = None;
+        assert_eq!(row.fraction(), None);
+        // An empty file is complete.
+        row.job.total = Some(0);
+        assert_eq!(row.fraction(), Some(1.0));
+    }
+
+    #[test]
+    fn all_holds_every_state() {
+        for state in every_state() {
+            assert!(Filter::All.matches(&state), "{state:?}");
+        }
+    }
+
+    #[test]
+    fn every_state_is_in_exactly_one_filter_below_all() {
+        for state in every_state() {
+            let holders = Filter::EVERY
+                .iter()
+                .filter(|f| **f != Filter::All && f.matches(&state))
+                .count();
+            assert_eq!(holders, 1, "{state:?}");
+        }
+    }
+
+    #[test]
+    fn waiting_and_working_states_are_active() {
+        for state in [
+            JobState::Queued,
+            JobState::Probing,
+            JobState::Downloading,
+            JobState::Finalizing,
+        ] {
+            assert!(Filter::Active.matches(&state), "{state:?}");
+        }
+        assert!(Filter::Paused.matches(&JobState::Paused));
+        assert!(Filter::Done.matches(&JobState::Completed));
+        assert!(Filter::NeedsAttention.matches(&failed()));
+    }
+
+    #[test]
+    fn filters_are_named_as_the_sidebar_names_them() {
+        let labels = Filter::EVERY.map(Filter::label);
+        assert_eq!(
+            labels,
+            ["All", "Active", "Paused", "Done", "Needs attention"]
+        );
+    }
+
+    fn progress(id: JobId, downloaded: u64) -> CoreEvent {
+        CoreEvent::Progress(vec![JobProgress {
+            id,
+            downloaded,
+            total: Some(1000),
+            speed: 300,
+            connections: 4,
+            eta_secs: Some(2),
+        }])
+    }
+
+    #[test]
+    fn added_twice_updates_and_does_not_duplicate() {
+        let mut list = Downloads::default();
+        let first = job(JobState::Queued);
+        assert!(list.apply(CoreEvent::Added(first.clone())));
+        assert!(list.apply(CoreEvent::Added(JobView {
+            state: JobState::Probing,
+            ..first.clone()
+        })));
+        assert_eq!(list.rows().len(), 1);
+        assert_eq!(list.rows()[0].job.state, JobState::Probing);
+    }
+
+    #[test]
+    fn progress_sets_the_live_numbers() {
+        let mut list = Downloads::default();
+        let j = job(JobState::Downloading);
+        list.reset(vec![j.clone()]);
+        assert!(list.apply(progress(j.id, 600)));
+        let row = &list.rows()[0];
+        assert_eq!(row.job.downloaded, 600);
+        assert_eq!((row.speed, row.eta, row.connections), (300, Some(2), 4));
+        assert_eq!(list.total_speed(), 300);
+    }
+
+    #[test]
+    fn progress_for_an_unknown_download_is_ignored() {
+        let mut list = Downloads::default();
+        list.reset(vec![job(JobState::Downloading)]);
+        list.apply(progress(JobId::new(), 600));
+        assert_eq!(list.rows()[0].job.downloaded, 250);
+    }
+
+    #[test]
+    fn a_change_while_active_does_not_lower_the_progress() {
+        let mut list = Downloads::default();
+        let j = job(JobState::Downloading);
+        list.reset(vec![j.clone()]);
+        list.apply(progress(j.id, 600));
+        // The saved figure (250) lags the live one (600).
+        list.apply(CoreEvent::Changed(j.clone()));
+        assert_eq!(list.rows()[0].job.downloaded, 600);
+        assert_eq!(list.rows()[0].speed, 300);
+    }
+
+    #[test]
+    fn a_change_to_a_resting_state_clears_the_live_numbers() {
+        let mut list = Downloads::default();
+        let j = job(JobState::Downloading);
+        list.reset(vec![j.clone()]);
+        list.apply(progress(j.id, 600));
+        list.apply(CoreEvent::Changed(JobView {
+            state: JobState::Paused,
+            downloaded: 580,
+            ..j
+        }));
+        let row = &list.rows()[0];
+        // At rest the saved figure is the truth.
+        assert_eq!(row.job.downloaded, 580);
+        assert_eq!((row.speed, row.eta, row.connections), (0, None, 0));
+    }
+
+    #[test]
+    fn a_change_to_finishing_clears_the_live_numbers() {
+        let mut list = Downloads::default();
+        let j = job(JobState::Downloading);
+        list.reset(vec![j.clone()]);
+        list.apply(progress(j.id, 1000));
+        assert_eq!(list.total_speed(), 300);
+        for state in [JobState::Finalizing, JobState::Probing] {
+            list.apply(progress(j.id, 1000));
+            list.apply(CoreEvent::Changed(JobView {
+                state: state.clone(),
+                downloaded: 990,
+                ..j.clone()
+            }));
+            let row = &list.rows()[0];
+            assert_eq!(
+                (row.speed, row.eta, row.connections),
+                (0, None, 0),
+                "{state:?}"
+            );
+            // Still at work, so the live figure is not taken back.
+            assert_eq!(row.job.downloaded, 1000, "{state:?}");
+            // Nothing transfers: the meter says "Idle" and draws no speed.
+            assert!(!list.is_transferring());
+            assert_eq!(list.total_speed(), 0);
+        }
+    }
+
+    #[test]
+    fn a_change_that_keeps_downloading_keeps_the_live_numbers() {
+        let mut list = Downloads::default();
+        let j = job(JobState::Downloading);
+        list.reset(vec![j.clone()]);
+        list.apply(progress(j.id, 600));
+        list.apply(CoreEvent::Changed(JobView {
+            name: "renamed.zip".to_owned(),
+            ..j
+        }));
+        let row = &list.rows()[0];
+        assert_eq!((row.speed, row.eta, row.connections), (300, Some(2), 4));
+    }
+
+    #[test]
+    fn a_late_speed_for_a_stopped_download_is_not_counted() {
+        let mut list = Downloads::default();
+        let j = job(JobState::Paused);
+        list.reset(vec![j.clone()]);
+        // The last progress report of a transfer can arrive after its pause.
+        list.apply(progress(j.id, 600));
+        assert_eq!(list.total_speed(), 0);
+    }
+
+    #[test]
+    fn removed_takes_the_row_away() {
+        let mut list = Downloads::default();
+        let (a, b) = (job(JobState::Paused), job(JobState::Completed));
+        list.reset(vec![a.clone(), b.clone()]);
+        assert!(list.apply(CoreEvent::Removed(a.id)));
+        assert_eq!(list.position(a.id), None);
+        assert_eq!(list.position(b.id), Some(0));
+    }
+
+    #[test]
+    fn visible_rows_are_newest_first_and_filtered() {
+        let mut list = Downloads::default();
+        list.reset(vec![
+            job(JobState::Completed),
+            job(JobState::Downloading),
+            job(JobState::Completed),
+        ]);
+        assert_eq!(list.visible(Filter::All), [2, 1, 0]);
+        assert_eq!(list.visible(Filter::Done), [2, 0]);
+        assert_eq!(list.visible(Filter::Active), [1]);
+        assert!(list.visible(Filter::Paused).is_empty());
+    }
+
+    #[test]
+    fn states_use_the_fixed_words() {
+        let words: Vec<&str> = every_state()
+            .iter()
+            .map(|state| State::of(state).word())
+            .collect();
+        assert_eq!(
+            words,
+            [
+                "Queued",
+                "Finding media",
+                "Downloading",
+                "Paused",
+                "Finishing",
+                "Done",
+                "Failed"
+            ]
+        );
+    }
+
+    #[test]
+    fn every_state_has_a_mark_and_only_working_states_turn() {
+        let marks: Vec<&str> = every_state()
+            .iter()
+            .map(|state| State::of(state).mark())
+            .collect();
+        assert_eq!(
+            marks,
+            [
+                "mark-queued",
+                "mark-spinner",
+                "mark-down",
+                "mark-paused",
+                "mark-spinner",
+                "mark-done",
+                "mark-failed"
+            ]
+        );
+        for state in every_state() {
+            let state = State::of(&state);
+            assert_eq!(state.is_busy(), state.mark() == "mark-spinner");
+        }
+    }
+
+    #[test]
+    fn colour_means_moving_done_or_failed() {
+        use State::*;
+        for moving in [FindingMedia, Downloading, Finishing] {
+            assert_eq!(moving.tone(), Tone::Downloading);
+        }
+        // A pause is the user's own choice and a queue needs nothing.
+        assert_eq!(Paused.tone(), Tone::Paused);
+        assert_eq!(Queued.tone(), Tone::Queued);
+        assert_eq!(Done.tone(), Tone::Done);
+        assert_eq!(Failed.tone(), Tone::Failed);
+    }
+
+    #[test]
+    fn counts_agree_with_the_filters() {
+        let mut list = Downloads::default();
+        assert_eq!(list.counts(), Counts::default());
+        let mut jobs: Vec<JobView> = every_state().into_iter().map(job).collect();
+        jobs.push(job(JobState::Completed));
+        jobs.push(job(failed()));
+        jobs.push(job(failed()));
+        list.reset(jobs);
+        let counts = list.counts();
+        assert_eq!(
+            counts,
+            Counts {
+                all: 10,
+                active: 4,
+                paused: 1,
+                done: 2,
+                attention: 3,
+            }
+        );
+        for filter in Filter::EVERY {
+            assert_eq!(counts.of(filter), list.visible(filter).len(), "{filter:?}");
+        }
+    }
+
+    fn row(state: JobState, downloaded: u64, total: Option<u64>) -> Row {
+        Row::new(JobView {
+            downloaded,
+            total,
+            ..job(state)
+        })
+    }
+
+    const MB: u64 = 1024 * 1024;
+
+    #[test]
+    fn a_transfer_draws_one_range_with_one_head() {
+        let bar = row(JobState::Downloading, 250, Some(1000)).bar();
+        assert_eq!(
+            bar,
+            Bar::Range {
+                fraction: 0.25,
+                moving: true,
+                head: true
+            }
+        );
+    }
+
+    #[test]
+    fn work_without_a_number_is_indeterminate() {
+        assert_eq!(row(JobState::Probing, 0, None).bar(), Bar::Indeterminate);
+        assert_eq!(
+            row(JobState::Downloading, 4096, None).bar(),
+            Bar::Indeterminate
+        );
+    }
+
+    #[test]
+    fn a_resting_bar_has_no_head() {
+        for state in [JobState::Paused, JobState::Queued] {
+            assert_eq!(
+                row(state.clone(), 340, Some(1000)).bar(),
+                Bar::Range {
+                    fraction: 0.34,
+                    moving: false,
+                    head: false
+                },
+                "{state:?}"
+            );
+            // Nothing on disk yet: the track alone.
+            assert_eq!(row(state.clone(), 0, Some(1000)).bar(), Bar::Empty);
+            assert_eq!(row(state, 0, None).bar(), Bar::Empty);
+        }
+    }
+
+    #[test]
+    fn finishing_is_full_and_records_have_no_bar() {
+        assert_eq!(
+            row(JobState::Finalizing, 990, Some(1000)).bar(),
+            Bar::Range {
+                fraction: 1.0,
+                moving: true,
+                head: false
+            }
+        );
+        assert_eq!(row(JobState::Completed, 1000, Some(1000)).bar(), Bar::None);
+        assert_eq!(row(failed(), 10, Some(1000)).bar(), Bar::None);
+    }
+
+    fn changed(job: &JobView, state: JobState) -> CoreEvent {
+        CoreEvent::Changed(JobView {
+            state,
+            downloaded: 1000,
+            ..job.clone()
+        })
+    }
+
+    #[test]
+    fn a_download_that_completes_shows_the_completion_step_once() {
+        let mut list = Downloads::default();
+        let j = job(JobState::Downloading);
+        list.reset(vec![j.clone()]);
+        let done = changed(&j, JobState::Completed);
+        assert_eq!(list.newly_done(&done), Some(j.id));
+        list.apply(done.clone());
+        assert_eq!(list.rows()[0].bar(), Bar::Completed);
+        // The same news again neither restarts the step nor ends it.
+        assert_eq!(list.newly_done(&done), None);
+        list.apply(done.clone());
+        assert_eq!(list.rows()[0].bar(), Bar::Completed);
+        // The view ends it after the hold and the fade: a record has no bar.
+        assert!(list.end_completion(j.id));
+        assert_eq!(list.rows()[0].bar(), Bar::None);
+        assert!(!list.end_completion(j.id));
+        list.apply(done);
+        assert_eq!(list.rows()[0].bar(), Bar::None);
+    }
+
+    #[test]
+    fn finishing_then_done_completes_too() {
+        let mut list = Downloads::default();
+        let j = job(JobState::Downloading);
+        list.reset(vec![j.clone()]);
+        let finishing = changed(&j, JobState::Finalizing);
+        assert_eq!(list.newly_done(&finishing), None);
+        list.apply(finishing);
+        assert!(!list.rows()[0].completing);
+        let done = changed(&j, JobState::Completed);
+        assert_eq!(list.newly_done(&done), Some(j.id));
+        list.apply(done);
+        assert_eq!(list.rows()[0].bar(), Bar::Completed);
+    }
+
+    #[test]
+    fn a_download_found_done_is_a_record_from_the_start() {
+        let mut list = Downloads::default();
+        let j = job(JobState::Completed);
+        list.reset(vec![j.clone()]);
+        assert_eq!(list.rows()[0].bar(), Bar::None);
+        assert_eq!(list.newly_done(&changed(&j, JobState::Completed)), None);
+        // Nor does one the window first hears of when it is already done.
+        let other = job(JobState::Completed);
+        assert_eq!(list.newly_done(&CoreEvent::Added(other.clone())), None);
+        list.apply(CoreEvent::Added(other));
+        assert_eq!(list.rows()[1].bar(), Bar::None);
+        // A download the list does not hold completes nothing.
+        let unknown = job(JobState::Downloading);
+        assert_eq!(
+            list.newly_done(&changed(&unknown, JobState::Completed)),
+            None
+        );
+        assert!(!list.end_completion(unknown.id));
+    }
+
+    #[test]
+    fn a_download_started_again_stops_completing() {
+        let mut list = Downloads::default();
+        let j = job(JobState::Downloading);
+        list.reset(vec![j.clone()]);
+        list.apply(changed(&j, JobState::Completed));
+        list.apply(changed(&j, JobState::Queued));
+        assert!(!list.rows()[0].completing);
+        assert_ne!(list.rows()[0].bar(), Bar::Completed);
+    }
+
+    #[test]
+    fn connections_are_a_fact_only_above_one() {
+        let mut r = row(JobState::Downloading, 250, Some(1000));
+        assert!(r.facts().is_empty());
+        r.connections = 1;
+        assert!(r.facts().is_empty());
+        r.connections = 8;
+        assert_eq!(r.facts(), ["8 connections"]);
+        // Only while transferring.
+        r.job.state = JobState::Paused;
+        assert!(r.facts().is_empty());
+    }
+
+    #[test]
+    fn a_failed_row_says_the_message_and_keeps_the_detail_apart() {
+        let r = row(failed(), 10, Some(1000));
+        assert_eq!(r.facts(), [FAILED_MESSAGE]);
+        assert_eq!(r.failure_detail(), Some("the server said no"));
+        assert!(!r.facts()[0].contains("the server said no"));
+        assert_eq!(row(JobState::Paused, 0, None).failure_detail(), None);
+        // The message fits a failed row and uses the curved apostrophe.
+        assert!(FAILED_MESSAGE.chars().count() <= 100);
+        assert!(FAILED_MESSAGE.contains('’') && !FAILED_MESSAGE.contains('\''));
+    }
+
+    #[test]
+    fn every_byte_in_is_99_percent_until_the_download_finishes() {
+        let text = |state| row(state, 86 * MB, Some(86 * MB)).progress_text();
+        let some = |s: &str| Some(s.to_owned());
+        // All bytes have arrived and the file is not closed or moved yet.
+        assert_eq!(
+            text(JobState::Downloading),
+            (some("99%"), some("86.0 MB of 86.0 MB"))
+        );
+        assert_eq!(
+            text(JobState::Paused),
+            (some("99%"), some("86.0 MB of 86.0 MB"))
+        );
+        assert_eq!(
+            text(JobState::Queued),
+            (some("99%"), some("86.0 MB of 86.0 MB"))
+        );
+        // The core says it is finishing: now it is 100%.
+        assert_eq!(text(JobState::Finalizing), (some("100%"), some("86.0 MB")));
+        // An empty file is the same.
+        assert_eq!(
+            row(JobState::Downloading, 0, Some(0)).progress_text().0,
+            some("99%")
+        );
+    }
+
+    #[test]
+    fn the_link_field_says_what_a_link_is_in_plain_words() {
+        assert!(NOT_A_LINK.starts_with("This isn’t a link."));
+        // No blame and no straight apostrophe.
+        assert!(!NOT_A_LINK.to_lowercase().contains("invalid"));
+        assert!(!NOT_A_LINK.contains('\''));
+        // One line of small text under the field at the least window width.
+        assert!(NOT_A_LINK.chars().count() <= 100);
+    }
+
+    #[test]
+    fn progress_text_follows_the_state() {
+        let text = |state, done, total| row(state, done, total).progress_text();
+        let some = |s: &str| Some(s.to_owned());
+        assert_eq!(
+            text(JobState::Downloading, 584 * MB, Some(1454 * MB)),
+            (some("40%"), some("584 MB of 1.42 GB"))
+        );
+        assert_eq!(
+            text(JobState::Paused, 412 * MB, Some(1239 * MB)),
+            (some("33%"), some("412 MB of 1.21 GB"))
+        );
+        assert_eq!(
+            text(JobState::Queued, 0, Some(10 * MB)),
+            (some("0%"), some("0 B of 10.0 MB"))
+        );
+        // Size unknown: the bytes so far, and nothing before any arrive.
+        assert_eq!(
+            text(JobState::Downloading, 3 * MB, None),
+            (None, some("3.00 MB"))
+        );
+        assert_eq!(text(JobState::Queued, 0, None), (None, None));
+        assert_eq!(
+            text(JobState::Finalizing, 86 * MB, Some(86 * MB)),
+            (some("100%"), some("86.0 MB"))
+        );
+        // A record shows its size and nothing else.
+        assert_eq!(
+            text(JobState::Completed, 212 * MB, Some(212 * MB)),
+            (None, some("212 MB"))
+        );
+        assert_eq!(text(JobState::Probing, 0, None), (None, None));
+        assert_eq!(text(failed(), 5 * MB, Some(9 * MB)), (None, None));
+    }
+
+    #[test]
+    fn only_a_transfer_has_a_rate() {
+        let mut r = row(JobState::Downloading, 250, Some(1000));
+        // The speed is always written, so the column does not blink.
+        assert_eq!(r.rate_text(), (Some("0 B/s".to_owned()), None));
+        r.speed = 3 * MB;
+        r.eta = Some(292);
+        assert_eq!(
+            r.rate_text(),
+            (Some("3.00 MB/s".to_owned()), Some("4m 52s left".to_owned()))
+        );
+        for state in every_state() {
+            if state != JobState::Downloading {
+                r.job.state = state;
+                assert_eq!(r.rate_text(), (None, None));
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_action_fits_the_state() {
+        let action = |state| row(state, 0, None).action();
+        assert_eq!(action(JobState::Queued), Some(Action::Pause));
+        assert_eq!(action(JobState::Probing), Some(Action::Cancel));
+        assert_eq!(action(JobState::Downloading), Some(Action::Pause));
+        assert_eq!(action(JobState::Paused), Some(Action::Resume));
+        assert_eq!(action(JobState::Finalizing), None);
+        assert_eq!(action(JobState::Completed), Some(Action::Reveal));
+        assert_eq!(action(failed()), Some(Action::Retry));
+    }
+
+    #[test]
+    fn bytes_left_counts_what_is_under_way() {
+        let mut list = Downloads::default();
+        assert_eq!(list.bytes_left(), 0);
+        list.reset(vec![
+            // 750 to come.
+            job(JobState::Downloading),
+            // Waiting for a slot: 750 more.
+            job(JobState::Queued),
+            // Not coming until someone acts.
+            job(JobState::Paused),
+            job(failed()),
+            job(JobState::Completed),
+            // Size unknown.
+            JobView {
+                total: None,
+                ..job(JobState::Downloading)
+            },
+            // More arrived than was announced: nothing is left, not less.
+            JobView {
+                downloaded: 2000,
+                ..job(JobState::Downloading)
+            },
+        ]);
+        assert_eq!(list.bytes_left(), 1500);
+    }
+
+    #[test]
+    fn pause_all_and_resume_all_know_when_they_would_do_nothing() {
+        let mut list = Downloads::default();
+        assert!(!list.any_can_pause() && !list.any_can_resume());
+        list.reset(vec![job(JobState::Completed), job(failed())]);
+        assert!(!list.any_can_pause() && !list.any_can_resume());
+        list.reset(vec![job(JobState::Queued)]);
+        assert!(list.any_can_pause() && !list.any_can_resume());
+        list.reset(vec![job(JobState::Paused)]);
+        assert!(!list.any_can_pause() && list.any_can_resume());
+    }
+
+    #[test]
+    fn a_failure_is_reported_once_with_its_technical_text() {
+        let mut list = Downloads::default();
+        let mut download = job(JobState::Downloading);
+        list.reset(vec![download.clone()]);
+        assert_eq!(
+            list.newly_failed(&CoreEvent::Changed(download.clone())),
+            None
+        );
+
+        download.state = failed();
+        let event = CoreEvent::Changed(download.clone());
+        assert_eq!(
+            list.newly_failed(&event),
+            Some(("file.zip", "the server said no"))
+        );
+        list.apply(event.clone());
+        // The same failure again is not news.
+        assert_eq!(list.newly_failed(&event), None);
+        // A download that arrives failed is.
+        let other = CoreEvent::Added(job(failed()));
+        assert!(list.newly_failed(&other).is_some());
+        assert_eq!(list.newly_failed(&CoreEvent::Removed(download.id)), None);
+    }
+
+    #[test]
+    fn every_filter_but_all_has_one_line_for_when_it_is_empty() {
+        assert_eq!(Filter::All.empty_text(), None);
+        for filter in &Filter::EVERY[1..] {
+            let text = filter.empty_text().expect("a line");
+            assert!(text.ends_with('.') && !text.contains('!'), "{text}");
+        }
+    }
+
+    #[test]
+    fn columns_leave_whole_at_the_two_widths() {
+        use crate::theme::{
+            COL_ACTIONS_W, COL_RATE_W, NAME_MIN_W, SIDEBAR_W, SLOT, SP_12, SP_16, WINDOW_DEFAULT,
+            WINDOW_MIN,
+        };
+        assert_eq!(
+            Columns::for_width(WINDOW_DEFAULT.0 - SIDEBAR_W),
+            Columns::Full
+        );
+        assert_eq!(Columns::for_width(728.), Columns::Full);
+        assert_eq!(Columns::for_width(727.), Columns::NoActions);
+        assert_eq!(Columns::for_width(648.), Columns::NoActions);
+        assert_eq!(Columns::for_width(647.), Columns::Narrow);
+        assert_eq!(
+            Columns::for_width(WINDOW_MIN.0 - SIDEBAR_W),
+            Columns::Narrow
+        );
+        assert!(Columns::Full.has_actions());
+        assert!(!Columns::NoActions.has_actions() && !Columns::Narrow.has_actions());
+        assert!(Columns::NoActions.shows_bytes() && !Columns::Narrow.shows_bytes());
+
+        // At each width where a layout begins, and at the smallest window,
+        // the name still has its least width.
+        let fixed = |columns: Columns| {
+            let actions = if columns.has_actions() {
+                SP_16 + COL_ACTIONS_W
+            } else {
+                0.
+            };
+            SP_16
+                + SLOT.0
+                + SP_12
+                + SP_16
+                + columns.progress_width()
+                + SP_16
+                + COL_RATE_W
+                + actions
+                + SP_16
+        };
+        for width in [728., 648., WINDOW_MIN.0 - SIDEBAR_W] {
+            let name = width - fixed(Columns::for_width(width));
+            assert!(name >= NAME_MIN_W, "{width}: the name has {name}");
+        }
+    }
+
+    #[test]
+    fn the_status_line_leaves_out_what_is_zero() {
+        assert_eq!(status_text(0, 0), "");
+        assert_eq!(status_text(1, 0), "1 item");
+        assert_eq!(status_text(8, 0), "8 items");
+        assert_eq!(
+            status_text(8, 3 * 1024 * MB + 51 * MB),
+            "8 items · 3.05 GB left"
+        );
+        assert_eq!(status_text(0, 5 * MB), "5.00 MB left");
+        assert_eq!(status_text(1204, 0), "1,204 items");
+    }
+
+    #[test]
+    fn links_are_told_from_words() {
+        assert!(looks_like_link("https://example.org/a.zip"));
+        assert!(looks_like_link("  ftp://example.org/a.zip"));
+        assert!(looks_like_link("magnet:?xt=urn:btih:abc"));
+        assert!(!looks_like_link(""));
+        assert!(!looks_like_link("example"));
+        assert!(!looks_like_link("a video about magnets"));
+    }
+
+    #[test]
+    fn only_a_download_under_way_is_a_transfer() {
+        let mut list = Downloads::default();
+        assert!(!list.is_transferring());
+        for state in every_state() {
+            let transfers = state == JobState::Downloading;
+            list.reset(vec![job(state)]);
+            assert_eq!(list.is_transferring(), transfers);
+        }
+    }
+
+    #[test]
+    fn the_speed_limit_follows_the_settings() {
+        let mut list = Downloads::default();
+        assert_eq!(list.speed_limit(), None);
+        let limited = Settings {
+            speed_limit: 2 * MB,
+            max_active: 3,
+        };
+        assert!(list.apply(CoreEvent::Settings(limited)));
+        assert_eq!(list.speed_limit(), Some(2 * MB));
+        // The same settings again change nothing on screen.
+        assert!(!list.apply(CoreEvent::Settings(limited)));
+        assert!(list.set_settings(Settings {
+            speed_limit: 0,
+            max_active: 3,
+        }));
+        assert_eq!(list.speed_limit(), None);
+    }
+}

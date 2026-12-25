@@ -47,7 +47,7 @@ use tokio::{
 use tracing::{debug, info, warn};
 
 use crate::{
-    Command, CoreConfig, CoreError, CoreEvent, JobView, Settings, media::Media,
+    Command, CoreConfig, CoreError, CoreEvent, JobDetails, JobView, Settings, media::Media,
     naming::name_from_url, task::Internal,
 };
 
@@ -372,6 +372,7 @@ fn view(rec: &JobRecord) -> JobView {
         total: rec.total,
         downloaded: rec.downloaded,
         created_at: rec.created_at,
+        details: JobDetails::default(),
     }
 }
 

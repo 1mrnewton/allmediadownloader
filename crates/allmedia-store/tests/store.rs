@@ -136,3 +136,56 @@ async fn concurrent_callers_are_serialized() {
     }
     assert_eq!(store.list_jobs().await.unwrap().len(), 50);
 }
+
+#[tokio::test]
+async fn meta_is_kept_as_it_was_given() {
+    let store = Store::in_memory().unwrap();
+    let mut job = JobRecord::new("https://a.test/watch", "/dl");
+    job.meta = Some("{\"title\":\"A\"}".into());
+    let id = job.id;
+    store.insert_job(job).await.unwrap();
+    let got = store.get_job(id).await.unwrap().unwrap();
+    assert_eq!(got.meta.as_deref(), Some("{\"title\":\"A\"}"));
+
+    store
+        .set_meta(id, Some("{\"title\":\"B\"}".into()))
+        .await
+        .unwrap();
+    let got = store.list_jobs().await.unwrap().remove(0);
+    assert_eq!(got.meta.as_deref(), Some("{\"title\":\"B\"}"));
+
+    store.set_meta(id, None).await.unwrap();
+    assert_eq!(store.get_job(id).await.unwrap().unwrap().meta, None);
+}
+
+/// A database written before the `meta` column existed opens, keeps its
+/// jobs, and gives them no meta.
+#[tokio::test]
+async fn a_database_from_before_meta_is_brought_up_to_date() {
+    let path = temp_db("before-meta");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE jobs (
+                id TEXT PRIMARY KEY, kind TEXT NOT NULL, url TEXT NOT NULL,
+                headers TEXT NOT NULL DEFAULT '[]', dir TEXT NOT NULL, filename TEXT, dest TEXT,
+                state TEXT NOT NULL, total INTEGER, downloaded INTEGER NOT NULL DEFAULT 0,
+                resume TEXT, connections INTEGER NOT NULL, created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL, completed_at INTEGER);
+             CREATE INDEX jobs_created ON jobs (created_at);
+             CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO jobs (id, kind, url, dir, state, connections, created_at, updated_at)
+             VALUES ('0193e1a0-0000-7000-8000-000000000001', '\"http\"', 'https://a.test/f',
+                     '/dl', '{\"state\":\"paused\"}', 8, 1, 1);
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+    }
+    let store = Store::open(&path).unwrap();
+    let jobs = store.list_jobs().await.unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].state, JobState::Paused);
+    assert_eq!(jobs[0].meta, None);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}

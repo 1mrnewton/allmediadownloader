@@ -1,0 +1,14 @@
+{
+  "resource_response": {
+    "status": "failure",
+    "code": 50,
+    "http_status": 404,
+    "error": {
+      "status": "failure",
+      "http_status": 404,
+      "code": 50,
+      "message": "Pin not found."
+    },
+    "data": null
+  }
+}

@@ -12,9 +12,12 @@ From the creator of the All Media Downloader iOS Shortcut (1MrNewton on RoutineH
 
 > Status: early development. M2 is done: a desktop window with a download queue
 > that survives restarts, on top of the multi-connection accelerator. M3 is in
-> progress: TikTok links and pages with standard video markup download in the
-> app; more sites, the quality picker and playlists are being built. See
-> [ROADMAP.md](ROADMAP.md).
+> progress: links from TikTok, X, Reddit, Pinterest, Instagram and Bluesky are
+> read, and shared files on Google Drive, Dropbox, OneDrive, MediaFire and
+> GitHub or GitLab releases download in the app; the quality picker and
+> playlists are being built. Media that a site serves only as a stream, or as
+> separate video and sound, waits for M4. The window has its new look in a
+> dark and a light theme. See [ROADMAP.md](ROADMAP.md).
 
 ## Layout
 
@@ -24,7 +27,10 @@ From the creator of the All Media Downloader iOS Shortcut (1MrNewton on RoutineH
 | `crates/allmedia-net` | Shared HTTP client, per-host connection limits, retries |
 | `crates/allmedia-engine` | The download accelerator: segments, resume, link refresh, speed limits |
 | `crates/allmedia-extract` | Extractor framework: registry, format selector, generic page extractor |
-| `crates/allmedia-extractors` | Site extractors (TikTok so far); notes in `docs/extractors/` |
+| `crates/allmedia-extractors` | Site extractors, one file per site |
+| `crates/allmedia-hls` | HLS playlist parser (master and media playlists), no I/O |
+| `crates/allmedia-media` | Media operations as data, the backend trait and the router |
+| `crates/allmedia-torrent` | BitTorrent data formats: bencode, `.torrent` files, magnet links |
 | `crates/allmedia-store` | SQLite storage for jobs and settings |
 | `crates/allmedia-core` | The download queue: one actor, events, persistence, crash recovery |
 | `crates/allmedia-testkit` | Local test server used by the tests |

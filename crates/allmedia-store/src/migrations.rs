@@ -33,6 +33,10 @@ const MIGRATIONS: &[&str] = &[
         value TEXT NOT NULL
     );
     ",
+    // 2: what the core keeps about a job, opaque to the store
+    "
+    ALTER TABLE jobs ADD COLUMN meta TEXT;           -- JSON, opaque to the store
+    ",
 ];
 
 pub(crate) fn run(conn: &mut Connection) -> Result<(), StoreError> {

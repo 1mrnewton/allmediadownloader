@@ -14,8 +14,10 @@ mod mediafire;
 mod onedrive;
 mod pinterest;
 mod reddit;
+mod streaming;
 mod tiktok;
 mod x;
+mod youtube;
 
 use allmedia_extract::{Generic, Registry};
 
@@ -29,12 +31,17 @@ pub use mediafire::MediaFire;
 pub use onedrive::OneDrive;
 pub use pinterest::Pinterest;
 pub use reddit::Reddit;
+pub use streaming::Streaming;
 pub use tiktok::TikTok;
 pub use x::X;
+pub use youtube::YouTube;
 
 /// Every site extractor in this crate, with [`Generic`] as the fallback.
 pub fn registry() -> Registry {
     let mut r = Registry::new();
+    // First, so that no other extractor is ever asked about a service
+    // whose video must not be downloaded.
+    r.add(Streaming);
     r.add(Bluesky);
     r.add(Dropbox);
     r.add(GoogleDrive);
@@ -47,6 +54,7 @@ pub fn registry() -> Registry {
     r.add(Reddit);
     r.add(TikTok);
     r.add(X);
+    r.add(YouTube);
     r.set_fallback(Generic);
     r
 }

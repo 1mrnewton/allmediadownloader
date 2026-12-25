@@ -126,7 +126,19 @@ pub struct JobView {
     pub downloaded: u64,
     /// Unix milliseconds.
     pub created_at: i64,
+    /// Everything else the core knows about the job.
+    pub details: JobDetails,
 }
+
+/// What the core knows about a job beyond the basics in [`JobView`]: the
+/// media's title, the site, the chosen format, the kind of a failure.
+///
+/// New facts are added here as fields. The struct cannot be built outside
+/// this crate except through [`Default`], so a new field never breaks code
+/// that builds a [`JobView`] (tests of a UI, mostly).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct JobDetails {}
 
 /// Live numbers for one running job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
