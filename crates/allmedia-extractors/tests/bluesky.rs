@@ -6,7 +6,7 @@ use allmedia_extract::{
     ExtractCx, ExtractError, Extraction, PatchSet, Url,
     types::{FormatKind, MediaInfo, Protocol},
 };
-use allmedia_net::Net;
+use allmedia_net::{Net, NetConfig};
 use allmedia_testkit::{Page, PageServer, serve_pages_logged};
 
 mod common;
@@ -124,6 +124,49 @@ async fn the_stream_is_enough_without_the_data_server() {
     let again = again.expect("again");
     assert_eq!(ids(&again), ids(&info));
     assert_ne!(again.formats[0].url.query(), info.formats[0].url.query());
+}
+
+/// Some posts state the shape of a video, not its size. Then the uploaded file
+/// is asked for it, and if that doesn't answer, it stands for no quality.
+#[tokio::test]
+async fn an_upload_of_unknown_size() {
+    let reply = VIDEO
+        .replace("https://video.bsky.app", "http://video.test")
+        .replace(
+            "\"width\": 720, \"height\": 1280",
+            "\"width\": 9, \"height\": 16",
+        );
+    let json = "application/json";
+    let post = thread("sample.example", "3kvideo000001");
+    let mut stream = playlist(master("one"));
+    stream.path.insert_str(0, "http://video.test");
+    // The server is the client's proxy, so that nothing leaves this machine,
+    // and has no answer for the author's data server.
+    let server = serve_pages_logged(vec![
+        Page::new(&format!("http://api.test{post}"), json, reply),
+        Page::new(
+            "http://api.test/did:plc:sampleauthor000000000001",
+            json,
+            DID,
+        ),
+        stream,
+    ])
+    .await;
+    let mut patches = PatchSet::new();
+    patches.set("bluesky", "api_base", "http://api.test".into());
+    patches.set("bluesky", "did_directory", "http://api.test".into());
+    let config = NetConfig {
+        proxy: Some(Url::parse(&server.base).expect("url")),
+        ..no_retries()
+    };
+    let cx = ExtractCx::new(Net::new(&config).expect("net")).with_patches(Arc::new(patches));
+    let Ok(Extraction::Media(info)) = extract(&cx, LINK).await else {
+        panic!("expected media");
+    };
+    assert_eq!(ids(&info), ["hls-360p-728", "hls-720p-2475", "source"]);
+    assert_eq!(info.formats[2].width, None);
+    assert_eq!(default_choice(&info), "hls-720p-2475");
+    assert_eq!(server.requests_to("data.example:443").len(), 1);
 }
 
 #[tokio::test]

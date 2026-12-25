@@ -10,11 +10,11 @@ use allmedia_net::{Net, NetConfig, StatusCode};
 
 /// A video by a public institution's own account.
 const VIDEO: &str = "https://www.pinterest.com/pin/142567144447870085/";
-/// More pins and whether the size of their file can be told: a scaled file
-/// named by its folder, and a kind of file that comes in any size.
-const MORE_FILES: [(&str, bool); 2] = [
-    ("https://www.pinterest.com/pin/2885187256207927/", true),
-    ("https://www.pinterest.com/pin/664281013778109217/", false),
+/// More pins: one with a scaled file named by its folder, and one with a kind
+/// of file that comes in any size, which only the file tells.
+const MORE_FILES: [&str; 2] = [
+    "https://www.pinterest.com/pin/2885187256207927/",
+    "https://www.pinterest.com/pin/664281013778109217/",
 ];
 /// A code that leads nowhere: the redirects end on the front page.
 const DEAD_SHORT_LINK: &str = "https://pin.it/zzzzzzzzz";
@@ -36,9 +36,9 @@ fn frame_in_header(file: &[u8]) -> Option<(u32, u32)> {
         .find(|(w, h)| *w > 0 && *h > 0)
 }
 
-/// Compares the size listed for the best file with the one in its header.
-/// `told` is whether a size should be listed at all.
-async fn check_size(cx: &ExtractCx, info: &MediaInfo, told: bool) {
+/// Compares the size listed for the best file with the one in its header, and
+/// looks for the smaller qualities beside it.
+async fn check_file(cx: &ExtractCx, info: &MediaInfo) {
     let Some(Selection::Single(best)) = Selector::parse("b")
         .expect("selector")
         .select(&info.formats, info.duration_ms)
@@ -54,11 +54,15 @@ async fn check_size(cx: &ExtractCx, info: &MediaInfo, told: bool) {
     let (listed, real) = (best.width.zip(best.height), frame_in_header(&head));
     println!("{} {}: listed {listed:?}, is {real:?}", info.id, best.id);
     assert!(real.is_some(), "no size in the header");
-    assert_eq!(
-        listed,
-        real.filter(|_| told),
-        "the listed size is the file's"
-    );
+    assert_eq!(listed, real, "the listed size is the file's");
+
+    let streams = info.formats.iter().filter(|f| f.protocol == Protocol::Hls);
+    let smaller: Vec<_> = streams.filter(|f| f.kind.has_video()).collect();
+    assert!(!smaller.is_empty(), "{:?}", info.formats);
+    for quality in smaller {
+        assert!(quality.width < best.width, "{quality:?}");
+        assert!(quality.tbr_kbps.is_some(), "{quality:?}");
+    }
 }
 
 #[tokio::test]
@@ -76,22 +80,13 @@ async fn public_video_and_its_file() {
     assert!(!info.title.is_empty());
     assert!(info.duration_ms.is_some_and(|d| d > 0));
 
-    check_size(&cx, &info, true).await;
-    // The stream has smaller sizes than the file.
-    let streams = info.formats.iter().filter(|f| f.protocol == Protocol::Hls);
-    let smaller: Vec<_> = streams.filter(|f| f.kind.has_video()).collect();
-    assert!(!smaller.is_empty(), "{:?}", info.formats);
-    for quality in smaller {
-        assert!(quality.width.is_some_and(|w| w < 720), "{quality:?}");
-        assert!(quality.tbr_kbps.is_some(), "{quality:?}");
-    }
-
-    for (link, told) in MORE_FILES {
+    check_file(&cx, &info).await;
+    for link in MORE_FILES {
         let url = Url::parse(link).expect("url");
         let Extraction::Media(info) = registry.extract(&cx, &url).await.expect("extract") else {
             panic!("expected media: {link}");
         };
-        check_size(&cx, &info, told).await;
+        check_file(&cx, &info).await;
     }
 
     let short = Url::parse(DEAD_SHORT_LINK).expect("url");
