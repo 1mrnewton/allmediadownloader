@@ -179,4 +179,60 @@ mod tests {
             }
         }
     }
+
+    /// Every `.rs` file under `dir`.
+    fn sources(dir: &Path, found: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                sources(&path, found);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                found.push(path);
+            }
+        }
+    }
+
+    /// The names passed as a literal first argument to an `icon(..)` call.
+    fn names_in_calls(source: &str) -> Vec<&str> {
+        source
+            .match_indices("icon(")
+            .filter(|(at, _)| {
+                // Not the tail of a longer name such as `file_icon(`.
+                let before = source[..*at].chars().next_back();
+                !before.is_some_and(|c| c.is_alphanumeric() || c == '_')
+            })
+            .filter_map(|(at, call)| {
+                let argument = source[at + call.len()..].trim_start();
+                argument.strip_prefix('"')?.split('"').next()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn finds_names_in_calls() {
+        let source = "a(theme::icon(\n    \"play\", 16.)); icon(\"done\"); \
+                      file_icon(\"no\"); icon(name); fn icon(name: &str)";
+        assert_eq!(names_in_calls(source), ["play", "done"]);
+    }
+
+    #[test]
+    fn every_name_used_exists() {
+        let mut files = Vec::new();
+        sources(&crate_dir("src"), &mut files);
+        // This file's tests hold made-up calls.
+        files.retain(|path| !path.ends_with("src/assets.rs"));
+        assert!(!files.is_empty());
+
+        let listed = listed();
+        for path in files {
+            let source = std::fs::read_to_string(&path).unwrap();
+            for name in names_in_calls(&source) {
+                assert!(
+                    listed.contains(name),
+                    "{}: no icon {name:?}",
+                    path.display()
+                );
+            }
+        }
+    }
 }
