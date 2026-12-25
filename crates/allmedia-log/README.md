@@ -69,7 +69,12 @@ are left out, also of a link inside another one's path. If what stands for the
 host cannot be one (a password with a `/` in it does that), nothing of the
 link stays. Of a link that is only a query, like `magnet:?…`, the scheme stays.
 The net knows nothing about other secrets, nor about a link written without
-its scheme, and a space ends a link.
+its scheme.
+
+A space, `"`, `<` or `>` ends a link, so what follows one of them in a password
+or a query stays in the line. In a link that was parsed they are encoded: log
+the parsed one, with `Display`. The `Debug` form of a `Url` has the password in
+a field of its own, where the net does not see it.
 
 For a text that is meant to be one link and may be broken, there is
 `bare_link`. It keeps a host and a path where it can tell them from a login,
