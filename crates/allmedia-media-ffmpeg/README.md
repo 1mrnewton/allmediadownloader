@@ -13,6 +13,10 @@ installed, as a separate process. It bundles and downloads nothing.
   only, so a playlist posing as a video reaches no network.
 - **Nothing is left behind.** Output is written beside its place and renamed.
   A cancel, or a dropped future, ends the process and removes the file.
+- **Damage is noticed.** ffmpeg copies what it can read of a file and calls
+  that a success. So each input is looked through first: a file that is cut
+  short, one with a hole in it, and a piece of a stream that is a server's
+  "Not Found" are refused by name.
 - **Protected media is refused**, with the protection named. This crate has
   no way to decrypt anything.
 - **No async runtime.** `run` returns a plain future; a thread of its own
@@ -82,6 +86,21 @@ the other, so five hundred of them make no longer a command than two.
 
 ## Limits
 
+- Damage is looked for in how a file is put together, not in the pictures and
+  the sound. Wrong bytes inside a block of WebM, or in the media of an MP4
+  file that is not in fragments, go unnoticed. So does a hole in a single raw
+  AAC or MP3 file, and in the kinds of files that have no name here, such as
+  FLV and WAV. In raw AAC and MP3 that comes in pieces, each piece is looked
+  through.
+- The pieces of WebM and Ogg may be cut anywhere. When one of them is
+  something else, the error can name the piece after it.
+- A recording of a live stream in WebM or MKV that has no length may end in
+  the middle of a block. Nothing says how long it was meant to be, so it is
+  taken as it is.
+- Protection is looked for in MP4, WebM and MKV, MPEG-TS, raw AAC and MP3,
+  and Windows Media. In other kinds of files nobody looks.
+- Sound that starts more than a minute, or 200 MB, into MPEG-TS is not found,
+  and the file is refused for an empty track if the operation names it.
 - The clock of a stream may start over at an advertisement. ffmpeg mends that
   in pieces of MPEG-TS, and not in pieces of fragmented MP4.
 - When the program named is a script that starts ffmpeg, a cancel ends the
