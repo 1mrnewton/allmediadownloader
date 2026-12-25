@@ -494,7 +494,12 @@ impl Node {
             && let Some(wanted) = self.waiting.pop_front()
         {
             let Wanted { id, target, goal } = wanted;
-            let known = self.table.closest_to_ask(&target, now);
+            let mut known = self.table.to_ask(&target, now);
+            if goal == Goal::Refresh {
+                // Others have their turn with their own buckets. Without a
+                // network it would go through all of them for each bucket.
+                known.truncate(K);
+            }
             let seeds = self.bootstrap.clone();
             let mut lookup = Lookup::new(self.own, target, self.rules, known, seeds);
             if goal.is_for_peers() {

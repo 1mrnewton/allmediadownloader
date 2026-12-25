@@ -7,7 +7,7 @@
 mod common;
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
 
@@ -743,6 +743,99 @@ fn saved_state_is_read_back_and_used() {
     // It starts by asking the nodes it knew.
     second.tick(START);
     assert_eq!(sent(&mut second).len(), 3);
+}
+
+/// Runs a node until this lookup is over. Only the nodes in `alive` answer,
+/// and all they know is `peer`. Gives the addresses that were asked, each
+/// with the time, and the report.
+fn run_alone(
+    node: &mut Node,
+    lookup: LookupId,
+    alive: &[Contact],
+    peer: SocketAddrV4,
+    mut now: Duration,
+) -> (Vec<(Duration, SocketAddrV4)>, Report) {
+    let mut asked = Vec::new();
+    let mut packets = VecDeque::new();
+    loop {
+        packets.extend(sent(node));
+        while let Some((to, ask)) = packets.pop_front() {
+            let Body::Query(query) = &ask.body else {
+                panic!("nobody asked it anything");
+            };
+            if !matches!(query.question, Question::GetPeers { .. }) {
+                continue;
+            }
+            asked.push((now, to));
+            if let Some(contact) = alive.iter().find(|contact| contact.address == to) {
+                let reply = Reply {
+                    values: Some(vec![peer]),
+                    ..Reply::new(contact.id)
+                };
+                let reply = message(&ask.transaction, Body::Reply(reply));
+                node.handle(to, &reply, now);
+                packets.extend(sent(node));
+            }
+        }
+        while let Some(event) = node.poll_event() {
+            if let Event::Finished { lookup: id, report } = event
+                && id == lookup
+            {
+                return (asked, report);
+            }
+        }
+        now = node.next_tick();
+        node.tick(now);
+        assert!(now < 5 * MINUTE, "the lookup does not end");
+    }
+}
+
+/// A node that starts with the saved nodes of an earlier run.
+fn restored(bootstrap: Vec<SocketAddrV4>) -> (Node, Vec<Contact>) {
+    let mut first = quiet_node(1);
+    fill_table(&mut first, 300, START);
+    let saved = first.saved(START);
+    let mut nodes = saved.nodes.clone();
+    assert!(nodes.len() > 40, "{}", nodes.len());
+    let target = NodeId::from(TORRENT);
+    nodes.sort_by_key(|contact| contact.id.distance(&target));
+    let mut options = NodeOptions::default();
+    options.bootstrap = bootstrap;
+    options.saved = Some(saved);
+    (node(2, options, START), nodes)
+}
+
+const PEER: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 8);
+
+#[test]
+fn a_lookup_goes_on_when_the_closest_saved_nodes_are_gone() {
+    // All but one, and that is neither among the closest nor the last.
+    let (mut node, known) = restored(Vec::new());
+    let lookup = node.find_peers(TORRENT, START);
+    let (_, report) = run_alone(&mut node, lookup, &known[20..21], PEER, START);
+    assert_eq!((report.answers, report.peers), (1, 1));
+
+    // If nobody is left, it has at least asked everybody once.
+    let (mut node, known) = restored(Vec::new());
+    let lookup = node.find_peers(TORRENT, START);
+    let (asked, report) = run_alone(&mut node, lookup, &[], PEER, START);
+    assert_eq!((report.queries, report.answers), (known.len(), 0));
+    let asked: BTreeSet<SocketAddrV4> = asked.into_iter().map(|(_, to)| to).collect();
+    assert_eq!(asked, known.iter().map(|contact| contact.address).collect());
+}
+
+#[test]
+fn a_bootstrap_node_helps_soon_when_the_saved_nodes_are_gone() {
+    let bootstrap = Contact {
+        id: ALICE,
+        address: at("5.5.5.5:5"),
+    };
+    let (mut node, _) = restored(vec![bootstrap.address]);
+    let lookup = node.find_peers(TORRENT, START);
+    let (asked, report) = run_alone(&mut node, lookup, &[bootstrap], PEER, START);
+    assert_eq!(report.peers, 1);
+    let when = asked.iter().find(|(_, to)| *to == bootstrap.address);
+    assert_eq!(when, Some(&(QUERY_TIMEOUT, bootstrap.address)));
 }
 
 #[test]

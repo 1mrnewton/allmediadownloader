@@ -301,16 +301,16 @@ impl RoutingTable {
         good
     }
 
-    /// The nodes to start a lookup from: those closest to `target`, and
-    /// bad ones only where there are not enough others. After hours without
-    /// a network every node looks bad, and one of them may be back.
-    pub(super) fn closest_to_ask(&self, target: &NodeId, now: Duration) -> Vec<Contact> {
+    /// All nodes, in the order in which a lookup should turn to them: those
+    /// closest to `target` first, but the bad ones after all others. They
+    /// are there because after hours without a network every node looks bad,
+    /// and some of them may be back.
+    pub(super) fn to_ask(&self, target: &NodeId, now: Duration) -> Vec<Contact> {
         let mut entries: Vec<&Entry> = self.entries().collect();
         entries.sort_by_cached_key(|entry| {
             let is_bad = entry.status(now) == Status::Bad;
             (is_bad, entry.contact.id.distance(target))
         });
-        entries.truncate(K);
         entries.iter().map(|entry| entry.contact).collect()
     }
 
@@ -598,13 +598,9 @@ mod tests {
         assert!(table.closest_good(&OWN, FRESH).is_empty());
         // For a lookup of our own a questionable node will do, but a bad one
         // only comes last.
-        assert_eq!(table.closest_to_ask(&OWN, FRESH), expected);
-        for bucket in 0..9 {
-            for _ in 0..2 {
-                table.failed(node(bucket, 0).address, Duration::ZERO);
-            }
-        }
-        assert_eq!(table.closest_to_ask(&OWN, FRESH).len(), K);
+        let mut to_ask = expected;
+        to_ask.extend([node(0, 0), node(9, 0)]);
+        assert_eq!(table.to_ask(&OWN, FRESH), to_ask);
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! This only decides whom to ask next. [`Node`](super::Node) sends the
 //! queries and reports how each of them ended.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::net::SocketAddrV4;
 
 use super::id::{Contact, NodeId};
@@ -78,17 +78,25 @@ pub(super) struct Lookup {
     rules: AddressRules,
     /// Closest to the target first.
     candidates: Vec<Candidate>,
+    /// Nodes this one knows that are not candidates yet. They become some,
+    /// from the front, while there are not enough others: any of them may
+    /// lead on when those closest to the target are gone.
+    spares: VecDeque<Contact>,
     /// Addresses of nodes whose ids are not known, to be asked while there
-    /// are not enough candidates.
-    seeds: Vec<SocketAddrV4>,
+    /// are not enough candidates, or when none of those answers.
+    seeds: VecDeque<SocketAddrV4>,
     /// Queries waiting for an answer.
     in_flight: Vec<SocketAddrV4>,
     peers: BTreeSet<SocketAddrV4>,
     queries: usize,
     answers: usize,
+    /// Queries that failed since the last answer.
+    failures: usize,
 }
 
 impl Lookup {
+    /// `known` are the nodes to start from, the best first. It asks no more
+    /// of them than it needs.
     pub(super) fn new(
         own: NodeId,
         target: NodeId,
@@ -96,21 +104,19 @@ impl Lookup {
         known: Vec<Contact>,
         seeds: Vec<SocketAddrV4>,
     ) -> Self {
-        let mut lookup = Self {
+        Self {
             own,
             target,
             rules,
             candidates: Vec::new(),
-            seeds,
+            spares: known.into(),
+            seeds: seeds.into(),
             in_flight: Vec::new(),
             peers: BTreeSet::new(),
             queries: 0,
             answers: 0,
-        };
-        for contact in known {
-            lookup.add(contact);
+            failures: 0,
         }
-        lookup
     }
 
     pub(super) fn queries(&self) -> usize {
@@ -167,7 +173,13 @@ impl Lookup {
 
     /// The next thing to do. An address it says to ask counts as asked.
     pub(super) fn step(&mut self) -> Step {
-        let window = self.window();
+        let mut window = self.window();
+        while window.len() < K
+            && let Some(contact) = self.spares.pop_front()
+        {
+            self.add(contact);
+            window = self.window();
+        }
         let has_answered =
             |index: &usize| matches!(self.candidates[*index].state, State::Answered { .. });
         if window.len() == K && window.iter().all(has_answered) {
@@ -177,6 +189,11 @@ impl Lookup {
             if self.in_flight.len() >= MAX_IN_FLIGHT {
                 return Step::Wait;
             }
+            if self.is_stuck()
+                && let Some(step) = self.ask_seed()
+            {
+                return step;
+            }
             let new = window
                 .iter()
                 .find(|index| self.candidates[**index].state == State::New);
@@ -184,9 +201,9 @@ impl Lookup {
                 return self.ask_candidate(*index, false);
             }
             if window.len() < K
-                && let Some(address) = self.next_seed()
+                && let Some(step) = self.ask_seed()
             {
-                return self.ask(address, true);
+                return step;
             }
         }
         if self.in_flight.is_empty() {
@@ -196,13 +213,25 @@ impl Lookup {
         }
     }
 
-    /// The next seed that is not among the candidates by now.
-    fn next_seed(&mut self) -> Option<SocketAddrV4> {
-        while !self.seeds.is_empty() {
-            let seed = self.seeds.remove(0);
+    /// True if it looks as if the nodes known were all gone, as they are
+    /// some days after the last run. Going through the rest of them first
+    /// would take long, and the seeds are there for this.
+    fn is_stuck(&self) -> bool {
+        let patience = if self.answers == 0 { MAX_IN_FLIGHT } else { K };
+        self.failures >= patience
+    }
+
+    /// Asks the next seed that has not been asked as a candidate.
+    fn ask_seed(&mut self) -> Option<Step> {
+        while let Some(seed) = self.seeds.pop_front() {
+            self.spares.retain(|contact| contact.address != seed);
             let known = |candidate: &Candidate| candidate.contact.address == seed;
-            if !self.candidates.iter().any(known) {
-                return Some(seed);
+            match self.candidates.iter().position(known) {
+                None => return Some(self.ask(seed, true)),
+                Some(index) if self.candidates[index].state == State::New => {
+                    return Some(self.ask_candidate(index, true));
+                }
+                Some(_) => {}
             }
         }
         None
@@ -241,9 +270,11 @@ impl Lookup {
 
     /// The node at this address did not answer, or not usefully.
     pub(super) fn failed(&mut self, address: SocketAddrV4) {
-        if self.landed(address)
-            && let Some(index) = self.asked(address)
-        {
+        if !self.landed(address) {
+            return;
+        }
+        self.failures += 1;
+        if let Some(index) = self.asked(address) {
             self.candidates[index].state = State::Failed;
         }
     }
@@ -255,6 +286,7 @@ impl Lookup {
             return Vec::new();
         }
         self.answers += 1;
+        self.failures = 0;
         // Its place is where its own id puts it, whatever others said.
         if let Some(index) = self.asked(address) {
             self.candidates.remove(index);
@@ -461,6 +493,53 @@ mod tests {
         lookup.answered(node(100).address, &reply(100, 1..=8));
         // Now there are enough.
         assert_eq!(asks(&mut lookup), addresses([1, 2]));
+    }
+
+    #[test]
+    fn seeds_are_asked_early_when_nobody_answers() {
+        let seeds = addresses([100, 101]);
+        let known = (1..=50).map(node).collect();
+        let mut lookup = Lookup::new(OWN, TARGET, AddressRules::Strict, known, seeds);
+        assert_eq!(asks(&mut lookup), addresses([1, 2, 3]));
+        for (failed, next) in [(1, 4), (2, 5), (3, 100), (4, 101), (5, 6)] {
+            lookup.failed(node(failed).address);
+            assert_eq!(asks(&mut lookup), addresses([next]));
+        }
+        // With an answer it is back on the ordinary way.
+        lookup.answered(node(100).address, &reply(100, [51]));
+        assert_eq!(asks(&mut lookup), addresses([7]));
+    }
+
+    #[test]
+    fn a_seed_that_is_known_is_asked_once() {
+        let known = (1..=50).map(node).collect();
+        let seeds = addresses([1, 40, 6]);
+        let mut lookup = Lookup::new(OWN, TARGET, AddressRules::Strict, known, seeds);
+        let mut asked = BTreeSet::new();
+        while let Step::Ask { address, .. } = lookup.step() {
+            assert!(asked.insert(address), "{address}");
+            lookup.failed(address);
+        }
+        assert_eq!(asked.len(), 50);
+    }
+
+    #[test]
+    fn all_nodes_known_are_tried_before_it_gives_up() {
+        // The eight closest are gone, and so are most others.
+        let mut lookup = lookup(1..=56);
+        let mut asked = Vec::new();
+        while let Step::Ask { address, .. } = lookup.step() {
+            asked.push(address);
+            if address == node(50).address {
+                lookup.answered(address, &reply(50, [60]));
+            } else {
+                lookup.failed(address);
+            }
+        }
+        assert_eq!(asked.len(), 57);
+        assert_eq!(lookup.closest(), [node(50)]);
+        // None of this happens while the closest are there.
+        assert_eq!(asks(&mut self::lookup(1..=56)), addresses([1, 2, 3]));
     }
 
     #[test]
