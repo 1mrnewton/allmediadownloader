@@ -64,7 +64,7 @@ const VAGUE = new Set(["", "application/octet-stream", "binary/octet-stream", "t
 const PIECE_EXTENSIONS = new Set(["ts", "m4s", "m4f", "cmfv", "cmfa", "cmft", "m2ts"]);
 const PIECE_TYPES = new Set(["video/mp2t", "video/iso.segment", "audio/iso.segment"]);
 /** "seg-12.mp4", "init.mp4", "chunk_3-0.webm", but not "segments-explained.mp4". */
-const PIECE_NAME = /^(?:init|(?:.*[-_.])?(?:seg|segment|frag|fragment|chunk|part)[-_.]?\d+.*)$/i;
+const PIECE_NAME = /^(?:init|(?:.*[-_.])?(?:seg|segment|frag|fragment|chunk)[-_.]?\d+.*)$/i;
 
 /** Query parameters by which players ask for a part of one file. */
 const PART_PARAMETERS = ["range", "bytestart", "byteend", "byterange"];
@@ -112,9 +112,11 @@ export function sizeOf(status, headers) {
 /**
  * `{ kind, format, media, size }` for something to list, where kind is "file",
  * "hls" or "dash"; `{ kind: "tiny" | "ad" }` for what must stay out even if
- * the page also has it in a tag; `null` for everything else.
+ * the page also has it in a tag; `null` for everything else. `script` says that
+ * a script asked, and not a tag: only a script fetches a video in files that
+ * are pieces of it, so only there a name like "chunk-3.mp4" means one.
  */
-export function classify({ url, method = "GET", status, headers }) {
+export function classify({ url, method = "GET", status, headers, script = false }) {
   const parsed = web(url);
   if (!parsed || url.length > MAX_URL) return null;
   if (!((status >= 200 && status < 300 && status !== 204) || status === 304)) return null;
@@ -134,15 +136,17 @@ export function classify({ url, method = "GET", status, headers }) {
   const media = mime.startsWith("audio/") ? "audio" : mime.startsWith("video/") ? "video" : FORMATS[type]?.[1];
   if (!media) return null;
   if (isAd(url)) return { kind: "ad" };
-  if (method !== "GET" || PIECE_TYPES.has(mime) || isPiece(parsed, named)) return null;
+  if (method !== "GET" || PIECE_TYPES.has(mime) || PIECE_EXTENSIONS.has(named)) return null;
+  if (script && namedAsPiece(url)) return null;
 
   const size = sizeOf(status, headers);
   if (size !== null && size < TINY) return { kind: "tiny" };
   return { kind: "file", media, format: FORMATS[type ?? named]?.[0] ?? null, size };
 }
 
-function isPiece(parsed, named) {
-  if (PIECE_EXTENSIONS.has(named)) return true;
+/** Whether an address reads like that of a segment, or of a part of a file. */
+export function namedAsPiece(url) {
+  const parsed = web(url);
   const name = parsed.pathname.split("/").pop().replace(/\.[a-z0-9]+$/i, "");
   return PIECE_NAME.test(name) || PART_PARAMETERS.some((one) => parsed.searchParams.has(one));
 }

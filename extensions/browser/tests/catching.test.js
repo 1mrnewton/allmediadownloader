@@ -172,6 +172,36 @@ test("a tag with a direct address is an entry, and its request the same one", as
   expect(await browser.page(1, { type: "player", src })).toEqual({ state: "ready", id: 1 });
 });
 
+test("a file whose name counts parts goes with its size and its headers", async () => {
+  const browser = await on();
+  const src = "https://cdn.test/course-part-2.mp4";
+  await browser.request(1, src, { type: "media", mime: "video/mp4", size: 900 * MB, send: { Cookie: "a=1" } });
+  await browser.page(1, { type: "media", items: [{ src, media: "video" }] });
+  expect(await facts(browser)).toEqual([{ height: null, format: "MP4", size: 900 * MB }]);
+  await browser.page(1, { type: "download", id: 1 });
+  expect(browser.messages("add")[0].links[0].headers.map(({ name }) => name)).toEqual(["Referer", "User-Agent", "Cookie"]);
+  // The rule for tiny files holds for it as well.
+  await browser.request(1, "https://cdn.test/part1.mp4", { type: "media", mime: "video/mp4", size: 1000 });
+  expect(await facts(browser)).toHaveLength(1);
+});
+
+test("a tag's file in the folder of a manifest is a video of its own", async () => {
+  const browser = await on();
+  await browser.request(1, "https://cdn.test/videos/a.m3u8", { mime: HLS });
+  await browser.request(1, "https://cdn.test/videos/trailer.mp4", { type: "media", mime: "video/mp4", size: 9 * MB });
+  expect(await facts(browser)).toEqual([STREAM, { height: null, format: "MP4", size: 9 * MB }]);
+  await browser.popup(1, { type: "download", id: 2 });
+  expect(browser.messages("add")[0].links[0].headers).not.toEqual([]);
+});
+
+test("a manifest that a tag plays has its segments fetched by the tag", async () => {
+  const browser = await on();
+  await browser.request(1, "https://cdn.test/v/film.m3u8", { type: "media", mime: HLS });
+  await browser.request(1, "https://cdn.test/v/init.mp4", { type: "media", mime: "video/mp4", size: MB });
+  for (let i = 0; i < 5; i++) await browser.request(1, `https://cdn.test/v/seg-${i}.mp4`, { type: "media", mime: "video/mp4", size: MB });
+  expect(await facts(browser)).toEqual([STREAM]);
+});
+
 describe("a player fed by a script", () => {
   const stream = { type: "media", items: [{ stream: true, media: "video" }] };
 
@@ -262,12 +292,21 @@ describe("what a request is", () => {
     ["https://a.test/segments-explained.mp4", "video/mp4", "file"],
     ["https://a.test/x.mp4", "text/html", null],
     ["https://a.test/x.m3u8", "text/html", null],
-    ["https://a.test/seg-12.mp4", "video/mp4", null],
-    ["https://a.test/init.mp4", "video/mp4", null],
-    ["https://a.test/v?range=0-999", "video/mp4", null],
+    ["https://a.test/course-part-2.mp4", "video/mp4", "file"],
+    ["https://a.test/Movie_Part1.mp4", "video/mp4", "file"],
+    ["https://a.test/part1.mp4", "video/mp4", "file"],
     ["https://a.test/x.ts", "text/plain", null],
     ["https://a.test/x.js", "text/javascript", null],
   ])("%s as %s", (url, mime, kind) => expect(of(url, mime)).toBe(kind));
+
+  test.each(["seg-12.mp4", "init.mp4", "chunk_3-0.webm", "v?range=0-999"])("%s is a piece only for a script", (name) => {
+    expect(of(`https://a.test/${name}`, "video/mp4", { script: true })).toBeNull();
+    expect(of(`https://a.test/${name}`, "video/mp4")).toBe("file");
+  });
+
+  test.each(["course-part-2.mp4", "Movie_Part1.mp4", "part1.mp4"])("%s is a file for a script too", (name) => {
+    expect(of(`https://a.test/${name}`, "video/mp4", { script: true })).toBe("file");
+  });
 
   test("an error or another method is nothing", () => {
     expect(of("https://a.test/x.mp4", "video/mp4", { status: 404 })).toBeNull();

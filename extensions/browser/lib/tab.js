@@ -3,7 +3,7 @@
 // of it. Every function that changes something returns whether it did.
 
 import { isAd, isProtectedService, web } from "./hosts.js";
-import { MAX_URL, belongsTo, classify, describe, fileName, keyOf } from "./media.js";
+import { MAX_URL, belongsTo, classify, describe, fileName, keyOf, namedAsPiece } from "./media.js";
 
 export const MAX_ENTRIES = 50;
 /** So many different files fetched by the script of one player are pieces. */
@@ -90,8 +90,7 @@ export function answered(tab, request) {
     return known.id;
   }
   if (found.kind === "hls" && familyOf(tab, request)) return null;
-  // The file beside a manifest is its fallback or a piece, never another video.
-  if (found.kind === "file" && besideManifest(tab, request)) return null;
+  if (found.kind === "file" && !request.script && namedAsPiece(request.url) && tagPlaysManifest(tab, request.frame)) return null;
 
   const entry = add(tab, {
     ...found,
@@ -99,7 +98,7 @@ export function answered(tab, request) {
     keys: [...new Set([key, first])],
     frame: request.frame,
     at: request.at,
-    script: !!request.script && found.kind === "file",
+    script: !!request.script,
   });
   settle(tab, request.frame);
   return tab.entries.includes(entry) ? entry.id : null;
@@ -166,7 +165,7 @@ export function playerOf(tab, { src, stream }, frame) {
   const mine = tab.entries.filter((entry) => entry.frame === frame);
   const entry = stream
     ? (mine.findLast((one) => one.kind === "hls" || one.kind === "dash") ??
-      mine.findLast((one) => one.script) ??
+      mine.findLast((one) => one.kind === "file" && one.script) ??
       mine.findLast((one) => one.kind === "page"))
     : tab.entries.find((one) => key && one.keys.includes(key));
   if (!entry) return null;
@@ -210,12 +209,8 @@ const isPieceOfStream = (tab, frame) => tab.pieces.includes(frame) || manifestsO
 const familyOf = (tab, request) =>
   manifestsOf(tab, request.frame).find((entry) => entry.kind === "hls" && belongsTo(entry, request.url, request.at));
 
-function besideManifest(tab, request) {
-  return manifestsOf(tab, request.frame).some((entry) => {
-    const folder = entry.url.split(/[?#]/)[0].replace(/[^/]*$/, "");
-    return web(folder)?.pathname !== "/" && request.url.startsWith(folder);
-  });
-}
+/** Some browsers play a manifest in a tag. Its segments are then the tag's own requests. */
+const tagPlaysManifest = (tab, frame) => manifestsOf(tab, frame).some((entry) => !entry.script);
 
 /**
  * Decides, for a frame with a script's player, whether its own page has to
@@ -223,7 +218,7 @@ function besideManifest(tab, request) {
  */
 function settle(tab, frame) {
   if (!(frame in tab.players)) return;
-  const scripted = tab.entries.filter((entry) => entry.frame === frame && entry.script);
+  const scripted = tab.entries.filter((entry) => entry.frame === frame && entry.kind === "file" && entry.script);
   if (scripted.length >= PIECES && !tab.pieces.includes(frame)) tab.pieces.push(frame);
   const manifest = manifestsOf(tab, frame).length > 0;
   if (manifest || tab.pieces.includes(frame)) {
