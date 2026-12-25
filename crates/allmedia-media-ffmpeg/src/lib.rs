@@ -4,6 +4,7 @@
 
 mod check;
 mod encoders;
+mod job;
 mod kind;
 mod language;
 mod log;
@@ -15,3 +16,6 @@ mod support;
 mod version;
 
 pub use version::Version;
+
+/// The backend's name, in a router and in errors.
+const NAME: &str = "ffmpeg";
