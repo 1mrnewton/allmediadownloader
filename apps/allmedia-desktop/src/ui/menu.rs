@@ -22,10 +22,11 @@ use super::{
     mark,
     popup::{Place, Popup, tallest},
     surface::floating,
+    tooltip::cut_text,
 };
 use crate::theme::{
     BORDER, GROUP_LABEL_H, MARK, MENU_GUTTER, MENU_ITEM_H, MENU_MAX_W, MENU_MIN_W, MS_TYPE_SELECT,
-    OneLine, R_LG, R_MD, SP_4, SP_8, SP_16, TEXT_MD, TEXT_SM, TextExt, Theme,
+    R_LG, R_MD, SP_4, SP_8, SP_16, TEXT_MD, TEXT_SM, TextExt, Theme,
 };
 
 type Choose = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -632,13 +633,7 @@ impl Menu {
                     .w(px(MENU_GUTTER))
                     .when(item.checked, |gutter| gutter.child(mark("mark-done", ink))),
             )
-            .child(
-                div()
-                    .flex_grow()
-                    .min_w_0()
-                    .one_line()
-                    .child(item.label.clone()),
-            )
+            .child(cut_text("label", item.label.clone(), 1).flex_grow())
             .children(item.shortcut.clone().map(|shortcut| {
                 div()
                     .flex_none()

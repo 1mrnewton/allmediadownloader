@@ -10,10 +10,10 @@ use super::{
     focus::{control_focus, on_press, ring},
     mark,
     menu::{Menu, MenuItem, menu_below},
+    tooltip::cut_text,
 };
 use crate::theme::{
-    BORDER, CONTROL_MD, OneLine, R_MD, Ring, SELECT_MIN_W, SP_8, SP_12, TEXT_MD_STRONG, TextExt,
-    Theme,
+    BORDER, CONTROL_MD, R_MD, Ring, SELECT_MIN_W, SP_8, SP_12, TEXT_MD_STRONG, TextExt, Theme,
 };
 
 /// The user has chosen another value: its place among the options.
@@ -128,11 +128,12 @@ impl Render for Select {
             .text(TEXT_MD_STRONG)
             .text_color(label)
             .child(
-                div()
-                    .flex_grow()
-                    .min_w_0()
-                    .one_line()
-                    .children(self.options.get(self.chosen).cloned()),
+                cut_text(
+                    "value",
+                    self.options.get(self.chosen).cloned().unwrap_or_default(),
+                    1,
+                )
+                .flex_grow(),
             )
             .child(mark("chevron-down", chevron))
             .when(enabled, |button| {
@@ -151,7 +152,7 @@ impl Render for Select {
         // The menu is placed by the outside of the button, border included.
         div()
             .relative()
-            .flex_none()
+            .max_w_full()
             .child(button)
             .children(self.menu.as_ref().map(|(menu, _)| menu_below(menu)))
     }

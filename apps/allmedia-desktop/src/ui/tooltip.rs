@@ -4,12 +4,18 @@
 //! gpui shows a tooltip after half a second of rest, which is the design's
 //! `MS_TOOLTIP_DELAY`, takes it away as soon as the pointer leaves, and keeps
 //! it inside the window. Its delay is fixed, so the token is not read here.
+//! What gpui does not do is notice that a menu or a dialog has opened over
+//! the element under a resting pointer: [`Uncovered`] does.
 
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 use gpui::{
-    App, Context, Div, ElementId, Pixels, SharedString, Stateful, TextAlign, Window, WrappedLine,
-    canvas, div, prelude::*, px,
+    AnyElement, App, Bounds, Context, Div, Element, ElementId, GlobalElementId, HitboxBehavior,
+    HitboxId, InspectorElementId, LayoutId, Pixels, SharedString, Stateful, TextAlign, Window,
+    WrappedLine, canvas, div, prelude::*, px,
 };
 
 use super::surface::floating;
@@ -19,16 +25,46 @@ use crate::theme::{
 };
 
 /// Gives any element with an id a tooltip.
-pub(crate) trait TooltipExt: StatefulInteractiveElement + Sized {
+pub(crate) trait TooltipExt: StatefulInteractiveElement + ParentElement + Sized {
     fn tip(self, text: impl Into<SharedString>) -> Self {
         let text = text.into();
-        self.tooltip(move |_, cx| {
-            let text = Some(text.clone());
-            cx.new(|_| Tooltip { text }).into()
-        })
+        with_tooltip(self, move || Some(text.clone()))
     }
 }
-impl<E: StatefulInteractiveElement> TooltipExt for E {}
+impl<E: StatefulInteractiveElement + ParentElement> TooltipExt for E {}
+
+/// The place on screen of the element a tooltip belongs to, as it was drawn
+/// last. A tooltip outlives the frame that made it, so the two share this.
+type Source = Rc<Cell<Option<HitboxId>>>;
+
+/// Adds a tooltip with what `text` gives when it opens, if it gives anything.
+fn with_tooltip<E>(element: E, text: impl Fn() -> Option<SharedString> + 'static) -> E
+where
+    E: StatefulInteractiveElement + ParentElement,
+{
+    let source: Rc<RefCell<Source>> = Rc::default();
+    let found = source.clone();
+    let place = canvas(
+        move |bounds, window, _| {
+            let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+            let kept = window.with_global_id("tooltip".into(), |id, window| {
+                window.with_element_state(id, |kept: Option<Source>, _| {
+                    let kept = kept.unwrap_or_default();
+                    (kept.clone(), kept)
+                })
+            });
+            kept.set(Some(hitbox.id));
+            *found.borrow_mut() = kept;
+        },
+        |_, (), _, _| (),
+    );
+    element
+        .child(place.absolute().inset_0())
+        .tooltip(move |_, cx| {
+            let (text, source) = (text(), source.borrow().clone());
+            cx.new(|_| Tooltip { text, source }).into()
+        })
+}
 
 /// An action and its shortcut as a tooltip writes them: "Pause (Space)".
 pub(crate) fn tip_text(action: &str, shortcut: Option<&str>) -> SharedString {
@@ -48,13 +84,8 @@ pub(crate) fn cut_text(
 ) -> Stateful<Div> {
     let text = text.into();
     let cut = Rc::new(Cell::new(false));
-    fitted(text.clone(), lines, cut.clone())
-        .id(id)
-        .min_w_0()
-        .tooltip(move |_, cx| {
-            let text = cut.get().then(|| text.clone());
-            cx.new(|_| Tooltip { text }).into()
-        })
+    let line = fitted(text.clone(), lines, cut.clone()).id(id).min_w_0();
+    with_tooltip(line, move || cut.get().then(|| text.clone()))
 }
 
 /// See [`fitted`].
@@ -130,23 +161,18 @@ fn line_count(lines: &[WrappedLine]) -> usize {
 }
 
 /// What a tooltip shows. Without a text it draws nothing: the text it stands
-/// for was not cut. It draws nothing while a menu is open either, which is
-/// what a press on the button under the pointer may just have done.
+/// for was not cut.
 struct Tooltip {
     text: Option<SharedString>,
+    source: Source,
 }
 
 impl Render for Tooltip {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::of(cx as &App);
-        let menu = window
-            .context_stack()
-            .iter()
-            .any(|context| context.contains(super::focus::MENU));
-        let text = self.text.clone().filter(|_| !menu);
-        div().children(text.map(|text| {
+        div().children(self.text.clone().map(|text| {
             // The space above clears the arrow of the pointer.
-            div().pt(px(SP_16)).child(
+            let card = div().pt(px(SP_16)).child(
                 floating(R_MD, &t)
                     .max_w(px(TOOLTIP_MAX_W))
                     .px(px(SP_8))
@@ -158,8 +184,77 @@ impl Render for Tooltip {
                     .text(TEXT_SM)
                     .text_color(t.text_primary)
                     .child(fitted(text, TOOLTIP_MAX_LINES, Rc::default())),
-            )
+            );
+            Uncovered {
+                child: card.into_any_element(),
+                source: self.source.clone(),
+            }
         }))
+    }
+}
+
+/// Draws its child only while the pointer really is on `source`, with
+/// nothing over it. That is known when a frame is painted, not earlier.
+struct Uncovered {
+    child: AnyElement,
+    source: Source,
+}
+
+impl IntoElement for Uncovered {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for Uncovered {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        (): &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        (): &mut (),
+        (): &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if self.source.get().is_some_and(|id| id.is_hovered(window)) {
+            self.child.paint(window, cx);
+        }
     }
 }
 
