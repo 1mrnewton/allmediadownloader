@@ -65,11 +65,13 @@ impl Actor {
                 return;
             }
         };
-        let resume = entry
-            .rec
-            .resume
-            .as_deref()
-            .and_then(|json| serde_json::from_str::<ResumeState>(json).ok());
+        let resume = entry.rec.resume.as_deref().and_then(|json| {
+            serde_json::from_str::<ResumeState>(json)
+                .inspect_err(|e| {
+                    warn!(%id, "couldn't read the saved progress; starting over: {e}");
+                })
+                .ok()
+        });
         let selector = match &entry.meta.selector {
             None => self.media.default_selector(),
             Some(text) => match Selector::parse(text) {
