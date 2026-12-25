@@ -500,6 +500,18 @@ fn unsupported_proxy_schemes_are_refused_up_front() {
 }
 
 #[tokio::test]
+async fn transport_error_messages_leave_out_the_query() {
+    let (mut url, _) = serve(vec![Reply::hang_up()]).await;
+    url.set_query(Some("sig=s3cr3t"));
+    let net = Net::new(&fast_retry_config()).unwrap();
+
+    let err = net.send_builder(net.get(url)).await.unwrap_err();
+    let text = err.to_string();
+    assert!(text.contains("/file"), "{text}");
+    assert!(!text.contains("sig") && !text.contains("s3cr3t"), "{text}");
+}
+
+#[tokio::test]
 async fn stops_after_max_redirects() {
     let (url, stats) = serve(vec![Reply {
         headers: "Location: /file\r\n",

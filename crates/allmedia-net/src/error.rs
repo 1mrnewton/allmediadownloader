@@ -5,6 +5,9 @@ use url::Url;
 
 /// Errors from the HTTP layer. Written by hand instead of with `thiserror` to
 /// keep the dependency tree small.
+///
+/// Messages name links without their query, because signed links carry their
+/// key there and messages end up in logs and bug reports.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum NetError {
@@ -12,10 +15,12 @@ pub enum NetError {
     Config(String),
     /// The URL has no host, so it can't be fetched or rate-limited.
     NoHost(Url),
-    /// Connection, TLS, timeout or body read failure.
+    /// Connection, TLS, timeout or body read failure. When made with `From`,
+    /// the link inside has lost its query and login.
     Transport(reqwest::Error),
     /// The server answered with a non-success status (after any retries).
     /// The engine reacts to some of these, e.g. 403/410 trigger a link refresh.
+    /// `url` is the full link, so don't log it.
     Status { status: StatusCode, url: Url },
 }
 
@@ -43,9 +48,11 @@ impl fmt::Display for NetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Config(msg) => write!(f, "invalid network config: {msg}"),
-            Self::NoHost(url) => write!(f, "URL has no host: {url}"),
+            Self::NoHost(url) => write!(f, "URL has no host: {}", ShortUrl(url)),
             Self::Transport(e) => write!(f, "network error: {e}"),
-            Self::Status { status, url } => write!(f, "server returned {status} for {url}"),
+            Self::Status { status, url } => {
+                write!(f, "server returned {status} for {}", ShortUrl(url))
+            }
         }
     }
 }
@@ -60,7 +67,69 @@ impl Error for NetError {
 }
 
 impl From<reqwest::Error> for NetError {
-    fn from(e: reqwest::Error) -> Self {
+    fn from(mut e: reqwest::Error) -> Self {
+        // reqwest prints this link in full.
+        if let Some(url) = e.url_mut() {
+            url.set_query(None);
+            url.set_fragment(None);
+            // These fail only for links without a host, which have no login.
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+        }
         Self::Transport(e)
+    }
+}
+
+/// Prints a link as scheme, host and path: enough to recognise it, without
+/// the parts that can hold secrets (query, fragment, user name, password).
+pub(crate) struct ShortUrl<'a>(pub(crate) &'a Url);
+
+impl fmt::Display for ShortUrl<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self(url) = self;
+        write!(f, "{}:", url.scheme())?;
+        if let Some(host) = url.host_str() {
+            write!(f, "//{host}")?;
+        }
+        if let Some(port) = url.port() {
+            write!(f, ":{port}")?;
+        }
+        f.write_str(url.path())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn short(url: &str) -> String {
+        ShortUrl(&Url::parse(url).unwrap()).to_string()
+    }
+
+    #[test]
+    fn short_url_leaves_out_what_can_be_secret() {
+        assert_eq!(
+            short("https://me:pass@cdn.example.com:8443/a/b.mp4?sig=abc#t=1"),
+            "https://cdn.example.com:8443/a/b.mp4"
+        );
+        assert_eq!(short("http://[::1]:80/x?y"), "http://[::1]/x");
+        assert_eq!(
+            short("magnet:?xt=urn:btih:1&tr=http://t/?passkey=2"),
+            "magnet:"
+        );
+    }
+
+    #[test]
+    fn status_message_has_no_query_but_the_field_keeps_it() {
+        let url = Url::parse("https://cdn.example.com/v.mp4?Expires=99&Signature=s3cr3t").unwrap();
+        let err = NetError::Status {
+            status: StatusCode::FORBIDDEN,
+            url: url.clone(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "server returned 403 Forbidden for https://cdn.example.com/v.mp4"
+        );
+        assert!(matches!(err, NetError::Status { url: kept, .. } if kept == url));
     }
 }

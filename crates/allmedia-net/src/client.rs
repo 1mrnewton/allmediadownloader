@@ -146,7 +146,7 @@ impl Net {
                 }
                 Err(err) => {
                     if next.is_none() || !RetryPolicy::repeats_after_error(&method, &err) {
-                        return Err(NetError::Transport(err));
+                        return Err(err.into());
                     }
                     warn!(%url, error = %err, attempt, "retryable transport error");
                     None
