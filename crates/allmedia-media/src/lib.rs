@@ -4,6 +4,7 @@
 //! This crate holds no backend: it never muxes, decodes or starts a process.
 //! A backend lives in its own crate and implements the trait defined here.
 
+mod cancel;
 mod codec;
 mod container;
 mod op;
@@ -11,6 +12,7 @@ mod operand;
 mod progress;
 mod stream;
 
+pub use cancel::{CancelToken, Cancelled};
 pub use codec::{AudioCodec, VideoCodec};
 pub use container::{Container, SubtitleFormat};
 pub use op::{MediaOp, OpKind, OpSpec};
