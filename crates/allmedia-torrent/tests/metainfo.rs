@@ -200,6 +200,129 @@ fn a_multi_file_torrent_built_with_the_encoder_reads_back() {
 }
 
 #[test]
+fn a_hybrid_torrent_with_padding_files_reads_as_version_1() {
+    // Three files, each but the last padded up to a piece boundary as a
+    // hybrid torrent must be. The two padding files are the same length and
+    // so have the same path; a third way to write one is without a path.
+    let pad = |path: bool| {
+        let mut entries = vec![("attr", Item::from("p")), ("length", Item::from(6_384))];
+        if path {
+            let parts = [Item::from(".pad"), Item::from("6384")];
+            entries.push(("path", Item::list(parts)));
+        }
+        Item::dict(entries)
+    };
+    let leaf = |length: i64| {
+        let file = Item::dict([
+            ("length", Item::from(length)),
+            ("pieces root", Item::from(vec![7; 32])),
+        ]);
+        Item::dict([("", file)])
+    };
+    let info = Item::dict([
+        ("name", Item::from("hybrid")),
+        ("piece length", Item::from(16_384)),
+        ("pieces", Item::from(hashes(4))),
+        ("meta version", Item::from(2)),
+        (
+            "file tree",
+            Item::dict([
+                ("a", leaf(10_000)),
+                ("b", leaf(10_000)),
+                ("c", leaf(10_000)),
+                ("d", leaf(5)),
+            ]),
+        ),
+        (
+            "files",
+            Item::list([
+                file(10_000, &["a"]),
+                pad(true),
+                file(10_000, &["b"]),
+                pad(true),
+                file(10_000, &["c"]),
+                pad(false),
+                file(5, &["d"]),
+            ]),
+        ),
+    ]);
+    let bytes = Item::dict([("info", info.clone())]).encode();
+
+    let torrent = Metainfo::from_bytes(&bytes).unwrap();
+    let read = torrent.info();
+    assert_eq!(torrent.info_hash().as_bytes(), &sha1(&info.encode()));
+    assert_eq!(read.total_length(), 3 * 16_384 + 5);
+    assert_eq!(read.piece_count(), 4);
+    let files = read.files();
+    let padding: Vec<bool> = files.iter().map(|file| file.is_padding()).collect();
+    assert_eq!(padding, [false, true, false, true, false, true, false]);
+    assert_eq!(files[1].path(), [".pad", "6384"]);
+    assert_eq!(files[3].path(), [".pad", "6384"]);
+    assert!(files[5].path().is_empty());
+    // Every file with content starts a piece.
+    let starts: Vec<u64> = (0..4).map(|index| files[2 * index].offset()).collect();
+    assert_eq!(starts, [0, 16_384, 32_768, 49_152]);
+    // Only those are written.
+    let on_disk: Vec<Option<PathBuf>> = (0..7).map(|index| read.safe_path(index)).collect();
+    let content = |name| Some(PathBuf::from("hybrid").join(name));
+    assert_eq!(
+        on_disk,
+        [
+            content("a"),
+            None,
+            content("b"),
+            None,
+            content("c"),
+            None,
+            content("d")
+        ]
+    );
+}
+
+#[test]
+fn a_torrent_in_an_older_encoding_keeps_its_files_apart() {
+    // The folder "Музыка" with "Песня.mp3" and "Слово.mp3", all in
+    // Windows-1251, and "表紙.jpg" in Shift-JIS, whose second byte is a
+    // backslash. No `name.utf-8` or `path.utf-8` beside them.
+    let file = |length: i64, name: &[u8]| {
+        Item::dict([
+            ("length", Item::from(length)),
+            ("path", Item::list([Item::from(name)])),
+        ])
+    };
+    let info = Item::dict([
+        ("name", Item::from(&b"\xcc\xf3\xe7\xfb\xea\xe0"[..])),
+        ("piece length", Item::from(16_384)),
+        ("pieces", Item::from(hashes(1))),
+        (
+            "files",
+            Item::list([
+                file(3, b"\xcf\xe5\xf1\xed\xff.mp3"),
+                file(5, b"\xd1\xeb\xee\xe2\xee.mp3"),
+                file(7, b"\x95\x5c\x8e\x86.jpg"),
+            ]),
+        ),
+    ]);
+    let bytes = Item::dict([("info", info.clone())]).encode();
+
+    let torrent = Metainfo::from_bytes(&bytes).unwrap();
+    let read = torrent.info();
+    assert_eq!(torrent.info_hash().as_bytes(), &sha1(&info.encode()));
+    // Shown, the two songs cannot be told apart.
+    assert_eq!(read.name(), "\u{fffd}".repeat(6));
+    assert_eq!(read.files()[0].path(), read.files()[1].path());
+    assert_eq!(
+        read.files()[2].path(),
+        [format!("{}.jpg", "\u{fffd}".repeat(4))]
+    );
+    // On disk each has its own name, made of plain characters only.
+    let folder = PathBuf::from("%CC%F3%E7%FB%EA%E0");
+    assert_eq!(read.safe_path(0), Some(folder.join("%CF%E5%F1%ED%FF.mp3")));
+    assert_eq!(read.safe_path(1), Some(folder.join("%D1%EB%EE%E2%EE.mp3")));
+    assert_eq!(read.safe_path(2), Some(folder.join("%95%5C%8E%86.jpg")));
+}
+
+#[test]
 fn a_torrent_with_announce_list_and_url_list_reads_back() {
     let info = Item::dict([
         ("name", Item::from("data.bin")),
