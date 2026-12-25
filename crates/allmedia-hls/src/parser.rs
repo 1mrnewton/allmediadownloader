@@ -189,6 +189,10 @@ struct Reader<'a> {
     /// The `EXT-X-MAP` in force: it applies to every segment after it,
     /// until the next one.
     map: Option<Arc<Map>>,
+    /// The keys in force, at most one for each key format.
+    keys: Vec<Arc<Key>>,
+    /// The strongest protection any `EXT-X-KEY` has shown so far.
+    protection: Protection,
 }
 
 impl<'a> Reader<'a> {
@@ -213,6 +217,8 @@ impl<'a> Reader<'a> {
             segments: Vec::new(),
             open_segment: OpenSegment::default(),
             map: None,
+            keys: Vec::new(),
+            protection: Protection::Clear,
         }
     }
 
@@ -262,6 +268,7 @@ impl<'a> Reader<'a> {
             }
             "EXT-X-DISCONTINUITY" => self.open_segment.discontinuity = true,
             "EXT-X-MAP" => self.map(line, value)?,
+            "EXT-X-KEY" => self.key(line, value)?,
             "EXT-X-PROGRAM-DATE-TIME" => {
                 let stamp = value.trim_end();
                 self.open_segment.program_date_time = (!stamp.is_empty()).then(|| stamp.to_owned());
@@ -360,6 +367,32 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
+    fn key(&mut self, line: usize, value: &str) -> Result<(), HlsError> {
+        const TAG: &str = "EXT-X-KEY";
+        let attributes = AttributeList::parse(value);
+        let Some(key) = read_key(&attributes, self.base, line, TAG)? else {
+            // `METHOD=NONE`: the segments from here on are not encrypted.
+            self.keys.clear();
+            return Ok(());
+        };
+        let found = std::mem::replace(&mut self.protection, Protection::Clear);
+        self.protection = found.or(key.protection());
+
+        // A key takes the place of the one before it in the same key
+        // format. Keys in other formats stay: they are the same key, served
+        // for other systems.
+        self.keys.retain(|held| held.key_format != key.key_format);
+        if self.keys.len() >= Limits::MAX_KEYS_PER_SEGMENT {
+            return Err(HlsError::InvalidTag {
+                line,
+                tag: TAG,
+                reason: "too many key formats apply at once",
+            });
+        }
+        self.keys.push(Arc::new(key));
+        Ok(())
+    }
+
     /// A link in a media playlist: the segment its `EXTINF` announced.
     fn segment(&mut self, line: usize, link: &str) -> Result<(), HlsError> {
         let Some((_, duration, title)) = self.open_segment.extinf.take() else {
@@ -407,7 +440,7 @@ impl<'a> Reader<'a> {
             discontinuity: open.discontinuity,
             program_date_time: open.program_date_time,
             map: self.map.clone(),
-            keys: Vec::new(),
+            keys: self.keys.clone(),
         });
         Ok(())
     }
@@ -573,7 +606,7 @@ impl<'a> Reader<'a> {
                 i_frames_only: self.i_frames_only,
                 independent_segments: self.independent_segments,
                 segments: self.segments,
-                protection: Protection::Clear,
+                protection: self.protection,
             })),
         }
     }
