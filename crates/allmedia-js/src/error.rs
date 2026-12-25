@@ -50,13 +50,31 @@ pub enum JsError {
     /// was stopped. The sandbox is poisoned.
     TimeLimit,
     /// The script asked for more memory than
-    /// [`Limits::memory_bytes`](crate::Limits), or its result was too large
-    /// to copy out. The sandbox is poisoned.
+    /// [`Limits::memory_bytes`](crate::Limits) and that ended the call, or
+    /// its result could not be copied out within the limit. The sandbox is
+    /// poisoned.
     ///
-    /// When memory is so full that the engine cannot even build its own
-    /// error object, it throws a bare `null` instead. An uncaught `null` is
-    /// therefore reported as this error, including the rare case of a script
-    /// that really executes `throw null`.
+    /// The bound on memory itself holds without exception. What is not
+    /// promised is that running out always ends the call, because a script
+    /// can sometimes catch it and carry on inside the same bound:
+    ///
+    /// - `try`/`catch` does not see the engine's out-of-memory error, but a
+    ///   promise does: thrown inside a promise's function, the error becomes
+    ///   a rejection the script can handle.
+    /// - When memory is so full that the engine cannot even build its error
+    ///   object, it throws a bare `null` instead, and `catch` takes that
+    ///   like any other value.
+    ///
+    /// A call that goes on after that returns whatever the script makes of
+    /// it, and the sandbox is not poisoned. So this error says that running
+    /// out of memory ended a call; its absence does not say that no script
+    /// ever ran out.
+    ///
+    /// The other way round, a script can look as if it ran out: an uncaught
+    /// `null`, and an uncaught `InternalError` without a message of its own,
+    /// are what the engine throws when memory is nearly gone, so a script
+    /// that really executes `throw null` or `throw new InternalError()` is
+    /// reported as this error too.
     MemoryLimit,
     /// A value cannot cross the boundary: a function, a symbol, a big
     /// integer, a promise, a proxy, a string with half a surrogate pair, or
