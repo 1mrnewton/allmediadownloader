@@ -39,6 +39,7 @@ pub struct File {
     path: Vec<String>,
     length: u64,
     offset: u64,
+    padding: bool,
 }
 
 impl File {
@@ -58,6 +59,14 @@ impl File {
     /// laid end to end in order.
     pub fn offset(&self) -> u64 {
         self.offset
+    }
+
+    /// True if the file is padding (BEP 47): zero bytes put between files so
+    /// that the next file starts on a piece boundary. Hybrid torrents always
+    /// have them. The bytes count in pieces and offsets, but the file is not
+    /// content and need not exist on disk.
+    pub fn is_padding(&self) -> bool {
+        self.padding
     }
 }
 
@@ -110,6 +119,7 @@ impl Info {
                     path: vec![name.clone()],
                     length: file_length(dict)?,
                     offset: 0,
+                    padding: false,
                 };
                 (vec![file], true)
             }
@@ -285,10 +295,16 @@ fn files(list: &Value<'_>) -> Result<Vec<File>, Error> {
         if !tree.add_file(&on_disk) {
             return Err(Error::PathConflict(index));
         }
+        // BEP 47: `attr` is a string of flags, `p` for padding.
+        let padding = dict
+            .get("attr")
+            .and_then(Value::as_bytes)
+            .is_some_and(|flags| flags.contains(&b'p'));
         files.push(File {
             path,
             length,
             offset: 0,
+            padding,
         });
     }
     Ok(files)
@@ -766,6 +782,27 @@ mod tests {
             parse(with(entries, "pieces", None)),
             Err(Error::Missing("pieces"))
         );
+    }
+
+    #[test]
+    fn padding_files_are_marked() {
+        let pad = Item::dict([
+            ("attr", Item::from("p")),
+            ("length", Item::from(1)),
+            ("path", Item::list([Item::from(".pad"), Item::from("1")])),
+        ]);
+        let hidden = Item::dict([
+            ("attr", Item::from("hx")),
+            ("length", Item::from(4)),
+            ("path", Item::list([Item::from("b")])),
+        ]);
+        let info = parse(multi(vec![file(3, &["a"]), pad, hidden])).unwrap();
+        let padding: Vec<bool> = info.files().iter().map(File::is_padding).collect();
+        assert_eq!(padding, [false, true, false]);
+        // Padding still takes its place in the data.
+        assert_eq!(info.files()[2].offset(), 4);
+        assert_eq!(info.total_length(), 8);
+        assert!(!parse(single()).unwrap().files()[0].is_padding());
     }
 
     #[test]
