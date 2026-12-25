@@ -337,6 +337,22 @@ mod tests {
     }
 
     #[test]
+    fn a_dash_format_named_mp4_names_no_container() {
+        let mut video = format(FormatKind::VideoOnly, "mp4", Some("avc1.4d401f"), None);
+        video.protocol = Protocol::Dash;
+        assert_eq!(
+            StreamDesc::from_format(&video),
+            [StreamDesc::video(VideoCodec::H264)]
+        );
+        let mut audio = format(FormatKind::AudioOnly, "m4a", None, Some("mp4a.40.2"));
+        audio.protocol = Protocol::Dash;
+        assert_eq!(
+            StreamDesc::from_format(&audio),
+            [StreamDesc::audio(AudioCodec::Aac)]
+        );
+    }
+
+    #[test]
     fn the_language_goes_to_the_audio() {
         let mut both = format(FormatKind::Muxed, "mp4", Some("h265"), Some("aac"));
         both.language = Some("pt-BR".into());
