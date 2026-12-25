@@ -60,6 +60,10 @@ impl Default for DownloadOptions {
 /// Everything needed to continue a paused download later, even after the app
 /// restarts. Store it however you like (it's `Serialize`); pass it back in
 /// [`DownloadRequest::resume`].
+///
+/// It describes bytes in the partial file, so it is only used if that file
+/// is still there at its full length and the server still has the same
+/// file. Otherwise the download starts over.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResumeState {
     pub total: u64,
@@ -254,7 +258,9 @@ const UNKNOWN: u64 = u64::MAX;
 enum Signal {
     Run,
     Pause,
-    /// Another connection failed for good; stop without saving more.
+    /// Another connection failed for good. The rest write out what they
+    /// already hold (it stays resumable) and stop; the download ends with
+    /// that connection's error.
     Abort,
 }
 

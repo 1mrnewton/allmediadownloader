@@ -4,11 +4,20 @@
 //!   a connection that finishes early takes over half of the slowest
 //!   remaining range, so every connection stays busy to the end.
 //! - **Resume** across restarts: [`ResumeState`] is plain serde data you can
-//!   store anywhere. If the file changed on the server, the download starts
-//!   over instead of producing a corrupt file.
+//!   store anywhere. If the file changed on the server, or the partial file
+//!   is gone or cut short, the download starts over instead of producing a
+//!   corrupt file.
 //! - **Link refresh**: downloads come from a [`Source`]. When a signed link
 //!   expires mid-download (401/403/410), the source is asked for a new one and
 //!   the same file continues.
+//! - **One file, start to end**: every range response is checked against
+//!   the size, ETag and date of the first one (and asked for with
+//!   `If-Range`). A file replaced in mid-download, or a fresh link to
+//!   another file, ends with [`EngineError::FileChanged`].
+//! - **Retries** count failures in a row: a connection that keeps breaking
+//!   but keeps delivering is retried until the file is complete.
+//! - **Credentials stay home**: cookies and `Authorization` given for a link
+//!   are not sent to another host it redirects to.
 //! - **Speed limits**: a [`RateLimiter`] per download and one engine-wide,
 //!   both adjustable live.
 //! - Falls back to one connection when the server doesn't support ranges.

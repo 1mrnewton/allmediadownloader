@@ -9,7 +9,9 @@ use crate::{EngineError, SourceRequest};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProbeInfo {
     /// URL after redirects. Connections use this directly, so redirects
-    /// aren't followed again by every connection.
+    /// aren't followed again by every connection. If it is on another host
+    /// than the source's link, the source's `Cookie`, `Authorization` and
+    /// `Proxy-Authorization` headers are not sent to it.
     pub url: Url,
     /// Size in bytes, if the server said.
     pub total: Option<u64>,
