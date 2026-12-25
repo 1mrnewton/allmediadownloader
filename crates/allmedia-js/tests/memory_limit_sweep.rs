@@ -62,3 +62,10 @@ fn assert_always_the_memory_limit(source: &str) {
 fn an_array_of_strings_ends_at_the_limit_wherever_it_falls() {
     assert_always_the_memory_limit("var all = []; for (;;) { all.push('item ' + all.length); }");
 }
+
+#[test]
+fn an_object_filled_with_objects_ends_at_the_limit_wherever_it_falls() {
+    assert_always_the_memory_limit(
+        "var bag = {}; for (var i = 0; ; i++) { bag['key' + i] = { index: i }; }",
+    );
+}
