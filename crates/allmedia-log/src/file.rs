@@ -101,9 +101,7 @@ fn append_to(path: &Path) -> io::Result<(File, u64)> {
 fn open_or_make(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.create(true).append(true).read(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, OWNER_ONLY);
-    let file = options.open(path)?;
+    let file = for_owner_only(&mut options).open(path)?;
     #[cfg(unix)]
     close_to_others(&file);
     Ok(file)
@@ -130,6 +128,14 @@ fn end_last_line(file: &mut File) -> io::Result<u64> {
 #[cfg(unix)]
 const OWNER_ONLY: u32 = 0o600;
 
+/// Whatever these options make, nobody but its owner can read. On Windows it
+/// has the rights of its folder.
+pub(crate) fn for_owner_only(options: &mut OpenOptions) -> &mut OpenOptions {
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(options, OWNER_ONLY);
+    options
+}
+
 /// For a file that was there before with other rights. If it cannot be done
 /// (the file is somebody else's), a log is still better than none.
 #[cfg(unix)]
@@ -142,6 +148,38 @@ fn close_to_others(file: &File) {
     if open {
         let _ = file.set_permissions(fs::Permissions::from_mode(OWNER_ONLY));
     }
+}
+
+/// The lines in the last `max` bytes of the log at `path`. If that is all of
+/// it, those in the last `max` bytes of the older file beside it come first.
+/// Reads the files as they are and waits for no lock: a panic may come from a
+/// thread that is writing a line.
+pub(crate) fn newest_lines(path: &Path, max: u64) -> String {
+    // The lines, and whether they are all of the file.
+    let tail = |path: &Path| -> io::Result<(Vec<u8>, bool)> {
+        let mut file = File::open(path)?;
+        let from = file.metadata()?.len().saturating_sub(max);
+        file.seek(SeekFrom::Start(from))?;
+        let mut text = Vec::new();
+        // Bounded: another thread may write as fast as this one reads.
+        file.take(max).read_to_end(&mut text)?;
+        if from > 0 {
+            // The first line is most likely cut, and what it lost may be the
+            // word that says that the rest is a secret.
+            let cut = text.iter().position(|&b| b == b'\n');
+            text.drain(..cut.map_or(text.len(), |end| end + 1));
+        }
+        Ok((text, from == 0))
+    };
+    let (newest, all) = tail(path).unwrap_or((Vec::new(), true));
+    // A log that has just started over is nearly empty. The older lines are
+    // only of use if none is missing between them and the others.
+    let mut text = Vec::new();
+    if all && let Ok((before, _)) = tail(&older(path)) {
+        text = before;
+    }
+    text.extend(newest);
+    String::from_utf8_lossy(&text).into_owned()
 }
 
 /// `<name>.1`, beside the file.
@@ -240,6 +278,42 @@ mod tests {
         let kept = text.lines().count();
         assert!(kept >= 5, "{text}");
         assert_eq!(text, (51 - kept..51).map(line).collect::<String>());
+    }
+
+    #[test]
+    fn the_newest_lines_go_back_into_the_older_file() {
+        let folder = Folder::new("newest");
+        let path = folder.path().join("test.log");
+        assert_eq!(newest_lines(&path, 100), "");
+        let mut log = CappedFile::open(&path, 20).unwrap();
+        for n in 1..=5 {
+            log.write(&format!("line {n}\n"));
+        }
+        assert_eq!(newest_lines(&path, 100), "line 3\nline 4\nline 5\n");
+        // A line that is not all there is left out.
+        assert_eq!(newest_lines(&path, 10), "line 4\nline 5\n");
+        assert_eq!(newest_lines(&path, 4), "");
+        fs::write(&path, [0xff, b'a', b'\n']).unwrap();
+        fs::remove_file(older(&path)).unwrap();
+        assert_eq!(newest_lines(&path, 100), "\u{fffd}a\n");
+    }
+
+    #[test]
+    fn no_lines_are_missing_between_the_newest_ones() {
+        let folder = Folder::new("no-gap");
+        let path = folder.path().join("test.log");
+        let lines = |range: std::ops::Range<usize>| -> String {
+            range.map(|n| format!("line {n:04}\n")).collect()
+        };
+        fs::write(older(&path), lines(0..100)).unwrap();
+        fs::write(&path, lines(100..200)).unwrap();
+        // Of ten bytes each, and the first one is always cut.
+        for (max, first) in [(50, 196), (990, 102), (999, 101), (1000, 0)] {
+            assert_eq!(newest_lines(&path, max), lines(first..200), "{max}");
+        }
+        // It was moved aside a moment ago.
+        fs::remove_file(&path).unwrap();
+        assert_eq!(newest_lines(&path, 50), lines(96..100));
     }
 
     #[cfg(unix)]
