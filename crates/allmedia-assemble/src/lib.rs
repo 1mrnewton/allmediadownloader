@@ -1,0 +1,50 @@
+//! One download made of several parts.
+//!
+//! Many sites serve a video as one file with the picture and another with
+//! the sound, or as streams cut into pieces. This crate downloads all of it
+//! at the same time, has a media backend put it together, and looks like a
+//! single download from outside: one progress, one pause, one record to
+//! resume from, one result.
+//!
+//! - A [`Part`] is a file, downloaded by [`allmedia_engine`], or a stream,
+//!   whose pieces [`allmedia_stream`] brings. Another kind of stream plugs
+//!   in through [`StreamFetch`].
+//! - An [`Assembly`] says which parts, what to make of them ([`Finish`]),
+//!   where the result goes, and a work folder for everything until then.
+//! - [`Assembler::check`] asks the media backends whether they can do it,
+//!   before anything is downloaded. [`Assembler::start`] does it.
+//! - An [`AssemblyHandle`] and its [`AssemblyControl`] give the
+//!   [`Progress`], pause it, and give the [`ResumeRecord`] to carry on from.
+//!
+//! The parts share the engine's global speed limit with every other
+//! download. The media work itself is done by the backends of an
+//! [`allmedia_media::MediaRouter`]; this crate has none.
+//!
+//! The crate needs a tokio runtime. It keeps no global state and writes no
+//! log.
+
+mod assembler;
+mod assembly;
+mod download;
+mod error;
+mod folder;
+mod pieces;
+mod plan;
+mod progress;
+mod record;
+mod shared;
+mod stream;
+mod throttle;
+
+pub use assembler::{Assembler, AssemblyControl, AssemblyHandle, Outcome};
+pub use assembly::{Assembly, AssemblyOptions, Finish, Part, PartId, PartRole};
+pub use error::{AssembleError, PartError};
+pub use folder::discard;
+pub use progress::{Phase, Progress};
+pub use record::ResumeRecord;
+pub use stream::{HlsStream, StreamFetch};
+
+/// The example in the README is compiled with the doc tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod readme {}
