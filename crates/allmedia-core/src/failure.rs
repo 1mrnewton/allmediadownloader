@@ -289,7 +289,7 @@ impl From<AssembleError> for Failure {
             AssembleError::Finish { ref cause, .. } => {
                 // With the file it is about, which the message leaves out.
                 warn!("putting a download together failed: {cause}");
-                match cause {
+                match **cause {
                     MediaError::Io { .. } => FailureKind::Disk,
                     MediaError::Unsupported(_) | MediaError::InputUnfit { .. } => {
                         FailureKind::Unsupported

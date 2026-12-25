@@ -400,10 +400,9 @@ impl JobTask {
                 let why = match &e {
                     e if e.is_expired() => links.take_failure(),
                     AssembleError::Unsupported(_) => Some(kit.cannot(merging)),
-                    AssembleError::Finish {
-                        cause: MediaError::InputUnreadable { .. },
-                        ..
-                    } => {
+                    AssembleError::Finish { cause, .. }
+                        if matches!(**cause, MediaError::InputUnreadable { .. }) =>
+                    {
                         // What was downloaded is no use to anybody, and with
                         // it every new try would end the same way.
                         if let Err(e) = allmedia_assemble::discard(&work).await {

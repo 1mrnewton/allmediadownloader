@@ -437,7 +437,7 @@ async fn finish(
         let index = about.and_then(|path| ready.iter().position(|part| part.has(path)));
         AssembleError::Finish {
             part: index.map(|index| PartId::of(index, &assembly.parts[index])),
-            cause,
+            cause: Box::new(cause),
         }
     });
 
@@ -474,10 +474,11 @@ async fn finish(
             run.shared.finishing(Some(1.0));
             Ok(Some(bytes))
         }
-        Err(AssembleError::Finish {
-            cause: MediaError::Cancelled,
-            ..
-        }) if run.shared.is_paused() => Ok(None),
+        Err(AssembleError::Finish { cause, .. })
+            if cause.is_cancelled() && run.shared.is_paused() =>
+        {
+            Ok(None)
+        }
         Err(error) => Err(error),
     }
 }

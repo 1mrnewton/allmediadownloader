@@ -69,7 +69,7 @@ pub enum AssembleError {
         /// Which part it is about, when it is about one.
         part: Option<PartId>,
         /// The media backend's error.
-        cause: MediaError,
+        cause: Box<MediaError>,
     },
     /// The work folder or the destination could not be read or written.
     Io {
@@ -151,7 +151,7 @@ impl fmt::Display for AssembleError {
                 write!(f, "the {} could not be downloaded: {cause}", part.role)
             }
             Self::Finish { part, cause } => {
-                let why = match cause {
+                let why = match &**cause {
                     MediaError::InputUnreadable { reason, .. }
                     | MediaError::InputUnfit { reason, .. } => reason.clone(),
                     MediaError::Protected { .. } => "it is protected (DRM)".into(),
@@ -175,7 +175,7 @@ impl Error for AssembleError {
         match self {
             Self::Unsupported(unsupported) => Some(unsupported),
             Self::Part { cause, .. } => Some(cause.as_ref()),
-            Self::Finish { cause, .. } => Some(cause),
+            Self::Finish { cause, .. } => Some(cause.as_ref()),
             Self::Io { source, .. } => Some(source),
             Self::Crashed(error) => Some(error),
             _ => None,
@@ -279,7 +279,7 @@ mod tests {
                 index: 1,
                 role: PartRole::Sound,
             }),
-            cause,
+            cause: Box::new(cause),
         };
         assert_eq!(
             failed(MediaError::unreadable(path, "it is cut short")).to_string(),
@@ -292,7 +292,7 @@ mod tests {
             failed(MediaError::input(path, &locked)),
             AssembleError::Finish {
                 part: None,
-                cause: MediaError::io("/dl/.amd-0.part", locked),
+                cause: Box::new(MediaError::io("/dl/.amd-0.part", locked)),
             },
         ] {
             assert!(!error.to_string().contains(".amd"), "{error}");
