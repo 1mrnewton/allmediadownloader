@@ -61,6 +61,7 @@ mod progress;
 mod rate;
 mod segments;
 mod source;
+mod traffic;
 
 pub use download::{
     DownloadControl, DownloadHandle, DownloadOptions, DownloadRequest, Engine, Outcome, ResumeState,
