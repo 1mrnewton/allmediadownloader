@@ -14,7 +14,7 @@ use std::{
 
 use allmedia_engine::{
     BoxFuture, DownloadOptions, DownloadRequest, Engine, EngineError, Outcome, RateLimiter,
-    ResumeState, Source, SourceRequest, UrlSource,
+    ResumeState, Segment, Source, SourceRequest, UrlSource,
 };
 use allmedia_net::{Net, NetConfig, RetryPolicy, Url};
 use allmedia_testkit::{ServerConfig, serve};
@@ -242,25 +242,24 @@ async fn pause_then_resume_continues_where_it_stopped() {
     engine.start(req).wait().await.unwrap();
 
     assert_file(&dest, &server.body);
-    // No range asked for on resume may start inside bytes we already had.
-    // (Bytes the server pushed into socket buffers for a connection later cut
-    // short by a steal are normal in-flight waste, so we check requests, not
-    // byte counts.)
-    let resumed: Vec<u64> = server.state.range_log.lock().unwrap()[first_run..]
+    assert_continued(&server.state.range_log.lock().unwrap()[first_run..], &saved);
+}
+
+/// A resume continued from `saved` instead of starting over: no range it
+/// asked for (`ranges`, the server's log for that run) starts inside bytes
+/// that were already on disk. (Bytes the server pushed into socket buffers
+/// for a connection later cut short by a steal are normal in-flight waste,
+/// so this checks requests, not byte counts.)
+#[track_caller]
+fn assert_continued(ranges: &[String], saved: &[Segment]) {
+    let starts: Vec<u64> = ranges
         .iter()
         .filter(|r| *r != "bytes=0-0")
-        .map(|r| {
-            r["bytes=".len()..]
-                .split('-')
-                .next()
-                .unwrap()
-                .parse()
-                .unwrap()
-        })
+        .map(|r| range_start(r))
         .collect();
-    assert!(!resumed.is_empty());
-    for start in resumed {
-        for seg in &saved {
+    assert!(!starts.is_empty());
+    for start in starts {
+        for seg in saved {
             assert!(
                 !(start >= seg.start && start < seg.cursor()),
                 "resume re-requested downloaded bytes at {start} (segment {seg:?})"
