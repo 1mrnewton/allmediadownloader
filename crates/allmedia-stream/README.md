@@ -1,0 +1,256 @@
+# allmedia-stream
+
+Brings an HLS stream's pieces to disk: it reads the playlist, downloads the
+initialization section and every segment into a folder, and hands back the
+files in playback order. It does not join them. A muxer takes it from there.
+
+- **In parallel**: six pieces at a time unless you say otherwise, through
+  one shared [`allmedia-net`](../allmedia-net) client, so its per-host
+  limits and retries apply.
+- **Resumable**: a small state file in the folder records the complete
+  pieces. A second fetch into the same folder asks only for what is missing,
+  also after the links were signed anew, if the caller says what the stream
+  is.
+- **All or an error**: a piece is written under a temporary name and renamed
+  when it is complete and checked. A fetch returns every piece or an error
+  that names what failed; nothing partial is reported as success.
+- **Byte ranges** (`EXT-X-BYTERANGE`) are asked for with `Range` and must
+  come back as exactly those bytes.
+- **Bounded**: a playlist is text from a server nobody vouches for. Its
+  size, its segment count and the size of every piece have limits, stated
+  below.
+- **Honest about what it does not do**: a live stream, an encrypted stream
+  and a stream under DRM each end in their own error before a single piece
+  is asked for.
+
+Playlists are parsed by [`allmedia-hls`](../allmedia-hls). Needs a tokio
+runtime. No global state, no logger.
+
+## Example
+
+```rust,no_run
+use std::path::Path;
+
+use allmedia_net::{Net, NetConfig};
+use allmedia_stream::{FetchOptions, Limits, Plan, StreamRequest, Url, fetch, plan};
+
+# async fn run() -> Result<(), Box<dyn std::error::Error>> {
+let net = Net::new(&NetConfig::default())?;
+let link = Url::parse("https://media.example/show/master.m3u8")?;
+let request = StreamRequest::new(link).header("Referer", "https://media.example/watch");
+
+// What is behind the link? A master playlist lists qualities; pick one.
+let media = match plan(&net, &request, &Limits::default()).await? {
+    Plan::Media(media) => media.url,
+    Plan::Master(master) => {
+        let best = master.variants.iter().max_by_key(|variant| variant.bandwidth);
+        best.ok_or("no variant")?.url.clone()
+    }
+};
+
+// Every piece of it into a folder that belongs to this stream.
+let request = StreamRequest::new(media).header("Referer", "https://media.example/watch");
+let fetched = fetch(&net, &request, Path::new("show-720p"), &FetchOptions::default()).await?;
+
+println!("{} segments, {:?}, {:?}", fetched.segments.len(), fetched.container, fetched.duration);
+if let Some(init) = &fetched.init {
+    println!("starts with {}", init.display());
+}
+# Ok(()) }
+```
+
+## What `plan` returns
+
+`plan` fetches one playlist and says what it is.
+
+- **A master playlist** comes back as plain data: every variant with its
+  resolution, bandwidth, frame rate, codecs and the absolute link of its
+  media playlist, and every audio track with its group, language, name,
+  channel count and link. A variant names the audio group that goes with it;
+  an audio track without a link is inside the variant's own segments.
+- **A media playlist** comes back as just that, with its address. `fetch`
+  reads it again.
+
+Relative links are resolved against the playlist's address after redirects.
+A playlist whose keys belong to a DRM system is not planned: it ends in
+`StreamError::Drm`.
+
+## What `fetch` returns
+
+| Field | Meaning |
+|---|---|
+| `init` | The initialization section (`EXT-X-MAP`), when the stream has one |
+| `segments` | Every segment, in playback order |
+| `container` | `MpegTs`, `FragmentedMp4` or `Unknown`, read from the first bytes of the first piece |
+| `duration` | The sum of the segments' durations |
+| `discontinuities` | Indexes into `segments`: the first segment after each `EXT-X-DISCONTINUITY` |
+| `bytes` | The size of all pieces together |
+
+The files are named by this crate (`init.mp4`, `seg-000000.ts`, ...). Only
+the extension is taken from a link, and only when it is short and plain.
+
+## Stopping and carrying on
+
+The folder belongs to one stream. Besides the pieces it holds an empty
+`stream.lock` and `stream.state`, a text file with one line per complete
+piece:
+
+```text
+allmedia-stream 2
+seg-000000.ts 564 9f3ac0d2e41b7a55
+seg-000002.ts 940 0c11d6a09e3b2f84
+```
+
+The fields are the piece's file name, its size and its identity. A line is
+added only after the piece has its final name. A fetch trusts a line only if
+it is whole, the identity is the one the piece has now, and
+the file is there with exactly that size; any other piece is downloaded
+again. So a file that was deleted, cut short or grown by hand comes again,
+and a folder without its state file proves nothing.
+
+**What makes a piece the same piece.** Two qualities of one video often name
+their segments alike, `720p/seg-0.ts` and `360p/seg-0.ts`, so a piece is
+known by its place in the playlist, its whole link (host, path and query)
+and its byte range. A folder with one quality's pieces is worth nothing to a
+fetch of the other.
+
+Links that are signed anew for every visit are other links by that rule, and
+bring everything again: wasteful, never wrong. A caller who knows what the
+stream is can say so:
+
+```rust
+use allmedia_stream::{StreamRequest, Url};
+
+fn request(media: Url) -> StreamRequest {
+    StreamRequest::new(media).identity("job 42, format hls-720")
+}
+```
+
+Then a piece is known by its place, that text, the file name at the end of
+its link and its byte range, and a fetch carries on after its links ran out.
+In return the same text must always mean the same stream, the same content
+at the same quality. The text is never sent; an empty one counts as none.
+
+A state file with another version in its first line counts as no state file.
+
+`FetchOptions::cancel` stops a fetch within moments, also in the middle of a
+piece. It ends with `StreamError::Cancelled` once all its disk work has
+ended: the folder then holds the recorded pieces, those two files and nothing
+else, and can be fetched into again or deleted. Dropping the future stops a
+fetch too, but nobody waits for the disk work then.
+
+One fetch at a time writes into a folder, across all processes: it holds a
+system lock on `stream.lock` until its last disk work has ended. Another
+fetch waits up to two seconds for it, which covers one that was just dropped,
+and then ends with `StreamError::Busy`. On a file system that cannot
+lock, such as a network mount without a lock service, this protection is
+missing.
+
+## When pieces fail
+
+| What happens | What the fetch does |
+|---|---|
+| No answer, a timeout, 408, 429, 5xx | The client retries the request itself (`NetConfig::retry`) |
+| Any failure after that: a status such as 404, an answer that is not 200 or 206, a connection that breaks, a body that stops short or has no bytes at all | The whole piece is asked for again, `piece_retries` times (3 by default), waiting 250 ms, then twice as long each time |
+| Still missing after the retries | `StreamError::Piece` with the piece's number, the number of tries and the last cause |
+| 401, 403 or 410, for the playlist or a piece | `StreamError::Expired` at once, with no retry. Look the stream up again and fetch into the same folder, with the same identity text as before |
+| A server that breaks the rules (see the limits) | `StreamError::Piece` after one try |
+
+A failed or cancelled fetch keeps the complete pieces for the next one.
+
+## Not yet, and never
+
+- **Live streams** (no `EXT-X-ENDLIST`): `StreamError::Live`, "live streams
+  aren't supported yet".
+- **Encrypted streams** (`METHOD=AES-128`): `StreamError::Encrypted`,
+  "encrypted streams aren't supported yet", unless a `Decryptor` is given.
+- **DRM** (FairPlay, Widevine, PlayReady, sample encryption, any key format
+  that is not the plain one): `StreamError::Drm`, always. A decryptor is
+  never handed such a stream.
+- A playlist whose initialization section changes part way through:
+  `StreamError::Unsupported`.
+
+`Decryptor` is the one place where decryption plugs in. It is called once
+for every encrypted piece, after the piece is complete under its temporary
+name and before the rename, with the key's link, the IV (the key tag's own,
+or the segment's media sequence number when the tag has none) and the
+sequence number. It replaces the content of the file. The fetch itself never
+asks for a key.
+
+## Limits
+
+Everything a server can make a fetch do is bounded. `Limits` holds the
+numbers; these are the defaults.
+
+| What | Limit | Past it |
+|---|---|---|
+| Playlist text | 16 MiB (`max_playlist_bytes`), counted as it is read, whatever the server declares | `PlaylistTooLarge` |
+| One link: the playlist's address, as given and after redirects, a piece's, and that of a piece's key | 8 KiB (`max_link_bytes`) | `LinkTooLong` |
+| One link as it stands in the playlist's text | the same 8 KiB, before the playlist is parsed | `PlaylistLinkTooLong` |
+| The memory the playlist's text and its links take, each link written out in full | 64 MiB (`max_resolved_bytes`), counted from the text before it is parsed | `LinksTooLarge` |
+| Segments in a media playlist | 100 000 (`max_segments`) | `TooManySegments` |
+| Entries in a master playlist | 10 000 (the parser's own limit) | `Playlist` |
+| One piece | 4 GiB (`max_piece_bytes`); for a byte-range piece also never more than its range says | `Piece` with `TooLarge`: the download stops before the extra bytes reach the disk |
+| The whole stream | none by default (`max_total_bytes`) | `TooLarge` |
+| Requests at the same time | 6 (`FetchOptions::parallel`), and the client's limit per host | they wait |
+| Tries for one piece | 4 (`piece_retries` + 1), each with at most the client's redirects (10) | `Piece` |
+
+**Memory.** A playlist's links are kept as full addresses, so `seg-0.ts` at
+an address of 8000 bytes costs 8000 bytes, once for every segment.
+`max_resolved_bytes` bounds that product. It counts the text twice (titles
+and names are copied out of it) and, for every line with a link (a segment,
+`EXT-X-MAP`, `EXT-X-KEY`, `EXT-X-MEDIA` and the like), twice the address
+without its query and the link, because a text that grows gets up to twice
+the room it needs. A full link that is kept as written counts once. An
+international host name can become four times as long when it is written in
+letters and digits, so a link that names a host is measured, not guessed.
+100 000 segments pass with an address of up to about 300 bytes.
+
+`tests/memory.rs` builds playlists that use the default limits up in
+fourteen different ways and has each read in a process of its own: measured
+on macOS on 2026-12-25, in debug and release builds, the whole process
+stayed below 125 MB for a plan and below 150 MB for a fetch up to its first
+piece. The test fails at 200 MB.
+
+A whole-file piece must be answered with status 200 and at least one byte.
+Another status that is no error (204, say) and an empty body are failed
+tries like any other, and nothing empty is ever kept as a piece.
+
+A byte-range piece must be answered with status 206 and a `Content-Range`
+for exactly the bytes asked for (or with status 200 and the whole file, when
+the range is the whole file). Other bytes, an unnamed part or the whole file
+in place of a part end the piece after one try.
+
+Links must be `http` or `https`: the playlist's own, and every piece's.
+
+**Another host.** Pieces may live on another host than the playlist, and
+either may redirect to one. The caller's `Cookie`, `Authorization` and
+`Proxy-Authorization` headers were given for the host of the link passed in
+and go only there, whether another host is reached by a link in the playlist
+or by a redirect. The other headers go to every host, with one exception
+the HTTP client makes: when it follows a redirect it writes a `Referer` of
+its own, the address that redirected. The size limits hold whichever host
+answers.
+
+## Progress and speed
+
+- `FetchOptions::progress` is called with the pieces done, the pieces in
+  total and the bytes so far: once at the start (with what an earlier fetch
+  left), after every piece, and about ten times a second while bytes arrive.
+- `FetchOptions::throttle` takes a `Throttle`: a small trait with an async
+  `consume(bytes)`, called for every chunk before it is written. Sleep in it
+  to share one speed limit with other downloads.
+
+## Try it
+
+```text
+cargo run -p allmedia-stream --example hls-serve
+cargo run -p allmedia-stream --example hls-get -- http://127.0.0.1:<port>/master.m3u8 target/hls-get
+```
+
+`hls-serve` serves a small made-up stream on this machine and prints its
+links. `hls-get` takes a playlist link and a folder; run it a second time
+into the same folder and it asks for nothing but the playlist.
+
+Part of [All Media Downloader](https://github.com/1mrnewton/allmediadownloader).
+Licensed under MIT or Apache-2.0, at your option.

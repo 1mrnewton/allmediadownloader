@@ -1,0 +1,263 @@
+//! The file under the log: appends whole lines and starts over at the cap.
+
+use std::{
+    ffi::OsString,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+};
+
+#[derive(Debug)]
+pub(crate) struct CappedFile {
+    path: PathBuf,
+    max_size: u64,
+    /// `None` after something went wrong with it; the next line opens it
+    /// again.
+    file: Option<File>,
+}
+
+impl CappedFile {
+    pub(crate) fn open(path: &Path, max_size: u64) -> io::Result<Self> {
+        if let Some(folder) = path.parent() {
+            fs::create_dir_all(folder)?;
+        }
+        let mut file = open_or_make(path)?;
+        // A full disk is what cuts a line short, and it may be full still.
+        // That is no reason to go without a log: the next line tries again.
+        let ready = end_last_line(&mut file).is_ok();
+        Ok(Self {
+            path: path.to_owned(),
+            max_size,
+            file: ready.then_some(file),
+        })
+    }
+
+    /// Appends one line, its line break included. A line that cannot be
+    /// written is dropped.
+    pub(crate) fn write(&mut self, line: &str) {
+        let Ok((mut file, size)) = self.current() else {
+            return;
+        };
+        if size > 0 && size + line.len() as u64 > self.max_size {
+            // Closed first: not every system renames an open file.
+            drop(file);
+            self.start_over();
+            let Ok((next, _)) = append_to(&self.path) else {
+                return;
+            };
+            file = next;
+        }
+        // One write per line: lines of a second process that shares the file
+        // never land in the middle of one of ours.
+        if file.write_all(line.as_bytes()).is_ok() {
+            self.file = Some(file);
+        }
+        // After a failed write, on a full disk mostly, part of the line may
+        // be in the file. Opening it again sees to that.
+    }
+
+    /// The file at the path, and its size. The one we have open may have been
+    /// deleted since, or moved aside by a second copy of the app: writing to
+    /// it still works then, but nobody would find the lines.
+    fn current(&mut self) -> io::Result<(File, u64)> {
+        if let Some(file) = self.file.take() {
+            let ours = file.metadata().map(|m| m.len());
+            let there = fs::metadata(&self.path).map(|m| m.len());
+            if let (Ok(ours), Ok(there)) = (ours, there)
+                && ours == there
+            {
+                return Ok((file, ours));
+            }
+        }
+        if let Some(folder) = self.path.parent() {
+            // Only the log's own folder. If more is missing, the data folder
+            // is gone, and making an empty one would hide that.
+            let _ = fs::create_dir(folder);
+        }
+        append_to(&self.path)
+    }
+
+    /// Makes room at the path: the file moves aside, or loses its older half
+    /// where it cannot.
+    fn start_over(&self) {
+        if fs::rename(&self.path, older(&self.path)).is_err() {
+            let text = fs::read(&self.path).unwrap_or_default();
+            let half = usize::try_from(self.max_size / 2).unwrap_or(usize::MAX);
+            let tail = &text[text.len().saturating_sub(half)..];
+            // The first line of that tail is most likely cut.
+            let whole = tail.iter().position(|&b| b == b'\n').map_or(0, |i| i + 1);
+            let _ = fs::write(&self.path, &tail[whole..]);
+        }
+    }
+}
+
+/// Opens the file for appending, at the start of a line, and gives its size.
+fn append_to(path: &Path) -> io::Result<(File, u64)> {
+    let mut file = open_or_make(path)?;
+    let size = end_last_line(&mut file)?;
+    Ok((file, size))
+}
+
+fn open_or_make(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true).read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, OWNER_ONLY);
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    close_to_others(&file);
+    Ok(file)
+}
+
+/// Ends the last line if it was cut short, so that the next one starts on its
+/// own. Gives the file's size.
+fn end_last_line(file: &mut File) -> io::Result<u64> {
+    let size = file.metadata()?.len();
+    if size == 0 {
+        return Ok(0);
+    }
+    let mut last = [0];
+    file.seek(SeekFrom::End(-1))?;
+    file.read_exact(&mut last)?;
+    if last == *b"\n" {
+        return Ok(size);
+    }
+    file.write_all(b"\n")?;
+    Ok(size + 1)
+}
+
+/// Read and write for the file's owner. A log names what somebody downloads.
+#[cfg(unix)]
+const OWNER_ONLY: u32 = 0o600;
+
+/// For a file that was there before with other rights. If it cannot be done
+/// (the file is somebody else's), a log is still better than none.
+#[cfg(unix)]
+fn close_to_others(file: &File) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let open = file
+        .metadata()
+        .is_ok_and(|m| m.permissions().mode() & 0o077 != 0);
+    if open {
+        let _ = file.set_permissions(fs::Permissions::from_mode(OWNER_ONLY));
+    }
+}
+
+/// `<name>.1`, beside the file.
+pub(crate) fn older(path: &Path) -> PathBuf {
+    let mut name = OsString::from(path);
+    name.push(".1");
+    name.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::Folder;
+
+    fn read(path: &Path) -> String {
+        fs::read_to_string(path).unwrap()
+    }
+
+    #[test]
+    fn a_line_cut_short_does_not_take_the_next_one_with_it() {
+        let folder = Folder::new("torn");
+        let path = folder.path().join("test.log");
+        // What a full disk or a crash leaves behind.
+        fs::write(&path, "whole\nhalf a li").unwrap();
+        let mut log = CappedFile::open(&path, 1000).unwrap();
+        log.write("next\n");
+        assert_eq!(read(&path), "whole\nhalf a li\nnext\n");
+        // An end that is whole gets no empty line.
+        CappedFile::open(&path, 1000).unwrap().write("last\n");
+        assert_eq!(read(&path), "whole\nhalf a li\nnext\nlast\n");
+    }
+
+    #[test]
+    fn a_failed_write_costs_its_own_line_only() {
+        let folder = Folder::new("failed-write");
+        let path = folder.path().join("test.log");
+        let mut log = CappedFile::open(&path, 1000).unwrap();
+        log.write("one\n");
+        // Nothing can be written through a handle for reading.
+        log.file = Some(File::open(&path).unwrap());
+        log.write("two\n");
+        log.write("three\n");
+        assert_eq!(read(&path), "one\nthree\n");
+    }
+
+    #[test]
+    fn a_deleted_file_is_made_again() {
+        let folder = Folder::new("deleted");
+        let path = folder.log();
+        let mut log = CappedFile::open(&path, 1000).unwrap();
+        log.write("one\n");
+        fs::remove_file(&path).unwrap();
+        log.write("two\n");
+        assert_eq!(read(&path), "two\n");
+        // The log's own folder as well.
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        log.write("three\n");
+        assert_eq!(read(&path), "three\n");
+        // The folder it is in is not ours to make: it may be on a disk that
+        // was taken out.
+        fs::remove_dir_all(folder.path()).unwrap();
+        log.write("four\n");
+        assert!(!folder.path().exists());
+    }
+
+    #[test]
+    fn a_file_moved_aside_by_another_process_is_followed() {
+        let folder = Folder::new("two-processes");
+        let path = folder.path().join("test.log");
+        let mut ours = CappedFile::open(&path, 20).unwrap();
+        ours.write("our first line\n");
+        // A second copy of the app starts, reaches the cap and ends.
+        let mut theirs = CappedFile::open(&path, 20).unwrap();
+        theirs.write("theirs\n");
+        assert_eq!(read(&older(&path)), "our first line\n");
+        // Ours sees the new file, and does not move it over the older one.
+        ours.write("our second\n");
+        assert_eq!(read(&path), "theirs\nour second\n");
+        assert_eq!(read(&older(&path)), "our first line\n");
+    }
+
+    #[test]
+    fn the_newest_lines_stay_when_the_file_cannot_be_moved_aside() {
+        let folder = Folder::new("blocked");
+        let path = folder.path().join("test.log");
+        // A folder stands where the older file would go.
+        fs::create_dir_all(older(&path).join("in the way")).unwrap();
+        let mut log = CappedFile::open(&path, 100).unwrap();
+        let line = |n: usize| format!("line {n:04}\n");
+        // The last line is one that makes room first.
+        for n in 0..51 {
+            log.write(&line(n));
+            assert!(fs::metadata(&path).unwrap().len() <= 100);
+        }
+        let text = read(&path);
+        let kept = text.lines().count();
+        assert!(kept >= 5, "{text}");
+        assert_eq!(text, (51 - kept..51).map(line).collect::<String>());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_owner_can_read_the_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let folder = Folder::new("owner");
+        let path = folder.log();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let mut log = CappedFile::open(&path, 10).unwrap();
+        log.write("line one\n");
+        log.write("line two\n");
+        assert_eq!((mode(&path), mode(&older(&path))), (0o600, 0o600));
+
+        // A file that others could read until now is closed to them.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        CappedFile::open(&path, 10).unwrap();
+        assert_eq!(mode(&path), 0o600);
+    }
+}

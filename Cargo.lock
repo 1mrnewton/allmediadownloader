@@ -94,9 +94,13 @@ name = "allmedia-desktop"
 version = "0.1.0"
 dependencies = [
  "allmedia-core",
+ "allmedia-extract",
+ "allmedia-log",
+ "allmedia-testkit",
  "gpui",
  "libc",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -152,6 +156,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "allmedia-log"
+version = "0.1.0"
+dependencies = [
+ "tracing",
+]
+
+[[package]]
 name = "allmedia-media"
 version = "0.1.0"
 dependencies = [
@@ -184,6 +195,16 @@ dependencies = [
  "serde_json",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "allmedia-stream"
+version = "0.1.0"
+dependencies = [
+ "allmedia-hls",
+ "allmedia-net",
+ "tokio",
+ "url",
 ]
 
 [[package]]
