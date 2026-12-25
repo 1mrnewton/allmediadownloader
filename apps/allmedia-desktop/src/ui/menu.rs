@@ -6,6 +6,7 @@
 //! [`menu_at`].
 
 use std::{
+    collections::HashMap,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -352,14 +353,12 @@ pub(crate) struct Menu {
     closed: bool,
 }
 
-/// The menu opened last. A window never has two, and none under a dialog: see
-/// [`close_open_menu`].
-struct OpenMenu {
-    menu: WeakEntity<Menu>,
-    window: WindowId,
-}
+/// The menu that is open in each window. A window never has two, and none
+/// under a dialog: see [`close_open_menu`]. A menu's entry goes with the menu.
+#[derive(Default)]
+struct OpenMenus(HashMap<WindowId, WeakEntity<Menu>>);
 
-impl Global for OpenMenu {}
+impl Global for OpenMenus {}
 
 /// Closes the menu that is open in this window, if there is one. Whatever
 /// takes the keyboard next calls this before it asks where the focus is, so
@@ -368,9 +367,8 @@ impl Global for OpenMenu {}
 pub(super) fn close_open_menu(window: &mut Window, cx: &mut App) {
     let this = window.window_handle().window_id();
     let open = cx
-        .try_global::<OpenMenu>()
-        .filter(|open| open.window == this)
-        .and_then(|open| open.menu.upgrade());
+        .try_global::<OpenMenus>()
+        .and_then(|open| open.0.get(&this)?.upgrade());
     if let Some(open) = open {
         open.update(cx, |menu, cx| menu.close(window, cx));
     }
@@ -403,10 +401,21 @@ impl Menu {
         let first = first.filter(|ix| *ix < entries.len());
         let focus = cx.focus_handle();
         let back = FocusBack::take(&focus, window, cx);
+        let here = window.window_handle().window_id();
         let menu = cx.new(|cx| {
             // The view that opened it may be dropped, and the menu with it.
             cx.on_release_in(window, |menu: &mut Self, window, _| menu.give_back(window))
                 .detach();
+            // Not with the window, which may be gone before the menu is.
+            let this = cx.entity_id();
+            cx.on_release(move |_, cx| {
+                let open = &mut cx.default_global::<OpenMenus>().0;
+                // Another menu may have opened here since.
+                if open.get(&here).is_some_and(|menu| menu.entity_id() == this) {
+                    open.remove(&here);
+                }
+            })
+            .detach();
             let menu = Self {
                 entries,
                 highlight: Highlight::new(first),
@@ -419,10 +428,8 @@ impl Menu {
             menu.show_highlight(window);
             menu
         });
-        cx.set_global(OpenMenu {
-            menu: menu.downgrade(),
-            window: window.window_handle().window_id(),
-        });
+        let open = &mut cx.default_global::<OpenMenus>().0;
+        open.insert(here, menu.downgrade());
         menu
     }
 
