@@ -44,7 +44,8 @@ the file with its frames.
   either nothing is installed.
 - Logging never fails for the caller. A line that cannot be written is
   dropped, and the next one tries to open the file again. A line that a full
-  disk cut short is ended before the next one is written.
+  disk cut short is ended before the next one is written; an app that starts
+  while the disk is still full has its log once there is room.
 - Each line is one write to the file, made before the call returns, so the
   last lines before a crash are there. Nothing needs flushing on the way out.
 - A log that was deleted while the app runs is made again at the next line.

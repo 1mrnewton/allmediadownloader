@@ -21,11 +21,14 @@ impl CappedFile {
         if let Some(folder) = path.parent() {
             fs::create_dir_all(folder)?;
         }
-        let (file, _) = append_to(path)?;
+        let mut file = open_or_make(path)?;
+        // A full disk is what cuts a line short, and it may be full still.
+        // That is no reason to go without a log: the next line tries again.
+        let ready = end_last_line(&mut file).is_ok();
         Ok(Self {
             path: path.to_owned(),
             max_size,
-            file: Some(file),
+            file: ready.then_some(file),
         })
     }
 
@@ -90,26 +93,37 @@ impl CappedFile {
 
 /// Opens the file for appending, at the start of a line, and gives its size.
 fn append_to(path: &Path) -> io::Result<(File, u64)> {
+    let mut file = open_or_make(path)?;
+    let size = end_last_line(&mut file)?;
+    Ok((file, size))
+}
+
+fn open_or_make(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.create(true).append(true).read(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, OWNER_ONLY);
-    let mut file = options.open(path)?;
+    let file = options.open(path)?;
     #[cfg(unix)]
     close_to_others(&file);
+    Ok(file)
+}
 
-    let mut size = file.metadata()?.len();
-    if size > 0 {
-        let mut last = [0];
-        file.seek(SeekFrom::End(-1))?;
-        file.read_exact(&mut last)?;
-        if last != *b"\n" {
-            // The last line was cut short. The next one starts on its own.
-            file.write_all(b"\n")?;
-            size += 1;
-        }
+/// Ends the last line if it was cut short, so that the next one starts on its
+/// own. Gives the file's size.
+fn end_last_line(file: &mut File) -> io::Result<u64> {
+    let size = file.metadata()?.len();
+    if size == 0 {
+        return Ok(0);
     }
-    Ok((file, size))
+    let mut last = [0];
+    file.seek(SeekFrom::End(-1))?;
+    file.read_exact(&mut last)?;
+    if last == *b"\n" {
+        return Ok(size);
+    }
+    file.write_all(b"\n")?;
+    Ok(size + 1)
 }
 
 /// Read and write for the file's owner. A log names what somebody downloads.
