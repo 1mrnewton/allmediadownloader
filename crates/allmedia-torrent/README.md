@@ -285,7 +285,8 @@ fn download(
   only those are read for others. They are not written again.
 - **Selection.** Files that are not selected do not appear. Where they share a
   piece with one that is, their bytes go to `.<name>.parts` in the download
-  folder, and move to the real file if it is selected later. The selection can
+  folder, or to `.<info-hash>.parts` if another torrent of that name has that
+  one, and move to the real file if it is selected later. The selection can
   change at any time.
 - **Finding what is there.** `check` reads everything and changes nothing.
   `save_state` gives bytes to keep, and `resume` takes them and reads only the

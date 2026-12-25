@@ -113,6 +113,18 @@ impl Root {
         if let Some(file) = self.open_to_write(relative)? {
             return Ok(file);
         }
+        match self.create(relative)? {
+            Some(file) => Ok(file),
+            // It came into being since the first look.
+            None => self
+                .open_to_write(relative)?
+                .ok_or_else(|| Error::Missing(self.full(relative))),
+        }
+    }
+
+    /// Makes a file, with its folders, for reading and writing. `None` if
+    /// something has the name already, whatever it is.
+    pub(super) fn create(&self, relative: &Path) -> Result<Option<File>, Error> {
         self.create_folders(relative)?;
         let path = self.full(relative);
         // `create_new` takes nothing that is there, a link included.
@@ -122,12 +134,9 @@ impl Root {
             .create_new(true)
             .open(&path);
         match created {
-            // It came into being since the first look.
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => self
-                .open_to_write(relative)?
-                .ok_or_else(|| Error::io(path, error)),
+            Ok(file) => Ok(Some(file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(None),
             Err(error) => Err(Error::io(path, error)),
-            Ok(file) => Ok(file),
         }
     }
 

@@ -58,7 +58,8 @@ pub enum Error {
     NotAFolder(PathBuf),
     /// Something other than a file stands where a file must be.
     NotAFile(PathBuf),
-    /// The side file is not the one of this torrent, and is left alone.
+    /// Every name the side file can have is taken by something else, which is
+    /// left alone.
     NotOurs(PathBuf),
 
     /// The disk is full, or the user's share of it is.

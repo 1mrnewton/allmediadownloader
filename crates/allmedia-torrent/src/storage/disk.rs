@@ -37,11 +37,12 @@ use crate::{Info, InfoHash};
 ///
 /// They do not appear. A piece that also has bytes of a selected file must be
 /// complete to be checked, though, and there the bytes of the others go to a
-/// file named `.<name of the torrent>.parts` in the download folder. They
-/// move to the real file when it is selected, and when the last of them has,
-/// the side file is deleted. It stays as long as there are any, also after
-/// the download: without them those pieces could not be checked again or
-/// given to others.
+/// file named `.<name of the torrent>.parts` in the download folder, or
+/// `.<info-hash>.parts` if something else has that name, such as another
+/// torrent of the same name. They move to the real file when it is selected,
+/// and when the last of them has, the side file is deleted. It stays as long
+/// as there are any, also after the download: without them those pieces could
+/// not be checked again or given to others.
 ///
 /// A file that is on the disk already is written to and read from even if it
 /// is not selected (any more).
@@ -92,6 +93,9 @@ impl DiskStorage {
     /// or [`resume`](Self::resume) finds out which are there. This creates no
     /// files, with one exception: if a file is selected now that was not when
     /// the folder was last used, its bytes move out of the side file.
+    ///
+    /// One torrent must not be written to by two storages in the same folder
+    /// at once.
     pub fn open(root: impl AsRef<Path>, info: &Info, selection: Selection) -> Result<Self, Error> {
         let pieces = Pieces::new(info)?;
         names::check(info)?;
@@ -384,10 +388,10 @@ impl Disk {
                 // flushed it has to stay, and if it is gone already, so is
                 // the need to flush it.
                 _staying = Some(self.selection());
-                if !parts.is_in_use() {
-                    return Ok(());
+                match parts.path() {
+                    Some(path) => path,
+                    None => return Ok(()),
                 }
-                parts.path()
             }
             (Key::Parts, None) => return Ok(()),
         };
@@ -478,10 +482,9 @@ impl Files for Disk {
     }
 
     fn missing(&self, at: At) -> Error {
-        let path = match self.parked_in(at.file) {
-            Some(parts) => parts.path(),
-            None => self.path(at.file),
-        };
-        Error::Missing(self.folder.root.full(path))
+        match self.parked_in(at.file) {
+            Some(parts) => parts.error_missing(&self.folder),
+            None => Error::Missing(self.folder.root.full(self.path(at.file))),
+        }
     }
 }

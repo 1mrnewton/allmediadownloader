@@ -599,44 +599,251 @@ fn files_smaller_than_a_piece_move_out_of_the_side_file_one_by_one() {
     );
 }
 
+/// The name the side file has if the other one is taken.
+fn second_side_file(torrent: &Torrent) -> String {
+    format!(".{}.parts", torrent.info.info_hash())
+}
+
 #[test]
 fn a_side_file_of_something_else_is_left_alone() {
+    const NOTES: &[u8] = b"the notes of somebody";
     let torrent = three();
     let folder = Folder::new();
-    let path = folder.root().join(SIDE_FILE);
-    fs::write(&path, b"the notes of somebody").unwrap();
-    let storage = DiskStorage::open(folder.root(), &torrent.info, Selection::only([1])).unwrap();
+    let second = second_side_file(&torrent);
+    let open = || DiskStorage::open(folder.root(), &torrent.info, Selection::only([1])).unwrap();
+    // It may be there before the storage is opened, or come afterwards.
+    for is_first in [true, false] {
+        let write = || fs::write(folder.root().join(SIDE_FILE), NOTES).unwrap();
+        if is_first {
+            write();
+        }
+        let storage = open();
+        write();
+        torrent.fetch_wanted(&storage);
+        assert_eq!(
+            folder.files(),
+            [&second, SIDE_FILE, "three/second"].map(String::from)
+        );
+        assert_eq!(missing(&check(&open()).0), [0, 5, 6]);
+        storage.set_selection(Selection::all()).unwrap();
+        torrent.fetch_wanted(&storage);
+        assert!(check(&storage).0.is_all());
+        assert_eq!(folder.files().len(), 4);
+        assert_eq!(fs::read(folder.root().join(SIDE_FILE)).unwrap(), NOTES);
+        fs::remove_dir_all(folder.root()).unwrap();
+        fs::create_dir(folder.root()).unwrap();
+    }
+
+    // Both names are taken.
+    let paths = [SIDE_FILE, &second].map(|name| folder.root().join(name));
+    for path in &paths {
+        fs::write(path, NOTES).unwrap();
+    }
+    let storage = open();
     let block = torrent.blocks(1)[0];
     let result = storage.write_block(block, torrent.data_of(block));
     assert!(
-        matches!(&result, Err(Error::NotOurs(at)) if *at == path),
+        matches!(&result, Err(Error::NotOurs(at)) if *at == paths[1]),
         "{result:?}"
     );
-    assert_eq!(fs::read(&path).unwrap(), b"the notes of somebody");
     // Without a border there is no need for it.
     storage.set_selection(Selection::all()).unwrap();
     torrent.fetch_wanted(&storage);
     assert!(storage.have().is_all());
-    assert_eq!(fs::read(&path).unwrap(), b"the notes of somebody");
+    for path in &paths {
+        assert_eq!(fs::read(path).unwrap(), NOTES);
+    }
+}
+
+/// Two torrents of one name, with no file in common.
+fn two_seasons() -> [Torrent; 2] {
+    [["s1a", "s1b", "s1c"], ["s2a", "s2b", "s2c"]].map(|names| {
+        let sizes = [50 * KIB, 90 * KIB, 60 * KIB];
+        let files: Vec<_> = names.into_iter().zip(sizes).collect();
+        Torrent::new("Show", 32 * KIB, &files)
+    })
+}
+
+/// Fetches what is wanted of both, then the rest, and looks at every byte.
+fn finish_both(folder: &Folder, torrents: &[Torrent; 2], storages: &[DiskStorage; 2]) {
+    let each = || torrents.iter().zip(storages);
+    for (torrent, storage) in each() {
+        assert_eq!(torrent.fetch_wanted(storage), [1, 2, 3, 4]);
+    }
+    let second = second_side_file(&torrents[1]);
+    let mut files = vec![".Show.parts", &second, "Show/s1b", "Show/s2b"];
+    files.sort_unstable();
+    assert_eq!(folder.files(), files);
+    for (torrent, storage) in each() {
+        for block in (1..5).flat_map(|piece| torrent.blocks(piece)) {
+            assert_eq!(storage.read_block(block).unwrap(), torrent.data_of(block));
+        }
+        // And each finds its own again.
+        let again = DiskStorage::open(folder.root(), &torrent.info, Selection::only([1])).unwrap();
+        assert_eq!(missing(&check(&again).0), [0, 5, 6]);
+    }
+    // The first name is free again when the second torrent is looked for.
+    for (torrent, storage) in each() {
+        let again = DiskStorage::open(folder.root(), &torrent.info, Selection::only([1])).unwrap();
+        assert_eq!(missing(&check(&again).0), [0, 5, 6]);
+        storage.set_selection(Selection::all()).unwrap();
+        assert_eq!(torrent.fetch_wanted(storage), [0, 5, 6]);
+        assert!(check(storage).0.is_all());
+        for (file, data) in torrent.files.iter().enumerate() {
+            assert_eq!(&fs::read(storage.path(file).unwrap()).unwrap(), data);
+        }
+    }
+    assert_eq!(folder.files().len(), 6);
+}
+
+#[test]
+fn two_torrents_of_one_name_opened_before_either_writes() {
+    let torrents = two_seasons();
+    let folder = Folder::new();
+    let storages = torrents.each_ref().map(|torrent| {
+        DiskStorage::open(folder.root(), &torrent.info, Selection::only([1])).unwrap()
+    });
+    finish_both(&folder, &torrents, &storages);
+}
+
+#[test]
+fn two_torrents_of_one_name_opened_one_after_the_other() {
+    let torrents = two_seasons();
+    let folder = Folder::new();
+    let open = |torrent: &Torrent| {
+        DiskStorage::open(folder.root(), &torrent.info, Selection::only([1])).unwrap()
+    };
+    let first = open(&torrents[0]);
+    // The start of piece 1 is the end of a file nobody wants.
+    let block = torrents[0].blocks(1)[0];
+    let data = torrents[0].data_of(block);
+    first.write_block(block, data).unwrap();
+    assert_eq!(folder.files(), [".Show.parts"]);
+    let second = open(&torrents[1]);
+    finish_both(&folder, &torrents, &[first, second]);
+}
+
+#[test]
+fn torrents_of_one_name_write_at_the_same_moment() {
+    let torrents = two_seasons();
+    for _ in 0..10 {
+        let folder = Folder::new();
+        let storages = torrents.each_ref().map(|torrent| {
+            DiskStorage::open(folder.root(), &torrent.info, Selection::only([1])).unwrap()
+        });
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for (torrent, storage) in torrents.iter().zip(&storages) {
+                scope.spawn(|| {
+                    barrier.wait();
+                    torrent.fetch_wanted(storage);
+                });
+            }
+        });
+        for (torrent, storage) in torrents.iter().zip(&storages) {
+            assert_eq!(missing(&check(storage).0), [0, 5, 6]);
+            storage.set_selection(Selection::all()).unwrap();
+            assert_eq!(torrent.fetch_wanted(storage), [0, 5, 6]);
+            assert!(check(storage).0.is_all());
+        }
+        assert_eq!(folder.files().len(), 6);
+    }
+}
+
+#[test]
+fn a_side_file_that_was_deleted_can_be_that_of_another_torrent_now() {
+    let torrents = two_seasons();
+    // With our file closed, and with it still open.
+    for is_closed in [true, false] {
+        let folder = Folder::new();
+        let [first, second] = torrents.each_ref().map(|torrent| {
+            DiskStorage::open(folder.root(), &torrent.info, Selection::only([1])).unwrap()
+        });
+        torrents[0].fetch_wanted(&first);
+        if is_closed {
+            first.save_state().unwrap();
+        }
+        let path = folder.root().join(".Show.parts");
+        fs::remove_file(&path).unwrap();
+        torrents[1].fetch_wanted(&second);
+        let theirs = fs::read(&path).unwrap();
+
+        let block = torrents[0].blocks(1)[0];
+        let result = first.read_block(block);
+        if is_closed {
+            assert!(
+                matches!(&result, Err(Error::Missing(at)) if *at == path),
+                "{result:?}"
+            );
+            assert!(!first.verify(1).unwrap());
+            assert!(
+                first
+                    .write_block(block, torrents[0].data_of(block))
+                    .is_err()
+            );
+            assert!(first.set_selection(Selection::all()).is_err());
+        } else {
+            assert_eq!(result.unwrap(), torrents[0].data_of(block));
+            first.set_selection(Selection::all()).unwrap();
+        }
+        assert_eq!(fs::read(&path).unwrap(), theirs);
+        assert_eq!(missing(&check(&second).0), [0, 5, 6]);
+    }
+}
+
+#[test]
+fn a_torrent_named_like_an_info_hash_leaves_that_name_alone() {
+    let folder = Folder::new();
+    let torrent = three();
+    let name = torrent.info.info_hash().to_string();
+    let other = Torrent::new(&name, 16 * KIB, &[("a", 100), ("b", 100)]);
+    let storage = DiskStorage::open(folder.root(), &other.info, Selection::only([1])).unwrap();
+    other.fetch_wanted(&storage);
+    let mut files = [second_side_file(&other), format!("{name}/b")];
+    files.sort_unstable();
+    assert_eq!(folder.files(), files);
 }
 
 #[test]
 fn a_side_file_that_was_only_begun_is_made_again() {
     let torrent = three();
     let folder = Folder::new();
-    let path = folder.root().join(SIDE_FILE);
+    let first = folder.root().join(SIDE_FILE);
+    let second = folder.root().join(second_side_file(&torrent));
     let open = || DiskStorage::open(folder.root(), &torrent.info, Selection::only([1])).unwrap();
     torrent.fetch_wanted(&open());
-    let whole = fs::read(&path).unwrap();
-    for length in [0, 5, 36, 38] {
-        fs::write(&path, &whole[..length]).unwrap();
+    let whole = fs::read(&first).unwrap();
+    fs::remove_file(&first).unwrap();
+    // From 36 bytes on it has all of the info-hash. Before that only the
+    // second name tells that it is ours, and at the first it is left alone.
+    for (path, length) in [
+        (&first, 36),
+        (&first, 38),
+        (&second, 0),
+        (&second, 5),
+        (&second, 38),
+        (&first, 0),
+        (&first, 5),
+        (&first, 35),
+    ] {
+        fs::write(path, &whole[..length]).unwrap();
+        if path == &second {
+            fs::write(&first, b"another").unwrap();
+        }
         let storage = open();
         assert_eq!(missing(&check(&storage).0), [0, 1, 4, 5, 6]);
         torrent.fetch_wanted(&storage);
         assert_eq!(missing(&check(&open()).0), [0, 5, 6]);
+        let is_left_alone = path == &first && length < 36;
+        assert_eq!(second.exists(), path == &second || is_left_alone);
+        if is_left_alone {
+            assert_eq!(fs::read(path).unwrap(), &whole[..length]);
+        }
+        fs::remove_file(&first).unwrap();
+        let _ = fs::remove_file(&second);
     }
     // Cut off in a slot: only the piece there is lost.
-    fs::write(&path, &whole[..whole.len() - 100]).unwrap();
+    fs::write(&first, &whole[..whole.len() - 100]).unwrap();
     let storage = open();
     assert_eq!(missing(&check(&storage).0), [0, 4, 5, 6]);
     assert_eq!(torrent.fetch_wanted(&storage), [4]);
