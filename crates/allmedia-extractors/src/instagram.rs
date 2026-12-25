@@ -368,22 +368,30 @@ impl<'a> Post<'a> {
             }
         }
 
+        // Said of the whole video. Its direct file is then a picture without
+        // sound like the encodings, and no better than a larger one of them.
+        let kind = if item["has_audio"] == false {
+            FormatKind::VideoOnly
+        } else {
+            FormatKind::Muxed
+        };
         let alone = files.len() == 1;
         let size = |name: &str| small_number(&item[name]);
         let post = size("original_width").zip(size("original_height"));
         let mut formats: Vec<Format> = files
             .into_iter()
-            .map(|(kind, url)| {
-                let id = match kind {
+            .map(|(number, url)| {
+                let id = match number {
                     _ if alone => "video".to_owned(),
-                    Some(kind) => format!("video-{kind}"),
+                    Some(number) => format!("video-{number}"),
                     None => "video-0".to_owned(),
                 };
                 let (width, height) = post.map(|post| file_size(&url, post, self.patches)).unzip();
                 Format {
+                    kind,
                     width,
                     height,
-                    note: (item["has_audio"] == false).then(|| "no sound".to_owned()),
+                    note: (!kind.has_audio()).then(|| "no sound".to_owned()),
                     ..new_format(id, url, "mp4")
                 }
             })
@@ -752,7 +760,7 @@ fn page_url(kind: &str, code: &str) -> Url {
 mod tests {
     use super::*;
     use allmedia_extract::{
-        Selection, Selector,
+        DEFAULT_SELECTOR, Selection, Selector,
         types::{FormatKind, Protocol},
     };
 
@@ -1130,10 +1138,10 @@ mod tests {
 
         let video = &info.formats[0];
         assert_eq!((video.width, video.height), (Some(1080), Some(1920)));
-        assert_eq!(video.kind, FormatKind::Muxed);
+        assert_eq!(video.kind, FormatKind::VideoOnly);
         assert_eq!(video.note.as_deref(), Some("no sound"));
 
-        let best = Selector::parse("b")
+        let best = Selector::parse("bv")
             .expect("selector")
             .select(&info.formats, info.duration_ms);
         assert!(matches!(best, Some(Selection::Single(f)) if f.id == "video"));
@@ -1172,7 +1180,14 @@ mod tests {
             listed,
             [
                 dash("dash-5000000000000006v", 472, 840, 102, 63_867),
-                ("video", FormatKind::Muxed, Some(480), Some(854), None, None),
+                (
+                    "video",
+                    FormatKind::VideoOnly,
+                    Some(480),
+                    Some(854),
+                    None,
+                    None
+                ),
                 dash("dash-5000000000000005v", 720, 1280, 239, 148_817),
                 dash("dash-5000000000000004v", 720, 1280, 510, 317_039),
                 dash("dash-5000000000000003v", 720, 1280, 1036, 643_559),
@@ -1195,15 +1210,16 @@ mod tests {
             best.url.as_str(),
             "https://media.instagram.example/o1/v/t2/f2/m86/reel-1.mp4?_nc_cat=100&ccb=17-1&_nc_sid=example"
         );
-        let picked = |s: &str| {
-            let selector = Selector::parse(s).expect("selector");
-            match selector.select(&formats, length) {
-                Some(Selection::Single(f)) => f.id.clone(),
-                other => panic!("{s}: {other:?}"),
-            }
-        };
-        assert_eq!(picked("bv"), "dash-5000000000000001v");
-        assert_eq!(picked("b"), "video");
+        // Nothing here has sound, so none is a lesser file for lacking it and
+        // the largest is the choice.
+        for selector in [DEFAULT_SELECTOR, "bv", "bv*"] {
+            let selector = Selector::parse(selector).expect("selector");
+            let picked = selector.select(&formats, length);
+            assert!(
+                matches!(picked, Some(Selection::Single(f)) if f.id == best.id),
+                "{picked:?}"
+            );
+        }
     }
 
     /// The reel with sound checked on 2026-12-25: the direct file and the

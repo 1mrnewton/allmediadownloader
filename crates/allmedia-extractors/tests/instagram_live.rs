@@ -9,7 +9,7 @@
 use std::time::Duration;
 
 use allmedia_extract::{
-    ExtractCx, ExtractError, Extraction, Selection, Selector, Url,
+    DEFAULT_SELECTOR, ExtractCx, ExtractError, Extraction, Selection, Selector, Url,
     types::{Format, FormatKind, MediaInfo},
 };
 use allmedia_net::{Net, NetConfig, RetryPolicy, StatusCode};
@@ -100,8 +100,7 @@ async fn check_file(cx: &ExtractCx, info: &MediaInfo, format: &Format) -> u64 {
         assert_eq!(listed, size, "{}", format.id);
     }
     assert!(picture, "{}", format.id);
-    let silent = format.kind == FormatKind::VideoOnly || format.note.is_some();
-    assert_eq!(sound, !silent, "{}", format.id);
+    assert_eq!(sound, format.kind.has_audio(), "{}", format.id);
     size
 }
 
@@ -131,11 +130,16 @@ async fn public_reels_and_their_files() {
         Some("instagram")
     );
     assert!(!info.thumbnails.is_empty());
-    let (direct, largest) = (pick(&info, "b"), pick(&info, "bv"));
+    // Without any sound the direct file is one of the silent ones, and not
+    // the largest.
+    let direct = info.formats.iter().find(|f| f.id == "video");
+    let direct = direct.expect("the direct file");
+    assert_eq!(direct.kind, FormatKind::VideoOnly);
     assert!(
         direct.width.is_some() && direct.height.is_some(),
         "{direct:?}"
     );
+    let largest = pick(&info, DEFAULT_SELECTOR);
     assert_eq!((largest.width, largest.height), (Some(720), Some(1280)));
     check_file(&cx, &info, direct).await;
     check_file(&cx, &info, largest).await;
