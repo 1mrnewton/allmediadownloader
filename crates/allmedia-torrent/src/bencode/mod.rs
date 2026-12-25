@@ -3,6 +3,22 @@
 //! Four kinds of value: integers (`i42e`), byte strings (`4:spam`), lists
 //! (`l...e`) and dictionaries with byte-string keys (`d...e`).
 //!
+//! [`decode`] reads bytes into a [`Value`] that borrows from them and keeps
+//! the exact bytes of every value. [`Item`] is the owned counterpart for
+//! building data, and [`encode`] writes it canonically.
+//!
+//! ```
+//! use allmedia_torrent::bencode::{self, Item};
+//!
+//! let bytes = Item::dict([("cow", Item::from("moo")), ("legs", Item::from(4))]).encode();
+//! assert_eq!(bytes, b"d3:cow3:moo4:legsi4ee");
+//!
+//! let value = bencode::decode(&bytes).unwrap();
+//! assert_eq!(value.get("cow").and_then(|v| v.as_str()), Some("moo"));
+//! assert_eq!(value.get("legs").and_then(|v| v.as_int()), Some(4));
+//! assert_eq!(value.get("legs").unwrap().raw(), b"i4e");
+//! ```
+//!
 //! # Hostile input
 //!
 //! The decoder reads bytes from strangers, so it never panics and never
@@ -25,10 +41,12 @@
 //! and their bytes are kept as they are; see [`Dict`].
 
 mod decode;
+mod encode;
 mod error;
 mod value;
 
 pub use decode::{decode, decode_prefix};
+pub use encode::{Item, encode};
 pub use error::{Error, ErrorKind};
 pub use value::{Dict, Kind, Value};
 
