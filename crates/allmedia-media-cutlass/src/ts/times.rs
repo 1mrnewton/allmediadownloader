@@ -135,6 +135,18 @@ impl Span {
                 .iter()
                 .any(|end| distance(moved(self.first, *end), time).abs() <= slack)
     }
+
+    /// What happened to the clock between this file and the next that has some
+    /// of the stream.
+    fn link(&self, next: &Span) -> Link {
+        let step = distance(self.last, next.first);
+        let most = self.step.map_or(JOINED, |step| 2 * step + ROUNDING);
+        match step {
+            _ if step < -ROUNDING => Link::Back,
+            _ if step > most => Link::Unknown,
+            _ => Link::On,
+        }
+    }
 }
 
 /// What the other stream says of the clock between two times of this one.
@@ -273,26 +285,55 @@ impl Line {
             .find(|span| span.file == file)
     }
 
+    /// The same, and for a file that has none of it, what it had in the last
+    /// file before that has some and in the first after.
+    fn spans_near(&self, which: Which, file: u64) -> [Option<&Span>; 2] {
+        if let Some(span) = self.span(which, file) {
+            return [Some(span), None];
+        }
+        let mut spans = self.spans[which as usize].iter();
+        let before = spans.clone().rev().find(|span| span.file < file);
+        [before, spans.find(|span| span.file > file)]
+    }
+
+    /// Whether a time is among those one of the streams has in a file, or in
+    /// those before and after it for as long as they go on. It may be written
+    /// so far ahead that what belongs together is in different files.
+    fn covers(&self, which: Which, file: u64, is_among: impl Fn(&Span) -> bool) -> bool {
+        let spans = &self.spans[which as usize];
+        let [first, second] = self.spans_near(which, file);
+        [first, second].into_iter().flatten().any(|near| {
+            let goes_on = |pair: &(&Span, &Span)| pair.0.link(pair.1) == Link::On;
+            let after = spans.iter().filter(|span| span.file >= near.file);
+            let mut after = after.clone().zip(after.skip(1)).take_while(goes_on);
+            let before = spans.iter().rev().filter(|span| span.file <= near.file);
+            let before = before.clone().skip(1).zip(before);
+            let mut before = before.take_while(goes_on);
+            is_among(near)
+                || after.any(|(_, span)| is_among(span))
+                || before.any(|(span, _)| is_among(span))
+        })
+    }
+
     /// What the times of one of the streams say of the clock between two
-    /// files.
+    /// files. Where one of them has none of it, those around them say it.
     fn link(&self, which: Which, from: u64, to: u64) -> Link {
         if from == to {
             return Link::On;
         }
-        let ends = [from, to].map(|file| self.span(which, file).is_some());
-        if ends != [true, true] {
+        let mut spans = self.spans[which as usize].iter();
+        let before = spans.clone().rev().find(|span| span.file <= from);
+        let after = spans.find(|span| span.file >= to);
+        let Some((from, to)) = before.zip(after) else {
             return Link::Unknown;
-        }
+        };
         let spans = self.spans[which as usize].iter();
-        let between = spans.filter(|span| (from..=to).contains(&span.file));
-        let steps = between.clone().zip(between.skip(1)).map(|(a, b)| {
-            let most = a.step.map_or(JOINED, |step| 2 * step + ROUNDING);
-            (distance(a.last, b.first), most)
-        });
-        steps.fold(Link::On, |link, (step, most)| match link {
-            Link::Back => link,
-            _ if step < -ROUNDING => Link::Back,
-            _ if step > most => Link::Unknown,
+        let between = spans.filter(|span| (from.file..=to.file).contains(&span.file));
+        let links = between.clone().zip(between.skip(1));
+        let links = links.map(|(a, b)| a.link(b));
+        links.fold(Link::On, |all, link| match (all, link) {
+            (Link::Back, _) | (_, Link::Back) => Link::Back,
+            (Link::Unknown, _) => all,
             _ => link,
         })
     }
@@ -567,7 +608,8 @@ impl Times {
     fn holds_in_its_file(&self, around: &Around, line: &Line) -> Told {
         let Around { time, next, .. } = *around;
         let sign = &around.sign;
-        let sound = line.span(Which::Sound, sign.file);
+        let sounds = line.spans_near(Which::Sound, sign.file);
+        let sound = sounds[0].or(sounds[1]);
         let order = |near: Option<(u64, u64)>, is_before: bool| {
             let Some((other, file)) = near else {
                 return Order::Free;
@@ -593,7 +635,8 @@ impl Times {
         let may_come = heard.is_some()
             && self.waiting.len() < LINE
             && (is_due(sign.file) || next_file.is_some_and(is_due));
-        let is_among = |slack| sound.is_some_and(|sound| sign.is_among(sound, slack));
+        let is_among =
+            |slack| line.covers(Which::Sound, sign.file, |sound| sign.is_among(sound, slack));
         match (before, after) {
             (Order::Yes, Order::Yes) => Told::Is(true),
             (Order::Free, Order::Yes | Order::Free) if is_among(NEAR) => Told::Is(true),
@@ -612,7 +655,9 @@ impl Times {
             // Only when the next one is no better did the pictures go back
             // where the sound did not.
             (Order::No, Order::Yes) => match self.at.zip(next) {
-                Some((at, next)) if distance(at, next) >= -ROUNDING => Told::Is(false),
+                Some((at, next)) if distance(at, next) >= -ROUNDING => {
+                    Told::Is(around.is_new_file && is_early(sign, at, next, sound))
+                }
                 _ => Told::Nothing,
             },
             (Order::No, Order::Free) => Told::Is(false),
@@ -926,6 +971,19 @@ enum Told {
     /// More when another time has come.
     Later,
     Nothing,
+}
+
+/// Whether a time before that of the last picture is the start of a clip whose
+/// first picture is decoded long before it is shown. It is shown with the
+/// sound of its file then, and no single wrong bit makes its time what it is.
+fn is_early(this: &Sign, at: u64, next: u64, sound: Option<&Span>) -> bool {
+    let is_shown = |sound: &Span| {
+        let show = this.show.filter(|_| !sound.covers(this.time, NEAR));
+        show.is_some_and(|show| sound.covers(show, SECOND))
+    };
+    let mut others = (0..33).map(|bit| this.time ^ (1 << bit));
+    let is_flipped = others.any(|time| distance(at, time) >= 0 && distance(time, next) >= 0);
+    sound.is_some_and(is_shown) && !is_flipped
 }
 
 /// Which of the first two times of a clock is right when they are the wrong
