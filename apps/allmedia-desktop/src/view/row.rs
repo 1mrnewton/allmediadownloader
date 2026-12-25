@@ -187,14 +187,17 @@ impl MainView {
                     base.child(on_hover_unless(shows, column).child(buttons))
                 } else {
                     // No column for them: over the row's end, on a patch of
-                    // the row's own colour.
+                    // the row's own colour. It covers the whole last column:
+                    // a time that is half behind it reads as another time.
                     let patch = div()
+                        .debug_selector(|| format!("patch {}", row.job.name))
                         .absolute()
                         .top_0()
                         .right_0()
                         .bottom(px(BORDER))
+                        .w(px(SP_8 + COL_RATE_W + SP_16))
                         .bg(t.bg_sheet);
-                    let buttons = buttons.h_full().pl(px(SP_8)).pr(px(SP_16));
+                    let buttons = buttons.size_full().justify_end().pr(px(SP_16));
                     let buttons = match standing {
                         Standing::Selected => buttons
                             .bg(t.bg_selected)
@@ -653,6 +656,7 @@ fn rate_column(row: &Row, today: Option<Day>, t: &Theme) -> Div {
         )
         .child(
             div()
+                .debug_selector(|| format!("time {}", row.job.name))
                 .h(px(TEXT_SM.line))
                 .text(TEXT_SM)
                 .text_color(t.text_tertiary)

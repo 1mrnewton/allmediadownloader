@@ -4,7 +4,7 @@
 
 use std::{path::PathBuf, thread, time::Instant};
 
-use allmedia_core::{Core, CoreConfig, FailureKind, JobDetails, JobState};
+use allmedia_core::{Core, CoreConfig, FailureKind, JobDetails, JobProgress, JobState};
 use allmedia_ipc::Link;
 use allmedia_testkit::{Server, ServerConfig, serve};
 use gpui::{Entity, Modifiers, MouseButton, Pixels, TestAppContext, VisualTestContext, px, size};
@@ -713,6 +713,40 @@ fn links_refused_at_launch_are_told_in_a_toast(cx: &mut TestAppContext) {
         toasts.read_with(screen.cx, |toasts, _| toasts.texts()),
         ["2 links weren’t added. Only http and https links can be downloaded."]
     );
+}
+
+// ---- the buttons of a row ---------------------------------------------------
+
+#[gpui::test]
+fn the_buttons_over_a_row_hide_all_of_the_time_behind_them(cx: &mut TestAppContext) {
+    let mut screen = open("row-patch", cx);
+    let id = screen.show("a.zip", JobState::Downloading);
+    // As long as a time gets.
+    for (eta_secs, time) in [(1128, "18m 48s left"), (36_000 + 3540, "10h 59m left")] {
+        screen.change(CoreEvent::Progress(vec![JobProgress {
+            id,
+            downloaded: 250,
+            total: Some(1000),
+            speed: 1023 << 20,
+            connections: 8,
+            eta_secs: Some(eta_secs),
+        }]));
+        let today = screen.read(|view| view.today);
+        let shown = screen.read(|view| view.list.get(id).unwrap().rate_text(today));
+        assert_eq!(shown.1.as_deref(), Some(time));
+        for width in [720., 880., 927.] {
+            screen.cx.simulate_resize(size(px(width), px(480.)));
+            screen.cx.run_until_parked();
+            screen.point_at("row a.zip");
+            let (row, patch) = (screen.place("row a.zip"), screen.place("patch a.zip"));
+            let (time, more) = (screen.place("time a.zip"), screen.place("more a.zip"));
+            assert!(patch.left() <= time.left(), "{width}: {patch:?} {time:?}");
+            assert!(patch.right() == row.right() && time.right() < patch.right());
+            assert!(patch.top() == row.top() && patch.bottom() >= time.bottom());
+            // The buttons are at its end, where the column would have them.
+            assert_eq!(more.right(), row.right() - px(16.), "{width}");
+        }
+    }
 }
 
 // ---- the order of Tab -------------------------------------------------------
