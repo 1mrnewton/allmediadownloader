@@ -1,17 +1,8 @@
 [workspace]
 resolver = "3"
-members = [
-    "crates/allmedia-types",
-    "crates/allmedia-net",
-    "crates/allmedia-engine",
-    "crates/allmedia-extract",
-    "crates/allmedia-extractors",
-    "crates/allmedia-store",
-    "crates/allmedia-core",
-    "crates/allmedia-testkit",
-    "apps/allmedia-cli",
-    "apps/allmedia-desktop",
-]
+# Every folder under crates/ and apps/ is a member, so a new crate needs no
+# edit here.
+members = ["crates/*", "apps/*"]
 
 [workspace.package]
 version = "0.1.0"
