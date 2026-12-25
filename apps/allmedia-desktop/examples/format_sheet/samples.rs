@@ -403,7 +403,7 @@ fn picture() -> Picture {
                 [92, 88, 64]
             } else {
                 let light = (y * 60 / HEIGHT) as u8;
-                [150 + light, 170 - light / 2, 224 - light]
+                [190 - light / 2, 186, 210 - light]
             };
             bmp.extend(pixel);
         }
