@@ -135,7 +135,7 @@ impl Check {
                 "theme" if theme == ThemeChoice::Dark => &["left"],
                 "theme" => &["right"],
                 "radio" => &["down"],
-                "select" | "select tall" => &["space", "down", "enter"],
+                "select" | "select tall" | "select lost" => &["space", "down", "enter"],
                 _ => &["space"],
             };
             self.at.keys(keys).await;

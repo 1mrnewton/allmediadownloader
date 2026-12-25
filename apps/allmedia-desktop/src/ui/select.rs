@@ -21,8 +21,11 @@ use crate::theme::{
 pub(crate) struct Selected(pub(crate) usize);
 
 /// One value out of a list. It keeps the value and emits [`Selected`].
+/// Without any options there is nothing to open, and it is disabled.
 pub(crate) struct Select {
     options: Vec<SharedString>,
+    /// May be none of the options: a saved value that is no longer offered.
+    /// The button is then blank until another one is chosen.
     chosen: usize,
     disabled: bool,
     focus: FocusHandle,
@@ -103,7 +106,7 @@ fn opens(stroke: &Keystroke) -> bool {
 impl Render for Select {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::of(cx);
-        let enabled = !self.disabled;
+        let enabled = !self.disabled && !self.options.is_empty();
         let (hover, pressed, strong) = (t.fill_hover, t.fill_pressed, t.border_strong);
         let focus = control_focus(
             &"select".into(),

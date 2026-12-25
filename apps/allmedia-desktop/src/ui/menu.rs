@@ -307,10 +307,14 @@ fn height(entry: &MenuEntry) -> f32 {
 }
 
 /// How far down a level of the menu is scrolled so that an entry is all in
-/// view: as little as it takes. `room` is what the level can show at once.
+/// view: as little as it takes, and not at all for an entry there is not.
+/// `room` is what the level can show at once.
 fn scrolled(shown: f32, entries: &[MenuEntry], ix: usize, room: f32) -> f32 {
-    let top: f32 = entries[..ix].iter().map(height).sum();
-    let bottom = top + height(&entries[ix]);
+    let Some(entry) = entries.get(ix) else {
+        return shown;
+    };
+    let top: f32 = entries.iter().take(ix).map(height).sum();
+    let bottom = top + height(entry);
     if top < shown {
         top
     } else if bottom > shown + room {
@@ -378,7 +382,7 @@ impl Menu {
         Self::open_on(entries, first, window, cx)
     }
 
-    /// Opens a menu with one of its entries highlighted.
+    /// Opens a menu with one of its entries highlighted, if it has that one.
     pub(super) fn open_on(
         entries: Vec<MenuEntry>,
         first: Option<usize>,
@@ -386,6 +390,7 @@ impl Menu {
         cx: &mut App,
     ) -> Entity<Self> {
         close_open_menu(window, cx);
+        let first = first.filter(|ix| *ix < entries.len());
         let focus = cx.focus_handle();
         let back = FocusBack::take(&focus, window, cx);
         let menu = cx.new(|cx| {
@@ -872,6 +877,9 @@ mod tests {
         let menu = [MenuEntry::Separator, item("One"), item("Two")];
         let above = SP_4 + BORDER + SP_4;
         assert_eq!(scrolled(0., &menu, 2, MENU_ITEM_H), above + MENU_ITEM_H);
+        // An entry that is not there moves nothing.
+        assert_eq!(scrolled(SP_4, &menu, 3, room), SP_4);
+        assert_eq!(scrolled(0., &[], 0, room), 0.);
     }
 
     #[test]

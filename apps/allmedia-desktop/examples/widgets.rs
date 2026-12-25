@@ -80,6 +80,9 @@ struct Gallery {
     toggled: bool,
     select: Entity<Select>,
     select_off: Entity<Select>,
+    /// Its value is not among its options, as an old setting may be.
+    select_lost: Entity<Select>,
+    select_empty: Entity<Select>,
     /// Its menu is taller than the window. The check drops it while it is open.
     select_tall: Option<Entity<Select>>,
     menu: Option<(Entity<Menu>, Spot, Subscription)>,
@@ -102,7 +105,8 @@ impl Gallery {
         let select = cx.new(|cx| Select::new(sizes, 1, cx));
         let hours = (0..24).flat_map(|hour| [0, 30].map(|minute| format!("{hour:02}:{minute:02}")));
         let select_tall = cx.new(|cx| Select::new(hours, 36, cx));
-        for select in [&select, &select_tall] {
+        let select_lost = cx.new(|cx| Select::new(sizes, sizes.len(), cx));
+        for select in [&select, &select_tall, &select_lost] {
             cx.subscribe(select, |this, select, Selected(ix), cx| {
                 debug_assert_eq!(select.read(cx).chosen(), *ix);
                 this.say(format!("Select: {ix}"), cx);
@@ -125,6 +129,8 @@ impl Gallery {
             toggled: true,
             select,
             select_off,
+            select_lost,
+            select_empty: cx.new(|cx| Select::new([""; 0], 0, cx)),
             select_tall: Some(select_tall),
             menu: None,
             dialog: None,
@@ -419,14 +425,20 @@ impl Gallery {
             named(id, 1, button, cx)
         });
         let tall = self.select_tall.clone();
-        group("Menus (also by a right-click), dialogs, toasts", t)
+        let title = "Menus (also by a right-click), dialogs, toasts, selects without a value";
+        group(title, t)
             .child(
                 line()
                     .child(self.more("more", Spot::More, cx))
                     .children(tall.map(|tall| named("select tall", 1, tall, cx)))
                     .children(dialogs),
             )
-            .child(line().children(toasts))
+            .child(
+                line()
+                    .children(toasts)
+                    .child(named("select lost", 1, self.select_lost.clone(), cx))
+                    .child(named("select empty", 0, self.select_empty.clone(), cx)),
+            )
     }
 
     fn badges(t: &Theme, cx: &mut Context<Self>) -> Div {
