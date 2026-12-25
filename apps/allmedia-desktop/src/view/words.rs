@@ -2,6 +2,8 @@
 //! questions before something is lost, and what did not work. The core's own
 //! text is for the log and is never shown.
 
+use std::borrow::Cow;
+
 use allmedia_core::CoreError;
 
 use super::model::{NOT_A_LINK, Question, looks_like_link};
@@ -114,6 +116,33 @@ pub(super) fn opened_with(error: &CoreError) -> String {
         }
         _ => error_text(error),
     }
+}
+
+/// The name of the download of `link` as it may be shown. The core names a
+/// download by its link while there is nothing better, and a link has its
+/// login and its query with it. A link inside a longer name loses them as
+/// well.
+pub(super) fn shown_name<'a>(name: &'a str, link: &str) -> Cow<'a, str> {
+    let scheme = name.split_once(":?").map(|(scheme, _)| scheme.trim());
+    // Its query is all there is to a magnet link.
+    if scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case("magnet")) {
+        return Cow::Borrowed("Magnet link");
+    }
+    let is_link = name == link;
+    if !is_link && !looks_like_link(name) {
+        return Cow::Borrowed(name);
+    }
+    let is_scheme = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.');
+    let starts_as_link = name
+        .trim()
+        .split_once("://")
+        .is_some_and(|(scheme, _)| scheme.chars().all(is_scheme));
+    Cow::Owned(if is_link || starts_as_link {
+        // Taken whole: a query with a space in it goes on after that.
+        allmedia_log::bare_link(name)
+    } else {
+        without_secrets(name)
+    })
 }
 
 /// A technical text for a report: every link in it without its query and its
@@ -538,6 +567,34 @@ mod tests {
                 assert!(!text.contains(secret), "{text}");
             }
         }
+    }
+
+    #[test]
+    fn a_name_that_is_a_link_is_shown_without_its_secrets() {
+        for (name, shown) in [
+            (
+                "http://bob:hunter2@127.0.0.1:8080/?token=tok3n",
+                "http://127.0.0.1:8080/",
+            ),
+            ("https://h.test?token=tok3n", "https://h.test"),
+            ("https://h.test/?q=two tok3n", "https://h.test/"),
+            ("https://bob:hun/ter2@h.test/", "https://…"),
+            ("magnet:?xt=urn:btih:tok3n&tr=hunter2", "Magnet link"),
+            ("MAGNET:?xt=tok3n", "Magnet link"),
+            (
+                "Clip from https://bob:hunter2@h.test/v?token=tok3n",
+                "Clip from https://h.test/v",
+            ),
+            // Any other name is left alone.
+            ("film.mp4", "film.mp4"),
+            ("Who? Me@home: part 1?.mp4", "Who? Me@home: part 1?.mp4"),
+            ("  spaced  .zip", "  spaced  .zip"),
+        ] {
+            assert_eq!(shown_name(name, "https://h.test/a"), shown, "{name}");
+        }
+        // It is the link, and does not look like one.
+        let link = "https:bob:hunter2@h.test?token=tok3n";
+        assert_eq!(shown_name(link, link), "h.test");
     }
 
     #[test]

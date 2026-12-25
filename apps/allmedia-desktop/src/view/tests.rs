@@ -358,6 +358,41 @@ fn a_details_report_holds_no_secret(cx: &mut TestAppContext) {
     }
 }
 
+/// The core names it by the whole link, which has no path to name it by.
+#[gpui::test]
+fn a_download_named_by_its_link_shows_no_secret(cx: &mut TestAppContext) {
+    let mut screen = open("named-by-link", cx);
+    let core = screen.read(|view| view.core.clone());
+    let link = screen.server.url_for("/?token=tok3n");
+    let link = link.to_string().replacen("://", "://bob:hunter2@", 1);
+    let request = AddRequest {
+        paused: true,
+        ..AddRequest::new(&link)
+    };
+    let id = wait(core.add(request)).unwrap();
+    screen.until("the download", |view| view.list.get(id).is_some());
+    let mut job = screen.read(|view| view.list.get(id).unwrap().job.clone());
+    assert_eq!(job.name, link);
+    job.state = failed();
+    job.downloaded = 250;
+    screen.change(CoreEvent::Changed(job));
+
+    screen.select(&[id]);
+    screen.focus_list();
+    let shown = screen.read(|view| view.list.get(id).unwrap().name().into_owned());
+    screen.keys("delete");
+    let title = screen.asks().unwrap();
+    screen.keys("escape alt-enter");
+    screen.click("item Copy details");
+    let copied = screen.cx.read_from_clipboard().and_then(|item| item.text());
+    for said in [shown, title, copied.unwrap()] {
+        assert!(said.contains("http://127.0.0.1"), "{said}");
+        for secret in ["bob", "hunter2", "token", "tok3n"] {
+            assert!(!said.contains(secret), "{said}");
+        }
+    }
+}
+
 // ---- removing ---------------------------------------------------------------
 
 #[gpui::test]

@@ -111,7 +111,7 @@ impl MainView {
                     .h(px(BORDER))
                     .bg(t.border_hairline),
             )
-            .child(slot(&row.job.name, t))
+            .child(slot(&row.name(), t))
             .child(self.name_column(row, t));
         // Buttons show under the pointer, on a selected row and with the
         // keyboard.
@@ -329,7 +329,7 @@ impl MainView {
             .flex_1()
             .min_w(px(NAME_MIN_W))
             .child(
-                ui::cut_text("name", row.job.name.clone(), 1)
+                ui::cut_text("name", row.name().into_owned(), 1)
                     .text(TEXT_MD_STRONG)
                     .text_color(t.text_primary),
             )

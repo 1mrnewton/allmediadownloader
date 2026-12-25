@@ -2,6 +2,7 @@
 //! without a window.
 
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     time::Instant,
 };
@@ -65,6 +66,12 @@ impl Row {
             Some(t) => Some(self.job.downloaded as f32 / t as f32),
             None => None,
         }
+    }
+
+    /// The name to show, in the window and in a report. The core's own can
+    /// be a link with a login and a query.
+    pub(super) fn name(&self) -> Cow<'_, str> {
+        words::shown_name(&self.job.name, &self.job.url)
     }
 
     pub(super) fn state(&self) -> State {
@@ -847,9 +854,9 @@ impl Downloads {
     }
 
     /// The download an event reports as failed, if it had not failed
-    /// before: its name and the technical text of the failure. Asked before
-    /// the event is applied.
-    pub(super) fn newly_failed<'a>(&self, event: &'a CoreEvent) -> Option<(&'a str, &'a str)> {
+    /// before: its name as it is shown and the technical text of the failure.
+    /// Asked before the event is applied.
+    pub(super) fn newly_failed<'a>(&self, event: &'a CoreEvent) -> Option<(Cow<'a, str>, &'a str)> {
         let (CoreEvent::Added(job) | CoreEvent::Changed(job)) = event else {
             return None;
         };
@@ -857,7 +864,9 @@ impl Downloads {
             .position(job.id)
             .is_some_and(|i| self.rows[i].failure_detail().is_some());
         match &job.state {
-            JobState::Failed { reason } if !known => Some((&job.name, reason)),
+            JobState::Failed { reason } if !known => {
+                Some((words::shown_name(&job.name, &job.url), reason))
+            }
             _ => None,
         }
     }
@@ -1013,7 +1022,7 @@ impl Downloads {
     pub(super) fn remove_question(&self, ids: &[JobId]) -> Option<Question> {
         let losing = self.those(ids, Row::loses_data_when_removed);
         let only = match self.those(ids, |_| true)[..] {
-            [row] => Some(row.job.name.as_str()),
+            [row] => Some(row.name()),
             _ => None,
         };
         let on_disk = losing.iter().map(|row| row.job.downloaded).sum();
@@ -1027,7 +1036,7 @@ impl Downloads {
         (!losing.is_empty()).then(|| {
             words::remove_question(
                 ids.len(),
-                only,
+                only.as_deref(),
                 unfinished,
                 on_disk,
                 self.with_file(ids).len(),
@@ -1039,10 +1048,10 @@ impl Downloads {
     /// deleted.
     pub(super) fn delete_question(&self, ids: &[JobId]) -> Question {
         let only = match self.those(ids, |_| true)[..] {
-            [row] => Some(row.job.name.as_str()),
+            [row] => Some(row.name()),
             _ => None,
         };
-        words::delete_question(ids.len(), only)
+        words::delete_question(ids.len(), only.as_deref())
     }
 
     /// The links of these downloads, one on a line.
@@ -1063,7 +1072,7 @@ impl Downloads {
                 let message = row.failure_message(folder)?;
                 let detail = words::without_secrets(row.failure_detail()?);
                 let link = allmedia_log::bare_link(&row.job.url);
-                Some(format!("{}\n{link}\n{message}\n{detail}", row.job.name))
+                Some(format!("{}\n{link}\n{message}\n{detail}", row.name()))
             })
             .collect();
         reports.join("\n\n")
@@ -1955,7 +1964,7 @@ mod tests {
         let event = CoreEvent::Changed(download.clone());
         assert_eq!(
             list.newly_failed(&event),
-            Some(("file.zip", "the server said no"))
+            Some(("file.zip".into(), "the server said no"))
         );
         list.apply(event.clone());
         // The same failure again is not news.
@@ -2421,6 +2430,35 @@ mod tests {
             format!("file.zip\n{link}\n{message}\nthe server said no")
         );
         assert_eq!(list.failure_report(&ids[..1], "~"), "");
+    }
+
+    #[test]
+    fn a_name_that_is_a_link_is_clean_wherever_it_is_said() {
+        // The core has no better name for a link without a path.
+        let link = "http://bob:hunter2@h.test:8080/?token=tok3n";
+        let named = |state| JobView {
+            url: link.to_owned(),
+            name: link.to_owned(),
+            dest: Some("/nowhere/a".into()),
+            ..job(state)
+        };
+        let event = CoreEvent::Added(named(failed()));
+        let mut list = Downloads::default();
+        list.reset(vec![named(JobState::Completed), named(failed())]);
+        let ids: Vec<_> = list.rows().iter().map(|row| row.job.id).collect();
+        let (logged, _) = list.newly_failed(&event).unwrap();
+        for said in [
+            logged.into_owned(),
+            list.rows()[0].name().into_owned(),
+            list.remove_question(&ids[1..]).unwrap().title,
+            list.delete_question(&ids[..1]).title,
+            list.failure_report(&ids, "~"),
+        ] {
+            assert!(said.contains("http://h.test:8080/"), "{said}");
+            for secret in ["bob", "hunter2", "token", "tok3n"] {
+                assert!(!said.contains(secret), "{said}");
+            }
+        }
     }
 
     #[test]

@@ -240,7 +240,7 @@ impl MainView {
         // The row says a failure in plain words; the technical text goes
         // to the log. The core's own line there has no name to look for.
         if let Some((name, reason)) = self.list.newly_failed(&event) {
-            info!(name, "couldn't finish: {reason}");
+            info!(%name, "couldn't finish: {reason}");
         }
         let removed = match event {
             CoreEvent::Removed(id) => Some(id),
