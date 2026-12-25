@@ -6,7 +6,8 @@
 use allmedia_extract::{ExtractCx, Extraction, Url, types::FileInfo};
 use allmedia_net::{Net, NetConfig, StatusCode};
 
-/// Shares that have been open to anyone for years.
+/// Other people's shares, open to anyone for years. They may disappear, and
+/// then these tests fail through no fault of the code.
 const PERSONAL: &str = "https://1drv.ms/v/s!AtOM4nXMml6LhVtwL9LELS4JOEN7?e=294Cws";
 const SHAREPOINT: &str = "https://greaternyace.sharepoint.com/:v:/s/acementornydrive/ETski5eAfNVEoPRZUAyy1wEBpLgVFYWso5bjbZjfBLlPUg?e=PQUfVb";
 
