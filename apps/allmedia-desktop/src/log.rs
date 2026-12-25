@@ -43,13 +43,13 @@ pub(crate) fn start(data: &Path) -> Option<PathBuf> {
 pub(crate) fn init(file: Option<PathBuf>, data: PathBuf, cx: &mut App) {
     cx.set_global(LogFile { file, data });
     cx.on_action(|_: &OpenLog, cx| {
+        // Before the file is looked for: if it was deleted, this line makes
+        // it again.
+        info!("opening the log");
         let log = cx.global::<LogFile>();
         match log.file.as_deref().filter(|file| file.is_file()) {
-            Some(file) => {
-                info!("opening the log");
-                cx.open_with_system(file);
-            }
-            // No log, or it was deleted since: its folder is the next best.
+            Some(file) => cx.open_with_system(file),
+            // There is no log. The folder it would be in is the next best.
             None => {
                 warn!("no log file to open; showing the data folder");
                 show_folder(&log.data, cx);
