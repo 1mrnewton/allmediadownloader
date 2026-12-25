@@ -97,6 +97,12 @@ impl Harness<'_> {
         self.cx.simulate_keystrokes(keys);
     }
 
+    fn press(&mut self, key: &str, times: usize) {
+        for _ in 0..times {
+            self.keys(key);
+        }
+    }
+
     fn bounds(&mut self, name: &'static str) -> Bounds<Pixels> {
         let found = self.cx.debug_bounds(name);
         found.unwrap_or_else(|| panic!("{name} is not drawn"))
@@ -513,17 +519,13 @@ fn only_the_rows_in_sight_are_drawn(cx: &mut TestAppContext) {
 fn the_row_of_the_keyboard_is_in_sight(cx: &mut TestAppContext) {
     let mut sheet = open(many(50), cx);
     sheet.make_window_smallest();
-    for _ in 0..51 {
-        sheet.keys("down");
-    }
+    sheet.press("down", 51);
     assert!(sheet.is_row_in_sight(51));
     sheet.keys("tab");
     let below = sheet.bounds("in order");
     assert!(sheet.is_in_sight(below));
     sheet.keys("left shift-tab");
-    for _ in 0..51 {
-        sheet.keys("up");
-    }
+    sheet.press("up", 51);
     assert_eq!(sheet.scrolled(), px(0.));
 }
 
@@ -554,11 +556,76 @@ fn rows_stay_under_the_pointer_when_a_message_comes_and_goes(cx: &mut TestAppCon
     assert_eq!(sheet.row(21), row);
     assert_eq!(sheet.scrolled(), px(500.));
 
+    // Nor do they under a press on one that is only partly in sight.
+    let edge = sheet.bounds("body").bottom();
+    let line = (0..).find(|line| sheet.row(*line).bottom() > edge).unwrap();
+    let row = sheet.row(line);
+    let at = point(row.center().x, row.top() + px(1.));
+    for _ in 0..2 {
+        sheet.cx.simulate_click(at, Modifiers::default());
+        assert_eq!(sheet.row(line), row);
+    }
+
     // An answer to Download is to be read.
     let full = Message::NoSpace(disk(0));
     sheet.update(|sheet, cx| sheet.set_message(Some(full), cx));
     let message = sheet.bounds("message");
     assert!(sheet.is_in_sight(message));
+}
+
+#[gpui::test]
+fn a_message_does_not_push_the_row_of_the_keyboard_out_of_sight(cx: &mut TestAppContext) {
+    for smallest in [false, true] {
+        let mut sheet = open_with(many(50), Some(disk(49 * MB)), cx);
+        if smallest {
+            sheet.make_window_smallest();
+        }
+        // Without the first file there is no message.
+        sheet.keys("down down space");
+        let (body, top) = (sheet.bounds("body"), sheet.row(0).top());
+        let room = body.bottom() - px(SP_8) - top;
+        let last = (room / px(TABLE_ROW_H)) as usize - 1;
+        // Without the last one in sight there is none either.
+        sheet.press("down", last - 2);
+        sheet.keys("space");
+        sheet.press("up", last - 2);
+        sheet.keys("space");
+        sheet.press("down", last - 2);
+        assert_eq!((sheet.message(), sheet.scrolled()), (None, px(0.)));
+        assert!(sheet.is_row_in_sight(last));
+
+        sheet.keys("space");
+        assert!(sheet.message().is_some());
+        let bottom = sheet.bounds("body").bottom();
+        assert_eq!(sheet.row(last).bottom(), bottom - px(SP_8));
+        // Nor does it when it goes.
+        sheet.keys("space");
+        assert_eq!(sheet.message(), None);
+        assert!(sheet.is_row_in_sight(last));
+
+        // A click brings the message in the same way.
+        let sight = sheet.row(last).center();
+        sheet.cx.simulate_click(sight, Modifiers::default());
+        assert!(sheet.message().is_some());
+        assert!(sheet.is_row_in_sight(last));
+    }
+}
+
+#[gpui::test]
+fn space_after_a_refusal_leads_back_to_its_row(cx: &mut TestAppContext) {
+    // Too little for the rest as well, and enough for it.
+    for (free, stays) in [(20 * MB, true), (60 * MB, false)] {
+        let mut sheet = open(many(50), cx);
+        sheet.press("down", 40);
+        sheet.keys("enter");
+        let full = Message::NoSpace(disk(free));
+        sheet.update(|sheet, cx| sheet.set_message(Some(full), cx));
+        assert_eq!(sheet.scrolled(), px(0.), "the message is to be read");
+        assert!(!sheet.is_row_in_sight(40));
+        sheet.keys("space");
+        assert_eq!(sheet.message().is_some(), stays);
+        assert!(sheet.is_row_in_sight(40));
+    }
 }
 
 #[gpui::test]

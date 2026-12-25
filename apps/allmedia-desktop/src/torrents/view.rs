@@ -104,6 +104,8 @@ pub(crate) struct TorrentSheet {
     order_at: Place,
     /// The height that the message took in the last frame.
     message_h: Pixels,
+    /// What has the focus is brought into sight before the next layout.
+    to_reveal: bool,
 }
 
 impl EventEmitter<TorrentEvent> for TorrentSheet {}
@@ -157,6 +159,7 @@ impl TorrentSheet {
             list_at: Place::default(),
             order_at: Place::default(),
             message_h: px(0.),
+            to_reveal: false,
         };
         // When a mouse press opens it, the element under the pointer would
         // take the focus back.
@@ -182,6 +185,7 @@ impl TorrentSheet {
         if self.message_text().is_some() {
             // It stands at the top of the body.
             self.scroll.set_offset(point(px(0.), px(0.)));
+            self.to_reveal = false;
         }
         cx.notify();
     }
@@ -278,6 +282,7 @@ impl TorrentSheet {
     }
 
     fn tick(&mut self, row: Row, window: &mut Window, cx: &mut Context<Self>) {
+        let told = self.message_text().is_some();
         self.cursor = row;
         self.tree.tick(match row {
             // The first node holds all the others.
@@ -286,6 +291,8 @@ impl TorrentSheet {
         });
         // What was refused before says nothing about another choice.
         self.refused = false;
+        // The message comes and goes above the rows and moves them.
+        self.to_reveal |= self.starts_in_sight() && self.message_text().is_some() != told;
         window.focus(&self.list);
         cx.notify();
     }
@@ -362,7 +369,11 @@ impl TorrentSheet {
             "down" => self.step(true, window, cx),
             "left" if in_list => self.fold(window, cx),
             "right" if in_list => self.unfold(window, cx),
-            "space" if in_list && !event.is_held => self.tick(self.cursor, window, cx),
+            "space" if in_list && !event.is_held => {
+                self.tick(self.cursor, window, cx);
+                // The wheel or a message may have led away from it.
+                self.to_reveal = true;
+            }
             _ => {}
         }
     }
@@ -442,7 +453,7 @@ impl TorrentSheet {
         }
     }
 
-    /// Brings what Tab has reached into sight, when it is in the body.
+    /// Brings what has the focus into sight, when it is in the body.
     fn reveal_focused(&self, window: &Window) {
         if self.list.is_focused(window) {
             self.reveal_cursor();
@@ -466,10 +477,17 @@ impl TorrentSheet {
         self.scroll.set_offset(point(offset.x, y));
     }
 
+    /// Whether the first row is in sight, and with it the place of a message.
+    fn starts_in_sight(&self) -> bool {
+        self.list_at.get() + self.scroll.offset().y >= px(0.)
+    }
+
     /// A message comes and goes above the rows, by a tick in one of them.
-    /// Where the message is out of sight, the rows stay under the pointer. This
-    /// comes before the layout, so that no frame shows them anywhere else.
-    fn hold_still(&mut self, t: &Theme, window: &mut Window, cx: &mut App) {
+    /// Where the message is out of sight, the rows stay under the pointer. Where
+    /// it is in sight they move, and the one that was ticked must not leave the
+    /// view by that. This comes before the layout, so that no frame shows them
+    /// anywhere else.
+    fn settle(&mut self, t: &Theme, window: &mut Window, cx: &mut App) {
         let now = self.message(t).map_or(px(0.), |message| {
             let width = px(SHEET_W - 2. * (BORDER + SP_16));
             let room = size(width.into(), AvailableSpace::MinContent);
@@ -477,9 +495,16 @@ impl TorrentSheet {
             message.layout_as_root(room, window, cx).height
         });
         let change = now - std::mem::replace(&mut self.message_h, now);
-        let offset = self.scroll.offset();
-        if change != px(0.) && self.list_at.get() + offset.y < px(0.) {
+        if !self.starts_in_sight() {
+            let offset = self.scroll.offset();
             self.scroll.set_offset(point(offset.x, offset.y - change));
+        }
+        // Where the layout is about to put them.
+        for place in [&self.list_at, &self.order_at] {
+            place.set(place.get() + change);
+        }
+        if std::mem::take(&mut self.to_reveal) {
+            self.reveal_focused(window);
         }
     }
 
@@ -757,7 +782,7 @@ impl Render for TorrentSheet {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::of(cx);
         let tallest = window.viewport_size().height - px(SHEET_WINDOW_MARGIN);
-        self.hold_still(&t, window, cx);
+        self.settle(&t, window, cx);
         let panel = parts::panel(&t)
             .debug_selector(|| "sheet".into())
             .track_focus(&self.panel)
