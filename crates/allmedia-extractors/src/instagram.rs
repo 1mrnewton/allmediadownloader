@@ -4,7 +4,8 @@ use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, html,
     types::{Author, FileInfo, Format, MediaInfo, Playlist, PlaylistEntry, Thumbnail},
     util::{
-        cookies_set_by, ext_from_url, link, new_format, new_media, number, text, title_from_text,
+        cookies_set_by, ext_from_url, link, new_format, new_media, number, parse_iso_duration,
+        text, title_from_text,
     },
 };
 use serde_json::Value;
@@ -309,7 +310,7 @@ impl<'a> Post<'a> {
             .find_map(|version| link(&version["url"]))?;
         let size = |name: &str| number(&item[name]).and_then(|n| u32::try_from(n).ok());
         // The page also carries a DASH manifest (`video_dash_manifest`)
-        // with more encodings, which is not read yet.
+        // with more encodings. Only the video's length is read from it.
         let format = Format {
             width: size("original_width"),
             height: size("original_height"),
@@ -320,6 +321,7 @@ impl<'a> Post<'a> {
         let mut info = new_media(ID, id, title, page, vec![format]);
         info.description = self.caption.clone();
         info.timestamp = number(&self.node["taken_at"]).and_then(|t| i64::try_from(t).ok());
+        info.duration_ms = manifest_duration(&item["video_dash_manifest"]);
         info.uploader = self.owner();
         info.http_headers
             .insert("Referer".into(), self.referer.to_owned());
@@ -395,6 +397,15 @@ fn picture(item: &Value) -> Option<Url> {
         .flatten()
         .find_map(|candidate| link(&candidate["url"]))
         .or_else(|| link(&item["display_uri"]))
+}
+
+/// The length of a video in milliseconds. The post does not state it. The
+/// DASH manifest it carries does, as an ISO 8601 duration.
+fn manifest_duration(manifest: &Value) -> Option<u64> {
+    const ATTRIBUTE: &str = "mediaPresentationDuration=\"";
+    let manifest = manifest.as_str()?;
+    let rest = &manifest[manifest.find(ATTRIBUTE)? + ATTRIBUTE.len()..];
+    parse_iso_duration(&rest[..rest.find('"')?])
 }
 
 /// Whether `item` is a video, with or without a link to fetch.
@@ -966,6 +977,7 @@ mod tests {
                 .is_some_and(|d| d.ends_with("#morning #harbour"))
         );
         assert_eq!(info.timestamp, Some(1_790_000_000));
+        assert_eq!(info.duration_ms, Some(12_345));
         let uploader = info.uploader.as_ref().expect("uploader");
         assert_eq!(uploader.name, "Sample Studio");
         assert_eq!(uploader.id.as_deref(), Some("sample.studio"));
@@ -987,6 +999,26 @@ mod tests {
     }
 
     #[test]
+    fn the_length_comes_from_the_manifest() {
+        let length = |manifest: &str| manifest_duration(&Value::from(manifest));
+        // Both ways of writing it were seen on 2026-12-25.
+        assert_eq!(
+            length(
+                r#"<MPD type="static" mediaPresentationDuration="PT0H0M4.967S" maxSegmentDuration="PT0H0M2.967S">"#
+            ),
+            Some(4_967)
+        );
+        assert_eq!(
+            length(r#"<MPD mediaPresentationDuration="PT31.6983642578125S">"#),
+            Some(31_698)
+        );
+        assert_eq!(length("<MPD>"), None);
+        assert_eq!(length(r#"<MPD mediaPresentationDuration="soon">"#), None);
+        assert_eq!(length(r#"<MPD mediaPresentationDuration="PT5S"#), None);
+        assert_eq!(manifest_duration(&Value::Null), None);
+    }
+
+    #[test]
     fn a_reel() {
         let Extraction::Media(info) = read(REEL_PAGE, "CxAmPlE0002").expect("reel") else {
             panic!("expected media");
@@ -1001,6 +1033,7 @@ mod tests {
         );
         // The date arrives as text here.
         assert_eq!(info.timestamp, Some(1_790_000_100));
+        assert_eq!(info.duration_ms, Some(30_000));
         // An empty full name falls back to the user name.
         assert_eq!(
             info.uploader.as_ref().expect("uploader").name,
@@ -1201,6 +1234,7 @@ mod tests {
             "https://www.instagram.com/p/CxAmPlE0004/?img_index=2"
         );
         assert!(second.formats[0].url.path().ends_with("/slide-0004-2.mp4"));
+        assert_eq!(second.duration_ms, Some(8_500));
         // What a slide lacks comes from the post.
         assert_eq!(second.timestamp, Some(1_790_000_300));
         assert_eq!(
@@ -1218,6 +1252,7 @@ mod tests {
         assert_eq!(fourth.id, "CxAmPlE0004-4");
         assert_eq!(fourth.formats[0].id, "video");
         assert!(fourth.formats[0].url.path().ends_with("/slide-0004-4.mp4"));
+        assert_eq!(fourth.duration_ms, Some(61_200));
     }
 
     #[test]
