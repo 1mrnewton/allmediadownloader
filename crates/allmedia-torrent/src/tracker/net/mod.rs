@@ -30,9 +30,14 @@ const FIRST_RETRY: Duration = Duration::from_secs(30);
 /// The longest wait after no tracker answered.
 const LAST_RETRY: Duration = Duration::from_secs(30 * 60);
 
-/// While there is time left, no tracker gets less than this, however many
-/// there are to ask.
-const LEAST_TURN: Duration = Duration::from_secs(5);
+/// With many trackers to ask, an equal share of the time can be too short
+/// for any of them. So each may take this long, but never more than half of
+/// what is left while another one waits.
+const FAIR_TURN: Duration = Duration::from_secs(5);
+
+/// With less time than this a tracker is not asked at all: hardly any could
+/// answer.
+const LEAST_TURN: Duration = Duration::from_millis(50);
 
 /// No limit is longer, so that no sum of times overflows.
 const MAX_LIMIT: Duration = Duration::from_secs(24 * 60 * 60);
@@ -217,7 +222,9 @@ impl Announcer {
     ///
     /// All of it takes no longer than `limit`. The time is shared among the
     /// trackers that are left to ask, so that a dead one does not use up what
-    /// a working one needs.
+    /// a working one needs: while another one waits, none gets more than half
+    /// of what is left. If there are too many for the time, the last ones are
+    /// not asked, and the error says so ([`Error::NotAsked`]).
     ///
     /// If only a regular announce is due and the tracker does not want one
     /// yet, nothing is sent and the error is [`Error::TooSoon`].
@@ -239,7 +246,8 @@ impl Announcer {
         let mut answer = None;
         for link in self.tiers.iter() {
             let Some(turn) = turns.next() else {
-                break;
+                errors.push(no_answer(link, Error::NotAsked));
+                continue;
             };
             let announce = self.announce_for(link, progress);
             match in_time(turn, self.announce_to(link, &announce)).await {
@@ -335,7 +343,8 @@ impl Announcer {
         let mut errors = Vec::new();
         for link in self.tiers.iter() {
             let Some(turn) = turns.next() else {
-                break;
+                errors.push(no_answer(link, Error::NotAsked));
+                continue;
             };
             match in_time(turn, self.scrape_from(link, info_hashes)).await {
                 Ok(swarms) => return Ok(swarms),
@@ -480,12 +489,15 @@ impl Turns {
         }
     }
 
-    /// The time the next tracker gets. `None` when there is none left.
+    /// The time the next tracker gets. `None` when too little is left.
     fn next(&mut self) -> Option<Duration> {
         let time = until(Some(self.deadline));
         let share = time / u32::try_from(self.left.max(1)).unwrap_or(u32::MAX);
         self.left = self.left.saturating_sub(1);
-        (!time.is_zero()).then(|| share.max(LEAST_TURN).min(self.longest).min(time))
+        // An equal share is the whole for the last one, and at most half for
+        // the others.
+        let turn = share.max(FAIR_TURN.min(time / 2));
+        (time >= LEAST_TURN).then(|| turn.min(self.longest))
     }
 }
 
@@ -540,4 +552,50 @@ async fn all<T>(mut futures: Vec<Boxed<'_, T>>) -> Vec<T> {
     })
     .await;
     results.into_iter().flatten().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The turns of `count` trackers that all use up theirs, in
+    /// milliseconds.
+    async fn turns(count: usize, limit: Duration) -> Vec<u128> {
+        let links = (0..count).map(|number| format!("udp://t{number}.example:80"));
+        let tiers = Tiers::new([links], |_| 0);
+        let mut turns = Turns::new(&tiers, &AnnouncerOptions::default(), limit);
+        let mut found = Vec::new();
+        for _ in 0..count {
+            let Some(turn) = turns.next() else { break };
+            found.push(turn.as_millis());
+            turns.deadline -= turn;
+        }
+        found
+    }
+
+    #[tokio::test]
+    async fn time_is_shared_so_that_the_next_one_gets_a_part() {
+        // The clock runs on during the test, so the numbers are a bit lower.
+        for (count, limit, expected) in [
+            (1, 4, &[4_000][..]),
+            (2, 4, &[2_000, 2_000]),
+            (3, 4, &[2_000, 1_000, 1_000]),
+            (2, 8, &[4_000, 4_000]),
+            (3, 12, &[5_000, 3_500, 3_500]),
+            (2, 60, &[30_000, 30_000]),
+            // No tracker gets more than its limit.
+            (2, 600, &[45_000, 45_000]),
+        ] {
+            let found = turns(count, Duration::from_secs(limit)).await;
+            assert_eq!(found.len(), expected.len(), "{found:?}");
+            for (found, expected) in found.iter().zip(expected) {
+                assert!((expected - 500..=*expected).contains(found), "{found}");
+            }
+        }
+        // Many trackers and little time: the first ones get enough of it to
+        // answer, and the last ones are left out.
+        let found = turns(100, Duration::from_secs(5)).await;
+        assert!((4..10).contains(&found.len()), "{found:?}");
+        assert!(turns(2, Duration::ZERO).await.is_empty());
+    }
 }

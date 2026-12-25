@@ -75,8 +75,12 @@ pub enum Error {
     /// The tracker asked not to hear from this client yet. Nothing was sent.
     /// Holds how long there is to wait.
     TooSoon(Duration),
-    /// No tracker that was asked gave an answer. Holds each of them with its
-    /// error, in the order they were asked.
+    /// The time was up before it was this tracker's turn. Nothing was sent to
+    /// it. Only found within [`AllFailed`](Self::AllFailed).
+    NotAsked,
+    /// No tracker gave an answer. Holds each of them with its error, in the
+    /// order of the tiers. Those the time was too short for are among them,
+    /// with [`NotAsked`](Self::NotAsked).
     AllFailed(Vec<(TrackerName, Error)>),
     /// The server behind an HTTP tracker link answered with this status,
     /// which is not a success, and with nothing a tracker would say.
@@ -134,6 +138,7 @@ impl fmt::Display for Error {
                 "the tracker wants no announce for another {} seconds",
                 wait.as_secs_f64().ceil()
             ),
+            Self::NotAsked => f.write_str("not asked, because the time was up"),
             Self::AllFailed(errors) => {
                 f.write_str("no tracker answered")?;
                 for (index, (tracker, error)) in errors.iter().enumerate() {
@@ -197,11 +202,13 @@ mod tests {
                 TrackerName::of("udp://b.example:6969/announce"),
                 Error::Failure("unregistered torrent".to_owned()),
             ),
+            (TrackerName::of("http://c.example/"), Error::NotAsked),
         ]);
         assert_eq!(
             nested.to_string(),
             "no tracker answered: http://a.example: the tracker did not answer in time; \
-             udp://b.example:6969: the tracker refused: unregistered torrent"
+             udp://b.example:6969: the tracker refused: unregistered torrent; \
+             http://c.example: not asked, because the time was up"
         );
         assert_eq!(
             Error::AllFailed(Vec::new()).to_string(),

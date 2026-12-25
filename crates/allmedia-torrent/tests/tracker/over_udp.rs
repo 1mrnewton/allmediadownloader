@@ -255,3 +255,32 @@ async fn a_silent_tracker_leaves_time_for_the_next() {
     );
     assert_eq!(silent.kinds(), "c");
 }
+
+#[tokio::test]
+async fn a_silent_tracker_leaves_time_for_the_next_even_if_there_is_little() {
+    let silent = UdpTracker::start(|_, _| Vec::new()).await;
+    let backup = HttpTracker::saying(b"d5:peers0:e").await;
+    let tiers: [&[String]; 2] = [&[silent.link("")], &[backup.link("/announce")]];
+    // Less than one tracker may take when there is plenty.
+    let limit = Duration::from_secs(2);
+    let announced = announcer(&tiers).announce(UNFINISHED, limit).await.unwrap();
+    assert_eq!(
+        announced.tracker.to_string(),
+        format!("http://{}", backup.address)
+    );
+}
+
+#[tokio::test]
+async fn trackers_there_was_no_time_for_are_named_as_not_asked() {
+    let silent = UdpTracker::start(|_, _| Vec::new()).await;
+    let backup = HttpTracker::saying(b"d5:peers0:e").await;
+    let tiers: [&[String]; 2] = [&[silent.link("")], &[backup.link("/announce")]];
+    let limit = Duration::from_millis(70);
+    let result = announcer(&tiers).announce(UNFINISHED, limit).await;
+    let Err(Error::AllFailed(errors)) = result else {
+        panic!("nobody had the time to answer");
+    };
+    assert_eq!(errors.len(), 2);
+    assert_eq!(errors[1].1, Error::NotAsked);
+    assert!(backup.asked().is_empty());
+}

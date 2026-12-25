@@ -180,7 +180,9 @@ async fn peers(torrent: &Metainfo) -> Result<(), Box<dyn std::error::Error>> {
   time. After a round without an answer `due_in` is 30 seconds, and twice as
   long each further time, up to half an hour.
 - **Time.** The caller's limit holds for the whole round and is shared among
-  the trackers that are left to ask. One tracker gets 45 seconds at most.
+  the trackers that are left to ask: none gets more than half of what is
+  left while another one waits, nor more than 45 seconds. Trackers there was
+  no time for are named in the error as not asked.
 - **UDP.** Lost packets are sent again after 15, 30, 60 ... seconds
   (BEP 15), and a connection id is used again for a minute.
 - **HTTP.** Requests go through `allmedia-net`, with its proxy and connection
