@@ -1,5 +1,9 @@
 //! A sandboxed JavaScript runtime for running small untrusted scripts.
 
+mod value;
+
+pub use value::Value;
+
 #[cfg(test)]
 mod tests {
     use rquickjs::context::intrinsic::Eval;

@@ -104,7 +104,11 @@ impl Value {
     /// has no such property.
     #[must_use]
     pub fn get(&self, key: &str) -> Option<&Value> {
-        self.as_object()?.iter().rev().find(|(name, _)| name == key).map(|(_, value)| value)
+        self.as_object()?
+            .iter()
+            .rev()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value)
     }
 }
 
@@ -164,7 +168,10 @@ mod tests {
         assert_eq!(Value::from(7u32).as_f64(), Some(7.0));
         assert_eq!(Value::from("a").as_str(), Some("a"));
         assert_eq!(Value::from(String::from("b")).as_str(), Some("b"));
-        assert_eq!(Value::from(vec![Value::Null]).as_array(), Some(&[Value::Null][..]));
+        assert_eq!(
+            Value::from(vec![Value::Null]).as_array(),
+            Some(&[Value::Null][..])
+        );
 
         assert_eq!(Value::from("a").as_f64(), None);
         assert_eq!(Value::from(1.0).as_str(), None);
