@@ -338,15 +338,29 @@ pub(crate) struct Menu {
     closed: bool,
 }
 
-/// The menu opened last. A window never has two: one that is still open
-/// closes when another opens, so the focus always goes back to a control and
-/// not to a menu that is gone.
+/// The menu opened last. A window never has two, and none under a dialog: see
+/// [`close_open_menu`].
 struct OpenMenu {
     menu: WeakEntity<Menu>,
     window: WindowId,
 }
 
 impl Global for OpenMenu {}
+
+/// Closes the menu that is open in this window, if there is one. Whatever
+/// takes the keyboard next calls this before it asks where the focus is, so
+/// that the focus goes back to a control and not to a menu that is gone. The
+/// menu bar of the system opens dialogs without closing a menu of ours.
+pub(super) fn close_open_menu(window: &mut Window, cx: &mut App) {
+    let this = window.window_handle().window_id();
+    let open = cx
+        .try_global::<OpenMenu>()
+        .filter(|open| open.window == this)
+        .and_then(|open| open.menu.upgrade());
+    if let Some(open) = open {
+        open.update(cx, |menu, cx| menu.close(window, cx));
+    }
+}
 
 impl EventEmitter<DismissEvent> for Menu {}
 
@@ -371,14 +385,7 @@ impl Menu {
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<Self> {
-        let window_id = window.window_handle().window_id();
-        let open = cx
-            .try_global::<OpenMenu>()
-            .filter(|open| open.window == window_id)
-            .and_then(|open| open.menu.upgrade());
-        if let Some(open) = open {
-            open.update(cx, |menu, cx| menu.close(window, cx));
-        }
+        close_open_menu(window, cx);
         let focus = cx.focus_handle();
         let back = FocusBack::take(&focus, window, cx);
         let menu = cx.new(|cx| {
@@ -399,7 +406,7 @@ impl Menu {
         });
         cx.set_global(OpenMenu {
             menu: menu.downgrade(),
-            window: window_id,
+            window: window.window_handle().window_id(),
         });
         menu
     }

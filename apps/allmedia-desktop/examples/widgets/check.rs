@@ -249,6 +249,22 @@ impl Check {
         }
         let none = self.at.read(|gallery, _, _| gallery.dialog.is_none());
         self.expect("a dialog is gone after its answer", none);
+
+        // The way the system's menu bar opens one: without a key or a press.
+        for (name, which) in [("more", "remove"), ("select", "delete")] {
+            self.tab_to(name).await;
+            self.at.key("space").await;
+            let open = self.open("Menu");
+            self.expect(&format!("the menu of {name} is open"), open);
+            self.at
+                .change(|gallery, window, cx| gallery.open_dialog(which, window, cx))
+                .await;
+            let alone = self.open("Dialog") && !self.open("Menu");
+            let gone = self.at.read(|gallery, _, _| gallery.menu.is_none());
+            self.expect("  a dialog closes it", alone && gone);
+            self.at.key("escape").await;
+            self.expect_back(name).await;
+        }
     }
 
     /// What was open is dropped with the view it belongs to.

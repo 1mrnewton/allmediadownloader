@@ -17,6 +17,7 @@ use super::{
     button::{Button, ButtonKind, ButtonSize},
     choice::Checkbox,
     focus::{DIALOG, FocusBack, cycle_focus, focus_keeper, tab_direction},
+    menu::close_open_menu,
     surface::panel,
     tooltip::cut_text,
 };
@@ -71,13 +72,14 @@ impl Focusable for Dialog {
 
 impl Dialog {
     /// Opens a dialog. The focus goes to the action, or to Cancel when the
-    /// action is a dangerous one.
+    /// action is a dangerous one. A menu that is open closes.
     pub(crate) fn open(
         text: DialogText,
         danger: bool,
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<Self> {
+        close_open_menu(window, cx);
         let (cancel, action) = (cx.focus_handle(), cx.focus_handle());
         let back = FocusBack::take(if danger { &cancel } else { &action }, window, cx);
         cx.new(|cx| {
