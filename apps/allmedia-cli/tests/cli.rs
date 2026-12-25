@@ -334,6 +334,7 @@ async fn headers_go_to_the_page_and_its_server_only() {
     let sandbox = Sandbox::new("headers");
     for path in ["/away", "/home", "/clip.mp4"] {
         let link = format!("{}{path}", site.base);
+        sandbox.run(&["info", &link, "-H", "Cookie: a=b"]).ok();
         sandbox.run(&["get", &link, "-H", "Cookie: a=b"]).ok();
     }
     assert_eq!(sandbox.files("out"), ["Away.mp4", "Home.mp4", "clip.mp4"]);
@@ -420,11 +421,9 @@ async fn destinations_that_cannot_work_fail_before_anything_is_written() {
 
     for (option, path, text) in [
         ("-o", folder.to_str().unwrap(), "is a folder"),
-        ("-o", "", "needs the name of a file"),
         ("-o", below.to_str().unwrap(), "is a file, not a folder"),
         ("-o", file.to_str().unwrap(), "--force"),
         ("-d", file.to_str().unwrap(), "is a file, not a folder"),
-        ("-d", "", "needs the name of a folder"),
     ] {
         sandbox
             .run(&["get", link.as_str(), option, path])
@@ -520,6 +519,8 @@ async fn help_and_refused_arguments() {
         &["get", "http://127.0.0.1:9/a", "-l", "0.0001K"][..],
         &["get", "http://127.0.0.1:9/a", "--force"],
         &["get", "http://127.0.0.1:9/a", "-H", "Bad Name: x"],
+        &["get", "http://127.0.0.1:9/a", "-o", ""],
+        &["get", "http://127.0.0.1:9/a", "-d", ""],
         &["info", "http://127.0.0.1:9/a", "extra"],
     ] {
         let ran = sandbox.run(args);

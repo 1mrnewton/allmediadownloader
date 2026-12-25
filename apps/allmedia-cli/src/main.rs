@@ -35,9 +35,9 @@ fn main() -> ExitCode {
             log::file().display()
         )),
         Command::Version => print(&format!("amd {}\n", env!("CARGO_PKG_VERSION"))),
-        Command::Info { url, verbose } => {
-            log::start("info", &url, verbose);
-            run(async { print(&info::info(&url).await?) })
+        Command::Info(i) => {
+            log::start("info", &i.url, i.verbose);
+            run(async { print(&info::info(i).await?) })
         }
         Command::Get(g) => {
             log::start("get", &g.url, g.verbose);

@@ -22,7 +22,6 @@ use allmedia_core::{
     AddRequest, Core, CoreConfig, CoreError, CoreEvent, CoreHandle, DEFAULT_FORMAT, JobId,
     JobProgress, JobState, JobView,
 };
-use allmedia_extract::Selector;
 use tokio::sync::{
     broadcast::{self, error::RecvError, error::TryRecvError},
     mpsc,
@@ -47,8 +46,6 @@ const CLOSE_WAIT: Duration = Duration::from_secs(2);
 pub(crate) async fn get(args: GetArgs) -> Result<()> {
     let url = parse_url(&args.url)?;
     let format = args.format.as_deref().unwrap_or(DEFAULT_FORMAT);
-    Selector::parse(format)
-        .map_err(|e| Stop::usage(format!("invalid format selector `{format}`: {e}")))?;
     let default = match paths::downloads() {
         Some(dir) => dir,
         None => std::env::current_dir()
