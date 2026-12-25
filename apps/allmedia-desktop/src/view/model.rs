@@ -211,18 +211,6 @@ impl Row {
         }
     }
 
-    /// Whether taking this row off the list throws away work: what an
-    /// unfinished download has on disk goes with its row.
-    pub(super) fn loses_data_when_removed(&self) -> bool {
-        match self.state() {
-            State::Done => false,
-            State::Downloading | State::Finishing => true,
-            State::Queued | State::FindingMedia | State::Paused | State::Failed => {
-                self.job.downloaded > 0
-            }
-        }
-    }
-
     /// Whether the download has arrived. Only then nothing is lost with its
     /// row: any other takes at least its link with it, and leaves the list
     /// only after a question.
@@ -243,7 +231,7 @@ impl Row {
             // Cancelling takes the row off the list. A download that is being
             // tried again has kept what it had on disk, and must not lose it
             // that way.
-            State::FindingMedia if self.loses_data_when_removed() => Some(Action::Pause),
+            State::FindingMedia if self.job.downloaded > 0 => Some(Action::Pause),
             State::FindingMedia => Some(Action::Cancel),
             State::Paused => Some(Action::Resume),
             State::Finishing => None,
@@ -2471,18 +2459,6 @@ mod tests {
         assert_eq!(list.finished(&ids, Some(ids[2])), Some(ids[2]));
         assert_eq!(list.finished(&ids, Some(ids[1])), Some(ids[0]));
         assert_eq!(list.finished(&ids[1..2], Some(ids[1])), None);
-    }
-
-    #[test]
-    fn a_row_whose_removal_loses_data_is_kept() {
-        let loses = |state, done| row(state, done, None).loses_data_when_removed();
-        assert!(!loses(JobState::Completed, 1000));
-        assert!(!loses(JobState::Queued, 0) && !loses(JobState::Paused, 0));
-        assert!(!loses(JobState::Probing, 0) && !loses(failed(), 0));
-        assert!(loses(JobState::Paused, 1) && loses(JobState::Queued, 1));
-        assert!(loses(failed(), 1));
-        // Under way: bytes arrive before the window hears of them.
-        assert!(loses(JobState::Downloading, 0));
     }
 
     #[test]
