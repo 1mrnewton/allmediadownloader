@@ -130,3 +130,8 @@ fn an_async_function_that_fills_the_memory_ends_the_call_at_the_memory_limit() {
          'returned'",
     );
 }
+
+#[test]
+fn a_promise_whose_function_asks_for_too_much_ends_the_call_at_the_memory_limit() {
+    assert_out_of_memory("new Promise(function () { new Uint8Array(1e9); }); 'returned'");
+}
