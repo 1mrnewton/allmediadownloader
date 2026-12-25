@@ -19,6 +19,9 @@ allmedia-net = { path = "crates/allmedia-net", version = "0.1.0" }
 allmedia-engine = { path = "crates/allmedia-engine", version = "0.1.0" }
 allmedia-extract = { path = "crates/allmedia-extract", version = "0.1.0" }
 allmedia-extractors = { path = "crates/allmedia-extractors", version = "0.1.0" }
+allmedia-hls = { path = "crates/allmedia-hls", version = "0.1.0" }
+allmedia-media = { path = "crates/allmedia-media", version = "0.1.0" }
+allmedia-torrent = { path = "crates/allmedia-torrent", version = "0.1.0" }
 allmedia-store = { path = "crates/allmedia-store" }
 allmedia-core = { path = "crates/allmedia-core" }
 allmedia-testkit = { path = "crates/allmedia-testkit" }
