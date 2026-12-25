@@ -32,9 +32,9 @@ const SPEED_WINDOW: Duration = Duration::from_secs(5);
 /// The time left looks back further, to be calm.
 const ETA_WINDOW: Duration = Duration::from_secs(30);
 
-/// How many times the speed behind the time left the displayed one must be, or
-/// the other way round, to count as another speed. Less than this is the usual
-/// unevenness of a link.
+/// The displayed speed counts as another than the one behind the time left when
+/// one is more than this many times the other. Less is the usual unevenness of a
+/// link.
 const OTHER_SPEED: f64 = 4.0 / 3.0;
 
 /// The share of a window over which the weight rises at one end, and falls at
@@ -98,10 +98,11 @@ impl Rise {
 ///
 /// The time left goes by an average over the last 30 s. That keeps it calm, but
 /// after a change of speed the two would contradict each other for most of that
-/// time. So once the displayed speed has been off that average by a third or
-/// more for 5 s, and still is in the last second, the change is taken to last:
-/// the average drops all but the last 5 s, and grows to 30 s again from there. A
-/// pause or a burst of a few seconds is over by then and changes little.
+/// time. So once the displayed speed has been over a third above that average,
+/// or over a quarter below it, for 5 s, and still is in the last second, the
+/// change is taken to last: the average drops all but the last 5 s, and grows to
+/// 30 s again from there. A pause or a burst of a few seconds is over by then
+/// and changes little.
 #[derive(Debug, Clone)]
 pub struct SpeedMeter {
     /// When the first reading was taken.
