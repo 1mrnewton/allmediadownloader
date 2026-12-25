@@ -1143,6 +1143,41 @@ async fn one_connection_gets_as_much_of_the_limit_as_eight_on_another_host() {
 }
 
 #[tokio::test]
+async fn progress_is_steady_under_a_limit() {
+    // One download on eight connections to a server far faster than the
+    // limit: what a connection takes from it in one go is more than a second
+    // of the limit. The bytes still count as they are earned.
+    let server = serve(ServerConfig::new(24 * MIB)).await;
+    let dir = TempDir::new("limit-steady");
+    let engine = engine(16);
+    engine.global_limit().set_rate(256 * KIB as u64);
+    let a = engine.start(request(server.url(), &dir.path("a.bin")));
+    // Past the first chunks, which are small. They grow with every one.
+    eventually(Duration::from_secs(60), "a is under way", || {
+        (a.progress().downloaded >= MIB as u64).then_some(())
+    })
+    .await;
+
+    // How often it moves in five seconds. With every connection writing four
+    // times a second that is dozens of times; if a connection's whole chunk
+    // counted at once, it would be five.
+    let mut seen = a.progress().downloaded;
+    let mut moves = 0;
+    let end = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < end {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let now = a.progress().downloaded;
+        moves += usize::from(now > seen);
+        seen = now;
+    }
+    println!("{moves} moves");
+    assert!(moves >= 15, "progress moved {moves} times in five seconds");
+
+    a.pause();
+    assert!(matches!(a.wait().await.unwrap(), Outcome::Paused(Some(_))));
+}
+
+#[tokio::test]
 async fn the_limit_holds_while_downloads_take_turns() {
     // One slot, two downloads, short turns, and a limit so low that every
     // chunk has to wait for longer than a turn. A connection given up in the

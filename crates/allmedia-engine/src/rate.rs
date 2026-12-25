@@ -126,6 +126,12 @@ impl RateLimiter {
         }
     }
 
+    /// Accounts for `bytes` received without waiting: whoever consumes next
+    /// waits for them too.
+    pub(crate) fn book(&self, bytes: u64) {
+        self.lock().debit(DIRECT, bytes, Instant::now());
+    }
+
     async fn consume_as(&self, share: u64, bytes: u64) {
         // The bytes are here already, so they are debited at once. What is
         // left to do is wait until the share has earned them. Giving up the
@@ -164,6 +170,11 @@ impl RateShare {
     /// as needed to keep it within its part of the limit.
     pub async fn consume(&self, bytes: u64) {
         self.limiter.consume_as(self.id, bytes).await;
+    }
+
+    /// See [`RateLimiter::book`].
+    pub(crate) fn book(&self, bytes: u64) {
+        self.limiter.lock().debit(self.id, bytes, Instant::now());
     }
 }
 
@@ -750,6 +761,22 @@ mod tests {
             .expect("released by the new rate")
             .unwrap();
         assert_eq!(limiter.rate(), 0);
+    }
+
+    #[tokio::test]
+    async fn booked_bytes_make_the_next_caller_wait() {
+        let limiter = RateLimiter::new(100_000);
+        let share = limiter.share();
+        let start = Instant::now();
+        share.book(10_000);
+        share.consume(0).await;
+        // A tenth of a second at this rate.
+        assert!(start.elapsed() >= Duration::from_millis(95));
+        // Without a limit nothing is owed.
+        limiter.set_rate(0);
+        share.book(u64::MAX / 2);
+        limiter.set_rate(1);
+        share.consume(0).await;
     }
 
     #[tokio::test]

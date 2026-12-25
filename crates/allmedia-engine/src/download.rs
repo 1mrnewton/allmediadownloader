@@ -268,9 +268,16 @@ const UNKNOWN: u64 = u64::MAX;
 /// would look stalled and then jump.
 const FLUSH_EVERY: Duration = Duration::from_millis(250);
 
+/// What arrives is passed through the speed limits in pieces of this size.
+/// The HTTP layer hands over up to 400 KiB at once when the server is faster
+/// than the limit. Taken as one, that would count when the last byte of it is
+/// earned: seconds without progress under a low limit, and then a jump.
+const PIECE: usize = 16 * 1024;
+
 /// How often a connection that is waiting (for its next chunk, or for the
 /// speed limit) looks whether another download on its host waits for its
-/// share. One that is not waiting looks after every chunk.
+/// share, and whether it holds bytes that should be written. One that is not
+/// waiting looks after every chunk.
 const YIELD_CHECK: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1078,6 +1085,12 @@ async fn fetch_segment(
                     if seat.should_yield() {
                         break 'transfer;
                     }
+                    if flushed.elapsed() >= FLUSH_EVERY {
+                        if flush(ctx, idx, &mut buf).await? {
+                            return Ok(SegmentEnd::Done);
+                        }
+                        flushed = std::time::Instant::now();
+                    }
                 }
             }
         };
@@ -1093,7 +1106,7 @@ async fn fetch_segment(
                 return Err(EngineError::from(e).into());
             }
         };
-        let Some(chunk) = chunk else {
+        let Some(mut chunk) = chunk else {
             let reached_end = flush(ctx, idx, &mut buf).await?;
             if reached_end || ctx.shared.with_table(|t| t.segment(idx).is_done()) {
                 return Ok(SegmentEnd::Done);
@@ -1105,33 +1118,57 @@ async fn fetch_segment(
 
         // The bytes are here. What is left is to wait until the speed
         // limits allow them, and neither a pause nor another download has
-        // to sit that out: both limits have the bytes on their books from
-        // the first moment, so whatever comes next waits for them.
-        let n = chunk.len() as u64;
-        buf.extend_from_slice(&chunk);
+        // to sit that out: everything received is kept and goes on the
+        // books of both limits, so whatever comes next waits for it.
         delivered = true;
-        let limits = async { tokio::join!(ctx.global.consume(n), ctx.options.limit.consume(n)) };
-        tokio::pin!(limits);
-        loop {
-            tokio::select! {
-                biased;
-                _ = stopped(&mut signal) => {
-                    flush(ctx, idx, &mut buf).await?;
-                    return Ok(SegmentEnd::Stopped);
-                }
-                _ = &mut limits => break,
-                _ = check.tick() => {
-                    if seat.should_yield() {
-                        break 'transfer;
+        let book = |bytes: usize| {
+            ctx.global.book(bytes as u64);
+            ctx.options.limit.book(bytes as u64);
+        };
+        while !chunk.is_empty() {
+            let piece = chunk.split_to(chunk.len().min(PIECE));
+            let n = piece.len() as u64;
+            let limits =
+                async { tokio::join!(ctx.global.consume(n), ctx.options.limit.consume(n)) };
+            tokio::pin!(limits);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stopped(&mut signal) => {
+                        book(chunk.len());
+                        buf.extend_from_slice(&piece);
+                        buf.extend_from_slice(&chunk);
+                        flush(ctx, idx, &mut buf).await?;
+                        return Ok(SegmentEnd::Stopped);
+                    }
+                    _ = &mut limits => break,
+                    _ = check.tick() => {
+                        if seat.should_yield() {
+                            book(chunk.len());
+                            buf.extend_from_slice(&piece);
+                            buf.extend_from_slice(&chunk);
+                            break 'transfer;
+                        }
+                        // What was earned before doesn't wait with this
+                        // piece.
+                        if flushed.elapsed() >= FLUSH_EVERY {
+                            if flush(ctx, idx, &mut buf).await? {
+                                book(chunk.len());
+                                return Ok(SegmentEnd::Done);
+                            }
+                            flushed = std::time::Instant::now();
+                        }
                     }
                 }
             }
-        }
-        if buf.len() >= ctx.options.write_buffer || flushed.elapsed() >= FLUSH_EVERY {
-            if flush(ctx, idx, &mut buf).await? {
-                return Ok(SegmentEnd::Done);
+            buf.extend_from_slice(&piece);
+            if buf.len() >= ctx.options.write_buffer || flushed.elapsed() >= FLUSH_EVERY {
+                if flush(ctx, idx, &mut buf).await? {
+                    book(chunk.len());
+                    return Ok(SegmentEnd::Done);
+                }
+                flushed = std::time::Instant::now();
             }
-            flushed = std::time::Instant::now();
         }
         if seat.should_yield() {
             break 'transfer;
@@ -1365,28 +1402,30 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
             chunk = res.chunk() => chunk.map_err(EngineError::from)?,
         };
         match chunk {
-            Some(chunk) => {
-                let n = chunk.len() as u64;
-                buf.extend_from_slice(&chunk);
-                let limits = async {
-                    global.consume(n).await;
-                    request.options.limit.consume(n).await;
-                };
-                tokio::select! {
-                    biased;
-                    _ = stopped(&mut signal) => {
-                        drop(file);
-                        let _ = std::fs::remove_file(part_path);
-                        return Ok(Outcome::Paused(None));
+            Some(mut chunk) => {
+                while !chunk.is_empty() {
+                    let piece = chunk.split_to(chunk.len().min(PIECE));
+                    let n = piece.len() as u64;
+                    buf.extend_from_slice(&piece);
+                    let limits =
+                        async { tokio::join!(global.consume(n), request.options.limit.consume(n)) };
+                    tokio::select! {
+                        biased;
+                        _ = stopped(&mut signal) => {
+                            drop(file);
+                            let _ = std::fs::remove_file(part_path);
+                            return Ok(Outcome::Paused(None));
+                        }
+                        _ = limits => {}
                     }
-                    _ = limits => {}
-                }
-                if buf.len() >= request.options.write_buffer || flushed.elapsed() >= FLUSH_EVERY {
-                    let len = buf.len() as u64;
-                    file.write_at(offset, std::mem::take(&mut buf)).await?;
-                    offset += len;
-                    shared.downloaded.store(offset, Ordering::Relaxed);
-                    flushed = std::time::Instant::now();
+                    if buf.len() >= request.options.write_buffer || flushed.elapsed() >= FLUSH_EVERY
+                    {
+                        let len = buf.len() as u64;
+                        file.write_at(offset, std::mem::take(&mut buf)).await?;
+                        offset += len;
+                        shared.downloaded.store(offset, Ordering::Relaxed);
+                        flushed = std::time::Instant::now();
+                    }
                 }
             }
             None => {
