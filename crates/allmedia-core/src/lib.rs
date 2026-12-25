@@ -188,7 +188,23 @@ pub struct AddRequest {
     pub dir: Option<PathBuf>,
     /// Filename; defaults to the server's. A list of several items doesn't
     /// use it.
+    ///
+    /// Whoever has the name keeps it: if there is a file already, or a
+    /// download that is to become one, the job's is numbered (`x (1).ext`).
+    /// It can also get its number, or another one, while it is downloaded.
+    /// [`JobView::name`] and [`JobView::dest`] always tell the name that
+    /// counts.
     pub filename: Option<String>,
+    /// Replace the file that has the name in [`AddRequest::filename`]. It
+    /// stays as it is until the new one is complete. Off unless it is turned
+    /// on, and without a filename, or with one that has to be changed to be
+    /// safe, it does nothing.
+    ///
+    /// This counts for that name alone. A folder stays, and so does the file
+    /// another download is making; the job's file is then numbered. The leave
+    /// to replace ends with the core: a job that is finished after a restart
+    /// is numbered, too, because nobody has said so again.
+    pub replace: bool,
     /// Add it paused instead of queued.
     pub paused: bool,
     /// Which format to download when the link is a page with media, in the
@@ -222,6 +238,7 @@ impl Default for AddRequest {
             headers: Vec::new(),
             dir: None,
             filename: None,
+            replace: false,
             paused: false,
             format: None,
             ask: false,

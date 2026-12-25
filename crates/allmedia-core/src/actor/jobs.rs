@@ -51,8 +51,10 @@ impl Actor {
         rec.headers = req.headers;
         rec.filename = req
             .filename
-            .map(|f| sanitize_filename(&f))
+            .as_deref()
+            .map(sanitize_filename)
             .filter(|f| !f.is_empty());
+        let replace = req.replace && rec.filename.is_some() && rec.filename == req.filename;
         rec.connections = u16::try_from(self.config.connections).unwrap_or(u16::MAX);
         if req.paused {
             rec.state = JobState::Paused;
@@ -62,7 +64,9 @@ impl Actor {
 
         let id = rec.id;
         self.order.push(id);
-        self.jobs.insert(id, Entry::new(rec, meta));
+        let mut entry = Entry::new(rec, meta);
+        entry.replace = replace;
+        self.jobs.insert(id, entry);
         if let Some(v) = self.view_to_send(id) {
             self.emit(CoreEvent::Added(v));
         }
