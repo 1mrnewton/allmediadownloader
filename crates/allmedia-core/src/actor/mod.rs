@@ -201,7 +201,9 @@ impl Actor {
                 let _ = reply.send(self.add(req).await);
             }
             Command::Pause(id, reply) => {
-                let _ = reply.send(self.pause(id).await);
+                let r = self.pause(id).await;
+                self.schedule().await;
+                let _ = reply.send(r);
             }
             Command::Resume(id, reply) => {
                 let r = self.resume(id).await;
@@ -250,6 +252,9 @@ impl Actor {
                         let _ = self.pause(id).await;
                     }
                 }
+                // Only now: every queued job has been paused, so freeing a
+                // slot above starts nothing.
+                self.schedule().await;
                 let _ = reply.send(());
             }
             Command::ResumeAll(reply) => {

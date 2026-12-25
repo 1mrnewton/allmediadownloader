@@ -50,6 +50,9 @@ impl Actor {
         Ok(id)
     }
 
+    /// Pausing a job that is still probing frees its queue slot. The caller
+    /// calls `schedule()` when it is done, not this function: `pause_all`
+    /// would otherwise start the next queued job only to pause it.
     pub(super) async fn pause(&mut self, id: JobId) -> Result<(), CoreError> {
         let entry = self.visible_mut(id)?;
         if !entry.rec.state.can_pause() {
@@ -62,7 +65,6 @@ impl Actor {
                     run.task.abort();
                     entry.run = None;
                     self.set_state(id, JobState::Paused).await;
-                    self.schedule().await;
                 }
                 // The task reports `Finished` once the engine has stopped and
                 // flushed; the state changes then.
