@@ -101,3 +101,34 @@ fn closures_and_text_end_at_the_limit_wherever_it_falls() {
          for (var i = 0; ; i++) { all.push(keep(i), keep(i)().split(' ')); }",
     );
 }
+
+#[test]
+fn a_function_called_later_ends_at_the_limit_wherever_it_falls() {
+    let mut wrong = Vec::new();
+    for memory_bytes in limits() {
+        let mut js = sandbox(memory_bytes);
+        // Under the smallest limits there is no room to load the script;
+        // that is the memory limit too.
+        let loaded = js.run(
+            "function fill(prefix) {
+                 var all = [];
+                 for (;;) { all.push({ name: prefix + all.length }); }
+             }",
+        );
+        let called = js.call("fill", &["item ".into()]);
+        let outcome = loaded.map(|()| called.clone());
+        let ended_at_the_limit = match &outcome {
+            Ok(called) => *called == Err(JsError::MemoryLimit),
+            Err(loading) => *loading == JsError::MemoryLimit && called == Err(JsError::Poisoned),
+        };
+        if !ended_at_the_limit || !js.is_poisoned() {
+            wrong.push((memory_bytes, outcome));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {LIMITS} limits gave something else, the first: {:?}",
+        wrong.len(),
+        wrong.first()
+    );
+}
