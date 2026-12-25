@@ -294,6 +294,38 @@ fn a_clear_encoding_beside_a_protected_one_in_the_same_set() {
 }
 
 #[test]
+fn sound_of_a_protected_picture() {
+    let trick =
+        r#"<EssentialProperty schemeIdUri="http://dashif.org/guidelines/trickmode" value="1"/>"#;
+    let one = |id: &str| representation(id, "");
+    let clear = |id: &str| set("video/mp4", &one(id));
+    let dark = |id: &str| set("video/mp4", &(WIDEVINE.to_owned() + &one(id)));
+    let sound = set("audio/mp4", &one("a"));
+    let dark_sound = set("audio/mp4", &(WIDEVINE.to_owned() + &one("b")));
+    for (periods, want) in [
+        // Every picture is protected, in one set or several.
+        (vec![dark("hd") + &sound], &[][..]),
+        (vec![dark("hd") + &dark("sd") + &sound], &[]),
+        (
+            vec![dark("hd") + &sound + &clear("sd")],
+            &["dash-sd", "dash-a"],
+        ),
+        // An advert in the clear before the film.
+        (vec![clear("ad") + &sound, dark("hd") + &sound], &[]),
+        // Key frames for seeking are no picture to offer.
+        (
+            vec![dark("hd") + &set("video/mp4", &(trick.to_owned() + &one("k"))) + &sound],
+            &[],
+        ),
+        // The protection of sound says nothing about other sound.
+        (vec![dark_sound.clone() + &sound], &["dash-a"]),
+        (vec![clear("sd") + &dark_sound], &["dash-sd"]),
+    ] {
+        assert_eq!(ids(&dash(&mpd(&periods))), want, "{periods:?}");
+    }
+}
+
+#[test]
 fn an_id_that_means_something_else_in_another_period() {
     let avc = r#"codecs="avc1.64001f""#;
     let first = set(
@@ -505,12 +537,11 @@ async fn reading_a_manifest() {
         "/variant.m3u8",
         "/nested.m3u8",
         "/dark.mpd",
+        "/mixed.mpd",
     ] {
         let got = read(path).await;
         assert!(matches!(got, Err(ExtractError::Drm)), "{path}: {got:?}");
     }
-    let offer = read("/mixed.mpd").await.expect("the sound is free");
-    assert_eq!(ids(&offer.formats), ["dash-a"]);
 
     for path in ["/page", "/text.mpd"] {
         let got = read(path).await;

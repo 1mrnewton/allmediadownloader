@@ -42,7 +42,8 @@
 //! # What is left out
 //!
 //! - **Anything under DRM.** With nothing else to offer, [`read`] ends in
-//!   [`ExtractError::Drm`].
+//!   [`ExtractError::Drm`]. So it does when every picture of a DASH manifest
+//!   is protected and only its sound is not.
 //! - **Subtitle and caption tracks.** They are neither video nor sound and
 //!   have no place in a list of formats.
 //! - Key-frame streams for seeking, other camera angles, and encodings that
@@ -122,7 +123,7 @@ impl Offer {
 /// # Errors
 ///
 /// - [`ExtractError::Net`] when the manifest could not be fetched;
-/// - [`ExtractError::Drm`] when all it offers is protected;
+/// - [`ExtractError::Drm`] when all it offers is protected, or every picture;
 /// - [`ExtractError::NoMedia`] when what came is no manifest, or one without
 ///   video and sound;
 /// - [`ExtractError::Parse`] when it is a broken manifest.
