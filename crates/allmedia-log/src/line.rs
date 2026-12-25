@@ -105,7 +105,7 @@ fn one_line(text: &str) -> String {
     for c in text.chars() {
         let hidden = matches!(
             c,
-            '\u{2028}' | '\u{2029}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+            '\u{2028}' | '\u{2029}' | '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
         );
         if c.is_control() || hidden {
             out.extend(c.escape_default());
@@ -420,8 +420,8 @@ mod tests {
         // Some viewers break a line at these, or show what follows in
         // another order.
         assert_eq!(
-            one_line("a\u{2028}b\u{85}c\u{202e}d\u{2066}e"),
-            "a\\u{2028}b\\u{85}c\\u{202e}d\\u{2066}e"
+            one_line("a\u{2028}b\u{85}c\u{202e}d\u{2066}e\u{61c}f"),
+            "a\\u{2028}b\\u{85}c\\u{202e}d\\u{2066}e\\u{61c}f"
         );
     }
 
