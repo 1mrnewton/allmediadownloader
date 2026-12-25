@@ -91,8 +91,9 @@ the extension is taken from a link, and only when it is short and plain.
 
 ## Stopping and carrying on
 
-The folder belongs to one stream. Besides the pieces it holds `stream.state`,
-a text file with one line per complete piece:
+The folder belongs to one stream. Besides the pieces it holds an empty
+`stream.lock` and `stream.state`, a text file with one line per complete
+piece:
 
 ```text
 allmedia-stream 2
@@ -134,9 +135,15 @@ A state file with another version in its first line counts as no state file.
 
 `FetchOptions::cancel` stops a fetch within moments, also in the middle of a
 piece. It ends with `StreamError::Cancelled` once all its disk work has
-ended: the folder then holds the recorded pieces, the state file and nothing
+ended: the folder then holds the recorded pieces, those two files and nothing
 else, and can be fetched into again or deleted. Dropping the future stops a
 fetch too, but nobody waits for the disk work then.
+
+One fetch at a time writes into a folder, across all processes: it holds a
+system lock on `stream.lock` until its last disk work has ended. Another
+fetch waits up to two seconds for it, which covers one that was just dropped,
+and then ends with `StreamError::Busy`. On a file system without locks this
+protection is missing.
 
 ## When pieces fail
 

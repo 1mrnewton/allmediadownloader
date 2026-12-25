@@ -7,7 +7,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use allmedia_hls::Playlist;
@@ -24,7 +24,7 @@ use crate::{
     Cancel, Decryptor, EncryptedPiece, Limits, PieceError, PieceId, Progress, ProgressFn,
     StreamError, StreamRequest, Throttle,
     container::{self, Container},
-    disk::{Disk, DiskIdle, PartFile},
+    disk::{Disk, DiskIdle, FolderLock, PartFile},
     pieces::{self, Layout, Piece},
     playlist,
     request::Sender,
@@ -35,6 +35,10 @@ use crate::{
 const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 /// The longest wait before a piece is asked for again.
 const LONGEST_RETRY_DELAY: Duration = Duration::from_secs(10);
+/// How long a fetch waits for another one to leave the folder.
+const LONGEST_LOCK_WAIT: Duration = Duration::from_secs(2);
+/// How often it looks.
+const LOCK_RETRY: Duration = Duration::from_millis(20);
 
 /// How a fetch behaves. Start from [`FetchOptions::default`] and change
 /// what differs.
@@ -126,6 +130,8 @@ pub struct Fetched {
 ///   with the same [`StreamRequest::identity`] as before.
 /// - [`StreamError::Piece`] when a piece is still missing after its
 ///   retries, with the piece's number.
+/// - [`StreamError::Busy`] when another fetch is writing into the folder and
+///   does not leave it within two seconds.
 /// - [`StreamError::Cancelled`] when [`FetchOptions::cancel`] was used.
 /// - The errors of fetching and reading a playlist, and of the limits.
 pub async fn fetch(
@@ -193,43 +199,27 @@ async fn download(
         discontinuities,
     } = layout;
 
-    fs::create_dir_all(folder)
+    let lock = tokio::select! {
+        biased;
+        () = options.cancel.cancelled() => return Err(StreamError::Cancelled),
+        lock = claim(folder) => lock?,
+    };
+    // This function's own disk work. The workers get a handle of their own
+    // below, so that this function can wait for theirs.
+    let (own_disk, _) = Disk::new(lock.clone());
+    let prepared = own_disk
+        .run({
+            let (folder, cancel) = (folder.to_owned(), options.cancel.clone());
+            move || {
+                let sizes = prepare(&folder, &pieces, &cancel);
+                Ok((pieces, sizes))
+            }
+        })
         .await
         .map_err(|error| StreamError::io(folder, error))?;
-    let state_path = folder.join(state::FILE_NAME);
-    let saved = state::load(folder)
-        .await
-        .map_err(|error| StreamError::io(&state_path, error))?;
-
-    // A piece is taken as complete only if the state file says so for this
-    // very piece and its file is there with exactly the recorded size.
-    let mut sizes: Vec<Option<u64>> = Vec::with_capacity(pieces.len());
-    for piece in &pieces {
-        let recorded = saved
-            .get(&piece.name)
-            .filter(|entry| entry.identity == piece.identity);
-        let size = match recorded {
-            Some(entry) if file_size(&folder.join(&piece.name)).await == Some(entry.size) => {
-                Some(entry.size)
-            }
-            _ => None,
-        };
-        sizes.push(size);
-    }
-    let kept: Vec<(&str, Entry)> = pieces
-        .iter()
-        .zip(&sizes)
-        .filter_map(|(piece, size)| {
-            let entry = Entry {
-                size: (*size)?,
-                identity: piece.identity,
-            };
-            Some((piece.name.as_str(), entry))
-        })
-        .collect();
-    let mut state = StateFile::start(folder, &kept)
-        .await
-        .map_err(|error| StreamError::io(&state_path, error))?;
+    let (pieces, prepared) = prepared;
+    let (mut sizes, file) = prepared?;
+    let state = StateFile::new(folder, file, own_disk.clone());
 
     let todo: Vec<usize> = (0..pieces.len())
         .filter(|index| sizes[*index].is_none())
@@ -251,7 +241,7 @@ async fn download(
     });
 
     let (events, mut inbox) = mpsc::unbounded_channel();
-    let (disk, disk_idle): (Disk, DiskIdle) = Disk::new();
+    let (disk, disk_idle): (Disk, DiskIdle) = Disk::new(lock);
     let mut workers = JoinSet::new();
     for _ in 0..options.parallel.max(1).min(left) {
         workers.spawn(work(Arc::clone(&job), events.clone(), disk.clone()));
@@ -340,11 +330,19 @@ async fn download(
         // A temporary file can outlive the worker that was stopped while
         // creating it. Only pieces that were taken can have one.
         let taken = job.next.load(Ordering::SeqCst).min(job.todo.len());
-        for &index in &job.todo[..taken] {
-            if sizes[index].is_none() {
-                let _ = fs::remove_file(part_path(&job.folder, &job.pieces[index])).await;
-            }
-        }
+        let left: Vec<PathBuf> = job.todo[..taken]
+            .iter()
+            .filter(|index| sizes[**index].is_none())
+            .map(|index| part_path(&job.folder, &job.pieces[*index]))
+            .collect();
+        let _ = own_disk
+            .run(move || {
+                for path in left {
+                    let _ = std::fs::remove_file(path);
+                }
+                Ok(())
+            })
+            .await;
         report.send(&job);
     }
     outcome?;
@@ -369,6 +367,66 @@ async fn download(
         discontinuities,
         bytes: sizes.iter().flatten().sum(),
     })
+}
+
+/// Creates the folder and takes its lock.
+///
+/// A fetch whose future was dropped gives the folder back only when its last
+/// disk work has ended, a moment later. The next fetch waits that long
+/// before it takes the folder for busy.
+async fn claim(folder: &Path) -> Result<FolderLock, StreamError> {
+    let failed = |error| StreamError::io(folder, error);
+    fs::create_dir_all(folder).await.map_err(failed)?;
+    let give_up = Instant::now() + LONGEST_LOCK_WAIT;
+    loop {
+        if let Some(lock) = FolderLock::take(folder).await.map_err(failed)? {
+            return Ok(lock);
+        }
+        if Instant::now() >= give_up {
+            return Err(StreamError::Busy {
+                folder: folder.to_owned(),
+            });
+        }
+        tokio::time::sleep(LOCK_RETRY).await;
+    }
+}
+
+/// Finds the pieces an earlier fetch left complete, and starts the state
+/// file with them. Returns the size of each piece that is there, and the
+/// file. Until the new state file is in its place nothing has changed.
+///
+/// Blocks: call it through [`Disk::run`].
+fn prepare(
+    folder: &Path,
+    pieces: &[Piece],
+    cancel: &Cancel,
+) -> Result<(Vec<Option<u64>>, std::fs::File), StreamError> {
+    let failed = |error| StreamError::io(folder.join(state::FILE_NAME), error);
+    let saved = state::load(folder).map_err(failed)?;
+
+    // A piece is taken as complete only if the state file says so for this
+    // very piece and its file is there with exactly the recorded size.
+    let mut sizes: Vec<Option<u64>> = Vec::with_capacity(pieces.len());
+    for piece in pieces {
+        // A long stream on a slow disk takes a while here.
+        if cancel.is_cancelled() {
+            return Err(StreamError::Cancelled);
+        }
+        let recorded = saved
+            .get(&piece.name)
+            .filter(|entry| entry.identity == piece.identity)
+            .filter(|entry| file_size(&folder.join(&piece.name)) == Some(entry.size));
+        sizes.push(recorded.map(|entry| entry.size));
+    }
+    let kept = pieces.iter().zip(&sizes).filter_map(|(piece, size)| {
+        let entry = Entry {
+            size: (*size)?,
+            identity: piece.identity,
+        };
+        Some((piece.name.as_str(), entry))
+    });
+    let file = state::start(folder, kept).map_err(failed)?;
+    Ok((sizes, file))
 }
 
 /// Calls the caller's progress function, and only when something changed.
@@ -701,8 +759,8 @@ impl Drop for Counted<'_> {
 }
 
 /// The size of the file at `path`, if there is a file.
-async fn file_size(path: &Path) -> Option<u64> {
-    let metadata = fs::metadata(path).await.ok()?;
+fn file_size(path: &Path) -> Option<u64> {
+    let metadata = std::fs::metadata(path).ok()?;
     metadata.is_file().then_some(metadata.len())
 }
 

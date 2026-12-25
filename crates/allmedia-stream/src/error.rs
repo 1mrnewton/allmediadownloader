@@ -138,6 +138,12 @@ pub enum StreamError {
         /// What the system said.
         source: io::Error,
     },
+    /// Another fetch is writing into the folder, in this process or in
+    /// another one. Nothing was changed.
+    Busy {
+        /// The folder.
+        folder: PathBuf,
+    },
     /// The caller cancelled the fetch. Complete pieces stay in the folder.
     Cancelled,
 }
@@ -279,6 +285,9 @@ impl fmt::Display for StreamError {
                 write!(f, "the stream is larger than {limit} bytes")
             }
             Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
+            Self::Busy { folder } => {
+                write!(f, "{}: another download is using it", folder.display())
+            }
             Self::Cancelled => f.write_str("the fetch was cancelled"),
         }
     }

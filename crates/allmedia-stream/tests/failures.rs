@@ -228,13 +228,15 @@ async fn an_answer_without_bytes_is_no_piece() {
             (_, other) => panic!("{name}: expected segment 0 to fail, got {other:?}"),
         }
         // Asked again like any piece that did not come, and never kept:
-        // the folder holds the state file, which lists nothing.
+        // the folder holds the lock file and the state file, which lists
+        // nothing.
         assert_eq!(server.hits("/v/seg-0.ts"), 4, "{name}");
-        let names: Vec<String> = std::fs::read_dir(&folder)
+        let mut names: Vec<String> = std::fs::read_dir(&folder)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .collect();
-        assert_eq!(names, ["stream.state"], "{name}");
+        names.sort();
+        assert_eq!(names, ["stream.lock", "stream.state"], "{name}");
         let state = std::fs::read_to_string(folder.join("stream.state")).unwrap();
         assert_eq!(state.lines().count(), 1, "{name}: {state}");
         std::fs::remove_dir_all(&folder).unwrap();

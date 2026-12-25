@@ -8,13 +8,19 @@
 //! wrong thing to hand to a caller who is about to delete it. So every
 //! piece of disk work goes through [`Disk::run`], and the fetch waits for
 //! [`DiskIdle::wait`] before it returns.
+//!
+//! The folder itself is held with a [`FolderLock`] for as long as any of
+//! that work runs, also when the fetch was dropped and nobody waits: two
+//! fetches that write the same temporary files would destroy each other's
+//! pieces.
 
 use std::{
     convert::Infallible,
-    fs::File,
+    fs::{File, TryLockError},
     io::{self, Write},
     mem,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use tokio::sync::mpsc;
@@ -22,12 +28,58 @@ use tokio::sync::mpsc;
 /// Bytes gathered before each write to a piece's file.
 const WRITE_BUFFER: usize = 256 * 1024;
 
+/// The lock file's name inside the folder.
+const LOCK_FILE: &str = "stream.lock";
+
+/// The right to write into a folder, held by one fetch at a time across all
+/// processes. Clones share it; it is given back when the last is gone, and
+/// by the system when the process ends, however it ends.
+///
+/// The lock file is empty and stays in the folder. Removing it would let
+/// two fetches hold two different files of the same name.
+#[derive(Debug, Clone)]
+pub(crate) struct FolderLock {
+    _file: Arc<File>,
+}
+
+impl FolderLock {
+    /// Takes the lock of `folder`, or returns `None` when another fetch has
+    /// it.
+    pub(crate) async fn take(folder: &Path) -> io::Result<Option<Self>> {
+        let path = folder.join(LOCK_FILE);
+        let taken = tokio::task::spawn_blocking(move || {
+            let file = File::options()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(path)?;
+            match file.try_lock() {
+                Ok(()) => Ok(Some(file)),
+                Err(TryLockError::WouldBlock) => Ok(None),
+                // Some network file systems have no locks. A download there
+                // is worth more than the protection.
+                Err(TryLockError::Error(error)) if error.kind() == io::ErrorKind::Unsupported => {
+                    Ok(Some(file))
+                }
+                Err(TryLockError::Error(error)) => Err(error),
+            }
+        });
+        let file = taken.await.map_err(io::Error::other)??;
+        Ok(file.map(|file| Self {
+            _file: Arc::new(file),
+        }))
+    }
+}
+
 /// Runs disk work on the blocking pool, and keeps count of it.
 #[derive(Debug, Clone)]
 pub(crate) struct Disk {
+    // Before `_busy`: whoever sees the channel close finds the lock given
+    // back too.
+    _lock: FolderLock,
     // Nothing is ever sent. Every piece of work holds a clone while it
     // runs, and the receiver sees the channel close when the last is gone.
-    busy: mpsc::Sender<Infallible>,
+    _busy: mpsc::Sender<Infallible>,
 }
 
 /// The other end of a [`Disk`]: knows when its work has ended.
@@ -37,9 +89,15 @@ pub(crate) struct DiskIdle {
 }
 
 impl Disk {
-    pub(crate) fn new() -> (Self, DiskIdle) {
-        let (sender, receiver) = mpsc::channel(1);
-        (Self { busy: sender }, DiskIdle { busy: receiver })
+    pub(crate) fn new(lock: FolderLock) -> (Self, DiskIdle) {
+        let (busy, idle) = mpsc::channel(1);
+        (
+            Self {
+                _lock: lock,
+                _busy: busy,
+            },
+            DiskIdle { busy: idle },
+        )
     }
 
     /// Runs `work` on the blocking pool and waits for its result. If the
@@ -48,7 +106,7 @@ impl Disk {
         &self,
         work: impl FnOnce() -> io::Result<T> + Send + 'static,
     ) -> io::Result<T> {
-        let held = self.busy.clone();
+        let held = self.clone();
         let done = tokio::task::spawn_blocking(move || {
             let _held = held;
             work()
@@ -180,10 +238,7 @@ fn closed() -> io::Error {
 #[cfg(test)]
 mod tests {
     use std::{
-        sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        },
+        sync::atomic::{AtomicBool, Ordering},
         time::Duration,
     };
 
@@ -198,10 +253,44 @@ mod tests {
         folder
     }
 
+    async fn lock(folder: &Path) -> FolderLock {
+        let taken = FolderLock::take(folder).await.expect("a lock file");
+        taken.expect("the lock is free")
+    }
+
+    #[tokio::test]
+    async fn a_folder_is_held_until_the_last_work_on_it_has_ended() {
+        let folder = folder("held");
+        let (disk, idle) = Disk::new(lock(&folder).await);
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (started, running) = std::sync::mpsc::channel::<()>();
+        let caller = tokio::spawn(async move {
+            disk.run(move || {
+                let _ = started.send(());
+                let _ = wait.recv();
+                Ok(())
+            })
+            .await
+        });
+        tokio::task::spawn_blocking(move || running.recv())
+            .await
+            .expect("no panic")
+            .expect("the work started");
+        // The task and its handle are gone; the work is not.
+        caller.abort();
+        let _ = caller.await;
+        assert!(FolderLock::take(&folder).await.expect("a file").is_none());
+
+        go.send(()).expect("the work waits");
+        idle.wait().await;
+        drop(lock(&folder).await);
+        std::fs::remove_dir_all(&folder).expect("cleaned up");
+    }
+
     #[tokio::test]
     async fn a_piece_is_written_closed_and_renamed() {
         let folder = folder("written");
-        let (disk, idle) = Disk::new();
+        let (disk, idle) = Disk::new(lock(&folder).await);
         let part = folder.join("seg.ts.part");
         let whole = folder.join("seg.ts");
 
@@ -235,7 +324,7 @@ mod tests {
     #[tokio::test]
     async fn a_file_that_is_dropped_before_its_rename_is_removed() {
         let folder = folder("dropped");
-        let (disk, _idle) = Disk::new();
+        let (disk, _idle) = Disk::new(lock(&folder).await);
         let part = folder.join("seg.ts.part");
         let mut file = PartFile::create(part.clone(), &disk).await.expect("a file");
         file.write(b"half a piece").await.expect("written");
@@ -247,7 +336,8 @@ mod tests {
 
     #[tokio::test]
     async fn work_outlives_a_caller_that_is_dropped_and_idle_waits_for_it() {
-        let (disk, idle) = Disk::new();
+        let folder = folder("outlives");
+        let (disk, idle) = Disk::new(lock(&folder).await);
         let started = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicBool::new(false));
         let caller = tokio::spawn({
@@ -274,5 +364,6 @@ mod tests {
         drop(disk);
         idle.wait().await;
         assert!(finished.load(Ordering::SeqCst));
+        std::fs::remove_dir_all(&folder).expect("cleaned up");
     }
 }

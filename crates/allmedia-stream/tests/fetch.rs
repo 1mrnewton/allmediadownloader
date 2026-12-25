@@ -73,15 +73,15 @@ async fn forty_ts_segments_arrive_byte_exact_in_order_six_at_a_time() {
     );
     assert!(server.max_active() > 1, "the segments came one by one");
 
-    // Nothing is left behind but the pieces and the state file.
+    // Nothing is left behind but the pieces, the lock file and the state file.
     let mut names: Vec<String> = std::fs::read_dir(&folder)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     names.sort();
-    assert_eq!(names.len(), 41);
+    assert_eq!(names.len(), 42);
     assert_eq!(names[0], "seg-000000.ts");
-    assert_eq!(names[40], "stream.state");
+    assert_eq!(names[40..], ["stream.lock", "stream.state"]);
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
