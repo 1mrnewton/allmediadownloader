@@ -43,6 +43,11 @@ pub(super) fn sentence(
         Some(K::NeedsStreams) => {
             "This video comes in a form the app can’t download yet.".to_owned()
         }
+        Some(K::NeedsFfmpeg) => {
+            "Needs ffmpeg to join the video and sound. Install ffmpeg, or pick a \
+             format marked “Video + sound”."
+                .to_owned()
+        }
         Some(K::Drm) => "This video is DRM-protected and can’t be downloaded.".to_owned(),
         Some(K::SignInNeeded) => "This post is private or needs a login.".to_owned(),
         Some(K::GeoBlocked) => "This video isn’t available in your country.".to_owned(),
@@ -198,6 +203,13 @@ mod tests {
                 K::NeedsStreams,
                 "this video needs merging",
                 "This video comes in a form the app can’t download yet.",
+            ),
+            (
+                K::NeedsFfmpeg,
+                "needs ffmpeg to join the video and sound. Install ffmpeg, or pick a format \
+                 marked “Video + sound”",
+                "Needs ffmpeg to join the video and sound. Install ffmpeg, or pick a format \
+                 marked “Video + sound”.",
             ),
             (
                 K::Drm,
