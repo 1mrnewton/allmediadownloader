@@ -250,8 +250,8 @@ fn from_json(media: &Value, asked: &str, patches: &PatchSet) -> Result<Extractio
     Err(ExtractError::NoMedia(post.page))
 }
 
-/// What every item of a post shares: a carousel's slides carry no caption,
-/// account or date of their own.
+/// What every item of a post shares: the caption and the date of a
+/// carousel's slides are empty, and the account is the post's.
 struct Post<'a> {
     node: &'a Value,
     code: String,
