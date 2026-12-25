@@ -11,10 +11,12 @@
 // with tokens that already exist.
 #![allow(dead_code)]
 
+use std::sync::Arc;
+
 use gpui::{
-    AnyElement, BoxShadow, Div, ElementId, Global, Hsla, Rgba, SharedString, Stateful, Svg,
-    WindowAppearance, div, linear_color_stop, linear_gradient, point, prelude::*, px, relative,
-    rgb, rgba, svg,
+    AnyElement, BoxShadow, Div, ElementId, FontFeatures, FontWeight, Global, Hsla, Rgba,
+    SharedString, Stateful, Svg, WindowAppearance, div, linear_color_stop, linear_gradient, point,
+    prelude::*, px, relative, rgb, rgba, svg,
 };
 
 use crate::assets::icon as icon_path;
@@ -240,6 +242,61 @@ impl Theme {
             shadow_dialog: ca(0x1C1A1733),
         }
     }
+}
+
+// ---- type -------------------------------------------------------------------
+pub(crate) const FONT_UI: &str = "Inter";
+pub(crate) const FONT_FALLBACK: &str = ".SystemUIFont";
+
+/// A type token carries size, line height (both px) and weight (§3.3).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TextToken {
+    pub(crate) size: f32,
+    pub(crate) line: f32,
+    pub(crate) weight: FontWeight,
+}
+const fn t(size: f32, line: f32, weight: FontWeight) -> TextToken {
+    TextToken { size, line, weight }
+}
+pub(crate) const TEXT_XS: TextToken = t(11., 14., FontWeight::MEDIUM);
+pub(crate) const TEXT_SM: TextToken = t(12., 16., FontWeight::NORMAL);
+pub(crate) const TEXT_SM_STRONG: TextToken = t(12., 16., FontWeight::MEDIUM);
+pub(crate) const TEXT_MD: TextToken = t(13., 20., FontWeight::NORMAL);
+pub(crate) const TEXT_MD_STRONG: TextToken = t(13., 20., FontWeight::MEDIUM);
+pub(crate) const TEXT_MD_HEAVY: TextToken = t(13., 20., FontWeight::SEMIBOLD);
+pub(crate) const TEXT_LG: TextToken = t(15., 22., FontWeight::SEMIBOLD);
+pub(crate) const TEXT_XL: TextToken = t(22., 28., FontWeight::SEMIBOLD);
+
+/// The only way text is sized: `.text(TEXT_MD)` sets size, line height and weight.
+pub(crate) trait TextExt: Styled + Sized {
+    fn text(self, t: TextToken) -> Self {
+        self.text_size(px(t.size))
+            .line_height(px(t.line))
+            .font_weight(t.weight)
+    }
+}
+impl<T: Styled> TextExt for T {}
+
+/// Sets an OpenType feature set on an element and its children. gpui has no
+/// styling method for it.
+pub(crate) trait FeaturesExt: Styled + Sized {
+    fn features(mut self, features: FontFeatures) -> Self {
+        self.text_style()
+            .get_or_insert_with(Default::default)
+            .font_features = Some(features);
+        self
+    }
+}
+impl<T: Styled> FeaturesExt for T {}
+
+/// All interface text: tabular figures and the lowercase l with a tail.
+pub(crate) fn features_ui() -> FontFeatures {
+    FontFeatures(Arc::new(vec![("tnum".into(), 1), ("cv05".into(), 1)]))
+}
+/// Machine strings (links, paths, hashes): tabular figures and the
+/// disambiguation set with the slashed zero.
+pub(crate) fn features_data() -> FontFeatures {
+    FontFeatures(Arc::new(vec![("tnum".into(), 1), ("ss02".into(), 1)]))
 }
 
 // ---- the old look: goes once the views are restyled -------------------------
