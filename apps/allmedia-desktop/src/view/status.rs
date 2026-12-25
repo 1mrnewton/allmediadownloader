@@ -27,6 +27,7 @@ impl MainView {
                     .one_line()
                     .child(model::status_text(
                         self.visible.len(),
+                        self.selected().len(),
                         self.list.bytes_left(),
                     )),
             )

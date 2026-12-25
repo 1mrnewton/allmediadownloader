@@ -49,8 +49,7 @@ impl MainView {
         let (filled, is_link) = (!text.is_empty(), model::looks_like_link(text));
         let refused = self.is_not_a_link(cx);
         let strong = t.border_strong;
-        div()
-            .id("link-field")
+        self.link_field_actions(div().id("link-field"), cx)
             .flex_1()
             .min_w_0()
             .flex()
@@ -152,13 +151,11 @@ impl MainView {
     /// otherwise. It is disabled when neither would do anything.
     fn render_pause_all(&self, t: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
         if self.list.any_can_pause() {
-            ui::icon_button("pause-all", "pause", CONTROL_MD, true, t).on_click(
-                cx.listener(|this, _, _, cx| this.run(cx, async |core| core.pause_all().await)),
-            )
+            ui::icon_button("pause-all", "pause", CONTROL_MD, true, t)
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_all(cx)))
         } else if self.list.any_can_resume() {
-            ui::icon_button("resume-all", "play", CONTROL_MD, true, t).on_click(
-                cx.listener(|this, _, _, cx| this.run(cx, async |core| core.resume_all().await)),
-            )
+            ui::icon_button("resume-all", "play", CONTROL_MD, true, t)
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_all(cx)))
         } else {
             ui::icon_button("resume-all", "play", CONTROL_MD, false, t)
         }

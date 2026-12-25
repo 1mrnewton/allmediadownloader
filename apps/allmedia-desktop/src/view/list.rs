@@ -1,28 +1,33 @@
 //! The list of downloads: virtualized, with rows of one height.
 
-use gpui::{AnyElement, Context, Window, prelude::*, uniform_list};
+use gpui::{Context, Div, Window, div, prelude::*, uniform_list};
 
 use super::MainView;
 use crate::theme::Theme;
 
 impl MainView {
-    pub(super) fn render_list(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    /// The list's place in the window. It is there with or without rows, so
+    /// the keyboard focus never sits on something that is gone.
+    pub(super) fn render_list(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let place = div().flex_1().min_h_0().w_full().flex().flex_col();
+        let place = self.list_actions(place, cx);
         if self.visible.is_empty() {
-            return self.render_empty(window, &Theme::of(cx)).into_any_element();
+            return place.child(self.render_empty(window, &Theme::of(cx)));
         }
-        uniform_list(
-            "downloads",
-            self.visible.len(),
-            cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
-                let t = Theme::of(cx);
-                range
-                    .filter_map(|ix| this.visible.get(ix).copied())
-                    .map(|row| this.render_row(row, &t, cx))
-                    .collect::<Vec<_>>()
-            }),
+        place.child(
+            uniform_list(
+                "downloads",
+                self.visible.len(),
+                cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
+                    let t = Theme::of(cx);
+                    range
+                        .filter_map(|ix| this.visible.get(ix).copied())
+                        .map(|row| this.render_row(row, &t, window, cx))
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .track_scroll(self.scroll.clone())
+            .flex_1(),
         )
-        .track_scroll(self.scroll.clone())
-        .flex_1()
-        .into_any_element()
     }
 }
