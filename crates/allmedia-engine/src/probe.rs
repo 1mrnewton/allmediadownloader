@@ -207,7 +207,8 @@ fn latin1(bytes: &[u8]) -> String {
 }
 
 /// Reads the filename from a `Content-Disposition` header. Prefers the
-/// RFC 6266 `filename*=UTF-8''...` form, which carries non-ASCII names.
+/// RFC 6266 `filename*=UTF-8''...` form, which carries non-ASCII names, if it
+/// can be read.
 pub(crate) fn filename_from_disposition(value: &str) -> Option<String> {
     let mut plain = None;
     for part in split_params(value) {
@@ -217,13 +218,7 @@ pub(crate) fn filename_from_disposition(value: &str) -> Option<String> {
         let key = key.trim().to_ascii_lowercase();
         let val = val.trim();
         if key == "filename*" {
-            // charset'lang'percent-encoded
-            let mut pieces = val.splitn(3, '\'');
-            let charset = pieces.next()?.to_ascii_lowercase();
-            let encoded = pieces.nth(1)?;
-            if charset == "utf-8"
-                && let Some(name) = percent_decode(encoded)
-            {
+            if let Some(name) = extended_name(val) {
                 return Some(name);
             }
         } else if key == "filename" {
@@ -231,6 +226,21 @@ pub(crate) fn filename_from_disposition(value: &str) -> Option<String> {
         }
     }
     plain
+}
+
+/// The name in the value of a `filename*`: a charset, a language and the
+/// percent-encoded name, with a `'` between them (RFC 8187). `None` if it is
+/// anything else, or in a charset other than the two the standards name.
+fn extended_name(value: &str) -> Option<String> {
+    let mut parts = value.splitn(3, '\'');
+    let (charset, _language, name) = (parts.next()?, parts.next()?, parts.next()?);
+    if charset.eq_ignore_ascii_case("utf-8") {
+        percent_decode(name)
+    } else if charset.eq_ignore_ascii_case("iso-8859-1") {
+        Some(latin1(&percent_decode_str(name).collect::<Vec<u8>>()))
+    } else {
+        None
+    }
 }
 
 /// Splits on `;` outside double quotes.

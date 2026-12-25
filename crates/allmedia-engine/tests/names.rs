@@ -85,3 +85,38 @@ async fn header_with_raw_latin1_bytes() {
     let header = b"attachment; filename=\"na\xEFve \xA9.zip\"";
     assert_eq!(from_header(header).await, "naïve ©.zip");
 }
+
+#[tokio::test]
+async fn extended_name_in_either_charset_whatever_its_case() {
+    for (value, wanted) in [
+        ("UTF-8''na%C3%AFve%20%E6%97%A5.zip", "naïve 日.zip"),
+        ("utf-8'en'na%C3%AFve.zip", "naïve.zip"),
+        ("ISO-8859-1''na%EFve.zip", "naïve.zip"),
+        ("iso-8859-1'en'%A3%20rates.zip", "£ rates.zip"),
+    ] {
+        let header = format!("attachment; filename*={value}");
+        assert_eq!(from_header(header).await, wanted, "{value}");
+        // It outranks the plain name, on whichever side of it.
+        let header = format!("attachment; filename=plain.zip; filename*={value}");
+        assert_eq!(from_header(header).await, wanted, "{value}");
+        let header = format!("attachment; filename*={value}; filename=plain.zip");
+        assert_eq!(from_header(header).await, wanted, "{value}");
+    }
+}
+
+#[tokio::test]
+async fn extended_name_that_cannot_be_read_leaves_the_plain_one() {
+    for value in [
+        // A charset we don't read, or none, or a name that isn't in it.
+        "Shift_JIS''%93%FA.zip",
+        "''na%C3%AFve.zip",
+        "naive.zip",
+        "UTF-8'na%C3%AFve.zip",
+        "UTF-8''na%EFve.zip",
+    ] {
+        let header = format!("attachment; filename=\"plain.zip\"; filename*={value}");
+        assert_eq!(from_header(header).await, "plain.zip", "{value}");
+        let header = format!("attachment; filename*={value}");
+        assert_eq!(from_header(header).await, "from-link.bin", "{value}");
+    }
+}
