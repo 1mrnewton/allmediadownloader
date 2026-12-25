@@ -12,9 +12,6 @@ pub enum PieceId {
     /// The initialization section (`EXT-X-MAP`, or `Initialization` in a
     /// DASH manifest).
     Init,
-    /// The index in front of a DASH file, which says where its segments
-    /// are. It is read and not kept.
-    Index,
     /// A segment, by its place in the stream counted from 0: the same
     /// number as its index in [`Fetched::segments`](crate::Fetched::segments).
     Segment(usize),
@@ -24,7 +21,6 @@ impl fmt::Display for PieceId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Init => f.write_str("the initialization section"),
-            Self::Index => f.write_str("the segment index"),
             Self::Segment(index) => write!(f, "segment {index}"),
         }
     }
@@ -153,6 +149,15 @@ pub enum StreamError {
     Piece {
         /// Which piece.
         piece: PieceId,
+        /// How many times it was asked for.
+        tries: u32,
+        /// What went wrong the last time.
+        cause: PieceError,
+    },
+    /// The index of a DASH file, which says where its segments are, could
+    /// not be downloaded. The pieces already complete stay in the folder for
+    /// the next fetch.
+    Index {
         /// How many times it was asked for.
         tries: u32,
         /// What went wrong the last time.
@@ -366,6 +371,13 @@ impl fmt::Display for StreamError {
                     "{piece} could not be downloaded after {tries} {times}: {cause}"
                 )
             }
+            Self::Index { tries, cause } => {
+                let times = if *tries == 1 { "try" } else { "tries" };
+                write!(
+                    f,
+                    "the segment index could not be downloaded after {tries} {times}: {cause}"
+                )
+            }
             Self::TooLarge {
                 piece: Some(piece),
                 limit,
@@ -388,7 +400,7 @@ impl Error for StreamError {
             Self::Net(error) => Some(error),
             Self::Playlist(error) => Some(error),
             Self::Manifest(error) | Self::PieceLink { cause: error, .. } => Some(error),
-            Self::Piece { cause, .. } => Some(cause),
+            Self::Piece { cause, .. } | Self::Index { cause, .. } => Some(cause),
             Self::Io { source, .. } => Some(source),
             _ => None,
         }

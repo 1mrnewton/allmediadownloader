@@ -40,7 +40,7 @@ use allmedia_net::Net;
 use url::Url;
 
 use crate::{
-    Container, FetchOptions, Fetched, Limits, Resolution, StreamError, StreamRequest,
+    Container, FetchOptions, Fetched, Limits, PieceId, Resolution, StreamError, StreamRequest,
     aside::aside,
     fetch::download,
     pieces::Layout,
@@ -204,12 +204,15 @@ async fn read_manifest(
 
     let mut sections = Vec::with_capacity(whole.len());
     let mut room = Room::new(&options.limits);
+    let mut listed = 0;
     for section in whole {
+        let first = PieceId::Segment(listed);
         let index = match &section.file {
-            Some(file) => index::read(sender, file, options).await?,
+            Some(file) => index::read(sender, file, first, options).await?,
             None => None,
         };
         let Some(index) = index else {
+            listed += section.len();
             sections.push(section);
             continue;
         };
@@ -218,6 +221,7 @@ async fn read_manifest(
             Ok((section, room))
         })
         .await?;
+        listed += section.len();
         sections.push(section);
         room = counted;
     }

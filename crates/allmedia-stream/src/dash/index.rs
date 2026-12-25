@@ -14,7 +14,8 @@ use crate::{
 const MAX_INDEX_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Reads the index of `file`. `None` means that there is none to go by, and
-/// that the file is to be fetched whole.
+/// that the file is to be fetched whole. `first` is the segment the file
+/// begins with: a link that has run out is told as that one's.
 ///
 /// # Errors
 ///
@@ -25,6 +26,7 @@ const MAX_INDEX_BYTES: u64 = 4 * 1024 * 1024;
 pub(super) async fn read(
     sender: &Sender,
     file: &SegmentBase,
+    first: PieceId,
     options: &FetchOptions,
 ) -> Result<Option<SegmentIndex>, StreamError> {
     let Some(range) = file.index_range else {
@@ -38,12 +40,15 @@ pub(super) async fn read(
         offset: range.offset,
     };
     let (retries, delay) = (options.piece_retries, options.retry_delay);
-    let part = with_retries(PieceId::Index, retries, delay, || {
-        read_part(sender, file, range, options)
+    let part = with_retries(first, retries, delay, || {
+        read_part(sender, file, range, first, options)
     });
     let (bytes, size) = match part.await {
         Ok(part) => part,
         Err(StreamError::Piece { cause, .. }) if !is_passing(&cause) => return Ok(None),
+        Err(StreamError::Piece { tries, cause, .. }) => {
+            return Err(StreamError::Index { tries, cause });
+        }
         Err(error) => return Err(error),
     };
     let Ok(index) = read_sidx(&bytes, range.offset) else {
@@ -70,13 +75,14 @@ async fn read_part(
     sender: &Sender,
     file: &SegmentBase,
     range: ByteRange,
+    first: PieceId,
     options: &FetchOptions,
 ) -> Result<(Vec<u8>, Option<u64>), Failure> {
     let request = sender.piece(&file.url, Some(range));
     let mut response = match sender.net().send_builder(request).await {
         Ok(response) => response,
         Err(error) => {
-            return Err(match refused(PieceId::Index, error) {
+            return Err(match refused(first, error) {
                 // Asking again would not help.
                 Failure::Retry(cause) if !is_passing(&cause) => Failure::Final(cause),
                 failure => failure,

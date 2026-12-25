@@ -366,7 +366,7 @@ async fn an_index_that_cannot_be_reached_is_an_error() {
     assert!(matches!(
         error,
         StreamError::Expired {
-            piece: Some(PieceId::Index),
+            piece: Some(PieceId::Segment(0)),
             status: 403
         }
     ));

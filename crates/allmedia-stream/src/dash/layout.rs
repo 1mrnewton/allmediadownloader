@@ -127,9 +127,6 @@ pub(super) fn sections(
         if let Some(init) = &section.init {
             check_link(&init.url, PieceId::Init, limits)?;
         }
-        if let Some(file) = &section.file {
-            check_link(&file.url, PieceId::Index, limits)?;
-        }
     }
     let segments = sections.iter().flat_map(|section| &section.segments);
     for (index, segment) in segments.enumerate() {
@@ -207,6 +204,13 @@ fn section(
         is_ts: false,
         file: None,
     })
+}
+
+impl Section {
+    /// How many segments it lists.
+    pub(super) fn len(&self) -> usize {
+        self.segments.len()
+    }
 }
 
 /// Cuts a file up by the index that was read from it. It stays one whole file
