@@ -72,7 +72,7 @@ projects are used only as a reference for how a site works.
 
 **Framework**
 - [x] `allmedia-extract`: the `Extractor` trait, `Extraction` (media / playlist / redirect), `ExtractCx`, `Registry` with hand-offs between sites
-- [x] Format selector: small yt-dlp-like language (`bv*+ba/b`, `b[height<=720]`, `ba[ext=m4a]`) plus presets (Best, max height, Compatible, Audio)
+- [x] Format selector: a small selector language (`bv*+ba/b`, `b[height<=720]`, `ba[ext=m4a]`) plus presets (Best, max height, Compatible, Audio)
 - [x] Volatile values read from a `PatchSet` with compiled-in defaults, so M8 can override them later
 - [x] Generic extractor (last fallback): direct media links, Open Graph, Twitter cards, JSON-LD, `<video>`/`<audio>`, linked HLS/DASH manifests
 - [x] Offline tests (inline fixtures and a local page server)
