@@ -1,6 +1,8 @@
 //! The core's single owner of state. Commands from UIs, results from download
 //! tasks and timers all arrive here in order, so job state needs no locks.
 
+mod jobs;
+
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -22,9 +24,9 @@ use tokio::{
 use tracing::{debug, info, warn};
 
 use crate::{
-    AddRequest, Command, CoreConfig, CoreError, CoreEvent, JobProgress, JobView, Settings,
+    Command, CoreConfig, CoreError, CoreEvent, JobProgress, JobView, Settings,
     media::Media,
-    naming::{name_from_url, part_path, unique_dest},
+    naming::{name_from_url, unique_dest},
     task::{Internal, JobTask},
 };
 
@@ -271,125 +273,6 @@ impl Actor {
                 let _ = reply.send(());
             }
             Command::Shutdown(reply) => self.begin_shutdown(Some(reply)).await,
-        }
-    }
-
-    async fn add(&mut self, req: AddRequest) -> Result<JobId, CoreError> {
-        let url = Url::parse(req.url.trim()).map_err(|e| CoreError::InvalidUrl(e.to_string()))?;
-        if !matches!(url.scheme(), "http" | "https") {
-            return Err(CoreError::InvalidUrl(format!(
-                "{} links aren't supported yet",
-                url.scheme()
-            )));
-        }
-        let mut rec = JobRecord::new(
-            url.as_str(),
-            req.dir.unwrap_or_else(|| self.config.download_dir.clone()),
-        );
-        rec.headers = req.headers;
-        rec.filename = req
-            .filename
-            .map(|f| sanitize_filename(&f))
-            .filter(|f| !f.is_empty());
-        rec.connections = u16::try_from(self.config.connections).unwrap_or(u16::MAX);
-        if req.paused {
-            rec.state = JobState::Paused;
-        }
-        self.store.insert_job(rec.clone()).await?;
-
-        let id = rec.id;
-        self.emit(CoreEvent::Added(view(&rec)));
-        self.order.push(id);
-        self.jobs.insert(
-            id,
-            Entry {
-                rec,
-                run: None,
-                meter: SpeedMeter::new(),
-                removing: None,
-            },
-        );
-        self.schedule().await;
-        Ok(id)
-    }
-
-    async fn pause(&mut self, id: JobId) -> Result<(), CoreError> {
-        let entry = self.visible_mut(id)?;
-        if !entry.rec.state.can_pause() {
-            return Err(CoreError::NotAllowed("this download can't be paused now"));
-        }
-        match &mut entry.run {
-            None => self.set_state(id, JobState::Paused).await,
-            Some(run) => match &run.phase {
-                Phase::Probing => {
-                    run.task.abort();
-                    entry.run = None;
-                    self.set_state(id, JobState::Paused).await;
-                    self.schedule().await;
-                }
-                // The task reports `Finished` once the engine has stopped and
-                // flushed; the state changes then.
-                Phase::Starting => run.pause_requested = true,
-                Phase::Downloading(control) => {
-                    run.pause_requested = true;
-                    control.pause();
-                }
-            },
-        }
-        Ok(())
-    }
-
-    async fn resume(&mut self, id: JobId) -> Result<(), CoreError> {
-        let entry = self.visible_mut(id)?;
-        if !entry.rec.state.can_resume() || entry.run.is_some() {
-            return Err(CoreError::NotAllowed("this download isn't paused"));
-        }
-        self.set_state(id, JobState::Queued).await;
-        Ok(())
-    }
-
-    async fn remove(&mut self, id: JobId, delete_files: bool) -> Result<(), CoreError> {
-        let entry = self.visible_mut(id)?;
-        match &mut entry.run {
-            None => {}
-            Some(run) => match &run.phase {
-                Phase::Probing => {
-                    run.task.abort();
-                    entry.run = None;
-                }
-                Phase::Starting | Phase::Downloading(_) => {
-                    // Let the engine stop and close its files first; the rest
-                    // happens in `finished`.
-                    if let Phase::Downloading(control) = &run.phase {
-                        control.pause();
-                    }
-                    run.pause_requested = true;
-                    entry.removing = Some(delete_files);
-                    self.emit(CoreEvent::Removed(id));
-                    return Ok(());
-                }
-            },
-        }
-        self.emit(CoreEvent::Removed(id));
-        self.purge(id, delete_files).await;
-        Ok(())
-    }
-
-    /// Deletes a stopped job from memory, disk and the database.
-    async fn purge(&mut self, id: JobId, delete_files: bool) {
-        let Some(entry) = self.jobs.remove(&id) else {
-            return;
-        };
-        self.order.retain(|j| *j != id);
-        if let Some(dest) = &entry.rec.dest {
-            // Partial data is useless without its record, so it always goes.
-            remove_file_quietly(&part_path(dest));
-            if delete_files && entry.rec.state == JobState::Completed {
-                remove_file_quietly(dest);
-            }
-        }
-        if let Err(e) = self.store.delete_job(id).await {
-            warn!(%id, "couldn't delete job from database: {e}");
         }
     }
 
@@ -836,14 +719,6 @@ fn resume_update(total: Option<u64>, state: Option<&ResumeState>) -> ProgressUpd
             downloaded: 0,
             resume: None,
         },
-    }
-}
-
-fn remove_file_quietly(path: &Path) {
-    match std::fs::remove_file(path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => warn!("couldn't delete {}: {e}", path.display()),
     }
 }
 
