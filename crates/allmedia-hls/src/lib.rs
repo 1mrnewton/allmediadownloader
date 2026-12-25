@@ -4,6 +4,8 @@
 //! caller fetches the playlist and hands over its text and the URL it came
 //! from.
 
+mod attributes;
 mod error;
 
+pub use attributes::{AttributeList, AttributeValue};
 pub use error::HlsError;
