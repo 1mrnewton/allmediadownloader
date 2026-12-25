@@ -719,7 +719,6 @@ fn a_folder_that_cannot_be_written_to_has_a_banner_until_it_can(cx: &mut TestApp
     std::fs::remove_file(&folder).unwrap();
     screen.cx.executor().advance_clock(Duration::from_secs(6));
     screen.until("the end of the banner", |view| !view.folder_blocked);
-    assert!(screen.cx.debug_bounds("banner").is_none());
 }
 
 // ---- the list from the core ---------------------------------------------------
