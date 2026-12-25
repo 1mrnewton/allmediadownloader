@@ -21,7 +21,10 @@ use super::{
     model::{Question, Row},
     words,
 };
-use crate::ui::{Banner, BannerKind, Dialog, DialogEvent, DialogText, Toast, ToastKind};
+use crate::{
+    instance::Refused,
+    ui::{Banner, BannerKind, Dialog, DialogEvent, DialogText, Toast, ToastKind},
+};
 
 /// The dialog that is open, and what listens to it.
 pub(super) struct Asking {
@@ -52,10 +55,11 @@ impl MainView {
         self.complain(words::error_text(error), cx);
     }
 
-    /// The core did not take a link the app was opened with. Whoever asked it
-    /// has written the log's line.
-    pub(crate) fn opened_link_refused(&mut self, error: &CoreError, cx: &mut Context<Self>) {
-        self.complain(words::opened_with(error), cx);
+    /// The core did not take some of the links the app was opened with.
+    /// Whoever asked it has written the log's line.
+    pub(crate) fn opened_links_refused(&mut self, refused: &Refused, cx: &mut Context<Self>) {
+        let Refused { why, texts, of } = refused;
+        self.complain(words::opened_with(texts, *of, why), cx);
     }
 
     // ---- questions ----------------------------------------------------------

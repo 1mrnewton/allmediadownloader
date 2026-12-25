@@ -224,7 +224,7 @@ fn open_main(
             if let Some(refused) = instance::add_each(&core, links).await {
                 // Without the window there is nobody to tell.
                 let _ = window.update(cx, |view, _, cx| {
-                    view.opened_link_refused(&refused.why, cx);
+                    view.opened_links_refused(&refused, cx);
                 });
             }
         })

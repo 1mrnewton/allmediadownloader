@@ -305,7 +305,7 @@ async fn add_for_another(core: &CoreHandle, links: Vec<Link>, answer: Answer) {
 /// a sentence for the user that repeats nothing of the links.
 async fn add(core: &CoreHandle, links: Vec<Link>) -> Result<(), &'static str> {
     match add_each(core, links).await {
-        Some(refused) if refused.all => Err(sentence(&refused.why)),
+        Some(refused) if refused.texts.len() == refused.of => Err(sentence(&refused.why)),
         _ => Ok(()),
     }
 }
@@ -314,20 +314,24 @@ async fn add(core: &CoreHandle, links: Vec<Link>) -> Result<(), &'static str> {
 pub(crate) struct Refused {
     /// The error that matters most.
     pub(crate) why: CoreError,
-    /// It took none of them.
-    all: bool,
+    /// The links it did not take. They may be anything, a password too, so
+    /// they are neither shown nor logged.
+    pub(crate) texts: Vec<String>,
+    /// How many links there were.
+    pub(crate) of: usize,
 }
 
 /// Adds the links that the core takes, and tells of the others.
 pub(crate) async fn add_each(core: &CoreHandle, links: Vec<Link>) -> Option<Refused> {
     let of = links.len();
-    let mut errors = Vec::new();
+    let (mut errors, mut texts) = (Vec::new(), Vec::new());
     for link in links {
+        let text = link.url.clone();
         if let Err(e) = core.add(request_for(link)).await {
             errors.push(e);
+            texts.push(text);
         }
     }
-    let refused = errors.len();
     let is_about_the_link = |e: &CoreError| matches!(e, CoreError::InvalidUrl(_));
     // A list that can't be saved matters more than a link that is none.
     let worst = errors.iter().position(|e| !is_about_the_link(e));
@@ -339,11 +343,8 @@ pub(crate) async fn add_each(core: &CoreHandle, links: Vec<Link>) -> Option<Refu
     } else {
         why.to_string()
     };
-    warn!(links = refused, of, "links not added: {kind}");
-    Some(Refused {
-        why,
-        all: refused == of,
-    })
+    warn!(links = texts.len(), of, "links not added: {kind}");
+    Some(Refused { why, texts, of })
 }
 
 /// The title and the page of a link have no place in the core.

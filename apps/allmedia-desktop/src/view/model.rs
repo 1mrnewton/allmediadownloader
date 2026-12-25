@@ -334,10 +334,6 @@ pub(super) fn looks_like_link(text: &str) -> bool {
     text.contains("://") || text.starts_with("magnet:")
 }
 
-/// What the link field says under text the core does not take for a link.
-pub(super) const NOT_A_LINK: &str =
-    "This isn’t a link. Links start with http://, https:// or magnet:";
-
 /// What a row's bar shows.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Bar {
@@ -1796,16 +1792,6 @@ mod tests {
             row(JobState::Downloading, 0, Some(0)).progress_text().0,
             some("99%")
         );
-    }
-
-    #[test]
-    fn the_link_field_says_what_a_link_is_in_plain_words() {
-        assert!(NOT_A_LINK.starts_with("This isn’t a link."));
-        // No blame and no straight apostrophe.
-        assert!(!NOT_A_LINK.to_lowercase().contains("invalid"));
-        assert!(!NOT_A_LINK.contains('\''));
-        // One line of small text under the field at the least window width.
-        assert!(NOT_A_LINK.chars().count() <= 100);
     }
 
     #[test]

@@ -373,7 +373,7 @@ impl MainView {
                             this.not_a_link = Some(typed);
                             cx.notify();
                         }
-                        None => this.complain(words::error_text(&e), cx),
+                        None => this.complain(words::refused_link(&link), cx),
                     }
                 }
                 (Err(e), _) => this.show_error(&e, cx),

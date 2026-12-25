@@ -5,6 +5,7 @@
 use std::{path::PathBuf, thread, time::Instant};
 
 use allmedia_core::{Core, CoreConfig, FailureKind, JobDetails, JobState};
+use allmedia_ipc::Link;
 use allmedia_testkit::{Server, ServerConfig, serve};
 use gpui::{Entity, Modifiers, MouseButton, Pixels, TestAppContext, VisualTestContext, px, size};
 use tokio::runtime::Runtime;
@@ -12,6 +13,7 @@ use tokio::runtime::Runtime;
 use super::{commands::Command, model::Area, *};
 use crate::{
     input,
+    instance::add_each,
     quit::wait_for,
     testing::{Folders, PATIENCE},
     theme::{ReduceMotion, ThemeChoice},
@@ -657,6 +659,60 @@ fn a_refused_text_stays_in_the_field_and_the_field_says_so(cx: &mut TestAppConte
     screen.cx.simulate_input("x");
     screen.cx.run_until_parked();
     assert!(screen.read(|view| view.not_a_link.is_none()));
+}
+
+#[gpui::test]
+fn the_field_tells_apart_what_it_can_and_cannot_take(cx: &mut TestAppContext) {
+    let mut screen = open("field-kinds", cx);
+    for (typed, said) in [
+        (
+            "magnet:?xt=urn:btih:abc",
+            "Magnet links can’t be downloaded yet.",
+        ),
+        (
+            "ftp://files.test/a.zip",
+            "FTP links can’t be downloaded yet.",
+        ),
+        ("https://", "This link has a mistake in it. Copy it again."),
+        (
+            "notalink",
+            "This isn’t a link. Links start with http:// or https://",
+        ),
+    ] {
+        screen.cx.simulate_input(typed);
+        screen.keys("enter");
+        screen.until("the refusal", |view| view.not_a_link.is_some());
+        let refused = screen.read(|view| view.not_a_link.clone()).unwrap();
+        assert_eq!(refused, typed);
+        assert_eq!(words::refused_link(&refused), said);
+        // The message is under the field, and nothing came into the list.
+        let (field, message) = (screen.place("link field"), screen.place("link message"));
+        assert!(message.top() > field.bottom() && message.left() == field.left());
+        assert_eq!(
+            screen.read(|view| view.list.area(Filter::All)),
+            Area::NoDownloads
+        );
+        screen.keys("secondary-a backspace");
+        assert!(screen.read(|view| view.not_a_link.is_none()));
+    }
+}
+
+#[gpui::test]
+fn links_refused_at_launch_are_told_in_a_toast(cx: &mut TestAppContext) {
+    let mut screen = open("launch-refused", cx);
+    let core = screen.read(|view| view.core.clone());
+    let links = ["notalink", "ftp://bob:hunter2@files.test/a.zip"].map(Link::new);
+    let refused = wait_for(add_each(&core, links.into()), PATIENCE).unwrap();
+    let refused = refused.expect("none of them is taken");
+    screen.view.update(screen.cx, |view, cx| {
+        view.opened_links_refused(&refused, cx)
+    });
+    screen.cx.run_until_parked();
+    let toasts = screen.read(|view| view.toasts.clone());
+    assert_eq!(
+        toasts.read_with(screen.cx, |toasts, _| toasts.texts()),
+        ["2 links weren’t added. Only http and https links can be downloaded."]
+    );
 }
 
 // ---- the order of Tab -------------------------------------------------------
