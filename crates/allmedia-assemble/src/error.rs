@@ -59,9 +59,18 @@ pub enum AssembleError {
         cause: Box<PartError>,
     },
     /// The parts are complete, and the media operation failed. They are
-    /// kept. When it says that a part can't be read, starting again ends the
-    /// same way: only [`discard`](crate::discard) brings the part anew.
-    Finish(MediaError),
+    /// kept. When every backend that could be asked calls a part damaged
+    /// ([`MediaError::InputUnreadable`]), starting again ends the same
+    /// way: only [`discard`](crate::discard) brings the part anew.
+    ///
+    /// The message names the part. The cause names its file in the work
+    /// folder, which is for a log and tells a user nothing.
+    Finish {
+        /// Which part it is about, when it is about one.
+        part: Option<PartId>,
+        /// The media backend's error.
+        cause: Box<MediaError>,
+    },
     /// The work folder or the destination could not be read or written.
     Io {
         /// The file or folder.
@@ -106,6 +115,7 @@ impl AssembleError {
     pub fn part(&self) -> Option<PartId> {
         match self {
             Self::Part { part, .. } => Some(*part),
+            Self::Finish { part, .. } => *part,
             _ => None,
         }
     }
@@ -140,7 +150,20 @@ impl fmt::Display for AssembleError {
             Self::Part { part, cause } => {
                 write!(f, "the {} could not be downloaded: {cause}", part.role)
             }
-            Self::Finish(error) => write!(f, "the parts could not be put together: {error}"),
+            Self::Finish { part, cause } => {
+                let why = match &**cause {
+                    MediaError::InputUnreadable { reason, .. }
+                    | MediaError::InputUnfit { reason, .. } => reason.clone(),
+                    MediaError::Protected { .. } => "it is protected (DRM)".into(),
+                    MediaError::InputMissing { .. } => "its file is gone".into(),
+                    MediaError::Io { source, .. } => source.to_string(),
+                    other => other.to_string(),
+                };
+                match part {
+                    Some(part) => write!(f, "the {} can't be used: {why}", part.role),
+                    None => write!(f, "the parts could not be put together: {why}"),
+                }
+            }
             Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
             Self::Crashed(_) => f.write_str("the download stopped unexpectedly"),
         }
@@ -152,7 +175,7 @@ impl Error for AssembleError {
         match self {
             Self::Unsupported(unsupported) => Some(unsupported),
             Self::Part { cause, .. } => Some(cause.as_ref()),
-            Self::Finish(error) => Some(error),
+            Self::Finish { cause, .. } => Some(cause.as_ref()),
             Self::Io { source, .. } => Some(source),
             Self::Crashed(error) => Some(error),
             _ => None,
@@ -245,6 +268,37 @@ mod tests {
             AssembleError::Invalid("no part"),
         ] {
             assert!(!other.is_expired(), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_failed_finish_names_the_part_and_not_its_file() {
+        let path = "/dl/.amd-7/part-1.media";
+        let failed = |cause| AssembleError::Finish {
+            part: Some(PartId {
+                index: 1,
+                role: PartRole::Sound,
+            }),
+            cause: Box::new(cause),
+        };
+        assert_eq!(
+            failed(MediaError::unreadable(path, "it is cut short")).to_string(),
+            "the sound can't be used: it is cut short"
+        );
+        let locked = io::Error::from(io::ErrorKind::PermissionDenied);
+        for error in [
+            failed(MediaError::unfit(path, "it is empty", Vec::new())),
+            failed(MediaError::protected(path, "enca")),
+            failed(MediaError::input(path, &locked)),
+            AssembleError::Finish {
+                part: None,
+                cause: Box::new(MediaError::io("/dl/.amd-0.part", locked)),
+            },
+        ] {
+            assert!(!error.to_string().contains(".amd"), "{error}");
+            // A log can have it.
+            let cause = error.source().expect("a cause").to_string();
+            assert!(cause.contains("/dl/.amd"), "{cause}");
         }
     }
 

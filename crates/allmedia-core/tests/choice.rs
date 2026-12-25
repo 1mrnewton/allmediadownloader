@@ -36,8 +36,8 @@ async fn setup(name: &str) -> Setup {
     let small = server.add_file("/360.mp4", 100 * KIB, "\"small\"");
     let (low, high) = (server.url_for("/360.mp4"), server.url());
     let site = Site::new(move |url| {
-        let mut stream = mp4("hls", 1080, url.join("/master.m3u8").unwrap());
-        stream.protocol = Protocol::Hls;
+        let mut stream = mp4("dash", 1080, url.join("/manifest.mpd").unwrap());
+        stream.protocol = Protocol::Dash;
         page(
             url,
             "Two sizes",
@@ -140,7 +140,7 @@ async fn a_waiting_job_tells_what_it_offers_and_holds_no_slot() {
         panic!("not media");
     };
     let ids: Vec<_> = info.formats.iter().map(|f| f.id.as_str()).collect();
-    assert_eq!(ids, ["360", "720", "hls"]);
+    assert_eq!(ids, ["360", "720", "dash"]);
     assert_eq!(pick.unwrap().ids, ["720"], "what nobody's choice would be");
     assert_eq!(s.site.extractions(), 1);
     s.core.shutdown().await.unwrap();
@@ -258,6 +258,9 @@ async fn a_choice_that_cannot_be_had_leaves_the_job_waiting() {
         selector(""),
         formats(&[]),
         formats(&["1080"]),
+        // Each has its own sound.
+        formats(&["360", "720"]),
+        formats(&["360", "720", "dash"]),
     ] {
         let refused = s.core.choose(id, bad.clone()).await;
         assert!(
@@ -267,12 +270,7 @@ async fn a_choice_that_cannot_be_had_leaves_the_job_waiting() {
         assert!(waits(&job(&s.core, id).await), "{bad:?}");
     }
     for (bad, kind, word) in [
-        (
-            formats(&["360", "720"]),
-            FailureKind::NeedsStreams,
-            "merging",
-        ),
-        (formats(&["hls"]), FailureKind::NeedsStreams, "stream"),
+        (formats(&["dash"]), FailureKind::NeedsStreams, "stream"),
         (selector("b[height<=100]"), FailureKind::Other, "quality"),
     ] {
         match s.core.choose(id, bad.clone()).await {
@@ -347,9 +345,9 @@ async fn a_file_has_nothing_to_choose() {
 async fn a_media_without_any_file_fails_instead_of_asking() {
     let s = setup("choice-none").await;
     s.site.set(|url| {
-        let mut hls = mp4("hls", 720, url.join("/master.m3u8").unwrap());
-        hls.protocol = Protocol::Hls;
-        page(url, "Live show", vec![hls])
+        let mut dash = mp4("dash", 720, url.join("/manifest.mpd").unwrap());
+        dash.protocol = Protocol::Dash;
+        page(url, "Live show", vec![dash])
     });
     let id = s.add().await;
     expect_failure(&s.core, id, FailureKind::NeedsStreams).await;
@@ -389,7 +387,7 @@ async fn a_choice_the_page_does_not_have_is_asked_for_again() {
     let s = setup("choice-unknown").await;
     let bad = [
         (formats(&["9999"]), FailureKind::FormatGone, "you chose"),
-        (formats(&["hls"]), FailureKind::NeedsStreams, "stream"),
+        (formats(&["dash"]), FailureKind::NeedsStreams, "stream"),
         (selector("b[height<=10]"), FailureKind::Other, "quality"),
     ];
     let mut ids = Vec::new();

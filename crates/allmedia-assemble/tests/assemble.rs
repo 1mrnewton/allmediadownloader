@@ -2,12 +2,15 @@
 
 mod support;
 
-use std::{fs, sync::Arc, sync::atomic::Ordering, time::Duration};
+use std::{fs, path::PathBuf, sync::Arc, sync::atomic::Ordering, time::Duration};
 
 use allmedia_assemble::{
-    AssembleError, Assembly, Finish, Outcome, Part, Phase, StreamFetch, discard,
+    AssembleError, Assembler, Assembly, Finish, Outcome, Part, Phase, StreamFetch, discard,
 };
-use allmedia_media::Container;
+use allmedia_media::{
+    AudioCodec, BoxFuture as Boxed, CancelToken, Container, MediaBackend, MediaError, MediaOp,
+    MediaOutput, MediaRouter, OpSpec, ProgressSink, StreamDesc, Support, VideoCodec,
+};
 use allmedia_stream::{BoxFuture, FetchOptions, Fetched, StreamError};
 use support::*;
 
@@ -76,6 +79,366 @@ async fn a_single_stream_is_joined_straight_into_the_result() {
     let made = result(handle.wait().await.expect("finished"));
     assert!(made == world.joined(MP4));
     assert_eq!(world.tape.done(), ["join segments of H.264 (MP4) into MP4"]);
+    world.clean_up();
+}
+
+#[tokio::test]
+async fn a_guess_about_what_a_part_holds_is_put_right() {
+    let world = World::new("guess", 10, Duration::ZERO).await;
+    world.tape.silent.store(true, Ordering::SeqCst);
+    let assembly = |guessed| {
+        let mut part = world.stream(h264());
+        let Part::Stream { input, .. } = &mut part else {
+            unreachable!()
+        };
+        input.push(aac());
+        let finish = Finish::Remux { container: MP4 };
+        let mut assembly = world.tune(Assembly::new(
+            vec![part],
+            finish,
+            world.dest(),
+            world.work(),
+        ));
+        assembly.options.guessed = guessed;
+        assembly
+    };
+
+    // Said for certain, the sound that is not there is an error.
+    let handle = world.assembler.start(assembly(false), None);
+    let saved = handle.control();
+    let error = handle.wait().await.expect_err("there is no sound");
+    assert!(error.to_string().contains("no audio track"), "{error}");
+    assert!(world.results().is_empty());
+
+    // As a guess, the picture is taken alone, and nothing is asked for again.
+    world.forget();
+    let handle = world
+        .assembler
+        .start(assembly(true), Some(saved.resume_record()));
+    let made = result(handle.wait().await.expect("finished"));
+    assert!(made == world.joined(MP4));
+    let done = world.tape.done();
+    assert_eq!(
+        done.last().unwrap(),
+        "join segments of H.264 (MP4) into MP4"
+    );
+    assert!(!world.requests().iter().any(|path| path.ends_with(".m4s")));
+    world.clean_up();
+}
+
+/// A backend that takes some operations and finds something else in every
+/// file than what was said. Its work, if it takes any, is the tape's.
+struct Picky {
+    name: &'static str,
+    takes: fn(&OpSpec) -> bool,
+    finds: Option<StreamDesc>,
+    tape: Arc<Tape>,
+}
+
+impl MediaBackend for Picky {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn supports(&self, spec: &OpSpec) -> Support {
+        match (self.takes)(spec) {
+            true => Support::Yes,
+            false => Support::no("not this"),
+        }
+    }
+
+    fn run<'a>(
+        &'a self,
+        op: MediaOp,
+        progress: &'a dyn ProgressSink,
+        cancel: CancelToken,
+    ) -> Boxed<'a, Result<MediaOutput, MediaError>> {
+        if let Some(finds) = &self.finds {
+            let said = format!("{}: {}", self.name, op.spec());
+            self.tape.log.lock().expect("the log").push(said);
+            let path = op.input_paths()[0].to_path_buf();
+            let error = MediaError::unfit(path, self.name, vec![finds.clone()]);
+            return Box::pin(async { Err(error) });
+        }
+        self.tape.run(op, progress, cancel)
+    }
+}
+
+#[tokio::test]
+async fn a_part_that_is_something_else_goes_to_the_backend_that_takes_it() {
+    let world = World::new("something-else", 1000, Duration::ZERO).await;
+    let hevc = || StreamDesc::video(VideoCodec::Hevc).in_container(MP4);
+    let picky = |name, takes, finds| {
+        let tape = Arc::clone(&world.tape);
+        let backend = Picky {
+            name,
+            takes,
+            finds,
+            tape,
+        };
+        Arc::new(backend) as Arc<dyn MediaBackend>
+    };
+    let start = |router| {
+        let (engine, net) = (world.engine.clone(), world.net.clone());
+        let assembler = Assembler::new(engine, net, Arc::new(router));
+        let assembly = world.merge(vec![world.video(), world.sound()]);
+        assembler.start(assembly, None).wait()
+    };
+    let is_h264 = |spec: &OpSpec| spec.to_string().contains("H.264");
+
+    // The first knows better what it is, and leaves it to the second.
+    let first = picky("first", is_h264, Some(hevc()));
+    let second = picky("second", |spec| spec.to_string().contains("HEVC"), None);
+    let router = MediaRouter::new(vec![first.clone(), second.clone()]);
+    result(start(router).await.expect("finished"));
+    assert_eq!(
+        world.tape.done(),
+        [
+            "first: merge H.264 (MP4) + AAC (M4A) into MP4",
+            "merge HEVC (MP4) + AAC (M4A) into MP4"
+        ]
+    );
+    fs::remove_file(world.dest()).unwrap();
+
+    // It is what was said, and the first can't do it all the same.
+    world.tape.log.lock().unwrap().clear();
+    let stuck = picky("stuck", |_| true, Some(h264()));
+    let router = MediaRouter::new(vec![stuck.clone(), picky("last", |_| true, None)]);
+    result(start(router).await.expect("finished"));
+    assert_eq!(world.tape.done().len(), 2);
+    fs::remove_file(world.dest()).unwrap();
+
+    // Nobody is left, or nobody else may be asked. The first says why.
+    let last = picky("last", |_| true, Some(h264()));
+    let limited = vec![stuck.clone(), picky("other", |_| true, None)];
+    for router in [
+        MediaRouter::new(vec![stuck, last]),
+        MediaRouter::new(limited).with_override("stuck"),
+    ] {
+        let error = start(router).await.expect_err("nobody takes it");
+        assert_eq!(error.to_string(), "the video can't be used: stuck");
+        assert_eq!(error.part().map(|part| part.index), Some(0));
+        assert!(world.work().exists(), "the parts are kept");
+        discard(&world.work()).await.unwrap();
+    }
+    world.clean_up();
+}
+
+/// A backend that knows what is in every file, and leaves out what a
+/// container can't hold.
+struct Knowing {
+    holds: Vec<StreamDesc>,
+    can_write: fn(&StreamDesc, Container) -> bool,
+    tape: Arc<Tape>,
+}
+
+impl MediaBackend for Knowing {
+    fn name(&self) -> &'static str {
+        "knowing"
+    }
+
+    fn supports(&self, spec: &OpSpec) -> Support {
+        let can = |stream| (self.can_write)(stream, spec.out);
+        match spec.inputs.iter().all(|s| s.codec.is_known() && can(s)) {
+            true => Support::Yes,
+            false => Support::no("not this"),
+        }
+    }
+
+    fn run<'a>(
+        &'a self,
+        op: MediaOp,
+        progress: &'a dyn ProgressSink,
+        cancel: CancelToken,
+    ) -> Boxed<'a, Result<MediaOutput, MediaError>> {
+        let spec = op.spec();
+        let there = |said: &StreamDesc| self.holds.iter().any(|held| held.codec == said.codec);
+        if !spec.inputs.iter().all(there) {
+            let path = op.input_paths()[0].to_path_buf();
+            let error = MediaError::unfit(path, "it is not what was said", self.holds.clone());
+            return Box::pin(async { Err(error) });
+        }
+        let kept = self.holds.iter().filter(|s| (self.can_write)(s, spec.out));
+        let streams = kept.cloned().collect();
+        Box::pin(async move {
+            let made = self.tape.run(op, progress, cancel).await?;
+            Ok(MediaOutput::new(made.path, made.container, streams))
+        })
+    }
+}
+
+#[tokio::test]
+async fn the_container_follows_what_the_parts_hold() {
+    const M4A: Container = Container::M4a;
+    const MP3: Container = Container::Mp3;
+    let world = World::new("other-container", 10, Duration::ZERO).await;
+    let backend = Knowing {
+        holds: vec![StreamDesc::audio(AudioCodec::Mp3)],
+        can_write: |stream, out| match out {
+            Container::M4a => stream.codec == aac().codec,
+            Container::Mp3 => stream.codec == StreamDesc::audio(AudioCodec::Mp3).codec,
+            _ => false,
+        },
+        tape: Arc::clone(&world.tape),
+    };
+    let (engine, net) = (world.engine.clone(), world.net.clone());
+    let router = MediaRouter::new(vec![Arc::new(backend)]);
+    let assembler = Assembler::new(engine, net, Arc::new(router));
+    let assembly = |others: &[Container]| {
+        let finish = Finish::Remux { container: M4A };
+        let dest = world.dest().with_file_name("Song no. 5.m4a");
+        let parts = vec![world.stream(aac())];
+        let mut assembly = world.tune(Assembly::new(parts, finish, dest, world.work()));
+        assembly.options.other_containers = others.to_vec();
+        assembly.options.keep_note = true;
+        assembly
+    };
+
+    // Not without having been told.
+    let handle = assembler.start(assembly(&[]), None);
+    let saved = handle.resume_record();
+    handle.wait().await.expect_err("M4A can't hold it");
+    assert!(world.results().is_empty());
+
+    // The name is taken, and stays with the file that has it.
+    let others = [M4A, MP3];
+    let song = world.dest().with_file_name("Song no. 5.mp3");
+    fs::write(&song, "another").unwrap();
+    let error = assembler.start(assembly(&others), Some(saved)).wait().await;
+    let Err(AssembleError::DestinationExists { path }) = error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(path, song);
+    fs::remove_file(&song).unwrap();
+
+    let handle = assembler.start(assembly(&others), None);
+    let control = handle.control();
+    let made = result(handle.wait().await.expect("finished"));
+    assert!(made == world.joined(MP3));
+    assert_eq!(world.results(), ["Song no. 5.mp3"]);
+
+    // The app is cut off before it has stored that, and starts it again.
+    let done = world.tape.done().len();
+    for record in [Some(control.resume_record()), None] {
+        let again = assembler.start(assembly(&others), record).wait().await;
+        let Outcome::Completed { path, .. } = again.expect("finished") else {
+            panic!("it was paused");
+        };
+        assert_eq!(path, song);
+    }
+    assert_eq!(world.tape.done().len(), done, "nothing is made again");
+    discard(&world.work()).await.unwrap();
+    world.clean_up();
+}
+
+#[tokio::test]
+async fn sound_without_a_name_is_never_lost_on_the_way() {
+    const MKV: Container = Container::Mkv;
+    let world = World::new("nameless", 10, Duration::ZERO).await;
+    let start = |can_write| {
+        let backend = Knowing {
+            holds: vec![h264(), StreamDesc::audio(None)],
+            can_write,
+            tape: Arc::clone(&world.tape),
+        };
+        let (engine, net) = (world.engine.clone(), world.net.clone());
+        let router = MediaRouter::new(vec![Arc::new(backend)]);
+        let assembler = Assembler::new(engine, net, Arc::new(router));
+        let mut part = world.stream(h264());
+        let Part::Stream { input, .. } = &mut part else {
+            unreachable!()
+        };
+        input.push(aac());
+        let finish = Finish::Remux { container: MP4 };
+        let mut assembly = Assembly::new(vec![part], finish, world.dest(), world.work());
+        assembly.options.guessed = true;
+        assembly.options.other_containers = vec![MKV];
+        assembler.start(assembly, None).wait()
+    };
+
+    let made = result(start(|_, _| true).await.expect("finished"));
+    assert!(made == world.joined(MP4));
+    fs::remove_file(world.dest()).unwrap();
+    // This one has no room for it, and the next has.
+    let made = result(
+        start(|s, out| s.codec.is_known() || out == MKV)
+            .await
+            .expect("finished"),
+    );
+    assert!(made == world.joined(MKV));
+    assert_eq!(world.results(), ["clip.mkv"]);
+    fs::remove_file(world.dest().with_extension("mkv")).unwrap();
+
+    let error = start(|s, _| s.codec.is_known()).await.expect_err("lost");
+    assert!(error.to_string().contains("not what was said"), "{error}");
+    assert!(world.results().is_empty(), "{:?}", world.results());
+    discard(&world.work()).await.unwrap();
+    world.clean_up();
+}
+
+/// A backend that calls every input damaged, or fails in another way.
+struct Strict {
+    name: &'static str,
+    says: fn(PathBuf) -> MediaError,
+}
+
+impl MediaBackend for Strict {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn supports(&self, _: &OpSpec) -> Support {
+        Support::Yes
+    }
+
+    fn run<'a>(
+        &'a self,
+        op: MediaOp,
+        _: &'a dyn ProgressSink,
+        _: CancelToken,
+    ) -> Boxed<'a, Result<MediaOutput, MediaError>> {
+        let error = (self.says)(op.input_paths()[0].to_path_buf());
+        Box::pin(async { Err(error) })
+    }
+}
+
+#[tokio::test]
+async fn a_part_is_damaged_when_the_last_backend_says_so() {
+    let world = World::new("strict", 1000, Duration::ZERO).await;
+    let strict = |name, says| Arc::new(Strict { name, says }) as Arc<dyn MediaBackend>;
+    let damaged = |name| strict(name, |path| MediaError::unreadable(path, "damaged"));
+    let unfit = |name| strict(name, |path| MediaError::unfit(path, "unfit", vec![]));
+    let start = |router| {
+        let (engine, net) = (world.engine.clone(), world.net.clone());
+        let assembler = Assembler::new(engine, net, Arc::new(router));
+        let assembly = world.merge(vec![world.video(), world.sound()]);
+        assembler.start(assembly, None).wait()
+    };
+
+    // Another one is less strict.
+    let tape = Arc::clone(&world.tape) as Arc<dyn MediaBackend>;
+    let router = MediaRouter::new(vec![damaged("first"), tape.clone()]);
+    result(start(router).await.expect("finished"));
+    fs::remove_file(world.dest()).unwrap();
+
+    // What the last one says decides whether the part is worth keeping.
+    let cases = [
+        (vec![damaged("one"), damaged("two")], true),
+        (vec![unfit("one"), damaged("two")], true),
+        (vec![damaged("one"), unfit("two")], false),
+    ];
+    let limited = MediaRouter::new(vec![damaged("one"), tape]).with_override("one");
+    let routers = cases.map(|(backends, is_damaged)| (MediaRouter::new(backends), is_damaged));
+    for (router, is_damaged) in routers.into_iter().chain([(limited, true)]) {
+        let error = start(router).await.expect_err("nobody takes it");
+        assert_eq!(error.part().map(|part| part.index), Some(0));
+        let AssembleError::Finish { cause, .. } = error else {
+            panic!("{error:?}");
+        };
+        let says_so = matches!(*cause, MediaError::InputUnreadable { .. });
+        assert_eq!(says_so, is_damaged, "{cause}");
+        discard(&world.work()).await.unwrap();
+    }
     world.clean_up();
 }
 

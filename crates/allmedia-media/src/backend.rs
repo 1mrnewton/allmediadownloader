@@ -89,8 +89,9 @@ impl MediaOutput {
 /// ([`OpSpec::cover`]). So a backend that writes text tags but cannot embed
 /// a picture says `No` to a tag with a cover and `Yes` to the same tag
 /// without one. What is not in the spec is no ground for refusing: when a
-/// file turns out not to be what the operation said it was, `run` returns
-/// [`MediaError::InputUnreadable`] for that file.
+/// file turns out to hold something else than the operation said, or
+/// something this backend can't copy, `run` returns
+/// [`MediaError::InputUnfit`] for that file, with what it does hold.
 ///
 /// **`run` writes to a temporary path and renames.** The output is written
 /// under another name in the output's own folder, and renamed onto
@@ -116,8 +117,10 @@ impl MediaOutput {
 /// thread or a process of the backend's choosing.
 ///
 /// Errors are told apart: a missing input is
-/// [`MediaError::InputMissing`], a damaged or mislabelled one
-/// [`MediaError::InputUnreadable`], a file system failure
+/// [`MediaError::InputMissing`], one that this backend finds damaged
+/// [`MediaError::InputUnreadable`], one that is sound as far as the backend
+/// can tell and still can't be used [`MediaError::InputUnfit`], one that is
+/// under DRM [`MediaError::Protected`], a file system failure
 /// [`MediaError::Io`], and the backend's own failure
 /// [`MediaError::Backend`] with its [`name`](Self::name) and its full
 /// message. Progress follows the rules on [`ProgressSink`].

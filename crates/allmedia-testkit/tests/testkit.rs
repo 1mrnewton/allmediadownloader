@@ -151,6 +151,21 @@ async fn a_second_file_has_its_own_length_etag_and_bytes() {
 }
 
 #[tokio::test]
+async fn a_file_of_the_tests_own_is_served_until_its_link_expires() {
+    let server = serve(ServerConfig::new(100)).await;
+    let body = server.add_body("/own?sig=1", b"0123456789".to_vec(), "\"own\"");
+    let net = net();
+    let url = server.url_for("/own?sig=1");
+    let res = ranged(&net, url.clone(), None).await;
+    assert_eq!(res.bytes().await.unwrap(), body[5..10]);
+
+    server.expire("/own?sig=1");
+    let error = net.send_builder(net.get(url)).await.unwrap_err();
+    assert_eq!(error.status(), Some(StatusCode::FORBIDDEN));
+    ranged(&net, server.url(), None).await;
+}
+
+#[tokio::test]
 async fn a_protected_path_wants_its_password_on_every_request() {
     let server = serve(ServerConfig::new(1000)).await;
     let url = server.require_basic_auth("/file.bin", "user", "p@ss:word");

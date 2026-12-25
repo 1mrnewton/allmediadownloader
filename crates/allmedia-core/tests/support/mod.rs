@@ -3,6 +3,8 @@
 
 #![allow(dead_code, clippy::unwrap_used)]
 
+pub(crate) mod av;
+
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -12,11 +14,12 @@ use std::{
     time::Duration,
 };
 
-use allmedia_core::{CoreConfig, CoreHandle, FailureKind, JobId, JobState, JobView};
+use allmedia_core::{CoreConfig, CoreHandle, FailureKind, JobId, JobState, JobView, MediaRouter};
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Generic, Registry, Url,
     types::{Format, FormatKind, Headers, MediaInfo, Protocol},
 };
+use allmedia_media_cutlass::CutlassBackend;
 use allmedia_net::{NetConfig, RetryPolicy};
 use allmedia_testkit::Server;
 
@@ -63,6 +66,8 @@ pub(crate) fn config(dir: &Path) -> CoreConfig {
     c.connections = 4;
     c.progress_interval = Duration::from_millis(20);
     c.save_interval = Duration::from_millis(50);
+    // What a test sees must not depend on an ffmpeg that is installed.
+    c.media = Some(MediaRouter::new(vec![Arc::new(CutlassBackend::new())]));
     c.net = NetConfig {
         retry: RetryPolicy {
             max_attempts: 2,

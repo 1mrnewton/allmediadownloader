@@ -6,7 +6,7 @@ use std::{
     sync::Arc,
 };
 
-use allmedia_engine::{Outcome, ProbeInfo, ResumeState, SpeedMeter, sanitize_filename};
+use allmedia_engine::{SpeedMeter, sanitize_filename};
 use allmedia_extract::{Selector, types::MediaInfo};
 use allmedia_net::Url;
 use allmedia_store::{JobId, JobState, ProgressUpdate};
@@ -18,8 +18,9 @@ use crate::{
     choice::Offer,
     failure::CRASHED,
     media::{Facts, Plan, link_request},
-    naming::unique_dest,
-    task::{Internal, JobTask},
+    naming::{next_dest, unique_dest},
+    saved::Saved,
+    task::{Ended, Internal, JobTask},
 };
 
 impl Actor {
@@ -64,7 +65,7 @@ impl Actor {
             }
         };
         let resume = entry.rec.resume.as_deref().and_then(|json| {
-            serde_json::from_str::<ResumeState>(json)
+            Saved::read(json)
                 .inspect_err(|e| {
                     warn!(%id, "couldn't read the saved progress; starting over: {e}");
                 })
@@ -159,11 +160,19 @@ impl Actor {
             Internal::NeedDest {
                 id,
                 generation,
-                probe,
-                name,
+                total,
+                names,
                 reply,
             } => {
-                let dest = self.assign_dest(id, generation, &probe, name).await;
+                let dest = self.assign_dest(id, generation, total, names).await;
+                let _ = reply.send(dest);
+            }
+            Internal::DestTaken {
+                id,
+                generation,
+                reply,
+            } => {
+                let dest = self.other_dest(id, generation).await;
                 let _ = reply.send(dest);
             }
             Internal::Started {
@@ -265,8 +274,8 @@ impl Actor {
         &mut self,
         id: JobId,
         generation: u64,
-        probe: &ProbeInfo,
-        media_name: Option<String>,
+        total: Option<u64>,
+        names: Vec<String>,
     ) -> Option<PathBuf> {
         if self.shutdown.is_some() {
             return None;
@@ -282,23 +291,14 @@ impl Actor {
             // Resuming: keep the file we started.
             Some(dest) => dest.clone(),
             None => {
-                let name = [
-                    rec.filename.clone(),
-                    media_name,
-                    Some(probe.filename.clone()),
-                ]
-                .into_iter()
-                .flatten()
-                .map(|n| sanitize_filename(&n))
-                .find(|n| !n.is_empty())
-                .unwrap_or_else(|| "download".into());
-                let taken: Vec<&Path> = self
-                    .jobs
-                    .values()
-                    .filter(|e| e.rec.id != id)
-                    .filter_map(|e| e.rec.dest.as_deref())
-                    .collect();
-                unique_dest(&rec.dir, &name, &taken)
+                let own = rec.filename.clone();
+                let name = own
+                    .into_iter()
+                    .chain(names)
+                    .map(|n| sanitize_filename(&n))
+                    .find(|n| !n.is_empty())
+                    .unwrap_or_else(|| "download".into());
+                unique_dest(&rec.dir, &name, &self.dests_of_others(id))
             }
         };
         let name = dest
@@ -321,8 +321,8 @@ impl Actor {
         let entry = self.jobs.get_mut(&id)?;
         entry.rec.filename = Some(name);
         entry.rec.dest = Some(dest.clone());
-        if probe.total.is_some() {
-            entry.rec.total = probe.total;
+        if total.is_some() {
+            entry.rec.total = total;
         }
         if let Some(run) = &mut entry.run {
             run.phase = Phase::Starting;
@@ -332,7 +332,48 @@ impl Actor {
         Some(dest)
     }
 
-    async fn finished(&mut self, id: JobId, result: Result<Outcome, Failure>) {
+    /// Another place for a file whose own was taken while it was downloaded.
+    /// `None` for a job that is to stop anyway.
+    async fn other_dest(&mut self, id: JobId, generation: u64) -> Option<PathBuf> {
+        if self.shutdown.is_some() {
+            return None;
+        }
+        self.run_mut(id, generation)?;
+        let entry = self.jobs.get(&id).filter(|e| e.removing.is_none())?;
+        let old = entry.rec.dest.as_deref()?;
+        let dest = next_dest(old, &self.dests_of_others(id));
+        self.moved(id, dest.clone()).await;
+        Some(dest)
+    }
+
+    /// The places of all jobs but this one.
+    fn dests_of_others(&self, id: JobId) -> Vec<&Path> {
+        self.jobs
+            .values()
+            .filter(|e| e.rec.id != id)
+            .filter_map(|e| e.rec.dest.as_deref())
+            .collect()
+    }
+
+    /// The job's file is, or will be, at `dest` and not where it was to be.
+    async fn moved(&mut self, id: JobId, dest: PathBuf) {
+        let Some(entry) = self.jobs.get_mut(&id) else {
+            return;
+        };
+        let name = dest.file_name().map(|n| n.to_string_lossy().into_owned());
+        entry.rec.filename = name.or(entry.rec.filename.take());
+        entry.rec.dest = Some(dest);
+        self.save(id, Part::Destination).await;
+        self.announce(id);
+    }
+
+    async fn finished(&mut self, id: JobId, result: Result<Ended, Failure>) {
+        if let Ok(Ended::Completed { path, .. }) = &result
+            && let Some(entry) = self.jobs.get(&id)
+            && entry.rec.dest.as_ref() != Some(path)
+        {
+            self.moved(id, path.clone()).await;
+        }
         let Some(entry) = self.jobs.get_mut(&id) else {
             return;
         };
@@ -341,22 +382,35 @@ impl Actor {
         };
 
         if let Some(delete_files) = entry.removing {
-            // The engine may have finished the file before the pause that
-            // the removal sent could stop it.
-            let completed = matches!(result, Ok(Outcome::Completed { .. }));
+            // The file may have been finished before the pause that the
+            // removal sent could stop it.
+            let completed = matches!(result, Ok(Ended::Completed { .. }));
             self.purge(id, delete_files, completed).await;
         } else {
+            // The run may have found the size since the last save.
+            let total = match &run.phase {
+                Phase::Downloading(control) => control.progress().total,
+                Phase::Probing | Phase::Starting => None,
+            }
+            .or(entry.rec.total);
             // `None` leaves the saved progress as it is.
             let (update, end) = match result {
-                Ok(Outcome::Completed { bytes, .. }) => (
-                    Some(ProgressUpdate {
+                Ok(Ended::Completed { bytes, .. }) => {
+                    // Kept for as long as there is a work folder: see
+                    // `drop_work`.
+                    let parts = match &run.phase {
+                        Phase::Downloading(control) => control.saved(),
+                        Phase::Probing | Phase::Starting => None,
+                    }
+                    .filter(|saved| matches!(saved, Saved::Parts(_)));
+                    let update = ProgressUpdate {
                         total: Some(bytes),
                         downloaded: bytes,
-                        resume: None,
-                    }),
-                    Ok(JobState::Completed),
-                ),
-                Ok(Outcome::Paused(state)) => {
+                        resume: parts.and_then(|saved| saved.to_json()),
+                    };
+                    (Some(update), Ok(JobState::Completed))
+                }
+                Ok(Ended::Paused(saved)) => {
                     // Stopped by a shutdown, or by a pause the user has
                     // taken back since: it goes on when it can.
                     let next = if run.pause_requested {
@@ -364,10 +418,7 @@ impl Actor {
                     } else {
                         JobState::Queued
                     };
-                    (
-                        Some(resume_update(entry.rec.total, state.as_ref())),
-                        Ok(next),
-                    )
+                    (Some(resume_update(total, saved.as_ref())), Ok(next))
                 }
                 Err(e) => {
                     info!(%id, kind = ?e.kind, "download failed: {e}");
@@ -377,8 +428,8 @@ impl Actor {
                         // for the moment): as below. If it did write one
                         // without ranges, the lengths tell it so next time.
                         Phase::Downloading(control) => control
-                            .resume_state()
-                            .map(|state| resume_update(entry.rec.total, Some(&state))),
+                            .saved()
+                            .map(|saved| resume_update(total, Some(&saved))),
                         // The run failed before the engine started (the
                         // link, the site or the network): the partial file
                         // was not touched, so what an earlier run saved

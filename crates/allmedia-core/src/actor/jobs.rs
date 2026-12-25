@@ -1,24 +1,35 @@
 //! What the user does to one job: add, pause, resume, remove.
 
-use std::path::Path;
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use allmedia_engine::sanitize_filename;
 use allmedia_net::Url;
 use allmedia_store::{JobId, JobRecord, JobState};
-use tracing::warn;
+use tokio::{task::JoinSet, time::Instant};
+use tracing::{info, warn};
 
 use super::{Actor, Entry, Phase, save::Part};
 use crate::{
     AddRequest, Choice, CoreError, CoreEvent,
     choice::Offer,
-    media::{parse_selector, pick, pick_ids},
+    media::parse_selector,
     meta::JobMeta,
-    naming::part_path,
+    naming::{part_path, work_path},
+    pick::{Offered, ids_alone},
 };
 
 /// The answer to a question about the choice of a job that has none open.
 pub(super) const NOT_WAITING: CoreError =
     CoreError::NotAllowed("this download isn't waiting for a choice");
+
+/// How long the other jobs wait for the files of a removed one to go.
+const REMOVAL: Duration = Duration::from_secs(2);
+
+/// How long a start waits to hear which jobs have their file already.
+const LOOKS: Duration = Duration::from_secs(5);
 
 impl Actor {
     pub(super) async fn add(&mut self, req: AddRequest) -> Result<JobId, CoreError> {
@@ -73,7 +84,7 @@ impl Actor {
                     entry.run = None;
                     self.set_state(id, JobState::Paused).await;
                 }
-                // The task reports `Finished` once the engine has stopped and
+                // The task reports `Finished` once the download has stopped and
                 // flushed; the state changes then.
                 Phase::Starting => run.pause_requested = true,
                 Phase::Downloading(control) => {
@@ -113,21 +124,30 @@ impl Actor {
     /// in the queue. What cannot be downloaded is refused where that is
     /// known already, and the job goes on waiting.
     pub(super) async fn choose(&mut self, id: JobId, choice: Choice) -> Result<(), CoreError> {
+        let tools = self.media.tools().clone();
         let entry = self.visible_mut(id)?;
         if !entry.awaits_choice() {
             return Err(NOT_WAITING);
         }
-        let offered = entry.offer.last_seen();
+        // Without either of these the choice is checked when the job runs.
+        let seen = entry.offer.last_seen();
+        let offered = seen
+            .as_ref()
+            .zip(tools.kit_now())
+            .map(|((info, playlists), kit)| Offered::new(info, kit, playlists));
         match choice {
             Choice::Selector(text) => {
                 let selector = parse_selector(text.trim())?;
-                if let Some(info) = offered {
-                    pick(&info, &selector).map_err(CoreError::Failed)?;
+                if let Some(offered) = offered {
+                    offered.pick(&selector).map_err(CoreError::Failed)?;
                 }
                 entry.meta.selector = Some(text.trim().to_owned());
             }
             Choice::Formats(ids) => {
-                entry.meta.format = Some(pick_ids(offered.as_deref(), ids)?);
+                entry.meta.format = Some(match offered {
+                    Some(offered) => offered.chosen(ids)?,
+                    None => ids_alone(ids)?,
+                });
             }
         }
         entry.meta.ask = false;
@@ -149,7 +169,7 @@ impl Actor {
                     entry.run = None;
                 }
                 Phase::Starting | Phase::Downloading(_) => {
-                    // Let the engine stop and close its files first; the rest
+                    // Let the download stop and close its files first; the rest
                     // happens in `finished`.
                     if let Phase::Downloading(control) = &run.phase {
                         control.pause();
@@ -177,14 +197,84 @@ impl Actor {
         };
         self.order.retain(|j| *j != id);
         if let Some(dest) = &entry.rec.dest {
+            let work = work_path(dest, id);
+            let file = if just_completed || entry.rec.state == JobState::Completed {
+                Some(dest.clone())
+            } else {
+                // It may have been finished without anybody hearing of it.
+                let placed = allmedia_assemble::placed(&work, dest);
+                let placed = tokio::time::timeout(REMOVAL, placed).await;
+                placed.ok().flatten().map(|(file, _)| file)
+            };
             // Partial data is useless without its record, so it always goes.
             remove_file_quietly(&part_path(dest));
-            let file_exists = just_completed || entry.rec.state == JobState::Completed;
-            if delete_files && file_exists {
-                remove_file_quietly(dest);
+            remove_work_folder(work).await;
+            if let Some(file) = file.filter(|_| delete_files) {
+                remove_file_quietly(&file);
             }
         }
         self.save(id, Part::Removal).await;
+    }
+
+    /// Completes the jobs whose file got its place right before the app was
+    /// cut off, without that being saved. The note in the work folder tells.
+    /// It is asked before anything else: the page the job came from may be
+    /// gone by now, and the job is not in need of it.
+    pub(super) async fn complete_placed(&mut self) {
+        let mut looks = JoinSet::new();
+        for (id, entry) in &self.jobs {
+            if entry.rec.state != JobState::Completed
+                && let Some(dest) = entry.rec.dest.clone()
+            {
+                let (id, work) = (*id, work_path(&dest, *id));
+                looks.spawn(
+                    async move { Some((id, allmedia_assemble::placed(&work, &dest).await?)) },
+                );
+            }
+        }
+        // A disk that does not answer must not keep the app from starting.
+        let give_up = Instant::now() + LOOKS;
+        while let Ok(Some(look)) = tokio::time::timeout_at(give_up, looks.join_next()).await {
+            let Ok(Some((id, (file, bytes)))) = look else {
+                continue;
+            };
+            let Some(entry) = self.jobs.get_mut(&id) else {
+                continue;
+            };
+            info!(%id, "it was complete already");
+            entry.meta.failure = None;
+            entry.rec.filename = file.file_name().map(|n| n.to_string_lossy().into_owned());
+            entry.rec.dest = Some(file);
+            entry.rec.total = Some(bytes);
+            entry.rec.downloaded = bytes;
+            // Says that there is a work folder: see `drop_work`. The app may
+            // have been cut off before anything was saved here.
+            entry.rec.resume.get_or_insert_with(|| "{}".into());
+            self.save(id, Part::Destination).await;
+            self.save(id, Part::Progress).await;
+            self.save_meta(id).await;
+            self.set_state(id, JobState::Completed).await;
+        }
+    }
+
+    /// Removes the work folder of a complete job, once the database knows
+    /// that it is complete. If the app were cut off before that, what is in
+    /// the folder tells the next start that the file is there. The record goes
+    /// last, so a start of the app can make up for a removal that was cut off.
+    pub(super) async fn drop_work(&mut self, id: JobId) {
+        let Some(entry) = self.jobs.get(&id).filter(|e| e.has_leftovers()) else {
+            return;
+        };
+        if self.unsaved.has(id, Part::State) {
+            return;
+        }
+        if let Some(dest) = &entry.rec.dest {
+            remove_work_folder(work_path(dest, id)).await;
+        }
+        if let Some(entry) = self.jobs.get_mut(&id) {
+            entry.rec.resume = None;
+        }
+        self.save(id, Part::Progress).await;
     }
 }
 
@@ -198,6 +288,18 @@ pub(super) fn parse_link(text: &str) -> Result<Url, CoreError> {
         )));
     }
     Ok(url)
+}
+
+/// Removes the parts of a download that was to be made of several.
+async fn remove_work_folder(work: PathBuf) {
+    let removal = tokio::spawn(async move {
+        if let Err(e) = allmedia_assemble::discard(&work).await {
+            warn!("couldn't delete {}: {e}", work.display());
+        }
+    });
+    // It goes on by itself if it takes longer: a disk that is asleep, or a
+    // download that did not stop in time and still holds the folder.
+    let _ = tokio::time::timeout(REMOVAL, removal).await;
 }
 
 fn remove_file_quietly(path: &Path) {

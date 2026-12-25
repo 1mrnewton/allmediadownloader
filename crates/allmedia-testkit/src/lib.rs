@@ -281,7 +281,13 @@ impl Server {
     /// (delays, drops, `max_conns`, `ranges`, `If-Range`) apply to it too.
     /// Adding the same path again replaces that file.
     pub fn add_file(&self, path: &str, len: usize, etag: &str) -> Arc<Vec<u8>> {
-        let body = Arc::new(body_salted(len, 101));
+        self.add_body(path, body_salted(len, 101), etag)
+    }
+
+    /// Like [`Server::add_file`], with this content: a real video, or a
+    /// playlist and its segments.
+    pub fn add_body(&self, path: &str, body: Vec<u8>, etag: &str) -> Arc<Vec<u8>> {
+        let body = Arc::new(body);
         let mut files = self.state.files.lock().unwrap();
         files.retain(|f| f.path != path);
         files.push(Arc::new(ExtraFile {
@@ -291,6 +297,14 @@ impl Server {
             stream: false,
         }));
         body
+    }
+
+    /// Stops serving a file that was added, as when a signed link runs out:
+    /// its path answers 403 from now on. Transfers in flight are cut, those
+    /// of the other files too.
+    pub fn expire(&self, path: &str) {
+        self.state.files.lock().unwrap().retain(|f| f.path != path);
+        self.cut_connections();
     }
 
     /// Serves a file of unknown length on `path` and returns its content

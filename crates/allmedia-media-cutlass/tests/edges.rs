@@ -11,8 +11,8 @@ use std::{
 };
 
 use allmedia_media::{
-    CancelToken, Container, Input, MediaBackend, MediaError, MediaOp, Output, Progress, StreamDesc,
-    VideoCodec,
+    AudioCodec, CancelToken, Container, Input, MediaBackend, MediaError, MediaOp, Output, Progress,
+    StreamDesc, VideoCodec,
 };
 use allmedia_media_cutlass::CutlassBackend;
 use cutlass_isobmff::{
@@ -56,6 +56,23 @@ fn unreadable(error: &MediaError) -> (&Path, &str) {
     match error {
         MediaError::InputUnreadable { path, reason } => (path.as_path(), reason.as_str()),
         other => panic!("expected an unreadable input, got {other:?}"),
+    }
+}
+
+/// Either of the two.
+fn refusal(error: &MediaError) -> (&Path, &str) {
+    match error {
+        MediaError::InputUnfit { .. } => unfit(error),
+        _ => unreadable(error),
+    }
+}
+
+/// The reason why an input that is not damaged was refused, with the file it
+/// names.
+fn unfit(error: &MediaError) -> (&Path, &str) {
+    match error {
+        MediaError::InputUnfit { path, reason, .. } => (path.as_path(), reason.as_str()),
+        other => panic!("expected an unfit input, got {other:?}"),
     }
 }
 
@@ -208,7 +225,7 @@ fn a_piece_that_would_hide_the_next_one_is_named() {
         fs::write(&middle, bytes).expect("write");
         let before = listing(&dir);
         let error = support::run(op).expect_err("refused");
-        let (path, reason) = unreadable(&error);
+        let (path, reason) = refusal(&error);
         assert!(reason.contains(wanted), "{name}: {reason}");
         assert_eq!(path, middle, "{name}: {reason}");
         assert_eq!(listing(&dir), before, "{name}");
@@ -241,7 +258,7 @@ fn refused(name: &str, files: &[Vec<u8>], described: bool, wrong: usize) -> Stri
             panic!("{name}: joined, {} pictures", got.video().samples.len());
         }
     };
-    let (path, reason) = unreadable(&error);
+    let (path, reason) = refusal(&error);
     assert_eq!(path, paths[wrong], "{name}: {reason}");
     assert_eq!(listing(&dir), before, "{name}");
     reason.to_owned()
@@ -305,7 +322,7 @@ fn fragments_that_go_on_after_an_index_are_not_dropped() {
     let whole = [&stream.init[..], first, INDEX];
     fs::write(&input, [&whole.concat()[..], second].concat()).expect("write");
     let error = support::run(remux(input.clone(), dir.join("out.mp4"))).expect_err("refused");
-    let (path, reason) = unreadable(&error);
+    let (path, reason) = unfit(&error);
     assert_eq!(path, input);
     assert!(reason.contains("\"mfra\""), "{reason}");
     assert_eq!(listing(&dir), ["twice.mp4"]);
@@ -448,6 +465,60 @@ fn a_file_that_is_cut_short_is_unreadable_and_nothing_is_written() {
 }
 
 #[test]
+fn what_comes_after_the_last_box_of_a_whole_file_is_passed_over() {
+    let text = [&[0; 4][..], b"served from the cache\n"].concat();
+    let long = b"served from the cache\n".repeat(200);
+    for (name, rest) in [
+        ("av.mp4", &[0; 4][..]),
+        ("av.mp4", b"\r\n"),
+        ("av.mp4", &text),
+        ("av.mp4", &long),
+        ("av.mp4", b"\x7f\xff\xff\xfffree"),
+        ("av.frag.mp4", &[0; 3]),
+        ("av.frag.mp4", b"\0\0\x01"),
+        ("av.frag.mp4", &text),
+        ("av.frag.mp4", &long[..1024]),
+    ] {
+        let dir = support::scratch("scrap");
+        let input = dir.join(name);
+        let bytes = fs::read(fixture(name)).expect("read");
+        fs::write(&input, [&bytes[..], rest].concat()).expect("write");
+        let output = support::run(remux(input, dir.join("out.mp4")))
+            .unwrap_or_else(|error| panic!("{name} and {rest:x?}: {error}"));
+        let (got, want) = (read(&output.path).unwrap(), read(&fixture(name)).unwrap());
+        assert_eq!(got.video().samples.len(), want.video().samples.len());
+        assert_eq!(got.audio().samples.len(), want.audio().samples.len());
+    }
+
+    // Zeros after the last piece of a stream.
+    let dir = support::scratch("scrap-pieces");
+    let op = join(&dir, &SEGMENTS);
+    let last = dir.join("seg2.m4s");
+    let bytes = fs::read(&last).expect("read");
+    fs::write(&last, [&bytes[..], &[0; 6]].concat()).expect("write");
+    let output = support::run(op).expect("joined");
+    let got = read(&output.path).expect("read back");
+    let want = read_pieces(&pieces(&SEGMENTS)).expect("read");
+    assert_eq!(got.video().samples.len(), want.video().samples.len());
+}
+
+#[test]
+fn a_box_that_is_cut_off_is_not_passed_over() {
+    let bytes = fs::read(fixture("av.frag.mp4")).expect("read");
+    let find = |kind: &[u8; 4]| bytes.windows(4).rposition(|w| w == kind).expect("one") - 4;
+    let (moof, mdat) = (find(b"moof"), find(b"mdat"));
+    // In the name of a fragment and behind it, before its media, and in that.
+    for keep in [moof + 6, moof + 8, moof + 60, mdat, mdat + 3, mdat + 30] {
+        let dir = support::scratch("cut-box");
+        let input = dir.join("av.mp4");
+        fs::write(&input, &bytes[..keep]).expect("write");
+        let error = support::run(remux(input, dir.join("out.mp4"))).expect_err("cut short");
+        let (_, reason) = unreadable(&error);
+        assert!(reason.contains("cut short"), "at {keep}: {reason}");
+    }
+}
+
+#[test]
 fn a_file_that_is_not_mp4_is_unreadable() {
     let dir = support::scratch("not-mp4");
     let input = dir.join("page.mp4");
@@ -470,7 +541,7 @@ fn a_file_that_is_not_mp4_is_unreadable() {
 }
 
 #[test]
-fn an_input_that_lacks_what_the_operation_says_is_unreadable() {
+fn an_input_that_lacks_what_the_operation_says_is_unfit() {
     let dir = support::scratch("mislabelled");
     let sound = place("aac.m4a", &dir).expect("place");
     let picture = place("h264.mp4", &dir).expect("place");
@@ -482,10 +553,7 @@ fn an_input_that_lacks_what_the_operation_says_is_unreadable() {
         out: Output::new(dir.join("out.mp4"), MP4),
     };
     let error = support::run(merge).expect_err("no video");
-    assert_eq!(
-        unreadable(&error),
-        (sound.as_path(), "it has no video track")
-    );
+    assert_eq!(unfit(&error), (sound.as_path(), "it has no video track"));
 
     // There is no sound to take out of a silent file.
     let extract = MediaOp::ExtractAudio {
@@ -494,10 +562,7 @@ fn an_input_that_lacks_what_the_operation_says_is_unreadable() {
         convert: None,
     };
     let error = support::run(extract).expect_err("no audio");
-    assert_eq!(
-        unreadable(&error),
-        (picture.as_path(), "it has no audio track")
-    );
+    assert_eq!(unfit(&error), (picture.as_path(), "it has no audio track"));
     assert_eq!(listing(&dir), ["aac.m4a", "h264.mp4"]);
 }
 
@@ -545,11 +610,16 @@ fn a_codec_that_is_not_copied_is_named() {
     };
     let error = support::run(op).expect_err("MP3 is not copied");
     assert_eq!(
-        unreadable(&error),
+        unfit(&error),
         (
             input.as_path(),
             "its audio is MP3 (\"mp4a\"), which can't be copied yet"
         )
+    );
+    let holds = [StreamDesc::audio(AudioCodec::Mp3).in_container(MP4)];
+    assert!(
+        matches!(&error, MediaError::InputUnfit { holds: there, .. } if *there == holds),
+        "{error:?}"
     );
 
     // An "mp4a" track that does not say what it is: it may be anything.
@@ -561,7 +631,7 @@ fn a_codec_that_is_not_copied_is_named() {
     };
     let error = support::run(op).expect_err("nothing to go by");
     assert_eq!(
-        unreadable(&error),
+        unfit(&error),
         (
             silent.as_path(),
             "its audio (\"mp4a\") comes without the settings a player needs to decode it"
@@ -575,15 +645,13 @@ fn protected_media_is_recognised_and_refused() {
     let dir = support::scratch("protected");
     let input = place("protected.mp4", &dir).expect("place");
     let error = support::run(remux(input.clone(), dir.join("out.mp4"))).expect_err("protected");
-    let (path, reason) = unreadable(&error);
-    assert_eq!(path, input);
     assert!(
-        reason.starts_with("it is protected (DRM, \"enc"),
-        "{reason}"
+        matches!(&error, MediaError::Protected { path, mark } if *path == input && mark == "encv"),
+        "{error:?}"
     );
     assert!(
-        reason.ends_with("protected media can't be copied"),
-        "{reason}"
+        error.to_string().contains("it is protected (DRM"),
+        "{error}"
     );
 
     // The sound of a protected file is not taken out either.
@@ -593,7 +661,7 @@ fn protected_media_is_recognised_and_refused() {
         convert: None,
     };
     let error = support::run(extract).expect_err("protected");
-    assert!(unreadable(&error).1.contains("protected"), "{error}");
+    assert!(matches!(error, MediaError::Protected { .. }), "{error:?}");
     assert_eq!(listing(&dir), ["protected.mp4"]);
 }
 
@@ -602,12 +670,9 @@ fn a_picture_stored_turned_is_not_copied_upright() {
     let dir = support::scratch("turned");
     let input = place("rotated.mp4", &dir).expect("place");
     let error = support::run(remux(input.clone(), dir.join("out.mp4"))).expect_err("turned");
-    let MediaError::Backend { backend, message } = &error else {
-        panic!("expected the backend's own failure, got {error:?}");
-    };
-    assert_eq!(*backend, "cutlass");
-    assert!(message.contains("turned on its side"), "{message}");
-    assert!(message.contains("rotated.mp4"), "{message}");
+    let (path, reason) = unfit(&error);
+    assert_eq!(path, input);
+    assert!(reason.contains("turned on its side"), "{reason}");
     assert_eq!(listing(&dir), ["rotated.mp4"]);
 
     // Its sound has no side to turn on.

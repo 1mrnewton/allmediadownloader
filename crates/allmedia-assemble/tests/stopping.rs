@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use allmedia_assemble::{AssemblyHandle, Outcome, Part, ResumeRecord, discard};
+use allmedia_assemble::{AssembleError, AssemblyHandle, Outcome, Part, ResumeRecord, discard};
 use allmedia_engine::{BoxFuture, EngineError, Source, SourceRequest, UrlSource};
 use allmedia_media::Container;
 use allmedia_net::Url;
@@ -205,6 +205,50 @@ async fn a_result_that_was_placed_before_a_crash_is_not_made_again() {
     assert_eq!(result(handle.wait().await.expect("finished")), b"the clip.");
     assert_eq!(world.requests(), Vec::<String>::new());
     assert_eq!(world.tape.done(), before);
+    world.clean_up();
+}
+
+#[tokio::test]
+async fn a_result_is_known_until_its_folder_is_discarded() {
+    let world = World::new("noted", 10, Duration::ZERO).await;
+    let assembly = || {
+        let mut assembly = world.merge(vec![world.stream(h264()), world.sound()]);
+        assembly.options.keep_note = true;
+        assembly
+    };
+    let handle = world.assembler.start(assembly(), None);
+    let made = result(handle.wait().await.expect("finished"));
+    let mut left: Vec<_> = fs::read_dir(world.work())
+        .expect("the folder is there")
+        .map(|entry| entry.expect("an entry").file_name())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["assembly.lock", "output.json"], "the parts are gone");
+
+    // The app was cut off, and all it knows is what it wanted.
+    world.forget();
+    let before = world.tape.done();
+    let handle = world.assembler.start(assembly(), None);
+    assert!(result(handle.wait().await.expect("finished")) == made);
+    assert_eq!(world.requests(), Vec::<String>::new());
+    assert_eq!(world.tape.done(), before);
+    assert_eq!(world.results(), ["clip.mp4"]);
+
+    // It is about this result. Other parts or another place make another.
+    let other = world.merge(vec![world.sound()]);
+    let ended = world.assembler.start(other, None).wait().await;
+    assert!(matches!(
+        ended,
+        Err(AssembleError::DestinationExists { .. })
+    ));
+
+    discard(&world.work()).await.expect("discarded");
+    assert_eq!(world.results(), ["clip.mp4"], "the result stays");
+    let ended = world.assembler.start(assembly(), None).wait().await;
+    assert!(matches!(
+        ended,
+        Err(AssembleError::DestinationExists { .. })
+    ));
     world.clean_up();
 }
 

@@ -559,7 +559,7 @@ async fn pages_download_their_media() {
     assert_eq!(done.name, "Sunset_ Part 1.mp4");
     assert_eq!(std::fs::read(done.dest.unwrap()).unwrap(), *server.body);
 
-    for (path, want) in [("/live", "stream"), ("/blog", "no video or audio")] {
+    for (path, want) in [("/live", "playlist"), ("/blog", "no video or audio")] {
         let id = core
             .add(AddRequest::new(format!("{pages}{path}")))
             .await

@@ -108,12 +108,18 @@ dependencies = [
 name = "allmedia-core"
 version = "0.1.0"
 dependencies = [
+ "allmedia-assemble",
  "allmedia-engine",
  "allmedia-extract",
  "allmedia-extractors",
+ "allmedia-media",
+ "allmedia-media-cutlass",
+ "allmedia-media-ffmpeg",
  "allmedia-net",
  "allmedia-store",
+ "allmedia-stream",
  "allmedia-testkit",
+ "cutlass-isobmff",
  "percent-encoding",
  "serde",
  "serde_json",

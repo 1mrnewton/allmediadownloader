@@ -9,7 +9,7 @@ use allmedia_engine::{Engine, SourceRequest};
 use allmedia_extract::{Selector, types::MediaInfo};
 use tokio::sync::Mutex;
 
-use crate::{Failure, Inspection, media::Media};
+use crate::{Failure, Inspection, media::Media, pick::Playlists};
 
 /// How long an extraction is good to choose from. The links in it expire
 /// and the list may change, so an older one is made again.
@@ -22,13 +22,16 @@ pub(crate) struct Offer(Arc<Mutex<Option<Seen>>>);
 
 struct Seen {
     info: Arc<MediaInfo>,
+    /// The playlists of its streams that have been read.
+    playlists: Playlists,
     fresh_until: Instant,
 }
 
 impl Seen {
-    fn now(info: Arc<MediaInfo>) -> Self {
+    fn now(info: Arc<MediaInfo>, playlists: Playlists) -> Self {
         Self {
             info,
+            playlists,
             fresh_until: Instant::now() + FRESH,
         }
     }
@@ -36,13 +39,19 @@ impl Seen {
 
 impl Offer {
     pub(crate) fn new(info: MediaInfo) -> Self {
-        Self(Arc::new(Mutex::new(Some(Seen::now(Arc::new(info))))))
+        Self(Arc::new(Mutex::new(Some(Seen::now(
+            Arc::new(info),
+            Playlists::default(),
+        )))))
     }
 
-    /// The media last seen, however long ago. `None` if there is none, or if
-    /// the page is being looked at right now.
-    pub(crate) fn last_seen(&self) -> Option<Arc<MediaInfo>> {
-        Some(self.0.try_lock().ok()?.as_ref()?.info.clone())
+    /// The media last seen, however long ago, and what is known about its
+    /// streams. `None` if there is none, or if the page is being looked at
+    /// right now.
+    pub(crate) fn last_seen(&self) -> Option<(Arc<MediaInfo>, Playlists)> {
+        let seen = self.0.try_lock().ok()?;
+        let seen = seen.as_ref()?;
+        Some((seen.info.clone(), seen.playlists.clone()))
     }
 
     /// What there is to choose, from memory or, when that is empty or too
@@ -56,13 +65,19 @@ impl Offer {
         selector: &Selector,
     ) -> Result<Inspection, Failure> {
         let mut seen = self.0.lock().await;
-        if let Some(seen) = seen.as_ref().filter(|s| Instant::now() < s.fresh_until) {
+        if let Some(seen) = seen.as_mut().filter(|s| Instant::now() < s.fresh_until) {
+            let pick = media
+                .pick(&seen.info, &mut seen.playlists, &link, selector)
+                .await;
             let info = Box::new(MediaInfo::clone(&seen.info));
-            return Ok(Inspection::of_media(info, selector));
+            return Ok(Inspection::Media { info, pick });
         }
-        let looked = media.inspect(engine, link, selector).await?;
+        let mut playlists = Playlists::default();
+        let looked = media
+            .inspect(engine, link, &mut playlists, selector)
+            .await?;
         if let Inspection::Media { info, .. } = &looked {
-            *seen = Some(Seen::now(Arc::new(MediaInfo::clone(info))));
+            *seen = Some(Seen::now(Arc::new(MediaInfo::clone(info)), playlists));
         }
         Ok(looked)
     }
@@ -80,6 +95,7 @@ mod tests {
     use allmedia_net::{Net, NetConfig, Url};
 
     use super::*;
+    use crate::{CoreConfig, tools::Tools};
 
     /// A site whose media is titled after the number of the visit.
     #[derive(Clone, Default)]
@@ -130,8 +146,9 @@ mod tests {
         let site = Counting::default();
         let mut registry = Registry::new();
         registry.add(site.clone());
-        let media = Media::new(ExtractCx::new(net.clone()), registry, "b").unwrap();
-        let engine = Engine::new(net);
+        let engine = Engine::new(net.clone());
+        let tools = Tools::new(engine.clone(), net.clone(), &CoreConfig::new("unused"));
+        let media = Media::new(ExtractCx::new(net), registry, "b", tools).unwrap();
         let url = Url::parse("https://site.example/watch/1").unwrap();
         let selector = Selector::parse("b").unwrap();
         let title = async |offer: &Offer| {
@@ -149,7 +166,7 @@ mod tests {
         let (a, b) = tokio::join!(title(&offer), title(&offer));
         assert_eq!((a.as_str(), b.as_str()), ("visit 1", "visit 1"));
         assert_eq!(title(&offer).await, "visit 1", "kept for the next");
-        assert_eq!(offer.last_seen().unwrap().title, "visit 1");
+        assert_eq!(offer.last_seen().unwrap().0.title, "visit 1");
 
         // After a restart there is nothing in memory.
         let offer = Offer::default();

@@ -10,11 +10,20 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+# A video and its sound, or the pieces of a stream, as one download.
+allmedia-assemble = { path = "../allmedia-assemble" }
 allmedia-engine.workspace = true
 allmedia-extract.workspace = true
 allmedia-extractors.workspace = true
+# What the downloaded parts are, and who puts them together: Cutlass first,
+# and an installed ffmpeg for what Cutlass can't do yet.
+allmedia-media = { path = "../allmedia-media" }
+allmedia-media-cutlass = { path = "../allmedia-media-cutlass" }
+allmedia-media-ffmpeg = { path = "../allmedia-media-ffmpeg" }
 allmedia-net.workspace = true
 allmedia-store.workspace = true
+# Reading a stream's playlist before it is chosen, and its AES-128 keys.
+allmedia-stream = { path = "../allmedia-stream" }
 # Undoes the %XX of a link for the name a job shows until its server has
 # named the file. Already in the tree through `url`.
 percent-encoding = "2"
@@ -27,6 +36,9 @@ tracing.workspace = true
 
 [dev-dependencies]
 allmedia-testkit.workspace = true
+# Reads the finished files back, to see which streams are in them. The same
+# pin as in allmedia-media-cutlass, where it says why it is one.
+cutlass-isobmff = { git = "https://github.com/1mrnewton/cutlass", rev = "2be38c521417c8ac7b59197fe3bfc467929f6f02" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
 
 [lints]

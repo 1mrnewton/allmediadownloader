@@ -298,7 +298,15 @@ pub(crate) fn tracks(
 
 /// Whether the streams the operation says a file holds are in it.
 fn named_are_there(wish: &Wish<'_>, source: &Source, seen: &Seen) -> Result<(), MediaError> {
-    let unreadable = |reason: String| Err(MediaError::unreadable(&source.path, reason));
+    let unfit = |reason: String| {
+        let there = seen.streams.iter().filter(|stream| !stream.empty);
+        let holds = there
+            .filter_map(SeenStream::codec)
+            .filter(|codec| codec.kind() != StreamKind::Subtitle)
+            .map(StreamDesc::new)
+            .collect();
+        Err(MediaError::unfit(&source.path, reason, holds))
+    };
     let mut ordinals = [0; 3];
     for said in &source.said {
         let kind = said.kind();
@@ -315,17 +323,17 @@ fn named_are_there(wish: &Wish<'_>, source: &Source, seen: &Seen) -> Result<(), 
         }
         let mut there = seen.streams.iter().filter(|stream| stream.kind.is(kind));
         let Some(stream) = there.nth(ordinal) else {
-            return unreadable(match ordinal {
+            return unfit(match ordinal {
                 0 => format!("it has no {word} track"),
                 n => format!("it has {n} {word} track{}, not more", plural(n)),
             });
         };
         if stream.empty {
-            return unreadable(format!("its {word} track is empty"));
+            return unfit(format!("its {word} track is empty"));
         }
         if kind == StreamKind::Subtitle {
             if wish.kind != OpKind::Tag && rewritten(wish.out, stream).is_none() {
-                return unreadable(format!("its subtitles are {}, not text", stream.codec));
+                return unfit(format!("its subtitles are {}, not text", stream.codec));
             }
             continue;
         }
@@ -337,7 +345,7 @@ fn named_are_there(wish: &Wish<'_>, source: &Source, seen: &Seen) -> Result<(), 
                 Some(codec) if codec.is_known() => codec.to_string(),
                 _ => stream.codec.clone(),
             };
-            return unreadable(format!("its {word} is {is}, not {}", said.codec));
+            return unfit(format!("its {word} is {is}, not {}", said.codec));
         }
     }
     Ok(())
@@ -856,7 +864,7 @@ mod tests {
     #[track_caller]
     fn refused(wish: &Wish<'_>, sources: &[Source], seen: &[Seen]) -> (PathBuf, String) {
         match tracks(wish, sources, seen) {
-            Err(MediaError::InputUnreadable { path, reason }) => (path, reason),
+            Err(MediaError::InputUnfit { path, reason, .. }) => (path, reason),
             other => panic!("not refused: {other:?}"),
         }
     }
@@ -1153,6 +1161,26 @@ mod tests {
             &[seen(&[VIDEO]), seen(&[VIDEO])],
         );
         assert_eq!(path, Path::new("/dl/a"));
+    }
+
+    #[test]
+    fn what_a_file_holds_instead_is_told() {
+        let remux = wish(OpKind::Remux, Container::Mp4);
+        let mut there = seen(&[
+            (SeenKind::Video, "vp9"),
+            (SeenKind::Audio, "ac3"),
+            AUDIO,
+            (SeenKind::Subtitle, "mov_text"),
+        ]);
+        there.streams[2].empty = true;
+        let sources = [source("/dl/v", Kind::Mp4, vec![h264(), aac()])];
+        match tracks(&remux, &sources, &[there]) {
+            Err(MediaError::InputUnfit { holds, .. }) => assert_eq!(
+                holds,
+                [StreamDesc::video(VideoCodec::Vp9), StreamDesc::audio(None),]
+            ),
+            other => panic!("not refused: {other:?}"),
+        }
     }
 
     #[test]

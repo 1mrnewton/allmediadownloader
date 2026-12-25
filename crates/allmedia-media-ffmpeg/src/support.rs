@@ -178,7 +178,12 @@ fn uncopyable(stream: &StreamDesc, out: Container) -> Option<String> {
         // Whatever it is, it is in such a file already.
         let stays = match stream.container {
             Some(container) => {
-                container == out || (container, out) == (Container::WebM, Container::Mkv)
+                // M4A is MP4 under another name, and WebM is a kind of MKV.
+                let same = [
+                    (Container::M4a, Container::Mp4),
+                    (Container::WebM, Container::Mkv),
+                ];
+                container == out || same.contains(&(container, out))
             }
             None => false,
         };
@@ -534,6 +539,11 @@ mod tests {
             OpKind::Remux,
             unknown(Container::WebM),
             Container::Mkv,
+        ));
+        yes(&OpSpec::new(
+            OpKind::Remux,
+            unknown(Container::M4a),
+            Container::Mp4,
         ));
         no(
             &OpSpec::new(OpKind::Remux, unknown(Container::Ts), Container::Mp4),
