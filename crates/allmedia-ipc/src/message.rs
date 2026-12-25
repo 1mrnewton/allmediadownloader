@@ -71,7 +71,7 @@ impl Refusal {
     pub(crate) fn about(request: &Secrets, reason: Reason, message: &str) -> Self {
         Self {
             reason,
-            message: request.hide(message).chars().take(MAX_REASON).collect(),
+            message: request.hide(message, MAX_REASON),
         }
     }
 

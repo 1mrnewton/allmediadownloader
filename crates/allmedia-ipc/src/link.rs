@@ -103,64 +103,102 @@ impl Secrets {
         });
     }
 
-    /// `message` with the request's own texts as they may be shown. It ends at
-    /// the first link that is not one of them, because the words after it may
-    /// still belong to it.
-    pub(crate) fn hide(&self, message: &str) -> String {
+    /// The first `max` characters of `message` with the request's own texts as
+    /// they may be shown. It ends at the first link that is not one of them,
+    /// because the words after it may still belong to it.
+    pub(crate) fn hide(&self, message: &str, max: usize) -> String {
         let mut hidden = String::new();
-        let mut rest = message;
+        let mut done = 0;
+        let mut marker = marker_from(message, 0);
         loop {
-            let marker = marker(rest);
-            match self.first_in(rest) {
-                Some((at, secret)) if marker.is_none_or(|marker| at <= marker) => {
+            let rest = &message[done..];
+            // Nothing behind these can be in the result.
+            let room = max.saturating_sub(hidden.chars().count());
+            let ahead = marker.map(|marker| marker - done);
+            match self.first_in(rest, room, ahead) {
+                Some((at, secret)) => {
                     hidden.push_str(&rest[..at]);
                     hidden.push_str(&secret.shown);
-                    rest = &rest[at + secret.text.len()..];
-                    if secret.link && goes_on(rest) {
+                    done += at + secret.text.len();
+                    if secret.link && goes_on(&message[done..]) {
                         // Another link that starts like this one.
                         if !hidden.ends_with('…') {
                             hidden.push('…');
                         }
-                        return hidden;
+                        break;
+                    }
+                    if marker.is_some_and(|marker| marker < done) {
+                        marker = marker_from(message, done);
                     }
                 }
-                _ => {
-                    let start = marker.map_or(rest.len(), |marker| link_start(rest, marker));
-                    hidden.push_str(&rest[..start]);
+                None => {
+                    let start = ahead.map_or(rest.len(), |marker| link_start(rest, marker));
+                    hidden.extend(rest[..start].chars().take(room));
                     if start < rest.len() {
                         hidden.push_str(&shown(&rest[start..]));
                     }
-                    return hidden;
+                    break;
                 }
             }
         }
+        hidden.chars().take(max).collect()
     }
 
-    /// The first of the texts in `message`, and the longest of those that
-    /// start there.
-    fn first_in(&self, message: &str) -> Option<(usize, &Secret)> {
-        let alone = |at: usize, len: usize| {
-            !message[..at].ends_with(char::is_alphanumeric)
-                && !message[at + len..].starts_with(char::is_alphanumeric)
-        };
-        self.0
-            .iter()
-            .filter_map(|secret| {
-                let len = secret.text.len();
-                message
-                    .match_indices(&secret.text)
-                    .map(|(at, _)| at)
-                    .find(|&at| len >= DISTINCT || alone(at, len))
-                    .map(|at| (at, secret))
-            })
-            .min_by_key(|(at, secret)| (*at, std::cmp::Reverse(secret.text.len())))
+    /// The first of the texts that starts in the first `room` characters of
+    /// `message` and not after `marker`, and the longest of those that start
+    /// there.
+    fn first_in(
+        &self,
+        message: &str,
+        room: usize,
+        marker: Option<usize>,
+    ) -> Option<(usize, &Secret)> {
+        message
+            .char_indices()
+            .map(|(at, _)| at)
+            .take(room)
+            .take_while(|&at| marker.is_none_or(|marker| at <= marker))
+            .find_map(|at| Some((at, self.longest_at(message, at)?)))
     }
+
+    /// The longest of the texts that stands at `at` in `message`. It needs
+    /// them sorted: a request can have tens of thousands.
+    fn longest_at(&self, message: &str, at: usize) -> Option<&Secret> {
+        let mut text = &message.as_bytes()[at..];
+        loop {
+            let next = self.0.partition_point(|s| s.text.as_bytes() <= text);
+            let secret = &self.0[next.checked_sub(1)?];
+            let len = secret.text.len();
+            let same = secret.text.bytes().zip(text).take_while(|(a, b)| a == *b);
+            let same = same.count();
+            if same == len && (len >= DISTINCT || stands_alone(message, at, len)) {
+                return Some(secret);
+            }
+            // Any other that `text` starts with is before this one, and so
+            // this one starts with it, too.
+            text = &text[..same.min(len - 1)];
+        }
+    }
+}
+
+fn stands_alone(message: &str, at: usize, len: usize) -> bool {
+    !message[..at].ends_with(char::is_alphanumeric)
+        && !message[at + len..].starts_with(char::is_alphanumeric)
 }
 
 /// Where `text` has something that only links have.
 fn marker(text: &str) -> Option<usize> {
-    let magnet = text.to_ascii_lowercase().find("magnet:");
-    [text.find("://"), magnet].into_iter().flatten().min()
+    let text = text.as_bytes();
+    (0..text.len()).find(|&at| {
+        let magnet = text.get(at..at + 7);
+        text[at..].starts_with(b"://")
+            || magnet.is_some_and(|text| text.eq_ignore_ascii_case(b"magnet:"))
+    })
+}
+
+/// The first marker of `text` that starts at `from` or later.
+fn marker_from(text: &str, from: usize) -> Option<usize> {
+    marker(&text[from..]).map(|at| from + at)
 }
 
 /// The start of the word around `marker`, without a bracket or quote before
@@ -224,6 +262,8 @@ fn is_host(text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::{Secrets, shown};
     use crate::{Header, Link, Request};
 
@@ -279,12 +319,12 @@ mod tests {
     fn about(url: &str, headers: &[&str], message: &str) -> String {
         let mut link = Link::new(url);
         link.headers = headers.iter().map(|v| Header::new("a", *v)).collect();
-        Secrets::of(&Request::Add { links: vec![link] }).hide(message)
+        Secrets::of(&Request::Add { links: vec![link] }).hide(message, 500)
     }
 
     #[test]
     fn a_text_ends_at_a_link_it_is_not_about() {
-        let hide = |text| Secrets::default().hide(text);
+        let hide = |text| Secrets::default().hide(text, 500);
         assert_eq!(
             hide("no room for https://u:p@example.com/f?key=1 s3cr3t"),
             "no room for https://example.com/…"
@@ -366,6 +406,64 @@ mod tests {
             ),
             "no https://h.example/… here"
         );
+    }
+
+    #[test]
+    fn the_longest_text_that_fits_is_taken() {
+        let hide = |message| {
+            about(
+                "https://h.example/f",
+                &["a", "a b", "a bcdefgh", "a c"],
+                message,
+            )
+        };
+        assert_eq!(hide("no a bcdefgh."), "no ….");
+        assert_eq!(hide("no a b."), "no ….");
+        // `a b` does not stand alone here, and `a` does.
+        assert_eq!(hide("no a bcd."), "no … bcd.");
+        assert_eq!(hide("no a"), "no …");
+        assert_eq!(hide("no ab"), "no ab");
+    }
+
+    #[test]
+    fn it_ends_after_so_many_characters() {
+        let request = Request::add(["user:pw@h.example"]);
+        let hide = |message, max| Secrets::of(&request).hide(message, max);
+        assert_eq!(hide("ééé", 2), "éé");
+        assert_eq!(hide("no user:pw@h.example", 5), "no …");
+        assert_eq!(hide("no user:pw@h.example", 4), "no …");
+        assert_eq!(hide("no user:pw@h.example", 3), "no ");
+        assert_eq!(hide("no https://u:p@a.example/f", 12), "no https://a");
+        assert_eq!(hide("no", 0), "");
+    }
+
+    /// The thread that refuses may be the window's.
+    #[test]
+    fn a_message_that_lists_the_largest_request_takes_no_time() {
+        for (before, headers) in [("https://h.example/", 0), ("user:pw@h.example/", 60)] {
+            let links: Vec<_> = (0..1000)
+                .map(|n| {
+                    let mut link = Link::new(format!("{before}{}{n}", "a".repeat(900)));
+                    link.headers = (0..headers)
+                        .map(|h| Header::new("a", format!("{n} {h}")))
+                        .collect();
+                    link
+                })
+                .collect();
+            let urls: Vec<_> = links.iter().map(|l| l.url.as_str()).collect();
+            let message = format!("couldn't add: {}", urls.join(", "));
+            let secrets = Secrets::of(&Request::Add { links });
+            let started = Instant::now();
+            let hidden = secrets.hide(&message, 500);
+            // Less than a millisecond, even without optimization.
+            assert!(
+                started.elapsed() < Duration::from_millis(500),
+                "{:?}",
+                started.elapsed()
+            );
+            assert_eq!(hidden.chars().count(), 500);
+            assert!(!hidden.contains("aaa") && !hidden.contains("pw"));
+        }
     }
 
     #[test]
