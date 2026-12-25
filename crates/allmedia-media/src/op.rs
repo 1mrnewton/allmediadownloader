@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{AudioTarget, Input, Output, StreamDesc, SubtitleInput, Tags};
+use crate::{AudioTarget, Container, Input, Output, StreamDesc, SubtitleInput, Tags};
 
 /// One media job, described by its result.
 ///
@@ -94,6 +94,39 @@ impl MediaOp {
         }
     }
 
+    /// The operation without its files: its kind, the streams that go in and
+    /// the container that comes out.
+    ///
+    /// The inputs are the streams of every file the operation reads, in the
+    /// order the operation names them; subtitle files count as one subtitle
+    /// stream each. [`MediaOp::ExtractAudio`] lists every stream of its
+    /// input, the video included, because the backend has to read past it.
+    pub fn spec(&self) -> OpSpec {
+        let out = self.out().container;
+        match self {
+            Self::Merge {
+                video,
+                audio,
+                subtitles,
+                ..
+            } => {
+                let mut inputs = video.streams.clone();
+                inputs.extend(audio.iter().flat_map(|input| input.streams.iter().cloned()));
+                inputs.extend(subtitles.iter().map(SubtitleInput::stream));
+                OpSpec::new(OpKind::Merge, inputs, out)
+            }
+            Self::Remux { input, .. } => OpSpec::new(OpKind::Remux, input.streams.clone(), out),
+            Self::JoinSegments { streams, .. } => {
+                OpSpec::new(OpKind::JoinSegments, streams.clone(), out)
+            }
+            Self::ExtractAudio { input, convert, .. } => OpSpec {
+                convert: *convert,
+                ..OpSpec::new(OpKind::ExtractAudio, input.streams.clone(), out)
+            },
+            Self::Tag { input, .. } => OpSpec::new(OpKind::Tag, input.streams.clone(), out),
+        }
+    }
+
     /// Every file the operation reads, in the order it names them: inputs,
     /// subtitles, the init piece and the segments, the cover.
     pub fn input_paths(&self) -> Vec<&Path> {
@@ -146,5 +179,87 @@ impl fmt::Display for OpKind {
             Self::ExtractAudio => "extract audio",
             Self::Tag => "tag",
         })
+    }
+}
+
+/// The shape of an operation with no paths in it: its kind, the streams that
+/// go in, the container that comes out.
+///
+/// This is what a backend is asked about, so the question can be put before
+/// a single byte is downloaded: "can anything merge VP9 and Opus into WebM?"
+///
+/// ```
+/// use allmedia_media::{AudioCodec, Container, OpKind, OpSpec, StreamDesc, VideoCodec};
+///
+/// let spec = OpSpec::new(
+///     OpKind::Merge,
+///     vec![
+///         StreamDesc::video(VideoCodec::Vp9).in_container(Container::WebM),
+///         StreamDesc::audio(AudioCodec::Opus).in_container(Container::WebM),
+///     ],
+///     Container::WebM,
+/// );
+/// assert_eq!(spec.to_string(), "merge VP9 (WebM) + Opus (WebM) into WebM");
+/// ```
+///
+/// Get one from an operation with [`MediaOp::spec`], or build one with
+/// [`OpSpec::new`]; a field added later does not break either.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct OpSpec {
+    pub kind: OpKind,
+    /// Every stream the operation reads, across all its input files.
+    pub inputs: Vec<StreamDesc>,
+    /// The container of the output.
+    pub out: Container,
+    /// What the audio is converted to. Only [`OpKind::ExtractAudio`] sets
+    /// it; `None` means the audio is copied as it is.
+    pub convert: Option<AudioTarget>,
+}
+
+impl OpSpec {
+    pub fn new(kind: OpKind, inputs: Vec<StreamDesc>, out: Container) -> Self {
+        Self {
+            kind,
+            inputs,
+            out,
+            convert: None,
+        }
+    }
+
+    /// Says the audio is converted, not copied.
+    pub fn converting_to(mut self, target: AudioTarget) -> Self {
+        self.convert = Some(target);
+        self
+    }
+}
+
+/// The operation in words, for messages: `merge VP9 (WebM) + Opus (WebM)
+/// into WebM`, `extract audio from H.264 (MP4) + AAC (MP4) into MP3,
+/// converted to MP3 at 192 kbit/s`.
+impl fmt::Display for OpSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.kind.fmt(f)?;
+        if !self.inputs.is_empty() {
+            f.write_str(match self.kind {
+                OpKind::Merge | OpKind::Remux | OpKind::Tag => " ",
+                OpKind::JoinSegments => " of ",
+                OpKind::ExtractAudio => " from ",
+            })?;
+            for (i, stream) in self.inputs.iter().enumerate() {
+                if i > 0 {
+                    f.write_str(" + ")?;
+                }
+                stream.fmt(f)?;
+            }
+        }
+        match self.kind {
+            OpKind::Tag => write!(f, " in {}", self.out)?,
+            _ => write!(f, " into {}", self.out)?,
+        }
+        match self.convert {
+            Some(target) => write!(f, ", converted to {target}"),
+            None => Ok(()),
+        }
     }
 }
