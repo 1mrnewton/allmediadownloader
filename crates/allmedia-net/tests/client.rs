@@ -17,7 +17,7 @@ use std::{
 use allmedia_net::{Method, Net, NetConfig, NetError, RetryPolicy, StatusCode, Url};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpSocket, TcpStream},
 };
 
 /// One canned reply: status line + extra headers + body, sent after `delay`.
@@ -322,16 +322,13 @@ async fn post_is_repeated_when_the_server_turned_it_away() {
 
 #[tokio::test]
 async fn post_is_repeated_when_the_connection_was_refused() {
-    // Reserve a port, close it, and open it again while the client waits.
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
+    // A bound socket keeps the port, but refuses connections until it listens.
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = socket.local_addr().unwrap();
     let server = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(100)).await;
-        serve_on(
-            TcpListener::bind(addr).await.unwrap(),
-            vec![Reply::ok("up")],
-        )
+        serve_on(socket.listen(16).unwrap(), vec![Reply::ok("up")])
     });
     let net = Net::new(&NetConfig {
         retry: RetryPolicy {
