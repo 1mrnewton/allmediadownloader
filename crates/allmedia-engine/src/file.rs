@@ -63,12 +63,15 @@ impl PartFile {
 
     /// Drops what was written: a paused download that can't be resumed has
     /// no use for it. A `reserved` file stays, empty, because it is what
-    /// keeps the path for this download.
+    /// keeps the path for this download. If ours was deleted and another
+    /// file has the path by now, that one is left alone.
     pub(crate) fn discard(self, reserved: bool) {
         // If this fails, a few bytes stay on disk until the next run
         // truncates the file. No reason to fail the pause.
         let _ = if reserved {
             self.file.set_len(0)
+        } else if is_another_file(&self.file, &self.path) {
+            Ok(())
         } else {
             drop(self.file);
             std::fs::remove_file(&self.path)
@@ -113,7 +116,7 @@ fn gone_or(e: io::Error, path: &Path) -> io::Error {
 
 /// Whether the file at `path` is not the open one: ours was deleted, and
 /// something else (another download's partial file) has its name now. That
-/// must not become the finished file.
+/// must neither become the finished file nor be deleted as ours.
 #[cfg(unix)]
 fn is_another_file(open: &File, path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
