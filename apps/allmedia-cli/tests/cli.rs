@@ -68,7 +68,8 @@ impl Sandbox {
         finish(self.command(args).spawn().unwrap())
     }
 
-    /// Every file under `sub`, as paths relative to it, sorted.
+    /// Every file under `sub`, as paths relative to it, sorted. Not the log,
+    /// which every run writes to.
     fn files(&self, sub: &str) -> Vec<String> {
         fn walk(dir: &Path, root: &Path, found: &mut Vec<String>) {
             for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -84,6 +85,7 @@ impl Sandbox {
         let root = self.path(sub);
         let mut found = Vec::new();
         walk(&root, &root, &mut found);
+        found.retain(|f| !f.ends_with("logs/amd.log"));
         found.sort();
         found
     }

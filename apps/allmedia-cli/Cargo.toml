@@ -19,7 +19,11 @@ allmedia-core.workspace = true
 # Only for `-H` (src/headers.rs), until the core itself sends a job's headers
 # while it looks at the link, and to check `-f` before anything starts.
 allmedia-extract.workspace = true
+# The log file. By path: only the apps use it.
+allmedia-log = { path = "../../crates/allmedia-log" }
 tokio = { workspace = true, features = ["signal"] }
+# The tool's own lines in the log.
+tracing.workspace = true
 
 [dev-dependencies]
 allmedia-testkit.workspace = true

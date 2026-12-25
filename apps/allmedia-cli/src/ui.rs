@@ -50,9 +50,9 @@ pub(crate) fn sentence(words: &str) -> String {
     }
 }
 
-/// One status line. On a terminal it redraws in place; otherwise it prints
-/// a new line each time (for logs and CI).
-pub(crate) fn draw(p: &JobProgress, tty: bool) {
+/// One status line. A live one redraws in place on a terminal; otherwise it
+/// prints a new line each time (for files, CI and `-v`).
+pub(crate) fn draw(p: &JobProgress, live: bool) {
     let percent = match p.total {
         None => "   ?  ".to_owned(),
         Some(0) => "100.0%".to_owned(),
@@ -71,7 +71,7 @@ pub(crate) fn draw(p: &JobProgress, tty: bool) {
         p.connections
     );
     let mut err = std::io::stderr().lock();
-    if tty {
+    if live {
         // \r + clear-to-end-of-line, so a shorter line leaves no leftovers.
         let _ = write!(err, "\r{line}\x1b[K");
     } else {

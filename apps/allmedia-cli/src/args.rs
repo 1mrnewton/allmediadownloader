@@ -23,6 +23,9 @@ GET OPTIONS:
     -l, --limit <RATE>          Speed limit, e.g. 500K, 2M, 1.5MB (per second)
     -H, --header <'K: V'>       Extra request header (repeatable)
 
+OPTIONS OF GET AND INFO:
+    -v, --verbose               Show the log while the command runs, in more detail
+
 Without --output or --dir, files are saved in the folder that
 ALLMEDIA_DOWNLOAD_DIR names, else in the current folder.
 
@@ -32,12 +35,18 @@ FORMAT EXAMPLES:
     -f ba                       Audio only
     -f <ID>                     The format with this id in `amd info`
 
-Press Ctrl-C to pause. Run the same command again to resume.";
+Press Ctrl-C to pause. Run the same command again to resume.
+
+What happened, and why a download failed, is in the log file. It holds no
+logins, no header values and no queries of links. At 1 MiB it is renamed to
+amd.log.1 and a new one starts; if several commands reach that size at the
+same moment, older lines can be lost. ALLMEDIA_LOG sets how much is written:
+error, warn, info (the default) or debug.";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
     Get(GetArgs),
-    Info { url: String },
+    Info { url: String, verbose: bool },
     Help,
     Version,
 }
@@ -54,6 +63,8 @@ pub(crate) struct GetArgs {
     pub(crate) connections: Option<usize>,
     pub(crate) limit: Option<u64>,
     pub(crate) headers: Vec<(String, String)>,
+    /// Copy the log to standard error, with more in it.
+    pub(crate) verbose: bool,
 }
 
 pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
@@ -66,9 +77,11 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, S
         "-V" | "--version" => Ok(Command::Version),
         "info" => {
             let mut url = None;
+            let mut verbose = false;
             for arg in args {
                 match arg.as_str() {
                     "-h" | "--help" => return Ok(Command::Help),
+                    "-v" | "--verbose" => verbose = true,
                     flag if flag.starts_with('-') => {
                         return Err(format!("unknown option `{flag}`"));
                     }
@@ -79,7 +92,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, S
                 }
             }
             let url = url.ok_or("`amd info` needs a URL")?;
-            Ok(Command::Info { url })
+            Ok(Command::Info { url, verbose })
         }
         "get" => parse_get(args),
         other => Err(format!("unknown command `{other}`")),
@@ -93,6 +106,7 @@ fn parse_get(mut args: impl Iterator<Item = String>) -> Result<Command, String> 
         match arg.as_str() {
             "-h" | "--help" => return Ok(Command::Help),
             "--force" => out.force = true,
+            "-v" | "--verbose" => out.verbose = true,
             "-f" | "--format" => out.format = Some(value(&arg)?),
             "-o" | "--output" => out.output = Some(value(&arg)?.into()),
             "-d" | "--dir" => out.dir = Some(value(&arg)?.into()),
@@ -246,7 +260,24 @@ mod tests {
         assert_eq!(p(&["info", "--help"]), Ok(Command::Help));
         assert_eq!(p(&["info", "u", "-h"]), Ok(Command::Help));
         assert_eq!(p(&["-V"]), Ok(Command::Version));
-        assert_eq!(p(&["info", "u"]), Ok(Command::Info { url: "u".into() }));
+    }
+
+    #[test]
+    fn verbose_goes_with_both_commands() {
+        for (args, want) in [
+            (&["info", "u"][..], false),
+            (&["info", "-v", "u"], true),
+            (&["info", "u", "--verbose"], true),
+        ] {
+            let url = "u".into();
+            assert_eq!(p(args), Ok(Command::Info { url, verbose: want }));
+        }
+        for (args, want) in [(&["get", "u"][..], false), (&["get", "-v", "u"], true)] {
+            let Ok(Command::Get(g)) = p(args) else {
+                panic!("{args:?}")
+            };
+            assert_eq!(g.verbose, want);
+        }
     }
 
     #[test]

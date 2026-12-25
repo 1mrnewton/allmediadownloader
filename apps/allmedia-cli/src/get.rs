@@ -36,9 +36,10 @@ use crate::{
     parse_url, paths, ui,
 };
 
-/// How often the status line is drawn on a terminal, and in a log.
-const DRAW_TTY: Duration = Duration::from_millis(200);
-const DRAW_LOG: Duration = Duration::from_secs(5);
+/// How often the status is drawn: in place on a terminal, and as a line of
+/// its own.
+const DRAW_LIVE: Duration = Duration::from_millis(200);
+const DRAW_LINES: Duration = Duration::from_secs(5);
 /// How long to wait for the core to close its database.
 const CLOSE_WAIT: Duration = Duration::from_secs(2);
 
@@ -90,7 +91,9 @@ pub(crate) async fn get(args: GetArgs) -> Result<()> {
         interrupts,
         dest,
         options,
-        tty: std::io::stderr().is_terminal(),
+        // Lines of the log would land in the middle of a status line that
+        // redraws in place.
+        live: std::io::stderr().is_terminal() && !args.verbose,
         line_open: false,
         last_draw: None,
     };
@@ -163,7 +166,9 @@ struct Run {
     interrupts: mpsc::UnboundedReceiver<()>,
     dest: Dest,
     options: Options,
-    tty: bool,
+    /// The status line redraws in place. If not, it is a new line now and
+    /// then.
+    live: bool,
     /// The cursor is at the end of a status line.
     line_open: bool,
     last_draw: Option<Instant>,
@@ -386,7 +391,7 @@ impl Run {
     }
 
     fn draw(&mut self, p: &JobProgress) {
-        let every = if self.tty { DRAW_TTY } else { DRAW_LOG };
+        let every = if self.live { DRAW_LIVE } else { DRAW_LINES };
         let now = Instant::now();
         if self
             .last_draw
@@ -394,9 +399,9 @@ impl Run {
         {
             return;
         }
-        ui::draw(p, self.tty);
+        ui::draw(p, self.live);
         self.last_draw = Some(now);
-        self.line_open = self.tty;
+        self.line_open = self.live;
     }
 
     /// Moves off the status line, so a message doesn't land on it.
