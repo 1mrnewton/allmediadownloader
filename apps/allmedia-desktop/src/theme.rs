@@ -482,21 +482,15 @@ pub(crate) const MENU_GUTTER: f32 = 20.;
 pub(crate) const MENU_MIN_W: f32 = 180.;
 pub(crate) const MENU_MAX_W: f32 = 320.;
 pub(crate) const TOOLTIP_MAX_W: f32 = 280.;
-// Line and stack limits of §3.5, §5.0 and §5.14. Not in the design's token list.
-pub(crate) const TOOLTIP_MAX_LINES: usize = 4;
-pub(crate) const DIALOG_TITLE_MAX_LINES: usize = 2;
-pub(crate) const TOAST_MAX_LINES: usize = 2;
-pub(crate) const TOASTS_MAX: usize = 3;
+pub(crate) const TOOLTIP_MAX_LINES: usize = 4; // §5.0
 pub(crate) const SCROLLBAR_LANE: f32 = 10.;
 pub(crate) const SCROLLBAR_THUMB_W: f32 = 6.;
 pub(crate) const SCROLLBAR_THUMB_MIN: f32 = 24.;
 
 // ---- bars and charts (§5.5, §5.6) -------------------------------------------
 pub(crate) const BAR_H: f32 = 4.;
+pub(crate) const BAR_RANGE_MIN: f32 = 1.; // the least width of a range that holds anything (§5.5)
 pub(crate) const BAR_HEAD: (f32, f32) = (2., 8.);
-// The least width of a range that is not empty (§5.5, rule 2). Not in the
-// design's token list.
-pub(crate) const BAR_RANGE_MIN: f32 = 1.;
 pub(crate) const DETAILS_BAR_H: f32 = 12.;
 pub(crate) const DETAILS_BAR_HEAD: (f32, f32) = (2., 18.);
 pub(crate) const BAR_TICK_H: f32 = 4.;
@@ -515,7 +509,10 @@ pub(crate) const SHEET_TOP: f32 = 48.; // below the window's top edge
 /// A sheet is at most the window's height minus this.
 pub(crate) const SHEET_WINDOW_MARGIN: f32 = 96.;
 pub(crate) const DIALOG_W: f32 = 420.; // also the failed-start window
+pub(crate) const DIALOG_TITLE_MAX_LINES: usize = 2; // §3.5
 pub(crate) const TOAST_W: f32 = 360.;
+pub(crate) const TOAST_MAX_LINES: usize = 2; // §5.14
+pub(crate) const TOASTS_MAX: usize = 3; // §5.14
 pub(crate) const THUMB: (f32, f32) = (96., 54.);
 pub(crate) const PRESET_ROW_H: f32 = 36.; // also Sound, Subtitles and editor table rows
 pub(crate) const TABLE_HEADER_H: f32 = 24.;
@@ -538,8 +535,7 @@ pub(crate) const TRACKER_COL_NEXT: f32 = 84.;
 pub(crate) const LOG_COL_TIME: f32 = 64.;
 pub(crate) const REPORT_BOX_H: f32 = 160.;
 pub(crate) const EMPTY_TEXT_W: f32 = 360.;
-// How far down the list area an empty state stands, as a share of its height:
-// a little above the middle (§5.15). Not in the design's token list.
+/// An empty state stands this share of the list area down (§5.15).
 pub(crate) const EMPTY_FROM_TOP: f32 = 0.4;
 
 // ---- browser extension (§5.24); exported to its CSS with the rest ------------
@@ -576,10 +572,9 @@ pub(crate) const MS_TOAST: u64 = 4000;
 pub(crate) const MS_TOAST_ACTION: u64 = 8000;
 /// How far a sheet, dialog or toast rises as it appears, in px.
 pub(crate) const PANEL_RISE: f32 = 8.;
-// One speed sample a second for the graphs (§5.6). Not in the design's token
-// list.
-pub(crate) const MS_SPEED_SAMPLE: u64 = 1000;
 pub(crate) const SPEED_SAMPLES_METER: usize = 60;
+/// One speed sample a second for the meter and the graph (§5.6).
+pub(crate) const MS_SPEED_SAMPLE: u64 = 1000;
 pub(crate) const SPEED_SAMPLES_GRAPH: usize = 300;
 
 // ---- file kinds ------------------------------------------------------------
