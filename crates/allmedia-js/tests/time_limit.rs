@@ -68,6 +68,16 @@ fn a_regular_expression_that_backtracks_forever_is_stopped() {
 }
 
 #[test]
+fn an_endless_chain_of_promise_callbacks_is_stopped() {
+    assert_stopped("function again() { Promise.resolve().then(again); } again();");
+}
+
+#[test]
+fn a_promise_callback_that_never_returns_is_stopped() {
+    assert_stopped("Promise.resolve().then(function () { for (;;) {} }); 'queued'");
+}
+
+#[test]
 fn a_getter_that_never_returns_is_stopped_while_the_result_is_read() {
     assert_stopped("({ get trap() { for (;;) {} } })");
 }
