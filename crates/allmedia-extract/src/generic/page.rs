@@ -160,22 +160,52 @@ pub(super) fn read(url: &Url, html: &str) -> (Page, Vec<Video>) {
 
 /// The videos that JSON-LD describes, some perhaps without a link.
 fn described(page: &Url, html: &str) -> Vec<Found> {
-    let mut places = Vec::new();
+    let mut places: Vec<Found> = Vec::new();
+    let mut nodes: HashMap<String, usize> = HashMap::new();
     for object in json_ld_media(html) {
         let links = object_links(page, &object);
         let is_any_file = !has_type(&object, &["VideoObject", "AudioObject"]);
-        if !links.is_empty() || !is_any_file {
-            places.push(Found {
-                links,
-                about: About {
-                    is_any_file,
-                    objects: vec![object],
-                    ..About::default()
-                },
-            });
+        if links.is_empty() && is_any_file {
+            continue;
+        }
+        let key = node(page, &object);
+        let place = Found {
+            links,
+            about: About {
+                is_any_file,
+                objects: vec![object],
+                ..About::default()
+            },
+        };
+        match nodes.get(&key) {
+            Some(&i) if may_be_one(&places[i], &place) => places[i].join(place),
+            _ => {
+                nodes.entry(key).or_insert(places.len());
+                places.push(place);
+            }
         }
     }
     places
+}
+
+/// What an object is known by: its `@id`, or else all that it says.
+fn node(page: &Url, object: &Map<String, Value>) -> String {
+    let id = object.get("@id").and_then(Value::as_str).map(str::trim);
+    // `_:b0` is a name that holds in one script only.
+    match id.filter(|id| !id.is_empty() && !id.starts_with("_:")) {
+        Some(id) => page.join(id).map_or_else(|_| id.to_owned(), String::from),
+        None => serde_json::to_string(object).unwrap_or_default(),
+    }
+}
+
+/// Whether two objects with one `@id` are of one video. Some sites repeat the
+/// id of the first for all their videos, which have other names then.
+fn may_be_one(a: &Found, b: &Found) -> bool {
+    let name = |place: &Found| text(&place.about.objects, "name");
+    match (name(a), name(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    }
 }
 
 /// A player, with what it says of itself.
@@ -989,6 +1019,47 @@ mod tests {
         assert_eq!(
             listed(&page),
             ["Main & more: /main.mp4", "Main & more (2): /v.m3u8"]
+        );
+    }
+
+    #[test]
+    fn objects_that_are_there_more_than_once() {
+        let of = |id: &str, rest: &str| {
+            json_ld(&format!(
+                r#"{{"@type":"VideoObject","@id":"{id}","duration":"PT9S",{rest}}}"#
+            ))
+        };
+        let file = r#""name":"Main","contentUrl":"/a.mp4""#;
+        let embed = r#""name":"Main","embedUrl":"https://site.example/embed/42""#;
+        // One id is one object, also when it is relative to the page.
+        for id in ["#v", "https://site.example/watch/42#v", " #v"] {
+            let page = of("#v", file) + &of(id, embed);
+            let m = media_of(&page);
+            assert_eq!((m.title.as_str(), paths(&m).as_str()), ("Main", "/a.mp4"));
+            assert_eq!(m.duration_ms, Some(9_000));
+            let page = of(id, embed) + &of("#v", file);
+            assert_eq!(paths(&media_of(&page)), "/a.mp4");
+        }
+        // What only one of them says is said of the video.
+        let page = of("#v", r#""contentUrl":"/a.mp4""#) + &of("#v", r#""name":"Main""#);
+        assert_eq!(media_of(&page).title, "Main");
+        // No id, or one that means nothing outside of its script.
+        for id in ["", "_:b0"] {
+            let page = of(id, file) + &of(id, r#""name":"Main","contentUrl":"/b.mp4""#);
+            assert_eq!(listed(&page), ["42 (1): /a.mp4", "42 (2): /b.mp4"]);
+        }
+        // An id that a site gives to all its videos.
+        let page = of("#v", file) + &of("#v", r#""name":"Other","contentUrl":"/b.mp4""#);
+        assert_eq!(listed(&page), ["Main: /a.mp4", "Other: /b.mp4"]);
+
+        // The same words twice are one description, with a link or without.
+        let og = r#"<meta property="og:title" content="T">
+            <meta property="og:video" content="/og.mp4">"#;
+        let twice = json_ld(r#"{"@type":"VideoObject","name":"Main","duration":"PT9S"}"#).repeat(2);
+        let m = media_of(&[og, &twice].concat());
+        assert_eq!(
+            (paths(&m).as_str(), m.duration_ms),
+            ("/og.mp4", Some(9_000))
         );
     }
 
