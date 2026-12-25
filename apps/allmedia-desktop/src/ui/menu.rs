@@ -155,7 +155,10 @@ impl Highlight {
         }
     }
 
-    fn key(&mut self, key: &str, root: &[MenuEntry]) -> Outcome {
+    /// `held` says that the key has not gone up since it was last sent. It
+    /// may be the press that opened the menu: the arrows go on with it, but
+    /// Return is no choice then.
+    fn key(&mut self, key: &str, held: bool, root: &[MenuEntry]) -> Outcome {
         match key {
             "up" => self.move_on(root, false),
             "down" => self.move_on(root, true),
@@ -166,7 +169,7 @@ impl Highlight {
                 }
                 self.0.pop();
             }
-            "enter" => match self.item(root) {
+            "enter" if !held => match self.item(root) {
                 Some(item) if item.submenu.is_empty() => return Outcome::Choose,
                 Some(_) => self.open_submenu(root),
                 None => {}
@@ -472,7 +475,10 @@ impl Menu {
         if stroke.modifiers.modified() {
             return;
         }
-        match self.highlight.key(&stroke.key, &self.entries) {
+        let outcome = self
+            .highlight
+            .key(&stroke.key, event.is_held, &self.entries);
+        match outcome {
             Outcome::Stay => {
                 self.moved(&before, cx);
                 self.show_highlight(window);
@@ -717,7 +723,7 @@ mod tests {
 
     fn press(at: &mut Highlight, keys: &[&str], menu: &[MenuEntry]) -> Outcome {
         keys.iter()
-            .map(|key| at.key(key, menu))
+            .map(|key| at.key(key, false, menu))
             .last()
             .unwrap_or(Outcome::Stay)
     }
@@ -749,6 +755,19 @@ mod tests {
         assert_eq!(press(&mut at, &["enter"], &menu), Outcome::Stay);
         assert_eq!(press(&mut at, &["down", "enter"], &menu), Outcome::Choose);
         assert_eq!(at.item(&menu).map(|i| i.label.as_ref()), Some("Open"));
+    }
+
+    #[test]
+    fn a_return_still_held_chooses_nothing() {
+        let (menu, mut at) = (menu(), Highlight::new(Some(0)));
+        assert_eq!(at.key("enter", true, &menu), Outcome::Stay);
+        // The arrows repeat.
+        assert_eq!(at.key("down", true, &menu), Outcome::Stay);
+        assert_eq!(at.0, [Some(3)]);
+        // Nor does it open a submenu.
+        assert_eq!(at.key("enter", true, &menu), Outcome::Stay);
+        assert_eq!(at.0, [Some(3)]);
+        assert_eq!(press(&mut at, &["down", "enter"], &menu), Outcome::Choose);
     }
 
     #[test]
