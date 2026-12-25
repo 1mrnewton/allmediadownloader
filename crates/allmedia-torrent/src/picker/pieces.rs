@@ -894,11 +894,11 @@ impl Picker {
 
     /// True if every block that is wanted and not here is asked for, so that
     /// peers are asked for blocks that others are asked for as well.
+    ///
+    /// Pieces that are to come from [one peer only](super#bad-peers) do not
+    /// count, because nobody else could be asked for their free blocks.
     pub fn is_endgame(&self) -> bool {
-        let is_free = |index: &u32| {
-            self.table.is_wanted(*index) && self.begun.get(index).is_some_and(Begun::has_free)
-        };
-        self.missing > 0 && !self.order.has_free() && !self.owned.iter().any(is_free)
+        self.missing > 0 && !self.order.has_free()
     }
 
     /// True if the peer has a piece that we want and do not have, which is

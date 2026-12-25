@@ -575,6 +575,22 @@ fn a_piece_that_several_spoiled_comes_from_one_peer_next() {
 }
 
 #[test]
+fn a_reserved_piece_does_not_keep_the_endgame_from_the_others() {
+    let (mut picker, spoiled) = failed_by_two(2);
+    // The spoiled piece is only for A, and half of it is free.
+    let other = 1 - spoiled;
+    join(&mut picker, C, some(6, [other]));
+    let held = picker.next(C, 9, NOW);
+    assert_eq!(indexes(&held), [other, other]);
+    assert!(!picker.is_endgame());
+    assert_eq!(indexes(&picker.next(A, 1, NOW)), [spoiled]);
+    // D cannot help with that, but with what C has not sent yet.
+    join(&mut picker, D, Bitfield::all(6));
+    assert!(picker.is_endgame());
+    assert_eq!(picker.next(D, 9, NOW), held);
+}
+
+#[test]
 fn those_who_spoiled_a_piece_get_whole_pieces_until_they_send_a_good_one() {
     let (mut picker, _) = failed_by_two(5);
     let a = picker.next(A, 1, NOW);
@@ -1090,7 +1106,9 @@ impl Model {
         if asked > 0 {
             self.seen.endgame += 1;
             assert!(asked < 3, "asked from more than three");
-            let missing = self.missing();
+            // What is reserved for one peer is not for anybody else.
+            let mut missing = self.missing();
+            missing.retain(|index| !self.reserved.contains(index));
             let mut open = missing.iter().flat_map(|index| self.blocks_of(*index));
             assert!(
                 !open.any(|block| self.is_free(&block)),
