@@ -24,6 +24,10 @@ const LONGEST: usize = 8 * 1024;
 /// ffmpeg looks no further for the first one of MP3.
 const FARTHEST: usize = 64 * 1024;
 
+/// The most that may be lost in the middle of a piece, up to the next frame
+/// that is whole: as much as the longest frame of stereo. More is a hole.
+const SCRAP: usize = 1536;
+
 /// How many frames in a row prove that they are frames.
 const PROOF: usize = 3;
 
@@ -72,14 +76,15 @@ pub(super) fn piece(bytes: &mut Bytes<'_, impl Read + Seek>, kind: Frames) -> Re
         }
         let near = bytes.at(at, LONGEST + PROOF * LONGEST)?;
         let rest = usize::try_from(len - at).unwrap_or(usize::MAX);
-        let next = (0..near.len().min(LONGEST)).find(|from| kind.is_proven(near, *from, rest));
+        let farthest = if found { SCRAP } else { LONGEST };
+        let next = (0..near.len().min(farthest)).find(|from| kind.is_proven(near, *from, rest));
         match next {
             Some(skip) => {
                 begins &= found || skip == 0;
                 (at, found) = (at + skip as u64, true);
             }
             // A tag at the end.
-            None if found && rest <= LONGEST => {
+            None if found && rest <= SCRAP => {
                 at = len;
                 break;
             }
@@ -249,6 +254,12 @@ pub(super) mod tests {
             assert!(check(&frames[..one]).is_ok());
             assert!(check(&[tag, &frames[..one]].concat()).is_ok());
             assert!(check(tag).is_err());
+            // A frame or two lost are a trifle, and more is a hole.
+            for (lost, is_sound) in [(200, true), (1000, true), (2500, false), (5000, false)] {
+                let mut hole = frames.clone();
+                hole[7 * one..7 * one + lost].fill(0);
+                assert_eq!(check(&hole).is_ok(), is_sound, "{kind:?}, {lost}");
+            }
         }
     }
 
