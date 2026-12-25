@@ -1,0 +1,323 @@
+//! When each track starts in one file of an input.
+//!
+//! What happened to a stream's clock between two of its pieces shows in the
+//! first samples of all tracks in the new piece, and it has to be known
+//! before the first of them is copied. The demuxer gives samples one after
+//! the other, with their bytes, so the times are read here, ahead of it. Only
+//! the headers of boxes and the descriptions of fragments (`moof`) are read,
+//! never the media.
+//!
+//! The demuxer reads the files of an input as if they were one. This looks
+//! at them one by one, so it is also where a file is noticed that does not
+//! end where its last box does, or that would end the reading early.
+
+use std::ops::Range;
+
+use allmedia_media::MediaError;
+use cutlass_isobmff::{Error, MAX_METADATA_BYTES};
+
+use crate::{fault, files::Pieces, job::Control};
+
+/// The decode time of a track's first sample in a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Head {
+    /// The time the file states, in the track's ticks.
+    At(i64),
+    /// None is stated: it follows on from the track's last sample.
+    FollowsOn,
+}
+
+/// Why a file cannot be used.
+enum Trouble {
+    Read(Error),
+    Bad(&'static str),
+}
+
+const DAMAGED: Trouble = Trouble::Bad("it is damaged: the description of its media does not fit");
+
+/// Reads when the tracks with these ids start in file number `file`. `None`
+/// for a track that has no sample in it.
+pub(crate) fn read(
+    pieces: &mut Pieces<'_>,
+    control: &Control,
+    file: usize,
+    tracks: &[u32],
+) -> Result<Vec<Option<Head>>, MediaError> {
+    walk(pieces, file, tracks).map_err(|trouble| match trouble {
+        Trouble::Read(error) => fault::read_failed(pieces, control, &error),
+        Trouble::Bad(reason) => {
+            MediaError::unreadable(pieces.path(file).unwrap_or("".as_ref()), reason)
+        }
+    })
+}
+
+fn walk(
+    pieces: &mut Pieces<'_>,
+    file: usize,
+    tracks: &[u32],
+) -> Result<Vec<Option<Head>>, Trouble> {
+    let mut heads = vec![None; tracks.len()];
+    let whole = pieces.range(file);
+    let last = file + 1 >= pieces.files();
+    let mut at = whole.start;
+    while at < whole.end {
+        let (kind, body) = header(pieces, at, whole.end)?;
+        match &kind {
+            // Nothing after the first sample of every track matters.
+            b"moof" if heads.contains(&None) => {
+                let mut moof = vec![0; loadable(&body)?];
+                pieces.peek(body.start, &mut moof).map_err(Trouble::Read)?;
+                fragment(&moof, tracks, &mut heads).ok_or(DAMAGED)?;
+            }
+            // The demuxer takes it for the end of the input.
+            b"mfra" if !last => {
+                return Err(Trouble::Bad(
+                    "it ends with an index of its own (\"mfra\"), and a piece that follows one can't be read yet",
+                ));
+            }
+            _ => {}
+        }
+        at = body.end;
+    }
+    Ok(heads)
+}
+
+/// The kind of the box at `at` and where its contents lie. A box that does
+/// not end inside the file would take up the start of the next one.
+fn header(
+    pieces: &mut Pieces<'_>,
+    at: u64,
+    file_end: u64,
+) -> Result<([u8; 4], Range<u64>), Trouble> {
+    const TOO_LONG: Trouble =
+        Trouble::Bad("it is cut short or damaged: its last part does not end where the file does");
+    let mut word = [0; 8];
+    if file_end - at < 8 {
+        return Err(TOO_LONG);
+    }
+    pieces.peek(at, &mut word).map_err(Trouble::Read)?;
+    let [a, b, c, d, kind @ ..] = word;
+    let mut start = at + 8;
+    let size = match u32::from_be_bytes([a, b, c, d]) {
+        // Up to the end, which is that of the whole input to the demuxer.
+        0 => pieces.len() - at,
+        1 => {
+            if file_end - start < 8 {
+                return Err(TOO_LONG);
+            }
+            pieces.peek(start, &mut word).map_err(Trouble::Read)?;
+            start += 8;
+            u64::from_be_bytes(word)
+        }
+        size => u64::from(size),
+    };
+    match at.checked_add(size) {
+        Some(end) if end < start => Err(DAMAGED),
+        Some(end) if end <= file_end => Ok((kind, start..end)),
+        _ => Err(TOO_LONG),
+    }
+}
+
+fn loadable(body: &Range<u64>) -> Result<usize, Trouble> {
+    let len = body.end - body.start;
+    if len > MAX_METADATA_BYTES {
+        return Err(DAMAGED);
+    }
+    usize::try_from(len).map_err(|_| DAMAGED)
+}
+
+/// Fills in the tracks that have their first sample in this fragment. `None`
+/// when it is not well formed.
+fn fragment(moof: &[u8], tracks: &[u32], heads: &mut [Option<Head>]) -> Option<()> {
+    for (_, traf) in children(moof)?.iter().filter(|(kind, _)| kind == b"traf") {
+        let parts = children(traf)?;
+        let find = |wanted: &[u8; 4]| parts.iter().find(|(kind, _)| kind == wanted);
+        // Both boxes start with a version and three bytes of flags.
+        let (_, header) = find(b"tfhd")?;
+        let id = u32::from_be_bytes(number(header, 4)?);
+        let Some(track) = tracks.iter().position(|track| *track == id) else {
+            continue;
+        };
+        let mut samples = false;
+        for (_, run) in parts.iter().filter(|(kind, _)| kind == b"trun") {
+            samples |= u32::from_be_bytes(number(run, 4)?) > 0;
+        }
+        if !samples || heads[track].is_some() {
+            continue;
+        }
+        heads[track] = Some(match find(b"tfdt") {
+            None => Head::FollowsOn,
+            Some((_, time)) => {
+                let time = match time.first()? {
+                    0 => u64::from(u32::from_be_bytes(number(time, 4)?)),
+                    _ => u64::from_be_bytes(number(time, 4)?),
+                };
+                Head::At(i64::try_from(time).ok()?)
+            }
+        });
+    }
+    Some(())
+}
+
+/// The `N` bytes at `at`.
+fn number<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
+    bytes.get(at..at + N)?.try_into().ok()
+}
+
+/// The boxes in the contents of another, each with its kind and contents.
+fn children(mut bytes: &[u8]) -> Option<Vec<([u8; 4], &[u8])>> {
+    let mut found = Vec::new();
+    // A rest that is too short for a header is padding.
+    while bytes.len() >= 8 {
+        let kind = number(bytes, 4)?;
+        let (start, size) = match u32::from_be_bytes(number(bytes, 0)?) {
+            0 => (8, bytes.len()),
+            1 => (
+                16,
+                usize::try_from(u64::from_be_bytes(number(bytes, 8)?)).ok()?,
+            ),
+            size => (8, usize::try_from(size).ok()?),
+        };
+        found.push((kind, bytes.get(start..size)?));
+        bytes = &bytes[size..];
+    }
+    Some(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, path::Path};
+
+    use super::*;
+    use crate::files::Watch;
+
+    fn boxed(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let size = u32::try_from(body.len() + 8).expect("small");
+        [&size.to_be_bytes(), &kind[..], body].concat()
+    }
+
+    /// A track's part of a fragment: its id, the box that states its time,
+    /// and how many samples it has.
+    fn traf(id: u32, time: &[u8], samples: u32) -> Vec<u8> {
+        let numbered = |number: u32| [[0; 4], number.to_be_bytes()].concat();
+        let parts = [
+            boxed(b"tfhd", &numbered(id)),
+            time.to_vec(),
+            boxed(b"trun", &numbered(samples)),
+        ];
+        boxed(b"traf", &parts.concat())
+    }
+
+    fn short(time: u32) -> Vec<u8> {
+        boxed(b"tfdt", &[[0; 4], time.to_be_bytes()].concat())
+    }
+
+    fn long(time: u64) -> Vec<u8> {
+        boxed(b"tfdt", &[&[1, 0, 0, 0][..], &time.to_be_bytes()].concat())
+    }
+
+    /// Writes these files, and reads the heads of tracks 1 and 2 in the
+    /// second.
+    fn second(name: &str, files: [&[u8]; 3]) -> Result<Vec<Option<Head>>, String> {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp/allmedia-media-cutlass-unit")
+            .join(name);
+        fs::create_dir_all(&dir).expect("make the folder");
+        let paths = ["a", "b", "c"].map(|name| dir.join(name));
+        for (path, bytes) in paths.iter().zip(files) {
+            fs::write(path, bytes).expect("write");
+        }
+        let control = Control::idle();
+        let watch = Watch::new(&control);
+        let mut pieces = Pieces::open(&paths, &watch).expect("open");
+        let heads = read(&mut pieces, &control, 1, &[1, 2]);
+        assert_eq!(pieces.passed_fragment(), None, "it is not noticed");
+        heads.map_err(|error| match error {
+            MediaError::InputUnreadable { path, reason } => {
+                assert_eq!(path, paths[1]);
+                reason
+            }
+            other => panic!("{other:?}"),
+        })
+    }
+
+    #[test]
+    fn the_first_sample_of_each_track_counts() {
+        let mdat = boxed(b"mdat", b"moof and other bytes");
+        let first = [traf(2, &long(1 << 40), 3), traf(7, &short(1), 1)].concat();
+        let next = [traf(2, &short(5), 3), traf(1, &short(90), 0)].concat();
+        let last = traf(1, &short(100), 1);
+        let file = [
+            boxed(b"styp", b"msdh"),
+            boxed(b"moof", &first),
+            mdat.clone(),
+            boxed(b"moof", &next),
+            // The same box with its size in eight bytes.
+            [&[0, 0, 0, 1][..], b"mdat", &20u64.to_be_bytes(), &[0; 4]].concat(),
+            boxed(b"moof", &last),
+            mdat,
+        ]
+        .concat();
+        let other = boxed(b"moof", &traf(1, &short(1), 1));
+        assert_eq!(
+            second("heads", [&other, &file, &other]),
+            Ok(vec![Some(Head::At(100)), Some(Head::At(1 << 40))])
+        );
+    }
+
+    #[test]
+    fn a_track_may_be_away_or_state_no_time() {
+        let file = boxed(b"moof", &traf(2, &[], 4));
+        assert_eq!(
+            second("heads-none", [&[], &file, &[]]),
+            Ok(vec![None, Some(Head::FollowsOn)])
+        );
+        assert_eq!(
+            second("heads-empty", [&file, &[], &file]),
+            Ok(vec![None; 2])
+        );
+    }
+
+    #[test]
+    fn a_file_that_does_not_end_with_a_box_is_refused() {
+        let whole = boxed(b"mdat", &[0; 20]);
+        let open_ended = [&[0; 4][..], b"mdat", &[0; 20]].concat();
+        for file in [&whole[..20], &whole[..5], &open_ended] {
+            let reason = second("heads-border", [&whole, file, &whole]).expect_err("refused");
+            assert!(
+                reason.contains("does not end where the file does"),
+                "{reason}"
+            );
+        }
+        // In the last file "up to the end" is the end of the file.
+        assert_eq!(
+            second("heads-open", [&whole, &open_ended, &[]]),
+            Ok(vec![None; 2])
+        );
+    }
+
+    #[test]
+    fn an_index_in_the_middle_of_the_input_is_refused() {
+        let file = boxed(b"mfra", &[]);
+        let reason = second("heads-mfra", [&[], &file, &file]).expect_err("refused");
+        assert!(reason.contains("mfra"), "{reason}");
+    }
+
+    #[test]
+    fn a_fragment_that_is_not_well_formed_is_refused() {
+        let whole = traf(1, &short(1), 1);
+        let bodies = [
+            // A box that is longer than the one it is in.
+            whole[..whole.len() - 1].to_vec(),
+            // No track, no time after the flags, and a time past the most.
+            boxed(b"traf", &short(1)),
+            traf(1, &boxed(b"tfdt", &[0; 4]), 1),
+            traf(1, &long(u64::MAX), 1),
+        ];
+        for body in bodies {
+            let file = boxed(b"moof", &body);
+            let reason = second("heads-damaged", [&[], &file, &[]]).expect_err("refused");
+            assert!(reason.starts_with("it is damaged"), "{reason}");
+        }
+    }
+}

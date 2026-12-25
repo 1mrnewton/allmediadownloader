@@ -5,6 +5,7 @@ use std::{
     cell::{Cell, RefCell},
     fs::{self, File},
     io::{self, BufWriter, Read, Seek, SeekFrom, Write},
+    ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
     sync::atomic::{AtomicU64, Ordering},
@@ -139,6 +140,23 @@ impl<'a> Pieces<'a> {
         Some(&self.parts[index].path)
     }
 
+    /// How many files the input has.
+    pub(crate) fn files(&self) -> usize {
+        self.parts.len()
+    }
+
+    /// Where file number `file` lies in the whole: its first byte, and the
+    /// one after its last.
+    pub(crate) fn range(&self, file: usize) -> Range<u64> {
+        self.parts.get(file).map_or(self.len..self.len, |part| {
+            part.start..part.start.saturating_add(part.len)
+        })
+    }
+
+    pub(crate) fn path(&self, file: usize) -> Option<&Path> {
+        self.parts.get(file).map(|part| part.path.as_path())
+    }
+
     pub(crate) fn first_path(&self) -> Option<&Path> {
         self.parts.first().map(|part| part.path.as_path())
     }
@@ -163,19 +181,10 @@ impl<'a> Pieces<'a> {
         self.parts
             .partition_point(|part| part.start.saturating_add(part.len) <= at)
     }
-}
 
-/// The message of the error a read returns once the run is told to stop.
-/// The copy checks [`Control::stopped`] itself before it looks at an error,
-/// so nobody reads this.
-const STOPPED: &str = "stopped";
-
-impl Source for Pieces<'_> {
-    fn len(&self) -> u64 {
-        self.len
-    }
-
-    fn read_exact_at(&mut self, at: u64, buf: &mut [u8]) -> Result<(), Error> {
+    /// Reads bytes the demuxer will read, or has read, as well. They do not
+    /// count towards the progress, and a fragment among them is not noticed.
+    pub(crate) fn peek(&mut self, at: u64, buf: &mut [u8]) -> Result<(), Error> {
         if self.watch.control.stopped() {
             return Err(Error::Source {
                 message: STOPPED.into(),
@@ -231,11 +240,28 @@ impl Source for Pieces<'_> {
             position += u64::try_from(here).unwrap_or(0);
             index += 1;
         }
+        Ok(())
+    }
+}
+
+/// The message of the error a read returns once the run is told to stop.
+/// The copy checks [`Control::stopped`] itself before it looks at an error,
+/// so nobody reads this.
+const STOPPED: &str = "stopped";
+
+impl Source for Pieces<'_> {
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn read_exact_at(&mut self, at: u64, buf: &mut [u8]) -> Result<(), Error> {
+        self.peek(at, buf)?;
         // The header of a box is read on its own: its size, then its kind.
         if matches!(buf, [_, _, _, _, b'm', b'o', b'o', b'f']) {
             self.fragment = Some(self.part_at(at));
         }
-        self.watch.count(wanted);
+        self.watch
+            .count(u64::try_from(buf.len()).unwrap_or(u64::MAX));
         Ok(())
     }
 }
