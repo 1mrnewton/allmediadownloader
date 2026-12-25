@@ -695,6 +695,7 @@ mod tests {
     use allmedia_types::{FormatKind, MediaInfo, Protocol};
 
     use super::*;
+    use crate::{DEFAULT_SELECTOR, Selection, Selector};
 
     fn page_url() -> Url {
         Url::parse("https://site.example/watch/42").expect("url")
@@ -1652,6 +1653,288 @@ mod tests {
         assert_eq!(
             m.http_headers.get("Referer").map(String::as_str),
             Some("https://site.example/watch?v=42")
+        );
+    }
+
+    /// What the app takes of a page's only video without being asked.
+    fn default_of(info: &MediaInfo) -> &Format {
+        let selector = Selector::parse(DEFAULT_SELECTOR).expect("selector");
+        match selector.select(&info.formats, info.duration_ms) {
+            Some(Selection::Single(format)) => format,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_best_of_several_sources_is_the_default() {
+        use FormatKind::{Muxed, VideoOnly};
+        let mp4 = r#"video/mp4; codecs="avc1.42E01E, mp4a.40.2""#;
+        let silent = r#"video/mp4; codecs="avc1.42E01E""#;
+        for (sources, best, kind, size) in [
+            // Nothing is said: a browser plays the first.
+            (
+                [r#"src="/a.mp4""#, r#"src="/b.mp4""#],
+                "/a.mp4",
+                Muxed,
+                (None, None),
+            ),
+            (
+                [
+                    &format!(r#"src="/a.mp4" type='{mp4}' data-width="640" data-height="360""#),
+                    &format!(r#"src="/b.mp4" type='{silent}' data-width="320" data-height="180""#),
+                ],
+                "/a.mp4",
+                Muxed,
+                (Some(640), Some(360)),
+            ),
+            // Sound counts before size, in either order.
+            (
+                [
+                    &format!(r#"src="/a.mp4" type='{mp4}' label="360p""#),
+                    &format!(r#"src="/b.mp4" type='{silent}' label="1080p""#),
+                ],
+                "/a.mp4",
+                Muxed,
+                (None, Some(360)),
+            ),
+            (
+                [
+                    &format!(r#"src="/b.mp4" type='{silent}' label="1080p""#),
+                    &format!(r#"src="/a.mp4" type='{mp4}' label="360p""#),
+                ],
+                "/a.mp4",
+                Muxed,
+                (None, Some(360)),
+            ),
+            (
+                [
+                    r#"src="/a.webm" type='video/webm; codecs="vp8, opus"'"#,
+                    r#"src="/b.mov" type='video/quicktime; codecs="avc1.42E01E"'"#,
+                ],
+                "/a.webm",
+                Muxed,
+                (None, None),
+            ),
+            (
+                [
+                    r#"src="/a.mp4" label="720p""#,
+                    r#"src="/b.mp4" label="360p""#,
+                ],
+                "/a.mp4",
+                Muxed,
+                (None, Some(720)),
+            ),
+            (
+                [
+                    r#"src="/a.mp4" label="480p""#,
+                    r#"src="/b.mp4" label="1080p""#,
+                ],
+                "/b.mp4",
+                Muxed,
+                (None, Some(1080)),
+            ),
+            (
+                [
+                    r#"src="/a.webm" data-width="640" data-height="360""#,
+                    r#"src="/b.webm" data-width="1920" data-height="1080""#,
+                ],
+                "/b.webm",
+                Muxed,
+                (Some(1920), Some(1080)),
+            ),
+            // One with a size before one without.
+            (
+                [r#"src="/a.mp4" res="720""#, r#"src="/b.mp4""#],
+                "/a.mp4",
+                Muxed,
+                (None, Some(720)),
+            ),
+            // Words tell the better one, but not its size.
+            (
+                [r#"src="/a.mp4" label="SD""#, r#"src="/b.mp4" label="HD""#],
+                "/b.mp4",
+                Muxed,
+                (None, None),
+            ),
+            // All without sound.
+            (
+                [
+                    r#"src="/a.webm" type="video/webm; codecs=vp9" size="720""#,
+                    r#"src="/b.webm" type="video/webm; codecs=vp9" size="480""#,
+                ],
+                "/a.webm",
+                VideoOnly,
+                (None, Some(720)),
+            ),
+        ] {
+            let [one, two] = sources;
+            let page = format!("<video><source {one}><source {two}></video>");
+            let m = media_of(&page);
+            let format = default_of(&m);
+            assert_eq!(format.url.path(), best, "{page}");
+            assert_eq!(format.kind, kind, "{page}");
+            assert_eq!((format.width, format.height), size, "{page}");
+            assert_eq!(m.formats.last(), Some(format), "listed worst to best");
+        }
+    }
+
+    #[test]
+    fn codecs_of_a_source_are_those_of_its_format() {
+        let m = media_of(
+            r#"<video width="320" height="180" title="Best of 1080p">
+               <source src="/a.webm" type='video/webm; codecs="vp9, opus"'>
+               <source src="/b.mov" type='video/quicktime; codecs="mp4v"'></video>"#,
+        );
+        let codecs = |f: &Format| (f.vcodec.clone(), f.acodec.clone());
+        let some = |codec: &str| Some(codec.to_owned());
+        assert_eq!(paths(&m), "/b.mov /a.webm");
+        assert_eq!(codecs(&m.formats[0]), (some("mp4v"), None));
+        assert_eq!(codecs(&m.formats[1]), (some("vp9"), some("opus")));
+        // What the player says is no size of a file.
+        assert!(
+            m.formats
+                .iter()
+                .all(|f| (f.width, f.height) == (None, None))
+        );
+    }
+
+    #[test]
+    fn a_size_belongs_to_the_link_it_is_said_of() {
+        let ld = |links: &str| {
+            json_ld(&format!(
+                r#"{{"@type":"VideoObject","name":"A","width":"4000 px","height":2250,{links}}}"#
+            ))
+        };
+        let sizes = |page: &str| -> Vec<(String, Option<u32>, Option<u32>)> {
+            let formats = media_of(page).formats.into_iter();
+            formats
+                .map(|f| (f.url.path().to_owned(), f.width, f.height))
+                .collect()
+        };
+        let file = |path: &str, width, height| (path.to_owned(), width, height);
+        let page = ld(r#""contentUrl":"/big.webm","encoding":[
+            {"@type":"MediaObject","contentUrl":"/small.webm","height":360},
+            {"@type":"MediaObject","contentUrl":"/other.webm"}]"#);
+        let source = r#"<video><source src="/sd.webm" label="480p"><source src="/x.webm"></video>"#;
+        assert_eq!(
+            sizes(&(page + source)),
+            [
+                file("/other.webm", None, None),
+                file("/x.webm", None, None),
+                file("/small.webm", None, Some(360)),
+                file("/sd.webm", None, Some(480)),
+                file("/big.webm", Some(4000), Some(2250)),
+            ]
+        );
+        // Of two files nobody says which has it.
+        let page = ld(r#""contentUrl":["/a.mp4","/b.mp4"]"#);
+        assert_eq!(
+            sizes(&page),
+            [file("/b.mp4", None, None), file("/a.mp4", None, None)]
+        );
+
+        // One file in two places: the player knows it better than the tags
+        // for other sites, which often give the size of the player.
+        let og = r#"<meta property="og:video" content="/a.mp4">
+            <meta property="og:video:width" content="640">
+            <meta property="og:video:height" content="360">"#;
+        let labelled = r#"<video><source src="/a.mp4" label="1080p"></video>"#;
+        let plain = r#"<video src="/a.mp4"></video>"#;
+        assert_eq!(
+            sizes(&(og.to_owned() + labelled)),
+            [file("/a.mp4", None, Some(1080))]
+        );
+        assert_eq!(
+            sizes(&(og.to_owned() + plain)),
+            [file("/a.mp4", Some(640), Some(360))]
+        );
+    }
+
+    #[test]
+    fn ogg_by_its_type() {
+        for (source, kind, ext) in [
+            (r#"src="/a.ogg" type="video/ogg""#, FormatKind::Muxed, "ogg"),
+            (
+                r#"src="/a.ogg" type='Video/Ogg; codecs="theora, vorbis"'"#,
+                FormatKind::Muxed,
+                "ogg",
+            ),
+            (
+                r#"src="/a.ogg" type="audio/ogg""#,
+                FormatKind::AudioOnly,
+                "ogg",
+            ),
+            (r#"src="/a.ogg""#, FormatKind::AudioOnly, "ogg"),
+            (r#"src="/a.ogv""#, FormatKind::Muxed, "ogv"),
+            (
+                r#"src="/play?id=1" type="video/ogg""#,
+                FormatKind::Muxed,
+                "ogv",
+            ),
+        ] {
+            let m = media_of(&format!("<video><source {source}></video>"));
+            let f = &m.formats[0];
+            assert_eq!((f.kind, f.ext.as_str()), (kind, ext), "{source}");
+        }
+    }
+
+    #[test]
+    fn relative_links_start_from_the_base() {
+        let markup = r#"<meta property="og:title" content="T">
+            <meta property="og:video" content="og.mp4">
+            <meta property="og:image" content="og.jpg">
+            <video src="rel.mp4?x=1" poster="p.jpg"><source src="hls/master.m3u8">
+            <source src="/root.mp4"><source src="https://cdn.example/abs.mp4"><source src=""></video>"#;
+        for (base, start) in [
+            ("https://media.example/f/", "https://media.example/f/"),
+            (
+                "https://media.example/f/index.html",
+                "https://media.example/f/",
+            ),
+            ("//media.example/f/", "https://media.example/f/"),
+            ("/f/", "https://site.example/f/"),
+            ("../f/", "https://site.example/f/"),
+            ("f/", "https://site.example/watch/f/"),
+            // No base for links, and the same as none.
+            ("", "https://site.example/watch/"),
+            ("data:text/html,x", "https://site.example/watch/"),
+        ] {
+            let page = format!(r#"<base target="_top"><base href="{base}">{markup}"#);
+            let m = media_of(&page);
+            let root = Url::parse(start).expect("url").join("/").expect("root");
+            let mut links: Vec<_> = m.formats.iter().map(|f| f.url.to_string()).collect();
+            links.sort();
+            let mut want = vec![
+                format!("{start}og.mp4"),
+                format!("{start}rel.mp4?x=1"),
+                format!("{start}hls/master.m3u8"),
+                format!("{root}root.mp4"),
+                "https://cdn.example/abs.mp4".to_owned(),
+            ];
+            want.sort();
+            assert_eq!(links, want, "{base}");
+            let pictures: Vec<_> = m.thumbnails.iter().map(|t| t.url.to_string()).collect();
+            assert_eq!(
+                pictures,
+                [format!("{start}og.jpg"), format!("{start}p.jpg")],
+                "{base}"
+            );
+            // The page itself stays where it is.
+            assert_eq!(m.webpage_url, page_url());
+            let referer = m.http_headers.get("Referer").map(String::as_str);
+            assert_eq!(referer, Some("https://site.example/watch/42"));
+        }
+        // A link to the page is no video, whatever the base.
+        let page = r#"<base href="/f/">
+            <meta property="twitter:player" content="https://site.example/watch/42#play">"#;
+        let got = from_page(&page_url(), page);
+        assert!(matches!(got, Err(ExtractError::NoMedia(_))), "{got:?}");
+        let page = r#"<base href="/f/">"#.to_owned()
+            + &json_ld(r#"{"@type":"VideoObject","embedUrl":"embed/1"}"#);
+        let got = from_page(&page_url(), &page);
+        assert!(
+            matches!(&got, Ok(Extraction::Redirect(to)) if to.path() == "/f/embed/1"),
+            "{got:?}"
         );
     }
 
