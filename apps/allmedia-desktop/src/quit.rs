@@ -24,8 +24,8 @@ pub(crate) const QUIT_WAIT: Duration = Duration::from_secs(7);
 pub(crate) struct LastSave {
     core: CoreHandle,
     wait: Duration,
-    /// Whether the core managed. Set once it has, or was given up on.
-    saved: OnceLock<bool>,
+    /// Whether the core stopped. Set once it has, or was given up on.
+    stopped: OnceLock<bool>,
 }
 
 impl LastSave {
@@ -34,32 +34,36 @@ impl LastSave {
         Self {
             core,
             wait,
-            saved: OnceLock::new(),
+            stopped: OnceLock::new(),
         }
     }
 
     /// Has the core pause every download, save and stop, and waits for that,
-    /// blocking the thread. Says whether the core managed in time.
+    /// blocking the thread. Says whether the core stopped in time.
+    ///
+    /// That is no promise that every download was saved: the core stops just
+    /// the same when its database refuses the last writes, or when a download
+    /// takes too long to end. It logs either before it answers.
     ///
     /// Our own quit is followed by the system's hook, so this is called twice
     /// on most ways out. A call that comes while another one waits gets the
     /// answer with it; a later one gets it at once, also when the core was
     /// given up on: nobody waits twice.
     pub(crate) fn run(&self) -> bool {
-        *self.saved.get_or_init(|| {
+        *self.stopped.get_or_init(|| {
             info!("quitting");
             match wait_for(self.core.shutdown(), self.wait) {
                 Some(Ok(())) => {
-                    info!("every download is saved");
+                    info!("the core has stopped");
                     true
                 }
                 // It stops only when asked, and that was just now.
                 Some(Err(_)) => {
-                    error!("quit without a last save: the core had stopped by itself");
+                    error!("quitting without a last save: the core had stopped before");
                     false
                 }
                 None => {
-                    error!(waited = ?self.wait, "quit before every download was saved");
+                    error!(waited = ?self.wait, "quitting without waiting longer: the core has not stopped");
                     false
                 }
             }
@@ -174,8 +178,8 @@ mod tests {
         // Our own quit, then the system's hook.
         let last_save = LastSave::new(core.clone(), QUIT_WAIT);
         assert!(last_save.run());
-        let (saved, took) = timed(|| last_save.run());
-        assert!(saved);
+        let (stopped, took) = timed(|| last_save.run());
+        assert!(stopped);
         assert!(took < AT_ONCE, "{took:?}");
         drop((core, last_save));
 
@@ -265,12 +269,12 @@ mod tests {
         });
 
         let last_save = LastSave::new(core, WAIT);
-        let (saved, took) = timed(|| last_save.run());
-        assert!(!saved);
+        let (stopped, took) = timed(|| last_save.run());
+        assert!(!stopped);
         assert!((WAIT..5 * WAIT).contains(&took), "{took:?}");
         // The system's hook that follows does not wait all over again.
-        let (saved, took) = timed(|| last_save.run());
-        assert!(!saved);
+        let (stopped, took) = timed(|| last_save.run());
+        assert!(!stopped);
         assert!(took < AT_ONCE, "{took:?}");
         let_go.store(true, Ordering::SeqCst);
     }

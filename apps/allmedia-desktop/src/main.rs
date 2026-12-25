@@ -190,11 +190,11 @@ fn save_on_every_way_out(last_save: &Arc<LastSave>, cx: &mut App) {
 /// Pauses and saves every download, then exits. The wait is on another
 /// thread, so the window stays alive while the core stops.
 fn quit(last_save: Arc<LastSave>, cx: &mut App) {
-    let saved = cx
+    let stopped = cx
         .background_executor()
         .spawn(async move { last_save.run() });
     cx.spawn(async move |cx| {
-        saved.await;
+        stopped.await;
         let _ = cx.update(|cx| cx.quit());
     })
     .detach();
