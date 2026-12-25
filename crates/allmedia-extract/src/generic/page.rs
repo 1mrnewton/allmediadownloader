@@ -1938,10 +1938,54 @@ mod tests {
                 Muxed,
                 (None, Some(720)),
             ),
-            // Words tell the better one, but not its size.
+            // A width alone is a size as well.
+            (
+                [
+                    r#"src="/s.mp4" data-width="640""#,
+                    r#"src="/l.mp4" data-width="1920""#,
+                ],
+                "/l.mp4",
+                Muxed,
+                (Some(1920), Some(1080)),
+            ),
+            (
+                [
+                    r#"src="/l.webm" data-width="1920""#,
+                    r#"src="/s.mp4" label="360p""#,
+                ],
+                "/l.webm",
+                Muxed,
+                (Some(1920), Some(1080)),
+            ),
+            // Words tell the better one, also beside numbers.
             (
                 [r#"src="/a.mp4" label="SD""#, r#"src="/b.mp4" label="HD""#],
                 "/b.mp4",
+                Muxed,
+                (None, Some(720)),
+            ),
+            (
+                [
+                    r#"src="/hd.mp4" label="HD""#,
+                    r#"src="/l.mp4" label="360p""#,
+                ],
+                "/hd.mp4",
+                Muxed,
+                (None, Some(720)),
+            ),
+            (
+                [
+                    r#"src="/hd.mp4" label="HD""#,
+                    r#"src="/l.mp4" label="1080p""#,
+                ],
+                "/l.mp4",
+                Muxed,
+                (None, Some(1080)),
+            ),
+            // Of two that are the same, nobody asks what the word stands for.
+            (
+                [r#"src="/a.mp4" label="HD""#, r#"src="/b.mp4" label="HD""#],
+                "/a.mp4",
                 Muxed,
                 (None, None),
             ),
@@ -1965,6 +2009,13 @@ mod tests {
             assert_eq!((format.width, format.height), size, "{page}");
             assert_eq!(m.formats.last(), Some(format), "listed worst to best");
         }
+
+        // The encodings of a JSON-LD object.
+        let m = media_of(&json_ld(
+            r#"{"@type":"VideoObject","width":320,"contentUrl":"/s.mp4","encoding":[
+                {"@type":"MediaObject","contentUrl":"/l.mp4","width":1920}]}"#,
+        ));
+        assert_eq!(default_of(&m).url.path(), "/l.mp4");
     }
 
     #[test]

@@ -21,8 +21,7 @@ const HEIGHTS: std::ops::RangeInclusive<u32> = 100..=8_640;
 const USUAL_HEIGHTS: [u32; 12] = [
     144, 240, 270, 360, 480, 540, 576, 720, 1080, 1440, 2160, 4320,
 ];
-/// Words for a quality, and about how many lines they stand for. Too vague to
-/// be told as a size, but enough to tell the better of two.
+/// Words for a quality, and about how many lines they stand for.
 const WORDS: [(&str, u32); 4] = [("uhd", 2160), ("fhd", 1080), ("hd", 720), ("sd", 480)];
 /// The most codecs read from one type.
 const MAX_CODECS: usize = 16;
@@ -84,12 +83,20 @@ impl Quality {
         self != Self::default()
     }
 
-    /// For comparing two: the higher the better, as in the selector. A stated
-    /// size counts before a word.
-    pub(super) fn rank(self) -> (u64, u32) {
-        let height = u64::from(self.height.unwrap_or(0));
+    /// The height, or about what it is by the width, as of a wide picture, or
+    /// by a word. Too vague to be told of a file on its own, but enough to tell
+    /// the better of two.
+    pub(super) fn about_height(self) -> Option<u32> {
+        let by_width = || self.width.map(|width| width * 9 / 16);
+        self.height.or_else(by_width).or(self.lines)
+    }
+
+    /// For comparing two: the higher the better, as the selector has it for a
+    /// format of this width and [about this height](Self::about_height).
+    pub(super) fn rank(self) -> u64 {
+        let height = u64::from(self.about_height().unwrap_or(0));
         let area = u64::from(self.width.unwrap_or(0)) * height;
-        (area.max(height * height), self.lines.unwrap_or(0))
+        area.max(height * height)
     }
 }
 
@@ -310,7 +317,7 @@ mod tests {
     }
 
     #[test]
-    fn words_only_rank() {
+    fn words_and_widths_rank() {
         let hd = source(r#"label="HD""#);
         assert_eq!((hd.width, hd.height), (None, None));
         let ranked = ["", "SD", "HD", "Full HD", "UHD"].map(|label| {
@@ -318,8 +325,19 @@ mod tests {
             quality.rank()
         });
         assert!(ranked.is_sorted_by(|a, b| a < b), "{ranked:?}");
-        // The selector can compare only what has a size.
-        assert!(source(r#"label="240p""#).rank() > ranked[4]);
+        let ranked = [
+            r#"label="360p""#,
+            r#"label="SD""#,
+            r#"label="540p""#,
+            r#"label="HD""#,
+            r#"data-width="1920""#,
+            r#"label="UHD""#,
+        ]
+        .map(|attributes| source(attributes).rank());
+        assert!(ranked.is_sorted_by(|a, b| a < b), "{ranked:?}");
+        // A number goes before a word.
+        let both = source(r#"data-width="640" label="HD""#);
+        assert_eq!(both.about_height(), Some(360));
         assert!(!source(r#"label="High Definition""#).is_known());
     }
 

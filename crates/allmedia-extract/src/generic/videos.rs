@@ -243,6 +243,10 @@ impl Found {
     /// states none, the first link of a place is the best: a browser plays
     /// the first source that it can. Ids count the links as the page has
     /// them.
+    ///
+    /// The selector goes by the height, and so do the limits people set. So
+    /// where one file is better than another by a width or a word, each has
+    /// the height that this stands for.
     pub(super) fn into_formats(mut self) -> (Vec<Format>, Option<Url>, About) {
         self.links.sort_by_key(|link| link.source);
         let mut page = None;
@@ -266,25 +270,37 @@ impl Found {
         let mut formats: Vec<_> = files
             .into_iter()
             .map(|(link, ext)| {
+                let quality = link.quality;
                 let n = counts.entry(link.source).or_default();
                 let id = format!("{}-{n}", link.source.id());
-                let order = (link.quality.rank(), link.source, Reverse(*n));
+                let order = (quality.rank(), link.source, Reverse(*n));
                 *n += 1;
                 let mut format = format(&id, link.url, &ext, &link.mime);
                 if format.kind.has_video() {
-                    format.width = link.quality.width;
-                    format.height = link.quality.height;
+                    format.width = quality.width;
+                    format.height = quality.height;
                 }
                 let kind = match format.kind {
                     FormatKind::VideoOnly => 0,
                     FormatKind::Muxed => 1,
                     FormatKind::AudioOnly => 2,
                 };
-                ((kind, order), format)
+                ((kind, order), quality, format)
             })
             .collect();
-        formats.sort_by_key(|(order, _)| *order);
-        let formats = formats.into_iter().map(|(_, format)| format).collect();
+        formats.sort_by_key(|(order, ..)| *order);
+        let mut pictures = formats
+            .iter()
+            .filter(|(.., format)| format.kind.has_video());
+        let first = pictures.next().map(|(_, quality, _)| quality.rank());
+        if pictures.any(|(_, quality, _)| Some(quality.rank()) != first) {
+            for (_, quality, format) in &mut formats {
+                if format.kind.has_video() {
+                    format.height = quality.about_height();
+                }
+            }
+        }
+        let formats = formats.into_iter().map(|(.., format)| format).collect();
         (formats, page, self.about)
     }
 }
