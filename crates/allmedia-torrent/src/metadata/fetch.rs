@@ -201,7 +201,7 @@ struct Peer<K> {
     rest_until: Duration,
     /// How many pieces it has sent lately.
     sent: u32,
-    /// How long it has taken for them, while it owed something.
+    /// How long it has taken for them, while it owed something or rested.
     worked: Duration,
     /// Since when it has owed something that is not in `worked` yet.
     works_since: Option<Duration>,
@@ -446,7 +446,11 @@ impl<K: Copy + Ord> Fetch<K> {
             && sender.answers(piece, self.now)
             && sender.rest_until <= self.now
         {
-            sender.rest_until = self.now + REST * (1 << sender.refusals.min(MAX_REFUSALS));
+            let rest = REST * (1 << sender.refusals.min(MAX_REFUSALS));
+            sender.rest_until = self.now + rest;
+            // It will be ready that much later, so it cannot reject and still
+            // count as fast.
+            sender.worked += rest;
             sender.refusals += 1;
             if sender.refusals >= MAX_REFUSALS {
                 sender.state = State::GivenUp;
