@@ -9,6 +9,7 @@ mod db;
 mod error;
 mod ids;
 mod job;
+mod lock;
 mod migrations;
 
 use std::path::{Path, PathBuf};
@@ -81,6 +82,8 @@ pub struct ProgressUpdate {
 }
 
 /// The database. Cheap to clone; all clones share one connection thread.
+/// Dropping the last clone waits for writes already asked for and closes the
+/// file.
 #[derive(Debug, Clone)]
 pub struct Store {
     db: db::Db,
@@ -89,13 +92,18 @@ pub struct Store {
 impl Store {
     /// Opens (creating if needed) the database file and brings its schema
     /// up to date.
+    ///
+    /// Only one store may have a file open. While another one does, in this
+    /// process or any other, this fails with [`StoreError::InUse`]. The file
+    /// is free again when the last clone of that store is dropped, or when
+    /// its process ends in any way.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         Ok(Self {
             db: db::Db::open(Some(path))?,
         })
     }
 
-    /// A throwaway database, for tests and for the CLI.
+    /// A throwaway database, for tests and for the CLI. Takes no lock.
     pub fn in_memory() -> Result<Self, StoreError> {
         Ok(Self {
             db: db::Db::open(None)?,
