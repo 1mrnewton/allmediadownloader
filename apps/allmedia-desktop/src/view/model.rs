@@ -1,7 +1,7 @@
 //! What the window shows, as plain data: no gpui types, so it can be tested
 //! without a window.
 
-use allmedia_core::{JobState, JobView};
+use allmedia_core::{CoreEvent, JobId, JobProgress, JobState, JobView};
 
 /// One line in the list.
 #[derive(Clone, Debug, PartialEq)]
@@ -84,10 +84,95 @@ impl Filter {
     }
 }
 
+/// Every download the core knows, oldest first, kept current from its events.
+#[derive(Debug, Default)]
+pub(super) struct Downloads {
+    rows: Vec<Row>,
+}
+
+impl Downloads {
+    pub(super) fn rows(&self) -> &[Row] {
+        &self.rows
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    /// Replaces everything with a fresh list from the core.
+    pub(super) fn reset(&mut self, jobs: Vec<JobView>) {
+        self.rows = jobs.into_iter().map(Row::new).collect();
+    }
+
+    /// Applies one event. Returns whether anything on screen may have changed.
+    pub(super) fn apply(&mut self, event: CoreEvent) -> bool {
+        match event {
+            CoreEvent::Added(job) => match self.position(job.id) {
+                Some(i) => self.rows[i].job = job,
+                None => self.rows.push(Row::new(job)),
+            },
+            CoreEvent::Changed(job) => {
+                if let Some(i) = self.position(job.id) {
+                    let row = &mut self.rows[i];
+                    // Saved progress lags the live numbers; don't jump back.
+                    let downloaded = if job.state.is_active() {
+                        row.job.downloaded.max(job.downloaded)
+                    } else {
+                        job.downloaded
+                    };
+                    if !job.state.is_active() {
+                        row.speed = 0;
+                        row.eta = None;
+                        row.connections = 0;
+                    }
+                    row.job = JobView { downloaded, ..job };
+                }
+            }
+            CoreEvent::Removed(id) => self.rows.retain(|r| r.job.id != id),
+            CoreEvent::Progress(batch) => {
+                for p in batch {
+                    self.progress(&p);
+                }
+            }
+            CoreEvent::Settings(_) => return false,
+        }
+        true
+    }
+
+    fn progress(&mut self, p: &JobProgress) {
+        let Some(i) = self.position(p.id) else {
+            return;
+        };
+        let row = &mut self.rows[i];
+        row.job.downloaded = p.downloaded;
+        if p.total.is_some() {
+            row.job.total = p.total;
+        }
+        row.speed = p.speed;
+        row.eta = p.eta_secs;
+        row.connections = p.connections;
+    }
+
+    pub(super) fn position(&self, id: JobId) -> Option<usize> {
+        self.rows.iter().position(|r| r.job.id == id)
+    }
+
+    /// Bytes per second over all downloads.
+    pub(super) fn total_speed(&self) -> u64 {
+        self.rows.iter().map(|r| r.speed).sum()
+    }
+
+    /// Indices of the rows a filter holds, newest first.
+    pub(super) fn visible(&self, filter: Filter) -> Vec<usize> {
+        (0..self.rows.len())
+            .rev()
+            .filter(|&i| filter.matches(&self.rows[i].job.state))
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use allmedia_core::JobId;
-
     use super::*;
 
     fn job(state: JobState) -> JobView {
@@ -169,5 +254,102 @@ mod tests {
         assert!(Filter::Paused.matches(&JobState::Paused));
         assert!(Filter::Completed.matches(&JobState::Completed));
         assert!(Filter::Failed.matches(&failed()));
+    }
+
+    fn progress(id: JobId, downloaded: u64) -> CoreEvent {
+        CoreEvent::Progress(vec![JobProgress {
+            id,
+            downloaded,
+            total: Some(1000),
+            speed: 300,
+            connections: 4,
+            eta_secs: Some(2),
+        }])
+    }
+
+    #[test]
+    fn added_twice_updates_and_does_not_duplicate() {
+        let mut list = Downloads::default();
+        let first = job(JobState::Queued);
+        assert!(list.apply(CoreEvent::Added(first.clone())));
+        assert!(list.apply(CoreEvent::Added(JobView {
+            state: JobState::Probing,
+            ..first.clone()
+        })));
+        assert_eq!(list.rows().len(), 1);
+        assert_eq!(list.rows()[0].job.state, JobState::Probing);
+    }
+
+    #[test]
+    fn progress_sets_the_live_numbers() {
+        let mut list = Downloads::default();
+        let j = job(JobState::Downloading);
+        list.reset(vec![j.clone()]);
+        assert!(list.apply(progress(j.id, 600)));
+        let row = &list.rows()[0];
+        assert_eq!(row.job.downloaded, 600);
+        assert_eq!((row.speed, row.eta, row.connections), (300, Some(2), 4));
+        assert_eq!(list.total_speed(), 300);
+    }
+
+    #[test]
+    fn progress_for_an_unknown_download_is_ignored() {
+        let mut list = Downloads::default();
+        list.reset(vec![job(JobState::Downloading)]);
+        list.apply(progress(JobId::new(), 600));
+        assert_eq!(list.rows()[0].job.downloaded, 250);
+    }
+
+    #[test]
+    fn a_change_while_active_does_not_lower_the_progress() {
+        let mut list = Downloads::default();
+        let j = job(JobState::Downloading);
+        list.reset(vec![j.clone()]);
+        list.apply(progress(j.id, 600));
+        // The saved figure (250) lags the live one (600).
+        list.apply(CoreEvent::Changed(j.clone()));
+        assert_eq!(list.rows()[0].job.downloaded, 600);
+        assert_eq!(list.rows()[0].speed, 300);
+    }
+
+    #[test]
+    fn a_change_to_a_resting_state_clears_the_live_numbers() {
+        let mut list = Downloads::default();
+        let j = job(JobState::Downloading);
+        list.reset(vec![j.clone()]);
+        list.apply(progress(j.id, 600));
+        list.apply(CoreEvent::Changed(JobView {
+            state: JobState::Paused,
+            downloaded: 580,
+            ..j
+        }));
+        let row = &list.rows()[0];
+        // At rest the saved figure is the truth.
+        assert_eq!(row.job.downloaded, 580);
+        assert_eq!((row.speed, row.eta, row.connections), (0, None, 0));
+    }
+
+    #[test]
+    fn removed_takes_the_row_away() {
+        let mut list = Downloads::default();
+        let (a, b) = (job(JobState::Paused), job(JobState::Completed));
+        list.reset(vec![a.clone(), b.clone()]);
+        assert!(list.apply(CoreEvent::Removed(a.id)));
+        assert_eq!(list.position(a.id), None);
+        assert_eq!(list.position(b.id), Some(0));
+    }
+
+    #[test]
+    fn visible_rows_are_newest_first_and_filtered() {
+        let mut list = Downloads::default();
+        list.reset(vec![
+            job(JobState::Completed),
+            job(JobState::Downloading),
+            job(JobState::Completed),
+        ]);
+        assert_eq!(list.visible(Filter::All), [2, 1, 0]);
+        assert_eq!(list.visible(Filter::Completed), [2, 0]);
+        assert_eq!(list.visible(Filter::Active), [1]);
+        assert!(list.visible(Filter::Paused).is_empty());
     }
 }

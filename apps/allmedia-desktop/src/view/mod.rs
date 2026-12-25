@@ -3,7 +3,7 @@
 
 use std::{collections::VecDeque, time::Duration};
 
-use allmedia_core::{AddRequest, CoreEvent, CoreHandle, JobId, JobProgress, JobState, JobView};
+use allmedia_core::{AddRequest, CoreEvent, CoreHandle, JobId, JobState, JobView};
 use gpui::{
     AnyElement, AsyncApp, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight,
     Rgba, SharedString, Subscription, Task, UniformListScrollHandle, WeakEntity, Window, div,
@@ -19,7 +19,7 @@ use crate::{
 
 mod model;
 
-use model::{Filter, Row};
+use model::{Downloads, Filter, Row};
 
 /// Height of one list item, including the gap below it.
 const ROW_HEIGHT: f32 = 72.;
@@ -41,7 +41,7 @@ pub(crate) struct MainView {
     /// could not be registered.
     font: SharedString,
     input: Entity<TextInput>,
-    rows: Vec<Row>,
+    list: Downloads,
     filter: Filter,
     /// Indices into `rows` that pass `filter`; rebuilt every render.
     visible: Vec<usize>,
@@ -84,7 +84,7 @@ impl MainView {
             core,
             font: font.into(),
             input,
-            rows: Vec::new(),
+            list: Downloads::default(),
             filter: Filter::All,
             visible: Vec::new(),
             speeds: VecDeque::from(vec![0; SPEED_SAMPLES]),
@@ -101,68 +101,18 @@ impl MainView {
     // ---- core events --------------------------------------------------------
 
     fn reset(&mut self, jobs: Vec<JobView>, cx: &mut Context<Self>) {
-        self.rows = jobs.into_iter().map(Row::new).collect();
+        self.list.reset(jobs);
         cx.notify();
     }
 
     fn apply(&mut self, event: CoreEvent, cx: &mut Context<Self>) {
-        match event {
-            CoreEvent::Added(job) => match self.position(job.id) {
-                Some(i) => self.rows[i].job = job,
-                None => self.rows.push(Row::new(job)),
-            },
-            CoreEvent::Changed(job) => {
-                if let Some(i) = self.position(job.id) {
-                    let row = &mut self.rows[i];
-                    // Saved progress lags the live numbers; don't jump back.
-                    let downloaded = if job.state.is_active() {
-                        row.job.downloaded.max(job.downloaded)
-                    } else {
-                        job.downloaded
-                    };
-                    if !job.state.is_active() {
-                        row.speed = 0;
-                        row.eta = None;
-                        row.connections = 0;
-                    }
-                    row.job = JobView { downloaded, ..job };
-                }
-            }
-            CoreEvent::Removed(id) => self.rows.retain(|r| r.job.id != id),
-            CoreEvent::Progress(batch) => {
-                for p in batch {
-                    self.progress(&p);
-                }
-            }
-            CoreEvent::Settings(_) => return,
+        if self.list.apply(event) {
+            cx.notify();
         }
-        cx.notify();
-    }
-
-    fn progress(&mut self, p: &JobProgress) {
-        let Some(i) = self.position(p.id) else {
-            return;
-        };
-        let row = &mut self.rows[i];
-        row.job.downloaded = p.downloaded;
-        if p.total.is_some() {
-            row.job.total = p.total;
-        }
-        row.speed = p.speed;
-        row.eta = p.eta_secs;
-        row.connections = p.connections;
-    }
-
-    fn position(&self, id: JobId) -> Option<usize> {
-        self.rows.iter().position(|r| r.job.id == id)
-    }
-
-    fn total_speed(&self) -> u64 {
-        self.rows.iter().map(|r| r.speed).sum()
     }
 
     fn sample_speed(&mut self, cx: &mut Context<Self>) {
-        let speed = self.total_speed();
+        let speed = self.list.total_speed();
         // Skip redraws while everything is idle and the graph is flat.
         if speed == 0 && self.speeds.iter().all(|&s| s == 0) {
             return;
@@ -201,10 +151,10 @@ impl MainView {
     }
 
     fn toggle(&mut self, id: JobId, cx: &mut Context<Self>) {
-        let Some(i) = self.position(id) else {
+        let Some(i) = self.list.position(id) else {
             return;
         };
-        let state = self.rows[i].job.state.clone();
+        let state = self.list.rows()[i].job.state.clone();
         self.run(cx, async move |core| {
             if state.can_pause() {
                 core.pause(id).await
@@ -219,10 +169,10 @@ impl MainView {
     }
 
     fn reveal(&mut self, id: JobId, cx: &mut Context<Self>) {
-        let Some(i) = self.position(id) else {
+        let Some(i) = self.list.position(id) else {
             return;
         };
-        if let Some(dest) = &self.rows[i].job.dest {
+        if let Some(dest) = &self.list.rows()[i].job.dest {
             cx.reveal_path(dest);
         }
     }
@@ -309,7 +259,8 @@ impl MainView {
 
     fn render_nav_item(&self, filter: Filter, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let count = self
-            .rows
+            .list
+            .rows()
             .iter()
             .filter(|r| filter.matches(&r.job.state))
             .count();
@@ -374,8 +325,13 @@ impl MainView {
     }
 
     fn render_speed_card(&self) -> impl IntoElement {
-        let speed = self.total_speed();
-        let active = self.rows.iter().filter(|r| r.job.state.is_active()).count();
+        let speed = self.list.total_speed();
+        let active = self
+            .list
+            .rows()
+            .iter()
+            .filter(|r| r.job.state.is_active())
+            .count();
         let peak = self.speeds.iter().copied().max().unwrap_or(0).max(1);
         let n = self.speeds.len();
         let bars = self.speeds.iter().enumerate().map(move |(i, &s)| {
@@ -442,7 +398,12 @@ impl MainView {
     // ---- main column ----------------------------------------------------------
 
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let active = self.rows.iter().filter(|r| r.job.state.is_active()).count();
+        let active = self
+            .list
+            .rows()
+            .iter()
+            .filter(|r| r.job.state.is_active())
+            .count();
         let shown = self.visible.len();
         let mut subtitle = if shown == 1 {
             "1 item".to_owned()
@@ -573,7 +534,7 @@ impl MainView {
     }
 
     fn render_empty(&self) -> impl IntoElement {
-        let (title, body, icon_name) = if self.rows.is_empty() {
+        let (title, body, icon_name) = if self.list.is_empty() {
             (
                 "No downloads yet",
                 "Paste a link to a file, or to a page with a video or song. Downloads are saved to your Downloads folder.",
@@ -586,7 +547,7 @@ impl MainView {
                 self.filter.icon(),
             )
         };
-        let first = self.rows.is_empty();
+        let first = self.list.is_empty();
         div()
             .flex_1()
             .flex()
@@ -640,7 +601,7 @@ impl MainView {
     }
 
     fn render_row(&self, ix: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let row = &self.rows[ix];
+        let row = &self.list.rows()[ix];
         let job = &row.job;
         let id = job.id;
         let fraction = row.fraction();
@@ -948,12 +909,7 @@ impl Focusable for MainView {
 
 impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let filter = self.filter;
-        self.visible = (0..self.rows.len())
-            .filter(|&i| filter.matches(&self.rows[i].job.state))
-            .collect();
-        // Newest first.
-        self.visible.reverse();
+        self.visible = self.list.visible(self.filter);
 
         let main = div()
             .flex_1()
