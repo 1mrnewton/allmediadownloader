@@ -751,17 +751,52 @@ async fn players_that_turn_out_to_show_one_video() {
         ]
     );
 
-    // With nothing beside them the page has one video, and its name.
-    let markup = r#"<title>Show</title><video src="/720/index.m3u8?s=1"></video>
-        <video src="/master.m3u8"></video>"#;
+    // With nothing beside them the page has one video, and its name, in
+    // whichever order they come.
+    let (hd, sd, all) = (
+        r#"<video src="/720/index.m3u8?s=1"></video>"#,
+        r#"<video src="/360/index.m3u8?s=1"></video>"#,
+        r#"<video src="/master.m3u8"></video>"#,
+    );
+    for players in [
+        vec![hd, all],
+        vec![all, hd, sd],
+        vec![hd, all, sd],
+        vec![hd, sd, all],
+        vec![sd, hd, all, sd],
+    ] {
+        let markup = format!("<title>Show</title>{}", players.concat());
+        let mut pages = signed("1");
+        pages.extend([
+            Page::new("/watch", "text/html", markup),
+            Page::new("/master.m3u8", HLS, master("s=1")),
+        ]);
+        let server = serve_pages_logged(pages).await;
+        let info = page(&server).await.expect("media");
+        assert_eq!((info.id.as_str(), info.title.as_str()), ("watch", "Show"));
+        assert_eq!(ids(&info.formats), ids(&hls(&master(""))), "{players:?}");
+        assert_eq!(info.duration_ms, Some(10_500));
+    }
+
+    // Others keep their places when some are joined over them.
+    let markup = format!(r#"<title>Show</title>{hd}<video src="/a.mp4"></video>{sd}{all}"#);
     let mut pages = signed("1");
     pages.extend([
         Page::new("/watch", "text/html", markup),
         Page::new("/master.m3u8", HLS, master("s=1")),
     ]);
     let server = serve_pages_logged(pages).await;
-    let info = page(&server).await.expect("media");
-    assert_eq!((info.id.as_str(), info.title.as_str()), ("watch", "Show"));
-    assert_eq!(info.formats.len(), 6);
-    assert_eq!(info.duration_ms, Some(10_500));
+    let got = Generic.extract(&cx(), &url(&server, "/watch")).await;
+    let Ok(Extraction::Playlist(list)) = got else {
+        panic!("expected a playlist, got {got:?}");
+    };
+    let titles: Vec<_> = list
+        .entries
+        .iter()
+        .map(|entry| match entry {
+            PlaylistEntry::Media(info) => (info.title.as_str(), info.formats.len()),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(titles, [("Show (1)", 6), ("Show (2)", 1)]);
 }

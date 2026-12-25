@@ -121,8 +121,8 @@ impl Extractor for Generic {
 /// Puts what the manifests of the videos offer in the place of the streams
 /// that stand for them. A video left without formats says why.
 ///
-/// Manifests can show that two videos are one: when the player of one has a
-/// quality that the manifest of the other lists.
+/// Manifests can show that several videos are one: when the players of some
+/// have a quality that the manifest of another lists.
 async fn read_streams(cx: &ExtractCx, page: &Url, videos: Vec<Video>) -> Vec<Video> {
     // The headers the streams themselves would be fetched with.
     let headers = [("Referer".to_owned(), page::referer(page))];
@@ -131,7 +131,7 @@ async fn read_streams(cx: &ExtractCx, page: &Url, videos: Vec<Video>) -> Vec<Vid
     let mut read: Vec<(Video, Listing)> = Vec::new();
     for mut video in videos {
         let mut list = Listing::default();
-        let mut same = None;
+        let mut named = Vec::new();
         for found in std::mem::take(&mut video.formats) {
             if found.protocol == Protocol::Http {
                 list.add_file(found);
@@ -142,7 +142,7 @@ async fn read_streams(cx: &ExtractCx, page: &Url, videos: Vec<Video>) -> Vec<Vid
                 continue;
             }
             if let Some(i) = read.iter().position(|(_, other)| other.has(&found.url)) {
-                same.get_or_insert(i);
+                named.push(i);
                 continue;
             }
             manifests += 1;
@@ -153,17 +153,22 @@ async fn read_streams(cx: &ExtractCx, page: &Url, videos: Vec<Video>) -> Vec<Vid
             let offer = manifest::read_once(cx, &found.url, &headers, &mut seen).await;
             list.add_stream(found, offer);
         }
-        let same = same.or_else(|| {
-            read.iter()
-                .position(|(_, other)| other.shares_a_stream(&list))
-        });
-        match same {
-            Some(i) => {
-                let (first, listed) = &mut read[i];
-                first.join(video);
-                listed.join(list);
-            }
-            None => read.push((video, list)),
+        let mut same = (0..read.len())
+            .filter(|i| named.contains(i) || read[*i].1.shares_a_stream(&list))
+            .collect::<Vec<_>>()
+            .into_iter();
+        let Some(first) = same.next() else {
+            read.push((video, list));
+            continue;
+        };
+        // From the last on, so that the others keep their places.
+        let mut later: Vec<_> = same.rev().map(|i| read.remove(i)).collect();
+        later.reverse();
+        later.push((video, list));
+        let (video, list) = &mut read[first];
+        for (same_video, more) in later {
+            video.join(same_video);
+            list.join(more);
         }
     }
     read.into_iter()
