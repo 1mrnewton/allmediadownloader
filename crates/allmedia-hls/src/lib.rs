@@ -26,18 +26,43 @@
 //! # What is refused, and what is let through
 //!
 //! Real playlists are sloppy, so the parser is strict only where a mistake
-//! would end in wrong bytes on disk:
+//! would end in wrong bytes on disk. This is every refusal:
 //!
-//! - **Refused**: text that does not start with `#EXTM3U`; a playlist with
-//!   master and media tags mixed; a segment or variant whose link is missing
-//!   or cannot be resolved; a link no tag introduces; and a malformed
-//!   `EXTINF`, `EXT-X-BYTERANGE`, `EXT-X-MAP`, `EXT-X-KEY`,
-//!   `EXT-X-MEDIA-SEQUENCE` or `EXT-X-DISCONTINUITY-SEQUENCE`, because those
-//!   decide which bytes are fetched and how they are decrypted.
-//! - **Let through**: a byte-order mark, CRLF or LF line ends, blank lines,
-//!   comments, spaces around lines, tags in any order, tags this crate does
-//!   not know, and descriptive values that are missing or malformed (a
-//!   `BANDWIDTH` that is not a number reads as absent).
+//! - **Not a playlist**: text that does not start with `#EXTM3U`; a header
+//!   with nothing after it that tells the kind; master and media tags in one
+//!   playlist.
+//! - **Links**: a segment or variant whose link is missing; a link no tag
+//!   introduces; a link that cannot be resolved, for a segment, a variant, a
+//!   rendition, an `EXT-X-MAP` or an AES-128 key.
+//! - **`EXTINF`**: a duration that is not a number of seconds.
+//! - **`EXT-X-BYTERANGE`**: anything but `length[@offset]` in whole numbers;
+//!   a range that ends past what 64 bits can count; no offset, when an
+//!   earlier segment is a range of the same file and the segment just before
+//!   is not.
+//! - **`EXT-X-MAP`**: no `URI`; a `BYTERANGE` that is not `length[@offset]`
+//!   or ends past 64 bits; an AES-128 key in force that has no `IV`.
+//! - **`EXT-X-KEY`**: no `METHOD`; an AES-128 key with no `URI`, or with an
+//!   `IV` that is not a 128-bit hexadecimal number; more than
+//!   [`Limits::MAX_KEYS_PER_SEGMENT`] key formats in force at once.
+//! - **`EXT-X-MEDIA-SEQUENCE`, `EXT-X-DISCONTINUITY-SEQUENCE`**: a value
+//!   that is not a whole number of at most 64 bits; segment numbers that run
+//!   past 64 bits.
+//! - **Size**: more than [`Limits::max_segments`] segments; more than
+//!   [`Limits::max_entries`] variants, I-frame variants, renditions and
+//!   session keys together.
+//!
+//! Everything else is let through:
+//!
+//! - **Read as if it were right**: a byte-order mark, CRLF or LF line ends,
+//!   blank lines, comments, spaces around lines, tags in any order, tags and
+//!   attributes this crate does not know.
+//! - **Read as absent**: descriptive values that are missing or malformed (a
+//!   `BANDWIDTH` that is not a number), and what cannot be read in a DRM
+//!   key, which is only reported and never used.
+//! - **Left out, the rest of the playlist is read**: a rendition without
+//!   `TYPE` or `GROUP-ID`, an I-frame variant without a link that resolves,
+//!   and a session key that cannot be read. No download depends on any of
+//!   them.
 //!
 //! The parser never panics, whatever the text. It never sizes an allocation
 //! from a number in the text, and [`Limits`] bounds how much it keeps.

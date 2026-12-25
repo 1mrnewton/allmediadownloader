@@ -89,19 +89,45 @@ for segment in &media.segments {
 ## What is refused, and what is let through
 
 Real playlists are sloppy, so the parser is strict only where a mistake would
-end in wrong bytes on disk.
+end in wrong bytes on disk. This is every refusal. Each is an `HlsError` that
+names the line, except where no single line is at fault: a missing header, a
+header with nothing telling after it, and the two size limits.
 
-- **Refused** (`HlsError`, with the line): text that does not start with
-  `#EXTM3U`; master and media tags in one playlist; a header with nothing
-  after it that tells the kind; a segment or variant whose link is missing or
-  cannot be resolved; a link no tag introduces; a malformed `EXTINF`,
-  `EXT-X-BYTERANGE`, `EXT-X-MAP`, `EXT-X-KEY`, `EXT-X-MEDIA-SEQUENCE` or
-  `EXT-X-DISCONTINUITY-SEQUENCE`; more than `Limits::max_segments` segments
-  (100 000 unless you say otherwise).
-- **Let through**: a byte-order mark, CRLF or LF, blank lines, comments,
-  spaces around lines, tags in any order, unknown tags and attributes, and
-  descriptive values that are missing or malformed (a `BANDWIDTH` that is not
-  a number reads as absent).
+- **Not a playlist**: text that does not start with `#EXTM3U`; a header with
+  nothing after it that tells the kind; master and media tags in one
+  playlist.
+- **Links**: a segment or variant whose link is missing; a link no tag
+  introduces; a link that cannot be resolved, for a segment, a variant, a
+  rendition, an `EXT-X-MAP` or an AES-128 key.
+- **`EXTINF`**: a duration that is not a number of seconds.
+- **`EXT-X-BYTERANGE`**: anything but `length[@offset]` in whole numbers; a
+  range that ends past what 64 bits can count; no offset, when an earlier
+  segment is a range of the same file and the segment just before is not.
+- **`EXT-X-MAP`**: no `URI`; a `BYTERANGE` that is not `length[@offset]` or
+  ends past 64 bits; an AES-128 key in force that has no `IV`.
+- **`EXT-X-KEY`**: no `METHOD`; an AES-128 key with no `URI`, or with an `IV`
+  that is not a 128-bit hexadecimal number; more than 8 key formats in force
+  at once (`Limits::MAX_KEYS_PER_SEGMENT`).
+- **`EXT-X-MEDIA-SEQUENCE`, `EXT-X-DISCONTINUITY-SEQUENCE`**: a value that is
+  not a whole number of at most 64 bits; segment numbers that run past 64
+  bits.
+- **Size**: more than `Limits::max_segments` segments (100 000 unless you say
+  otherwise); more than `Limits::max_entries` variants, I-frame variants,
+  renditions and session keys together (10 000).
+
+Everything else is let through:
+
+- **Read as if it were right**: a byte-order mark, CRLF or LF, blank lines,
+  comments, spaces around lines, tags in any order, unknown tags and
+  attributes.
+- **Read as absent**: descriptive values that are missing or malformed (a
+  `BANDWIDTH` that is not a number), and what cannot be read in a DRM key,
+  which is only reported and never used.
+- **Left out, the rest of the playlist is read**: a rendition without `TYPE`
+  or `GROUP-ID`, an I-frame variant without a link that resolves, and a
+  session key that cannot be read. No download depends on any of them: such a
+  rendition belongs to no group, I-frame variants are for scrubbing, and
+  every media playlist states its own keys.
 
 Two choices are more forgiving than the letter of the RFC. An
 `EXT-X-BYTERANGE` with no offset starts at byte 0 instead of failing the
