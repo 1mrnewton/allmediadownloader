@@ -44,8 +44,8 @@ struct Waiters {
 
 impl Shared {
     /// A panic while the list was held cannot leave it half-changed (every
-    /// change is one push, one assignment or one retain), so a poisoned lock
-    /// is still good.
+    /// change is one push, one assignment or one removal), so a poisoned
+    /// lock is still good.
     fn waiters(&self) -> MutexGuard<'_, Waiters> {
         self.waiters.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -127,12 +127,19 @@ impl Future for Cancelled {
 
 impl Drop for Cancelled {
     fn drop(&mut self) {
-        if let Some(id) = self.id {
-            self.shared
-                .waiters()
+        let Some(id) = self.id else { return };
+        // The waker is taken out of the list here and dropped only once the
+        // list is free again. Dropping a waker runs the executor's code, and
+        // that may drop another wait on this token, which locks the list.
+        let waker = {
+            let mut waiters = self.shared.waiters();
+            let at = waiters
                 .wakers
-                .retain(|(waiting, _)| *waiting != id);
-        }
+                .iter()
+                .position(|(waiting, _)| *waiting == id);
+            at.map(|at| waiters.wakers.remove(at))
+        };
+        drop(waker);
     }
 }
 
