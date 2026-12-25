@@ -273,3 +273,82 @@ fn writes_that_come_sooner_than_before_never_read_as_a_stall() {
         }
     }
 }
+
+/// The engine's default write, and the usual number of connections.
+const WRITE: u64 = 256 * KIB;
+const EIGHT: u64 = 8 * WRITE;
+
+/// Checks a transfer that is steady but for its writes: from the first one on,
+/// the speed is within `speed_off` of `rate`, the time left is there after a
+/// second and within `eta_off` of the truth.
+fn assert_steady(readings: &[Reading], total: u64, rate: f64, speed_off: f64, eta_off: f64) {
+    let first = readings.iter().find(|r| r.downloaded > 0).unwrap().ms;
+    for r in readings.iter().filter(|r| r.ms >= first) {
+        let off = (r.speed as f64 - rate).abs() / rate;
+        assert!(off <= speed_off, "{r:?}, wanted {rate}");
+        if r.ms >= first + 1000 {
+            let truth = (total - r.downloaded) as f64 / rate;
+            let off = (r.eta.unwrap() as f64 - truth).abs() / truth;
+            assert!(off <= eta_off, "{r:?}, wanted {truth}");
+        }
+    }
+}
+
+#[test]
+fn eight_writes_together_every_2_1_s_or_10_5_s_read_within_1_percent_from_the_first() {
+    for period in [2100, 10_500] {
+        let total = 400 * EIGHT;
+        let readings = feed(every(100, 200_000), total, |ms| ms / period * EIGHT);
+        let rate = EIGHT as f64 * 1000.0 / period as f64;
+        assert_steady(&readings, total, rate, 0.01, 0.01);
+    }
+}
+
+#[test]
+fn seven_writes_and_a_late_eighth_every_10_5_s_read_within_5_percent_from_the_first() {
+    let (period, first) = (10_500, 10_800);
+    let rounds = |ms: u64, from: u64| (ms + period).saturating_sub(from) / period;
+    let counter = |ms| (rounds(ms, first) * 7 + rounds(ms, first + 500)) * WRITE;
+    let total = 400 * EIGHT;
+    let readings = feed(every(100, 200_000), total, counter);
+    // The first seven alone are an eighth short.
+    let settled: Vec<_> = readings
+        .iter()
+        .filter(|r| r.ms >= 11_300)
+        .copied()
+        .collect();
+    let rate = EIGHT as f64 * 1000.0 / period as f64;
+    assert_steady(&settled, total, rate, 0.05, 0.05);
+}
+
+#[test]
+fn one_write_every_13_s_reads_within_1_percent_from_the_first() {
+    let total = 100 * WRITE;
+    let readings = feed(every(100, 200_000), total, |ms| ms / 13_000 * WRITE);
+    assert_steady(&readings, total, WRITE as f64 / 13.0, 0.01, 0.01);
+}
+
+#[test]
+fn a_stall_after_writes_13_s_apart_reads_0_within_26_s() {
+    let last = 65_000;
+    let counter = |ms: u64| ms.min(last) / 13_000 * WRITE;
+    for r in feed(every(100, 120_000), 100 * WRITE, counter) {
+        if r.ms >= last + 26_000 {
+            assert_eq!((r.speed, r.eta), (0, None), "{r:?}");
+        }
+    }
+}
+
+#[test]
+fn a_stall_reads_0_within_30_s_however_far_apart_the_writes_were() {
+    let last = 100_000;
+    let counter = |ms: u64| ms.min(last) / 25_000 * WRITE;
+    for r in feed(every(100, 160_000), 100 * WRITE, counter) {
+        if r.ms >= 25_000 && r.ms < last {
+            assert!(r.speed > 0, "{r:?}");
+        }
+        if r.ms >= last + 30_000 {
+            assert_eq!((r.speed, r.eta), (0, None), "{r:?}");
+        }
+    }
+}
