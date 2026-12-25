@@ -147,7 +147,7 @@ impl Drop for Cancelled {
 mod tests {
     use std::{
         pin::pin,
-        sync::atomic::AtomicUsize,
+        sync::{atomic::AtomicUsize, mpsc},
         task::Wake,
         thread,
         time::{Duration, Instant},
@@ -173,6 +173,46 @@ mod tests {
 
     fn waiting(token: &CancelToken) -> usize {
         token.shared.waiters().wakers.len()
+    }
+
+    /// A waker that owns a wait on a token, as the waker of a task does
+    /// when the task is waiting for the cancel: when the last copy of the
+    /// waker goes, the wait is dropped with it.
+    struct OwnsAWait {
+        _wait: Pin<Box<Cancelled>>,
+    }
+
+    // It is here for what happens when it is dropped, which the standard
+    // library's waker that does nothing cannot show.
+    #[allow(clippy::manual_noop_waker)]
+    impl Wake for OwnsAWait {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    impl OwnsAWait {
+        /// The waker, owning a wait on `token` that is already in the list.
+        fn on(token: &CancelToken) -> Waker {
+            let mut wait = Box::pin(token.cancelled());
+            let idle = Waker::from(Arc::new(Count::default()));
+            assert!(
+                wait.as_mut()
+                    .poll(&mut Context::from_waker(&idle))
+                    .is_pending()
+            );
+            Waker::from(Arc::new(Self { _wait: wait }))
+        }
+    }
+
+    /// Runs `work` on a thread of its own and fails if it does not finish:
+    /// a lock taken twice by one thread hangs or aborts, it does not return.
+    fn finishes(work: impl FnOnce() + Send + 'static) {
+        let (done, wait) = mpsc::channel();
+        thread::spawn(move || {
+            work();
+            let _ = done.send(());
+        });
+        wait.recv_timeout(Duration::from_secs(5))
+            .expect("did not finish: a waker was dropped while the list was held");
     }
 
     #[test]
@@ -336,5 +376,28 @@ mod tests {
         }
         assert!(token.is_cancelled());
         canceller.join().expect("canceller");
+    }
+
+    #[test]
+    fn dropping_a_wait_drops_its_waker_outside_the_list() {
+        finishes(|| {
+            let token = CancelToken::new();
+            let mut outer = Box::pin(token.cancelled());
+            {
+                // The list ends up with the only copy of this waker.
+                let waker = OwnsAWait::on(&token);
+                assert!(
+                    outer
+                        .as_mut()
+                        .poll(&mut Context::from_waker(&waker))
+                        .is_pending()
+                );
+            }
+            assert_eq!(waiting(&token), 2);
+            // Removing the outer wait drops that waker, and with it the
+            // wait it owns, which removes itself from the same list.
+            drop(outer);
+            assert_eq!(waiting(&token), 0);
+        });
     }
 }
