@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use tokio::net::{UdpSocket, lookup_host};
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tracing::debug;
 
@@ -303,7 +304,9 @@ impl Task {
                         let _ = done.send(state);
                         return;
                     }
-                    Some(Command::Search(wanted)) if !tried => self.waiting.push(wanted),
+                    Some(Command::Search(wanted)) if !tried && self.knows_nobody() => {
+                        self.waiting.push(wanted);
+                    }
                     Some(command) => self.command(command),
                     None => return,
                 },
@@ -399,24 +402,36 @@ impl Task {
         }
     }
 
+    fn knows_nobody(&self) -> bool {
+        self.node.stats(self.started.elapsed()).nodes == 0
+    }
+
     fn state(&self) -> Vec<u8> {
         self.node.saved(self.started.elapsed()).to_bytes()
     }
 }
 
-/// The IPv4 addresses of these hosts, looked up after a pause.
+/// The IPv4 addresses of these hosts, looked up after a pause, all at the
+/// same time.
 async fn resolve(names: &[String], pause: Duration) -> Vec<SocketAddrV4> {
     sleep(pause).await;
-    let mut addresses = Vec::new();
+    let mut lookups = JoinSet::new();
     for name in names {
-        match timeout(RESOLVE_LIMIT, lookup_host(name)).await {
-            Ok(Ok(found)) => addresses.extend(found.filter_map(|address| match address {
-                SocketAddr::V4(address) => Some(address),
-                SocketAddr::V6(_) => None,
-            })),
-            Ok(Err(error)) => debug!(name, %error, "no address for a DHT bootstrap node"),
-            Err(_) => debug!(name, "no address for a DHT bootstrap node in time"),
-        }
+        let name = name.clone();
+        lookups.spawn(async move {
+            match timeout(RESOLVE_LIMIT, lookup_host(&name)).await {
+                Ok(Ok(found)) => return found.collect(),
+                Ok(Err(error)) => debug!(name, %error, "no address for a DHT bootstrap node"),
+                Err(_) => debug!(name, "no address for a DHT bootstrap node in time"),
+            }
+            Vec::new()
+        });
     }
-    addresses
+    let found = lookups.join_all().await.into_iter().flatten();
+    found
+        .filter_map(|address| match address {
+            SocketAddr::V4(address) => Some(address),
+            SocketAddr::V6(_) => None,
+        })
+        .collect()
 }
