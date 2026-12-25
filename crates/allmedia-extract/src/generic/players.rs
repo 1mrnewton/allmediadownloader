@@ -1,0 +1,184 @@
+//! The `<video>` and `<audio>` elements of a page, each with its sources.
+
+use crate::html::{self, Tag};
+
+/// One media element.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Player {
+    /// The start tag. `None` for `<source>` tags outside of `<video>` and
+    /// `<audio>`, which some player components take: neighbours are the
+    /// choices of one player.
+    pub(super) tag: Option<Tag>,
+    pub(super) sources: Vec<Tag>,
+}
+
+impl Player {
+    /// The tags that may have a `src`, in document order.
+    pub(super) fn tags(&self) -> impl Iterator<Item = &Tag> {
+        self.tag.iter().chain(&self.sources)
+    }
+}
+
+/// The players in the markup of `page`, in document order. What is commented
+/// out isn't on the page, and markup in a script is text that the script may
+/// or may not put there.
+pub(super) fn on_page(page: &str) -> Vec<Player> {
+    scan(page, false)
+}
+
+/// The players in the markup of `page` and in its scripts. A tag in a script
+/// may be a template, whose links are no links yet.
+pub(super) fn with_scripts(page: &str) -> Vec<Player> {
+    scan(page, true)
+}
+
+fn scan(page: &str, scripts: bool) -> Vec<Player> {
+    let lower = page.to_ascii_lowercase();
+    let mut players: Vec<Player> = Vec::new();
+    // Whether the last player is an element that is still open.
+    let mut is_open = false;
+    // Where the last `<source>` outside of an element ended.
+    let mut stray_end: Option<usize> = None;
+    let mut at = 0;
+    while let Some(i) = lower[at..].find('<') {
+        let start = at + i;
+        at = start + 1;
+        let rest = &lower[at..];
+        if rest.starts_with("!--") {
+            // Looked for from the opening dashes on: `<!-->` is a comment.
+            let Some(end) = rest[1..].find("-->") else {
+                break;
+            };
+            at += 1 + end + "-->".len();
+        } else if !scripts && is_named(rest, "script") {
+            let Some(end) = rest.find("</script") else {
+                break;
+            };
+            at += end;
+        } else if is_named(rest, "/video") || is_named(rest, "/audio") {
+            is_open = false;
+        } else if let Some(name) = ["video", "audio"].into_iter().find(|n| is_named(rest, n)) {
+            // One that was never closed ends where the next begins.
+            let (tag, end) = html::start_tag(page, at + name.len());
+            players.push(Player {
+                tag: Some(tag),
+                sources: Vec::new(),
+            });
+            is_open = true;
+            at = end;
+        } else if is_named(rest, "source") {
+            let (source, end) = html::start_tag(page, at + "source".len());
+            if !is_open {
+                let is_neighbour = stray_end.is_some_and(|e| page[e..start].trim().is_empty());
+                if !is_neighbour {
+                    players.push(Player::default());
+                }
+                stray_end = Some(end);
+            }
+            if let Some(player) = players.last_mut() {
+                player.sources.push(source);
+            }
+            at = end;
+        }
+    }
+    players
+}
+
+/// Whether the lowercase text after a `<` is a tag of this name:
+/// `<videos>` is no `<video>`.
+fn is_named(rest: &str, name: &str) -> bool {
+    rest.strip_prefix(name)
+        .and_then(|after| after.bytes().next())
+        .is_some_and(|b| b.is_ascii_whitespace() || b == b'>' || b == b'/')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The `src` values of every player, `-` for a tag without one.
+    fn links(players: &[Player]) -> Vec<String> {
+        let of = |player: &Player| {
+            let links: Vec<_> = player
+                .tags()
+                .map(|tag| tag.attr("src").unwrap_or("-"))
+                .collect();
+            links.join(" ")
+        };
+        players.iter().map(of).collect()
+    }
+
+    #[test]
+    fn sources_belong_to_their_player() {
+        let page = r#"<VIDEO SRC="a" title="One &amp; only"><source src=b><Source src="c"/></VIDEO>
+            <p>text</p><audio><source src="d"></audio> <video src="e"/></video>
+            <video controls></video>"#;
+        let players = on_page(page);
+        assert_eq!(links(&players), ["a b c", "- d", "e", "-"]);
+        let title = |n: usize| players[n].tag.as_ref().and_then(|tag| tag.attr("title"));
+        assert_eq!((title(0), title(1)), (Some("One & only"), None));
+    }
+
+    #[test]
+    fn players_that_are_never_closed() {
+        let page =
+            r#"<video src="a"><source src="b"><video src="c"><audio src="d"><source src="e">"#;
+        assert_eq!(links(&on_page(page)), ["a b", "c", "d e"]);
+    }
+
+    #[test]
+    fn sources_without_a_player() {
+        let page = r#"<source src="a">
+            <source src="b"> <p>or</p> <source src="c">
+            <video src="d"></video><source src="e"><source src="f"><video src="g"></video>"#;
+        assert_eq!(links(&on_page(page)), ["a b", "c", "d", "e f", "g"]);
+        assert_eq!(on_page(page)[0].tag, None);
+    }
+
+    #[test]
+    fn comments_and_scripts_are_no_markup() {
+        let page = r#"<!-- <video src="old"></video> --><!--><video src="a"></video><!---->
+            <script>x = '<video src="' + link + '"></video>'</script >
+            <SCRIPT type="text/template"><video src="b"></video></SCRIPT>
+            <scripted><video src="c"><!-- <source src="off"> --><source src="d"></video>"#;
+        assert_eq!(links(&on_page(page)), ["a", "c d"]);
+        let all = with_scripts(page);
+        assert_eq!(links(&all), ["a", "' + link + '", "b", "c d"]);
+    }
+
+    #[test]
+    fn other_tags_and_broken_ones() {
+        assert!(on_page("<videos src=a><video-js src=b><sources src=c></video>").is_empty());
+        for (page, want) in [
+            ("<video", 0),
+            ("<video ", 1),
+            ("<video src=\"a", 1),
+            ("<source", 0),
+            ("<", 0),
+            ("<!--", 0),
+            ("<!-- <video src=a>", 0),
+            ("<script><video src=a>", 0),
+            ("é<é<video src=é>é", 1),
+        ] {
+            assert_eq!(on_page(page).len(), want, "{page}");
+        }
+    }
+
+    #[test]
+    fn a_hostile_page_takes_no_longer_than_its_length() {
+        // Anything that looks back at the tags before would not end.
+        for unit in [
+            "<",
+            "<!--",
+            "<!-->",
+            "<script>",
+            "<source>",
+            "<video a=\"",
+            "<video><source>",
+        ] {
+            let page = unit.repeat(400_000 / unit.len());
+            let players = on_page(&page).len() + with_scripts(&page).len();
+            assert!(players <= page.len());
+        }
+    }
+}

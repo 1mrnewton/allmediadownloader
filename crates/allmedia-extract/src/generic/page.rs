@@ -4,7 +4,10 @@ use allmedia_types::{Format, Thumbnail};
 use serde_json::{Map, Value};
 use url::Url;
 
-use super::{format, media};
+use super::{
+    format, media,
+    players::{self, Player},
+};
 use crate::{
     ExtractError, Extraction, html, manifest,
     util::{ext_from_mime, ext_from_url, is_media_ext, name_from_url, parse_iso_duration},
@@ -56,16 +59,14 @@ pub fn from_page(page_url: &Url, page: &str) -> Result<Extraction, ExtractError>
         }
     }
     // Plain HTML5 players.
-    for name in ["video", "audio", "source"] {
-        for tag in html::tags(page, name) {
-            if let Some(link) = tag.attr("src") {
-                found.add("html", link, tag.attr("type"));
-            }
-        }
-    }
+    found.add_players(&players::on_page(page));
     // Manifests mentioned anywhere (inline player configs).
     for link in manifest_links(page) {
         found.add("manifest", &link, None);
+    }
+    if found.formats.is_empty() {
+        // Perhaps a script writes the player into the page.
+        found.add_players(&players::with_scripts(page));
     }
 
     if found.formats.is_empty() {
@@ -160,6 +161,14 @@ impl<'a> Found<'a> {
             formats: Vec::new(),
             counts: Vec::new(),
             embed: None,
+        }
+    }
+
+    fn add_players(&mut self, players: &[Player]) {
+        for tag in players.iter().flat_map(Player::tags) {
+            if let Some(link) = tag.attr("src") {
+                self.add("html", link, tag.attr("type"));
+            }
         }
     }
 
@@ -383,6 +392,21 @@ mod tests {
         );
         assert_eq!(m.formats[0].kind, FormatKind::AudioOnly);
         assert_eq!(m.formats[1].kind, FormatKind::Muxed);
+    }
+
+    #[test]
+    fn players_that_are_not_on_the_page() {
+        let script =
+            r#"<script>show('<video><source src="/b.mp4" type="video/mp4"></video>')</script>"#;
+        let paths = |page: &str| -> Vec<String> {
+            let formats = media_of(page).formats;
+            formats.iter().map(|f| f.url.path().to_owned()).collect()
+        };
+        // A template in a script says nothing beside a real player, but it is
+        // better than nothing.
+        let player = r#"<!-- <video src="/old.mp4"> --><video src="/a.mp4"></video>"#;
+        assert_eq!(paths(&format!("{player}{script}")), ["/a.mp4"]);
+        assert_eq!(paths(script), ["/b.mp4"]);
     }
 
     #[test]

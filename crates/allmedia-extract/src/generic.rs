@@ -3,6 +3,7 @@
 //! `<video>`/`<audio>` tags) or link an HLS/DASH manifest.
 
 mod page;
+mod players;
 
 use allmedia_types::{Format, FormatKind, MediaInfo, Protocol};
 use tracing::debug;

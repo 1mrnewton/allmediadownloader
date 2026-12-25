@@ -37,11 +37,18 @@ pub fn tags(html: &str, name: &str) -> Vec<Tag> {
             Some(b) if b.is_ascii_whitespace() || *b == b'>' || *b == b'/' => {}
             _ => continue,
         }
-        let (attrs, end) = attributes(html, start);
-        out.push(Tag { attrs });
+        let (tag, end) = start_tag(html, start);
+        out.push(tag);
         from = end;
     }
     out
+}
+
+/// The start tag whose name ends at `after_name`, and the offset just past
+/// it. For a caller that finds the tags itself.
+pub(crate) fn start_tag(html: &str, after_name: usize) -> (Tag, usize) {
+    let (attrs, end) = attributes(html, after_name);
+    (Tag { attrs }, end)
 }
 
 /// Parses attributes from `start` up to the closing `>`. Returns them and
@@ -255,6 +262,16 @@ mod tests {
         assert_eq!(video.len(), 1);
         assert_eq!(video[0].attr("src"), Some("/clip.webm"));
         assert_eq!(video[0].attr("controls"), Some(""));
+    }
+
+    #[test]
+    fn one_start_tag() {
+        let html = r#"<video src="/a>b.mp4" loop><source>"#;
+        let (tag, end) = start_tag(html, "<video".len());
+        assert_eq!(tag.attr("src"), Some("/a>b.mp4"));
+        assert_eq!(tag.attr("loop"), Some(""));
+        assert_eq!(&html[end..], "<source>");
+        assert_eq!(start_tag("<video", 6), (Tag { attrs: vec![] }, 6));
     }
 
     #[test]
