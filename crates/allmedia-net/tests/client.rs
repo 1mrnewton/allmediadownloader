@@ -436,6 +436,51 @@ async fn retry_after_is_readable_on_a_refusal() {
 }
 
 #[tokio::test]
+async fn http1_only_client_completes_a_request() {
+    let (url, _) = serve(vec![Reply::ok("hello")]).await;
+    let net = Net::new(&NetConfig {
+        http1_only: true,
+        ..fast_retry_config()
+    })
+    .unwrap();
+
+    let res = net.send_builder(net.get(url)).await.unwrap();
+    assert_eq!(res.text().await.unwrap(), "hello");
+}
+
+/// Over HTTPS the protocol is agreed in the TLS handshake, so what matters is
+/// what the client offers there. Its first message is not encrypted.
+#[tokio::test]
+async fn http1_only_does_not_offer_http2() {
+    for http1_only in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("https://{}/", listener.local_addr().unwrap())).unwrap();
+        let hello = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            // A TLS record: 5 bytes of header, ending in the length.
+            let mut header = [0u8; 5];
+            socket.read_exact(&mut header).await.unwrap();
+            let mut hello = vec![0u8; usize::from(u16::from_be_bytes([header[3], header[4]]))];
+            socket.read_exact(&mut hello).await.unwrap();
+            hello
+        });
+        let net = Net::new(&NetConfig {
+            http1_only,
+            retry: RetryPolicy::NONE,
+            ..NetConfig::default()
+        })
+        .unwrap();
+        net.send_builder(net.get(url)).await.unwrap_err();
+
+        let hello = hello.await.unwrap();
+        // Protocol names are sent with their length in front.
+        let offers = |name: &[u8]| hello.windows(name.len()).any(|w| w == name);
+        assert!(offers(b"\x08http/1.1"));
+        assert_eq!(offers(b"\x02h2\x08http/1.1"), !http1_only);
+    }
+}
+
+#[tokio::test]
 async fn stops_after_max_redirects() {
     let (url, stats) = serve(vec![Reply {
         headers: "Location: /file\r\n",

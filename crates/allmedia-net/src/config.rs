@@ -22,6 +22,13 @@ pub struct NetConfig {
     pub max_redirects: usize,
     /// Open connections allowed per host across all jobs.
     pub max_connections_per_host: usize,
+    /// Never use HTTP/2. Off by default.
+    ///
+    /// Over HTTP/2 all requests to a host share one TCP connection, so a file
+    /// fetched in eight parts still travels over a single connection. Where a
+    /// server limits the speed of each connection, that gains nothing. With
+    /// this on, every request in progress has a connection of its own.
+    pub http1_only: bool,
     pub retry: RetryPolicy,
 }
 
@@ -34,6 +41,7 @@ impl Default for NetConfig {
             proxy: None,
             max_redirects: 10,
             max_connections_per_host: 16,
+            http1_only: false,
             retry: RetryPolicy::default(),
         }
     }

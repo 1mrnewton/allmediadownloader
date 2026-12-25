@@ -33,6 +33,9 @@ impl Net {
             // connections around to reuse them all.
             .pool_max_idle_per_host(config.max_connections_per_host);
 
+        if config.http1_only {
+            builder = builder.http1_only();
+        }
         if let Some(proxy) = &config.proxy {
             let proxy = reqwest::Proxy::all(proxy.as_str())
                 .map_err(|e| NetError::Config(format!("proxy {proxy}: {e}")))?;
