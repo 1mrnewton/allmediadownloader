@@ -26,8 +26,9 @@ use std::{cmp::Ordering, fmt};
 
 use allmedia_types::{Format, FormatKind, Protocol};
 
-/// The default: best video and audio merged, else the best single file.
-pub const DEFAULT_SELECTOR: &str = "bv*+ba/b";
+/// The default: best video and audio merged, else the best single file, else
+/// the best silent video (a clip that never had sound).
+pub const DEFAULT_SELECTOR: &str = "bv*+ba/b/bv";
 
 /// Choices offered in the UI, each backed by a selector string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,8 +48,12 @@ impl Preset {
     pub fn selector(self) -> String {
         match self {
             Self::Best => DEFAULT_SELECTOR.to_owned(),
-            Self::MaxHeight(h) => format!("bv*[res<=?{h}]+ba/b[res<=?{h}]/wv*+ba/w"),
-            Self::Compatible => "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b".to_owned(),
+            Self::MaxHeight(h) => {
+                format!("bv*[res<=?{h}]+ba/b[res<=?{h}]/wv*+ba/w/bv[res<=?{h}]/wv")
+            }
+            Self::Compatible => {
+                "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b/bv[ext=mp4]/bv".to_owned()
+            }
             Self::Audio => "ba/b".to_owned(),
         }
     }
@@ -786,6 +791,37 @@ mod tests {
         assert_eq!(pick("a128+720").as_deref(), Some("720"));
         // An id that is not there is still no match.
         assert_eq!(pick("720+nope"), None);
+    }
+
+    #[test]
+    fn silent_video_is_the_last_resort() {
+        use FormatKind::*;
+        let silent = [
+            f("s480", VideoOnly, "mp4", Some(480), 500),
+            f("s720", VideoOnly, "mp4", Some(720), 900),
+            f("s1080", VideoOnly, "webm", Some(1080), 1500),
+        ];
+        for (preset, want) in [
+            (Preset::Best, Some("s1080")),
+            (Preset::MaxHeight(720), Some("s720")),
+            (Preset::MaxHeight(240), Some("s480")),
+            (Preset::Compatible, Some("s720")),
+            (Preset::Audio, None),
+        ] {
+            let got = pick_from(&preset.selector(), &silent);
+            assert_eq!(got.as_deref(), want, "{preset:?}");
+        }
+        let one = &silent[..1];
+        assert_eq!(pick_from(DEFAULT_SELECTOR, one).as_deref(), Some("s480"));
+        assert_eq!(
+            pick_from(&Preset::Compatible.selector(), &silent[2..]).as_deref(),
+            Some("s1080")
+        );
+
+        // A file with sound beats a sharper silent one.
+        let mut mixed = silent.to_vec();
+        mixed.push(f("360", Muxed, "mp4", Some(360), 600));
+        assert_eq!(pick_from(DEFAULT_SELECTOR, &mixed).as_deref(), Some("360"));
     }
 
     #[test]
