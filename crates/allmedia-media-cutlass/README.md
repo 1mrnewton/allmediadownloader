@@ -151,16 +151,29 @@ To decide, the first sample of every track in a piece has to be known. Until
 then samples wait in memory: normally one piece of the stream, at most
 64 MB. A track that has not come by then counts as starting with the others.
 
+When each track has a piece of its own, the pieces that belong together are
+found by file and by time. Pieces from different files are never taken
+together. Inside a file, a piece goes with the neighbour that starts nearer to
+it, and with the one before it when there is little between them. So the first
+piece may have its tracks in another order than the rest, or lack one. One
+case can't be told apart: all pieces in one file, one of them without one of
+the tracks, and a clock that steps back at the next by just the length of a
+piece (50 ms more or less). The wrong two may then be taken together, and
+picture and sound are out of step by up to that length, until the clock goes on
+or steps by another length.
+
 Two kinds of input are outside this:
 
 - **Tracks on clocks of their own.** When one track jumps back and another
   goes on more than ten seconds away from it, they have no common clock. Each
   goes on from its own end, until their times are near each other again.
-- **Pieces that hold one track each**, cut at different moments. Such pieces
+- **Pieces that hold one track each, cut at different moments.** Such pieces
   are taken together, one of each track. When a break of one to ten seconds
-  falls between two that are taken together, it is closed up in two steps,
-  and the output has a pause as long as the break. Picture and sound stay in
-  step by the input's clock.
+  falls between two that are taken together, they get one correction although
+  they need two. **The pieces around the break are then out of step**, by up
+  to the length of the break, and the output has a pause as long. From the
+  next piece that starts after the break in both tracks on, picture and
+  sound are in step again.
 
 The two files of a merge have a clock each. A break in one is closed up
 without looking at the other, so two files that both lack a stretch of
@@ -213,7 +226,9 @@ cargo test -p allmedia-media-cutlass --test ffprobe -- --ignored   # needs ffpro
   compared with the one the input gave it. Steps that put the two tracks on
   either side of a limit, and hundreds of steps of mixed sizes, are checked
   piece by piece, with the picture first, the sound first, and each track in
-  a fragment of its own.
+  a fragment of its own, also when the first piece has its tracks in another
+  order or has only one, and with the pieces in files of their own or all in
+  one.
 - `tests/edges.rs`: holes, pieces from the middle, bad and mislabelled
   inputs, protected and turned files, existing outputs, progress.
 - `tests/ffprobe.rs` (ignored by default) asks ffprobe about each output
