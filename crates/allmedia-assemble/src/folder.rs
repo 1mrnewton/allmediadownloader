@@ -18,9 +18,12 @@ const LOCK_FILE: &str = "assembly.lock";
 const NOTE_FILE: &str = "output.json";
 
 /// How long a start waits for an earlier run to leave the folder: one that
-/// was just dropped still writes out what it holds.
-const LONGEST_WAIT: Duration = Duration::from_secs(5);
+/// was just dropped still writes out what it holds, and the last sync of a
+/// file can take seconds on a busy disk. A pause ends the wait.
+const LONGEST_WAIT: Duration = Duration::from_secs(15);
 const LOOK_AGAIN: Duration = Duration::from_millis(20);
+/// See [`remove_dir`].
+const LONGEST_STRAGGLER: Duration = Duration::from_secs(2);
 
 /// Runs file work where it may block.
 pub(crate) async fn blocking<T: Send + 'static>(
@@ -84,7 +87,7 @@ impl WorkFolder {
                 continue;
             }
             let removed = match fs::symlink_metadata(&entry) {
-                Ok(what) if what.is_dir() => fs::remove_dir_all(&entry),
+                Ok(what) if what.is_dir() => remove_dir(&entry),
                 Ok(_) => fs::remove_file(&entry),
                 Err(error) => Err(error),
             };
@@ -153,6 +156,25 @@ fn entries(folder: &Path) -> Result<Vec<PathBuf>, AssembleError> {
     fs::read_dir(folder)
         .and_then(|all| all.map(|entry| Ok(entry?.path())).collect())
         .map_err(|error| AssembleError::io(folder, error))
+}
+
+/// Removes a stream's folder with all that is in it. Blocks.
+///
+/// A fetch that is stopped while it takes its folder may still create its
+/// lock file a moment later, in the middle of the removal. That is over at
+/// once, so the removal is tried again.
+fn remove_dir(path: &Path) -> io::Result<()> {
+    let give_up = Instant::now() + LONGEST_STRAGGLER;
+    loop {
+        match fs::remove_dir_all(path) {
+            Err(error)
+                if error.kind() == io::ErrorKind::DirectoryNotEmpty && Instant::now() < give_up =>
+            {
+                std::thread::sleep(LOOK_AGAIN);
+            }
+            other => return other,
+        }
+    }
 }
 
 /// What is gone already needs no removing.
@@ -363,6 +385,31 @@ mod tests {
         let _ = fs::remove_dir_all(&folder);
         fs::create_dir_all(&folder).expect("a folder");
         folder
+    }
+
+    #[test]
+    fn a_folder_that_still_gets_a_file_is_removed_all_the_same() {
+        let home = folder("straggler");
+        let stream = home.join("part-0");
+        fs::create_dir_all(&stream).expect("a folder");
+        let writes = std::thread::spawn({
+            let stream = stream.clone();
+            move || {
+                // Until the folder is gone, or for a tenth of a second.
+                let end = Instant::now() + Duration::from_millis(100);
+                let mut count = 0;
+                while Instant::now() < end {
+                    count += 1;
+                    if fs::write(stream.join(format!("late-{count}")), "").is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        remove_dir(&stream).expect("removed");
+        writes.join().expect("no panic");
+        assert!(!stream.exists());
+        fs::remove_dir_all(home).expect("removed");
     }
 
     #[test]
