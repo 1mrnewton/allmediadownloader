@@ -75,6 +75,10 @@ pub struct State {
     /// assert which headers reached this server (cookies after a redirect,
     /// `If-Range`, a user agent). See [`State::requests_to`].
     pub request_log: Mutex<Vec<RequestRecord>>,
+    /// Paths that answer `302 Found`, as `(path, Location)`. A redirect is
+    /// answered whatever `valid_path` says. Add one with
+    /// [`Server::redirect`].
+    pub redirects: Mutex<Vec<(String, String)>>,
 }
 
 impl State {
@@ -122,6 +126,16 @@ impl Server {
 
     pub fn url_for(&self, path: &str) -> Url {
         Url::parse(&format!("{}{}", self.base, path)).unwrap()
+    }
+
+    /// Makes `path` answer `302 Found` with `Location: <to>` and returns the
+    /// full URL of `path`. `to` may be a path on this server (`/file.bin`) or
+    /// an absolute URL, such as another test server's [`Server::url`].
+    pub fn redirect(&self, path: &str, to: &str) -> Url {
+        let mut redirects = self.state.redirects.lock().unwrap();
+        redirects.retain(|(from, _)| from != path);
+        redirects.push((path.to_owned(), to.to_owned()));
+        self.url_for(path)
     }
 }
 
@@ -224,6 +238,19 @@ async fn handle(
     state.request_log.lock().unwrap().push(req.clone());
     let range = req.header("range").map(str::to_owned);
 
+    let redirect = {
+        let redirects = state.redirects.lock().unwrap();
+        redirects
+            .iter()
+            .find(|(from, _)| *from == req.path)
+            .map(|(_, to)| to.clone())
+    };
+    if let Some(to) = redirect {
+        let resp = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        return socket.write_all(resp.as_bytes()).await;
+    }
     if req.path != *state.valid_path.lock().unwrap() {
         let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         return socket.write_all(resp.as_bytes()).await;

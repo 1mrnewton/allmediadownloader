@@ -50,3 +50,25 @@ async fn requests_are_logged_with_method_headers_and_body() {
     assert_eq!(log[1].body, b"hello");
     assert!(server.state.requests_to("/other").is_empty());
 }
+
+#[tokio::test]
+async fn redirects_lead_to_a_path_or_to_another_server() {
+    let first = serve(ServerConfig::new(100)).await;
+    let second = serve(ServerConfig::new(300)).await;
+    let net = net();
+
+    // Same server, by path.
+    let start = first.redirect("/start", "/file.bin");
+    let res = net.send_builder(net.get(start)).await.unwrap();
+    assert_eq!(res.url(), &first.url());
+    assert_eq!(res.bytes().await.unwrap(), first.body[..]);
+
+    // Another server, by absolute URL. Setting it again replaces the target.
+    let hop = first.redirect("/start", second.url().as_str());
+    let res = net.send_builder(net.get(hop)).await.unwrap();
+    assert_eq!(res.url(), &second.url());
+    assert_eq!(res.bytes().await.unwrap(), second.body[..]);
+
+    assert_eq!(first.state.requests_to("/start").len(), 2);
+    assert_eq!(second.state.requests_to("/file.bin").len(), 1);
+}
