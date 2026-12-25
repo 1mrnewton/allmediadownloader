@@ -22,6 +22,8 @@ pub struct NetConfig {
     pub read_timeout: Duration,
     /// `http://` or `https://` proxy for all traffic. Any other scheme is
     /// refused by [`Net::new`](crate::Net::new); SOCKS is not supported yet.
+    /// Without one, the proxies named in the environment are used
+    /// (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, except for `NO_PROXY`).
     pub proxy: Option<Url>,
     pub max_redirects: usize,
     /// Open connections allowed per host across all jobs.
