@@ -23,14 +23,10 @@ impl Endpoint {
     /// The endpoint of the app whose files are in `data`. Makes that folder if
     /// it is missing, so that it has one name however it is written.
     pub fn new(data: &Path) -> Result<Self, Error> {
-        Self::with_temp(data, &std::env::temp_dir())
-    }
-
-    pub(crate) fn with_temp(data: &Path, temp: &Path) -> Result<Self, Error> {
         let real = fs::create_dir_all(data).and_then(|()| data.canonicalize());
         let real = real.map_err(io_error("open the data folder"))?;
         let folder = real.join(FOLDER);
-        let address = sys::Address::new(&real, &folder, temp);
+        let address = sys::Address::new(&real, &folder, &std::env::temp_dir());
         Ok(Self { folder, address })
     }
 
