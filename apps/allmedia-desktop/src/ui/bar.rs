@@ -9,9 +9,10 @@ use gpui::{
     quadratic, relative,
 };
 
+use super::motion::Stage;
 use crate::theme::{
-    BAR_H, BAR_HEAD, BAR_INDETERMINATE, BAR_RANGE_MIN, MARK_RANGES, MS_DONE_FADE, MS_DONE_HOLD,
-    MS_INDETERMINATE, R_BAR, ReduceMotion, Theme,
+    BAR_H, BAR_HEAD, BAR_RANGE_MIN, MARK_RANGES, MS_DONE_FADE, MS_DONE_HOLD, R_BAR, ReduceMotion,
+    Theme,
 };
 
 /// What a bar shows.
@@ -19,8 +20,6 @@ use crate::theme::{
 pub(crate) enum BarFill {
     /// The track alone.
     Empty,
-    /// Work without a number: a block crossing the track at a steady rate.
-    Indeterminate,
     /// The download has just completed: the whole track in the colour of a
     /// finished download, held, then faded out. It plays once.
     Completed,
@@ -34,9 +33,8 @@ pub(crate) enum BarFill {
     },
 }
 
-/// A bar that fills the width it is given. `id` names the animation of an
-/// indeterminate or a completed bar and has to differ from row to row, and
-/// between the two.
+/// A bar that fills the width it is given. `id` names the animation of a
+/// completed bar and has to differ from row to row.
 pub(crate) fn segment_bar(id: impl Into<ElementId>, fill: BarFill, t: &Theme) -> AnyElement {
     let bar = frame().child(track(t.seg_empty));
     match fill {
@@ -45,12 +43,6 @@ pub(crate) fn segment_bar(id: impl Into<ElementId>, fill: BarFill, t: &Theme) ->
             .child(Completion {
                 id: id.into(),
                 color: t.seg_done_ok,
-            })
-            .into_any_element(),
-        BarFill::Indeterminate => bar
-            .child(Crossing {
-                id: id.into(),
-                color: t.accent,
             })
             .into_any_element(),
         BarFill::Range {
@@ -63,6 +55,14 @@ pub(crate) fn segment_bar(id: impl Into<ElementId>, fill: BarFill, t: &Theme) ->
                 .into_any_element()
         }
     }
+}
+
+/// The bar of work without a number: a block crosses the track at a steady
+/// rate. `stage` moves it.
+pub(crate) fn working_bar(stage: &Stage, t: &Theme) -> Div {
+    frame()
+        .child(track(t.seg_empty))
+        .child(stage.block(t.accent))
 }
 
 /// The track of a download that has just completed. Nothing is left of the
@@ -86,44 +86,6 @@ impl RenderOnce for Completion {
                 })
             }))
     }
-}
-
-/// The block that crosses the track of an indeterminate bar. It enters and
-/// leaves through the track's ends. When motion is reduced it stands still in
-/// the middle.
-#[derive(IntoElement)]
-struct Crossing {
-    id: ElementId,
-    color: Hsla,
-}
-
-impl RenderOnce for Crossing {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        let block = div()
-            .absolute()
-            .top_0()
-            .bottom_0()
-            .w(relative(BAR_INDETERMINATE))
-            .bg(self.color);
-        let block = if ReduceMotion::is_on(cx) {
-            block.left(relative(block_left(0.5))).into_any_element()
-        } else {
-            block
-                .with_animation(
-                    self.id,
-                    Animation::new(Duration::from_millis(MS_INDETERMINATE)).repeat(),
-                    |block, across| block.left(relative(block_left(across))),
-                )
-                .into_any_element()
-        };
-        div().absolute().inset_0().overflow_hidden().child(block)
-    }
-}
-
-/// Where the block of an indeterminate bar begins, as a share of the track:
-/// just before it at 0, just after it at 1, in the middle halfway.
-fn block_left(across: f32) -> f32 {
-    across * (1. + BAR_INDETERMINATE) - BAR_INDETERMINATE
 }
 
 /// The product's mark at the size of a row bar: a track with two ranges and
@@ -214,15 +176,6 @@ mod tests {
             assert!(now <= last, "at {i}%: {now} after {last}");
             last = now;
         }
-    }
-
-    #[test]
-    fn the_block_crosses_from_end_to_end() {
-        assert_eq!(block_left(0.), -BAR_INDETERMINATE);
-        assert_eq!(block_left(1.), 1.);
-        // As much track before it as after it.
-        let left = block_left(0.5);
-        assert!((left - (1. - left - BAR_INDETERMINATE)).abs() < 1e-6);
     }
 
     #[test]

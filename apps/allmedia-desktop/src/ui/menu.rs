@@ -37,6 +37,7 @@ pub(crate) enum MenuEntry {
     Item(MenuItem),
     Separator,
     /// A heading over the items that follow.
+    #[allow(dead_code)] // For the settings: the limits of the meter's menu.
     Label(SharedString),
 }
 
@@ -83,6 +84,7 @@ impl MenuItem {
     }
 
     /// A tick in the gutter.
+    #[allow(dead_code)] // For the settings: the limit that is on.
     pub(crate) fn checked(mut self, checked: bool) -> Self {
         self.checked = checked;
         self
@@ -100,6 +102,7 @@ impl MenuItem {
     }
 
     /// Opens another menu beside this item instead of doing something.
+    #[allow(dead_code)] // For the details pane's torrents: a limit of their own.
     pub(crate) fn submenu(mut self, entries: Vec<MenuEntry>) -> Self {
         self.submenu = entries;
         self

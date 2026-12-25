@@ -124,7 +124,7 @@ fn open_main(
     };
     let opened = cx.open_window(options, {
         let core = core.clone();
-        let folder = paths::shown(&paths.downloads);
+        let folder = paths.downloads.clone();
         move |window, cx| {
             follow_appearance(choice, window, cx);
             // Closing the main window quits, after saving.
@@ -135,22 +135,26 @@ fn open_main(
             cx.new(|cx| MainView::new(core, font, folder, window, cx))
         }
     });
-    if let Err(e) = opened {
-        error!("can't open the window: {e:#}");
-        cx.quit();
-        return;
-    }
+    let main = match opened {
+        Ok(main) => main,
+        Err(e) => {
+            error!("can't open the window: {e:#}");
+            cx.quit();
+            return;
+        }
+    };
     cx.activate(true);
 
     // Links passed on the command line (or by "Open with") are added.
     let links: Vec<String> = std::env::args().skip(1).collect();
     if !links.is_empty() {
-        cx.spawn(async move |_| {
+        cx.spawn(async move |cx| {
             for link in links {
                 if let Err(e) = core.add(AddRequest::new(&link)).await {
                     let why = log::refusal(&link, &e);
                     let link = allmedia_log::bare_link(&link);
                     warn!(link, "link from the command line refused: {why}");
+                    let _ = main.update(cx, |view, _, cx| view.opened_link_refused(&e, cx));
                 }
             }
         })

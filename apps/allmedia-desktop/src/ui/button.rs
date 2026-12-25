@@ -1,9 +1,9 @@
 //! Buttons (§5.7).
 //!
 //! [`Button`] and [`IconButton`] are whole controls: they take the focus,
-//! show the ring, answer Space and Return and carry a tooltip. The three
-//! functions at the end give the bare box of a button to a caller that adds
-//! its own `on_click`; they are not tab stops.
+//! show the ring, answer Space and Return and carry a tooltip.
+//! [`primary_button`] gives the bare box of a button to a caller that adds
+//! its own `on_click`; it is not a tab stop.
 
 use gpui::{
     App, ClickEvent, CursorStyle, Div, ElementId, FocusHandle, Hsla, IntoElement, SharedString,
@@ -12,7 +12,7 @@ use gpui::{
 
 use super::{
     focus::{ClickHandler, control_focus, is_press, on_press, ring},
-    icon, spinner,
+    icon::{icon, spinner},
     tooltip::{TooltipExt, tip_text},
 };
 use crate::theme::{
@@ -208,7 +208,7 @@ fn unfilled(button: Stateful<Div>, t: &Theme) -> Stateful<Div> {
 /// gpui gives a text its colour and its underline before it knows where the
 /// pointer is: in a `hover` style they do nothing. So both looks are here, one
 /// over the other, and one of them is seen.
-pub(super) fn hover_label(
+pub(crate) fn hover_label(
     group: &'static str,
     label: SharedString,
     look: impl FnOnce(Div) -> Div,
@@ -236,6 +236,7 @@ pub(crate) struct Button {
     min_width: f32,
     disabled: bool,
     busy: bool,
+    tab_stop: bool,
     focus: Option<FocusHandle>,
     tooltip: Option<SharedString>,
     on_press: Option<ClickHandler>,
@@ -253,6 +254,7 @@ impl Button {
             min_width: 0.,
             disabled: false,
             busy: false,
+            tab_stop: true,
             focus: None,
             tooltip: None,
             on_press: None,
@@ -270,6 +272,7 @@ impl Button {
     }
 
     /// A 16 px icon before the label.
+    #[allow(dead_code)] // For the settings: "Choose folder…".
     pub(crate) fn icon(mut self, name: &'static str) -> Self {
         self.icon = Some(name);
         self
@@ -287,8 +290,16 @@ impl Button {
 
     /// Working on the last press: a spinner before the label, no clicks, and
     /// the same width as before. Quiet buttons and links look disabled.
+    #[allow(dead_code)] // For the format sheet: reading the page.
     pub(crate) fn busy(mut self, busy: bool) -> Self {
         self.busy = busy;
+        self
+    }
+
+    /// Whether Tab stops at it. Off for a button in one of many rows, whose
+    /// key the list has.
+    pub(crate) fn tab_stop(mut self, stop: bool) -> Self {
+        self.tab_stop = stop;
         self
     }
 
@@ -298,6 +309,7 @@ impl Button {
         self
     }
 
+    #[allow(dead_code)] // For the format sheet: why a choice is off.
     pub(crate) fn tooltip(mut self, text: impl Into<SharedString>) -> Self {
         self.tooltip = Some(text.into());
         self
@@ -319,7 +331,7 @@ impl RenderOnce for Button {
         let (kind, size) = (self.kind, self.size);
         let phase = Phase::of(kind, self.disabled, self.busy);
         let enabled = phase != Phase::Disabled;
-        let focus = control_focus(&self.id, self.focus, enabled, window, cx);
+        let focus = control_focus(&self.id, self.focus, enabled && self.tab_stop, window, cx);
         // An icon has the colour of the label. A quiet button's label
         // changes under the pointer, and its icon follows.
         let ink = match (phase, kind) {
@@ -399,6 +411,7 @@ pub(crate) struct IconButton {
     size: f32,
     on: bool,
     disabled: bool,
+    tab_stop: bool,
     focus: Option<FocusHandle>,
     on_press: Option<ClickHandler>,
 }
@@ -413,6 +426,7 @@ impl IconButton {
             size: CONTROL_MD,
             on: false,
             disabled: false,
+            tab_stop: true,
             focus: None,
             on_press: None,
         }
@@ -430,6 +444,7 @@ impl IconButton {
     }
 
     /// Toggled on.
+    #[allow(dead_code)] // For the details pane: its button in the toolbar.
     pub(crate) fn on(mut self, on: bool) -> Self {
         self.on = on;
         self
@@ -440,6 +455,14 @@ impl IconButton {
         self
     }
 
+    /// Whether Tab stops at it. Off for a button in one of many rows, whose
+    /// key the list has.
+    pub(crate) fn tab_stop(mut self, stop: bool) -> Self {
+        self.tab_stop = stop;
+        self
+    }
+
+    #[allow(dead_code)] // For the details pane: its button gets the focus back.
     pub(crate) fn focus_handle(mut self, focus: &FocusHandle) -> Self {
         self.focus = Some(focus.clone());
         self
@@ -459,7 +482,7 @@ impl RenderOnce for IconButton {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = Theme::of(cx);
         let enabled = !self.disabled;
-        let focus = control_focus(&self.id, self.focus, enabled, window, cx);
+        let focus = control_focus(&self.id, self.focus, enabled && self.tab_stop, window, cx);
         let button = icon_face(self.id, self.icon, self.size, enabled, self.on, &t);
         on_press(button, is_press, self.on_press.filter(|_| enabled))
             .track_focus(&focus)
@@ -517,34 +540,6 @@ pub(crate) fn primary_button(
     face(id.into(), ButtonKind::Primary, ButtonSize::Large, phase, t)
         .min_w(px(BUTTON_PRIMARY_MIN_W))
         .child(label.into())
-}
-
-/// The box of a small secondary button with a word on it.
-pub(crate) fn small_button(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    t: &Theme,
-) -> Stateful<Div> {
-    face(
-        id.into(),
-        ButtonKind::Secondary,
-        ButtonSize::Small,
-        Phase::Ready,
-        t,
-    )
-    .child(label.into())
-}
-
-/// The box of a square button holding one 16 px icon. `size` is a control
-/// height.
-pub(crate) fn icon_button(
-    id: impl Into<ElementId>,
-    icon_name: &str,
-    size: f32,
-    enabled: bool,
-    t: &Theme,
-) -> Stateful<Div> {
-    icon_face(id.into(), icon_name, size, enabled, false, t)
 }
 
 #[cfg(test)]

@@ -1,0 +1,214 @@
+//! What can be done with downloads: one description of each command, for
+//! the row menu and for the Download menu of the menu bar. Both show the
+//! same items in the same order, and an item that would do nothing now is
+//! disabled in both.
+
+use allmedia_core::JobId;
+use gpui::{Action, Context, Window};
+
+use super::{
+    MainView, keys,
+    model::{Downloads, Toggle},
+    words::{self, key},
+};
+use crate::ui::{MenuEntry, MenuItem};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Command {
+    Pause,
+    Resume,
+    Retry,
+    StartNow,
+    ChooseQuality,
+    Open,
+    Reveal,
+    CopyLink,
+    CopyDetails,
+    Remove,
+    DeleteFiles,
+}
+
+/// The commands in the order of the menus, with a line between the groups.
+/// The first is one place: it pauses, or resumes when nothing can be paused.
+pub(super) fn groups(toggle: Command) -> [Vec<Command>; 3] {
+    use Command as C;
+    [
+        vec![toggle, C::Retry, C::StartNow, C::ChooseQuality],
+        vec![C::Open, C::Reveal, C::CopyLink, C::CopyDetails],
+        vec![C::Remove, C::DeleteFiles],
+    ]
+}
+
+impl Command {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Pause => "Pause",
+            Self::Resume => "Resume",
+            Self::Retry => "Retry",
+            Self::StartNow => "Start now",
+            Self::ChooseQuality => "Choose quality…",
+            Self::Open => "Open",
+            Self::Reveal => words::SHOW_IN_FOLDER,
+            Self::CopyLink => "Copy link",
+            Self::CopyDetails => "Copy details",
+            Self::Remove => "Remove from list",
+            Self::DeleteFiles => "Delete file…",
+        }
+    }
+
+    /// The key that does the same while the list has the focus.
+    fn shortcut(self) -> Option<&'static str> {
+        match self {
+            Self::Pause | Self::Resume => Some(key::TOGGLE),
+            Self::Open => Some(key::OPEN),
+            Self::Reveal => Some(key::REVEAL),
+            Self::CopyLink => Some(key::COPY),
+            Self::Remove => Some(key::REMOVE),
+            Self::Retry
+            | Self::StartNow
+            | Self::ChooseQuality
+            | Self::CopyDetails
+            | Self::DeleteFiles => None,
+        }
+    }
+
+    /// What the item in the menu bar runs. Copying a link has its item in
+    /// the Edit menu there.
+    ///
+    /// An item with a single key only works where the key does, and the menu
+    /// is for wherever the focus is. So it names the key while the list has
+    /// the focus, and else runs an action that has none.
+    pub(super) fn action(self, in_list: bool) -> Option<Box<dyn Action>> {
+        Some(match self {
+            Self::Pause | Self::Resume if in_list => Box::new(keys::ToggleSelected),
+            Self::Pause | Self::Resume => Box::new(keys::ToggleFromMenu),
+            Self::Retry => Box::new(keys::RetrySelected),
+            Self::StartNow => Box::new(keys::StartSelectedNow),
+            Self::ChooseQuality => Box::new(keys::ChooseQuality),
+            Self::Open => Box::new(keys::OpenFromMenu),
+            Self::Reveal => Box::new(keys::RevealSelected),
+            Self::CopyLink => return None,
+            Self::CopyDetails => Box::new(keys::CopyDetails),
+            Self::Remove if in_list => Box::new(keys::RemoveSelected),
+            Self::Remove => Box::new(keys::RemoveFromMenu),
+            Self::DeleteFiles => Box::new(keys::DeleteFiles),
+        })
+    }
+}
+
+impl Downloads {
+    /// Whether the command would do something with these downloads.
+    pub(super) fn allows(&self, command: Command, ids: &[JobId]) -> bool {
+        match command {
+            Command::Pause => !self.pausable(ids).is_empty(),
+            Command::Resume => !self.resumable(ids).is_empty(),
+            Command::Retry | Command::CopyDetails => !self.failed(ids).is_empty(),
+            Command::Open | Command::Reveal | Command::DeleteFiles => {
+                !self.with_file(ids).is_empty()
+            }
+            Command::CopyLink | Command::Remove => {
+                ids.iter().any(|&id| self.position(id).is_some())
+            }
+            // The core can't start one before its turn, and there is no
+            // sheet to choose in yet.
+            Command::StartNow | Command::ChooseQuality => false,
+        }
+    }
+
+    /// What the first place of the menus does to these downloads.
+    pub(super) fn toggle_command(&self, ids: &[JobId]) -> Command {
+        match self.toggle(ids) {
+            Some(Toggle::Resume(_)) => Command::Resume,
+            Some(Toggle::Pause(_)) | None => Command::Pause,
+        }
+    }
+}
+
+impl MainView {
+    /// The items of the row menu for these downloads. They act on the ones
+    /// it was opened for, whatever is selected when one is chosen.
+    pub(super) fn row_menu_entries(&self, ids: &[JobId], cx: &mut Context<Self>) -> Vec<MenuEntry> {
+        let mut entries = Vec::new();
+        for group in groups(self.list.toggle_command(ids)) {
+            if !entries.is_empty() {
+                entries.push(MenuEntry::Separator);
+            }
+            for command in group {
+                let (main, ids) = (cx.weak_entity(), ids.to_vec());
+                let mut item = MenuItem::new(command.label())
+                    .disabled(!self.list.allows(command, &ids))
+                    .on_choose(move |window, cx| {
+                        // The window is there, or there would be no menu.
+                        let _ = main.update(cx, |main, cx| main.perform(command, &ids, window, cx));
+                    });
+                if let Some(shortcut) = command.shortcut() {
+                    item = item.shortcut(shortcut);
+                }
+                if command == Command::DeleteFiles {
+                    item = item.destructive();
+                }
+                entries.push(item.into());
+            }
+        }
+        entries
+    }
+
+    /// Does this with these downloads: with those of them that are still
+    /// there and that it can be done to.
+    pub(super) fn perform(
+        &mut self,
+        command: Command,
+        ids: &[JobId],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match command {
+            Command::Pause => self.pause_each(self.list.pausable(ids), cx),
+            Command::Resume => self.resume_each(self.list.resumable(ids), cx),
+            Command::Retry => self.resume_each(self.list.failed(ids), cx),
+            Command::Open => {
+                if let Some(id) = self.list.finished(ids, self.selection.cursor()) {
+                    self.open(id, cx);
+                }
+            }
+            Command::Reveal => {
+                if let Some(id) = self.list.finished(ids, self.selection.cursor()) {
+                    self.reveal(id, cx);
+                }
+            }
+            Command::CopyLink => {
+                let links = self.list.links(ids);
+                let said = if links.contains('\n') {
+                    "Links copied."
+                } else {
+                    "Link copied."
+                };
+                self.copy(links, said, cx);
+            }
+            Command::CopyDetails => {
+                let report = self.list.failure_report(ids, &self.folder_name);
+                self.copy(report, "Details copied.", cx);
+            }
+            Command::Remove => self.ask_to_remove(ids, window, cx),
+            Command::DeleteFiles => self.ask_to_delete(ids, window, cx),
+            // Never on offer: see `Downloads::allows`.
+            Command::StartNow | Command::ChooseQuality => {}
+        }
+    }
+
+    pub(super) fn perform_on_selected(
+        &mut self,
+        command: Command,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let selected = self.selected();
+        self.perform(command, &selected, window, cx);
+    }
+
+    /// What Space does.
+    pub(super) fn toggle_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let selected = self.selected();
+        self.perform(self.list.toggle_command(&selected), &selected, window, cx);
+    }
+}

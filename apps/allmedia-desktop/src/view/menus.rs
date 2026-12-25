@@ -8,7 +8,10 @@
 
 use gpui::{App, Menu, MenuItem, OsAction};
 
-use super::keys;
+use super::{
+    commands::{self, Command},
+    keys,
+};
 use crate::{input, log::OpenLog};
 
 /// What in the menus follows the window. The menu bar is set again only when
@@ -36,22 +39,32 @@ fn menus(labels: Labels) -> Vec<Menu> {
     let pick = |now: bool, then: &'static str, otherwise: &'static str| {
         if now { then } else { otherwise }
     };
-    // An item with a single key only works where the key does, and the menu
-    // is for wherever the focus is. So it names the key while the list has
-    // the focus, and else runs an action that has none.
-    let pause = pick(labels.resumes, "Resume", "Pause");
-    let remove = "Remove from list";
-    let (pause, remove) = if labels.in_list {
-        (
-            MenuItem::action(pause, keys::ToggleSelected),
-            MenuItem::action(remove, keys::RemoveSelected),
-        )
+    // The items of the row menu, with one about all downloads between them.
+    let toggle = if labels.resumes {
+        Command::Resume
     } else {
-        (
-            MenuItem::action(pause, keys::ToggleFromMenu),
-            MenuItem::action(remove, keys::RemoveFromMenu),
-        )
+        Command::Pause
     };
+    let mut download = Vec::new();
+    for (at, group) in commands::groups(toggle).into_iter().enumerate() {
+        if at == 2 {
+            download.push(line());
+            download.push(MenuItem::action(
+                pick(labels.resumes_all, "Resume all", "Pause all"),
+                keys::TogglePauseAll,
+            ));
+        }
+        if at > 0 {
+            download.push(line());
+        }
+        download.extend(group.into_iter().filter_map(|command| {
+            Some(MenuItem::Action {
+                name: command.label().into(),
+                action: command.action(labels.in_list)?,
+                os_action: None,
+            })
+        }));
+    }
     vec![
         menu(
             APP,
@@ -79,8 +92,8 @@ fn menus(labels: Labels) -> Vec<Menu> {
         menu(
             "Edit",
             vec![
-                MenuItem::os_action("Undo", keys::Undo, OsAction::Undo),
-                MenuItem::os_action("Redo", keys::Redo, OsAction::Redo),
+                MenuItem::os_action("Undo", input::Undo, OsAction::Undo),
+                MenuItem::os_action("Redo", input::Redo, OsAction::Redo),
                 line(),
                 MenuItem::os_action("Cut", input::Cut, OsAction::Cut),
                 MenuItem::os_action("Copy", input::Copy, OsAction::Copy),
@@ -100,27 +113,7 @@ fn menus(labels: Labels) -> Vec<Menu> {
                 // itself; one of ours would be the second.
             ],
         ),
-        menu(
-            "Download",
-            vec![
-                pause,
-                MenuItem::action("Retry", keys::RetrySelected),
-                MenuItem::action("Start now", keys::StartSelectedNow),
-                MenuItem::action("Choose quality…", keys::ChooseQuality),
-                line(),
-                MenuItem::action("Open", keys::OpenFromMenu),
-                MenuItem::action("Show in Finder", keys::RevealSelected),
-                MenuItem::action("Copy details", keys::CopyDetails),
-                line(),
-                MenuItem::action(
-                    pick(labels.resumes_all, "Resume all", "Pause all"),
-                    keys::TogglePauseAll,
-                ),
-                line(),
-                remove,
-                MenuItem::action("Delete file…", keys::DeleteFiles),
-            ],
-        ),
+        menu("Download", download),
         menu(
             // gpui hands the menu of this name to the system as the one
             // that lists the windows.

@@ -1,15 +1,20 @@
 //! The toolbar: the link field, the Download button and pause all or
 //! resume all.
 
-use gpui::{App, Context, Div, Focusable, Stateful, Window, div, prelude::*, px};
+use gpui::{App, ClickEvent, Context, Div, Focusable, Stateful, Window, div, prelude::*, px};
 
-use super::{MainView, model};
+use super::{
+    MainView,
+    keys::{TabPlace, TabPlaceExt},
+    model,
+    words::key,
+};
 use crate::{
     theme::{
-        self, BORDER, CONTROL_LG, CONTROL_MD, CONTROL_SM, FeaturesExt, R_MD, SIDEBAR_W, SP_4, SP_6,
-        SP_8, SP_12, SP_16, TEXT_SM, TOOLBAR_H, TextExt, Theme,
+        self, BORDER, BUTTON_PRIMARY_MIN_W, CONTROL_LG, FeaturesExt, R_MD, Ring, SIDEBAR_W, SP_4,
+        SP_6, SP_8, SP_12, SP_16, TEXT_SM, TOOLBAR_H, TextExt, Theme,
     },
-    ui,
+    ui::{self, Button, ButtonKind, ButtonSize, IconButton},
 };
 
 impl MainView {
@@ -28,11 +33,31 @@ impl MainView {
             .border_color(t.border_hairline)
             .child(self.render_link_field(window, &t, cx))
             .child(
-                ui::primary_button("download", "Download", has_link, &t).when(has_link, |b| {
-                    b.on_click(cx.listener(|this, _, _, cx| this.add(cx)))
-                }),
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(SP_8))
+                    .tab_place(TabPlace::Toolbar)
+                    // A press leaves the focus in the field, for the next
+                    // link.
+                    .capture_any_mouse_down(|_, window, _| window.prevent_default())
+                    .child(
+                        Button::new("download", "Download")
+                            .kind(ButtonKind::Primary)
+                            .size(ButtonSize::Large)
+                            .min_width(BUTTON_PRIMARY_MIN_W)
+                            .disabled(!has_link)
+                            .on_press(cx.listener(|this, click: &ClickEvent, window, cx| {
+                                this.add(cx);
+                                // The button goes out with the text.
+                                if click.is_keyboard() {
+                                    this.focus_link(window, cx);
+                                }
+                            })),
+                    )
+                    .child(self.render_pause_all(cx)),
             )
-            .child(self.render_pause_all(&t, cx))
     }
 
     fn render_link_field(
@@ -50,6 +75,8 @@ impl MainView {
         let refused = self.is_not_a_link(cx);
         let strong = t.border_strong;
         self.link_field_actions(div().id("link-field"), cx)
+            .debug_selector(|| "link field".to_owned())
+            .relative()
             .flex_1()
             .min_w_0()
             .flex()
@@ -97,14 +124,21 @@ impl MainView {
             )
             .when(filled, |field| {
                 field.child(
-                    ui::icon_button("clear-link", "close", CONTROL_SM, true, t).on_click(
-                        cx.listener(move |this, _, window, cx| {
+                    // Escape does the same, so Tab passes it.
+                    IconButton::new("clear-link", "close", "Clear")
+                        .shortcut(key::CLEAR)
+                        .small()
+                        .tab_stop(false)
+                        .on_press(cx.listener(move |this, _, window, cx| {
                             this.input.update(cx, |input, cx| input.clear(cx));
-                            window.focus(&focus);
+                            window.focus(&this.input.focus_handle(cx));
                             cx.stop_propagation();
-                        }),
-                    ),
+                        })),
                 )
+            })
+            // A field shows its focus whichever way it came.
+            .when(focused, |field| {
+                field.child(theme::focus_ring(Ring::Flush, R_MD, cx).m(px(-BORDER)))
             })
     }
 
@@ -116,15 +150,13 @@ impl MainView {
     }
 
     /// The message under the link field while it holds text that is not a
-    /// link: 4 px under the field, left edges in line, over the list. A
-    /// raised surface with the border of its level; like the message in the
-    /// corner it has no shadow yet.
+    /// link: 4 px under the field, left edges in line, over the list.
     pub(super) fn render_link_message(&self, t: &Theme, cx: &App) -> Option<Div> {
         if !self.is_not_a_link(cx) {
             return None;
         }
         Some(
-            div()
+            ui::floating(R_MD, t)
                 .absolute()
                 .left(px(SIDEBAR_W + SP_16))
                 .top(px((TOOLBAR_H - CONTROL_LG) / 2. + CONTROL_LG + SP_4))
@@ -133,10 +165,6 @@ impl MainView {
                 .gap(px(SP_6))
                 .px(px(SP_8))
                 .py(px(SP_6))
-                .rounded(px(R_MD))
-                .bg(t.bg_raised)
-                .border(px(BORDER))
-                .border_color(t.border_raised)
                 .child(ui::mark("mark-failed", t.state_failed))
                 .child(
                     div()
@@ -149,15 +177,14 @@ impl MainView {
 
     /// One button: pause all while anything can be paused, resume all
     /// otherwise. It is disabled when neither would do anything.
-    fn render_pause_all(&self, t: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
-        if self.list.any_can_pause() {
-            ui::icon_button("pause-all", "pause", CONTROL_MD, true, t)
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_all(cx)))
-        } else if self.list.any_can_resume() {
-            ui::icon_button("resume-all", "play", CONTROL_MD, true, t)
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_all(cx)))
+    fn render_pause_all(&self, cx: &mut Context<Self>) -> IconButton {
+        let button = if self.list.any_can_pause() {
+            IconButton::new("pause-all", "pause", "Pause all")
         } else {
-            ui::icon_button("resume-all", "play", CONTROL_MD, false, t)
-        }
+            IconButton::new("pause-all", "play", "Resume all").disabled(!self.list.any_can_resume())
+        };
+        button
+            .shortcut(key::PAUSE_ALL)
+            .on_press(cx.listener(|this, _, _, cx| this.toggle_all(cx)))
     }
 }
