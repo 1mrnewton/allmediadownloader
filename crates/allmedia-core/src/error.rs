@@ -15,6 +15,9 @@ pub enum CoreError {
     /// [`crate::Choice`] isn't a valid selector, or a choice names a format
     /// the job doesn't have.
     InvalidFormat(String),
+    /// A [`crate::Choice::Items`] names no item, too many, or one that the
+    /// list doesn't have.
+    InvalidItems(String),
     NoSuchJob(JobId),
     /// The action doesn't apply in the job's current state (e.g. resuming a
     /// completed download).
@@ -48,6 +51,7 @@ impl fmt::Display for CoreError {
             Self::InvalidUrl(e) => write!(f, "invalid link: {e}"),
             // The parser's own words, which name the place in the selector.
             Self::InvalidFormat(e) => f.write_str(e),
+            Self::InvalidItems(e) => f.write_str(e),
             Self::NoSuchJob(id) => write!(f, "no download with id {id}"),
             Self::NotAllowed(why) => f.write_str(why),
             Self::SomeRefused {

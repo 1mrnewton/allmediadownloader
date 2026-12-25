@@ -264,3 +264,37 @@ async fn a_link_without_headers_sends_none() {
     assert_carries_nothing(&server.state.request_log.lock().unwrap());
     core.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn of_a_list_they_go_to_the_items_on_its_own_server_only() {
+    let clip = |path: &str, text: &str| Page::new(path, "video/mp4", text);
+    let second = serve_pages_logged(vec![clip("/there.mp4", "second")]).await;
+    let first =
+        serve_pages_logged(vec![clip("/here.mp4", "first"), clip("/item.mp4", "item")]).await;
+    let at =
+        |server: &PageServer, path: &str| Url::parse(&format!("{}{path}", server.base)).unwrap();
+    let (here, there) = (at(&first, "/here.mp4"), at(&second, "/there.mp4"));
+    let item = at(&first, "/item.mp4");
+    let site = Site::new(move |url| {
+        let info = media(url, "Item", vec![mp4("720", 720, item.clone())]);
+        list(url, None, vec![link(&here), link(&there), whole(info)])
+    });
+    let dir = temp_dir("headers-list");
+    let mut cfg = config(&dir);
+    cfg.extractors = site.registry();
+    let core = Core::spawn(cfg).await.unwrap();
+    core.add(with_headers(format!("{}/watch/list", first.base)))
+        .await
+        .unwrap();
+    let done = wait_for_list(&core, "all items", |jobs| {
+        jobs.len() == 3 && jobs.iter().all(|j| j.state == JobState::Completed)
+    });
+    for (job, body) in done.await.iter().zip(["first", "second", "item"]) {
+        let file = job.dest.as_ref().unwrap();
+        assert_eq!(std::fs::read_to_string(file).unwrap(), body);
+    }
+    assert_carries(&first.requests_to("/here.mp4"));
+    assert_carries(&first.requests_to("/item.mp4"));
+    assert_carries_nothing(&log(&second));
+    core.shutdown().await.unwrap();
+}

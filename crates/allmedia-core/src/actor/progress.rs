@@ -17,7 +17,7 @@ impl Actor {
             let Some(entry) = self.jobs.get_mut(id) else {
                 continue;
             };
-            if entry.removing.is_some() {
+            if entry.removing.is_some() || !entry.is_told {
                 continue;
             }
             let Some(Run {

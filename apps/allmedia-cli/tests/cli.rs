@@ -200,6 +200,32 @@ async fn a_page_downloads_its_video_not_itself() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_page_with_several_videos_is_refused_with_their_number() {
+    let media = serve(ServerConfig::new(10)).await;
+    let videos: String = (1..=3)
+        .map(|n| {
+            let path = format!("/v/clip-{n}.mp4");
+            media.add_file(&path, 10 * KIB, "\"m\"");
+            format!("<video src=\"{}\"></video>", media.url_for(&path))
+        })
+        .collect();
+    let link = page(format!("<title>Three clips</title>{videos}")).await;
+    let sandbox = Sandbox::new("several");
+
+    // The page is what this test takes it for.
+    let info = sandbox.run(&["info", &link]).ok();
+    assert!(info.out.contains("entries:     3\n"), "{}", info.out);
+    for extra in [&[][..], &["-o", "one.mp4"]] {
+        let args = [&["get", link.as_str()], extra].concat();
+        sandbox.run(&args).fails_with(
+            "this link holds 3 items, but only one can be downloaded this way; \
+             use an item's own link, if it has one",
+        );
+        assert!(sandbox.files("").is_empty(), "{:?}", sandbox.files(""));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_format_selector_picks_the_other_format() {
     let media = serve(ServerConfig::new(10)).await;
     let mp4 = media.add_file("/clip.mp4", 100 * KIB, "\"a\"");
