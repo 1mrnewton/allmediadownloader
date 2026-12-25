@@ -170,7 +170,7 @@ async fn nothing_but_the_site_itself_is_asked_and_once() {
 
 #[tokio::test]
 async fn a_video_as_the_site_answers_today() {
-    // The site gives every visitor a cookie. It is not kept.
+    // The site hands out a cookie with each page. It is not kept.
     let page = Page::new("/watch?v=jNQXAC9IVRw", "text/html; charset=utf-8", PAGE)
         .with_header("Set-Cookie", "given=1; Path=/");
     let server = serve_pages_logged(vec![
