@@ -94,6 +94,8 @@ pub(crate) struct Pieces<'a> {
     /// The file system's own account of the last failed read. The demuxer
     /// passes on only the kind of the failure.
     fault: Option<(PathBuf, io::Error)>,
+    /// Whether the start of a fragment was read since this was last asked.
+    fragment: bool,
 }
 
 impl<'a> Pieces<'a> {
@@ -121,6 +123,7 @@ impl<'a> Pieces<'a> {
             open: None,
             watch,
             fault: None,
+            fragment: false,
         })
     }
 
@@ -142,6 +145,14 @@ impl<'a> Pieces<'a> {
     /// The last read failure, taken out.
     pub(crate) fn take_fault(&mut self) -> Option<(PathBuf, io::Error)> {
         self.fault.take()
+    }
+
+    /// Whether the demuxer came to a new fragment since this was last
+    /// called. It does not say so itself, and gives samples of the fragment
+    /// it is in and no other. So a sample is the first of its fragment when
+    /// a `moof` was read on the way to it.
+    pub(crate) fn passed_fragment(&mut self) -> bool {
+        std::mem::take(&mut self.fragment)
     }
 
     /// The index of the part that holds position `at`; one past the last
@@ -217,6 +228,10 @@ impl Source for Pieces<'_> {
             filled += here;
             position += u64::try_from(here).unwrap_or(0);
             index += 1;
+        }
+        // The header of a box is read on its own: its size, then its kind.
+        if matches!(buf, [_, _, _, _, b'm', b'o', b'o', b'f']) {
+            self.fragment = true;
         }
         self.watch.count(wanted);
         Ok(())
@@ -400,6 +415,22 @@ mod tests {
         assert_eq!(buf, [1, 2]);
         // One file is open at a time, however many pieces there are.
         assert!(matches!(pieces.open, Some((0, _))));
+    }
+
+    #[test]
+    fn the_start_of_a_fragment_is_noticed_once() {
+        let dir = folder("fragment");
+        let path = dir.join("a");
+        fs::write(&path, b"\0\0\0\x08moof\0\0\0\x08mdat").expect("write");
+        let control = Control::idle();
+        let watch = Watch::new(&control);
+        let mut pieces = Pieces::open(&[path], &watch).expect("open");
+        let mut buf = [0u8; 8];
+        pieces.read_exact_at(8, &mut buf).expect("read");
+        assert!(!pieces.passed_fragment());
+        pieces.read_exact_at(0, &mut buf).expect("read");
+        assert!(pieces.passed_fragment());
+        assert!(!pieces.passed_fragment());
     }
 
     #[test]

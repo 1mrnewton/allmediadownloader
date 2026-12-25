@@ -10,9 +10,9 @@
 //!
 //! Picture and sound that were shown together in an input are shown together
 //! in the output, within one frame or one packet of sound. Two rules keep it
-//! so. [`Clock`] says for every sample of an input what its time is on the
-//! output's clock, and corrects a break in the input's clock by one amount
-//! for all tracks. [`Track`] then puts the sample there. A plain MP4 stores
+//! so. [`Clock`] says for every piece of an input what is taken off its times
+//! to put them on the output's clock, and corrects a break in the input's
+//! clock by one amount for all tracks. [`Track`] then puts the sample there. A plain MP4 stores
 //! no times, only lengths, so the one way to move a sample is to change the
 //! length of the one before it, which is why one sample per track is kept
 //! back. Its length is the distance to the time the next sample is due, and
@@ -72,9 +72,9 @@ pub(crate) struct Job {
     pub(crate) out: Output,
 }
 
-/// How many bytes of samples are kept in memory at most while a break in an
-/// input's clock waits for its last track. The samples between the first
-/// track to cross a break and the last are about one piece of a stream.
+/// How many bytes of samples are kept in memory at most while the clock
+/// waits for the first sample of every track in a piece of an input. That
+/// takes about one piece of a stream.
 const LONGEST_WAIT_BYTES: usize = 64 * 1024 * 1024;
 
 /// Inputs are read in turns of this many seconds of media, so that the
@@ -170,8 +170,8 @@ impl Track {
 struct Waiting {
     /// The place of its track in [`Reading::tracks`].
     track: usize,
-    /// The stretch of the input's clock its times belong to.
-    stretch: usize,
+    /// The piece of the input it is in, as [`Clock`] numbers them.
+    piece: usize,
     packet: Packet,
 }
 
@@ -183,13 +183,15 @@ struct Reading<'a> {
     tracks: Vec<Track>,
     clock: Clock,
     /// Samples read ahead, in the order they were read. One is enough to
-    /// tell whose turn it is; there are more while a break in the clock
-    /// waits for the other tracks.
+    /// tell whose turn it is; there are more while the clock waits for the
+    /// other tracks of a piece.
     waiting: VecDeque<Waiting>,
     waiting_bytes: usize,
     /// What the clock takes off the times of the first of them, once that
     /// is known.
     correction: Option<i64>,
+    /// Whether the next sample is the first of a piece of the input.
+    opens: bool,
     done: bool,
 }
 
@@ -200,7 +202,7 @@ impl Reading<'_> {
         loop {
             if let Some(next) = self.waiting.front() {
                 let now = self.done || self.waiting_bytes > LONGEST_WAIT_BYTES;
-                self.correction = self.clock.correction(next.stretch, next.track, now);
+                self.correction = self.clock.correction(next.piece, next.track, now);
             }
             if self.done || self.correction.is_some() {
                 return Ok(());
@@ -210,16 +212,20 @@ impl Reading<'_> {
             }
             match self.demux.read_packet(&mut self.pieces) {
                 Ok(Some(packet)) => {
+                    // The samples of a track that is left behind may be the
+                    // first of a piece.
+                    self.opens |= self.pieces.passed_fragment();
                     let track = self
                         .tracks
                         .iter()
                         .position(|track| track.from == packet.track_id);
                     if let Some(track) = track {
-                        let stretch = self.clock.place(track, packet.dts, packet.duration);
+                        let opens = std::mem::take(&mut self.opens);
+                        let piece = self.clock.place(track, packet.dts, packet.duration, opens);
                         self.waiting_bytes += packet.payload.len();
                         self.waiting.push_back(Waiting {
                             track,
-                            stretch,
+                            piece,
                             packet,
                         });
                     }
@@ -532,6 +538,9 @@ fn open<'a>(input: &Input, watch: &'a Watch<'a>) -> Result<Reading<'a>, MediaErr
     }
 
     let movie_timescale = demux.movie_timescale().get();
+    // Opening the input went as far as its first fragment, and reading
+    // samples starts there again.
+    pieces.passed_fragment();
     let clock = Clock::new(tracks.iter().map(|track| track.timescale));
     Ok(Reading {
         pieces,
@@ -542,6 +551,7 @@ fn open<'a>(input: &Input, watch: &'a Watch<'a>) -> Result<Reading<'a>, MediaErr
         waiting: VecDeque::new(),
         waiting_bytes: 0,
         correction: None,
+        opens: false,
         done: false,
     })
 }
@@ -668,9 +678,10 @@ mod tests {
         let mut out: Vec<Packet> = packets
             .into_iter()
             .filter_map(|packet| {
-                let stretch = clock.place(0, packet.dts, packet.duration);
-                // A track on its own has no other to wait for.
-                let correction = clock.correction(stretch, 0, false).expect("known");
+                // Every sample as a piece of its own. A track on its own
+                // has no other to wait for.
+                let piece = clock.place(0, packet.dts, packet.duration, true);
+                let correction = clock.correction(piece, 0, false).expect("known");
                 track.take(packet, correction)
             })
             .collect();

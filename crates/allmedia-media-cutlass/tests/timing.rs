@@ -11,7 +11,7 @@ mod support;
 use allmedia_media::{Container, MediaOp, Output};
 
 use support::{
-    Movie, ONE_FRAME, PICTURE, PICTURE_SCALE, PIECE_SECONDS, SOUND_SCALE, Stream, aac, h264,
+    Movie, ONE_FRAME, PICTURE, PICTURE_SCALE, PIECE_SECONDS, SOUND, SOUND_SCALE, Stream, aac, h264,
     listing, read, stream,
 };
 
@@ -131,23 +131,24 @@ fn everywhere(_: usize) -> bool {
 #[test]
 fn a_hole_on_both_sides_of_the_limit_keeps_picture_and_sound_in_step() {
     // The picture jumps by 9.9 s and the sound by 10.1 s, and the other way
-    // round. No track has a sample for less than ten seconds in the first
-    // case, so the hole is held.
-    let mut held = stream(6, everywhere);
-    held.retime(|piece, track, time| {
-        let hole = if track == PICTURE { 9900 } else { 10_100 };
-        time + if piece >= 3 { ticks(track, hole) } else { 0 }
-    });
-    let joined = join("hole-held", &held);
-    joined.keeps_the_clock("held");
-    assert!(joined.output.ends() > 12.0);
+    // round. In both cases no track has a sample for less than ten seconds,
+    // so the hole is held, whichever track comes first in a piece.
+    for (picture, sound) in [(9900, 10_100), (10_100, 9900)] {
+        let name = format!("hole-held-{picture}");
+        let mut held = stream(6, everywhere);
+        held.retime(|piece, track, time| {
+            let hole = if track == PICTURE { picture } else { sound };
+            time + if piece >= 3 { ticks(track, hole) } else { 0 }
+        });
+        let joined = join(&name, &held);
+        joined.keeps_the_clock(&name);
+        assert!(joined.output.ends() > 12.0);
+    }
 
-    // The picture comes first in a piece, and it jumps past the limit here:
-    // the break is closed up for both, although the sound's own jump is
-    // short of the limit.
+    // Past the limit in both, the break is closed up by one amount.
     let mut closed = stream(6, everywhere);
     closed.retime(|piece, track, time| {
-        let hole = if track == PICTURE { 10_100 } else { 9900 };
+        let hole = if track == PICTURE { 10_300 } else { 10_100 };
         time + if piece >= 3 { ticks(track, hole) } else { 0 }
     });
     let after = first_of(&closed, 3);
@@ -207,9 +208,9 @@ fn hundreds_of_small_gaps_do_not_add_up() {
 fn small_steps_in_one_track_only_do_not_move_the_other() {
     for (name, stepping, sign) in [
         ("overlaps-picture", PICTURE, -1),
-        ("overlaps-sound", support::SOUND, -1),
+        ("overlaps-sound", SOUND, -1),
         ("gaps-picture", PICTURE, 1),
-        ("gaps-sound", support::SOUND, 1),
+        ("gaps-sound", SOUND, 1),
     ] {
         let mut stream = stream(320, everywhere);
         stream.retime(|piece, track, time| {
@@ -315,7 +316,7 @@ fn larger_overlaps_leave_picture_and_sound_in_step() {
 
         // In one track the other says that the clock went on. Where a piece
         // ends, every sample is back at its own time.
-        for stepping in [PICTURE, support::SOUND] {
+        for stepping in [PICTURE, SOUND] {
             let mut one = stream(PIECES, everywhere);
             one.retime(|piece, track, time| {
                 time + ticks(track, 100)
