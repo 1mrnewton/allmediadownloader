@@ -207,7 +207,7 @@ impl From<EngineError> for Failure {
                 error!("the download engine crashed: {e}");
                 return Self::new(FailureKind::Internal, CRASHED);
             }
-            EngineError::Io(_) => FailureKind::Disk,
+            EngineError::Io(_) | EngineError::DiskFull { .. } => FailureKind::Disk,
             EngineError::Protocol(_) => FailureKind::Server,
             EngineError::LinkExpired => FailureKind::LinkExpired,
             EngineError::FileChanged(_) => FailureKind::FileChanged,
