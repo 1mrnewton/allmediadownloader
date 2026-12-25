@@ -184,12 +184,12 @@ impl Actor {
     /// The same in memory, with the events for it.
     fn take_place(&mut self, id: JobId, new: Vec<(JobRecord, JobMeta)>) {
         self.unsaved.forget(id);
-        let was_told = self.jobs.remove(&id).is_some_and(|e| e.is_told);
+        self.jobs.remove(&id);
         let ids: Vec<JobId> = new.iter().map(|(rec, _)| rec.id).collect();
         self.news.extend(ids.iter().copied().map(News::Added));
-        if was_told {
-            self.news.push_back(News::Removed(id));
-        }
+        // Also for one whose own `Added` was never sent, as for an item that
+        // is a list itself: a UI may have listed it meanwhile.
+        self.news.push_back(News::Removed(id));
         if let Some(at) = self.order.iter().position(|j| *j == id) {
             self.order.splice(at..=at, ids);
         }
@@ -259,8 +259,13 @@ mod tests {
             ..AddRequest::new("http://127.0.0.1:9/list")
         };
         let id = actor.add(request).await.unwrap();
+        actor.expand(id, &list_of(n), None).await.unwrap();
+        (actor, receiver, id)
+    }
+
+    fn list_of(n: usize) -> Playlist {
         let link = |n| Url::parse(&format!("http://127.0.0.1:9/{n}.bin")).unwrap();
-        let list = Playlist {
+        Playlist {
             extractor: "test".into(),
             id: "1".into(),
             title: None,
@@ -268,9 +273,7 @@ mod tests {
             entries: (0..n)
                 .map(|n| PlaylistEntry::Url { url: link(n) })
                 .collect(),
-        };
-        actor.expand(id, &list, None).await.unwrap();
-        (actor, receiver, id)
+        }
     }
 
     #[tokio::test]
@@ -315,5 +318,30 @@ mod tests {
         actor.announce_news();
         actor.announce_queue();
         assert_eq!(told(), [], "nothing is told twice");
+    }
+    #[tokio::test]
+    async fn a_job_replaced_before_it_was_told_goes_from_a_ui_that_listed_it() {
+        let (mut actor, mut events, _) = expanded(3).await;
+        // A UI that begins now sees the new jobs before their events.
+        while events.try_recv().is_ok() {}
+        let mut known: HashSet<JobId> = actor.views().iter().map(|j| j.id).collect();
+        let inner = actor.order[0];
+        assert!(known.contains(&inner));
+        actor.expand(inner, &list_of(2), None).await.unwrap();
+
+        actor.announce_news();
+        while let Ok(event) = events.try_recv() {
+            match event {
+                CoreEvent::Added(j) => {
+                    known.insert(j.id);
+                }
+                CoreEvent::Removed(id) => {
+                    known.remove(&id);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(known, actor.order.iter().copied().collect());
+        assert_eq!(known.len(), 4);
     }
 }
