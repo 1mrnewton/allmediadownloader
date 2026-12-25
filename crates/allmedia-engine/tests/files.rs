@@ -13,8 +13,8 @@ use std::{
 };
 
 use allmedia_engine::{
-    DownloadHandle, DownloadRequest, Engine, EngineError, MAX_FILENAME_BYTES, Outcome, ResumeState,
-    Segment, UrlSource,
+    DownloadHandle, DownloadRequest, Engine, EngineError, MAX_FILENAME_BYTES, Outcome,
+    ReserveError, ResumeState, Segment, UrlSource, reserve,
 };
 use allmedia_net::{Net, NetConfig, RetryPolicy, Url};
 use allmedia_testkit::{Server, ServerConfig, serve};
@@ -344,4 +344,105 @@ async fn a_server_error_is_not_blamed_on_the_partial_file() {
     running(&handle).await;
     *server.state.valid_path.lock().unwrap() = "/gone".into();
     assert!(!handle.wait().await.unwrap_err().is_partial_file_gone());
+}
+
+#[test]
+fn of_many_who_reserve_one_path_exactly_one_gets_it() {
+    let dir = TempDir::new();
+    for round in 0..50 {
+        let part = dir.path(&format!("{round}/out.bin.part"));
+        let start = std::sync::Barrier::new(16);
+        let results: Vec<_> = std::thread::scope(|s| {
+            let threads: Vec<_> = (0..16)
+                .map(|_| {
+                    s.spawn(|| {
+                        start.wait();
+                        reserve(&part)
+                    })
+                })
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        let got = results.iter().filter(|r| r.is_ok()).count();
+        assert_eq!(got, 1, "round {round}");
+        for error in results.iter().filter_map(|r| r.as_ref().err()) {
+            assert!(matches!(error, ReserveError::Taken), "{error:?}");
+        }
+    }
+}
+
+#[test]
+fn a_reservation_ends_when_it_is_dropped_but_not_when_it_is_kept() {
+    let dir = TempDir::new();
+    let part = dir.path("out.bin.part");
+    let first = reserve(&part).unwrap();
+    assert_eq!(first.path(), part);
+    assert!(matches!(reserve(&part), Err(ReserveError::Taken)));
+    drop(first);
+    assert_eq!(dir.names(), [""; 0]);
+
+    assert_eq!(reserve(&part).unwrap().keep(), part);
+    assert!(matches!(reserve(&part), Err(ReserveError::Taken)));
+
+    // A file that has something in it is not a reservation any more.
+    let used = dir.path("used.part");
+    let reservation = reserve(&used).unwrap();
+    std::fs::write(&used, b"data").unwrap();
+    drop(reservation);
+    assert_eq!(std::fs::read(&used).unwrap(), b"data");
+}
+
+#[test]
+fn a_path_that_cannot_be_reserved_is_not_called_taken() {
+    let dir = TempDir::new();
+    std::fs::write(dir.path("file"), b"").unwrap();
+    let error = reserve(dir.path("file/out.bin.part")).unwrap_err();
+    assert!(matches!(error, ReserveError::Io(_)), "{error:?}");
+    // Whatever it is that has the name.
+    std::fs::create_dir(dir.path("folder.part")).unwrap();
+    let error = reserve(dir.path("folder.part")).unwrap_err();
+    assert!(matches!(error, ReserveError::Taken), "{error:?}");
+}
+
+/// The path stays the download's own through a pause and a restart, with
+/// ranges and without, and is free when the file is complete.
+#[tokio::test]
+async fn a_reserved_path_belongs_to_its_download_until_the_end() {
+    for ranges in [true, false] {
+        let server = slow_server(ranges).await;
+        let dir = TempDir::new();
+        let dest = dir.path("out.bin");
+        let part = reserve(dir.path("out.bin.part")).unwrap().keep();
+        let engine = engine();
+
+        let handle = engine.start(request(server.url(), &dest));
+        running(&handle).await;
+        assert!(matches!(reserve(&part), Err(ReserveError::Taken)));
+        handle.pause();
+        let Outcome::Paused(state) = handle.wait().await.unwrap() else {
+            panic!("expected a pause");
+        };
+        assert_eq!(state.is_some(), ranges);
+        assert!(matches!(reserve(&part), Err(ReserveError::Taken)));
+
+        let mut r = request(server.url(), &dest);
+        r.resume = state;
+        assert_eq!(completed(engine.start(r).wait().await.unwrap()), dest);
+        assert!(std::fs::read(&dest).unwrap() == *server.body);
+        assert_eq!(dir.names(), ["out.bin"]);
+        drop(reserve(&part).unwrap());
+    }
+}
+
+/// A download that reserved nothing leaves nothing when it is paused and
+/// can't be resumed.
+#[tokio::test]
+async fn a_pause_without_ranges_leaves_no_partial_file_behind() {
+    let server = slow_server(false).await;
+    let dir = TempDir::new();
+    let handle = engine().start(request(server.url(), &dir.path("out.bin")));
+    running(&handle).await;
+    handle.pause();
+    assert_eq!(handle.wait().await.unwrap(), Outcome::Paused(None));
+    assert_eq!(dir.names(), [""; 0]);
 }
