@@ -3,10 +3,10 @@
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Generic, Registry, Selection,
     Selector, Url,
-    types::{FileInfo, FormatKind},
+    types::{FileInfo, FormatKind, PlaylistEntry},
 };
 use allmedia_net::{Net, NetConfig, RetryPolicy};
-use allmedia_testkit::{Page, serve_pages};
+use allmedia_testkit::{Page, serve_pages, serve_pages_logged};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -235,4 +235,87 @@ async fn files_served_as_web_pages() {
     }
     let page = registry().extract(&cx(), &url("/talk.v2")).await;
     assert!(matches!(page, Ok(Extraction::Media(_))), "{page:?}");
+}
+
+#[tokio::test]
+async fn web_pages_sent_as_attachments_are_files() {
+    // The same page each time: it has a video, so reading it would find one.
+    let page = r#"<title>Report</title><video src="/clip.mp4"></video>"#;
+    let sent = |path: &str, mime: &str, disposition: &str| {
+        Page::new(path, mime, page).with_header("Content-Disposition", disposition)
+    };
+    let html = "text/html; charset=utf-8";
+    let server = serve_pages_logged(vec![
+        sent("/export", html, r#"attachment; filename="report.html""#),
+        sent("/shouted", html, " ATTACHMENT ;filename=report.html"),
+        sent("/bare", html, "attachment"),
+        sent("/data", "application/json", "attachment"),
+        sent("/shown", html, r#"inline; filename="attachment.html""#),
+        Page::new("/watch", html, page),
+        sent("/film", "video/mp4", r#"attachment; filename="film.mp4""#),
+    ])
+    .await;
+    let url = |path: &str| Url::parse(&format!("{}{path}", server.base)).expect("url");
+
+    for path in ["/export", "/shouted", "/bare", "/data"] {
+        match registry().extract(&cx(), &url(path)).await {
+            Err(ExtractError::PlainFile(link)) => assert_eq!(link, url(path)),
+            other => panic!("{path}: {other:?}"),
+        }
+    }
+    for (path, title) in [
+        ("/shown", "Report"),
+        ("/watch", "Report"),
+        ("/film", "film"),
+    ] {
+        match registry().extract(&cx(), &url(path)).await {
+            Ok(Extraction::Media(info)) => assert_eq!(info.title, title, "{path}"),
+            other => panic!("{path}: {other:?}"),
+        }
+    }
+
+    // The file behind a short link is the file, wherever it is.
+    let short = serve_redirect(url("/export").to_string()).await;
+    match Generic.extract(&cx(), &short).await {
+        Err(ExtractError::PlainFile(link)) => assert_eq!(link, url("/export")),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn several_videos_on_a_page() {
+    let page = r#"<html><head><title>Three clips</title>
+        <script type="application/ld+json">[
+          {"@context":"https://schema.org","@type":"VideoObject","name":"First clip",
+           "contentUrl":"/one.mp4","duration":"PT10S"},
+          {"@context":"https://schema.org","@type":"VideoObject","name":"Second clip",
+           "contentUrl":"/two.mp4","duration":"PT20S"},
+          {"@context":"https://schema.org","@type":"VideoObject","name":"Third clip",
+           "contentUrl":"/three.mp4","duration":"PT30S"}
+        ]</script></head><body><h1>Three clips</h1></body></html>"#;
+    let base = serve_pages(vec![Page::new("/clips", "text/html", page)]).await;
+    let url = |path: &str| Url::parse(&format!("{base}{path}")).expect("url");
+
+    let got = registry().extract(&cx(), &url("/clips")).await;
+    let Ok(Extraction::Playlist(list)) = got else {
+        panic!("expected a playlist, got {got:?}");
+    };
+    assert_eq!(list.title.as_deref(), Some("Three clips"));
+    assert_eq!(list.webpage_url, url("/clips"));
+    assert_eq!(list.entries.len(), 3);
+    for (entry, (title, path, seconds)) in list.entries.iter().zip([
+        ("First clip", "/one.mp4", 10),
+        ("Second clip", "/two.mp4", 20),
+        ("Third clip", "/three.mp4", 30),
+    ]) {
+        let PlaylistEntry::Media(info) = entry else {
+            panic!("expected media, got {entry:?}");
+        };
+        assert_eq!(info.title, title);
+        assert_eq!(info.duration_ms, Some(seconds * 1000));
+        assert_eq!(info.formats.len(), 1);
+        assert_eq!(info.formats[0].url, url(path));
+        let referer = info.http_headers.get("Referer").map(String::as_str);
+        assert_eq!(referer, Some(url("/clips").as_str()));
+    }
 }
