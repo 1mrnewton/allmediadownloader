@@ -528,36 +528,13 @@ async fn pump_events(
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        pin::pin,
-        sync::Arc,
-        task::{Context, Poll, Wake, Waker},
-        thread::{self, Thread},
-    };
-
     use allmedia_core::{Core, CoreConfig};
 
     use super::{model::Area, *};
+    use crate::{quit::wait_for, testing::PATIENCE};
 
-    struct Unpark(Thread);
-
-    impl Wake for Unpark {
-        fn wake(self: Arc<Self>) {
-            self.0.unpark();
-        }
-    }
-
-    /// Waits for a call to the core, as the window does before its first
-    /// frame.
     fn wait<T>(future: impl Future<Output = T>) -> T {
-        let waker = Waker::from(Arc::new(Unpark(thread::current())));
-        let mut future = pin!(future);
-        loop {
-            match future.as_mut().poll(&mut Context::from_waker(&waker)) {
-                Poll::Ready(value) => return value,
-                Poll::Pending => thread::park(),
-            }
-        }
+        wait_for(future, PATIENCE).expect("an answer in time")
     }
 
     /// The core without a database: nothing is written.
