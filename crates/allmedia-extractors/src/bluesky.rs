@@ -111,6 +111,16 @@ struct Post<'a> {
 }
 
 impl<'a> Post<'a> {
+    /// The embed that holds media. A post that quotes another and has media of
+    /// its own wraps both.
+    fn media(&self) -> &'a Value {
+        if self.embed["media"].is_object() {
+            &self.embed["media"]
+        } else {
+            self.embed
+        }
+    }
+
     /// The author asked apps not to show their posts to signed-out people.
     fn signed_in_only(&self, label: &str) -> bool {
         self.author["labels"]
@@ -186,7 +196,7 @@ fn from_post(
     asked: &Url,
     patches: &PatchSet,
 ) -> Result<Option<Extraction>, ExtractError> {
-    let view = post.embed;
+    let view = post.media();
     let page = post.page().unwrap_or_else(|| asked.clone());
 
     if let Some(stream) = link(&view["playlist"]) {
@@ -356,6 +366,14 @@ mod tests {
         };
         assert_eq!((hls.id.as_str(), hls.protocol), ("hls", Protocol::Hls));
         assert_eq!(hls.kind, FormatKind::Muxed);
+    }
+
+    #[test]
+    fn media_beside_a_quote_is_found() {
+        let mut thread = json(PICTURES);
+        let embed = &mut thread["thread"]["post"]["embed"];
+        *embed = serde_json::json!({ "media": embed.take(), "record": {} });
+        assert!(matches!(parse(&thread), Ok(Extraction::Playlist(_))));
     }
 
     #[test]
