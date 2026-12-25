@@ -288,7 +288,8 @@ fn role(name: &str, folder: &Path) {
             );
             let _ = thread.spawn(move || panic!("{text}")).unwrap().join();
             // As most of them are: a value in its debug form.
-            Err::<(), _>((link, PRIVATE, file)).unwrap();
+            let download = || Err::<(), _>(Box::new((link, PRIVATE, file)));
+            download().unwrap();
         }
         "many" => {
             let _installed = start();
