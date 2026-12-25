@@ -21,8 +21,10 @@ pub(super) const MAX_IN_FLIGHT: usize = 3;
 /// search without a network that has many saved nodes to try.
 pub const MAX_QUERIES: usize = 100;
 
-/// The most nodes a lookup keeps in mind. The farthest are dropped.
-const MAX_CANDIDATES: usize = 200;
+/// The most nodes a lookup keeps in mind: as many as the answers to all its
+/// queries can name, and room for those known before. So nobody can push out
+/// a node that is still to be asked by naming many others.
+const MAX_CANDIDATES: usize = MAX_QUERIES * K + 200;
 
 /// An address or network gets this many times its places among the eight
 /// closest before no more of its nodes are asked that only itself has named.
@@ -384,11 +386,14 @@ impl Lookup {
             .partition_point(|other| other.contact.id.distance(&self.target) <= distance);
         self.candidates.insert(index, candidate);
         if self.candidates.len() > MAX_CANDIDATES {
-            // One that is being asked stays: its answer is on the way.
+            // One that is being asked stays: its answer is on the way. One
+            // that has answered stays too: it is there, whatever closer ones
+            // somebody names. No more than `MAX_QUERIES` are asked, so there
+            // is always another to drop.
             let farthest = self
                 .candidates
                 .iter()
-                .rposition(|candidate| candidate.state != State::Asked);
+                .rposition(|candidate| matches!(candidate.state, State::New | State::Failed));
             if let Some(index) = farthest {
                 self.candidates.remove(index);
             }
@@ -787,6 +792,28 @@ mod tests {
             }
             assert_eq!(asked, most);
         }
+    }
+
+    #[test]
+    fn nodes_that_answered_are_not_dropped_for_any_number_of_closer_ones() {
+        let mut lookup = lookup([200, 201]);
+        asks(&mut lookup);
+        lookup.answered(node(200).address, &reply(200, []));
+        for n in 0..2 * MAX_CANDIDATES as u32 {
+            let [_, b, c, d] = n.to_be_bytes();
+            let mut id = [0; 20];
+            id[12..16].copy_from_slice(&n.to_be_bytes());
+            let contact = Contact {
+                id: NodeId::new(id),
+                address: SocketAddrV4::new([20 + b, c, d, 1].into(), 1),
+            };
+            lookup.add(contact, true);
+        }
+        assert_eq!(lookup.candidates.len(), MAX_CANDIDATES);
+        assert_eq!(lookup.closest_with_token(), [(node(200), vec![200])]);
+        lookup.answered(node(201).address, &reply(201, []));
+        assert_eq!(lookup.closest(), [node(200), node(201)]);
+        assert_eq!(lookup.candidates.len(), MAX_CANDIDATES);
     }
 
     #[test]
