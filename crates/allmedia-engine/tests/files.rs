@@ -1,0 +1,291 @@
+//! What a download does with the files on disk: the place it is saved to,
+//! and its partial file.
+
+#![allow(clippy::unwrap_used)]
+
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use allmedia_engine::{
+    DownloadHandle, DownloadRequest, Engine, MAX_FILENAME_BYTES, Outcome, ResumeState, Segment,
+    UrlSource,
+};
+use allmedia_net::{Net, NetConfig, RetryPolicy, Url};
+use allmedia_testkit::{Server, ServerConfig, serve};
+
+const KIB: usize = 1024;
+const LEN: usize = 1024 * KIB + 17;
+
+fn engine() -> Engine {
+    let config = NetConfig {
+        retry: RetryPolicy {
+            max_attempts: 1,
+            ..RetryPolicy::default()
+        },
+        ..NetConfig::default()
+    };
+    Engine::new(Net::new(&config).unwrap())
+}
+
+/// A fresh folder per test, removed when dropped.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let n = COUNT.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("allmedia-engine-files-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+
+    /// The names in the folder, sorted.
+    fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(&self.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A server slow enough that a test can do something during a download.
+async fn slow_server(ranges: bool) -> Server {
+    serve(ServerConfig {
+        ranges,
+        chunk_delay: Duration::from_millis(10),
+        ..ServerConfig::new(LEN)
+    })
+    .await
+}
+
+fn request(url: Url, dest: &Path) -> DownloadRequest {
+    let mut r = DownloadRequest::new(Arc::new(UrlSource::new(url)), dest);
+    r.options.connections = 4;
+    r.options.min_split = 64 * KIB as u64;
+    r.options.write_buffer = 16 * KIB;
+    r.options.max_retries = 1;
+    r.options.retry_delay = Duration::from_millis(10);
+    r
+}
+
+/// Waits until the download has written something.
+async fn running(handle: &DownloadHandle) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while handle.progress().downloaded == 0 {
+        assert!(!handle.is_finished(), "over before the test did its part");
+        assert!(Instant::now() < deadline, "download stalled");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+fn completed(outcome: Outcome) -> PathBuf {
+    match outcome {
+        Outcome::Completed { path, bytes } => {
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), bytes);
+            path
+        }
+        other => panic!("not completed: {other:?}"),
+    }
+}
+
+/// Downloads to `out.bin`, calls `meanwhile` with that path while the
+/// download runs, and returns where the file was saved. Its content is
+/// checked.
+async fn download_while(dir: &TempDir, ranges: bool, meanwhile: impl FnOnce(&Path)) -> PathBuf {
+    let server = slow_server(ranges).await;
+    let dest = dir.path("out.bin");
+    let handle = engine().start(request(server.url(), &dest));
+    running(&handle).await;
+    meanwhile(&dest);
+    let path = completed(handle.wait().await.unwrap());
+    assert!(std::fs::read(&path).unwrap() == *server.body, "whole");
+    path
+}
+
+#[tokio::test]
+async fn a_file_that_appeared_meanwhile_is_not_replaced() {
+    for ranges in [true, false] {
+        let dir = TempDir::new();
+        let path = download_while(&dir, ranges, |dest| {
+            std::fs::write(dest, b"somebody's work").unwrap();
+        })
+        .await;
+        assert_eq!(path, dir.path("out (1).bin"), "ranges: {ranges}");
+        assert_eq!(
+            std::fs::read(dir.path("out.bin")).unwrap(),
+            b"somebody's work"
+        );
+        assert_eq!(dir.names(), ["out (1).bin", "out.bin"], "nothing else");
+    }
+}
+
+#[tokio::test]
+async fn an_empty_file_is_not_replaced_either() {
+    let dir = TempDir::new();
+    let path = download_while(&dir, true, |dest| std::fs::write(dest, b"").unwrap()).await;
+    assert_eq!(path, dir.path("out (1).bin"));
+    assert_eq!(std::fs::metadata(dir.path("out.bin")).unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn a_folder_that_appeared_meanwhile_is_not_replaced() {
+    for ranges in [true, false] {
+        let dir = TempDir::new();
+        // An empty one: a rename could replace it on some systems.
+        let path = download_while(&dir, ranges, |dest| std::fs::create_dir(dest).unwrap()).await;
+        assert_eq!(path, dir.path("out (1).bin"));
+        assert!(dir.path("out.bin").is_dir());
+        assert_eq!(dir.names(), ["out (1).bin", "out.bin"]);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_broken_link_that_appeared_meanwhile_is_not_replaced() {
+    for ranges in [true, false] {
+        let dir = TempDir::new();
+        let target = dir.path("not there");
+        let path = download_while(&dir, ranges, |dest| {
+            std::os::unix::fs::symlink(&target, dest).unwrap();
+        })
+        .await;
+        assert_eq!(path, dir.path("out (1).bin"));
+        assert_eq!(std::fs::read_link(dir.path("out.bin")).unwrap(), target);
+        assert!(!target.exists(), "nothing was written through the link");
+    }
+}
+
+#[tokio::test]
+async fn numbers_that_are_taken_are_skipped() {
+    let dir = TempDir::new();
+    let path = download_while(&dir, true, |dest| {
+        std::fs::write(dest, b"0").unwrap();
+        std::fs::write(dir.path("out (1).bin"), b"1").unwrap();
+        std::fs::create_dir(dir.path("out (2).bin")).unwrap();
+    })
+    .await;
+    assert_eq!(path, dir.path("out (3).bin"));
+    assert_eq!(std::fs::read(dir.path("out.bin")).unwrap(), b"0");
+    assert_eq!(std::fs::read(dir.path("out (1).bin")).unwrap(), b"1");
+}
+
+#[tokio::test]
+async fn a_long_name_makes_room_for_the_number() {
+    let server = serve(ServerConfig::new(LEN)).await;
+    let dir = TempDir::new();
+    let dest = dir.path(&format!("{}.bin", "x".repeat(MAX_FILENAME_BYTES - 4)));
+    std::fs::write(&dest, b"old").unwrap();
+
+    let handle = engine().start(request(server.url(), &dest));
+    let path = completed(handle.wait().await.unwrap());
+    let name = path.file_name().unwrap().to_str().unwrap();
+    assert_eq!(name.len(), MAX_FILENAME_BYTES);
+    assert!(name.ends_with("x (1).bin"), "{name}");
+    assert_eq!(std::fs::read(&dest).unwrap(), b"old");
+}
+
+#[tokio::test]
+async fn downloads_that_end_at_one_place_all_survive() {
+    let server = serve(ServerConfig::new(100 * KIB)).await;
+    let dir = TempDir::new();
+    let dest = dir.path("out.bin");
+    let engine = engine();
+    let handles: Vec<_> = (0..12)
+        .map(|i| {
+            let mut r = request(server.url(), &dest);
+            r.options.part_path = Some(dir.path(&format!("{i}.part")));
+            engine.start(r)
+        })
+        .collect();
+    let mut paths = Vec::new();
+    for handle in handles {
+        let path = completed(handle.wait().await.unwrap());
+        assert!(std::fs::read(&path).unwrap() == *server.body);
+        paths.push(path);
+    }
+    paths.sort();
+    paths.dedup();
+    assert_eq!(paths.len(), 12, "each has a name of its own");
+    assert_eq!(dir.names().len(), 12, "and nothing else is left");
+}
+
+#[tokio::test]
+async fn replacing_waits_for_the_complete_file() {
+    for ranges in [true, false] {
+        let server = slow_server(ranges).await;
+        let dir = TempDir::new();
+        let dest = dir.path("out.bin");
+        std::fs::write(&dest, b"old").unwrap();
+        let start = || {
+            let mut r = request(server.url(), &dest);
+            r.options.replace = true;
+            engine().start(r)
+        };
+
+        // One that fails half-way leaves the old file.
+        let handle = start();
+        running(&handle).await;
+        *server.state.valid_path.lock().unwrap() = "/gone".into();
+        handle.wait().await.unwrap_err();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"old");
+
+        *server.state.valid_path.lock().unwrap() = "/file.bin".into();
+        let handle = start();
+        running(&handle).await;
+        assert_eq!(std::fs::read(&dest).unwrap(), b"old");
+        assert_eq!(completed(handle.wait().await.unwrap()), dest);
+        assert!(std::fs::read(&dest).unwrap() == *server.body);
+        assert_eq!(dir.names(), ["out.bin"]);
+    }
+}
+
+/// What a process that died between taking the name and moving the file
+/// there leaves: an empty file, and the partial file with everything in it.
+#[tokio::test]
+async fn a_crash_at_the_very_end_loses_nothing() {
+    let server = serve(ServerConfig::new(LEN)).await;
+    let dir = TempDir::new();
+    let dest = dir.path("out.bin");
+    std::fs::write(&dest, b"").unwrap();
+    std::fs::write(dir.path("out.bin.part"), &*server.body).unwrap();
+
+    let mut r = request(server.url(), &dest);
+    r.resume = Some(ResumeState {
+        total: LEN as u64,
+        etag: Some("\"v1\"".into()),
+        last_modified: None,
+        segments: vec![Segment {
+            start: 0,
+            end: LEN as u64 - 1,
+            downloaded: LEN as u64,
+        }],
+    });
+    let path = completed(engine().start(r).wait().await.unwrap());
+    assert_eq!(path, dir.path("out (1).bin"));
+    assert!(std::fs::read(&path).unwrap() == *server.body);
+    assert_eq!(
+        *server.state.range_log.lock().unwrap(),
+        ["bytes=0-0"],
+        "only the probe: nothing is downloaded again"
+    );
+}
