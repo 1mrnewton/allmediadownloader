@@ -2,7 +2,7 @@
 
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Url, host_matches,
-    types::{Author, Format, FormatKind, MediaInfo, Thumbnail},
+    types::{Author, Format, FormatKind, MediaInfo, Playlist, PlaylistEntry, Thumbnail},
     util::{ext_from_mime, ext_from_url, new_format, new_media, title_from_text},
 };
 use serde_json::Value;
@@ -119,6 +119,20 @@ fn hand_back(post: Post, pick: Option<usize>) -> Result<Extraction, ExtractError
         .filter(|(n, _)| pick.is_none_or(|picked| picked == *n))
         .filter_map(|(n, item)| attachment(&post, item, n))
         .collect();
+    if found.len() > 1 {
+        return Ok(Extraction::Playlist(Playlist {
+            extractor: ID.to_owned(),
+            id: post.id,
+            title: Some(post.title),
+            webpage_url: post.page,
+            entries: found
+                .into_iter()
+                .map(|found| match found {
+                    Attachment::Video(info) => PlaylistEntry::Media(info),
+                })
+                .collect(),
+        }));
+    }
     match found.pop() {
         Some(Attachment::Video(info)) => Ok(Extraction::Media(info)),
         None => Err(ExtractError::NoMedia(post.page)),
@@ -445,6 +459,7 @@ mod tests {
     use serde_json::json;
 
     const VIDEO: &str = include_str!("../tests/fixtures/x-video.json");
+    const VIDEOS: &str = include_str!("../tests/fixtures/x-videos.json");
 
     fn url(s: &str) -> Url {
         Url::parse(s).expect("url")
@@ -793,5 +808,64 @@ mod tests {
         let first = ids(parse(VIDEO, None).expect("first"));
         assert_eq!(first, ids(parse(VIDEO, None).expect("again")));
         assert_eq!(first, ids(from_json(&shuffled, None).expect("shuffled")));
+    }
+
+    #[test]
+    fn several_videos() {
+        let Extraction::Playlist(list) = parse(VIDEOS, None).expect("extraction") else {
+            panic!("expected a playlist");
+        };
+        assert_eq!(list.extractor, "x");
+        assert_eq!(list.id, "1700000000000000002");
+        assert_eq!(list.title.as_deref(), Some("Before and after"));
+        assert_eq!(
+            list.webpage_url.as_str(),
+            "https://x.com/sample_creator/status/1700000000000000002"
+        );
+        let videos: Vec<&MediaInfo> = list
+            .entries
+            .iter()
+            .map(|entry| match entry {
+                PlaylistEntry::Media(info) => &**info,
+                other => panic!("expected media, got {other:?}"),
+            })
+            .collect();
+        // Each is named after the site's own number for it, and its page is
+        // the link that picks it.
+        let ids: Vec<&str> = videos.iter().map(|v| v.id.as_str()).collect();
+        assert_eq!(ids, ["1700000000000000002-1", "1700000000000000002-2"]);
+        assert_eq!(videos[0].title, "Before and after (1)");
+        assert_eq!(videos[1].title, "Before and after (2)");
+        assert_eq!(
+            videos[1].webpage_url.as_str(),
+            "https://x.com/sample_creator/status/1700000000000000002/video/2"
+        );
+        assert_eq!(videos[0].duration_ms, Some(113_490));
+        assert_eq!(videos[1].duration_ms, Some(102_226));
+        assert_ne!(videos[0].formats[3].url, videos[1].formats[3].url);
+        for video in &videos {
+            let ids: Vec<&str> = video.formats.iter().map(|f| f.id.as_str()).collect();
+            assert_eq!(ids, ["hls", "http-632", "http-950", "http-2176"]);
+            assert_eq!(
+                (video.formats[3].width, video.formats[3].height),
+                (Some(720), Some(1280))
+            );
+        }
+
+        // A link with /video/2 picks the second one, under the same id.
+        let Extraction::Media(second) = parse(VIDEOS, Some(2)).expect("picked") else {
+            panic!("expected media");
+        };
+        assert_eq!(&*second, videos[1]);
+        assert_eq!(
+            classify(&second.webpage_url),
+            post_link("1700000000000000002", Some(2))
+        );
+
+        // A number past the end hands back the whole post.
+        assert_eq!(
+            parse(VIDEOS, Some(3)).expect("past the end"),
+            Extraction::Playlist(list)
+        );
     }
 }
