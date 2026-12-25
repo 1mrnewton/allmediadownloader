@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 use allmedia_types::Format;
 use serde_json::{Map, Value};
-use url::Url;
+use url::{Position, Url};
 
 use super::{format, names_a_file};
 use crate::util::{ext_from_mime, ext_from_url, is_media_ext};
@@ -59,7 +59,7 @@ pub(super) struct Link {
 impl Link {
     /// A link as `page` has it. `None` if it can't lead to media.
     pub(super) fn new(page: &Url, source: Source, link: &str, mime: Option<&str>) -> Option<Self> {
-        let url = page.join(link.trim()).ok()?;
+        let mut url = page.join(link.trim()).ok()?;
         if !matches!(url.scheme(), "http" | "https") {
             return None; // blob:, data:, javascript:
         }
@@ -68,6 +68,10 @@ impl Link {
             return None; // Empty until a script fills it in, or `#video`.
         }
         let ext = own_ext.or_else(|| mime.and_then(ext_from_mime).map(str::to_owned));
+        if ext.is_some() {
+            // Where to start playing (`#t=0.1`): the file is the same.
+            url.set_fragment(None);
+        }
         let is_page = mime.is_some_and(|m| m.contains("html"));
         if ext.is_none() && source == Source::Player && !is_page {
             return None;
@@ -190,15 +194,16 @@ fn join_by_link(places: Vec<Found>) -> Vec<Found> {
             let links = place.links.iter();
             links
                 .filter(move |link| link.ext.is_some() == of_media)
-                .map(move |link| (i, &link.url))
+                // Sites mix up `http` and `https` for one file.
+                .map(move |link| (i, &link.url[Position::BeforeUsername..]))
         })
     };
-    let mut media: HashMap<&Url, usize> = HashMap::new();
+    let mut media: HashMap<&str, usize> = HashMap::new();
     for (i, url) in links(true) {
         let first = *media.entry(url).or_insert(i);
         groups.join(first, i);
     }
-    let mut pages: HashMap<&Url, usize> = HashMap::new();
+    let mut pages: HashMap<&str, usize> = HashMap::new();
     for (i, url) in links(false) {
         if let Some(first) = media.get(url) {
             groups.join(*first, i);

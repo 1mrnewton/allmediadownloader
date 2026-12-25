@@ -787,6 +787,16 @@ mod tests {
         let page = r#"<video src="/a.mp4"></video><video src="/b.mp4"></video>
             <video src="/x.mp4"></video><video src="/b.mp4"><source src="/a.mp4"></video>"#;
         assert_eq!(listed(page), ["42 (1): /a.mp4 /b.mp4", "42 (2): /x.mp4"]);
+
+        // Where to start and how to connect make no other file.
+        let page = r#"<video src="/a.mp4#t=0.1"></video><video src="/x.mp4"></video>
+            <video src="http://site.example/a.mp4"></video><video src="/a.mp4?v=2"></video>"#;
+        let want = ["42 (1): /a.mp4 /a.mp4", "42 (2): /x.mp4", "42 (3): /a.mp4"];
+        assert_eq!(listed(page), want);
+        let twice = r#"<video src="/a.mp4#t=0.1"></video><video src="/a.mp4"></video>"#;
+        let m = media_of(twice);
+        assert_eq!(m.formats.len(), 1);
+        assert_eq!(m.formats[0].url.as_str(), "https://site.example/a.mp4");
     }
 
     #[test]
