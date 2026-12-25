@@ -368,3 +368,371 @@ fn hosts(links: &[Link]) -> String {
         more => format!("{hosts} and {more} more"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{env, fs, thread};
+
+    use allmedia_core::{JobState, JobView};
+    use allmedia_ipc::{Header, Refusal};
+    use allmedia_testkit::{Server, ServerConfig, serve};
+
+    use super::*;
+    use crate::{
+        quit::{LastSave, QUIT_WAIT},
+        start_core,
+        testing::{Folders, PATIENCE, only_job, wait_until},
+    };
+
+    /// The running app, with a window that comes forward when it is asked to.
+    struct App {
+        core: CoreHandle,
+        last_save: LastSave,
+    }
+
+    impl App {
+        fn start(folders: &Folders) -> Self {
+            let app = Self::serve(claimed(folders), folders);
+            let (app, mut shows) = app;
+            thread::spawn(move || {
+                while let Some(answer) = shows.blocking_recv() {
+                    answer.accept();
+                }
+            });
+            app
+        }
+
+        fn serve(claimed: Claimed, folders: &Folders) -> (Self, mpsc::UnboundedReceiver<Answer>) {
+            let core = start_core(&folders.0).unwrap();
+            let (reception, shows) = claimed.serve(core.clone());
+            let last_save = LastSave::new(core.clone(), QUIT_WAIT).closing(Some(reception));
+            (Self { core, last_save }, shows)
+        }
+
+        fn jobs(&self) -> Vec<JobView> {
+            wait_for(self.core.list(), PATIENCE).unwrap().unwrap()
+        }
+    }
+
+    fn claimed(folders: &Folders) -> Claimed {
+        match take_place(&folders.0.data, &[]) {
+            Place::App(Ok(claimed)) => claimed,
+            other => panic!("not the app: {other:?}"),
+        }
+    }
+
+    /// Another program's request, such as the browser's helper makes.
+    fn request(folders: &Folders, request: &Request) -> Result<Reply, Error> {
+        let client = Client::new(&Endpoint::new(&folders.0.data).unwrap());
+        Runtime::new()
+            .unwrap()
+            .block_on(client.send(request, PATIENCE))
+    }
+
+    fn send(folders: &Folders, links: Vec<Link>) -> Result<Reply, Error> {
+        request(folders, &Request::Add { links })
+    }
+
+    fn file_server() -> (Runtime, Server) {
+        let runtime = Runtime::new().unwrap();
+        let server = runtime.block_on(serve(ServerConfig::new(64 * 1024)));
+        (runtime, server)
+    }
+
+    fn args(args: &[&str]) -> Vec<Link> {
+        links(args.iter().map(OsString::from))
+    }
+
+    fn urls(links: Vec<Link>) -> Vec<String> {
+        links.into_iter().map(|link| link.url).collect()
+    }
+
+    #[test]
+    fn a_torrent_file_is_found_from_every_folder() {
+        let here = |name| env::current_dir().unwrap().join(name).display().to_string();
+        assert_eq!(
+            urls(args(&["a.torrent", "in/a: b.TORRENT"])),
+            [here("a.torrent"), here("in/a: b.TORRENT")]
+        );
+        let absolute = here("a.torrent");
+        assert_eq!(urls(args(&[&absolute])), [absolute]);
+    }
+
+    #[test]
+    fn everything_else_is_handed_over_as_it_was_typed() {
+        let typed = [
+            "https://a.example/b.torrent",
+            "magnet:?xt=urn:btih:a&dn=b.torrent",
+            "MAGNET:?dn=b.torrent",
+            "file:///a/b.torrent",
+            "a.zip",
+            "é",
+        ];
+        assert_eq!(urls(args(&typed)), typed);
+        // A second start with nothing but these is one without links.
+        assert_eq!(args(&["", " "]), []);
+    }
+
+    #[test]
+    fn a_link_comes_with_its_headers_and_a_harmless_name() {
+        let folders = Folders::new("handed");
+        let app = App::start(&folders);
+        let (_runtime, server) = file_server();
+        let link = Link {
+            page_url: Some("https://page.example/".to_owned()),
+            page_title: Some("A page".to_owned()),
+            headers: vec![
+                Header::new("Cookie", "session=s3cr3t"),
+                Header::new("Referer", "https://page.example/"),
+            ],
+            file_name: Some("../../evil".to_owned()),
+            ..Link::new(server.url())
+        };
+        assert_eq!(send(&folders, vec![link]).unwrap(), Reply::Accepted);
+
+        wait_until("the download to end", || {
+            let job = only_job(&app.core);
+            assert!(!matches!(job.state, JobState::Failed { .. }), "{job:?}");
+            job.state == JobState::Completed
+        });
+        let file = only_job(&app.core).dest.unwrap();
+        assert_eq!(file.parent().unwrap(), folders.0.downloads);
+        assert_eq!(file.file_name().unwrap(), "_.._evil");
+        assert_eq!(fs::read(file).unwrap(), *server.body);
+        // The core looks at the link before it downloads it, and may look
+        // without the headers.
+        let log = server.state.request_log.lock().unwrap();
+        let download = log.iter().rfind(|r| r.header("range").is_some()).unwrap();
+        assert_eq!(download.header("cookie"), Some("session=s3cr3t"));
+        assert_eq!(download.header("referer"), Some("https://page.example/"));
+    }
+
+    #[test]
+    fn an_answer_repeats_nothing_of_the_links() {
+        let folders = Folders::new("bad");
+        let app = App::start(&folders);
+        let bad = |url: &str| Link {
+            headers: vec![Header::new("Cookie", "session=s3cr3t; lang=en")],
+            page_title: Some("hunter5".to_owned()),
+            ..Link::new(url)
+        };
+        let all_bad = vec![
+            bad("ftp://bob:hunter2@files.example/v?token=tok3n"),
+            bad("hunter3:rest"),
+        ];
+        let Reply::Refused(Refusal { reason, message }) = send(&folders, all_bad).unwrap() else {
+            panic!("taken");
+        };
+        assert_eq!(reason, Reason::Declined);
+        assert_eq!(message, "The app can’t download links of this kind.");
+        assert_eq!(app.jobs(), []);
+
+        // One of two is enough. The good one is there.
+        let (_runtime, server) = file_server();
+        let mixed = vec![bad("hunter3:rest"), Link::new(server.url())];
+        assert_eq!(send(&folders, mixed).unwrap(), Reply::Accepted);
+        assert_eq!(only_job(&app.core).url, server.url().as_str());
+    }
+
+    #[test]
+    fn a_request_that_comes_during_the_start_is_served_after_it() {
+        let folders = Folders::new("early");
+        let claimed = claimed(&folders);
+        let (_runtime, server) = file_server();
+        thread::scope(|scope| {
+            let second = scope.spawn(|| {
+                let links = [Link::new(server.url())];
+                take_place(&folders.0.data, &links)
+            });
+            // The core takes its time.
+            thread::sleep(Duration::from_millis(300));
+            assert!(!second.is_finished());
+
+            let (app, mut shows) = App::serve(claimed, &folders);
+            // The user has started the app again and wants to see it.
+            assert!(shows.blocking_recv().unwrap().accept());
+            assert!(matches!(second.join().unwrap(), Place::HandedOver));
+            assert_eq!(only_job(&app.core).url, server.url().as_str());
+        });
+    }
+
+    #[test]
+    fn links_from_outside_leave_the_window_where_it_is() {
+        let folders = Folders::new("quiet");
+        let (_app, mut shows) = App::serve(claimed(&folders), &folders);
+        let (_runtime, server) = file_server();
+        let link = Link::new(server.url());
+        assert_eq!(send(&folders, vec![link]).unwrap(), Reply::Accepted);
+        assert!(shows.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_link_that_comes_during_quitting_is_taken_or_refused_and_never_lost() {
+        let folders = Folders::new("late");
+        let app = App::start(&folders);
+        let (_runtime, server) = file_server();
+        let mut taken: Vec<String> = Vec::new();
+        thread::scope(|scope| {
+            let sender = scope.spawn(|| {
+                let mut taken = Vec::new();
+                for n in 0.. {
+                    let url = format!("{}/late/{n}", server.base);
+                    match send(&folders, vec![Link::new(url.clone())]) {
+                        Ok(Reply::Accepted) => taken.push(url),
+                        // Both say that the app has not taken it.
+                        Ok(Reply::Refused(refusal)) => {
+                            assert_eq!(refusal.reason, Reason::Unanswered);
+                            break;
+                        }
+                        Err(Error::NotRunning) => break,
+                        Err(e) => panic!("{e}"),
+                    }
+                }
+                taken
+            });
+            wait_until("some links", || app.jobs().len() > 5);
+            assert!(app.last_save.run());
+            taken = sender.join().unwrap();
+        });
+        drop(app);
+
+        let app = App::start(&folders);
+        let kept: Vec<String> = app.jobs().into_iter().map(|job| job.url).collect();
+        assert_eq!(kept, taken);
+    }
+
+    #[test]
+    fn a_start_during_quitting_waits_and_is_the_app() {
+        let folders = Folders::new("next");
+        let core = start_core(&folders.0).unwrap();
+        let (reception, _shows) = claimed(&folders).serve(core.clone());
+        reception.close();
+        // The place is free, and the download list is not yet.
+        thread::scope(|scope| {
+            let second = scope.spawn(|| App::serve(claimed(&folders), &folders).0);
+            thread::sleep(Duration::from_millis(300));
+            assert!(!second.is_finished());
+            wait_for(core.shutdown(), PATIENCE).unwrap().unwrap();
+            assert_eq!(second.join().unwrap().jobs(), []);
+        });
+    }
+
+    #[test]
+    fn a_start_that_failed_leaves_its_place_to_the_next() {
+        let folders = Folders::new("gave-up");
+        let first = claimed(&folders);
+        thread::scope(|scope| {
+            let second = scope.spawn(|| take_place(&folders.0.data, &[]));
+            thread::sleep(Duration::from_millis(300));
+            assert!(!second.is_finished());
+            first.give_up();
+            assert!(matches!(second.join().unwrap(), Place::App(Ok(_))));
+        });
+    }
+
+    #[test]
+    fn without_a_window_nobody_is_told_that_it_came_forward() {
+        let folders = Folders::new("no-window");
+        let (_app, shows) = App::serve(claimed(&folders), &folders);
+        drop(shows);
+        // To a second start this means that the app is ending.
+        assert!(matches!(
+            request(&folders, &Request::Show),
+            Ok(Reply::Refused(refusal)) if refusal.reason == Reason::Unanswered
+        ));
+    }
+
+    /// An app of another build, as far as this one gets with it.
+    #[cfg(unix)]
+    #[test]
+    fn an_app_of_another_version_is_named_as_such() {
+        use std::{
+            io::{Read, Write},
+            os::unix::{fs::DirBuilderExt, net::UnixListener},
+        };
+
+        let folders = Folders::new("v");
+        let data = folders.0.data.canonicalize().unwrap();
+        let ipc = data.join("ipc");
+        fs::DirBuilder::new().mode(0o700).create(&ipc).unwrap();
+        let lock = fs::File::create(ipc.join("lock")).unwrap();
+        lock.lock().unwrap();
+        // The path of a socket must be short, so it gets a folder of its own.
+        let meeting = Path::new("/tmp").join(format!("amd-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&meeting).unwrap();
+        let token = "0".repeat(32);
+        let note = format!(r#"{{"token":"{token}","address":"{}"}}"#, meeting.display());
+        fs::write(ipc.join("app"), note).unwrap();
+        let socket = UnixListener::bind(meeting.join("socket")).unwrap();
+        thread::spawn(move || {
+            let (mut client, _) = socket.accept().unwrap();
+            let hello = format!(r#"{{"protocol":"allmedia-ipc","version":2,"token":"{token}"}}"#);
+            let length = u32::try_from(hello.len()).unwrap().to_le_bytes();
+            client.write_all(&length).unwrap();
+            client.write_all(hello.as_bytes()).unwrap();
+            let _ = client.read_to_end(&mut Vec::new());
+        });
+
+        let place = take_place(&folders.0.data, &args(&["https://a.example/"]));
+        let _ = fs::remove_dir_all(&meeting);
+        let expected = Failure::new(
+            Cause::OtherVersion,
+            folders.0.data.clone(),
+            "the running app is a newer build: it speaks version 2, this one version 1",
+        );
+        match place {
+            Place::Failed(failure) => assert_eq!(failure, expected),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_second_start_says_what_became_of_its_links() {
+        let data = Path::new("/data");
+        let said = |why, links| failure(why, links, data).to_string();
+        let error = NotTaken::Error;
+        assert_eq!(
+            said(NotTaken::Declined("The app is closing.".to_owned()), 2),
+            "The links weren’t added. The app is closing."
+        );
+        // Whether to add it again is for the user to find out.
+        assert_eq!(
+            said(error(Error::NoReply), 1),
+            "The link may not have been added. The running app didn’t answer. \
+             Look in its list before adding it again."
+        );
+        let too_many = Request::add(["a"; allmedia_ipc::MAX_LINKS + 1]).check();
+        assert_eq!(
+            said(error(Error::Request(too_many.unwrap_err())), 1001),
+            "The links weren’t added. They can’t be handed to the running app. \
+             (more than 1000 links)"
+        );
+        let no_answer = "All Media Downloader can’t start. The app is already running, but it \
+                         doesn’t answer. Quit it, then start it again.";
+        for (why, links) in [
+            (error(Error::Unresponsive), 1),
+            (error(Error::NoReply), 0),
+            (error(Error::OtherUser), 1),
+            (NotTaken::Ended, 1),
+            (NotTaken::Declined("No.".to_owned()), 0),
+        ] {
+            assert!(said(why, links).starts_with(no_answer));
+        }
+    }
+
+    #[test]
+    fn the_log_gets_a_few_hosts_and_no_more_of_a_link() {
+        let mut links = args(&[
+            "https://bob:hunter2@a.example/v?token=tok3n",
+            "https://a.example/w",
+            "/home/bob/a.torrent",
+        ]);
+        assert_eq!(hosts(&links), "https://a.example/…, …");
+        links.extend((0..9).map(|n| Link::new(format!("https://{n}.example/v"))));
+        assert_eq!(
+            hosts(&links),
+            "https://a.example/…, …, https://0.example/…, https://1.example/…, \
+             https://2.example/… and 6 more"
+        );
+    }
+}
