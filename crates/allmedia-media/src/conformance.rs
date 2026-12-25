@@ -15,7 +15,11 @@
 //! 3. **The real run**: it succeeds, the output is at the path and in the
 //!    container the operation asked for, the file is there and not empty,
 //!    and nothing else in the folder was added, changed or removed: no
-//!    temporary file is left and the inputs are untouched.
+//!    temporary file or folder is left and the inputs are untouched.
+//!
+//! "The folder" is everything below the case's folder, files and folders
+//! alike: a folder counts for itself, so an empty one that a backend made
+//! to work in and did not remove fails the step like a leftover file.
 //!
 //! Then it runs the case's own check on the output. That check is where
 //! knowledge of media goes (stream count, codecs, duration, payload bytes),

@@ -97,7 +97,8 @@ impl MediaOutput {
 /// **`run` leaves no partial output.** After an error or a cancel, the
 /// temporary file is gone and the output path holds what it held before:
 /// nothing, or the earlier file. Success is the only way a new file
-/// appears there.
+/// appears there. Whatever else the backend made on the way, a folder to
+/// work in included, is gone when `run` returns, on success as well.
 ///
 /// **`run` only reads its inputs.** It never changes or deletes them, and
 /// it does not create the output's folder. The caller owns both.

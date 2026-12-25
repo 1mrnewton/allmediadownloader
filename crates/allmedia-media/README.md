@@ -104,7 +104,7 @@ What is there:
   and changes nothing; a missing input is reported as `InputMissing` and
   nothing is written; a real run leaves the output it was asked for, not
   empty, at the path and in the container asked for, with no temporary file
-  left and no input touched.
+  or folder left and no input touched.
 - A place for each case's own check of the finished output.
 
 What is not there yet:
