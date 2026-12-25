@@ -10,6 +10,9 @@
 //! - **Link refresh**: downloads come from a [`Source`]. When a signed link
 //!   expires mid-download (401/403/410), the source is asked for a new one and
 //!   the same file continues.
+//! - **Connection caps**: when the server refuses a connection (429, 503, or
+//!   403 while others get data from the same link), the download goes on
+//!   with fewer.
 //! - **One file, start to end**: every range response is checked against
 //!   the size, ETag and date of the first one (and asked for with
 //!   `If-Range` when the probe returned a strong ETag). A file replaced in
@@ -20,6 +23,10 @@
 //!   place by then, but takes the next free name
 //!   ([`DownloadOptions::replace`]). [`reserve`] keeps two downloads,
 //!   also of two processes, from writing into one partial file.
+//! - **Room on the disk** is checked as soon as the size is known, before
+//!   anything is written ([`EngineError::DiskFull`]). A resumed download
+//!   needs room only for what is missing. [`free_space`] tells how much
+//!   there is.
 //! - **Retries** count failures in a row: a connection that keeps breaking
 //!   but keeps delivering is retried until the file is complete.
 //! - **Credentials stay home**: cookies and `Authorization` given for a link
@@ -59,6 +66,7 @@ mod file;
 mod probe;
 mod progress;
 mod rate;
+mod room;
 mod segments;
 mod source;
 mod traffic;
@@ -71,5 +79,6 @@ pub use file::{Reservation, reserve};
 pub use probe::{MAX_FILENAME_BYTES, ProbeInfo, sanitize_filename};
 pub use progress::{Progress, SpeedMeter};
 pub use rate::{RateLimiter, RateShare};
+pub use room::free_space;
 pub use segments::{Segment, SegmentIdx, SegmentTable};
 pub use source::{BoxFuture, Source, SourceRequest, UrlSource};

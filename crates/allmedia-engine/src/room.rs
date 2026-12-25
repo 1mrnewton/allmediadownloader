@@ -110,11 +110,9 @@ fn allocated(path: &Path) -> u64 {
 fn allocated(path: &Path) -> u64 {
     use std::os::windows::fs::MetadataExt;
     const SPARSE_OR_COMPRESSED: u32 = 0x200 | 0x800;
-    std::fs::metadata(path).map_or(0, |m| {
-        match m.file_attributes() & SPARSE_OR_COMPRESSED {
-            0 => m.len(),
-            _ => 0,
-        }
+    std::fs::metadata(path).map_or(0, |m| match m.file_attributes() & SPARSE_OR_COMPRESSED {
+        0 => m.len(),
+        _ => 0,
     })
 }
 

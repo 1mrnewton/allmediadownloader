@@ -17,6 +17,7 @@ use crate::{
     SourceRequest,
     file::PartFile,
     probe::{self, content_range_start, content_range_total},
+    room,
     segments::SegmentIdx,
     traffic::{Refusal, Refused, Traffic},
 };
@@ -650,8 +651,20 @@ async fn run_segmented(
         Some(r) => SegmentTable::from_segments(&r.segments, opts.min_split),
         None => SegmentTable::plan(total, opts.connections, opts.min_split),
     };
+    let missing = total - table.downloaded();
+    room::check(part_path.clone(), total, missing).await?;
+    // One that is there already was reserved for this download, or is its
+    // own from an earlier run.
+    let reserved = std::fs::symlink_metadata(&part_path).is_ok();
     let file = PartFile::open(&part_path, resumed.is_none())?;
-    file.set_len(total)?;
+    if let Err(e) = file.set_len(total) {
+        // A disk without sparse files can turn out to be full here.
+        let e = room::write_error(e, &part_path, missing);
+        if resumed.is_none() {
+            file.discard(reserved);
+        }
+        return Err(e);
+    }
 
     shared
         .downloaded
@@ -1254,7 +1267,9 @@ async fn flush(ctx: &Ctx, idx: SegmentIdx, buf: &mut Vec<u8>) -> Result<bool, En
         let data = buf[..len as usize].to_vec();
         if let Err(e) = ctx.file.write_at(offset, data).await {
             ctx.shared.with_table(|t| t.release(idx));
-            return Err(e.into());
+            let written = ctx.shared.downloaded.load(Ordering::Relaxed);
+            let missing = ctx.meta.total.saturating_sub(written);
+            return Err(room::write_error(e, ctx.file.path(), missing));
         }
         ctx.shared.with_table(|t| t.commit(idx, len));
         ctx.shared.downloaded.fetch_add(len, Ordering::Relaxed);
@@ -1453,7 +1468,21 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
         shared.total.store(total, Ordering::Relaxed);
     }
 
+    let expected = shared.total.load(Ordering::Relaxed);
+    if expected != UNKNOWN {
+        room::check(part_path.to_owned(), expected, expected).await?;
+    }
     let file = PartFile::open(part_path, true)?;
+    let write = async |offset: u64, data: Vec<u8>| {
+        let end = offset + data.len() as u64;
+        let missing = match expected {
+            UNKNOWN => end,
+            total => total.max(end),
+        } - offset;
+        file.write_at(offset, data)
+            .await
+            .map_err(|e| room::write_error(e, part_path, missing))
+    };
     let mut offset = 0u64;
     let mut buf = Vec::with_capacity(request.options.write_buffer);
     let mut flushed = std::time::Instant::now();
@@ -1486,7 +1515,7 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
                     if buf.len() >= request.options.write_buffer || flushed.elapsed() >= FLUSH_EVERY
                     {
                         let len = buf.len() as u64;
-                        file.write_at(offset, std::mem::take(&mut buf)).await?;
+                        write(offset, std::mem::take(&mut buf)).await?;
                         offset += len;
                         shared.downloaded.store(offset, Ordering::Relaxed);
                         flushed = std::time::Instant::now();
@@ -1496,7 +1525,7 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
             None => {
                 if !buf.is_empty() {
                     let len = buf.len() as u64;
-                    file.write_at(offset, std::mem::take(&mut buf)).await?;
+                    write(offset, std::mem::take(&mut buf)).await?;
                     offset += len;
                     shared.downloaded.store(offset, Ordering::Relaxed);
                 }
@@ -1505,7 +1534,6 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
         }
     }
 
-    let expected = shared.total.load(Ordering::Relaxed);
     if expected != UNKNOWN && offset != expected {
         return Err(EngineError::protocol(format!(
             "got {offset} bytes, server promised {expected}"
