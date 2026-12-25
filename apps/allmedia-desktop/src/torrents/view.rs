@@ -576,6 +576,7 @@ impl TorrentSheet {
                 .collect::<Vec<AnyElement>>()
         });
         div()
+            .debug_selector(|| "list".into())
             .relative()
             .flex()
             .flex_col()

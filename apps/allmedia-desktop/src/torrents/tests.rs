@@ -11,7 +11,9 @@ use gpui::{
 
 use super::*;
 use crate::{
-    theme::{ReduceMotion, SHEET_WINDOW_MARGIN, TABLE_ROW_H, Theme, WINDOW_DEFAULT, WINDOW_MIN},
+    theme::{
+        ReduceMotion, SHEET_WINDOW_MARGIN, SP_8, TABLE_ROW_H, Theme, WINDOW_DEFAULT, WINDOW_MIN,
+    },
     ui::keyboard_root,
 };
 
@@ -105,9 +107,23 @@ impl Harness<'_> {
         self.cx.simulate_click(at, Modifiers::default());
     }
 
-    fn is_in_sight(&mut self, name: &'static str) -> bool {
-        let (body, row) = (self.bounds("body"), self.bounds(name));
-        row.top() >= body.top() && row.bottom() <= body.bottom()
+    /// The row with so many rows before it. gpui remembers the bounds of what
+    /// has ever been drawn, so those of a row may be old ones. The list as a
+    /// whole is in every frame.
+    fn row(&mut self, line: usize) -> Bounds<Pixels> {
+        let list = self.bounds("list");
+        let down = point(px(0.), px(TABLE_ROW_H) * line as f32);
+        Bounds::new(list.origin + down, size(list.size.width, px(TABLE_ROW_H)))
+    }
+
+    fn is_in_sight(&mut self, part: Bounds<Pixels>) -> bool {
+        let body = self.bounds("body");
+        part.top() >= body.top() && part.bottom() <= body.bottom()
+    }
+
+    fn is_row_in_sight(&mut self, line: usize) -> bool {
+        let row = self.row(line);
+        self.is_in_sight(row)
     }
 
     fn make_window_smallest(&mut self) {
@@ -474,18 +490,23 @@ fn only_the_rows_in_sight_are_drawn(cx: &mut TestAppContext) {
     sheet.bounds("node 3");
     // To the end: the last one is over what follows the list.
     sheet.scroll_down(20_100. * TABLE_ROW_H);
-    assert!(sheet.is_in_sight("node 20000"));
-    assert!(sheet.is_in_sight("in order"));
-    // gpui remembers the bounds of what has ever been drawn.
+    let last = sheet.row(20_001);
+    assert_eq!(sheet.bounds("node 20000"), last);
+    assert!(sheet.is_in_sight(last));
+    let below = sheet.bounds("in order");
+    assert!(sheet.is_in_sight(below));
     for never in ["node 60", "node 1000", "node 19940"] {
         assert!(sheet.cx.debug_bounds(never).is_none(), "{never}");
     }
     sheet.click("node 20000");
     let files = sheet.files().unwrap();
     assert_eq!((files.len(), files.last()), (19_999, Some(&19_998)));
-    // One key leads from far down to the folder.
+    // One key leads from far down to the folder, the second row.
+    assert!(!sheet.is_row_in_sight(1));
     sheet.keys("left");
-    assert!(sheet.is_in_sight("node 0"));
+    assert!(sheet.is_row_in_sight(1));
+    let top = sheet.bounds("body").top();
+    assert_eq!(sheet.row(1).top(), top + px(SP_8), "as little as it takes");
 }
 
 #[gpui::test]
@@ -495,9 +516,10 @@ fn the_row_of_the_keyboard_is_in_sight(cx: &mut TestAppContext) {
     for _ in 0..51 {
         sheet.keys("down");
     }
-    assert!(sheet.is_in_sight("node 50"));
+    assert!(sheet.is_row_in_sight(51));
     sheet.keys("tab");
-    assert!(sheet.is_in_sight("in order"));
+    let below = sheet.bounds("in order");
+    assert!(sheet.is_in_sight(below));
     sheet.keys("left shift-tab");
     for _ in 0..51 {
         sheet.keys("up");
@@ -520,21 +542,23 @@ fn rows_stay_under_the_pointer_when_a_message_comes_and_goes(cx: &mut TestAppCon
 
     // Further down it is not, and the rows stay where they are.
     sheet.scroll_down(500.);
-    let row = sheet.bounds("node 20");
-    assert!(sheet.is_in_sight("node 20"));
+    let row = sheet.row(21);
+    assert_eq!(sheet.bounds("node 20"), row);
+    assert!(sheet.is_in_sight(row));
     sheet.click("node 20");
     assert_eq!(sheet.message(), None);
-    assert_eq!(sheet.bounds("node 20"), row);
+    assert_eq!(sheet.row(21), row);
     assert_eq!(sheet.scrolled(), px(500.) - room);
     sheet.click("node 20");
     assert!(sheet.message().is_some());
-    assert_eq!(sheet.bounds("node 20"), row);
+    assert_eq!(sheet.row(21), row);
     assert_eq!(sheet.scrolled(), px(500.));
 
     // An answer to Download is to be read.
     let full = Message::NoSpace(disk(0));
     sheet.update(|sheet, cx| sheet.set_message(Some(full), cx));
-    assert!(sheet.is_in_sight("message"));
+    let message = sheet.bounds("message");
+    assert!(sheet.is_in_sight(message));
 }
 
 #[gpui::test]
