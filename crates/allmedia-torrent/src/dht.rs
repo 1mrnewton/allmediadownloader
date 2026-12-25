@@ -4,5 +4,6 @@
 #![allow(dead_code, unused_imports, reason = "used by the parts still to come")]
 
 mod id;
+pub mod krpc;
 
 pub use id::{Contact, NodeId};
