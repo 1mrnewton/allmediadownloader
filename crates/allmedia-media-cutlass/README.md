@@ -117,70 +117,53 @@ distance.
 
 **Picture and sound that were shown together in an input are shown together
 in the output**, within one frame or one packet of sound, however many
-pieces the input came in. An input has one clock. Where a new piece (a
-fragment) starts, what happened to the clock is decided once, from the first
-samples of all tracks in the piece, and holds for all of them. So picture and
-sound can't end up on different sides of the limits below:
-
-- **Small steps.** A piece often starts a few milliseconds before or after
-  the stated end of the one before it. That is rounding. Every sample keeps
-  the time the input gave it, and the sample before the step is made
-  shorter or longer to fit, down to one tick. What it is too short for is
-  taken from the next, so nothing adds up. A step back counts as rounding
-  up to 50 ms, or when only the last sample's length was overstated. It is
-  enough that one track goes on like this.
-- **An overlap in one track only.** When one track steps back by up to a
-  second and another goes on where it was, the clock did not break.
-  Everything keeps its time, and the samples of the overlap, for which
-  there is no room, are still in the file but pass by in an instant. While
-  they do, that track is late, by no more than the overlap.
-- **A hole** (a piece that is missing) of up to ten seconds is held: the
-  sample before it lasts until the next one is due, so everything after it
-  plays at its own time. The hole is the stretch in which no track has a
-  sample. A track that pauses while another plays on, ends early or starts
-  late leaves no hole.
-- **A break in the clock**, which is a jump back (to zero, say, when a
-  broadcast restarts) or a longer stretch with nothing in it, is closed up
-  by one amount of time for all tracks. It is the largest that puts no
-  track's new samples before the end of its old ones: one track follows on
-  directly, the others are held for the bit they were shorter. A track that
-  was away and comes back at a break is moved with the others, whatever time
-  it left at.
-
-To decide, the first sample of every track in a piece has to be known. Until
-then samples wait in memory: normally one piece of the stream, at most
-64 MB. A track that has not come by then counts as starting with the others.
-
-When each track has a piece of its own, the pieces that belong together are
-found by file and by time. Pieces from different files are never taken
-together. Inside a file, a piece goes with the neighbour that starts nearer to
-it, and with the one before it when there is little between them. So the first
-piece may have its tracks in another order than the rest, or lack one. One
-case can't be told apart: all pieces in one file, one of them without one of
-the tracks, and a clock that steps back at the next by just the length of a
-piece (50 ms more or less). The wrong two may then be taken together, and
-picture and sound are out of step by up to that length, until the clock goes on
-or steps by another length.
-
-Two kinds of input are outside this:
-
-- **Tracks on clocks of their own.** When one track jumps back and another
-  goes on more than ten seconds away from it, they have no common clock. Each
-  goes on from its own end, until their times are near each other again.
-- **Pieces that hold one track each, cut at different moments.** Such pieces
-  are taken together, one of each track. When a break of one to ten seconds
-  falls between two that are taken together, they get one correction although
-  they need two. **The pieces around the break are then out of step**, by up
-  to the length of the break, and the output has a pause as long. From the
-  next piece that starts after the break in both tracks on, picture and
-  sound are in step again.
-
-The two files of a merge have a clock each. A break in one is closed up
-without looking at the other, so two files that both lack a stretch of
-almost exactly ten seconds could still be treated differently.
+files the input came in. The next section says how, and where the limits are.
 
 The layout is `ftyp`, `mdat`, `moov`: the index comes last, which lets the
 file be written in one pass whatever its size.
+
+### Picture and sound that were shown together
+
+An input has one clock, and a stream's clock can break only between two of
+its pieces. Each piece is a file of its own. So the clock is looked at **once
+per file, where the file starts**, from the first time of every track in it
+(read from the headers of the file when the copy reaches it) and the time
+every track has reached. What is found holds for all tracks and for the whole
+file, in whatever order the tracks lie in it:
+
+- **A small step** is rounding: up to 50 ms back, further back when only
+  the last sample's length was overstated, or forwards. Every sample keeps
+  the time the input gave it. The sample before the step is made shorter or
+  longer to fit, so nothing adds up. It is enough that one track goes on like
+  this.
+- **An overlap in one track only**, of up to a second while another track
+  goes on, moves nothing. There is no room for the samples of the overlap, so
+  they pass by in an instant, and until they have that track is late.
+- **A hole** of up to ten seconds in which no track has a sample is held.
+  Everything after it plays at its own time.
+- **A longer jump forwards, or any other jump back**, is a break in the
+  clock. It is closed up by one amount for all tracks: the largest that puts
+  no track's new samples before the end of its old ones. A track that is not
+  in the file is moved with the others.
+
+**Inside a file the times are trusted as they are**, a jump forwards
+included. A file in which a track starts again (a fragment that starts more
+than 50 ms before the start of the track's last sample, or no later than the
+track's first in that file) could only be copied out of step. It is refused
+as unreadable, by name, and nothing is written. That holds for the single
+files of a merge, a remux and an audio extraction too.
+
+The limits of this:
+
+| Input | What happens | Test |
+|---|---|---|
+| Tracks on clocks of their own: one jumps back, another goes on more than ten seconds away from it | Each goes on from its own end, until their times are near each other again | `tracks_on_clocks_of_their_own_go_their_own_way` in `src/clock.rs` |
+| Files that hold one track each, cut at different moments | The first file after a break decides. **What is read until both tracks are past the break is out of step**, by up to its length. Cut at the same moments, they are in step | `files_of_one_track_each_...` in `src/clock.rs` |
+| An overlap in one track only | That track is late by up to the overlap while it lasts, and on time again after it | `larger_overlaps_leave_picture_and_sound_in_step` in `tests/timing.rs` |
+| A jump forwards inside one file, however long | Held, as the file says | `inside_a_file_the_times_are_trusted` in `src/clock.rs` |
+| A clock that starts again inside one file | Refused | `a_file_whose_clock_starts_again_inside_is_refused` in `tests/timing.rs` |
+
+The two files of a merge have a clock each, and neither is corrected.
 
 ### What it does not carry over, and says so
 
@@ -196,6 +179,9 @@ file be written in one pass whatever its size.
   track's times had to move; otherwise the input is refused.
 - **A track without decoder settings** is refused: the copy could not be
   played.
+- **A piece that would hide the ones after it** is refused by name: one whose
+  last box does not end where the file does, or that ends with an index of
+  its own (`mfra`). Cutlass reads the pieces as one file and would stop there.
 
 ### What it leaves out without saying
 
@@ -220,15 +206,14 @@ cargo test -p allmedia-media-cutlass --test ffprobe -- --ignored   # needs ffpro
   with only this backend planning the MP4 merge on it.
 - `tests/cancel.rs`: a cancel, and a dropped future, in the middle of a
   merge of an input made large at test time.
-- `tests/timing.rs`: streams with holes, small and large steps, restarts and
-  tracks that are away for a while, made from the fixtures by rewriting the
-  decode times of their pieces. Every sample's time in the output is
-  compared with the one the input gave it. Steps that put the two tracks on
-  either side of a limit, and hundreds of steps of mixed sizes, are checked
-  piece by piece, with the picture first, the sound first, and each track in
-  a fragment of its own, also when the first piece has its tracks in another
-  order or has only one, and with the pieces in files of their own or all in
-  one.
+- `tests/timing.rs`: streams made from the fixtures by rewriting the decode
+  times of their pieces, one file per piece: holes, steps of any size,
+  restarts, pieces without one of the tracks, sound that is a constant bit
+  before or after the picture, and a thousand random mixtures of these. Each
+  with the picture first, the sound first, and each track in a fragment of
+  its own. The distance between every picture and every sound of a piece is
+  compared with the input's. Then several fragments in one file: exact with
+  a steady clock, refused when it starts again.
 - `tests/edges.rs`: holes, pieces from the middle, bad and mislabelled
   inputs, protected and turned files, existing outputs, progress.
 - `tests/ffprobe.rs` (ignored by default) asks ffprobe about each output
