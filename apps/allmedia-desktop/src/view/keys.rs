@@ -25,6 +25,9 @@ actions!(
         SelectNext,
         ToggleSelected,
         OpenSelected,
+        /// Opens as Return does. An action of its own because the menu has
+        /// no character for that key.
+        OpenFromMenu,
         RemoveSelected,
         RetrySelected,
         RevealSelected,
@@ -111,6 +114,13 @@ fn mac_bindings() -> Vec<KeyBinding> {
     ]
 }
 
+#[cfg(test)]
+pub(super) fn all_bindings() -> Vec<KeyBinding> {
+    let mut all = bindings();
+    all.extend(mac_bindings());
+    all
+}
+
 impl MainView {
     /// What works anywhere in the window.
     pub(super) fn window_actions(&self, root: Div, cx: &mut Context<Self>) -> Div {
@@ -175,7 +185,10 @@ impl MainView {
                 }))
             })
             .when(has_file, |root| {
-                root.on_action(cx.listener(|this, _: &RevealSelected, _, cx| {
+                root.on_action(cx.listener(|this, _: &OpenFromMenu, _, cx| {
+                    this.open_selected(cx);
+                }))
+                .on_action(cx.listener(|this, _: &RevealSelected, _, cx| {
                     if let Some(id) = this.selected_file() {
                         this.reveal(id, cx);
                     }
@@ -226,9 +239,7 @@ impl MainView {
             })
             .when(has_file, |list| {
                 list.on_action(cx.listener(|this, _: &OpenSelected, _, cx| {
-                    if let Some(id) = this.selected_file() {
-                        this.open(id, cx);
-                    }
+                    this.open_selected(cx);
                 }))
             })
             .when(!selected.is_empty(), |list| {
@@ -245,6 +256,12 @@ impl MainView {
                     this.copy(this.list.links(&selected), said, cx);
                 }))
             })
+    }
+
+    fn open_selected(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.selected_file() {
+            self.open(id, cx);
+        }
     }
 
     fn focus_link(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -293,8 +310,7 @@ mod tests {
 
     #[test]
     fn no_key_does_two_things_in_one_place() {
-        let mut all = bindings();
-        all.extend(mac_bindings());
+        let all = all_bindings();
         for (i, a) in all.iter().enumerate() {
             for b in &all[i + 1..] {
                 let same_place = a.predicate() == b.predicate();

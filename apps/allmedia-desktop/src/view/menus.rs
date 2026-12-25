@@ -15,7 +15,6 @@ pub(super) struct Labels {
     pub(super) resumes: bool,
     /// Nothing is left to pause: the item resumes all.
     pub(super) resumes_all: bool,
-    pub(super) full_screen: bool,
 }
 
 pub(super) fn set(labels: Labels, cx: &App) {
@@ -68,11 +67,8 @@ fn menus(labels: Labels) -> Vec<Menu> {
                 MenuItem::action("Paused", keys::FilterPaused),
                 MenuItem::action("Done", keys::FilterDone),
                 MenuItem::action("Needs attention", keys::FilterNeedsAttention),
-                line(),
-                MenuItem::action(
-                    pick(labels.full_screen, "Exit full screen", "Enter full screen"),
-                    keys::ToggleFullScreen,
-                ),
+                // The system adds full screen to the menu of this name by
+                // itself; one of ours would be the second.
             ],
         ),
         menu(
@@ -84,7 +80,7 @@ fn menus(labels: Labels) -> Vec<Menu> {
                 ),
                 MenuItem::action("Retry", keys::RetrySelected),
                 line(),
-                MenuItem::action("Open", keys::OpenSelected),
+                MenuItem::action("Open", keys::OpenFromMenu),
                 MenuItem::action("Show in Finder", keys::RevealSelected),
                 MenuItem::action("Copy details", keys::CopyDetails),
                 line(),
@@ -173,9 +169,32 @@ mod tests {
         let paused = download(Labels {
             resumes: true,
             resumes_all: true,
-            full_screen: true,
         });
         assert!(paused.contains(&"Resume".to_owned()));
         assert!(paused.contains(&"Resume all".to_owned()));
+    }
+
+    /// gpui knows some key names only. Of another it makes the first letter
+    /// the item's key: with "enter", a bare E would open the file.
+    #[test]
+    fn every_key_of_an_item_is_one_the_menu_can_show() {
+        let known = ["space", "backspace", "delete", "escape", "up", "down"];
+        let bindings = keys::all_bindings();
+        for menu in menus(Labels::default()) {
+            for item in &menu.items {
+                let MenuItem::Action { name, action, .. } = item else {
+                    continue;
+                };
+                let first = bindings
+                    .iter()
+                    .find(|binding| binding.action().partial_eq(action.as_ref()));
+                let Some(first) = first else { continue };
+                let key = first.keystrokes()[0].key();
+                assert!(
+                    key.chars().count() == 1 || known.contains(&key),
+                    "{name} would show the first letter of {key:?}"
+                );
+            }
+        }
     }
 }

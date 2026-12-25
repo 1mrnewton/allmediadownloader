@@ -359,11 +359,10 @@ impl MainView {
     }
 
     /// Sets the menu bar when a word in it has changed.
-    fn update_menus(&mut self, window: &Window, cx: &mut Context<Self>) {
+    fn update_menus(&mut self, cx: &mut Context<Self>) {
         let labels = menus::Labels {
             resumes: matches!(self.list.toggle(&self.selected()), Some(Toggle::Resume(_))),
             resumes_all: !self.list.any_can_pause() && self.list.any_can_resume(),
-            full_screen: window.is_fullscreen(),
         };
         if self.menus != Some(labels) {
             self.menus = Some(labels);
@@ -382,7 +381,7 @@ impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::of(cx);
         self.visible = self.list.visible(self.filter);
-        self.update_menus(window, cx);
+        self.update_menus(cx);
         let main_column = f32::from(window.viewport_size().width) - SIDEBAR_W;
         self.columns = Columns::for_width(main_column);
 
