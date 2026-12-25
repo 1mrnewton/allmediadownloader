@@ -17,7 +17,7 @@ const RUN: Duration = Duration::from_secs(1);
 
 fn main() {
     // What the data decrypts to makes no difference to the work.
-    let segment: Vec<u8> = (0..SEGMENT).map(|at| (at * 31 >> 3) as u8).collect();
+    let segment: Vec<u8> = (0..SEGMENT).map(|at| ((at * 31) >> 3) as u8).collect();
     let key = AesKey::from(*b"made-up-key-0001");
     let mut plain = Vec::with_capacity(CHUNK + 16);
 
