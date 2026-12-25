@@ -270,7 +270,8 @@ async fn pause_then_resume_continues_where_it_stopped() {
 }
 
 /// Runs a download until `bytes` are on disk, pauses it and returns the
-/// state to resume from. The server must be slow enough not to finish first.
+/// state to resume from. The server must be slow enough not to finish
+/// first, also when the machine is busy and this task gets its turn late.
 async fn pause_after(
     engine: &Engine,
     server: &allmedia_testkit::Server,
@@ -290,14 +291,14 @@ async fn pause_after(
 #[tokio::test]
 async fn resume_without_its_part_file_starts_over() {
     let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(5),
+        chunk_delay: Duration::from_millis(20),
         ..ServerConfig::new(4 * MIB)
     })
     .await;
     let dir = TempDir::new("resume-deleted");
     let dest = dir.path("out.bin");
     let engine = engine();
-    let state = pause_after(&engine, &server, &dest, MIB as u64).await;
+    let state = pause_after(&engine, &server, &dest, 512 * KIB as u64).await;
 
     // Someone cleaned up the folder while the download was paused.
     std::fs::remove_file(part_path(&dest)).unwrap();
@@ -319,14 +320,14 @@ async fn resume_without_its_part_file_starts_over() {
 #[tokio::test]
 async fn resume_with_a_truncated_part_file_starts_over() {
     let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(5),
+        chunk_delay: Duration::from_millis(20),
         ..ServerConfig::new(4 * MIB)
     })
     .await;
     let dir = TempDir::new("resume-truncated");
     let dest = dir.path("out.bin");
     let engine = engine();
-    let state = pause_after(&engine, &server, &dest, MIB as u64).await;
+    let state = pause_after(&engine, &server, &dest, 512 * KIB as u64).await;
 
     // The part file lost its second half (a copy that was cut short, a
     // sync tool, a full disk): the saved state no longer describes it.
@@ -616,7 +617,7 @@ async fn expired_link_is_refreshed_mid_download() {
 /// the server honours `If-Range` or not, the engine must notice.
 async fn refresh_to_another_file(name: &str, ignore_if_range: bool) {
     let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(3),
+        chunk_delay: Duration::from_millis(20),
         ..ServerConfig::new(3 * MIB)
     })
     .await;
@@ -636,7 +637,7 @@ async fn refresh_to_another_file(name: &str, ignore_if_range: bool) {
     req.options = options();
 
     let handle = engine().start(req);
-    wait_for_bytes(&handle, 512 * KIB as u64).await;
+    wait_for_bytes(&handle, 256 * KIB as u64).await;
     *server.state.valid_path.lock().unwrap() = "/gone".into();
     server.state.chunk_delay_ms.store(0, Ordering::SeqCst);
 
@@ -667,7 +668,7 @@ async fn refresh_to_a_different_file_fails_without_if_range_support() {
 /// length, another ETag and other bytes.
 async fn replaced_mid_download(name: &str, ignore_if_range: bool) {
     let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(3),
+        chunk_delay: Duration::from_millis(20),
         ..ServerConfig::new(3 * MIB)
     })
     .await;
@@ -679,7 +680,7 @@ async fn replaced_mid_download(name: &str, ignore_if_range: bool) {
     let dest = dir.path("out.bin");
 
     let handle = engine().start(request(server.url(), &dest));
-    wait_for_bytes(&handle, 512 * KIB as u64).await;
+    wait_for_bytes(&handle, 256 * KIB as u64).await;
     server.replace_file(3 * MIB, "\"v2\"");
     server.state.chunk_delay_ms.store(0, Ordering::SeqCst);
 
@@ -705,7 +706,7 @@ async fn file_replaced_mid_download_fails_without_if_range_support() {
 async fn file_with_a_new_date_mid_download_fails() {
     // No ETag at all: Last-Modified is the only validator.
     let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(3),
+        chunk_delay: Duration::from_millis(20),
         ..ServerConfig::new(3 * MIB)
     })
     .await;
@@ -715,7 +716,7 @@ async fn file_with_a_new_date_mid_download_fails() {
     let dest = dir.path("out.bin");
 
     let handle = engine().start(request(server.url(), &dest));
-    wait_for_bytes(&handle, 512 * KIB as u64).await;
+    wait_for_bytes(&handle, 256 * KIB as u64).await;
     *server.state.last_modified.lock().unwrap() = "Thu, 22 Oct 2015 09:00:00 GMT".into();
     server.cut_connections();
     server.state.chunk_delay_ms.store(0, Ordering::SeqCst);
