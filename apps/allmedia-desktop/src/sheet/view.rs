@@ -65,8 +65,9 @@ pub(crate) enum Message {
     /// Nothing can be downloaded without ffmpeg, and it is not there.
     NeedsFfmpeg,
     Expired,
-    /// Shown only while the choice needs more than is free, so a smaller one
-    /// makes it go away. A choice of unknown size is let through.
+    /// The choice does not fit. Shown until another one is chosen that does,
+    /// or that may: one of unknown size is let through, to be refused in its
+    /// turn.
     NoSpace {
         disk: SharedString,
         free: u64,
@@ -89,6 +90,9 @@ pub(crate) struct FormatSheet {
     remember: bool,
     folder: PathBuf,
     message: Option<Message>,
+    /// The choice is the one the message was about, whatever is known of its
+    /// size.
+    refused: bool,
     busy: bool,
     closing: bool,
     sound: Option<Entity<Select>>,
@@ -152,6 +156,7 @@ impl FormatSheet {
             remember: false,
             folder: options.folder,
             message: None,
+            refused: false,
             busy: false,
             closing: false,
             sound: None,
@@ -204,6 +209,7 @@ impl FormatSheet {
     pub(crate) fn set_message(&mut self, message: Option<Message>, cx: &mut Context<Self>) {
         let had_one = self.message.is_some();
         self.message = message;
+        self.refused = self.message.is_some();
         self.busy = false;
         if self.message.is_some() {
             // It stands at the top of the body.
@@ -286,19 +292,36 @@ impl FormatSheet {
         (sound.map(|s| s.lang.clone()), subtitle.cloned())
     }
 
-    /// How much more room the choice needs than there is.
-    fn missing_space(&self) -> Option<u64> {
+    /// Whether there is too little room for the choice, as far as is known.
+    fn lacks_space(&self) -> bool {
         let Some(Message::NoSpace { free, .. }) = &self.message else {
-            return None;
+            return false;
         };
-        let needed = self.chosen.size(&self.offer).bytes()?;
-        needed.checked_sub(*free).filter(|missing| *missing > 0)
+        self.refused || self.chosen.known_bytes(&self.offer) > *free
+    }
+
+    /// Changes the choice. What was refused before says nothing about a new
+    /// one.
+    fn change(&mut self, change: impl FnOnce(&mut Choosing, &Offer)) {
+        let before = self.chosen.choice(&self.offer);
+        change(&mut self.chosen, &self.offer);
+        if self.chosen.choice(&self.offer) != before {
+            self.refused = false;
+        }
+    }
+
+    /// Changes the row of the radio group.
+    fn change_row(&mut self, change: impl FnOnce(&mut Choosing, &Offer)) {
+        let lacked = self.lacks_space();
+        self.change(change);
+        // The message comes and goes above the rows and moves them.
+        self.to_reveal |= self.lacks_space() != lacked;
     }
 
     /// The choice, if it can be downloaded now.
     fn ready(&self) -> Option<Choice> {
         let stopped = matches!(self.message, Some(Message::NeedsFfmpeg | Message::Expired))
-            || self.missing_space().is_some();
+            || self.lacks_space();
         self.chosen.choice(&self.offer).filter(|_| !stopped)
     }
 
@@ -346,30 +369,31 @@ impl FormatSheet {
     }
 
     fn choose(&mut self, row: Row, window: &mut Window, cx: &mut Context<Self>) {
-        self.chosen.choose(&self.offer, row);
+        self.change_row(|chosen, offer| chosen.choose(offer, row));
         window.focus(&self.quality);
         cx.notify();
     }
 
     fn toggle_table(&mut self, cx: &mut Context<Self>) {
-        self.chosen.toggle_table(&self.offer, self.default);
+        let default = self.default;
+        self.change_row(|chosen, offer| chosen.toggle_table(offer, default));
         if self.chosen.table_open() {
             // In a small window the table opens below the edge of the body.
             let rows = TABLE_ROW_H * self.offer.formats().len() as f32;
             let table = TABLE_BUTTON_ROW_H + TABLE_HEADER_H + rows;
             self.reveal_row(&self.table_button_at, 0, table, cx);
             // It may be far down in the table.
-            self.to_reveal = matches!(self.chosen.row(), Some(Row::Format(_)));
+            self.to_reveal |= matches!(self.chosen.row(), Some(Row::Format(_)));
         }
         cx.notify();
     }
 
     fn tick(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.cursor = row;
-        match row.checked_sub(1) {
-            None => self.chosen.tick_all(&self.offer),
-            Some(video) => self.chosen.tick(&self.offer, video),
-        }
+        self.change(|chosen, offer| match row.checked_sub(1) {
+            None => chosen.tick_all(offer),
+            Some(video) => chosen.tick(offer, video),
+        });
         window.focus(&self.list);
         cx.notify();
     }
@@ -489,7 +513,7 @@ impl FormatSheet {
         if !self.has_quality() {
             return;
         }
-        self.chosen.step(&self.offer, forward);
+        self.change_row(|chosen, offer| chosen.step(offer, forward));
         window.focus(&self.quality);
         self.reveal_chosen(cx);
         cx.notify();
@@ -679,27 +703,31 @@ impl FormatSheet {
     }
 
     fn message(&self, t: &Theme) -> Option<Div> {
-        let (danger, text) = match self.message.as_ref()? {
-            Message::NeedsFfmpeg => (
-                false,
-                "Every format of this video needs ffmpeg, and it isn’t installed.".to_owned(),
-            ),
-            Message::Expired => (
-                false,
-                "This link has expired. The page has to be read again.".to_owned(),
-            ),
-            Message::NoSpace { disk, .. } => {
-                let missing = format::size(self.missing_space()?);
-                (
-                    true,
-                    format!(
-                        "Not enough space on {disk} for this. Free up {missing} or pick a \
-                         smaller format."
-                    ),
+        let danger = matches!(self.message, Some(Message::NoSpace { .. }));
+        Some(parts::message(danger, self.message_text()?, t))
+    }
+
+    /// What the message says now, if it still applies.
+    pub(super) fn message_text(&self) -> Option<String> {
+        Some(match self.message.as_ref()? {
+            Message::NeedsFfmpeg => {
+                "Every format of this video needs ffmpeg, and it isn’t installed.".to_owned()
+            }
+            Message::Expired => "This link has expired. The page has to be read again.".to_owned(),
+            Message::NoSpace { .. } if !self.lacks_space() => return None,
+            Message::NoSpace { disk, free } => {
+                // Without the whole size nobody can say how much is missing.
+                let needed = self.chosen.size(&self.offer).bytes();
+                let missing = needed
+                    .and_then(|needed| needed.checked_sub(*free))
+                    .filter(|missing| *missing > 0)
+                    .map_or_else(|| "some space".to_owned(), format::size);
+                format!(
+                    "Not enough space on {disk} for this. Free up {missing} or pick a smaller \
+                     format."
                 )
             }
-        };
-        Some(parts::message(danger, text, t))
+        })
     }
 
     fn presets(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> Div {

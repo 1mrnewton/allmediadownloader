@@ -146,6 +146,11 @@ impl Harness<'_> {
         self.answer().map(|(choice, _)| choice)
     }
 
+    fn message(&mut self) -> Option<String> {
+        self.sheet
+            .read_with(self.cx, |sheet, _| sheet.message_text())
+    }
+
     fn focused(&mut self) -> Option<FocusHandle> {
         self.cx.update(|window, cx| window.focused(cx))
     }
@@ -701,6 +706,56 @@ fn a_smaller_choice_fits_on_a_full_disk(cx: &mut TestAppContext) {
     assert_eq!(sheet.chosen(), None);
     sheet.keys("down");
     assert_eq!(sheet.chosen(), Some(Choice::Preset(Preset::UpTo(720))));
+}
+
+#[gpui::test]
+fn a_refusal_is_told_when_the_size_is_not_known(cx: &mut TestAppContext) {
+    let mut sheet = open_with(one(&["a"]), Preset::Compatible, cx);
+    let full = |free| {
+        let disk = "Macintosh HD".into();
+        Some(Message::NoSpace { disk, free })
+    };
+    sheet.update(|sheet, cx| sheet.set_message(full(100 * MB), cx));
+    assert!(sheet.message().unwrap().contains("Free up some space"));
+    assert_eq!(sheet.chosen(), None);
+    // Another that is known not to fit, and one that does.
+    sheet.keys("up up");
+    assert!(sheet.message().unwrap().contains("Free up 42.0 MB"));
+    assert_eq!(sheet.chosen(), None);
+    sheet.keys("down");
+    assert_eq!(sheet.message(), None);
+    assert_eq!(sheet.chosen(), Some(Choice::Preset(Preset::UpTo(720))));
+    // An estimate that was too low.
+    sheet.update(|sheet, cx| sheet.set_message(full(70 * MB), cx));
+    assert!(sheet.message().unwrap().contains("Free up some space"));
+    assert_eq!(sheet.chosen(), None);
+    // It can be tried again after something else was chosen.
+    sheet.keys("down up");
+    assert_eq!(sheet.message(), None);
+    assert_eq!(sheet.chosen(), Some(Choice::Preset(Preset::UpTo(720))));
+}
+
+#[gpui::test]
+fn the_known_sizes_of_a_list_count_when_space_is_short(cx: &mut TestAppContext) {
+    let mut offer = several(3);
+    videos(&mut offer)[2].sizes.clear();
+    let mut sheet = open(offer, cx);
+    let full = Message::NoSpace {
+        disk: "Macintosh HD".into(),
+        free: MB,
+    };
+    sheet.update(|sheet, cx| sheet.set_message(Some(full), cx));
+    assert!(sheet.message().unwrap().contains("Free up some space"));
+    // Two that are known are too many, whatever the third takes.
+    sheet.click("video 2");
+    assert!(sheet.message().unwrap().contains("Free up 1.00 MB"));
+    sheet.click("video 2");
+    assert!(sheet.message().unwrap().contains("Free up some space"));
+    assert_eq!(sheet.chosen(), None);
+    // One and the unknown one may fit.
+    sheet.click("video 0");
+    assert_eq!(sheet.message(), None);
+    assert_eq!(sheet.chosen(), items(&[1, 2]));
 }
 
 #[gpui::test]

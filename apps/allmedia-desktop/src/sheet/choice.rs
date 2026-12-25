@@ -216,17 +216,33 @@ impl Choosing {
         }
     }
 
+    /// What the download takes at the least: the part of its size that is
+    /// known.
+    pub(super) fn known_bytes(&self, offer: &Offer) -> u64 {
+        match self.row {
+            Some(Row::Preset(ix)) if offer.is_several() => self
+                .ticked_sizes(offer, ix)
+                .filter_map(Size::bytes)
+                .fold(0, u64::saturating_add),
+            _ => self.size(offer).bytes().unwrap_or(0),
+        }
+    }
+
     /// What the ticked videos take with the preset in this row. One unknown
     /// size makes the total unknown: a sum of the others would be too low.
     pub(super) fn total(&self, offer: &Offer, preset: usize) -> Size {
+        self.ticked_sizes(offer, preset)
+            .reduce(Size::plus)
+            .unwrap_or(Size::Unknown)
+    }
+
+    fn ticked_sizes(&self, offer: &Offer, preset: usize) -> impl Iterator<Item = Size> {
         offer
             .videos()
             .iter()
             .zip(&self.ticked)
             .filter(|(_, ticked)| **ticked)
-            .map(|(video, _)| video.sizes.get(preset).copied().unwrap_or(Size::Unknown))
-            .reduce(Size::plus)
-            .unwrap_or(Size::Unknown)
+            .map(move |(video, _)| video.sizes.get(preset).copied().unwrap_or(Size::Unknown))
     }
 }
 

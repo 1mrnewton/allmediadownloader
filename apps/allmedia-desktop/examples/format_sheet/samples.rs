@@ -55,6 +55,18 @@ pub(crate) const SAMPLES: &[Sample] = &[
             })
         },
     },
+    // The best has no size. The others have, and it is told how much is
+    // missing.
+    Sample {
+        name: "no-space-unknown",
+        offer: sizes,
+        message: || {
+            Some(Message::NoSpace {
+                disk: "Macintosh HD".into(),
+                free: 90 * MB,
+            })
+        },
+    },
 ];
 
 const MB: u64 = 1024 * 1024;
