@@ -174,17 +174,17 @@ fn player_data(page: &str, marker: &str) -> Option<Value> {
 /// Reads a player reply. No I/O.
 fn from_reply(reply: &Value, id: &str) -> Result<Extraction, ExtractError> {
     let Reading { media, left_out } = read(reply, id)?;
+    // Before what is only not supported yet: protected videos never will be.
+    if media.formats.is_empty() && left_out.all_protected() {
+        return Err(ExtractError::Drm);
+    }
     if media.is_live {
         return Err(ExtractError::NotSupported("YouTube live streams"));
     }
     if media.formats.is_empty() {
         // Nothing is made up: a video without a link that can be fetched
         // is one we can't download yet.
-        return Err(if left_out.all_protected() {
-            ExtractError::Drm
-        } else {
-            ExtractError::NotSupported("YouTube videos")
-        });
+        return Err(ExtractError::NotSupported("YouTube videos"));
     }
     Ok(Extraction::Media(Box::new(media)))
 }
@@ -263,8 +263,16 @@ fn read(reply: &Value, id: &str) -> Result<Reading, ExtractError> {
 fn formats(streaming: &Value) -> (Vec<Format>, LeftOut) {
     let mut left_out = LeftOut::default();
     let mut found: Vec<(Rank, Format)> = Vec::new();
+    let entries = |list: &str| streaming[list].as_array().into_iter().flatten();
+    // Where the player gets licences for the video. Then all of it is
+    // protected, whether its entries say so or not.
+    if names_any(&streaming["licenseInfos"]) {
+        let listed = entries("adaptiveFormats").chain(entries("formats")).count();
+        left_out.protected = listed.max(1);
+        return (Vec::new(), left_out);
+    }
     for (list, has_both) in [("adaptiveFormats", false), ("formats", true)] {
-        for entry in streaming[list].as_array().into_iter().flatten() {
+        for entry in entries(list) {
             match entry_link(entry) {
                 // The same id twice: the first stays, so the id keeps
                 // naming one encoding.
@@ -302,13 +310,8 @@ fn formats(streaming: &Value) -> (Vec<Format>, LeftOut) {
 
 /// The link of one encoding, if it can be fetched as it is.
 fn entry_link(entry: &Value) -> Result<Url, Missing> {
-    // The DRM systems an encoding is under. Anything but "none" counts.
-    let protected = match &entry["drmFamilies"] {
-        Value::Null => false,
-        Value::Array(systems) => !systems.is_empty(),
-        _ => true,
-    };
-    if protected {
+    // The DRM systems an encoding is under.
+    if names_any(&entry["drmFamilies"]) {
         return Err(Missing::Protected);
     }
     if let Some(url) = link(&entry["url"]) {
@@ -325,6 +328,16 @@ fn entry_link(entry: &Value) -> Result<Url, Missing> {
         return Err(Missing::PlayerCode);
     }
     Err(Missing::NoLink)
+}
+
+/// Whether a field that lists DRM systems or licences names any. Whatever is
+/// not plainly "none" counts.
+fn names_any(listed: &Value) -> bool {
+    match listed {
+        Value::Null => false,
+        Value::Array(names) => !names.is_empty(),
+        _ => true,
+    }
 }
 
 /// Whether the link has a parameter `n`, which the site's player rewrites
@@ -1169,6 +1182,50 @@ mod tests {
         streaming["dashManifestUrl"] = "https://media.example/manifest/dash/n/abc".into();
         assert!(matches!(
             from_reply(&with_links, "jNQXAC9IVRw"),
+            Err(ExtractError::Drm)
+        ));
+    }
+
+    /// The licences of a video stand beside its encodings. No reply seen had
+    /// them; this is `VIDEO` and the one with links, with the field added.
+    #[test]
+    fn a_video_that_takes_a_licence() {
+        let licences = json!([{ "drmFamily": "WIDEVINE",
+            "url": "https://media.example/licence" }]);
+        for (fixture, listed) in [(VIDEO, 14), (WITH_LINKS, 17)] {
+            let mut licensed = reply(fixture);
+            licensed["streamingData"]["licenseInfos"] = licences.clone();
+            let reading = read(&licensed, "jNQXAC9IVRw").expect("video");
+            // Links and manifests are there, and none of them is offered.
+            assert!(reading.media.formats.is_empty());
+            let all = LeftOut {
+                protected: listed,
+                ..LeftOut::default()
+            };
+            assert_eq!(reading.left_out, all);
+            assert!(matches!(
+                from_reply(&licensed, "jNQXAC9IVRw"),
+                Err(ExtractError::Drm)
+            ));
+            // A field that lists none says nothing.
+            licensed["streamingData"]["licenseInfos"] = json!([]);
+            let without = read(&reply(fixture), "jNQXAC9IVRw").expect("video");
+            let empty = read(&licensed, "jNQXAC9IVRw").expect("video");
+            assert_eq!(empty.left_out, without.left_out);
+            assert_eq!(empty.media.formats, without.media.formats);
+        }
+
+        // Also where nothing else is listed, and for a live stream.
+        let bare = json!({ "playabilityStatus": { "status": "OK" },
+            "streamingData": { "licenseInfos": licences } });
+        assert!(matches!(
+            from_reply(&bare, "jNQXAC9IVRw"),
+            Err(ExtractError::Drm)
+        ));
+        let mut live = reply(LIVE);
+        live["streamingData"]["licenseInfos"] = licences;
+        assert!(matches!(
+            from_reply(&live, "4t4AQ15yj1M"),
             Err(ExtractError::Drm)
         ));
     }
