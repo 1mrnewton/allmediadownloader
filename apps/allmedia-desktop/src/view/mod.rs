@@ -49,8 +49,7 @@ pub(crate) struct MainView {
     list: Downloads,
     filter: Filter,
     selection: Selection,
-    /// The last press on a button of a row.
-    last_press: Option<row::Press>,
+    presses: row::Presses,
     /// Indices into `rows` that pass `filter`; rebuilt every render.
     visible: Vec<usize>,
     /// The columns the window has room for; set every render.
@@ -135,7 +134,7 @@ impl MainView {
             list: Downloads::default(),
             filter: Filter::All,
             selection: Selection::default(),
-            last_press: None,
+            presses: row::Presses::default(),
             visible: Vec::new(),
             columns: Columns::default(),
             speeds: VecDeque::from(vec![0; SPEED_SAMPLES_METER]),

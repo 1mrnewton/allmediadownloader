@@ -1,7 +1,7 @@
 //! What the window shows, as plain data: no gpui types, so it can be tested
 //! without a window.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, time::Instant};
 
 use allmedia_core::{CoreEvent, JobId, JobProgress, JobState, JobView, Settings};
 
@@ -20,6 +20,12 @@ pub(super) struct Row {
     /// The download completed while the window was watching it: its bar
     /// shows the completion step until the view ends it.
     pub(super) completing: bool,
+    /// When the state last changed, if the window saw that.
+    pub(super) changed: Option<Instant>,
+    /// When the button that takes the row away last changed its place, if
+    /// the window saw that. Until a hand can have seen it too, a press there
+    /// was meant for what stood there before.
+    pub(super) remove_moved: Option<Instant>,
 }
 
 impl Row {
@@ -30,6 +36,21 @@ impl Row {
             eta: None,
             connections: 0,
             completing: false,
+            changed: None,
+            remove_moved: None,
+        }
+    }
+
+    /// Takes what the core says of this download now.
+    fn set_job(&mut self, job: JobView) {
+        let (state, was_last) = (self.state(), self.is_remove_last());
+        self.job = job;
+        let now = Instant::now();
+        if self.state() != state {
+            self.changed = Some(now);
+        }
+        if self.is_remove_last() != was_last {
+            self.remove_moved = Some(now);
         }
     }
 
@@ -187,6 +208,12 @@ impl Row {
     /// download starts.
     pub(super) fn has_remove(&self) -> bool {
         self.action() != Some(Action::Cancel)
+    }
+
+    /// Whether the button at the row's end takes the row away. On a failed
+    /// row that is Retry, and Remove stands before it.
+    pub(super) fn is_remove_last(&self) -> bool {
+        self.action() != Some(Action::Retry)
     }
 }
 
@@ -737,7 +764,7 @@ impl Downloads {
         }
         match event {
             CoreEvent::Added(job) => match self.position(job.id) {
-                Some(i) => self.rows[i].job = job,
+                Some(i) => self.rows[i].set_job(job),
                 None => self.rows.push(Row::new(job)),
             },
             CoreEvent::Changed(job) => {
@@ -760,7 +787,7 @@ impl Downloads {
                     // while the row stays done, until the view ends it.
                     row.completing = job.state == JobState::Completed
                         && (row.completing || row.job.state != JobState::Completed);
-                    row.job = JobView { downloaded, ..job };
+                    row.set_job(JobView { downloaded, ..job });
                 }
             }
             CoreEvent::Removed(id) => self.rows.retain(|r| r.job.id != id),
@@ -1689,6 +1716,30 @@ mod tests {
                 assert_eq!(row.has_remove(), !is_cancel, "{state:?} with {done}");
             }
         }
+    }
+
+    #[test]
+    fn a_row_knows_when_it_changed_and_when_remove_changed_its_place() {
+        let mut list = Downloads::default();
+        let download = job(failed());
+        list.reset(vec![download.clone()]);
+        let row = &list.rows()[0];
+        assert_eq!((row.changed, row.remove_moved), (None, None));
+        let mut change = |state| {
+            let before = Instant::now();
+            list.apply(changed(&download, state));
+            let row = &list.rows()[0];
+            let is_new = |at: Option<Instant>| at.is_some_and(|at| at >= before);
+            (is_new(row.changed), is_new(row.remove_moved))
+        };
+        // Tried again: Remove goes to the end, where Retry was, and stays.
+        assert_eq!(change(JobState::Queued), (true, true));
+        assert_eq!(change(JobState::Probing), (true, false));
+        assert_eq!(change(JobState::Downloading), (true, false));
+        assert_eq!(change(JobState::Downloading), (false, false));
+        // A failure brings Retry back.
+        assert_eq!(change(failed()), (true, true));
+        assert_eq!(change(failed()), (false, false));
     }
 
     #[test]

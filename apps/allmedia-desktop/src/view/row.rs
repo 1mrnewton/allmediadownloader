@@ -98,7 +98,7 @@ impl MainView {
 
         // A failed download has nothing to show under Progress and Speed,
         // so its text takes that room and its button is always there.
-        if row.action() == Some(Action::Retry) {
+        if !row.is_remove_last() {
             return base
                 .child(
                     div()
@@ -116,7 +116,7 @@ impl MainView {
                         .child(ui::small_button("retry", "Retry", t).on_click(cx.listener(
                             move |this, click, _, cx| {
                                 cx.stop_propagation();
-                                this.note_press(click);
+                                this.presses.note(Press::now(id, click));
                                 this.toggle(id, cx);
                             },
                         ))),
@@ -200,7 +200,7 @@ impl MainView {
                 cx.stop_propagation();
                 match action {
                     Action::Pause | Action::Resume | Action::Retry => {
-                        this.note_press(click);
+                        this.presses.note(Press::now(id, click));
                         this.toggle(id, cx);
                     }
                     Action::Reveal => this.reveal(id, cx),
@@ -225,50 +225,82 @@ impl MainView {
         ))
     }
 
-    /// Takes the row off the list. The buttons under a resting pointer
-    /// change: Retry gives way to those of a running download, and a row
-    /// that leaves gives its place to the next. So the second of two quick
-    /// presses was not meant for this button, and takes away only what
-    /// nobody can miss.
+    /// Takes the row off the list, if the press was meant for that.
     fn press_remove(&mut self, id: JobId, click: &ClickEvent, cx: &mut Context<Self>) {
-        let is_second = self.note_press(click);
-        if !is_second || self.list.get(id).is_some_and(Row::is_record) {
+        let Some(row) = self.list.get(id) else {
+            return;
+        };
+        if self.presses.removes(row, Press::now(id, click)) {
             self.remove(id, cx);
         }
     }
-
-    /// Notes a press of a row's button. Returns whether it is the second of
-    /// two quick ones on one spot.
-    fn note_press(&mut self, click: &ClickEvent) -> bool {
-        let press = Press {
-            at: Instant::now(),
-            position: click.position(),
-        };
-        let last = self.last_press.replace(press);
-        last.is_some_and(|last| press.repeats(last))
-    }
 }
 
-/// When and where a button of a row was pressed.
+/// Tells whether a press on Remove was meant for it.
+///
+/// The buttons under a resting pointer change: Retry gives way to those of a
+/// running download, a failure brings it back, and a row that leaves gives
+/// its place to the next. So a press that comes too soon to be about what is
+/// there now takes away only what nobody can miss.
+#[derive(Default)]
+pub(super) struct Presses {
+    last: Option<Press>,
+}
+
+/// A press of a button of a row.
 #[derive(Clone, Copy)]
-pub(super) struct Press {
+struct Press {
+    row: JobId,
     at: Instant,
     position: Point<Pixels>,
+}
+
+impl Presses {
+    /// A press of a button that takes nothing away.
+    fn note(&mut self, press: Press) {
+        self.last = Some(press);
+    }
+
+    /// A press of the button that takes this row away. Returns whether it
+    /// does.
+    fn removes(&mut self, row: &Row, press: Press) -> bool {
+        let is_new = |then: Option<Instant>| then.is_some_and(|then| press.is_soon_after(then));
+        // Again where the last press was: too soon after it, or while the
+        // row is still changing from it. A server can take its time.
+        let is_second = self.last.is_some_and(|last| {
+            press.is_on_spot_of(last)
+                && (press.is_soon_after(last.at) || last.row == press.row && is_new(row.changed))
+        });
+        self.last = Some(press);
+        row.is_record() || !(is_second || is_new(row.remove_moved))
+    }
 }
 
 impl Press {
     /// Longer than the presses of a double click are apart, so an impatient
     /// second press counts too.
-    const QUICK: Duration = Duration::from_secs(1);
+    const SOON: Duration = Duration::from_secs(1);
 
     /// The hand does not hold still between two presses. Going over to the
     /// next button is further than this.
     const SPOT: f32 = CONTROL_MD / 2.;
 
-    fn repeats(self, last: Self) -> bool {
+    fn now(row: JobId, click: &ClickEvent) -> Self {
+        Self {
+            row,
+            at: Instant::now(),
+            position: click.position(),
+        }
+    }
+
+    fn is_soon_after(self, then: Instant) -> bool {
+        self.at.duration_since(then) < Self::SOON
+    }
+
+    fn is_on_spot_of(self, last: Self) -> bool {
         let moved = self.position - last.position;
         let is_near = |distance: Pixels| f32::from(distance).abs() < Self::SPOT;
-        self.at.duration_since(last.at) < Self::QUICK && is_near(moved.x) && is_near(moved.y)
+        is_near(moved.x) && is_near(moved.y)
     }
 }
 
@@ -453,30 +485,113 @@ fn tone_color(tone: Tone, t: &Theme) -> Hsla {
 
 #[cfg(test)]
 mod tests {
+    use allmedia_core::{JobDetails, JobState, JobView};
     use gpui::point;
 
     use super::*;
 
-    #[test]
-    fn a_second_press_is_quick_and_on_the_same_spot() {
-        let first = Press {
-            at: Instant::now(),
+    fn row(state: JobState, downloaded: u64) -> Row {
+        Row::new(JobView {
+            id: JobId::new(),
+            url: "https://example.com/file.zip".to_owned(),
+            name: "file.zip".to_owned(),
+            dest: None,
+            state,
+            total: Some(1000),
+            downloaded,
+            created_at: 0,
+            details: JobDetails::default(),
+        })
+    }
+
+    /// A press at the end of a row, where Remove and Retry are.
+    fn press(row: &Row, at: Instant) -> Press {
+        Press {
+            row: row.job.id,
+            at,
             position: point(px(1085.), px(110.)),
-        };
-        let then = |ms, x, y| {
-            let press = Press {
-                at: first.at + Duration::from_millis(ms),
+        }
+    }
+
+    #[test]
+    fn a_second_press_is_soon_and_on_the_same_spot() {
+        let row = row(JobState::Downloading, 250);
+        let start = Instant::now();
+        // Whether Remove is taken for another press of the button before.
+        let is_second = |ms, x, y| {
+            let mut presses = Presses::default();
+            presses.note(press(&row, start));
+            let second = Press {
                 position: point(px(x), px(y)),
+                ..press(&row, start + Duration::from_millis(ms))
             };
-            press.repeats(first)
+            !presses.removes(&row, second)
         };
-        assert!(then(200, 1085., 110.));
-        assert!(then(900, 1090., 106.));
+        assert!(is_second(200, 1085., 110.));
+        assert!(is_second(900, 1090., 106.));
         // Time to see what the first press did.
-        assert!(!then(1000, 1085., 110.));
+        assert!(!is_second(1000, 1085., 110.));
         // Pause, then over to the button beside it: meant as it is.
-        assert!(!then(300, 1085. + CONTROL_MD + SP_4, 110.));
+        assert!(!is_second(300, 1085. + CONTROL_MD + SP_4, 110.));
         // The row below.
-        assert!(!then(300, 1085., 110. + ROW_H));
+        assert!(!is_second(300, 1085., 110. + ROW_H));
+    }
+
+    #[test]
+    fn a_late_second_press_on_retry_never_removes_what_has_just_started() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        // Retry is pressed, and the server answers after 1.4 s.
+        let mut retried = row(JobState::Downloading, 250);
+        retried.remove_moved = Some(at(5));
+        retried.changed = Some(at(1400));
+        let removes = |ms| {
+            let mut presses = Presses::default();
+            presses.note(press(&retried, start));
+            presses.removes(&retried, press(&retried, at(ms)))
+        };
+        for ms in [200, 999, 1400, 1460, 1600, 2399] {
+            assert!(!removes(ms), "{ms} ms");
+        }
+        assert!(removes(2400));
+        // Without a press before it on that spot, Remove was meant: it has
+        // been in its place since the row was tried again.
+        assert!(Presses::default().removes(&retried, press(&retried, at(1460))));
+    }
+
+    #[test]
+    fn remove_takes_nothing_right_after_it_came_under_the_pointer() {
+        let start = Instant::now();
+        let after = |row: &Row, ms| {
+            let press = press(row, start + Duration::from_millis(ms));
+            Presses::default().removes(row, press)
+        };
+        // Tried again with a key while the pointer was on Retry, or failed
+        // while it was on Pause.
+        let reason = "gone".to_owned();
+        for state in [JobState::Queued, JobState::Failed { reason }] {
+            let mut row = row(state, 250);
+            row.remove_moved = Some(start);
+            assert!(!after(&row, 100) && !after(&row, 999));
+            assert!(after(&row, 1000));
+        }
+        // With nothing on disk there is nothing to miss.
+        let reason = "gone".to_owned();
+        let mut failed = row(JobState::Failed { reason }, 0);
+        failed.remove_moved = Some(start);
+        assert!(after(&failed, 100));
+    }
+
+    #[test]
+    fn however_often_retry_is_pressed_nothing_is_removed() {
+        let start = Instant::now();
+        let mut retried = row(JobState::Downloading, 250);
+        retried.remove_moved = Some(start);
+        let mut presses = Presses::default();
+        presses.note(press(&retried, start));
+        for ms in (300..6000).step_by(300) {
+            let again = press(&retried, start + Duration::from_millis(ms));
+            assert!(!presses.removes(&retried, again), "{ms} ms");
+        }
     }
 }
