@@ -245,9 +245,8 @@ fn read(reply: &Value, id: &str) -> Result<Reading, ExtractError> {
         .into_iter()
         .find_map(|time| written_time(time.as_str()?));
     // A running live stream says 0.
-    media.duration_ms = number(&details["lengthSeconds"])
-        .filter(|seconds| *seconds > 0)
-        .map(|seconds| seconds * 1000);
+    media.duration_ms =
+        positive(&details["lengthSeconds"]).and_then(|seconds| seconds.checked_mul(1000));
     media.thumbnails = thumbnails(&[&details["thumbnail"], &micro["thumbnail"]]);
     media.is_live = details["isLive"] == true || micro["liveBroadcastDetails"]["isLiveNow"] == true;
     Ok(Reading { media, left_out })
@@ -350,16 +349,13 @@ fn format(entry: &Value, url: Url, has_both: bool) -> Option<Format> {
     let mime = entry["mimeType"].as_str()?;
     let (essence, parameters) = mime.split_once(';').unwrap_or((mime, ""));
     let essence = essence.trim().to_ascii_lowercase();
-    let codecs: Vec<&str> = parameters
-        .split_once("codecs=")
-        .map_or("", |(_, list)| list)
-        .split(',')
-        .map(|codec| codec.trim_matches(|c: char| c == '"' || c.is_whitespace()))
-        .filter(|codec| !codec.is_empty())
-        .collect();
+    let codecs = codecs(parameters);
     let codec = |at: usize| codecs.get(at).map(|c| (*c).to_owned());
     let (kind, vcodec, acodec) = if essence.starts_with("audio/") {
         (FormatKind::AudioOnly, None, codec(0))
+    } else if !essence.starts_with("video/") {
+        // Neither sound nor picture, whatever it is.
+        return None;
     } else if has_both || codecs.len() > 1 {
         (FormatKind::Muxed, codec(0), codec(1))
     } else {
@@ -398,22 +394,18 @@ fn format(entry: &Value, url: Url, has_both: bool) -> Option<Format> {
         .into_iter()
         .flatten()
         .collect();
-    let small = |name: &str| number(&entry[name]).and_then(|n| u32::try_from(n).ok());
-    let bits = number(&entry["averageBitrate"]).or_else(|| number(&entry["bitrate"]));
+    let bits = positive(&entry["averageBitrate"]).or_else(|| positive(&entry["bitrate"]));
 
     Some(Format {
         kind,
         protocol: Protocol::Http,
         vcodec,
         acodec,
-        width: small("width"),
-        height: small("height"),
-        fps: entry["fps"]
-            .as_f64()
-            .filter(|fps| *fps > 0.0)
-            .map(|fps| fps as f32),
-        tbr_kbps: bits.and_then(|b| u32::try_from((b + 500) / 1000).ok()),
-        filesize: number(&entry["contentLength"]),
+        width: small(&entry["width"]),
+        height: small(&entry["height"]),
+        fps: small(&entry["fps"]).map(|fps| fps as f32),
+        tbr_kbps: bits.and_then(|b| u32::try_from(b.saturating_add(500) / 1000).ok()),
+        filesize: positive(&entry["contentLength"]),
         // `en-US.4`: the language, then a number of the site's own.
         language: track.map(|id| match id.rsplit_once('.') {
             Some((language, _)) => language.to_owned(),
@@ -422,6 +414,31 @@ fn format(entry: &Value, url: Url, has_both: bool) -> Option<Format> {
         note: (!note.is_empty()).then(|| note.join(", ")),
         ..new_format(id, url, ext)
     })
+}
+
+/// The names in `codecs="avc1.42001E, mp4a.40.2"`, the picture's first.
+fn codecs(parameters: &str) -> Vec<&str> {
+    let list =
+        parameters
+            .split_once("codecs=")
+            .map_or("", |(_, rest)| match rest.strip_prefix('"') {
+                Some(quoted) => quoted.split('"').next().unwrap_or(quoted),
+                None => rest.split(';').next().unwrap_or(rest),
+            });
+    list.split(',')
+        .map(str::trim)
+        .filter(|codec| !codec.is_empty())
+        .collect()
+}
+
+/// A count or a size. The site writes some as numbers and some as strings;
+/// 0 says nothing.
+fn positive(v: &Value) -> Option<u64> {
+    number(v).filter(|n| *n > 0)
+}
+
+fn small(v: &Value) -> Option<u32> {
+    positive(v).and_then(|n| u32::try_from(n).ok())
 }
 
 /// Where a format stands among the others, worst first.
@@ -469,14 +486,13 @@ fn thumbnails(lists: &[&Value]) -> Vec<Thumbnail> {
         .filter_map(|list| list["thumbnails"].as_array())
         .flatten()
     {
-        let side = |name: &str| number(&entry[name]).and_then(|n| u32::try_from(n).ok());
         if let Some(url) = link(&entry["url"])
             && !found.iter().any(|t| t.url == url)
         {
             found.push(Thumbnail {
                 url,
-                width: side("width"),
-                height: side("height"),
+                width: small(&entry["width"]),
+                height: small(&entry["height"]),
             });
         }
     }
@@ -1215,12 +1231,70 @@ mod tests {
         assert_eq!(format.kind, FormatKind::Muxed);
         assert_eq!(format.acodec.as_deref(), Some("mp4a.40.2"));
 
-        // Nothing to name it by, or nothing to say what it is.
+        // Nothing to name it by, nothing to say what it is, or neither
+        // sound nor picture.
+        for entry in [
+            json!({ "mimeType": "video/mp4" }),
+            json!({ "itag": 18 }),
+            json!({ "itag": 18, "mimeType": "text/mp4; codecs=\"wvtt\"" }),
+        ] {
+            assert_eq!(super::format(&entry, link(), true), None, "{entry}");
+        }
+    }
+
+    #[test]
+    fn sizes_and_bitrates_as_numbers_and_as_strings() {
+        let read = |entry: Value| {
+            let mut entry = entry;
+            entry["itag"] = 133.into();
+            entry["mimeType"] = "video/mp4; codecs=\"avc1\"".into();
+            super::format(&entry, url("https://media.example/v"), false).expect("format")
+        };
+        for entry in [
+            json!({ "width": 1280, "height": 720, "fps": 30, "averageBitrate": 1_499_600,
+                "bitrate": 2_000_000, "contentLength": 5_000_000_000_u64 }),
+            json!({ "width": "1280", "height": "720", "fps": "30", "averageBitrate": "1499600",
+                "bitrate": "2000000", "contentLength": "5000000000" }),
+        ] {
+            let format = read(entry);
+            assert_eq!((format.width, format.height), (Some(1280), Some(720)));
+            assert_eq!(format.fps, Some(30.0));
+            assert_eq!(format.tbr_kbps, Some(1500));
+            assert_eq!(format.filesize, Some(5_000_000_000));
+        }
+
+        // The average is missing or empty: the peak is the next best.
+        for average in [Value::Null, json!(0), json!("0"), json!("")] {
+            let format = read(json!({ "averageBitrate": average, "bitrate": "500000" }));
+            assert_eq!(format.tbr_kbps, Some(500));
+        }
+        // Zero is not a size, and a number out of all range is none.
+        let format = read(json!({ "width": 0, "height": "0", "fps": 0, "contentLength": "0" }));
         assert_eq!(
-            super::format(&json!({ "mimeType": "video/mp4" }), link(), true),
-            None
+            (format.width, format.height, format.fps),
+            (None, None, None)
         );
-        assert_eq!(super::format(&json!({ "itag": 18 }), link(), true), None);
+        assert_eq!((format.tbr_kbps, format.filesize), (None, None));
+        let format = read(json!({ "height": u64::MAX, "bitrate": u64::MAX }));
+        assert_eq!((format.height, format.tbr_kbps), (None, None));
+        let reply = json!({ "playabilityStatus": { "status": "OK" },
+            "videoDetails": { "lengthSeconds": u64::MAX } });
+        let media = super::read(&reply, "jNQXAC9IVRw").expect("video").media;
+        assert_eq!(media.duration_ms, None);
+    }
+
+    #[test]
+    fn codecs_in_a_type() {
+        let none: [&str; 0] = [];
+        assert_eq!(codecs(""), none);
+        assert_eq!(codecs(" charset=utf-8"), none);
+        assert_eq!(codecs(" codecs=\"\""), none);
+        assert_eq!(codecs(" codecs=\"opus\""), ["opus"]);
+        assert_eq!(codecs(" codecs=opus; a=b"), ["opus"]);
+        assert_eq!(
+            codecs(" codecs=\"avc1.42001E, mp4a.40.2\"; a=\"b\""),
+            ["avc1.42001E", "mp4a.40.2"]
+        );
     }
 
     #[test]
