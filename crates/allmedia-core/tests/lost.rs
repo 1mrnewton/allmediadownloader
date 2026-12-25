@@ -10,6 +10,7 @@ use std::{path::PathBuf, sync::atomic::Ordering};
 use allmedia_core::{
     AddRequest, Core, CoreConfig, CoreHandle, FailureKind, JobId, JobState, JobView,
 };
+use allmedia_extract::ExtractError;
 use allmedia_testkit::{Server, ServerConfig, serve};
 use support::{av::*, *};
 
@@ -19,19 +20,14 @@ struct Setup {
     dir: TestDir,
     cfg: CoreConfig,
     server: Server,
+    site: Site,
     core: CoreHandle,
 }
 
 impl Setup {
     async fn new(name: &str) -> Self {
         let server = serve(ServerConfig::new(SIZE)).await;
-        server.add_body("/v.mp4", padded(fixture("h264.mp4"), 4 * SIZE), "\"v\"");
-        server.add_body("/a.m4a", fixture("aac.m4a"), "\"a\"");
-        let pair = vec![
-            h264("v", 1080, server.url_for("/v.mp4")),
-            aac("a", server.url_for("/a.m4a")),
-        ];
-        let site = Site::new(move |url| page(url, "Sunset", pair.clone()));
+        let site = Site::new(|_| Err(ExtractError::NotFound));
         let dir = temp_dir(name);
         let mut cfg = config(&dir);
         cfg.connections = 1;
@@ -39,12 +35,15 @@ impl Setup {
         cfg.extractors = site.registry();
         cfg.resume_on_start = false;
         let core = Core::spawn(cfg.clone()).await.unwrap();
-        Self {
+        let setup = Self {
             dir,
             cfg,
             server,
+            site,
             core,
-        }
+        };
+        setup.links_live();
+        setup
     }
 
     fn downloads(&self) -> PathBuf {
@@ -60,6 +59,28 @@ impl Setup {
         let deleted = self.dir.join("deleted");
         std::fs::rename(self.downloads(), &deleted).unwrap();
         std::fs::remove_dir_all(deleted).unwrap();
+    }
+
+    /// From now on every link of [`Setup::half_way`] is refused, and the page
+    /// has no others.
+    fn links_die(&self) {
+        self.site.set(|_| Err(ExtractError::NotFound));
+        *self.server.state.valid_path.lock().unwrap() = "/gone".into();
+        self.server.expire("/v.mp4");
+        self.server.expire("/a.m4a");
+        self.server.cut_connections();
+    }
+
+    fn links_live(&self) {
+        *self.server.state.valid_path.lock().unwrap() = "/file.bin".into();
+        let video = padded(fixture("h264.mp4"), 4 * SIZE);
+        self.server.add_body("/v.mp4", video, "\"v\"");
+        self.server.add_body("/a.m4a", fixture("aac.m4a"), "\"a\"");
+        let pair = vec![
+            h264("v", 1080, self.server.url_for("/v.mp4")),
+            aac("a", self.server.url_for("/a.m4a")),
+        ];
+        self.site.set(move |url| page(url, "Sunset", pair.clone()));
     }
 
     /// A download of `path` that has some of it and gets no further.
@@ -127,6 +148,82 @@ async fn a_folder_that_was_deleted() {
     assert!(s.completes(id).await == *s.server.body);
     assert_eq!(s.files(), ["file.bin"]);
     s.core.shutdown().await.unwrap();
+}
+
+/// The system lets a download write to a file that is deleted, so one that
+/// ends early does not hear of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_was_deleted_before_a_download_stopped_for_another_reason() {
+    for path in ["/file.bin", "/watch/1"] {
+        for by_pause in [false, true] {
+            let mut s = Setup::new("lost-folder-early").await;
+            let id = s.half_way(path).await;
+            s.delete_folder();
+            if by_pause {
+                s.core.pause(id).await.unwrap();
+                wait_for(&s.core, id, "pause", is(JobState::Paused)).await;
+            } else {
+                s.links_die();
+                wait_for_failure(&s.core, id).await;
+            }
+            for _ in 0..2 {
+                let stopped = job(&s.core, id).await;
+                assert_eq!(stopped.downloaded, 0, "{path}: {stopped:?}");
+                assert_eq!(s.files(), [""; 0]);
+                s.restart().await;
+            }
+            s.links_live();
+            let_through(&s.server);
+            let made = s.completes(id).await;
+            if path == "/file.bin" {
+                assert!(made == *s.server.body);
+            } else {
+                assert_eq!(movie(&made), joined());
+            }
+            assert_eq!(s.files().len(), 1, "{:?}", s.files());
+            s.core.shutdown().await.unwrap();
+        }
+    }
+}
+
+/// Deleted while it is paused, or on a disk that is not connected: nobody can
+/// tell which. So nothing is claimed, and nothing is thrown away.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_is_away_costs_nothing_when_it_comes_back() {
+    for path in ["/file.bin", "/watch/1"] {
+        let mut s = Setup::new("lost-away").await;
+        let id = s.half_way(path).await;
+        let had = s.pauses(id).await.downloaded;
+        let_through(&s.server);
+        let away = s.dir.join("away");
+        std::fs::rename(s.downloads(), &away).unwrap();
+
+        // The link is dead, or the folder can't be made again.
+        for is_dead in [true, false] {
+            if is_dead {
+                s.links_die();
+            } else {
+                s.links_live();
+                std::fs::write(s.downloads(), "in the way").unwrap();
+            }
+            s.core.resume(id).await.unwrap();
+            let (failed, reason) = wait_for_failure(&s.core, id).await;
+            assert_eq!(failed.downloaded, 0, "{path}: {reason}");
+            s.restart().await;
+            assert_eq!(job(&s.core, id).await.downloaded, 0);
+        }
+
+        std::fs::remove_file(s.downloads()).unwrap();
+        std::fs::rename(&away, s.downloads()).unwrap();
+        s.links_die();
+        s.core.resume(id).await.unwrap();
+        let (failed, _) = wait_for_failure(&s.core, id).await;
+        assert_eq!(failed.downloaded, had, "{path}");
+        s.links_live();
+        s.completes(id).await;
+        assert_eq!(s.files().len(), 1, "{:?}", s.files());
+        s.core.shutdown().await.unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -201,9 +298,7 @@ async fn a_failure_for_another_reason_tells_what_is_really_there() {
         let id = s.half_way(path).await;
         let had = s.pauses(id).await.downloaded;
         let_through(&s.server);
-        *s.server.state.valid_path.lock().unwrap() = "/gone".into();
-        s.server.expire("/v.mp4");
-        s.server.expire("/a.m4a");
+        s.links_die();
 
         // The link is dead, and the data is there.
         let fails = async || {
@@ -211,15 +306,6 @@ async fn a_failure_for_another_reason_tells_what_is_really_there() {
             wait_for_failure(&s.core, id).await.0.downloaded
         };
         assert_eq!(fails().await, had, "{path}");
-        // The whole folder is away: that can be a disk that is not
-        // connected, so this costs nothing.
-        let away = s.dir.join("away");
-        if path == "/file.bin" {
-            std::fs::rename(s.downloads(), &away).unwrap();
-            assert_eq!(fails().await, had, "{path}");
-            let _ = std::fs::remove_dir(s.downloads());
-            std::fs::rename(&away, s.downloads()).unwrap();
-        }
         // The folder is there, and the data is not.
         for name in s.files() {
             assert!(name.starts_with(left), "{name}");

@@ -296,6 +296,10 @@ pub struct JobView {
     /// downloaded sets it to 0, whatever it was: the server has another file
     /// by now ([`FailureKind::FileChanged`]), or the partial file was
     /// deleted, alone or with its folder.
+    ///
+    /// It is 0 too after a try that failed while the folder was not there.
+    /// If that comes back with what was in it, because it was on a disk that
+    /// was not connected, a later try goes on from there all the same.
     pub downloaded: u64,
     /// Unix milliseconds.
     pub created_at: i64,

@@ -20,6 +20,19 @@ pub(crate) enum Saved {
     Parts(ResumeRecord),
 }
 
+/// Whether the data that a [`Saved`] describes is there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OnDisk {
+    /// As far as can be told: see [`Saved::on_disk`].
+    There,
+    /// The partial file was deleted or is another one, or the work folder of
+    /// the job is gone.
+    Gone,
+    /// The folder of the download is not there. It was deleted, or it is on
+    /// a disk that is, with everything in it, only not connected.
+    Away,
+}
+
 /// The stored form of [`Saved::Parts`].
 #[derive(Serialize, Deserialize)]
 struct Assembly<T> {
@@ -51,17 +64,12 @@ impl Saved {
         }
     }
 
-    /// Whether the data this describes is not there any more: the partial
-    /// file at `dest` was deleted or is another one, or the work folder of
-    /// the job is gone.
-    ///
-    /// `false` if the folder of the download is not there. It may be on a
-    /// disk that is, with everything in it, only not connected.
-    pub(crate) fn is_gone(&self, dest: &Path, id: JobId) -> bool {
+    /// Looks for the data of job `id`, whose file is to be `dest`.
+    pub(crate) fn on_disk(&self, dest: &Path, id: JobId) -> OnDisk {
         if !dest.parent().is_some_and(Path::is_dir) {
-            return false;
+            return OnDisk::Away;
         }
-        match self {
+        let is_gone = match self {
             // The engine gives the file its full length at once.
             Self::File(state) => match std::fs::metadata(part_path(dest)) {
                 Ok(part) => !part.is_file() || part.len() != state.total,
@@ -71,7 +79,8 @@ impl Saved {
                 Ok(work) => !work.is_dir(),
                 Err(e) => e.kind() == ErrorKind::NotFound,
             },
-        }
+        };
+        if is_gone { OnDisk::Gone } else { OnDisk::There }
     }
 
     /// The size of the whole download, if this says so.

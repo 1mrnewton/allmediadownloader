@@ -25,57 +25,62 @@ use crate::{
     failure::{CRASHED, Data, RunFailure},
     media::{Facts, Plan, link_request},
     naming::{Place, is_empty_file, next_dest, part_path, reserve_again, reserve_dest},
-    saved::Saved,
+    saved::{OnDisk, Saved},
     task::{Ended, Internal, JobTask, Lists},
 };
 
 /// What a run that did not complete has left on disk.
 struct Left {
-    /// What was saved about the download describes nothing any more.
-    is_lost: bool,
+    /// Whether what was saved about the download still describes something.
+    data: OnDisk,
+    /// The bytes that says, if anything was saved.
+    downloaded: Option<u64>,
     /// The partial file, if there is one, is the job's.
     is_ours: bool,
-}
-
-impl Default for Left {
-    fn default() -> Self {
-        Self {
-            is_lost: false,
-            is_ours: true,
-        }
-    }
 }
 
 impl Left {
     /// `phase` is how far the run got, and `resume` what is to be saved
     /// about the job `rec`.
     fn after(phase: &Phase, rec: &JobRecord, resume: Option<&str>, data: Data) -> Self {
+        let saved = resume.and_then(|json| Saved::read(json).ok());
+        let downloaded = saved.as_ref().map(Saved::downloaded);
         if data == Data::Gone {
             return Self {
-                is_lost: true,
+                data: OnDisk::Gone,
+                downloaded,
                 is_ours: false,
             };
         }
-        let saved = resume.and_then(|json| Saved::read(json).ok());
         // One that has no bytes has no use for its file.
         let saved = saved.filter(|saved| saved.downloaded() > 0);
-        let is_gone = rec
+        let found = rec
             .dest
             .as_deref()
             .zip(saved)
-            .is_some_and(|(dest, saved)| saved.is_gone(dest, rec.id));
-        let is_ours = match phase {
-            Phase::Probing => !is_gone,
+            .map_or(OnDisk::There, |(dest, saved)| saved.on_disk(dest, rec.id));
+        let (found, is_ours) = match phase {
+            Phase::Probing => (found, found != OnDisk::Gone),
             // Reserved a moment ago.
-            Phase::Starting => true,
-            // A server that knows no ranges any more had the file written
-            // anew. It is not what was saved, and still the job's.
-            Phase::Downloading(control) => {
-                !is_gone || control.has_parts() || control.saved().is_none()
-            }
+            Phase::Starting => (found, true),
+            // The file could not be opened. Or it was written anew, for a
+            // server that knows no ranges any more: then it is not what was
+            // saved, and still the job's.
+            Phase::Downloading(control) if control.saved().is_none() => (found, true),
+            Phase::Downloading(control) => match found {
+                OnDisk::There => (found, true),
+                // The run had its file open. Writing to one that is deleted
+                // goes on as if nothing had happened, so it may be only here
+                // that the folder turns out to be gone.
+                OnDisk::Gone | OnDisk::Away => (OnDisk::Gone, control.has_parts()),
+            },
         };
         Self {
-            is_lost: is_gone || data == Data::Useless,
+            data: match data {
+                Data::Useless => OnDisk::Gone,
+                _ => found,
+            },
+            downloaded,
             is_ours,
         }
     }
@@ -367,11 +372,7 @@ impl Actor {
         let place = match self.reserve_place(entry, names) {
             Ok(place) => place,
             Err(failure) => {
-                if let Some(entry) = self.jobs.get_mut(&id) {
-                    entry.run = None;
-                }
-                self.fail(id, failure).await;
-                self.schedule().await;
+                self.finished(id, Err(failure.into())).await;
                 return None;
             }
         };
@@ -523,8 +524,8 @@ impl Actor {
                 Phase::Probing | Phase::Starting => None,
             }
             .or(entry.rec.total);
-            // `None` leaves the saved progress as it is.
-            let (mut update, end) = match result {
+            // `None`: what was saved before still counts.
+            let (update, end) = match result {
                 Ok(Ended::Completed { bytes, .. }) => {
                     // Kept for as long as there is a work folder: see
                     // `drop_work`.
@@ -570,23 +571,33 @@ impl Actor {
                     (update, Err(e))
                 }
             };
-            let mut left = Left::default();
-            if end != Ok(JobState::Completed) {
-                let resume = update.as_ref().map_or(&entry.rec.resume, |u| &u.resume);
-                left = Left::after(&run.phase, &entry.rec, resume.as_deref(), data);
-                if left.is_lost {
-                    // Nobody may be told that there is something to go on
-                    // from when there is not.
-                    update = Some(resume_update(total, None));
+            let mut update = update.unwrap_or_else(|| ProgressUpdate {
+                total,
+                downloaded: entry.rec.downloaded,
+                resume: entry.rec.resume.clone(),
+            });
+            let left = (end != Ok(JobState::Completed))
+                .then(|| Left::after(&run.phase, &entry.rec, update.resume.as_deref(), data));
+            // Nobody may be told that there is something to go on from when
+            // there is not.
+            if let Some(left) = &left {
+                match left.data {
+                    OnDisk::There => {
+                        update.downloaded = left.downloaded.unwrap_or(update.downloaded);
+                    }
+                    OnDisk::Gone => update = resume_update(total, None),
+                    // The record of it stays: the folder may be back at the
+                    // next try, with its disk.
+                    OnDisk::Away => update.downloaded = 0,
                 }
             }
-            if let Some(update) = update {
-                entry.rec.total = update.total;
-                entry.rec.downloaded = update.downloaded;
-                entry.rec.resume = update.resume;
-                self.save(id, Part::Progress).await;
-            }
-            if end != Ok(JobState::Completed) {
+            entry.rec.total = update.total;
+            entry.rec.downloaded = update.downloaded;
+            entry.rec.resume = update.resume;
+            self.save(id, Part::Progress).await;
+            if let Some(left) = left
+                && left.data != OnDisk::Away
+            {
                 self.release(id, left.is_ours).await;
             }
             match end {
