@@ -8,19 +8,25 @@ BitTorrent, written from scratch. So far:
 - **`magnet`**: magnet links (BEP 9), parsed and printed.
 - **`tracker`**: HTTP trackers (BEP 3, 7, 23, 48) and UDP trackers (BEP 15,
   41), and the order in which they are asked (BEP 12).
-
-The peer protocol, pieces and storage are not here yet.
+- **`peer`**: the peer wire protocol (BEP 3) with the fast extension (BEP 6),
+  the extension protocol (BEP 10) and metadata exchange (BEP 9), as messages
+  and state without sockets.
+- **`picker`**: which block to ask which peer for.
+- **`storage`**: pieces on disk. Which part of which file a block belongs to,
+  writing and reading blocks, checking pieces against their hashes, and
+  finding out what is there already.
 
 ## With and without a network
 
 | Feature | What it adds | Dependencies |
 |---|---|---|
-| none | Formats and messages as plain data | `ring`, for SHA-1 and random numbers |
+| none | Formats and messages as plain data, and the storage | `ring`, for SHA-1 and random numbers; `icu_normalizer`, to compare file names |
 | `net` (on by default) | `tracker::Announcer`, which talks to trackers | `allmedia-net`, `tokio`, `tracing` |
 
-Without `net` the crate does no I/O. Every function works on bytes or text
-you already hold: nothing opens a file, a socket or a clock, and nothing needs
-an async runtime, so it runs the same in sync code and under any runtime.
+Without `net` nothing opens a socket and nothing needs an async runtime, so it
+runs the same in sync code and under any runtime. `storage` reads and writes
+files, with functions that block. Every other function works on bytes or text
+you already hold.
 
 ```toml
 allmedia-torrent = { version = "0.1", default-features = false }
@@ -223,6 +229,76 @@ the wait goes on.
 Not done yet: a tracker that has an IPv4 and an IPv6 address is asked over
 IPv4 only, unless there is no way to it.
 
+## storage
+
+`DiskStorage` keeps the pieces of a torrent in its files. `MemoryStorage` does
+the same in memory, for tests and small torrents; both are a `Storage`.
+`Layout` is the arithmetic behind them, without I/O.
+
+```rust
+use std::sync::atomic::AtomicBool;
+
+use allmedia_torrent::Metainfo;
+use allmedia_torrent::peer::Block;
+use allmedia_torrent::storage::{DiskStorage, Error, Selection, Storage};
+
+fn download(
+    torrent: &Metainfo,
+    saved: &[u8],
+    blocks: impl Iterator<Item = (Block, Vec<u8>)>,
+) -> Result<Vec<u8>, Error> {
+    // Only the first file and the third.
+    let storage = DiskStorage::open("Downloads", torrent.info(), Selection::only([0, 2]))?;
+
+    // What is there from last time. Files that did not change since the state
+    // was saved are not read again.
+    let cancel = AtomicBool::new(false);
+    storage.resume(
+        saved,
+        &mut |progress| println!("{} of {}", progress.done, progress.total),
+        &cancel,
+    )?;
+
+    for (block, data) in blocks {
+        match storage.write_block(block, &data) {
+            // The last blocks are often asked of several peers.
+            Ok(()) | Err(Error::AlreadyVerified(_)) => {}
+            Err(error) => return Err(error),
+        }
+        // Once the last block of a piece is written:
+        if storage.verify(block.index)? {
+            println!("piece {} is good", block.index);
+        }
+    }
+    storage.save_state()
+}
+```
+
+- **It blocks.** Under an async runtime, call it on a thread that may block,
+  such as one of `tokio::task::spawn_blocking`. Several threads may use one
+  storage at once.
+- **Files** are made when their first byte is written, with their folders, and
+  have their final name from then on: there is no ending such as `.part` that
+  marks an incomplete one. A file without bytes is made with the block beside
+  it, or by `create_empty_files`.
+- **Pieces** count only after `verify` or a check found their hash right, and
+  only those are read for others. They are not written again.
+- **Selection.** Files that are not selected do not appear. Where they share a
+  piece with one that is, their bytes go to `.<name>.parts` in the download
+  folder, and move to the real file if it is selected later. The selection can
+  change at any time.
+- **Finding what is there.** `check` reads everything and changes nothing.
+  `save_state` gives bytes to keep, and `resume` takes them and reads only the
+  files whose size or time of change is not the same any more.
+- **Errors** tell a full disk (`DiskFull`), a missing permission
+  (`NoPermission`) and a missing file (`Missing`) apart, each with the path.
+- **Limits.** At most 64 files are open at once. Pieces longer than 4 GiB are
+  refused: peers could not name the places in them.
+
+A file that is at such a path already is taken for an earlier download and
+written over where it is wrong. Picking a folder where that harms nobody is up
+to the caller.
+
 ## Input from strangers
 
 Torrent files and magnet links come from anyone, so everything here expects
@@ -287,8 +363,22 @@ Padding files (BEP 47) are zeros between files that exist in the pieces only.
 paths cannot conflict with anything (BEP 47 recommends `.pad/<length>`, the
 same for every padding file of one length) and may be missing.
 
-Left to the code that writes files, because it depends on the disk: names
-that differ only in letter case, and names too long for the file system.
+`DiskStorage` adds what depends on the disk:
+
+- Two files whose paths differ only in letter case or in how Unicode spells
+  them (`é` as one character or as two) are one file on macOS and Windows, so
+  such a torrent is refused, on every system alike. So is one with a file `a`
+  and a folder `A`.
+- Every part of a path is looked at before a file is opened. A symbolic link
+  is not followed, wherever it leads; only the download folder itself may be
+  one. A file where a folder must be, or anything but a file where a file must
+  be, is an error.
+- A name that is too long for the file system is an error when the file is
+  opened.
+
+Between the look and the opening there is a moment in which another program
+could swap a folder for a link. That is not prevented; such a program can
+write to those places itself.
 
 ## Examples
 
