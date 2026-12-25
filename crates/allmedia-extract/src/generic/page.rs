@@ -1594,6 +1594,30 @@ mod tests {
     }
 
     #[test]
+    fn a_page_that_is_called_like_a_file() {
+        let page = Url::parse("https://site.example/wiki/File:A.webm").expect("url");
+        let ld = |links: &str| json_ld(&format!(r#"{{"@type":"VideoObject",{links}}}"#));
+        let file = r#""contentUrl":"/files/A.webm""#;
+        let embed = r#""embedUrl":"https://site.example/wiki/File:A.webm?embed=1""#;
+        for (markup, want) in [
+            // Its player for other sites is a page as well.
+            (ld(&format!("{file},{embed}")), "/files/A.webm"),
+            // A file that is there under another query is a file.
+            (
+                r#"<video src="?raw=1"></video>"#.to_owned(),
+                "/wiki/File:A.webm",
+            ),
+            // And one elsewhere, whatever it is called.
+            (ld(r#""embedUrl":"/files/A.webm""#), "/files/A.webm"),
+        ] {
+            match from_page(&page, &markup) {
+                Ok(Extraction::Media(m)) => assert_eq!(paths(&m), want, "{markup}"),
+                other => panic!("{markup}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn links_that_are_no_videos() {
         // An object for a document is no video beside one, nor is the Flash
         // player that old pages name.

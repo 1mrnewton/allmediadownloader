@@ -56,6 +56,11 @@ impl Address {
         self.base.join(link.trim()).ok()
     }
 
+    /// Whether a link differs from the page in its query at most.
+    fn is_at_path_of(&self, url: &Url) -> bool {
+        self.url[..Position::AfterPath] == url[..Position::AfterPath]
+    }
+
     /// Whether a link leads nowhere: to the page itself, or to its base, as an
     /// empty one does.
     fn is_here(&self, url: &Url) -> bool {
@@ -112,7 +117,10 @@ impl Link {
         if !matches!(url.scheme(), "http" | "https") {
             return None; // blob:, data:, javascript:
         }
-        let own_ext = media_ext(&url);
+        let is_page = mime.is_some_and(|m| m.contains("html"));
+        // A page about a file may be called like the file, and so may the
+        // player that it has for other sites.
+        let own_ext = media_ext(&url).filter(|_| !(is_page && page.is_at_path_of(&url)));
         if own_ext.is_none() && page.is_here(&url) {
             return None; // Empty until a script fills it in, or `#video`.
         }
@@ -121,7 +129,6 @@ impl Link {
             // Where to start playing (`#t=0.1`): the file is the same.
             url.set_fragment(None);
         }
-        let is_page = mime.is_some_and(|m| m.contains("html"));
         if ext.is_none() && source == Source::Player && !is_page {
             return None;
         }
