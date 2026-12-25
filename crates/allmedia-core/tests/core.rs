@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used)]
 
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::atomic::Ordering,
     time::Duration,
@@ -276,37 +277,47 @@ async fn a_failure_before_the_download_starts_keeps_saved_progress() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn queue_respects_max_active() {
-    let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(5),
-        ..ServerConfig::new(256 * KIB)
-    })
-    .await;
+    let server = serve(ServerConfig::new(256 * KIB)).await;
     let dir = temp_dir("queue");
     let mut cfg = config(&dir);
     cfg.max_active = 2;
     cfg.connections = 1;
     let core = Core::spawn(cfg).await.unwrap();
+    let mut events = core.subscribe();
 
+    // Added paused and released together: the queue then picks its two in
+    // one step, however fast the first download is.
     let mut ids = Vec::new();
     for _ in 0..4 {
         ids.push(
-            core.add(AddRequest::new(server.url().as_str()))
-                .await
-                .unwrap(),
+            core.add(AddRequest {
+                paused: true,
+                ..AddRequest::new(server.url().as_str())
+            })
+            .await
+            .unwrap(),
         );
     }
-    let mut most = 0;
-    loop {
-        let jobs = core.list().await.unwrap();
-        let active = jobs.iter().filter(|j| j.state.is_active()).count();
-        most = most.max(active);
-        assert!(active <= 2, "{active} running at once");
-        if jobs.iter().all(|j| j.state == JobState::Completed) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
+    core.resume_all().await.unwrap();
+    for id in &ids {
+        wait_for(&core, *id, "completion", is(JobState::Completed)).await;
     }
-    assert_eq!(most, 2);
+
+    // The events tell every state each job went through, in order, so they
+    // show how many were running at once at any moment.
+    let mut active = HashSet::new();
+    let mut most = 0;
+    while let Ok(event) = events.try_recv() {
+        if let CoreEvent::Changed(j) = event {
+            if j.state.is_active() {
+                active.insert(j.id);
+            } else {
+                active.remove(&j.id);
+            }
+            most = most.max(active.len());
+        }
+    }
+    assert_eq!(most, 2, "two at once, never more");
 
     // Same name four times: each got its own file.
     let mut names: Vec<_> = core
