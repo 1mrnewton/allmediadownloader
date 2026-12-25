@@ -133,7 +133,8 @@ async fn a_finish_that_was_paused_is_done_again_from_the_parts() {
     let world = World::new("finish-paused", 10, Duration::ZERO).await;
     let handle = hanging(&world).await;
     let finished = handle.progress().finished.expect("the backend tells");
-    assert!(finished > 0.0 && finished < 1.0);
+    assert!(finished > 0.5 && finished < 1.0, "in the second of two");
+    assert_eq!(world.results().len(), 1, "the backend's temporary file");
     handle.pause();
     let record = stored(&paused(handle.wait().await.expect("paused")));
     assert_eq!(world.results(), Vec::<String>::new(), "nothing half-made");

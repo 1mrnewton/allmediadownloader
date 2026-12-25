@@ -26,7 +26,7 @@ use allmedia_assemble::{
 use allmedia_engine::{Engine, UrlSource};
 use allmedia_media::{
     AudioCodec, BoxFuture, CancelToken, Container, MediaBackend, MediaError, MediaOp, MediaOutput,
-    MediaRouter, OpSpec, ProgressSink, StreamDesc, Support, VideoCodec,
+    MediaRouter, OpKind, OpSpec, ProgressSink, StreamDesc, Support, VideoCodec,
 };
 use allmedia_net::{Net, NetConfig, RetryPolicy, Url};
 use allmedia_stream::StreamRequest;
@@ -38,7 +38,8 @@ use serde_json::Value;
 /// in which order.
 #[derive(Default)]
 pub struct Tape {
-    /// Stop half-way and wait for the cancel.
+    /// Stop half-way through a merge, the last operation, and wait for the
+    /// cancel. Its temporary file is beside the destination then.
     pub hang: AtomicBool,
     /// Operations that are waiting like that.
     pub hanging: AtomicUsize,
@@ -107,7 +108,7 @@ impl MediaBackend for Tape {
             let (first, second) = whole.split_at(whole.len() / 2);
             file.write_all(first).map_err(failed)?;
             progress.report(allmedia_media::Progress::fraction(0.5));
-            if self.hang.load(Ordering::SeqCst) {
+            if self.hang.load(Ordering::SeqCst) && op.kind() == OpKind::Merge {
                 self.hanging.fetch_add(1, Ordering::SeqCst);
                 cancel.cancelled().await;
             }
