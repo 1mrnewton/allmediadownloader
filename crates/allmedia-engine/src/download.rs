@@ -509,7 +509,7 @@ async fn run(
     }
     info!(
         url = %probe::without_login(&info.url),
-        total = ?info.total,
+        total = info.total,
         ranges = info.ranges,
         "download starting"
     );
@@ -1336,9 +1336,14 @@ fn check_partial(
     }
     let start = answer.content_range.and_then(content_range_start);
     if start != Some(expected_start) {
-        return Err(EngineError::protocol(format!(
-            "server sent range starting at {start:?}, asked for {expected_start}"
-        ))
+        return Err(EngineError::protocol(match start {
+            Some(start) => format!(
+                "it sent the file from byte {start} on, but was asked for byte {expected_start}"
+            ),
+            None => format!(
+                "it didn't say which part of the file it sent when asked for byte {expected_start}"
+            ),
+        })
         .into());
     }
     Ok(())
@@ -1704,6 +1709,23 @@ mod tests {
             check_partial(&range, 200, &m, true),
             Err(FetchError::Other(EngineError::Protocol(_)))
         ));
+        // The words are read by users.
+        let words = |answer: Answer<'_>| match check_partial(&answer, 200, &m, true) {
+            Err(FetchError::Other(e)) => e.to_string(),
+            other => panic!("expected an error, got {other:?}"),
+        };
+        assert_eq!(
+            words(range),
+            "server error: it sent the file from byte 100 on, but was asked for byte 200"
+        );
+        let nowhere = Answer {
+            content_range: None,
+            ..range
+        };
+        assert_eq!(
+            words(nowhere),
+            "server error: it didn't say which part of the file it sent when asked for byte 200"
+        );
         let other = Answer {
             etag: Some("\"b\""),
             ..range
