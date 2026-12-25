@@ -137,6 +137,12 @@ pub(crate) fn layout(
                 piece: Some(piece.id),
             });
         }
+        if piece.url.as_str().len() > limits.max_link_bytes {
+            return Err(StreamError::LinkTooLong {
+                piece: Some(piece.id),
+                limit: limits.max_link_bytes,
+            });
+        }
         let Some(range) = piece.range else { continue };
         if range.length == 0 {
             return Err(StreamError::Unsupported("a byte range of no bytes"));
@@ -394,6 +400,27 @@ mod tests {
                 piece: Some(PieceId::Segment(1))
             })
         ));
+    }
+
+    #[test]
+    fn a_link_longer_than_the_limit_is_refused_with_its_piece() {
+        let long = format!(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:4\n\
+             #EXTINF:4,\nseg-0.ts\n#EXTINF:4,\n{}/seg-1.ts\n#EXT-X-ENDLIST\n",
+            "d".repeat(200)
+        );
+        let limits = Limits {
+            max_link_bytes: 200,
+            ..Limits::default()
+        };
+        assert!(matches!(
+            layout(&media(&long), &limits, false),
+            Err(StreamError::LinkTooLong {
+                piece: Some(PieceId::Segment(1)),
+                limit: 200
+            })
+        ));
+        assert!(layout(&media(&long), &Limits::default(), false).is_ok());
     }
 
     #[test]

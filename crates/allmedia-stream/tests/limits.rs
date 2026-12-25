@@ -151,6 +151,60 @@ async fn a_playlist_that_never_ends_is_read_up_to_the_limit_and_no_further() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_playlist_that_redirects_to_a_very_long_address_is_refused_unread() {
+    // The link is short. The server sends it on to a path of 20 000 bytes,
+    // where a playlist of 2000 relative links waits: resolved, each of them
+    // would be as long as that path.
+    let vod = Arc::new(Vod::ts(2000));
+    let long = format!("/{}/index.m3u8", "d".repeat(20_000));
+    let server = Server::start({
+        let (vod, long) = (Arc::clone(&vod), long.clone());
+        move |request| match request.path() {
+            "/v/index.m3u8" => Reply::redirect(&long),
+            _ => vod.reply(request),
+        }
+    })
+    .await;
+    let folder = support::folder("long-address");
+
+    let result = fetch_from(&server, &folder, Limits::default()).await;
+    match result {
+        Err(error @ StreamError::LinkTooLong { piece: None, limit }) => {
+            assert_eq!(limit, 8 * 1024);
+            assert_eq!(
+                error.to_string(),
+                "the playlist's address is longer than 8192 bytes"
+            );
+        }
+        other => panic!("expected the address to be refused, got {other:?}"),
+    }
+    // The redirect was followed and that was all: no piece was asked for
+    // and nothing was written.
+    assert_eq!(server.targets(), ["/v/index.m3u8".to_owned(), long]);
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+
+    // A link that is too long to begin with is not asked for at all.
+    server.forget();
+    let options = FetchOptions::default();
+    let request = StreamRequest::new(server.url(&format!("/{}/index.m3u8", "d".repeat(9000))));
+    let result = fetch(&support::net(), &request, &folder, &options).await;
+    assert!(
+        matches!(result, Err(StreamError::LinkTooLong { piece: None, .. })),
+        "{result:?}"
+    );
+    assert!(server.targets().is_empty());
+
+    // Within the limit, a long address is an address like any other.
+    let limits = Limits {
+        max_link_bytes: 32 * 1024,
+        ..Limits::default()
+    };
+    let fetched = fetch_from(&server, &folder, limits).await.unwrap();
+    assert_eq!(fetched.segments.len(), 2000);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
 /// A playlist of two byte ranges of `all.ts`: 1000 bytes at 0 and 1000 at
 /// 1000.
 const RANGES: &str = "#EXTM3U\n#EXT-X-VERSION:4\n#EXT-X-TARGETDURATION:4\n\

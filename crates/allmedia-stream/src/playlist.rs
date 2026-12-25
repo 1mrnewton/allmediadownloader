@@ -18,12 +18,21 @@ pub(crate) struct Loaded {
 ///
 /// No more than [`Limits::max_playlist_bytes`] are read, also when the
 /// server declares less or nothing, and the bound counts the text after any
-/// compression is undone.
+/// compression is undone. An address longer than
+/// [`Limits::max_link_bytes`] is refused: the one asked for before it is
+/// asked for, and the one a redirect led to before its answer is read.
 pub(crate) async fn load(
     sender: &Sender,
     url: &Url,
     limits: &Limits,
 ) -> Result<Loaded, StreamError> {
+    let too_long = || StreamError::LinkTooLong {
+        piece: None,
+        limit: limits.max_link_bytes,
+    };
+    if url.as_str().len() > limits.max_link_bytes {
+        return Err(too_long());
+    }
     let request = sender.playlist(url);
     let mut response = match sender.net().send_builder(request).await {
         Ok(response) => response,
@@ -35,6 +44,12 @@ pub(crate) async fn load(
         }
         Err(error) => return Err(StreamError::Net(error)),
     };
+
+    // Every relative link in the playlist becomes as long as this address,
+    // so its length is settled before a byte of the playlist is read.
+    if response.url().as_str().len() > limits.max_link_bytes {
+        return Err(too_long());
+    }
 
     let limit = limits.max_playlist_bytes;
     let too_large = || StreamError::PlaylistTooLarge { limit };

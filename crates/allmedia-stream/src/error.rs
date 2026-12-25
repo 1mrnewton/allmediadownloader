@@ -51,6 +51,17 @@ pub enum StreamError {
         /// The limit that was passed, in bytes.
         limit: u64,
     },
+    /// A link is longer than [`Limits::max_link_bytes`]: the playlist's own
+    /// address, as given or after redirects, when `piece` is `None`,
+    /// otherwise a piece's.
+    ///
+    /// [`Limits::max_link_bytes`]: crate::Limits::max_link_bytes
+    LinkTooLong {
+        /// The piece whose link it is.
+        piece: Option<PieceId>,
+        /// The limit that was passed, in bytes.
+        limit: usize,
+    },
     /// The playlist has more segments than [`Limits::max_segments`].
     ///
     /// [`Limits::max_segments`]: crate::Limits::max_segments
@@ -166,6 +177,7 @@ impl StreamError {
         match self {
             Self::Piece { piece, .. } => Some(*piece),
             Self::BadLink { piece }
+            | Self::LinkTooLong { piece, .. }
             | Self::Expired { piece, .. }
             | Self::TooLarge { piece, .. } => *piece,
             _ => None,
@@ -196,6 +208,13 @@ impl fmt::Display for StreamError {
             Self::PlaylistTooLarge { limit } => {
                 write!(f, "the playlist is larger than {limit} bytes")
             }
+            Self::LinkTooLong { piece: None, limit } => {
+                write!(f, "the playlist's address is longer than {limit} bytes")
+            }
+            Self::LinkTooLong {
+                piece: Some(piece),
+                limit,
+            } => write!(f, "the link of {piece} is longer than {limit} bytes"),
             Self::TooManySegments { limit } => {
                 write!(f, "the playlist has more than {limit} segments")
             }
