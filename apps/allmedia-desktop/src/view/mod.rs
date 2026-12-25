@@ -3,7 +3,7 @@
 
 use std::{collections::VecDeque, time::Duration};
 
-use allmedia_core::{AddRequest, CoreEvent, CoreHandle, JobId, JobView};
+use allmedia_core::{AddRequest, CoreError, CoreEvent, CoreHandle, JobId, JobView};
 use gpui::{
     AsyncApp, Context, Entity, FocusHandle, Focusable, SharedString, Subscription, Task,
     UniformListScrollHandle, WeakEntity, Window, div, prelude::*,
@@ -40,6 +40,9 @@ pub(crate) struct MainView {
     /// Where files are saved, as it is shown.
     folder: String,
     input: Entity<TextInput>,
+    /// The text the core refused as a link. The field is marked for as long
+    /// as it still holds exactly this.
+    not_a_link: Option<String>,
     list: Downloads,
     filter: Filter,
     /// Indices into `rows` that pass `filter`; rebuilt every render.
@@ -70,8 +73,15 @@ impl MainView {
         let input = cx.new(|cx| TextInput::new("Paste a link", cx));
         let subscriptions = [
             cx.subscribe(&input, |this, _, _: &Submit, cx| this.add(cx)),
-            // The Download button follows whether the field holds anything.
-            cx.observe(&input, |_, _, cx| cx.notify()),
+            // The Download button follows whether the field holds anything,
+            // and a refused link is forgiven as soon as the text changes.
+            cx.observe(&input, |this, input, cx| {
+                let text = input.read(cx).text();
+                if this.not_a_link.as_deref().is_some_and(|was| was != text) {
+                    this.not_a_link = None;
+                }
+                cx.notify();
+            }),
             // The selection marker is neutral while another window is in front.
             cx.observe_window_activation(window, |_, _, cx| cx.notify()),
         ];
@@ -97,6 +107,7 @@ impl MainView {
             font: font.into(),
             folder,
             input,
+            not_a_link: None,
             list: Downloads::default(),
             filter: Filter::All,
             visible: Vec::new(),
@@ -146,7 +157,8 @@ impl MainView {
     // ---- user actions -------------------------------------------------------
 
     fn add(&mut self, cx: &mut Context<Self>) {
-        let url = self.input.read(cx).text().trim().to_owned();
+        let typed = self.input.read(cx).text().to_owned();
+        let url = typed.trim().to_owned();
         if url.is_empty() {
             return;
         }
@@ -156,11 +168,20 @@ impl MainView {
             let _ = this.update(cx, |this, cx| match result {
                 Ok(_) => {
                     this.input.update(cx, |input, cx| input.clear(cx));
+                    this.not_a_link = None;
                     this.toast = None;
                     // Show the new download even if a filter hides it.
                     if this.filter != Filter::All && this.filter != Filter::Active {
                         this.filter = Filter::All;
                     }
+                    cx.notify();
+                }
+                // What was typed is wrong: the field says so, under itself,
+                // in its own words. The core's text goes to the log.
+                Err(CoreError::InvalidUrl(detail)) => {
+                    eprintln!("not a link: {typed:?}: {detail}");
+                    this.not_a_link = Some(typed);
+                    this.toast = None;
                     cx.notify();
                 }
                 Err(e) => this.show_error(e.to_string(), cx),
@@ -200,7 +221,7 @@ impl MainView {
     fn run(
         &mut self,
         cx: &mut Context<Self>,
-        f: impl AsyncFnOnce(CoreHandle) -> Result<(), allmedia_core::CoreError> + 'static,
+        f: impl AsyncFnOnce(CoreHandle) -> Result<(), CoreError> + 'static,
     ) {
         let core = self.core.clone();
         cx.spawn(async move |this, cx| {
@@ -276,6 +297,7 @@ impl Render for MainView {
             .text_color(t.text_primary)
             .child(self.render_sidebar(window, cx))
             .child(main)
+            .children(self.render_link_message(&t, cx))
             .children(self.render_toast(&t, cx))
     }
 }

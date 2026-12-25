@@ -1,13 +1,13 @@
 //! The toolbar: the link field, the Download button and pause all or
 //! resume all.
 
-use gpui::{Context, Div, Focusable, Stateful, Window, div, prelude::*, px};
+use gpui::{App, Context, Div, Focusable, Stateful, Window, div, prelude::*, px};
 
 use super::{MainView, model};
 use crate::{
     theme::{
-        self, BORDER, CONTROL_LG, CONTROL_MD, CONTROL_SM, FeaturesExt, R_MD, SP_4, SP_8, SP_12,
-        SP_16, TOOLBAR_H, Theme,
+        self, BORDER, CONTROL_LG, CONTROL_MD, CONTROL_SM, FeaturesExt, R_MD, SIDEBAR_W, SP_4, SP_6,
+        SP_8, SP_12, SP_16, TEXT_SM, TOOLBAR_H, TextExt, Theme,
     },
     ui,
 };
@@ -47,6 +47,7 @@ impl MainView {
         let focused = focus.is_focused(window) && window.is_window_active();
         let text = self.input.read(cx).text();
         let (filled, is_link) = (!text.is_empty(), model::looks_like_link(text));
+        let refused = self.is_not_a_link(cx);
         let strong = t.border_strong;
         div()
             .id("link-field")
@@ -63,7 +64,11 @@ impl MainView {
             .bg(t.bg_field)
             .border(px(BORDER))
             .map(|field| {
-                if focused {
+                // Refused text keeps its edge whether or not the field has
+                // focus: it has it at the moment the link is refused.
+                if refused {
+                    field.border_color(t.state_failed)
+                } else if focused {
                     field.border_color(t.focus_ring)
                 } else {
                     field
@@ -102,6 +107,45 @@ impl MainView {
                     ),
                 )
             })
+    }
+
+    /// Whether the field still holds the text the core refused as a link.
+    fn is_not_a_link(&self, cx: &App) -> bool {
+        self.not_a_link
+            .as_deref()
+            .is_some_and(|was| was == self.input.read(cx).text())
+    }
+
+    /// The message under the link field while it holds text that is not a
+    /// link: 4 px under the field, left edges in line, over the list. A
+    /// raised surface with the border of its level; like the message in the
+    /// corner it has no shadow yet.
+    pub(super) fn render_link_message(&self, t: &Theme, cx: &App) -> Option<Div> {
+        if !self.is_not_a_link(cx) {
+            return None;
+        }
+        Some(
+            div()
+                .absolute()
+                .left(px(SIDEBAR_W + SP_16))
+                .top(px((TOOLBAR_H - CONTROL_LG) / 2. + CONTROL_LG + SP_4))
+                .flex()
+                .items_center()
+                .gap(px(SP_6))
+                .px(px(SP_8))
+                .py(px(SP_6))
+                .rounded(px(R_MD))
+                .bg(t.bg_raised)
+                .border(px(BORDER))
+                .border_color(t.border_raised)
+                .child(ui::mark("mark-failed", t.state_failed))
+                .child(
+                    div()
+                        .text(TEXT_SM)
+                        .text_color(t.text_primary)
+                        .child(model::NOT_A_LINK),
+                ),
+        )
     }
 
     /// One button: pause all while anything can be paused, resume all
