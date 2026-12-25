@@ -493,16 +493,29 @@ fn a_resumed_count_that_comes_one_reading_late_is_out_of_the_speed_at_the_next()
 }
 
 #[test]
-fn a_stall_at_500_kib_s_reads_0_within_8_s() {
-    // The window is 16 s here, but no two writes were 2.5 s apart.
+fn a_stall_at_512_kib_s_halves_in_11_s_and_reads_0_within_17_s() {
+    // 8 MiB take 16 s at this rate.
     let last = 60_000;
     let connections = [(0, 4000), (500, 4000), (1700, 4000), (2900, 4000)];
     let counter = |ms: u64| written(&connections, ms.min(last)) * 2;
-    for r in from(
-        &feed(every(100, 80_000), 1000 * EIGHT, counter),
-        last + 8000,
-    ) {
+    let readings = feed(every(100, 80_000), 1000 * EIGHT, counter);
+    for r in from(&readings, last + 11_000) {
+        assert!(r.speed < 256 * KIB, "{r:?}");
+    }
+    for r in from(&readings, last + 17_000) {
         assert_eq!((r.speed, r.eta), (0, None), "{r:?}");
+    }
+}
+
+#[test]
+fn the_last_of_eight_connections_never_reads_0_between_its_writes() {
+    // Seven are done after 60 s. The eighth goes on, one write every 12 s.
+    let connections = [0, 1500, 3000, 4500, 6000, 7500, 9000, 10_500].map(|start| (start, 12_000));
+    let counter =
+        |ms: u64| written(&connections[1..], ms.min(60_000)) + written(&connections[..1], ms);
+    let readings = feed(every(100, 144_000), 1000 * EIGHT, counter);
+    for r in from(&readings, 14_000) {
+        assert!(r.speed > 0 && r.eta.is_some(), "{r:?}");
     }
 }
 

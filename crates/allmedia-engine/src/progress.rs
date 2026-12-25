@@ -85,8 +85,8 @@ struct Point {
 ///   the rise before.
 ///
 /// The window is 5 s from 1.6 MiB/s up, and grows to 30 s for slower transfers.
-/// A silence as long as the window is a stall, with a speed of 0. So is one of
-/// 5 s or more that is three times as long as any other in the window.
+/// The speed falls during a silence, and one as long as the window is a stall,
+/// with a speed of 0.
 #[derive(Debug, Clone)]
 pub struct SpeedMeter {
     /// When the first reading was taken.
@@ -157,15 +157,10 @@ impl SpeedMeter {
         let window = self.window();
         let silence = now.saturating_sub(self.latest.at);
         let start = now.saturating_sub(window);
-        let gap = self.longest_gap(start);
-        // The first few writes do not show the pace yet.
-        let patience = if start >= first.at {
-            (gap * 3).clamp(SPEED_WINDOW, window)
-        } else {
-            window
-        };
-        self.stalled = silence >= patience;
-        self.waiting = silence.min(gap);
+        // Not sooner, even if writes came close together until now: when all
+        // connections but one are done, that one takes as long as ever.
+        self.stalled = silence >= window;
+        self.waiting = silence.min(self.longest_gap(start));
         self.speed = if self.stalled {
             0
         } else {
