@@ -487,3 +487,251 @@ async fn a_stopped_fetch_carries_on_without_decrypting_finished_pieces_again() {
     assert_eq!(server.hits("/v/key.bin?token=second"), 1);
     std::fs::remove_dir_all(&folder).unwrap();
 }
+
+/// Everything a log could show of an error: every message in its chain, and
+/// its `Debug` form.
+fn printed(error: &StreamError) -> String {
+    let mut text = format!("{error:?}");
+    let mut next: Option<&(dyn Error + 'static)> = Some(error);
+    while let Some(error) = next {
+        text.push('\n');
+        text.push_str(&error.to_string());
+        next = error.source();
+    }
+    text
+}
+
+/// Fails if `text` shows the query of a link or bytes of `key` in any
+/// common form.
+fn assert_no_secrets(text: &str, key: &[u8]) {
+    let start = &key[..key.len().min(8)];
+    let list = format!("{start:?}");
+    let hex: String = start.iter().map(|byte| format!("{byte:02x}")).collect();
+    for secret in [
+        "SECRET",
+        "token",
+        std::str::from_utf8(start).unwrap(),
+        list.trim_matches(['[', ']']),
+        &hex,
+    ] {
+        assert!(!text.contains(secret), "{secret:?} is in {text}");
+    }
+}
+
+/// The error of a decryptor inside the error of a fetch.
+fn aes_error(error: &StreamError) -> &Aes128Error {
+    match error {
+        StreamError::Piece {
+            cause: PieceError::Decrypt(cause),
+            ..
+        } => cause.downcast_ref().unwrap(),
+        other => panic!("expected a decryption error, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_fault_of_a_key_has_its_own_sentence_and_shows_no_secret() {
+    let page = "<!DOCTYPE html>\n<title>Please log in</title>".repeat(200);
+    let long = [&KEY[..], &bytes(1, 5000)].concat();
+    let cases: Vec<(&str, &str, Reply, &str)> = vec![
+        (
+            "short",
+            "key.bin?token=SECRET",
+            Reply::ok(&KEY[..15]),
+            "the key has 15 bytes instead of 16",
+        ),
+        (
+            "long",
+            "key.bin?token=SECRET",
+            Reply::ok(long.clone()),
+            "the key has 5016 bytes instead of 16",
+        ),
+        (
+            "long-unsaid",
+            "key.bin?token=SECRET",
+            Reply::ok(long).length(support::Length::Unsaid),
+            "the key has more than 1024 bytes instead of 16",
+        ),
+        (
+            "nothing",
+            "key.bin?token=SECRET",
+            Reply::status(204),
+            "the key has 0 bytes instead of 16",
+        ),
+        (
+            "page",
+            "key.bin?token=SECRET",
+            Reply::ok(page),
+            "the server sent a web page instead of the key",
+        ),
+        (
+            "page-by-its-type",
+            "key.bin?token=SECRET",
+            Reply::ok("Please log in.").header("Content-Type", "text/html; charset=utf-8"),
+            "the server sent a web page instead of the key",
+        ),
+        (
+            "refused",
+            "key.bin?token=SECRET",
+            Reply::status(403),
+            "the server refused the key (status 403)",
+        ),
+        (
+            "log-in",
+            "key.bin?token=SECRET",
+            Reply::status(401),
+            "the server refused the key (status 401)",
+        ),
+        (
+            "missing",
+            "key.bin?token=SECRET",
+            Reply::status(404),
+            "the server answered 404 instead of the key",
+        ),
+        (
+            "file-link",
+            "file:///v/key.bin?token=SECRET",
+            Reply::ok(KEY),
+            "the key's link is not http or https",
+        ),
+        (
+            "wrong-key",
+            "key.bin?token=SECRET",
+            Reply::ok(OTHER_KEY),
+            "the key does not fit segment 0",
+        ),
+    ];
+    let plain = segments(1);
+    for (name, link, reply, sentence) in cases {
+        let files = one_key(&plain, 0, Some(IV), link);
+        let server = Server::start(move |request| {
+            if request.path() == "/v/key.bin" {
+                reply.clone()
+            } else {
+                answer(&files, request)
+            }
+        })
+        .await;
+        let folder = support::folder(&format!("aes-fault-{name}"));
+        let error = fetch_v(&server, &folder).await.unwrap_err();
+        assert_eq!(aes_error(&error).to_string(), sentence, "{name}");
+        assert_eq!(error.piece(), Some(PieceId::Segment(0)));
+        let text = printed(&error);
+        assert_no_secrets(&text, &KEY);
+        assert_no_secrets(&text, &OTHER_KEY);
+        // Nothing of the piece is left, neither encrypted nor as noise, and
+        // a fault that stays is not asked about twice.
+        assert_eq!(names(&folder), ["stream.lock", "stream.state"], "{name}");
+        let hits = if name == "file-link" { 0 } else { 1 };
+        assert_eq!(server.hits("/v/key.bin?token=SECRET"), hits, "{name}");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_connection_that_fails_shows_no_link() {
+    let plain = segments(1);
+    // A port nobody listens on: it was free a moment ago.
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let link = format!("http://127.0.0.1:{port}/key.bin?token=SECRET");
+    let server = serve(one_key(&plain, 0, Some(IV), &link)).await;
+    let folder = support::folder("aes-no-connection");
+    let error = fetch_v(&server, &folder).await.unwrap_err();
+    assert_eq!(
+        aes_error(&error).to_string(),
+        "the connection failed while the key was fetched"
+    );
+    assert_no_secrets(&printed(&error), &KEY);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_piece_that_was_cut_off_is_damaged() {
+    let plain = segments(1);
+    let mut files = one_key(&plain, 0, Some(IV), "key.bin");
+    let segment = &mut files.last_mut().unwrap().1;
+    segment.truncate(501);
+    let server = serve(files).await;
+    let folder = support::folder("aes-damaged");
+    let error = fetch_v(&server, &folder).await.unwrap_err();
+    assert_eq!(
+        aes_error(&error).to_string(),
+        "segment 0 is damaged: its 501 bytes are not a multiple of 16"
+    );
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_under_drm_is_refused_with_a_decryptor_too() {
+    for key in [
+        "METHOD=SAMPLE-AES,URI=\"key.bin\"",
+        "METHOD=AES-128,URI=\"key.bin\",KEYFORMAT=\"com.apple.streamingkeydelivery\"",
+    ] {
+        let text = format!("#EXT-X-KEY:{key}\n{}", lines(0..1));
+        let server = serve(vec![
+            ("/v/index.m3u8".to_owned(), media(0, &text)),
+            ("/v/key.bin".to_owned(), KEY.to_vec()),
+            ("/v/seg-0.ts".to_owned(), segments(1).remove(0)),
+        ])
+        .await;
+        let folder = support::folder("aes-drm");
+        let error = fetch_v(&server, &folder).await.unwrap_err();
+        assert!(matches!(error, StreamError::Drm { .. }), "{error:?}");
+        assert_eq!(server.targets(), ["/v/index.m3u8"]);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn media_without_padding_is_kept_whole_and_noise_is_refused() {
+    // Whole blocks, encrypted as they are. The last byte is no padding.
+    let mut plain = ts_segment(5, 16);
+    *plain.last_mut().unwrap() = 0xFF;
+    let encrypted = encrypt_blocks(&plain, KEY, IV);
+    assert_eq!(encrypted.len(), plain.len());
+
+    for (name, key) in [("unpadded", KEY), ("unpadded-wrong", OTHER_KEY)] {
+        let mut files = one_key(&[plain.clone()], 0, Some(IV), "key.bin");
+        files[1].1 = key.to_vec();
+        files[2].1 = encrypted.clone();
+        let server = serve(files).await;
+        let folder = support::folder(&format!("aes-{name}"));
+        let result = fetch_v(&server, &folder).await;
+        if key == KEY {
+            assert_plain(&result.unwrap(), &[plain.clone()]);
+        } else {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(aes_error(&error), Aes128Error::WrongKey { .. }),
+                "{error:?}"
+            );
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn text_without_padding_is_refused_and_with_padding_is_fine() {
+    // Subtitles do not start like media, so only their padding speaks for
+    // the key.
+    let text = b"WEBVTT\n\n00:00.000 --> 00:01.000\nHello there!!!!!".to_vec();
+    assert_eq!(text.len() % 16, 0);
+    let mut files = one_key(&[text.clone()], 0, Some(IV), "key.bin");
+    let folder = support::folder("aes-text");
+    let server = serve(files.clone()).await;
+    assert_plain(&fetch_v(&server, &folder).await.unwrap(), &[text.clone()]);
+    std::fs::remove_dir_all(&folder).unwrap();
+
+    files[2].1 = encrypt_blocks(&text, KEY, IV);
+    let folder = support::folder("aes-text-unpadded");
+    let server = serve(files).await;
+    let error = fetch_v(&server, &folder).await.unwrap_err();
+    assert_eq!(
+        aes_error(&error).to_string(),
+        "the key does not fit segment 0"
+    );
+    std::fs::remove_dir_all(&folder).unwrap();
+}
