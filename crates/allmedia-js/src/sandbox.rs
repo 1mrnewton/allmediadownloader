@@ -1,6 +1,8 @@
 //! The sandbox the rest of the program sees: an engine on a thread of its own.
 
 use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::Duration;
@@ -26,6 +28,55 @@ type Reply = Result<Value, JsError>;
 struct Worker {
     requests: Sender<Request>,
     replies: Receiver<Reply>,
+    stage: Arc<Stage>,
+}
+
+/// Threads whose caller stopped waiting while they were still inside a
+/// script, and that have not finished yet.
+static RUNAWAY_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+/// Where a sandbox's thread is in its life, shared between the thread and
+/// the sandbox so that runaway threads are counted exactly.
+struct Stage(AtomicU8);
+
+impl Stage {
+    const RUNNING: u8 = 0;
+    const GIVEN_UP_ON: u8 = 1;
+    const FINISHED: u8 = 2;
+
+    fn new() -> Self {
+        Self(AtomicU8::new(Self::RUNNING))
+    }
+
+    /// The caller stops waiting for a thread that may still be running.
+    fn give_up(&self) {
+        // Counted first, so the thread can never take its one away before
+        // it is there.
+        RUNAWAY_THREADS.fetch_add(1, Ordering::SeqCst);
+        let was_running = self
+            .0
+            .compare_exchange(
+                Self::RUNNING,
+                Self::GIVEN_UP_ON,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok();
+        if !was_running {
+            RUNAWAY_THREADS.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Marks the thread finished when the thread ends, however it ends.
+struct FinishOnDrop(Arc<Stage>);
+
+impl Drop for FinishOnDrop {
+    fn drop(&mut self) {
+        if self.0.0.swap(Stage::FINISHED, Ordering::SeqCst) == Stage::GIVEN_UP_ON {
+            RUNAWAY_THREADS.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
 }
 
 /// An isolated JavaScript engine for running untrusted scripts.
@@ -77,15 +128,25 @@ impl Sandbox {
     pub fn new(limits: Limits) -> Result<Self, JsError> {
         let (requests, inbox) = mpsc::channel();
         let (outbox, replies) = mpsc::channel();
+        let stage = Arc::new(Stage::new());
+        let finish = FinishOnDrop(Arc::clone(&stage));
         thread::Builder::new()
             .name("allmedia-js".to_owned())
             .stack_size(limits.engine_stack_bytes() + STACK_HEADROOM)
-            .spawn(move || serve(limits, &inbox, &outbox))
+            .spawn(move || {
+                // Declared first, so dropped last: after the engine is gone.
+                let _finish = finish;
+                serve(limits, &inbox, &outbox);
+            })
             .map_err(|_| JsError::MemoryLimit)?;
         // The thread's first word says whether the engine came up.
         match replies.recv() {
             Ok(Ok(_)) => Ok(Self {
-                worker: Some(Worker { requests, replies }),
+                worker: Some(Worker {
+                    requests,
+                    replies,
+                    stage,
+                }),
                 limits,
             }),
             Ok(Err(error)) => Err(error),
@@ -104,6 +165,23 @@ impl Sandbox {
     #[must_use]
     pub fn is_poisoned(&self) -> bool {
         self.worker.is_none()
+    }
+
+    /// How many sandbox threads in this process are still busy with a script
+    /// their caller has already been told ran out of time.
+    ///
+    /// Normally zero. The engine stops a script by looking at the clock at
+    /// every loop turn and function call, but a single long built-in
+    /// operation (see [`Limits::time_per_call`]) gives it no chance to look.
+    /// The caller gets [`JsError::TimeLimit`] on time all the same; the
+    /// thread, which nothing can stop from outside, goes on until that
+    /// operation ends, then frees its engine and finishes. Until then it
+    /// keeps a processor core busy and up to [`Limits::memory_bytes`] of
+    /// memory. A program that runs scripts from many untrusted sources can
+    /// read this number and hold back new sandboxes while it is high.
+    #[must_use]
+    pub fn runaway_threads() -> usize {
+        RUNAWAY_THREADS.load(Ordering::SeqCst)
     }
 
     /// Runs `source` as a script and returns its last value, the way a
@@ -176,7 +254,10 @@ impl Sandbox {
             // looks at the clock. Nothing can stop a thread from outside, so
             // the thread is left to finish on its own and frees the engine
             // then; the caller gets its answer now.
-            Err(RecvTimeoutError::Timeout) => Err(JsError::TimeLimit),
+            Err(RecvTimeoutError::Timeout) => {
+                worker.stage.give_up();
+                Err(JsError::TimeLimit)
+            }
             // The thread is gone without an answer: it panicked.
             Err(RecvTimeoutError::Disconnected) => Err(JsError::Poisoned),
         };
