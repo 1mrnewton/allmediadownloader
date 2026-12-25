@@ -1145,23 +1145,36 @@ impl World {
             now: START,
             random: Random::new(seed),
             nodes: Vec::new(),
-            silent: vec![false; count],
-            addresses: (0..count).map(|index| (address(index), index)).collect(),
+            silent: Vec::new(),
+            addresses: BTreeMap::new(),
             agenda: BinaryHeap::new(),
             entries: 0,
-            ticks: vec![Duration::MAX; count],
+            ticks: Vec::new(),
             packets: 0,
         };
-        for index in 0..count {
-            let mut options = NodeOptions::default();
-            options.bootstrap = (index > 0).then(|| address(0)).into_iter().collect();
-            let seed = world.random.next();
-            world.nodes.push(node(seed, options, world.now));
-            world.settle(index);
-            world.run_for(Duration::from_millis(100));
+        for _ in 0..count {
+            world.join(None);
         }
         world.run_for(30 * SECOND);
         world
+    }
+
+    /// One more node, with this id or a random one.
+    fn join(&mut self, id: Option<NodeId>) {
+        let index = self.nodes.len();
+        let mut options = NodeOptions::default();
+        options.bootstrap = (index > 0).then(|| address(0)).into_iter().collect();
+        options.saved = id.map(|id| Saved {
+            id,
+            nodes: Vec::new(),
+        });
+        let seed = self.random.next();
+        self.nodes.push(node(seed, options, self.now));
+        self.silent.push(false);
+        self.ticks.push(Duration::MAX);
+        self.addresses.insert(address(index), index);
+        self.settle(index);
+        self.run_for(Duration::from_millis(100));
     }
 
     fn note(&mut self, at: Duration, entry: Entry) {
@@ -1383,6 +1396,29 @@ fn a_network_lives_on_for_hours_without_the_node_everybody_joined_by() {
         let stats = node.stats(world.now);
         assert!(stats.good_nodes >= 8, "{stats:?}");
     }
+}
+
+#[test]
+fn a_node_with_the_id_next_door_causes_no_flood_of_lookups() {
+    let queries_in_an_hour = |with_neighbour: bool| {
+        let mut world = World::new(5, 100);
+        if with_neighbour {
+            let mut id = *world.nodes[42].id().as_bytes();
+            id[19] ^= 1;
+            world.join(Some(NodeId::new(id)));
+        }
+        world.run_for(60 * MINUTE);
+        if with_neighbour {
+            // It is really there.
+            let saved = world.nodes[42].saved(world.now);
+            let of_neighbour = |contact: &Contact| contact.address == address(100);
+            assert!(saved.nodes.iter().any(of_neighbour));
+        }
+        world.nodes[42].stats(world.now).queries_sent
+    };
+    let (without, with) = (queries_in_an_hour(false), queries_in_an_hour(true));
+    println!("queries of one node in an hour: {without}, with a neighbour {with}");
+    assert!(with < without * 3 / 2, "{with} instead of {without}");
 }
 
 #[test]

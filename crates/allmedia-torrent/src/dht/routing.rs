@@ -327,35 +327,55 @@ impl RoutingTable {
         entries.iter().map(|entry| entry.contact).collect()
     }
 
+    /// Where the surroundings of the own id begin: from this bucket on there
+    /// are fewer than eight nodes in all, so one lookup finds them.
+    fn surroundings(&self) -> usize {
+        let mut nodes = 0;
+        let last = self.buckets.iter().rposition(|bucket| {
+            nodes += bucket.entries.len();
+            nodes >= K
+        });
+        last.map_or(0, |index| index + 1)
+    }
+
     /// The first bucket to look for nodes for, if there is any: one that was
     /// left alone for 15 minutes, or one that is less than half full and was
     /// never looked after. Joining a network brings nodes that are close,
     /// and without some that are far the rest of it would be out of reach.
     ///
-    /// Buckets closer to the own id than any node known are left out:
-    /// nothing can be expected there.
+    /// The surroundings of the own id count as one bucket. If each of them
+    /// counted, a single node with an id next to the own one would bring a
+    /// lookup for every bucket on the way there.
     pub(super) fn idle(&self, now: Duration) -> Option<usize> {
-        let deepest = self
-            .buckets
-            .iter()
-            .rposition(|bucket| !bucket.entries.is_empty())?;
-        self.buckets[..=deepest].iter().position(|bucket| {
-            now.saturating_sub(bucket.changed) >= FRESH
-                || !bucket.searched && bucket.entries.len() < K / 2
-        })
+        let is_old = |bucket: &Bucket| now.saturating_sub(bucket.changed) >= FRESH;
+        let (far, near) = self.buckets.split_at(self.surroundings());
+        far.iter()
+            .position(|bucket| is_old(bucket) || !bucket.searched && bucket.entries.len() < K / 2)
+            .or_else(|| {
+                let is_idle = |bucket: &Bucket| !bucket.entries.is_empty() && is_old(bucket);
+                near.iter().any(is_idle).then_some(far.len())
+            })
     }
 
     /// Takes note that a bucket is being refreshed, and gives the id to look
-    /// for: one in its range.
+    /// for: one in its range, or the own id for the surroundings of that.
     pub(super) fn refresh(
         &mut self,
         index: usize,
         random: [u8; NodeId::LEN],
         now: Duration,
     ) -> NodeId {
-        self.buckets[index].changed = now;
-        self.buckets[index].searched = true;
-        self.own.at_distance(index, random)
+        let is_near = index >= self.surroundings();
+        let count = if is_near { NodeId::BITS } else { 1 };
+        for bucket in self.buckets.iter_mut().skip(index).take(count) {
+            bucket.changed = now;
+            bucket.searched = true;
+        }
+        if is_near {
+            self.own
+        } else {
+            self.own.at_distance(index, random)
+        }
     }
 }
 
@@ -609,23 +629,45 @@ mod tests {
         assert_eq!(table.idle(FRESH), None);
         for n in 0..4 {
             table.replied(node(2, n), MINUTE);
+            table.replied(node(4, n), MINUTE);
         }
-        table.replied(node(3, 0), MINUTE);
-        // Bucket 2 has enough. Beyond 3 there is nothing to be expected.
-        for index in [0, 1, 3] {
+        table.replied(node(5, 0), MINUTE);
+        // From bucket 3 on there are only five nodes: the surroundings.
+        assert_eq!(table.surroundings(), 3);
+        // Bucket 2 has enough nodes.
+        for index in [0, 1] {
             assert_eq!(table.idle(MINUTE), Some(index));
             let target = table.refresh(index, [0xff; 20], MINUTE);
             assert_eq!(OWN.shared_bits(&target), index);
         }
         assert_eq!(table.idle(FRESH), None);
         // An answer from one of its nodes is enough to put a bucket off.
-        table.replied(node(3, 0), 2 * MINUTE);
-        for index in 0..3 {
+        table.replied(node(2, 0), 2 * MINUTE);
+        for index in [0, 1] {
             assert_eq!(table.idle(FRESH + MINUTE), Some(index));
             table.refresh(index, [0; 20], FRESH + MINUTE);
         }
+        assert_eq!(table.idle(FRESH + MINUTE), Some(3));
+        assert_eq!(table.refresh(3, [0xff; 20], FRESH + MINUTE), OWN);
         assert_eq!(table.idle(FRESH + MINUTE), None);
-        assert_eq!(table.idle(FRESH + 2 * MINUTE), Some(3));
+        assert_eq!(table.idle(FRESH + 2 * MINUTE), Some(2));
+    }
+
+    #[test]
+    fn a_node_next_to_the_own_id_does_not_make_every_bucket_worth_a_lookup() {
+        let mut table = table();
+        for bucket in 0..5 {
+            for n in 0..8 {
+                table.replied(node(bucket, n), Duration::ZERO);
+            }
+        }
+        table.replied(node(159, 0), Duration::ZERO);
+        let mut refreshed = Vec::new();
+        while let Some(index) = table.idle(FRESH) {
+            refreshed.push(index);
+            table.refresh(index, [0; 20], FRESH);
+        }
+        assert_eq!(refreshed, [0, 1, 2, 3, 4, 5]);
     }
 
     #[test]
