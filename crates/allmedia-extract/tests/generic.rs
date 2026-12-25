@@ -6,7 +6,7 @@ use allmedia_extract::{
     types::{FileInfo, FormatKind},
 };
 use allmedia_net::{Net, NetConfig, RetryPolicy};
-use allmedia_testkit::{Page, serve_pages};
+use allmedia_testkit::{Page, serve_pages, serve_pages_logged};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -235,4 +235,49 @@ async fn files_served_as_web_pages() {
     }
     let page = registry().extract(&cx(), &url("/talk.v2")).await;
     assert!(matches!(page, Ok(Extraction::Media(_))), "{page:?}");
+}
+
+#[tokio::test]
+async fn web_pages_sent_as_attachments_are_files() {
+    // The same page each time: it has a video, so reading it would find one.
+    let page = r#"<title>Report</title><video src="/clip.mp4"></video>"#;
+    let sent = |path: &str, mime: &str, disposition: &str| {
+        Page::new(path, mime, page).with_header("Content-Disposition", disposition)
+    };
+    let html = "text/html; charset=utf-8";
+    let server = serve_pages_logged(vec![
+        sent("/export", html, r#"attachment; filename="report.html""#),
+        sent("/shouted", html, " ATTACHMENT ;filename=report.html"),
+        sent("/bare", html, "attachment"),
+        sent("/data", "application/json", "attachment"),
+        sent("/shown", html, r#"inline; filename="attachment.html""#),
+        Page::new("/watch", html, page),
+        sent("/film", "video/mp4", r#"attachment; filename="film.mp4""#),
+    ])
+    .await;
+    let url = |path: &str| Url::parse(&format!("{}{path}", server.base)).expect("url");
+
+    for path in ["/export", "/shouted", "/bare", "/data"] {
+        match registry().extract(&cx(), &url(path)).await {
+            Err(ExtractError::PlainFile(link)) => assert_eq!(link, url(path)),
+            other => panic!("{path}: {other:?}"),
+        }
+    }
+    for (path, title) in [
+        ("/shown", "Report"),
+        ("/watch", "Report"),
+        ("/film", "film"),
+    ] {
+        match registry().extract(&cx(), &url(path)).await {
+            Ok(Extraction::Media(info)) => assert_eq!(info.title, title, "{path}"),
+            other => panic!("{path}: {other:?}"),
+        }
+    }
+
+    // The file behind a short link is the file, wherever it is.
+    let short = serve_redirect(url("/export").to_string()).await;
+    match Generic.extract(&cx(), &short).await {
+        Err(ExtractError::PlainFile(link)) => assert_eq!(link, url("/export")),
+        other => panic!("{other:?}"),
+    }
 }
