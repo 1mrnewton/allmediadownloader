@@ -26,6 +26,8 @@ media files behind it.
 - **`Generic`**: the fallback extractor. Handles direct media links and pages
   that describe their media with Open Graph, Twitter cards, JSON-LD or HTML5
   `<video>`/`<audio>` tags, plus HLS/DASH manifests linked from the page.
+  Several videos on a page are a playlist with an entry for each. A reply that
+  the server marks as an attachment is a file to save, even if it is HTML.
 - **`manifest`**: turns an HLS playlist or a DASH manifest into ordinary
   formats, one for each quality and each sound track, with ids that stay the
   same when the links are signed anew. `read` fetches the manifest;

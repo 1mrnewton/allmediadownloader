@@ -1,6 +1,10 @@
 //! The last-resort extractor: direct media links, and pages that describe
 //! their media in standard markup (Open Graph, Twitter cards, JSON-LD,
 //! `<video>`/`<audio>` tags) or link an HLS/DASH manifest.
+//!
+//! `players` finds the media elements of a page, `videos` decides which links
+//! are of the same video, and `page` puts names and formats to them. The
+//! requests are made here.
 
 mod page;
 mod players;
