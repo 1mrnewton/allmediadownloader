@@ -558,7 +558,11 @@ async fn a_download_that_is_to_be_one_fails_and_counts_the_items() {
     site.set(move |url| post(url, &a, &b, false));
     let id = core.add(single(page, false)).await.unwrap();
     let why = expect_failure(&core, id, FailureKind::Unsupported).await;
-    assert!(why.starts_with("this link holds 2 items, "), "{why}");
+    assert_eq!(
+        why,
+        "this link holds 2 items, but only one can be downloaded this way; \
+         use an item's own link, if it has one"
+    );
 
     // That stays so after a restart.
     core.shutdown().await.unwrap();

@@ -218,7 +218,8 @@ async fn a_page_with_several_videos_is_refused_with_their_number() {
     for extra in [&[][..], &["-o", "one.mp4"]] {
         let args = [&["get", link.as_str()], extra].concat();
         sandbox.run(&args).fails_with(
-            "this link holds 3 items, and each can be downloaded only by a link of its own",
+            "this link holds 3 items, but only one can be downloaded this way; \
+             use an item's own link, if it has one",
         );
         assert!(sandbox.files("").is_empty(), "{:?}", sandbox.files(""));
     }

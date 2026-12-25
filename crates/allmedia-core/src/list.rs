@@ -104,7 +104,10 @@ pub(crate) fn not_expanded(list: &Playlist) -> Failure {
         format!("this link holds {holds}, and each can be downloaded by its own link")
     } else {
         // The videos of one post may have none but the post's.
-        format!("this link holds {holds}, and each can be downloaded only by a link of its own")
+        format!(
+            "this link holds {holds}, but only one can be downloaded this way; \
+             use an item's own link, if it has one"
+        )
     };
     Failure::new(FailureKind::Unsupported, words)
 }
