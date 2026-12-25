@@ -142,7 +142,7 @@ impl Render for Tooltip {
         let menu = window
             .context_stack()
             .iter()
-            .any(|context| context.contains("Menu"));
+            .any(|context| context.contains(super::focus::MENU));
         let text = self.text.clone().filter(|_| !menu);
         div().children(text.map(|text| {
             // The space above clears the arrow of the pointer.

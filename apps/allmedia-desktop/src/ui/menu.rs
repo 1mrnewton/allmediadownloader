@@ -14,7 +14,7 @@ use gpui::{
 
 use super::{
     choice::step,
-    focus::keyboard_nav,
+    focus::{FocusBack, MENU, keyboard_nav},
     mark,
     popup::{Place, Popup},
     surface::floating,
@@ -238,8 +238,7 @@ pub(crate) struct Menu {
     entries: Vec<MenuEntry>,
     highlight: Highlight,
     focus: FocusHandle,
-    /// What had the focus before, and gets it back.
-    back: Option<FocusHandle>,
+    back: FocusBack,
     closed: bool,
 }
 
@@ -266,19 +265,26 @@ impl Menu {
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<Self> {
-        let back = window.focused(cx);
         let focus = cx.focus_handle();
-        // When a mouse press opens it, the element under the pointer would
-        // take the focus back.
-        window.prevent_default();
-        window.focus(&focus);
-        cx.new(|_| Self {
-            entries,
-            highlight: Highlight::new(first),
-            focus,
-            back,
-            closed: false,
+        let back = FocusBack::take(&focus, window, cx);
+        cx.new(|cx| {
+            // The view that opened it may be dropped, and the menu with it.
+            cx.on_release_in(window, |menu: &mut Self, window, _| menu.give_back(window))
+                .detach();
+            Self {
+                entries,
+                highlight: Highlight::new(first),
+                focus,
+                back,
+                closed: false,
+            }
         })
+    }
+
+    fn give_back(&mut self, window: &mut Window) {
+        if self.focus.is_focused(window) {
+            self.back.give_back(window);
+        }
     }
 
     /// Closes the menu without choosing anything.
@@ -287,11 +293,7 @@ impl Menu {
             return;
         }
         self.closed = true;
-        if let Some(back) = self.back.take()
-            && self.focus.is_focused(window)
-        {
-            window.focus(&back);
-        }
+        self.give_back(window);
         cx.emit(DismissEvent);
     }
 
@@ -494,7 +496,7 @@ impl Render for Menu {
         let t = Theme::of(cx);
         self.level(0, &self.entries, &t, cx)
             .track_focus(&self.focus)
-            .key_context("Menu")
+            .key_context(MENU)
             .on_key_down(cx.listener(Self::on_key))
     }
 }

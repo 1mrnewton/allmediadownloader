@@ -10,6 +10,11 @@ use gpui::{
 
 use crate::theme::{KeyboardNav, Ring, focus_ring};
 
+/// The key contexts of the two things that hold the keyboard while they are
+/// open.
+pub(super) const MENU: &str = "Menu";
+pub(super) const DIALOG: &str = "Dialog";
+
 /// What a button does when it is pressed, with the mouse or a key.
 pub(super) type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
@@ -98,13 +103,13 @@ where
                 cx.stop_propagation();
             }
         })
+        .child(focus_keeper(&focus))
         // Listens to the window, not to an element: a press on a menu or a
         // dialog, which cover this root, counts as well.
         .child(
             canvas(
                 |_, _, _| (),
-                move |_, (), window, _| {
-                    window.on_next_frame(move |window, cx| keep_focus(focus, window, cx));
+                |_, (), window, _| {
                     window.on_mouse_event(|_: &MouseDownEvent, phase, window, cx| {
                         if phase == DispatchPhase::Capture {
                             set_keyboard_nav(false, window, cx);
@@ -116,20 +121,61 @@ where
         )
 }
 
-/// Gives the focus to `root` when nothing drawn below it has the focus.
-fn keep_focus(root: FocusHandle, window: &mut Window, cx: &mut App) {
+/// An unseen child that gives the focus to `home` whenever nothing drawn
+/// inside `home` has it. It is not taken from an open menu or dialog: that
+/// one may stand over `home`.
+pub(super) fn focus_keeper(home: &FocusHandle) -> impl IntoElement + use<> {
+    let home = home.clone();
+    canvas(
+        |_, _, _| (),
+        move |_, (), window, _| {
+            window.on_next_frame(move |window, cx| keep_focus(home, window, cx));
+        },
+    )
+    .absolute()
+}
+
+fn keep_focus(home: FocusHandle, window: &mut Window, cx: &mut App) {
     let lost = window.focused(cx);
-    if root.contains_focused(window, cx) {
+    let held = window
+        .context_stack()
+        .iter()
+        .any(|context| context.contains(MENU) || context.contains(DIALOG));
+    if held || home.contains_focused(window, cx) {
         return;
     }
     // A menu or a dialog that has just taken the focus is drawn only now:
     // look once more after that.
     window.on_next_frame(move |window, cx| {
-        if window.focused(cx) == lost && !root.contains_focused(window, cx) {
-            window.focus(&root);
+        if window.focused(cx) == lost && !home.contains_focused(window, cx) {
+            window.focus(&home);
         }
     });
     window.refresh();
+}
+
+/// What had the focus before a menu or a dialog took it, and gets it back.
+pub(super) struct FocusBack(Option<FocusHandle>);
+
+impl FocusBack {
+    /// Gives the focus to `to` and remembers what had it.
+    pub(super) fn take(to: &FocusHandle, window: &mut Window, cx: &mut App) -> Self {
+        let back = window.focused(cx);
+        // When a mouse press opens it, the element under the pointer would
+        // take the focus back.
+        window.prevent_default();
+        window.focus(to);
+        Self(back)
+    }
+
+    /// Gives the focus back. The caller has made sure that it is still there
+    /// to be given: when it has gone somewhere else, it stays there.
+    pub(super) fn give_back(&mut self, window: &mut Window) {
+        match self.0.take() {
+            Some(back) => window.focus(&back),
+            None => window.blur(),
+        }
+    }
 }
 
 /// Moves the focus one stop on, or back, and stays inside `panel`.

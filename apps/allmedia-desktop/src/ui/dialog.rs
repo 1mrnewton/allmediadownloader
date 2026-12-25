@@ -16,7 +16,7 @@ use gpui::{
 use super::{
     button::{Button, ButtonKind, ButtonSize},
     choice::Checkbox,
-    focus::{cycle_focus, tab_direction},
+    focus::{DIALOG, FocusBack, cycle_focus, focus_keeper, tab_direction},
     surface::panel,
     tooltip::cut_text,
 };
@@ -56,8 +56,7 @@ pub(crate) struct Dialog {
     panel: FocusHandle,
     cancel: FocusHandle,
     action: FocusHandle,
-    /// What had the focus before, and gets it back.
-    back: Option<FocusHandle>,
+    back: FocusBack,
     answered: bool,
 }
 
@@ -79,22 +78,32 @@ impl Dialog {
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<Self> {
-        let back = window.focused(cx);
         let (cancel, action) = (cx.focus_handle(), cx.focus_handle());
-        // When a mouse press opens it, the element under the pointer would
-        // take the focus back.
-        window.prevent_default();
-        window.focus(if danger { &cancel } else { &action });
-        cx.new(|cx| Self {
-            text,
-            danger,
-            option: None,
-            panel: cx.focus_handle(),
-            cancel,
-            action,
-            back,
-            answered: false,
+        let back = FocusBack::take(if danger { &cancel } else { &action }, window, cx);
+        cx.new(|cx| {
+            // The view that opened it may be dropped, and the dialog with it.
+            cx.on_release_in(window, Self::give_back).detach();
+            Self {
+                text,
+                danger,
+                option: None,
+                panel: cx.focus_handle(),
+                cancel,
+                action,
+                back,
+                answered: false,
+            }
         })
+    }
+
+    fn give_back(&mut self, window: &mut Window, cx: &mut App) {
+        // The buttons are inside the panel, but it may not have been drawn yet.
+        if self.panel.contains_focused(window, cx)
+            || self.cancel.is_focused(window)
+            || self.action.is_focused(window)
+        {
+            self.back.give_back(window);
+        }
     }
 
     /// Adds the one checkbox a dialog can have.
@@ -122,11 +131,7 @@ impl Dialog {
             return;
         }
         self.answered = true;
-        if let Some(back) = self.back.take() {
-            window.focus(&back);
-        } else {
-            window.blur();
-        }
+        self.give_back(window, cx);
         cx.emit(answer);
         cx.spawn(async move |dialog, cx| {
             let fade = Duration::from_millis(MS_PANEL_OUT);
@@ -213,7 +218,7 @@ impl Render for Dialog {
         let panel = panel(R_LG, &t)
             .id("panel")
             .track_focus(&self.panel)
-            .key_context("Dialog")
+            .key_context(DIALOG)
             .capture_key_down(cx.listener(Self::on_key_first))
             .on_key_down(cx.listener(Self::on_key))
             .relative()
@@ -234,7 +239,11 @@ impl Render for Dialog {
                     .child(self.text.body.clone()),
             )
             .children(option)
-            .child(buttons);
+            .child(buttons)
+            // While it waits for an answer, nothing behind it gets the keys.
+            .when(!self.answered, |panel| {
+                panel.child(focus_keeper(&self.panel))
+            });
 
         // The scrim takes every press, and a press on it does nothing.
         let scrim = div()
