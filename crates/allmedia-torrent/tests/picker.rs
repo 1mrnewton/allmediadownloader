@@ -607,6 +607,59 @@ fn those_who_spoiled_a_piece_get_whole_pieces_until_they_send_a_good_one() {
 }
 
 #[test]
+fn a_named_peer_clears_those_it_was_suspected_with() {
+    let (mut picker, spoiled) = failed_by_two(5);
+    let whole = picker.next(A, 2, NOW);
+    assert_eq!(indexes(&whole), [spoiled, spoiled]);
+    let kept = picker.next(B, 1, NOW)[0];
+    deliver(&mut picker, A, &whole);
+    assert_eq!(picker.failed(whole[0].index).bad, Some(A));
+
+    // The spoiled piece is one like any other, and what B has begun is no
+    // longer only for B: C is asked for the other half of both.
+    join(&mut picker, D, some(9, [spoiled]));
+    assert_eq!(indexes(&picker.next(D, 1, NOW)), [spoiled]);
+    join(&mut picker, C, Bitfield::all(9));
+    assert_eq!(indexes(&picker.next(C, 2, NOW)), [kept.index, spoiled]);
+    // And B may add to what others have begun.
+    let begun = picker.next(C, 1, NOW)[0].index;
+    assert_eq!(indexes(&picker.next(B, 1, NOW)), [begun]);
+}
+
+#[test]
+fn a_named_peer_does_not_clear_others_of_what_it_had_no_part_in() {
+    let info = even(10, 2);
+    let mut picker = past_the_start(&info);
+    for peer in [A, B, C] {
+        join(&mut picker, peer, Bitfield::all(10));
+    }
+    // One piece from A and B, and one from B and C.
+    let blocks = [
+        (A, picker.next(A, 1, NOW)),
+        (B, picker.next(B, 2, NOW)),
+        (C, picker.next(C, 1, NOW)),
+    ];
+    for (peer, blocks) in &blocks {
+        deliver(&mut picker, *peer, blocks);
+    }
+    assert_eq!(picker.failed(blocks[0].1[0].index).suspects, [A, B]);
+    assert_eq!(picker.failed(blocks[2].1[0].index).suspects, [B, C]);
+    let whole = picker.next(A, 2, NOW);
+    deliver(&mut picker, A, &whole);
+    assert_eq!(picker.failed(whole[0].index).bad, Some(A));
+
+    // B and C still work alone, and one good piece is enough for B now.
+    let b = picker.next(B, 2, NOW);
+    let c = picker.next(C, 1, NOW);
+    assert_ne!(b[0].index, c[0].index);
+    deliver(&mut picker, B, &b);
+    picker.verified(b[0].index);
+    let begun = picker.next(B, 1, NOW)[0].index;
+    join(&mut picker, D, Bitfield::all(10));
+    assert_eq!(indexes(&picker.next(D, 1, NOW)), [begun]);
+}
+
+#[test]
 fn a_reserved_piece_goes_to_another_peer_if_its_own_cannot_go_on() {
     type Trouble = fn(&mut Picker, Block);
     let troubles: [Trouble; 4] = [

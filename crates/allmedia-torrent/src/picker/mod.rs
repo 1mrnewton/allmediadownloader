@@ -52,6 +52,9 @@
 //!   itself, until it has sent as many good ones as it had a part in failed
 //!   ones.
 //!
+//! Once a peer is named, what failed with a block from it is explained. It no
+//! longer counts against the other senders, and they share pieces again.
+//!
 //! So a peer whose blocks are always bad is named by the **first piece it
 //! completes after its first failure**. Besides these two, only pieces can
 //! fail because of it in which it already had a part at the time of that

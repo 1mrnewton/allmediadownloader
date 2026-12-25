@@ -119,7 +119,8 @@ struct Peer {
     speed: Rate<SPEED_WINDOW>,
     /// How many requests it keeps in its queue.
     queue_limit: Option<u32>,
-    /// It had a part in so many failed pieces that came from several peers.
+    /// It had a part in so many failed pieces that came from several peers,
+    /// none of which has been named.
     failures: u32,
     /// So many whole pieces it has to send by itself before it may share one
     /// again.
@@ -169,16 +170,30 @@ impl Peer {
 /// What is special about fetching a piece after it went wrong.
 #[derive(Debug, Clone, Copy, Default)]
 struct Doubt {
-    /// It failed with blocks from several peers, so it is to come from one.
-    from_one: bool,
-    /// How often it was taken from one peer and started over.
+    /// So many times it failed with blocks from several peers, none of which
+    /// is known to be bad.
+    failed: u32,
+    /// How often it was taken from one peer and started over since it last
+    /// failed.
     passed: u8,
 }
 
 impl Doubt {
+    /// True if the piece is to come from one peer.
+    fn is_from_one(&self) -> bool {
+        self.failed > 0 && !self.is_open_to_all()
+    }
+
     fn is_open_to_all(&self) -> bool {
         self.passed >= PASSED_LIMIT
     }
+}
+
+/// The peers that sent a bad piece together, one of which must be bad.
+#[derive(Debug)]
+struct Suspicion {
+    index: u32,
+    senders: BTreeSet<PeerKey>,
 }
 
 /// Decides which block to ask which peer for.
@@ -206,6 +221,8 @@ pub struct Picker {
     /// Those of the begun pieces that have an owner.
     owned: BTreeSet<u32>,
     doubts: BTreeMap<u32, Doubt>,
+    /// What no peer has been named for yet.
+    suspicions: Vec<Suspicion>,
     peers: BTreeMap<PeerKey, Peer>,
     /// Peers that sent a bad piece, also those that have left: blocks of
     /// theirs may still be in pieces that are not complete.
@@ -263,6 +280,7 @@ impl Picker {
             begun: BTreeMap::new(),
             owned: BTreeSet::new(),
             doubts: BTreeMap::new(),
+            suspicions: Vec::new(),
             peers: BTreeMap::new(),
             banned: BTreeSet::new(),
             looked: 0,
@@ -393,6 +411,10 @@ impl Picker {
         self.release_all(peer);
         if let Some(gone) = self.peers.remove(&peer) {
             self.uncount_holder(&gone.pieces, gone.is_seed);
+            // Without any of the peers there is nobody left to clear.
+            let peers = &self.peers;
+            self.suspicions
+                .retain(|suspicion| suspicion.senders.iter().any(|p| peers.contains_key(p)));
         }
     }
 
@@ -676,7 +698,7 @@ impl Picker {
         let begun = self.begun.entry(index).or_insert_with(|| {
             let doubt = self.doubts.get(&index).copied().unwrap_or_default();
             let mut begun = Begun::new(index, size);
-            if doubt.from_one || (known.probation > 0 && !doubt.is_open_to_all()) {
+            if doubt.is_from_one() || (known.probation > 0 && !doubt.is_open_to_all()) {
                 begun.owner = Some(peer);
                 known.own.push(index);
                 self.owned.insert(index);
@@ -728,7 +750,7 @@ impl Picker {
 
         if !self.begun.contains_key(&index) {
             // Late, and the piece has been given up since.
-            let doubted = self.doubts.get(&index).is_some_and(|doubt| doubt.from_one);
+            let doubted = self.doubts.get(&index).is_some_and(Doubt::is_from_one);
             let begun = Begun::new(index, self.piece_size(index));
             if on_probation || doubted || begun.place(block).is_none() {
                 return Received::Unwanted;
@@ -828,7 +850,7 @@ impl Picker {
             {
                 peer.probation -= 1;
                 if peer.probation == 0 {
-                    peer.walk.restart(false);
+                    self.trust(&BTreeSet::from([*sender]));
                 }
             }
         }
@@ -859,6 +881,7 @@ impl Picker {
             if let Some(peer) = self.peers.get_mut(bad) {
                 peer.banned = true;
             }
+            self.clear_others(*bad);
         } else if senders.is_disjoint(&self.banned) {
             for sender in &senders {
                 if let Some(peer) = self.peers.get_mut(sender) {
@@ -867,17 +890,67 @@ impl Picker {
                     peer.walk.restart(true);
                 }
             }
-            let doubt = Doubt {
-                from_one: true,
-                passed: 0,
-            };
-            self.doubts.insert(index, doubt);
-            failed.suspects = senders.into_iter().collect();
+            let doubt = self.doubts.entry(index).or_default();
+            doubt.failed += 1;
+            doubt.passed = 0;
+            failed.suspects = senders.iter().copied().collect();
+            self.suspicions.push(Suspicion { index, senders });
         }
         // Otherwise a peer that is known to be bad had a part in it, which is
         // reason enough.
         self.restage(index);
         failed
+    }
+
+    /// Peer `bad` has been named. Whatever failed with a block from it
+    /// speaks no longer against the other senders, nor against the piece.
+    fn clear_others(&mut self, bad: PeerKey) {
+        let explained = self
+            .suspicions
+            .extract_if(.., |suspicion| suspicion.senders.contains(&bad));
+        let mut trusted = BTreeSet::new();
+        for Suspicion { index, senders } in explained {
+            if let Some(doubt) = self.doubts.get_mut(&index) {
+                doubt.failed = doubt.failed.saturating_sub(1);
+            }
+            for sender in senders {
+                if let Some(peer) = self.peers.get_mut(&sender) {
+                    peer.failures = peer.failures.saturating_sub(1);
+                    if peer.probation == 1 {
+                        trusted.insert(sender);
+                    }
+                    peer.probation = peer.probation.saturating_sub(1);
+                }
+            }
+        }
+        self.trust(&trusted);
+    }
+
+    /// The peers have come to the end of their probation: they may add to
+    /// what others have begun, and others to what they have.
+    fn trust(&mut self, peers: &BTreeSet<PeerKey>) {
+        for peer in peers {
+            if let Some(peer) = self.peers.get_mut(peer) {
+                peer.walk.restart(false);
+            }
+        }
+        let doubts = &self.doubts;
+        let is_open = |index: &u32| !doubts.get(index).is_some_and(Doubt::is_from_one);
+        let owned: Vec<u32> = self.owned.iter().copied().filter(is_open).collect();
+        for index in owned {
+            let Some(begun) = self.begun.get_mut(&index) else {
+                continue;
+            };
+            let Some(owner) = begun.owner.and_then(|owner| self.peers.get_mut(&owner)) else {
+                continue;
+            };
+            if owner.probation == 0 {
+                begun.owner = None;
+                owner.own.retain(|own| *own != index);
+                self.owned.remove(&index);
+                self.restage(index);
+            }
+        }
     }
 
     // Questions.
@@ -1108,7 +1181,6 @@ impl Picker {
         self.forget(index);
         let doubt = self.doubts.entry(index).or_default();
         doubt.passed = doubt.passed.saturating_add(1);
-        doubt.from_one &= !doubt.is_open_to_all();
         self.restage(index);
     }
 

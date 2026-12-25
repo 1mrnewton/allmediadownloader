@@ -31,7 +31,7 @@ const SEED: usize = 0;
 const BAD: [usize; 3] = [5, 13, 21];
 const SILENT: usize = 9;
 /// Who leaves, and after how many seconds.
-const LEAVING: [(usize, u64); 4] = [(3, 15), (8, 25), (17, 40), (24, 10)];
+const LEAVING: [(usize, u64); 4] = [(3, 15), (8, 25), (17, 30), (24, 10)];
 
 /// What a peer can do, apart from what it knows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
