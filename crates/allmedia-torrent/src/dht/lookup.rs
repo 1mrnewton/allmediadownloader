@@ -22,8 +22,9 @@ pub(super) const MAX_IN_FLIGHT: usize = 3;
 pub const MAX_QUERIES: usize = 100;
 
 /// The most nodes a lookup keeps in mind: as many as the answers to all its
-/// queries can name, and room for those known before. So nobody can push out
-/// a node that is still to be asked by naming many others.
+/// queries can name, and room for some known before. So nobody can push out
+/// a node that is still to be asked by naming many others. If there are more
+/// all the same, the farthest are dropped, but none that has answered.
 const MAX_CANDIDATES: usize = MAX_QUERIES * K + 200;
 
 /// An address or network has this many times its places among the eight
@@ -44,8 +45,9 @@ const ASKED_FOR_EACH_PLACE: usize = 2;
 
 /// Of the nodes that had to wait, those are asked that somebody outside
 /// their network has named, until this many times the places of their address
-/// or network have answered under the ids they were named with. That is as
-/// far as two machines get that name ever closer ports of each other.
+/// or network are being asked or have answered under the ids they were named
+/// with. That is as far as two machines get that name ever closer ports of
+/// each other.
 ///
 /// Nodes that answer under another id do not count: it is no fault of theirs
 /// what a stranger has called them. Machines that do so on purpose can make

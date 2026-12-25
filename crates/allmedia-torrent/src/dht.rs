@@ -24,6 +24,9 @@
 //! - A node gets into the routing table only after it has answered, and
 //!   the default [`AddressRules`] let one IP address or network hold only a
 //!   few places.
+//! - A lookup asks a few nodes of each address and network first, and more
+//!   of them only when nobody else is left. Nodes that name ever closer ones
+//!   of their own do not keep the others from being asked.
 //! - A peer is kept only for a node that shows it can receive packets at its
 //!   address, by a token from an earlier answer.
 //! - Queries are answered only [so often](MAX_REPLIES_PER_ADDRESS), because
