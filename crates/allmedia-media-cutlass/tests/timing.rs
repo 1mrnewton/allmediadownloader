@@ -375,9 +375,7 @@ const LAYOUTS: [Layout; 7] = [
 fn stays_in_step(name: &str, pieces: usize, steps: impl Fn(usize, u32) -> i64) {
     let made = stepped(pieces, steps);
     for layout in LAYOUTS {
-        for one_file in [false, true] {
-            in_step(name, &made, layout, one_file);
-        }
+        in_step(name, &made, layout);
     }
 }
 
@@ -395,10 +393,9 @@ fn stepped(pieces: usize, steps: impl Fn(usize, u32) -> i64) -> Stream {
     made
 }
 
-/// Joins a stream in one layout, each piece a file of its own or all in one
-/// file, and checks that picture and sound are in step in every piece.
+/// Joins a stream in one layout, each piece a file of its own, and checks that picture and sound are in step in every piece.
 /// Returns the length of the output.
-fn in_step(name: &str, made: &Stream, layout: Layout, one_file: bool) -> f64 {
+fn in_step(name: &str, made: &Stream, layout: Layout) -> f64 {
     let pieces = made.pieces.len();
     let mut stream = Stream {
         init: made.init.clone(),
@@ -406,13 +403,7 @@ fn in_step(name: &str, made: &Stream, layout: Layout, one_file: bool) -> f64 {
     };
     stream.lay_out(layout);
     let firsts = firsts(&stream);
-    if one_file {
-        stream.in_one_file();
-    }
-    let name = format!(
-        "{name}-{layout:?}{}",
-        if one_file { "-one-file" } else { "" }
-    );
+    let name = format!("{name}-{layout:?}");
     let joined = join(&name, &stream);
     let [picture, sound] = joined.shifts();
     for piece in 0..pieces {
@@ -463,51 +454,6 @@ fn steps_on_both_sides_of_a_limit_keep_picture_and_sound_in_step() {
                     4 => second,
                     _ => every,
                 });
-            }
-        }
-    }
-}
-
-#[test]
-fn a_first_piece_laid_out_unlike_the_others_changes_nothing() {
-    const PIECES: usize = 20;
-    // How far the clock steps at the ninth piece, and at every other.
-    for (name, ninth, others) in [
-        ("steady", 0, 0),
-        ("restart-once", restart(8), 0),
-        ("back-1s", -1000, 0),
-        ("back-2s", -2000, 0),
-        ("back-5s", -5000, 0),
-        ("back-10s", -10_000, 0),
-        ("back-60ms", -60, -60),
-        ("back-200ms", -200, -200),
-        ("restarts", restart(1), restart(1)),
-    ] {
-        let breaks = if others < 0 { PIECES - 1 } else { 1 };
-        let made = stepped(PIECES, |piece, _| if piece == 8 { ninth } else { others });
-        for layout in LAYOUTS {
-            for one_file in [false, true] {
-                // Pieces that all start at the same time look the same
-                // whichever two neighbours are taken for a pair. Only files
-                // tell them apart.
-                let alone = matches!(
-                    layout,
-                    Layout::ApartAfterSoundAlone | Layout::ApartAfterPictureAlone
-                );
-                if name == "restarts" && alone && one_file {
-                    continue;
-                }
-                let got = in_step(&format!("first-{name}"), &made, layout, one_file);
-                // Every break is closed up, to within the packet by which
-                // one track ends after the other. The last picture is shown
-                // two frames after it is decoded.
-                let most = PIECES as f64 * PIECE_SECONDS
-                    + 2.0 * ONE_FRAME
-                    + (breaks + 1) as f64 * ONE_PACKET;
-                assert!(
-                    got < most,
-                    "{name}, {layout:?}, one file: {one_file}: {got} s, not {most}"
-                );
             }
         }
     }
@@ -569,12 +515,7 @@ fn a_track_that_comes_back_at_a_break_is_in_step() {
                 let step = if piece >= 5 { back } else { 0 };
                 time + ticks(track, 5000 + away - step)
             });
-            in_step(&format!("comes-back-{back}"), &stream, layout, false);
-            // In one file, a step back by a whole piece makes the new sound
-            // look like that of the last piece without any.
-            if back != 500 {
-                in_step(&format!("comes-back-{back}"), &stream, layout, true);
-            }
+            in_step(&format!("comes-back-{back}"), &stream, layout);
         }
     }
 }

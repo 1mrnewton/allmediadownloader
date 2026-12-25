@@ -10,9 +10,10 @@
 //!
 //! Picture and sound that were shown together in an input are shown together
 //! in the output, within one frame or one packet of sound. Two rules keep it
-//! so. [`Clock`] says for every piece of an input what is taken off its times
+//! so. [`Clock`] says for every file of an input what is taken off its times
 //! to put them on the output's clock, and corrects a break in the input's
-//! clock by one amount for all tracks. [`Track`] then puts the sample there.
+//! clock by one amount for all tracks. For that the first times of a file
+//! are read when the copy reaches it, before any of its samples is copied. [`Track`] then puts the sample there.
 //! A plain MP4 stores no times, only lengths, so the one way to move a
 //! sample is to change the length of the one before it, which is why one
 //! sample per track is kept back. Its length is the distance to the time the
@@ -21,7 +22,6 @@
 //! that one.
 
 use std::{
-    collections::VecDeque,
     path::{Path, PathBuf},
     rc::Rc,
 };
@@ -37,9 +37,10 @@ use cutlass_isobmff::{
 
 use crate::{
     NAME,
-    clock::Clock,
+    clock::{Clock, StartsAgain},
     fault,
     files::{Pieces, Scratch, Sink, Watch, WriteFault},
+    heads,
     job::Control,
     language,
     timing::{self, Cut, Span},
@@ -72,11 +73,6 @@ pub(crate) struct Job {
     pub(crate) inputs: Vec<Input>,
     pub(crate) out: Output,
 }
-
-/// How many bytes of samples are kept in memory at most while the clock
-/// waits for the first sample of every track in a piece of an input. That
-/// takes about one piece of a stream.
-const LONGEST_WAIT_BYTES: usize = 64 * 1024 * 1024;
 
 /// Inputs are read in turns of this many seconds of media, so that the
 /// sound for a stretch of picture lies next to it in the file.
@@ -168,12 +164,12 @@ impl Track {
 }
 
 /// A sample that has been read and not yet copied.
-struct Waiting {
+struct Next {
     /// The place of its track in [`Reading::tracks`].
     track: usize,
-    /// The piece of the input it is in, as [`Clock`] numbers them.
-    piece: usize,
     packet: Packet,
+    /// What the clock takes off its decode time.
+    correction: i64,
 }
 
 /// One input while it is read.
@@ -183,77 +179,84 @@ struct Reading<'a> {
     movie_timescale: u32,
     tracks: Vec<Track>,
     clock: Clock,
-    /// Samples read ahead, in the order they were read. One is enough to
-    /// tell whose turn it is; there are more while the clock waits for the
-    /// other tracks of a piece.
-    waiting: VecDeque<Waiting>,
-    waiting_bytes: usize,
-    /// What the clock takes off the times of the first of them, once that
-    /// is known.
-    correction: Option<i64>,
-    /// The number of the file a new piece of the input starts in, when the
-    /// next sample is the first of that piece.
-    opens: Option<usize>,
-    done: bool,
+    /// The number of the file the samples come from at present.
+    file: usize,
+    /// How many files have been looked at for the times they start with.
+    looked_at: usize,
+    /// The sample read ahead, to tell whose turn it is.
+    next: Option<Next>,
 }
 
 impl Reading<'_> {
-    /// Reads ahead until the next sample to copy is there and its time is
-    /// known, or the input has ended.
+    /// Reads ahead until the next sample to copy is there or the input has
+    /// ended.
     fn advance(&mut self, control: &Control) -> Result<(), MediaError> {
-        loop {
-            if let Some(next) = self.waiting.front() {
-                let now = self.done || self.waiting_bytes > LONGEST_WAIT_BYTES;
-                self.correction = self.clock.correction(next.piece, next.track, now);
-            }
-            if self.done || self.correction.is_some() {
-                return Ok(());
-            }
+        while self.next.is_none() {
             if control.stopped() {
                 return Err(MediaError::Cancelled);
             }
-            match self.demux.read_packet(&mut self.pieces) {
-                Ok(Some(packet)) => {
-                    // The samples of a track that is left behind may be the
-                    // first of a piece.
-                    self.opens = self.pieces.passed_fragment().or(self.opens);
-                    let track = self
-                        .tracks
-                        .iter()
-                        .position(|track| track.from == packet.track_id);
-                    if let Some(track) = track {
-                        let opens = self.opens.take();
-                        let piece = self.clock.place(track, packet.dts, packet.duration, opens);
-                        self.waiting_bytes += packet.payload.len();
-                        self.waiting.push_back(Waiting {
-                            track,
-                            piece,
-                            packet,
-                        });
-                    }
-                }
-                Ok(None) => self.done = true,
+            let packet = match self.demux.read_packet(&mut self.pieces) {
+                Ok(Some(packet)) => packet,
+                Ok(None) => break,
                 Err(error) => return Err(fault::read_failed(&mut self.pieces, control, &error)),
+            };
+            if let Some(file) = self.pieces.passed_fragment()
+                && file != self.file
+            {
+                self.reach(file, control)?;
             }
+            let track = self
+                .tracks
+                .iter()
+                .position(|track| track.from == packet.track_id);
+            let Some(track) = track else { continue };
+            let correction = self
+                .clock
+                .sample(track, packet.dts, packet.duration)
+                .map_err(|StartsAgain| {
+                    MediaError::unreadable(
+                        self.pieces.path(self.file).unwrap_or(Path::new("")),
+                        "the times inside it start again part-way, so its picture and sound can't be kept together",
+                    )
+                })?;
+            self.next = Some(Next {
+                track,
+                packet,
+                correction,
+            });
         }
+        Ok(())
+    }
+
+    /// Goes on to a later file of the input: reads when each track starts in
+    /// it, and has the clock decide what happened between the two. The files
+    /// in between hold no fragments, but have to end where they should.
+    fn reach(&mut self, file: usize, control: &Control) -> Result<(), MediaError> {
+        let ids: Vec<u32> = self.tracks.iter().map(|track| track.from).collect();
+        let mut heads = Vec::new();
+        while self.looked_at <= file {
+            heads = heads::read(&mut self.pieces, control, self.looked_at, &ids)?;
+            self.looked_at += 1;
+        }
+        self.clock.enter(&heads);
+        self.file = file;
+        Ok(())
     }
 
     /// Hands the next sample to its track, and returns the one of that
     /// track that is ready to write. Call [`Self::advance`] before and
     /// after.
     fn take(&mut self) -> Option<Packet> {
-        let correction = self.correction.take()?;
-        let next = self.waiting.pop_front()?;
-        self.waiting_bytes -= next.packet.payload.len();
-        self.tracks[next.track].take(next.packet, correction)
+        let next = self.next.take()?;
+        self.tracks[next.track].take(next.packet, next.correction)
     }
 
     /// The turn the next sample belongs to: how far into its track it is,
     /// in steps of [`TURN_SECONDS`]. `None` when there is no next sample.
     fn turn(&self) -> Option<u64> {
-        let next = self.waiting.front()?;
+        let next = self.next.as_ref()?;
         let track = &self.tracks[next.track];
-        let decode = next.packet.dts.saturating_sub(self.correction?);
+        let decode = next.packet.dts.saturating_sub(next.correction);
         let since = decode.saturating_sub(track.first_decode.unwrap_or(decode));
         let seconds = since.max(0) as f64 / f64::from(track.timescale.max(1));
         Some((seconds / TURN_SECONDS) as u64)
@@ -550,11 +553,9 @@ fn open<'a>(input: &Input, watch: &'a Watch<'a>) -> Result<Reading<'a>, MediaErr
         movie_timescale,
         tracks,
         clock,
-        waiting: VecDeque::new(),
-        waiting_bytes: 0,
-        correction: None,
-        opens: None,
-        done: false,
+        file: 0,
+        looked_at: 0,
+        next: None,
     })
 }
 
@@ -680,10 +681,10 @@ mod tests {
         let mut out: Vec<Packet> = packets
             .into_iter()
             .filter_map(|packet| {
-                // Every sample as a piece of its own. A track on its own
-                // has no other to wait for.
-                let piece = clock.place(0, packet.dts, packet.duration, Some(0));
-                let correction = clock.correction(piece, 0, false).expect("known");
+                // Every sample as a file of its own.
+                clock.enter(&[Some(heads::Head::At(packet.dts))]);
+                let correction = clock.sample(0, packet.dts, packet.duration);
+                let correction = correction.expect("a file does not start again");
                 track.take(packet, correction)
             })
             .collect();

@@ -69,7 +69,6 @@ mod clock;
 mod copy;
 mod fault;
 mod files;
-#[allow(dead_code)] // the clock is moved onto it next
 mod heads;
 mod job;
 mod language;
