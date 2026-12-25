@@ -5,13 +5,13 @@
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, Div, ElementId, Hsla, div, prelude::*, px, quadratic,
-    relative,
+    Animation, AnimationExt, AnyElement, App, Div, ElementId, Hsla, Window, div, prelude::*, px,
+    quadratic, relative,
 };
 
 use crate::theme::{
     BAR_H, BAR_HEAD, BAR_INDETERMINATE, BAR_RANGE_MIN, MARK_RANGES, MS_DONE_FADE, MS_DONE_HOLD,
-    MS_INDETERMINATE, R_BAR, Theme,
+    MS_INDETERMINATE, R_BAR, ReduceMotion, Theme,
 };
 
 /// What a bar shows.
@@ -41,36 +41,17 @@ pub(crate) fn segment_bar(id: impl Into<ElementId>, fill: BarFill, t: &Theme) ->
     let bar = frame().child(track(t.seg_empty));
     match fill {
         BarFill::Empty => bar.into_any_element(),
-        // Nothing is left of the bar when the fade ends, the track
-        // included: the row is a record then.
         BarFill::Completed => frame()
-            .child(track(t.seg_done_ok).with_animation(
-                id,
-                Animation::new(Duration::from_millis(MS_DONE_HOLD + MS_DONE_FADE)),
-                |track, at| track.opacity(completion_opacity(at)),
-            ))
+            .child(Completion {
+                id: id.into(),
+                color: t.seg_done_ok,
+            })
             .into_any_element(),
         BarFill::Indeterminate => bar
-            .child(
-                // The block enters and leaves through the track's ends.
-                div().absolute().inset_0().overflow_hidden().child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .w(relative(BAR_INDETERMINATE))
-                        .bg(t.accent)
-                        .with_animation(
-                            id,
-                            Animation::new(Duration::from_millis(MS_INDETERMINATE)).repeat(),
-                            |block, across| {
-                                block.left(relative(
-                                    across * (1. + BAR_INDETERMINATE) - BAR_INDETERMINATE,
-                                ))
-                            },
-                        ),
-                ),
-            )
+            .child(Crossing {
+                id: id.into(),
+                color: t.accent,
+            })
             .into_any_element(),
         BarFill::Range {
             fraction,
@@ -82,6 +63,67 @@ pub(crate) fn segment_bar(id: impl Into<ElementId>, fill: BarFill, t: &Theme) ->
                 .into_any_element()
         }
     }
+}
+
+/// The track of a download that has just completed. Nothing is left of the
+/// bar when the fade ends, the track included: the row is a record then.
+/// When motion is reduced it is one from the start.
+#[derive(IntoElement)]
+struct Completion {
+    id: ElementId,
+    color: Hsla,
+}
+
+impl RenderOnce for Completion {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let step = Duration::from_millis(MS_DONE_HOLD + MS_DONE_FADE);
+        div()
+            .absolute()
+            .inset_0()
+            .children((!ReduceMotion::is_on(cx)).then(|| {
+                track(self.color).with_animation(self.id, Animation::new(step), |track, at| {
+                    track.opacity(completion_opacity(at))
+                })
+            }))
+    }
+}
+
+/// The block that crosses the track of an indeterminate bar. It enters and
+/// leaves through the track's ends. When motion is reduced it stands still in
+/// the middle.
+#[derive(IntoElement)]
+struct Crossing {
+    id: ElementId,
+    color: Hsla,
+}
+
+impl RenderOnce for Crossing {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let block = div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .w(relative(BAR_INDETERMINATE))
+            .bg(self.color);
+        let block = if ReduceMotion::is_on(cx) {
+            block.left(relative(block_left(0.5))).into_any_element()
+        } else {
+            block
+                .with_animation(
+                    self.id,
+                    Animation::new(Duration::from_millis(MS_INDETERMINATE)).repeat(),
+                    |block, across| block.left(relative(block_left(across))),
+                )
+                .into_any_element()
+        };
+        div().absolute().inset_0().overflow_hidden().child(block)
+    }
+}
+
+/// Where the block of an indeterminate bar begins, as a share of the track:
+/// just before it at 0, just after it at 1, in the middle halfway.
+fn block_left(across: f32) -> f32 {
+    across * (1. + BAR_INDETERMINATE) - BAR_INDETERMINATE
 }
 
 /// The product's mark at the size of a row bar: a track with two ranges and
@@ -172,6 +214,15 @@ mod tests {
             assert!(now <= last, "at {i}%: {now} after {last}");
             last = now;
         }
+    }
+
+    #[test]
+    fn the_block_crosses_from_end_to_end() {
+        assert_eq!(block_left(0.), -BAR_INDETERMINATE);
+        assert_eq!(block_left(1.), 1.);
+        // As much track before it as after it.
+        let left = block_left(0.5);
+        assert!((left - (1. - left - BAR_INDETERMINATE)).abs() < 1e-6);
     }
 
     #[test]

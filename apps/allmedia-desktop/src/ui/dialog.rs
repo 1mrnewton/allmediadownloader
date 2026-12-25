@@ -22,7 +22,7 @@ use super::{
 };
 use crate::theme::{
     BUTTON_MIN_W, DIALOG_TITLE_MAX_LINES, DIALOG_W, MS_PANEL_IN, MS_PANEL_OUT, PANEL_RISE, R_LG,
-    SP_8, SP_16, SP_20, TEXT_LG, TEXT_MD, TextExt, Theme,
+    ReduceMotion, SP_8, SP_16, SP_20, TEXT_LG, TEXT_MD, TextExt, Theme,
 };
 
 /// The answer to a dialog.
@@ -133,6 +133,10 @@ impl Dialog {
         self.answered = true;
         self.give_back(window, cx);
         cx.emit(answer);
+        if ReduceMotion::is_on(cx) {
+            cx.emit(DismissEvent);
+            return;
+        }
         cx.spawn(async move |dialog, cx| {
             let fade = Duration::from_millis(MS_PANEL_OUT);
             cx.background_executor().timer(fade).await;
@@ -254,7 +258,9 @@ impl Render for Dialog {
             .items_center()
             .justify_center()
             .bg(t.scrim);
-        if self.answered {
+        if ReduceMotion::is_on(cx) {
+            scrim.child(panel).into_any_element()
+        } else if self.answered {
             scrim
                 .child(panel)
                 .with_animation(

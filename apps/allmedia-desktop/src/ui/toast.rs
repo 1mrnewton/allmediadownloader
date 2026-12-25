@@ -22,8 +22,8 @@ use super::{
     tooltip::cut_text,
 };
 use crate::theme::{
-    MS_TOAST, MS_TOAST_ACTION, MS_TOAST_IN, MS_TOAST_OUT, PANEL_RISE, R_LG, SP_8, SP_12, SP_16,
-    STATUS_BAR_H, TEXT_MD, TOAST_MAX_LINES, TOAST_W, TOASTS_MAX, TextExt, Theme,
+    MS_TOAST, MS_TOAST_ACTION, MS_TOAST_IN, MS_TOAST_OUT, PANEL_RISE, R_LG, ReduceMotion, SP_8,
+    SP_12, SP_16, STATUS_BAR_H, TEXT_MD, TOAST_MAX_LINES, TOAST_W, TOASTS_MAX, TextExt, Theme,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,10 +144,21 @@ struct Entry {
 }
 
 /// The toasts on screen, the oldest first.
-#[derive(Default)]
 struct ToastQueue {
     entries: Vec<Entry>,
     next_id: u64,
+    /// How long a toast fades out: no time at all when motion is reduced.
+    fade: Duration,
+}
+
+impl Default for ToastQueue {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            next_id: 0,
+            fade: FADE,
+        }
+    }
 }
 
 impl ToastQueue {
@@ -200,7 +211,7 @@ impl ToastQueue {
                 entry.stage = Stage::Leaving(now);
             }
             !matches!(entry.stage, Stage::Leaving(since)
-                if now.saturating_duration_since(since) >= FADE)
+                if now.saturating_duration_since(since) >= self.fade)
         });
     }
 
@@ -213,7 +224,8 @@ impl ToastQueue {
                     .filter(|timer| timer.running.is_some())
                     .map(|timer| timer.left(now)),
                 Stage::Leaving(since) => {
-                    Some(FADE.saturating_sub(now.saturating_duration_since(since)))
+                    let gone = now.saturating_duration_since(since);
+                    Some(self.fade.saturating_sub(gone))
                 }
             })
             .min()
@@ -248,14 +260,18 @@ impl Toasts {
     }
 
     fn changed(&mut self, cx: &mut Context<Self>) {
-        self.wake = self.queue.next_change(Instant::now()).map(|wait| {
+        let now = Instant::now();
+        self.queue.fade = if ReduceMotion::is_on(cx) {
+            Duration::ZERO
+        } else {
+            FADE
+        };
+        self.queue.tick(now);
+        self.wake = self.queue.next_change(now).map(|wait| {
             cx.spawn(async move |toasts, cx| {
                 cx.background_executor().timer(wait).await;
                 // The window may be gone by now.
-                let _ = toasts.update(cx, |toasts, cx| {
-                    toasts.queue.tick(Instant::now());
-                    toasts.changed(cx);
-                });
+                let _ = toasts.update(cx, Self::changed);
             })
         });
         cx.notify();
@@ -283,6 +299,9 @@ impl Toasts {
         }));
         // The id keeps the parts of one toast apart from those of the next.
         let holder = div().id(("toast", id));
+        if ReduceMotion::is_on(cx) {
+            return holder.child(card);
+        }
         match entry.stage {
             Stage::Shown(_) => holder.child(card.with_animation(
                 "in",
@@ -440,6 +459,22 @@ mod tests {
         let id = queue.push(plain(), start);
         queue.pointer(id, false, start + ms(2000));
         assert_eq!(queue.next_change(start + ms(2000)), Some(ms(2000)));
+    }
+
+    #[test]
+    fn without_motion_a_toast_is_gone_at_once() {
+        let (mut queue, start) = (ToastQueue::default(), Instant::now());
+        queue.fade = Duration::ZERO;
+        let id = queue.push(plain(), start);
+        queue.tick(start + ms(3999));
+        assert_eq!(ids(&queue), [id]);
+        queue.close(id, start + ms(3999));
+        queue.tick(start + ms(3999));
+        assert!(ids(&queue).is_empty());
+        // The same when its time is up.
+        queue.push(plain(), start);
+        queue.tick(start + ms(4000));
+        assert!(ids(&queue).is_empty());
     }
 
     #[test]

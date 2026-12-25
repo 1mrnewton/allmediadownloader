@@ -574,6 +574,19 @@ pub(crate) const MS_TOAST: u64 = 4000;
 pub(crate) const MS_TOAST_ACTION: u64 = 8000;
 /// How far a sheet, dialog or toast rises as it appears, in px.
 pub(crate) const PANEL_RISE: f32 = 8.;
+
+/// "Reduce motion" (§7): panels and toasts come and go at once, and nothing
+/// turns, crosses or fades. Off until something sets it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct ReduceMotion(pub(crate) bool);
+impl Global for ReduceMotion {}
+
+impl ReduceMotion {
+    pub(crate) fn is_on(cx: &App) -> bool {
+        cx.try_global::<Self>().is_some_and(|reduce| reduce.0)
+    }
+}
+
 pub(crate) const SPEED_SAMPLES_METER: usize = 60;
 /// One speed sample a second for the meter and the graph (§5.6).
 pub(crate) const MS_SPEED_SAMPLE: u64 = 1000;
