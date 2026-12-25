@@ -4,8 +4,8 @@ use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url,
     types::{Author, Format, FormatKind, MediaInfo, Protocol, Thumbnail},
     util::{
-        ext_from_mime, link, new_format, new_media, number, percent_decode, query_value, rfc3339,
-        small_number, text,
+        DESCRIBED, DUBBED, LEVELLED, VOICE_BOOST, ext_from_mime, is_noted, link, new_format,
+        new_media, number, percent_decode, query_value, rfc3339, small_number, text,
     },
 };
 use serde_json::Value;
@@ -271,16 +271,20 @@ fn formats(streaming: &Value) -> (Vec<Format>, LeftOut) {
         left_out.protected = listed.max(1);
         return (Vec::new(), left_out);
     }
+    let names_original = entries("adaptiveFormats")
+        .chain(entries("formats"))
+        .any(|entry| track_name_has(entry, "original"));
     for (list, has_both) in [("adaptiveFormats", false), ("formats", true)] {
         for entry in entries(list) {
             match entry_link(entry) {
                 // The same id twice: the first stays, so the id keeps
                 // naming one encoding.
                 Ok(url) => {
-                    if let Some(format) = format(entry, url, has_both)
+                    let origin = origin(entry, names_original);
+                    if let Some(format) = format(entry, url, has_both, origin)
                         && !found.iter().any(|(_, f)| f.id == format.id)
                     {
-                        found.push((rank(entry, &format), format));
+                        found.push((rank(&format), format));
                     }
                 }
                 Err(why) => left_out.count(why),
@@ -363,9 +367,36 @@ fn manifest_link(value: &Value) -> Option<Result<Url, Missing>> {
     })
 }
 
+/// Whether the site's name for the sound track of an entry has this word, as
+/// in "English (US) original". The names are in the language asked for.
+fn track_name_has(entry: &Value, word: &str) -> bool {
+    text(&entry["audioTrack"]["displayName"]).is_some_and(|n| n.to_lowercase().contains(word))
+}
+
+/// The word for a sound track that is not the video's original. The site calls
+/// the original so in its name (`names_original`). Where no track is, all
+/// there is to go by is the track the site would play first; that may be a dub
+/// in the visitor's language, so the name counts for more.
+fn origin(entry: &Value, names_original: bool) -> Option<&'static str> {
+    let track = &entry["audioTrack"];
+    if !track.is_object() {
+        return None;
+    }
+    if track_name_has(entry, "descriptive") {
+        return Some(DESCRIBED);
+    }
+    let original = if names_original {
+        track_name_has(entry, "original")
+    } else {
+        track["audioIsDefault"] != false
+    };
+    (!original).then_some(DUBBED)
+}
+
 /// One entry of `formats` (`has_both`: sound and picture) or
-/// `adaptiveFormats`.
-fn format(entry: &Value, url: Url, has_both: bool) -> Option<Format> {
+/// `adaptiveFormats`. `origin` is the word for a track that is not the
+/// original.
+fn format(entry: &Value, url: Url, has_both: bool, origin: Option<&str>) -> Option<Format> {
     let itag = text(&entry["itag"])?;
     // `video/mp4; codecs="avc1.42001E, mp4a.40.2"`
     let mime = entry["mimeType"].as_str()?;
@@ -393,9 +424,9 @@ fn format(entry: &Value, url: Url, has_both: bool) -> Option<Format> {
     // the evened-out and the boosted-voice variant of a track.
     let track = text(&entry["audioTrack"]["id"]);
     let variant = if entry["isDrc"] == true {
-        Some(("drc", "DRC"))
+        Some(("drc", LEVELLED))
     } else if entry["isVb"] == true {
-        Some(("vb", "voice boost"))
+        Some(("vb", VOICE_BOOST))
     } else {
         None
     };
@@ -412,7 +443,7 @@ fn format(entry: &Value, url: Url, has_both: bool) -> Option<Format> {
     } else {
         text(&entry["qualityLabel"])
     };
-    let note: Vec<&str> = [label.as_deref(), variant.map(|(_, name)| name)]
+    let note: Vec<&str> = [label.as_deref(), origin, variant.map(|(_, word)| word)]
         .into_iter()
         .flatten()
         .collect();
@@ -464,21 +495,21 @@ fn small(v: &Value) -> Option<u32> {
 }
 
 /// Where a format stands among the others, worst first.
-type Rank = (u8, bool, u32, u32, u32);
+type Rank = (u8, bool, bool, u32, u32, u32);
 
-fn rank(entry: &Value, format: &Format) -> Rank {
+fn rank(format: &Format) -> Rank {
     let kind = match format.kind {
         FormatKind::AudioOnly => 0,
         FormatKind::VideoOnly => 1,
         FormatKind::Muxed => 2,
     };
-    // The sound as uploaded comes after its variants and the dubbed tracks.
-    let as_uploaded = entry["isDrc"] != true
-        && entry["isVb"] != true
-        && entry["audioTrack"]["audioIsDefault"] != false;
+    // The sound as uploaded comes after its variants, and those after the
+    // other tracks, as the selector ranks them.
+    let without = |words: [&str; 2]| !words.iter().any(|w| is_noted(format, w));
     (
         kind,
-        as_uploaded,
+        without([DUBBED, DESCRIBED]),
+        without([LEVELLED, VOICE_BOOST]),
         format.height.unwrap_or(0),
         format.fps.map_or(0, |fps| fps as u32),
         format.tbr_kbps.unwrap_or(0),
@@ -593,6 +624,7 @@ fn refusal(status: &Value) -> Result<(), ExtractError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use allmedia_extract::{Selection, Selector};
     use serde_json::json;
 
     fn url(s: &str) -> Url {
@@ -606,7 +638,7 @@ mod tests {
     const PAGE: &str = include_str!("../tests/fixtures/youtube/watch-page.html");
     const AGE: &str = include_str!("../tests/fixtures/youtube/age.json");
     const COUNTRY: &str = include_str!("../tests/fixtures/youtube/country.json");
-    const DUBBED: &str = include_str!("../tests/fixtures/youtube/dubbed.json");
+    const WITH_DUBS: &str = include_str!("../tests/fixtures/youtube/dubbed.json");
     const GONE: &str = include_str!("../tests/fixtures/youtube/gone.json");
     const LIVE: &str = include_str!("../tests/fixtures/youtube/live.json");
     const LIVE_ENDED: &str = include_str!("../tests/fixtures/youtube/live-ended.json");
@@ -970,7 +1002,7 @@ mod tests {
         for (fixture, id, listed) in [
             (VIDEO, "jNQXAC9IVRw", 14),
             (SHORT, "BGQWPY4IigY", 24),
-            (DUBBED, "0e3GPea1Tyg", 19),
+            (WITH_DUBS, "0e3GPea1Tyg", 19),
         ] {
             let reading = read(&reply(fixture), id).expect("video");
             assert!(reading.media.formats.is_empty(), "{id}");
@@ -1101,7 +1133,7 @@ mod tests {
     #[test]
     fn sound_tracks_have_their_language() {
         // As answered the entries have no links; give each a plain one.
-        let mut dubbed = reply(DUBBED);
+        let mut dubbed = reply(WITH_DUBS);
         let entries = dubbed["streamingData"]["adaptiveFormats"]
             .as_array_mut()
             .expect("entries");
@@ -1118,7 +1150,7 @@ mod tests {
         let by_id = |id: &str| media.formats.iter().find(|f| f.id == id).expect("format");
         let arabic = by_id("140-ar.3");
         assert_eq!(arabic.language.as_deref(), Some("ar"));
-        assert_eq!(arabic.note.as_deref(), Some("Arabic"));
+        assert_eq!(arabic.note.as_deref(), Some("Arabic, dubbed"));
         assert_eq!(by_id("251-zh-Hans.3").language.as_deref(), Some("zh-Hans"));
         let original = by_id("251-en-US.4");
         assert_eq!(original.language.as_deref(), Some("en-US"));
@@ -1158,8 +1190,64 @@ mod tests {
             .map(|f| f.id.as_str())
             .collect();
         assert_eq!(sound.len(), 14);
+        assert!(sound[..8].iter().all(|id| id.ends_with(".3")));
+        assert!(sound[8..12].iter().all(|id| id.contains("-en-US.4-")));
         assert!(sound[12..].iter().all(|id| id.ends_with("-en-US.4")));
         assert_eq!(media.formats.last().map(|f| f.height), Some(Some(1080)));
+
+        // The original is picked, although a dub has the highest bitrate.
+        let sound = media
+            .formats
+            .iter()
+            .filter(|f| f.kind == FormatKind::AudioOnly);
+        let highest = sound.max_by_key(|f| f.tbr_kbps).expect("sound");
+        assert_eq!(highest.id, "251-ar.3");
+        let pick = |selector: &str| {
+            let selector = Selector::parse(selector).expect("selector");
+            match selector.select(&media.formats, media.duration_ms) {
+                Some(Selection::Single(f)) => f.id.clone(),
+                Some(Selection::Merge { video, audio }) => format!("{}+{}", video.id, audio.id),
+                None => panic!("nothing picked"),
+            }
+        };
+        assert_eq!(pick("ba"), "140-en-US.4");
+        assert_eq!(pick("ba[ext=webm]"), "251-en-US.4");
+        assert_eq!(pick("bv*+ba"), "137+140-en-US.4");
+        assert_eq!(pick("ba[ext=webm][language=ar]"), "251-ar.3");
+    }
+
+    #[test]
+    fn tracks_that_are_not_the_original() {
+        let entry = |name: Value, default: Value| {
+            json!({ "audioTrack":
+                { "id": "en.4", "displayName": name, "audioIsDefault": default } })
+        };
+        for (entry, names_original, want) in [
+            // The name decides, whichever track the site would play first.
+            (entry("Japanese original".into(), false.into()), true, None),
+            (entry("English".into(), true.into()), true, Some(DUBBED)),
+            (entry(Value::Null, true.into()), true, Some(DUBBED)),
+            // No track is called the original.
+            (entry("English".into(), true.into()), false, None),
+            (entry("Arabic".into(), false.into()), false, Some(DUBBED)),
+            (entry("English".into(), Value::Null), false, None),
+            // Its own kind, in the original's language or not.
+            (
+                entry("English descriptive".into(), false.into()),
+                true,
+                Some(DESCRIBED),
+            ),
+            (
+                entry("English (US) Descriptive".into(), true.into()),
+                false,
+                Some(DESCRIBED),
+            ),
+            // The only sound there is.
+            (json!({}), false, None),
+            (json!({}), true, None),
+        ] {
+            assert_eq!(origin(&entry, names_original), want, "{entry}");
+        }
     }
 
     #[test]
@@ -1324,7 +1412,7 @@ mod tests {
         // An entry under `formats` has sound and picture, however its
         // codecs are written.
         let entry = json!({ "itag": 18, "mimeType": "video/mp4", "bitrate": 499_600 });
-        let format = format(&entry, link(), true).expect("format");
+        let format = format(&entry, link(), true, None).expect("format");
         assert_eq!(format.kind, FormatKind::Muxed);
         assert_eq!((format.vcodec, format.acodec), (None, None));
         assert_eq!(format.tbr_kbps, Some(500));
@@ -1332,7 +1420,7 @@ mod tests {
 
         let entry =
             json!({ "itag": "36", "mimeType": "video/3gpp; codecs=\"mp4v.20.3, mp4a.40.2\"" });
-        let format = super::format(&entry, link(), false).expect("format");
+        let format = super::format(&entry, link(), false, None).expect("format");
         assert_eq!((format.id.as_str(), format.ext.as_str()), ("36", "3gp"));
         assert_eq!(format.kind, FormatKind::Muxed);
         assert_eq!(format.acodec.as_deref(), Some("mp4a.40.2"));
@@ -1344,7 +1432,7 @@ mod tests {
             json!({ "itag": 18 }),
             json!({ "itag": 18, "mimeType": "text/mp4; codecs=\"wvtt\"" }),
         ] {
-            assert_eq!(super::format(&entry, link(), true), None, "{entry}");
+            assert_eq!(super::format(&entry, link(), true, None), None, "{entry}");
         }
     }
 
@@ -1354,7 +1442,7 @@ mod tests {
             let mut entry = entry;
             entry["itag"] = 133.into();
             entry["mimeType"] = "video/mp4; codecs=\"avc1\"".into();
-            super::format(&entry, url("https://media.example/v"), false).expect("format")
+            super::format(&entry, url("https://media.example/v"), false, None).expect("format")
         };
         for entry in [
             json!({ "width": 1280, "height": 720, "fps": 30, "averageBitrate": 1_499_600,
