@@ -13,6 +13,9 @@
 //!   those that hold none it goes to the one that has been without a
 //!   connection longest, however many requests each of them has queued;
 //!   otherwise, to the oldest request.
+//! - A turn belongs to the party, not to one connection: a party whose only
+//!   connection is done before the turn is over goes on with its next
+//!   request.
 //! - Nothing is taken away by force. A party asks
 //!   [`HostLimiter::should_yield`] between two pieces of work and gives a
 //!   connection up when the answer is yes: because it holds more than its
@@ -193,7 +196,7 @@ impl HostLimiter {
 
     /// See [`HostLimiter::set_turn`].
     pub fn turn(&self) -> Duration {
-        Duration::from_millis(self.turn_ms.load(Ordering::Relaxed))
+        turn_length(&self.turn_ms)
     }
 
     fn host_for(&self, url: &Url) -> Result<Arc<Host>, NetError> {
@@ -206,6 +209,7 @@ impl HostLimiter {
             .or_insert_with(|| {
                 Arc::new(Host {
                     cap: self.max_per_host,
+                    turn_ms: self.turn_ms.clone(),
                     state: Mutex::default(),
                 })
             })
@@ -247,7 +251,7 @@ impl Drop for HostPermit {
         let granted = {
             let mut state = self.host.lock();
             let now = Instant::now();
-            state.release(self.group, now);
+            state.release(self.group, turn_length(&self.host.turn_ms), now);
             state.dispatch(self.host.cap, now)
         };
         deliver(&self.host, granted);
@@ -334,6 +338,8 @@ impl Drop for Waiting<'_> {
 #[derive(Debug)]
 struct Host {
     cap: usize,
+    /// The limiter's turn length, see [`HostLimiter::set_turn`].
+    turn_ms: Arc<AtomicU64>,
     state: Mutex<State>,
 }
 
@@ -372,8 +378,13 @@ struct Group {
     waiting: usize,
     /// Connections it has agreed to give up and not yet released.
     yielding: usize,
-    /// When it last went from no connection to one.
+    /// When it last went from no connection to one, other than to go on
+    /// with its turn.
     turn_started: Option<Instant>,
+    /// Its last connection ended before its turn did, with more requests
+    /// waiting: the slot is still its own. Set by [`State::release`] and
+    /// cleared by the [`State::dispatch`] that follows it.
+    turn_goes_on: bool,
     /// Since when it has been waiting with no connection at all.
     hungry_since: Option<Instant>,
     /// It has held a connection before (so it is no newcomer).
@@ -432,9 +443,10 @@ impl State {
     }
 
     /// Gives free slots to waiting requests: the group that holds the
-    /// fewest first; among those that hold none, the one that has been
-    /// without longest; then the oldest request. Returns the requests that
-    /// got one; each is counted as holding its slot from here on.
+    /// fewest first; among those that hold none, one that is in the middle
+    /// of its turn, then the one that has been without longest; then the
+    /// oldest request. Returns the requests that got one; each is counted
+    /// as holding its slot from here on.
     ///
     /// The age of a request alone says nothing about whose turn it is. A
     /// download keeps several queued, so one that has just given its only
@@ -446,9 +458,9 @@ impl State {
             // `hungry_since` is set for every waiting group that holds
             // nothing, and for no other.
             let standing = |w: &Waiter| {
-                self.groups
-                    .get(&w.group)
-                    .map_or((0, None), |g| (g.held, g.hungry_since))
+                self.groups.get(&w.group).map_or((0, true, None), |g| {
+                    (g.held, !g.turn_goes_on, g.hungry_since)
+                })
             };
             let Some(at) = (0..self.queue.len()).min_by_key(|&i| {
                 let w = &self.queue[i];
@@ -461,9 +473,10 @@ impl State {
             let g = self.groups.entry(waiter.group).or_default();
             g.waiting = g.waiting.saturating_sub(1);
             g.held += 1;
-            if g.held == 1 {
+            if g.held == 1 && !g.turn_goes_on {
                 g.turn_started = Some(now);
             }
+            g.turn_goes_on = false;
             g.hungry_since = None;
             g.ever_held = true;
             granted.push(waiter);
@@ -471,14 +484,19 @@ impl State {
         granted
     }
 
-    /// A slot of `group` came back.
-    fn release(&mut self, group: u64, now: Instant) {
+    /// A slot of `group` came back: given up for another party, or because
+    /// the connection was done.
+    fn release(&mut self, group: u64, turn: Duration, now: Instant) {
         self.in_use = self.in_use.saturating_sub(1);
         if let Some(g) = self.groups.get_mut(&group) {
+            let given_up = g.yielding > 0;
             g.held = g.held.saturating_sub(1);
             g.yielding = g.yielding.saturating_sub(1);
             if g.held == 0 && g.waiting > 0 {
                 g.hungry_since = Some(now);
+                g.turn_goes_on = !given_up
+                    && g.turn_started
+                        .is_some_and(|started| now.duration_since(started) < turn);
             }
         }
         self.forget_if_idle(group);
@@ -569,6 +587,10 @@ impl State {
                 }
             })
     }
+}
+
+fn turn_length(turn_ms: &AtomicU64) -> Duration {
+    Duration::from_millis(turn_ms.load(Ordering::Relaxed))
 }
 
 fn host_key(url: &Url) -> Result<String, NetError> {
@@ -922,7 +944,7 @@ mod tests {
         /// `id` gives a slot back; whoever is next gets it.
         fn release(&mut self, id: u64) {
             let now = self.clock();
-            self.state.release(id, now);
+            self.state.release(id, self.turn, now);
             self.state.dispatch(self.cap, now);
         }
 
@@ -1035,6 +1057,33 @@ mod tests {
         assert_eq!(host.held(&[a, b, c]), [1, 0, 0]);
         let served = run(&mut host, &[a, b, c], TURN * 6 + TURN / 2);
         assert_eq!(served, [b, c, a, b, c, a]);
+    }
+
+    #[test]
+    fn a_turn_outlasts_the_connections_of_it() {
+        // Ranges that take a moment each: the download goes on with the
+        // next one until its turn is over. Otherwise it would wait a whole
+        // turn of the other one after every moment of its own.
+        let mut host = Sim::new(1, TURN);
+        let (a, b) = (start(&mut host), start(&mut host));
+        host.wait(TURN / 2);
+        host.release(a);
+        assert_eq!(host.held(&[a, b]), [1, 0]);
+        host.ask(a);
+
+        // That did not start a new turn.
+        host.wait(TURN / 2);
+        host.release(a);
+        assert_eq!(host.held(&[a, b]), [0, 1]);
+
+        // A slot given up is not the party's own any more, however short
+        // its turn was.
+        host.ask(a);
+        host.wait(TURN);
+        assert!(host.should_yield(b));
+        host.turn = TURN * 2;
+        host.release(b);
+        assert_eq!(host.held(&[a, b]), [1, 0]);
     }
 
     #[test]
