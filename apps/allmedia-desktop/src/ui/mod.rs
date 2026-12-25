@@ -6,8 +6,7 @@ mod badge;
 mod banner;
 mod bar;
 mod button;
-#[allow(dead_code)]
-// No window has plain radio buttons yet; the sheet has rows with them.
+#[allow(dead_code)] // No window has a plain group of radio buttons yet.
 mod choice;
 mod dialog;
 mod field;
