@@ -159,10 +159,20 @@ impl Row {
         }
     }
 
+    /// Whether the row only tells of something past: nothing is under way
+    /// or waiting, and taking the row away loses nothing.
+    pub(super) fn is_record(&self) -> bool {
+        matches!(self.state(), State::Done | State::Failed) && !self.loses_data_when_removed()
+    }
+
     /// The first thing to do with this row.
     pub(super) fn action(&self) -> Option<Action> {
         match self.state() {
             State::Queued | State::Downloading => Some(Action::Pause),
+            // Cancelling takes the row off the list. A download that is being
+            // tried again has kept what it had on disk, and must not lose it
+            // that way.
+            State::FindingMedia if self.loses_data_when_removed() => Some(Action::Pause),
             State::FindingMedia => Some(Action::Cancel),
             State::Paused => Some(Action::Resume),
             State::Finishing => None,
@@ -278,7 +288,8 @@ pub(super) enum Action {
     Pause,
     Resume,
     Retry,
-    /// Stop reading the page: there is nothing to keep.
+    /// Stop reading the page and take the row away. Only while nothing is
+    /// on disk: a download with something to keep is paused instead.
     Cancel,
     /// Show the finished file in its folder.
     Reveal,
@@ -1622,6 +1633,37 @@ mod tests {
         assert_eq!(action(JobState::Finalizing), None);
         assert_eq!(action(JobState::Completed), Some(Action::Reveal));
         assert_eq!(action(failed()), Some(Action::Retry));
+    }
+
+    #[test]
+    fn a_retried_download_with_data_on_disk_is_paused_and_never_cancelled() {
+        let mut list = Downloads::default();
+        let failed = job(failed());
+        let id = failed.id;
+        list.reset(vec![failed.clone()]);
+        let mut change = |state| {
+            let job = JobView {
+                state,
+                ..failed.clone()
+            };
+            list.apply(CoreEvent::Changed(job));
+            let row = list.get(id).expect("the row");
+            (row.action(), row.is_record())
+        };
+        assert_eq!(change(JobState::Queued), (Some(Action::Pause), false));
+        assert_eq!(change(JobState::Probing), (Some(Action::Pause), false));
+        // It fails again: what is on disk is still there to go on from.
+        assert_eq!(change(failed.state.clone()), (Some(Action::Retry), false));
+    }
+
+    #[test]
+    fn a_record_is_at_rest_and_has_nothing_to_lose() {
+        let is_record = |state, done| row(state, done, None).is_record();
+        assert!(is_record(JobState::Completed, 1000));
+        assert!(is_record(failed(), 0));
+        assert!(!is_record(failed(), 1));
+        assert!(!is_record(JobState::Probing, 0));
+        assert!(!is_record(JobState::Paused, 0));
     }
 
     #[test]

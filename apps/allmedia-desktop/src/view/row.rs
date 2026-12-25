@@ -1,12 +1,17 @@
 //! One download: a 52 px row of two lines, the line that is alive above
 //! the line that is a record.
 
+use std::time::{Duration, Instant};
+
 use allmedia_core::JobId;
-use gpui::{AnyElement, ClickEvent, Context, Div, Hsla, Stateful, Window, div, prelude::*, px};
+use gpui::{
+    AnyElement, ClickEvent, Context, Div, Hsla, Pixels, Point, Stateful, Window, div, prelude::*,
+    px,
+};
 
 use super::{
     MainView,
-    model::{Action, Bar, Columns, Row, SEPARATOR, Tone},
+    model::{Action, Bar, Columns, Row, SEPARATOR, State, Tone},
 };
 use crate::{
     theme::{
@@ -109,8 +114,9 @@ impl MainView {
                                 .child(self.remove_button(id, t, cx)),
                         )
                         .child(ui::small_button("retry", "Retry", t).on_click(cx.listener(
-                            move |this, _, _, cx| {
+                            move |this, click, _, cx| {
                                 cx.stop_propagation();
+                                this.note_press(click);
                                 this.toggle(id, cx);
                             },
                         ))),
@@ -182,34 +188,30 @@ impl MainView {
         cx.notify();
     }
 
-    /// The row's first action, then removing it.
+    /// The row's first action, then removing it. While media is looked for
+    /// there is the one button: cancelling is removing, and a download with
+    /// something to lose is paused first.
     fn row_buttons(&self, row: &Row, t: &Theme, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
         let id = row.job.id;
         let mut buttons = Vec::new();
         if let Some(action) = row.action() {
             let button = ui::icon_button("action", action.icon(), CONTROL_MD, true, t);
-            buttons.push(match action {
-                Action::Pause | Action::Resume | Action::Retry => {
-                    button.on_click(cx.listener(move |this, _, _, cx| {
-                        // The row under the button is not clicked.
-                        cx.stop_propagation();
+            buttons.push(button.on_click(cx.listener(move |this, click, _, cx| {
+                // The row under the button is not clicked.
+                cx.stop_propagation();
+                match action {
+                    Action::Pause | Action::Resume | Action::Retry => {
+                        this.note_press(click);
                         this.toggle(id, cx);
-                    }))
+                    }
+                    Action::Reveal => this.reveal(id, cx),
+                    Action::Cancel => this.press_remove(id, click, cx),
                 }
-                Action::Reveal => button.on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.reveal(id, cx);
-                })),
-                // Cancelling is removing: one button does it.
-                Action::Cancel => {
-                    return vec![button.on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.remove(id, cx);
-                    }))];
-                }
-            });
+            })));
         }
-        buttons.push(self.remove_button(id, t, cx));
+        if row.state() != State::FindingMedia {
+            buttons.push(self.remove_button(id, t, cx));
+        }
         buttons
     }
 
@@ -217,11 +219,57 @@ impl MainView {
     /// menu to hold Remove.
     fn remove_button(&self, id: JobId, t: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
         ui::icon_button("remove", "close", CONTROL_MD, true, t).on_click(cx.listener(
-            move |this, _, _, cx| {
+            move |this, click, _, cx| {
                 cx.stop_propagation();
-                this.remove(id, cx);
+                this.press_remove(id, click, cx);
             },
         ))
+    }
+
+    /// Takes the row off the list. The buttons under a resting pointer
+    /// change: Retry gives way to those of a running download, and a row
+    /// that leaves gives its place to the next. So the second of two quick
+    /// presses was not meant for this button, and takes away only what
+    /// nobody can miss.
+    fn press_remove(&mut self, id: JobId, click: &ClickEvent, cx: &mut Context<Self>) {
+        let is_second = self.note_press(click);
+        if !is_second || self.list.get(id).is_some_and(Row::is_record) {
+            self.remove(id, cx);
+        }
+    }
+
+    /// Notes a press of a row's button. Returns whether it is the second of
+    /// two quick ones on one spot.
+    fn note_press(&mut self, click: &ClickEvent) -> bool {
+        let press = Press {
+            at: Instant::now(),
+            position: click.position(),
+        };
+        let last = self.last_press.replace(press);
+        last.is_some_and(|last| press.repeats(last))
+    }
+}
+
+/// When and where a button of a row was pressed.
+#[derive(Clone, Copy)]
+pub(super) struct Press {
+    at: Instant,
+    position: Point<Pixels>,
+}
+
+impl Press {
+    /// Longer than the presses of a double click are apart, so an impatient
+    /// second press counts too.
+    const QUICK: Duration = Duration::from_secs(1);
+
+    /// The hand does not hold still between two presses. Going over to the
+    /// next button is further than this.
+    const SPOT: f32 = CONTROL_MD / 2.;
+
+    fn repeats(self, last: Self) -> bool {
+        let moved = self.position - last.position;
+        let is_near = |distance: Pixels| f32::from(distance).abs() < Self::SPOT;
+        self.at.duration_since(last.at) < Self::QUICK && is_near(moved.x) && is_near(moved.y)
     }
 }
 
@@ -401,5 +449,35 @@ fn tone_color(tone: Tone, t: &Theme) -> Hsla {
         Tone::Queued => t.state_queued,
         Tone::Done => t.state_done,
         Tone::Failed => t.state_failed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::point;
+
+    use super::*;
+
+    #[test]
+    fn a_second_press_is_quick_and_on_the_same_spot() {
+        let first = Press {
+            at: Instant::now(),
+            position: point(px(1085.), px(110.)),
+        };
+        let then = |ms, x, y| {
+            let press = Press {
+                at: first.at + Duration::from_millis(ms),
+                position: point(px(x), px(y)),
+            };
+            press.repeats(first)
+        };
+        assert!(then(200, 1085., 110.));
+        assert!(then(900, 1090., 106.));
+        // Time to see what the first press did.
+        assert!(!then(1000, 1085., 110.));
+        // Pause, then over to the button beside it: meant as it is.
+        assert!(!then(300, 1085. + CONTROL_MD + SP_4, 110.));
+        // The row below.
+        assert!(!then(300, 1085., 110. + ROW_H));
     }
 }
