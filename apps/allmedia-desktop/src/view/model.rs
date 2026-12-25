@@ -2504,6 +2504,32 @@ mod tests {
     }
 
     #[test]
+    fn a_question_counts_every_download_that_is_not_done() {
+        let body = |states: &[JobState], on_disk: &[u64]| {
+            let (mut list, ids) = list_of(states);
+            for (row, &on_disk) in list.rows.iter_mut().zip(on_disk) {
+                row.job.downloaded = on_disk;
+            }
+            list.remove_question(&ids).unwrap().body
+        };
+        let [queued, done] = [JobState::Queued, JobState::Completed];
+        assert_eq!(
+            body(&[queued.clone(), failed(), failed()], &[0, 0, 0]),
+            "They aren’t finished. To get them later, add their links again."
+        );
+        let mixed = [queued, failed(), done];
+        assert_eq!(
+            body(&mixed, &[0, 0, 1000]),
+            "2 of them aren’t finished. To get them later, add their links again."
+        );
+        // What the finished one has on disk is not counted: it stays.
+        assert_eq!(
+            body(&mixed, &[0, 5 << 20, 1000]),
+            "2 of them aren’t finished. The 5.00 MB they have on disk will be deleted."
+        );
+    }
+
+    #[test]
     fn links_and_failures_are_copied_as_text() {
         let (list, ids) = list_of(&[JobState::Paused, failed()]);
         let link = "https://example.com/file.zip";
