@@ -36,9 +36,9 @@ impl ProbeInfo {
 ///
 /// `url` is where the request goes. It is the source's own link, or the
 /// address that link redirected to ([`ProbeInfo::url`]). The source's
-/// headers were given for its own link: when `url` is on another host, the
-/// ones that carry credentials stay behind, as they do when the HTTP client
-/// follows the redirect itself.
+/// headers were given for its own link: when `url` is on another host (or
+/// port, or scheme), the ones that carry credentials stay behind, as they do
+/// when the HTTP client follows the redirect itself.
 pub(crate) fn build(
     net: &Net,
     req: &SourceRequest,
@@ -61,10 +61,14 @@ pub(crate) fn build(
     b
 }
 
-/// Same host and port (the default port counts when none is written). A
-/// different port is a different server, which gets no credentials either.
+/// Same scheme, host and port (the default port counts when none is
+/// written). Another port is another server, and the same server over plain
+/// HTTP is no place for what was given to it over HTTPS: neither gets the
+/// credentials.
 fn same_host(a: &Url, b: &Url) -> bool {
-    a.host_str() == b.host_str() && a.port_or_known_default() == b.port_or_known_default()
+    a.scheme() == b.scheme()
+        && a.host_str() == b.host_str()
+        && a.port_or_known_default() == b.port_or_known_default()
 }
 
 /// Headers that identify the user to one site and must not travel to
@@ -414,6 +418,13 @@ mod tests {
             without
         );
         assert_eq!(headers_sent(from, "http://site.example/file"), without);
+        // Same host and port, but no longer encrypted.
+        let secure = "https://site.example:8443/get";
+        assert_eq!(
+            headers_sent(secure, "http://site.example:8443/file"),
+            without
+        );
+        assert_eq!(headers_sent(secure, "https://site.example:8443/file"), all);
     }
 
     #[test]
