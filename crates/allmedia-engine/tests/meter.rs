@@ -725,3 +725,38 @@ fn a_limit_that_changes_half_way_reads_right_within_5_s_and_never_0() {
         }
     });
 }
+
+/// How far the time left is from what the shown speed would need, as a share
+/// of the latter. A time left that isn't shown counts as far off.
+fn contradiction(speed: u64, eta: Option<u64>, left: u64) -> f64 {
+    let wanted = left as f64 / speed as f64;
+    eta.map_or(f64::INFINITY, |eta| (eta as f64 - wanted).abs() / wanted)
+}
+
+/// `RATE` that turns into `rate` at `turn`.
+fn turning(turn: u64, rate: u64) -> impl Fn(u64) -> u64 {
+    move |ms| (ms.min(turn) * RATE + ms.saturating_sub(turn) * rate) / 1000
+}
+
+#[test]
+fn time_left_agrees_with_the_speed_10_s_after_a_change_by_a_factor_of_8() {
+    let turn = 60_000;
+    for rate in [RATE * 8, RATE / 8] {
+        for step in [100, 250, 1000] {
+            let total = turn / 1000 * RATE + 300 * rate;
+            let readings = feed(every(step, 180_000), total, turning(turn, rate));
+            for r in from(&readings, turn + 10_000) {
+                let off = contradiction(r.speed, r.eta, total - r.downloaded);
+                assert!(
+                    off < 0.25,
+                    "every {step} ms, to {rate}: {r:?}, off by {off}"
+                );
+                let truth = (total - r.downloaded) / rate;
+                assert!(
+                    off_by(r.eta.unwrap(), truth) < 0.25,
+                    "{r:?}, wanted {truth}"
+                );
+            }
+        }
+    }
+}
