@@ -162,6 +162,17 @@ fn time_left_is_never_more_than_2_s_off_in_the_last_15_s() {
 }
 
 #[test]
+fn time_left_on_bursts_every_500_ms_only_counts_down() {
+    let total = 100 * RATE;
+    for phase in [100, 300, 500] {
+        let readings = feed(every(100, 99_000), total, bursts(phase));
+        for pair in readings.windows(2).filter(|p| p[0].eta.is_some()) {
+            assert!(pair[1].eta <= pair[0].eta, "phase {phase}: {pair:?}");
+        }
+    }
+}
+
+#[test]
 fn stall_reads_0_with_no_time_left_within_5_s_and_never_rises() {
     let last = 20_000;
     let arrive = bursts(500);

@@ -185,7 +185,9 @@ impl SpeedMeter {
         }
         let speed = self.eta_speed.filter(|s| *s > 0.0)?;
         let left = total.saturating_sub(progress.downloaded);
-        Some((left as f64 / speed).ceil() as u64)
+        // Rounds up, but a hair over a whole second is that second. Otherwise a
+        // figure on the edge would flip back and forth.
+        Some((left as f64 / speed - 0.1).ceil().max(0.0) as u64)
     }
 
     fn restart(&mut self, now: Instant, downloaded: u64) {
