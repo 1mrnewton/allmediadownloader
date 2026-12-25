@@ -386,6 +386,37 @@ async fn pause_all_starts_no_job() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn pausing_a_probing_job_starts_the_next_one() {
+    let server = serve(ServerConfig::new(64 * KIB)).await;
+    server.state.header_delay_ms.store(30_000, Ordering::SeqCst);
+    let dir = temp_dir("pause-probing");
+    let mut cfg = config(&dir);
+    cfg.max_active = 1;
+    let core = Core::spawn(cfg).await.unwrap();
+
+    let first = core
+        .add(AddRequest::new(server.url().as_str()))
+        .await
+        .unwrap();
+    let second = core
+        .add(AddRequest::new(server.url().as_str()))
+        .await
+        .unwrap();
+    wait_until("the first job's request", || {
+        server.state.requests.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert_eq!(job(&core, second).await.state, JobState::Queued);
+
+    server.state.header_delay_ms.store(0, Ordering::SeqCst);
+    core.pause(first).await.unwrap();
+    assert_eq!(job(&core, first).await.state, JobState::Paused);
+    wait_for(&core, second, "completion", is(JobState::Completed)).await;
+    assert_eq!(job(&core, first).await.state, JobState::Paused);
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn restart_restores_jobs_and_finishes_them() {
     let server = serve(ServerConfig {
         chunk_delay: Duration::from_millis(5),
