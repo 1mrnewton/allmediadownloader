@@ -27,6 +27,17 @@ const LAST_WORDS: Duration = Duration::from_secs(1);
 /// any more. It takes this long only when the system itself is stuck.
 const LAST_BREATH: Duration = Duration::from_secs(5);
 
+/// How often a process whose output is still open is asked whether it has
+/// ended all the same. Its output closing says so at once; this is for one
+/// whose pipes are held by another process.
+const ASK_ANYWAY: Duration = Duration::from_millis(200);
+
+/// Held while a process is started. On macOS a pipe is open to every
+/// process that is started in the moment before it is marked as private, so
+/// two starts at once could leave one program holding the other's input
+/// open, which would then never end.
+static STARTING: Mutex<()> = Mutex::new(());
+
 /// What goes into the program's standard input.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Feed {
@@ -126,23 +137,11 @@ impl Stopper {
         self.changed.notify_all();
     }
 
-    fn wait<'a>(
-        &self,
-        state: MutexGuard<'a, State>,
-        at_most: Option<Duration>,
-    ) -> MutexGuard<'a, State> {
-        match at_most {
-            None => self
-                .changed
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner),
-            Some(time) => {
-                self.changed
-                    .wait_timeout(state, time)
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .0
-            }
-        }
+    fn wait<'a>(&self, state: MutexGuard<'a, State>, at_most: Duration) -> MutexGuard<'a, State> {
+        self.changed
+            .wait_timeout(state, at_most)
+            .unwrap_or_else(PoisonError::into_inner)
+            .0
     }
 }
 
@@ -160,7 +159,10 @@ pub(crate) fn run(
         return Ok(Ended::Stopped);
     }
     let deadline = limit.map(|limit| Instant::now() + limit);
-    let mut child = command(program, args, &feed).spawn()?;
+    let mut child = {
+        let _alone = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
+        command(program, args, &feed).spawn()?
+    };
     let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
 
     let run = {
@@ -202,15 +204,7 @@ pub(crate) fn run(
         })?;
     }
 
-    // The program closes its output when it ends, which takes no asking.
     let mut state = stopper.state();
-    let mut timed_out = false;
-    while state.stdout_open && !state.stopped && !timed_out {
-        let left = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
-        timed_out = left == Some(Duration::ZERO);
-        state = stopper.wait(state, left);
-    }
-    // One that closed its output and goes on has to be asked, now and then.
     let mut pause = Duration::from_millis(1);
     let status = loop {
         if let Some(child) = &mut state.child
@@ -219,18 +213,26 @@ pub(crate) fn run(
             state.child = None;
             break status;
         }
-        timed_out |= deadline.is_some_and(|deadline| Instant::now() >= deadline);
-        if state.stopped || timed_out {
-            drop(state);
-            drop(reaper);
-            return Ok(if stopper.is_stopped() {
+        let left = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        if state.stopped || left == Some(Duration::ZERO) {
+            let ended = if state.stopped {
                 Ended::Stopped
             } else {
                 Ended::TimedOut
-            });
+            };
+            drop(state);
+            drop(reaper);
+            return Ok(ended);
         }
-        state = stopper.wait(state, Some(pause));
-        pause = (pause * 2).min(Duration::from_millis(50));
+        // The program closes its output when it ends, which wakes this
+        // thread. One that has closed it and goes on is asked more often.
+        let next = if state.stdout_open {
+            ASK_ANYWAY
+        } else {
+            pause = (pause * 2).min(Duration::from_millis(50));
+            pause
+        };
+        state = stopper.wait(state, left.map_or(next, |left| left.min(next)));
     };
 
     let last = Instant::now() + LAST_WORDS;
@@ -239,7 +241,7 @@ pub(crate) fn run(
         if left.is_zero() || state.stopped {
             break;
         }
-        state = stopper.wait(state, Some(left));
+        state = stopper.wait(state, left);
     }
     if state.stopped {
         return Ok(Ended::Stopped);
