@@ -108,17 +108,22 @@ pub(super) fn read(url: &Url, html: &str) -> (Page, Vec<Video>) {
         }
     }
     places.extend(objects);
-    let mut players = players::on_page(html);
     let has_media = |player: &Player| played(url, player).has_media();
-    if loose.is_empty() && !places.iter().any(Found::has_media) && !players.iter().any(has_media) {
-        // Perhaps a script writes the player into the page. Without media it
-        // is a pattern for players, and none of its own.
-        players.extend(players::with_scripts(html).into_iter().filter(has_media));
-    }
     // An element without media is a player that a script fills. A `<source>`
     // on its own is one only by what it plays.
-    players.retain(|player| player.tag.is_some() || has_media(player));
-    places.extend(players.iter().map(|player| played(url, player)));
+    let mut players: Vec<Found> = players::on_page(html)
+        .iter()
+        .filter(|player| player.tag.is_some() || has_media(player))
+        .map(|player| played(url, player))
+        .collect();
+    if loose.is_empty() && !places.iter().chain(&players).any(Found::has_media) {
+        // Perhaps a script writes the player into the page. Without media it
+        // is a pattern for players, and none of its own.
+        let mut patterns = players::with_scripts(html);
+        patterns.retain(has_media);
+        fill(&mut players, patterns, url);
+    }
+    places.extend(players);
 
     let mut room = MAX_LINKS;
     for place in &mut places {
@@ -265,6 +270,34 @@ fn played(page: &Url, player: &Player) -> Found {
             ..About::default()
         },
     }
+}
+
+/// Puts the players that scripts and templates hold (`patterns`) in the place
+/// of those on the page, which have no media: they are what a script fills
+/// them with. Each fills one, so that no video counts as two.
+fn fill(players: &mut Vec<Found>, mut patterns: Vec<Player>, page: &Url) {
+    if let [only] = players.as_mut_slice() {
+        // Sources are the choices of the only player, also when a script
+        // writes them one by one.
+        let (mut own, mut others): (Vec<_>, Vec<_>) = patterns
+            .into_iter()
+            .partition(|pattern| pattern.tag.is_none());
+        if own.is_empty() && !others.is_empty() {
+            own.push(others.remove(0));
+        }
+        for pattern in &own {
+            only.join(played(page, pattern));
+        }
+        patterns = others;
+    } else {
+        let mut left = patterns.len();
+        players.retain(|player| {
+            let is_filled = left > 0 && player.links.is_empty();
+            left -= usize::from(is_filled);
+            !is_filled
+        });
+    }
+    players.extend(patterns.iter().map(|pattern| played(page, pattern)));
 }
 
 /// Text on one line. `None` if there is none.
@@ -1417,6 +1450,72 @@ mod tests {
         let page = template("{{ url }}.mp4") + player;
         assert_eq!(paths(&page), ["/a.mp4"]);
         assert_eq!(paths(&template("/c.mp4")), ["/c.mp4"]);
+    }
+
+    #[test]
+    fn a_player_that_a_script_fills_is_one_player() {
+        let title = "<title>T</title>";
+        let object = |links: &str| {
+            json_ld(&format!(
+                r#"{{"@type":"VideoObject","name":"Main","duration":"PT60S"{links}}}"#
+            ))
+        };
+        let embed = object(r#","embedUrl":"/embed/42""#);
+        let og = r#"<meta property="og:title" content="Main">
+            <meta property="og:video" content="https://p.example/e/1">
+            <meta property="og:video:type" content="text/html">"#;
+        let empty = r#"<video id="p" poster="/p.jpg"></video>"#;
+        let script = |markup: &str| {
+            format!("<script>document.getElementById('p').innerHTML = `{markup}`</script>")
+        };
+        let source = |link: &str| format!(r#"<source src="{link}" type="video/mp4">"#);
+        let element = r#"<video src="/main.mp4"></video>"#;
+        let main = source("/main.mp4");
+
+        for fill in [
+            script(&main),
+            script(element),
+            format!("<template>{main}</template>"),
+            format!("<template>{element}</template>"),
+        ] {
+            for says in [&embed, &object(""), og, &[og, &embed].concat()] {
+                // Where the page has no player, the script writes a whole one.
+                for player in [empty, ""] {
+                    let m = media_of(&[title, says, player, &fill].concat());
+                    assert_eq!(
+                        (m.title.as_str(), paths(&m).as_str()),
+                        ("Main", "/main.mp4")
+                    );
+                    if says != og {
+                        assert_eq!(m.duration_ms, Some(60_000));
+                    }
+                    assert_eq!(m.thumbnails.len(), usize::from(!player.is_empty()));
+                }
+            }
+        }
+
+        // Written one by one, the sources are still those of one player.
+        let (hd, sd) = (script(&source("/hd.mp4")), script(&source("/sd.mp4")));
+        let m = media_of(&[title, &embed, empty, &hd, &sd].concat());
+        assert_eq!(paths(&m), "/hd.mp4 /sd.mp4");
+        assert_eq!(m.duration_ms, Some(60_000));
+        // Of two players nobody says whose they are.
+        let page = [title, &empty.repeat(2), &hd, &sd].concat();
+        assert_eq!(listed(&page), ["T (1): /hd.mp4", "T (2): /sd.mp4"]);
+        // And the second is still there when a script fills one of two.
+        let page = [title, &embed, &empty.repeat(2), &hd].concat();
+        assert_eq!(
+            listed(&page),
+            ["https://site.example/embed/42", "T (2): /hd.mp4"]
+        );
+        // Whole players in a script are as many videos.
+        let two = script(&(element.to_owned() + r#"<video src="/b.mp4"></video>"#));
+        for player in [empty, ""] {
+            assert_eq!(
+                listed(&[title, player, &two].concat()),
+                ["T (1): /main.mp4", "T (2): /b.mp4"]
+            );
+        }
     }
 
     #[test]
