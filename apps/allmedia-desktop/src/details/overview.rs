@@ -15,8 +15,8 @@ use super::{
 use crate::{
     format, paths,
     theme::{
-        FACT_VALUE_H, FeaturesExt, SP_2, SP_4, SP_6, SP_8, SP_12, SP_16, TEXT_MD, TEXT_MD_STRONG,
-        TEXT_SM, TextExt, Theme, features_data,
+        BAR_TICK_H, DETAILS_BAR_H, FACT_VALUE_H, FeaturesExt, SP_2, SP_4, SP_6, SP_8, SP_12, SP_16,
+        TEXT_MD, TEXT_MD_STRONG, TEXT_SM, TextExt, Theme, features_data,
     },
     ui::{
         BarFill, BarRange, IconButton, RangeTip, cut_text, details_bar, details_working_bar, mark,
@@ -63,26 +63,29 @@ impl DetailsPane {
         overview()
             .child(heading(download.name.clone(), words::summary(download), t))
             .children(message)
-            .children(self.bar_of(download, t))
+            .child(self.bar_of(download, t))
             .child(self.grid(self.facts_of(download, cx), t))
     }
 
-    /// The bar of a download that has something on its way. Like its row, a
-    /// complete one has none; while it becomes one, the bar says so.
-    fn bar_of(&self, download: &Download, t: &Theme) -> Option<AnyElement> {
+    /// The bar of a download. Like its row, a complete one has none; while it
+    /// becomes one, the bar says so. The place stays empty after that, so that
+    /// the facts are where they were, and where the next download has them.
+    fn bar_of(&self, download: &Download, t: &Theme) -> AnyElement {
         let state = download.state;
         if state.is_complete() {
-            return self.is_completing().then(|| {
+            return if self.is_completing() {
                 let id = ("completed", download.id as usize);
                 bar_place(details_bar(id, BarFill::Completed, None, t))
-            });
+            } else {
+                bar_place(div().h(px(DETAILS_BAR_H + BAR_TICK_H)))
+            };
         }
         let total = download.total.filter(|&total| total > 0);
         if state.is_looking() || (state.is_live() && total.is_none()) {
-            return Some(bar_place(details_working_bar(&self.stage, t)));
+            return bar_place(details_working_bar(&self.stage, t));
         }
         let (fill, tip) = fill_of(download, total);
-        Some(bar_place(details_bar("bar", fill, tip, t)))
+        bar_place(details_bar("bar", fill, tip, t))
     }
 
     fn overview_of_several(&self, several: &Several, t: &Theme) -> Div {

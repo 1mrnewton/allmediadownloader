@@ -390,6 +390,19 @@ fn the_bar_says_that_the_download_has_completed_and_is_gone(cx: &mut TestAppCont
     assert!(!pane.read(DetailsPane::is_completing));
 }
 
+#[gpui::test]
+fn the_facts_stay_where_they_are_when_the_download_completes(cx: &mut TestAppContext) {
+    let mut pane = open(one(plain()), cx);
+    let before = pane.bounds("fact Link");
+    pane.edit(|download| download.state = State::Done);
+    assert_eq!(pane.bounds("fact Link"), before);
+    let shown = Duration::from_millis(MS_DONE_HOLD + MS_DONE_FADE);
+    pane.cx.executor().advance_clock(shown);
+    pane.cx.run_until_parked();
+    assert!(!pane.read(DetailsPane::is_completing));
+    assert_eq!(pane.bounds("fact Link"), before);
+}
+
 // ---- files ----------------------------------------------------------------------
 
 #[gpui::test]
