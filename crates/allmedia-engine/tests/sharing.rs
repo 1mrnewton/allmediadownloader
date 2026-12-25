@@ -587,6 +587,125 @@ async fn a_download_that_cannot_resume_keeps_its_connection_through_the_turns() 
     }
 }
 
+#[tokio::test]
+async fn a_download_is_done_with_its_last_byte_while_the_others_take_turns() {
+    // Two slots, three downloads, turns of the usual two seconds. The small
+    // file is fetched by one connection at a time while its other seven
+    // wait for a slot. Once it has every byte they have nothing to wait
+    // for: it must finish then, not when each of them has won a turn.
+    let small = 3000 * KIB;
+    let server = three_files(small, 64 * MIB, Duration::from_millis(20)).await;
+    let dir = TempDir::new("turns-done");
+    let engine = engine(2);
+
+    let a = engine.start(request(server.url(), &dir.path("a.bin")));
+    let b = engine.start(request(server.url_for("/b.bin"), &dir.path("b.bin")));
+    let c = engine.start(request(server.url_for("/c.bin"), &dir.path("c.bin")));
+
+    eventually(
+        Duration::from_secs(90),
+        "the small file has every byte",
+        || (a.progress().downloaded == small as u64).then_some(()),
+    )
+    .await;
+    let outcome = tokio::time::timeout(Duration::from_secs(5), a.wait())
+        .await
+        .expect("a download with every byte finishes")
+        .unwrap();
+    assert!(matches!(outcome, Outcome::Completed { .. }), "{outcome:?}");
+    assert_file(&dir.path("a.bin"), &server.body);
+    assert!(!b.is_finished() && !c.is_finished());
+
+    // It left the host with that: the two slots are for the other two.
+    eventually(Duration::from_secs(20), "b and c on one each", || {
+        let now = [&b, &c].map(|h| h.progress().connections);
+        (now == [1, 1]).then_some(())
+    })
+    .await;
+
+    b.pause();
+    c.pause();
+    for handle in [b, c] {
+        assert!(matches!(
+            handle.wait().await.unwrap(),
+            Outcome::Paused(Some(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn a_download_is_done_with_its_last_byte_while_streams_hold_every_slot() {
+    // Two slots. A stream that can't resume has one for good; the small
+    // file is fetched on the other, range after range, and a second stream
+    // waits. When the file's last range is in, the slot goes to that
+    // stream, and neither stream will ever give one up. Seven connections
+    // of the finished file are still in the queue: it must not wait there
+    // until a stream ends.
+    let small = 3000 * KIB;
+    let server = serve(ServerConfig {
+        chunk_delay: Duration::from_millis(10),
+        ..ServerConfig::new(small)
+    })
+    .await;
+    for path in ["/live-1", "/live-2"] {
+        server.add_stream(path, 16 * MIB);
+        // About 320 KiB/s: neither stream ends while this test runs.
+        server.set_chunk_delay(path, Duration::from_millis(50));
+    }
+    let dir = TempDir::new("streams-done");
+    // A turn that never ends: the file keeps its connection to the end.
+    let engine = engine_with_turns(2, Duration::from_secs(3600));
+
+    // The second stream is probed now, so that later it only has to wait
+    // for a slot.
+    let second = server.url_for("/live-2");
+    let probed = engine.probe(&UrlSource::new(second.clone())).await.unwrap();
+
+    let first = engine.start(request(server.url_for("/live-1"), &dir.path("1.bin")));
+    eventually(
+        Duration::from_secs(20),
+        "the first stream is running",
+        || (first.progress().downloaded > 0).then_some(()),
+    )
+    .await;
+    let file = engine.start(request(server.url(), &dir.path("file.bin")));
+    eventually(Duration::from_secs(20), "the file is running", || {
+        (file.progress().downloaded > 0).then_some(())
+    })
+    .await;
+    let mut waiting = request(second, &dir.path("2.bin"));
+    waiting.probe = Some(probed);
+    let second = engine.start(waiting);
+
+    eventually(Duration::from_secs(60), "the file has every byte", || {
+        (file.progress().downloaded == small as u64).then_some(())
+    })
+    .await;
+    let outcome = tokio::time::timeout(Duration::from_secs(5), file.wait())
+        .await
+        .expect("a download with every byte finishes")
+        .unwrap();
+    assert!(matches!(outcome, Outcome::Completed { .. }), "{outcome:?}");
+    assert_file(&dir.path("file.bin"), &server.body);
+
+    // Its slot went to the stream that waited, and both are still at it.
+    eventually(
+        Duration::from_secs(20),
+        "the second stream is running",
+        || (second.progress().downloaded > 0).then_some(()),
+    )
+    .await;
+    assert!(!first.is_finished() && !second.is_finished());
+
+    for handle in [first, second] {
+        handle.pause();
+        assert!(matches!(
+            handle.wait().await.unwrap(),
+            Outcome::Paused(None)
+        ));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The engine-wide speed limit
 // ---------------------------------------------------------------------------

@@ -181,6 +181,7 @@ impl Engine {
             total: AtomicU64::new(UNKNOWN),
             active: AtomicU16::new(0),
             signal: stop_tx,
+            claimable: watch::Sender::new(true),
         });
         let task = tokio::spawn(run(self.clone(), request, shared.clone()));
         DownloadHandle { shared, task }
@@ -357,6 +358,11 @@ struct Shared {
     total: AtomicU64,
     active: AtomicU16,
     signal: watch::Sender<Signal>,
+    /// Whether the table has a range another connection could take
+    /// ([`SegmentTable::claimable`]), kept current by [`Shared::with_table`].
+    /// A connection that waits for a host slot watches it: when the last
+    /// such range is gone there is nothing left to wait for.
+    claimable: watch::Sender<bool>,
 }
 
 impl Shared {
@@ -366,9 +372,15 @@ impl Shared {
 
     fn with_table<R>(&self, f: impl FnOnce(&mut SegmentTable) -> R) -> R {
         let mut guard = self.table();
-        f(guard
+        let table = guard
             .as_mut()
-            .expect("segment table is set before workers start"))
+            .expect("segment table is set before workers start");
+        let result = f(table);
+        // Still under the table's lock, so the two never disagree.
+        let claimable = table.claimable();
+        self.claimable
+            .send_if_modified(|was| std::mem::replace(was, claimable) != claimable);
+        result
     }
 
     fn resume_state(&self) -> Option<ResumeState> {
@@ -678,6 +690,7 @@ fn part_file_is_intact(path: &std::path::Path, total: u64) -> bool {
 
 async fn worker(ctx: Arc<Ctx>, id: usize) -> Result<(), EngineError> {
     let mut signal = ctx.shared.signal.subscribe();
+    let mut claimable = ctx.shared.claimable.subscribe();
     loop {
         if ctx.shared.signal() != Signal::Run {
             return Ok(());
@@ -694,6 +707,11 @@ async fn worker(ctx: Arc<Ctx>, id: usize) -> Result<(), EngineError> {
         let permit = tokio::select! {
             biased;
             _ = stopped(&mut signal) => return Ok(()),
+            // The others took the last range while this one waited (or
+            // finished the file). It leaves the queue now: the download
+            // must not wait for a slot it has no use for, and nobody
+            // should give a connection up for it.
+            _ = nothing_to_claim(&mut claimable) => continue,
             permit = seat.connection() => permit,
         };
         let permit = match permit {
@@ -796,6 +814,15 @@ fn retry_wait(base: Duration, failures: u32) -> Duration {
 /// immediately so the future stays `Send`.
 async fn stopped(rx: &mut watch::Receiver<Signal>) {
     let _ = rx.wait_for(|s| *s != Signal::Run).await.map(|_| ());
+}
+
+/// Resolves once the table has no range left that another connection could
+/// take.
+async fn nothing_to_claim(rx: &mut watch::Receiver<bool>) {
+    if rx.wait_for(|claimable| !*claimable).await.is_err() {
+        // The download is gone, and so is whoever would have waited.
+        std::future::pending::<()>().await;
+    }
 }
 
 /// Sleeps, but wakes early on pause/abort. Returns `true` if stopped.
