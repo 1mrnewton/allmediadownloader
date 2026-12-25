@@ -9,6 +9,7 @@ mod language;
 mod log;
 mod look;
 mod plan;
+mod process;
 mod scratch;
 mod support;
 mod version;
