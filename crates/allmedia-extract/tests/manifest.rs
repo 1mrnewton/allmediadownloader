@@ -428,6 +428,11 @@ async fn reading_a_manifest() {
             HLS,
             "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nkey.m3u8\n",
         ),
+        Page::new(
+            "/nested.m3u8",
+            HLS,
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nsession.m3u8\n",
+        ),
         Page::new("/five.mpd", DASH, five("")),
         Page::new("/live.mpd", DASH, live),
         Page::new("/dark.mpd", DASH, mpd(std::slice::from_ref(&dark))),
@@ -469,7 +474,13 @@ async fn reading_a_manifest() {
     assert_eq!((offer.duration_ms, offer.is_live), (None, true));
 
     // Protection: all of it, or a part.
-    for path in ["/key.m3u8", "/session.m3u8", "/variant.m3u8", "/dark.mpd"] {
+    for path in [
+        "/key.m3u8",
+        "/session.m3u8",
+        "/variant.m3u8",
+        "/nested.m3u8",
+        "/dark.mpd",
+    ] {
         let got = read(path).await;
         assert!(matches!(got, Err(ExtractError::Drm)), "{path}: {got:?}");
     }

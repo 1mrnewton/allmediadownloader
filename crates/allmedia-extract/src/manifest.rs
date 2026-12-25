@@ -195,6 +195,9 @@ async fn master_offer(
     };
     match cx.get_text(first, &borrowed(headers)).await {
         Ok((base, text)) => match allmedia_hls::parse(&text, &base) {
+            // Whatever it turns out to be: a master in a master's place can
+            // name a DRM system too.
+            Ok(playlist) if playlist.protection().is_drm() => return Err(ExtractError::Drm),
             Ok(Playlist::Media(media)) => {
                 let one = media_offer(first, &media)?;
                 offer.duration_ms = one.duration_ms;
