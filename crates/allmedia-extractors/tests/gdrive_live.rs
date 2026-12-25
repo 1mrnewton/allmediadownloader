@@ -10,10 +10,11 @@ use allmedia_net::{Net, NetConfig, StatusCode};
 
 /// Five bytes of text.
 const SMALL: &str = "https://drive.google.com/file/d/0B9P1L--7Wd2vU3VUVlFnbTgtS2c/view";
-/// Big Buck Bunny (an open film), too large for the virus scan.
+/// Big Buck Bunny (an open film), too large for the virus scan. Many people
+/// load it: on some days Google answers that its download limit is used up.
 const LARGE: &str = "https://drive.google.com/uc?id=0ByeS4oOUV-49Zzh4R1J6R09zazQ&export=download";
-/// A folder with folders in it, which an open-source downloader keeps public
-/// to be tested with. Text files of a few bytes.
+/// A folder with folders in it, public for tests like this one. Its files are
+/// text of a few bytes.
 const FOLDER: &str = "https://drive.google.com/drive/folders/1oow464Z4Et95RAwtRZn6dLOFb_YYpLwL";
 
 async fn find(cx: &ExtractCx, link: &str) -> FileInfo {
