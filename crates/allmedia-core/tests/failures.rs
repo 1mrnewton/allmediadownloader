@@ -1,0 +1,229 @@
+//! Every way a download can fail ends with its own kind in the job's
+//! details and with words in its state.
+
+#![allow(clippy::unwrap_used)]
+
+mod support;
+
+use allmedia_core::{AddRequest, Core, CoreHandle, FailureKind, JobId, JobState};
+use allmedia_extract::{
+    ExtractError, Extraction,
+    types::{FormatKind, Playlist, Protocol},
+};
+use allmedia_testkit::{Page, Server, ServerConfig, serve, serve_pages};
+use support::*;
+
+/// A core whose only site is `site`, and a job for one of its pages.
+async fn job_for_page(name: &str, site: &Site) -> (TestDir, CoreHandle, JobId) {
+    let dir = temp_dir(name);
+    let mut cfg = config(&dir);
+    cfg.extractors = site.registry();
+    let core = Core::spawn(cfg).await.unwrap();
+    let id = core
+        .add(AddRequest::new("http://127.0.0.1:9/watch/1"))
+        .await
+        .unwrap();
+    (dir, core, id)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sign_in_needed() {
+    let site = Site::new(|_| Err(ExtractError::LoginRequired));
+    let (_dir, core, id) = job_for_page("fail-sign-in", &site).await;
+    let reason = expect_failure(&core, id, FailureKind::SignInNeeded).await;
+    assert_eq!(reason, "this media requires signing in");
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn not_found() {
+    let site = Site::new(|_| Err(ExtractError::NotFound));
+    let (_dir, core, id) = job_for_page("fail-not-found", &site).await;
+    let reason = expect_failure(&core, id, FailureKind::NotFound).await;
+    assert!(reason.contains("deleted"), "{reason}");
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn drm() {
+    // The page is found and lists a file, but says it is protected: the
+    // file must not be asked for.
+    let server = serve(ServerConfig::new(64 * KIB)).await;
+    let file = server.url();
+    let site = Site::new(move |url| {
+        let mut info = media(url, "A film", vec![mp4("hd", 1080, file.clone())]);
+        info.drm = true;
+        Ok(Extraction::Media(Box::new(info)))
+    });
+    let (_dir, core, id) = job_for_page("fail-drm", &site).await;
+    let reason = expect_failure(&core, id, FailureKind::Drm).await;
+    assert!(reason.contains("DRM"), "{reason}");
+    assert_eq!(
+        job(&core, id).await.details.title.as_deref(),
+        Some("A film")
+    );
+    assert_eq!(requests(&server), 0);
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn media_that_is_only_a_stream() {
+    let site = Site::new(|url| {
+        let mut hls = mp4("hls", 720, url.join("/master.m3u8").unwrap());
+        hls.protocol = Protocol::Hls;
+        page(url, "Live show", vec![hls])
+    });
+    let (_dir, core, id) = job_for_page("fail-stream", &site).await;
+    let reason = expect_failure(&core, id, FailureKind::NeedsStreams).await;
+    assert!(reason.contains("stream"), "{reason}");
+    // What the page told is kept although nothing could be downloaded.
+    let details = job(&core, id).await.details;
+    assert_eq!(details.title.as_deref(), Some("Live show"));
+    assert_eq!(details.site.as_deref(), Some(Site::ID));
+    assert_eq!(details.format, None);
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn video_and_sound_in_separate_files() {
+    let server = serve(ServerConfig::new(64 * KIB)).await;
+    let file = server.url();
+    let site = Site::new(move |url| {
+        let mut video = mp4("v", 1080, file.clone());
+        video.kind = FormatKind::VideoOnly;
+        let mut sound = mp4("a", 0, file.clone());
+        sound.kind = FormatKind::AudioOnly;
+        (sound.width, sound.height) = (None, None);
+        sound.ext = "m4a".into();
+        page(url, "Clip", vec![video, sound])
+    });
+    let (_dir, core, id) = job_for_page("fail-separate", &site).await;
+    let reason = expect_failure(&core, id, FailureKind::NeedsStreams).await;
+    assert!(reason.contains("merging"), "{reason}");
+    assert_eq!(requests(&server), 0, "the sound alone was not downloaded");
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_clip_downloads_its_video() {
+    // No format has sound: the video file is all there is to the media.
+    let server = serve(ServerConfig::new(64 * KIB)).await;
+    let file = server.url();
+    let site = Site::new(move |url| {
+        let mut video = mp4("v", 480, file.clone());
+        video.kind = FormatKind::VideoOnly;
+        page(url, "A loop", vec![video])
+    });
+    let (_dir, core, id) = job_for_page("silent-clip", &site).await;
+    let done = wait_for(&core, id, "completion", is(JobState::Completed)).await;
+    assert_eq!(done.details.format.as_deref(), Some("480p mp4, no sound"));
+    assert_eq!(std::fs::read(done.dest.unwrap()).unwrap(), *server.body);
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_post_with_several_items() {
+    let site = Site::new(|url| {
+        Ok(Extraction::Playlist(Playlist {
+            extractor: Site::ID.into(),
+            id: "1".into(),
+            title: None,
+            webpage_url: url.clone(),
+            entries: Vec::new(),
+        }))
+    });
+    let (_dir, core, id) = job_for_page("fail-several", &site).await;
+    let reason = expect_failure(&core, id, FailureKind::Unsupported).await;
+    assert_eq!(reason, "posts with several items aren't supported yet");
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_without_media() {
+    // Through the generic extractor, which reads the page itself.
+    let pages = serve_pages(vec![Page::new("/blog", "text/html", "<p>just words</p>")]).await;
+    let dir = temp_dir("fail-no-media");
+    let core = Core::spawn(config(&dir)).await.unwrap();
+    let id = core
+        .add(AddRequest::new(format!("{pages}/blog")))
+        .await
+        .unwrap();
+    let reason = expect_failure(&core, id, FailureKind::NoMedia).await;
+    assert!(reason.contains("no video or audio"), "{reason}");
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plain_file_the_server_does_not_have() {
+    let pages = serve_pages(Vec::new()).await;
+    let dir = temp_dir("fail-404");
+    let core = Core::spawn(config(&dir)).await.unwrap();
+    let id = core
+        .add(AddRequest::new(format!("{pages}/gone.zip")))
+        .await
+        .unwrap();
+    let reason = expect_failure(&core, id, FailureKind::Server).await;
+    assert!(reason.contains("404"), "{reason}");
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_cannot_be_reached() {
+    // A port nothing listens on: taken from the system, then given back.
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let dir = temp_dir("fail-refused");
+    let core = Core::spawn(config(&dir)).await.unwrap();
+    let id = core
+        .add(AddRequest::new(format!("http://127.0.0.1:{port}/file.zip")))
+        .await
+        .unwrap();
+    expect_failure(&core, id, FailureKind::Network).await;
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_replaced_during_the_download() {
+    let server = serve(ServerConfig::new(2048 * KIB)).await;
+    hold_back(&server);
+    let dir = temp_dir("fail-replaced");
+    let mut cfg = config(&dir);
+    cfg.connections = 1;
+    let core = Core::spawn(cfg).await.unwrap();
+    let id = core
+        .add(AddRequest::new(server.url().as_str()))
+        .await
+        .unwrap();
+    wait_for(&core, id, "saved progress", |j| j.downloaded > 0).await;
+
+    // The site publishes another file on the same link.
+    server.replace_file(2048 * KIB, "\"v2\"");
+    let_through(&server);
+    let reason = expect_failure(&core, id, FailureKind::FileChanged).await;
+    assert!(reason.contains("changed on the server"), "{reason}");
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn trying_again_clears_the_kind() {
+    let server = serve(ServerConfig::new(64 * KIB)).await;
+    let site = Site::new(|_| Err(ExtractError::RateLimited));
+    let (_dir, core, id) = job_for_page("fail-then-fine", &site).await;
+    expect_failure(&core, id, FailureKind::RateLimited).await;
+
+    let file = server.url();
+    site.set(move |url| page(url, "Clip", vec![mp4("sd", 480, file.clone())]));
+    core.resume(id).await.unwrap();
+    let done = wait_for(&core, id, "completion", is(JobState::Completed)).await;
+    assert_eq!(done.details.failure, None);
+    core.shutdown().await.unwrap();
+}
+
+fn requests(server: &Server) -> usize {
+    server
+        .state
+        .requests
+        .load(std::sync::atomic::Ordering::SeqCst)
+}
