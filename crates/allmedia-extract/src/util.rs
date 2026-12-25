@@ -275,6 +275,25 @@ pub fn from_base64(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Words for [`Format::note`] that say a sound track is not the original as it
+/// was made. A note may hold more, with commas between (`Arabic, dubbed`).
+/// Between tracks, the [`Selector`](crate::Selector) takes one without them.
+///
+/// Speech replaced by another language.
+pub const DUBBED: &str = "dubbed";
+/// The original with a voice that describes the picture.
+pub const DESCRIBED: &str = "audio description";
+/// Loud and quiet parts evened out (dynamic range compression).
+pub const LEVELLED: &str = "DRC";
+/// Voices made louder than the rest.
+pub const VOICE_BOOST: &str = "voice boost";
+
+/// Whether one of the comma-separated parts of a format's note is `word`.
+pub fn is_noted(format: &Format, word: &str) -> bool {
+    let note = format.note.as_deref().unwrap_or_default();
+    note.split(',').any(|part| part.trim() == word)
+}
+
 /// A format with only the essentials set; kind and protocol are guessed
 /// from the extension. Fill in the rest with struct update syntax.
 pub fn new_format(id: impl Into<String>, url: Url, ext: &str) -> Format {
@@ -888,6 +907,30 @@ mod tests {
         assert_eq!(query_value(&link, "id").as_deref(), Some("b& c"));
         assert_eq!(query_value(&link, "e"), None);
         assert_eq!(query_value(&link, "f"), None);
+    }
+
+    #[test]
+    fn words_in_a_note() {
+        let noted = |note: Option<&str>, word| {
+            let format = Format {
+                note: note.map(str::to_owned),
+                ..new_format("1", url("https://x/a.m4a"), "m4a")
+            };
+            is_noted(&format, word)
+        };
+        assert!(noted(Some("dubbed"), DUBBED));
+        assert!(noted(Some("Arabic, dubbed, DRC"), DUBBED));
+        assert!(noted(Some("Arabic, dubbed,DRC"), LEVELLED));
+        // Only a whole part counts: a note may hold a title.
+        for note in [
+            None,
+            Some(""),
+            Some("The dubbed one"),
+            Some("DRCs, un-dubbed"),
+        ] {
+            assert!(!noted(note, DUBBED), "{note:?}");
+            assert!(!noted(note, LEVELLED), "{note:?}");
+        }
     }
 
     #[test]
