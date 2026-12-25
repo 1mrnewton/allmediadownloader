@@ -7,13 +7,14 @@ use std::{
     time::Duration,
 };
 
-use allmedia_net::{Net, NetResponse, StatusCode, Url, header};
+use allmedia_net::{HostLimiter, HostPermit, Net, NetResponse, StatusCode, Url, header};
 use serde::{Deserialize, Serialize};
 use tokio::{sync::watch, task::JoinHandle};
 use tracing::{debug, info, warn};
 
 use crate::{
-    EngineError, ProbeInfo, Progress, RateLimiter, Segment, SegmentTable, Source, SourceRequest,
+    EngineError, ProbeInfo, Progress, RateLimiter, RateShare, Segment, SegmentTable, Source,
+    SourceRequest,
     file::PartFile,
     probe::{self, content_range_start, content_range_total},
     segments::SegmentIdx,
@@ -29,7 +30,8 @@ pub struct DownloadOptions {
     pub min_split: u64,
     /// Bytes buffered per connection before each disk write.
     pub write_buffer: usize,
-    /// Speed limit for this download alone (on top of the engine-wide one).
+    /// Speed limit for this download alone (on top of the engine-wide one,
+    /// of which every download gets an even part).
     pub limit: RateLimiter,
     /// Failures in a row a connection tolerates before the download fails.
     /// A failure after new bytes arrived starts the count again, so a link
@@ -154,6 +156,11 @@ impl Engine {
 
     /// Speed limit shared by every download of this engine. Change it live
     /// with [`RateLimiter::set_rate`].
+    ///
+    /// It is divided evenly between the downloads that are running: one on
+    /// a single connection gets as much as one on eight, and what a
+    /// download doesn't use goes to the others. Together they stay on the
+    /// limit.
     pub fn global_limit(&self) -> &RateLimiter {
         &self.global_limit
     }
@@ -174,6 +181,7 @@ impl Engine {
             total: AtomicU64::new(UNKNOWN),
             active: AtomicU16::new(0),
             signal: stop_tx,
+            claimable: watch::Sender::new(true),
         });
         let task = tokio::spawn(run(self.clone(), request, shared.clone()));
         DownloadHandle { shared, task }
@@ -253,6 +261,12 @@ impl DownloadControl {
 }
 
 const UNKNOWN: u64 = u64::MAX;
+
+/// A connection writes what it has received at least this often, however
+/// little it is. Progress counts written bytes: under a speed limit a
+/// connection can take seconds to fill its write buffer, and a download
+/// would look stalled and then jump.
+const FLUSH_EVERY: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Signal {
@@ -344,6 +358,11 @@ struct Shared {
     total: AtomicU64,
     active: AtomicU16,
     signal: watch::Sender<Signal>,
+    /// Whether the table has a range another connection could take
+    /// ([`SegmentTable::claimable`]), kept current by [`Shared::with_table`].
+    /// A connection that waits for a host slot watches it: when the last
+    /// such range is gone there is nothing left to wait for.
+    claimable: watch::Sender<bool>,
 }
 
 impl Shared {
@@ -353,9 +372,15 @@ impl Shared {
 
     fn with_table<R>(&self, f: impl FnOnce(&mut SegmentTable) -> R) -> R {
         let mut guard = self.table();
-        f(guard
+        let table = guard
             .as_mut()
-            .expect("segment table is set before workers start"))
+            .expect("segment table is set before workers start");
+        let result = f(table);
+        // Still under the table's lock, so the two never disagree.
+        let claimable = table.claimable();
+        self.claimable
+            .send_if_modified(|was| std::mem::replace(was, claimable) != claimable);
+        result
     }
 
     fn resume_state(&self) -> Option<ResumeState> {
@@ -395,6 +420,63 @@ impl Drop for ActiveGuard<'_> {
     }
 }
 
+/// One download's place on the host it fetches from. A host's connection
+/// slots are shared evenly between the downloads that have a seat there
+/// (see [`HostLimiter`]): each gets a connection at once, and gives up what
+/// it holds beyond its share when another one waits. Dropping the seat
+/// leaves the host.
+#[derive(Debug)]
+struct Seat {
+    limiter: HostLimiter,
+    url: Url,
+    party: u64,
+}
+
+impl Seat {
+    fn take(net: &Net, url: &Url) -> Result<Self, EngineError> {
+        let limiter = net.limiter().clone();
+        let party = limiter.join(url)?;
+        Ok(Self {
+            limiter,
+            url: url.clone(),
+            party,
+        })
+    }
+
+    /// Waits for a connection slot. The permit goes to the request with
+    /// [`HostPermit::offer`].
+    async fn connection(&self) -> Result<HostPermit, EngineError> {
+        Ok(self.limiter.acquire_for(&self.url, self.party).await?)
+    }
+
+    /// Whether to give one connection up now, for another download on this
+    /// host. `true` stands for exactly one connection, which the caller
+    /// must then close.
+    fn should_yield(&self) -> bool {
+        self.limiter.should_yield(&self.url, self.party)
+    }
+
+    /// Whether `url` is on the host this seat is for.
+    fn is_at(&self, url: &Url) -> bool {
+        self.url.host_str() == url.host_str()
+            && self.url.port_or_known_default() == url.port_or_known_default()
+    }
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        self.limiter.leave(&self.url, self.party);
+    }
+}
+
+/// A connection slot, with the seat it was given to. A slot is for one
+/// host: after a fresh link moved the download elsewhere, one from the old
+/// host is of no use for a request to the new one.
+struct Slot {
+    seat: Arc<Seat>,
+    permit: HostPermit,
+}
+
 async fn run(
     engine: Engine,
     request: DownloadRequest,
@@ -408,7 +490,12 @@ async fn run(
     if let Some(total) = info.total {
         shared.total.store(total, Ordering::Relaxed);
     }
-    info!(url = %info.url, total = ?info.total, ranges = info.ranges, "download starting");
+    info!(
+        url = %probe::without_login(&info.url),
+        total = ?info.total,
+        ranges = info.ranges,
+        "download starting"
+    );
 
     if info.segmentable() {
         run_segmented(&engine, &request, req, &info, &shared).await
@@ -426,9 +513,15 @@ struct Ctx {
     engine: Engine,
     source: Arc<dyn Source>,
     current: tokio::sync::Mutex<Current>,
+    /// Counts the times a fresh link moved the download to another host
+    /// ([`Current::seat`] changed). A connection that waits for a slot on
+    /// the old host watches it, and goes on waiting on the new one.
+    moved: watch::Sender<u64>,
     file: PartFile,
     shared: Arc<Shared>,
     options: DownloadOptions,
+    /// This download's part of the engine-wide speed limit.
+    global: RateShare,
     /// The file as the probe saw it (on a resume, with the validators saved
     /// at the pause where the probe had none). Every range response is
     /// checked against it.
@@ -449,6 +542,8 @@ struct Current {
     /// confirm with the whole file. For the same reason it is dropped when
     /// a server answers it that way in mid-download ([`FetchError::Unconfirmed`]).
     if_range: Option<String>,
+    /// The download's place on the host of `url`.
+    seat: Arc<Seat>,
 }
 
 const MAX_REFRESHES: u32 = 3;
@@ -462,6 +557,10 @@ enum SegmentEnd {
     /// still downloading. This connection steps aside; the rest carry on and
     /// take over its range.
     Yield,
+    /// The connection was given to another download on the same host, which
+    /// was waiting for its share. The range stays claimable; this
+    /// connection comes back when the host has a slot for it again.
+    Shared,
 }
 
 #[derive(Debug)]
@@ -555,10 +654,13 @@ async fn run_segmented(
                 .as_deref()
                 .and_then(strong_etag)
                 .map(str::to_owned),
+            seat: Arc::new(Seat::take(&engine.net, &info.url)?),
         }),
+        moved: watch::Sender::new(0),
         file: file.clone(),
         shared: shared.clone(),
         options: opts.clone(),
+        global: engine.global_limit.share(),
         meta,
     });
 
@@ -600,18 +702,51 @@ fn part_file_is_intact(path: &std::path::Path, total: u64) -> bool {
 }
 
 async fn worker(ctx: Arc<Ctx>, id: usize) -> Result<(), EngineError> {
+    let mut signal = ctx.shared.signal.subscribe();
+    let mut claimable = ctx.shared.claimable.subscribe();
     loop {
         if ctx.shared.signal() != Signal::Run {
             return Ok(());
         }
-        let Some(idx) = ctx.shared.with_table(|t| t.claim(id)) else {
+        // A connection is asked for only when there is a range to use it
+        // on: a download that waits for a slot makes the others on its host
+        // give one up.
+        if !ctx.shared.with_table(|t| t.claimable()) {
             return Ok(()); // nothing left worth taking
+        }
+        // The slot comes before the range: while this connection waits for
+        // its turn on the host, the others can still take every range.
+        let slot = tokio::select! {
+            biased;
+            // The others took the last range while this one waited (or
+            // finished the file). It leaves the queue now: the download
+            // must not wait for a slot it has no use for, and nobody
+            // should give a connection up for it.
+            _ = nothing_to_claim(&mut claimable) => continue,
+            slot = connection(&ctx, &mut signal) => slot,
         };
-        let result = drive_segment(&ctx, idx).await;
+        let slot = match slot {
+            Ok(Some(slot)) => slot,
+            Ok(None) => return Ok(()), // paused or aborted
+            Err(e) => {
+                ctx.shared.signal.send_replace(Signal::Abort);
+                return Err(e);
+            }
+        };
+        let Some(idx) = ctx.shared.with_table(|t| t.claim(id)) else {
+            return Ok(()); // the others took it meanwhile
+        };
+        let result = drive_segment(&ctx, idx, slot).await;
         ctx.shared.with_table(|t| t.release(idx));
         match result {
             Ok(SegmentEnd::Done) => {}
             Ok(SegmentEnd::Stopped) => return Ok(()),
+            Ok(SegmentEnd::Shared) => {
+                debug!(
+                    worker = id,
+                    "gave a connection to another download on this host"
+                );
+            }
             Ok(SegmentEnd::Yield) => {
                 info!(
                     worker = id,
@@ -627,9 +762,42 @@ async fn worker(ctx: Arc<Ctx>, id: usize) -> Result<(), EngineError> {
     }
 }
 
+/// Waits for a connection slot on the host the download fetches from. If a
+/// fresh link moves the download to another host meanwhile, it leaves the
+/// old host's queue and waits on the new one. `None`: paused or aborted.
+async fn connection(
+    ctx: &Ctx,
+    signal: &mut watch::Receiver<Signal>,
+) -> Result<Option<Slot>, EngineError> {
+    let mut moved = ctx.moved.subscribe();
+    loop {
+        // Marked as seen before the seat is read: a move after this point
+        // ends the wait below, and one before it is already in the seat.
+        moved.borrow_and_update();
+        // A refresh holds the lock while it asks the source for a link,
+        // which can take a while. A pause doesn't sit that out.
+        let seat = tokio::select! {
+            biased;
+            _ = stopped(signal) => return Ok(None),
+            current = ctx.current.lock() => current.seat.clone(),
+        };
+        tokio::select! {
+            biased;
+            _ = stopped(signal) => return Ok(None),
+            _ = changed(&mut moved) => {}
+            permit = seat.connection() => {
+                let permit = permit?;
+                return Ok(Some(Slot { seat, permit }));
+            }
+        }
+    }
+}
+
 /// Downloads one segment to the end, retrying transient failures and
-/// refreshing an expired link.
-async fn drive_segment(ctx: &Ctx, idx: SegmentIdx) -> Result<SegmentEnd, EngineError> {
+/// refreshing an expired link. `slot` is the host slot for the first
+/// request; a retry waits for one of its own.
+async fn drive_segment(ctx: &Ctx, idx: SegmentIdx, slot: Slot) -> Result<SegmentEnd, EngineError> {
+    let mut slot = Some(slot);
     let cursor = || ctx.shared.with_table(|t| t.segment(idx).cursor());
     // Failures in a row. A failure after the segment moved forward is a
     // first failure again: a link that breaks every few hundred kilobytes
@@ -637,7 +805,7 @@ async fn drive_segment(ctx: &Ctx, idx: SegmentIdx) -> Result<SegmentEnd, EngineE
     let mut failures = 0;
     let mut cursor_at_failure = cursor();
     loop {
-        match fetch_segment(ctx, idx).await {
+        match fetch_segment(ctx, idx, slot.take()).await {
             Ok(end) => return Ok(end),
             Err(FetchError::Expired { generation }) => refresh(ctx, generation).await?,
             // Can't loop: the next request goes out without `If-Range`, and
@@ -687,6 +855,23 @@ async fn stopped(rx: &mut watch::Receiver<Signal>) {
     let _ = rx.wait_for(|s| *s != Signal::Run).await.map(|_| ());
 }
 
+/// Resolves once the table has no range left that another connection could
+/// take.
+async fn nothing_to_claim(rx: &mut watch::Receiver<bool>) {
+    if rx.wait_for(|claimable| !*claimable).await.is_err() {
+        // The download is gone, and so is whoever would have waited.
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Resolves when the watched value changes.
+async fn changed<T>(rx: &mut watch::Receiver<T>) {
+    if rx.changed().await.is_err() {
+        // The download is gone, and so is whoever would have waited.
+        std::future::pending::<()>().await;
+    }
+}
+
 /// Sleeps, but wakes early on pause/abort. Returns `true` if stopped.
 async fn wait_or_stop(ctx: &Ctx, wait: Duration) -> bool {
     let mut rx = ctx.shared.signal.subscribe();
@@ -706,6 +891,12 @@ async fn refresh(ctx: &Ctx, seen: u64) -> Result<(), EngineError> {
     }
     info!("download link expired; asking the source for a fresh one");
     let fresh = ctx.source.refresh().await?;
+    if !cur.seat.is_at(&fresh.url) {
+        // The fresh link is on another host: the download moves there, and
+        // so do its connections that wait for a slot on the old one.
+        cur.seat = Arc::new(Seat::take(&ctx.engine.net, &fresh.url)?);
+        ctx.moved.send_modify(|moves| *moves += 1);
+    }
     cur.url = fresh.url.clone();
     cur.req = fresh;
     cur.generation += 1;
@@ -713,20 +904,51 @@ async fn refresh(ctx: &Ctx, seen: u64) -> Result<(), EngineError> {
     Ok(())
 }
 
-async fn fetch_segment(ctx: &Ctx, idx: SegmentIdx) -> Result<SegmentEnd, FetchError> {
+async fn fetch_segment(
+    ctx: &Ctx,
+    idx: SegmentIdx,
+    mut slot: Option<Slot>,
+) -> Result<SegmentEnd, FetchError> {
+    if ctx.shared.with_table(|t| t.segment(idx).is_done()) {
+        return Ok(SegmentEnd::Done);
+    }
+    let mut signal = ctx.shared.signal.subscribe();
+    // The link and a slot on its host, as one: the slot has to be from the
+    // seat that belongs to the link the request goes to. A slot that was
+    // waited for on a host the download has left since (a refresh can come
+    // between the grant and here) is given back, and the wait starts again
+    // where the download is now. Otherwise the request would take a slot
+    // of the new host that isn't counted as this download's.
+    let (req, url, generation, if_range, Slot { seat, permit }) = loop {
+        let (req, url, generation, if_range, seat) = {
+            let cur = ctx.current.lock().await;
+            (
+                cur.req.clone(),
+                cur.url.clone(),
+                cur.generation,
+                cur.if_range.clone(),
+                cur.seat.clone(),
+            )
+        };
+        if let Some(held) = slot.take() {
+            if Arc::ptr_eq(&held.seat, &seat) {
+                break (req, url, generation, if_range, held);
+            }
+            // From a host the download has left: given back before the
+            // wait for the next one starts.
+            drop(held);
+        }
+        slot = match connection(ctx, &mut signal).await? {
+            Some(slot) => Some(slot),
+            None => return Ok(SegmentEnd::Stopped),
+        };
+    };
+    // Read after the wait: another connection may have taken the end of
+    // this range meanwhile.
     let seg = ctx.shared.with_table(|t| t.segment(idx));
     if seg.is_done() {
         return Ok(SegmentEnd::Done);
     }
-    let (req, url, generation, if_range) = {
-        let cur = ctx.current.lock().await;
-        (
-            cur.req.clone(),
-            cur.url.clone(),
-            cur.generation,
-            cur.if_range.clone(),
-        )
-    };
 
     let net = &ctx.engine.net;
     let range = seg.range_header();
@@ -739,24 +961,24 @@ async fn fetch_segment(ctx: &Ctx, idx: SegmentIdx) -> Result<SegmentEnd, FetchEr
     }
     // Connecting, TLS and the HTTP layer's own retries can take a while, so
     // pause must be able to interrupt them, not only the body transfer.
-    let mut signal = ctx.shared.signal.subscribe();
     let sent = tokio::select! {
         biased;
         _ = stopped(&mut signal) => return Ok(SegmentEnd::Stopped),
-        sent = net.send_builder(builder) => sent,
+        sent = permit.offer(net.send_builder(builder)) => sent,
     };
     let mut res = match sent {
         Ok(res) => res,
         Err(e) if e.is_link_expired() => return Err(FetchError::Expired { generation }),
-        Err(e) => return Err(EngineError::Net(e).into()),
+        Err(e) => return Err(EngineError::from(e).into()),
     };
     // Before a single byte of the body is read: is this still our file?
     let answer = Answer::of(&res);
     check_partial(&answer, seg.cursor(), &ctx.meta, if_range.is_some())?;
     debug!(segment = idx, %range, "connection open");
 
-    let _active = ActiveGuard::new(&ctx.shared.active);
+    let active = ActiveGuard::new(&ctx.shared.active);
     let mut buf = Vec::with_capacity(ctx.options.write_buffer);
+    let mut flushed = std::time::Instant::now();
     loop {
         let chunk = tokio::select! {
             biased;
@@ -775,7 +997,7 @@ async fn fetch_segment(ctx: &Ctx, idx: SegmentIdx) -> Result<SegmentEnd, FetchEr
                 if flush(ctx, idx, &mut buf).await? {
                     return Ok(SegmentEnd::Done);
                 }
-                return Err(EngineError::Net(e).into());
+                return Err(EngineError::from(e).into());
             }
         };
         let Some(chunk) = chunk else {
@@ -788,12 +1010,41 @@ async fn fetch_segment(ctx: &Ctx, idx: SegmentIdx) -> Result<SegmentEnd, FetchEr
             );
         };
 
+        // The bytes are here. What is left is to wait until the speed
+        // limits allow them, and a pause doesn't have to sit that out.
         let n = chunk.len() as u64;
-        ctx.engine.global_limit.consume(n).await;
-        ctx.options.limit.consume(n).await;
         buf.extend_from_slice(&chunk);
-        if buf.len() >= ctx.options.write_buffer && flush(ctx, idx, &mut buf).await? {
-            return Ok(SegmentEnd::Done);
+        let limits = async {
+            ctx.global.consume(n).await;
+            ctx.options.limit.consume(n).await;
+        };
+        tokio::select! {
+            biased;
+            _ = stopped(&mut signal) => {
+                flush(ctx, idx, &mut buf).await?;
+                return Ok(SegmentEnd::Stopped);
+            }
+            _ = limits => {}
+        }
+        if buf.len() >= ctx.options.write_buffer || flushed.elapsed() >= FLUSH_EVERY {
+            if flush(ctx, idx, &mut buf).await? {
+                return Ok(SegmentEnd::Done);
+            }
+            flushed = std::time::Instant::now();
+        }
+        if seat.should_yield() {
+            // Another download on this host waits for its share. Closing
+            // the connection first frees the slot without delay; what
+            // arrived is written, and the rest of the range stays
+            // claimable. The connection is no longer counted from the
+            // moment it is closed: by the time its last bytes are written
+            // another download may be using the slot.
+            drop(res);
+            drop(active);
+            if flush(ctx, idx, &mut buf).await? {
+                return Ok(SegmentEnd::Done);
+            }
+            return Ok(SegmentEnd::Shared);
         }
     }
 }
@@ -914,11 +1165,25 @@ async fn run_single(
 ) -> Result<Outcome, EngineError> {
     let opts = &request.options;
     let part_path = request.part_path();
+    // One connection, and it is never given up for another download: with
+    // no ranges that would throw away everything received so far.
+    let seat = Seat::take(&engine.net, &info.url)?;
+    let global = engine.global_limit.share();
     // Every failure here counts, also one after many bytes: without ranges
     // a retry starts from zero, so no attempt builds on the one before.
     let mut failures = 0;
     loop {
-        match single_attempt(engine, request, &req, info, shared, &part_path).await {
+        let attempt = Attempt {
+            engine,
+            request,
+            req: &req,
+            info,
+            shared,
+            part_path: &part_path,
+            seat: &seat,
+            global: &global,
+        };
+        match single_attempt(attempt).await {
             Ok(outcome) => return Ok(outcome),
             Err(e) if e.is_transient() && failures < opts.max_retries => {
                 // No ranges: the only way to retry is from the start.
@@ -932,20 +1197,42 @@ async fn run_single(
     }
 }
 
-async fn single_attempt(
-    engine: &Engine,
-    request: &DownloadRequest,
-    req: &SourceRequest,
-    info: &ProbeInfo,
-    shared: &Arc<Shared>,
-    part_path: &std::path::Path,
-) -> Result<Outcome, EngineError> {
+/// What one try of a single-connection download works with.
+struct Attempt<'a> {
+    engine: &'a Engine,
+    request: &'a DownloadRequest,
+    req: &'a SourceRequest,
+    info: &'a ProbeInfo,
+    shared: &'a Arc<Shared>,
+    part_path: &'a std::path::Path,
+    seat: &'a Seat,
+    /// This download's part of the engine-wide speed limit.
+    global: &'a RateShare,
+}
+
+async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
+    let Attempt {
+        engine,
+        request,
+        req,
+        info,
+        shared,
+        part_path,
+        seat,
+        global,
+    } = attempt;
     let net = &engine.net;
     let mut signal = shared.signal.subscribe();
+    let permit = tokio::select! {
+        biased;
+        _ = stopped(&mut signal) => return Ok(Outcome::Paused(None)),
+        permit = seat.connection() => permit?,
+    };
+    let builder = probe::build(net, req, &info.url, None);
     let sent = tokio::select! {
         biased;
         _ = stopped(&mut signal) => return Ok(Outcome::Paused(None)),
-        sent = net.send_builder(probe::build(net, req, &info.url, None)) => sent,
+        sent = permit.offer(net.send_builder(builder)) => sent,
     };
     let mut res = sent.map_err(|e| {
         // No `Source::refresh` here: without ranges there's nothing to
@@ -953,7 +1240,7 @@ async fn single_attempt(
         if e.is_link_expired() {
             EngineError::LinkExpired
         } else {
-            EngineError::Net(e)
+            EngineError::from(e)
         }
     })?;
     if let Some(total) = res.content_length() {
@@ -964,6 +1251,7 @@ async fn single_attempt(
     let _active = ActiveGuard::new(&shared.active);
     let mut offset = 0u64;
     let mut buf = Vec::with_capacity(request.options.write_buffer);
+    let mut flushed = std::time::Instant::now();
     loop {
         let chunk = tokio::select! {
             biased;
@@ -972,19 +1260,31 @@ async fn single_attempt(
                 let _ = std::fs::remove_file(part_path);
                 return Ok(Outcome::Paused(None));
             }
-            chunk = res.chunk() => chunk.map_err(EngineError::Net)?,
+            chunk = res.chunk() => chunk.map_err(EngineError::from)?,
         };
         match chunk {
             Some(chunk) => {
                 let n = chunk.len() as u64;
-                engine.global_limit.consume(n).await;
-                request.options.limit.consume(n).await;
                 buf.extend_from_slice(&chunk);
-                if buf.len() >= request.options.write_buffer {
+                let limits = async {
+                    global.consume(n).await;
+                    request.options.limit.consume(n).await;
+                };
+                tokio::select! {
+                    biased;
+                    _ = stopped(&mut signal) => {
+                        drop(file);
+                        let _ = std::fs::remove_file(part_path);
+                        return Ok(Outcome::Paused(None));
+                    }
+                    _ = limits => {}
+                }
+                if buf.len() >= request.options.write_buffer || flushed.elapsed() >= FLUSH_EVERY {
                     let len = buf.len() as u64;
                     file.write_at(offset, std::mem::take(&mut buf)).await?;
                     offset += len;
                     shared.downloaded.store(offset, Ordering::Relaxed);
+                    flushed = std::time::Instant::now();
                 }
             }
             None => {
