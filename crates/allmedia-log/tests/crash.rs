@@ -1,0 +1,537 @@
+//! Crashes of a real process: this program starts itself again in one of its
+//! [`role`]s, looks at how that ended, and at what it left behind.
+//!
+//! There is no test harness, because it runs tests on threads of its own and
+//! catches their panics. Here `main` is the main thread, and a panic on it is
+//! the end.
+//!
+//! Two of the roles end with an abort. On macOS the system keeps a log of its
+//! own of each, in `~/Library/Logs/DiagnosticReports`.
+
+#![allow(clippy::unwrap_used)]
+
+use std::{
+    env,
+    fmt::{self, Display},
+    fs,
+    io::{self, BufRead, BufReader, Read, Write},
+    panic::{self, catch_unwind},
+    path::{Path, PathBuf},
+    process::{self, Command, Output, Stdio},
+    thread,
+};
+
+use allmedia_log::{
+    Config,
+    crash::{self, About, Report, unseen},
+    init,
+};
+use tracing::info;
+use url::Url;
+
+const ROLE: &str = "ALLMEDIA_CRASH_TEST_ROLE";
+const FOLDER: &str = "ALLMEDIA_CRASH_TEST_FOLDER";
+/// The name of the user, whose home folder has a space in it.
+const USER: &str = "ama owusu";
+
+const CHECKS: [(&str, fn()); 12] = [
+    ("a_panic_on_the_main_thread", a_panic_on_the_main_thread),
+    ("a_panic_on_another_thread", a_panic_on_another_thread),
+    ("a_panic_inside_the_hook", a_panic_inside_the_hook),
+    ("a_panic_that_cannot_unwind", a_panic_that_cannot_unwind),
+    ("a_panic_that_is_caught", a_panic_that_is_caught),
+    ("a_panic_inside_the_log", a_panic_inside_the_log),
+    ("ways_to_end_are_told_apart", ways_to_end_are_told_apart),
+    ("two_processes_at_once", two_processes_at_once),
+    ("nothing_private_is_left", nothing_private_is_left),
+    ("many_panics_make_few_files", many_panics_make_few_files),
+    ("a_folder_that_was_deleted", a_folder_that_was_deleted),
+    ("a_folder_that_cannot_be_made", a_folder_that_cannot_be_made),
+];
+
+fn main() {
+    if let Ok(name) = env::var(ROLE) {
+        role(&name, &PathBuf::from(env::var_os(FOLDER).unwrap()));
+        return;
+    }
+    // As the harness has it: `cargo test <part of a name>`.
+    let wanted = env::args().skip(1).find(|arg| !arg.starts_with('-'));
+    for (name, check) in CHECKS {
+        if wanted.as_ref().is_none_or(|wanted| name.contains(wanted)) {
+            check();
+            println!("test {name} ... ok");
+        }
+    }
+}
+
+// ---- the program that crashes ------------------------------------------------
+
+/// What was typed, sent and opened by the user, and the words of it that must
+/// not be in a report.
+const PRIVATE: &str = "GET https://LOGIN:PASSWORD@media.test/PATH/v.mp4?token=TOKEN#FRAGMENT\n\
+    Cookie: sid=COOKIE; other=COOKIE\n\
+    authorization: Bearer AUTHORIZATION\n\
+    headers [(\"Set-Cookie\", \"sid=COOKIE\")]";
+const SECRETS: [&str; 8] = [
+    "PASSWORD",
+    "PATH",
+    "TOKEN",
+    "FRAGMENT",
+    "COOKIE",
+    "AUTHORIZATION",
+    "LOGIN",
+    USER,
+];
+
+fn role(name: &str, folder: &Path) {
+    let start = || {
+        let about = About {
+            name: "Test App",
+            version: "1.2.3",
+        };
+        let installed = crash::install(crashes(folder), about);
+        println!("last run: {:?}", installed.last_run());
+        installed
+    };
+    match name {
+        "ends" => start().ended(),
+        "main" => {
+            init(Config::new(folder.join("logs").join("app.log"))).unwrap();
+            info!(target: "allmedia_test", "the app has started");
+            // Set before ours, so it is called after it.
+            panic::set_hook(Box::new(|info| {
+                let at = info.location().unwrap().line();
+                println!("the hook before: line {at}");
+            }));
+            let _installed = start();
+            println!("panics on line {}", line!() + 1);
+            panic!("the answer is {}\nnot 42", 41);
+        }
+        "thread" => {
+            let installed = start();
+            let run = || panic!("one download failed");
+            let worker = thread::Builder::new().name("worker 1".to_owned());
+            assert!(worker.spawn(run).unwrap().join().is_err());
+            println!("goes on");
+            installed.ended();
+        }
+        "in hook" => {
+            panic::set_hook(Box::new(|_| panic!("the hook before panics, too")));
+            let installed = start();
+            let _ = thread::spawn(|| panic!("the first one")).join();
+            println!("goes on");
+            installed.ended();
+        }
+        "no unwind" => {
+            extern "C" fn callback() {
+                panic!("inside a callback of the system");
+            }
+            let installed = start();
+            let _ = thread::spawn(|| callback()).join();
+            println!("goes on");
+            installed.ended();
+        }
+        "caught" => {
+            let installed = start();
+            assert!(catch_unwind(|| panic!("caught on the main thread")).is_err());
+            println!("goes on");
+            installed.ended();
+        }
+        "in log" => {
+            struct Broken;
+            impl Display for Broken {
+                fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    panic!("a value that cannot be written")
+                }
+            }
+            init(Config::new(folder.join("logs").join("app.log"))).unwrap();
+            let installed = start();
+            info!(target: "allmedia_test", "before");
+            let log = || info!(target: "allmedia_test", broken = %Broken, "never written");
+            assert!(thread::spawn(log).join().is_err());
+            info!(target: "allmedia_test", "after");
+            installed.ended();
+        }
+        "exits" => {
+            let _installed = start();
+            process::exit(0);
+        }
+        "waits" => {
+            let installed = start();
+            println!("ready");
+            io::stdout().flush().unwrap();
+            // Until the other side is gone: nothing stays behind if a check
+            // fails.
+            let _ = io::stdin().read(&mut [0]);
+            installed.ended();
+        }
+        "private" => {
+            init(Config::new(folder.join("logs").join("app.log"))).unwrap();
+            let file = env::home_dir().unwrap().join("Downloads").join("a.mp4");
+            info!(target: "allmedia_test", ?file, "{PRIVATE}");
+            for line in PRIVATE.lines() {
+                info!(target: "allmedia_test", line, "sent");
+            }
+            let _installed = start();
+            let thread = thread::Builder::new().name(PRIVATE.to_owned());
+            let text = format!("{PRIVATE}\ncan't open {}\n{file:?}", file.display());
+            let same = text.clone();
+            let _ = thread.spawn(move || panic!("{same}")).unwrap().join();
+            panic!("{text}");
+        }
+        "many" => {
+            let _installed = start();
+            for n in 0..20 {
+                let _ = thread::spawn(move || panic!("download {n} failed")).join();
+            }
+            panic!("and then the app");
+        }
+        "deleted" => {
+            let installed = start();
+            fs::remove_dir_all(crashes(folder)).unwrap();
+            let _ = thread::spawn(|| panic!("without a folder")).join();
+            // The folder above is not ours to make.
+            fs::remove_dir_all(folder).unwrap();
+            let _ = thread::spawn(|| panic!("without the one above")).join();
+            assert!(!folder.exists());
+            fs::create_dir_all(crashes(folder)).unwrap();
+            let _ = thread::spawn(|| panic!("with a folder again")).join();
+            installed.ended();
+        }
+        other => unreachable!("{other}"),
+    }
+}
+
+fn crashes(folder: &Path) -> PathBuf {
+    folder.join("crashes")
+}
+
+// ---- what is looked at from outside ------------------------------------------
+
+/// The folder of one check, below `target/`. Deleted at the end.
+struct App(PathBuf);
+
+impl App {
+    fn new(name: &str) -> Self {
+        let folder = format!("allmedia-log-crash-{}-{name}", process::id());
+        let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(folder);
+        let _ = fs::remove_dir_all(&folder);
+        let app = Self(folder);
+        fs::create_dir_all(app.home()).unwrap();
+        app
+    }
+
+    fn home(&self) -> PathBuf {
+        self.0.join("home").join(USER)
+    }
+
+    fn crashes(&self) -> PathBuf {
+        crashes(&self.0)
+    }
+
+    fn command(&self, role: &str) -> Command {
+        let mut command = Command::new(env::current_exe().unwrap());
+        command
+            .env(ROLE, role)
+            .env(FOLDER, &self.0)
+            .env("HOME", self.home())
+            .env("USERPROFILE", self.home())
+            .env_remove("ALLMEDIA_LOG")
+            .env_remove("RUST_BACKTRACE");
+        command
+    }
+
+    fn run(&self, role: &str) -> Run {
+        Run(self.command(role).output().unwrap())
+    }
+
+    /// The start after a crash: what does it find?
+    fn last_run(&self) -> String {
+        let run = self.run("ends");
+        assert!(run.0.status.success(), "{run}");
+        let said = run.said();
+        said.trim().strip_prefix("last run: ").unwrap().to_owned()
+    }
+
+    fn reports(&self) -> Vec<Report> {
+        unseen(self.crashes())
+    }
+
+    fn only_report(&self) -> Report {
+        let mut reports = self.reports();
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        reports.remove(0)
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Run(Output);
+
+impl Run {
+    fn said(&self) -> String {
+        String::from_utf8(self.0.stdout.clone()).unwrap()
+    }
+
+    fn went_on(&self) -> bool {
+        self.said().contains("goes on") && self.0.status.success()
+    }
+
+    fn aborted(&self) -> bool {
+        #[cfg(unix)]
+        {
+            const SIGABRT: i32 = 6;
+            std::os::unix::process::ExitStatusExt::signal(&self.0.status) == Some(SIGABRT)
+        }
+        #[cfg(not(unix))]
+        !self.0.status.success()
+    }
+}
+
+impl Display for Run {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let errors = String::from_utf8_lossy(&self.0.stderr);
+        write!(f, "{}\n{}\n{errors}", self.0.status, self.said())
+    }
+}
+
+/// The body that GitHub's form gets.
+fn issue(report: &Report) -> String {
+    let link = report.issue_url("ama/app");
+    assert!(link.len() <= 3500, "{}", link.len());
+    let link = Url::parse(&link).unwrap();
+    let body = link.query_pairs().find(|(name, _)| name == "body");
+    body.unwrap().1.into_owned()
+}
+
+fn a_panic_on_the_main_thread() {
+    let app = App::new("main");
+    let run = app.run("main");
+    assert_eq!(run.0.status.code(), Some(101), "{run}");
+    let said = run.said();
+    let line = said.lines().find_map(|l| l.strip_prefix("panics on line "));
+    let line = line.unwrap();
+    assert!(
+        said.contains(&format!("the hook before: line {line}")),
+        "{run}"
+    );
+
+    let mut report = app.only_report();
+    assert!(report.ended_the_app());
+    let text = report.text().to_owned();
+    assert!(
+        text.starts_with("Test App 1.2.3 crash report\n\nTime: 20"),
+        "{text}"
+    );
+    for part in [
+        &format!("\nSystem: {} {}\n", env::consts::OS, env::consts::ARCH),
+        "\nEnded the app: yes\nThread: main\n",
+        &format!("tests/crash.rs:{line}:").replace('/', std::path::MAIN_SEPARATOR_STR),
+        "\nMessage: the answer is 41\nnot 42\n",
+        "\nBacktrace, counted from allmedia_log::crash::on_panic:\n",
+        "\nThe last lines of the log:\n",
+        "Z INFO  allmedia_test the app has started\n",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    let trace = text.split_once("on_panic:\n").unwrap().1;
+    assert!(trace.lines().next().unwrap().contains("0x"), "{text}");
+    if cfg!(debug_assertions) {
+        assert!(trace.contains(" role"), "{text}");
+        // The frames of the panic itself are left out.
+        assert!(!trace.contains("rust_begin_unwind"), "{text}");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let rights = fs::metadata(report.path()).unwrap().permissions().mode();
+        assert_eq!(rights & 0o777, 0o600);
+    }
+    // The link has the report from its start.
+    let body = issue(&report);
+    let shown = body.strip_prefix("```text\n").unwrap();
+    let shown = shown.split_once("\n```\n").unwrap().0;
+    assert!(text.starts_with(shown), "{shown}\n---\n{text}");
+    assert!(shown.contains("not 42"), "{shown}");
+
+    // It is told once and offered once.
+    assert_eq!(app.last_run(), "Panicked");
+    assert_eq!(app.last_run(), "Clean");
+    report.mark_seen().unwrap();
+    assert!(app.reports().is_empty());
+    assert!(report.path().exists());
+}
+
+fn a_panic_on_another_thread() {
+    let app = App::new("thread");
+    let run = app.run("thread");
+    assert!(run.went_on(), "{run}");
+    let report = app.only_report();
+    assert!(!report.ended_the_app());
+    let text = report.text();
+    assert!(text.contains("\nThread: worker 1\n"), "{text}");
+    assert!(text.contains("\nMessage: one download failed\n"), "{text}");
+    // There was no log.
+    assert!(!text.contains("of the log"), "{text}");
+    assert_eq!(app.last_run(), "Clean");
+}
+
+fn a_panic_inside_the_hook() {
+    let app = App::new("in-hook");
+    let run = app.run("in hook");
+    // Not caught this time: the standard library ends the process.
+    assert!(run.aborted() && !run.went_on(), "{run}");
+    let report = app.only_report();
+    assert!(report.ended_the_app());
+    let text = report.text();
+    assert!(text.contains("\nMessage: the first one\n"), "{text}");
+    assert!(text.contains("\nBacktrace"), "{text}");
+    assert_eq!(app.last_run(), "Panicked");
+}
+
+fn a_panic_that_cannot_unwind() {
+    let app = App::new("no-unwind");
+    let run = app.run("no unwind");
+    assert!(run.aborted() && !run.went_on(), "{run}");
+    // One report, with the reason, not with what came of it.
+    let report = app.only_report();
+    assert!(report.ended_the_app());
+    let text = report.text();
+    assert!(text.contains("inside a callback"), "{text}");
+    assert_eq!(app.last_run(), "Panicked");
+}
+
+fn a_panic_that_is_caught() {
+    let app = App::new("caught");
+    let run = app.run("caught");
+    assert!(run.went_on(), "{run}");
+    let report = app.only_report();
+    assert!(!report.ended_the_app(), "{}", report.text());
+    assert_eq!(app.last_run(), "Clean");
+}
+
+fn a_panic_inside_the_log() {
+    let app = App::new("in-log");
+    let run = app.run("in log");
+    assert!(run.0.status.success(), "{run}");
+    let report = app.only_report();
+    let text = report.text();
+    assert!(text.contains("a value that cannot be written"), "{text}");
+    assert!(text.ends_with(" INFO  allmedia_test before\n"), "{text}");
+    let log = fs::read_to_string(app.0.join("logs").join("app.log")).unwrap();
+    assert!(log.ends_with(" INFO  allmedia_test after\n"), "{log}");
+}
+
+fn ways_to_end_are_told_apart() {
+    let app = App::new("ways");
+    assert_eq!(app.last_run(), "Clean");
+    assert_eq!(app.last_run(), "Clean");
+
+    assert_eq!(app.run("main").0.status.code(), Some(101));
+    assert_eq!(app.last_run(), "Panicked");
+
+    let mut child = waiting(&app);
+    child.kill().unwrap();
+    assert!(!child.wait().unwrap().success());
+    // The report of the crash before is still there, and is not taken for
+    // this run's.
+    assert_eq!(app.reports().len(), 1);
+    assert_eq!(app.last_run(), "Killed");
+    assert_eq!(app.last_run(), "Clean");
+
+    // Nobody said that it ended.
+    assert!(app.run("exits").0.status.success());
+    assert_eq!(app.last_run(), "Killed");
+    assert_eq!(app.reports().len(), 1);
+}
+
+fn two_processes_at_once() {
+    let app = App::new("two");
+    let mut first = waiting(&app);
+    // One that is still running did not end badly.
+    assert_eq!(app.last_run(), "Clean");
+    let mut second = waiting(&app);
+    second.kill().unwrap();
+    second.wait().unwrap();
+    assert_eq!(app.last_run(), "Killed");
+    // The first one ends as it should.
+    drop(first.stdin.take());
+    assert!(first.wait().unwrap().success());
+    assert_eq!(app.last_run(), "Clean");
+    assert_eq!(fs::read_dir(app.crashes()).unwrap().count(), 0);
+}
+
+/// A process that has started and does not end by itself.
+fn waiting(app: &App) -> process::Child {
+    let mut child = app
+        .command("waits")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let said = BufReader::new(child.stdout.take().unwrap()).lines();
+    assert!(said.map_while(Result::ok).any(|line| line == "ready"));
+    child
+}
+
+fn nothing_private_is_left() {
+    let app = App::new("private");
+    let run = app.run("private");
+    assert_eq!(run.0.status.code(), Some(101), "{run}");
+    let reports = app.reports();
+    assert_eq!(reports.len(), 2);
+    for report in &reports {
+        let body = issue(report);
+        for text in [report.text(), &body] {
+            for secret in SECRETS {
+                assert!(!text.contains(secret), "{secret}: {text}");
+            }
+            // What is left says what happened all the same.
+            assert!(text.contains("https://media.test"), "{text}");
+        }
+        assert!(report.text().contains("can't open ~"), "{}", report.text());
+        assert!(report.text().contains("last lines of the log"));
+    }
+}
+
+fn many_panics_make_few_files() {
+    let app = App::new("many");
+    let run = app.run("many");
+    assert_eq!(run.0.status.code(), Some(101), "{run}");
+    let reports = app.reports();
+    assert_eq!(reports.len(), 4);
+    // The one that matters is not lost for those before it.
+    let last = reports.last().unwrap();
+    assert!(last.ended_the_app() && last.text().contains("and then the app"));
+    assert!(!reports[..3].iter().any(Report::ended_the_app));
+
+    for _ in 0..5 {
+        app.run("many");
+    }
+    assert_eq!(app.last_run(), "Panicked");
+    assert_eq!(app.reports().len(), 10);
+}
+
+fn a_folder_that_was_deleted() {
+    let app = App::new("deleted");
+    let run = app.run("deleted");
+    assert!(run.0.status.success(), "{run}");
+    let report = app.only_report();
+    assert!(report.text().contains("with a folder again"));
+}
+
+fn a_folder_that_cannot_be_made() {
+    let app = App::new("blocked");
+    // A file stands in its place.
+    fs::write(app.crashes(), "").unwrap();
+    assert!(app.run("thread").went_on());
+    let run = app.run("main");
+    assert_eq!(run.0.status.code(), Some(101), "{run}");
+    assert!(run.said().contains("the hook before"), "{run}");
+    assert!(app.reports().is_empty());
+    assert_eq!(app.last_run(), "Clean");
+}

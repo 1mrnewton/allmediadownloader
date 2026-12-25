@@ -10,6 +10,13 @@ repository.workspace = true
 readme = "README.md"
 publish = false
 
+# Panics on its main thread, which a test harness keeps for itself: its `main`
+# is the test.
+[[test]]
+name = "crash"
+path = "tests/crash.rs"
+harness = false
+
 [dependencies]
 # The events come through it. Writing lines to a file is little enough to do
 # here, so there is no subscriber crate behind this.
