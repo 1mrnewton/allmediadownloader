@@ -146,6 +146,7 @@ version = "0.1.0"
 dependencies = [
  "allmedia-net",
  "allmedia-testkit",
+ "percent-encoding",
  "serde",
  "serde_json",
  "tokio",
@@ -250,6 +251,7 @@ name = "allmedia-net"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "encoding_rs",
  "http",
  "hyper",
  "hyper-util",

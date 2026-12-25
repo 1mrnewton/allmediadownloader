@@ -1,7 +1,8 @@
-//! `ExtractCx` requests over real HTTP, against a one-shot local server.
+//! `ExtractCx` requests over real HTTP, against local servers.
 
-use allmedia_extract::{ExtractCx, ExtractError, Url};
+use allmedia_extract::{ExtractCx, ExtractError, Extraction, Extractor, Generic, Url};
 use allmedia_net::{Net, NetConfig, RetryPolicy};
+use allmedia_testkit::{Page, serve_pages};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -154,4 +155,176 @@ async fn read_refusal_takes_a_body_that_breaks_off() {
     let response = cx.get_any(&url, &[]).await.expect("a reply");
     assert_eq!(response.status().as_u16(), 403);
     assert_eq!(cx.read_refusal(response).await, "private, and");
+}
+
+/// A page with a video: `head`, then the title as these bytes.
+fn page(head: &str, title: &[u8]) -> Vec<u8> {
+    [
+        b"<!DOCTYPE html><html><head>",
+        head.as_bytes(),
+        b"<title>",
+        title,
+        b"</title><meta property=\"og:video\" content=\"/clip.mp4\"></head></html>",
+    ]
+    .concat()
+}
+
+/// The title the generic extractor gives a page served like this.
+async fn title(cx: &ExtractCx, content_type: &str, body: Vec<u8>) -> String {
+    let base = serve_pages(vec![Page::new("/watch", content_type, body)]).await;
+    let url = Url::parse(&format!("{base}/watch")).expect("url");
+    let found = Generic.extract(cx, &url).await.expect(content_type);
+    let Extraction::Media(info) = found else {
+        panic!("{content_type}: expected media");
+    };
+    assert_eq!(info.formats[0].url.path(), "/clip.mp4");
+    info.title
+}
+
+#[tokio::test]
+async fn titles_in_the_encodings_of_the_web() {
+    const HTML: &str = "text/html";
+    const RUSSIAN: &[u8] = b"\xcf\xf0\xe8\xe2\xe5\xf2 \xec\xe8\xf0";
+    let utf_16 = |mark: [u8; 2], unit: fn(u16) -> [u8; 2]| {
+        let page = String::from_utf8(page("", "Привет, 世界".as_bytes())).expect("UTF-8");
+        let mut bytes = mark.to_vec();
+        bytes.extend(page.encode_utf16().flat_map(unit));
+        bytes
+    };
+    let marked = [&b"\xef\xbb\xbf"[..], &page("", "Привет, 世界".as_bytes())].concat();
+
+    let cx = cx();
+    for (what, content_type, body, want) in [
+        (
+            "windows-1251 by its header",
+            "text/html; charset=windows-1251",
+            page("", RUSSIAN),
+            "Привет мир",
+        ),
+        (
+            "windows-1251 by its <meta charset>",
+            HTML,
+            page("<meta charset=\"windows-1251\">", RUSSIAN),
+            "Привет мир",
+        ),
+        (
+            "windows-1251 by its <meta http-equiv>",
+            HTML,
+            page(
+                "<meta http-equiv=\"Content-Type\" content=\"text/html; charset=windows-1251\">",
+                RUSSIAN,
+            ),
+            "Привет мир",
+        ),
+        (
+            // Two of these letters end in the byte of a backslash.
+            "Shift_JIS",
+            HTML,
+            page(
+                "<meta charset=\"Shift_JIS\">",
+                b"\x97\\\x8d\x90\x95\xd2 \x95\\\x83\\",
+            ),
+            "予告編 表ソ",
+        ),
+        (
+            "GBK",
+            "text/html; charset=GBK",
+            page("", b"\xca\xd3\xc6\xb5\xb1\xea\xcc\xe2"),
+            "视频标题",
+        ),
+        (
+            "EUC-KR",
+            HTML,
+            page(
+                "<meta charset='euc-kr'>",
+                b"\xbe\xc8\xb3\xe7 \xbc\xbc\xbb\xf3",
+            ),
+            "안녕 세상",
+        ),
+        (
+            "ISO-8859-1 without a word",
+            HTML,
+            page("", b"\xc9t\xe9 \xe0 la plage"),
+            "Été à la plage",
+        ),
+        (
+            "UTF-8 without a word",
+            HTML,
+            page("", "Привет, 世界".as_bytes()),
+            "Привет, 世界",
+        ),
+        (
+            "UTF-8 with a mark, and a header that is wrong",
+            "text/html; charset=iso-8859-1",
+            marked,
+            "Привет, 世界",
+        ),
+        (
+            "UTF-16, little end first",
+            HTML,
+            utf_16([0xff, 0xfe], u16::to_le_bytes),
+            "Привет, 世界",
+        ),
+        (
+            "UTF-16, big end first",
+            HTML,
+            utf_16([0xfe, 0xff], u16::to_be_bytes),
+            "Привет, 世界",
+        ),
+    ] {
+        assert_eq!(title(&cx, content_type, body).await, want, "{what}");
+    }
+}
+
+#[tokio::test]
+async fn json_is_utf_8_whatever_its_header_says() {
+    const REPLY: &str = r#"{"title":"Привет, 世界"}"#;
+    let types = [
+        "application/json; charset=windows-1251",
+        "application/json; charset=utf-16",
+        "text/html; charset=windows-1251",
+        "text/javascript; charset=iso-8859-1",
+    ];
+    let paths = ["/0", "/1", "/2", "/3"];
+    let pages = paths.iter().zip(types);
+    let base = serve_pages(pages.map(|(p, t)| Page::new(p, t, REPLY)).collect()).await;
+    let cx = cx();
+    for (path, content_type) in paths.iter().zip(types) {
+        let url = Url::parse(&format!("{base}{path}")).expect("url");
+        let reply: Value = cx.get_json("test", &url, &[]).await.expect(content_type);
+        assert_eq!(reply["title"], "Привет, 世界", "{content_type}");
+        let reply: Value = cx
+            .post_json("test", &url, &[], &json!({}))
+            .await
+            .expect(content_type);
+        assert_eq!(reply["title"], "Привет, 世界", "{content_type}");
+    }
+}
+
+/// The limit is on the bytes of a page, not on the text they make.
+#[tokio::test]
+async fn a_page_is_cut_at_the_limit_whatever_its_encoding() {
+    const LIMIT: usize = 100;
+    let base = serve_pages(vec![
+        Page::new("/ascii", "text/html", vec![b'a'; 300]),
+        // One byte a letter here, two in the text.
+        Page::new("/1251", "text/html; charset=windows-1251", vec![0xcf; 300]),
+        // The limit falls within a letter: 1 byte, then 2 for each.
+        Page::new("/utf-8", "text/html", format!("-{}", "П".repeat(150))),
+        Page::new(
+            "/gbk",
+            "text/html; charset=gbk",
+            [&b"-"[..], &[0xca; 300]].concat(),
+        ),
+    ])
+    .await;
+    let cx = cx().with_page_limit(LIMIT);
+    let read = async |path: &str| {
+        let url = Url::parse(&format!("{base}{path}")).expect("url");
+        cx.get_text(&url, &[]).await.expect("page").1
+    };
+    assert_eq!(read("/ascii").await, "a".repeat(LIMIT));
+    assert_eq!(read("/1251").await, "П".repeat(LIMIT));
+    assert_eq!(read("/utf-8").await, format!("-{}\u{fffd}", "П".repeat(49)));
+    assert_eq!(read("/gbk").await, format!("-{}\u{fffd}", "适".repeat(49)));
 }

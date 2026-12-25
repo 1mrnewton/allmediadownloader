@@ -1,12 +1,16 @@
 use std::{fmt, time::Duration};
 
 use bytes::Bytes;
-use reqwest::{Method, Request, RequestBuilder, Response, StatusCode, header::HeaderMap};
+use reqwest::{
+    Method, Request, RequestBuilder, Response, StatusCode,
+    header::{CONTENT_TYPE, HeaderMap},
+};
 use tracing::{debug, warn};
 use url::Url;
 
 use crate::{
     HostLimiter, HostPermit, NetConfig, NetError, ProxyFailure, RetryPolicy,
+    charset::decode_text,
     link::{ShortUrl, remove_login},
     proxy::Proxies,
     redirect::{self, Kept},
@@ -328,14 +332,17 @@ impl NetResponse {
         bytes.map_err(|e| body_error(e, &self.url))
     }
 
-    /// Whole body as text, read as UTF-8 whatever charset the server names.
-    /// Bytes that aren't valid UTF-8 become `U+FFFD`.
+    /// Whole body as text, in the encoding [`decode_text`] finds for it. Bytes
+    /// that mean nothing in it become `U+FFFD`.
     pub async fn text(self) -> Result<String, NetError> {
-        let text = self.response.text().await;
-        text.map_err(|e| body_error(e, &self.url))
+        let content_type = self.headers().get(CONTENT_TYPE).cloned();
+        let body = self.bytes().await?;
+        Ok(decode_text(body.into(), content_type.as_ref()))
     }
 
-    /// What arrives of the body within `wait`, as text, up to `limit` bytes.
+    /// What arrives of the body within `wait`, as text (see [`decode_text`]).
+    /// Reads up to `limit` bytes; the text they make can be three times as
+    /// long.
     ///
     /// For the body of a refusal. It only explains a status that is known
     /// already, so when it breaks off or stalls, that must not hide the status
@@ -353,6 +360,6 @@ impl NetResponse {
         };
         // Out of time: what came until then has to do.
         let _ = tokio::time::timeout(wait, read).await;
-        String::from_utf8_lossy(&body).into_owned()
+        decode_text(body, self.headers().get(CONTENT_TYPE))
     }
 }

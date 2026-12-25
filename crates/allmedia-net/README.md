@@ -7,6 +7,7 @@ A small async HTTP layer for download tools, built on `reqwest` + `rustls` (ring
 - **Retries** for timeouts, connection errors, 408/429/5xx with exponential
   backoff, honouring `Retry-After`. A `POST` is never carried out twice.
 - **Streaming bodies** chunk by chunk, so large files never sit in memory.
+- **Pages in any encoding of the web** as readable text, not only UTF-8.
 - **Errors that say what went wrong**: host not found, connection refused, timed
   out, a bad certificate or other TLS failure, too many redirects, a reply cut
   short or not HTTP at all, an invalid header. After a redirect they name the
@@ -56,6 +57,23 @@ if !res.status().is_success() {
 ```
 
 Both take one host slot and follow the same retry rules.
+
+## Text
+
+`NetResponse::text`, `text_within` and `decode_text` (for a body you read
+yourself) find the encoding as browsers do. The first of these that is known
+counts:
+
+1. a byte order mark;
+2. for JSON, UTF-8, whatever the header says;
+3. `charset=` in the `Content-Type`;
+4. for HLS playlists and DASH manifests, UTF-8;
+5. for HTML and XML, a `<meta>` or `<?xml encoding=…?>` in the first 1024 bytes;
+6. UTF-8 if the bytes are that, else windows-1252.
+
+Reading text never fails for its encoding: bytes that mean nothing in it become
+`U+FFFD`. A limit is on the bytes received. The text they make takes at most
+three times as many.
 
 ## What is retried
 

@@ -13,6 +13,10 @@ categories = ["network-programming", "web-programming::http-client"]
 
 [dependencies]
 bytes.workspace = true
+# Pages that are not UTF-8. The tables for Japanese, Chinese and Korean are too
+# large to write by hand, and this is the crate browsers read them with.
+# `alloc` is for decoding into a `String`; `std` would only add crates.
+encoding_rs = { version = "0.8.44", default-features = false, features = ["alloc"] }
 # `http`, `hyper`, `hyper-util` and `tower-service` are in the tree already,
 # below reqwest. They are named here for their error types: reqwest wraps them
 # without saying which one it holds, and the alternative is to compare the words
