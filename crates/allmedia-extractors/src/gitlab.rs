@@ -11,8 +11,9 @@ use crate::github::{percent_decode, release_title, url_with};
 
 const ID: &str = "gitlab";
 
-/// Default for a value kept in the patch set.
+/// Defaults for values kept in the patch set.
 const API_BASE: &str = "https://gitlab.com/api/v4";
+const WEB_BASE: &str = "https://gitlab.com";
 
 const ARCHIVES: [&str; 5] = [".zip", ".tar.gz", ".tar.bz2", ".tar", ".tgz"];
 
@@ -166,7 +167,11 @@ impl Extractor for GitLab {
                     return Ok(Extraction::File(Box::new(file)));
                 }
                 Some(Link::Unnamed) => {
-                    let head = probe(cx, url).await.map_err(refusal)?;
+                    let base = cx.patches().str(ID, "web_base", WEB_BASE);
+                    let mut link = url_with(ID, base, &[])?;
+                    link.set_path(url.path());
+                    link.set_query(url.query());
+                    let head = probe(cx, &link).await.map_err(refusal)?;
                     // A project closed to visitors sends them to its sign-in page.
                     if head.is_page {
                         return Err(ExtractError::LoginRequired);
@@ -174,7 +179,7 @@ impl Extractor for GitLab {
                     let name = head
                         .name
                         .ok_or_else(|| ExtractError::parse(ID, "package file without a name"))?;
-                    let mut file = FileInfo::new(ID, name, url.clone(), url.clone());
+                    let mut file = FileInfo::new(ID, name, link, url.clone());
                     file.size = head.size;
                     return Ok(Extraction::File(Box::new(file)));
                 }

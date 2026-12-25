@@ -109,6 +109,37 @@ async fn a_release_without_files_gives_its_source() {
 }
 
 #[tokio::test]
+async fn a_package_file_is_named_by_its_headers() {
+    let path = "/g/p/-/package_files/12/download";
+    let link = url(&format!("https://gitlab.com{path}"));
+    let ask = async |base: &str| {
+        let mut patches = PatchSet::new();
+        patches.set("gitlab", "web_base", json!(base));
+        let cx = ExtractCx::new(Net::new(&NetConfig::default()).expect("net"))
+            .with_patches(Arc::new(patches));
+        allmedia_extractors::registry().extract(&cx, &link).await
+    };
+
+    let mut config = ServerConfig::new(5000);
+    // A name in raw UTF-8, as some servers send it.
+    config.content_disposition = Some("attachment; filename=\"Übung.deb\"".into());
+    let server = serve(config).await;
+    *server.state.valid_path.lock().expect("lock") = path.into();
+    let got = ask(&server.base).await;
+    let Ok(Extraction::File(file)) = got else {
+        panic!("expected a file: {got:?}");
+    };
+    assert_eq!(file.name, "Übung.deb");
+    assert_eq!(file.size, Some(5000));
+    assert_eq!(file.url, server.url());
+    assert_eq!(file.webpage_url, link);
+
+    let sign_in = Page::new(path, "text/html; charset=utf-8", "<html>Sign in</html>");
+    let got = ask(&serve_pages(vec![sign_in]).await).await;
+    assert!(matches!(got, Err(ExtractError::LoginRequired)), "{got:?}");
+}
+
+#[tokio::test]
 async fn refusals() {
     let got = extract("https://gitlab.com/g/p/-/releases/v9", "/other", &json!({})).await;
     assert!(matches!(got, Err(ExtractError::NotFound)), "{got:?}");
