@@ -1,6 +1,9 @@
 //! The sandbox: one engine, one set of globals, bounded.
 
+use std::cell::Cell;
 use std::fmt;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use rquickjs::context::EvalOptions;
 use rquickjs::context::intrinsic;
@@ -24,11 +27,61 @@ type Globals = (
     intrinsic::WeakRef,
 );
 
+/// The longest time a call is ever given, whatever the limits say. It only
+/// matters for a `time_per_call` too large to add to the clock.
+const LONGEST_CALL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The clock a running call is measured against. The engine asks it,
+/// through its interrupt hook, whether to go on.
+#[derive(Default)]
+pub(crate) struct Watch {
+    deadline: Cell<Option<Instant>>,
+    ran_out: Cell<bool>,
+}
+
+impl Watch {
+    /// Starts timing a call that may take `allowance`.
+    fn start(&self, allowance: Duration) {
+        let now = Instant::now();
+        let deadline = now
+            .checked_add(allowance)
+            .or_else(|| now.checked_add(LONGEST_CALL));
+        self.deadline.set(deadline);
+        self.ran_out.set(false);
+    }
+
+    /// Ends the call. The hook lets everything pass until the next start.
+    fn stop(&self) {
+        self.deadline.set(None);
+    }
+
+    /// True once the running call has used up its time. From then on it
+    /// stays true until the next call starts.
+    pub(crate) fn out_of_time(&self) -> bool {
+        if self.ran_out.get() {
+            return true;
+        }
+        match self.deadline.get() {
+            Some(deadline) if Instant::now() >= deadline => {
+                self.ran_out.set(true);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// True if the running call was found out of time at any point.
+    fn ran_out(&self) -> bool {
+        self.ran_out.get()
+    }
+}
+
 /// The engine behind a sandbox. The context is declared first so that it is
 /// dropped before the runtime that owns its memory.
 struct Engine {
     context: Context,
     runtime: Runtime,
+    watch: Rc<Watch>,
 }
 
 /// An isolated JavaScript engine for running untrusted scripts.
@@ -66,8 +119,18 @@ impl Sandbox {
         let context = Context::custom::<Globals>(&runtime).map_err(|_| JsError::MemoryLimit)?;
         runtime.set_memory_limit(limits.engine_memory_bytes());
         runtime.set_max_stack_size(limits.engine_stack_bytes());
+        // The engine calls this hook at every loop turn and function call,
+        // and inside its own long-running built-ins. Answering `true` makes
+        // it unwind with an error no script can catch.
+        let watch = Rc::new(Watch::default());
+        let hook_watch = Rc::clone(&watch);
+        runtime.set_interrupt_handler(Some(Box::new(move || hook_watch.out_of_time())));
         Ok(Self {
-            engine: Engine { context, runtime },
+            engine: Engine {
+                context,
+                runtime,
+                watch,
+            },
             limits,
         })
     }
@@ -102,12 +165,22 @@ impl Sandbox {
         step: Step,
         body: impl FnOnce(&Ctx<'_>) -> Result<T, Failure>,
     ) -> Result<T, JsError> {
-        // Touch the runtime so the field is read; it also must outlive the
-        // context, which the field order guarantees.
+        // The runtime is only held so that it outlives the context.
         let _ = &self.engine.runtime;
-        self.engine
-            .context
-            .with(|ctx| body(&ctx).map_err(|failure| explain(&ctx, failure, step)))
+        let watch = &self.engine.watch;
+        watch.start(self.limits.time_per_call);
+        let outcome = self.engine.context.with(|ctx| {
+            let outcome = body(&ctx).map_err(|failure| explain(&ctx, failure, step));
+            // An interrupted call is out of time whatever it seemed to
+            // return: something in it was cut short.
+            if watch.ran_out() {
+                Err(JsError::TimeLimit)
+            } else {
+                outcome
+            }
+        });
+        watch.stop();
+        outcome
     }
 }
 
