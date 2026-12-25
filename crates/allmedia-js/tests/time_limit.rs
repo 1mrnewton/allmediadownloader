@@ -33,6 +33,27 @@ fn an_endless_loop_is_stopped() {
 }
 
 #[test]
+fn an_endless_loop_ends_within_the_limit_and_half_as_long_again() {
+    // The promise to the caller: the answer comes no later than half as
+    // long again as the limit after the limit. A loop is stopped by the
+    // engine itself, right at the limit, so with a limit of one second the
+    // half second on top is room to spare on a busy machine.
+    let limit = Duration::from_secs(1);
+    let mut js = Sandbox::new(Limits {
+        time_per_call: limit,
+        ..Limits::default()
+    })
+    .expect("a sandbox");
+    let started = Instant::now();
+    let error = js.eval("for (;;) {}").expect_err("the loop never ends");
+    let took = started.elapsed();
+    assert_eq!(error, JsError::TimeLimit);
+    assert!(took >= limit, "stopped early, after {took:?}");
+    assert!(took < limit + limit / 2, "stopped late, after {took:?}");
+    assert!(js.is_poisoned());
+}
+
+#[test]
 fn an_endless_while_loop_that_does_work_is_stopped() {
     assert_stopped("var n = 0; while (true) { n = (n * 31 + 7) % 1000003; }");
 }
