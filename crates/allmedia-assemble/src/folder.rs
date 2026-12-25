@@ -107,13 +107,35 @@ impl WorkFolder {
 
     /// Removes the folder. The mark goes last: a removal that is interrupted
     /// leaves a folder that can still be told to be an assembly's. Blocks.
+    ///
+    /// A fetch that is stopped while it takes its folder may still create
+    /// that folder a moment later, when the rest is gone already. Then it
+    /// starts over, unless a new run has the folder by now.
     pub(crate) fn remove(&self) -> Result<(), AssembleError> {
-        self.clear()?;
-        // Windows does not remove a file that is open.
-        *self.lock.lock().unwrap_or_else(PoisonError::into_inner) = None;
         let mark = self.path.join(LOCK_FILE);
-        gone(fs::remove_file(&mark)).map_err(|error| AssembleError::io(&mark, error))?;
-        gone(fs::remove_dir(&self.path)).map_err(|error| AssembleError::io(&self.path, error))
+        let failed = |error| AssembleError::io(&self.path, error);
+        let mut held = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let give_up = Instant::now() + LONGEST_STRAGGLER;
+        loop {
+            self.clear()?;
+            // Windows does not remove a file that is open.
+            *held = None;
+            gone(fs::remove_file(&mark)).map_err(|error| AssembleError::io(&mark, error))?;
+            match gone(fs::remove_dir(&self.path)) {
+                Err(error)
+                    if error.kind() == io::ErrorKind::DirectoryNotEmpty
+                        && Instant::now() < give_up => {}
+                ended => return ended.map_err(failed),
+            }
+            std::thread::sleep(LOOK_AGAIN);
+            if !exists(&self.path) {
+                return Ok(());
+            }
+            match lock(&mark)? {
+                Some(again) => *held = Some(again),
+                None => return Ok(()),
+            }
+        }
     }
 }
 
@@ -135,21 +157,27 @@ fn try_claim(path: &Path) -> Result<Option<WorkFolder>, AssembleError> {
             path: path.to_owned(),
         });
     }
-    let lock = File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&mark)
-        .map_err(|error| AssembleError::io(&mark, error))?;
-    // Any other error says that this file system cannot lock. A download is
-    // worth more there than the protection.
-    if let Err(TryLockError::WouldBlock) = lock.try_lock() {
-        return Ok(None);
-    }
-    Ok(Some(WorkFolder {
+    Ok(lock(&mark)?.map(|lock| WorkFolder {
         path: path.to_owned(),
         lock: Mutex::new(Some(lock)),
     }))
+}
+
+/// Opens the mark, creating it when it is missing, and locks it. `None` when
+/// somebody else has it.
+fn lock(mark: &Path) -> Result<Option<File>, AssembleError> {
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(mark)
+        .map_err(|error| AssembleError::io(mark, error))?;
+    // Any other error says that this file system cannot lock. A download is
+    // worth more there than the protection.
+    if let Err(TryLockError::WouldBlock) = file.try_lock() {
+        return Ok(None);
+    }
+    Ok(Some(file))
 }
 
 fn entries(folder: &Path) -> Result<Vec<PathBuf>, AssembleError> {
@@ -409,6 +437,27 @@ mod tests {
         remove_dir(&stream).expect("removed");
         writes.join().expect("no panic");
         assert!(!stream.exists());
+        fs::remove_dir_all(home).expect("removed");
+    }
+
+    #[tokio::test]
+    async fn a_part_that_comes_back_during_the_removal_goes_too() {
+        let home = folder("comes-back");
+        let work = home.join("work");
+        let claimed = WorkFolder::claim(&work).await.expect("claimed");
+        let part = claimed.stream(0);
+        fs::create_dir_all(&part).expect("a folder");
+        let writes = std::thread::spawn(move || {
+            // Every time it goes, for a tenth of a second.
+            let end = Instant::now() + Duration::from_millis(100);
+            while Instant::now() < end {
+                // Without its parent: that is not brought back here.
+                let _ = fs::create_dir(&part);
+            }
+        });
+        claimed.remove().expect("removed");
+        writes.join().expect("no panic");
+        assert!(!work.exists());
         fs::remove_dir_all(home).expect("removed");
     }
 
