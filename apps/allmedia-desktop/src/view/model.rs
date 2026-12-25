@@ -1,6 +1,10 @@
 //! What the window shows, as plain data: no gpui types, so it can be tested
 //! without a window.
 
+// Some of this is read only by regions that are restyled in later commits.
+// The allowance goes with the last of them.
+#![allow(dead_code)]
+
 use allmedia_core::{CoreEvent, JobId, JobProgress, JobState, JobView};
 
 /// One line in the list.
@@ -82,6 +86,85 @@ impl Filter {
             Self::Paused => *state == JobState::Paused,
             Self::Done => *state == JobState::Completed,
             Self::NeedsAttention => matches!(state, JobState::Failed { .. }),
+        }
+    }
+}
+
+/// What a download is doing, in the fixed words the window uses for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum State {
+    Queued,
+    FindingMedia,
+    Downloading,
+    Paused,
+    Finishing,
+    Done,
+    Failed,
+}
+
+/// Which of the state colours a state is written in. The colours themselves
+/// belong to the theme.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Tone {
+    Downloading,
+    Paused,
+    Queued,
+    Done,
+    Failed,
+}
+
+impl State {
+    pub(super) fn of(state: &JobState) -> Self {
+        match state {
+            JobState::Queued => Self::Queued,
+            JobState::Probing => Self::FindingMedia,
+            JobState::Downloading => Self::Downloading,
+            JobState::Paused => Self::Paused,
+            JobState::Finalizing => Self::Finishing,
+            JobState::Completed => Self::Done,
+            JobState::Failed { .. } => Self::Failed,
+        }
+    }
+
+    /// The same word in the row, the sidebar and anywhere else.
+    pub(super) fn word(self) -> &'static str {
+        match self {
+            Self::Queued => "Queued",
+            Self::FindingMedia => "Finding media",
+            Self::Downloading => "Downloading",
+            Self::Paused => "Paused",
+            Self::Finishing => "Finishing",
+            Self::Done => "Done",
+            Self::Failed => "Failed",
+        }
+    }
+
+    /// The 12 px mark before the word. Each has its own outline, so a state
+    /// reads without colour; the two working states share the spinner and
+    /// the word tells them apart.
+    pub(super) fn mark(self) -> &'static str {
+        match self {
+            Self::Queued => "mark-queued",
+            Self::FindingMedia | Self::Finishing => "mark-spinner",
+            Self::Downloading => "mark-down",
+            Self::Paused => "mark-paused",
+            Self::Done => "mark-done",
+            Self::Failed => "mark-failed",
+        }
+    }
+
+    /// Working, with no number to show for it: the mark turns.
+    pub(super) fn is_busy(self) -> bool {
+        matches!(self, Self::FindingMedia | Self::Finishing)
+    }
+
+    pub(super) fn tone(self) -> Tone {
+        match self {
+            Self::FindingMedia | Self::Downloading | Self::Finishing => Tone::Downloading,
+            Self::Paused => Tone::Paused,
+            Self::Queued => Tone::Queued,
+            Self::Done => Tone::Done,
+            Self::Failed => Tone::Failed,
         }
     }
 }
@@ -362,5 +445,62 @@ mod tests {
         assert_eq!(list.visible(Filter::Done), [2, 0]);
         assert_eq!(list.visible(Filter::Active), [1]);
         assert!(list.visible(Filter::Paused).is_empty());
+    }
+
+    #[test]
+    fn states_use_the_fixed_words() {
+        let words: Vec<&str> = every_state()
+            .iter()
+            .map(|state| State::of(state).word())
+            .collect();
+        assert_eq!(
+            words,
+            [
+                "Queued",
+                "Finding media",
+                "Downloading",
+                "Paused",
+                "Finishing",
+                "Done",
+                "Failed"
+            ]
+        );
+    }
+
+    #[test]
+    fn every_state_has_a_mark_and_only_working_states_turn() {
+        let marks: Vec<&str> = every_state()
+            .iter()
+            .map(|state| State::of(state).mark())
+            .collect();
+        assert_eq!(
+            marks,
+            [
+                "mark-queued",
+                "mark-spinner",
+                "mark-down",
+                "mark-paused",
+                "mark-spinner",
+                "mark-done",
+                "mark-failed"
+            ]
+        );
+        for state in every_state() {
+            let state = State::of(&state);
+            assert_eq!(state.is_busy(), state.mark() == "mark-spinner");
+        }
+    }
+
+    #[test]
+    fn colour_means_moving_done_or_failed() {
+        use State::*;
+        for moving in [FindingMedia, Downloading, Finishing] {
+            assert_eq!(moving.tone(), Tone::Downloading);
+        }
+        // A pause is the user's own choice and a queue needs nothing.
+        assert_eq!(Paused.tone(), Tone::Paused);
+        assert_eq!(Queued.tone(), Tone::Queued);
+        assert_eq!(Done.tone(), Tone::Done);
+        assert_eq!(Failed.tone(), Tone::Failed);
     }
 }

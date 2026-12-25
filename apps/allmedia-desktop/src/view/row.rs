@@ -3,7 +3,10 @@
 use allmedia_core::JobState;
 use gpui::{ClickEvent, Context, Div, FontWeight, Rgba, div, prelude::*, px};
 
-use super::{MainView, ROW_HEIGHT, model::Row};
+use super::{
+    MainView, ROW_HEIGHT,
+    model::{Row, State},
+};
 use crate::{
     format,
     theme::{self, FileKind, OneLine},
@@ -208,19 +211,18 @@ struct Status {
 
 impl Status {
     fn of(row: &Row) -> Self {
-        let (label, color, bar) = match &row.job.state {
-            JobState::Queued => (
-                "Queued",
-                theme::text_tertiary(),
-                Some(theme::text_tertiary()),
-            ),
-            JobState::Probing => ("Finding media", theme::accent(), None),
-            JobState::Downloading => ("Downloading", theme::accent(), None),
-            JobState::Paused => ("Paused", theme::warning(), Some(theme::warning())),
-            JobState::Finalizing => ("Finishing", theme::accent(), None),
-            JobState::Completed => ("Completed", theme::success(), Some(theme::success())),
-            JobState::Failed { .. } => ("Failed", theme::danger(), Some(theme::danger())),
+        let state = State::of(&row.job.state);
+        let (color, bar) = match state {
+            State::Queued => (theme::text_tertiary(), Some(theme::text_tertiary())),
+            State::FindingMedia | State::Downloading | State::Finishing => (theme::accent(), None),
+            State::Paused => (theme::warning(), Some(theme::warning())),
+            State::Done => (theme::success(), Some(theme::success())),
+            State::Failed => (theme::danger(), Some(theme::danger())),
         };
-        Self { label, color, bar }
+        Self {
+            label: state.word(),
+            color,
+            bar,
+        }
     }
 }
