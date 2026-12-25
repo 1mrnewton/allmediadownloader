@@ -153,6 +153,17 @@ fn a_string_the_engine_has_no_room_to_write_out_is_the_memory_limit() {
 }
 
 #[test]
+fn plain_ascii_text_needs_no_second_copy_inside_the_engine() {
+    let mut js = sandbox();
+    // Five megabytes under a limit of eight: there is no room for a second
+    // copy in the engine, and none is needed.
+    let text = js
+        .eval("'x'.repeat(5 * 1024 * 1024)")
+        .expect("copied straight out");
+    assert_eq!(text.as_str().map(str::len), Some(5 * 1024 * 1024));
+}
+
+#[test]
 fn zero_memory_runs_nothing() {
     let mut js = Sandbox::new(Limits {
         memory_bytes: 0,
