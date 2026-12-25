@@ -1,0 +1,215 @@
+//! Two sides in one process: who is the app, and what is handed over.
+
+mod support;
+
+use std::time::Duration;
+
+use allmedia_ipc::{Client, Error, Event, Header, Link, Problem, Reason, Refusal, Reply, Request};
+use support::{Folder, LIMIT, accept_all, primary, secondary, send};
+
+#[tokio::test]
+async fn the_second_one_hands_its_links_to_the_first() {
+    let folder = Folder::new();
+    let mut listener = primary(&folder.endpoint()).await;
+    let client = secondary(&folder.endpoint()).await;
+
+    let mut link = Link::new("https://user:pw@files.example/v.mp4?sig=1");
+    link.page_url = Some("https://page.example/watch".into());
+    link.page_title = Some("A \"title\"\nwith ünusual text".into());
+    link.headers = vec![Header::new("Referer", "https://page.example/")];
+    link.file_name = Some("v.mp4".into());
+    let request = Request::Add {
+        links: vec![link, Link::new("magnet:?xt=urn:btih:a")],
+    };
+
+    let app = async {
+        let Some(Event::Request { request, answer }) = listener.next().await else {
+            panic!("no request came");
+        };
+        assert!(answer.accept());
+        request
+    };
+    let (received, reply) = tokio::join!(app, send(&client, &request));
+    assert_eq!(received, request);
+    assert_eq!(reply, Reply::Accepted);
+}
+
+#[tokio::test]
+async fn the_app_can_say_no_and_why() {
+    let folder = Folder::new();
+    let mut listener = primary(&folder.endpoint()).await;
+    let client = secondary(&folder.endpoint()).await;
+    let app = async {
+        let Some(Event::Request { request, answer }) = listener.next().await else {
+            panic!("no request came");
+        };
+        assert_eq!(request, Request::Show);
+        assert!(answer.refuse("there is no window"));
+    };
+    let ((), reply) = tokio::join!(app, send(&client, &Request::Show));
+    assert_eq!(
+        reply,
+        Reply::Refused(Refusal {
+            reason: Reason::Declined,
+            message: "there is no window".into(),
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_request_the_app_drops_is_refused() {
+    let folder = Folder::new();
+    let mut listener = primary(&folder.endpoint()).await;
+    let client = Client::new(&folder.endpoint());
+    let (event, reply) = tokio::join!(
+        async { drop(listener.next().await) },
+        send(&client, &Request::Show)
+    );
+    let () = event;
+    assert!(
+        matches!(&reply, Reply::Refused(r) if r.reason == Reason::Unanswered),
+        "{reply:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_ping_is_answered_while_the_app_is_busy() {
+    let folder = Folder::new();
+    let _listener = primary(&folder.endpoint()).await;
+    let client = Client::new(&folder.endpoint());
+    assert_eq!(send(&client, &Request::Ping).await, Reply::Accepted);
+}
+
+#[tokio::test]
+async fn an_app_that_does_not_answer_leaves_the_outcome_open() {
+    let folder = Folder::new();
+    let mut listener = primary(&folder.endpoint()).await;
+    let client = Client::new(&folder.endpoint());
+    let sent = client
+        .send(&Request::Show, Duration::from_millis(300))
+        .await;
+    assert!(matches!(sent, Err(Error::NoReply)), "{sent:?}");
+    let Some(Event::Request { answer, .. }) = listener.next().await else {
+        panic!("no request came");
+    };
+    // The client is gone; the app may hear so now or not at all.
+    let _ = answer.accept();
+}
+
+#[tokio::test]
+async fn without_an_app_nothing_is_sent() {
+    let folder = Folder::new();
+    let client = Client::new(&folder.endpoint());
+    let sent = client.send(&Request::Ping, LIMIT).await;
+    assert!(matches!(sent, Err(Error::NotRunning)), "{sent:?}");
+    // Asking does not make this process, or its files, look like the app.
+    assert!(!folder.path().join("ipc").exists());
+}
+
+#[tokio::test]
+async fn a_request_over_a_limit_is_not_sent() {
+    let folder = Folder::new();
+    let client = Client::new(&folder.endpoint());
+    let none = client.send(&Request::add([""; 0]), LIMIT).await;
+    assert!(
+        matches!(none, Err(Error::Request(Problem::NoLinks))),
+        "{none:?}"
+    );
+    // Every link is within its limit, and all of them are over 1 MiB.
+    let large = client
+        .send(&Request::add(vec!["a".repeat(16 * 1024); 70]), LIMIT)
+        .await;
+    assert!(
+        matches!(large, Err(Error::Request(Problem::TooLarge))),
+        "{large:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_request_just_under_the_limit_arrives() {
+    let folder = Folder::new();
+    let app = accept_all(primary(&folder.endpoint()).await);
+    let client = Client::new(&folder.endpoint());
+    let large = Request::add(vec!["a".repeat(16 * 1024); 63]);
+    assert_eq!(send(&client, &large).await, Reply::Accepted);
+    app.abort();
+}
+
+#[tokio::test]
+async fn many_clients_are_served_at_once() {
+    let folder = Folder::new();
+    let mut listener = primary(&folder.endpoint()).await;
+    let clients: Vec<_> = (0..30)
+        .map(|n| {
+            let client = Client::new(&folder.endpoint());
+            tokio::spawn(async move { send(&client, &Request::add([format!("a{n}")])).await })
+        })
+        .collect();
+    // All of them wait for an answer before the first one gets it.
+    let mut answers = Vec::new();
+    while answers.len() < 30 {
+        if let Some(Event::Request { answer, .. }) = listener.next().await {
+            answers.push(answer);
+        }
+    }
+    for answer in answers {
+        assert!(answer.accept());
+    }
+    for client in clients {
+        assert_eq!(client.await.unwrap(), Reply::Accepted);
+    }
+}
+
+#[tokio::test]
+async fn two_data_folders_are_two_apps() {
+    let (a, b) = (Folder::new(), Folder::new());
+    let _a = primary(&a.endpoint()).await;
+    let _b = primary(&b.endpoint()).await;
+}
+
+#[tokio::test]
+async fn one_data_folder_has_one_app_however_it_is_written() {
+    let folder = Folder::new();
+    let _listener = primary(&folder.endpoint()).await;
+    let roundabout = folder.path().join("ipc").join("..");
+    secondary(&allmedia_ipc::Endpoint::new(&roundabout).unwrap()).await;
+}
+
+#[tokio::test]
+async fn closing_or_dropping_makes_room_for_the_next() {
+    let folder = Folder::new();
+    for _ in 0..5 {
+        primary(&folder.endpoint()).await.close().await;
+        drop(primary(&folder.endpoint()).await);
+    }
+    let client = Client::new(&folder.endpoint());
+    let sent = client.send(&Request::Ping, LIMIT).await;
+    assert!(matches!(sent, Err(Error::NotRunning)), "{sent:?}");
+}
+
+#[tokio::test]
+async fn closing_sends_the_answers_already_given_and_refuses_the_rest() {
+    let folder = Folder::new();
+    let mut listener = primary(&folder.endpoint()).await;
+    let ask = || {
+        let client = Client::new(&folder.endpoint());
+        tokio::spawn(async move { client.send(&Request::Show, LIMIT).await })
+    };
+    let first = ask();
+    let Some(Event::Request { answer, .. }) = listener.next().await else {
+        panic!("no request came");
+    };
+    let second = ask();
+    // Until the second one is in the queue as well.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    answer.accept();
+    listener.close().await;
+    assert_eq!(first.await.unwrap().unwrap(), Reply::Accepted);
+    // On a very busy machine it may have come too late even for the queue.
+    let second = second.await.unwrap();
+    let refused = matches!(&second, Ok(Reply::Refused(r)) if r.reason == Reason::Unanswered);
+    assert!(
+        refused || matches!(&second, Err(Error::NotRunning)),
+        "{second:?}"
+    );
+}

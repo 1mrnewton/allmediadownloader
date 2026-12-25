@@ -39,12 +39,19 @@ offset shows up as wrong content.
 | `header_delay_ms` | Delay before the headers of any response longer than one byte |
 | `max_conns` | Range requests beyond this many transfers in flight get 429 |
 
+`chunk_delay_ms` throttles each connection on its own: with 20 ms a
+connection carries about 0.8 MiB/s, and a file fetched on eight connections
+arrives eight times as fast as on one.
+
 ### Knobs on `Server`
 
 | Method | Effect |
 |---|---|
 | `redirect(path, to)` | `path` answers `302` with `Location: to`. `to` is a path on this server or an absolute URL, such as a second server's `url()` |
 | `add_file(path, len, etag)` | A second file on its own path, with its own length, ETag and bytes. Not affected by `valid_path`. Returns its content |
+| `add_stream(path, len)` | A file of unknown length on its own path: `200` without `Content-Length`, ETag or ranges, ended by closing the connection. Returns its content |
+| `require_basic_auth(path, user, password)` | `path` answers `401` unless the request carries `Authorization: Basic` with exactly these credentials. Checked before anything else the path does, a redirect included. Returns the URL without credentials |
+| `set_chunk_delay(path, delay)` | Throttles one path on its own, instead of `chunk_delay_ms` |
 | `replace_file(len, etag)` | A new version of the main file on the same path: other length, ETag and bytes. Cuts the transfers in flight. Returns the new content |
 | `cut_connections()` | Cuts every transfer in flight at its next chunk, so the client reconnects and sees changed knobs |
 | `url()`, `url_for(path)` | The main file's URL; any path on this server |
@@ -58,7 +65,9 @@ offset shows up as wrong content.
 | `requests`, `range_requests` | Counters |
 | `bytes_served` | Body bytes written |
 | `active`, `max_active` | Transfers in flight now, and the most at once |
+| `active_on(path)`, `max_active_on(path)`, `bytes_served_on(path)` | The same per path: how many connections a client holds to one file, and what that file was sent. A closed connection leaves the count at the server's next write |
 | `rejected` | Requests refused with 429 by `max_conns` |
+| `unauthorized` | Requests refused with 401 by `require_basic_auth` |
 
 Two servers give two hosts (same address, different ports), which is how
 cross-host behaviour is tested:

@@ -1,0 +1,16 @@
+<?xml version="1.0"?>
+<!-- Complete files, nothing about what is in them. Attributes of the site's own beside those of DASH. -->
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" xmlns:site="https://media.example/ns" type="static" mediaPresentationDuration="PT9.6S">
+  <Period id="0" duration="PT9.6S">
+    <AdaptationSet id="0" contentType="video" frameRate="15360/512">
+      <Representation id="1234567890v" bandwidth="1450000" codecs="avc1.64001F" mimeType="video/mp4" width="720" height="1280" FBContentLength="1740123">
+        <BaseURL>https://video.media.example/o1/f2/clip.mp4?tag=720&amp;sig=Zm9v</BaseURL>
+      </Representation>
+    </AdaptationSet>
+    <AdaptationSet id="1" contentType="audio">
+      <Representation id="1234567890a" bandwidth="64000" codecs="mp4a.40.5" mimeType="audio/mp4" audioSamplingRate="44100">
+        <BaseURL site:contentLength="77012">https://video.media.example/o1/f2/clip-sound.mp4</BaseURL>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>

@@ -1,0 +1,27 @@
+<?xml version="1.0"?>
+<!-- Every segment written out: files of their own, and parts of one file. -->
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT25S" minBufferTime="PT1.5S">
+  <Period duration="PT25S">
+    <AdaptationSet mimeType="video/mp4">
+      <Representation id="files" bandwidth="1000000" width="854" height="480" codecs="avc1.4d401f">
+        <BaseURL>files/</BaseURL>
+        <SegmentList timescale="1000" duration="10000">
+          <Initialization sourceURL="init.mp4"/>
+          <SegmentURL media="a.m4s"/>
+          <SegmentURL media="b.m4s"/>
+          <SegmentURL media="https://other.example/c.m4s?x=1&amp;y=2"/>
+        </SegmentList>
+      </Representation>
+      <Representation id="ranges" bandwidth="600000" width="640" height="360" codecs="avc1.4d401e">
+        <BaseURL>ranges.mp4</BaseURL>
+        <SegmentList timescale="1000">
+          <Initialization range="0-861"/>
+          <SegmentTimeline><S t="0" d="10000" r="1"/><S d="5000"/></SegmentTimeline>
+          <SegmentURL mediaRange="862-70000"/>
+          <SegmentURL mediaRange="70001-150000"/>
+          <SegmentURL mediaRange="150001-190000"/>
+        </SegmentList>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>

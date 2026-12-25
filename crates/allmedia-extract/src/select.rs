@@ -618,6 +618,7 @@ mod tests {
             kind,
             protocol: Protocol::Http,
             url: Url::parse("https://cdn.example/x").expect("url"),
+            track: None,
             ext: ext.into(),
             vcodec: kind.has_video().then(|| "avc1".into()),
             acodec: kind.has_audio().then(|| "mp4a".into()),

@@ -90,6 +90,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "allmedia-dash"
+version = "0.1.0"
+dependencies = [
+ "url",
+]
+
+[[package]]
 name = "allmedia-desktop"
 version = "0.1.0"
 dependencies = [
@@ -146,6 +153,17 @@ name = "allmedia-hls"
 version = "0.1.0"
 dependencies = [
  "url",
+]
+
+[[package]]
+name = "allmedia-ipc"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.4.3",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -226,7 +244,10 @@ dependencies = [
 name = "allmedia-torrent"
 version = "0.1.0"
 dependencies = [
+ "allmedia-net",
  "ring",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

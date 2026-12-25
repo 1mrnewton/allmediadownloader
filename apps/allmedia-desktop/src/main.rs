@@ -7,9 +7,11 @@ mod assets;
 mod fonts;
 mod format;
 mod input;
+mod instance;
 mod log;
 mod paths;
 mod quit;
+mod sheet;
 mod startup;
 #[cfg(test)]
 mod testing;

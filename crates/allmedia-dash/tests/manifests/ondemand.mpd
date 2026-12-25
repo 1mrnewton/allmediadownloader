@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- One file for each quality, with an index inside it. -->
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011"
+     type="static" mediaPresentationDuration="PT12S" minBufferTime="PT2S">
+  <Period>
+    <AdaptationSet contentType="video" subsegmentAlignment="true">
+      <Representation id="0" bandwidth="1800000" codecs="avc1.4d401f" mimeType="video/mp4" width="1024" height="576" frameRate="12800/512">
+        <BaseURL>video-576.mp4?sig=a%2Fb&amp;e=17</BaseURL>
+        <SegmentBase indexRange="820-899" timescale="12800">
+          <Initialization range="0-819"/>
+        </SegmentBase>
+      </Representation>
+    </AdaptationSet>
+    <AdaptationSet contentType="audio" lang="en" subsegmentAlignment="true">
+      <Representation id="1" bandwidth="129000" codecs="mp4a.40.2" mimeType="audio/mp4" audioSamplingRate="44100">
+        <AudioChannelConfiguration schemeIdUri="urn:mpeg:mpegB:cicp:ChannelConfiguration" value="2"/>
+        <BaseURL>audio-en.mp4</BaseURL>
+        <SegmentBase indexRange="700-767" timescale="44100">
+          <Initialization range="0-699"/>
+        </SegmentBase>
+      </Representation>
+    </AdaptationSet>
+    <AdaptationSet contentType="text" lang="fr">
+      <Role schemeIdUri="urn:mpeg:dash:role:2011" value="subtitle"/>
+      <Representation id="2" bandwidth="256" mimeType="text/vtt">
+        <BaseURL>/subtitles/fr.vtt</BaseURL>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>

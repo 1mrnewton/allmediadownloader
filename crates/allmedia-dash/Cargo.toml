@@ -1,0 +1,19 @@
+[package]
+name = "allmedia-dash"
+description = "DASH manifest parser (ISO/IEC 23009-1): an MPD as typed data, segment links resolved, protection reported. No I/O."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["dash", "mpd", "manifest", "parser", "streaming"]
+categories = ["multimedia", "parser-implementations"]
+
+[dependencies]
+# The only dependency: resolving a manifest's links against its own URL.
+url.workspace = true
+
+[lints]
+workspace = true
