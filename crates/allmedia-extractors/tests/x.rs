@@ -3,10 +3,12 @@
 
 use std::sync::Arc;
 
-use allmedia_extract::{ExtractCx, Extraction, PatchSet, Url};
+use allmedia_extract::{ExtractCx, Extraction, PatchSet, Url, types::PlaylistEntry};
 use allmedia_net::{Net, NetConfig, RetryPolicy};
 use allmedia_testkit::{Page, serve_pages};
 
+const MIXED: &str = include_str!("fixtures/x-mixed.json");
+const PICTURE: &str = include_str!("fixtures/x-picture.json");
 const VIDEO: &str = include_str!("fixtures/x-video.json");
 
 /// A context whose X requests go to `base` instead of the site, with a
@@ -88,4 +90,49 @@ async fn a_video_post_through_the_registry() {
         let again = registry.extract(&cx, &url(other)).await.expect(other);
         assert_eq!(again, Extraction::Media(info.clone()), "{other}");
     }
+}
+
+#[tokio::test]
+async fn pictures_and_picked_attachments() {
+    let base = api(&[
+        ("1700000000000000004", PICTURE),
+        ("1700000000000000006", MIXED),
+    ])
+    .await;
+    let (cx, registry) = (cx(&base), allmedia_extractors::registry());
+
+    // One picture is a plain file.
+    let link = url("https://x.com/sample_creator/status/1700000000000000004");
+    let Extraction::File(file) = registry.extract(&cx, &link).await.expect("picture") else {
+        panic!("expected a file");
+    };
+    assert_eq!(file.name, "Pc0401iiiiJJJJ.jpg");
+    assert_eq!(file.url.query(), Some("name=orig"));
+
+    // A picture and a video: a playlist of a link and a video.
+    let post = "https://x.com/sample_creator/status/1700000000000000006";
+    let Extraction::Playlist(list) = registry.extract(&cx, &url(post)).await.expect("post") else {
+        panic!("expected a playlist");
+    };
+    let [
+        PlaylistEntry::Url { url: picture },
+        PlaylistEntry::Media(video),
+    ] = list.entries.as_slice()
+    else {
+        panic!("expected a picture and a video, got {:?}", list.entries);
+    };
+    assert_eq!(picture.host_str(), Some("pbs.twimg.com"));
+    assert_eq!(video.id, "1700000000000000006-2");
+
+    // The video's own page picks it again, under the same id and formats.
+    let picked = registry
+        .extract(&cx, &video.webpage_url)
+        .await
+        .expect("picked");
+    assert_eq!(picked, Extraction::Media(video.clone()));
+    let first = registry
+        .extract(&cx, &url(&format!("{post}/photo/1")))
+        .await
+        .expect("first");
+    assert!(matches!(first, Extraction::File(_)), "{first:?}");
 }
