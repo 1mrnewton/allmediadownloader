@@ -37,6 +37,8 @@ icons!(
     "info",
     "limit",
     "link",
+    "mark-down",
+    "mark-up",
     "more",
     "open",
     "pause",
