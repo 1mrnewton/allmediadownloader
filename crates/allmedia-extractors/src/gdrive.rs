@@ -1,10 +1,18 @@
 //! Shared Google Drive files. See `docs/extractors/gdrive.md`.
 
 use allmedia_extract::{
-    BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Url, host_matches,
+    BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, host_matches, html,
 };
 
 const ID: &str = "gdrive";
+
+/// Defaults for values kept in the [`PatchSet`].
+const FORM_ID: &str = "download-form";
+const QUOTA_TITLE: &str = "Quota exceeded";
+const QUOTA_TEXT: &str = "Too many users have viewed or downloaded this file";
+
+const QUOTA_REASON: &str =
+    "Google Drive's download limit for this file is used up; try again later";
 
 /// Shared Google Drive files.
 #[derive(Debug, Clone, Copy, Default)]
@@ -159,6 +167,90 @@ pub(crate) fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Reads the page Google Drive sends instead of a file. For the "can't scan
+/// this file for viruses" page: the link its form leads to, and the file name
+/// it shows. Every other page is an error. No I/O.
+///
+/// The size on the page is rounded ("177M"), so it is not read.
+fn from_page(
+    page_url: &Url,
+    page: &str,
+    patches: &PatchSet,
+) -> Result<(Url, Option<String>), ExtractError> {
+    if let Some(form) = element_with_id(page, "form", patches.str(ID, "form_id", FORM_ID)) {
+        let action = html::tags(form, "form")
+            .first()
+            .and_then(|tag| page_url.join(tag.attr("action")?).ok())
+            .ok_or_else(|| ExtractError::parse(ID, "the download form has no address"))?;
+        return Ok((
+            submitted(action, form),
+            text_of(page, "uc-name-size", "</a>"),
+        ));
+    }
+    let title = html::title(page).unwrap_or_default();
+    if title.contains(patches.str(ID, "quota_title", QUOTA_TITLE))
+        || page.contains(patches.str(ID, "quota_text", QUOTA_TEXT))
+    {
+        return Err(ExtractError::Refused(QUOTA_REASON.into()));
+    }
+    // Any other error page of this kind states its reason in a caption.
+    match text_of(page, "uc-error-caption", "</p>") {
+        Some(why) => Err(ExtractError::Refused(why.trim_end_matches('.').to_owned())),
+        None => Err(ExtractError::parse(
+            ID,
+            format!("a page instead of the file: {title:?}"),
+        )),
+    }
+}
+
+/// Where the browser goes when `form` (a GET form) is sent as it is.
+fn submitted(mut action: Url, form: &str) -> Url {
+    let inputs = html::tags(form, "input");
+    action
+        .query_pairs_mut()
+        .clear()
+        .extend_pairs(inputs.iter().filter_map(|input| {
+            let hidden = input
+                .attr("type")
+                .is_some_and(|t| t.eq_ignore_ascii_case("hidden"));
+            let name = input.attr("name").filter(|n| hidden && !n.is_empty())?;
+            Some((name, input.attr("value").unwrap_or_default()))
+        }));
+    action
+}
+
+/// The source of the first `<name>` element with this `id`, end tag excluded.
+fn element_with_id<'a>(page: &'a str, name: &str, id: &str) -> Option<&'a str> {
+    let open = format!("<{name}");
+    page.match_indices(&open)
+        .map(|(start, _)| {
+            let rest = &page[start..];
+            &rest[..rest.find(&format!("</{name}")).unwrap_or(rest.len())]
+        })
+        .find(|element| {
+            html::tags(element, name)
+                .first()
+                .is_some_and(|tag| tag.attr("id") == Some(id))
+        })
+}
+
+/// The text of the element with `class`, up to `end`, without inner tags.
+fn text_of(page: &str, class: &str, end: &str) -> Option<String> {
+    let rest = &page[page.find(&format!("class=\"{class}\""))?..];
+    let rest = &rest[rest.find('>')? + 1..];
+    let mut source = &rest[..rest.find(end)?];
+    let mut text = String::new();
+    while let Some(open) = source.find('<') {
+        text.push_str(&source[..open]);
+        source = source[open..]
+            .find('>')
+            .map_or("", |close| &source[open + close + 1..]);
+    }
+    text.push_str(source);
+    let text = html::unescape(text.trim()).trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
 impl Extractor for GoogleDrive {
     fn id(&self) -> &'static str {
         ID
@@ -186,6 +278,8 @@ impl Extractor for GoogleDrive {
 mod tests {
     use super::*;
 
+    const CONFIRM: &str = include_str!("../tests/fixtures/gdrive-confirm.html");
+    const QUOTA: &str = include_str!("../tests/fixtures/gdrive-quota.html");
     const FILE_ID: &str = "1Abc-def_GHIjklMNOpqrSTUvwxYZ0123";
 
     fn url(s: &str) -> Url {
@@ -289,5 +383,48 @@ mod tests {
             assert_eq!(name_from_disposition(value).as_deref(), want, "{value}");
         }
         assert_eq!(percent_decode("100%25 é%zz%4"), "100% é%zz%4");
+    }
+
+    fn read(page: &str, patches: &PatchSet) -> Result<(Url, Option<String>), ExtractError> {
+        let page_url = url("https://drive.usercontent.google.com/download?id=1&export=download");
+        from_page(&page_url, page, patches)
+    }
+
+    #[test]
+    fn the_virus_scan_page_leads_to_the_file() {
+        let (link, name) = read(CONFIRM, &PatchSet::new()).expect("confirmed link");
+        assert_eq!(
+            link.as_str(),
+            "https://drive.usercontent.google.com/download?id=1SampleSampleSampleSampleSample001\
+             &export=download&confirm=t&uuid=00000000-0000-4000-8000-000000000001"
+        );
+        assert_eq!(name.as_deref(), Some("Field notes & maps.tar.gz"));
+
+        // A renamed form can be fixed with a patch, without a rebuild.
+        let renamed = CONFIRM.replace("download-form", "dl");
+        assert!(read(&renamed, &PatchSet::new()).is_err());
+        let mut patches = PatchSet::new();
+        patches.set(ID, "form_id", "dl".into());
+        assert_eq!(read(&renamed, &patches).expect("patched").0, link);
+    }
+
+    #[test]
+    fn error_pages() {
+        let none = PatchSet::new();
+        let reason = |page: &str| match read(page, &none) {
+            Err(ExtractError::Refused(why)) => why,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(reason(QUOTA), QUOTA_REASON);
+        // Either sign of the quota page is enough.
+        assert_eq!(reason(&QUOTA.replace(QUOTA_TITLE, "Error")), QUOTA_REASON);
+        assert_eq!(reason(&QUOTA.replace(QUOTA_TEXT, "")), QUOTA_REASON);
+        assert_eq!(
+            reason(r#"<p class="uc-error-caption">The owner <b>blocked</b> downloads.</p>"#),
+            "The owner blocked downloads"
+        );
+
+        let err = read("<title>Something new</title>", &none).expect_err("parse");
+        assert!(err.to_string().contains("may need an update"), "{err}");
     }
 }
