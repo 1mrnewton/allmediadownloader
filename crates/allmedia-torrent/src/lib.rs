@@ -2,6 +2,36 @@
 //!
 //! Everything here works on bytes the caller already holds: nothing opens a
 //! file, a socket or a clock, and nothing needs an async runtime.
+//!
+//! - [`bencode`]: the encoding every BitTorrent structure uses. A decoder
+//!   that borrows from its input and keeps the exact bytes of every value,
+//!   and a canonical encoder.
+//! - [`metainfo`]: `.torrent` files, single-file and multi-file, with
+//!   tracker tiers and web seeds, and file paths that are safe to write to.
+//! - [`magnet`]: magnet links, parsed and printed.
+//!
+//! The three share [`InfoHash`], the 20-byte name of a torrent.
+//!
+//! ```
+//! use allmedia_torrent::{Magnet, Metainfo};
+//!
+//! // A whole .torrent file: one file of 5 bytes and one tracker.
+//! let bytes = b"d8:announce20:http://t.example/ann4:infod6:lengthi5e4:name5:a.txt\
+//!     12:piece lengthi16384e6:pieces20:01234567890123456789ee";
+//! let torrent = Metainfo::from_bytes(bytes)?;
+//! assert_eq!(torrent.info().name(), "a.txt");
+//!
+//! // The same torrent as a magnet link, and back.
+//! let link = torrent.magnet().to_string();
+//! let magnet: Magnet = link.parse()?;
+//! assert_eq!(magnet.info_hash(), torrent.info_hash());
+//! assert_eq!(magnet.trackers(), ["http://t.example/ann"]);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! All input is treated as hostile: decoding never panics, nesting is
+//! bounded, lengths are checked before use, and a torrent whose paths try to
+//! leave its folder is refused. See each module for what is accepted.
 
 pub mod bencode;
 mod info_hash;
@@ -9,3 +39,5 @@ pub mod magnet;
 pub mod metainfo;
 
 pub use info_hash::{InfoHash, ParseInfoHashError};
+pub use magnet::Magnet;
+pub use metainfo::{Info, Metainfo};
