@@ -419,6 +419,13 @@ export function provesMaster(master, variant) {
   return elsewhere || isMaster(first) || isPlaylist(first) || startsWithName(first, other.name);
 }
 
+/** Whether a playlist is called like a part of a video, by a language, a number or a word for a quality, and not like a video. */
+export function isCalledPart(url) {
+  const one = place(url);
+  if (!one || isMaster(one) || isPlaylist(one)) return false;
+  return LANGUAGE.test(one.name) || wordsOf(one.name).every((word) => [QUALITY, TRACK, LEVEL, PLAIN, COUNT].some((kind) => kind.test(word)));
+}
+
 /** Whether a file lies in the folder of the manifest `manifest`, or below it. */
 export function liesBy(manifest, url) {
   const [one, other] = [place(manifest), place(url)];
