@@ -81,7 +81,8 @@ impl AudioCodec {
     /// Understands the plain names (`aac`, `opus`, `mp3`, `vorbis`, `flac`)
     /// in any letter case, and the `mp4a` family:
     ///
-    /// - `mp4a.40.N` by its audio object type `N`: 1 to 5 and 29 are AAC,
+    /// - `mp4a.40.N` by its audio object type `N`, a number written in
+    ///   digits and nothing else: 1 to 5 and 29 are AAC,
     ///   34 is MP3. Other types (low-delay AAC, xHE-AAC, ...) are `None`,
     ///   because a plain AAC decoder cannot play them.
     /// - `mp4a.66`, `mp4a.67` and `mp4a.68` are AAC as MPEG-2 defines it;
@@ -108,11 +109,17 @@ impl AudioCodec {
         }
         let codec = match (parts.next(), parts.next()) {
             (None, _) | (Some("40"), None) => Self::Aac,
-            (Some("40"), Some(object_type)) => match object_type.parse::<u8>().ok()? {
-                1..=5 | 29 => Self::Aac,
-                34 => Self::Mp3,
-                _ => return None,
-            },
+            (Some("40"), Some(object_type)) => {
+                // Digits only: `parse` alone would also take a sign ("+2").
+                if !object_type.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                match object_type.parse::<u8>().ok()? {
+                    1..=5 | 29 => Self::Aac,
+                    34 => Self::Mp3,
+                    _ => return None,
+                }
+            }
             (Some("66" | "67" | "68"), None) => Self::Aac,
             (Some("69" | "6b"), None) => Self::Mp3,
             _ => return None,
@@ -187,6 +194,13 @@ mod tests {
             "mp4a.40.42",
             "mp4a.40.23",
             "mp4a.40.x",
+            "mp4a.40.+2",
+            "mp4a.40.-2",
+            "mp4a.40.",
+            "mp4a.40. 2",
+            "mp4a.40.2a",
+            "mp4a.40.0x2",
+            "mp4a.40.300",
             "mp4a.40.2.1",
             "mp4a.67.2",
             "mp4ax",
