@@ -17,7 +17,8 @@ use super::rules::AddressRules;
 pub(super) const MAX_IN_FLIGHT: usize = 3;
 
 /// The most queries one lookup sends. An ordinary one needs a third of
-/// that; nodes that keep inventing closer ones run into it.
+/// that. Nodes that keep inventing closer ones run into it, and so does a
+/// search without a network that has many saved nodes to try.
 pub const MAX_QUERIES: usize = 100;
 
 /// The most nodes a lookup keeps in mind. The farthest are dropped.
