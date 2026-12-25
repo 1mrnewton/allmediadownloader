@@ -760,3 +760,80 @@ fn time_left_agrees_with_the_speed_10_s_after_a_change_by_a_factor_of_8() {
         }
     }
 }
+
+#[test]
+fn time_left_on_simulated_transfers_agrees_with_the_speed_10_s_after_a_change() {
+    let turn = 45.0;
+    for factor in [8.0, 0.125] {
+        each_seed(200, |seed| {
+            let mut random = Random(seed);
+            let rate = random.scale(1e6, 50e6);
+            let count = random.between(1.0, 9.0) as usize;
+            let total = rate * turn + rate * factor * 120.0;
+            let transfer = Transfer::new(rate, count, total, random);
+            let seen = watch(transfer, total, seed, 100.0, |at, rate| {
+                if at < turn { rate } else { rate * factor }
+            });
+            for s in after(&seen, turn + 10.0) {
+                let left = (s.rate * (turn + 120.0 - s.at)) as u64;
+                let off = contradiction(s.speed, s.eta, left);
+                assert!(off < 0.25, "{seed}, x{factor}: {s:?}, off by {off}");
+            }
+        });
+    }
+}
+
+#[test]
+fn a_change_back_is_followed_as_soon() {
+    // Eight times as fast for 15 s.
+    let (up, down) = (60_000, 75_000);
+    let total = 400 * RATE;
+    let counter = |ms: u64| (ms + 7 * (ms.clamp(up, down) - up)) * RATE / 1000;
+    let readings = feed(every(100, 200_000), total, counter);
+    let agree = |readings: &[Reading]| {
+        for r in readings {
+            let off = contradiction(r.speed, r.eta, total - r.downloaded);
+            assert!(off < 0.25, "{r:?}, off by {off}");
+        }
+    };
+    let fast = from(&readings, up + 10_000);
+    agree(&fast[..fast.partition_point(|r| r.ms <= down)]);
+    agree(from(&readings, down + 10_000));
+}
+
+#[test]
+fn a_few_seconds_at_another_speed_do_not_count_as_a_change() {
+    let start = 60_000;
+    let total = 400 * RATE;
+    // 0, an eighth, a half, and three times the speed.
+    for eighths in [0, 1, 4, 24] {
+        for lasts in [1000, 2000, 3000, 4000] {
+            let counter = |ms: u64| {
+                let odd = ms.clamp(start, start + lasts) - start;
+                ((ms - odd) * 8 + odd * eighths) * RATE / 8000
+            };
+            for r in from(&feed(every(100, 90_000), total, counter), start) {
+                let truth = (total - r.downloaded) / RATE;
+                let off = off_by(r.eta.unwrap(), truth);
+                assert!(
+                    off < 0.26,
+                    "{eighths}/8 for {lasts} ms: {r:?}, wanted {truth}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn time_left_on_an_uneven_link_moves_under_25_percent_a_reading() {
+    each_seed(200, |seed| {
+        // Another rate every second, up to 40% above or below the usual one.
+        let seen = simulate(seed, USUAL, 1..=8, 85.0, |at, rate| {
+            rate * Random(seed ^ (at as u64 * 7919)).between(0.6, 1.4)
+        });
+        for pair in after(&seen, 15.0).windows(2) {
+            let (a, b) = (pair[0].eta.unwrap(), pair[1].eta.unwrap());
+            assert!(off_by(b, a) < 0.25, "{seed}: {pair:?}");
+        }
+    });
+}
