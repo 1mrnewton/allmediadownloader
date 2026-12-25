@@ -27,7 +27,24 @@ impl<'a> AttributeValue<'a> {
 
 /// The attributes of one tag, in the order they were written.
 ///
-/// It borrows from the line it was read from and copies nothing.
+/// It borrows from the line it was read from and copies nothing. [`parse`]
+/// uses it for every tag it knows; it is public so a caller can read the
+/// tags this crate skips.
+///
+/// ```
+/// use allmedia_hls::{AttributeList, Resolution};
+///
+/// let list = AttributeList::parse(
+///     r#"BANDWIDTH=2800000,RESOLUTION=1280x720,CODECS="avc1.64001f,mp4a.40.2",DEFAULT=YES"#,
+/// );
+/// assert_eq!(list.integer("BANDWIDTH"), Some(2_800_000));
+/// assert_eq!(list.resolution("RESOLUTION"), Some(Resolution { width: 1280, height: 720 }));
+/// assert_eq!(list.text("CODECS"), Some("avc1.64001f,mp4a.40.2"));
+/// assert!(list.is_yes("DEFAULT"));
+/// assert_eq!(list.text("MISSING"), None);
+/// ```
+///
+/// [`parse`]: crate::parse
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AttributeList<'a> {
     items: Vec<(&'a str, AttributeValue<'a>)>,
