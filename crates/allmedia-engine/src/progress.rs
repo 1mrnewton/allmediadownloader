@@ -182,7 +182,9 @@ impl SpeedMeter {
         self.speed = if now - self.latest.at >= window {
             0
         } else {
-            self.average(now, window, self.since()).0.round() as u64
+            self.average(now, window, self.since(SPEED_WINDOW))
+                .0
+                .round() as u64
         };
 
         let flowing = now - first.at.max(self.resumed);
@@ -192,7 +194,7 @@ impl SpeedMeter {
             // The wait for the first write is left out: with a slow server it
             // would weigh on the time left for a minute.
             let since = if self.latest.at > first.at {
-                self.since().max(first.at)
+                self.since(SETTLED).max(first.at)
             } else {
                 Duration::ZERO
             };
@@ -257,10 +259,10 @@ impl SpeedMeter {
         self.latest = rise;
     }
 
-    /// How far back the averages may look: to the start, or to the end of the
-    /// last stall once enough has arrived since.
-    fn since(&self) -> Duration {
-        if self.latest.at >= self.resumed + SETTLED {
+    /// How far back an average may look: to the start, or to the end of the last
+    /// stall once bytes have flowed for `enough` since.
+    fn since(&self, enough: Duration) -> Duration {
+        if self.latest.at >= self.resumed + enough {
             self.resumed
         } else {
             Duration::ZERO
@@ -270,7 +272,7 @@ impl SpeedMeter {
     /// How far the displayed speed looks back: the time [`WINDOW_BYTES`] took
     /// to arrive, within bounds. A silence does not make it longer.
     fn window(&self) -> Duration {
-        let since = self.since();
+        let since = self.since(SPEED_WINDOW);
         let mut taken = Duration::ZERO;
         let mut arrived = 0;
         for p in self.points.iter().rev().take_while(|p| p.at >= since) {
