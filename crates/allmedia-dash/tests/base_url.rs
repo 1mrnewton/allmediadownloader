@@ -124,6 +124,46 @@ fn the_first_of_several_is_used_and_space_around_it_is_cut() {
 }
 
 #[test]
+fn an_empty_one_is_passed_over() {
+    let first = |text: &str| {
+        let manifest = parse(text, &Url::parse(ADDRESS).unwrap()).unwrap();
+        let encoding = &manifest.periods[0].adaptation_sets[0].representations[0];
+        let segment = encoding.segments().unwrap().next().unwrap().unwrap();
+        segment.url.to_string()
+    };
+    // Below one that counts, and before one that does.
+    assert_eq!(
+        first(
+            "<MPD><BaseURL>v.mp4?a=1</BaseURL><Period><BaseURL/><AdaptationSet>\
+             <Representation><BaseURL> </BaseURL></Representation></AdaptationSet></Period></MPD>"
+        ),
+        "https://media.example/a/b/v.mp4?a=1"
+    );
+    assert_eq!(
+        first(
+            "<MPD><Period><AdaptationSet><Representation><BaseURL/><BaseURL>v.mp4</BaseURL>\
+             </Representation></AdaptationSet></Period></MPD>"
+        ),
+        "https://media.example/a/b/v.mp4"
+    );
+}
+
+#[test]
+fn a_script_that_gives_both_the_manifest_and_the_media() {
+    let address = "https://media.example/get?file=manifest";
+    assert_eq!(
+        link(address, ["", "", "", "?file=video"], "").unwrap(),
+        "https://media.example/get?file=video"
+    );
+    for itself in ["?file=manifest", "#t", "get?file=manifest#t"] {
+        assert!(matches!(
+            link(address, ["", "", "", itself], ""),
+            Err(DashError::InvalidElement { .. })
+        ));
+    }
+}
+
+#[test]
 fn links_that_cannot_be_used() {
     let bad = "https://[::1/";
     for levels in [

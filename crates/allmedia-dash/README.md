@@ -127,7 +127,8 @@ end in wrong bytes on disk. This is every refusal of `parse`. Each is a
   segment that cannot be resolved; a link longer than 8192 bytes
   (`Limits::MAX_LINK_BYTES`).
 - **No place**: a representation, a `SegmentURL` or an `Initialization` that
-  has neither a link of its own nor a `BaseURL` anywhere above it.
+  has neither a link of its own nor a `BaseURL` anywhere above it, or whose
+  `BaseURL` leads back to the manifest itself.
 - **Segments in general**: two of `SegmentBase`, `SegmentList` and
   `SegmentTemplate` in one element; a `timescale`, `duration`, `startNumber`,
   `endNumber` or `presentationTimeOffset` that is not a whole number; a
@@ -159,8 +160,8 @@ Everything else is let through:
   none; a bare `&` in a link; elements and attributes this crate does not
   know; anything after the end of the `MPD` element.
 - **Read as absent**: descriptive values that are missing or malformed (a
-  `bandwidth` that is not a number), and an `indexRange` that cannot be read:
-  the file is then fetched whole.
+  `bandwidth` that is not a number); an empty `BaseURL`; an `indexRange` that
+  cannot be read: the file is then fetched whole.
 - **The first of several**: `BaseURL`s side by side, which are the same files
   on other servers. A `SegmentTimeline` beside a `duration` is the one that
   counts.

@@ -7,7 +7,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use url::Url;
+use url::{Position, Url};
 
 use crate::Limits;
 use crate::addressing::{
@@ -60,7 +60,8 @@ pub(crate) fn parse(text: &str, address: &Url, limits: &Limits) -> Result<Manife
     let outer = Outer {
         base: Base {
             url: Arc::new(address.clone()),
-            names_a_file: false,
+            manifest: address,
+            is_named: false,
         }
         .inside(root)?,
         protection: protection::inside(root),
@@ -125,15 +126,15 @@ struct Parser<'l> {
 }
 
 /// What applies to an element from the ones around it.
-struct Outer {
-    base: Base,
+struct Outer<'m> {
+    base: Base<'m>,
     protection: Protection,
     segments: Option<SegmentInfo>,
     /// The length of the period.
     period: Option<Duration>,
 }
 
-impl Outer {
+impl Outer<'_> {
     /// What applies inside `node`: its own word first, then that from
     /// outside.
     fn inside(&self, node: Node<'_, '_>, limits: &Limits) -> Result<Self, DashError> {
@@ -163,7 +164,7 @@ impl Parser<'_> {
         node: Node<'_, '_>,
         start: Option<Duration>,
         duration: Option<Duration>,
-        outer: &Outer,
+        outer: &Outer<'_>,
     ) -> Result<(Period, Protection), DashError> {
         self.count_entry()?;
         let outer = Outer {
@@ -188,7 +189,7 @@ impl Parser<'_> {
     fn adaptation_set(
         &mut self,
         node: Node<'_, '_>,
-        outer: &Outer,
+        outer: &Outer<'_>,
     ) -> Result<AdaptationSet, DashError> {
         self.count_entry()?;
         let outer = outer.inside(node, self.limits)?;
@@ -236,7 +237,7 @@ impl Parser<'_> {
         &self,
         node: Node<'_, '_>,
         set: Node<'_, '_>,
-        outer: &Outer,
+        outer: &Outer<'_>,
         stated: Option<&ContentType>,
         set_channels: Option<u32>,
     ) -> Result<Representation, DashError> {
@@ -256,7 +257,7 @@ impl Parser<'_> {
         // link, each in its own way.
         let content_length = node
             .attribute("FBContentLength")
-            .or_else(|| node.first("BaseURL")?.foreign_attribute("contentLength"));
+            .or_else(|| base_link(node)?.foreign_attribute("contentLength"));
 
         Ok(Representation {
             id: id.map(str::to_owned),
@@ -294,7 +295,7 @@ impl Parser<'_> {
         node: Node<'_, '_>,
         id: Option<&str>,
         bandwidth: Option<u64>,
-        outer: &Outer,
+        outer: &Outer<'_>,
     ) -> Result<Addressing, DashError> {
         let base = &outer.base;
         let period = outer.period;
@@ -378,38 +379,66 @@ impl Parser<'_> {
 
 /// The address links are resolved against.
 #[derive(Debug, Clone)]
-struct Base {
+struct Base<'m> {
     url: Arc<Url>,
-    /// Whether a `BaseURL` led here. Without one the address is still that
-    /// of the manifest, which is no media file.
-    names_a_file: bool,
+    /// Where the manifest itself is.
+    manifest: &'m Url,
+    /// Whether a `BaseURL` led here.
+    is_named: bool,
 }
 
-impl Base {
-    /// The address inside `node`. Several `BaseURL`s side by side are the
-    /// same files on different servers; the first is used.
+impl Base<'_> {
+    /// The address inside `node`.
     fn inside(&self, node: Node<'_, '_>) -> Result<Self, DashError> {
-        let Some(link) = node.first("BaseURL") else {
+        let Some(link) = base_link(node) else {
             return Ok(self.clone());
         };
         Ok(Self {
             url: Arc::new(join(&self.url, link.text(), link.line())?),
-            names_a_file: true,
+            manifest: self.manifest,
+            is_named: true,
         })
     }
 
-    /// The address as that of a media file.
+    /// The address as that of a media file. The manifest is none: its server
+    /// answers, and the XML would be saved as the media.
     fn file(&self, line: usize, element: &'static str) -> Result<&Url, DashError> {
-        if self.names_a_file {
-            Ok(&self.url)
+        let reason = if !self.is_named {
+            "no BaseURL and no segments say where the media is"
+        } else if self.is_manifest() {
+            "BaseURL leads back to the manifest itself"
         } else {
-            Err(DashError::InvalidElement {
-                line,
-                element,
-                reason: "no BaseURL and no segments say where the media is",
-            })
-        }
+            return Ok(&self.url);
+        };
+        Err(DashError::InvalidElement {
+            line,
+            element,
+            reason,
+        })
     }
+
+    /// Whether the address is that of the manifest. Another query makes
+    /// another file of a script, but not of an `.mpd`.
+    fn is_manifest(&self) -> bool {
+        let (url, manifest) = (&*self.url, self.manifest);
+        let path = url.path().as_bytes();
+        let is_mpd = path
+            .last_chunk::<4>()
+            .is_some_and(|end| end.eq_ignore_ascii_case(b".mpd"));
+        let end = if is_mpd {
+            Position::AfterPath
+        } else {
+            // A fragment is never sent.
+            Position::AfterQuery
+        };
+        url[..end] == manifest[..end]
+    }
+}
+
+/// The `BaseURL` that counts in `node`. Several side by side are the same
+/// files on different servers; the first is used. An empty one names nothing.
+fn base_link<'d, 'a>(node: Node<'d, 'a>) -> Option<Node<'d, 'a>> {
+    node.all("BaseURL").find(|link| !link.text().is_empty())
 }
 
 fn join(base: &Url, link: &str, line: usize) -> Result<Url, DashError> {
@@ -494,7 +523,7 @@ enum Initialization {
 impl Initialization {
     fn resolve(
         &self,
-        base: &Base,
+        base: &Base<'_>,
         id: Option<&str>,
         bandwidth: Option<u64>,
         element: &'static str,

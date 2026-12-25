@@ -158,6 +158,80 @@ fn an_encoding_that_is_nowhere() {
     );
 }
 
+/// The ways to say that a file is where the `BaseURL` is.
+const ON_THE_BASE: [(&str, &str); 4] = [
+    ("Representation", ""),
+    ("Representation", "<SegmentBase indexRange='0-9'/>"),
+    (
+        "SegmentURL",
+        "<SegmentList><SegmentURL mediaRange='0-9'/><SegmentURL mediaRange='10-19'/></SegmentList>",
+    ),
+    (
+        "Initialization",
+        "<SegmentList><Initialization range='0-9'/><SegmentURL media='a'/></SegmentList>",
+    ),
+];
+
+/// The reason why an encoding described by `inner` is refused when `outer`
+/// stands at the top of the manifest.
+fn reason_below(outer: &str, element: &str, inner: &str) -> &'static str {
+    let text = format!(
+        "<MPD mediaPresentationDuration='PT10S'>{outer}<Period><AdaptationSet>\
+         <Representation id='v'>{inner}</Representation></AdaptationSet></Period></MPD>"
+    );
+    match refused(&text) {
+        DashError::InvalidElement {
+            element: name,
+            reason,
+            ..
+        } if name == element => reason,
+        other => panic!("{text}: {other:?}"),
+    }
+}
+
+#[test]
+fn an_empty_base_url_is_no_place_either() {
+    for empty in [
+        "<BaseURL/>",
+        "<BaseURL></BaseURL>",
+        "<BaseURL> \n </BaseURL>",
+        "<BaseURL><!-- none --></BaseURL>",
+        "<BaseURL/><BaseURL></BaseURL>",
+    ] {
+        for (element, segments) in ON_THE_BASE {
+            let nowhere = "no BaseURL and no segments say where the media is";
+            assert_eq!(reason_below(empty, element, segments), nowhere, "{empty}");
+            let inner = format!("{empty}{segments}");
+            assert_eq!(reason_below("", element, &inner), nowhere, "{empty}");
+        }
+    }
+}
+
+#[test]
+fn a_base_url_that_leads_back_to_the_manifest() {
+    // The manifest is https://media.example/a/m.mpd.
+    for link in [
+        "?a=1",
+        "#t",
+        "m.mpd",
+        "../a/m.mpd?token=t#x",
+        "https://media.example/a/m.mpd",
+        "&#1;",
+    ] {
+        let link = format!("<BaseURL>{link}</BaseURL>");
+        for (element, segments) in ON_THE_BASE {
+            let itself = "BaseURL leads back to the manifest itself";
+            assert_eq!(reason_below(&link, element, segments), itself, "{link}");
+            let inner = format!("{link}{segments}");
+            assert_eq!(reason_below("", element, &inner), itself, "{link}");
+        }
+    }
+    // As the place other links start from it is as good as any.
+    accepted(&described(
+        "<BaseURL>m.mpd</BaseURL><SegmentTemplate media='$Number$' duration='4'/>",
+    ));
+}
+
 #[test]
 fn numbers_of_a_segment_description() {
     for (attribute, expected) in [
