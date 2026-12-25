@@ -269,12 +269,18 @@ fn played(page: &Url, player: &Player) -> Found {
             label: ["title", "aria-label"]
                 .into_iter()
                 .find_map(|name| one_line(attr(name)?)),
-            poster: attr("poster")
-                .filter(|link| !link.trim().is_empty())
-                .and_then(|link| page.join(link.trim()).ok()),
+            poster: attr("poster").and_then(|link| picture(page, link)),
             ..About::default()
         },
     }
+}
+
+/// The link to a picture. `None` for one that is empty, or that is no link at
+/// all: `data:` holds a placeholder until a script puts the picture there.
+fn picture(page: &Url, link: &str) -> Option<Url> {
+    let link = Some(link.trim()).filter(|link| !link.is_empty())?;
+    let url = page.join(link).ok()?;
+    matches!(url.scheme(), "http" | "https").then_some(url)
 }
 
 /// Puts the players that scripts and templates hold (`patterns`) in the place
@@ -492,7 +498,7 @@ impl Page {
             .map(str::to_owned)
             .into_iter()
             .chain(thumbnails)
-            .filter_map(|link| self.url.join(&link).ok())
+            .filter_map(|link| picture(&self.url, &link))
             .chain(about.poster);
         let mut seen = HashSet::new();
         info.thumbnails = pictures
@@ -1033,6 +1039,31 @@ mod tests {
         assert_eq!(m.description.as_deref(), Some("Page text"));
         let m = media_of(&page.replace("loop", r#"title="Promo""#));
         assert_eq!(m.title, "Promo");
+    }
+
+    #[test]
+    fn pictures_that_are_no_links() {
+        let placeholder = "data:image/gif;base64,R0lGODlhAQABAAAAACw=";
+        let pictures = |page: &str| -> Vec<String> {
+            let thumbnails = media_of(page).thumbnails;
+            thumbnails.iter().map(|t| t.url.to_string()).collect()
+        };
+        let player = |poster: &str| format!(r#"<video src="/a.mp4" poster="{poster}"></video>"#);
+        let real = player(" /p.jpg ");
+        assert_eq!(pictures(&real), ["https://site.example/p.jpg"]);
+        for link in [placeholder, "javascript:void(0)", "blob:x", "", " "] {
+            let player = player(link);
+            assert!(pictures(&player).is_empty(), "{link}");
+            // Another copy of the player has the picture.
+            assert_eq!(pictures(&(player.clone() + &real)).len(), 1, "{link}");
+            let page = format!(
+                r#"<meta property="og:image" content="{link}">{player}{}"#,
+                json_ld(&format!(
+                    r#"{{"@type":"VideoObject","thumbnailUrl":["{link}","/t.jpg"]}}"#
+                ))
+            );
+            assert_eq!(pictures(&page), ["https://site.example/t.jpg"], "{link}");
+        }
     }
 
     #[test]
