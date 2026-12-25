@@ -1,0 +1,30 @@
+[package]
+name = "allmedia-ipc"
+description = "One running instance of the app, and links handed to it over a local socket."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+# The messages are the app's own, so not published.
+publish = false
+
+[dependencies]
+# The token by which clients know the app, from the system's own source. The
+# standard library has no such call. Already in the tree.
+getrandom = { version = "0.4", features = ["std"] }
+# Messages are JSON, so that a partner of another build can skip what it does
+# not know.
+serde.workspace = true
+serde_json.workspace = true
+# Unix sockets and Windows named pipes. There is no socket crate behind this.
+tokio = { workspace = true, features = ["io-util", "net", "rt"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[lints]
+workspace = true

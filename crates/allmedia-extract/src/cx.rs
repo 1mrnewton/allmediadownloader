@@ -1,6 +1,6 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use allmedia_net::{Method, Net, NetResponse};
+use allmedia_net::{Method, Net, NetResponse, RequestBuilder};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use url::Url;
@@ -10,6 +10,10 @@ use crate::ExtractError;
 /// Largest page or API response an extractor reads (pages above this are
 /// almost certainly not something we want to parse).
 pub const DEFAULT_PAGE_LIMIT: usize = 8 * 1024 * 1024;
+
+/// Longest wait for the body of a refusal. It is short and follows its
+/// headers at once, or is not worth waiting for.
+const REFUSAL_WAIT: Duration = Duration::from_secs(5);
 
 /// Site constants that change over time, keyed by extractor id, then name.
 ///
@@ -94,11 +98,22 @@ impl ExtractCx {
         url: &Url,
         headers: &[(&str, &str)],
     ) -> Result<NetResponse, ExtractError> {
-        let mut builder = self.net.get(url.clone());
-        for (name, value) in headers {
-            builder = builder.header(*name, *value);
-        }
-        Ok(self.net.send_builder(builder).await?)
+        let request = with_headers(self.net.get(url.clone()), headers);
+        Ok(self.net.send_builder(request).await?)
+    }
+
+    /// Like [`ExtractCx::get`], but returns the reply whatever its status, for
+    /// sites that say why they refuse in the headers or the body. Check
+    /// `status()` before trusting the reply. [`ExtractCx::read_text`] reads it,
+    /// or [`ExtractCx::read_refusal`] if it is one. An `Err` means there was no
+    /// reply at all.
+    pub async fn get_any(
+        &self,
+        url: &Url,
+        headers: &[(&str, &str)],
+    ) -> Result<NetResponse, ExtractError> {
+        let request = with_headers(self.net.get(url.clone()), headers);
+        Ok(self.net.send_builder_any(request).await?)
     }
 
     /// Sends a POST with extra headers and a body. The caller reads the
@@ -110,14 +125,28 @@ impl ExtractCx {
         headers: &[(&str, &str)],
         body: impl Into<String>,
     ) -> Result<NetResponse, ExtractError> {
-        let mut builder = self
+        let request = self
             .net
             .request(Method::POST, url.clone())
             .body(body.into());
-        for (name, value) in headers {
-            builder = builder.header(*name, *value);
-        }
-        Ok(self.net.send_builder(builder).await?)
+        let request = with_headers(request, headers);
+        Ok(self.net.send_builder(request).await?)
+    }
+
+    /// Like [`ExtractCx::post`], but returns the reply whatever its status.
+    /// See [`ExtractCx::get_any`].
+    pub async fn post_any(
+        &self,
+        url: &Url,
+        headers: &[(&str, &str)],
+        body: impl Into<String>,
+    ) -> Result<NetResponse, ExtractError> {
+        let request = self
+            .net
+            .request(Method::POST, url.clone())
+            .body(body.into());
+        let request = with_headers(request, headers);
+        Ok(self.net.send_builder_any(request).await?)
     }
 
     /// POSTs `body` as JSON and parses the JSON reply.
@@ -172,6 +201,20 @@ impl ExtractCx {
         }
         Ok((url, String::from_utf8_lossy(&body).into_owned()))
     }
+
+    /// Reads the body of a refused reply, where a site may say why. Never
+    /// fails: the status and the link already say what happened, so of a body
+    /// that breaks off or stalls this is what came, perhaps nothing.
+    pub async fn read_refusal(&self, response: NetResponse) -> String {
+        response.text_within(REFUSAL_WAIT, self.page_limit).await
+    }
+}
+
+fn with_headers(mut request: RequestBuilder, headers: &[(&str, &str)]) -> RequestBuilder {
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    request
 }
 
 #[cfg(test)]

@@ -82,9 +82,18 @@ dependencies = [
  "allmedia-net",
  "allmedia-store",
  "allmedia-testkit",
+ "percent-encoding",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "allmedia-dash"
+version = "0.1.0"
+dependencies = [
+ "url",
 ]
 
 [[package]]
@@ -92,9 +101,13 @@ name = "allmedia-desktop"
 version = "0.1.0"
 dependencies = [
  "allmedia-core",
+ "allmedia-extract",
+ "allmedia-log",
+ "allmedia-testkit",
  "gpui",
  "libc",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -143,10 +156,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "allmedia-ipc"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.4.3",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "allmedia-js"
 version = "0.1.0"
 dependencies = [
  "rquickjs",
+]
+
+[[package]]
+name = "allmedia-log"
+version = "0.1.0"
+dependencies = [
+ "tracing",
 ]
 
 [[package]]
@@ -170,9 +201,13 @@ name = "allmedia-net"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "http",
+ "hyper",
+ "hyper-util",
  "reqwest",
  "rustls",
  "tokio",
+ "tower-service",
  "tracing",
  "url",
 ]
@@ -189,6 +224,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "allmedia-stream"
+version = "0.1.0"
+dependencies = [
+ "allmedia-hls",
+ "allmedia-net",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "allmedia-testkit"
 version = "0.1.0"
 dependencies = [
@@ -200,7 +245,10 @@ dependencies = [
 name = "allmedia-torrent"
 version = "0.1.0"
 dependencies = [
+ "allmedia-net",
  "ring",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

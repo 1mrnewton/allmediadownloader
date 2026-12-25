@@ -1,6 +1,6 @@
 [package]
 name = "allmedia-torrent"
-description = "BitTorrent data formats with no I/O: bencode, .torrent metainfo files and magnet links."
+description = "BitTorrent: bencode, .torrent metainfo files, magnet links and tracker messages with no I/O, and a tracker client behind a feature."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,8 +11,31 @@ readme = "README.md"
 keywords = ["bittorrent", "torrent", "bencode", "magnet"]
 categories = ["parser-implementations", "encoding"]
 
+[features]
+default = ["net"]
+# The part that talks to trackers. Without it the crate does no I/O and needs
+# no async runtime.
+net = ["dep:allmedia-net", "dep:tokio", "dep:tracing"]
+
 [dependencies]
 ring.workspace = true
+# HTTP trackers: one client, with its proxy and connection limits, for the
+# whole app.
+allmedia-net = { workspace = true, optional = true }
+# UDP trackers: `net` has the socket and the name lookup.
+tokio = { workspace = true, optional = true, features = ["net"] }
+tracing = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "net"] }
+
+[[test]]
+name = "tracker_net"
+required-features = ["net"]
+
+[[example]]
+name = "tracker-announce"
+required-features = ["net"]
 
 [lints]
 workspace = true

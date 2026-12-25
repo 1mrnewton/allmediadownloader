@@ -2,11 +2,13 @@
 
 use std::fmt;
 
+use ring::rand::{SecureRandom, SystemRandom};
+
 /// The name a client gives itself, to trackers and to other peers.
 ///
 /// Any 20 bytes will do. Most clients use a dash, two letters for the
 /// client, four digits for its version, a dash, and twelve random bytes,
-/// which is the form [`PeerId::with_suffix`] makes.
+/// which is the form [`PeerId::random`] and [`PeerId::with_suffix`] make.
 ///
 /// ```
 /// use allmedia_torrent::PeerId;
@@ -21,8 +23,8 @@ impl PeerId {
     /// Length in bytes.
     pub const LEN: usize = 20;
 
-    /// What every id made by [`PeerId::with_suffix`] starts with: the client
-    /// (`AM`) and the version of its peer protocol code (`0100`).
+    /// What every id made here starts with: the client (`AM`) and the
+    /// version of its peer protocol code (`0100`).
     pub const PREFIX: &[u8; 8] = b"-AM0100-";
 
     /// Wraps 20 bytes that are already a peer id.
@@ -38,6 +40,15 @@ impl PeerId {
         prefix.copy_from_slice(Self::PREFIX);
         rest.copy_from_slice(&suffix);
         Self(bytes)
+    }
+
+    /// A new id: [`PeerId::PREFIX`] and twelve bytes from the system's
+    /// random number generator.
+    ///
+    /// Make one for each torrent when it is started and keep it until the
+    /// torrent is stopped: trackers and peers tell clients apart by it.
+    pub fn random() -> Result<Self, NoRandomBytes> {
+        random_bytes().map(Self::with_suffix)
     }
 
     /// Wraps a slice that is already a peer id. `None` unless it is 20
@@ -71,6 +82,28 @@ impl AsRef<[u8]> for PeerId {
     }
 }
 
+/// The system gave no random bytes. This does not happen on a healthy
+/// system.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoRandomBytes;
+
+impl fmt::Display for NoRandomBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the system gave no random bytes")
+    }
+}
+
+impl std::error::Error for NoRandomBytes {}
+
+/// Bytes from the system's random number generator.
+pub(crate) fn random_bytes<const N: usize>() -> Result<[u8; N], NoRandomBytes> {
+    let mut bytes = [0; N];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| NoRandomBytes)?;
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -83,5 +116,15 @@ mod tests {
         assert_eq!(PeerId::from_slice(&[0; 19]), None);
         assert_eq!(PeerId::from_slice(&[0; 21]), None);
         assert_eq!(PeerId::from([7; 20]).as_bytes(), &[7; 20]);
+    }
+
+    #[test]
+    fn a_random_id_has_the_prefix_and_twelve_other_bytes() {
+        let first = PeerId::random().unwrap();
+        let second = PeerId::random().unwrap();
+        assert!(first.as_bytes().starts_with(PeerId::PREFIX));
+        assert!(second.as_bytes().starts_with(PeerId::PREFIX));
+        // Twelve random bytes are the same twice once in 2^96 runs.
+        assert_ne!(first, second);
     }
 }

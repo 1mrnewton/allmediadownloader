@@ -229,6 +229,7 @@ mod tests {
             kind,
             protocol: Protocol::Http,
             url: Url::parse("https://cdn.example.com/f").expect("url"),
+            track: None,
             ext: ext.into(),
             vcodec: vcodec.map(str::to_owned),
             acodec: acodec.map(str::to_owned),
