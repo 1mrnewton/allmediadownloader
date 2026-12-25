@@ -15,8 +15,8 @@ pub(crate) const MAX_STACK_BYTES: usize = 16 * 1024 * 1024;
 pub struct Limits {
     /// The most memory the engine may hold for this sandbox, in bytes. It
     /// counts everything the engine allocates: the script's values, its
-    /// compiled code and the engine's own built-in objects (about a fifth of
-    /// a megabyte before any script runs).
+    /// compiled code and the engine's own built-in objects (about 100 KiB
+    /// before any script runs).
     ///
     /// A value handed back to Rust is copied, and the copy may not be larger
     /// than this either.

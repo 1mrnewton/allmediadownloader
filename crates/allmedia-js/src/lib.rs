@@ -1,8 +1,10 @@
 //! A sandboxed JavaScript runtime for running small untrusted scripts.
 
+mod error;
 mod limits;
 mod value;
 
+pub use error::JsError;
 pub use limits::Limits;
 pub use value::Value;
 
