@@ -47,7 +47,13 @@ fn hex_digit(character: u8) -> Option<u8> {
 /// Whatever `keep` holds, [`decode`] gives `text` back, as long as `keep`
 /// has neither `%` nor, where a plus means a space, `+`.
 pub(crate) fn encode(out: &mut impl Write, text: &str, keep: &[u8]) -> fmt::Result {
-    for byte in text.bytes() {
+    encode_bytes(out, text.as_bytes(), keep)
+}
+
+/// [`encode`] for bytes that need not be text, such as an info-hash on its
+/// way into a tracker link: every byte is judged on its own.
+pub(crate) fn encode_bytes(out: &mut impl Write, bytes: &[u8], keep: &[u8]) -> fmt::Result {
+    for &byte in bytes {
         if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) || keep.contains(&byte) {
             out.write_char(char::from(byte))?;
         } else {
@@ -119,6 +125,13 @@ mod tests {
         );
         assert_eq!(encoded("café", b""), "caf%C3%A9");
         assert_eq!(encoded("\0\n", b""), "%00%0A");
+    }
+
+    #[test]
+    fn bytes_that_are_not_text_are_escaped_one_by_one() {
+        let mut out = String::new();
+        encode_bytes(&mut out, &[0x00, b'a', 0x7f, 0x80, 0xff, b'~', b' '], b"").unwrap();
+        assert_eq!(out, "%00a%7F%80%FF~%20");
     }
 
     #[test]

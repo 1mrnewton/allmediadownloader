@@ -37,7 +37,7 @@
 //! [`Unsupported`]. A hybrid link names both hashes and is read by its
 //! version 1 hash; the other one is kept with the unknown parameters.
 
-mod percent;
+pub(crate) mod percent;
 
 use std::fmt;
 use std::str::FromStr;
