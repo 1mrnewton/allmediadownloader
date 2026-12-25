@@ -1056,10 +1056,8 @@ struct Clip {
     long: f64,
 }
 
-/// Joins clips, one after the other, and says how far off each picture is.
-/// That is how much further it is from the first sound of its clip than it
-/// was there.
-fn off(name: &str, fixture: &str, ahead: f64, clips: &[Clip]) -> Vec<(f64, f64)> {
+/// Clips one after the other, and how many frames of sound each has.
+fn pieces_of(fixture: &str, ahead: f64, clips: &[Clip]) -> (Pieces, Vec<usize>) {
     let mut pieces = Vec::new();
     let mut sounds = Vec::new();
     for clip in clips {
@@ -1069,8 +1067,16 @@ fn off(name: &str, fixture: &str, ahead: f64, clips: &[Clip]) -> Vec<(f64, f64)>
         sounds.push(made.sounds());
         pieces.extend(made.0);
     }
+    (Pieces(pieces), sounds)
+}
+
+/// Joins clips, one after the other, and says how far off each picture is.
+/// That is how much further it is from the first sound of its clip than it
+/// was there.
+fn off(name: &str, fixture: &str, ahead: f64, clips: &[Clip]) -> Vec<(f64, f64)> {
+    let (pieces, sounds) = pieces_of(fixture, ahead, clips);
     let dir = support::scratch(name);
-    let output = Pieces(pieces).join(&dir);
+    let output = pieces.join(&dir);
     let output = output.unwrap_or_else(|e| panic!("{name}: {e}"));
     let got = read(&output.path).expect("read back");
     std::fs::remove_dir_all(&dir).expect("clean up");
@@ -1331,6 +1337,66 @@ fn a_wrong_time_moves_nothing_but_what_it_is_of() {
             }
         }
     }
+}
+
+#[test]
+fn a_wrong_time_inside_a_piece_is_noticed_beside_a_clock_that_starts_anew() {
+    let clip = |pictures: Vec<f64>, end| Clip {
+        pictures,
+        end,
+        clock: 1.4,
+        long: f64::MAX,
+    };
+    let still = [vec![0.0], moving(12.0, 16.0)].concat();
+    let clips = [clip(moving(0.0, 10.0), 10.0), clip(still, 16.0)];
+    let shown = |name: &str, pieces: &Pieces| {
+        let dir = support::scratch(name);
+        let output = pieces.join(&dir).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let got = read(&output.path).expect("read back");
+        std::fs::remove_dir_all(&dir).expect("clean up");
+        [got.video().shown(), got.audio().shown()]
+    };
+    let mut cases = Vec::new();
+    for fixture in ["plain", "h264", "hevc"] {
+        // In the first piece, and among the moving pictures of the second and
+        // the sound of the still one.
+        for (stream, number) in [(ts::PICTURE, 100), (ts::PICTURE, 300)]
+            .into_iter()
+            .chain([5, 20, 25, 36, 40].map(|number| (ts::SOUND, number)))
+        {
+            for at_show in [true, false] {
+                cases.extend((13..33).map(|bit| (fixture, stream, number, at_show, bit)));
+            }
+        }
+    }
+    let whole = ["plain", "h264", "hevc"].map(|fixture| {
+        let (pieces, _) = pieces_of(fixture, 0.0, &clips);
+        let want = shown(&format!("ts-beside-{fixture}"), &pieces);
+        (fixture, pieces, want)
+    });
+    each(&cases, |(fixture, stream, number, at_show, bit)| {
+        let of_fixture = whole.iter().find(|(name, ..)| name == fixture);
+        let (_, pieces, want) = of_fixture.expect("the fixture");
+        let mut pieces = pieces.clone();
+        if !pieces.damage_time(*stream, *number, *at_show, *bit) {
+            return;
+        }
+        let name = format!("ts-beside-{fixture}-{stream}-{number}-{at_show}-{bit}");
+        let got = shown(&name, &pieces);
+        let few = match *stream {
+            ts::PICTURE => [2, 0],
+            _ => [0, 32],
+        };
+        for ((got, want), few) in got.iter().zip(want).zip(few) {
+            assert_eq!(got.len(), want.len(), "{name}");
+            let off = got
+                .iter()
+                .zip(want)
+                .filter(|(a, b)| (*a - *b).abs() > EXACT);
+            let off = off.count();
+            assert!(off <= few, "{name}: {off} are off");
+        }
+    });
 }
 
 #[test]

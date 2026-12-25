@@ -237,7 +237,7 @@ no time goes back, however near the other stream is.
 between two pieces or the clock jumped. So the rule for holes holds there too:
 with more than ten seconds between the last picture of one piece and the first
 of the next, the gap is closed up, and the picture before it lasts as long as
-the one before that. Up to ten seconds, and inside a piece, every picture stands
+the one before that in its piece, or a thirtieth of a second. Up to ten seconds, and inside a piece, every picture stands
 for as long as it did. Pictures stay in their order, and none lies before the
 start of the file.
 
