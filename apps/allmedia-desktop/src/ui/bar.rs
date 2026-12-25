@@ -465,6 +465,26 @@ impl Drawn {
     }
 }
 
+impl Drawn {
+    /// Where the pointer finds the tooltip of each range. No place lies on
+    /// another, and none is narrower than a pixel: of the ranges that share
+    /// one, the first has it. So there are never more than the bar has pixels.
+    fn tip_places(&self) -> Vec<(usize, Span)> {
+        // A pixel that lost its last digits in a division is still one.
+        const PIXEL: f32 = 0.99;
+        let mut taken = 0_f32;
+        let places = self.places.iter().filter_map(|&(ix, span)| {
+            let from = span.from.max(taken);
+            if span.to - from < PIXEL {
+                return None;
+            }
+            taken = span.to;
+            Some((ix, Span { from, to: span.to }))
+        });
+        places.collect()
+    }
+}
+
 /// One range from the start of the file.
 fn one_range_on(fraction: f32, head: bool, width: f32, look: Look) -> Drawn {
     // As good as any size, and the fraction has no more digits than this.
@@ -536,9 +556,8 @@ fn drawing(
         move |bounds: Bounds<Pixels>, window, cx| {
             let drawn = place(bounds.size.width.into());
             let tips = tip.map_or_else(Vec::new, |tip| {
-                let tips = drawn.places.iter();
-                tips.filter(|(_, span)| span.to - span.from >= BAR_RANGE_MIN)
-                    .map(|(ix, span)| range_tip(*ix, *span, tip(*ix), bounds, window, cx))
+                let tips = drawn.tip_places().into_iter();
+                tips.map(|(ix, span)| range_tip(ix, span, tip(ix), bounds, window, cx))
                     .collect()
             });
             (drawn, tips)
@@ -744,6 +763,33 @@ mod tests {
         for pair in drawn.solid.windows(2) {
             assert!(pair[1].from - pair[0].to >= BAR_RANGE_MIN);
         }
+    }
+
+    #[test]
+    fn ranges_that_share_a_pixel_share_a_tooltip() {
+        let total = 100 * GB;
+        let step = total / 10_000;
+        let ranges: Vec<_> = (0..10_000)
+            .map(|i| resting(i * step, i * step + step / 2))
+            .collect();
+        let places = ranges_on(&ranges, total, true, 700., Look::Details).tip_places();
+        assert!((600..=708).contains(&places.len()), "{}", places.len());
+        for pair in places.windows(2) {
+            assert!(pair[1].1.from >= pair[0].1.to, "{pair:?}");
+        }
+
+        // Ten bytes are a pixel. A wide range keeps its own, whatever begins
+        // in the same pixel before it.
+        let tips =
+            |ranges: &[BarRange]| ranges_on(ranges, 1000, true, 100., Look::Details).tip_places();
+        let wide = tips(&[resting(0, 2), resting(3, 4), resting(5, 500)]);
+        assert_eq!(wide, [(0, span(0., 1.)), (2, span(1., 50.))]);
+        // Where there is room, each is where it is drawn.
+        let apart = [on_disk(0, 100, Work::Retrying), resting(500, 600)];
+        let drawn = ranges_on(&apart, 1000, true, 1000., Look::Details);
+        assert_eq!(drawn.tip_places(), drawn.places);
+        // Nothing to point at.
+        assert_eq!(tips(&[on_disk(995, 995, Work::Retrying)]), []);
     }
 
     #[test]
