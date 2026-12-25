@@ -235,21 +235,6 @@ impl Actor {
             order.push(rec.id);
             jobs.insert(rec.id, Entry::new(rec, meta));
         }
-        let finished: Vec<JobId> = order
-            .iter()
-            .filter(|id| jobs.get(id).is_some_and(Entry::has_leftovers))
-            .copied()
-            .collect();
-        // The first `list` tells these places; only later moves are news.
-        let mut place = 0;
-        for id in &order {
-            if let Some(entry) = jobs.get_mut(id) {
-                entry.told_position = entry.is_waiting().then(|| {
-                    place += 1;
-                    place
-                });
-            }
-        }
         info!(jobs = order.len(), "core loaded");
 
         let (itx, irx) = mpsc::unbounded_channel();
@@ -272,9 +257,21 @@ impl Actor {
             closing: watch::Sender::new(false),
             done: false,
         };
-        // The app was cut off right after these were complete.
-        for id in finished {
+        // The app was cut off right after these were complete, with that
+        // stored or not.
+        actor.complete_placed().await;
+        for id in actor.order.clone() {
             actor.drop_work(id).await;
+        }
+        // The first `list` tells these places; only later moves are news.
+        let mut place = 0;
+        for id in &actor.order {
+            if let Some(entry) = actor.jobs.get_mut(id) {
+                entry.told_position = entry.is_waiting().then(|| {
+                    place += 1;
+                    place
+                });
+            }
         }
         Ok(actor)
     }

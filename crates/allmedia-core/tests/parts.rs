@@ -11,7 +11,7 @@ use allmedia_core::{
     AddRequest, Core, CoreConfig, CoreEvent, CoreHandle, DEFAULT_FORMAT, FailureKind, JobId,
     JobState, JobView,
 };
-use allmedia_extract::types::Format;
+use allmedia_extract::{ExtractError, types::Format};
 use allmedia_media::{AudioCodec, MediaError};
 use allmedia_store::{JobRecord, ProgressUpdate, Store};
 use allmedia_testkit::{Page, Server, ServerConfig, serve, serve_pages_logged};
@@ -457,6 +457,65 @@ async fn a_crash_after_the_file_got_its_place_costs_nothing() {
     drop(store);
     s.core = Core::spawn(s.cfg.clone()).await.unwrap();
     assert_eq!(s.files(), ["Sunset.mp4"]);
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_got_its_place_needs_no_page_any_more() {
+    for removed in [false, true] {
+        let mut s = Setup::new("parts-placed-gone", |cfg| {
+            std::fs::write(cfg.database.as_ref().unwrap(), REFUSES_COMPLETION).unwrap();
+        })
+        .await;
+        s.offer_pair(200 * KIB);
+        let id = s.add().await;
+        let done = s.completes(id).await;
+        s.core.shutdown().await.unwrap_err();
+        let looks = s.site.extractions();
+
+        // The format has left the page, and then the page is gone.
+        for gone in [false, true] {
+            if gone {
+                s.site.set(|url| Err(ExtractError::NoMedia(url.clone())));
+            } else {
+                s.offer(vec![h264("other", 720, s.server.url_for(VIDEO))]);
+            }
+            s.core = Core::spawn(s.cfg.clone()).await.unwrap();
+            let again = job(&s.core, id).await;
+            assert_eq!(again.state, JobState::Completed);
+            assert_eq!((&again.dest, again.total), (&done.dest, done.total));
+            assert_eq!(again.name, done.name);
+            if gone && removed {
+                s.core.remove(id, true).await.unwrap();
+                assert_eq!(s.files(), [""; 0]);
+            }
+            let _ = s.core.shutdown().await;
+        }
+        assert_eq!(s.site.extractions(), looks, "nobody asked for the page");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_nobody_heard_of_goes_with_its_job() {
+    let mut s = Setup::new("parts-placed-paused", |cfg| {
+        std::fs::write(cfg.database.as_ref().unwrap(), REFUSES_COMPLETION).unwrap();
+    })
+    .await;
+    s.offer_pair(200 * KIB);
+    let id = s.add().await;
+    s.completes(id).await;
+    s.core.shutdown().await.unwrap_err();
+    // The disk is away while the app starts, and is there again.
+    let (downloads, away) = (s.dir.join("downloads"), s.dir.join("away"));
+    std::fs::rename(&downloads, &away).unwrap();
+    s.cfg.resume_on_start = false;
+    s.core = Core::spawn(s.cfg.clone()).await.unwrap();
+    assert_eq!(job(&s.core, id).await.state, JobState::Paused);
+    let _ = std::fs::remove_dir(&downloads);
+    std::fs::rename(&away, &downloads).unwrap();
+    assert_eq!(s.files(), [format!(".amd-{id}"), "Sunset.mp4".into()]);
+    s.core.remove(id, true).await.unwrap();
+    assert_eq!(s.files(), [""; 0]);
     s.core.shutdown().await.unwrap();
 }
 
