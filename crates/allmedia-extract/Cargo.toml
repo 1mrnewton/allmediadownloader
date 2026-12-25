@@ -1,6 +1,6 @@
 [package]
 name = "allmedia-extract"
-description = "Media extractor framework: the Extractor trait, a registry, a yt-dlp-style format selector, HTML helpers and a generic page extractor."
+description = "Media extractor framework: the Extractor trait, a registry, a small format selector language, HTML helpers and a generic page extractor."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

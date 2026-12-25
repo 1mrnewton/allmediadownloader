@@ -6,8 +6,8 @@ media files behind it.
 - **`Extractor`**: the contract a site implements (`id`, `matches`, `extract`).
   **`Registry`** routes a link to the right extractor and follows hand-offs
   between sites (an embedded player, a short link), with loop protection.
-- **`Selector`**: picks formats with a small yt-dlp-style language. Pure
-  logic, no I/O, usable on its own.
+- **`Selector`**: picks formats with a small selector language. Pure logic,
+  no I/O, usable on its own.
 
   ```text
   bv*+ba/b                    best video + best audio, else best single file

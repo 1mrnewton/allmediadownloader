@@ -1,5 +1,4 @@
-//! Picking formats with a small selector language, similar to yt-dlp's
-//! `-f` syntax. Pure functions, no I/O.
+//! Picking formats with a small selector language. Pure functions, no I/O.
 //!
 //! ```text
 //! selector  := alt ("/" alt)*            first alternative that matches wins
