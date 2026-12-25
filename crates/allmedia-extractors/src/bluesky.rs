@@ -1,8 +1,12 @@
 //! Bluesky posts (bsky.app). See `docs/extractors/bluesky.md`.
 
-use allmedia_extract::{BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Url};
+use allmedia_extract::{BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url};
+use serde_json::Value;
 
 const ID: &str = "bluesky";
+
+/// Defaults for values kept in the [`PatchSet`].
+const API_BASE: &str = "https://public.api.bsky.app";
 
 /// Bluesky posts (bsky.app): videos, pictures and links to other sites.
 #[derive(Debug, Clone, Copy, Default)]
@@ -52,10 +56,39 @@ impl Extractor for Bluesky {
 
     fn extract<'a>(
         &'a self,
-        _cx: &'a ExtractCx,
+        cx: &'a ExtractCx,
         url: &'a Url,
     ) -> BoxFuture<'a, Result<Extraction, ExtractError>> {
-        Box::pin(async move { Err(ExtractError::Unsupported(url.clone())) })
+        Box::pin(async move {
+            let post = classify(url).ok_or_else(|| ExtractError::Unsupported(url.clone()))?;
+            let request = thread_url(&post, cx.patches())?;
+            let _thread: Value = cx.get_json(ID, &request, &[]).await.map_err(explain)?;
+            Err(ExtractError::NoMedia(url.clone()))
+        })
+    }
+}
+
+fn thread_url(post: &PostRef, patches: &PatchSet) -> Result<Url, ExtractError> {
+    let base = patches.str(ID, "api_base", API_BASE).trim_end_matches('/');
+    let mut url = Url::parse(&format!("{base}/xrpc/app.bsky.feed.getPostThread"))
+        .map_err(|e| ExtractError::parse(ID, format!("api_base: {e}")))?;
+    url.query_pairs_mut()
+        .append_pair(
+            "uri",
+            &format!("at://{}/app.bsky.feed.post/{}", post.actor, post.rkey),
+        )
+        .append_pair("depth", "0")
+        .append_pair("parentHeight", "0");
+    Ok(url)
+}
+
+/// The API answers 400 for a post or author that doesn't exist. The body says
+/// so too, but a 400 can't mean anything else for the links we accept.
+fn explain(e: ExtractError) -> ExtractError {
+    match e.http_status() {
+        Some(400 | 404) => ExtractError::NotFound,
+        Some(429) => ExtractError::RateLimited,
+        _ => e,
     }
 }
 
