@@ -312,10 +312,13 @@ export function isLike(master, variant, url) {
   const below = (one) => (one.origin === first.origin && one.folder.startsWith(first.folder) ? one.folder.slice(first.folder.length) : null);
   const [mine, theirs] = [below(known), below(other)];
   if ((mine === null) !== (theirs === null)) return false;
+  // "film1_720p.m3u8" is a quality of "film1.m3u8", and "film2.m3u8" is the next film.
+  const named = mine !== null && startsWithName(first, mine + known.name);
+  if (named && !startsWithName(first, theirs + other.name)) return false;
+  if (carriesName(first, known) && !carriesName(first, other)) return false;
   // The master's folder is the video's own, for a quality lies below it. The root is nobody's.
   if (mine && theirs && first.folder !== "/") {
-    if (startsWithName(first, mine + known.name)) return startsWithName(first, theirs + other.name);
-    return isKindOf(mine.split("/"), theirs.split("/"));
+    return named || isKindOf(mine.split("/"), theirs.split("/"));
   }
   if (mine === null && known.origin === first.origin) {
     const [at, there] = [insertedAt(first, known), insertedAt(first, other)];
@@ -326,6 +329,12 @@ export function isLike(master, variant, url) {
 
 /** Whether `rest`, a path from the master's folder on, begins with the master's name and goes on behind it. */
 const startsWithName = ({ name }, rest) => !!name && rest.startsWith(name) && /^[^\p{L}\p{N}]/u.test(rest.slice(name.length));
+
+/** Whether a folder or the name of a playlist is called like the video of a master, wherever the playlist lies. */
+function carriesName(master, { folder, name }) {
+  const own = ownPart(master.name);
+  return !!own && [...folder.split("/"), name].some((part) => part === master.name || startsWithName(master, part) || ownPart(part) === own);
+}
 
 /** Whether folders below a master name what the `known` ones name: a quality, a number, or something else. */
 function isKindOf(known, folders) {
@@ -347,11 +356,18 @@ function insertedAt(first, other) {
 
 const nameOf = ({ name }) => (LANGUAGE.test(name) && !saysVariant(name) ? "language" : pattern(name));
 
+/** Whether a quality is named in the one and not in the other. A token names one only if chance can't have made it. */
+function losesQuality(known, other) {
+  const says = (part) => (isToken(part) ? wordsOf(part).some((word) => /^\d{3,4}(?:p\d{0,3}|x\d{3,4})$/.test(word) || TRACK.test(word)) : saysVariant(part));
+  return says(known) && !says(other);
+}
+
 /** The same place on the same server, or on one with another number, but for the quality and one number or token among the folders. */
 function isAlike(known, other) {
   const server = ({ origin }) => origin.replace(/\d+/g, "0");
   const [mine, theirs] = [known.folder.split("/"), other.folder.split("/")];
   if (server(known) !== server(other) || mine.length !== theirs.length || nameOf(known) !== nameOf(other)) return false;
+  if ([...mine, known.name].some((part, i) => losesQuality(part, [...theirs, other.name][i]))) return false;
   const others = mine.flatMap((part, i) => (part === theirs[i] ? [] : [[pattern(part), pattern(theirs[i])]]));
   return others.every(([one, two]) => one === two) && others.filter(([one]) => one.includes("#")).length <= 1;
 }
