@@ -368,9 +368,13 @@ name = "allmedia-update"
 version = "0.1.0"
 dependencies = [
  "allmedia-net",
+ "allmedia-signed",
+ "allmedia-testkit",
  "ring",
  "serde",
  "serde_json",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

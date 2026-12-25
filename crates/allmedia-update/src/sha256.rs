@@ -64,6 +64,7 @@ impl fmt::Display for BadSha256 {
 impl std::error::Error for BadSha256 {}
 
 /// Makes a sum of bytes that arrive one after the other.
+#[derive(Clone)]
 pub(crate) struct Hasher(Context);
 
 impl Hasher {
