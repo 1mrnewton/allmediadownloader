@@ -96,16 +96,31 @@ impl SeenStream {
 
 /// Collects what ffmpeg prints about its inputs, a line at a time.
 ///
-/// Among that are the tags of the files, and while a line break in what a
-/// tag says is printed as such, one in a tag's name starts a line that can
-/// pass for ffmpeg's own. So a line counts only where ffmpeg would print it.
-/// There is no output in such a run, and no line is read as the start of one.
+/// Among that are the tags of the files and of their streams. A line break in
+/// what a tag says starts a line without a level, and those are not read. One
+/// in a tag's name can start a line that passes for ffmpeg's own. So a line
+/// counts only where ffmpeg would print it. There is no output in such a run,
+/// and no line is read as the start of one.
 #[derive(Debug, Default)]
 pub(crate) struct Look {
-    inputs: Vec<Seen>,
-    /// Whether the newest input's own tags are over. They come between its
-    /// name and its length, and can be called anything.
-    past_tags: bool,
+    inputs: Vec<Listed>,
+    /// The one whose account goes on.
+    current: usize,
+}
+
+/// An input, and how far ffmpeg's account of it has come: its name, its own
+/// tags, its length, its chapters, and its streams with the tags of each.
+#[derive(Debug, Default)]
+struct Listed {
+    seen: Seen,
+    /// Whether a length was given, which comes behind the input's own tags.
+    has_length: bool,
+    /// Whether tags came that are not the input's own. The length was before
+    /// them.
+    past_length: bool,
+    /// Whether the streams may come in any order: by programme, or by group.
+    /// Otherwise they come by number, and none is left out.
+    in_any_order: bool,
 }
 
 impl Look {
@@ -114,47 +129,101 @@ impl Look {
             return;
         };
         if let Some(name) = text.strip_prefix("Input #") {
-            let number = name.split_once(',').and_then(|(n, _)| n.parse().ok());
-            if number == Some(self.inputs.len()) && (self.past_tags || self.inputs.is_empty()) {
-                self.inputs.push(Seen::default());
-                self.past_tags = false;
+            let next = match self.inputs.get(self.current) {
+                None => Some(0),
+                Some(input) => input.has_length.then_some(self.current + 1),
+            };
+            if let Some((number, _)) = name.split_once(',')
+                && next.is_some_and(|next| number.parse() == Ok(next))
+            {
+                // One with this number was a tag when a stream of the input
+                // before it came after it.
+                self.inputs.truncate(self.current + 1);
+                self.current = self.inputs.len();
+                self.inputs.push(Listed::default());
             }
             return;
         }
-        let Some(input) = self.inputs.last_mut() else {
-            return;
-        };
-        if let Some(times) = text.strip_prefix("  Duration: ") {
-            self.past_tags = true;
-            // The last one is ffmpeg's. What came before it was a tag.
-            input.streams.clear();
-            let mut parts = times.split(", ");
-            input.duration = parts.next().and_then(clock);
-            input.start = parts
-                .find_map(|part| part.strip_prefix("start: "))
-                .and_then(|start| start.trim().parse().ok());
-            return;
-        }
-        // Streams stand further out than their tags do.
         let line = text.trim_start();
-        if self.past_tags
+        // Streams stand further out than their tags do.
+        if let Some(stream) = line.strip_prefix("Stream #")
             && text.len() - line.len() <= 4
-            && let Some(stream) = line.strip_prefix("Stream #").and_then(stream)
-            // One that is part of two programs is listed under both.
-            && input.streams.iter().all(|seen| seen.index != stream.index)
         {
-            input.streams.push(stream);
+            // Each says which input it is in.
+            let number = stream.split_once(':').and_then(|(n, _)| n.parse().ok());
+            if let Some(number) = number
+                && let Some(input) = self.inputs.get_mut::<usize>(number)
+                && input.stream(stream)
+            {
+                self.current = number;
+            }
+        } else if let Some(input) = self.inputs.get_mut(self.current) {
+            input.other(text);
         }
     }
 
     /// The inputs that were opened, in order. ffmpeg opens them one after
     /// another and stops at the first it cannot, so with fewer than were
     /// given, the next one is the one that failed.
-    pub(crate) fn finish(mut self) -> Vec<Seen> {
-        for input in &mut self.inputs {
+    pub(crate) fn finish(self) -> Vec<Seen> {
+        let mut inputs: Vec<Seen> = self.inputs.into_iter().map(|input| input.seen).collect();
+        for input in &mut inputs {
             input.streams.sort_by_key(|stream| stream.index);
         }
-        self.inputs
+        inputs
+    }
+}
+
+impl Listed {
+    /// Takes a stream, and says whether it is one.
+    fn stream(&mut self, text: &str) -> bool {
+        if !self.has_length {
+            return false;
+        }
+        let Some(stream) = stream(text) else {
+            // Its language has a line break in it, and what comes next may be
+            // the rest of that.
+            self.past_length = true;
+            self.in_any_order = true;
+            return false;
+        };
+        let streams = &mut self.seen.streams;
+        let is_next = if self.in_any_order {
+            // One that is part of two programmes is listed under both.
+            streams.iter().all(|seen| seen.index != stream.index)
+        } else {
+            stream.index == streams.len()
+        };
+        if is_next {
+            streams.push(stream);
+        }
+        is_next
+    }
+
+    fn other(&mut self, text: &str) {
+        if let Some(times) = text.strip_prefix("  Duration: ") {
+            if self.past_length {
+                return;
+            }
+            // The last one is ffmpeg's. What came before it was a tag.
+            let mut parts = times.split(", ");
+            self.seen = Seen {
+                duration: parts.next().and_then(clock),
+                start: parts
+                    .find_map(|part| part.strip_prefix("start: "))
+                    .and_then(|start| start.trim().parse().ok()),
+                streams: Vec::new(),
+            };
+            self.has_length = true;
+            self.in_any_order = false;
+        } else if self.has_length {
+            // The heading of the input's own tags stands further out than
+            // those of a chapter, a programme and a stream.
+            self.past_length |= text.starts_with("    ") && text.trim_start() == "Metadata:";
+            // The first of these comes before any stream.
+            self.in_any_order |= self.seen.streams.is_empty()
+                && (text.starts_with("  Program ") || text.starts_with("  Stream group #"));
+        }
     }
 }
 
@@ -388,5 +457,140 @@ mod tests {
                 assert_eq!(seen.streams[0].codec, codec, "{name}");
             }
         }
+    }
+
+    /// Two inputs, with this among the tags of the first one's first stream.
+    fn in_a_streams_tags(lines: &str) -> Vec<Seen> {
+        look(&format!(
+            "\
+[info] Input #0, matroska,webm, from 'file:v.mkv':
+[info]   Metadata:
+[info]     ENCODER         : Lavf62.12.101
+[info]   Duration: 00:00:02.00, start: 0.500000, bitrate: 193 kb/s
+[info]   Stream #0:0: Video: h264 (High), yuv420p(tv, progressive), 128x96 [SAR 1:1 DAR 4:3], 25 fps, 25 tbr, 1k tbn
+[info]     Metadata:
+{lines}
+[info]       DURATION        : 00:00:02.000000000
+[info]   Stream #0:1: Audio: aac (LC), 44100 Hz, mono, fltp
+[info]     Metadata:
+[info]       ENCODER         : Lavc62.28.101 aac
+[info] Input #1, mp3, from 'file:a.mp3':
+[info]   Duration: 00:00:03.00, start: 0.000000, bitrate: 128 kb/s
+[info]   Stream #1:0: Audio: mp3 (mp3float), 44100 Hz, stereo, fltp, 128 kb/s
+[fatal] At least one output file must be specified
+"
+        ))
+    }
+
+    #[track_caller]
+    fn are_the_real_ones(seen: &[Seen], what: &str) {
+        let found: Vec<_> = seen
+            .iter()
+            .map(|seen| {
+                let codecs: Vec<&str> = seen.streams.iter().map(|s| s.codec.as_str()).collect();
+                (seen.duration, seen.start, codecs)
+            })
+            .collect();
+        let real = [
+            (Some(2.0), Some(0.5), vec!["h264", "aac"]),
+            (Some(3.0), Some(0.0), vec!["mp3"]),
+        ];
+        assert_eq!(found, real, "{what}");
+    }
+
+    #[test]
+    fn a_title_that_reads_like_messages() {
+        // The first is how ffmpeg prints it. The others have a level in
+        // front of each line, further in and as far out as ffmpeg's own.
+        for title in [
+            "\
+[info]       title           : one
+                      : Duration: 00:00:01.00
+                      : Stream #0:5: Video: h264
+                      : [info]   Duration: 00:00:01.00
+                      : [info]   Stream #0:5: Video: h264",
+            "\
+[info]       title           : one
+[info]                       : Duration: 00:00:01.00
+[info]                       : Stream #0:5: Video: h264",
+            "\
+[info]       title           : one
+[info]       Duration: 00:00:01.00
+[info]       Stream #0:5: Video: h264",
+            "\
+[info]       title           : one
+[info] Duration: 00:00:01.00
+[info] Stream #0:5: Video: h264",
+            "\
+[info]       title           : one
+[info]   Duration: 00:00:01.00
+[info]   Stream #0:5: Video: h264",
+        ] {
+            are_the_real_ones(&in_a_streams_tags(title), title);
+        }
+    }
+
+    #[test]
+    fn names_of_a_streams_tags_that_read_like_messages() {
+        for name in [
+            "  Duration: 00:00:09.00, start: 9.000000, bitrate: 1 kb/s",
+            "  Duration: 00:00:09.00, start: 9.000000\n[info]   Stream #0:0: Audio: mp3, 1 Hz",
+            "  Stream #0:0: Audio: mp3, 1 Hz",
+            "  Stream #0:5: Video: h264, 1x1",
+            "  Stream #1:0: Video: h264, 1x1",
+            "  Program 1\n[info]   Stream #0:5: Video: h264, 1x1",
+            "  Stream group #0:0: Tile Grid\n[info]   Stream #0:5: Video: h264, 1x1",
+            "Input #0, mp3, from 'file:b.mp3':",
+            // The second input takes the place of the one in the name.
+            "Input #1, mp3, from 'file:b.mp3':",
+            "Input #1, mp3, from 'file:b.mp3':\n[info]   Duration: 00:00:09.00, start: 9.000000",
+            "Input #2, mp3, from 'file:b.mp3':",
+            "Output #0, mp3, to 'file:b.mp3':",
+        ] {
+            let lines = format!("[info]       KEY\n[info] {name}: v");
+            are_the_real_ones(&in_a_streams_tags(&lines), name);
+        }
+    }
+
+    #[test]
+    fn a_language_that_reads_like_messages() {
+        let seen = look(
+            "\
+[info] Input #0, matroska,webm, from 'file:v.mkv':
+[info]   Duration: 00:00:02.00, start: 0.500000, bitrate: 193 kb/s
+[info]   Stream #0:0(x
+[info]   Duration: 00:00:09.00, start: 9.000000, bitrate: 1 kb/s
+[info]  y): Video: h264 (High), yuv420p(tv, progressive), 128x96, 25 fps, 25 tbr, 1k tbn
+[info]   Stream #0:1(eng): Audio: aac (LC), 44100 Hz, mono, fltp
+",
+        );
+        assert_eq!(seen[0].duration, Some(2.0));
+        assert_eq!(seen[0].start, Some(0.5));
+        // The first is lost, and is not taken for something else.
+        let found: Vec<usize> = seen[0].streams.iter().map(|s| s.index).collect();
+        assert_eq!(found, [1]);
+    }
+
+    #[test]
+    fn tags_of_a_chapter_and_streams_in_groups() {
+        let seen = look(
+            "\
+[info] Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'file:a.mp4':
+[info]   Duration: 00:00:02.00, start: 0.000000, bitrate: 351 kb/s
+[info]   Chapters:
+[info]     Chapter #0:0: start 0.000000, end 2.000000
+[info]       Metadata:
+[info]         KEY
+[info]   Duration: 00:00:09.00, start: 9.000000, bitrate: 1 kb/s: v
+[info]   Stream group #0:0[0x1]: IAMF Audio Element:
+[info]     Layer 0: stereo
+[info]   Stream #0:3[0x4](und): Video: h264 (Main) (avc1 / 0x31637661), yuv420p, 128x96, 25 fps
+[info]   Stream #0:4[0x5](und): Audio: aac (LC) (mp4a / 0x6134706D), 44100 Hz, mono, fltp
+",
+        );
+        assert_eq!(seen[0].duration, Some(2.0));
+        // Those in the group are not listed, and leave a gap.
+        let found: Vec<usize> = seen[0].streams.iter().map(|s| s.index).collect();
+        assert_eq!(found, [3, 4]);
     }
 }

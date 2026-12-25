@@ -118,6 +118,13 @@ the other, so five hundred of them make no longer a command than two.
 - Sound that starts more than a minute, or 200 MB, into MPEG-TS is not found,
   and the file is refused if the operation names it. Sound that the
   operation does not name can be left out when it starts some seconds in.
+- What a file holds is read from what ffmpeg prints about it, and ffmpeg
+  prints the name of a tag as it is. When a name has line breaks in it and
+  its lines read like ffmpeg's own, they are known by their place. A name
+  that imitates just what comes next there can't be told from it: the next
+  stream by its number, the next input, or a length with a stream and its
+  tags behind it. Then a track is missed or taken for another one. A stream
+  whose language has a line break in it is missed as well.
 - The clock of a stream may start over at an advertisement. ffmpeg mends that
   in pieces of MPEG-TS, and not in pieces of fragmented MP4.
 - When the program named is a script that starts ffmpeg, a cancel ends the
