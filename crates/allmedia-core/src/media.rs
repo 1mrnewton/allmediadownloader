@@ -310,6 +310,9 @@ fn same_format<'a>(info: &'a MediaInfo, remembered: &FormatPick) -> Result<&'a F
 ///   gets the video it would have picked.
 /// - A sound-only file is not taken in place of a video that exists but
 ///   cannot be had yet. A selector that asks for sound alone still gets it.
+/// - A silent video is not taken in place of one whose sound exists but
+///   cannot be had yet. A selector that asks for the picture alone (`bv`)
+///   still gets it.
 pub(crate) fn pick<'a>(info: &'a MediaInfo, selector: &Selector) -> Result<&'a Format, Failure> {
     if info.drm {
         return Err(ExtractError::Drm.into());
@@ -373,6 +376,18 @@ pub(crate) fn pick<'a>(info: &'a MediaInfo, selector: &Selector) -> Result<&'a F
     };
     if format.kind == FormatKind::AudioOnly && has_video && ideal() != Some(FormatKind::AudioOnly) {
         return Err(out_of_reach());
+    }
+    if format.kind == FormatKind::VideoOnly && has_sound {
+        // The sound may be a stream, which the selector was not shown: it
+        // then settles for the silent file (`bv*+ba/b/bv`). Shown
+        // everything, a selector that wants sound does not.
+        let wants_silence = matches!(
+            selector.select(&info.formats, duration),
+            Some(Selection::Single(f)) if f.kind == FormatKind::VideoOnly
+        );
+        if !wants_silence {
+            return Err(out_of_reach());
+        }
     }
     Ok(format)
 }
@@ -566,6 +581,42 @@ mod tests {
             Err(FailureKind::NeedsStreams)
         );
         assert_eq!(picked(&page, "ba").unwrap(), "a");
+    }
+
+    #[test]
+    fn a_video_whose_sound_is_a_stream_is_not_saved_silent() {
+        // The sound is left out of what the selector may take, but the
+        // media has it.
+        let page = info(vec![
+            video("v720", 720),
+            format("a", FormatKind::AudioOnly, Protocol::Hls, None),
+        ]);
+        for selector in [
+            DEFAULT_FORMAT.to_owned(),
+            DEFAULT_SELECTOR.to_owned(),
+            Preset::MaxHeight(1080).selector(),
+            Preset::Compatible.selector(),
+        ] {
+            assert_eq!(
+                picked(&page, &selector),
+                Err(FailureKind::NeedsStreams),
+                "{selector}"
+            );
+        }
+        // Asked for by name, the picture alone is what the user wants.
+        assert_eq!(picked(&page, "bv").unwrap(), "v720");
+        assert_eq!(picked(&page, "v720").unwrap(), "v720");
+
+        // The same with the whole video as a stream beside the silent file.
+        let page = info(vec![
+            video("v720", 720),
+            format("hls", FormatKind::Muxed, Protocol::Hls, Some(720)),
+        ]);
+        assert_eq!(
+            picked(&page, DEFAULT_SELECTOR),
+            Err(FailureKind::NeedsStreams)
+        );
+        assert_eq!(picked(&page, "bv").unwrap(), "v720");
     }
 
     #[test]
