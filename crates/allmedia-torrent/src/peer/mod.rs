@@ -9,9 +9,11 @@
 pub const BLOCK_SIZE: u32 = 16 * 1024;
 
 mod bitfield;
+mod decoder;
 mod handshake;
 mod message;
 
 pub use bitfield::{Bitfield, BitfieldError};
+pub use decoder::{DecodeError, Decoder};
 pub use handshake::{Handshake, HandshakeError, HandshakeReader, Reserved};
 pub use message::{Block, Message};
