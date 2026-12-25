@@ -291,18 +291,23 @@ fn files(list: &Value<'_>) -> Result<Vec<File>, Error> {
     for (index, entry) in entries.iter().enumerate() {
         let dict = entry.as_dict().ok_or(Error::WrongType("file"))?;
         let length = file_length(dict)?;
-        let path = file_path(dict, index)?;
-        // Compared as they will be on disk: two names that differ only in
-        // characters a disk cannot hold would be one file.
-        let on_disk: Vec<String> = path.iter().map(|part| safe_part(part)).collect();
-        if !tree.add_file(&on_disk) {
-            return Err(Error::PathConflict(index));
-        }
         // BEP 47: `attr` is a string of flags, `p` for padding.
         let padding = dict
             .get("attr")
             .and_then(Value::as_bytes)
             .is_some_and(|flags| flags.contains(&b'p'));
+        let path = file_path(dict, index)?;
+        // Padding is never written, so its path takes no place on disk and
+        // cannot be in the way of anything. It usually is `.pad/<length>`,
+        // the same for every padding file of one length.
+        if !padding {
+            // Compared as they will be on disk: two names that differ only
+            // in characters a disk cannot hold would be one file.
+            let on_disk: Vec<String> = path.iter().map(|part| safe_part(part)).collect();
+            if !tree.add_file(&on_disk) {
+                return Err(Error::PathConflict(index));
+            }
+        }
         files.push(File {
             path,
             length,
@@ -810,6 +815,80 @@ mod tests {
         assert_eq!(info.files()[1].path(), [".pad", "1"]);
         assert_eq!(info.safe_path(2), Some(PathBuf::from("folder/b")));
         assert!(!parse(single()).unwrap().files()[0].is_padding());
+    }
+
+    /// A padding file of `length` bytes on the path BEP 47 recommends.
+    fn pad(length: i64) -> Item {
+        Item::dict([
+            ("attr", Item::from("p")),
+            ("length", Item::from(length)),
+            (
+                "path",
+                Item::list([Item::from(".pad"), Item::from(length.to_string())]),
+            ),
+        ])
+    }
+
+    /// `entries` with pieces of 16 384 bytes and `count` piece hashes.
+    fn with_large_pieces(entries: Vec<(&'static str, Item)>, count: u8) -> Info {
+        let entries = with(entries, "piece length", Some(Item::from(16_384)));
+        parse(with(entries, "pieces", Some(Item::from(hashes(count))))).unwrap()
+    }
+
+    #[test]
+    fn padding_files_of_one_length_share_a_path() {
+        // Every file but the last is padded to a piece boundary, so two
+        // files of one length are followed by the same padding file.
+        let entries = multi(vec![
+            file(10_000, &["a"]),
+            pad(6384),
+            file(10_000, &["b"]),
+            pad(6384),
+            file(5, &["c"]),
+        ]);
+        let info = with_large_pieces(entries, 3);
+        let files = info.files();
+        assert_eq!(files[1].path(), [".pad", "6384"]);
+        assert_eq!(files[3].path(), [".pad", "6384"]);
+        assert!(files[1].is_padding() && files[3].is_padding());
+        // Each content file starts on a piece boundary.
+        assert_eq!(files[2].offset(), 16_384);
+        assert_eq!(files[4].offset(), 32_768);
+        assert_eq!(info.total_length(), 32_773);
+        let on_disk: Vec<Option<PathBuf>> = (0..5).map(|index| info.safe_path(index)).collect();
+        assert_eq!(
+            on_disk,
+            [
+                Some(PathBuf::from("folder/a")),
+                None,
+                Some(PathBuf::from("folder/b")),
+                None,
+                Some(PathBuf::from("folder/c")),
+            ]
+        );
+    }
+
+    #[test]
+    fn padding_is_never_in_the_way_of_content() {
+        // A file where the padding has its folder, and one on its very path.
+        let entries = multi(vec![
+            file(1, &[".pad"]),
+            pad(3),
+            file(4, &["d", "x"]),
+            Item::dict([
+                ("attr", Item::from("p")),
+                ("length", Item::from(4)),
+                ("path", Item::list([Item::from("d"), Item::from("x")])),
+            ]),
+        ]);
+        let info = parse(entries).unwrap();
+        assert_eq!(info.safe_path(0), Some(PathBuf::from("folder/.pad")));
+        assert_eq!(info.safe_path(1), None);
+        assert_eq!(info.safe_path(2), Some(PathBuf::from("folder/d/x")));
+        assert_eq!(info.safe_path(3), None);
+        // Content is still held to it.
+        let entries = multi(vec![file(1, &["x"]), pad(3), file(4, &["x"])]);
+        assert_eq!(parse(entries), Err(Error::PathConflict(2)));
     }
 
     #[test]
