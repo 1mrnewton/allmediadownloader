@@ -25,6 +25,10 @@
 //! knowledge of media goes (stream count, codecs, duration, payload bytes),
 //! and it is written with the case.
 //!
+//! What a check cannot see is another backend's output. The files stay where
+//! they were written, and [`Report::output`] says what each run that passed
+//! gave back, so a caller can lay the outputs of two backends side by side.
+//!
 //! This module holds the harness only. It has no fixture media and no case
 //! list: those come with the first backend. A cancel in the middle of a
 //! run is not checked here either, because when it lands depends on
@@ -130,8 +134,25 @@ pub enum Outcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
     backends: Vec<&'static str>,
-    /// One row per case, with one outcome per backend.
-    rows: Vec<(String, Vec<Outcome>)>,
+    /// One row per case, with one cell per backend.
+    rows: Vec<(String, Vec<Cell>)>,
+}
+
+/// One backend on one case.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Cell {
+    outcome: Outcome,
+    /// What the real run returned, when the case passed.
+    output: Option<MediaOutput>,
+}
+
+impl From<Outcome> for Cell {
+    fn from(outcome: Outcome) -> Self {
+        Self {
+            outcome,
+            output: None,
+        }
+    }
 }
 
 impl Report {
@@ -147,9 +168,19 @@ impl Report {
 
     /// How `backend` did on `case`.
     pub fn outcome(&self, case: &str, backend: &str) -> Option<&Outcome> {
+        self.cell(case, backend).map(|cell| &cell.outcome)
+    }
+
+    /// What `backend` wrote for `case`: `None` when it did not pass the
+    /// case. The file is still there, in the folder the run was given.
+    pub fn output(&self, case: &str, backend: &str) -> Option<&MediaOutput> {
+        self.cell(case, backend)?.output.as_ref()
+    }
+
+    fn cell(&self, case: &str, backend: &str) -> Option<&Cell> {
         let column = self.backends.iter().position(|name| *name == backend)?;
-        let (_, outcomes) = self.rows.iter().find(|(name, _)| name == case)?;
-        outcomes.get(column)
+        let (_, cells) = self.rows.iter().find(|(name, _)| name == case)?;
+        cells.get(column)
     }
 
     /// True when no backend failed a case it said it supports.
@@ -168,11 +199,11 @@ impl Report {
     }
 
     fn cells(&self) -> impl Iterator<Item = (&str, &'static str, &Outcome)> {
-        self.rows.iter().flat_map(|(case, outcomes)| {
+        self.rows.iter().flat_map(|(case, cells)| {
             self.backends
                 .iter()
-                .zip(outcomes)
-                .map(|(backend, outcome)| (case.as_str(), *backend, outcome))
+                .zip(cells)
+                .map(|(backend, cell)| (case.as_str(), *backend, &cell.outcome))
         })
     }
 }
@@ -197,10 +228,10 @@ impl fmt::Display for Report {
             line.push_str(&format!("  {backend:width$}"));
         }
         writeln!(f, "{}", line.trim_end())?;
-        for (case, outcomes) in &self.rows {
+        for (case, cells) in &self.rows {
             let mut line = format!("{case:first$}");
-            for (outcome, width) in outcomes.iter().zip(&widths) {
-                let cell = match outcome {
+            for (cell, width) in cells.iter().zip(&widths) {
+                let cell = match cell.outcome {
                     Outcome::Passed => "pass",
                     Outcome::Unsupported { .. } => "-",
                     Outcome::Failed { .. } => "FAIL",
@@ -244,11 +275,11 @@ pub async fn run(backends: &[Arc<dyn MediaBackend>], cases: &[Case], work: &Path
     let mut rows = Vec::with_capacity(cases.len());
     for (index, case) in cases.iter().enumerate() {
         let folder = work.join(format!("{:02}-{}", index + 1, slug(&case.name)));
-        let mut outcomes = Vec::with_capacity(backends.len());
+        let mut cells = Vec::with_capacity(backends.len());
         for backend in backends {
-            outcomes.push(run_case(backend.as_ref(), case, &folder).await);
+            cells.push(run_case(backend.as_ref(), case, &folder).await);
         }
-        rows.push((case.name.clone(), outcomes));
+        rows.push((case.name.clone(), cells));
     }
     Report {
         backends: backends.iter().map(|backend| backend.name()).collect(),
@@ -256,17 +287,17 @@ pub async fn run(backends: &[Arc<dyn MediaBackend>], cases: &[Case], work: &Path
     }
 }
 
-async fn run_case(backend: &dyn MediaBackend, case: &Case, folder: &Path) -> Outcome {
+async fn run_case(backend: &dyn MediaBackend, case: &Case, folder: &Path) -> Cell {
     let dir = folder.join(format!("{}-cancelled", backend.name()));
     let op = match set_up(case, &dir) {
         Ok(op) => op,
-        Err(reason) => return Outcome::Failed { reason },
+        Err(reason) => return Outcome::Failed { reason }.into(),
     };
     // The question needs the operation's shape only; `supports` opens nothing.
     if let Support::No { reason } = backend.supports(&op.spec()) {
         // Nothing will run here, so the files set up for it can go.
         let _ = fs::remove_dir_all(&dir);
-        return Outcome::Unsupported { reason };
+        return Outcome::Unsupported { reason }.into();
     }
     let steps = async {
         cancelled_before_the_start(backend, op, &dir).await?;
@@ -274,8 +305,11 @@ async fn run_case(backend: &dyn MediaBackend, case: &Case, folder: &Path) -> Out
         real_run(backend, case, folder).await
     };
     match steps.await {
-        Ok(()) => Outcome::Passed,
-        Err(reason) => Outcome::Failed { reason },
+        Ok(output) => Cell {
+            outcome: Outcome::Passed,
+            output: Some(output),
+        },
+        Err(reason) => Outcome::Failed { reason }.into(),
     }
 }
 
@@ -333,7 +367,11 @@ async fn missing_input(
     }
 }
 
-async fn real_run(backend: &dyn MediaBackend, case: &Case, folder: &Path) -> Result<(), String> {
+async fn real_run(
+    backend: &dyn MediaBackend,
+    case: &Case,
+    folder: &Path,
+) -> Result<MediaOutput, String> {
     let dir = folder.join(backend.name());
     let op = set_up(case, &dir)?;
     let out = op.out().clone();
@@ -378,10 +416,10 @@ async fn real_run(backend: &dyn MediaBackend, case: &Case, folder: &Path) -> Res
     if !changed.is_empty() {
         return Err(changed.join(", "));
     }
-    match &case.check {
-        Some(check) => check(&output),
-        None => Ok(()),
+    if let Some(check) = &case.check {
+        check(&output)?;
     }
+    Ok(output)
 }
 
 /// Makes `dir` new and empty and lets the case put its files there.
@@ -559,23 +597,32 @@ mod tests {
         assert_eq!(changes(&file, &folder, None), ["clip.mp4 was changed"]);
     }
 
+    fn passed(path: &str) -> Cell {
+        Cell {
+            outcome: Outcome::Passed,
+            output: Some(MediaOutput::new(path, crate::Container::Mp4, vec![])),
+        }
+    }
+
     fn report() -> Report {
         Report {
             backends: vec!["cutlass", "ffmpeg"],
             rows: vec![
                 (
                     "merge to MP4".into(),
-                    vec![Outcome::Passed, Outcome::Passed],
+                    vec![passed("cutlass/out.mp4"), passed("ffmpeg/out.mp4")],
                 ),
                 (
                     "merge to WebM".into(),
                     vec![
                         Outcome::Unsupported {
                             reason: "WebM isn't built yet".into(),
-                        },
+                        }
+                        .into(),
                         Outcome::Failed {
                             reason: "the output file is empty".into(),
-                        },
+                        }
+                        .into(),
                     ],
                 ),
             ],
@@ -620,6 +667,14 @@ not supported:
         );
         assert_eq!(report.outcome("merge to MP4", "gstreamer"), None);
         assert_eq!(report.outcome("tag", "ffmpeg"), None);
+        let written = |case, backend| Some(report.output(case, backend)?.path.as_path());
+        assert_eq!(
+            written("merge to MP4", "ffmpeg"),
+            Some(Path::new("ffmpeg/out.mp4"))
+        );
+        assert_eq!(written("merge to WebM", "cutlass"), None);
+        assert_eq!(written("merge to WebM", "ffmpeg"), None);
+        assert_eq!(written("tag", "ffmpeg"), None);
         assert!(!report.all_passed());
         assert_eq!(
             report.failures(),
@@ -630,7 +685,7 @@ not supported:
     #[test]
     fn a_report_without_failures_passes_even_with_gaps() {
         let mut report = report();
-        report.rows[1].1[1] = Outcome::Passed;
+        report.rows[1].1[1] = passed("ffmpeg/out.webm");
         assert!(report.all_passed());
         assert!(!report.to_string().contains("failed:"));
         assert!(report.to_string().contains("not supported:"));
