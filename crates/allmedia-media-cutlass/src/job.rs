@@ -83,6 +83,16 @@ impl Control {
     pub(crate) fn report(&self, progress: Progress) {
         self.shared.update(|slot| slot.progress = Some(progress));
     }
+
+    /// A control nobody stops and nobody listens to, for tests of the
+    /// parts that take one.
+    #[cfg(test)]
+    pub(crate) fn idle() -> Self {
+        Self {
+            shared: Arc::new(Shared::default()),
+            cancel: CancelToken::new(),
+        }
+    }
 }
 
 /// Puts a result in the slot when the work ends, however it ends. A panic
