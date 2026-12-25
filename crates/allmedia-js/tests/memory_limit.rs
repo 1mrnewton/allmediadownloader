@@ -74,16 +74,29 @@ fn one_huge_request_hits_the_limit() {
 }
 
 #[test]
-fn a_script_that_catches_everything_and_keeps_allocating_still_ends_at_the_limit() {
-    // `try`/`catch` does not see the engine's out-of-memory error. Now and
-    // then the engine can only throw a bare `null`, which this loop does
-    // catch; it then asks for more and ends at the limit a moment later.
-    assert_out_of_memory(
-        "var all = [];
-         for (;;) {
-             try { for (;;) { all.push(new Array(1000).fill(all.length)); } } catch (error) {}
-         }",
-    );
+fn a_script_that_catches_everything_and_keeps_allocating_still_ends_at_a_limit() {
+    let mut js = Sandbox::new(Limits {
+        memory_bytes: MEMORY,
+        time_per_call: Duration::from_secs(2),
+        ..Limits::default()
+    })
+    .expect("a sandbox");
+    // `try`/`catch` does not see the engine's out-of-memory error, which
+    // ends this script at the memory limit. With the memory completely full
+    // the engine can only throw a bare `null`, and that the loop does catch.
+    // Where the memory fills up exactly is the platform's business, so a
+    // script like this may also go round catching `null` until its time is
+    // up. Either way it never gets more memory, and it does not go on.
+    let error = js
+        .eval(
+            "var all = [];
+             for (;;) {
+                 try { for (;;) { all.push(new Array(1000).fill(all.length)); } } catch (error) {}
+             }",
+        )
+        .expect_err("the script never ends by itself");
+    assert!(error.is_limit(), "{error:?}");
+    assert!(js.is_poisoned());
 }
 
 #[test]
