@@ -29,7 +29,9 @@ pub struct ProbeInfo {
     pub ranges: bool,
     pub etag: Option<String>,
     pub last_modified: Option<String>,
-    /// A safe filename from `Content-Disposition` or the URL.
+    /// A safe filename from `Content-Disposition` or the URL. If that has no
+    /// extension, it gets the one of the `Content-Type`, for a few types
+    /// that leave no doubt.
     pub filename: String,
 }
 
@@ -175,6 +177,7 @@ fn info_from_response(res: &NetResponse) -> ProbeInfo {
         .map(|n| sanitize_filename(&n))
         .find(|n| !n.is_empty())
         .unwrap_or_else(|| "download".to_owned());
+    let filename = with_extension(filename, text(header::CONTENT_TYPE).as_deref());
 
     ProbeInfo {
         url: res.url().clone(),
@@ -395,6 +398,57 @@ fn shorten(name: &str, max: usize) -> String {
     // and "title .mp4" reads badly.
     let stem = stem[..end].trim_end_matches(|c: char| c == '.' || c.is_whitespace());
     format!("{stem}{ext}")
+}
+
+/// The types a name without an extension gets one from. Only types that say
+/// what the file is, and have one usual extension. Not in it, on purpose:
+/// `application/octet-stream` says nothing, `text/html` is as often an error
+/// page as a file, and with `text/plain` a `README` is right as it is.
+const EXTENSIONS: [(&str, &str); 24] = [
+    ("video/mp4", ".mp4"),
+    ("video/webm", ".webm"),
+    ("video/x-matroska", ".mkv"),
+    ("video/quicktime", ".mov"),
+    ("audio/mpeg", ".mp3"),
+    ("audio/mp4", ".m4a"),
+    ("audio/ogg", ".ogg"),
+    ("audio/flac", ".flac"),
+    ("audio/x-flac", ".flac"),
+    ("audio/wav", ".wav"),
+    ("audio/x-wav", ".wav"),
+    ("image/jpeg", ".jpg"),
+    ("image/png", ".png"),
+    ("image/gif", ".gif"),
+    ("image/webp", ".webp"),
+    ("application/pdf", ".pdf"),
+    ("application/epub+zip", ".epub"),
+    ("application/zip", ".zip"),
+    ("application/x-zip-compressed", ".zip"),
+    ("application/gzip", ".gz"),
+    ("application/x-7z-compressed", ".7z"),
+    ("application/vnd.rar", ".rar"),
+    ("application/x-rar-compressed", ".rar"),
+    ("application/x-tar", ".tar"),
+];
+
+/// `name`, with the extension that belongs to the `Content-Type` if it has
+/// none and the type is one of [`EXTENSIONS`]. Never changes an extension
+/// that is there: the name says more than the type does.
+fn with_extension(name: String, content_type: Option<&str>) -> String {
+    if !split_extension(&name).1.is_empty() {
+        return name;
+    }
+    // What may follow is a parameter: `video/mp4; codecs="avc1"`.
+    let essence = content_type.and_then(|t| t.split(';').next());
+    let known = essence.and_then(|essence| {
+        EXTENSIONS
+            .iter()
+            .find(|(t, _)| t.eq_ignore_ascii_case(essence.trim()))
+    });
+    match known {
+        Some((_, ext)) => shorten(&format!("{name}{ext}"), MAX_FILENAME_BYTES),
+        None => name,
+    }
 }
 
 /// What is packed with `tar` and then compressed. Without the `.tar`, a
@@ -774,6 +828,38 @@ mod tests {
         assert_eq!(sanitize_filename(&name), format!("{}.mp4", "a".repeat(235)));
         let name = format!("{}...{}.mp4", "a".repeat(234), "b".repeat(50));
         assert_eq!(sanitize_filename(&name), format!("{}.mp4", "a".repeat(234)));
+    }
+
+    #[test]
+    fn a_name_without_an_extension_gets_that_of_a_clear_type() {
+        for (name, content_type, expected) in [
+            ("clip", Some("video/mp4"), "clip.mp4"),
+            ("clip", Some("Video/MP4 ; codecs=\"avc1\""), "clip.mp4"),
+            ("download", Some("application/pdf"), "download.pdf"),
+            ("v1.0 final cut", Some("audio/mpeg"), "v1.0 final cut.mp3"),
+            ("_CON", Some("image/png"), "_CON.png"),
+            // The name has one, right or wrong.
+            ("clip.webm", Some("video/mp4"), "clip.webm"),
+            ("a.tar.gz", Some("application/gzip"), "a.tar.gz"),
+            ("report.2024", Some("application/pdf"), "report.2024"),
+            // Types that don't say what the file is.
+            ("setup", Some("application/octet-stream"), "setup"),
+            ("page", Some("text/html; charset=utf-8"), "page"),
+            ("README", Some("text/plain"), "README"),
+            ("thing", Some("application/x-unheard-of"), "thing"),
+            ("thing", Some(""), "thing"),
+            ("thing", None, "thing"),
+        ] {
+            let got = with_extension(name.to_owned(), content_type);
+            assert_eq!(got, expected, "{name:?} as {content_type:?}");
+        }
+    }
+
+    #[test]
+    fn an_added_extension_stays_within_the_limit() {
+        let long = sanitize_filename(&"a".repeat(300));
+        let got = with_extension(long, Some("video/webm"));
+        assert_eq!(got, format!("{}.webm", "a".repeat(235)));
     }
 
     #[test]
