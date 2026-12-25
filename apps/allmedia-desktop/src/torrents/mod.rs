@@ -14,7 +14,15 @@
 
 mod names;
 mod offer;
+mod parts;
+#[cfg(test)]
+mod tests;
 mod tree;
+mod view;
+mod words;
 
 #[allow(unused_imports)] // As above.
-pub(crate) use offer::{DiskSpace, Options, Torrent, TorrentFile};
+pub(crate) use {
+    offer::{DiskSpace, Options, Torrent, TorrentFile},
+    view::{Message, TorrentEvent, TorrentSheet},
+};

@@ -1,0 +1,804 @@
+//! The sheet on screen: a header and a footer that stay, and between them a
+//! body that scrolls. The frame is that of the format sheet (§5.10).
+
+use std::{ops::Range, path::PathBuf, time::Duration};
+
+use gpui::{
+    Animation, AnimationExt, AnyElement, App, Context, DismissEvent, Div, EventEmitter,
+    FocusHandle, Focusable, IntoElement, KeyDownEvent, Pixels, Render, ScrollHandle, SharedString,
+    Stateful, Window, canvas, div, ease_out_quint, point, prelude::*, px, quadratic,
+};
+
+use super::{
+    names,
+    offer::{DiskSpace, Options, Torrent},
+    parts::{self, Place},
+    tree::{Kind, Tree},
+    words,
+};
+use crate::{
+    format, paths,
+    theme::{
+        BORDER, BUTTON_MIN_W, BUTTON_PRIMARY_MIN_W, CHECKBOX, CONTROL_LG, CONTROL_SM,
+        FILE_COL_SIZE, FeaturesExt, ICON, MS_PANEL_IN, MS_PANEL_OUT, NAME_MIN_W, OneLine,
+        PANEL_RISE, ReduceMotion, SHEET_TOP, SHEET_W, SHEET_WINDOW_MARGIN, SP_8, SP_12, SP_16,
+        TABLE_ROW_H, TEXT_MD, TEXT_MD_STRONG, TEXT_SM, TREE_INDENT, TextExt, Theme, features_data,
+    },
+    ui::{Button, ButtonKind, ButtonSize, Checkbox, TooltipExt, cut_text, icon},
+};
+
+const TITLE_LINES: usize = 2;
+
+/// The last level that is indented further than the one before. A torrent can
+/// nest its folders without end, and the name keeps its least width.
+const DEEPEST: usize = {
+    let sheet = SHEET_W - 2. * (BORDER + SP_16 + SP_8);
+    let beside = CONTROL_SM + CHECKBOX + SP_8 + ICON + SP_8 + SP_12 + FILE_COL_SIZE;
+    ((sheet - beside - NAME_MIN_W) / TREE_INDENT) as usize
+};
+
+/// What the user did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TorrentEvent {
+    /// The sheet stays, with its button busy, until it is closed or told
+    /// what went wrong.
+    Download {
+        /// The places of the ticked files in [`Torrent::files`], in order.
+        files: Vec<usize>,
+        folder: PathBuf,
+        /// From start to end.
+        in_order: bool,
+    },
+    /// The torrent is in the list already and its row is to be selected. The
+    /// sheet stays until it is closed.
+    ShowIt,
+    /// The sheet is closing by itself.
+    Cancel,
+    ChangeFolder,
+}
+
+/// What is wrong while the sheet is open (§5.10.3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Message {
+    /// The ticked files do not fit. Shown until so few are ticked that they
+    /// do. The sheet says the same by itself when it knows of too little
+    /// space, so this is for an answer to Download.
+    NoSpace(DiskSpace),
+    AlreadyListed,
+}
+
+/// A row of the list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Row {
+    All,
+    Node(usize),
+}
+
+pub(crate) struct TorrentSheet {
+    title: SharedString,
+    facts: String,
+    tree: Tree,
+    /// The row the keyboard is on.
+    cursor: Row,
+    in_order: bool,
+    folder: PathBuf,
+    space: Option<DiskSpace>,
+    /// The ticked files were refused for want of space, whatever their size
+    /// says: others may want the same space.
+    refused: bool,
+    listed: bool,
+    busy: bool,
+    closing: bool,
+
+    /// Holds the focus of everything in the sheet.
+    panel: FocusHandle,
+    /// All the rows: one tab stop.
+    list: FocusHandle,
+    order: FocusHandle,
+    cancel: FocusHandle,
+    /// What had the focus before the sheet took it.
+    back: Option<FocusHandle>,
+
+    scroll: ScrollHandle,
+    list_at: Place,
+    order_at: Place,
+    /// Where the list was in the last frame.
+    list_was: Pixels,
+}
+
+impl EventEmitter<TorrentEvent> for TorrentSheet {}
+/// The sheet has faded out and is to be dropped.
+impl EventEmitter<DismissEvent> for TorrentSheet {}
+
+impl Focusable for TorrentSheet {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.panel.clone()
+    }
+}
+
+impl TorrentSheet {
+    /// A sheet that takes the focus. The window draws it as the last child of
+    /// its root, which it covers, and drops it on [`DismissEvent`].
+    pub(crate) fn new(
+        torrent: &Torrent,
+        options: Options,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        // The window that is not the active one draws no ring.
+        cx.observe_window_activation(window, |_, _, cx| cx.notify())
+            .detach();
+        // The view that opened it may be dropped, and the sheet with it.
+        cx.on_release_in(window, |sheet, window, cx| sheet.give_back(window, cx))
+            .detach();
+        let tree = Tree::new(torrent);
+        let sheet = Self {
+            title: names::shown(&torrent.name),
+            facts: words::facts(torrent, &tree),
+            cursor: if tree.has_folder() {
+                Row::All
+            } else {
+                Row::Node(0)
+            },
+            tree,
+            in_order: false,
+            folder: options.folder,
+            space: options.space,
+            refused: false,
+            listed: false,
+            busy: false,
+            closing: false,
+            panel: cx.focus_handle(),
+            list: cx.focus_handle(),
+            order: cx.focus_handle(),
+            cancel: cx.focus_handle(),
+            back: window.focused(cx),
+            scroll: ScrollHandle::new(),
+            list_at: Place::default(),
+            order_at: Place::default(),
+            list_was: px(0.),
+        };
+        // When a mouse press opens it, the element under the pointer would
+        // take the focus back.
+        window.prevent_default();
+        window.focus(sheet.home());
+        sheet
+    }
+
+    /// Says what is wrong, or that nothing is: then what was known of the
+    /// disk is over too. The user can act again.
+    pub(crate) fn set_message(&mut self, message: Option<Message>, cx: &mut Context<Self>) {
+        self.busy = false;
+        self.listed = message == Some(Message::AlreadyListed);
+        self.refused = false;
+        match message {
+            Some(Message::NoSpace(space)) => {
+                self.space = Some(space);
+                self.refused = true;
+            }
+            Some(Message::AlreadyListed) => {}
+            None => self.space = None,
+        }
+        if self.message_text().is_some() {
+            // It stands at the top of the body.
+            self.scroll.set_offset(point(px(0.), px(0.)));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
+        self.busy = busy;
+        cx.notify();
+    }
+
+    /// Another folder to save to, and what is known of its disk.
+    pub(crate) fn set_folder(
+        &mut self,
+        folder: PathBuf,
+        space: Option<DiskSpace>,
+        cx: &mut Context<Self>,
+    ) {
+        self.folder = folder;
+        self.space = space;
+        self.refused = false;
+        cx.notify();
+    }
+
+    /// Fades out and gives the focus back.
+    pub(crate) fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
+        self.closing = true;
+        self.give_back(window, cx);
+        if ReduceMotion::is_on(cx) {
+            cx.emit(DismissEvent);
+            return;
+        }
+        cx.spawn(async move |sheet, cx| {
+            let fade = Duration::from_millis(MS_PANEL_OUT);
+            cx.background_executor().timer(fade).await;
+            // The window may be gone by now.
+            let _ = sheet.update(cx, |_, cx| cx.emit(DismissEvent));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    // ---- state ------------------------------------------------------------------
+
+    /// How much space is missing for the ticked files, as far as is known.
+    fn missing(&self) -> Option<u64> {
+        let free = self.space.as_ref()?.free;
+        let missing = self.tree.ticked_size().checked_sub(free)?;
+        (missing > 0).then_some(missing)
+    }
+
+    fn lacks_space(&self) -> bool {
+        self.refused || self.missing().is_some()
+    }
+
+    /// What the message at the top of the body says, if there is one.
+    pub(super) fn message_text(&self) -> Option<String> {
+        if self.listed {
+            return Some(words::LISTED.to_owned());
+        }
+        let space = self.space.as_ref().filter(|_| self.lacks_space())?;
+        Some(words::no_space(&space.disk, self.missing()))
+    }
+
+    /// Whether the primary button can be pressed.
+    fn is_ready(&self) -> bool {
+        self.listed || (self.tree.ticked() > 0 && !self.lacks_space())
+    }
+
+    /// Presses the primary button, whichever it is.
+    fn act(&mut self, cx: &mut Context<Self>) {
+        if self.busy || self.closing || !self.is_ready() {
+            return;
+        }
+        self.busy = true;
+        cx.emit(if self.listed {
+            TorrentEvent::ShowIt
+        } else {
+            TorrentEvent::Download {
+                files: self.tree.selected(),
+                folder: self.folder.clone(),
+                in_order: self.in_order,
+            }
+        });
+        cx.notify();
+    }
+
+    fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.closing {
+            cx.emit(TorrentEvent::Cancel);
+            self.close(window, cx);
+        }
+    }
+
+    fn tick(&mut self, row: Row, window: &mut Window, cx: &mut Context<Self>) {
+        self.cursor = row;
+        self.tree.tick(match row {
+            // The first node holds all the others.
+            Row::All => 0,
+            Row::Node(ix) => ix,
+        });
+        // What was refused before says nothing about another choice.
+        self.refused = false;
+        window.focus(&self.list);
+        cx.notify();
+    }
+
+    fn set_open(&mut self, ix: usize, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.cursor = Row::Node(ix);
+        self.tree.set_open(ix, open);
+        window.focus(&self.list);
+        cx.notify();
+    }
+
+    // ---- keyboard ---------------------------------------------------------------
+
+    /// Where the focus goes when nothing else has it.
+    fn home(&self) -> &FocusHandle {
+        if self.tree.files() > 0 {
+            &self.list
+        } else {
+            &self.cancel
+        }
+    }
+
+    fn give_back(&mut self, window: &mut Window, cx: &mut App) {
+        // The controls are inside the panel, but it may not have been drawn
+        // yet.
+        let ours = self.panel.contains_focused(window, cx) || self.home().is_focused(window);
+        if !ours {
+            return;
+        }
+        match self.back.take() {
+            Some(back) => window.focus(&back),
+            None => window.blur(),
+        }
+    }
+
+    /// Return and Escape belong to the sheet, wherever the focus is in it.
+    /// Space presses the control that has the focus.
+    fn on_key_first(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.modifiers.modified() {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "enter" => {
+                cx.stop_propagation();
+                // Held down since before the sheet opened, it is no answer.
+                if !event.is_held {
+                    self.act(cx);
+                }
+            }
+            "escape" => {
+                cx.stop_propagation();
+                self.cancel(window, cx);
+            }
+            _ => {}
+        }
+    }
+
+    /// Tab goes round inside, the arrows move through the rows, and no other
+    /// key gets out.
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        if let Some(back) = parts::tab_direction(&event.keystroke) {
+            parts::cycle_focus(&self.panel, back, window, cx);
+            self.reveal_focused(window);
+            cx.notify();
+            return;
+        }
+        if event.keystroke.modifiers.modified() || self.tree.files() == 0 {
+            return;
+        }
+        let in_list = self.list.is_focused(window);
+        match event.keystroke.key.as_str() {
+            "up" => self.step(false, window, cx),
+            "down" => self.step(true, window, cx),
+            "left" if in_list => self.fold(window, cx),
+            "right" if in_list => self.unfold(window, cx),
+            "space" if in_list && !event.is_held => self.tick(self.cursor, window, cx),
+            _ => {}
+        }
+    }
+
+    fn step(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let line = self.line(self.cursor);
+        let next = if forward {
+            line + 1
+        } else {
+            line.saturating_sub(1)
+        };
+        if let Some(row) = self.row_at(next) {
+            self.cursor = row;
+        }
+        self.reveal_cursor();
+        window.focus(&self.list);
+        cx.notify();
+    }
+
+    /// Closes the folder the keyboard is on. From a file, or a folder that is
+    /// closed, it goes up to the folder around it.
+    fn fold(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Row::Node(ix) = self.cursor else {
+            return;
+        };
+        if self.tree.is_open(ix) == Some(true) {
+            self.set_open(ix, false, window, cx);
+        } else if let Some(folder) = self.tree.folder_of(ix) {
+            self.cursor = Row::Node(folder);
+            cx.notify();
+        }
+        self.reveal_cursor();
+    }
+
+    fn unfold(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Row::Node(ix) = self.cursor
+            && self.tree.is_open(ix) == Some(false)
+        {
+            self.set_open(ix, true, window, cx);
+            self.reveal_cursor();
+        }
+    }
+
+    // ---- where things are ---------------------------------------------------------
+
+    /// How many rows come before this one.
+    fn line(&self, row: Row) -> usize {
+        match row {
+            Row::All => 0,
+            Row::Node(ix) => {
+                let before = self.tree.in_view().partition_point(|other| *other < ix);
+                before + usize::from(self.tree.has_folder())
+            }
+        }
+    }
+
+    fn row_at(&self, line: usize) -> Option<Row> {
+        let in_tree = if self.tree.has_folder() {
+            line.checked_sub(1)
+        } else {
+            Some(line)
+        };
+        match in_tree {
+            None => Some(Row::All),
+            Some(line) => self.tree.in_view().get(line).copied().map(Row::Node),
+        }
+    }
+
+    fn reveal_cursor(&self) {
+        let line = self.line(self.cursor);
+        if line == 0 {
+            // With the label and a message over it.
+            self.reveal(px(0.), px(0.));
+        } else {
+            let top = self.list_at.get() + px(TABLE_ROW_H) * line as f32;
+            self.reveal(top, top + px(TABLE_ROW_H));
+        }
+    }
+
+    /// Brings what Tab has reached into sight, when it is in the body.
+    fn reveal_focused(&self, window: &Window) {
+        if self.list.is_focused(window) {
+            self.reveal_cursor();
+        } else if self.order.is_focused(window) {
+            let top = self.order_at.get();
+            self.reveal(top, top + px(CONTROL_SM + TEXT_SM.line));
+        }
+    }
+
+    /// Scrolls the body as little as brings this part of it into sight.
+    fn reveal(&self, top: Pixels, bottom: Pixels) {
+        let (offset, view) = (self.scroll.offset(), self.scroll.bounds().size.height);
+        let margin = px(SP_8);
+        let y = if top + offset.y < margin {
+            (margin - top).min(px(0.))
+        } else if bottom + offset.y > view - margin {
+            view - margin - bottom
+        } else {
+            return;
+        };
+        self.scroll.set_offset(point(offset.x, y));
+    }
+
+    /// Runs after a layout. A message comes and goes above the rows, by a
+    /// tick in one of them. Where the message is out of sight, the rows stay
+    /// under the pointer.
+    fn hold_still(&mut self, cx: &mut Context<Self>) {
+        let now = self.list_at.get();
+        let before = std::mem::replace(&mut self.list_was, now);
+        let offset = self.scroll.offset();
+        if now != before && before + offset.y < px(0.) {
+            let y = offset.y - (now - before);
+            self.scroll.set_offset(point(offset.x, y));
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn scrolled(&self, _: &App) -> Pixels {
+        -self.scroll.offset().y
+    }
+
+    // ---- drawing ----------------------------------------------------------------
+
+    fn header(&self, t: &Theme) -> Div {
+        div()
+            .debug_selector(|| "header".into())
+            .flex()
+            .flex_col()
+            .flex_none()
+            .p(px(SP_16))
+            .overflow_hidden()
+            .border_b(px(BORDER))
+            .border_color(t.border_hairline)
+            .child(
+                cut_text("title", self.title.clone(), TITLE_LINES)
+                    .text(TEXT_MD_STRONG)
+                    .text_color(t.text_primary),
+            )
+            .child(
+                cut_text("facts", self.facts.clone(), 1)
+                    .text(TEXT_SM)
+                    .text_color(t.text_secondary),
+            )
+    }
+
+    fn body(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> Div {
+        let message = self
+            .message_text()
+            .map(|text| parts::message(!self.listed, text, t).debug_selector(|| "message".into()));
+        let content = div()
+            .flex()
+            .flex_col()
+            .px(px(SP_16))
+            .py(px(SP_8))
+            .children(message)
+            .child(parts::section(words::FILES, words::selected(&self.tree), t))
+            .child(self.list(t, window, cx))
+            .child(self.order(t, cx));
+        // The scrollbar goes here, after the area and over its right edge: it
+        // is `ui::Scrollbar`, once that is there. It is to be told when the
+        // wheel or `reveal` moves the area.
+        div()
+            .debug_selector(|| "body".into())
+            .relative()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .child(
+                div()
+                    .id("body")
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .child(content),
+            )
+    }
+
+    /// The box for all files, then the tree. Only the rows in sight are drawn:
+    /// a torrent can have many thousands.
+    fn list(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> Div {
+        let ringed = self.cursor == Row::All && parts::shows_ring(&self.list, window, cx);
+        let all = self.tree.has_folder().then(|| {
+            parts::row("all", ringed, t, cx)
+                .debug_selector(|| "all".into())
+                .gap(px(SP_8))
+                .child(parts::check_box(self.tree.all(), t))
+                .child(
+                    div()
+                        .text(TEXT_MD)
+                        .text_color(t.text_primary)
+                        .child(words::ALL),
+                )
+                .on_click(cx.listener(|sheet, _, window, cx| sheet.tick(Row::All, window, cx)))
+        });
+        let draw = cx.processor(|sheet, lines: Range<usize>, window, cx| {
+            let t = Theme::of(cx);
+            let ringed = parts::shows_ring(&sheet.list, window, cx);
+            let nodes = &sheet.tree.in_view()[lines];
+            nodes
+                .iter()
+                .map(|ix| sheet.node(*ix, ringed, &t, cx).into_any_element())
+                .collect::<Vec<AnyElement>>()
+        });
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .track_focus(&self.list.clone().tab_stop(self.tree.files() > 0))
+            .child(parts::place(&self.list_at, &self.scroll))
+            .children(all)
+            .child(parts::rows(self.tree.in_view().len(), draw))
+    }
+
+    fn node(&self, ix: usize, ringed: bool, t: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
+        let node = self.tree.node(ix);
+        let row = Row::Node(ix);
+        let level = node.depth.min(DEEPEST);
+        parts::row(("node", ix), ringed && self.cursor == row, t, cx)
+            .debug_selector(|| format!("node {ix}"))
+            // A name can stack its accents higher than its row.
+            .overflow_hidden()
+            .pl(px(SP_8 + TREE_INDENT * level as f32))
+            .map(|line| match node.kind {
+                Kind::Folder { open } => line.child(
+                    parts::arrow(open, t)
+                        .debug_selector(|| format!("arrow {ix}"))
+                        .on_click(cx.listener(move |sheet, _, window, cx| {
+                            sheet.set_open(ix, !open, window, cx);
+                        })),
+                ),
+                // A lone file has no folder to line up with.
+                Kind::File { .. } => line.when(self.tree.has_folder(), |line| {
+                    line.child(div().flex_none().w(px(CONTROL_SM)))
+                }),
+            })
+            .child(parts::check_box(node.check(), t))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap(px(SP_8))
+                    .ml(px(SP_8))
+                    .mr(px(SP_12))
+                    .children(match node.kind {
+                        Kind::File { kind, .. } => Some(icon(kind.icon(), kind.color(t))),
+                        Kind::Folder { .. } => None,
+                    })
+                    .child(parts::name_line(node.name.clone(), t.text_primary)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .justify_end()
+                    .w(px(FILE_COL_SIZE))
+                    .whitespace_nowrap()
+                    .text(TEXT_SM)
+                    .text_color(t.text_secondary)
+                    .child(format::size(node.size)),
+            )
+            .on_click(cx.listener(move |sheet, _, window, cx| sheet.tick(row, window, cx)))
+    }
+
+    fn order(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
+        let in_order = Checkbox::new("in-order", words::IN_ORDER, self.in_order)
+            .focus_handle(&self.order)
+            .on_change(cx.listener(|sheet, on: &bool, _, cx| {
+                sheet.in_order = *on;
+                cx.notify();
+            }));
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .items_start()
+            .mt(px(SP_8))
+            .px(px(SP_8))
+            .child(parts::place(&self.order_at, &self.scroll))
+            .child(div().debug_selector(|| "in order".into()).child(in_order))
+            .child(
+                div()
+                    // Under the label.
+                    .pl(px(CHECKBOX + SP_8))
+                    .text(TEXT_SM)
+                    .text_color(t.text_tertiary)
+                    .child(words::IN_ORDER_HELP),
+            )
+    }
+
+    fn footer(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
+        let cancel = Button::new("cancel", "Cancel")
+            .size(ButtonSize::Large)
+            .min_width(BUTTON_MIN_W)
+            .focus_handle(&self.cancel)
+            .on_press(cx.listener(|sheet, _, window, cx| sheet.cancel(window, cx)));
+        let primary = Button::new("primary", self.primary_label())
+            .kind(ButtonKind::Primary)
+            .size(ButtonSize::Large)
+            .min_width(BUTTON_PRIMARY_MIN_W)
+            .disabled(!self.is_ready())
+            // While it fades out it looks as it was pressed.
+            .busy(self.busy && !self.closing)
+            .on_press(cx.listener(|sheet, _, _, cx| sheet.act(cx)));
+        let buttons = div()
+            .flex()
+            .flex_none()
+            .gap(px(SP_8))
+            .child(div().debug_selector(|| "cancel".into()).child(cancel))
+            .child(div().debug_selector(|| "primary".into()).child(primary));
+        div()
+            .debug_selector(|| "footer".into())
+            .flex()
+            .flex_none()
+            .px(px(SP_16))
+            .py(px(SP_12))
+            .border_t(px(BORDER))
+            .border_color(t.border_hairline)
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap(px(SP_16))
+                    .h(px(CONTROL_LG))
+                    .child(self.save_to(t, cx))
+                    .child(buttons),
+            )
+    }
+
+    pub(super) fn primary_label(&self) -> &'static str {
+        if self.listed { "Show it" } else { "Download" }
+    }
+
+    fn save_to(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
+        let whole = paths::shown(&self.folder);
+        let short = format::middle(&whole);
+        // The tooltip has all of a path that was shortened, by us or by the
+        // edge of its box.
+        let folder = if short == whole {
+            cut_text("folder", whole, 1)
+        } else {
+            div()
+                .id("folder")
+                .min_w_0()
+                .one_line()
+                .child(short)
+                .tip(whole)
+        };
+        let change = Button::new("change-folder", "Change…")
+            .kind(ButtonKind::Quiet)
+            .size(ButtonSize::Small)
+            .on_press(cx.listener(|_, _, _, cx| cx.emit(TorrentEvent::ChangeFolder)));
+        div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap(px(SP_8))
+            .child(
+                div()
+                    .flex_none()
+                    .text(TEXT_SM)
+                    .text_color(t.text_tertiary)
+                    .child("Save to"),
+            )
+            .child(
+                folder
+                    .text(TEXT_MD)
+                    .text_color(t.text_secondary)
+                    .features(features_data()),
+            )
+            .child(div().debug_selector(|| "change".into()).child(change))
+    }
+}
+
+impl Render for TorrentSheet {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = Theme::of(cx);
+        let tallest = window.viewport_size().height - px(SHEET_WINDOW_MARGIN);
+        let sheet = cx.weak_entity();
+        let after_layout = canvas(
+            |_, _, _| (),
+            move |_, (), _, cx| {
+                cx.defer(move |cx| {
+                    let _ = sheet.update(cx, Self::hold_still);
+                });
+            },
+        );
+        let panel = parts::panel(&t)
+            .debug_selector(|| "sheet".into())
+            .track_focus(&self.panel)
+            .key_context(parts::DIALOG)
+            .capture_key_down(cx.listener(Self::on_key_first))
+            .on_key_down(cx.listener(Self::on_key))
+            .relative()
+            .flex()
+            .flex_col()
+            .w(px(SHEET_W))
+            .max_h(tallest)
+            .child(self.header(&t))
+            .child(self.body(&t, window, cx))
+            .child(self.footer(&t, cx))
+            .child(after_layout.absolute());
+
+        // The scrim takes every press, and a press on it does nothing.
+        let scrim = div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_start()
+            .justify_center()
+            .pt(px(SHEET_TOP))
+            .bg(t.scrim);
+        if ReduceMotion::is_on(cx) {
+            return scrim.child(panel).into_any_element();
+        }
+        if self.closing {
+            let fade = Animation::new(Duration::from_millis(MS_PANEL_OUT)).with_easing(quadratic);
+            return scrim
+                .child(panel)
+                .with_animation("out", fade, |all, gone| all.opacity(1. - gone))
+                .into_any_element();
+        }
+        let rise = Animation::new(Duration::from_millis(MS_PANEL_IN)).with_easing(ease_out_quint());
+        scrim
+            .child(panel.with_animation("rise", rise.clone(), |panel, shown| {
+                panel.top(px(PANEL_RISE * (1. - shown)))
+            }))
+            .with_animation("in", rise, |all, shown| all.opacity(shown))
+            .into_any_element()
+    }
+}

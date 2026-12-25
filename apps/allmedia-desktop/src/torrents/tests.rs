@@ -1,0 +1,561 @@
+//! The sheet as a person uses it: with keys and a mouse, in a window that is
+//! never on screen.
+
+use std::{cell::RefCell, path::PathBuf, rc::Rc};
+
+use gpui::{
+    AppContext, Bounds, Context, Entity, FocusHandle, IntoElement, Modifiers, Pixels, Render,
+    ScrollDelta, ScrollWheelEvent, TestAppContext, VisualTestContext, Window, div, point,
+    prelude::*, px, size,
+};
+
+use super::*;
+use crate::{
+    theme::{ReduceMotion, SHEET_WINDOW_MARGIN, TABLE_ROW_H, Theme, WINDOW_DEFAULT, WINDOW_MIN},
+    ui::keyboard_root,
+};
+
+const MB: u64 = 1024 * 1024;
+
+/// A window with a sheet over a control that had the focus before.
+struct Host {
+    root: FocusHandle,
+    behind: FocusHandle,
+    sheet: Option<Entity<TorrentSheet>>,
+}
+
+impl Render for Host {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        keyboard_root(div().size_full(), &self.root)
+            .child(
+                div()
+                    .id("behind")
+                    .track_focus(&self.behind.clone().tab_stop(true)),
+            )
+            .children(self.sheet.clone())
+    }
+}
+
+struct Harness<'a> {
+    cx: &'a mut VisualTestContext,
+    host: Entity<Host>,
+    sheet: Entity<TorrentSheet>,
+    events: Rc<RefCell<Vec<TorrentEvent>>>,
+}
+
+fn open(torrent: Torrent, cx: &mut TestAppContext) -> Harness<'_> {
+    open_with(torrent, None, cx)
+}
+
+fn open_with(torrent: Torrent, space: Option<DiskSpace>, cx: &mut TestAppContext) -> Harness<'_> {
+    cx.update(|cx| {
+        cx.set_global(Theme::dark());
+        cx.set_global(ReduceMotion(true));
+    });
+    let (host, cx) = cx.add_window_view(|window, cx| {
+        let behind = cx.focus_handle();
+        window.focus(&behind);
+        Host {
+            root: cx.focus_handle(),
+            behind,
+            sheet: None,
+        }
+    });
+    let (width, height) = WINDOW_DEFAULT;
+    cx.simulate_resize(size(px(width), px(height)));
+    let options = Options {
+        folder: PathBuf::from("/downloads"),
+        space,
+    };
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let sheet = cx.update(|window, cx| {
+        let sheet = cx.new(|cx| TorrentSheet::new(&torrent, options, window, cx));
+        let heard = events.clone();
+        cx.subscribe(&sheet, move |_, event: &TorrentEvent, _| {
+            heard.borrow_mut().push(event.clone());
+        })
+        .detach();
+        host.update(cx, |host, cx| {
+            host.sheet = Some(sheet.clone());
+            cx.notify();
+        });
+        sheet
+    });
+    cx.run_until_parked();
+    Harness {
+        cx,
+        host,
+        sheet,
+        events,
+    }
+}
+
+impl Harness<'_> {
+    fn keys(&mut self, keys: &str) {
+        self.cx.simulate_keystrokes(keys);
+    }
+
+    fn bounds(&mut self, name: &'static str) -> Bounds<Pixels> {
+        let found = self.cx.debug_bounds(name);
+        found.unwrap_or_else(|| panic!("{name} is not drawn"))
+    }
+
+    fn click(&mut self, name: &'static str) {
+        let at = self.bounds(name).center();
+        self.cx.simulate_click(at, Modifiers::default());
+    }
+
+    fn is_in_sight(&mut self, name: &'static str) -> bool {
+        let (body, row) = (self.bounds("body"), self.bounds(name));
+        row.top() >= body.top() && row.bottom() <= body.bottom()
+    }
+
+    fn make_window_smallest(&mut self) {
+        let (width, height) = WINDOW_MIN;
+        self.cx.simulate_resize(size(px(width), px(height)));
+    }
+
+    fn scroll_down(&mut self, by: f32) {
+        let position = self.bounds("body").center();
+        self.cx.simulate_event(ScrollWheelEvent {
+            position,
+            delta: ScrollDelta::Pixels(point(px(0.), px(-by))),
+            ..ScrollWheelEvent::default()
+        });
+    }
+
+    fn update(&mut self, act: impl FnOnce(&mut TorrentSheet, &mut Context<TorrentSheet>)) {
+        self.sheet.update(self.cx, act);
+        self.cx.run_until_parked();
+    }
+
+    fn events(&self) -> Vec<TorrentEvent> {
+        self.events.take()
+    }
+
+    /// The files that Return downloads now, and whether in order. The sheet
+    /// can be used again after that.
+    fn answer(&mut self) -> Option<(Vec<usize>, bool)> {
+        self.keys("enter");
+        self.update(|sheet, cx| sheet.set_busy(false, cx));
+        match self.events().as_slice() {
+            [] => None,
+            [
+                TorrentEvent::Download {
+                    files, in_order, ..
+                },
+            ] => Some((files.clone(), *in_order)),
+            other => panic!("one download, not {other:?}"),
+        }
+    }
+
+    fn files(&mut self) -> Option<Vec<usize>> {
+        self.answer().map(|(files, _)| files)
+    }
+
+    fn message(&mut self) -> Option<String> {
+        self.sheet
+            .read_with(self.cx, |sheet, _| sheet.message_text())
+    }
+
+    fn focused(&mut self) -> Option<FocusHandle> {
+        self.cx.update(|window, cx| window.focused(cx))
+    }
+
+    fn scrolled(&mut self) -> Pixels {
+        self.sheet.read_with(self.cx, TorrentSheet::scrolled)
+    }
+}
+
+/// A torrent of files such as `extras/notes.txt`.
+fn torrent(files: &[(&str, u64)]) -> Torrent {
+    Torrent {
+        name: "Torrent".into(),
+        trackers: 2,
+        files: files
+            .iter()
+            .map(|(path, size)| TorrentFile {
+                path: path.split('/').map(str::to_owned).collect(),
+                size: *size,
+            })
+            .collect(),
+    }
+}
+
+/// The nodes: 0 the torrent, 1 `a`, 2 `a/b`, 3 `one`, 4 `two`, 5 `three`, 6
+/// `four`.
+fn nested() -> Torrent {
+    torrent(&[
+        ("a/b/one", MB),
+        ("a/b/two", 2 * MB),
+        ("a/three", 4 * MB),
+        ("four", 8 * MB),
+    ])
+}
+
+fn many(count: usize) -> Torrent {
+    let files = (0..count).map(|ix| TorrentFile {
+        path: vec![format!("file {ix}.txt")],
+        size: MB,
+    });
+    Torrent {
+        files: files.collect(),
+        ..torrent(&[])
+    }
+}
+
+fn disk(free: u64) -> DiskSpace {
+    DiskSpace {
+        disk: "Macintosh HD".into(),
+        free,
+    }
+}
+
+// ---- keyboard -------------------------------------------------------------------
+
+#[gpui::test]
+fn return_downloads_what_is_ticked_once(cx: &mut TestAppContext) {
+    let mut sheet = open(nested(), cx);
+    sheet.keys("enter enter");
+    let wanted = TorrentEvent::Download {
+        files: vec![0, 1, 2, 3],
+        folder: PathBuf::from("/downloads"),
+        in_order: false,
+    };
+    // The second press finds the button busy.
+    assert_eq!(sheet.events(), [wanted]);
+}
+
+#[gpui::test]
+fn escape_cancels_and_gives_the_focus_back(cx: &mut TestAppContext) {
+    let mut sheet = open(nested(), cx);
+    let behind = sheet
+        .host
+        .read_with(sheet.cx, |host, _| host.behind.clone());
+    assert_ne!(sheet.focused(), Some(behind.clone()));
+    sheet.keys("escape escape");
+    assert_eq!(sheet.events(), [TorrentEvent::Cancel]);
+    assert_eq!(sheet.focused(), Some(behind));
+}
+
+#[gpui::test]
+fn the_arrows_move_and_space_ticks(cx: &mut TestAppContext) {
+    let mut sheet = open(nested(), cx);
+    // All, the torrent, a, b, one, two.
+    sheet.keys("down down down down down space");
+    assert_eq!(sheet.files(), Some(vec![0, 2, 3]));
+    sheet.keys("up up space");
+    assert_eq!(sheet.files(), Some(vec![0, 1, 2, 3]), "b was mixed");
+    sheet.keys("space");
+    assert_eq!(sheet.files(), Some(vec![2, 3]));
+    // Past the last, and past the first: they stay there.
+    sheet.keys("down down down down down down down down space");
+    assert_eq!(sheet.files(), Some(vec![2]));
+    sheet.keys("up up up up up up up up up up space");
+    assert_eq!(sheet.files(), Some(vec![0, 1, 2, 3]));
+}
+
+#[gpui::test]
+fn left_and_right_close_and_open_a_folder(cx: &mut TestAppContext) {
+    let mut sheet = open(nested(), cx);
+    // On `one`: to its folder, which closes, and to the next.
+    sheet.keys("down down down down left left down space");
+    assert_eq!(sheet.files(), Some(vec![0, 1, 3]), "three comes after b");
+    sheet.keys("up left left down space");
+    assert_eq!(sheet.files(), Some(vec![0, 1]), "four comes after a");
+    // b is still closed in a. Right does nothing to an open folder.
+    sheet.keys("up right right down down space");
+    assert_eq!(sheet.files(), Some(vec![0, 1, 2]));
+    sheet.keys("up right down space");
+    assert_eq!(sheet.files(), Some(vec![1, 2]));
+    // On the box for all there is nothing to close.
+    sheet.keys("up up up up left right space space");
+    assert_eq!(sheet.files(), None);
+}
+
+#[gpui::test]
+fn tab_goes_round_inside_the_sheet(cx: &mut TestAppContext) {
+    let mut sheet = open(nested(), cx);
+    let first = sheet.focused();
+    let behind = sheet
+        .host
+        .read_with(sheet.cx, |host, _| host.behind.clone());
+    // The list, the checkbox, Change…, Cancel and Download.
+    let mut seen = vec![first.clone()];
+    for _ in 1..5 {
+        sheet.keys("tab");
+        let now = sheet.focused();
+        assert!(!seen.contains(&now), "a new stop each time");
+        assert_ne!(now, Some(behind.clone()));
+        seen.push(now);
+    }
+    sheet.keys("tab");
+    assert_eq!(sheet.focused(), first, "after the last comes the first");
+    sheet.keys("shift-tab");
+    assert_eq!(Some(&sheet.focused()), seen.last());
+}
+
+#[gpui::test]
+fn every_control_is_used_with_the_keyboard(cx: &mut TestAppContext) {
+    let mut sheet = open(nested(), cx);
+    sheet.keys("tab space");
+    assert_eq!(sheet.answer(), Some((vec![0, 1, 2, 3], true)));
+    sheet.keys("space");
+    assert_eq!(sheet.answer(), Some((vec![0, 1, 2, 3], false)));
+    // Left and Right belong to the list alone, Up and Down lead back to it.
+    sheet.keys("left right tab space");
+    assert_eq!(sheet.events(), [TorrentEvent::ChangeFolder]);
+    sheet.keys("down down space");
+    assert_eq!(sheet.files(), Some(vec![3]));
+    sheet.keys("tab tab tab space");
+    assert_eq!(sheet.events(), [TorrentEvent::Cancel]);
+}
+
+// ---- mouse ----------------------------------------------------------------------
+
+#[gpui::test]
+fn a_click_on_a_row_ticks_it(cx: &mut TestAppContext) {
+    let mut sheet = open(nested(), cx);
+    sheet.click("node 4");
+    sheet.click("primary");
+    let wanted = TorrentEvent::Download {
+        files: vec![0, 2, 3],
+        folder: PathBuf::from("/downloads"),
+        in_order: false,
+    };
+    assert_eq!(sheet.events(), [wanted]);
+    sheet.update(|sheet, cx| sheet.set_busy(false, cx));
+    sheet.click("node 1");
+    assert_eq!(
+        sheet.files(),
+        Some(vec![0, 1, 2, 3]),
+        "a mixed box ticks all"
+    );
+    sheet.click("all");
+    assert_eq!(sheet.files(), None);
+    sheet.click("node 6");
+    // The keyboard goes on from there.
+    sheet.keys("up space");
+    assert_eq!(sheet.files(), Some(vec![2, 3]));
+    sheet.click("in order");
+    assert_eq!(sheet.answer(), Some((vec![2, 3], true)));
+    sheet.click("change");
+    sheet.click("cancel");
+    let wanted = [TorrentEvent::ChangeFolder, TorrentEvent::Cancel];
+    assert_eq!(sheet.events(), wanted);
+}
+
+#[gpui::test]
+fn the_arrow_opens_and_closes_and_ticks_nothing(cx: &mut TestAppContext) {
+    let mut sheet = open(nested(), cx);
+    let below = sheet.bounds("node 6").top();
+    sheet.click("arrow 1");
+    assert_eq!(sheet.bounds("node 6").top(), below - px(4. * TABLE_ROW_H));
+    assert_eq!(sheet.files(), Some(vec![0, 1, 2, 3]));
+    // The keyboard is on the folder: it opens again.
+    sheet.keys("right");
+    assert_eq!(sheet.bounds("node 6").top(), below);
+    // The target is larger than the arrow.
+    let square = sheet.bounds("arrow 1");
+    assert_eq!(square.size, size(px(24.), px(24.)));
+    let corner = square.origin + point(px(1.), px(1.));
+    sheet.cx.simulate_click(corner, Modifiers::default());
+    assert_eq!(sheet.bounds("node 6").top(), below - px(4. * TABLE_ROW_H));
+    assert_eq!(sheet.files(), Some(vec![0, 1, 2, 3]));
+}
+
+#[gpui::test]
+fn one_file_has_one_row(cx: &mut TestAppContext) {
+    let mut sheet = open(torrent(&[("deep/down/movie.mkv", MB)]), cx);
+    assert!(sheet.cx.debug_bounds("all").is_none());
+    sheet.keys("up down left right space");
+    assert_eq!(sheet.files(), None);
+    sheet.click("node 0");
+    assert_eq!(sheet.files(), Some(vec![0]));
+}
+
+#[gpui::test]
+fn without_a_file_there_is_only_the_way_out(cx: &mut TestAppContext) {
+    let mut sheet = open(torrent(&[]), cx);
+    sheet.keys("space down left enter");
+    assert_eq!(sheet.events(), [TorrentEvent::Cancel], "it has the focus");
+}
+
+// ---- messages -------------------------------------------------------------------
+
+#[gpui::test]
+fn nothing_ticked_is_nothing_to_download(cx: &mut TestAppContext) {
+    let mut sheet = open(nested(), cx);
+    sheet.keys("space enter");
+    sheet.click("primary");
+    assert_eq!(sheet.events(), []);
+    assert_eq!(sheet.message(), None);
+    sheet.click("node 3");
+    assert_eq!(sheet.files(), Some(vec![0]));
+}
+
+#[gpui::test]
+fn the_ticked_files_must_fit_on_the_disk(cx: &mut TestAppContext) {
+    let mut sheet = open_with(nested(), Some(disk(7 * MB)), cx);
+    let message = "Not enough space on Macintosh HD for the ticked files. Free up 8.00 MB or \
+                   untick some.";
+    assert_eq!(sheet.message().as_deref(), Some(message));
+    assert_eq!(sheet.files(), None);
+    // To the last byte.
+    sheet.click("node 6");
+    assert_eq!(sheet.message(), None);
+    assert_eq!(sheet.files(), Some(vec![0, 1, 2]));
+    sheet.click("node 6");
+    assert!(sheet.message().is_some());
+    // Another disk, and one of which nothing is known.
+    let folder = PathBuf::from("/elsewhere");
+    let there = Some(disk(100 * MB));
+    sheet.update(|sheet, cx| sheet.set_folder(folder.clone(), there, cx));
+    assert_eq!(sheet.message(), None);
+    sheet.keys("enter");
+    let wanted = TorrentEvent::Download {
+        files: vec![0, 1, 2, 3],
+        folder: folder.clone(),
+        in_order: false,
+    };
+    assert_eq!(sheet.events(), [wanted]);
+    sheet.update(|sheet, cx| sheet.set_folder(folder, None, cx));
+    assert_eq!(sheet.message(), None);
+}
+
+#[gpui::test]
+fn a_refusal_holds_until_the_ticks_change(cx: &mut TestAppContext) {
+    let mut sheet = open(nested(), cx);
+    sheet.keys("enter");
+    sheet.events();
+    // Something else has taken the space, or will.
+    let full = |free| Some(Message::NoSpace(disk(free)));
+    sheet.update(|sheet, cx| sheet.set_message(full(20 * MB), cx));
+    assert!(sheet.message().unwrap().contains("Free up some space or"));
+    assert_eq!(sheet.files(), None);
+    sheet.click("node 3");
+    assert_eq!(sheet.message(), None);
+    assert_eq!(sheet.files(), Some(vec![1, 2, 3]));
+    sheet.update(|sheet, cx| sheet.set_message(full(MB), cx));
+    assert!(sheet.message().unwrap().contains("Free up 13.0 MB or"));
+    sheet.update(|sheet, cx| sheet.set_message(None, cx));
+    assert_eq!(sheet.message(), None);
+    assert_eq!(sheet.files(), Some(vec![1, 2, 3]));
+}
+
+#[gpui::test]
+fn a_torrent_in_the_list_is_shown_there(cx: &mut TestAppContext) {
+    let mut sheet = open_with(nested(), Some(disk(0)), cx);
+    let label = |sheet: &mut Harness| {
+        let label = |sheet: &TorrentSheet, _: &gpui::App| sheet.primary_label();
+        sheet.sheet.read_with(sheet.cx, label)
+    };
+    assert_eq!(label(&mut sheet), "Download");
+    sheet.update(|sheet, cx| sheet.set_message(Some(Message::AlreadyListed), cx));
+    let message = "This torrent is already in the list.";
+    assert_eq!(sheet.message().as_deref(), Some(message));
+    assert_eq!(label(&mut sheet), "Show it");
+    // Whatever is ticked, and once.
+    sheet.keys("space enter enter");
+    assert_eq!(sheet.events(), [TorrentEvent::ShowIt]);
+    sheet.update(|sheet, cx| sheet.set_busy(false, cx));
+    sheet.click("primary");
+    assert_eq!(sheet.events(), [TorrentEvent::ShowIt]);
+}
+
+// ---- layout ---------------------------------------------------------------------
+
+#[gpui::test]
+fn only_the_rows_in_sight_are_drawn(cx: &mut TestAppContext) {
+    let mut sheet = open(many(20_000), cx);
+    // The folder is closed at first.
+    assert!(sheet.cx.debug_bounds("node 1").is_none());
+    sheet.click("arrow 0");
+    sheet.bounds("node 3");
+    // To the end: the last one is over what follows the list.
+    sheet.scroll_down(20_100. * TABLE_ROW_H);
+    assert!(sheet.is_in_sight("node 20000"));
+    assert!(sheet.is_in_sight("in order"));
+    // gpui remembers the bounds of what has ever been drawn.
+    for never in ["node 60", "node 1000", "node 19940"] {
+        assert!(sheet.cx.debug_bounds(never).is_none(), "{never}");
+    }
+    sheet.click("node 20000");
+    let files = sheet.files().unwrap();
+    assert_eq!((files.len(), files.last()), (19_999, Some(&19_998)));
+    // One key leads from far down to the folder.
+    sheet.keys("left");
+    assert!(sheet.is_in_sight("node 0"));
+}
+
+#[gpui::test]
+fn the_row_of_the_keyboard_is_in_sight(cx: &mut TestAppContext) {
+    let mut sheet = open(many(50), cx);
+    sheet.make_window_smallest();
+    for _ in 0..51 {
+        sheet.keys("down");
+    }
+    assert!(sheet.is_in_sight("node 50"));
+    sheet.keys("tab");
+    assert!(sheet.is_in_sight("in order"));
+    sheet.keys("left shift-tab");
+    for _ in 0..51 {
+        sheet.keys("up");
+    }
+    assert_eq!(sheet.scrolled(), px(0.));
+}
+
+#[gpui::test]
+fn rows_stay_under_the_pointer_when_a_message_comes_and_goes(cx: &mut TestAppContext) {
+    let mut sheet = open_with(many(50), Some(disk(49 * MB)), cx);
+    sheet.make_window_smallest();
+    // At the top the message is in sight, and the rows make room for it.
+    let below = sheet.bounds("node 1").top();
+    sheet.click("node 1");
+    assert_eq!(sheet.message(), None);
+    let room = below - sheet.bounds("node 1").top();
+    assert!(room > px(0.));
+    sheet.click("node 1");
+    assert_eq!(sheet.bounds("node 1").top(), below);
+
+    // Further down it is not, and the rows stay where they are.
+    sheet.scroll_down(500.);
+    let row = sheet.bounds("node 20");
+    assert!(sheet.is_in_sight("node 20"));
+    sheet.click("node 20");
+    assert_eq!(sheet.message(), None);
+    assert_eq!(sheet.bounds("node 20"), row);
+    assert_eq!(sheet.scrolled(), px(500.) - room);
+    sheet.click("node 20");
+    assert!(sheet.message().is_some());
+    assert_eq!(sheet.bounds("node 20"), row);
+    assert_eq!(sheet.scrolled(), px(500.));
+
+    // An answer to Download is to be read.
+    let full = Message::NoSpace(disk(0));
+    sheet.update(|sheet, cx| sheet.set_message(Some(full), cx));
+    assert!(sheet.is_in_sight("message"));
+}
+
+#[gpui::test]
+fn the_smallest_window_keeps_the_header_and_the_buttons(cx: &mut TestAppContext) {
+    let mut sheet = open(many(50), cx);
+    sheet.make_window_smallest();
+    let whole = sheet.bounds("sheet");
+    let (_, window) = WINDOW_MIN;
+    assert_eq!(whole.size.height, px(window - SHEET_WINDOW_MARGIN));
+    let (header, body, footer) = (
+        sheet.bounds("header"),
+        sheet.bounds("body"),
+        sheet.bounds("footer"),
+    );
+    assert!(header.top() >= whole.top() && footer.bottom() <= whole.bottom());
+    assert_eq!(header.bottom(), body.top());
+    assert_eq!(body.bottom(), footer.top());
+    assert_eq!(sheet.bounds("node 1").size.height, px(TABLE_ROW_H));
+    // The body scrolls, and nothing else moves.
+    sheet.scroll_down(50.);
+    assert_eq!(sheet.scrolled(), px(50.));
+    assert_eq!(sheet.bounds("header"), header);
+    assert_eq!(sheet.bounds("footer"), footer);
+}
