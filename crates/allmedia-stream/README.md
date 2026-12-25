@@ -163,10 +163,12 @@ Several periods may use one file, and say with `presentationTimeOffset` which
 part of it they play. Then each period brings only the segments that play in it
 (for more than a tenth of a second, as lengths are rounded). A segment that lies
 across the border of two periods that follow each other in the media comes once,
-with the first of them. One that plays from start to end in two periods comes
-twice, because it is shown twice. Anything else that would bring the same part
-of a file twice ends in `StreamError::Unsupported` before the first segment is
-asked for. A file that only one period uses comes with all its index lists.
+with the first of them. One of which two periods play the same, all of it or up
+to where both periods end, comes twice, because it is shown twice: an advert,
+say. Anything else that would bring the same part of a file twice ends in
+`StreamError::Unsupported` before the first segment is asked for, such as an
+advert that ends earlier in the same segment the second time. A file that only one period uses
+comes with all its index lists.
 
 **Not fetched**: live manifests and those that do not say where the stream ends
 (`StreamError::Live`), and tracks under any `ContentProtection`, of their own

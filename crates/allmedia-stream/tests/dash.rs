@@ -712,7 +712,7 @@ async fn a_file_cut_into_periods_by_time_is_fetched_once() {
     let (film, advert, files) = film_and_advert();
     let all = film.description();
     let ad = advert.description().replace("all.mp4", "ad.mp4");
-    let [a, _, c, d] = &film.segments[..] else {
+    let [a, b, c, d] = &film.segments[..] else {
         panic!("four segments");
     };
     let shown = advert.segments.concat();
@@ -751,6 +751,20 @@ async fn a_file_cut_into_periods_by_time_is_fetched_once() {
             vec![2, 6],
             32.0,
         ),
+        // The index is a little longer than the period, both times.
+        (
+            vec![(7800, 0, &ad), (7800, 0, &ad)],
+            [&shown[..], &shown].concat(),
+            vec![2],
+            15.6,
+        ),
+        // Shown twice up to the middle of a segment, and then on from there.
+        (
+            vec![(6000, 0, &all), (6000, 0, &all), (10_000, 6000, &all)],
+            [&a[..], b, &film.segments.concat()].concat(),
+            vec![2, 4],
+            22.0,
+        ),
     ] {
         let server = serve(&cut_into(&periods), files.clone()).await;
         let request = StreamRequest::new(server.url(MANIFEST));
@@ -773,6 +787,52 @@ async fn a_file_cut_into_periods_by_time_is_fetched_once() {
         assert!(off.abs() < 0.1, "{periods:?}: {:?}", fetched.duration);
         std::fs::remove_dir_all(folder).unwrap();
     }
+}
+
+/// All segments have one duration, so the last one of the advert ends after
+/// its period by the manifest, every time it is shown.
+#[tokio::test]
+async fn an_advert_shown_twice_may_end_within_a_segment() {
+    let (init, segments) = media(50, 5);
+    let (shown, film) = segments.split_at(3);
+    let mut files = numbered("/v/ad/", &init, shown);
+    files.extend(numbered("/v/film/", &init, film));
+    let period = |seconds: u32, folder: &str| {
+        let track = video("v", &format!("<BaseURL>{folder}/</BaseURL>{BY_NUMBER}"));
+        format!("<Period duration='PT{seconds}S'>{track}</Period>")
+    };
+    let (shown, film) = (shown.concat(), film.concat());
+    for (periods, segments, seams, seconds) in [
+        (
+            [period(10, "ad"), period(8, "film"), period(10, "ad")].concat(),
+            [&shown[..], &film, &shown].concat(),
+            vec![3, 5],
+            28,
+        ),
+        (
+            [period(10, "ad"), period(10, "ad")].concat(),
+            [&shown[..], &shown].concat(),
+            vec![3],
+            20,
+        ),
+    ] {
+        let server = serve(&on_demand(seconds, &periods), files.clone()).await;
+        let folder = folder("dash-advert-twice");
+        let fetched = fetch(&server, "v", &folder).await.unwrap();
+        assert!(joined(&fetched) == [&init[..], &segments].concat());
+        assert_eq!(fetched.discontinuities, seams);
+        assert_eq!(fetched.duration, Duration::from_secs(seconds.into()));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    // Shown again, but not as far: that is another part of the segment.
+    let periods = [period(10, "ad"), period(9, "ad")].concat();
+    let server = serve(&on_demand(19, &periods), files).await;
+    let folder = folder("dash-advert-shorter");
+    let error = fetch(&server, "v", &folder).await.unwrap_err();
+    assert!(matches!(error, StreamError::Unsupported(_)), "{error}");
+    assert_eq!(server.requests().len(), 1);
+    std::fs::remove_dir_all(folder).unwrap();
 }
 
 #[tokio::test]

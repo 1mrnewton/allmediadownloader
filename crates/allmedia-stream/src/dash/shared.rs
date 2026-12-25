@@ -23,12 +23,19 @@ const TWICE: StreamError =
     StreamError::Unsupported("a stream with two periods that use the same part of a file");
 
 impl Segment {
+    /// When it begins and ends to play in a period of this length, in seconds
+    /// from the start of the period. `None` when the manifest does not say.
+    fn span(&self, period: Option<f64>) -> Option<(f64, f64)> {
+        let (start, length) = self.start.zip(self.duration)?;
+        let end = (start + length).min(period.unwrap_or(f64::INFINITY));
+        Some((start.max(0.0), end))
+    }
+
     /// How many seconds it lasts, and how many of them play in a period of
     /// this length. `None` when the manifest does not say when it plays.
     fn times(&self, period: Option<f64>) -> Option<(f64, f64)> {
-        let (start, length) = self.start.zip(self.duration)?;
-        let end = (start + length).min(period.unwrap_or(f64::INFINITY));
-        Some((length, end - start.max(0.0)))
+        let (from, to) = self.span(period)?;
+        Some((self.duration?, to - from))
     }
 
     /// Whether it plays in a period of this length for longer than an edge
@@ -79,18 +86,24 @@ impl Listing<'_> {
     fn media_time(&self) -> f64 {
         self.section.offset + self.segment.start.unwrap_or_default()
     }
+
+    /// Which part of the media its period plays of it, on the same clock.
+    fn played(&self) -> Option<(f64, f64)> {
+        let (from, to) = self.segment.span(self.section.seconds())?;
+        Some((self.section.offset + from, self.section.offset + to))
+    }
 }
 
 /// Takes out of each period what it does not play of a file that another one
 /// uses as well.
 ///
-/// A segment that plays from start to end in two periods stays in both: an
-/// advert may be shown twice.
+/// A segment of which two periods play the same stays in both: an advert may
+/// be shown twice.
 ///
 /// # Errors
 ///
-/// [`StreamError::Unsupported`] when a period ends in the middle of a segment
-/// and one that is not next plays the rest, when two periods cut a file up in
+/// [`StreamError::Unsupported`] when two periods play different parts of a
+/// segment and do not go on from one to the other, when two periods cut a file up in
 /// different ways, and when nothing is left of a period.
 pub(super) fn keep_what_plays(sections: &mut [Section]) -> Result<(), StreamError> {
     let dropped = not_played(sections)?;
@@ -153,13 +166,18 @@ fn not_played(sections: &[Section]) -> Result<Vec<Vec<usize>>, StreamError> {
     Ok(dropped)
 }
 
-/// Whether two periods play the same segment, all of it.
+/// Whether two periods play the same of the same segment: all of it, or as
+/// far as both of them go. The last segment of a period often lasts longer
+/// than the period, by its index or because all have one duration.
 fn is_repeat(one: &Listing<'_>, other: &Listing<'_>) -> bool {
     let is_whole = |it: &Listing<'_>| it.segment.is_whole_in(it.section.seconds());
+    let play_the_same = || {
+        let spans = one.played().zip(other.played());
+        spans.is_some_and(|(one, other)| are_close(one.0, other.0) && are_close(one.1, other.1))
+    };
     one.bytes() == other.bytes()
-        && is_whole(one)
-        && is_whole(other)
         && are_close(one.media_time(), other.media_time())
+        && (is_whole(one) && is_whole(other) || play_the_same())
 }
 
 /// Whether this is one segment in two periods that follow each other, in the
