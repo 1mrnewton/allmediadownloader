@@ -151,6 +151,19 @@ impl Pieces {
     /// `ahead` seconds before the pictures that belong to it. A new piece
     /// starts at the first picture that is decoded after `long` seconds.
     pub(crate) fn paced(name: &str, pictures: &[f64], end: f64, ahead: f64, long: f64) -> Self {
+        Self::led(name, pictures, end, ahead, long, false)
+    }
+
+    /// The same. With `early` the first picture is decoded as long before it is
+    /// shown as encoders have it: by as many whole pictures as it waits for.
+    pub(crate) fn led(
+        name: &str,
+        pictures: &[f64],
+        end: f64,
+        ahead: f64,
+        long: f64,
+        early: bool,
+    ) -> Self {
         const START: f64 = 2.0;
         let whole = Self::of(name).whole();
         let tables: Vec<u8> = packets_of(&whole)
@@ -180,8 +193,11 @@ impl Pieces {
         let ranked = ranks.iter().enumerate();
         let depth = ranked.map(|(at, rank)| at.saturating_sub(*rank)).max();
         let depth = depth.expect("a picture");
+        let waits = pictures.get(depth).map(|at| at - pictures[0]);
+        let waits = waits.filter(|_| early && depth > 0);
         let decoded = |number: usize| match number.checked_sub(depth) {
             Some(number) => pictures[number],
+            None if waits.is_some() => pictures[number] - waits.unwrap_or(0.0),
             None => pictures[0] - (depth - number) as f64 / 25.0,
         };
         let picture_at = |number: usize| {
@@ -195,7 +211,8 @@ impl Pieces {
         };
         let mut counts = [0, 0];
         let mut pieces = vec![tables.clone()];
-        let (mut began, mut frames, mut number) = (0.0, 0, 0);
+        let first = decoded(0).min(0.0);
+        let (mut began, mut frames, mut number) = (first, 0, 0);
         let mut sound_until = |until: f64, piece: &mut Vec<u8>, count: &mut u8| {
             loop {
                 let at = f64::from(frames) * 1024.0 / 44_100.0;
@@ -213,7 +230,10 @@ impl Pieces {
             let mut piece = pieces.pop().expect("a piece");
             sound_until(at + ahead, &mut piece, &mut counts[1]);
             pieces.push(piece);
-            if at - began >= long {
+            // An encoder starts a file only where all pictures before it are
+            // shown before all that follow, and not among the first few.
+            let is_apart = ranks[..picture].iter().all(|rank| *rank < picture) && picture > depth;
+            if at - began >= long && (is_apart || !early) {
                 pieces.push(tables.clone());
                 began = at;
             }
@@ -222,6 +242,13 @@ impl Pieces {
         }
         sound_until(end, pieces.last_mut().expect("a piece"), &mut counts[1]);
         Self(pieces)
+    }
+
+    /// When the first picture is decoded, in ticks, which may be before zero.
+    pub(crate) fn starts(&self) -> i64 {
+        let pes = &pes_of(&self.whole(), PICTURE)[0];
+        let time = timestamp(&pes[if pes[7] >> 6 == 3 { 14 } else { 9 }..]);
+        if time < TURN / 2 { time } else { time - TURN }
     }
 
     /// When every PES packet of a stream says that it is shown, in ticks from
