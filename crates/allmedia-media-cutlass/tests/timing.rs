@@ -124,6 +124,21 @@ fn first_of(stream: &Stream, piece: usize) -> [usize; 2] {
     [movie.video().samples.len(), movie.audio().samples.len()]
 }
 
+/// [`first_of`] for every piece, and for the one after the last.
+fn firsts(stream: &Stream) -> Vec<[usize; 2]> {
+    let mut firsts = vec![[0; 2]];
+    for piece in &stream.pieces {
+        let piece = Stream {
+            init: stream.init.clone(),
+            pieces: vec![piece.clone()],
+        };
+        let [pictures, sounds] = first_of(&piece, 1);
+        let [before_pictures, before_sounds] = firsts[firsts.len() - 1];
+        firsts.push([before_pictures + pictures, before_sounds + sounds]);
+    }
+    firsts
+}
+
 fn everywhere(_: usize) -> bool {
     true
 }
@@ -344,12 +359,31 @@ fn larger_overlaps_leave_picture_and_sound_in_step() {
     }
 }
 
-const LAYOUTS: [Layout; 3] = [Layout::PictureFirst, Layout::SoundFirst, Layout::Apart];
+const LAYOUTS: [Layout; 7] = [
+    Layout::PictureFirst,
+    Layout::SoundFirst,
+    Layout::Apart,
+    Layout::ApartAfterSound,
+    Layout::ApartAfterPicture,
+    Layout::ApartAfterSoundAlone,
+    Layout::ApartAfterPictureAlone,
+];
 
 /// Makes a stream in which each piece starts `steps(piece, track)`
 /// milliseconds from the end of the one before it, joins it in every
 /// layout, and checks that picture and sound are in step in every piece.
 fn stays_in_step(name: &str, pieces: usize, steps: impl Fn(usize, u32) -> i64) {
+    let made = stepped(pieces, steps);
+    for layout in LAYOUTS {
+        for one_file in [false, true] {
+            in_step(name, &made, layout, one_file);
+        }
+    }
+}
+
+/// A stream in which each piece starts `steps(piece, track)` milliseconds
+/// from the end of the one before it.
+fn stepped(pieces: usize, steps: impl Fn(usize, u32) -> i64) -> Stream {
     // Far enough in that no step leads to before zero.
     let start = 1000 * 1000;
     let moved = |piece: usize, track| start + (1..=piece).map(|n| steps(n, track)).sum::<i64>();
@@ -358,30 +392,48 @@ fn stays_in_step(name: &str, pieces: usize, steps: impl Fn(usize, u32) -> i64) {
         .map(|piece| [moved(piece, PICTURE), moved(piece, SOUND)])
         .collect();
     made.retime(|piece, track, time| time + ticks(track, times[piece][track as usize - 1]));
-    let firsts: Vec<[usize; 2]> = (0..=pieces).map(|piece| first_of(&made, piece)).collect();
-    for layout in LAYOUTS {
-        let mut stream = Stream {
-            init: made.init.clone(),
-            pieces: made.pieces.clone(),
-        };
-        stream.lay_out(layout);
-        let joined = join(&format!("{name}-{layout:?}"), &stream);
-        let [picture, sound] = joined.shifts();
-        for piece in 0..pieces {
-            // The middle and the end of the piece.
-            for part in [2, 1] {
-                let at = |track: usize| {
-                    let (from, to) = (firsts[piece][track], firsts[piece + 1][track]);
-                    from + (to - from - 1) / part
-                };
-                let apart = sound[at(1)] - picture[at(0)];
-                assert!(
-                    apart.abs() < ONE_FRAME,
-                    "{name}, {layout:?}, piece {piece}: {apart} s apart"
-                );
-            }
+    made
+}
+
+/// Joins a stream in one layout, each piece a file of its own or all in one
+/// file, and checks that picture and sound are in step in every piece.
+/// Returns the length of the output.
+fn in_step(name: &str, made: &Stream, layout: Layout, one_file: bool) -> f64 {
+    let pieces = made.pieces.len();
+    let mut stream = Stream {
+        init: made.init.clone(),
+        pieces: made.pieces.clone(),
+    };
+    stream.lay_out(layout);
+    let firsts = firsts(&stream);
+    if one_file {
+        stream.in_one_file();
+    }
+    let name = format!(
+        "{name}-{layout:?}{}",
+        if one_file { "-one-file" } else { "" }
+    );
+    let joined = join(&name, &stream);
+    let [picture, sound] = joined.shifts();
+    for piece in 0..pieces {
+        if (0..2).any(|track| firsts[piece][track] == firsts[piece + 1][track]) {
+            // Only one track is in it.
+            continue;
+        }
+        // The middle and the end of the piece.
+        for part in [2, 1] {
+            let at = |track: usize| {
+                let (from, to) = (firsts[piece][track], firsts[piece + 1][track]);
+                from + (to - from - 1) / part
+            };
+            let apart = sound[at(1)] - picture[at(0)];
+            assert!(
+                apart.abs() < ONE_FRAME,
+                "{name}, piece {piece}: {apart} s apart"
+            );
         }
     }
+    joined.output.ends()
 }
 
 /// A restart: how far back it is from the end of piece `piece - 1` to the
@@ -411,6 +463,53 @@ fn steps_on_both_sides_of_a_limit_keep_picture_and_sound_in_step() {
                     4 => second,
                     _ => every,
                 });
+            }
+        }
+    }
+}
+
+#[test]
+fn a_first_piece_laid_out_unlike_the_others_changes_nothing() {
+    const PIECES: usize = 20;
+    let back_at = |at: usize, by: i64| move |piece: usize| if piece == at { by } else { 0 };
+    let every = |by: i64| move |_: usize| by;
+    // How far the clock steps at each piece, and how many breaks that is.
+    let cases: [(&str, Box<dyn Fn(usize) -> i64>, usize); 9] = [
+        ("steady", Box::new(every(0)), 0),
+        ("restart-once", Box::new(back_at(8, restart(8))), 1),
+        ("back-1s", Box::new(back_at(8, -1000)), 1),
+        ("back-2s", Box::new(back_at(8, -2000)), 1),
+        ("back-5s", Box::new(back_at(8, -5000)), 1),
+        ("back-10s", Box::new(back_at(8, -10_000)), 1),
+        ("back-60ms", Box::new(every(-60)), PIECES - 1),
+        ("back-200ms", Box::new(every(-200)), PIECES - 1),
+        ("restarts", Box::new(every(restart(1))), PIECES - 1),
+    ];
+    for (name, steps, breaks) in cases {
+        let made = stepped(PIECES, |piece, _| steps(piece));
+        for layout in LAYOUTS {
+            for one_file in [false, true] {
+                // Pieces that all start at the same time look the same
+                // whichever two neighbours are taken for a pair. Only files
+                // tell them apart.
+                let alone = matches!(
+                    layout,
+                    Layout::ApartAfterSoundAlone | Layout::ApartAfterPictureAlone
+                );
+                if name == "restarts" && alone && one_file {
+                    continue;
+                }
+                let got = in_step(&format!("first-{name}"), &made, layout, one_file);
+                // Every break is closed up, to within the packet by which
+                // one track ends after the other. The last picture is shown
+                // two frames after it is decoded.
+                let most = PIECES as f64 * PIECE_SECONDS
+                    + 2.0 * ONE_FRAME
+                    + (breaks + 1) as f64 * ONE_PACKET;
+                assert!(
+                    got < most,
+                    "{name}, {layout:?}, one file: {one_file}: {got} s, not {most}"
+                );
             }
         }
     }

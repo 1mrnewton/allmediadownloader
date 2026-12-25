@@ -387,9 +387,14 @@ impl Stream {
 
     /// Lays every piece out anew.
     pub(crate) fn lay_out(&mut self, layout: Layout) {
-        for piece in &mut self.pieces {
-            *piece = lay_out(piece, layout);
+        for (number, piece) in self.pieces.iter_mut().enumerate() {
+            *piece = lay_out(piece, layout.fragments(number));
         }
+    }
+
+    /// Puts all pieces into one file, end to end.
+    pub(crate) fn in_one_file(&mut self) {
+        self.pieces = vec![self.pieces.concat()];
     }
 
     /// Reads the first pieces as the one file they were cut from.
@@ -498,7 +503,8 @@ pub(crate) fn stream(pieces: usize, heard: impl Fn(usize) -> bool) -> Stream {
     Stream { init, pieces: cut }
 }
 
-/// How a piece holds its two tracks. [`stream`] makes the first of these.
+/// How the pieces of a stream hold their two tracks. [`stream`] makes the
+/// first of these.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Layout {
     /// One fragment, the picture's samples before the sound's.
@@ -507,10 +513,42 @@ pub(crate) enum Layout {
     SoundFirst,
     /// A fragment for the picture, then one for the sound.
     Apart,
+    /// The same, but the first piece has the sound before the picture.
+    ApartAfterSound,
+    /// A fragment for the sound, then one for the picture, but the first
+    /// piece has the picture before the sound.
+    ApartAfterPicture,
+    /// A fragment for the picture, then one for the sound, but the first
+    /// piece has only the sound.
+    ApartAfterSoundAlone,
+    /// A fragment for the sound, then one for the picture, but the first
+    /// piece has only the picture.
+    ApartAfterPictureAlone,
 }
 
-/// Lays a piece made by [`stream`] out anew.
-fn lay_out(piece: &[u8], layout: Layout) -> Vec<u8> {
+impl Layout {
+    /// The fragments of piece `number`, each with its tracks in order.
+    fn fragments(self, number: usize) -> &'static [&'static [u32]] {
+        const PICTURE_THEN_SOUND: &[&[u32]] = &[&[PICTURE], &[SOUND]];
+        const SOUND_THEN_PICTURE: &[&[u32]] = &[&[SOUND], &[PICTURE]];
+        match (self, number) {
+            (Self::PictureFirst, _) => &[&[PICTURE, SOUND]],
+            (Self::SoundFirst, _) => &[&[SOUND, PICTURE]],
+            (Self::ApartAfterSoundAlone, 0) => &[&[SOUND]],
+            (Self::ApartAfterPictureAlone, 0) => &[&[PICTURE]],
+            (Self::ApartAfterSound, 0) => SOUND_THEN_PICTURE,
+            (Self::ApartAfterPicture, 0) => PICTURE_THEN_SOUND,
+            (Self::ApartAfterPicture | Self::ApartAfterPictureAlone, _) => SOUND_THEN_PICTURE,
+            (Self::Apart | Self::ApartAfterSound | Self::ApartAfterSoundAlone, _) => {
+                PICTURE_THEN_SOUND
+            }
+        }
+    }
+}
+
+/// Lays a piece made by [`stream`] out anew, in these fragments. A track
+/// the piece does not have is passed over.
+fn lay_out(piece: &[u8], fragments: &[&[u32]]) -> Vec<u8> {
     let boxes = children(piece);
     let find = |wanted: &[u8; 4]| {
         let (_, range) = boxes
@@ -550,12 +588,20 @@ fn lay_out(piece: &[u8], layout: Layout) -> Vec<u8> {
         let end = starts.get(index + 1).copied().unwrap_or(mdat.len());
         parts[index].2 = mdat[*start..end].to_vec();
     }
-    let fragment = |parts: &mut [(Vec<u8>, usize, Vec<u8>)]| {
+    let fragment = |tracks: &&[u32]| {
+        // The picture is the first track of a piece, the sound the second.
+        let mut parts: Vec<_> = tracks
+            .iter()
+            .filter_map(|track| parts.get(*track as usize - 1).cloned())
+            .collect();
+        if parts.is_empty() {
+            return Vec::new();
+        }
         let head = 8 + header.len() + parts.iter().map(|part| part.0.len()).sum::<usize>();
         let mut offset = head + 8;
         let mut body = header.clone();
         let mut media = Vec::new();
-        for (traf, at, samples) in parts {
+        for (traf, at, samples) in &mut parts {
             let place = u32::try_from(offset).expect("a small piece");
             traf[*at..*at + 4].copy_from_slice(&place.to_be_bytes());
             body.extend_from_slice(traf);
@@ -564,14 +610,7 @@ fn lay_out(piece: &[u8], layout: Layout) -> Vec<u8> {
         }
         [boxed(b"moof", &body), boxed(b"mdat", &media)].concat()
     };
-    match layout {
-        Layout::PictureFirst => fragment(&mut parts),
-        Layout::SoundFirst => {
-            parts.reverse();
-            fragment(&mut parts)
-        }
-        Layout::Apart => parts.chunks_mut(1).flat_map(fragment).collect(),
-    }
+    fragments.iter().flat_map(fragment).collect()
 }
 
 /// The boxes in `bytes`, each with its kind and where it lies.
