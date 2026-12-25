@@ -1,27 +1,452 @@
-//! GitLab release assets.
-//!
-//! Not built yet: this placeholder claims no link, so nothing reaches it.
+//! gitlab.com releases and their files. See `docs/extractors/gitlab.md`.
 
-use allmedia_extract::{BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Url};
+use allmedia_extract::{
+    BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Url,
+    types::{FileInfo, Playlist, PlaylistEntry},
+};
+use serde_json::Value;
 
-/// GitLab release assets.
+use crate::github::{percent_decode, release_title, url_with};
+
+const ID: &str = "gitlab";
+
+/// Default for a value kept in the patch set.
+const API_BASE: &str = "https://gitlab.com/api/v4";
+
+const ARCHIVES: [&str; 5] = [".zip", ".tar.gz", ".tar.bz2", ".tar", ".tgz"];
+
+/// gitlab.com releases, release files and source archives. Other GitLab
+/// servers can't be told from any other site by their host.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GitLab;
 
+/// What a GitLab link points at.
+#[derive(Debug, PartialEq, Eq)]
+enum Link {
+    /// The link is the file itself, with this name.
+    File(String),
+    /// The link is the file itself, but only the server knows its name.
+    Unnamed,
+    Release {
+        /// The full path: groups and project, joined with slashes.
+        project: String,
+        tag: Tag,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Tag {
+    Named(String),
+    Latest,
+}
+
+fn classify(url: &Url) -> Option<Link> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = url.host_str()?.trim_end_matches('.');
+    if !matches!(host, "gitlab.com" | "www.gitlab.com") {
+        return None;
+    }
+    let parts: Vec<String> = url
+        .path_segments()?
+        .filter(|s| !s.is_empty())
+        .map(percent_decode)
+        .collect();
+    let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+    let file = |name: &str| Some(Link::File(name.to_owned()));
+
+    // What a release made by a CI job usually links to.
+    if let [
+        "api",
+        "v4",
+        "projects",
+        _,
+        "packages",
+        "generic",
+        _,
+        _,
+        ..,
+        name,
+    ] = parts.as_slice()
+    {
+        return file(name);
+    }
+    // Everything before `-` is the project: at least a group and a name.
+    let split = parts.iter().position(|p| *p == "-")?;
+    let (project, rest) = (&parts[..split], &parts[split + 1..]);
+    if let ([], ["project", _id, "uploads", _secret, name]) = (project, rest) {
+        return file(name);
+    }
+    if project.len() < 2 {
+        return None;
+    }
+    match rest {
+        ["package_files", _id, "download"] => Some(Link::Unnamed),
+        ["archive", _reference, .., name]
+            if ARCHIVES
+                .iter()
+                .any(|ext| name.strip_suffix(ext).is_some_and(|n| !n.is_empty())) =>
+        {
+            file(name)
+        }
+        ["releases", tag @ ..] => {
+            // The file's own path follows `downloads`, and may have folders.
+            if let Some(at) = tag.iter().position(|p| *p == "downloads")
+                && at > 0
+                && at + 1 < tag.len()
+            {
+                return file(tag[tag.len() - 1]);
+            }
+            let tag = match tag {
+                [] => return None,
+                ["permalink", "latest"] => Tag::Latest,
+                tag => Tag::Named(tag.join("/")),
+            };
+            Some(Link::Release {
+                project: project.join("/"),
+                tag,
+            })
+        }
+        _ => None,
+    }
+}
+
 impl Extractor for GitLab {
     fn id(&self) -> &'static str {
-        "gitlab"
+        ID
     }
 
-    fn matches(&self, _url: &Url) -> bool {
-        false
+    fn matches(&self, url: &Url) -> bool {
+        classify(url).is_some()
     }
 
     fn extract<'a>(
         &'a self,
-        _cx: &'a ExtractCx,
+        cx: &'a ExtractCx,
         url: &'a Url,
     ) -> BoxFuture<'a, Result<Extraction, ExtractError>> {
-        Box::pin(async move { Err(ExtractError::Unsupported(url.clone())) })
+        Box::pin(async move {
+            let (project, tag) = match classify(url) {
+                Some(Link::File(name)) => {
+                    let file = FileInfo::new(ID, name, url.clone(), url.clone());
+                    return Ok(Extraction::File(Box::new(file)));
+                }
+                Some(Link::Unnamed) => {
+                    let head = probe(cx, url).await.map_err(refusal)?;
+                    // A project closed to visitors sends them to its sign-in page.
+                    if head.is_page {
+                        return Err(ExtractError::LoginRequired);
+                    }
+                    let name = head
+                        .name
+                        .ok_or_else(|| ExtractError::parse(ID, "package file without a name"))?;
+                    let mut file = FileInfo::new(ID, name, url.clone(), url.clone());
+                    file.size = head.size;
+                    return Ok(Extraction::File(Box::new(file)));
+                }
+                Some(Link::Release { project, tag }) => (project, tag),
+                None => return Err(ExtractError::Unsupported(url.clone())),
+            };
+            let base = cx.patches().str(ID, "api_base", API_BASE);
+            let mut path = vec!["projects", &project, "releases"];
+            match &tag {
+                Tag::Named(tag) => path.push(tag),
+                Tag::Latest => path.extend(["permalink", "latest"]),
+            }
+            let api = url_with(ID, base, &path)?;
+            let reply: Value = cx.get_json(ID, &api, &[]).await.map_err(refusal)?;
+            from_release(url, &project, &reply)
+        })
+    }
+}
+
+fn refusal(error: ExtractError) -> ExtractError {
+    match error.http_status() {
+        Some(401 | 403) => ExtractError::LoginRequired,
+        Some(404) => ExtractError::NotFound,
+        Some(429) => ExtractError::RateLimited,
+        _ => error,
+    }
+}
+
+/// What a server says about a file before sending it.
+#[derive(Debug, Default)]
+pub(crate) struct Head {
+    /// From `Content-Disposition`.
+    pub name: Option<String>,
+    pub size: Option<u64>,
+    /// A web page came instead of a file.
+    pub is_page: bool,
+}
+
+/// Asks for a file's first byte and reads only the headers.
+pub(crate) async fn probe(cx: &ExtractCx, url: &Url) -> Result<Head, ExtractError> {
+    let response = cx.get(url, &[("Range", "bytes=0-0")]).await?;
+    let header = |name: &str| response.headers().get(name).and_then(|v| v.to_str().ok());
+    let name = header("content-disposition").and_then(attachment_name);
+    Ok(Head {
+        is_page: name.is_none()
+            && header("content-type").is_some_and(|t| t.trim_start().starts_with("text/html")),
+        size: match header("content-range") {
+            Some(range) => range.rsplit_once('/').and_then(|(_, n)| n.parse().ok()),
+            None => response.content_length(),
+        },
+        name,
+    })
+}
+
+/// The file name in a `Content-Disposition` header. The encoded form
+/// (`filename*=UTF-8''...`) is the exact one when both are there.
+fn attachment_name(header: &str) -> Option<String> {
+    let lower = header.to_ascii_lowercase();
+    let value = |key: &str| lower.find(key).map(|at| header[at + key.len()..].trim());
+    let encoded = value("filename*=").and_then(|v| {
+        let v = v.split(';').next()?.trim().trim_matches('"');
+        Some(percent_decode(v.splitn(3, '\'').nth(2)?))
+    });
+    let plain = || {
+        let v = value("filename=")?;
+        let name = match v.strip_prefix('"') {
+            Some(quoted) => quoted.split('"').next()?,
+            None => v.split(';').next()?.trim(),
+        };
+        Some(name.to_owned())
+    };
+    encoded
+        .filter(|n| !n.is_empty())
+        .or_else(plain)
+        .filter(|n| !n.is_empty())
+}
+
+/// Reads the API's description of a release. No I/O.
+fn from_release(page: &Url, project: &str, release: &Value) -> Result<Extraction, ExtractError> {
+    let tag = release["tag_name"]
+        .as_str()
+        .ok_or_else(|| ExtractError::parse(ID, "release without a tag"))?;
+    let assets = &release["assets"];
+    let mut files = assets["links"]
+        .as_array()
+        .ok_or_else(|| ExtractError::parse(ID, "release without a link list"))?
+        .iter()
+        // Runbooks are web pages, and images live in a container registry.
+        .filter(|l| !matches!(l["link_type"].as_str(), Some("runbook" | "image")))
+        .map(|l| asset(page, l))
+        .collect::<Result<Vec<FileInfo>, _>>()?;
+    if files.is_empty() {
+        files = assets["sources"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|s| source(page, s))
+            .collect::<Result<_, _>>()?;
+    }
+    match files.len() {
+        // The project hides its code, and the release holds nothing else.
+        0 => Err(ExtractError::NoMedia(page.clone())),
+        1 => Ok(Extraction::File(Box::new(files.remove(0)))),
+        _ => {
+            let name = project.rsplit('/').next().unwrap_or(project);
+            Ok(Extraction::Playlist(Playlist {
+                extractor: ID.into(),
+                id: tag.to_owned(),
+                title: Some(release_title(name, release["name"].as_str(), tag)),
+                webpage_url: page.clone(),
+                entries: files
+                    .into_iter()
+                    .map(|f| PlaylistEntry::Url { url: f.url })
+                    .collect(),
+            }))
+        }
+    }
+}
+
+fn link(value: &Value) -> Option<Url> {
+    Url::parse(value.as_str()?).ok()
+}
+
+fn last_segment(url: &Url) -> Option<String> {
+    let last = url.path_segments()?.next_back()?;
+    (!last.is_empty()).then(|| percent_decode(last))
+}
+
+/// A link somebody added to the release. Its label can be anything ("Linux,
+/// 64 bit"), so the file's name comes from the link where that has one.
+fn asset(page: &Url, asset: &Value) -> Result<FileInfo, ExtractError> {
+    let url = link(&asset["direct_asset_url"])
+        .or_else(|| link(&asset["url"]))
+        .ok_or_else(|| ExtractError::parse(ID, "release file without a link"))?;
+    let name = last_segment(&url)
+        .filter(|n| n.contains('.'))
+        .or_else(|| asset["name"].as_str().map(str::to_owned))
+        .ok_or_else(|| ExtractError::parse(ID, "release file without a name"))?;
+    Ok(FileInfo::new(ID, name, url, page.clone()))
+}
+
+fn source(page: &Url, source: &Value) -> Result<FileInfo, ExtractError> {
+    link(&source["url"])
+        .and_then(|url| Some(FileInfo::new(ID, last_segment(&url)?, url, page.clone())))
+        .ok_or_else(|| ExtractError::parse(ID, "source archive without a link"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn url(s: &str) -> Url {
+        Url::parse(s).expect("url")
+    }
+
+    #[test]
+    fn direct_links() {
+        for (link, name) in [
+            (
+                "https://gitlab.com/g/p/-/releases/v1/downloads/a.zip",
+                "a.zip",
+            ),
+            (
+                "https://gitlab.com/g/p/-/releases/v1/downloads/bin/linux/a%20b",
+                "a b",
+            ),
+            (
+                "https://gitlab.com/g/p/-/releases/permalink/latest/downloads/a.zip",
+                "a.zip",
+            ),
+            (
+                "https://gitlab.com/g/s/p/-/archive/v1/p-v1.tar.gz",
+                "p-v1.tar.gz",
+            ),
+            (
+                "https://gitlab.com/g/p/-/archive/fix/x/p-fix-x.zip?path=docs",
+                "p-fix-x.zip",
+            ),
+            (
+                "https://gitlab.com/api/v4/projects/g%2Fp/packages/generic/p/1%2E0/a%2Ezip",
+                "a.zip",
+            ),
+            (
+                "https://gitlab.com/-/project/12/uploads/0123abc/a.zip",
+                "a.zip",
+            ),
+        ] {
+            assert_eq!(
+                classify(&url(link)),
+                Some(Link::File(name.into())),
+                "{link}"
+            );
+        }
+        assert_eq!(
+            classify(&url("https://gitlab.com/g/p/-/package_files/12/download")),
+            Some(Link::Unnamed)
+        );
+    }
+
+    #[test]
+    fn release_pages() {
+        for (link, project, tag) in [
+            ("https://gitlab.com/g/p/-/releases/v1.0", "g/p", "v1.0"),
+            (
+                "https://gitlab.com/g/s/t/p/-/releases/v1.0/?a=b",
+                "g/s/t/p",
+                "v1.0",
+            ),
+            (
+                "https://www.gitlab.com/g/p/-/releases/cli%2Fv1",
+                "g/p",
+                "cli/v1",
+            ),
+        ] {
+            assert_eq!(
+                classify(&url(link)),
+                Some(Link::Release {
+                    project: project.into(),
+                    tag: Tag::Named(tag.into())
+                }),
+                "{link}"
+            );
+        }
+        assert_eq!(
+            classify(&url("https://gitlab.com/g/p/-/releases/permalink/latest")),
+            Some(Link::Release {
+                project: "g/p".into(),
+                tag: Tag::Latest
+            })
+        );
+    }
+
+    #[test]
+    fn other_links_are_left_alone() {
+        for link in [
+            "https://gitlab.com/",
+            "https://gitlab.com/g/p",
+            "https://gitlab.com/g/p/-/releases",
+            "https://gitlab.com/p/-/releases/v1",
+            "https://gitlab.com/g/p/-/issues/1",
+            "https://gitlab.com/g/p/-/blob/main/a.zip",
+            "https://gitlab.com/g/p/-/archive/main",
+            "https://gitlab.com/g/p/-/package_files/12",
+            "https://gitlab.example.org/g/p/-/releases/v1",
+            "https://about.gitlab.com/g/p/-/releases/v1",
+            "ftp://gitlab.com/g/p/-/releases/v1",
+        ] {
+            assert_eq!(classify(&url(link)), None, "{link}");
+        }
+    }
+
+    #[test]
+    fn names_from_headers() {
+        for (header, name) in [
+            (
+                "attachment; filename=\"a.deb\"; filename*=UTF-8''a%20b.deb",
+                Some("a b.deb"),
+            ),
+            (
+                "attachment;filename*=utf-8''C%2Emp4;filename=\"C.mp4\"",
+                Some("C.mp4"),
+            ),
+            ("attachment; filename=\"a; b.zip\"", Some("a; b.zip")),
+            ("attachment; FileName=a.zip; x=y", Some("a.zip")),
+            ("attachment; filename=\"\"", None),
+            ("inline", None),
+        ] {
+            assert_eq!(attachment_name(header).as_deref(), name, "{header}");
+        }
+    }
+
+    fn read(json: &str) -> Result<Extraction, ExtractError> {
+        let page = url("https://gitlab.com/g/p/-/releases/v1");
+        from_release(&page, "g/p", &serde_json::from_str(json).expect("json"))
+    }
+
+    #[test]
+    fn a_label_is_not_a_file_name() {
+        let got = read(
+            r#"{"tag_name": "v1", "assets": {"sources": [], "links": [
+                {"name": "How to run it", "url": "https://example.com/x", "link_type": "runbook"},
+                {"name": "Linux, 64 bit", "url": "https://example.com/dl/p-linux.tar.gz",
+                 "link_type": "other"}]}}"#,
+        );
+        let Ok(Extraction::File(file)) = got else {
+            panic!("expected a file: {got:?}");
+        };
+        assert_eq!(file.name, "p-linux.tar.gz");
+        assert_eq!(file.url.as_str(), "https://example.com/dl/p-linux.tar.gz");
+        assert_eq!(file.size, None);
+    }
+
+    #[test]
+    fn unusual_replies() {
+        let nothing = r#"{"tag_name": "v1", "assets": {"links": []}}"#;
+        assert!(matches!(read(nothing), Err(ExtractError::NoMedia(_))));
+        for json in [
+            "{}",
+            r#"{"tag_name": "v1"}"#,
+            r#"{"tag_name": "v1", "assets": {"links": [{"name": "a"}]}}"#,
+        ] {
+            assert!(
+                matches!(read(json), Err(ExtractError::Parse { .. })),
+                "{json}"
+            );
+        }
     }
 }
