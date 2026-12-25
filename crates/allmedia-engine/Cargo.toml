@@ -13,6 +13,9 @@ categories = ["network-programming", "web-programming::http-client"]
 
 [dependencies]
 allmedia-net.workspace = true
+# Undoes the %XX in the names and logins of links and in `filename*`. Already
+# in the tree through `url`.
+percent-encoding = "2"
 serde.workspace = true
 tokio.workspace = true
 tracing.workspace = true
