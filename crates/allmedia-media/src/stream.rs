@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use allmedia_types::Format;
+use allmedia_types::{Format, Protocol};
 
 use crate::{AudioCodec, Container, SubtitleFormat, VideoCodec};
 
@@ -173,14 +173,23 @@ impl StreamDesc {
     /// The streams a format from an extractor holds: one for a video-only or
     /// audio-only format, video then audio for a format with both.
     ///
-    /// Codecs are read with [`VideoCodec::parse`] and [`AudioCodec::parse`]
-    /// and the container with [`Container::from_extension`], so whatever the
-    /// extractor did not say, or said in words not known here, stays
-    /// unknown. The container of an HLS or DASH format is unknown for that
-    /// reason: its extension names the playlist, not the pieces. The
-    /// format's language belongs to its audio.
+    /// Codecs are read with [`VideoCodec::parse`] and [`AudioCodec::parse`],
+    /// so whatever the extractor did not say, or said in words not known
+    /// here, stays unknown. The format's language belongs to its audio.
+    ///
+    /// The container is read with [`Container::from_extension`], and only
+    /// for a format that is one file ([`Protocol::Http`]). For an HLS or
+    /// DASH format it is always unknown, whatever the extension says:
+    /// extractors write the extension of the file the user ends up with
+    /// (`mp4` for most playlists), and the pieces behind the playlist are
+    /// often a transport stream. What they are is known once the playlist
+    /// has been read, and whoever reads it says so with
+    /// [`StreamDesc::in_container`].
     pub fn from_format(format: &Format) -> Vec<Self> {
-        let container = Container::from_extension(&format.ext);
+        let container = match format.protocol {
+            Protocol::Http => Container::from_extension(&format.ext),
+            Protocol::Hls | Protocol::Dash => None,
+        };
         let mut streams = Vec::with_capacity(2);
         if format.kind.has_video() {
             let codec = format.vcodec.as_deref().and_then(VideoCodec::parse);
@@ -209,7 +218,7 @@ impl fmt::Display for StreamDesc {
 
 #[cfg(test)]
 mod tests {
-    use allmedia_types::{FormatKind, Headers, Protocol};
+    use allmedia_types::{FormatKind, Headers};
     use url::Url;
 
     use super::*;
