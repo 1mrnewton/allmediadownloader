@@ -10,6 +10,8 @@ use allmedia_extract::{
 };
 use serde_json::Value;
 
+use crate::streams;
+
 const ID: &str = "reddit";
 
 /// Defaults for values kept in the [`PatchSet`].
@@ -138,9 +140,18 @@ impl Extractor for Reddit {
     }
 }
 
+/// Fetches a post and opens the streams of its videos.
+async fn post(
+    cx: &ExtractCx,
+    community: Option<&str>,
+    id: &str,
+) -> Result<Extraction, ExtractError> {
+    streams::open(cx, read_post(cx, community, id).await?).await
+}
+
 /// Fetches a post: its embed page, then its JSON form if the embed page has
 /// no answer.
-async fn post(
+async fn read_post(
     cx: &ExtractCx,
     community: Option<&str>,
     id: &str,
@@ -209,26 +220,31 @@ async fn video(cx: &ExtractCx, id: &str, link: &Url) -> Result<Extraction, Extra
     for format in &mut formats {
         format.note = Some(POST_HAS_FILES.into());
     }
-    let hls = formats
-        .first()
-        .ok_or_else(|| ExtractError::parse(ID, "no link for the video"))?;
-    let response = cx.get_any(&hls.url, &headers(cx)).await?;
-    if let Some(e) = response.status_error() {
-        let body = cx.read_refusal(response).await;
-        return Err(match refusal(e.into(), &body, cx.patches()) {
-            // The answer for a video that doesn't exist.
-            ExtractError::LoginRequired => ExtractError::NotFound,
-            e => e,
-        });
-    }
     let title = format!("Reddit video {id}");
-    Ok(Extraction::Media(Box::new(new_media(
-        ID,
-        id,
-        title,
-        link.clone(),
-        formats,
-    ))))
+    let mut info = new_media(ID, id, title, link.clone(), formats);
+    let manifest = info.formats.first().map(|f| f.url.clone());
+    match (streams::open_video(cx, &mut info).await, manifest) {
+        (Ok(()), _) => Ok(Extraction::Media(Box::new(info))),
+        (Err(e), Some(manifest)) => Err(no_video(cx, e, &manifest).await),
+        (Err(e), None) => Err(e),
+    }
+}
+
+/// What it means that a video can't be opened by its own id. A plain 403 is
+/// the answer for a video that doesn't exist, but also for a network that
+/// Reddit doesn't answer. Only the body tells, so it takes a second look.
+async fn no_video(cx: &ExtractCx, error: ExtractError, manifest: &Url) -> ExtractError {
+    let mut body = String::new();
+    if matches!(error.http_status(), Some(401 | 403))
+        && let Ok(response) = cx.get_any(manifest, &headers(cx)).await
+        && response.status_error().is_some()
+    {
+        body = cx.read_refusal(response).await;
+    }
+    match refusal(error, &body, cx.patches()) {
+        ExtractError::LoginRequired => ExtractError::NotFound,
+        e => e,
+    }
 }
 
 /// Follows a share link to its post.
@@ -465,34 +481,22 @@ fn hosted_video_id(url: &Url) -> Option<String> {
 }
 
 /// The two manifests every hosted video has, at fixed paths. Both answer
-/// without the signature Reddit's own links carry.
+/// without the signature Reddit's own links carry. They hold the same
+/// encodings, or HLS a bigger one than DASH, so HLS comes first and the other
+/// is only for a video without it.
 fn manifests(video_id: &str, kind: FormatKind, patches: &PatchSet) -> Vec<Format> {
     let base = patches.str(ID, "video_base", VIDEO_BASE);
     let link = |file: &str| Url::parse(&format!("{base}/{video_id}/{file}")).ok();
-    manifest_formats(
-        link("HLSPlaylist.m3u8"),
-        link("DASHPlaylist.mpd"),
-        kind,
-        None,
-    )
+    manifest_formats(link("HLSPlaylist.m3u8"), link("DASHPlaylist.mpd"), kind)
 }
 
-fn manifest_formats(
-    hls: Option<Url>,
-    dash: Option<Url>,
-    kind: FormatKind,
-    size: Option<(u32, u32)>,
-) -> Vec<Format> {
+fn manifest_formats(hls: Option<Url>, dash: Option<Url>, kind: FormatKind) -> Vec<Format> {
     [("hls", hls, "m3u8"), ("dash", dash, "mpd")]
         .into_iter()
         .filter_map(|(id, url, ext)| {
+            // The protocol comes from the extension.
             Some(Format {
                 kind,
-                width: size.map(|s| s.0),
-                height: size.map(|s| s.1),
-                // The protocol comes from the manifest's extension; what
-                // it holds is MP4.
-                ext: "mp4".into(),
                 ..new_format(id, url?, ext)
             })
         })
@@ -768,7 +772,6 @@ fn video_formats(video: &Value) -> Vec<Format> {
         link(&video["hls_url"]),
         link(&video["dash_url"]),
         kind,
-        size,
     ));
     out
 }
@@ -784,8 +787,7 @@ fn item(post: &Post, id: &str, item: &Value, patches: &PatchSet) -> Option<Playl
         } else {
             FormatKind::Muxed
         };
-        let size = small_number(&item["x"]).zip(small_number(&item["y"]));
-        let formats = manifest_formats(link(&item["hlsUrl"]), link(&item["dashUrl"]), kind, size);
+        let formats = manifest_formats(link(&item["hlsUrl"]), link(&item["dashUrl"]), kind);
         return (!formats.is_empty())
             .then(|| PlaylistEntry::Media(Box::new(post.media(id, None, formats))));
     }
