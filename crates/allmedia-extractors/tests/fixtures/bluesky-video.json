@@ -1,0 +1,40 @@
+{
+  "thread": {
+    "$type": "app.bsky.feed.defs#threadViewPost",
+    "post": {
+      "uri": "at://did:plc:sampleauthor000000000001/app.bsky.feed.post/3kvideo000001",
+      "author": {
+        "did": "did:plc:sampleauthor000000000001",
+        "handle": "sample.example",
+        "displayName": "Sample Author",
+        "labels": []
+      },
+      "record": {
+        "$type": "app.bsky.feed.post",
+        "createdAt": "2024-10-21T15:06:12.244Z",
+        "text": "Morning walk by the lagoon 🌅 #sea\n\nSecond paragraph.",
+        "embed": {
+          "$type": "app.bsky.embed.video",
+          "aspectRatio": { "width": 720, "height": 1280 },
+          "captions": [
+            { "lang": "en", "file": { "$type": "blob", "ref": { "$link": "bafkreisamplecaption" }, "mimeType": "text/vtt", "size": 900 } }
+          ],
+          "video": {
+            "$type": "blob",
+            "ref": { "$link": "bafkreisamplevideo" },
+            "mimeType": "video/mp4",
+            "size": 2446223
+          }
+        }
+      },
+      "embed": {
+        "$type": "app.bsky.embed.video#view",
+        "cid": "bafkreisamplevideo",
+        "playlist": "https://video.bsky.app/watch/did%3Aplc%3Asampleauthor000000000001/bafkreisamplevideo/playlist.m3u8",
+        "thumbnail": "https://video.bsky.app/watch/did%3Aplc%3Asampleauthor000000000001/bafkreisamplevideo/thumbnail.jpg",
+        "aspectRatio": { "width": 720, "height": 1280 }
+      },
+      "labels": []
+    }
+  }
+}
