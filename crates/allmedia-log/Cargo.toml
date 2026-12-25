@@ -1,0 +1,19 @@
+[package]
+name = "allmedia-log"
+description = "The apps' log file: a small tracing subscriber that writes one line per event, with a size cap."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+publish = false
+
+[dependencies]
+# The events come through it. Writing lines to a file is little enough to do
+# here, so there is no subscriber crate behind this.
+tracing.workspace = true
+
+[lints]
+workspace = true

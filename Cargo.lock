@@ -150,6 +150,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "allmedia-log"
+version = "0.1.0"
+dependencies = [
+ "tracing",
+]
+
+[[package]]
 name = "allmedia-media"
 version = "0.1.0"
 dependencies = [
