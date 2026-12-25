@@ -6,9 +6,8 @@ use url::Url;
 /// Errors from the HTTP layer. Written by hand instead of with `thiserror` to
 /// keep the dependency tree small.
 ///
-/// Messages name links without their query, because signed links carry their
-/// key there and messages end up in logs and bug reports.
-#[derive(Debug)]
+/// Messages and `Debug` output name links without their query, because signed
+/// links carry their key there and both end up in logs and bug reports.
 #[non_exhaustive]
 pub enum NetError {
     /// The client could not be built from the config (bad proxy URL, TLS setup).
@@ -63,6 +62,24 @@ impl fmt::Display for NetError {
             Self::Status { status, url } => {
                 write!(f, "server returned {status} for {}", ShortUrl(url))
             }
+        }
+    }
+}
+
+impl fmt::Debug for NetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Config(msg) => f.debug_tuple("Config").field(msg).finish(),
+            Self::NoHost(url) => f
+                .debug_tuple("NoHost")
+                .field(&format_args!("{}", ShortUrl(url)))
+                .finish(),
+            Self::Transport(e) => f.debug_tuple("Transport").field(e).finish(),
+            Self::Status { status, url } => f
+                .debug_struct("Status")
+                .field("status", status)
+                .field("url", &format_args!("{}", ShortUrl(url)))
+                .finish(),
         }
     }
 }
@@ -142,5 +159,19 @@ mod tests {
         );
         assert_eq!(err.url(), Some(&url));
         assert_eq!(NetError::Config("x".into()).url(), None);
+    }
+
+    #[test]
+    fn debug_output_has_no_query() {
+        let status = NetError::Status {
+            status: StatusCode::FORBIDDEN,
+            url: Url::parse("https://cdn.example.com/v.mp4?Signature=s3cr3t").unwrap(),
+        };
+        assert_eq!(
+            format!("{status:?}"),
+            "Status { status: 403, url: https://cdn.example.com/v.mp4 }"
+        );
+        let no_host = NetError::NoHost(Url::parse("data:x?key=s3cr3t").unwrap());
+        assert_eq!(format!("{no_host:?}"), "NoHost(data:x)");
     }
 }
