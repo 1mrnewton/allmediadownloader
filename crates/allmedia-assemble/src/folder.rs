@@ -1,7 +1,7 @@
 //! The work folder: who has it, what is in it, and how it goes away.
 
 use std::{
-    fs::{self, File, TryLockError},
+    fs::{self, File, OpenOptions, TryLockError},
     io,
     path::{Path, PathBuf},
     sync::{Mutex, PoisonError},
@@ -22,6 +22,10 @@ const NOTE_FILE: &str = "output.json";
 /// file can take seconds on a busy disk. A pause ends the wait.
 const LONGEST_WAIT: Duration = Duration::from_secs(15);
 const LOOK_AGAIN: Duration = Duration::from_millis(20);
+/// How long a start puts up with what it can meet in a folder that another
+/// run is removing. That takes a moment. What is still so after this time has
+/// another reason, such as a drive that is not there.
+const LONGEST_REMOVAL: Duration = Duration::from_secs(1);
 /// See [`remove_dir`].
 const LONGEST_STRAGGLER: Duration = Duration::from_secs(2);
 
@@ -45,16 +49,23 @@ pub(crate) struct WorkFolder {
 
 impl WorkFolder {
     /// Takes the folder, creating it when it is missing. Waits a few seconds
-    /// for an earlier run to leave it.
+    /// for an earlier run to leave it, or to remove it.
     pub(crate) async fn claim(path: &Path) -> Result<Self, AssembleError> {
         let give_up = Instant::now() + LONGEST_WAIT;
+        let mut vanishing_since = None;
         loop {
             let wanted = path.to_owned();
             let taken = blocking(move || try_claim(&wanted))
                 .await
                 .map_err(|error| AssembleError::io(path, error))?;
-            if let Some(folder) = taken? {
-                return Ok(folder);
+            match taken {
+                Ok(Some(folder)) => return Ok(folder),
+                Ok(None) => vanishing_since = None,
+                Err(error)
+                    if may_pass(&error)
+                        && vanishing_since.get_or_insert_with(Instant::now).elapsed()
+                            < LONGEST_REMOVAL => {}
+                Err(error) => return Err(error),
             }
             if Instant::now() >= give_up {
                 return Err(AssembleError::Busy {
@@ -110,30 +121,38 @@ impl WorkFolder {
     ///
     /// A fetch that is stopped while it takes its folder may still create
     /// that folder a moment later, when the rest is gone already. Then it
-    /// starts over, unless a new run has the folder by now.
+    /// starts over, unless a new run has been in the folder since.
     pub(crate) fn remove(&self) -> Result<(), AssembleError> {
         let mark = self.path.join(LOCK_FILE);
-        let failed = |error| AssembleError::io(&self.path, error);
+        let at_mark = |error| AssembleError::io(&mark, error);
         let mut held = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
         let give_up = Instant::now() + LONGEST_STRAGGLER;
         loop {
             self.clear()?;
-            // Windows does not remove a file that is open.
+            // The mark goes while it is locked: a run that waits for it finds
+            // out that it is gone. Once it is unlocked, a mark that is there
+            // can be another run's.
+            let removed = gone(fs::remove_file(&mark));
             *held = None;
-            gone(fs::remove_file(&mark)).map_err(|error| AssembleError::io(&mark, error))?;
-            match gone(fs::remove_dir(&self.path)) {
-                Err(error)
-                    if error.kind() == io::ErrorKind::DirectoryNotEmpty
-                        && Instant::now() < give_up => {}
-                ended => return ended.map_err(failed),
+            if removed.is_err() {
+                // A system that does not remove a file that is open.
+                gone(fs::remove_file(&mark)).map_err(at_mark)?;
             }
+            let left = match gone(fs::remove_dir(&self.path)) {
+                Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => error,
+                ended => return ended.map_err(|error| AssembleError::io(&self.path, error)),
+            };
             std::thread::sleep(LOOK_AGAIN);
-            if !exists(&self.path) {
-                return Ok(());
+            // A mark that is there again was not left by a fetch. Neither the
+            // folder nor what is in it is this run's any more.
+            match lock(&mark, File::options().create_new(true)) {
+                Ok(Some(again)) => *held = Some(again),
+                Ok(None) => return Ok(()),
+                Err(error) if is_removal(&error) => return Ok(()),
+                Err(error) => return Err(at_mark(error)),
             }
-            match lock(&mark)? {
-                Some(again) => *held = Some(again),
-                None => return Ok(()),
+            if Instant::now() >= give_up {
+                return Err(AssembleError::io(&self.path, left));
             }
         }
     }
@@ -157,27 +176,67 @@ fn try_claim(path: &Path) -> Result<Option<WorkFolder>, AssembleError> {
             path: path.to_owned(),
         });
     }
-    Ok(lock(&mark)?.map(|lock| WorkFolder {
+    let lock = lock(&mark, File::options().create(true).truncate(false));
+    let lock = lock.map_err(|error| AssembleError::io(&mark, error))?;
+    Ok(lock.map(|lock| WorkFolder {
         path: path.to_owned(),
         lock: Mutex::new(Some(lock)),
     }))
 }
 
-/// Opens the mark, creating it when it is missing, and locks it. `None` when
-/// somebody else has it.
-fn lock(mark: &Path) -> Result<Option<File>, AssembleError> {
-    let file = File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(mark)
-        .map_err(|error| AssembleError::io(mark, error))?;
+/// Whether a claim can fail like this because another run is removing the
+/// folder at this moment.
+fn may_pass(error: &AssembleError) -> bool {
+    match error {
+        AssembleError::Io { source, .. } => is_removal(source),
+        // The mark goes last, but a stopped fetch can bring its folder back.
+        AssembleError::NotAWorkFolder { .. } => true,
+        _ => false,
+    }
+}
+
+/// Whether the error is what one gets in a folder that another run is
+/// removing at this moment.
+fn is_removal(error: &io::Error) -> bool {
+    match error.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::AlreadyExists => true,
+        // macOS, for a new file in a folder that goes in the same instant.
+        io::ErrorKind::InvalidInput => true,
+        // Windows, for a file that is removed but still open somewhere.
+        io::ErrorKind::PermissionDenied => cfg!(windows),
+        _ => false,
+    }
+}
+
+/// Opens the mark as `how` says, and locks it. `None` when somebody else has
+/// it, and when it was removed before it was locked.
+fn lock(mark: &Path, how: &mut OpenOptions) -> io::Result<Option<File>> {
+    let file = how.write(true).open(mark)?;
     // Any other error says that this file system cannot lock. A download is
     // worth more there than the protection.
     if let Err(TryLockError::WouldBlock) = file.try_lock() {
         return Ok(None);
     }
-    Ok(Some(file))
+    Ok(is_at(&file, mark)?.then_some(file))
+}
+
+/// Whether the open file is the one that has this name now.
+fn is_at(file: &File, path: &Path) -> io::Result<bool> {
+    let there = match fs::metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        there => there?,
+    };
+    let ours = file.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok((ours.dev(), ours.ino()) == (there.dev(), there.ino()))
+    }
+    // Nothing is ever written to a mark, so this is when it was created.
+    #[cfg(not(unix))]
+    {
+        Ok(ours.modified()? == there.modified()?)
+    }
 }
 
 fn entries(folder: &Path) -> Result<Vec<PathBuf>, AssembleError> {
@@ -473,6 +532,46 @@ mod tests {
         claimed.remove().expect("removed");
         writes.join().expect("no panic");
         assert!(!work.exists());
+        fs::remove_dir_all(home).expect("removed");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_folder_that_is_being_removed_can_be_waited_for() {
+        let home = folder("removals");
+        let work = home.join("work");
+        for round in 0..20 {
+            let leaving = WorkFolder::claim(&work).await.expect("claimed");
+            fs::write(leaving.file(0), "a part").expect("write");
+            fs::create_dir_all(leaving.stream(1)).expect("a folder");
+            // What a run that is dropped, a discard and new starts do.
+            let removal = tokio::task::spawn_blocking(move || leaving.remove());
+            let discards = [work.clone(), work.clone()]
+                .map(|work| tokio::spawn(async move { discard(&work).await }));
+            let starts = [work.clone(), work.clone()].map(|work| {
+                tokio::spawn(async move {
+                    let run = WorkFolder::claim(&work).await?;
+                    // The folder is this one's alone, and stays.
+                    let mine = run.file(7);
+                    let mut file = File::options()
+                        .write(true)
+                        .create_new(true)
+                        .open(&mine)
+                        .map_err(|error| AssembleError::io(&mine, error))?;
+                    io::Write::write_all(&mut file, b"mine")
+                        .map_err(|error| AssembleError::io(&mine, error))?;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    fs::remove_file(&mine).map_err(|error| AssembleError::io(&mine, error))
+                })
+            });
+            let ended = removal.await.expect("no panic");
+            assert!(ended.is_ok(), "removal, round {round}: {ended:?}");
+            for other in discards.into_iter().chain(starts) {
+                let ended = other.await.expect("no panic");
+                assert!(ended.is_ok(), "round {round}: {ended:?}");
+            }
+            discard(&work).await.expect("removed");
+            assert!(!work.exists());
+        }
         fs::remove_dir_all(home).expect("removed");
     }
 
