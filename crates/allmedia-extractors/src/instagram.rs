@@ -21,6 +21,10 @@ const SITE: &str = "https://www.instagram.com";
 /// signed in may see.
 const MEDIA_KEY: &str = "xig_polaris_media";
 const SHOWN_KEY: &str = "if_not_gated_logged_out";
+/// Where a video link says which encoding its file is: a query parameter
+/// holding base64 JSON, and the key of the encoding's tag in it.
+const ENCODING_PARAM: &str = "efg";
+const ENCODING_KEY: &str = "vencode_tag";
 /// How the page names the view it shows when there is no such post.
 const MISSING_MARKER: &str = r#""tracePolicy":"polaris.httpErrorPage""#;
 const REFERER: &str = "https://www.instagram.com/";
@@ -255,7 +259,7 @@ struct Post<'a> {
     caption: Option<String>,
     /// The post's page on the site.
     page: Url,
-    referer: &'a str,
+    patches: &'a PatchSet,
 }
 
 impl<'a> Post<'a> {
@@ -279,8 +283,13 @@ impl<'a> Post<'a> {
             title,
             caption,
             page,
-            referer: patches.str(ID, "referer", REFERER),
+            patches,
         }
+    }
+
+    /// What a request for one of the post's files says it comes from.
+    fn referer(&self) -> String {
+        self.patches.str(ID, "referer", REFERER).to_owned()
     }
 
     /// The video in `item` (the post itself or one slide), if it is one.
@@ -290,11 +299,15 @@ impl<'a> Post<'a> {
             .iter()
             .find_map(|version| link(&version["url"]))?;
         let size = |name: &str| number(&item[name]).and_then(|n| u32::try_from(n).ok());
+        let (width, height) = size("original_width")
+            .zip(size("original_height"))
+            .map(|post| file_size(&url, post, self.patches))
+            .unzip();
         // The page also carries a DASH manifest (`video_dash_manifest`)
         // with more encodings. Only the video's length is read from it.
         let format = Format {
-            width: size("original_width"),
-            height: size("original_height"),
+            width,
+            height,
             note: (item["has_audio"] == false).then(|| "no sound".to_owned()),
             ..new_format("video", url, "mp4")
         };
@@ -305,8 +318,7 @@ impl<'a> Post<'a> {
         info.duration_ms = manifest_duration(&item["video_dash_manifest"]);
         info.uploader = self.owner();
         info.thumbnails = covers(item);
-        info.http_headers
-            .insert("Referer".into(), self.referer.to_owned());
+        info.http_headers.insert("Referer".into(), self.referer());
         Some(info)
     }
 
@@ -349,8 +361,7 @@ impl<'a> Post<'a> {
     fn file(&self, picture: Url) -> FileInfo {
         let name = format!("{}.{}", self.title, picture_ext(&picture));
         let mut file = FileInfo::new(ID, name, picture, self.page.clone());
-        file.http_headers
-            .insert("Referer".into(), self.referer.to_owned());
+        file.http_headers.insert("Referer".into(), self.referer());
         file
     }
 
@@ -379,6 +390,65 @@ fn picture(item: &Value) -> Option<Url> {
         .flatten()
         .find_map(|candidate| link(&candidate["url"]))
         .or_else(|| link(&item["display_uri"]))
+}
+
+/// The pixel size of the file behind a video link. `post` is the size the
+/// post states, which is the size of what was uploaded. The file is often
+/// a smaller encoding, and its link says which one: a tag such as
+/// `xpv_progressive.INSTAGRAM.CLIPS.C3.480.dash_baseline_2_v1`, where the
+/// number is the shorter side in pixels. Without a readable tag the post's
+/// size stands.
+fn file_size(url: &Url, post: (u32, u32), patches: &PatchSet) -> (u32, u32) {
+    let (width, height) = post;
+    let short = width.min(height);
+    let side = |full: u32, to: u32| {
+        if full == short {
+            return to;
+        }
+        // Encoders keep both sides even.
+        let exact = f64::from(full) * f64::from(to) / f64::from(short);
+        ((exact / 2.0).round() * 2.0) as u32
+    };
+    match encoded_short_side(url, patches) {
+        Some(to) if to > 0 && to < short => (side(width, to), side(height, to)),
+        _ => post,
+    }
+}
+
+/// The number in the encoding tag of a video link.
+fn encoded_short_side(url: &Url, patches: &PatchSet) -> Option<u32> {
+    let param = patches.str(ID, "encoding_param", ENCODING_PARAM);
+    let (_, packed) = url.query_pairs().find(|(name, _)| name == param)?;
+    let about: Value = serde_json::from_slice(&base64(&packed)?).ok()?;
+    about[patches.str(ID, "encoding_key", ENCODING_KEY)]
+        .as_str()?
+        .split('.')
+        .find_map(|part| part.parse().ok())
+}
+
+/// Decodes base64 in either alphabet, padded or not.
+fn base64(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let (mut bits, mut held) = (0u32, 0u8);
+    for byte in text.bytes() {
+        let six = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            // A plus sign in a query string reads back as a space.
+            b'+' | b'-' | b' ' => 62,
+            b'/' | b'_' => 63,
+            b'=' => break,
+            _ => return None,
+        };
+        bits = (bits << 6) | u32::from(six);
+        held += 6;
+        if held >= 8 {
+            held -= 8;
+            out.push((bits >> held) as u8);
+        }
+    }
+    Some(out)
 }
 
 /// The cover pictures of a video. Unlike a picture's, their candidates
@@ -654,7 +724,81 @@ mod tests {
         assert_eq!(video.protocol, Protocol::Http);
         assert_eq!(video.ext, "mp4");
         assert!(video.url.path().ends_with("/clip-0001.mp4"));
+        // The post is 1080 by 1350. The file is its 720 encoding.
+        assert_eq!((video.width, video.height), (Some(720), Some(900)));
         assert_eq!(video.note, None);
+    }
+
+    /// A video link whose encoding tag is `tag`, packed as the site packs it.
+    fn tagged(tag: &str) -> Url {
+        const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let about = serde_json::json!({ "vencode_tag": tag, "duration_s": 4 }).to_string();
+        let mut packed = String::new();
+        for chunk in about.as_bytes().chunks(3) {
+            let n = chunk
+                .iter()
+                .fold(0u32, |n, byte| (n << 8) | u32::from(*byte))
+                << (8 * (3 - chunk.len()));
+            for i in 0..4 {
+                if i <= chunk.len() {
+                    packed.push(ABC[(n >> (18 - 6 * i)) as usize & 63] as char);
+                } else {
+                    packed.push('=');
+                }
+            }
+        }
+        let mut link = url("https://media.instagram.example/o1/v/clip.mp4?_nc_cat=1");
+        link.query_pairs_mut()
+            .append_pair("efg", &packed)
+            .append_pair("ccb", "17-1");
+        link
+    }
+
+    #[test]
+    fn the_size_of_a_file_comes_from_its_link() {
+        let none = PatchSet::new();
+        // The reel checked on 2026-12-25: a post of 720 by 1280 whose file
+        // says 480 by 854 in its own header.
+        let reel = tagged("xpv_progressive.INSTAGRAM.CLIPS.C3.480.dash_baseline_2_v1");
+        assert_eq!(encoded_short_side(&reel, &none), Some(480));
+        assert_eq!(file_size(&reel, (720, 1280), &none), (480, 854));
+        // A square carousel video in full size.
+        let square = tagged("xpv_progressive.INSTAGRAM.CAROUSEL_ITEM.C3.640.dash_baseline_1_v1");
+        assert_eq!(file_size(&square, (640, 640), &none), (640, 640));
+        // A wide video: the number is taken as the shorter side there too.
+        let wide = tagged("xpv_progressive.INSTAGRAM.FEED.C3.720.dash_baseline_1_v1");
+        assert_eq!(file_size(&wide, (1920, 1080), &none), (1280, 720));
+        // Never larger than the post.
+        assert_eq!(file_size(&wide, (640, 360), &none), (640, 360));
+
+        // No tag, or one that says nothing: the post's size stands.
+        let bare = url("https://media.instagram.example/o1/v/clip.mp4?ccb=17-1");
+        assert_eq!(file_size(&bare, (720, 1280), &none), (720, 1280));
+        let wordy = tagged("xpv_progressive.INSTAGRAM.CLIPS.C3.dash_baseline_2_v1");
+        assert_eq!(file_size(&wordy, (720, 1280), &none), (720, 1280));
+        let broken = url("https://media.instagram.example/o1/v/clip.mp4?efg=%7Bnot-base64%7D");
+        assert_eq!(file_size(&broken, (720, 1280), &none), (720, 1280));
+
+        // Renamed, both are a patch away.
+        let renamed = url(&reel.as_str().replace("efg=", "tag="));
+        assert_eq!(file_size(&renamed, (720, 1280), &none), (720, 1280));
+        let mut patches = PatchSet::new();
+        patches.set(ID, "encoding_param", "tag".into());
+        assert_eq!(file_size(&renamed, (720, 1280), &patches), (480, 854));
+        patches.set(ID, "encoding_key", "other_tag".into());
+        assert_eq!(file_size(&renamed, (720, 1280), &patches), (720, 1280));
+    }
+
+    #[test]
+    fn base64_in_both_alphabets() {
+        assert_eq!(base64("eyJhIjoxfQ==").as_deref(), Some(&b"{\"a\":1}"[..]));
+        assert_eq!(base64("eyJhIjoxfQ").as_deref(), Some(&b"{\"a\":1}"[..]));
+        assert_eq!(base64("+/8=").as_deref(), Some(&[0xfb, 0xff][..]));
+        assert_eq!(base64("-_8").as_deref(), Some(&[0xfb, 0xff][..]));
+        // A plus sign that went through a query string.
+        assert_eq!(base64(" /8=").as_deref(), Some(&[0xfb, 0xff][..]));
+        assert_eq!(base64("").as_deref(), Some(&[][..]));
+        assert_eq!(base64("{}"), None);
     }
 
     #[test]
@@ -833,8 +977,15 @@ mod tests {
         assert_eq!(second.http_headers["Referer"], "https://www.instagram.com/");
 
         assert_eq!(fourth.id, "CxAmPlE0004-4");
-        assert_eq!(fourth.formats[0].id, "video");
-        assert!(fourth.formats[0].url.path().ends_with("/slide-0004-4.mp4"));
+        let wide = &fourth.formats[0];
+        assert_eq!(wide.id, "video");
+        assert!(wide.url.path().ends_with("/slide-0004-4.mp4"));
+        // A post of 1920 by 1080 whose file is the 720 encoding.
+        assert_eq!((wide.width, wide.height), (Some(1280), Some(720)));
+        assert_eq!(
+            (second.formats[0].width, second.formats[0].height),
+            (Some(640), Some(640))
+        );
         assert_eq!(fourth.duration_ms, Some(61_200));
     }
 

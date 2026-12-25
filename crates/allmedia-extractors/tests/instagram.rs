@@ -78,6 +78,7 @@ async fn a_reel_link_gives_the_video() {
         let video = &info.formats[0];
         assert_eq!(video.id, "video");
         assert!(video.url.path().ends_with("/clip-0001.mp4"));
+        assert_eq!((video.width, video.height), (Some(720), Some(900)));
         assert_eq!(info.http_headers["Referer"], "https://www.instagram.com/");
     }
 }
