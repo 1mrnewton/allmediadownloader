@@ -533,6 +533,9 @@ pub(crate) const TRACKER_COL_NEXT: f32 = 84.;
 pub(crate) const LOG_COL_TIME: f32 = 64.;
 pub(crate) const REPORT_BOX_H: f32 = 160.;
 pub(crate) const EMPTY_TEXT_W: f32 = 360.;
+// How far down the list area an empty state stands, as a share of its height:
+// a little above the middle (§5.15). Not in the design's token list.
+pub(crate) const EMPTY_FROM_TOP: f32 = 0.4;
 
 // ---- browser extension (§5.24); exported to its CSS with the rest ------------
 pub(crate) const EXT_POPUP_W: f32 = 320.;
@@ -568,6 +571,9 @@ pub(crate) const MS_TOAST: u64 = 4000;
 pub(crate) const MS_TOAST_ACTION: u64 = 8000;
 /// How far a sheet, dialog or toast rises as it appears, in px.
 pub(crate) const PANEL_RISE: f32 = 8.;
+// One speed sample a second for the graphs (§5.6). Not in the design's token
+// list.
+pub(crate) const MS_SPEED_SAMPLE: u64 = 1000;
 pub(crate) const SPEED_SAMPLES_METER: usize = 60;
 pub(crate) const SPEED_SAMPLES_GRAPH: usize = 300;
 

@@ -4,18 +4,17 @@ use gpui::{Div, div, prelude::*, px, relative};
 
 use super::MainView;
 use crate::{
-    theme::{COL_PROGRESS_W, EMPTY_TEXT_W, SP_8, SP_32, TEXT_LG, TEXT_MD, TEXT_SM, TextExt, Theme},
+    theme::{
+        COL_PROGRESS_W, EMPTY_FROM_TOP, EMPTY_TEXT_W, SP_8, SP_32, TEXT_LG, TEXT_MD, TEXT_SM,
+        TextExt, Theme,
+    },
     ui,
 };
-
-/// How far down the list area the empty state stands: a little above the
-/// middle.
-const FROM_TOP: f32 = 0.4;
 
 impl MainView {
     pub(super) fn render_empty(&self, t: &Theme) -> Div {
         // Space above and below in the ratio that puts the content's
-        // centre 40% from the top.
+        // centre a little above the middle.
         let frame = div()
             .flex_1()
             .min_h_0()
@@ -26,11 +25,11 @@ impl MainView {
         let above = div()
             .flex_grow()
             .flex_shrink()
-            .flex_basis(relative(FROM_TOP));
+            .flex_basis(relative(EMPTY_FROM_TOP));
         let below = div()
             .flex_grow()
             .flex_shrink()
-            .flex_basis(relative(1. - FROM_TOP));
+            .flex_basis(relative(1. - EMPTY_FROM_TOP));
 
         // An empty filter: one line and nothing else.
         if let Some(text) = self.filter.empty_text().filter(|_| !self.list.is_empty()) {

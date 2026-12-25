@@ -12,7 +12,10 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crate::{
     input::{Submit, TextInput},
-    theme::{self, FeaturesExt, MS_TOAST, SIDEBAR_W, SPEED_SAMPLES_METER, TEXT_MD, TextExt, Theme},
+    theme::{
+        self, FeaturesExt, MS_SPEED_SAMPLE, MS_TOAST, SIDEBAR_W, SPEED_SAMPLES_METER, TEXT_MD,
+        TextExt, Theme,
+    },
 };
 
 mod empty;
@@ -28,9 +31,6 @@ mod toolbar;
 
 use model::{Columns, Downloads, Filter};
 use toast::Toast;
-
-/// How often the total speed is sampled for the meter's graph.
-const SAMPLE_EVERY: Duration = Duration::from_secs(1);
 
 pub(crate) struct MainView {
     core: CoreHandle,
@@ -83,7 +83,9 @@ impl MainView {
         });
         let sampler = cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(SAMPLE_EVERY).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(MS_SPEED_SAMPLE))
+                    .await;
                 if this.update(cx, |v, cx| v.sample_speed(cx)).is_err() {
                     return;
                 }
