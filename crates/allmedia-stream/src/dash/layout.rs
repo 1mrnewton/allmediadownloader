@@ -281,8 +281,9 @@ impl Section {
 
 /// Cuts a file up by the index that was read from it. It stays one whole file
 /// when the index does not fit, or has nothing the period plays. Of a file
-/// that other periods use as well only that is listed. `room` counts the pieces of all such files,
-/// so that their lists stay in bounds before [`layout`] counts everything.
+/// that other periods use as well only that is listed. `room` counts the
+/// pieces of all such files, so that their lists stay in bounds before
+/// [`layout`] counts everything.
 pub(super) fn cut(
     whole: Section,
     index: &SegmentIndex,

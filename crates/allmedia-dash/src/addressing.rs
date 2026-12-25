@@ -727,8 +727,7 @@ pub struct Segment {
 /// error when its link cannot be resolved, is longer than
 /// [`Limits::MAX_LINK_BYTES`] or leads back to the manifest, and when it and
 /// the initialization section are the same file and not two parts of it. Go
-/// through the whole list before the first
-/// download to know that none is.
+/// through the whole list before the first download to know that none is.
 ///
 /// [`Representation::segments`]: crate::Representation::segments
 #[derive(Debug, Clone)]

@@ -56,8 +56,11 @@ impl fmt::Debug for ProgressFn {
 ///
 /// A cancelled fetch ends with [`StreamError::Cancelled`] within moments,
 /// also in the middle of a piece. Every complete piece stays in the folder
-/// and in the state file, so the next fetch into that folder carries on.
-/// Dropping the future of a fetch stops it just the same.
+/// and in the state file, so the next fetch into that folder carries on. If
+/// there is none, the folder is as it was before, and free for another fetch.
+///
+/// Dropping the future of a fetch stops it too, but nobody waits for it then:
+/// a thread that is taking or giving back the folder may still be at it.
 ///
 /// [`StreamError::Cancelled`]: crate::StreamError::Cancelled
 #[derive(Debug, Clone)]

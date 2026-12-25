@@ -97,8 +97,8 @@ pub enum StreamError {
         limit: usize,
     },
     /// The playlist's text and its links, each written out in full, would
-    /// take more memory than [`Limits::max_resolved_bytes`]. The playlist was not
-    /// parsed.
+    /// take more memory than [`Limits::max_resolved_bytes`]. The playlist was
+    /// not parsed.
     ///
     /// [`Limits::max_resolved_bytes`]: crate::Limits::max_resolved_bytes
     LinksTooLarge {
@@ -189,7 +189,9 @@ pub enum StreamError {
         /// The folder.
         folder: PathBuf,
     },
-    /// The caller cancelled the fetch. Complete pieces stay in the folder.
+    /// The caller cancelled the fetch. Complete pieces stay in the folder. If
+    /// there are none, the fetch leaves nothing of its own, neither files nor
+    /// a folder it made, and nothing is made or locked any more.
     Cancelled,
 }
 

@@ -1,10 +1,10 @@
 //! Brings the pieces of an HLS or DASH stream to disk.
 //!
-//! This crate reads a stream's playlist or manifest and downloads its pieces into a
-//! folder: the initialization section and every segment, several at a time,
-//! each under a temporary name until it is complete. It does not join them:
-//! what comes back is the list of files in playback order, for a muxer to
-//! take from there.
+//! This crate reads a stream's playlist or manifest and downloads its pieces
+//! into a folder: the initialization section and every segment, several at a
+//! time, each under a temporary name until it is complete. It does not join
+//! them: what comes back is the list of files in playback order, for a muxer
+//! to take from there.
 //!
 //! - [`plan`] fetches one playlist and says what it is. A master playlist
 //!   comes back as its variants and audio tracks, with absolute links.
