@@ -43,10 +43,14 @@ impl PartFile {
 
     /// Gives the file its full size up front, so every connection can write
     /// at its own offset. On most filesystems this makes a sparse file: it
-    /// reserves no space, and a full disk still shows up later, as a write
-    /// error.
+    /// reserves no space, so a disk that fills up meanwhile shows later, as a
+    /// write error.
     pub(crate) fn set_len(&self, len: u64) -> io::Result<()> {
         self.file.set_len(len)
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
     }
 
     pub(crate) async fn write_at(&self, offset: u64, buf: Vec<u8>) -> io::Result<()> {

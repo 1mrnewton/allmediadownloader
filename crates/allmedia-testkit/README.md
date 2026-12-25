@@ -32,12 +32,16 @@ offset shows up as wrong content.
 | `last_modified` | The `Last-Modified` header. Empty (default): not sent |
 | `ignore_if_range` | Answer `206` even when `If-Range` names another version. Default: such a request gets `200` and the whole file |
 | `valid_path` | The only path of the main file; other paths get 403 and transfers on the old path are cut (an expired link) |
+| `expired_status` | The status of those other paths: 403 (default), 401 or 410 |
+| `expired_run_on` | Transfers that were open when `valid_path` changed go on to their end |
+| `announced_len` | The size the main file claims to have, in `Content-Range` and in the `Content-Length` of a `200`. Only the real bytes are sent. 0 (default): the real size |
 | `ranges` | Off: `Range` is ignored and every answer is a `200` |
 | `drops_left`, `drop_after` | The next `drops_left` range responses are cut after `drop_after` bytes. `usize::MAX` cuts every one; `drop_after = 0` sends headers and no body |
 | `chunk_delay_ms` | Delay after each 16 KiB written |
 | `slow_first_ms` | Extra delay per chunk for a range that starts at byte 0 (one slow connection) |
 | `header_delay_ms` | Delay before the headers of any response longer than one byte |
-| `max_conns` | Range requests beyond this many transfers in flight get 429 |
+| `max_conns` | Range requests beyond this many transfers in flight are refused. The 1-byte probe is always let in, but takes a place |
+| `cap_status` | The status `max_conns` refuses with: 429 (default), or 503 or 403, which servers use for it too |
 
 `chunk_delay_ms` throttles each connection on its own: with 20 ms a
 connection carries about 0.8 MiB/s, and a file fetched on eight connections
@@ -66,7 +70,7 @@ arrives eight times as fast as on one.
 | `bytes_served` | Body bytes written |
 | `active`, `max_active` | Transfers in flight now, and the most at once |
 | `active_on(path)`, `max_active_on(path)`, `bytes_served_on(path)` | The same per path: how many connections a client holds to one file, and what that file was sent. A closed connection leaves the count at the server's next write |
-| `rejected` | Requests refused with 429 by `max_conns` |
+| `rejected` | Requests refused by `max_conns`, whatever the status |
 | `unauthorized` | Requests refused with 401 by `require_basic_auth` |
 
 Two servers give two hosts (same address, different ports), which is how
