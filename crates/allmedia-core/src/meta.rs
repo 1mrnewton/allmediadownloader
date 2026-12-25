@@ -1,0 +1,174 @@
+//! What the core keeps about a job beyond the store's own columns: the
+//! media's title, the chosen format, the kind of the last failure. It is
+//! saved as JSON in the store's `meta` column, which the store never reads.
+
+use allmedia_store::JobId;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Map, Value};
+use tracing::warn;
+
+use crate::FailureKind;
+
+/// The format a download takes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct FormatPick {
+    /// Ids of the formats, as in `Format::id`. One today; a video and its
+    /// sound will be two once they can be merged.
+    pub ids: Vec<String>,
+    /// A few words for a list row, such as `1080p mp4` or `audio m4a`.
+    #[serde(default)]
+    pub label: String,
+}
+
+/// A job's own knowledge. Every field is optional, so a job from before a
+/// field existed reads as one that has not learned it yet.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct JobMeta {
+    /// The media's title.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) title: Option<String>,
+    /// Id of the extractor that handled the link.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) site: Option<String>,
+    /// Link to the media's largest thumbnail.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) thumbnail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) duration_ms: Option<u64>,
+    /// The format the first extraction chose. Every later run takes it
+    /// again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) format: Option<FormatPick>,
+    /// The job's own format selector; without one the app's default counts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) selector: Option<String>,
+    /// Why the job failed. Cleared when it is tried again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) failure: Option<FailureKind>,
+}
+
+impl JobMeta {
+    /// Reads what [`JobMeta::to_json`] wrote. Unknown fields are ignored and
+    /// missing ones are empty. A field that cannot be read is empty too and
+    /// logged, and so is the whole text if it is not a JSON object: a job
+    /// must load whatever an older or newer version left there.
+    pub(crate) fn read(id: JobId, text: Option<&str>) -> Self {
+        let Some(text) = text else {
+            return Self::default();
+        };
+        let mut map = match serde_json::from_str::<Value>(text) {
+            Ok(Value::Object(map)) => map,
+            Ok(_) => {
+                warn!(%id, "what was saved about this download isn't an object; ignoring it");
+                return Self::default();
+            }
+            Err(e) => {
+                warn!(%id, "couldn't read what was saved about this download: {e}");
+                return Self::default();
+            }
+        };
+        Self {
+            title: field(id, &mut map, "title"),
+            site: field(id, &mut map, "site"),
+            thumbnail: field(id, &mut map, "thumbnail"),
+            duration_ms: field(id, &mut map, "duration_ms"),
+            format: field(id, &mut map, "format"),
+            selector: field(id, &mut map, "selector"),
+            failure: field(id, &mut map, "failure"),
+        }
+    }
+
+    /// The text to save; `None` when there is nothing to keep.
+    pub(crate) fn to_json(&self) -> Option<String> {
+        if *self == Self::default() {
+            return None;
+        }
+        serde_json::to_string(self).ok()
+    }
+}
+
+fn field<T: DeserializeOwned>(id: JobId, map: &mut Map<String, Value>, name: &str) -> Option<T> {
+    let value = map.remove(name).filter(|v| !v.is_null())?;
+    match serde_json::from_value(value) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            warn!(%id, field = name, "couldn't read a saved fact about this download: {e}");
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    fn read(text: &str) -> JobMeta {
+        JobMeta::read(JobId::new(), Some(text))
+    }
+
+    #[test]
+    fn what_is_written_is_read_back() {
+        let meta = JobMeta {
+            title: Some("Sunset: Part 1".into()),
+            site: Some("generic".into()),
+            thumbnail: Some("https://i.example/t.jpg".into()),
+            duration_ms: Some(61_000),
+            format: Some(FormatPick {
+                ids: vec!["720".into()],
+                label: "720p mp4".into(),
+            }),
+            selector: Some("b[height<=720]".into()),
+            failure: Some(FailureKind::FormatGone),
+        };
+        let text = meta.to_json().unwrap();
+        assert_eq!(read(&text), meta);
+    }
+
+    #[test]
+    fn nothing_known_is_stored_as_nothing() {
+        assert_eq!(JobMeta::default().to_json(), None);
+        assert_eq!(JobMeta::read(JobId::new(), None), JobMeta::default());
+        let only_title = JobMeta {
+            title: Some("t".into()),
+            ..JobMeta::default()
+        };
+        assert_eq!(only_title.to_json().unwrap(), r#"{"title":"t"}"#);
+    }
+
+    #[test]
+    fn unknown_fields_are_ignored_and_missing_ones_are_empty() {
+        let meta = read(r#"{"title":"t","added_by_a_newer_version":{"x":1},"site":null}"#);
+        assert_eq!(
+            meta,
+            JobMeta {
+                title: Some("t".into()),
+                ..JobMeta::default()
+            }
+        );
+    }
+
+    #[test]
+    fn unreadable_text_is_treated_as_empty() {
+        assert_eq!(read("not json"), JobMeta::default());
+        assert_eq!(read("[1,2]"), JobMeta::default());
+        assert_eq!(read(""), JobMeta::default());
+    }
+
+    #[test]
+    fn one_unreadable_field_does_not_cost_the_others() {
+        let meta = read(
+            r#"{"title":7,"format":{"ids":["18"]},"failure":"a_kind_from_later","selector":"b"}"#,
+        );
+        assert_eq!(meta.title, None);
+        assert_eq!(meta.selector.as_deref(), Some("b"));
+        assert_eq!(meta.failure, Some(FailureKind::Other));
+        let format = meta.format.unwrap();
+        assert_eq!(
+            (format.ids, format.label),
+            (vec!["18".to_owned()], String::new())
+        );
+    }
+}

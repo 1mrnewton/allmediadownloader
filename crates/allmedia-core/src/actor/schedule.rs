@@ -1,23 +1,27 @@
 //! The queue and the life of a run: starting queued jobs, and the messages a
 //! job's task sends back until it has finished.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use allmedia_engine::{
     Outcome, ProbeInfo, ResumeState, SourceRequest, SpeedMeter, sanitize_filename,
 };
+use allmedia_extract::Selector;
 use allmedia_net::Url;
 use allmedia_store::{JobId, JobState, ProgressUpdate};
 use tracing::{info, warn};
 
-use super::{Actor, Phase, Run, failed, progress::resume_update};
+use super::{Actor, Phase, Run, progress::resume_update};
 use crate::{
+    Failure, FailureKind,
+    failure::CRASHED,
+    media::{Facts, Plan},
     naming::unique_dest,
     task::{Internal, JobTask},
 };
-
-/// What the user reads when a job's task panicked. The details are in the log.
-const CRASHED: &str = "the app hit an internal error with this download; try again";
 
 impl Actor {
     /// Starts queued jobs, oldest first, while there are free slots.
@@ -35,9 +39,15 @@ impl Actor {
             });
             if ready {
                 self.start(id).await;
-                running += 1;
+                // A job that could not even be started has failed and
+                // holds no slot: the next one in line gets it now, not at
+                // whatever happens next.
+                if self.jobs.get(&id).is_some_and(|e| e.run.is_some()) {
+                    running += 1;
+                }
             }
         }
+        self.announce_queue();
     }
 
     async fn start(&mut self, id: JobId) {
@@ -47,16 +57,36 @@ impl Actor {
         let url = match Url::parse(&entry.rec.url) {
             Ok(u) => u,
             Err(e) => {
-                self.set_state(id, failed(format!("invalid link: {e}")))
-                    .await;
+                // `add` checks every link, so this one was not saved by it.
+                let failure = Failure::new(FailureKind::Internal, format!("invalid link: {e}"));
+                self.fail(id, failure).await;
                 return;
             }
         };
-        let resume = entry
-            .rec
-            .resume
-            .as_deref()
-            .and_then(|json| serde_json::from_str::<ResumeState>(json).ok());
+        let resume = entry.rec.resume.as_deref().and_then(|json| {
+            serde_json::from_str::<ResumeState>(json)
+                .inspect_err(|e| {
+                    warn!(%id, "couldn't read the saved progress; starting over: {e}");
+                })
+                .ok()
+        });
+        let selector = match &entry.meta.selector {
+            None => self.media.default_selector(),
+            Some(text) => match Selector::parse(text) {
+                Ok(selector) => Arc::new(selector),
+                Err(e) => {
+                    // `add` checks it; a selector from another version of
+                    // the app may not read here.
+                    let failure = Failure::new(FailureKind::Other, e.to_string());
+                    self.fail(id, failure).await;
+                    return;
+                }
+            },
+        };
+        let plan = Plan {
+            selector,
+            remembered: entry.meta.format.clone(),
+        };
         let mut link = SourceRequest::new(url);
         link.headers = entry.rec.headers.clone();
         let job = JobTask {
@@ -66,6 +96,7 @@ impl Actor {
             media: self.media.clone(),
             itx: self.itx.clone(),
             link,
+            plan,
             connections: usize::from(entry.rec.connections.max(1)),
             resume,
         };
@@ -89,6 +120,15 @@ impl Actor {
 
     pub(super) async fn internal(&mut self, msg: Internal) {
         match msg {
+            Internal::Learned {
+                id,
+                generation,
+                facts,
+            } => {
+                if self.run_mut(id, generation).is_some() {
+                    self.learned(id, facts).await;
+                }
+            }
             Internal::NeedDest {
                 id,
                 generation,
@@ -136,8 +176,30 @@ impl Actor {
                 if let Phase::Downloading(control) = &run.phase {
                     control.pause();
                 }
-                self.finished(id, Err(CRASHED.into())).await;
+                let crashed = Failure::new(FailureKind::Internal, CRASHED);
+                self.finished(id, Err(crashed)).await;
             }
+        }
+    }
+
+    /// Keeps what a page told about a job and shows it to the UIs.
+    async fn learned(&mut self, id: JobId, facts: Facts) {
+        let Some(entry) = self.jobs.get_mut(&id) else {
+            return;
+        };
+        let before = entry.meta.clone();
+        let meta = &mut entry.meta;
+        meta.site = Some(facts.site);
+        // A page that says less than it did last time takes nothing back.
+        meta.title = facts.title.or(meta.title.take());
+        meta.thumbnail = facts.thumbnail.or(meta.thumbnail.take());
+        meta.duration_ms = facts.duration_ms.or(meta.duration_ms);
+        // The first choice stays for the life of the job; the task was told
+        // to take it again, so this is the same format.
+        meta.format = facts.format.or(meta.format.take());
+        if *meta != before {
+            self.save_meta(id).await;
+            self.announce(id);
         }
     }
 
@@ -193,7 +255,7 @@ impl Actor {
             if let Some(entry) = self.jobs.get_mut(&id) {
                 entry.run = None;
             }
-            self.set_state(id, failed(reason)).await;
+            self.fail(id, Failure::new(FailureKind::Disk, reason)).await;
             self.schedule().await;
             return None;
         }
@@ -218,7 +280,7 @@ impl Actor {
         Some(dest)
     }
 
-    async fn finished(&mut self, id: JobId, result: Result<Outcome, String>) {
+    async fn finished(&mut self, id: JobId, result: Result<Outcome, Failure>) {
         let Some(entry) = self.jobs.get_mut(&id) else {
             return;
         };
@@ -233,31 +295,38 @@ impl Actor {
             self.purge(id, delete_files, completed).await;
         } else {
             // `None` leaves the saved progress as it is.
-            let (update, state) = match result {
+            let (update, end) = match result {
                 Ok(Outcome::Completed { bytes, .. }) => (
                     Some(ProgressUpdate {
                         total: Some(bytes),
                         downloaded: bytes,
                         resume: None,
                     }),
-                    JobState::Completed,
+                    Ok(JobState::Completed),
                 ),
                 Ok(Outcome::Paused(state)) => {
-                    // Paused by shutdown: pick it up again on next start.
-                    let next = if self.shutdown.is_some() && !run.pause_requested {
-                        JobState::Queued
-                    } else {
+                    // Stopped by a shutdown, or by a pause the user has
+                    // taken back since: it goes on when it can.
+                    let next = if run.pause_requested {
                         JobState::Paused
+                    } else {
+                        JobState::Queued
                     };
-                    (Some(resume_update(entry.rec.total, state.as_ref())), next)
+                    (
+                        Some(resume_update(entry.rec.total, state.as_ref())),
+                        Ok(next),
+                    )
                 }
                 Err(e) => {
-                    info!(%id, "download failed: {e}");
+                    info!(%id, kind = ?e.kind, "download failed: {e}");
                     let update = match &run.phase {
-                        Phase::Downloading(control) => Some(resume_update(
-                            entry.rec.total,
-                            control.resume_state().as_ref(),
-                        )),
+                        // The engine has no state when it could not even
+                        // open the partial file (a disk that is read-only
+                        // for the moment): as below. If it did write one
+                        // without ranges, the lengths tell it so next time.
+                        Phase::Downloading(control) => control
+                            .resume_state()
+                            .map(|state| resume_update(entry.rec.total, Some(&state))),
                         // The run failed before the engine started (the
                         // link, the site or the network): the partial file
                         // was not touched, so what an earlier run saved
@@ -265,7 +334,7 @@ impl Actor {
                         // the next attempt start from zero.
                         Phase::Probing | Phase::Starting => None,
                     };
-                    (update, failed(e))
+                    (update, Err(e))
                 }
             };
             if let Some(update) = update {
@@ -276,7 +345,10 @@ impl Actor {
                     warn!(%id, "couldn't save progress: {e}");
                 }
             }
-            self.set_state(id, state).await;
+            match end {
+                Ok(state) => self.set_state(id, state).await,
+                Err(failure) => self.fail(id, failure).await,
+            }
         }
 
         self.schedule().await;
