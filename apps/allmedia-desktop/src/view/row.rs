@@ -2,7 +2,7 @@
 //! the line that is a record.
 
 use allmedia_core::JobId;
-use gpui::{AnyElement, Context, Div, Hsla, Stateful, div, prelude::*, px};
+use gpui::{AnyElement, ClickEvent, Context, Div, Hsla, Stateful, Window, div, prelude::*, px};
 
 use super::{
     MainView,
@@ -10,9 +10,9 @@ use super::{
 };
 use crate::{
     theme::{
-        BORDER, COL_ACTIONS_W, COL_RATE_W, CONTROL_MD, FileKind, NAME_MIN_W, OneLine, ROW_H, SLOT,
-        SP_2, SP_4, SP_6, SP_8, SP_12, SP_16, TEXT_MD, TEXT_MD_STRONG, TEXT_SM, TEXT_SM_STRONG,
-        TextExt, Theme,
+        self, BORDER, COL_ACTIONS_W, COL_RATE_W, CONTROL_MD, FileKind, KeyboardNav, MARKER,
+        NAME_MIN_W, OneLine, ROW_H, Ring, SLOT, SP_2, SP_4, SP_6, SP_8, SP_12, SP_16, TEXT_MD,
+        TEXT_MD_STRONG, TEXT_SM, TEXT_SM_STRONG, TextExt, Theme,
     },
     ui::{self, BarFill},
 };
@@ -20,11 +20,37 @@ use crate::{
 /// The hover group of a row: its buttons show while the pointer is on it.
 const ROW: &str = "row";
 
+/// How a row stands out from the others.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    Plain,
+    Selected,
+    /// Selected in a window that is not the one in front.
+    SelectedBehind,
+}
+
 impl MainView {
-    pub(super) fn render_row(&self, ix: usize, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_row(
+        &self,
+        ix: usize,
+        t: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let row = &self.list.rows()[ix];
+        let id = row.job.id;
         let columns = self.columns;
-        let (hover, pressed) = (t.fill_hover, t.fill_pressed);
+        let in_front = window.is_window_active();
+        let standing = match (self.selection.contains(id), in_front) {
+            (false, _) => Standing::Plain,
+            (true, true) => Standing::Selected,
+            (true, false) => Standing::SelectedBehind,
+        };
+        let has_ring = in_front
+            && cx.global::<KeyboardNav>().0
+            && self.list_focus.is_focused(window)
+            && self.selection.cursor() == Some(id);
+        let (hover, pressed, selected_hover) = (t.fill_hover, t.fill_pressed, t.bg_selected_hover);
         let base = div()
             .id(("row", ix))
             .group(ROW)
@@ -34,8 +60,17 @@ impl MainView {
             .w_full()
             .h(px(ROW_H))
             .px(px(SP_16))
-            .hover(move |s| s.bg(hover))
-            .active(move |s| s.bg(pressed))
+            .map(|base| match standing {
+                Standing::Plain => base
+                    .hover(move |s| s.bg(hover))
+                    .active(move |s| s.bg(pressed)),
+                Standing::Selected => base
+                    .bg(t.bg_selected)
+                    .hover(move |s| s.bg(selected_hover))
+                    .child(marker(t.accent)),
+                Standing::SelectedBehind => base.bg(hover).child(marker(t.border_strong)),
+            })
+            .on_click(cx.listener(move |this, click, _, cx| this.click_row(id, click, cx)))
             // The hairline starts under the picture slot, not at the edge.
             .child(
                 div()
@@ -48,11 +83,13 @@ impl MainView {
             )
             .child(slot(&row.job.name, t))
             .child(name_column(row, ix, t));
+        // Buttons show under the pointer and on a selected row.
+        let shows = standing != Standing::Plain;
+        let ring = has_ring.then(|| theme::focus_ring(Ring::Inside, 0., cx));
 
         // A failed download has nothing to show under Progress and Speed,
         // so its text takes that room and its button is always there.
         if row.action() == Some(Action::Retry) {
-            let id = row.job.id;
             return base
                 .child(
                     div()
@@ -64,54 +101,83 @@ impl MainView {
                         // The second button's place is kept, so nothing
                         // moves when the pointer arrives.
                         .child(
-                            div()
-                                .size(px(CONTROL_MD))
-                                .invisible()
-                                .group_hover(ROW, |s| s.visible())
+                            on_hover_unless(shows, div().size(px(CONTROL_MD)))
                                 .child(self.remove_button(id, ix, t, cx)),
                         )
                         .child(
-                            ui::small_button(("retry", ix), "Retry", t)
-                                .on_click(cx.listener(move |this, _, _, cx| this.toggle(id, cx))),
+                            ui::small_button(("retry", ix), "Retry", t).on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle(id, cx);
+                                },
+                            )),
                         ),
                 )
+                .children(ring)
                 .into_any_element();
         }
 
         let buttons = self.row_buttons(row, ix, t, cx);
-        base.child(progress_column(row, ix, columns, t))
+        // The track is drawn to stand out from the row it is on.
+        let on_row = Theme {
+            seg_empty: match standing {
+                Standing::Selected => t.seg_empty_selected,
+                Standing::Plain | Standing::SelectedBehind => t.seg_empty,
+            },
+            ..*t
+        };
+        base.child(progress_column(row, ix, columns, &on_row))
             .child(rate_column(row, t))
             .map(|base| {
                 let buttons = div().flex().items_center().gap(px(SP_4)).children(buttons);
                 if columns.has_actions() {
-                    base.child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .justify_end()
-                            .w(px(COL_ACTIONS_W))
-                            .ml(px(SP_16))
-                            .invisible()
-                            .group_hover(ROW, |s| s.visible())
-                            .child(buttons),
-                    )
+                    let column = div()
+                        .flex()
+                        .flex_none()
+                        .justify_end()
+                        .w(px(COL_ACTIONS_W))
+                        .ml(px(SP_16));
+                    base.child(on_hover_unless(shows, column).child(buttons))
                 } else {
                     // No column for them: over the row's end, on a patch of
                     // the row's own colour.
-                    base.child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .right_0()
-                            .bottom(px(BORDER))
-                            .bg(t.bg_sheet)
-                            .invisible()
-                            .group_hover(ROW, |s| s.visible())
-                            .child(buttons.h_full().pl(px(SP_8)).pr(px(SP_16)).bg(t.fill_hover)),
-                    )
+                    let patch = div()
+                        .absolute()
+                        .top_0()
+                        .right_0()
+                        .bottom(px(BORDER))
+                        .bg(t.bg_sheet);
+                    let buttons = buttons.h_full().pl(px(SP_8)).pr(px(SP_16));
+                    let buttons = match standing {
+                        Standing::Selected => buttons
+                            .bg(t.bg_selected)
+                            .group_hover(ROW, move |s| s.bg(selected_hover)),
+                        Standing::Plain | Standing::SelectedBehind => buttons.bg(hover),
+                    };
+                    base.child(on_hover_unless(shows, patch).child(buttons))
                 }
             })
+            .children(ring)
             .into_any_element()
+    }
+
+    /// A click selects the row, the platform's modifier adds it or takes it
+    /// out, Shift selects up to it. A second click opens a finished file.
+    fn click_row(&mut self, id: JobId, click: &ClickEvent, cx: &mut Context<Self>) {
+        let modifiers = click.modifiers();
+        if modifiers.shift {
+            let order = self.order();
+            self.selection.select_to(id, &order);
+        } else if modifiers.secondary() {
+            let order = self.order();
+            self.selection.toggle(id, &order);
+        } else {
+            self.selection.select(id);
+            if click.click_count() == 2 && self.selected_file() == Some(id) {
+                self.open(id, cx);
+            }
+        }
+        cx.notify();
     }
 
     /// The row's first action, then removing it.
@@ -128,16 +194,22 @@ impl MainView {
             let button = ui::icon_button(("action", ix), action.icon(), CONTROL_MD, true, t);
             buttons.push(match action {
                 Action::Pause | Action::Resume | Action::Retry => {
-                    button.on_click(cx.listener(move |this, _, _, cx| this.toggle(id, cx)))
+                    button.on_click(cx.listener(move |this, _, _, cx| {
+                        // The row under the button is not clicked.
+                        cx.stop_propagation();
+                        this.toggle(id, cx);
+                    }))
                 }
-                Action::Reveal => {
-                    button.on_click(cx.listener(move |this, _, _, cx| this.reveal(id, cx)))
-                }
+                Action::Reveal => button.on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.reveal(id, cx);
+                })),
                 // Cancelling is removing: one button does it.
                 Action::Cancel => {
-                    return vec![
-                        button.on_click(cx.listener(move |this, _, _, cx| this.remove(id, cx))),
-                    ];
+                    return vec![button.on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.remove(id, cx);
+                    }))];
                 }
             });
         }
@@ -154,8 +226,32 @@ impl MainView {
         t: &Theme,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        ui::icon_button(("remove", ix), "close", CONTROL_MD, true, t)
-            .on_click(cx.listener(move |this, _, _, cx| this.remove(id, cx)))
+        ui::icon_button(("remove", ix), "close", CONTROL_MD, true, t).on_click(cx.listener(
+            move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.remove(id, cx);
+            },
+        ))
+    }
+}
+
+/// The bar down the left edge of a selected row.
+fn marker(color: Hsla) -> Div {
+    div()
+        .absolute()
+        .left_0()
+        .top_0()
+        .bottom_0()
+        .w(px(MARKER))
+        .bg(color)
+}
+
+/// Shown only while the pointer is on the row, unless it is there anyway.
+fn on_hover_unless(shows: bool, part: Div) -> Div {
+    if shows {
+        part
+    } else {
+        part.invisible().group_hover(ROW, |s| s.visible())
     }
 }
 
