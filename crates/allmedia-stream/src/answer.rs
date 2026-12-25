@@ -179,13 +179,20 @@ pub(crate) fn refused(piece: PieceId, error: NetError) -> Failure {
     }
     match error {
         NetError::Status { status, .. } => Failure::Retry(PieceError::Status(status.as_u16())),
-        NetError::Transport(_) => Failure::Retry(transport(error)),
-        // It wants the same login the next time.
-        NetError::Proxy { failure, .. } if failure != ProxyFailure::LoginRequired => {
-            Failure::Retry(PieceError::Transport(error))
-        }
+        error if may_pass(&error) => Failure::Retry(transport(error)),
         // The client cannot send this request at all.
         other => Failure::Final(PieceError::Transport(other)),
+    }
+}
+
+/// True for a fault on the way to the server, the proxy's included, that
+/// asking again can cure.
+pub(crate) fn may_pass(error: &NetError) -> bool {
+    match error {
+        NetError::Transport(_) => true,
+        // A proxy that wants a login wants the same one the next time.
+        NetError::Proxy { failure, .. } => *failure != ProxyFailure::LoginRequired,
+        _ => false,
     }
 }
 

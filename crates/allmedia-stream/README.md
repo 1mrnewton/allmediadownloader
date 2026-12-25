@@ -244,6 +244,7 @@ is missing.
 |---|---|
 | No answer, a timeout, 408, 429, 5xx | The client retries the request itself (`NetConfig::retry`) |
 | Any failure after that: a status such as 404, an answer that is not 200 or 206, a connection that breaks, a body that stops short or has no bytes at all | The whole piece is asked for again, `piece_retries` times (3 by default), waiting 250 ms, then twice as long each time |
+| A key does not come: no answer, a proxy that fails, 408, 429, 5xx | `aes::Aes128` asks three times, waiting 250 ms, then 500. Any other answer, and a proxy that wants a login, is final |
 | The index of a DASH file still missing after the same retries | The file is fetched whole, or `StreamError::Index`: see [DASH](#dash) |
 | Still missing after the retries | `StreamError::Piece` with the piece's number, the number of tries and the last cause |
 | 401, 403 or 410, for the playlist or a piece | `StreamError::Expired` at once, with no retry. Look the stream up again and fetch into the same folder, with the same identity text as before |

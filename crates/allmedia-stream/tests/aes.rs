@@ -18,6 +18,7 @@ use std::{
     time::Duration,
 };
 
+use allmedia_net::{Net, NetConfig, ProxyFailure, RetryPolicy};
 use allmedia_stream::{
     BoxFuture, Cancel, Decryptor, EncryptedPiece, FetchOptions, Fetched, PieceError, PieceId,
     ProgressFn, StreamError, StreamRequest, Url,
@@ -877,6 +878,84 @@ async fn a_passing_fault_of_the_key_server_does_not_end_the_fetch() {
     aes.decrypt(piece.piece()).await.unwrap();
     assert!(std::fs::read(&piece.path).unwrap() == piece.plain);
     assert_eq!(server.hits("/key.bin"), 3);
+    std::fs::remove_dir_all(&piece.folder).unwrap();
+}
+
+/// The whole stream goes through a proxy. That one cannot reach the key's
+/// server twice, and then it can.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_passing_fault_of_the_proxy_does_not_end_the_fetch() {
+    const SITE: &str = "http://media.example";
+    let plain = segments(4);
+    let files = one_key(&plain, 0, Some(IV), "key.bin");
+    let proxy = Server::start(move |request| {
+        // For an `http` link the proxy is sent the request with the whole
+        // link in it. For an `https` link it is asked for a connection first,
+        // and a refusal of that is the proxy's own fault.
+        let Some(path) = request.target.strip_prefix(SITE) else {
+            return Reply::status(403);
+        };
+        if path == "/v/key.bin" && request.nth < 2 {
+            return Reply::redirect("https://media.example/v/key.bin");
+        }
+        let asked = Request {
+            target: path.to_owned(),
+            ..request.clone()
+        };
+        answer(&files, &asked)
+    })
+    .await;
+    let net = Net::new(&NetConfig {
+        proxy: Some(proxy.base.clone()),
+        retry: RetryPolicy::NONE,
+        ..NetConfig::default()
+    })
+    .unwrap();
+    let request = StreamRequest::new(Url::parse(&format!("{SITE}/v/index.m3u8")).unwrap());
+
+    // What the client says about such a try: a fault of the proxy.
+    let link = Url::parse("https://media.example/v/key.bin").unwrap();
+    let fault = net.send_builder(net.get(link)).await.unwrap_err();
+    assert_eq!(fault.proxy_failure(), Some(ProxyFailure::Refused));
+    proxy.forget();
+
+    let options = FetchOptions {
+        decryptor: Some(Arc::new(Aes128::new(net.clone(), &request).unwrap())),
+        ..FetchOptions::default()
+    };
+    let folder = support::folder("aes-proxy");
+    let fetched = fetch(&net, &request, &folder, &options).await.unwrap();
+    for (path, plain) in fetched.segments.iter().zip(&plain) {
+        assert!(std::fs::read(path).unwrap() == *plain);
+    }
+    assert_eq!(fetched.segments.len(), plain.len());
+    assert_eq!(proxy.hits("media.example:443"), 2);
+    assert_eq!(proxy.hits(&format!("{SITE}/v/key.bin")), 3);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_proxy_that_wants_a_login_is_asked_for_a_key_once() {
+    let proxy = Server::start(|_| Reply::status(407)).await;
+    let net = Net::new(&NetConfig {
+        proxy: Some(proxy.base.clone()),
+        retry: RetryPolicy::NONE,
+        ..NetConfig::default()
+    })
+    .unwrap();
+    let link = Url::parse("http://media.example/key.bin?token=SECRET").unwrap();
+    let request = StreamRequest::new(link.clone());
+    let aes = Aes128::new(net, &request).unwrap();
+    let piece = Alone::new("aes-proxy-login", link, 20);
+    piece.write();
+    let error = aes.decrypt(piece.piece()).await.unwrap_err();
+    match error.downcast_ref::<Aes128Error>() {
+        Some(Aes128Error::KeyTransport(cause)) => {
+            assert_eq!(cause.proxy_failure(), Some(ProxyFailure::LoginRequired));
+        }
+        other => panic!("expected the proxy's fault, got {other:?}"),
+    }
+    assert_eq!(proxy.requests().len(), 1);
     std::fs::remove_dir_all(&piece.folder).unwrap();
 }
 

@@ -24,6 +24,7 @@ use url::Url;
 
 use crate::{
     BoxFuture, Decryptor, EncryptedPiece, PieceId, StreamError, StreamRequest,
+    answer::may_pass,
     request::{Sender, is_http},
 };
 
@@ -33,9 +34,13 @@ const MOST_KEY_BYTES: usize = 1024;
 /// The most keys held at a time. A stream that changes its key goes through
 /// them in order, so only the last few are ever needed again.
 const MOST_KEYS: usize = 64;
-/// How many times a key is asked for when the connection breaks or the
-/// server is in trouble. A key that does not come ends the whole fetch, and
-/// the fetch itself does not ask a second time.
+/// How many times a key is asked for when the connection breaks, or the
+/// server or the proxy is in trouble. A key that does not come ends the whole
+/// fetch, and the fetch itself does not ask a second time.
+///
+/// Each of these is a request to the client, which sends it again by itself
+/// when it may (`NetConfig::retry`): with its default of four attempts a
+/// server that answers 503 is asked twelve times in all.
 const KEY_TRIES: u32 = 3;
 /// The wait before the second try. It doubles for the next.
 const KEY_RETRY_DELAY: Duration = Duration::from_millis(250);
@@ -323,7 +328,7 @@ impl Aes128Error {
     /// True for a fault that asking for the key again can cure.
     fn may_pass(&self) -> bool {
         match self {
-            Self::KeyTransport(error) => matches!(**error, NetError::Transport(_)),
+            Self::KeyTransport(error) => may_pass(error),
             Self::KeyStatus { status } => {
                 StatusCode::from_u16(*status).is_ok_and(RetryPolicy::is_retryable_status)
             }
