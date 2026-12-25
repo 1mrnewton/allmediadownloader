@@ -550,10 +550,12 @@ fn refusal(status: &Value) -> Result<(), ExtractError> {
             .any(|s| s.to_lowercase().contains(words))
     };
 
-    let age_check = !status["desktopLegacyAgeGateReason"].is_null()
+    let age_check = positive(&status["desktopLegacyAgeGateReason"]).is_some()
         || matches!(state, "AGE_CHECK_REQUIRED" | "AGE_VERIFICATION_REQUIRED")
         || said("confirm your age");
-    if age_check {
+    // Its words ("Sign in to confirm you're not a bot") are not passed on:
+    // they would read as if there were a place to sign in here.
+    if age_check || said("not a bot") {
         return Err(ExtractError::LoginRequired);
     }
     if state == "OK" {
@@ -567,7 +569,7 @@ fn refusal(status: &Value) -> Result<(), ExtractError> {
         });
     }
     // Not "in your country" alone: a removal notice ends on those words too.
-    if said("available in your country") {
+    if said("available in your country") || said("blocked it in your country") {
         return Err(ExtractError::GeoBlocked);
     }
     // The longer text is the one that says why.
@@ -769,6 +771,24 @@ mod tests {
         assert!(matches!(
             refused(json!({ "status": "LOGIN_REQUIRED", "reason": "Please sign in" })),
             ExtractError::LoginRequired
+        ));
+        // The bot check, whatever state it comes with.
+        for state in ["LOGIN_REQUIRED", "ERROR", "UNPLAYABLE"] {
+            assert!(matches!(
+                refused(json!({ "status": state,
+                    "reason": "Sign in to confirm you\u{2019}re not a bot" })),
+                ExtractError::LoginRequired
+            ));
+        }
+        // No age check: the mark is there and says no.
+        let open = json!({ "status": "OK", "desktopLegacyAgeGateReason": 0 });
+        assert!(refusal(&open).is_ok());
+        assert!(matches!(
+            refused(
+                json!({ "status": "UNPLAYABLE", "reason": "This video contains content from \
+                Someone, who has blocked it in your country on copyright grounds" })
+            ),
+            ExtractError::GeoBlocked
         ));
         // The older place for the longer reason.
         let screen = json!({ "playerErrorMessageRenderer": { "subreason": { "simpleText":
