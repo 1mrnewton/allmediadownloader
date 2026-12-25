@@ -191,6 +191,9 @@ pub enum PieceError {
     /// The server did not answer the byte range that was asked for. The
     /// text says how.
     Range(&'static str),
+    /// A web page came where a manifest names a whole media file: the link
+    /// leads to a folder, or the server shows a page for what is gone.
+    WebPage,
     /// The [`Decryptor`](crate::Decryptor) failed on the piece.
     Decrypt(Box<dyn Error + Send + Sync>),
 }
@@ -357,6 +360,7 @@ impl fmt::Display for PieceError {
                 write!(f, "the server sent more than the {limit} bytes it may have")
             }
             Self::Range(how) => write!(f, "the byte range was not answered: {how}"),
+            Self::WebPage => f.write_str("the server sent a web page, not a media file"),
             Self::Decrypt(error) => write!(f, "it could not be decrypted: {error}"),
         }
     }

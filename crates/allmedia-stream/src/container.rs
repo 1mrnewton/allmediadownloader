@@ -12,7 +12,9 @@ pub enum Container {
     MpegTs,
     /// Fragmented MP4: an initialization section, then fragments.
     FragmentedMp4,
-    /// Neither of the two. Packed audio (AAC or MP3 with an ID3 header) and
+    /// WebM, or another kind of Matroska: a header, then clusters.
+    WebM,
+    /// None of these. Packed audio (AAC or MP3 with an ID3 header) and
     /// WebVTT subtitles end here.
     Unknown,
 }
@@ -29,6 +31,9 @@ const MP4_BOXES: [&[u8; 4]; 8] = [
     b"ftyp", b"styp", b"moov", b"moof", b"sidx", b"emsg", b"prft", b"free",
 ];
 
+/// How every Matroska file starts, WebM among them.
+const EBML: [u8; 4] = [0x1a, 0x45, 0xdf, 0xa3];
+
 /// Names the container from the first bytes of a piece.
 pub(crate) fn sniff(head: &[u8]) -> Container {
     // A transport stream is packets of 188 bytes, each starting with the
@@ -43,6 +48,9 @@ pub(crate) fn sniff(head: &[u8]) -> Container {
         && MP4_BOXES.iter().any(|known| kind == known.as_slice())
     {
         return Container::FragmentedMp4;
+    }
+    if head.starts_with(&EBML) {
+        return Container::WebM;
     }
     Container::Unknown
 }
@@ -82,6 +90,12 @@ mod tests {
             data.extend_from_slice(&[0; 16]);
             assert_eq!(sniff(&data), Container::FragmentedMp4, "{kind:?}");
         }
+    }
+
+    #[test]
+    fn a_webm_header_is_recognised() {
+        assert_eq!(sniff(b"\x1a\x45\xdf\xa3\x9f\x42\x86\x81"), Container::WebM);
+        assert_eq!(sniff(b"\x1a\x45\xdf"), Container::Unknown);
     }
 
     #[test]

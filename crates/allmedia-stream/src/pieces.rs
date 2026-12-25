@@ -22,6 +22,10 @@ pub(crate) struct Piece {
     pub(crate) identity: u64,
     /// What the piece is encrypted with, when it is.
     pub(crate) key: Option<PieceKey>,
+    /// Whether an answer that calls itself a web page is refused. Some
+    /// servers give their segments that type on purpose, so this is only for
+    /// a link that may lead to a folder.
+    pub(crate) refuse_page: bool,
 }
 
 /// The key of a piece under ordinary AES-128 encryption.
@@ -38,15 +42,21 @@ pub(crate) struct PieceKey {
 /// Everything a fetch needs to know about a playlist.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Layout {
-    /// The initialization section first, if there is one, then the segments
+    /// The initialization sections first, if there are any, then the segments
     /// in playback order.
     pub(crate) pieces: Vec<Piece>,
-    /// The first piece is the initialization section.
-    pub(crate) has_init: bool,
+    /// How many of the pieces are initialization sections. More than one
+    /// means that the same section is named in several places; that it is the
+    /// same is checked once they are on disk.
+    pub(crate) inits: usize,
     pub(crate) duration: Duration,
     /// Indexes into the segments: each one is the first segment after an
     /// `EXT-X-DISCONTINUITY`.
     pub(crate) discontinuities: Vec<usize>,
+    /// Set when the number of segments was worked out from a length that may
+    /// have been rounded up: then the last may not exist. This is how long it
+    /// would play.
+    pub(crate) last_may_be_missing: Option<Duration>,
 }
 
 /// Checks that a playlist can be fetched and lists its pieces.
@@ -109,9 +119,10 @@ pub(crate) fn layout(
             name: format!("init.{}", extension(&map.uri)),
             identity: identity(stream, &map.uri, map.byte_range),
             key,
+            refuse_page: false,
         });
     }
-    let has_init = !pieces.is_empty();
+    let inits = pieces.len();
 
     let mut discontinuities = Vec::new();
     for (index, segment) in media.segments.into_iter().enumerate() {
@@ -141,11 +152,25 @@ pub(crate) fn layout(
             identity: identity(stream, &segment.uri, segment.byte_range),
             url: segment.uri,
             key,
+            refuse_page: false,
         });
     }
 
+    check(&pieces, limits)?;
+    Ok(Layout {
+        pieces,
+        inits,
+        duration: Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX),
+        discontinuities,
+        last_may_be_missing: None,
+    })
+}
+
+/// Checks the link and the declared size of every piece, whatever kind of
+/// stream it is a piece of.
+pub(crate) fn check(pieces: &[Piece], limits: &Limits) -> Result<(), StreamError> {
     let mut declared: u64 = 0;
-    for piece in &pieces {
+    for piece in pieces {
         if !is_http(&piece.url) {
             return Err(StreamError::BadLink {
                 piece: Some(piece.id),
@@ -174,13 +199,7 @@ pub(crate) fn layout(
     {
         return Err(StreamError::TooLarge { piece: None, limit });
     }
-
-    Ok(Layout {
-        pieces,
-        has_init,
-        duration: Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX),
-        discontinuities,
-    })
+    Ok(())
 }
 
 /// Hands out one shared copy of a key's link for all the pieces under it.
@@ -226,7 +245,7 @@ fn file_name(url: &Url) -> &str {
 /// The extension a piece's file gets: the link's own when it is short and
 /// plain, otherwise `bin`. The name on disk never takes anything else from
 /// the link.
-fn extension(url: &Url) -> String {
+pub(crate) fn extension(url: &Url) -> String {
     let plain = |extension: &&str| {
         (1..=5).contains(&extension.len()) && extension.bytes().all(|b| b.is_ascii_alphanumeric())
     };
@@ -250,7 +269,7 @@ fn extension(url: &Url) -> String {
 ///
 /// The piece's place in the playlist is part of its name on disk, so that
 /// counts too, either way.
-fn identity(stream: Option<&str>, url: &Url, range: Option<ByteRange>) -> u64 {
+pub(crate) fn identity(stream: Option<&str>, url: &Url, range: Option<ByteRange>) -> u64 {
     // FNV-1a, 64 bits: small, and the same on every system and in every
     // version, which a hasher from the standard library does not promise.
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -313,7 +332,7 @@ mod tests {
     #[test]
     fn segments_are_listed_in_order_with_names_of_our_own() {
         let layout = plain(TS).expect("a layout");
-        assert!(!layout.has_init);
+        assert_eq!(layout.inits, 0);
         let names: Vec<&str> = layout.pieces.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["seg-000000.ts", "seg-000001.ts", "seg-000002.bin"]);
         assert_eq!(layout.pieces[1].id, PieceId::Segment(1));
@@ -336,7 +355,7 @@ mod tests {
              #EXT-X-ENDLIST\n",
         )
         .expect("a layout");
-        assert!(layout.has_init);
+        assert_eq!(layout.inits, 1);
         assert_eq!(layout.pieces.len(), 3);
         assert_eq!(layout.pieces[0].id, PieceId::Init);
         assert_eq!(layout.pieces[0].name, "init.mp4");
