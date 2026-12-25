@@ -10,7 +10,15 @@ pub enum CoreError {
     Store(StoreError),
     Net(allmedia_net::NetError),
     Io(String),
+    /// The text is no link, or no link the core knows the kind of.
     InvalidUrl(String),
+    /// A link of a kind the app cannot download yet: a torrent, or a file on
+    /// an FTP server. A UI can say which, and need not look at the text.
+    UnsupportedLink {
+        /// In small letters: `magnet`, `ftp`, `ftps` or `sftp`. More can be
+        /// added.
+        scheme: &'static str,
+    },
     /// [`crate::CoreConfig::format`], [`crate::AddRequest::format`] or a
     /// [`crate::Choice`] isn't a valid selector, or a choice names a format
     /// the job doesn't have.
@@ -49,6 +57,9 @@ impl fmt::Display for CoreError {
             Self::Net(e) => e.fmt(f),
             Self::Io(e) => write!(f, "{e}"),
             Self::InvalidUrl(e) => write!(f, "invalid link: {e}"),
+            Self::UnsupportedLink { scheme } => {
+                write!(f, "{scheme} links aren't supported yet")
+            }
             // The parser's own words, which name the place in the selector.
             Self::InvalidFormat(e) => f.write_str(e),
             Self::InvalidItems(e) => f.write_str(e),

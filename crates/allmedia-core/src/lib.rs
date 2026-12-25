@@ -459,8 +459,9 @@ impl CoreHandle {
 
     /// Adds a download. It starts when a queue slot is free.
     ///
-    /// Fails with [`CoreError::InvalidUrl`] for a link that isn't `http` or
-    /// `https`, and with [`CoreError::InvalidFormat`] for a selector in
+    /// Fails with [`CoreError::UnsupportedLink`] for a magnet or FTP link,
+    /// with [`CoreError::InvalidUrl`] for anything else that isn't an `http`
+    /// or `https` link, and with [`CoreError::InvalidFormat`] for a selector in
     /// [`AddRequest::format`] that doesn't parse.
     pub async fn add(&self, request: AddRequest) -> Result<JobId, CoreError> {
         self.ask(|r| Command::Add(request, r)).await?

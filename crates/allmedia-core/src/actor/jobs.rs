@@ -308,16 +308,21 @@ impl Actor {
     }
 }
 
+/// Links that lead to files, only not in a way the app can go yet. Any other
+/// word before a colon is as likely to be the start of a sentence, or of a
+/// password.
+const NOT_YET: [&str; 4] = ["magnet", "ftp", "ftps", "sftp"];
+
 /// A link the core can work with.
 pub(super) fn parse_link(text: &str) -> Result<Url, CoreError> {
     let url = Url::parse(text.trim()).map_err(|e| CoreError::InvalidUrl(e.to_string()))?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err(CoreError::InvalidUrl(format!(
-            "{} links aren't supported yet",
-            url.scheme()
-        )));
+    if matches!(url.scheme(), "http" | "https") {
+        return Ok(url);
     }
-    Ok(url)
+    Err(match NOT_YET.into_iter().find(|s| *s == url.scheme()) {
+        Some(scheme) => CoreError::UnsupportedLink { scheme },
+        None => CoreError::InvalidUrl("it doesn't start with http:// or https://".into()),
+    })
 }
 
 /// Removes the parts of a download that was to be made of several.

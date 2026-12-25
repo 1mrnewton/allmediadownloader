@@ -364,7 +364,10 @@ impl MainView {
                     }
                     cx.notify();
                 }
-                (Err(e @ CoreError::InvalidUrl(_)), typed) => {
+                (
+                    Err(e @ (CoreError::InvalidUrl(_) | CoreError::UnsupportedLink { .. })),
+                    typed,
+                ) => {
                     warn!("{}", words::refused_line(&link, &e));
                     match typed {
                         // What was typed is wrong: the field says so, under
