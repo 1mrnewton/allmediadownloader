@@ -10,7 +10,7 @@ mod support;
 
 use std::{
     fs,
-    ops::RangeInclusive,
+    ops::{Range, RangeInclusive},
     path::Path,
     sync::atomic::{AtomicUsize, Ordering},
     thread,
@@ -21,6 +21,7 @@ use allmedia_media::{Container, Input, MediaError, MediaOp, Output};
 use support::{
     Layout, Movie, ONE_FRAME, PICTURE, PICTURE_SCALE, PIECE_SECONDS, SOUND, SOUND_SCALE, Stream,
     aac, h264, listing, read, stream,
+    ts::{self, Pieces},
 };
 
 /// One packet of the fixtures' sound: 1024 samples at 44.1 kHz.
@@ -859,5 +860,314 @@ fn a_file_whose_clock_starts_again_inside_is_refused() {
                 }
             }
         }
+    }
+}
+
+/// The pictures of each piece of a transport stream. The pieces start at a
+/// key picture. In the one with HEVC some that are stored after it are shown
+/// before it.
+fn pictures_of(fixture: &str) -> [Range<usize>; 3] {
+    match fixture {
+        "hevc" => [0..22, 22..47, 47..75],
+        _ => [0..25, 25..50, 50..75],
+    }
+}
+
+/// Joins changed pieces of a transport stream and says how much later than
+/// in the origin each sample is shown, picture by picture and sound by
+/// sound. `pictures` and `sounds` are the samples that have to be there.
+fn moved(
+    name: &str,
+    (fixture, pieces): (&str, &Pieces),
+    pictures: Range<usize>,
+    sounds: Range<usize>,
+) -> [Vec<f64>; 2] {
+    let dir = support::scratch(&format!("{name}-{fixture}"));
+    let output = pieces.join(&dir).expect("joined");
+    let (got, want) = (read(&output.path).expect("read back"), ts::origin(fixture));
+    [
+        (got.video(), want.video(), pictures),
+        (got.audio(), want.audio(), sounds),
+    ]
+    .map(|(got, want, which)| {
+        ts::same_samples(got, want, which.clone(), name);
+        ts::shifts(got, want, which)
+    })
+}
+
+#[test]
+fn the_clock_of_a_transport_stream_may_turn_over() {
+    for fixture in ["h264", "plain", "hevc"] {
+        // The first time of the fixtures is 1.4 s. The turn comes in the
+        // middle of the stream, between two pieces, and between the time a
+        // picture is decoded and the time it is shown.
+        for before in [2.9, 2.4, 1.48, 1.44] {
+            let by = ts::TURN - (before * ts::SECOND as f64) as i64;
+            let mut pieces = Pieces::of(fixture);
+            pieces.retime(|_, time| time + by);
+            let name = format!("ts-turn-{before}");
+            let shifts = moved(&name, (fixture, &pieces), 0..75, 0..131).concat();
+            for shift in &shifts {
+                assert!((shift - shifts[0]).abs() < EXACT, "{name}: {shift}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_transport_stream_whose_clock_breaks_between_pieces_stays_in_step() {
+    let hour = 3600 * ts::SECOND;
+    // How far each piece is moved: ahead, back to where it started, over the
+    // turn of the clock, and far more than half a turn.
+    let cases = [
+        [0, hour, 2 * hour],
+        [hour, 0, 5 * hour],
+        [0, -ts::SECOND, -2 * ts::SECOND],
+        [20 * hour, 0, 26 * hour],
+        [0, 14 * hour, 0],
+    ];
+    for fixture in ["h264", "plain", "hevc"] {
+        for (number, by) in cases.iter().enumerate() {
+            let mut pieces = Pieces::of(fixture);
+            pieces.retime(|piece, time| time + by[piece]);
+            let name = format!("ts-break-{number}");
+            let [picture, sound] = moved(&name, (fixture, &pieces), 0..75, 0..131);
+            // The sound starts a packet before the picture, and the pieces
+            // start with the pictures' second.
+            for (piece, pictures) in pictures_of(fixture).into_iter().enumerate() {
+                let shift = picture[pictures.start];
+                for other in &picture[pictures] {
+                    assert!(
+                        (other - shift).abs() < EXACT,
+                        "{name}: {other}, not {shift}"
+                    );
+                }
+                // Closed up, with no more than what one track runs over the
+                // other left between.
+                assert!((shift - picture[0]).abs() < 0.1, "{name}: moved by {shift}");
+                // Sound from well inside the piece.
+                let at = |second: f64| (second * 44_100.0 / 1024.0) as usize;
+                let inside = at(piece as f64 + 0.2)..at(piece as f64 + 0.8);
+                for other in &sound[inside] {
+                    assert!(
+                        (other - shift).abs() < EXACT,
+                        "{name}: sound {other}, picture {shift}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Pictures at a steady pace of 25 a second from `from` to `to` seconds.
+fn moving(from: f64, to: f64) -> Vec<f64> {
+    let count = ((to - from) * 25.0).round() as u32;
+    (0..count).map(|at| from + f64::from(at) / 25.0).collect()
+}
+
+/// Pictures that stand for long, one every so many seconds.
+fn standing(count: u32, seconds: f64) -> Vec<f64> {
+    (0..count).map(|at| f64::from(at) * seconds).collect()
+}
+
+#[test]
+fn pictures_of_a_transport_stream_may_stand_for_long() {
+    let cases = [
+        // One in the middle, and two.
+        [moving(0.0, 1.0), vec![16.02], moving(28.06, 29.0)].concat(),
+        [moving(0.0, 1.0), vec![16.02, 28.02], moving(40.06, 41.0)].concat(),
+        // One at the start, one at the end, and one that stands for minutes.
+        [vec![0.0], moving(12.0, 13.0)].concat(),
+        [moving(0.0, 1.0), vec![14.0]].concat(),
+        [moving(0.0, 1.0), vec![200.0], moving(420.0, 421.0)].concat(),
+        // Nothing else.
+        standing(2, 12.0),
+        standing(6, 12.0),
+        standing(6, 10.4),
+        standing(6, 9.0),
+        standing(12, 10.0),
+        standing(4, 75.0),
+        vec![0.0, 11.0, 40.0, 52.5, 130.0, 141.0],
+    ];
+    for (number, pictures) in cases.iter().enumerate() {
+        let end = pictures.last().expect("a picture") + 12.0;
+        for ahead in [-0.7, 0.0, 0.7] {
+            // Cut at every picture, in pieces as they usually are, and whole.
+            for long in [0.01, 10.0, f64::MAX] {
+                for fixture in ["plain", "h264", "hevc"] {
+                    let name = format!("{fixture} {number}, {ahead}, {long}");
+                    let pieces = Pieces::paced(fixture, pictures, end, ahead, long);
+                    let dir = support::scratch("ts-still");
+                    let output = pieces.join(&dir).unwrap_or_else(|e| panic!("{name}: {e}"));
+                    let got = read(&output.path).expect("read back");
+                    let sound = got.audio().shown();
+                    for (number, at) in sound.iter().enumerate() {
+                        let due = sound[0] + number as f64 * ONE_PACKET;
+                        assert!((at - due).abs() < EXACT, "{name}: sound {number} at {at}");
+                    }
+                    let mut shown = got.video().shown();
+                    shown.sort_by(f64::total_cmp);
+                    assert_eq!(shown.len(), pictures.len(), "{name}");
+                    for (got, want) in shown.iter().zip(pictures) {
+                        let got = got - sound[0];
+                        assert!((got - want).abs() < EXACT, "{name}: {got}, not {want}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_clock_that_breaks_between_pictures_that_stand_for_long_is_closed_up() {
+    let pictures = standing(6, 12.0);
+    for ahead in [-0.7, 0.0, 0.7] {
+        for by in [-1.0, 3600.0, -4000.0] {
+            let mut pieces = Pieces::paced("plain", &pictures, 72.0, ahead, 10.0);
+            pieces.retime(|piece, time| {
+                let hours = 5000 * ts::SECOND;
+                time + hours
+                    + if piece >= 3 {
+                        (by * ts::SECOND as f64) as i64
+                    } else {
+                        0
+                    }
+            });
+            let dir = support::scratch("ts-still-break");
+            let output = pieces.join(&dir).expect("joined");
+            let shown = read(&output.path).expect("read back").video().shown();
+            for (got, want) in shown.iter().zip(&pictures) {
+                // What the sound is ahead is all that may be left out or in.
+                assert!((got - want).abs() < 1.5, "{ahead}, {by}: {shown:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_wrong_time_moves_nothing_but_what_it_is_of() {
+    // Pictures in the middle of a piece, and the last, first and second of
+    // one; and all PES packets of sound but the last, after which nothing
+    // tells.
+    for fixture in ["h264", "plain", "hevc"] {
+        let (whole, want) = (Pieces::of(fixture), ts::origin(fixture));
+        let starts = |packet: &&[u8; ts::PACKET]| {
+            ts::pid(packet.as_slice()) == ts::SOUND && ts::starts(packet.as_slice())
+        };
+        let bytes = whole.whole();
+        let sounds = ts::packets_of(&bytes).iter().filter(starts).count();
+        let pictures = [1, 12, 13, 14, 21, 22, 23, 24, 25, 26, 40, 73];
+        let pictures = pictures.map(|number| (ts::PICTURE, number));
+        let sounds = (1..sounds - 1).map(|number| (ts::SOUND, number));
+        for (stream, number) in pictures.into_iter().chain(sounds) {
+            for shown in [true, false] {
+                for bit in (8..33).step_by(3).chain([19, 20, 31]) {
+                    let mut pieces = whole.clone();
+                    if !pieces.damage_time(stream, number, shown, bit) {
+                        continue;
+                    }
+                    let name = format!("{fixture}: {stream}/{number}, bit {bit}, {shown}");
+                    let dir = support::scratch("ts-wrong-time");
+                    let output = pieces.join(&dir).unwrap_or_else(|e| panic!("{name}: {e}"));
+                    let got = read(&output.path).expect("read back");
+                    let mut start = None;
+                    for (got, want, of) in [
+                        (got.audio(), want.audio(), ts::SOUND),
+                        (got.video(), want.video(), ts::PICTURE),
+                    ] {
+                        let all = 0..want.samples.len();
+                        ts::same_samples(got, want, all.clone(), &name);
+                        let shifts = ts::shifts(got, want, all);
+                        let start = *start.get_or_insert(shifts[0]);
+                        let off = shifts.iter().filter(|s| (**s - start).abs() > EXACT);
+                        let (off, most) = off.fold((0, 0f64), |(count, most), shift| {
+                            (count + 1, most.max((shift - start).abs()))
+                        });
+                        if of == stream {
+                            // A picture, or one packet's sound, and a little
+                            // when it is too little to be noticed.
+                            let (few, near) = match (of, shown) {
+                                (ts::SOUND, _) => (32, 0.051),
+                                // A picture shown at a wrong time hides
+                                // nothing else.
+                                (_, true) => (2, 1.5),
+                                (_, false) => (2, 0.2),
+                            };
+                            assert!(off <= few && most < near, "{name}: {off} by {most}");
+                        } else {
+                            assert_eq!(off, 0, "{name}: {most}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_wrong_time_at_the_start_or_the_end_is_noticed() {
+    for fixture in ["h264", "plain", "hevc"] {
+        let (whole, want) = (Pieces::of(fixture), ts::origin(fixture));
+        let sounds = want.audio().samples.len();
+        let bytes = whole.whole();
+        let packets = ts::packets_of(&bytes).iter();
+        let last = packets
+            .filter(|packet| ts::pid(packet.as_slice()) == ts::SOUND)
+            .filter(|packet| ts::starts(packet.as_slice()))
+            .count()
+            - 1;
+        for (stream, number) in [
+            (ts::PICTURE, 0),
+            (ts::PICTURE, 74),
+            (ts::SOUND, 0),
+            (ts::SOUND, last),
+        ] {
+            for (shown, bit) in [true, false]
+                .into_iter()
+                .flat_map(|s| [21, 26, 32].map(|b| (s, b)))
+            {
+                let mut pieces = whole.clone();
+                if !pieces.damage_time(stream, number, shown, bit) {
+                    continue;
+                }
+                let name = format!("{fixture}: {stream}/{number}, bit {bit}, {shown}");
+                let dir = support::scratch("ts-wrong-end");
+                let output = pieces.join(&dir).unwrap_or_else(|e| panic!("{name}: {e}"));
+                let got = read(&output.path).expect("read back");
+                assert!((got.ends() - want.ends()).abs() < 0.2, "{name}");
+                ts::same_samples(got.video(), want.video(), 0..75, &name);
+                let pictures = ts::shifts(got.video(), want.video(), 0..75);
+                // Nothing says when the first sound was, so it is left out.
+                let heard = got.audio().samples.len();
+                assert_eq!(heard < sounds, (stream, number) == (ts::SOUND, 0), "{name}");
+                assert!(heard > sounds - 40, "{name}");
+                let sound = ts::shifts(got.audio(), want.audio(), sounds - heard..sounds);
+                for (at, shift) in pictures.iter().chain(&sound).enumerate() {
+                    // The first or the last picture may be off by a little.
+                    let is_it = stream == ts::PICTURE && at == number;
+                    let near = if is_it { 0.2 } else { EXACT };
+                    assert!((shift - pictures[30]).abs() < near, "{name}: {at}, {shift}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_missing_piece_of_a_transport_stream_leaves_a_hole() {
+    for fixture in ["h264", "plain", "hevc"] {
+        let mut pieces = Pieces::of(fixture);
+        pieces.0.remove(1);
+        let dir = support::scratch(&format!("ts-hole-{fixture}"));
+        let output = pieces.join(&dir).expect("joined");
+        let (got, want) = (read(&output.path).expect("read back"), ts::origin(fixture));
+        let start = ts::shifts(got.audio(), want.audio(), 0..10)[0];
+        // What there is has kept its time, picture and sound.
+        let pictures = ts::missing(got.video(), want.video(), start, fixture);
+        assert_eq!(pictures, Vec::from_iter(pictures_of(fixture)[1].clone()));
+        let sounds = ts::missing(got.audio(), want.audio(), start, fixture);
+        let (first, last) = (sounds[0], sounds[sounds.len() - 1]);
+        assert_eq!(sounds, Vec::from_iter(first..=last));
+        assert!((40..50).contains(&sounds.len()), "{sounds:?}");
     }
 }

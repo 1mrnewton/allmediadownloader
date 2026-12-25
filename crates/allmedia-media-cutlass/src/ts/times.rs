@@ -1,0 +1,1007 @@
+//! The times in a transport stream: which of them hold, and where they are.
+//!
+//! The clock has 33 bits at 90 000 ticks a second and starts again from zero
+//! after 26.5 hours, so two times are compared by the shorter way round, and
+//! all are put on one line that goes on ([`Line`]).
+//!
+//! # A wrong one
+//!
+//! One damaged bit makes a time wrong by anything up to half a turn of the
+//! clock. Taken as it is, it would move everything after it. A clock that
+//! breaks between two pieces looks the same at first. What tells them apart is
+//! the next time of the same stream: after a break it goes on from the new
+//! place, and after a wrong one from the old. So every PES packet waits for
+//! the next one that has a time ([`Times`]). When its own turns out to be
+//! wrong, it gets the place between its neighbours.
+//!
+//! # Far apart
+//!
+//! A picture may stand for minutes while the sound goes on. So times that are
+//! far apart are no sign of damage as long as they come in order. Where they
+//! don't, the other stream is asked: a time holds when it is near to what the
+//! other had when the PES packet *started* ([`Sign`]). When the next one of a
+//! still picture comes, the sound has long gone on.
+//!
+//! A time that is wrong by less than [`ROUNDING`] is not noticed. The copy
+//! evens that out.
+
+use std::collections::VecDeque;
+
+use cutlass_mpegts::{es::Pes, pes::RawPes, time};
+
+/// How far two times that follow each other may be apart to belong
+/// together: ten seconds.
+const NEAR: i64 = 900_000;
+
+/// A step back of up to this much is rounding: 50 ms.
+const ROUNDING: i64 = 4500;
+
+/// Times that agree but for their own rounding: 2 ms.
+const EXACT: i64 = 180;
+
+const SECOND: i64 = 90_000;
+
+/// How long a picture may last, one that is not known to come at a steady
+/// pace, when there is nothing but its own time to go by.
+const MINUTE: i64 = 60 * SECOND;
+
+/// The distance from one picture to the next while nothing says what it is.
+const USUAL: i64 = 3000;
+
+/// How many bytes, and PES packets, may wait for a time.
+const WAITING: (usize, usize) = (4 * 1024 * 1024, 1024);
+
+/// So many wrong times among [`RUN`] right ones are no damage. The writer has
+/// put the times down in another order.
+const WRONG: u32 = 3;
+const RUN: u32 = 32;
+
+/// How many signs are kept. Two PES packets may wait, and a third come in.
+const SIGNS: usize = 4;
+
+/// Which of the two streams that are copied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Which {
+    Picture,
+    Sound,
+}
+
+/// What comes next in one of them.
+#[derive(Debug)]
+pub(crate) enum Part<P> {
+    Pes {
+        pes: P,
+        /// Whether its end is missing.
+        short: bool,
+    },
+    /// Something is missing here.
+    Break,
+}
+
+/// The one line all times of a program are put on.
+#[derive(Default)]
+pub(crate) struct Line {
+    /// Where the last time that holds is.
+    at: Option<i64>,
+    /// The last time each of the two streams had, whether it holds or not.
+    heard: [Option<u64>; 2],
+    /// The first time each had since a PES packet of the other started.
+    since: [Option<u64>; 2],
+}
+
+/// What the other stream had when a PES packet with this time started: the
+/// last time before it and the first one after.
+#[derive(Debug, Clone, Copy)]
+struct Sign {
+    time: u64,
+    /// The file it started in.
+    file: u64,
+    before: Option<u64>,
+    after: Option<u64>,
+}
+
+impl Sign {
+    /// The times of the other stream.
+    fn others(&self) -> impl Iterator<Item = u64> {
+        [self.before, self.after].into_iter().flatten()
+    }
+
+    /// Whether the other stream was no further from the time than this.
+    fn is_near(&self, most: i64) -> bool {
+        self.others()
+            .any(|other| distance(other, self.time).abs() <= most)
+    }
+}
+
+impl Line {
+    /// Puts a time on the line, at the place that is nearest to the last.
+    fn place(&mut self, raw: u64) -> i64 {
+        // The line starts one turn in, so that what comes a little before
+        // the first time is not below zero.
+        let first = time::WRAP.saturating_add(i64::try_from(raw).unwrap_or(0));
+        let at = time::unwrap(raw, self.at.unwrap_or(first));
+        self.at = Some(at);
+        at
+    }
+
+    /// The last time that one of the streams had.
+    pub(crate) fn reached(&self, which: Which) -> Option<i64> {
+        Some(time::unwrap(self.heard[which as usize]?, self.at?))
+    }
+}
+
+/// The times of one stream.
+pub(crate) struct Times {
+    which: Which,
+    /// The last time that holds.
+    at: Option<u64>,
+    /// The file it was in.
+    file: u64,
+    /// How far from it the next is due.
+    step: Option<i64>,
+    /// How far the last two that hold are apart, however far that is.
+    apart: Option<i64>,
+    /// The signs of the PES packets that started and are not settled.
+    signs: VecDeque<Sign>,
+    /// What waits to be sure of a time: a PES packet that has one, and what
+    /// came after it, with the length of its sound where that is known. Two
+    /// may wait where a clock starts, because of two times that don't agree
+    /// it takes a third to say which is wrong.
+    waiting: VecDeque<(Part<RawPes>, Option<i64>)>,
+    /// Wrong times, and how many held since the last of them.
+    wrong: u32,
+    held: u32,
+}
+
+impl Times {
+    pub(crate) fn new(which: Which) -> Self {
+        Self {
+            which,
+            at: None,
+            file: 0,
+            step: None,
+            apart: None,
+            signs: VecDeque::new(),
+            waiting: VecDeque::new(),
+            wrong: 0,
+            held: 0,
+        }
+    }
+
+    /// The bytes that wait.
+    pub(crate) fn waiting(&self) -> usize {
+        let parts = self.waiting.iter();
+        parts
+            .map(|(part, _)| match part {
+                Part::Pes { pes, .. } => pes.payload.len(),
+                Part::Break => 0,
+            })
+            .sum()
+    }
+
+    /// A PES packet with this time starts. All of it may come much later: many
+    /// say where they end only by the start of the next.
+    pub(crate) fn starts(&mut self, time: u64, file: u64, line: &mut Line) {
+        let (this, other) = (self.which as usize, 1 - self.which as usize);
+        let after = line.since[other].take();
+        if let Some(last) = self.signs.back_mut() {
+            last.after = after;
+        }
+        if self.signs.len() >= SIGNS {
+            self.signs.pop_front();
+        }
+        self.signs.push_back(Sign {
+            time,
+            file,
+            before: line.heard[other],
+            after: None,
+        });
+        line.heard[this] = Some(time);
+        line.since[this].get_or_insert(time);
+    }
+
+    /// The sign of the PES packet with this time.
+    fn sign(&self, time: u64, file: u64, line: &Line) -> Sign {
+        let place = self.signs.iter().position(|sign| sign.time == time);
+        let known = place.and_then(|place| self.signs.get(place));
+        let mut sign = known.copied().unwrap_or(Sign {
+            time,
+            file,
+            before: None,
+            after: None,
+        });
+        if place.is_some_and(|place| place + 1 == self.signs.len()) {
+            sign.after = line.since[1 - self.which as usize];
+        }
+        sign
+    }
+
+    /// Takes what comes next and adds what is ready to `out`. `lasts` is the
+    /// length of the sound that starts in it.
+    pub(crate) fn take(
+        &mut self,
+        part: Part<RawPes>,
+        lasts: Option<i64>,
+        line: &mut Line,
+        out: &mut Vec<Part<Pes>>,
+    ) -> Result<(), String> {
+        if let (Part::Pes { pes, .. }, Some(time)) = (&part, stated(&part)) {
+            if !self.signs.iter().any(|sign| sign.time == time) {
+                self.starts(time, pes.position, line);
+            }
+            self.settle(Some(time), line, out)?;
+        } else if self.waiting.is_empty() {
+            out.push(part.map(|pes| with(pes, None, None)));
+            return Ok(());
+        }
+        self.waiting.push_back((part, lasts));
+        if self.waiting.len() > WAITING.1 || self.waiting() > WAITING.0 {
+            self.settle(None, line, out)?;
+        }
+        Ok(())
+    }
+
+    /// Gives out what waits for a time. `next` is that time, or `None` when
+    /// it isn't waited for any longer.
+    pub(crate) fn settle(
+        &mut self,
+        next: Option<u64>,
+        line: &mut Line,
+        out: &mut Vec<Part<Pes>>,
+    ) -> Result<(), String> {
+        while let Some((part, lasts)) = self.waiting.pop_front() {
+            let (Part::Pes { pes, short }, Some(time)) = (&part, stated(&part)) else {
+                // It has no time, and that before it has been settled.
+                out.push(part.map(|pes| with(pes, None, None)));
+                continue;
+            };
+            let short = *short;
+            let rival = self.waiting.iter().find_map(|(part, _)| stated(part));
+            let untimed = self.waiting.iter();
+            let untimed = untimed.take_while(|(part, _)| stated(part).is_none());
+            let next_time = rival.or(next);
+            let around = Around {
+                sign: self.sign(time, pes.position, line),
+                next_sign: next_time.map(|time| self.sign(time, pes.position, line)),
+                time,
+                next: next_time,
+                after: rival.and(next),
+                over: next.is_none(),
+                is_new_file: self.file != pes.position,
+                lasts: untimed.fold(lasts, |sum, (part, lasts)| match part {
+                    Part::Pes { .. } => Some(sum?.saturating_add((*lasts)?)),
+                    Part::Break => sum,
+                }),
+            };
+            let Some(holds) = self.holds(&around, line) else {
+                self.waiting.push_front((part, lasts));
+                return Ok(());
+            };
+            if let Some(place) = self.signs.iter().position(|sign| sign.time == time) {
+                self.signs.drain(..=place);
+            }
+            if !holds {
+                self.count_wrong()?;
+                let Part::Pes { pes, .. } = part else {
+                    continue;
+                };
+                out.push(self.mended(pes, short, &around, line));
+                continue;
+            }
+            self.held = self.held.saturating_add(1);
+            if self.held > RUN {
+                self.wrong = 0;
+            }
+            let stepped = self.at.map(|at| distance(at, time));
+            self.apart = stepped.filter(|step| *step > 0).or(self.apart);
+            let stepped = stepped.filter(|step| (1..=NEAR).contains(step));
+            self.step = match self.which {
+                Which::Picture => stepped.or(self.step),
+                Which::Sound => around.lasts,
+            };
+            self.at = Some(time);
+            self.file = pes.position;
+            let decode = line.place(time);
+            let show = pes.pts.map(|raw| time::unwrap(raw, decode));
+            out.push(part.map(|pes| with(pes, show, Some(decode))));
+        }
+        Ok(())
+    }
+
+    fn count_wrong(&mut self) -> Result<(), String> {
+        self.held = 0;
+        self.wrong += 1;
+        // Sound comes in one order only.
+        if self.which == Which::Picture && self.wrong >= WRONG {
+            return Err(
+                "the times of its video go back and forth, so its pictures can't be put in order"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Whether a time is right, by those before and after it in the same
+    /// stream, and where they say nothing, by the other stream. `None` when
+    /// one more is needed to tell.
+    fn holds(&self, around: &Around, line: &Line) -> Option<bool> {
+        let Around {
+            time, next, after, ..
+        } = *around;
+        let is_near = around.sign.is_near(NEAR);
+        // How long until the next, as far as that is known.
+        let lasts = match self.which {
+            Which::Picture => self.step,
+            Which::Sound => around.lasts,
+        };
+        Some(match (self.at, next) {
+            (None, None) => true,
+            (None, Some(next)) if follows(time, next) => true,
+            (None, Some(next)) => {
+                let is_next_near = around.next_sign.is_some_and(|sign| sign.is_near(NEAR));
+                let until = distance(time, next);
+                // The sound may start long after the first picture.
+                let is_first = self.which == Which::Picture && around.sign.before.is_none();
+                let sound = around.sign.after.filter(|_| is_first);
+                let is_between = |sound: u64| in_order(time, sound, next) && !follows(sound, next);
+                let is_short = until <= MINUTE && (is_first || !is_next_near);
+                if until > 0 && (is_near || is_short || sound.is_some_and(is_between)) {
+                    true
+                } else if is_near != is_next_near {
+                    is_near
+                } else {
+                    around.over || follows(time, after?) || !follows(next, after?)
+                }
+            }
+            (Some(at), None) => self.holds_at_the_end(at, around, line),
+            (Some(at), Some(next)) => {
+                // How far the next is from where it is due, if this one is
+                // right and if it isn't.
+                let step = self.step.unwrap_or(0);
+                let late = (distance(at, time) - step).abs();
+                let right = (distance(time, next) - lasts.unwrap_or(0)).abs();
+                let wrong = (distance(at, next) - step - lasts.unwrap_or(0)).abs();
+                // Sound says itself how long it lasts.
+                let is_known = self.which == Which::Sound && lasts.is_some();
+                if is_known && late > ROUNDING && right > ROUNDING && wrong <= ROUNDING {
+                    return Some(false);
+                }
+                match (follows(at, time), follows(time, next), follows(at, next)) {
+                    (true, true, _) | (true, false, false) => true,
+                    // Right on time, so it is the next that is wrong.
+                    (true, false, true) => late <= EXACT,
+                    (false, true, false) => true,
+                    (false, true, true) => right <= wrong,
+                    // Both far from this one and near each other. Among
+                    // pictures that stand long, the next may be the wrong one.
+                    (false, false, true) => self.is_still(at, around),
+                    (false, false, false) if is_near || in_order(at, time, next) => true,
+                    (false, false, false) => self.holds_far_from_all(at, next, around)?,
+                }
+            }
+        })
+    }
+
+    /// Whether a time far from the last that holds is that of a picture after
+    /// one that stood long: that is the pace, or the sound went there too.
+    fn is_still(&self, at: u64, around: &Around) -> bool {
+        let time = around.time;
+        let step = distance(at, time);
+        let is_nearer = |other: u64| {
+            let off = distance(other, time).abs();
+            off <= NEAR && off < distance(other, at).abs()
+        };
+        let went_there = !around.is_alone() && around.sign.others().all(is_nearer);
+        self.which == Which::Picture && step > NEAR && (self.is_paced(step) || went_there)
+    }
+
+    /// Whether this is as far as the last two were apart.
+    fn is_paced(&self, step: i64) -> bool {
+        self.apart
+            .is_some_and(|apart| (step - apart).abs() <= ROUNDING)
+    }
+
+    /// Whether the last time is right.
+    fn holds_at_the_end(&self, at: u64, around: &Around, line: &Line) -> bool {
+        let time = around.time;
+        let Some(other) = line.heard[1 - self.which as usize] else {
+            return self.is_due(at, time);
+        };
+        let step = distance(at, time);
+        let past = distance(other, time);
+        if past.abs() <= SECOND || around.sign.is_near(SECOND) {
+            return true;
+        }
+        let is_as_due =
+            |due: Option<i64>| due.is_some_and(|due| (step - due).abs() <= ROUNDING.max(due));
+        let is_usual =
+            is_as_due(self.step) || (self.which == Which::Picture && is_as_due(self.apart));
+        // Where the other stream was when the one before this was new.
+        let reached = distance(at, other);
+        step >= -ROUNDING
+            && (past <= SECOND
+                || is_usual
+                // The one before has stood for a while, and the other stream
+                // is over. This one may come some time after that.
+                || (reached > SECOND && past <= MINUTE)
+                // The other was over long before.
+                || (reached < -SECOND && self.is_due(at, time)))
+    }
+
+    /// Whether a time is right that is far from both its neighbours, not
+    /// between them and not near the other stream. A clock starts anew here,
+    /// or this time is wrong or the next.
+    fn holds_far_from_all(&self, at: u64, next: u64, around: &Around) -> Option<bool> {
+        let time = around.time;
+        // Without the other stream, one that would be right if a clock starts
+        // anew before or after it is taken as right.
+        let next_is_new = around
+            .next_sign
+            .is_some_and(|next| next.file != around.sign.file);
+        let starts_anew = around.is_new_file && self.is_due(time, next);
+        if around.is_alone() && (starts_anew || (next_is_new && self.is_due(at, time))) {
+            return Some(true);
+        }
+        if around.over {
+            // One of the two that goes on from the last, if one does.
+            return Some(distance(at, time) > 0 && distance(at, next) < 0);
+        }
+        let after = around.after?;
+        if in_order(at, time, after) && in_order(at, next, after) {
+            // Either would do, and they are the wrong way round.
+            return Some(!self.is_paced(distance(at, next) / 2));
+        }
+        Some(follows(time, after) || in_order(at, time, after))
+    }
+
+    /// Whether one time may come next after another, by nothing but how far
+    /// apart they are. Pictures may stand still, and sound does not.
+    fn is_due(&self, from: u64, to: u64) -> bool {
+        let most = match self.which {
+            Which::Picture => MINUTE.max(self.apart.unwrap_or(0).saturating_mul(2)),
+            Which::Sound => NEAR,
+        };
+        (-ROUNDING..=most).contains(&distance(from, to))
+    }
+
+    /// A PES packet whose time is wrong, with the one it may have had.
+    fn mended(&mut self, pes: RawPes, short: bool, around: &Around, line: &mut Line) -> Part<Pes> {
+        let step = self.step.unwrap_or(USUAL);
+        let far = self
+            .at
+            .zip(around.next)
+            .filter(|(at, next)| self.which == Which::Picture && !follows(*at, *next))
+            .and_then(|(at, next)| self.far_from_both(at, next, around));
+        let time = match (self.at, around.next) {
+            (Some(at), Some(_)) if far.is_some() => far.unwrap_or(at),
+            (Some(at), None) => moved(at, step),
+            (Some(at), Some(next)) if follows(at, next) => {
+                let between = distance(at, next);
+                let step = if step < between { step } else { between / 2 };
+                moved(at, step)
+            }
+            // A clock starts anew where a file does.
+            (Some(at), Some(_)) if !around.is_new_file => moved(at, step),
+            (_, Some(next)) if self.which == Which::Picture => moved(next, -step),
+            // Nothing says how long before the next this sound starts.
+            _ => return Part::Break,
+        };
+        self.at = Some(time);
+        self.file = pes.position;
+        if self.which == Which::Sound {
+            // It follows on from the sound before it.
+            self.step = around.lasts;
+            let pes = with(pes, None, None);
+            return Part::Pes { pes, short };
+        }
+        let decode = line.place(time);
+        // The time it is shown at may be right.
+        let show = pes.pts.filter(|_| pes.dts.is_some());
+        let show = show.map_or(decode, |raw| time::unwrap(raw, decode));
+        let pes = with(pes, Some(show), Some(decode));
+        Part::Pes { pes, short }
+    }
+
+    /// The time of a picture between two that are far apart, when it is not
+    /// right beside one of them: half way when that is the usual pace, or
+    /// where the sound was.
+    fn far_from_both(&self, at: u64, next: u64, around: &Around) -> Option<u64> {
+        let half = distance(at, next) / 2;
+        if half > NEAR && self.is_paced(half) {
+            return Some(moved(at, half));
+        }
+        let Sign { before, after, .. } = around.sign;
+        // The clock may have started anew with this file.
+        let sound = match around.is_new_file {
+            true => after.or(before),
+            false => before,
+        };
+        let Some(sound) = sound else {
+            // There is no pace yet either.
+            let is_unknown = self.apart.is_none() && !around.is_new_file;
+            return (is_unknown && (0..=MINUTE).contains(&half)).then(|| moved(at, half));
+        };
+        if !in_order(at, sound, next) || follows(at, sound) {
+            return None;
+        }
+        match follows(sound, next) {
+            true => Some(moved(next, -self.step.unwrap_or(USUAL))),
+            false => Some(sound),
+        }
+    }
+}
+
+impl Around {
+    /// Whether nothing is known of the other stream.
+    fn is_alone(&self) -> bool {
+        self.sign.others().next().is_none()
+    }
+}
+
+impl<P> Part<P> {
+    fn map<Q>(self, change: impl FnOnce(P) -> Q) -> Part<Q> {
+        match self {
+            Self::Pes { pes, short } => Part::Pes {
+                pes: change(pes),
+                short,
+            },
+            Self::Break => Part::Break,
+        }
+    }
+}
+
+/// A time and what comes after it.
+struct Around {
+    time: u64,
+    sign: Sign,
+    next: Option<u64>,
+    next_sign: Option<Sign>,
+    /// The one after that, if the first two did not suffice.
+    after: Option<u64>,
+    /// Whether no other will come.
+    over: bool,
+    /// Whether it is in another file than the last time that holds. Only
+    /// between two files can a clock start anew.
+    is_new_file: bool,
+    /// How long what has this time lasts, where that is known.
+    lasts: Option<i64>,
+}
+
+/// The time by which PES packets are in order: when their contents are
+/// decoded.
+fn stated(part: &Part<RawPes>) -> Option<u64> {
+    match part {
+        Part::Pes { pes, .. } => pes.dts.or(pes.pts),
+        Part::Break => None,
+    }
+}
+
+/// Whether one time may come next after another.
+fn follows(from: u64, to: u64) -> bool {
+    (-ROUNDING..=NEAR).contains(&distance(from, to))
+}
+
+/// Whether three times come one after the other, however far apart they are.
+fn in_order(first: u64, second: u64, third: u64) -> bool {
+    [(first, second), (second, third), (first, third)]
+        .iter()
+        .all(|(from, to)| distance(*from, *to) >= -ROUNDING)
+}
+
+fn with(pes: RawPes, show: Option<i64>, decode: Option<i64>) -> Pes {
+    Pes {
+        payload: pes.payload,
+        pts: show,
+        dts: decode,
+        position: pes.position,
+    }
+}
+
+/// How far it is from one time to another, the shorter way round.
+fn distance(from: u64, to: u64) -> i64 {
+    let from = i64::try_from(from).unwrap_or(0);
+    time::unwrap(to, from) - from
+}
+
+fn moved(time: u64, by: i64) -> u64 {
+    let time = i64::try_from(time).unwrap_or(0).saturating_add(by);
+    u64::try_from(time.rem_euclid(time::WRAP)).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TURN: u64 = time::WRAP as u64;
+
+    /// Where the times of PES packets of one stream end up, counted from the
+    /// start of the line. -1 for one without a time and -2 for a break.
+    fn placed(which: Which, times: &[u64]) -> Vec<i64> {
+        let mut line = Line::default();
+        with_line(which, times, &mut line).expect("read")
+    }
+
+    fn with_line(which: Which, times: &[u64], line: &mut Line) -> Result<Vec<i64>, String> {
+        let mut all = Times::new(which);
+        let mut out = Vec::new();
+        for time in times {
+            let pes = RawPes {
+                pts: Some(*time),
+                ..RawPes::default()
+            };
+            let lasts = (which == Which::Sound).then_some(3000);
+            all.take(Part::Pes { pes, short: false }, lasts, line, &mut out)?;
+        }
+        all.settle(None, line, &mut out)?;
+        let at = |part: &Part<Pes>| match part {
+            Part::Pes { pes, .. } => pes.dts.map_or(-1, |at| at - time::WRAP),
+            Part::Break => -2,
+        };
+        Ok(out.iter().map(at).collect())
+    }
+
+    #[test]
+    fn times_go_on_over_the_turn_of_the_clock() {
+        let times = [TURN - 6000, TURN - 3000, 0, 3000];
+        let turn = time::WRAP;
+        let want = [turn - 6000, turn - 3000, turn, turn + 3000];
+        assert_eq!(placed(Which::Picture, &times), want);
+        assert_eq!(placed(Which::Sound, &times), want);
+    }
+
+    #[test]
+    fn a_time_with_a_wrong_bit_gets_the_place_between_its_neighbours() {
+        let right: Vec<u64> = (0..12).map(|number| 1_000_000 + number * 3000).collect();
+        for bit in 0..33 {
+            for wrong in 0..12 {
+                let mut times = right.clone();
+                times[wrong] ^= 1 << bit;
+                for which in [Which::Picture, Which::Sound] {
+                    let got = placed(which, &times);
+                    for (number, at) in got.iter().enumerate() {
+                        let off = match at {
+                            // Nothing says when the first sound was.
+                            -2 if number == 0 && wrong == 0 => 0,
+                            // Sound goes on from the sound before it.
+                            -1 => {
+                                assert_eq!((which, number), (Which::Sound, wrong));
+                                0
+                            }
+                            at => at - right[number] as i64,
+                        };
+                        // At the very end nothing comes that could tell, and
+                        // nothing came before the start. The last picture may
+                        // be one that comes after a while.
+                        let allowed = match wrong {
+                            11 if number == wrong && which == Which::Picture => MINUTE,
+                            0 | 11 if number == wrong => NEAR,
+                            _ if number == wrong => ROUNDING + 3000,
+                            0 if number == 1 => ROUNDING,
+                            _ => 0,
+                        };
+                        assert!(
+                            off.abs() <= allowed,
+                            "{which:?}, bit {bit} of {wrong}: {got:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn two_times_that_do_not_agree_are_both_kept() {
+        for which in [Which::Picture, Which::Sound] {
+            let far = 4_200_000_000;
+            assert_eq!(placed(which, &[3000, far])[0], 3000);
+            assert_eq!(placed(which, &[3000, far]).len(), 2);
+        }
+    }
+
+    #[test]
+    fn a_wrong_first_time_does_not_count() {
+        for far in [4_200_000_000, 2_000_000] {
+            let got = placed(Which::Picture, &[far, 3000, 6000, 9000]);
+            assert_eq!(got, [0, 3000, 6000, 9000]);
+            let got = placed(Which::Sound, &[far, 3000, 6000, 9000]);
+            assert_eq!(got, [-2, 3000, 6000, 9000]);
+        }
+    }
+
+    #[test]
+    fn a_jump_that_stays_is_followed() {
+        let hours = 4_200_000_000;
+        let times = [3000, 6000, hours, hours + 3000, 2 * hours, 2 * hours + 3000];
+        for which in [Which::Picture, Which::Sound] {
+            let want = times.map(|time| time as i64);
+            assert_eq!(placed(which, &times), want, "{which:?}");
+            // Back by a little, and by much.
+            let times = [900_000, 903_000, 850_000, 853_000, 0, 3000];
+            let want = times.map(|time| time as i64);
+            assert_eq!(placed(which, &times), want, "{which:?}");
+        }
+    }
+
+    #[test]
+    fn a_wrong_time_beside_a_jump_is_told_from_it() {
+        let hour = 324_000_000;
+        // The last before the jump, the first after it, and the second.
+        for wrong in 1..4 {
+            let right = [3000, 6000, hour, hour + 3000, hour + 6000, hour + 9000];
+            let mut times = right;
+            times[wrong] ^= 1 << 31;
+            let mut line = Line::default();
+            let (mut all, mut out) = (Times::new(Which::Picture), Vec::new());
+            for (number, time) in times.into_iter().enumerate() {
+                let pes = RawPes {
+                    pts: Some(time),
+                    position: u64::from(number > 1),
+                    ..RawPes::default()
+                };
+                let part = Part::Pes { pes, short: false };
+                all.take(part, None, &mut line, &mut out).expect("read");
+            }
+            all.settle(None, &mut line, &mut out).expect("read");
+            let at = |part: &Part<Pes>| match part {
+                Part::Pes { pes, .. } => pes.dts.map_or(-1, |at| at - time::WRAP),
+                Part::Break => -2,
+            };
+            let got: Vec<i64> = out.iter().map(at).collect();
+            assert_eq!(got, right.map(|time| time as i64), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn pictures_may_last_as_long_as_they_like() {
+        let times = [0, 9000, 26_100, 27_000, 27_900, 400_000, 403_000, 700_000];
+        let want = times.map(|time| time as i64);
+        assert_eq!(placed(Which::Picture, &times), want);
+    }
+
+    /// Pictures at these seconds, with sound that goes on all the time and is
+    /// `ahead` of them in the stream by so many ticks. Returns where they end
+    /// up, in ticks.
+    fn with_sound(pictures: &[u64], ahead: i64) -> Result<Vec<i64>, String> {
+        const LONG: i64 = 13_440;
+        // Not at zero, so that there is room for sound ahead of it.
+        let start = 10 * SECOND;
+        let mut line = Line::default();
+        let (mut picture, mut sound) = (Times::new(Which::Picture), Times::new(Which::Sound));
+        let (mut out, mut heard) = (Vec::new(), Vec::new());
+        let mut at = start;
+        let pes = |time: i64| Part::Pes {
+            pes: RawPes {
+                pts: Some(time as u64),
+                ..RawPes::default()
+            },
+            short: false,
+        };
+        // A picture is complete when the next one starts.
+        let mut open = None;
+        for time in pictures.iter().map(|time| *time as i64 + start) {
+            while at < time + ahead {
+                sound.starts(at as u64, 0, &mut line);
+                sound.take(pes(at), Some(LONG), &mut line, &mut heard)?;
+                at += LONG;
+            }
+            picture.starts(time as u64, 0, &mut line);
+            if let Some(open) = open.replace(time) {
+                picture.take(pes(open), None, &mut line, &mut out)?;
+            }
+        }
+        for _ in 0..100 {
+            sound.starts(at as u64, 0, &mut line);
+            sound.take(pes(at), Some(LONG), &mut line, &mut heard)?;
+            at += LONG;
+        }
+        picture.take(pes(open.expect("a picture")), None, &mut line, &mut out)?;
+        picture.settle(None, &mut line, &mut out)?;
+        sound.settle(None, &mut line, &mut heard)?;
+        assert_eq!((sound.wrong, picture.wrong), (0, 0));
+        let at = |part: &Part<Pes>| match part {
+            Part::Pes { pes, .. } => pes.dts.map_or(-1, |at| at - time::WRAP - start),
+            Part::Break => -2,
+        };
+        Ok(out.iter().map(at).collect())
+    }
+
+    const STILL: [&[u64]; 9] = [
+        // One that stands long, two, and nothing else.
+        &[0, 3600, 7200, 1_441_800, 2_525_400, 2_529_000],
+        &[0, 3600, 1_441_800, 2_521_800, 3_605_400, 3_609_000],
+        &[0, 1_080_000, 2_160_000, 3_240_000, 4_320_000, 5_400_000],
+        &[0, 936_000, 1_872_000, 2_808_000, 3_744_000],
+        // At the start, at the end, for minutes, and at no steady pace.
+        &[0, 2_000_000, 2_003_600],
+        &[0, 3600, 2_000_000],
+        &[0, 27_000_000, 54_000_000, 81_000_000],
+        &[0, 900_001, 27_000_000, 28_800_000, 28_803_600, 33_800_000],
+        &[0, 2_000_000],
+    ];
+
+    #[test]
+    fn times_in_order_hold_however_far_apart_they_are() {
+        for times in STILL {
+            let want: Vec<i64> = times.iter().map(|time| *time as i64).collect();
+            for ahead in [-90_000, -20_000, 0, 20_000, 90_000] {
+                assert_eq!(with_sound(times, ahead).as_ref(), Ok(&want), "{ahead}");
+            }
+            // Without sound the pace has to say it, or a minute be enough.
+            assert_eq!(placed(Which::Picture, times), want);
+        }
+    }
+
+    #[test]
+    fn times_in_order_hold_at_any_pace_and_with_sound_that_stops() {
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut random = |most: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % most
+        };
+        for run in 0..3000 {
+            let mut line = Line::default();
+            let [mut picture, mut sound] = [Which::Picture, Which::Sound].map(Times::new);
+            let (mut out, mut heard) = (Vec::new(), Vec::new());
+            // Both as the stream has them, with the time they come at.
+            let mut all = Vec::new();
+            let start = 100 * SECOND as u64;
+            let mut at = start;
+            for _ in 0..2 + random(12) {
+                all.push((at as i64, at, Which::Picture));
+                let seconds = [0, 0, 0, 1, 9, 11, 30, 200][random(8) as usize];
+                at += 3600 + seconds * random(SECOND as u64);
+            }
+            let ahead = random(2 * SECOND as u64) as i64 - SECOND;
+            // The sound stops now and then, starts late or ends early.
+            let mut is_on = random(4) > 0;
+            for at in (start..at).step_by(13_440) {
+                is_on ^= random(100) == 0;
+                if is_on {
+                    all.push((at as i64 - ahead, at, Which::Sound));
+                }
+            }
+            all.sort_by_key(|(comes, ..)| *comes);
+            let of = |which| {
+                let of = all.iter().filter(move |(.., of)| *of == which);
+                of.map(|(_, at, _)| *at as i64).collect::<Vec<_>>()
+            };
+            let (pictures, sounds) = (of(Which::Picture), of(Which::Sound));
+            // A picture is complete when the next one starts.
+            let mut open = None;
+            let pes = |time| Part::Pes {
+                pes: RawPes {
+                    pts: Some(time),
+                    ..RawPes::default()
+                },
+                short: false,
+            };
+            for (_, time, which) in all {
+                if which == Which::Sound {
+                    sound.starts(time, 0, &mut line);
+                    let done = sound.take(pes(time), Some(13_440), &mut line, &mut heard);
+                    done.expect("read");
+                    continue;
+                }
+                picture.starts(time, 0, &mut line);
+                if let Some(open) = open.replace(time) {
+                    let done = picture.take(pes(open), None, &mut line, &mut out);
+                    done.expect("read");
+                }
+            }
+            picture
+                .take(pes(open.expect("one")), None, &mut line, &mut out)
+                .expect("read");
+            picture.settle(None, &mut line, &mut out).expect("read");
+            sound.settle(None, &mut line, &mut heard).expect("read");
+            let got = out.iter().map(|part| match part {
+                Part::Pes { pes, .. } => pes.dts.map_or(-1, |at| at - time::WRAP),
+                Part::Break => -2,
+            });
+            for (number, (got, want)) in got.zip(&pictures).enumerate() {
+                // What can't be told from damage: the first when the second
+                // comes more than a minute later, and the last when the sound
+                // is over before it. The same goes for the last sound.
+                let is_apart = number == 0 && pictures[1] - pictures[0] > MINUTE;
+                let is_silent = number + 1 == pictures.len()
+                    && sounds.last().is_some_and(|last| last + SECOND < *want);
+                let is_same = got == *want || is_apart || is_silent;
+                assert!(is_same, "{run}, {number}: {got}, not {want}");
+            }
+            assert_eq!(out.len(), pictures.len());
+            assert!(sound.wrong <= 1, "{run}");
+        }
+    }
+
+    #[test]
+    fn a_clock_may_start_anew_between_pictures_that_are_far_apart() {
+        let second = |at: i64| (at * SECOND) as u64;
+        for places in [[3600, 0], [0, 3600], [3600, 7200], [7200, 3605]] {
+            let mut line = Line::default();
+            let (mut all, mut out) = (Times::new(Which::Picture), Vec::new());
+            let times = places.map(|from| [0, 12, 24, 36].map(|at| second(from + at)));
+            for (number, time) in times.concat().into_iter().enumerate() {
+                let pes = RawPes {
+                    pts: Some(time),
+                    position: number as u64 / 4,
+                    ..RawPes::default()
+                };
+                let part = Part::Pes { pes, short: false };
+                all.take(part, None, &mut line, &mut out).expect("read");
+            }
+            all.settle(None, &mut line, &mut out).expect("read");
+            let raw = |part: &Part<Pes>| match part {
+                Part::Pes { pes, .. } => pes.dts.map(|at| (at - time::WRAP) as u64),
+                Part::Break => None,
+            };
+            let got: Vec<Option<u64>> = out.iter().map(raw).collect();
+            assert_eq!(
+                got,
+                times.concat().into_iter().map(Some).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn a_wrong_time_among_pictures_that_are_far_apart_is_noticed() {
+        let right: Vec<u64> = (1..9).map(|number| number * 1_080_000).collect();
+        for bit in 21..33 {
+            for wrong in 1..7 {
+                let mut times = right.clone();
+                times[wrong] ^= 1 << bit;
+                // One that lies between its neighbours can't be told.
+                if (right[wrong - 1]..right[wrong + 1]).contains(&times[wrong]) {
+                    continue;
+                }
+                // Nor one that is near the picture before those, as long as
+                // nothing has said that pictures stand long here.
+                if wrong == 2 && follows(right[0], times[2]) {
+                    continue;
+                }
+                let got = placed(Which::Picture, &times);
+                let want: Vec<i64> = right.iter().map(|time| *time as i64).collect();
+                assert_eq!(got, want, "bit {bit} of {wrong}");
+            }
+        }
+    }
+
+    #[test]
+    fn at_the_end_the_other_stream_tells() {
+        let hour = 324_000_000;
+        // The picture has gone to the new place as well, or has not.
+        for (picture, last) in [(hour + 10_000, hour as i64), (9000, -1)] {
+            let mut line = Line::default();
+            line.heard[Which::Picture as usize] = Some(picture);
+            let got = with_line(Which::Sound, &[3000, 6000, hour], &mut line);
+            assert_eq!(got.expect("read"), [3000, 6000, last]);
+        }
+    }
+
+    #[test]
+    fn times_in_another_order_are_refused() {
+        // When pictures are shown, for want of when they are decoded.
+        let times: Vec<u64> = (0..10)
+            .flat_map(|run| [3, 1, 2].map(|at| (run * 3 + at) * 7200))
+            .collect();
+        let error = with_line(Which::Picture, &times, &mut Line::default()).expect_err("refused");
+        assert!(error.contains("back and forth"), "{error}");
+    }
+
+    #[test]
+    fn what_waits_is_bounded() {
+        let mut times = Times::new(Which::Picture);
+        let (mut line, mut out) = (Line::default(), Vec::new());
+        for number in 0..5000 {
+            let pes = RawPes {
+                payload: vec![0; 10_000],
+                pts: (number == 0).then_some(3000),
+                ..RawPes::default()
+            };
+            let part = Part::Pes { pes, short: false };
+            times.take(part, None, &mut line, &mut out).expect("read");
+            assert!(times.waiting() <= WAITING.0 + 10_000);
+        }
+        assert_eq!(out.len(), 5000);
+    }
+}

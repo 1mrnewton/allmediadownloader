@@ -2,19 +2,21 @@
 //! download done in pure Rust, with no external program.
 //!
 //! [`CutlassBackend`] implements [`allmedia_media::MediaBackend`] under the
-//! name `cutlass`. It copies streams from MP4 files into a plain MP4 or M4A
-//! file without decoding them:
+//! name `cutlass`. It copies streams from MP4 files and MPEG transport streams
+//! into a plain MP4 or M4A file without decoding them:
 //!
 //! - **Merge**: one video file (H.264, HEVC or AV1) and one AAC audio file,
 //!   plain or fragmented, into one MP4.
 //! - **Join segments**: the init piece and the fragmented MP4 pieces of an
-//!   HLS or DASH stream into one MP4.
-//! - **Remux**: a fragmented MP4 into a plain one.
+//!   HLS or DASH stream into one MP4, or the MPEG-TS pieces of an HLS stream
+//!   (H.264 or HEVC with AAC).
+//! - **Remux**: a fragmented MP4 into a plain one, or an MPEG-TS file into
+//!   an MP4.
 //! - **Extract audio**: the AAC track of an MP4 into an M4A, unconverted.
 //!
 //! Everything else gets a reason in plain words from
 //! [`supports`](allmedia_media::MediaBackend::supports): WebM, Opus, MP3,
-//! MPEG-TS, tags, subtitles, any conversion. The answer comes from the
+//! tags, subtitles, any conversion. The answer comes from the
 //! operation's shape alone; no file is opened to give it.
 //!
 //! ```
@@ -70,17 +72,23 @@ mod copy;
 mod fault;
 mod files;
 mod heads;
+mod input;
 mod job;
 mod language;
+mod mp4;
 mod support;
 mod timing;
+mod ts;
 
 use allmedia_media::{
     BoxFuture, CancelToken, MediaBackend, MediaError, MediaOp, MediaOutput, OpSpec, ProgressSink,
     Support, Unsupported,
 };
 
-use crate::copy::{Input, Job, Take};
+use crate::{
+    copy::Job,
+    input::{Input, Take},
+};
 
 /// The backend's name, as a router and the settings know it.
 const NAME: &str = "cutlass";

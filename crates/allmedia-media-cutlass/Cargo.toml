@@ -1,6 +1,6 @@
 [package]
 name = "allmedia-media-cutlass"
-description = "A media backend for allmedia-media written on Cutlass's container crates: MP4 merge, remux, segment join and audio extraction in pure Rust, with no external program."
+description = "A media backend for allmedia-media written on Cutlass's container crates: MP4 merge, remux, segment join (fragmented MP4 and MPEG-TS) and audio extraction in pure Rust, with no external program."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -19,11 +19,22 @@ allmedia-media = { path = "../allmedia-media", version = "0.1.0" }
 # Cutlass's ISO base media reader and writer: the MP4 demuxer (plain and
 # fragmented) and the MP4 muxer this backend is written on. It is pure Rust
 # and brings two crates with it, `cutlass-codec` and `cutlass-container`,
-# which hold types only; nothing of Cutlass's editor, GPU or UI code is in
+# which are small; nothing of Cutlass's editor, GPU or UI code is in
 # its tree. Cutlass is not published, so this is a git dependency, pinned to
 # one commit so that every build reads the same code. Move the pin on
 # purpose, with the tests, never by a branch name.
 cutlass-isobmff = { git = "https://github.com/1mrnewton/cutlass", rev = "2be38c521417c8ac7b59197fe3bfc467929f6f02" }
+
+# The pieces of many HLS streams are MPEG transport streams. This crate has
+# the layers one is read by: packets, tables, PES packets, and the framing of
+# H.264 and HEVC into pictures. It adds `cutlass-adts` to the tree and
+# nothing from outside Cutlass. Always the same commit as above.
+cutlass-mpegts = { git = "https://github.com/1mrnewton/cutlass", rev = "2be38c521417c8ac7b59197fe3bfc467929f6f02" }
+
+# The configuration records an MP4 file keeps the parameter sets of H.264 and
+# HEVC in. It is in the tree already, under both crates above; it is named
+# here because their public types do not pass these functions on.
+cutlass-codec = { git = "https://github.com/1mrnewton/cutlass", rev = "2be38c521417c8ac7b59197fe3bfc467929f6f02" }
 
 [lints]
 workspace = true

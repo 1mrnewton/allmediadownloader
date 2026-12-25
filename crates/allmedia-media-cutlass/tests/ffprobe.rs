@@ -24,7 +24,10 @@ use std::{
 
 use allmedia_media::{Container, Input, MediaOp, Output, StreamDesc, VideoCodec};
 
-use support::{INIT, PICTURE, PICTURE_SCALE, SEGMENTS, SOUND_SCALE, aac, fixture, h264, place};
+use support::{
+    INIT, PICTURE, PICTURE_SCALE, SEGMENTS, SOUND_SCALE, aac, fixture, h264, place,
+    ts::{self, Pieces},
+};
 
 fn program(name: &str) -> PathBuf {
     if let Some(set) = std::env::var_os(name.to_uppercase()) {
@@ -386,4 +389,285 @@ fn ffprobe_and_ffmpeg_read_a_stream_whose_times_were_mended() {
         probed.duration,
         movie.ends()
     );
+}
+
+/// Runs ffmpeg on test sources to make a file.
+fn made(arguments: &str, to: &Path) {
+    let output = Command::new(program("ffmpeg"))
+        .args(["-v", "error", "-nostdin", "-y"])
+        .args(arguments.split_whitespace())
+        .arg(to)
+        .output()
+        .expect("run ffmpeg");
+    assert!(
+        output.status.success(),
+        "{arguments}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Joins files, each the piece of a transport stream.
+fn joined(name: &str, segments: Vec<PathBuf>, codec: VideoCodec) -> PathBuf {
+    let dir = support::scratch(&format!("ffprobe-{name}"));
+    let out = dir.join("joined.mp4");
+    let op = MediaOp::JoinSegments {
+        init: None,
+        segments,
+        streams: ts::both(codec),
+        out: Output::new(&out, Container::Mp4),
+    };
+    support::run(op).unwrap_or_else(|error| panic!("{name}: {error}"));
+    out
+}
+
+#[test]
+#[ignore = "needs ffprobe and ffmpeg"]
+fn ffprobe_and_ffmpeg_read_a_transport_stream_as_the_mp4_it_was_cut_from() {
+    for (name, codec) in [
+        ("h264", VideoCodec::H264),
+        ("plain", VideoCodec::H264),
+        ("hevc", VideoCodec::Hevc),
+    ] {
+        let dir = support::scratch(&format!("ffprobe-pieces-{name}"));
+        let out = joined(name, Pieces::of(name).write(&dir), codec);
+        let origin = fixture(&format!("ts/{name}.mp4"));
+        let (got, want) = (probe(&out), probe(&origin));
+        assert_eq!(got.streams.len(), 2, "{name}");
+        for (got, want) in got.streams.iter().zip(&want.streams) {
+            assert_eq!((&got.codec, &got.tag), (&want.codec, &want.tag), "{name}");
+            assert_eq!(got.frames, want.frames, "{name}: {} packets", got.codec);
+        }
+
+        // The same pictures and the same sound, as far apart as they were.
+        let mut shifts = Vec::new();
+        for kind in ["v", "a"] {
+            let (shown, wanted) = (packets(&out, kind), packets(&origin, kind));
+            assert_eq!(shown.len(), wanted.len(), "{name}");
+            for (number, (got, want)) in shown.iter().zip(&wanted).enumerate() {
+                shifts.push(got.0 - want.0);
+                // The origin cuts the end of the last sound, which a
+                // transport stream can't say.
+                let is_last = kind == "a" && number + 1 == wanted.len();
+                assert!(
+                    is_last || (got.1 - want.1).abs() < 0.001,
+                    "{name}: {}",
+                    got.1
+                );
+            }
+        }
+        for shift in &shifts {
+            assert!((shift - shifts[0]).abs() < 0.001, "{name}: {shift}");
+        }
+        // It is longer by what is heard before the first picture now.
+        let longer = got.duration - want.duration - shifts[0];
+        assert!(longer.abs() <= support::ONE_FRAME, "{name}: {longer}");
+        assert_eq!(decoded(&out, "v"), decoded(&origin, "v"), "{name}");
+        // The origin has a note that the encoder's first packet is not to be
+        // heard. A transport stream can't say so, and ffmpeg plays it.
+        let whole = dir.join("whole.ts");
+        fs::write(&whole, Pieces::of(name).whole()).expect("write");
+        assert_eq!(decoded(&out, "a"), decoded(&whole, "a"), "{name}");
+    }
+
+    // The sound alone.
+    let dir = support::scratch("ffprobe-pieces-sound");
+    let op = ts::join(Pieces::of("h264").write(&dir), &dir, Container::M4a);
+    let out = support::run(op).expect("joined").path;
+    let whole = dir.join("whole.ts");
+    fs::write(&whole, Pieces::of("h264").whole()).expect("write");
+    assert_eq!(probe(&out).streams.len(), 1);
+    assert_eq!(&fs::read(&out).expect("read")[4..12], b"ftypM4A ");
+    assert_eq!(decoded(&out, "a"), decoded(&whole, "a"));
+}
+
+#[test]
+#[ignore = "needs ffprobe and ffmpeg"]
+fn ffmpeg_decodes_a_stream_whose_parameter_sets_change() {
+    // The picture of each piece is encoded in another way. What ffmpeg makes
+    // of the joined file has to be what it makes of the pieces, one by one.
+    let source = "-f lavfi -i testsrc=size=64x48:rate=25 \
+        -f lavfi -i sine=frequency=440:sample_rate=44100 -t 1 -pix_fmt yuv420p -c:a aac";
+    let x264 = "-c:v libx264 -x264-params";
+    let x265 = "-c:v libx265 -x265-params log-level=error";
+    let cases = [
+        (
+            "same-number-h264",
+            VideoCodec::H264,
+            "avc1",
+            [
+                format!("{x264} bframes=2:ref=1"),
+                format!("{x264} bframes=2:ref=3:cabac=0"),
+            ],
+        ),
+        (
+            "new-number-h264",
+            VideoCodec::H264,
+            "avc1",
+            [
+                format!("{x264} bframes=2:ref=1"),
+                format!("{x264} bframes=2:ref=3:sps-id=1"),
+            ],
+        ),
+        (
+            "same-number-hevc",
+            VideoCodec::Hevc,
+            "hvc1",
+            [
+                format!("{x265}:bframes=2:ref=1:qp=30"),
+                format!("{x265}:bframes=2:ref=3:qp=40:amp=1:rect=1"),
+            ],
+        ),
+    ];
+    for (name, codec, tag, ways) in cases {
+        let dir = support::scratch(&format!("ffprobe-made-{name}"));
+        let mut pieces = Vec::new();
+        for number in 0..4 {
+            let piece = dir.join(format!("{number}.ts"));
+            let way = &ways[number % 2];
+            made(
+                &format!("{source} {way} -output_ts_offset {number}"),
+                &piece,
+            );
+            pieces.push(piece);
+        }
+        let out = joined(name, pieces.clone(), codec);
+        let probed = probe(&out);
+        assert_eq!(probed.streams[0].tag, tag, "{name}");
+        assert_eq!(probed.streams[0].frames, 100, "{name}");
+
+        let mut wanted = Vec::new();
+        for piece in &pieces {
+            wanted.extend(pictures(piece));
+        }
+        assert_eq!(pictures(&out), wanted, "{name}");
+        decoded(&out, "a");
+    }
+}
+
+/// The MD5 of every picture ffmpeg decodes from a file.
+fn pictures(path: &Path) -> Vec<String> {
+    let output = Command::new(program("ffmpeg"))
+        .args(["-v", "warning", "-nostdin", "-i"])
+        .arg(path)
+        .args([
+            "-map",
+            "0:v",
+            "-fps_mode",
+            "passthrough",
+            "-f",
+            "framemd5",
+            "-",
+        ])
+        .output()
+        .expect("run ffmpeg");
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "ffmpeg decoding {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .expect("ffmpeg writes text")
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| line.rsplit(", ").next().expect("a sum").to_owned())
+        .collect()
+}
+
+#[test]
+#[ignore = "needs ffprobe and ffmpeg"]
+fn colour_formats_and_depths_are_described_as_ffmpeg_does() {
+    let x264 = "libx264 -x264-params log-level=error";
+    let x265 = "libx265 -x265-params log-level=error -tag:v hvc1";
+    for (codec, encoder, format) in [
+        (VideoCodec::H264, x264, "yuv420p10le"),
+        (VideoCodec::H264, x264, "yuv422p10le"),
+        (VideoCodec::H264, x264, "yuv444p"),
+        (VideoCodec::H264, x264, "gray"),
+        (VideoCodec::Hevc, x265, "yuv420p10le"),
+        (VideoCodec::Hevc, x265, "yuv420p12le"),
+        (VideoCodec::Hevc, x265, "yuv422p"),
+        (VideoCodec::Hevc, x265, "yuv444p10le"),
+    ] {
+        let name = format!("{format}-{codec}").replace('.', "");
+        let dir = support::scratch(&format!("ffprobe-format-{name}"));
+        let (origin, stream) = (dir.join("origin.mp4"), dir.join("stream.ts"));
+        // A size that is no multiple of the blocks a codec works in, so that
+        // something is cut off the edges.
+        let source = "-f lavfi -i testsrc=size=66x50:rate=25 \
+            -f lavfi -i sine=frequency=440:sample_rate=48000 -t 0.4 -c:a aac -ac 2";
+        made(
+            &format!("{source} -pix_fmt {format} -c:v {encoder}"),
+            &origin,
+        );
+        let from = origin.display();
+        made(&format!("-i {from} -c copy"), &stream);
+        let out = joined(&format!("of-{name}"), vec![stream], codec);
+
+        let (got, want) = (support::read(&out), support::read(&origin));
+        let (got, want) = (got.expect("read"), want.expect("read"));
+        let (mut ours, theirs) = (got.video().extradata.clone(), &want.video().extradata);
+        if codec == VideoCodec::Hevc {
+            // ffmpeg has the encoder's note there as well.
+            ours[22] = theirs[22];
+        }
+        assert_eq!(ours, theirs[..ours.len()], "{name}");
+        assert_eq!(got.video().kind, want.video().kind, "{name}");
+        assert_eq!(pictures(&out), pictures(&origin), "{name}");
+    }
+}
+
+#[test]
+#[ignore = "needs ffprobe and ffmpeg"]
+fn pictures_that_stand_for_long_are_shown_when_the_stream_says() {
+    // The frames of a test source at these moments, and pieces of so many
+    // seconds, with pictures that are stored in another order and without.
+    let cases = [
+        ("one", "25", "lt(t,4)+eq(n,400)+gte(t,28.05)", 32, 4),
+        (
+            "two",
+            "25",
+            "lt(t,4)+eq(n,400)+eq(n,700)+gte(t,40.05)",
+            44,
+            4,
+        ),
+        ("every-12", "1/12", "1", 96, 12),
+        ("every-10.4", "5/52", "1", 104, 10),
+    ];
+    for (name, rate, which, seconds, piece) in cases {
+        for between in [0, 2] {
+            let name = format!("{name}-{between}");
+            let dir = support::scratch(&format!("ffprobe-still-{name}"));
+            let list = dir.join("list.m3u8");
+            made(
+                &format!(
+                    "-f lavfi -i testsrc=size=64x48:rate={rate},select='{which}' \
+                     -f lavfi -i sine=frequency=440:sample_rate=44100 -t {seconds} \
+                     -fps_mode passthrough -c:v libx264 -bf {between} -pix_fmt yuv420p \
+                     -force_key_frames expr:gte(t,n_forced*{piece}) -c:a aac \
+                     -f hls -hls_time {piece} -hls_playlist_type vod"
+                ),
+                &list,
+            );
+            let pieces: Vec<PathBuf> = (0..)
+                .map(|number| dir.join(format!("list{number}.ts")))
+                .take_while(|piece| piece.exists())
+                .collect();
+            assert!(pieces.len() > 2, "{name}");
+            let out = joined(&name, pieces, VideoCodec::H264);
+
+            // As far from the start of the sound as they were.
+            let [got, want] = [&out, &list].map(|file| {
+                let start = packets(file, "a")[0].0;
+                let shown = packets(file, "v");
+                shown.iter().map(|(at, _)| at - start).collect::<Vec<_>>()
+            });
+            assert_eq!(got.len(), want.len(), "{name}");
+            for (got, want) in got.iter().zip(&want) {
+                assert!((got - want).abs() < 0.001, "{name}: {got}, not {want}");
+            }
+            decoded(&out, "v");
+            decoded(&out, "a");
+        }
+    }
 }
