@@ -1,6 +1,6 @@
 use std::{error::Error, fmt, io};
 
-use allmedia_net::NetError;
+use allmedia_net::{NetError, ProxyFailure};
 
 use crate::probe::without_login;
 
@@ -50,6 +50,8 @@ impl EngineError {
     pub(crate) fn is_transient(&self) -> bool {
         match self {
             Self::Net(NetError::Transport(_)) => true,
+            // It wants the same login the next time.
+            Self::Net(NetError::Proxy { failure, .. }) => *failure != ProxyFailure::LoginRequired,
             Self::Net(e) => e
                 .status()
                 .is_some_and(allmedia_net::RetryPolicy::is_retryable_status),
@@ -148,6 +150,23 @@ mod tests {
             let text = format!("{e} | {e:?}");
             assert!(text.contains("cdn.example/f"), "{text}");
             assert!(!text.contains("hunter2") && !text.contains("bob"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_proxy_is_tried_again_unless_it_wants_another_login() {
+        for (failure, again) in [
+            (ProxyFailure::Unreachable, true),
+            (ProxyFailure::Refused, true),
+            (ProxyFailure::TimedOut, true),
+            (ProxyFailure::LoginRequired, false),
+        ] {
+            let e = EngineError::from(NetError::Proxy {
+                failure,
+                proxy: allmedia_net::Url::parse("http://proxy.example:3128").unwrap(),
+                source: None,
+            });
+            assert_eq!(e.is_transient(), again, "{e}");
         }
     }
 
