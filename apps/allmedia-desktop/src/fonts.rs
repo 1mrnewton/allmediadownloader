@@ -160,8 +160,10 @@ mod tests {
                         let start = strings + self.u16(r + 10)? as usize;
                         let bytes = self.data.get(start..start + self.u16(r + 8)? as usize)?;
                         let units: Vec<u16> = bytes
-                            .chunks_exact(2)
-                            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|pair| u16::from_be_bytes(*pair))
                             .collect();
                         String::from_utf16(&units).ok()
                     })
