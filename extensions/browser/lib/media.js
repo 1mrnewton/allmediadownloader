@@ -192,7 +192,7 @@ const QUALITY =
  * More words for a quality. Each may as well be the name of a master or of a
  * video, so they count only beside a playlist that is known to be a quality.
  */
-const LEVEL = /^(?:source|src|orig|original|auto|ultra|max|min|best|worst|highest|lowest|higher|lower|full|fullhd|normal|standard|default|small|large|tiny|mobile|hdr\d*|sdr)$/;
+const LEVEL = /^(?:source|src|orig|original|auto|ultra|max|min|best|worst|highest|lowest|higher|lower|full|fullhd|normal|standard|default|small|large|tiny|mobile|chunked|iframes?|hdr\d*|sdr)$/;
 const TRACK = /^(?:audio|video|subs?|subtitles|captions|chunklist|media)$/;
 /** Words that name no video. */
 const PLAIN = /^(?:index|playlist|main|stream|video|variant|level|out|output|live|hls|prog)$/;
@@ -423,7 +423,7 @@ export function provesMaster(master, variant) {
 export function isCalledPart(url) {
   const one = place(url);
   if (!one || isMaster(one) || isPlaylist(one)) return false;
-  return LANGUAGE.test(one.name) || wordsOf(one.name).every((word) => [QUALITY, TRACK, LEVEL, PLAIN, COUNT].some((kind) => kind.test(word)));
+  return LANGUAGE.test(one.name) || wordsOf(one.name).every((word) => [QUALITY, TRACK, LEVEL, PLAIN, /^[a-z]?\d{1,2}$/].some((kind) => kind.test(word)));
 }
 
 /** Whether a file lies in the folder of the manifest `manifest`, or below it. */
