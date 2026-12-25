@@ -18,7 +18,7 @@ macro_rules! icons {
 
 icons!(
     "active", "all", "app", "archive", "audio", "close", "document", "done", "download", "failed",
-    "file", "folder", "image", "link", "pause", "paused", "play", "plus", "queue", "retry",
+    "file", "folder", "image", "link", "more", "pause", "paused", "play", "plus", "queue", "retry",
     "torrent", "upload", "video",
 );
 
