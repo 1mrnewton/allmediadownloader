@@ -464,12 +464,15 @@ fn a_restart_changes_nothing_for_a_download_that_waits(cx: &mut TestAppContext) 
 #[gpui::test]
 fn a_plain_file_downloads_without_a_question(cx: &mut TestAppContext) {
     let (mut screen, _site) = open_site("choose-plain", cx);
-    let body = screen.server.add_file("/file.bin", 50_000, "\"v1\"");
-    let link = screen.server.url_for("/file.bin");
-    screen.paste_link(link.as_str());
-    screen.until("the row", |view| !view.list.rows().is_empty());
-    let id = screen.read(|view| view.list.rows()[0].job.id);
-    assert!(screen.file(id) == *body);
+    // A video opened by its own address is one, too.
+    for (count, path) in ["/file.bin", "/clip.mp4"].into_iter().enumerate() {
+        let body = screen.server.add_file(path, 50_000, "\"v1\"");
+        let link = screen.server.url_for(path);
+        screen.paste_link(link.as_str());
+        screen.until("the row", |view| view.list.rows().len() > count);
+        let id = screen.read(|view| view.list.rows()[count].job.id);
+        assert!(screen.file(id) == *body, "{path}");
+    }
     assert!(!screen.read(|view| view.choosing.is_open()));
     assert_eq!(screen.counted(), None);
 }

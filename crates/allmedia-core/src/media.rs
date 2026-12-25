@@ -6,7 +6,7 @@ use std::sync::Arc;
 use allmedia_engine::{Engine, SourceRequest, UrlSource};
 use allmedia_extract::{
     ExtractCx, ExtractError, Extraction, Registry, Selector,
-    types::{FileInfo, Format, MediaInfo, Playlist},
+    types::{FileInfo, Format, MediaInfo, Playlist, Protocol},
 };
 use allmedia_media::Container;
 use allmedia_net::{NetError, StatusCode, Url};
@@ -256,7 +256,7 @@ impl Media {
         });
         Looked {
             facts: Some(facts),
-            media: Some(info),
+            media: Some(info).filter(|info| !is_the_link(info)),
             download,
             refused: false,
         }
@@ -415,6 +415,15 @@ fn add_link_headers(request: &mut SourceRequest, link: &SourceRequest) {
 /// A selector from its text, with the error an API caller gets.
 pub(crate) fn parse_selector(text: &str) -> Result<Selector, CoreError> {
     Selector::parse(text).map_err(|e| CoreError::InvalidFormat(e.to_string()))
+}
+
+/// Whether the link of `info` leads straight to its one file. A video opened
+/// by its own address is an ordinary file to whoever added it.
+fn is_the_link(info: &MediaInfo) -> bool {
+    let [format] = info.formats.as_slice() else {
+        return false;
+    };
+    format.protocol == Protocol::Http && format.url == info.webpage_url
 }
 
 /// A file a site shares on the page at `link`: its own link, headers and
