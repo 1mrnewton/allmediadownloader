@@ -619,6 +619,41 @@ fn a_node_looks_after_itself_in_time() {
 }
 
 #[test]
+fn a_node_with_a_new_id_in_every_answer_brings_no_flood_of_joins() {
+    let mut options = NodeOptions::default();
+    options.bootstrap = vec![at("6.6.6.1:1"), at("6.6.7.1:1"), at("6.6.8.1:1")];
+    let bootstrap = options.bootstrap.clone();
+    let mut node = node(1, options, START);
+    let mut random = Random::new(3);
+    let restless = at("5.5.5.5:5");
+    node.add_node(restless, START);
+    let mut now = START;
+    let (mut asked, mut answers) = (0, 0);
+    while now < 10 * MINUTE {
+        let packets = sent(&mut node);
+        if packets.is_empty() {
+            now = node.next_tick();
+            node.tick(now);
+        }
+        for (to, ask) in packets {
+            asked += usize::from(bootstrap.contains(&to));
+            if to == restless {
+                answers += 1;
+                let mut id = [0; 20];
+                id.fill_with(|| random.byte());
+                let reply = Reply::new(NodeId::new(id));
+                node.handle(to, &message(&ask.transaction, Body::Reply(reply)), now);
+            }
+        }
+    }
+    println!("{asked} queries to three bootstrap nodes, {answers} answers");
+    assert!(answers > 5);
+    // It tries to join after 0, 15, 45, 105, 225 and 465 seconds, and once
+    // more if the first node of all comes in between.
+    assert!(asked <= 7 * bootstrap.len(), "{asked}");
+}
+
+#[test]
 fn a_node_that_refuses_an_announce_is_still_a_good_one() {
     let mut options = NodeOptions::default();
     let from = at("5.5.5.5:5");

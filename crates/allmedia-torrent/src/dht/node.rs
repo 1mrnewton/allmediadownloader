@@ -694,10 +694,6 @@ impl Node {
         if let Some(contact) = outcome.ping {
             self.ping(contact.address, Purpose::Check, now);
         }
-        // The first nodes of all may have come from outside. They know more.
-        if outcome.added && self.join_at > now && self.table.count(now).0 == 1 {
-            self.join_soon(now);
-        }
     }
 
     /// A query got no answer, or none of use.
@@ -805,8 +801,14 @@ impl Node {
         let helped = nodes.is_some_and(|nodes| nodes.iter().any(|node| node.id != self.own));
         let is_seed = matches!(pending.purpose, Purpose::Lookup { seed: true, .. });
         if !(is_seed && helped) || self.table.contains(address) {
+            let was_empty = self.table.count(now).0 == 0;
             let outcome = self.table.replied(contact, now);
             self.follow(outcome, now);
+            // The first node of all may have come from outside. It knows
+            // more. One that only has a new id is not the first.
+            if was_empty && outcome.added && self.join_at > now {
+                self.join_soon(now);
+            }
         }
 
         match pending.purpose {
