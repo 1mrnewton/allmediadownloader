@@ -13,3 +13,8 @@
 #![allow(dead_code)]
 
 mod names;
+mod offer;
+mod tree;
+
+#[allow(unused_imports)] // As above.
+pub(crate) use offer::{DiskSpace, Options, Torrent, TorrentFile};
