@@ -203,7 +203,7 @@ fn hostile() -> Torrent {
         vec!["..".into(), "..".into(), "etc".into(), "passwd".into()],
         vec!["/".into(), "C:\\Windows".into(), "system.dll".into()],
         vec!["line one\nline two\ttabbed\u{0007}\u{0000}.txt".into()],
-        vec!["   ".into(), "\u{200b}\u{feff}".into()],
+        vec!["   ".into(), "\u{3164}\u{feff}".into()],
         vec![accents],
         vec!["ملف طويل باللغة العربية 2026.pdf".into()],
         vec!["日本語のとても長いファイル名です".repeat(4) + ".zip"],

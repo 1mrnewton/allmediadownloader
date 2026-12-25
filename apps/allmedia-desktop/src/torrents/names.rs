@@ -26,7 +26,7 @@ pub(super) fn shown(name: &str) -> SharedString {
         .filter(|c| !is_hidden(*c))
         .map(|c| if breaks_the_line(c) { VISIBLE } else { c })
         .collect();
-    if chars.iter().all(|c| c.is_whitespace()) {
+    if chars.iter().all(|c| is_blank(*c)) {
         return NO_NAME.into();
     }
     if chars.len() > MOST {
@@ -41,14 +41,37 @@ fn breaks_the_line(c: char) -> bool {
 }
 
 /// Marks, embeddings, overrides and isolates of the text's direction, and the
-/// characters without a width. The joiners next to them in Unicode are not
-/// among them: emoji and several scripts are written with those.
+/// characters that take no room and show nothing. The joiners and the variation
+/// selectors are not among them: emoji and several scripts are written with
+/// those.
 fn is_hidden(c: char) -> bool {
     matches!(
         c,
+        // Direction.
         '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-            | '\u{200B}' | '\u{2060}'..='\u{2064}' | '\u{FEFF}'
+            // Places to break a word or not to, and signs that are not written.
+            | '\u{00AD}' | '\u{034F}' | '\u{180E}' | '\u{200B}' | '\u{2060}'..='\u{2064}'
+            | '\u{FEFF}'
+            // Old switches for the shape of digits and letters, and notes
+            // between the lines.
+            | '\u{206A}'..='\u{206F}' | '\u{FFF9}'..='\u{FFFB}'
+            // Tags: a second alphabet that nobody sees.
+            | '\u{E0000}'..='\u{E007F}'
     )
+}
+
+/// A character that leaves its place empty. A name of nothing else says
+/// nothing; between others these are part of it.
+fn is_blank(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            // Letters without ink: the Korean fillers, and Braille without a dot.
+            '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}' | '\u{2800}'
+                // Joiners and variation selectors with nothing to work on.
+                | '\u{200C}' | '\u{200D}' | '\u{180B}'..='\u{180D}' | '\u{180F}'
+                | '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}'
+        )
 }
 
 /// The whole name when it `fits`, else as much of its beginning and its
@@ -111,10 +134,35 @@ mod tests {
     }
 
     #[test]
-    fn a_name_that_says_nothing_has_a_sign() {
-        for name in ["", "  \u{3000}", "\u{200B}\u{202E}", "\u{FEFF} "] {
-            assert_eq!(shown(name), "–");
+    fn characters_that_show_nothing_are_left_out() {
+        let hidden = "\u{00AD}\u{034F}\u{180E}\u{200B}\u{2060}\u{2064}\u{206A}\u{206B}\u{206F}\
+                      \u{FEFF}\u{FFF9}\u{FFFB}\u{E0001}\u{E0020}\u{E0041}\u{E007F}";
+        for c in hidden.chars() {
+            let name = format!("in{c}voice.pdf");
+            assert_eq!(shown(&name), "invoice.pdf", "U+{:04X}", u32::from(c));
         }
+    }
+
+    #[test]
+    fn a_name_that_says_nothing_has_a_sign() {
+        for name in [
+            "",
+            "  \u{3000}",
+            "\u{200B}\u{202E}",
+            "\u{FEFF} ",
+            "\u{E0041}\u{E0042}",
+            // Letters without ink.
+            "\u{3164}",
+            "\u{FFA0}\u{FFA0}",
+            "\u{115F}\u{1160}",
+            "\u{2800} \u{2800}",
+            // Joiners with nothing to join.
+            "\u{200D}\u{FE0F}",
+        ] {
+            assert_eq!(shown(name), "–", "{name:?}");
+        }
+        // Beside others they are part of the name.
+        assert_eq!(shown("⠓\u{2800}⠊"), "⠓\u{2800}⠊");
     }
 
     #[test]
