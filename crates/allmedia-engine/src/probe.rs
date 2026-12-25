@@ -232,9 +232,20 @@ pub(crate) fn percent_decode(input: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// The longest name [`sanitize_filename`] returns, in bytes. Filesystems
+/// allow 255 per name; the rest is room for what is attached to a name
+/// while it downloads: the `.amdpart` suffix (8 bytes) and a ` (99)` counter
+/// for names that are taken (5 bytes).
+pub const MAX_FILENAME_BYTES: usize = 240;
+
+/// The longest extension, without its dot, that survives shortening.
+/// Anything longer after the last dot is the end of a sentence, not a type.
+const MAX_EXTENSION_BYTES: usize = 16;
+
 /// Makes a name safe on every OS: no path separators, no characters Windows
-/// rejects, no control characters, no leading/trailing dots or spaces, and
-/// not a reserved Windows device name.
+/// rejects, no control characters, no leading/trailing dots or spaces, not a
+/// reserved Windows device name, and at most [`MAX_FILENAME_BYTES`] long. A
+/// name that is too long loses the end of its stem, never its extension.
 pub fn sanitize_filename(name: &str) -> String {
     const BAD: &[char] = &['/', '\\', ':', '*', '?', '"', '<', '>', '|'];
     let cleaned: String = name
@@ -258,17 +269,50 @@ pub fn sanitize_filename(name: &str) -> String {
         "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
         "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
     ];
-    let mut out = if RESERVED.contains(&stem.as_str()) {
+    let out = if RESERVED.contains(&stem.as_str()) {
         format!("_{trimmed}")
     } else {
         trimmed.to_owned()
     };
+    shorten(&out, MAX_FILENAME_BYTES)
+}
 
-    // Most filesystems cap a name at 255 bytes; cut on a char boundary.
-    while out.len() > 255 {
-        out.pop();
+/// Cuts a name down to `max` bytes by shortening its stem. The extension
+/// stays, and the cut never lands inside a UTF-8 character.
+fn shorten(name: &str, max: usize) -> String {
+    if name.len() <= max {
+        return name.to_owned();
     }
-    out
+    let (stem, ext) = split_extension(name);
+    let mut end = max.saturating_sub(ext.len()).min(stem.len());
+    while !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    // The cut may land after a space or a dot; a name must not end in one,
+    // and "title .mp4" reads badly.
+    let stem = stem[..end].trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    format!("{stem}{ext}")
+}
+
+/// Splits `name` into its stem and its extension with the dot (`"a.tar.gz"`
+/// gives `("a.tar", ".gz")`). What follows the last dot only counts as an
+/// extension if it is short and made of letters and digits; otherwise the
+/// extension is empty.
+fn split_extension(name: &str) -> (&str, &str) {
+    let Some(dot) = name.rfind('.').filter(|&i| i > 0) else {
+        return (name, "");
+    };
+    let ext = &name[dot + 1..];
+    let sensible = !ext.is_empty()
+        && ext.len() <= MAX_EXTENSION_BYTES
+        && ext
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '-');
+    if sensible {
+        name.split_at(dot)
+    } else {
+        (name, "")
+    }
 }
 
 #[cfg(test)]
@@ -377,6 +421,101 @@ mod tests {
         assert_eq!(sanitize_filename("  .hidden. "), "hidden");
         assert_eq!(sanitize_filename("con.txt"), "_con.txt");
         assert_eq!(sanitize_filename("tab\there"), "tab_here");
-        assert_eq!(sanitize_filename(&"é".repeat(200)).len(), 254);
+    }
+
+    /// A name within the limit, valid UTF-8 by construction, that kept `ext`.
+    #[track_caller]
+    fn shortened(name: &str, ext: &str) -> String {
+        let out = sanitize_filename(name);
+        assert!(out.len() <= MAX_FILENAME_BYTES, "{} bytes", out.len());
+        assert!(
+            out.ends_with(ext),
+            "lost {ext:?}: ...{}",
+            &out[out.len() - 12..]
+        );
+        assert!(
+            name.starts_with(out.strip_suffix(ext).unwrap()),
+            "stem changed"
+        );
+        out
+    }
+
+    #[test]
+    fn long_names_leave_room_for_what_gets_attached() {
+        assert_eq!(MAX_FILENAME_BYTES, 240);
+        assert!(MAX_FILENAME_BYTES + " (99)".len() + ".amdpart".len() <= 255);
+    }
+
+    #[test]
+    fn long_ascii_name_keeps_its_extension() {
+        let out = shortened(&format!("{}.mp4", "a".repeat(300)), ".mp4");
+        assert_eq!(out, format!("{}.mp4", "a".repeat(236)));
+        assert_eq!(out.len(), 240);
+    }
+
+    #[test]
+    fn long_names_are_never_cut_inside_a_character() {
+        // Two bytes each: 235 bytes are free for the stem, 117 whole letters fit.
+        let out = shortened(&format!("{}.webm", "é".repeat(200)), ".webm");
+        assert_eq!(out.chars().filter(|&c| c == 'é').count(), 117);
+        assert_eq!(out.len(), 239);
+        // Three bytes each: 236 free, 78 whole characters fit.
+        let out = shortened(&format!("{}.mkv", "日".repeat(100)), ".mkv");
+        assert_eq!(out.chars().filter(|&c| c == '日').count(), 78);
+        // Four bytes each: 236 free, 59 fit exactly.
+        let out = shortened(&format!("{}.mp3", "🎵".repeat(80)), ".mp3");
+        assert_eq!(out.chars().filter(|&c| c == '🎵').count(), 59);
+        assert_eq!(out.len(), 240);
+        // No extension: 240 bytes of two-byte letters.
+        assert_eq!(sanitize_filename(&"é".repeat(200)), "é".repeat(120));
+    }
+
+    #[test]
+    fn long_name_without_an_extension_is_simply_cut() {
+        assert_eq!(sanitize_filename(&"a".repeat(300)), "a".repeat(240));
+        // The last dot belongs to a sentence, not to a file type.
+        let title = format!("Part 1. {}", "word ".repeat(80));
+        let out = sanitize_filename(&title);
+        assert!(out.len() <= 240 && title.starts_with(&out), "{out}");
+        assert!(!out.ends_with(' '));
+        // Too long to be a file type.
+        let odd = format!("a.{}", "x".repeat(300));
+        assert_eq!(sanitize_filename(&odd).len(), 240);
+    }
+
+    #[test]
+    fn name_that_is_only_an_extension() {
+        // Leading dots go (a hidden file is never what a download wants).
+        assert_eq!(sanitize_filename(".mp4"), "mp4");
+        assert_eq!(
+            sanitize_filename(&format!(".{}", "x".repeat(300))).len(),
+            240
+        );
+    }
+
+    #[test]
+    fn names_within_the_limit_are_untouched() {
+        let exact = format!("{}.mp4", "a".repeat(236));
+        assert_eq!(sanitize_filename(&exact), exact);
+        assert_eq!(sanitize_filename("archive.tar.gz"), "archive.tar.gz");
+    }
+
+    #[test]
+    fn shortening_does_not_leave_a_space_or_dot_before_the_extension() {
+        let name = format!("{} {}.mp4", "a".repeat(235), "b".repeat(50));
+        assert_eq!(sanitize_filename(&name), format!("{}.mp4", "a".repeat(235)));
+        let name = format!("{}...{}.mp4", "a".repeat(234), "b".repeat(50));
+        assert_eq!(sanitize_filename(&name), format!("{}.mp4", "a".repeat(234)));
+    }
+
+    #[test]
+    fn extensions() {
+        assert_eq!(split_extension("a.mp4"), ("a", ".mp4"));
+        assert_eq!(split_extension("a.tar.gz"), ("a.tar", ".gz"));
+        assert_eq!(split_extension("a.7z"), ("a", ".7z"));
+        assert_eq!(split_extension("no extension"), ("no extension", ""));
+        assert_eq!(split_extension("ends with dot."), ("ends with dot.", ""));
+        assert_eq!(split_extension("v1.0 final cut"), ("v1.0 final cut", ""));
+        assert_eq!(split_extension(".hidden"), (".hidden", ""));
     }
 }

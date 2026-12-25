@@ -45,7 +45,7 @@ pub use download::{
     DownloadControl, DownloadHandle, DownloadOptions, DownloadRequest, Engine, Outcome, ResumeState,
 };
 pub use error::EngineError;
-pub use probe::{ProbeInfo, sanitize_filename};
+pub use probe::{MAX_FILENAME_BYTES, ProbeInfo, sanitize_filename};
 pub use progress::{Progress, SpeedMeter};
 pub use rate::RateLimiter;
 pub use segments::{Segment, SegmentIdx, SegmentTable};
