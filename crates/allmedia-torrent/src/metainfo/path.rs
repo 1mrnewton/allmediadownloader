@@ -33,7 +33,7 @@ pub(crate) fn check_part(part: &str, first: bool, last: bool) -> Result<(), Path
     if is_separator(&bytes[0]) {
         return Err(PathProblem::Absolute);
     }
-    // "C:" alone or "C:\\Windows": a drive on Windows. A longer name that
+    // "C:" alone or "C:\Windows": a drive on Windows. A longer name that
     // merely starts like one ("C:file", "V: the film") is let through here
     // and loses its colon when it is made safe for the disk.
     if bytes.len() >= 2
@@ -116,12 +116,9 @@ mod tests {
         assert_eq!(middle("c:"), Err(PathProblem::Absolute));
         assert_eq!(middle("C:\\Windows"), Err(PathProblem::Absolute));
         assert_eq!(middle("C:/Windows"), Err(PathProblem::Absolute));
-        assert_eq!(
-            check_part("C:file", true, false),
-            Err(PathProblem::Absolute)
-        );
-        // Further in, a colon after one letter is only an odd name.
-        assert_eq!(middle("C:file"), Ok(()));
+        // A longer name that starts like a drive is only an odd name.
+        assert_eq!(check_part("C:file", true, false), Ok(()));
+        assert_eq!(check_part("V: the film", true, true), Ok(()));
     }
 
     #[test]
