@@ -1,0 +1,64 @@
+//! Running out of memory is reported as the memory limit wherever the limit
+//! happens to fall.
+//!
+//! Where exactly a script runs out decides what the engine can still do
+//! about it: with a little room left it builds an error with a message, with
+//! less an error without one, with none it throws a bare `null`. One fixed
+//! limit only ever meets one of these, so every script here is run under a
+//! few hundred limits a few hundred bytes apart.
+
+use std::time::Duration;
+
+use allmedia_js::{JsError, Limits, Sandbox};
+
+/// The smallest limit tried. The engine's own built-in objects take about
+/// this much, so below it a script cannot even be loaded.
+const SMALLEST: usize = 96 * 1024;
+
+/// How many limits each script is run under.
+const LIMITS: usize = 1000;
+
+/// The distance between two limits. Odd, so the limits fall on every
+/// position inside the engine's allocation sizes.
+const STEP: usize = 331;
+
+fn limits() -> impl Iterator<Item = usize> {
+    (0..LIMITS).map(|index| SMALLEST + index * STEP)
+}
+
+fn sandbox(memory_bytes: usize) -> Sandbox {
+    Sandbox::new(Limits {
+        memory_bytes,
+        time_per_call: Duration::from_secs(20),
+        ..Limits::default()
+    })
+    .expect("a sandbox")
+}
+
+/// Runs `source`, which never stops allocating, under every limit, and
+/// accepts one outcome only: the memory limit, and a poisoned sandbox after.
+fn assert_always_the_memory_limit(source: &str) {
+    let mut wrong = Vec::new();
+    for memory_bytes in limits() {
+        let mut js = sandbox(memory_bytes);
+        let first = js.eval(source);
+        let second = js.eval("1 + 1");
+        if first != Err(JsError::MemoryLimit)
+            || second != Err(JsError::Poisoned)
+            || !js.is_poisoned()
+        {
+            wrong.push((memory_bytes, first, second));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {LIMITS} limits gave something else, the first: {:?}\n{source}",
+        wrong.len(),
+        wrong.first()
+    );
+}
+
+#[test]
+fn an_array_of_strings_ends_at_the_limit_wherever_it_falls() {
+    assert_always_the_memory_limit("var all = []; for (;;) { all.push('item ' + all.length); }");
+}
