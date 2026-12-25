@@ -304,19 +304,21 @@ fn last_segment(url: &Url) -> Option<String> {
     (!last.is_empty()).then(|| percent_decode(last))
 }
 
-/// Whether a link on a release leads to a page, such as release notes on the
-/// project's own site. Only the look of the link can tell. What GitLab
-/// itself holds is always a file, even an `index.html`.
+/// Whether a link on a release plainly leads to a page, such as release notes
+/// on the project's own site. Programs often have no extension, so a link
+/// without one stays. What GitLab itself holds is a file, even an
+/// `index.html`.
 fn is_web_page(url: &Url) -> bool {
     if matches!(classify(url), Some(Link::File(_) | Link::Unnamed)) {
         return false;
     }
-    ext_from_url(url).is_none_or(|ext| {
-        matches!(
-            ext.as_str(),
-            "html" | "htm" | "php" | "asp" | "aspx" | "jsp"
-        )
-    })
+    url.path().ends_with('/')
+        || ext_from_url(url).is_some_and(|ext| {
+            matches!(
+                ext.as_str(),
+                "html" | "htm" | "php" | "asp" | "aspx" | "jsp"
+            )
+        })
 }
 
 /// A link somebody added to the release. Its label can be anything ("Linux,
@@ -536,6 +538,25 @@ mod tests {
         assert!(!is_web_page(&url(
             "https://gitlab.com/g/p/-/releases/v1/downloads/index.html"
         )));
+    }
+
+    #[test]
+    fn web_pages_by_their_link() {
+        for (link, page) in [
+            ("https://example.com", true),
+            ("https://example.com/p/", true),
+            ("https://example.com/p/notes.html", true),
+            ("https://example.com/index.php?title=1", true),
+            ("https://example.com/dl/app-linux-amd64", false),
+            ("https://example.com/dl/app.tar.gz", false),
+            ("https://gitlab.com/g/p/-/jobs/1/artifacts/download", false),
+            (
+                "https://gitlab.com/g/p/-/jobs/1/artifacts/raw/index.html",
+                false,
+            ),
+        ] {
+            assert_eq!(is_web_page(&url(link)), page, "{link}");
+        }
     }
 
     #[test]
