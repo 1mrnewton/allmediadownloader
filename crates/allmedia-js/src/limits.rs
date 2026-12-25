@@ -39,16 +39,31 @@ pub struct Limits {
     /// How long one [`eval`](crate::Sandbox::eval), [`run`](crate::Sandbox::run)
     /// or [`call`](crate::Sandbox::call) may take, start to finish.
     ///
-    /// The engine checks the clock at every loop turn and function call and
-    /// inside most of its long-running built-ins, and a script stopped that
-    /// way is stopped for good. A few built-ins do their whole work without
-    /// looking at the clock; searching a very large string for a very large
-    /// piece of text is one. A script inside such an operation cannot be
-    /// stopped. The caller still gets [`JsError::TimeLimit`](crate::JsError)
-    /// in time, at most half as long again as the limit (and never more than
-    /// a second) after it, but the sandbox's thread keeps a processor core
-    /// busy until the operation ends by itself, which is bounded only by how
-    /// much data `memory_bytes` lets the script build.
+    /// Two things enforce it, and they promise different things.
+    ///
+    /// The caller is always released: it gets
+    /// [`JsError::TimeLimit`](crate::JsError) no later than half as long
+    /// again as the limit (at least 50 ms, at most a second) after the limit.
+    ///
+    /// The script itself is stopped by the engine, which looks at the clock
+    /// once in every 10,000 loop turns and function calls, and inside its
+    /// regular expressions and most of its long-running built-ins. An endless
+    /// loop, endless recursion, a runaway regular expression and a promise
+    /// chain that never ends are all stopped at the limit. What the engine
+    /// cannot stop is a built-in operation that does all its work without
+    /// looking at the clock. Measured: searching a large string for a large
+    /// piece of text (`indexOf`, `includes`, `split`, `replace`), sorting a
+    /// large typed array, turning a large big integer into text. A script
+    /// inside one of those, or looping over one, keeps the sandbox's thread
+    /// and a processor core busy after the caller has its error: for the
+    /// string search the time grows with the square of the string's size
+    /// (0.7 s at 400,000 characters, 11 s at 1.6 million, measured), so a
+    /// script built for it can go on for hours within the default memory. The
+    /// thread ends by itself when the script does.
+    /// [`Sandbox::runaway_threads`](crate::Sandbox::runaway_threads) counts
+    /// such threads. A lower `memory_bytes` shortens the worst case; only
+    /// running the engine in a process of its own, which this crate does not
+    /// do, would remove it.
     pub time_per_call: Duration,
 }
 
