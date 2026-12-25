@@ -7,5 +7,5 @@
 mod attributes;
 mod error;
 
-pub use attributes::{AttributeList, AttributeValue};
+pub use attributes::{AttributeList, AttributeValue, Resolution};
 pub use error::HlsError;
