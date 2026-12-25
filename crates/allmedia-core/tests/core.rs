@@ -6,7 +6,7 @@ mod support;
 
 use std::{collections::HashSet, sync::atomic::Ordering, time::Duration};
 
-use allmedia_core::{AddRequest, Core, CoreEvent, JobState};
+use allmedia_core::{AddRequest, Core, CoreEvent, FailureKind, JobState};
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Generic, Registry, Url,
     types::FileInfo,
@@ -471,6 +471,7 @@ async fn failures_are_reported_and_retryable() {
         unreachable!()
     };
     assert!(reason.contains("403"), "{reason}");
+    assert_eq!(failed.details.failure, Some(FailureKind::Server));
 
     assert!(core.add(AddRequest::new("ftp://x.test/a")).await.is_err());
     assert!(core.add(AddRequest::new("not a link")).await.is_err());
@@ -665,6 +666,7 @@ async fn a_crashing_job_fails_and_frees_its_queue_slot() {
         unreachable!()
     };
     assert!(reason.contains("internal error"), "{reason}");
+    assert_eq!(failed.details.failure, Some(FailureKind::Internal));
     let done = wait_for(&core, behind, "completion", is(JobState::Completed)).await;
     assert_eq!(std::fs::read(done.dest.unwrap()).unwrap(), *server.body);
 
