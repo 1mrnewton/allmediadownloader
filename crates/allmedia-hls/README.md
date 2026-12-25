@@ -10,7 +10,8 @@ from [RFC 8216](https://www.rfc-editor.org/rfc/rfc8216).
   rate and codecs, joined with the audio, video, subtitle and caption tracks
   of its groups. I-frame variants are kept apart from playable ones.
 - **Media playlists**: every segment with its sequence number, duration, byte
-  range, initialization section and keys; live or ended; total duration.
+  range, initialization section and keys; the keys of each initialization
+  section itself; live or ended; total duration.
 - **Links are resolved** against the playlist's own URL: relative paths,
   absolute paths and full links, query strings kept.
 - **Protection is one call**: clear, ordinary AES-128 (with the key link and
@@ -145,6 +146,40 @@ playlist. `SAMPLE-AES` and its variants, a FairPlay, Widevine or PlayReady key
 format, a FairPlay `skd://` link, and any method or key format this crate
 does not know are all reported as `Protection::Drm`. A segment that carries a
 DRM key beside an ordinary one is reported as DRM too.
+
+An initialization section has keys of its own. An `EXT-X-KEY` applies to
+every `EXT-X-MAP` after it as well as to every segment, so a key written
+before the map encrypts the section, and a key written after the map leaves
+it clear while the segments under it are encrypted. `Map::keys`,
+`Map::protection()` and `Map::aes128()` say which, the same way a segment
+does:
+
+```rust
+use allmedia_hls::{Playlist, Protection, Url, parse};
+
+let text = r#"#EXTM3U
+#EXT-X-TARGETDURATION:4
+#EXT-X-KEY:METHOD=AES-128,URI="keys/a.bin",IV=0x0000000000000000000000000000002A
+#EXT-X-MAP:URI="init.mp4"
+#EXTINF:4.0,
+segment-0.m4s
+"#;
+let base = Url::parse("https://media.example/show/720p/index.m3u8")?;
+let Playlist::Media(media) = parse(text, &base)? else {
+    return Err("expected a media playlist".into());
+};
+
+let map = media.segments[0].map.as_deref().ok_or("no map")?;
+assert_eq!(map.protection(), Protection::Aes128);
+let aes = map.aes128().ok_or("the section is not AES-128")?;
+assert_eq!(aes.key_uri.as_str(), "https://media.example/show/720p/keys/a.bin");
+assert_eq!(aes.iv[15], 0x2a);
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+A segment whose key writes no `IV` uses its sequence number. A section has no
+number, and RFC 8216 requires the `IV` there, so a playlist with an AES-128
+key over an `EXT-X-MAP` and no `IV` is refused.
 
 ## Try it
 

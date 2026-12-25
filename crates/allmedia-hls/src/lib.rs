@@ -73,6 +73,10 @@
 //! whether a stream is clear, encrypted the ordinary way (AES-128 with a key
 //! any player downloads) or under DRM. This crate decrypts nothing; for an
 //! AES-128 segment, [`Segment::aes128`] gives the key link and the IV.
+//!
+//! An initialization section has keys of its own, those in force where its
+//! `EXT-X-MAP` stands: [`Map::protection`] and [`Map::aes128`]. A key written
+//! after the map encrypts the segments and leaves the section clear.
 
 mod attributes;
 mod error;
