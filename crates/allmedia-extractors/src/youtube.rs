@@ -174,7 +174,7 @@ fn from_reply(reply: &Value, id: &str) -> Result<Extraction, ExtractError> {
     if media.formats.is_empty() {
         // Nothing is made up: a video without a link that can be fetched
         // is one we can't download yet.
-        return Err(if left_out.protected > 0 {
+        return Err(if left_out.all_protected() {
             ExtractError::Drm
         } else {
             ExtractError::NotSupported("YouTube videos")
@@ -212,6 +212,11 @@ enum Missing {
 }
 
 impl LeftOut {
+    /// Something was left out, and all of it because it is protected.
+    fn all_protected(&self) -> bool {
+        self.protected > 0 && self.no_link == 0 && self.player_code == 0
+    }
+
     fn count(&mut self, why: Missing) {
         *match why {
             Missing::NoLink => &mut self.no_link,
@@ -272,14 +277,18 @@ fn formats(streaming: &Value) -> (Vec<Format>, LeftOut) {
     found.sort_by_key(|(rank, _)| *rank);
 
     let mut formats = Vec::new();
-    for (name, id, ext) in [
-        ("hlsManifestUrl", "hls", "m3u8"),
-        ("dashManifestUrl", "dash", "mpd"),
-    ] {
-        match manifest_link(&streaming[name]) {
-            Some(Ok(url)) => formats.push(new_format(id, url, ext)),
-            Some(Err(why)) => left_out.count(why),
-            None => {}
+    // A manifest lists the same encodings again. If any of them is protected,
+    // the manifest would offer it too, so it is not listed either.
+    if left_out.protected == 0 {
+        for (name, id, ext) in [
+            ("hlsManifestUrl", "hls", "m3u8"),
+            ("dashManifestUrl", "dash", "mpd"),
+        ] {
+            match manifest_link(&streaming[name]) {
+                Some(Ok(url)) => formats.push(new_format(id, url, ext)),
+                Some(Err(why)) => left_out.count(why),
+                None => {}
+            }
         }
     }
     formats.extend(found.into_iter().map(|(_, format)| format));
@@ -1075,14 +1084,55 @@ mod tests {
             from_reply(&reply(PROTECTED), "jNQXAC9IVRw"),
             Err(ExtractError::Drm)
         ));
-        // A link on a protected entry changes nothing.
-        let mut with_link = reply(PROTECTED);
-        with_link["streamingData"]["adaptiveFormats"][0]["url"] =
+        // Links change nothing: not on an entry, not to a manifest, which
+        // would list the same encodings, nor one the player has to rewrite.
+        let mut with_links = reply(PROTECTED);
+        let streaming = &mut with_links["streamingData"];
+        streaming["adaptiveFormats"][0]["url"] =
             "https://media.example/videoplayback?itag=133".into();
+        streaming["adaptiveFormats"][1]["signatureCipher"] = "s=placeholder".into();
+        streaming["hlsManifestUrl"] = "https://media.example/manifest/hls/index.m3u8".into();
+        streaming["dashManifestUrl"] = "https://media.example/manifest/dash/n/abc".into();
         assert!(matches!(
-            from_reply(&with_link, "jNQXAC9IVRw"),
+            from_reply(&with_links, "jNQXAC9IVRw"),
             Err(ExtractError::Drm)
         ));
+    }
+
+    #[test]
+    fn a_video_protected_in_part() {
+        let entry = |itag: u32, more: Value| {
+            let mut entry = json!({ "itag": itag, "mimeType": "video/mp4; codecs=\"avc1\"" });
+            for (name, value) in more.as_object().expect("object") {
+                entry[name] = value.clone();
+            }
+            entry
+        };
+        let answer = |entries: &[Value]| {
+            let reply = json!({ "playabilityStatus": { "status": "OK" },
+                "streamingData": { "adaptiveFormats": entries,
+                    "hlsManifestUrl": "https://media.example/manifest/hls/index.m3u8" } });
+            from_reply(&reply, "jNQXAC9IVRw")
+        };
+        let protected = entry(
+            137,
+            json!({ "drmFamilies": ["WIDEVINE"], "url": "https://media.example/v?itag=137" }),
+        );
+        let plain = entry(133, json!({ "url": "https://media.example/v?itag=133" }));
+        let signed = entry(134, json!({ "signatureCipher": "s=placeholder" }));
+
+        // What is clear is listed, and nothing else.
+        let Ok(Extraction::Media(media)) = answer(&[protected.clone(), plain]) else {
+            panic!("expected media");
+        };
+        let ids: Vec<&str> = media.formats.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, ["133"]);
+        // Clear encodings we can't get yet: "not yet" is the true answer.
+        assert!(matches!(
+            answer(&[protected.clone(), signed]),
+            Err(ExtractError::NotSupported("YouTube videos"))
+        ));
+        assert!(matches!(answer(&[protected]), Err(ExtractError::Drm)));
     }
 
     #[test]
