@@ -13,13 +13,13 @@
 //! so. [`Clock`] says for every file of an input what is taken off its times
 //! to put them on the output's clock, and corrects a break in the input's
 //! clock by one amount for all tracks. For that the first times of a file
-//! are read when the copy reaches it, before any of its samples is copied. [`Track`] then puts the sample there.
-//! A plain MP4 stores no times, only lengths, so the one way to move a
-//! sample is to change the length of the one before it, which is why one
-//! sample per track is kept back. Its length is the distance to the time the
-//! next sample is due, and at least one tick. What one sample is too short to
-//! take up is therefore still owed when the next one comes, and is taken from
-//! that one.
+//! are read when the copy reaches it, before any of its samples is copied.
+//! [`Track`] then puts the sample there. A plain MP4 stores no times, only
+//! lengths, so the one way to move a sample is to change the length of the
+//! one before it, which is why one sample per track is kept back. Its length
+//! is the distance to the time the next sample is due, and at least one tick.
+//! What one sample is too short to take up is therefore still owed when the
+//! next one comes, and is taken from that one.
 
 use std::{
     path::{Path, PathBuf},
