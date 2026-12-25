@@ -73,6 +73,9 @@ fn classify(url: &Url) -> Option<Link> {
     {
         return file(name);
     }
+    if let ["api", "v4", "projects", _, "jobs", job @ ..] = parts.as_slice() {
+        return job_file(job, url);
+    }
     // Everything before `-` is the project: at least a group and a name.
     let split = parts.iter().position(|p| *p == "-")?;
     let (project, rest) = (&parts[..split], &parts[split + 1..]);
@@ -84,6 +87,7 @@ fn classify(url: &Url) -> Option<Link> {
     }
     match rest {
         ["package_files", _id, "download"] => Some(Link::Unnamed),
+        ["jobs", job @ ..] => job_file(job, url),
         ["archive", _reference, .., name]
             if ARCHIVES
                 .iter()
@@ -108,6 +112,34 @@ fn classify(url: &Url) -> Option<Link> {
                 project: project.join("/"),
                 tag,
             })
+        }
+        _ => None,
+    }
+}
+
+/// What a CI job kept, from the part of the link after `jobs`. The website
+/// and the API write these links almost alike.
+fn job_file(job: &[&str], url: &Url) -> Option<Link> {
+    let is_id = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let file = |name: &str| Some(Link::File(name.to_owned()));
+    match job {
+        // Everything the job kept, in one archive that always has this name.
+        // Other kinds of report have names of their own.
+        [id, "artifacts"] | [id, "artifacts", "download"] if is_id(id) => {
+            if url.query_pairs().any(|(key, _)| key == "file_type") {
+                Some(Link::Unnamed)
+            } else {
+                file("artifacts.zip")
+            }
+        }
+        // The website's pages for looking around in the archive.
+        [id, "artifacts", "browse" | "file" | "external_file", ..] if is_id(id) => None,
+        [id, "artifacts", .., name] if is_id(id) => file(name),
+        // The same by branch or tag, which may have slashes.
+        ["artifacts", reference, .., "download"] if !reference.is_empty() => file("artifacts.zip"),
+        ["artifacts", rest @ ..] => {
+            let raw = rest.iter().position(|p| *p == "raw")?;
+            (raw > 0 && raw + 1 < rest.len()).then(|| Link::File(rest[rest.len() - 1].to_owned()))
         }
         _ => None,
     }
@@ -345,6 +377,34 @@ mod tests {
                 "https://gitlab.com/-/project/12/uploads/0123abc/a.zip",
                 "a.zip",
             ),
+            (
+                "https://gitlab.com/g/p/-/jobs/123/artifacts/download",
+                "artifacts.zip",
+            ),
+            (
+                "https://gitlab.com/g/p/-/jobs/123/artifacts/raw/build/app?inline=false",
+                "app",
+            ),
+            (
+                "https://gitlab.com/g/p/-/jobs/artifacts/v1/download?job=build",
+                "artifacts.zip",
+            ),
+            (
+                "https://gitlab.com/g/p/-/jobs/artifacts/fix/x/raw/build/app?job=build",
+                "app",
+            ),
+            (
+                "https://gitlab.com/api/v4/projects/12/jobs/123/artifacts",
+                "artifacts.zip",
+            ),
+            (
+                "https://gitlab.com/api/v4/projects/g%2Fp/jobs/123/artifacts/build/app",
+                "app",
+            ),
+            (
+                "https://gitlab.com/api/v4/projects/12/jobs/artifacts/v1/raw/app?job=build",
+                "app",
+            ),
         ] {
             assert_eq!(
                 classify(&url(link)),
@@ -352,10 +412,12 @@ mod tests {
                 "{link}"
             );
         }
-        assert_eq!(
-            classify(&url("https://gitlab.com/g/p/-/package_files/12/download")),
-            Some(Link::Unnamed)
-        );
+        for link in [
+            "https://gitlab.com/g/p/-/package_files/12/download",
+            "https://gitlab.com/g/p/-/jobs/123/artifacts/download?file_type=junit",
+        ] {
+            assert_eq!(classify(&url(link)), Some(Link::Unnamed), "{link}");
+        }
     }
 
     #[test]
@@ -402,6 +464,12 @@ mod tests {
             "https://gitlab.com/g/p/-/blob/main/a.zip",
             "https://gitlab.com/g/p/-/archive/main",
             "https://gitlab.com/g/p/-/package_files/12",
+            "https://gitlab.com/g/p/-/jobs/123",
+            "https://gitlab.com/g/p/-/jobs/123/artifacts/browse",
+            "https://gitlab.com/g/p/-/jobs/123/artifacts/file/build/app",
+            "https://gitlab.com/g/p/-/jobs/artifacts/v1/browse?job=build",
+            "https://gitlab.com/g/p/-/jobs/artifacts/raw/app",
+            "https://gitlab.com/api/v4/projects/12/jobs/123",
             "https://gitlab.example.org/g/p/-/releases/v1",
             "https://about.gitlab.com/g/p/-/releases/v1",
             "ftp://gitlab.com/g/p/-/releases/v1",
