@@ -489,6 +489,126 @@ fn a_map_holds_the_keys_in_force_where_it_stands() {
 }
 
 #[test]
+fn a_map_after_an_aes_128_key_is_decrypted_with_that_key_and_its_iv() {
+    let media = media(&format!(
+        "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:7\n\
+         #EXT-X-KEY:METHOD=AES-128,URI=\"keys/k.bin\",{IV_ONE}\n\
+         #EXT-X-MAP:URI=\"init.mp4\",BYTERANGE=\"800@0\"\n#EXTINF:4,\na.m4s\n"
+    ));
+    let map = first_map(&media);
+    assert_eq!(map.protection(), Protection::Aes128);
+    let key_uri = Url::parse("https://media.test/live/ch1/keys/k.bin").unwrap();
+    assert_eq!(
+        map.aes128(),
+        Some(Aes128 {
+            key_uri: &key_uri,
+            iv: default_iv(1), // the written IV, not the sequence number 7
+        })
+    );
+    // The segment under the same key and IV.
+    assert_eq!(media.segments[0].aes128(), map.aes128());
+}
+
+#[test]
+fn a_map_before_the_key_is_clear_while_its_segments_are_encrypted() {
+    let media = media(
+        "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n\
+         #EXT-X-KEY:METHOD=AES-128,URI=\"k.bin\"\n#EXTINF:4,\na.m4s\n#EXTINF:4,\nb.m4s\n",
+    );
+    for segment in &media.segments {
+        let map = segment.map.as_deref().unwrap();
+        assert_eq!(map.protection(), Protection::Clear);
+        assert_eq!(map.aes128(), None);
+        assert_eq!(segment.protection(), Protection::Aes128);
+        assert!(segment.aes128().is_some());
+    }
+    assert_eq!(media.protection(), Protection::Aes128);
+}
+
+#[test]
+fn a_key_change_between_a_map_and_its_segments_leaves_the_map_its_own_key() {
+    let media = media(&format!(
+        "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:40\n\
+         #EXT-X-KEY:METHOD=AES-128,URI=\"first.bin\",{IV_ONE}\n\
+         #EXT-X-MAP:URI=\"init.mp4\"\n\
+         #EXT-X-KEY:METHOD=AES-128,URI=\"second.bin\"\n\
+         #EXTINF:4,\na.m4s\n#EXTINF:4,\nb.m4s\n"
+    ));
+    let map = first_map(&media).aes128().unwrap();
+    assert_eq!(map.key_uri.path(), "/live/ch1/first.bin");
+    assert_eq!(map.iv, default_iv(1));
+
+    let segments: Vec<(&str, [u8; 16])> = media
+        .segments
+        .iter()
+        .map(|segment| segment.aes128().unwrap())
+        .map(|aes| (aes.key_uri.path(), aes.iv))
+        .collect();
+    assert_eq!(
+        segments,
+        [
+            ("/live/ch1/second.bin", default_iv(40)),
+            ("/live/ch1/second.bin", default_iv(41)),
+        ]
+    );
+    assert!(
+        Arc::ptr_eq(
+            media.segments[0].map.as_ref().unwrap(),
+            media.segments[1].map.as_ref().unwrap()
+        ),
+        "one map for both segments"
+    );
+}
+
+#[test]
+fn method_none_before_a_map_leaves_it_clear() {
+    let media = media(&format!(
+        "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k.bin\",{IV_ONE}\n\
+         #EXT-X-MAP:URI=\"one.mp4\"\n#EXTINF:4,\na.m4s\n\
+         #EXT-X-KEY:METHOD=NONE\n\
+         #EXT-X-MAP:URI=\"two.mp4\"\n#EXTINF:4,\nb.m4s\n"
+    ));
+    let maps: Vec<(&str, Protection)> = media
+        .segments
+        .iter()
+        .map(|segment| segment.map.as_deref().unwrap())
+        .map(|map| (map.uri.path(), map.protection()))
+        .collect();
+    assert_eq!(
+        maps,
+        [
+            ("/live/ch1/one.mp4", Protection::Aes128),
+            ("/live/ch1/two.mp4", Protection::Clear),
+        ]
+    );
+    let second = media.segments[1].map.as_deref().unwrap();
+    assert!(second.keys.is_empty());
+    assert_eq!(second.aes128(), None);
+    assert_eq!(media.segments[1].protection(), Protection::Clear);
+}
+
+#[test]
+fn a_map_under_a_drm_key_is_drm_and_has_nothing_to_decrypt_with() {
+    let fairplay = r#"#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://vault.test/a",KEYFORMAT="com.apple.streamingkeydelivery""#;
+    let alone = media(&format!(
+        "#EXTM3U\n{fairplay}\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4,\na.m4s\n"
+    ));
+    let map = first_map(&alone);
+    assert_eq!(map.protection(), drm(DrmSystem::FairPlay));
+    assert_eq!(map.aes128(), None);
+
+    // An ordinary key beside it changes nothing, with or without an IV.
+    let both = media(&format!(
+        "#EXTM3U\n{fairplay}\n#EXT-X-KEY:METHOD=AES-128,URI=\"k.bin\"\n\
+         #EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4,\na.m4s\n"
+    ));
+    let map = first_map(&both);
+    assert_eq!(map.keys.len(), 2);
+    assert_eq!(map.protection(), drm(DrmSystem::FairPlay));
+    assert_eq!(map.aes128(), None);
+}
+
+#[test]
 fn what_aes128_hands_out_is_plain_data() {
     let media = with_key(r#"#EXT-X-KEY:METHOD=AES-128,URI="k""#);
     let key_uri = Url::parse("https://media.test/live/ch1/k").unwrap();
