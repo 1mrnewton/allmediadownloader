@@ -2,8 +2,8 @@
 
 All Media Downloader for the desktop is built in milestones. Each milestone
 ends with something that runs and has been checked against real downloads,
-not just tests. The design behind every item is in
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); section numbers (§) below point there.
+not just tests. The design behind every item is in the project's design notes,
+which are kept outside the repository; section numbers (§) below point there.
 
 Status legend: ✅ done · 🚧 in progress · ⏳ next · ○ planned
 
@@ -17,9 +17,9 @@ Status legend: ✅ done · 🚧 in progress · ⏳ next · ○ planned
 | 🚧 | [M4 Streams + YouTube](#m4-streams--youtube-) | HLS/DASH, merging on Cutlass, YouTube |
 | 🚧 | [M5 Browser](#m5-browser-) | Extension that catches videos on a page, native host, single instance, clipboard |
 | 🚧 | [M6 Torrents](#m6-torrents-) | BitTorrent engine written from scratch |
-| ○ | [M7 Polish & ship](#m7-polish--ship-) | Scheduler, tray, installers, signed releases, updates |
-| ○ | [M8 Live fixes](#m8-live-fixes-) | Fix broken sites without a new release |
-| ○ | [Ongoing: Cutlass swap](#ongoing-cutlass-swap) | Move each media operation from ffmpeg to Cutlass |
+| 🚧 | [M7 Polish & ship](#m7-polish--ship-) | Scheduler, tray, installers, signed releases, updates |
+| 🚧 | [M8 Live fixes](#m8-live-fixes-) | Fix broken sites without a new release |
+| 🚧 | [Ongoing: Cutlass swap](#ongoing-cutlass-swap) | Move each media operation from ffmpeg to Cutlass |
 
 The order matters: M3 doesn't need streams, M4 needs M3's contract, M5 needs
 the core from M2, and M6 is independent enough to start any time after M2.
@@ -61,6 +61,13 @@ the core from M2, and M6 is independent enough to start any time after M2.
 - [x] A speed limit is shared evenly between downloads, including a download on a single connection
 - [x] Speed and time left hold steady on a steady transfer
 
+**Found by the second end-to-end test** (2026-12-25):
+- [ ] A finished download never replaces a file that appeared at its place meanwhile, and two downloads started together never share a partial file
+- [ ] A server that refuses extra connections with 403 is treated like one that says 429 or 503, not as an expired link
+- [ ] A download that cannot fit on the disk says so before it starts
+- [ ] File names from the server are read in every usual form, and a name cannot hide its real extension with text-direction characters
+- [ ] The time left follows a change of speed within seconds
+
 ## M2 Core + desktop window ✅
 
 - [x] `allmedia-store`: SQLite on its own thread, WAL, numbered migrations
@@ -83,7 +90,10 @@ both SHA-256 sums matched the official ones.
 - [x] One unreadable row in the database no longer stops the app from starting
 - [x] A second copy of the app cannot run the same downloads into the same files (until M5's single instance, the database is opened by one process only)
 - [ ] Warnings from the core and the engine reach a log file: the app and the CLI each install a log writer. The app does (done); the CLI follows
-- [ ] Pause all and Resume all say when a download refused. The core says so (done); the window shows it once its list work is merged
+- [x] Pause all and Resume all say when a download refused
+
+**Found by the second end-to-end test** (2026-12-25):
+- [ ] `amd` exits with an error whenever the file is not complete, says at once what it is doing, and its messages name the file, the folder and the next step
 
 ## M3 Extractors I 🚧
 
@@ -123,6 +133,9 @@ projects are used only as a reference for how a site works.
 - [x] File names from the media's title
 - [ ] Titles and thumbnails in the list. The core remembers both (done); the list shows them next
 - [ ] Playlists / folders expand into one job per entry
+- [ ] A page with several videos offers each of them, not one video in several qualities
+- [ ] Pages in other encodings than UTF-8 give readable titles
+- [ ] A page the server sends as an attachment is saved as the file it is
 - [x] `amd info <link>` lists formats and marks the default pick
 - [x] `amd get -f <selector>`
 - [ ] The headers that came with a link (Referer, cookies) reach the extractor and the download
@@ -146,11 +159,11 @@ and the details pane, settings and tray (M7) are built to the same design.
 
 - [x] Tokens for a dark and a light theme that follow the system setting; the bundled typeface; a test that recomputes every contrast pair
 - [x] The old look is gone everywhere: violet accent, gradients, glow, window blur, cards
-- [ ] Main window to the design: sidebar with filters and the speed meter, toolbar and link field, list header, two-line rows with the segment bar, status bar, empty states. Built; open are the source host in a row and the percentage of a queued or paused row
+- [ ] Main window to the design: sidebar with filters and the speed meter, toolbar and link field, list header, two-line rows with the segment bar, status bar, empty states. Built; open are the place in the queue, the finish time and the reason of a failure in a row
 - [x] Icons redrawn as one 16 px outline set, plus the 12 px state marks
 - [ ] Controls: buttons, inputs, menus, tooltips, toasts and banners, dialogs, one focus ring. Built, with a gallery (`cargo run -p allmedia-desktop --example widgets`); the window uses them next
-- [ ] Rows can be selected; row menu; removing asks first when it deletes data
-- [ ] Keyboard: every action reachable, the shortcuts, the macOS menu bar
+- [ ] Rows can be selected (done); row menu; removing asks first when it deletes data
+- [ ] Keyboard: every action reachable, the shortcuts, the macOS menu bar. The list, its shortcuts and the menu bar work; the sheet and the dialogs follow
 - [x] Closing the window, quitting and a failed start behave as designed
 - [ ] The core supplies what the rows show: ranges on disk, source host, chosen format, queue position, times, error kinds (done), free disk space
 
@@ -162,8 +175,8 @@ passes on the running app, in both themes.
 - [x] `allmedia-media`: operations as data, the backend trait and the router (§7.2–7.4)
 - [x] `allmedia-hls`: HLS playlist parser (master and media playlists, keys and protection), no I/O
 - [x] `allmedia-dash`: DASH manifest parser, no I/O
-- [ ] HLS and DASH fetchers (parallel segments, AES-128 HLS). HLS with plain segments and the AES-128 decryption itself are built; DASH and encrypted segments in the fetcher follow
-- [ ] `allmedia-media-cutlass`: MP4 + AAC paths (merge, fMP4 → MP4, audio to M4A/AAC)
+- [ ] HLS and DASH fetchers (parallel segments, AES-128 HLS). HLS is built, with AES-128; DASH follows
+- [x] `allmedia-media-cutlass`: MP4 + AAC paths (merge, fMP4 → MP4, audio to M4A)
 - [ ] `allmedia-media-ffmpeg`: everything Cutlass doesn't cover yet, using the user's installed ffmpeg; "Needs ffmpeg" when it's missing (§7.5.1)
 - [ ] Conformance suite: the same inputs through both backends, outputs compared (§7.5)
 - [x] `allmedia-js`: a JS sandbox for a site's own player code, with limits on time, stack and memory (what it cannot promise is in its README)
@@ -181,7 +194,7 @@ with MP4 output produced by Cutlass and no ffmpeg installed.
 - [ ] MV3 extension: take over browser downloads, "Download with AMD" menu
 - [ ] Install route for the extension, which is not published on the Chrome Web Store: Chrome on Windows and macOS installs self-hosted extensions only through enterprise policy, which leaves "Load unpacked" in developer mode; Firefox takes a self-hosted `.xpi` signed through AMO as unlisted (§15)
 - [ ] Link refresh through the browser for expired, session-bound links
-- [ ] Opt-in cookie import from the user's browser for login-gated media
+- [ ] Opt-in cookies for login-gated media: handed over by the extension for one site when the user asks, or read from a `cookies.txt` file the user picks. The app itself opens no browser's cookie store and no keychain
 - [ ] Opt-in clipboard monitor
 
 **Catch videos playing on a page** (the "Download this video" button, as in IDM; §8)
@@ -229,7 +242,7 @@ downloads a public Linux ISO by magnet alongside a real client (interop test).
 
 **Later:** uTP, UPnP/NAT-PMP, v2/hybrid torrents, encryption, IPv6 DHT.
 
-## M7 Polish & ship ○
+## M7 Polish & ship 🚧
 
 - [ ] Sidebar (All / Downloading / Completed / Queues / Categories / Torrents) and a details pane with the segment bar and speed graph
 - [ ] Settings window; scheduler; categories (rules → folder); post-download actions
@@ -242,7 +255,7 @@ downloads a public Linux ISO by magnet alongside a real client (interop test).
 
 **Done when:** a 1.0 release a non-developer can install and use on all three OSes.
 
-## M8 Live fixes ○
+## M8 Live fixes 🚧
 
 - [ ] `allmedia-patches`: fetch `patches.json` from GitHub, check its ed25519 signature, cache it (§6)
 - [ ] Offline signing tool for the maintainer
@@ -257,6 +270,7 @@ Each time Cutlass ships something on this list, implement it in
 `allmedia-media-cutlass`, pass the conformance suite, and route it away from
 ffmpeg (§7.6):
 
+- [ ] Raw AAC files (`cutlass-adts`)
 - [ ] Opus (`cutlass-opus`)
 - [ ] MP3 conversion (`cutlass-mp3`, `cutlass-aac`)
 - [ ] WebM / MKV (`cutlass-matroska`)
