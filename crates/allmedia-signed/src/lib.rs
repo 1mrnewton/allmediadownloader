@@ -25,7 +25,12 @@
 mod envelope;
 mod key;
 mod refusal;
+// The tests need signed files whatever features are on.
+#[cfg(any(feature = "sign", test))]
+mod sign;
 
 pub use envelope::{Kind, MAX_LEN, Verified, verify};
 pub use key::{BadKey, KeyId, PublicKey};
 pub use refusal::Refusal;
+#[cfg(any(feature = "sign", test))]
+pub use sign::{BadSigningKey, NoRandomness, SigningKey};

@@ -8,9 +8,9 @@ pub const MAX_LEN: usize = 256 * 1024;
 
 /// How every signed file begins. It is part of what is signed, so a signature
 /// the same key made for something else can't be used here, nor the reverse.
-const MAGIC: &[u8; 16] = b"allmedia-signed\0";
+pub(crate) const MAGIC: &[u8; 16] = b"allmedia-signed\0";
 
-const VERSION: u8 = 1;
+pub(crate) const VERSION: u8 = 1;
 
 const SIGNATURE_LEN: usize = 64;
 

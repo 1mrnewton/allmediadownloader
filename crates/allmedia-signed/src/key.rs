@@ -57,13 +57,13 @@ impl FromStr for PublicKey {
     type Err = BadKey;
 
     fn from_str(text: &str) -> Result<Self, BadKey> {
-        let digits = text.as_bytes();
         let mut key = [0; 32];
-        if digits.len() != 2 * key.len() {
+        if text.len() != 2 * key.len() {
             return Err(BadKey);
         }
-        for (byte, pair) in key.iter_mut().zip(digits.chunks_exact(2)) {
-            *byte = digit(pair[0])? << 4 | digit(pair[1])?;
+        let (pairs, _) = text.as_bytes().as_chunks();
+        for (byte, [high, low]) in key.iter_mut().zip(pairs) {
+            *byte = digit(*high)? << 4 | digit(*low)?;
         }
         if key == [0; 32] {
             return Err(BadKey);
@@ -122,9 +122,10 @@ mod tests {
     use super::*;
 
     fn bytes(hex: &str) -> Vec<u8> {
-        hex.as_bytes()
-            .chunks(2)
-            .map(|pair| digit(pair[0]).unwrap() << 4 | digit(pair[1]).unwrap())
+        let (pairs, _) = hex.as_bytes().as_chunks();
+        pairs
+            .iter()
+            .map(|[high, low]| digit(*high).unwrap() << 4 | digit(*low).unwrap())
             .collect()
     }
 
