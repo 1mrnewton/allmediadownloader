@@ -17,6 +17,10 @@ use super::{Frame, LARGEST, picture::Picture, sets::Refused, sound::Sound, table
 /// So many scrambled packets in a row are protection and no damage.
 const SCRAMBLED: u32 = 4;
 
+/// How far two times that follow each other may be apart to belong
+/// together: ten seconds.
+const NEAR: i64 = 900_000;
+
 /// What is made of the stream.
 pub(crate) enum Media {
     Picture(Box<Picture>),
@@ -26,7 +30,13 @@ pub(crate) enum Media {
 /// The clock of a transport stream, which has 33 bits and starts again from
 /// zero after 26.5 hours. All times are put on one line that goes on.
 #[derive(Default)]
-pub(crate) struct Line(Option<i64>);
+pub(crate) struct Line {
+    /// Where the stream is on the line.
+    at: Option<i64>,
+    /// A time far from there. It is where the stream went if the next one
+    /// is near it, and damage if not.
+    far: Option<i64>,
+}
 
 impl Line {
     /// Puts a time on the line, at the place that is nearest to the last.
@@ -34,8 +44,21 @@ impl Line {
         // The line starts one turn in, so that what comes a little before
         // the first time is not below zero.
         let first = time::WRAP.saturating_add(i64::try_from(raw).unwrap_or(0));
-        let at = time::unwrap(raw, self.0.unwrap_or(first));
-        self.0 = Some(at);
+        let from = *self.at.get_or_insert(first);
+        let is_near = |a: i64, b: i64| (a - b).abs() <= NEAR;
+        if let Some(far) = self.far.take() {
+            let at = time::unwrap(raw, far);
+            if is_near(at, far) {
+                self.at = Some(at);
+                return at;
+            }
+        }
+        let at = time::unwrap(raw, from);
+        if is_near(at, from) {
+            self.at = Some(at);
+        } else {
+            self.far = Some(at);
+        }
         at
     }
 }
@@ -246,5 +269,44 @@ impl Lane {
         } else {
             "audio"
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const START: i64 = time::WRAP;
+
+    #[test]
+    fn times_go_on_over_the_turn_of_the_clock() {
+        let mut line = Line::default();
+        let turn = time::WRAP as u64;
+        let placed = [turn - 6000, turn - 3000, 0, 3000].map(|raw| line.place(raw));
+        assert_eq!(placed, [-6000, -3000, 0, 3000].map(|at| 2 * START + at));
+        // And back, for what is stored a little out of order.
+        assert_eq!(line.place(turn - 3000), 2 * START - 3000);
+    }
+
+    #[test]
+    fn one_wrong_time_does_not_move_those_after_it() {
+        let mut line = Line::default();
+        line.place(3000);
+        // A little less than half a turn ahead.
+        line.place(4_200_000_000);
+        assert_eq!(line.place(6000), START + 6000);
+        assert_eq!(line.place(9000), START + 9000);
+    }
+
+    #[test]
+    fn a_jump_that_stays_is_followed() {
+        let mut line = Line::default();
+        line.place(3000);
+        for raw in [4_200_000_000, 4_200_003_000, 8_400_000_000, 8_400_003_000] {
+            assert_eq!(line.place(raw), START + raw as i64);
+        }
+        // Further than half a turn from the first time by now, and still on
+        // the same line.
+        assert_eq!(line.place(8_400_006_000), START + 8_400_006_000);
     }
 }

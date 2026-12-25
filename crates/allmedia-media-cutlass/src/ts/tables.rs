@@ -95,13 +95,16 @@ impl Tables {
         }
     }
 
-    /// The table of the program to copy: the one with this number, or the
-    /// first that has a picture or sound.
+    /// The table of the program to copy: the one with this number, or when
+    /// there is none in the list, the first that has a picture or sound.
+    /// `None` while it is not here yet.
     pub(crate) fn program(&self, number: Option<u16>) -> Option<&Pmt> {
-        let tables = || self.programs.iter().filter_map(|p| p.table.as_ref());
-        tables()
-            .find(|table| Some(table.program) == number)
-            .or_else(|| tables().find(|table| has_media(table)))
+        let mut programs = self.programs.iter();
+        if let Some(same) = programs.find(|p| Some(p.entry.program) == number) {
+            return same.table.as_ref();
+        }
+        let mut tables = self.programs.iter().filter_map(|p| p.table.as_ref());
+        tables.find(|table| has_media(table))
     }
 
     /// The first program that has a picture or sound of which `alive` finds
