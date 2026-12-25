@@ -781,8 +781,8 @@ fn starts_again(op: MediaOp, dir: &Path, file: &Path) {
     fs::write(&out, b"an older download").expect("write");
     let before = listing(dir);
     let error = support::run(op).expect_err("refused");
-    let MediaError::InputUnreadable { path, reason } = &error else {
-        panic!("expected an unreadable input, got {error:?}");
+    let MediaError::InputUnfit { path, reason, .. } = &error else {
+        panic!("expected an unfit input, got {error:?}");
     };
     assert_eq!(path, file);
     assert!(

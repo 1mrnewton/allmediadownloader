@@ -181,7 +181,7 @@ enum Found {
 impl Opened {
     /// Checks a file of media and says how to read it. `said` is what the
     /// operation says it is.
-    fn found(&mut self, said: Option<Container>) -> Result<Kind, String> {
+    fn found(&mut self, path: &Path, said: Option<Container>) -> Result<Kind, MediaError> {
         let said_kind = said.and_then(Kind::of);
         let found = match detect(&self.head) {
             // A tag comes first, and a cover in it can be larger than what
@@ -191,16 +191,19 @@ impl Opened {
                 .map_or(Found::Unknown, |after| audio_frames(&after)),
             found => found,
         };
+        let unfit = |reason: String| Err(MediaError::unfit(path, reason, Vec::new()));
         match (found, said, said_kind) {
-            (Found::Foreign(what), ..) => Err(format!("it is {what}")),
+            (Found::Foreign(what), ..) => {
+                Err(MediaError::unreadable(path, format!("it is {what}")))
+            }
             (Found::Media(kind), _, None) => Ok(kind),
             (Found::Media(kind), _, Some(said)) if kind == said => Ok(kind),
-            (Found::Media(kind), Some(said), _) => Err(format!("it is {kind}, not {said}")),
-            (Found::Unnamed(what), Some(said), _) => Err(format!("it is {what}, not {said}")),
+            (Found::Media(kind), Some(said), _) => unfit(format!("it is {kind}, not {said}")),
+            (Found::Unnamed(what), Some(said), _) => unfit(format!("it is {what}, not {said}")),
             // ffmpeg has the last word on what is not recognised here.
             (Found::Unnamed(_) | Found::Unknown, None, _) => Ok(Kind::Other),
             (_, Some(said), Some(Kind::Mp4)) if !mp4::might_start(&self.head) => {
-                Err(format!("it is not {said}"))
+                Err(MediaError::unreadable(path, format!("it is not {said}")))
             }
             (_, _, Some(said)) => Ok(said),
             (_, Some(_), None) => Ok(Kind::Other),
@@ -221,9 +224,7 @@ pub(crate) fn media(
     stopped: &dyn Fn() -> bool,
 ) -> Result<Kind, MediaError> {
     let mut opened = open(path)?;
-    let mut kind = opened
-        .found(said)
-        .map_err(|reason| MediaError::unreadable(path, reason))?;
+    let mut kind = opened.found(path, said)?;
     let Opened { file, len, head } = opened;
     let mut bytes = Bytes::new(file, len, stopped);
     if kind == Kind::Other && mp4::starts_late(&mut bytes).map_err(|fault| fault.of(path, kind))? {
@@ -274,7 +275,7 @@ pub(crate) fn pieces(
         let mut opened = open(path)?;
         let unreadable = |reason: String| MediaError::unreadable(path, reason);
         let kind = match stream {
-            None => opened.found(said).map_err(unreadable)?,
+            None => opened.found(path, said)?,
             Some(kind) => match detect(&opened.head) {
                 Found::Foreign(what) | Found::Unnamed(what) => {
                     return Err(unreadable(format!("it is {what}")));
@@ -316,7 +317,10 @@ pub(crate) fn pieces(
                 begins.push(has_a_beginning(&head));
                 Ok(())
             }
-            Kind::Other => Err(Fault::Wrong("pieces of this kind can't be joined")),
+            Kind::Other => {
+                let reason = "pieces of this kind can't be joined";
+                return Err(MediaError::unfit(path, reason, Vec::new()));
+            }
         }
         .map_err(|fault| fault.of(path, kind))?;
         stream = Some(kind);
@@ -566,7 +570,9 @@ mod tests {
     fn verdict<T>(result: Result<T, MediaError>) -> String {
         match result {
             Ok(_) => "fine".into(),
-            Err(MediaError::InputUnreadable { reason, .. }) => reason,
+            Err(
+                MediaError::InputUnreadable { reason, .. } | MediaError::InputUnfit { reason, .. },
+            ) => reason,
             Err(other) => other.to_string(),
         }
     }

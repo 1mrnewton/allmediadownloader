@@ -410,6 +410,25 @@ async fn a_finish_that_could_not_read_a_part_keeps_all_of_them() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn parts_that_only_cannot_be_copied_are_kept() {
+    // Its video is stored turned on its side.
+    let s = Setup::new("parts-turned", |_| {}).await;
+    s.offer_pair(200 * KIB);
+    s.server
+        .add_body(VIDEO, fixture("rotated.mp4"), "\"turned\"");
+    let id = s.add().await;
+    let (_, reason) = wait_for_failure(&s.core, id).await;
+    assert_eq!(s.files(), [format!(".amd-{id}")], "{reason}");
+
+    let bytes = s.server.state.bytes_served_on(VIDEO);
+    s.core.resume(id).await.unwrap();
+    wait_until("another look at the page", || s.site.extractions() == 2).await;
+    wait_for_failure(&s.core, id).await;
+    assert_eq!(s.server.state.bytes_served_on(VIDEO), bytes);
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_part_that_is_damaged_is_downloaded_anew() {
     let s = Setup::new("parts-damaged", |_| {}).await;
     s.offer_pair(200 * KIB);

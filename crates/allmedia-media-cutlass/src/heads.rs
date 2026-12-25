@@ -34,11 +34,13 @@ pub(crate) enum Head {
 enum Trouble {
     Read(Error),
     Bad(&'static str),
+    /// Nothing is wrong with it, but the demuxer would pass over a part.
+    Unfit(&'static str),
 }
 
 const DAMAGED: Trouble = Trouble::Bad("it is damaged: the description of its media does not fit");
 
-const HIDDEN: Trouble = Trouble::Bad(
+const HIDDEN: Trouble = Trouble::Unfit(
     "it has an index of its own (\"mfra\") before the end of the media, and what follows one can't be read yet",
 );
 
@@ -54,6 +56,10 @@ pub(crate) fn read(
         Trouble::Read(error) => fault::read_failed(pieces, control, file, &error),
         Trouble::Bad(reason) => {
             MediaError::unreadable(pieces.path(file).unwrap_or("".as_ref()), reason)
+        }
+        Trouble::Unfit(reason) => {
+            let path = pieces.path(file).unwrap_or("".as_ref());
+            MediaError::unfit(path, reason, Vec::new())
         }
     })
 }
@@ -96,7 +102,7 @@ fn walk(
     }
     // The demuxer reads one description and what belongs to it.
     if described && media && !fragments && pieces.files() > 1 {
-        return Err(Trouble::Bad(
+        return Err(Trouble::Unfit(
             "it is a whole file that is not in fragments, and can't be joined to others yet",
         ));
     }
@@ -262,7 +268,8 @@ mod tests {
         let heads = read(&mut pieces, &control, 1, &[1, 2]);
         assert_eq!(pieces.passed_fragment(), None, "it is not noticed");
         heads.map_err(|error| match error {
-            MediaError::InputUnreadable { path, reason } => {
+            MediaError::InputUnreadable { path, reason }
+            | MediaError::InputUnfit { path, reason, .. } => {
                 assert_eq!(path, paths[1]);
                 reason
             }

@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::OpSpec;
+use crate::{OpSpec, StreamDesc};
 
 /// One backend's "no" to an operation, and its reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,10 +134,24 @@ pub enum MediaError {
     Unsupported(Unsupported),
     /// A file the operation reads is not there.
     InputMissing { path: PathBuf },
-    /// A file the operation reads is there but cannot be used: it is
-    /// damaged, or it is not what the operation said it was. When the system
-    /// could not open or read it, that is [`MediaError::Io`].
+    /// A file the operation reads is there, and what is in it is no good: it
+    /// is cut short, it is damaged, or it is no media at all. No backend can
+    /// do anything with it, and only a new copy helps. When the system could
+    /// not open or read it, that is [`MediaError::Io`].
     InputUnreadable { path: PathBuf, reason: String },
+    /// A file the operation reads is not one this backend can carry out the
+    /// operation with, and nothing says that it is damaged: it holds
+    /// something else than the operation said, or something the backend
+    /// can't copy. The file is worth keeping, and another backend may take
+    /// it.
+    InputUnfit {
+        path: PathBuf,
+        reason: String,
+        /// The video and audio streams that are in the file, for an
+        /// operation that says better what it reads. Empty when the backend
+        /// did not get that far. A codec without a name here is unknown.
+        holds: Vec<StreamDesc>,
+    },
     /// The backend tried and failed. `message` is the backend's own account,
     /// kept whole so it can go into a bug report.
     Backend {
@@ -206,6 +220,19 @@ impl MediaError {
         }
     }
 
+    /// Shorthand for [`MediaError::InputUnfit`].
+    pub fn unfit(
+        path: impl Into<PathBuf>,
+        reason: impl Into<String>,
+        holds: Vec<StreamDesc>,
+    ) -> Self {
+        Self::InputUnfit {
+            path: path.into(),
+            reason: reason.into(),
+            holds,
+        }
+    }
+
     pub fn is_cancelled(&self) -> bool {
         matches!(self, Self::Cancelled)
     }
@@ -215,6 +242,7 @@ impl MediaError {
         match self {
             Self::InputMissing { path }
             | Self::InputUnreadable { path, .. }
+            | Self::InputUnfit { path, .. }
             | Self::Io { path, .. } => Some(path),
             _ => None,
         }
@@ -230,6 +258,9 @@ impl fmt::Display for MediaError {
             }
             Self::InputUnreadable { path, reason } => {
                 write!(f, "can't read {}: {reason}", path.display())
+            }
+            Self::InputUnfit { path, reason, .. } => {
+                write!(f, "can't use {}: {reason}", path.display())
             }
             Self::Backend { backend, message } => write!(f, "{backend} failed: {message}"),
             Self::Cancelled => f.write_str("cancelled"),
@@ -382,6 +413,10 @@ mod tests {
         assert_eq!(
             MediaError::unreadable("/dl/v.mp4", "not an MP4 file").to_string(),
             "can't read /dl/v.mp4: not an MP4 file"
+        );
+        assert_eq!(
+            MediaError::unfit("/dl/v.mp4", "its audio is MP3", vec![]).to_string(),
+            "can't use /dl/v.mp4: its audio is MP3"
         );
         assert_eq!(
             MediaError::backend("ffmpeg", "exit code 1").to_string(),

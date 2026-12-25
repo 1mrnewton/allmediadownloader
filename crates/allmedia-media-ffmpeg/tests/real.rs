@@ -74,7 +74,10 @@ fn refused(op: MediaOp) -> (PathBuf, String) {
     let result = run(op);
     assert_eq!(names(&folder), before);
     match result {
-        Err(MediaError::InputUnreadable { path, reason }) => (path, reason),
+        Err(
+            MediaError::InputUnreadable { path, reason }
+            | MediaError::InputUnfit { path, reason, .. },
+        ) => (path, reason),
         other => panic!("not refused: {other:?}"),
     }
 }

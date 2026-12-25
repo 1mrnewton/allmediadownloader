@@ -420,7 +420,7 @@ async fn finish(
             // The error to report is the one about the whole part.
             if !matches!(
                 ended,
-                Err(AssembleError::Finish(MediaError::InputUnreadable { .. }))
+                Err(AssembleError::Finish(MediaError::InputUnfit { .. }))
             ) {
                 break;
             }
@@ -429,7 +429,7 @@ async fn finish(
             });
             let Some(ops) = less else { continue };
             match operate(run, router, ops).await {
-                Err(AssembleError::Finish(MediaError::InputUnreadable { .. })) => {}
+                Err(AssembleError::Finish(MediaError::InputUnfit { .. })) => {}
                 other => ended = other,
             }
         }

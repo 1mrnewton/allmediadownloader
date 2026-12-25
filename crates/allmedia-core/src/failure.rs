@@ -291,7 +291,8 @@ impl From<AssembleError> for Failure {
             | AssembleError::NotAWorkFolder { .. }
             | AssembleError::Io { .. }
             | AssembleError::Finish(MediaError::Io { .. }) => FailureKind::Disk,
-            AssembleError::Unsupported(_) | AssembleError::Finish(MediaError::Unsupported(_)) => {
+            AssembleError::Unsupported(_)
+            | AssembleError::Finish(MediaError::Unsupported(_) | MediaError::InputUnfit { .. }) => {
                 FailureKind::Unsupported
             }
             // The words are the backend's own, for a bug report.
@@ -303,7 +304,7 @@ impl From<AssembleError> for Failure {
                      the log has the details",
                 );
             }
-            // A part that is not what its site said it was, mostly.
+            // The site sent something that is damaged, mostly.
             AssembleError::Finish(_) => FailureKind::Server,
             AssembleError::Invalid(_) => FailureKind::Internal,
             _ => return crashed(&e),

@@ -100,7 +100,11 @@ impl MediaBackend for Tape {
             self.log.lock().unwrap().push(spec);
             if wants_sound && self.silent.load(Ordering::SeqCst) {
                 let path = op.input_paths().first().unwrap().to_path_buf();
-                return Err(MediaError::unreadable(path, "it has no audio track"));
+                return Err(MediaError::unfit(
+                    path,
+                    "it has no audio track",
+                    vec![h264()],
+                ));
             }
             let out = op.out().clone();
             let mut inputs = Vec::new();
