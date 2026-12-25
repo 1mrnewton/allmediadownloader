@@ -43,6 +43,9 @@ pub(crate) struct Source {
     pub(crate) piped: bool,
     /// The streams the operation says are in it.
     pub(crate) said: Vec<StreamDesc>,
+    /// Whether ffmpeg has to read further than it does by itself to know
+    /// what is in it.
+    pub(crate) hidden: bool,
 }
 
 /// What reads an input.
@@ -99,6 +102,11 @@ fn input(args: &mut Vec<OsString>, source: &Source, offset: Option<f64>) {
         Some(demuxer) => push(args, ["-f", demuxer]),
         None => push(args, ["-format_whitelist", OTHERS]),
     }
+    if source.hidden {
+        // A minute, or 200 MB. ffmpeg keeps what it reads for this, so it is
+        // not for every file.
+        push(args, ["-analyzeduration", "60M", "-probesize", "200M"]);
+    }
     if let Some(offset) = offset {
         push(args, ["-itsoffset", &format!("{offset:.6}")]);
     }
@@ -118,6 +126,23 @@ pub(crate) fn look(sources: &[Source]) -> Vec<OsString> {
         input(&mut args, source, None);
     }
     args
+}
+
+/// Marks the inputs that are worth another look, and says whether there are
+/// any.
+///
+/// MPEG-TS announces its tracks and has no description of them: that comes
+/// with the first of their packets. ffmpeg waits a few seconds of media for
+/// it, and in a stream whose sound starts later it finds a track with
+/// nothing in it.
+pub(crate) fn look_further(sources: &mut [Source], seen: &[Seen]) -> bool {
+    let mut any = false;
+    for (source, seen) in sources.iter_mut().zip(seen) {
+        source.hidden = source.kind == Reader::Media(Kind::Ts)
+            && seen.streams.iter().any(|stream| stream.empty);
+        any |= source.hidden;
+    }
+    any
 }
 
 /// What is asked of the streams, beside which files they come from.
@@ -777,6 +802,7 @@ mod tests {
             kind: Reader::Media(kind),
             piped: false,
             said,
+            hidden: false,
         }
     }
 
@@ -1305,6 +1331,26 @@ mod tests {
         // A cover is no stream to whoever asked.
         let tracks = tracks(&wish, &sources, &holds).expect("sound");
         assert_eq!(described(&tracks), [aac().in_container(Container::M4a)]);
+    }
+
+    #[test]
+    fn a_track_that_starts_late_is_worth_another_look() {
+        let mut sources = [
+            source("/dl/a.ts", Kind::Ts, vec![h264(), aac()]),
+            source("/dl/b.ts", Kind::Ts, vec![]),
+            source("/dl/c.mp4", Kind::Mp4, vec![]),
+        ];
+        let mut found = vec![seen(&[VIDEO, AUDIO]); 3];
+        assert!(!look_further(&mut sources, &found));
+        found[0].streams[1].empty = true;
+        found[2].streams[1].empty = true;
+        assert!(look_further(&mut sources, &found));
+        assert_eq!(
+            line(&look(&sources), 5),
+            "-protocol_whitelist file -f mpegts -analyzeduration 60M -probesize 200M \
+             -i file:/dl/a.ts -protocol_whitelist file -f mpegts -i file:/dl/b.ts \
+             -protocol_whitelist file -f mp4 -i file:/dl/c.mp4"
+        );
     }
 
     #[test]

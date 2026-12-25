@@ -33,8 +33,11 @@ pub(crate) fn perform(
 ) -> Result<MediaOutput, MediaError> {
     let out = op.out();
     let run = Run { tool, control };
-    let job = Job::read(op, control)?;
-    let seen = run.look(&job)?;
+    let mut job = Job::read(op, control)?;
+    let mut seen = run.look(&job)?;
+    if plan::look_further(&mut job.sources, &seen) {
+        seen = run.look(&job)?;
+    }
 
     let mut wish = Wish {
         kind: op.kind(),
@@ -135,6 +138,7 @@ impl<'a> Job<'a> {
                         }),
                         piped: false,
                         said: vec![subtitle.stream()],
+                        hidden: false,
                     });
                 }
             }
@@ -157,6 +161,7 @@ impl<'a> Job<'a> {
                     kind: Reader::Media(kind),
                     piped: true,
                     said: streams.clone(),
+                    hidden: false,
                 });
             }
             MediaOp::ExtractAudio { input, convert, .. } => {
@@ -195,6 +200,7 @@ fn media(input: &Input, stopped: &dyn Fn() -> bool) -> Result<Source, MediaError
         kind: Reader::Media(kind),
         piped: false,
         said: input.streams.clone(),
+        hidden: false,
     })
 }
 

@@ -180,6 +180,62 @@ fn ts_pieces_into_mp4() {
 
 #[test]
 #[ignore = "needs ffmpeg"]
+fn sound_that_starts_late_in_ts() {
+    let folder = scratch("late-sound");
+    for late in [8, 20] {
+        let name = format!("{late}.ts");
+        ffmpeg(
+            &folder,
+            &format!(
+                "-f lavfi -i testsrc2=s=128x96:r=25:d={} \
+                 -itsoffset {late} -f lavfi -i sine=440:r=48000:d=3 -map 0 -map 1 \
+                 -c:v libx264 -preset ultrafast -g 12 -pix_fmt yuv420p -c:a aac {name}",
+                late + 3
+            ),
+        );
+        let input = folder.join(&name);
+        let streams = vec![
+            stream(VideoCodec::H264, Container::Ts),
+            stream(AudioCodec::Aac, Container::Ts),
+        ];
+        let bytes = fs::read(&input).expect("read");
+        let segments: Vec<PathBuf> = bytes
+            .chunks(188 * 500)
+            .enumerate()
+            .map(|(n, piece)| {
+                let path = folder.join(format!("{late}-{n}.ts"));
+                fs::write(&path, piece).expect("write");
+                path
+            })
+            .collect();
+        assert!(segments.len() > 3, "{}", segments.len());
+        let out = Output::new(folder.join(format!("{late}.mp4")), Container::Mp4);
+        for op in [
+            MediaOp::Remux {
+                input: Input::new(&input, streams.clone()),
+                out: out.clone(),
+            },
+            MediaOp::JoinSegments {
+                init: None,
+                segments,
+                streams,
+                out: out.clone(),
+            },
+        ] {
+            let what = op.spec().to_string();
+            run(op).unwrap_or_else(|error| panic!("{late} s, {what}: {error}"));
+            holds(&out.path, &["h264", "aac"], f64::from(late + 3));
+            let start = probe(&out.path)
+                .stream(1, "start_time")
+                .and_then(|start| start.parse::<f64>().ok())
+                .expect("a start");
+            assert!((start - f64::from(late)).abs() < 0.15, "{what}: {start}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
 fn fragmented_mp4_pieces_into_mp4() {
     let folder = scratch("join-fmp4");
     mux(
