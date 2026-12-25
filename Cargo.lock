@@ -116,6 +116,7 @@ version = "0.1.0"
 dependencies = [
  "allmedia-core",
  "allmedia-extract",
+ "allmedia-ipc",
  "allmedia-log",
  "allmedia-testkit",
  "gpui",

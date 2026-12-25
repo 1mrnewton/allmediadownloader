@@ -1,2 +1,735 @@
-//! One running copy of the app, and links handed to it by a second one. Not
-//! written yet.
+//! One running copy of the app, and links handed to it by other processes: a
+//! second start, or the browser's helper.
+//!
+//! [`take_place`] comes before the log, the core and the window. Either it
+//! makes this process the app, or it hands the links of the command line to
+//! the app that runs. The app then answers others until its [`Reception`] is
+//! closed, which is the first step of quitting.
+//!
+//! Links hold logins and headers hold cookies. The log gets the number of
+//! links and their hosts, and an answer is one of a few fixed sentences.
+
+use std::{
+    ffi::OsString,
+    path::{self, Path},
+    sync::{Mutex, PoisonError},
+    time::Duration,
+};
+
+use allmedia_core::{AddRequest, CoreError, CoreHandle};
+use allmedia_ipc::{
+    Answer, Claim, Client, Endpoint, Error, Event, Link, Listener, Reason, Reply, Request, claim,
+};
+use tokio::{
+    runtime::{Builder, Runtime},
+    select,
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+};
+use tracing::{info, warn};
+
+use crate::{
+    quit::wait_for,
+    startup::{Cause, Failure},
+};
+
+/// How long a second start waits for the running app's answer. That one may
+/// be starting itself, and wait for a third that is still saving.
+const ANSWER_WAIT: Duration = Duration::from_secs(10);
+/// How often a second start tries again when the running app ends before it
+/// has taken anything.
+const TRIES: usize = 3;
+/// How long quitting waits for the answers under way.
+const CLOSE_WAIT: Duration = Duration::from_secs(2);
+/// The log names at most this many hosts of a hand-over.
+const MOST_HOSTS: usize = 5;
+
+/// What this process is to the app of its data folder.
+#[derive(Debug)]
+pub(crate) enum Place {
+    /// It is the app. With an error, other processes can't reach it.
+    App(Result<Claimed, Error>),
+    /// Another process is, and it has taken over what there was to do.
+    HandedOver,
+    /// Another process is, and this one could give it nothing.
+    Failed(Failure),
+}
+
+/// The links of a command line, as another process can use them too.
+pub(crate) fn links(args: impl IntoIterator<Item = OsString>) -> Vec<Link> {
+    args.into_iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .filter(|arg| !arg.trim().is_empty())
+        .map(|arg| Link::new(from_anywhere(arg)))
+        .collect()
+}
+
+/// The path of a torrent file with its folder in front: the running app has
+/// another working folder than the terminal it was typed in.
+fn from_anywhere(arg: String) -> String {
+    let magnet = arg.get(..7);
+    let is_link =
+        arg.contains("://") || magnet.is_some_and(|start| start.eq_ignore_ascii_case("magnet:"));
+    let extension = Path::new(&arg).extension();
+    if is_link || !extension.is_some_and(|e| e.eq_ignore_ascii_case("torrent")) {
+        return arg;
+    }
+    match path::absolute(&arg) {
+        Ok(path) => path.to_string_lossy().into_owned(),
+        Err(_) => arg,
+    }
+}
+
+/// Makes this process the app of the data folder, or gives `links` to the one
+/// that is. Without links that one shows its window.
+pub(crate) fn take_place(data: &Path, links: &[Link]) -> Place {
+    let runtime = Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_name("allmedia-instance")
+        .enable_all()
+        .build();
+    let runtime = match runtime {
+        Ok(runtime) => runtime,
+        Err(source) => {
+            let doing = "start the thread that serves other processes";
+            return Place::App(Err(Error::Io { doing, source }));
+        }
+    };
+    match runtime.block_on(decide(data, links)) {
+        Decision::App(listener) => Place::App(Ok(Claimed { runtime, listener })),
+        Decision::Alone(error) => Place::App(Err(error)),
+        Decision::HandedOver => Place::HandedOver,
+        Decision::Failed(why) => Place::Failed(failure(why, links.len(), data)),
+    }
+}
+
+enum Decision {
+    App(Listener),
+    /// There is no meeting point, on a disk without locks or sockets for
+    /// example. That is no reason not to start: the core lets only one
+    /// process at the download list.
+    Alone(Error),
+    HandedOver,
+    Failed(NotTaken),
+}
+
+/// Why the running app has not taken a request.
+#[derive(Debug)]
+enum NotTaken {
+    /// It was about to end, and let the request go.
+    Ended,
+    /// It said no, with this sentence.
+    Declined(String),
+    Error(Error),
+}
+
+async fn decide(data: &Path, links: &[Link]) -> Decision {
+    let endpoint = match Endpoint::new(data) {
+        Ok(endpoint) => endpoint,
+        Err(e) => return Decision::Alone(e),
+    };
+    for _ in 0..TRIES {
+        let app = match claim(&endpoint).await {
+            Ok(Claim::Primary(listener)) => return Decision::App(listener),
+            Ok(Claim::Secondary(app)) => app,
+            Err(e @ (Error::Unresponsive | Error::Version { .. })) => {
+                return Decision::Failed(NotTaken::Error(e));
+            }
+            Err(e) => return Decision::Alone(e),
+        };
+        match hand_over(&app, links).await {
+            Ok(()) => return Decision::HandedOver,
+            // Its place is free, or about to be.
+            Err(NotTaken::Ended) => {}
+            Err(why) => return Decision::Failed(why),
+        }
+    }
+    Decision::Failed(NotTaken::Ended)
+}
+
+/// Gives the running app the links, and has it show its window.
+///
+/// An `Add` leaves the window where it is, because it can as well come from
+/// the browser. Here the user has started the app, so the window is asked for
+/// in a request of its own.
+async fn hand_over(app: &Client, links: &[Link]) -> Result<(), NotTaken> {
+    if links.is_empty() {
+        return ask(app, &Request::Show).await;
+    }
+    let links = links.to_vec();
+    ask(app, &Request::Add { links }).await?;
+    // The links are there, which is what counts.
+    let _ = ask(app, &Request::Show).await;
+    Ok(())
+}
+
+async fn ask(app: &Client, request: &Request) -> Result<(), NotTaken> {
+    match app.send(request, ANSWER_WAIT).await {
+        Ok(Reply::Accepted) => Ok(()),
+        Ok(Reply::Refused(refusal)) if refusal.reason == Reason::Unanswered => Err(NotTaken::Ended),
+        Ok(Reply::Refused(refusal)) => Err(NotTaken::Declined(refusal.message)),
+        Err(Error::NotRunning) => Err(NotTaken::Ended),
+        Err(e) => Err(NotTaken::Error(e)),
+    }
+}
+
+/// What the user hears of it.
+fn failure(why: NotTaken, links: usize, data: &Path) -> Failure {
+    let cant_start = |cause, error: String| Failure::new(cause, data.to_owned(), error);
+    match why {
+        NotTaken::Declined(message) if links > 0 => Failure::not_added(links, message, None),
+        NotTaken::Declined(message) => cant_start(Cause::NoAnswer, message),
+        NotTaken::Ended => cant_start(
+            Cause::NoAnswer,
+            "the running app ended before it answered, several times".to_owned(),
+        ),
+        NotTaken::Error(Error::NoReply) if links > 0 => Failure::not_answered(links),
+        NotTaken::Error(Error::Request(problem)) => Failure::not_added(
+            links,
+            "This can’t be handed to the running app.",
+            Some(problem.to_string()),
+        ),
+        NotTaken::Error(e @ Error::Version { .. }) => {
+            cant_start(Cause::OtherVersion, e.to_string())
+        }
+        NotTaken::Error(e) => cant_start(Cause::NoAnswer, e.to_string()),
+    }
+}
+
+/// This process is the app. What others ask of it waits until it is served.
+#[derive(Debug)]
+pub(crate) struct Claimed {
+    runtime: Runtime,
+    listener: Listener,
+}
+
+impl Claimed {
+    /// Serves other processes from now on, beginning with those that asked
+    /// while the app was starting. The receiver gets an [`Answer`] for each
+    /// one that wants to see the window. Dropping it refuses the request.
+    pub(crate) fn serve(self, core: CoreHandle) -> (Reception, mpsc::UnboundedReceiver<Answer>) {
+        let (show, shows) = mpsc::unbounded_channel();
+        let (stop, stopped) = oneshot::channel();
+        let task = self
+            .runtime
+            .spawn(receive(self.listener, core, show, stopped));
+        let reception = Reception {
+            open: Mutex::new(Some((stop, task))),
+            _runtime: self.runtime,
+        };
+        (reception, shows)
+    }
+
+    /// Leaves the place, because the app can't start. Whoever has asked
+    /// meanwhile is refused and may try for itself.
+    pub(crate) fn give_up(self) {
+        self.runtime.block_on(self.listener.close());
+    }
+}
+
+/// Where other processes reach the app, until it is closed.
+#[derive(Debug)]
+pub(crate) struct Reception {
+    open: Mutex<Option<(oneshot::Sender<()>, JoinHandle<()>)>>,
+    _runtime: Runtime,
+}
+
+impl Reception {
+    /// Refuses what has no answer yet and makes room for the next start.
+    /// Waits for the request under way, blocking the thread, but not for
+    /// long. The core must still run.
+    pub(crate) fn close(&self) {
+        let open = self
+            .open
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let Some((stop, task)) = open else {
+            return;
+        };
+        drop(stop);
+        if wait_for(task, CLOSE_WAIT).is_none() {
+            warn!(waited = ?CLOSE_WAIT, "a request of another process was not finished");
+        }
+    }
+}
+
+async fn receive(
+    mut listener: Listener,
+    core: CoreHandle,
+    show: mpsc::UnboundedSender<Answer>,
+    mut stopped: oneshot::Receiver<()>,
+) {
+    loop {
+        let event = select! {
+            biased;
+            _ = &mut stopped => break,
+            event = listener.next() => event,
+        };
+        match event {
+            Some(Event::Request { request, answer }) => match request {
+                Request::Add { links } => add_for_another(&core, links, answer).await,
+                // Answered by the window's thread, so that a window that
+                // hangs is not taken for one that came forward.
+                Request::Show => {
+                    let _ = show.send(answer);
+                }
+                Request::Ping => {
+                    answer.accept();
+                }
+            },
+            // Somebody left without a request. The listener has logged it.
+            Some(_) => {}
+            None => break,
+        }
+    }
+    listener.close().await;
+}
+
+async fn add_for_another(core: &CoreHandle, links: Vec<Link>, answer: Answer) {
+    info!(
+        links = links.len(),
+        hosts = hosts(&links),
+        "links from another process"
+    );
+    let waited = match add(core, links).await {
+        Ok(()) => answer.accept(),
+        Err(why) => answer.refuse(why),
+    };
+    if !waited {
+        warn!("the other process left before it had its answer");
+    }
+}
+
+/// Adds the links that the core takes. If it takes none of them, says why, in
+/// a sentence for the user that repeats nothing of the links.
+pub(crate) async fn add(core: &CoreHandle, links: Vec<Link>) -> Result<(), &'static str> {
+    let of = links.len();
+    let mut errors = Vec::new();
+    for link in links {
+        if let Err(e) = core.add(request_for(link)).await {
+            errors.push(e);
+        }
+    }
+    let is_about_the_link = |e: &CoreError| matches!(e, CoreError::InvalidUrl(_));
+    // A list that can't be saved matters more than a link that is none.
+    let worst = errors.iter().find(|e| !is_about_the_link(e));
+    let Some(worst) = worst.or(errors.first()) else {
+        return Ok(());
+    };
+    let kind = if is_about_the_link(worst) {
+        // The core's text can repeat how the link starts, and that may be the
+        // start of a password.
+        "invalid link".to_owned()
+    } else {
+        worst.to_string()
+    };
+    warn!(links = errors.len(), of, "links not added: {kind}");
+    if errors.len() < of {
+        return Ok(());
+    }
+    Err(sentence(worst))
+}
+
+/// The title and the page of a link have no place in the core.
+fn request_for(link: Link) -> AddRequest {
+    let headers = link.headers.into_iter();
+    AddRequest {
+        headers: headers.map(|h| (h.name, h.value)).collect(),
+        // It can be `../../evil`. The core makes every name safe.
+        filename: link.file_name,
+        ..AddRequest::new(link.url)
+    }
+}
+
+/// Why the core has not taken a link, for the user of the other process.
+fn sentence(error: &CoreError) -> &'static str {
+    match error {
+        CoreError::InvalidUrl(_) => "The app can’t download links of this kind.",
+        CoreError::Store(_) => "The app can’t save its download list. Its log has the details.",
+        CoreError::Shutdown => "The app is closing.",
+        _ => "The app can’t add downloads at the moment. Its log has the details.",
+    }
+}
+
+/// Where the links lead, as the log may hold it.
+fn hosts(links: &[Link]) -> String {
+    let mut hosts: Vec<String> = Vec::new();
+    for host in links.iter().map(Link::shown) {
+        if !hosts.contains(&host) {
+            hosts.push(host);
+        }
+    }
+    let more = hosts.len().saturating_sub(MOST_HOSTS);
+    hosts.truncate(MOST_HOSTS);
+    let hosts = hosts.join(", ");
+    match more {
+        0 => hosts,
+        more => format!("{hosts} and {more} more"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{env, fs, thread};
+
+    use allmedia_core::{JobState, JobView};
+    use allmedia_ipc::{Header, Refusal};
+    use allmedia_testkit::{Server, ServerConfig, serve};
+
+    use super::*;
+    use crate::{
+        quit::{LastSave, QUIT_WAIT},
+        start_core,
+        testing::{Folders, PATIENCE, only_job, wait_until},
+    };
+
+    /// The running app, with a window that comes forward when it is asked to.
+    struct App {
+        core: CoreHandle,
+        last_save: LastSave,
+    }
+
+    impl App {
+        fn start(folders: &Folders) -> Self {
+            let app = Self::serve(claimed(folders), folders);
+            let (app, mut shows) = app;
+            thread::spawn(move || {
+                while let Some(answer) = shows.blocking_recv() {
+                    answer.accept();
+                }
+            });
+            app
+        }
+
+        fn serve(claimed: Claimed, folders: &Folders) -> (Self, mpsc::UnboundedReceiver<Answer>) {
+            let core = start_core(&folders.0).unwrap();
+            let (reception, shows) = claimed.serve(core.clone());
+            let last_save = LastSave::new(core.clone(), QUIT_WAIT).closing(Some(reception));
+            (Self { core, last_save }, shows)
+        }
+
+        fn jobs(&self) -> Vec<JobView> {
+            wait_for(self.core.list(), PATIENCE).unwrap().unwrap()
+        }
+    }
+
+    fn claimed(folders: &Folders) -> Claimed {
+        match take_place(&folders.0.data, &[]) {
+            Place::App(Ok(claimed)) => claimed,
+            other => panic!("not the app: {other:?}"),
+        }
+    }
+
+    /// Another program's request, such as the browser's helper makes.
+    fn request(folders: &Folders, request: &Request) -> Result<Reply, Error> {
+        let client = Client::new(&Endpoint::new(&folders.0.data).unwrap());
+        Runtime::new()
+            .unwrap()
+            .block_on(client.send(request, PATIENCE))
+    }
+
+    fn send(folders: &Folders, links: Vec<Link>) -> Result<Reply, Error> {
+        request(folders, &Request::Add { links })
+    }
+
+    fn file_server() -> (Runtime, Server) {
+        let runtime = Runtime::new().unwrap();
+        let server = runtime.block_on(serve(ServerConfig::new(64 * 1024)));
+        (runtime, server)
+    }
+
+    fn args(args: &[&str]) -> Vec<Link> {
+        links(args.iter().map(OsString::from))
+    }
+
+    fn urls(links: Vec<Link>) -> Vec<String> {
+        links.into_iter().map(|link| link.url).collect()
+    }
+
+    #[test]
+    fn a_torrent_file_is_found_from_every_folder() {
+        let here = |name| env::current_dir().unwrap().join(name).display().to_string();
+        assert_eq!(
+            urls(args(&["a.torrent", "in/a: b.TORRENT"])),
+            [here("a.torrent"), here("in/a: b.TORRENT")]
+        );
+        let absolute = here("a.torrent");
+        assert_eq!(urls(args(&[&absolute])), [absolute]);
+    }
+
+    #[test]
+    fn everything_else_is_handed_over_as_it_was_typed() {
+        let typed = [
+            "https://a.example/b.torrent",
+            "magnet:?xt=urn:btih:a&dn=b.torrent",
+            "MAGNET:?dn=b.torrent",
+            "file:///a/b.torrent",
+            "a.zip",
+            "é",
+        ];
+        assert_eq!(urls(args(&typed)), typed);
+        // A second start with nothing but these is one without links.
+        assert_eq!(args(&["", " "]), []);
+    }
+
+    #[test]
+    fn a_link_comes_with_its_headers_and_a_harmless_name() {
+        let folders = Folders::new("handed");
+        let app = App::start(&folders);
+        let (_runtime, server) = file_server();
+        let link = Link {
+            page_url: Some("https://page.example/".to_owned()),
+            page_title: Some("A page".to_owned()),
+            headers: vec![
+                Header::new("Cookie", "session=s3cr3t"),
+                Header::new("Referer", "https://page.example/"),
+            ],
+            file_name: Some("../../evil".to_owned()),
+            ..Link::new(server.url())
+        };
+        assert_eq!(send(&folders, vec![link]).unwrap(), Reply::Accepted);
+
+        wait_until("the download to end", || {
+            let job = only_job(&app.core);
+            assert!(!matches!(job.state, JobState::Failed { .. }), "{job:?}");
+            job.state == JobState::Completed
+        });
+        let file = only_job(&app.core).dest.unwrap();
+        assert_eq!(file.parent().unwrap(), folders.0.downloads);
+        assert_eq!(file.file_name().unwrap(), "_.._evil");
+        assert_eq!(fs::read(file).unwrap(), *server.body);
+        // The core looks at the link before it downloads it, and may look
+        // without the headers.
+        let log = server.state.request_log.lock().unwrap();
+        let download = log.iter().rfind(|r| r.header("range").is_some()).unwrap();
+        assert_eq!(download.header("cookie"), Some("session=s3cr3t"));
+        assert_eq!(download.header("referer"), Some("https://page.example/"));
+    }
+
+    #[test]
+    fn an_answer_repeats_nothing_of_the_links() {
+        let folders = Folders::new("bad");
+        let app = App::start(&folders);
+        let bad = |url: &str| Link {
+            headers: vec![Header::new("Cookie", "session=s3cr3t; lang=en")],
+            page_title: Some("hunter5".to_owned()),
+            ..Link::new(url)
+        };
+        let all_bad = vec![
+            bad("ftp://bob:hunter2@files.example/v?token=tok3n"),
+            bad("hunter3:rest"),
+        ];
+        let Reply::Refused(Refusal { reason, message }) = send(&folders, all_bad).unwrap() else {
+            panic!("taken");
+        };
+        assert_eq!(reason, Reason::Declined);
+        assert_eq!(message, "The app can’t download links of this kind.");
+        assert_eq!(app.jobs(), []);
+
+        // One of two is enough. The good one is there.
+        let (_runtime, server) = file_server();
+        let mixed = vec![bad("hunter3:rest"), Link::new(server.url())];
+        assert_eq!(send(&folders, mixed).unwrap(), Reply::Accepted);
+        assert_eq!(only_job(&app.core).url, server.url().as_str());
+    }
+
+    #[test]
+    fn a_request_that_comes_during_the_start_is_served_after_it() {
+        let folders = Folders::new("early");
+        let claimed = claimed(&folders);
+        let (_runtime, server) = file_server();
+        thread::scope(|scope| {
+            let second = scope.spawn(|| {
+                let links = [Link::new(server.url())];
+                take_place(&folders.0.data, &links)
+            });
+            // The core takes its time.
+            thread::sleep(Duration::from_millis(300));
+            assert!(!second.is_finished());
+
+            let (app, mut shows) = App::serve(claimed, &folders);
+            // The user has started the app again and wants to see it.
+            assert!(shows.blocking_recv().unwrap().accept());
+            assert!(matches!(second.join().unwrap(), Place::HandedOver));
+            assert_eq!(only_job(&app.core).url, server.url().as_str());
+        });
+    }
+
+    #[test]
+    fn links_from_outside_leave_the_window_where_it_is() {
+        let folders = Folders::new("quiet");
+        let (_app, mut shows) = App::serve(claimed(&folders), &folders);
+        let (_runtime, server) = file_server();
+        let link = Link::new(server.url());
+        assert_eq!(send(&folders, vec![link]).unwrap(), Reply::Accepted);
+        assert!(shows.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_link_that_comes_during_quitting_is_taken_or_refused_and_never_lost() {
+        let folders = Folders::new("late");
+        let app = App::start(&folders);
+        let (_runtime, server) = file_server();
+        let mut taken = 0;
+        thread::scope(|scope| {
+            let sender = scope.spawn(|| {
+                for taken in 0.. {
+                    match send(&folders, vec![Link::new(server.url())]) {
+                        Ok(Reply::Accepted) => {}
+                        // Both say that the app has not taken it.
+                        Ok(Reply::Refused(refusal)) if refusal.reason == Reason::Unanswered => {
+                            return taken;
+                        }
+                        Err(Error::NotRunning) => return taken,
+                        other => panic!("{other:?}"),
+                    }
+                }
+                unreachable!()
+            });
+            wait_until("some links", || app.jobs().len() > 5);
+            assert!(app.last_save.run());
+            taken = sender.join().unwrap();
+        });
+        drop(app);
+
+        let app = App::start(&folders);
+        assert_eq!(app.jobs().len(), taken);
+        assert!(app.last_save.run());
+    }
+
+    #[test]
+    fn a_start_during_quitting_waits_and_is_the_app() {
+        let folders = Folders::new("next");
+        let core = start_core(&folders.0).unwrap();
+        let (reception, _shows) = claimed(&folders).serve(core.clone());
+        reception.close();
+        // The place is free, and the download list is not yet.
+        thread::scope(|scope| {
+            let second = scope.spawn(|| App::serve(claimed(&folders), &folders).0);
+            thread::sleep(Duration::from_millis(300));
+            assert!(!second.is_finished());
+            wait_for(core.shutdown(), PATIENCE).unwrap().unwrap();
+            assert_eq!(second.join().unwrap().jobs(), []);
+        });
+    }
+
+    #[test]
+    fn a_start_that_failed_leaves_its_place_to_the_next() {
+        let folders = Folders::new("gave-up");
+        let first = claimed(&folders);
+        thread::scope(|scope| {
+            let second = scope.spawn(|| take_place(&folders.0.data, &[]));
+            thread::sleep(Duration::from_millis(300));
+            assert!(!second.is_finished());
+            first.give_up();
+            assert!(matches!(second.join().unwrap(), Place::App(Ok(_))));
+        });
+    }
+
+    #[test]
+    fn without_a_window_nobody_is_told_that_it_came_forward() {
+        let folders = Folders::new("no-window");
+        let (_app, shows) = App::serve(claimed(&folders), &folders);
+        drop(shows);
+        // To a second start this means that the app is ending.
+        assert!(matches!(
+            request(&folders, &Request::Show),
+            Ok(Reply::Refused(refusal)) if refusal.reason == Reason::Unanswered
+        ));
+    }
+
+    /// An app of another build, as far as this one gets with it.
+    #[cfg(unix)]
+    #[test]
+    fn an_app_of_another_version_is_named_as_such() {
+        use std::{
+            io::{Read, Write},
+            os::unix::{fs::DirBuilderExt, net::UnixListener},
+        };
+
+        let folders = Folders::new("v");
+        let data = folders.0.data.canonicalize().unwrap();
+        let ipc = data.join("ipc");
+        fs::DirBuilder::new().mode(0o700).create(&ipc).unwrap();
+        let lock = fs::File::create(ipc.join("lock")).unwrap();
+        lock.lock().unwrap();
+        // The path of a socket must be short, so it gets a folder of its own.
+        let meeting = Path::new("/tmp").join(format!("amd-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&meeting).unwrap();
+        let token = "0".repeat(32);
+        let note = format!(r#"{{"token":"{token}","address":"{}"}}"#, meeting.display());
+        fs::write(ipc.join("app"), note).unwrap();
+        let socket = UnixListener::bind(meeting.join("socket")).unwrap();
+        thread::spawn(move || {
+            let (mut client, _) = socket.accept().unwrap();
+            let hello = format!(r#"{{"protocol":"allmedia-ipc","version":2,"token":"{token}"}}"#);
+            let length = u32::try_from(hello.len()).unwrap().to_le_bytes();
+            client.write_all(&length).unwrap();
+            client.write_all(hello.as_bytes()).unwrap();
+            let _ = client.read_to_end(&mut Vec::new());
+        });
+
+        let place = take_place(&folders.0.data, &args(&["https://a.example/"]));
+        let _ = fs::remove_dir_all(&meeting);
+        let expected = Failure::new(
+            Cause::OtherVersion,
+            folders.0.data.clone(),
+            "the running app is a newer build: it speaks version 2, this one version 1",
+        );
+        match place {
+            Place::Failed(failure) => assert_eq!(failure, expected),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_second_start_says_what_became_of_its_links() {
+        let data = Path::new("/data");
+        let said = |why, links| failure(why, links, data).to_string();
+        let error = NotTaken::Error;
+        assert_eq!(
+            said(NotTaken::Declined("The app is closing.".to_owned()), 2),
+            "The links weren’t added. The app is closing."
+        );
+        // Whether to add it again is for the user to find out.
+        assert_eq!(
+            said(error(Error::NoReply), 1),
+            "The link may not have been added. The running app didn’t answer. \
+             Look in its list before adding it again."
+        );
+        let too_many = Request::add(["a"; allmedia_ipc::MAX_LINKS + 1]).check();
+        assert_eq!(
+            said(error(Error::Request(too_many.unwrap_err())), 1001),
+            "The links weren’t added. This can’t be handed to the running app. \
+             (more than 1000 links)"
+        );
+        let no_answer = "All Media Downloader can’t start. The app is already running, but it \
+                         doesn’t answer. Quit it, then start it again.";
+        for (why, links) in [
+            (error(Error::Unresponsive), 1),
+            (error(Error::NoReply), 0),
+            (error(Error::OtherUser), 1),
+            (NotTaken::Ended, 1),
+            (NotTaken::Declined("No.".to_owned()), 0),
+        ] {
+            assert!(said(why, links).starts_with(no_answer));
+        }
+    }
+
+    #[test]
+    fn the_log_gets_a_few_hosts_and_no_more_of_a_link() {
+        let mut links = args(&[
+            "https://bob:hunter2@a.example/v?token=tok3n",
+            "https://a.example/w",
+            "/home/bob/a.torrent",
+        ]);
+        assert_eq!(hosts(&links), "https://a.example/…, …");
+        links.extend((0..9).map(|n| Link::new(format!("https://{n}.example/v"))));
+        assert_eq!(
+            hosts(&links),
+            "https://a.example/…, …, https://0.example/…, https://1.example/…, \
+             https://2.example/… and 6 more"
+        );
+    }
+}
