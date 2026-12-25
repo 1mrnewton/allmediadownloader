@@ -1,0 +1,364 @@
+//! Which media operations put the parts together.
+
+use std::path::{Path, PathBuf};
+
+use allmedia_media::{
+    Container, Input, MediaOp, MediaRouter, Output, StreamDesc, StreamKind, Unsupported,
+};
+
+use crate::{Assembly, Part, folder, pieces::Pieces};
+
+/// One part as the finish sees it.
+#[derive(Debug, Clone)]
+pub(crate) enum Ready {
+    File {
+        path: PathBuf,
+        input: Vec<StreamDesc>,
+    },
+    Stream {
+        pieces: Pieces,
+        /// Where the pieces go when they are joined for a merge.
+        joined: PathBuf,
+        input: Vec<StreamDesc>,
+    },
+}
+
+/// The containers a joined stream may have on its way into a merge, the
+/// preferred one first. The first that can be written and then merged is
+/// taken. Pictures try the container of the result before these.
+const FOR_VIDEO: [Container; 4] = [
+    Container::Mp4,
+    Container::WebM,
+    Container::Mkv,
+    Container::Ts,
+];
+const FOR_SOUND: [Container; 7] = [
+    Container::M4a,
+    Container::WebM,
+    Container::Mp3,
+    Container::Ogg,
+    Container::Mp4,
+    Container::Mkv,
+    Container::Ts,
+];
+
+/// The operations for an assembly of which nothing is on disk yet: what a
+/// backend is asked about before the download.
+pub(crate) fn beforehand(
+    router: &MediaRouter,
+    assembly: &Assembly,
+) -> Result<Vec<MediaOp>, Unsupported> {
+    let parts: Vec<Ready> = (0..)
+        .zip(&assembly.parts)
+        .map(|(index, part)| match part {
+            Part::File { input, .. } => Ready::File {
+                path: folder::file(&assembly.work, index),
+                input: input.clone(),
+            },
+            Part::Stream { input, .. } => Ready::Stream {
+                pieces: Pieces::default(),
+                joined: folder::joined(&assembly.work, index),
+                input: input.clone(),
+            },
+        })
+        .collect();
+    operations(router, &parts, &assembly.dest, assembly.finish.container())
+}
+
+/// The operations for parts that are complete, the last of which writes
+/// `out`.
+///
+/// The pieces of a stream are known now, and with them the container they
+/// are in. If that is not what the caller said, the caller was wrong, and
+/// what is there counts. When no backend takes it that way, the operations
+/// are the ones that were agreed on beforehand.
+pub(crate) fn afterwards(
+    router: &MediaRouter,
+    parts: &[Ready],
+    out: &Path,
+    container: Container,
+) -> Result<Vec<MediaOp>, Unsupported> {
+    let seen: Vec<Ready> = parts.iter().map(as_found).collect();
+    operations(router, &seen, out, container).or_else(|_| operations(router, parts, out, container))
+}
+
+/// The part with the container its pieces were found to be in.
+fn as_found(part: &Ready) -> Ready {
+    let mut part = part.clone();
+    if let Ready::Stream { pieces, input, .. } = &mut part
+        && let Some(found) = pieces.container
+    {
+        for stream in input {
+            // M4A is MP4 under another name.
+            let same = found == Container::Mp4 && stream.container == Some(Container::M4a);
+            if !same {
+                stream.container = Some(found);
+            }
+        }
+    }
+    part
+}
+
+fn operations(
+    router: &MediaRouter,
+    parts: &[Ready],
+    out: &Path,
+    container: Container,
+) -> Result<Vec<MediaOp>, Unsupported> {
+    let out = Output::new(out, container);
+    // A single part goes straight to its place.
+    if let [part] = parts {
+        let op = match part {
+            Ready::File { path, input } => MediaOp::Remux {
+                input: Input::new(path, input.clone()),
+                out,
+            },
+            Ready::Stream { pieces, input, .. } => join(pieces, input, out),
+        };
+        router.plan(&op.spec())?;
+        return Ok(vec![op]);
+    }
+
+    let choices: Vec<Vec<Container>> = parts
+        .iter()
+        .map(|part| joinable(router, part, container))
+        .collect::<Result<_, _>>()?;
+    let ranks = choices.iter().map(Vec::len).max().unwrap_or(0).max(1);
+    let mut refused = None;
+    // Each stream's first choice, then each one's second, and so on. What
+    // stands against a container hardly ever depends on the other parts, so
+    // there is no need to try every combination.
+    for rank in 0..ranks {
+        let mut ops = Vec::new();
+        let mut inputs = parts
+            .iter()
+            .zip(&choices)
+            .map(|(part, choices)| match part {
+                Ready::File { path, input } => Input::new(path, input.clone()),
+                Ready::Stream {
+                    pieces,
+                    joined,
+                    input,
+                } => {
+                    let between = choices[rank.min(choices.len() - 1)];
+                    ops.push(join(pieces, input, Output::new(joined, between)));
+                    let input = input.iter().cloned();
+                    Input::new(joined, input.map(|s| s.in_container(between)).collect())
+                }
+            });
+        let Some(video) = inputs.next() else {
+            return Ok(Vec::new());
+        };
+        let audio = inputs.collect();
+        let merge = MediaOp::Merge {
+            video,
+            audio,
+            subtitles: Vec::new(),
+            out: out.clone(),
+        };
+        match router.plan(&merge.spec()) {
+            Ok(_) => {
+                ops.push(merge);
+                return Ok(ops);
+            }
+            // The first "no" is about the preferred way.
+            Err(no) => refused = refused.or(Some(no)),
+        }
+    }
+    refused.map_or(Ok(Vec::new()), Err)
+}
+
+/// The containers this part can be joined into on its way into `end`, the
+/// preferred one first. None for a file, which is not joined.
+fn joinable(
+    router: &MediaRouter,
+    part: &Ready,
+    end: Container,
+) -> Result<Vec<Container>, Unsupported> {
+    let Ready::Stream {
+        pieces,
+        joined,
+        input,
+    } = part
+    else {
+        return Ok(Vec::new());
+    };
+    let sound = !input.is_empty() && input.iter().all(|s| s.kind() == StreamKind::Audio);
+    let wanted: Vec<Container> = if sound {
+        FOR_SOUND.to_vec()
+    } else {
+        let others = FOR_VIDEO.into_iter().filter(|other| *other != end);
+        std::iter::once(end).chain(others).collect()
+    };
+    let mut refused = None;
+    let mut takes = Vec::new();
+    for container in wanted {
+        let op = join(pieces, input, Output::new(joined, container));
+        match router.plan(&op.spec()) {
+            Ok(_) => takes.push(container),
+            Err(no) => refused = refused.or(Some(no)),
+        }
+    }
+    match refused {
+        Some(no) if takes.is_empty() => Err(no),
+        _ => Ok(takes),
+    }
+}
+
+fn join(pieces: &Pieces, input: &[StreamDesc], out: Output) -> MediaOp {
+    MediaOp::JoinSegments {
+        init: pieces.init.clone(),
+        segments: pieces.segments.clone(),
+        streams: input.to_vec(),
+        out,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use allmedia_media::{
+        AudioCodec, BoxFuture, CancelToken, MediaBackend, MediaError, MediaOutput, OpKind, OpSpec,
+        ProgressSink, Support, VideoCodec,
+    };
+
+    use super::*;
+
+    /// Says yes to what its function says yes to.
+    struct Picky(fn(&OpSpec) -> bool);
+
+    impl MediaBackend for Picky {
+        fn name(&self) -> &'static str {
+            "picky"
+        }
+
+        fn supports(&self, spec: &OpSpec) -> Support {
+            if self.0(spec) {
+                Support::Yes
+            } else {
+                Support::no("Not this one")
+            }
+        }
+
+        fn run<'a>(
+            &'a self,
+            _: MediaOp,
+            _: &'a dyn ProgressSink,
+            _: CancelToken,
+        ) -> BoxFuture<'a, Result<MediaOutput, MediaError>> {
+            Box::pin(async { Err(MediaError::Cancelled) })
+        }
+    }
+
+    fn router(takes: fn(&OpSpec) -> bool) -> MediaRouter {
+        MediaRouter::new(vec![Arc::new(Picky(takes))])
+    }
+
+    fn stream(desc: StreamDesc, container: Option<Container>) -> Ready {
+        Ready::Stream {
+            pieces: Pieces {
+                container,
+                ..Pieces::default()
+            },
+            joined: "joined".into(),
+            input: vec![desc],
+        }
+    }
+
+    fn file(desc: StreamDesc) -> Ready {
+        Ready::File {
+            path: "file".into(),
+            input: vec![desc],
+        }
+    }
+
+    fn vp9() -> StreamDesc {
+        StreamDesc::video(VideoCodec::Vp9)
+    }
+
+    fn opus() -> StreamDesc {
+        StreamDesc::audio(AudioCodec::Opus)
+    }
+
+    /// The operations in words.
+    fn words(ops: &[MediaOp]) -> Vec<String> {
+        ops.iter().map(|op| op.spec().to_string()).collect()
+    }
+
+    #[test]
+    fn a_stream_is_joined_into_what_can_be_written_and_merged() {
+        // Reads and writes WebM alone, as a library for one format does.
+        let webm = router(|spec| {
+            let known = |s: &StreamDesc| s.container == Some(Container::WebM);
+            spec.out == Container::WebM
+                && (spec.kind == OpKind::JoinSegments || spec.inputs.iter().all(known))
+        });
+        let parts = [
+            stream(vp9(), None),
+            file(opus().in_container(Container::WebM)),
+        ];
+        let ops = operations(&webm, &parts, Path::new("out"), Container::WebM).expect("planned");
+        assert_eq!(
+            words(&ops),
+            [
+                "join segments of VP9 into WebM",
+                "merge VP9 (WebM) + Opus (WebM) into WebM",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_container_that_cannot_be_merged_is_passed_over() {
+        // Joins into anything, and merges only from a transport stream.
+        let odd = router(|spec| {
+            spec.kind == OpKind::JoinSegments || spec.inputs[0].container == Some(Container::Ts)
+        });
+        let parts = [stream(vp9(), None), stream(opus(), None)];
+        let ops = operations(&odd, &parts, Path::new("out"), Container::Mp4).expect("planned");
+        assert_eq!(ops.len(), 3);
+        assert_eq!(ops[0].out().container, Container::Ts);
+    }
+
+    #[test]
+    fn a_single_part_takes_one_operation() {
+        let all = router(|_| true);
+        let out = Path::new("out");
+        let one = operations(&all, &[stream(vp9(), None)], out, Container::WebM).expect("planned");
+        assert_eq!(words(&one), ["join segments of VP9 into WebM"]);
+        assert_eq!(one[0].out().path, out);
+        let one = operations(&all, &[file(vp9())], out, Container::Mkv).expect("planned");
+        assert_eq!(words(&one), ["remux VP9 into MKV"]);
+    }
+
+    #[test]
+    fn a_refusal_is_about_the_preferred_way() {
+        let none = router(|_| false);
+        let parts = [stream(vp9(), None), file(opus())];
+        let no = operations(&none, &parts, Path::new("out"), Container::WebM).unwrap_err();
+        assert_eq!(no.spec.to_string(), "join segments of VP9 into WebM");
+        let no_merge = router(|spec| spec.kind == OpKind::JoinSegments);
+        let no = operations(&no_merge, &parts, Path::new("out"), Container::WebM).unwrap_err();
+        assert_eq!(no.spec.to_string(), "merge VP9 (WebM) + Opus into WebM");
+    }
+
+    #[test]
+    fn what_the_pieces_are_counts_more_than_what_was_said() {
+        let out = Path::new("out");
+        let said = vp9().in_container(Container::Mp4);
+        let parts = [stream(said.clone(), Some(Container::Ts))];
+        let ops = afterwards(&router(|_| true), &parts, out, Container::Mp4).expect("planned");
+        assert_eq!(words(&ops), ["join segments of VP9 (MPEG-TS) into MP4"]);
+        // Unless nothing takes them for what they are.
+        let as_said = router(|spec| spec.inputs[0].container == Some(Container::Mp4));
+        let ops = afterwards(&as_said, &parts, out, Container::Mp4).expect("planned");
+        assert_eq!(words(&ops), ["join segments of VP9 (MP4) into MP4"]);
+        // M4A pieces are MP4 pieces.
+        let sound = [stream(
+            opus().in_container(Container::M4a),
+            Some(Container::Mp4),
+        )];
+        let ops = afterwards(&router(|_| true), &sound, out, Container::Mp4).expect("planned");
+        assert_eq!(words(&ops), ["join segments of Opus (M4A) into MP4"]);
+    }
+}
