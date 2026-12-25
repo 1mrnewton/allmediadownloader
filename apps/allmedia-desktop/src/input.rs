@@ -11,7 +11,7 @@ use gpui::{
     fill, point, prelude::*, px, relative, size,
 };
 
-use crate::theme;
+use crate::theme::{BORDER, CARET_W, Theme};
 
 actions!(
     text_input,
@@ -476,6 +476,7 @@ impl Element for TextElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Prepaint {
+        let theme = Theme::of(cx);
         let input = self.input.read(cx);
         let content = input.content.clone();
         let selected = input.selected_range.clone();
@@ -483,7 +484,7 @@ impl Element for TextElement {
         let style = window.text_style();
 
         let (shown, color) = if content.is_empty() {
-            (input.placeholder.clone(), theme::placeholder())
+            (input.placeholder.clone(), theme.text_tertiary)
         } else {
             (content, style.color)
         };
@@ -505,7 +506,7 @@ impl Element for TextElement {
                     len: marked.end - marked.start,
                     underline: Some(UnderlineStyle {
                         color: Some(run.color),
-                        thickness: px(1.0),
+                        thickness: px(BORDER),
                         wavy: false,
                     }),
                     ..run.clone()
@@ -531,9 +532,9 @@ impl Element for TextElement {
             let quad = fill(
                 Bounds::new(
                     point(bounds.left() + x, bounds.top()),
-                    size(px(1.5), bounds.size.height),
+                    size(px(CARET_W), bounds.size.height),
                 ),
-                theme::accent(),
+                theme.accent,
             );
             (None, Some(quad))
         } else {
@@ -548,7 +549,13 @@ impl Element for TextElement {
                         bounds.bottom(),
                     ),
                 ),
-                theme::selection(),
+                // A window behind another keeps its selection, without
+                // the colour that says "typing goes here".
+                if window.is_window_active() {
+                    theme.text_selection
+                } else {
+                    theme.fill_pressed
+                },
             );
             (Some(quad), None)
         };
@@ -582,7 +589,10 @@ impl Element for TextElement {
             return;
         };
         let _ = line.paint(bounds.origin, window.line_height(), window, cx);
+        // No caret in a window that is not the active one: keys do not
+        // arrive there.
         if focus.is_focused(window)
+            && window.is_window_active()
             && let Some(cursor) = prepaint.cursor.take()
         {
             window.paint_quad(cursor);
@@ -623,7 +633,7 @@ impl Render for TextInput {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .h_full()
             .items_center()
-            .text_color(theme::text())
+            .text_color(Theme::of(cx).text_primary)
             .overflow_hidden()
             .child(TextElement { input: cx.entity() })
     }
