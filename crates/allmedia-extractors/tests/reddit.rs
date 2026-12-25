@@ -1,9 +1,9 @@
 //! The Reddit extractor through the registry, over local HTTP.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use allmedia_extract::{ExtractCx, ExtractError, Extraction, PatchSet, Url, types::MediaInfo};
-use allmedia_net::{Net, NetConfig};
+use allmedia_net::{Net, NetConfig, RetryPolicy};
 use allmedia_testkit::{Page, ServerConfig, serve, serve_pages, serve_pages_logged};
 
 const EMBED: &str = include_str!("fixtures/reddit-embed-video.html");
@@ -14,17 +14,61 @@ const LINK: &str = "https://www.reddit.com/r/aww/comments/1abc23/a_slug/";
 const EMBED_PATH: &str = "/embed/r/aww/comments/1abc23/";
 const JSON_PATH: &str = "/web/comments/1abc23/.json?raw_json=1";
 
+const SHARE: &str = "http://www.reddit.com/r/aww/s/AbCdEf1234";
+/// Where a share link leads: the post's own page.
+const SHARED: &str = "http://www.reddit.com/r/aww/comments/1abc23/a_slug/?share_id=x";
+
+fn config() -> NetConfig {
+    NetConfig {
+        retry: RetryPolicy {
+            base_delay: Duration::ZERO,
+            ..RetryPolicy::default()
+        },
+        // Hangs an extractor that asks again while it holds on to a reply.
+        max_connections_per_host: 1,
+        ..NetConfig::default()
+    }
+}
+
 /// Extracts `link` with the site's three hosts under these addresses.
 async fn extract(link: &str, embed: &str, web: &str) -> Result<Extraction, ExtractError> {
     let mut patches = PatchSet::new();
     patches.set("reddit", "embed_base", format!("{embed}/embed").into());
     patches.set("reddit", "web_base", format!("{web}/web").into());
     patches.set("reddit", "video_base", format!("{embed}/video").into());
-    let net = Net::new(&NetConfig::default()).expect("net");
+    let net = Net::new(&config()).expect("net");
     let cx = ExtractCx::new(net).with_patches(Arc::new(patches));
     allmedia_extractors::registry()
         .extract(&cx, &Url::parse(link).expect("url"))
         .await
+}
+
+/// Extracts [`SHARE`]. A share link is asked at its own address, so here the
+/// server is the client's proxy and the paths of its pages are full links.
+async fn extract_share(pages: Vec<Page>) -> Result<Extraction, ExtractError> {
+    let mut patches = PatchSet::new();
+    patches.set("reddit", "embed_base", "http://embed.reddit.com".into());
+    patches.set("reddit", "web_base", "http://www.reddit.com".into());
+    let config = NetConfig {
+        proxy: Some(Url::parse(&serve_pages(pages).await).expect("url")),
+        ..config()
+    };
+    let cx = ExtractCx::new(Net::new(&config).expect("net")).with_patches(Arc::new(patches));
+    allmedia_extractors::registry()
+        .extract(&cx, &Url::parse(SHARE).expect("url"))
+        .await
+}
+
+fn shared_embed() -> Page {
+    let link = "http://embed.reddit.com/r/aww/comments/1abc23/";
+    Page::new(link, "text/html", EMBED)
+}
+
+/// The same page, broken off: its body is a chunk that is announced longer
+/// than what comes of it.
+fn cut(mut page: Page) -> Page {
+    page.body.splice(..0, *b"ffff\r\n");
+    page.with_header("Transfer-Encoding", "chunked")
 }
 
 async fn from_pages(link: &str, pages: Vec<Page>) -> Result<Extraction, ExtractError> {
@@ -153,6 +197,51 @@ async fn video_link_offers_the_files_of_its_post() {
         };
         assert_eq!(files(&info), files(&direct));
     }
+}
+
+/// Only the address of the post's page is needed, not the page.
+#[tokio::test]
+async fn links_to_a_post_whose_page_breaks_off() {
+    for status in [200, 403] {
+        let post = "/web/r/aww/comments/1abc23/a_slug/?share=x";
+        let pages = vec![
+            Page::redirect("/web/video/vid0example1", post),
+            cut(Page::new(post, "text/html", "<html>").with_status(status)),
+            Page::new(EMBED_PATH, "text/html", EMBED),
+        ];
+        let info = media(from_pages("https://v.redd.it/vid0example1", pages).await);
+        assert_eq!(info.id, "1abc23");
+
+        let pages = vec![
+            Page::redirect(SHARE, SHARED),
+            cut(Page::new(SHARED, "text/html", "<html>").with_status(status)),
+            shared_embed(),
+        ];
+        let info = media(extract_share(pages).await);
+        assert_eq!(info.id, "1abc23");
+        assert!(ids(&info).contains(&"mp4-1280"));
+    }
+}
+
+/// A refusal counts whatever becomes of its body.
+#[tokio::test]
+async fn refusals_with_a_body_that_breaks_off() {
+    let embed = |status| cut(Page::new(EMBED_PATH, "text/html", "<html>").with_status(status));
+
+    let private = r#"{"reason":"private","message":"Forbidden","error":403}"#;
+    let json = Page::new(JSON_PATH, "application/json", private).with_status(403);
+    let got = from_pages(LINK, vec![embed(403), json]).await;
+    assert!(
+        matches!(&got, Err(ExtractError::Refused(why)) if why.contains("private")),
+        "{got:?}"
+    );
+
+    let json = cut(Page::new(JSON_PATH, "application/json", "{").with_status(403));
+    let got = from_pages(LINK, vec![embed(403), json]).await;
+    assert!(matches!(got, Err(ExtractError::LoginRequired)), "{got:?}");
+
+    let got = from_pages(LINK, vec![embed(429)]).await;
+    assert!(matches!(got, Err(ExtractError::RateLimited)), "{got:?}");
 }
 
 #[tokio::test]

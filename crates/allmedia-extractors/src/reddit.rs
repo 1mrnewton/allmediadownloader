@@ -186,18 +186,19 @@ async fn post(
 /// says where the rest is.
 async fn video(cx: &ExtractCx, id: &str, link: &Url) -> Result<Extraction, ExtractError> {
     let base = cx.patches().str(ID, "web_base", WEB_BASE);
-    match fetch(cx, &address(&format!("{base}/video/{id}"))?).await {
-        Ok(Reply {
-            refused: Some(e @ ExtractError::RateLimited),
-            ..
-        }) => return Err(e),
-        // Where it leads is all we need, even if the page there is refused.
-        Ok(reply) => {
-            if let Some(Link::Post { community, id }) = landed(&reply.url, cx.patches()) {
-                return post(cx, community.as_deref(), &id).await;
-            }
+    let lookup = address(&format!("{base}/video/{id}"))?;
+    // Without a reply there may still be one for the manifests.
+    if let Ok(response) = cx.get_any(&lookup, &headers(cx)).await {
+        if response.status().as_u16() == 429 {
+            return Err(ExtractError::RateLimited);
         }
-        Err(_) => {}
+        // Where it leads is all we need, so the page there is not read, and
+        // may be refused.
+        let link = landed(response.url(), cx.patches());
+        drop(response);
+        if let Some(Link::Post { community, id }) = link {
+            return post(cx, community.as_deref(), &id).await;
+        }
     }
 
     let mut formats = manifests(id, FormatKind::Muxed, cx.patches());
@@ -207,12 +208,13 @@ async fn video(cx: &ExtractCx, id: &str, link: &Url) -> Result<Extraction, Extra
     let hls = formats
         .first()
         .ok_or_else(|| ExtractError::parse(ID, "no link for the video"))?;
-    // Answers 403 for a video that doesn't exist.
-    let reply = fetch(cx, &hls.url).await?;
-    match reply.refused {
-        None => {}
-        Some(_) if reply.status == 403 => return Err(ExtractError::NotFound),
-        Some(e) => return Err(e),
+    let response = cx.get_any(&hls.url, &headers(cx)).await?;
+    if let Some(e) = response.status_error() {
+        return Err(match refusal(e.into(), "", cx.patches()) {
+            // The answer for a video that doesn't exist.
+            ExtractError::LoginRequired => ExtractError::NotFound,
+            e => e,
+        });
     }
     let title = format!("Reddit video {id}");
     Ok(Extraction::Media(Box::new(new_media(
@@ -226,13 +228,15 @@ async fn video(cx: &ExtractCx, id: &str, link: &Url) -> Result<Extraction, Extra
 
 /// Follows a share link to its post.
 async fn share(cx: &ExtractCx, url: &Url) -> Result<Extraction, ExtractError> {
-    // The redirect works even where the post's page behind it is refused, and
-    // where it leads is all we need.
-    let reply = fetch(cx, url).await?;
-    if let Some(e @ ExtractError::RateLimited) = reply.refused {
-        return Err(e);
+    let response = cx.get_any(url, &headers(cx)).await?;
+    if response.status().as_u16() == 429 {
+        return Err(ExtractError::RateLimited);
     }
-    match landed(&reply.url, cx.patches()) {
+    // Where it leads is all we need, so the page there is not read, and may be
+    // refused.
+    let link = landed(response.url(), cx.patches());
+    drop(response);
+    match link {
         Some(Link::Post { community, id }) => post(cx, community.as_deref(), &id).await,
         // An unknown code leads to the community's front page.
         Some(Link::Listing) | None => Err(ExtractError::NotFound),
@@ -270,16 +274,30 @@ struct Reply {
     body: String,
 }
 
-/// GETs a page. An `Err` means there was no reply.
+/// GETs a page. An `Err` means there was no reply, or that a page that was
+/// not refused broke off.
 async fn fetch(cx: &ExtractCx, url: &Url) -> Result<Reply, ExtractError> {
     let response = cx.get_any(url, &headers(cx)).await?;
     let status = response.status().as_u16();
-    let refused = response.status_error();
-    let (url, body) = cx.read_text(response).await?;
+    let Some(error) = response.status_error() else {
+        let (url, body) = cx.read_text(response).await?;
+        return Ok(Reply {
+            url,
+            status,
+            refused: None,
+            body,
+        });
+    };
+    let url = response.url().clone();
+    let body = match status {
+        // Nothing in it would change the answer.
+        429 => String::new(),
+        _ => cx.read_refusal(response).await,
+    };
     Ok(Reply {
         url,
         status,
-        refused: refused.map(|e| refusal(e.into(), &body, cx.patches())),
+        refused: Some(refusal(error.into(), &body, cx.patches())),
         body,
     })
 }
