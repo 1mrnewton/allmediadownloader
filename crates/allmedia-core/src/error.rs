@@ -18,6 +18,14 @@ pub enum CoreError {
     /// The action doesn't apply in the job's current state (e.g. resuming a
     /// completed download).
     NotAllowed(&'static str),
+    /// Pause all or resume all could not change every download it should
+    /// have: `refused` of `of` stayed as they were (the log names each).
+    /// The others were changed. `action` is `paused` or `resumed`.
+    SomeRefused {
+        action: &'static str,
+        refused: usize,
+        of: usize,
+    },
     /// Looking at a link failed ([`crate::CoreHandle::inspect`]): what kind
     /// of failure it was, and the words for the user.
     Failed(Failure),
@@ -35,6 +43,11 @@ impl fmt::Display for CoreError {
             Self::InvalidFormat(e) => write!(f, "invalid format selector: {e}"),
             Self::NoSuchJob(id) => write!(f, "no download with id {id}"),
             Self::NotAllowed(why) => f.write_str(why),
+            Self::SomeRefused {
+                action,
+                refused,
+                of,
+            } => write!(f, "{refused} of {of} downloads couldn't be {action}"),
             Self::Failed(e) => e.fmt(f),
             Self::Shutdown => f.write_str("the downloader has stopped"),
         }

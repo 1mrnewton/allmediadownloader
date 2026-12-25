@@ -308,28 +308,33 @@ impl Actor {
                 let _ = reply.send(r);
             }
             Command::PauseAll(reply) => {
-                for id in self.order.clone() {
-                    if self.jobs.get(&id).is_some_and(|e| e.rec.state.can_pause()) {
-                        let _ = self.pause(id).await;
+                // Everything that is waiting or under way, whether or not
+                // it can be paused at this moment: one that can't is told
+                // to the caller, not skipped.
+                let ids = self.visible_where(|s| !s.is_terminal() && *s != JobState::Paused);
+                let mut refused = 0;
+                for id in &ids {
+                    if let Err(e) = self.pause(*id).await {
+                        warn!(%id, "pause all: not paused: {e}");
+                        refused += 1;
                     }
                 }
                 // Only now: every queued job has been paused, so freeing a
                 // slot above starts nothing.
                 self.schedule().await;
-                let _ = reply.send(());
+                let _ = reply.send(all_or_some("paused", refused, ids.len()));
             }
             Command::ResumeAll(reply) => {
-                for id in self.order.clone() {
-                    if self
-                        .jobs
-                        .get(&id)
-                        .is_some_and(|e| e.rec.state == JobState::Paused)
-                    {
-                        let _ = self.resume(id).await;
+                let ids = self.visible_where(|s| *s == JobState::Paused);
+                let mut refused = 0;
+                for id in &ids {
+                    if let Err(e) = self.resume(*id).await {
+                        warn!(%id, "resume all: not resumed: {e}");
+                        refused += 1;
                     }
                 }
                 self.schedule().await;
-                let _ = reply.send(());
+                let _ = reply.send(all_or_some("resumed", refused, ids.len()));
             }
             Command::Shutdown(reply) => self.begin_shutdown(Some(reply)).await,
         }
@@ -476,6 +481,19 @@ impl Actor {
         self.set_state(id, JobState::Failed { reason }).await;
     }
 
+    /// The jobs the user can see whose state fits, in list order.
+    fn visible_where(&self, fits: impl Fn(&JobState) -> bool) -> Vec<JobId> {
+        self.order
+            .iter()
+            .filter(|id| {
+                self.jobs
+                    .get(id)
+                    .is_some_and(|e| e.removing.is_none() && fits(&e.rec.state))
+            })
+            .copied()
+            .collect()
+    }
+
     /// A job the user can see (not one being removed).
     fn visible_mut(&mut self, id: JobId) -> Result<&mut Entry, CoreError> {
         self.jobs
@@ -545,6 +563,20 @@ fn view(entry: &Entry, queue_position: Option<usize>) -> JobView {
     }
 }
 
+/// The answer of an action on many downloads, `refused` of which did not
+/// take it.
+fn all_or_some(action: &'static str, refused: usize, of: usize) -> Result<(), CoreError> {
+    if refused == 0 {
+        Ok(())
+    } else {
+        Err(CoreError::SomeRefused {
+            action,
+            refused,
+            of,
+        })
+    }
+}
+
 /// The host of a link as a person names the site: no `www.` in front.
 fn host_of(url: &str) -> Option<String> {
     let url = Url::parse(url).ok()?;
@@ -567,4 +599,123 @@ async fn sleep_until(deadline: Option<Instant>) {
 
 fn parse_setting(v: Option<String>) -> Option<u64> {
     v?.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use allmedia_extract::Registry;
+
+    use super::*;
+    use crate::AddRequest;
+
+    /// An actor nobody runs: the test hands it commands one at a time. It
+    /// knows no site and no link is fetched, so its jobs go nowhere.
+    async fn actor_with_paused_jobs(n: usize) -> (Actor, Vec<JobId>) {
+        let mut config = CoreConfig::new(std::env::temp_dir().join("amd-never-written"));
+        config.extractors = Registry::new();
+        let (events, _) = broadcast::channel(64);
+        let mut actor = Actor::load(config, events).await.unwrap();
+        let mut ids = Vec::new();
+        for i in 0..n {
+            let request = AddRequest {
+                paused: true,
+                ..AddRequest::new(format!("http://127.0.0.1:9/{i}.bin"))
+            };
+            ids.push(actor.add(request).await.unwrap());
+        }
+        (actor, ids)
+    }
+
+    async fn pause_all(actor: &mut Actor) -> Result<(), CoreError> {
+        let (tx, rx) = oneshot::channel();
+        actor.command(Command::PauseAll(tx)).await;
+        rx.await.unwrap()
+    }
+
+    async fn resume_all(actor: &mut Actor) -> Result<(), CoreError> {
+        let (tx, rx) = oneshot::channel();
+        actor.command(Command::ResumeAll(tx)).await;
+        rx.await.unwrap()
+    }
+
+    fn states(actor: &Actor) -> Vec<JobState> {
+        actor.views().into_iter().map(|j| j.state).collect()
+    }
+
+    #[tokio::test]
+    async fn pause_all_pauses_the_others_and_names_how_many_refused() {
+        let (mut actor, ids) = actor_with_paused_jobs(4).await;
+        // Two wait in the queue, one is being put together after its
+        // download (which cannot be interrupted), one is paused already.
+        for id in &ids[..2] {
+            actor.jobs.get_mut(id).unwrap().rec.state = JobState::Queued;
+        }
+        actor.jobs.get_mut(&ids[2]).unwrap().rec.state = JobState::Finalizing;
+
+        let answer = pause_all(&mut actor).await;
+        assert!(
+            matches!(
+                answer,
+                Err(CoreError::SomeRefused {
+                    action: "paused",
+                    refused: 1,
+                    of: 3
+                })
+            ),
+            "{answer:?}"
+        );
+        assert_eq!(
+            answer.unwrap_err().to_string(),
+            "1 of 3 downloads couldn't be paused"
+        );
+        assert_eq!(
+            states(&actor),
+            [
+                JobState::Paused,
+                JobState::Paused,
+                JobState::Finalizing,
+                JobState::Paused
+            ]
+        );
+
+        // With nothing left that refuses, it is a plain success again.
+        actor.jobs.get_mut(&ids[2]).unwrap().rec.state = JobState::Completed;
+        assert!(pause_all(&mut actor).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn resume_all_resumes_the_others_and_names_how_many_refused() {
+        let (mut actor, ids) = actor_with_paused_jobs(3).await;
+        // One job's last run has not let go of it yet.
+        let lingering = tokio::spawn(std::future::pending::<()>());
+        actor.jobs.get_mut(&ids[1]).unwrap().run = Some(Run {
+            generation: u64::MAX,
+            task: lingering.abort_handle(),
+            phase: Phase::Starting,
+            pause_requested: true,
+        });
+        actor.max_active = 1;
+
+        let answer = resume_all(&mut actor).await;
+        assert!(
+            matches!(
+                answer,
+                Err(CoreError::SomeRefused {
+                    action: "resumed",
+                    refused: 1,
+                    of: 3
+                })
+            ),
+            "{answer:?}"
+        );
+        // The slot is held by the lingering run, so the two that were
+        // resumed wait in the queue.
+        assert_eq!(
+            states(&actor),
+            [JobState::Queued, JobState::Paused, JobState::Queued]
+        );
+        lingering.abort();
+    }
 }

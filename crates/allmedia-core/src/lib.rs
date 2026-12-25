@@ -229,8 +229,8 @@ pub(crate) enum Command {
     Settings(oneshot::Sender<Settings>),
     SetSpeedLimit(u64, oneshot::Sender<Result<(), CoreError>>),
     SetMaxActive(usize, oneshot::Sender<Result<(), CoreError>>),
-    PauseAll(oneshot::Sender<()>),
-    ResumeAll(oneshot::Sender<()>),
+    PauseAll(oneshot::Sender<Result<(), CoreError>>),
+    ResumeAll(oneshot::Sender<Result<(), CoreError>>),
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -364,12 +364,19 @@ impl CoreHandle {
         self.ask(|r| Command::SetMaxActive(n, r)).await?
     }
 
+    /// Pauses every download that is waiting or under way.
+    ///
+    /// If some of them refuse, the others are paused all the same and the
+    /// call fails with [`CoreError::SomeRefused`], which says how many.
     pub async fn pause_all(&self) -> Result<(), CoreError> {
-        self.ask(Command::PauseAll).await
+        self.ask(Command::PauseAll).await?
     }
 
+    /// Puts every paused download back in the queue. Like
+    /// [`CoreHandle::pause_all`], it fails with [`CoreError::SomeRefused`]
+    /// when some of them could not be resumed.
     pub async fn resume_all(&self) -> Result<(), CoreError> {
-        self.ask(Command::ResumeAll).await
+        self.ask(Command::ResumeAll).await?
     }
 
     /// Pauses running downloads, saves their progress and stops the core.
