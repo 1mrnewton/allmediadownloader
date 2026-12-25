@@ -7,6 +7,7 @@ mod support;
 
 use std::{
     fs::{self, File},
+    os::unix::fs::DirBuilderExt,
     time::{Duration, Instant},
 };
 
@@ -177,9 +178,15 @@ async fn a_client_of_another_version_is_told_ours() {
     }
 }
 
+/// The folder as the app makes it.
+fn ipc_folder(folder: &Folder) {
+    let path = folder.path().join("ipc");
+    fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+}
+
 /// The lock of an app that is played by hand.
 fn lock(folder: &Folder) -> File {
-    fs::create_dir(folder.path().join("ipc")).unwrap();
+    ipc_folder(folder);
     let lock = File::create(folder.path().join("ipc").join("lock")).unwrap();
     lock.try_lock().unwrap();
     lock
@@ -213,7 +220,7 @@ async fn whoever_does_not_know_the_token_gets_no_request() {
     ] {
         // Without an app, after a crash of one, and while one is starting.
         let folder = Folder::new();
-        fs::create_dir(folder.path().join("ipc")).unwrap();
+        ipc_folder(&folder);
         let other = impostor(&folder, hello);
         let client = Client::new(&folder.endpoint());
         let request = Request::add(["https://a.example/f"]);

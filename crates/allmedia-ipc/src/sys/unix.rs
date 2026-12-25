@@ -83,6 +83,18 @@ pub(crate) fn prepare(folder: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+/// Makes sure, without changing anything, that `folder` is ours and that
+/// nobody else can put something into it.
+pub(crate) fn private(folder: &Path) -> Result<(), Error> {
+    if check(folder, me()?)? & 0o022 == 0 {
+        return Ok(());
+    }
+    Err(Error::Folder {
+        path: folder.to_owned(),
+        problem: FolderProblem::OpenToOthers,
+    })
+}
+
 /// The mode of `folder`, if it is a real folder that belongs to `user`. A
 /// temporary folder is open to everybody, so somebody else may have put
 /// something of theirs where ours should be.
@@ -116,10 +128,11 @@ fn me() -> Result<u32, Error> {
 
 /// Connects to the app. Waits while it has too many clients already.
 pub(crate) async fn connect(address: &Address) -> Result<UnixStream, Error> {
-    check(&address.folder, me()?)?;
+    private(&address.folder)?;
+    let user = me()?;
     loop {
         match UnixStream::connect(address.socket()).await {
-            Ok(stream) => return Ok(stream),
+            Ok(stream) => return answered_by(user, stream),
             Err(e) => match e.kind() {
                 // What Linux says when the queue of the socket is full.
                 io::ErrorKind::WouldBlock => tokio::time::sleep(RETRY).await,
@@ -130,6 +143,18 @@ pub(crate) async fn connect(address: &Address) -> Result<UnixStream, Error> {
                 _ => return Err(io_error("connect to the running app")(e)),
             },
         }
+    }
+}
+
+/// `stream`, if a program of `user` is at the other end. The folder may have
+/// been open to others for a while and have their socket in it.
+fn answered_by(user: u32, stream: UnixStream) -> Result<UnixStream, Error> {
+    match stream.peer_cred() {
+        Ok(peer) if peer.uid() == user => Ok(stream),
+        Ok(_) => Err(Error::OtherUser),
+        // It hung up already.
+        Err(e) if e.kind() == io::ErrorKind::NotConnected => Err(Error::NotRunning),
+        Err(e) => Err(io_error("find out who answered")(e)),
     }
 }
 
@@ -354,6 +379,41 @@ mod tests {
             problem(check(&folder.0, user + 1)),
             FolderProblem::OtherOwner
         );
+    }
+
+    #[tokio::test]
+    async fn an_app_of_another_user_is_not_asked() {
+        let user = me().unwrap();
+        let (ours, _theirs) = UnixStream::pair().unwrap();
+        assert!(answered_by(user, ours).is_ok());
+        let (ours, _theirs) = UnixStream::pair().unwrap();
+        let other = answered_by(user + 1, ours);
+        assert!(matches!(other, Err(Error::OtherUser)), "{other:?}");
+    }
+
+    #[tokio::test]
+    async fn a_client_does_not_use_a_folder_that_others_can_change() {
+        let limit = std::time::Duration::from_secs(20);
+        for deep in [false, true] {
+            let folder = Folder::new(if deep { "open-deep" } else { "open" });
+            let endpoint = if deep {
+                folder.deep_endpoint()
+            } else {
+                Endpoint::new(&folder.0).unwrap()
+            };
+            let _app = claim(&endpoint).await.unwrap();
+            let client = Client::new(&endpoint);
+            for place in [endpoint.folder(), &endpoint.address().folder] {
+                for loose in [0o777, 0o720, 0o702] {
+                    fs::set_permissions(place, Permissions::from_mode(loose)).unwrap();
+                    let sent = client.send(&Request::Ping, limit).await;
+                    assert_eq!(problem(sent), FolderProblem::OpenToOthers, "{loose:o}");
+                }
+                fs::set_permissions(place, Permissions::from_mode(0o700)).unwrap();
+            }
+            let sent = client.send(&Request::Ping, limit).await;
+            assert_eq!(sent.unwrap(), Reply::Accepted);
+        }
     }
 
     #[tokio::test]

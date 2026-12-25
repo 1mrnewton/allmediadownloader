@@ -49,6 +49,12 @@ pub(crate) fn prepare(folder: &Path) -> Result<(), Error> {
     fs::create_dir_all(folder).map_err(io_error("make the folder for the lock"))
 }
 
+/// Who may use `folder` can't be asked without a crate for it. The README
+/// says what follows from that.
+pub(crate) fn private(_folder: &Path) -> Result<(), Error> {
+    Ok(())
+}
+
 /// Connects to the app. Waits while it has too many clients already.
 pub(crate) async fn connect(address: &Address) -> Result<NamedPipeClient, Error> {
     loop {

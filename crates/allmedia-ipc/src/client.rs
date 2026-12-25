@@ -67,6 +67,7 @@ impl Client {
 pub(crate) async fn greeted(
     endpoint: &Endpoint,
 ) -> Result<impl AsyncRead + AsyncWrite + Unpin + use<>, Error> {
+    sys::private(endpoint.folder())?;
     let note = Note::read(&endpoint.note_path())?.ok_or(Error::NotRunning)?;
     let mut stream = sys::connect(endpoint.address()).await?;
     let hello = frame::encode(&Hello::ours()).map_err(Error::Request)?;

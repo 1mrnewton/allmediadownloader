@@ -30,6 +30,8 @@ pub enum Error {
     Version { ours: u32, theirs: u32 },
     /// Whoever answered does not speak this protocol. Nothing was sent.
     Protocol,
+    /// Whoever answered runs as another user. Nothing was sent.
+    OtherUser,
     /// The request was sent and no answer came in time. The app may or may
     /// not have taken it.
     NoReply,
@@ -47,6 +49,7 @@ impl fmt::Display for Error {
             Self::Unresponsive => f.write_str("the app is running but does not respond"),
             Self::Version { ours, theirs } => write_version(f, "the running app", *ours, *theirs),
             Self::Protocol => f.write_str("the running app gave an answer that makes no sense"),
+            Self::OtherUser => f.write_str("another user's program answered in place of the app"),
             Self::NoReply => f.write_str("the app did not say in time whether it took the request"),
         }
     }
@@ -69,6 +72,8 @@ pub enum FolderProblem {
     Symlink,
     NotAFolder,
     OtherOwner,
+    /// Other users may put something into it.
+    OpenToOthers,
 }
 
 impl fmt::Display for FolderProblem {
@@ -77,6 +82,7 @@ impl fmt::Display for FolderProblem {
             Self::Symlink => "is a symbolic link",
             Self::NotAFolder => "is not a folder",
             Self::OtherOwner => "belongs to another user",
+            Self::OpenToOthers => "can be changed by other users",
         })
     }
 }

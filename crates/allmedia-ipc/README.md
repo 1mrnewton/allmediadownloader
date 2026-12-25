@@ -68,13 +68,15 @@ Any program that runs as the same user may connect. Others may not:
 
 - The folder of the socket has mode 0700 and the socket 0600. A folder that
   is a symbolic link, is no folder or belongs to another user is refused, by
-  clients too, so nobody else can put a socket there and collect cookies.
+  clients too, so nobody else can put a socket there and collect cookies. If
+  somebody has opened the folder to others, the app closes it again when it
+  starts, and a client refuses it (`FolderProblem::OpenToOthers`).
 - A client sends its request only to an app that greets it with the token of
   the note. The token is random and new with every start, and the note can be
   read by the same user only. So a program that takes the name of the socket
   or pipe gets no cookies, also while no app is running.
-- On Unix the listener asks the system who the client is, and drops other
-  users.
+- On Unix each side asks the system who the other one is, and leaves if it is
+  another user.
 - On Windows the pipe refuses clients from other machines, and is only opened
   if no pipe of that name exists. Its rights are the system's defaults: other
   users may open it for reading, which gets them nothing, because a client is

@@ -6,12 +6,12 @@
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
-pub(crate) use unix::{Acceptor, Address, Guard, ServerStream, connect, prepare};
+pub(crate) use unix::{Acceptor, Address, Guard, ServerStream, connect, prepare, private};
 
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub(crate) use windows::{Acceptor, Address, Guard, ServerStream, connect, prepare};
+pub(crate) use windows::{Acceptor, Address, Guard, ServerStream, connect, prepare, private};
 
 /// The pause before trying again what another process has to make possible.
 pub(crate) const RETRY: std::time::Duration = std::time::Duration::from_millis(20);
