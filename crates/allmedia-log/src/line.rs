@@ -59,11 +59,12 @@ impl Parts {
             return;
         }
         let _ = write!(self.fields, " {}=", field.name());
-        // Already quoted values (debug strings) stay as they are.
-        if value.is_empty() || (value.contains(char::is_whitespace) && !value.starts_with('"')) {
-            let _ = write!(self.fields, "\"{value}\"");
-        } else {
+        // Debug strings come quoted and stay as they are.
+        let plain = !value.is_empty() && !value.contains(|c: char| c.is_whitespace() || c == '"');
+        if plain || is_quoted(value) {
             self.fields.push_str(value);
+        } else {
+            let _ = write!(self.fields, "\"{}\"", value.replace('"', "\\\""));
         }
     }
 }
@@ -80,11 +81,33 @@ impl Visit for Parts {
     }
 }
 
-/// Line breaks and other control characters, escaped.
+/// Whether a value is one quoted string, from its first character to its
+/// last. Another value could end early and pass for more fields.
+fn is_quoted(value: &str) -> bool {
+    let Some(inner) = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) else {
+        return false;
+    };
+    let mut escaped = false;
+    for c in inner.chars() {
+        match c {
+            '"' if !escaped => return false,
+            '\\' => escaped = !escaped,
+            _ => escaped = false,
+        }
+    }
+    !escaped
+}
+
+/// Line breaks, control characters and marks that change the direction of
+/// the text, escaped.
 fn one_line(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 1);
     for c in text.chars() {
-        if c.is_control() {
+        let hidden = matches!(
+            c,
+            '\u{2028}' | '\u{2029}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        );
+        if c.is_control() || hidden {
             out.extend(c.escape_default());
         } else {
             out.push(c);
@@ -93,28 +116,69 @@ fn one_line(text: &str) -> String {
     out
 }
 
-/// The text with every `scheme://` link reduced to scheme, host and path.
-/// A query is where signatures and tokens travel.
+/// The text with every link reduced to scheme, host and path. A query is
+/// where signatures and tokens travel. In a link without a host
+/// (`magnet:?…`) it is all there is, so only the scheme stays.
 fn without_link_secrets(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(at) = rest.find("://") {
-        let (before, link) = rest.split_at(at + 3);
+    while let Some(colon) = rest.find(':') {
+        let (before, after) = rest.split_at(colon + 1);
         out.push_str(before);
-        // Brackets and commas may be part of a query, so they do not end a
-        // link: losing a bracket after one is better than keeping a token.
-        let end = link
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '<' | '>'))
-            .unwrap_or(link.len());
-        let (link, after) = link.split_at(end);
-        let shown = link.split(['?', '#']).next().unwrap_or("");
-        let host_end = shown.find(['/', '\\']).unwrap_or(shown.len());
-        let host_start = shown[..host_end].rfind('@').map_or(0, |i| i + 1);
-        out.push_str(&shown[host_start..]);
-        rest = after;
+        rest = if let Some(link) = after.strip_prefix("//") {
+            let (link, after) = link.split_at(link_end(link));
+            out.push_str("//");
+            push_link(link, &mut out);
+            after
+        } else if after.starts_with('?') {
+            &after[link_end(after)..]
+        } else {
+            after
+        };
     }
     out.push_str(rest);
     out
+}
+
+/// Where a link at the start of `text` ends. Brackets and commas may be part
+/// of a query, so they do not end it: losing a bracket after a link is better
+/// than keeping a token.
+fn link_end(text: &str) -> usize {
+    text.find(|c: char| c.is_whitespace() || matches!(c, '"' | '<' | '>'))
+        .unwrap_or(text.len())
+}
+
+/// Appends what may be known of a link, given without its `scheme://`.
+fn push_link(link: &str, out: &mut String) {
+    let mut link = link.split(['?', '#']).next().unwrap_or("");
+    loop {
+        let host_end = link.find(['/', '\\']).unwrap_or(link.len());
+        let (host, path) = link.split_at(host_end);
+        let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
+        if !is_host(host) {
+            out.push('…');
+            return;
+        }
+        out.push_str(host);
+        // The path may hold another link, with a login of its own.
+        let Some(inner) = path.find("://") else {
+            out.push_str(path);
+            return;
+        };
+        out.push_str(&path[..inner + 3]);
+        link = &path[inner + 3..];
+    }
+}
+
+/// Whether this can be `host` or `host:port`. Anything else after a colon is
+/// a password with a `/`, `?` or `#` in it that cut the link short.
+fn is_host(text: &str) -> bool {
+    match text.rsplit_once(':') {
+        // The colons of an IPv6 address are inside brackets.
+        Some((host, _)) if host.starts_with('[') && !host.ends_with(']') => true,
+        Some((_, port)) => port.bytes().all(|b| b.is_ascii_digit()),
+        None => true,
+    }
 }
 
 /// A time as `2026-12-25T09:55:19.123Z`.
@@ -196,13 +260,59 @@ mod tests {
             ),
             ("what? no link # here", "what? no link # here"),
             ("ends in ://", "ends in ://"),
+            // Ports and addresses are no logins.
+            (
+                "http://[::1]:80/a http://[::1] http://a.test:8080: refused",
+                "http://[::1]:80/a http://[::1] http://a.test:8080: refused",
+            ),
+            // A link inside another one's path.
+            (
+                "https://old.test/web/https://u:p@a.test/v?t=1 n=1",
+                "https://old.test/web/https://a.test/v n=1",
+            ),
+            // A password with a character that ends the host: where the login
+            // ends is anybody's guess, so nothing of the link stays.
+            ("https://u:pa?ss@a.test/v n=1", "https://… n=1"),
+            ("https://u:pa/ss@a.test/v n=1", "https://… n=1"),
+            ("https://u:pa#ss@a.test/v n=1", "https://… n=1"),
+            // Links without a host carry everything in the query.
+            (
+                "magnet:?xt=urn:btih:ab&tr=http://t.test/key/announce n=1",
+                "magnet: n=1",
+            ),
+            ("MAGNET:?xt=1", "MAGNET:"),
         ] {
             assert_eq!(without_link_secrets(given), kept);
         }
     }
 
     #[test]
+    fn many_links_in_one_text_take_no_time() {
+        for part in ["://", ":?", "https://u:p@a.test/", "https://a.test/?q "] {
+            let text = part.repeat(200_000);
+            let start = std::time::Instant::now();
+            without_link_secrets(&text);
+            assert!(start.elapsed() < Duration::from_secs(5), "{part}");
+        }
+    }
+
+    #[test]
     fn control_characters_are_escaped() {
         assert_eq!(one_line("a\r\nb\tc\u{1b}é"), "a\\r\\nb\\tc\\u{1b}é");
+        // Some viewers break a line at these, or show what follows in
+        // another order.
+        assert_eq!(
+            one_line("a\u{2028}b\u{85}c\u{202e}d\u{2066}e"),
+            "a\\u{2028}b\\u{85}c\\u{202e}d\\u{2066}e"
+        );
+    }
+
+    #[test]
+    fn a_value_cannot_pass_for_two() {
+        assert!(is_quoted(r#""a \"b\" c""#));
+        assert!(is_quoted(r#""""#));
+        for value in [r#"""#, r#""a" ok="b""#, r#""a\""#, "a", r#"a""#] {
+            assert!(!is_quoted(value), "{value}");
+        }
     }
 }

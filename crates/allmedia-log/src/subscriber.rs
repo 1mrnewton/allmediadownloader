@@ -126,6 +126,23 @@ mod tests {
     }
 
     #[test]
+    fn a_hostile_message_stays_one_line() {
+        let folder = Folder::new("hostile");
+        with_default(&dispatch(&Config::new(folder.log())), || {
+            // A file name from a server: a made-up line, a colour, a bell.
+            let name = "a.mp4\r\n2026-12-25T00:00:00.000Z ERROR allmedia_x \u{1b}[31mfake\u{7}";
+            info!(target: "allmedia_x", name, "saving {name}");
+            info!(target: "allmedia_x", name = "a\" ok=\"b", "next");
+        });
+        let text = fs::read_to_string(folder.log()).unwrap();
+        assert!(!text.contains(['\r', '\u{1b}', '\u{7}']), "{text:?}");
+        let lines = lines(&folder.log());
+        assert_eq!(lines.len(), 2, "{text}");
+        assert!(lines[0].starts_with(r"INFO  allmedia_x saving a.mp4\r\n2026-"));
+        assert_eq!(lines[1], r#"INFO  allmedia_x next name="a\" ok=\"b""#);
+    }
+
+    #[test]
     fn a_very_long_line_is_cut() {
         let folder = Folder::new("long");
         with_default(&dispatch(&Config::new(folder.log())), || {

@@ -16,8 +16,13 @@ println!("{}", log.path().display());
 ```
 
 A line is the UTC time, the level, the target, the message, then the event's
-fields. A value with a space in it is quoted, a line break is written as `\n`,
-and a line longer than 8 KiB is cut.
+fields. A value with a space in it is quoted, and a line longer than 8 KiB is
+cut.
+
+Much of what is logged comes from servers: file names, error texts. None of it
+can break out of its line. Line breaks, control characters (a terminal's
+escape codes among them) and marks that turn the direction of the text are
+written out, as `\n` or `\u{1b}`.
 
 ## Settings (`Config`)
 
@@ -38,9 +43,17 @@ the file with its frames.
   error, and so is a file that cannot be made; neither panics, and after
   either nothing is installed.
 - Logging never fails for the caller. A line that cannot be written is
-  dropped, and the next one tries to open the file again.
+  dropped, and the next one tries to open the file again. A line that a full
+  disk cut short is ended before the next one is written.
 - Each line is one write to the file, made before the call returns, so the
   last lines before a crash are there. Nothing needs flushing on the way out.
+- A log that was deleted while the app runs is made again at the next line.
+- At the cap the newest lines stay: all of the full file as `<name>.1`, or its
+  newer half where it cannot be renamed.
+- Two processes may write to one file. Neither cuts into the other's lines,
+  and each follows when the other moves the file aside.
+- On Unix only the owner can read the file, whatever its rights were before.
+  On Windows it has the rights of its folder.
 - Spans are accepted and not written.
 
 ## No secrets
@@ -51,5 +64,8 @@ token, and people attach logs to bug reports.
 
 Links have a safety net, because one is easily logged whole: in anything of
 the form `scheme://…` the user name, the password, the query and the fragment
-are left out. It knows nothing about other secrets, nor about a link written
-without its scheme.
+are left out, also of a link inside another one's path. If what stands for the
+host cannot be one (a password with a `/` in it does that), nothing of the
+link stays. Of a link that is only a query, like `magnet:?…`, the scheme stays.
+The net knows nothing about other secrets, nor about a link written without
+its scheme, and a space ends a link.
