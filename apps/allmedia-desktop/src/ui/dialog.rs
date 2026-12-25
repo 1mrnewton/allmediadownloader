@@ -245,9 +245,10 @@ impl Render for Dialog {
             .children(option)
             .child(buttons)
             // While it waits for an answer, nothing behind it gets the keys.
-            .when(!self.answered, |panel| {
-                panel.child(focus_keeper(&self.panel))
-            });
+            .child(focus_keeper(&self.panel, {
+                let dialog = cx.weak_entity();
+                move |cx| dialog.upgrade().is_some_and(|d| !d.read(cx).answered)
+            }));
 
         // The scrim takes every press, and a press on it does nothing.
         let scrim = div()

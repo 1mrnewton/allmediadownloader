@@ -105,7 +105,7 @@ where
                 cx.stop_propagation();
             }
         })
-        .child(focus_keeper(&focus))
+        .child(focus_keeper(&focus, |_| true))
         // Listens to the window, not to an element: a press on a menu or a
         // dialog, which cover this root, counts as well.
         .child(
@@ -126,30 +126,43 @@ where
 /// An unseen child that gives the focus to `home` whenever nothing drawn
 /// inside `home` has it. It is not taken from an open menu or dialog: that
 /// one may stand over `home`.
-pub(super) fn focus_keeper(home: &FocusHandle) -> impl IntoElement + use<> {
+///
+/// It looks after the frame it was drawn in. By then `wanted` may have become
+/// false: a dialog that was answered must not take back the focus it has just
+/// given away.
+pub(super) fn focus_keeper<W>(home: &FocusHandle, wanted: W) -> impl IntoElement + use<W>
+where
+    W: Fn(&App) -> bool + 'static,
+{
     let home = home.clone();
     canvas(
         |_, _, _| (),
         move |_, (), window, _| {
-            window.on_next_frame(move |window, cx| keep_focus(home, window, cx));
+            window.on_next_frame(move |window, cx| keep_focus(home, wanted, window, cx));
         },
     )
     .absolute()
 }
 
-fn keep_focus(home: FocusHandle, window: &mut Window, cx: &mut App) {
+fn keep_focus(
+    home: FocusHandle,
+    wanted: impl Fn(&App) -> bool + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let lost = window.focused(cx);
     let held = window
         .context_stack()
         .iter()
         .any(|context| context.contains(MENU) || context.contains(DIALOG));
-    if held || home.contains_focused(window, cx) {
+    if held || !wanted(cx) || home.contains_focused(window, cx) {
         return;
     }
     // A menu or a dialog that has just taken the focus is drawn only now:
     // look once more after that.
     window.on_next_frame(move |window, cx| {
-        if window.focused(cx) == lost && !home.contains_focused(window, cx) {
+        let still = window.focused(cx) == lost && wanted(cx);
+        if still && !home.contains_focused(window, cx) {
             window.focus(&home);
         }
     });
