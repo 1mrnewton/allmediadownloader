@@ -170,9 +170,20 @@ fn a_stream_of_hundreds_of_pieces_is_joined() {
             clock += i64::from(got.duration);
         }
     }
-    // A hundred seconds of picture, give or take the restarts' seams.
-    let length = got.video().ends();
-    assert!((99.0..101.0).contains(&length), "{length}");
+    // Each round is as long as its sound, 1.0232 s; the picture is held for
+    // the bit it is shorter, or the two would drift apart.
+    let round = want.audio().samples[..45]
+        .iter()
+        .map(|sample| f64::from(sample.duration) / 44_100.0)
+        .sum::<f64>();
+    let length = got.ends();
+    assert!((length - 100.0 * round).abs() < 0.1, "{length}");
+    for number in 0..100 {
+        let shown = |track: &support::Track, each: usize| track.shown()[number * each];
+        let apart = shown(got.video(), 25) - shown(got.audio(), 45);
+        let wanted = shown(want.video(), 25) - shown(want.audio(), 45);
+        assert!((apart - wanted).abs() < 0.0005, "round {number}: {apart}");
+    }
     assert_eq!(listing(&dir).len(), 302);
 }
 
