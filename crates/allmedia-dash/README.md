@@ -135,7 +135,9 @@ end in wrong bytes on disk. This is every refusal of `parse`. Each is a
   `timescale` or `duration` of 0; times and numbers that run past 64 bits.
 - **`Initialization` and `SegmentURL`**: a byte range that is not
   `first-last`; a `SegmentURL` with neither `media` nor `mediaRange` among
-  others.
+  others; outside a `SegmentBase`, an `Initialization` with neither
+  `sourceURL` nor `range`, or one that is the whole file the segments of a
+  `SegmentList` are parts of.
 - **`SegmentTemplate`**: no `media`; a placeholder that is not known, has no
   partner `$`, or a format other than `%0Nd`; `$RepresentationID$` or
   `$Bandwidth$` where the representation has none; `$Number$` or `$Time$` in

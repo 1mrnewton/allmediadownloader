@@ -240,6 +240,17 @@ pub(crate) struct ListEntry {
     pub(crate) range: Option<ByteRange>,
 }
 
+impl ListEntry {
+    pub(crate) fn url(&self, base: &Url) -> Result<Url, DashError> {
+        match &self.media {
+            Some(media) => base
+                .join(media)
+                .map_err(|_| DashError::InvalidUrl { line: self.line }),
+            None => Ok(base.clone()),
+        }
+    }
+}
+
 /// A pattern the segments' links are made from.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -650,18 +661,13 @@ impl Iterator for Segments<'_> {
                 let index = clock.index;
                 let tick = clock.next();
                 let entry = list.entries.get(index as usize)?;
-                let url = match &entry.media {
-                    Some(media) => list.base.join(media),
-                    None => Ok(Url::clone(&list.base)),
-                };
-                url.map_err(|_| DashError::InvalidUrl { line: entry.line })
-                    .map(|url| Segment {
-                        number: list.start_number.saturating_add(index),
-                        url,
-                        byte_range: entry.range,
-                        start: tick.as_ref().map(|tick| tick.start),
-                        duration: tick.as_ref().and_then(|tick| tick.duration),
-                    })
+                entry.url(&list.base).map(|url| Segment {
+                    number: list.start_number.saturating_add(index),
+                    url,
+                    byte_range: entry.range,
+                    start: tick.as_ref().map(|tick| tick.start),
+                    duration: tick.as_ref().and_then(|tick| tick.duration),
+                })
             }
             Walk::Template {
                 template,

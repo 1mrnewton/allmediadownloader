@@ -341,6 +341,17 @@ impl Parser<'_> {
                     base.file(line, "SegmentURL")?;
                 }
                 let entries = entries.list;
+                if let (Some(section), Some(first)) = (&initialization, entries.first())
+                    && section.byte_range.is_none()
+                    && first.range.is_some()
+                    && first.url(&base.url).is_ok_and(|url| url == section.url)
+                {
+                    return Err(DashError::InvalidElement {
+                        line,
+                        element: "SegmentList",
+                        reason: "the initialization section is the whole file the segments are in",
+                    });
+                }
                 start_number.checked_add(entries.len() as u64).ok_or(
                     DashError::InvalidElement {
                         line,
@@ -647,7 +658,7 @@ impl SegmentInfo {
             (Kind::Template, Some(text)) => Some(Initialization::Template(text)),
             _ => node
                 .first("Initialization")
-                .map(read_initialization)
+                .map(|section| read_initialization(section, kind))
                 .transpose()?,
         };
         let entries = match kind {
@@ -674,14 +685,26 @@ impl SegmentInfo {
     }
 }
 
-fn read_initialization(node: Node<'_, '_>) -> Result<Initialization, DashError> {
+fn read_initialization(node: Node<'_, '_>, kind: Kind) -> Result<Initialization, DashError> {
+    let line = node.line();
+    let source = node.attribute("sourceURL").map(|text| Text {
+        text: Arc::from(text),
+        line,
+    });
+    let range = byte_range(node, "Initialization", "range")?;
+    // To the letter it is all of the `BaseURL`: a folder, or the file the
+    // segments are parts of. Only in a `SegmentBase` does that do no harm.
+    if source.is_none() && range.is_none() && kind != Kind::Base {
+        return Err(DashError::InvalidElement {
+            line,
+            element: "Initialization",
+            reason: "neither sourceURL nor range says where it is",
+        });
+    }
     Ok(Initialization::Element {
-        source: node.attribute("sourceURL").map(|text| Text {
-            text: Arc::from(text),
-            line: node.line(),
-        }),
-        range: byte_range(node, "Initialization", "range")?,
-        line: node.line(),
+        source,
+        range,
+        line,
     })
 }
 

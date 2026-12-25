@@ -323,6 +323,41 @@ fn a_list_entry_that_says_nothing() {
 }
 
 #[test]
+fn an_initialization_section_that_would_be_fetched_as_the_whole_file() {
+    let nameless = "neither sourceURL nor range says where it is";
+    for section in ["<Initialization/>", "<Initialization sourceURL=''/>"] {
+        for base in ["<BaseURL>f.mp4</BaseURL>", "<BaseURL>d/</BaseURL>", ""] {
+            for segments in [
+                "<SegmentList>\n[]<SegmentURL mediaRange='100-199'/>\
+                 <SegmentURL mediaRange='200-299'/></SegmentList>",
+                "<SegmentTemplate media='$Number$' duration='4'>\n[]</SegmentTemplate>",
+            ] {
+                let description = format!("{base}{}", segments.replace("[]", section));
+                assert_eq!(reason("Initialization", 3, &description), nameless);
+            }
+        }
+    }
+    // The attribute of a template goes before the element.
+    accepted(&described(
+        "<SegmentTemplate media='$Number$' initialization='i'><Initialization/></SegmentTemplate>",
+    ));
+
+    let list = |segment: &str| {
+        format!(
+            "<BaseURL>f.mp4</BaseURL><SegmentList><Initialization sourceURL='f.mp4'/>\
+             <SegmentURL {segment}/></SegmentList>"
+        )
+    };
+    for segment in ["mediaRange='100-199'", "media='f.mp4' mediaRange='100-199'"] {
+        assert_eq!(
+            reason("SegmentList", 2, &list(segment)),
+            "the initialization section is the whole file the segments are in"
+        );
+    }
+    accepted(&described(&list("media='1.mp4' mediaRange='100-199'")));
+}
+
+#[test]
 fn templates() {
     let of = |attributes: &str| {
         reason(
