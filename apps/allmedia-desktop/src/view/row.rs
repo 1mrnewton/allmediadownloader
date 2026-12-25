@@ -116,7 +116,7 @@ impl MainView {
                         .child(ui::small_button("retry", "Retry", t).on_click(cx.listener(
                             move |this, click, _, cx| {
                                 cx.stop_propagation();
-                                this.presses.note(Press::now(id, click));
+                                this.presses.note_retry(Press::now(id, click));
                                 this.toggle(id, cx);
                             },
                         ))),
@@ -199,7 +199,8 @@ impl MainView {
                 // The row under the button is not clicked.
                 cx.stop_propagation();
                 match action {
-                    Action::Pause | Action::Resume | Action::Retry => {
+                    Action::Pause => this.press_pause(id, click, cx),
+                    Action::Resume | Action::Retry => {
                         this.presses.note(Press::now(id, click));
                         this.toggle(id, cx);
                     }
@@ -225,6 +226,16 @@ impl MainView {
         ))
     }
 
+    /// Pauses the download, unless the press was one more of Retry.
+    fn press_pause(&mut self, id: JobId, click: &ClickEvent, cx: &mut Context<Self>) {
+        let Some(row) = self.list.get(id) else {
+            return;
+        };
+        if self.presses.pauses(row, Press::now(id, click)) {
+            self.toggle(id, cx);
+        }
+    }
+
     /// Takes the row off the list, if the press was meant for that.
     fn press_remove(&mut self, id: JobId, click: &ClickEvent, cx: &mut Context<Self>) {
         let Some(row) = self.list.get(id) else {
@@ -236,7 +247,7 @@ impl MainView {
     }
 }
 
-/// Tells whether a press on Remove was meant for it.
+/// Tells whether a press on Remove or Pause was meant for it.
 ///
 /// The buttons under a resting pointer change: Retry gives way to those of a
 /// running download, a failure brings it back, and a row that leaves gives
@@ -255,6 +266,9 @@ struct Press {
     position: Point<Pixels>,
     /// It took its row away.
     removed: bool,
+    /// It was Retry, or came after it on its spot, and the pointer has not
+    /// left that spot since.
+    retried: bool,
 }
 
 impl Presses {
@@ -263,9 +277,41 @@ impl Presses {
         self.last = Some(press);
     }
 
+    /// A press of Retry. Where it stands, Remove stands next.
+    fn note_retry(&mut self, press: Press) {
+        self.note(Press {
+            retried: true,
+            ..press
+        });
+    }
+
+    /// The pointer is here now. Once it has left the spot of Retry, a press
+    /// on that spot is one somebody came back for.
+    pub(super) fn pointer_at(&mut self, position: Point<Pixels>) {
+        if let Some(last) = &mut self.last {
+            last.retried &= last.is_on_spot(position);
+        }
+    }
+
+    /// A press of Pause. Returns whether it pauses.
+    fn pauses(&mut self, row: &Row, press: Press) -> bool {
+        let press = self.after_retry(press);
+        self.note(press);
+        !press.is_one_more_retry(row)
+    }
+
+    /// The press, with whether it comes after Retry on its spot.
+    fn after_retry(&self, press: Press) -> Press {
+        Press {
+            retried: self.last.is_some_and(|last| press.follows_retry(last)),
+            ..press
+        }
+    }
+
     /// A press of the button that takes this row away. Returns whether it
     /// does.
     fn removes(&mut self, row: &Row, press: Press) -> bool {
+        let press = self.after_retry(press);
         let removed = self.is_meant(row, press);
         // One that does nothing counts as one more of the button before: a
         // hand may go on pressing Retry. Only after a removal the time runs
@@ -278,6 +324,9 @@ impl Presses {
     }
 
     fn is_meant(&self, row: &Row, press: Press) -> bool {
+        if press.is_one_more_retry(row) {
+            return false;
+        }
         let is_new = |then: Option<Instant>| then.is_some_and(|then| press.is_soon_after(then));
         match self.last.filter(|&last| press.is_on_spot_of(last)) {
             // The row that stood here is gone and this one has its place.
@@ -313,6 +362,7 @@ impl Press {
             at: Instant::now(),
             position: click.position(),
             removed: false,
+            retried: false,
         }
     }
 
@@ -324,8 +374,23 @@ impl Press {
         last.removed && self.is_soon_after(last.at) && self.is_on_spot_of(last)
     }
 
+    fn follows_retry(self, last: Self) -> bool {
+        last.retried && last.row == self.row && self.is_on_spot_of(last)
+    }
+
+    /// Whether a hand on the spot of Retry is still pressing Retry: there
+    /// is no answer yet, however long that takes, or it has only just come.
+    fn is_one_more_retry(self, row: &Row) -> bool {
+        let is_new = row.changed.is_some_and(|then| self.is_soon_after(then));
+        self.retried && (row.is_awaiting_answer() || is_new)
+    }
+
     fn is_on_spot_of(self, last: Self) -> bool {
-        let moved = self.position - last.position;
+        last.is_on_spot(self.position)
+    }
+
+    fn is_on_spot(self, position: Point<Pixels>) -> bool {
+        let moved = position - self.position;
         let is_near = |distance: Pixels| f32::from(distance).abs() < Self::SPOT;
         is_near(moved.x) && is_near(moved.y)
     }
@@ -538,6 +603,7 @@ mod tests {
             at,
             position: point(px(1085.), px(110.)),
             removed: false,
+            retried: false,
         }
     }
 
@@ -585,6 +651,101 @@ mod tests {
         // Without a press before it on that spot, Remove was meant: it has
         // been in its place since the row was tried again.
         assert!(Presses::default().removes(&retried, press(&retried, at(1460))));
+    }
+
+    /// Retry pressed at `start`; the row waits for a server that is slow.
+    fn retried(state: JobState, downloaded: u64, start: Instant) -> (Presses, Row) {
+        let mut row = row(state, downloaded);
+        row.remove_moved = Some(start);
+        row.changed = Some(start);
+        let mut presses = Presses::default();
+        presses.note_retry(press(&row, start));
+        (presses, row)
+    }
+
+    #[test]
+    fn a_press_on_the_spot_of_retry_takes_nothing_while_there_is_no_answer() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let times = [0, 500, 1000, 1200, 1399, 2000, 3000, 60_000];
+        for state in [JobState::Probing, JobState::Queued] {
+            for downloaded in [0, 250] {
+                // One late press.
+                for ms in times {
+                    let (mut presses, row) = retried(state.clone(), downloaded, start);
+                    assert!(!presses.removes(&row, press(&row, at(ms))), "{ms} ms");
+                }
+                // The same presses, one after the other.
+                let (mut presses, row) = retried(state.clone(), downloaded, start);
+                for ms in times {
+                    assert!(!presses.removes(&row, press(&row, at(ms))), "{ms} ms");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_press_on_the_spot_of_retry_does_not_pause_either() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let (mut presses, mut row) = retried(JobState::Probing, 250, start);
+        for ms in [500, 1200, 3000] {
+            assert!(!presses.pauses(&row, press(&row, at(ms))), "{ms} ms");
+        }
+        // The answer comes, and has to stand for a second.
+        row.job.state = JobState::Downloading;
+        row.changed = Some(at(3500));
+        assert!(!presses.pauses(&row, press(&row, at(4499))));
+        assert!(presses.pauses(&row, press(&row, at(4500))));
+        // Without Retry before it, Pause pauses at once.
+        assert!(Presses::default().pauses(&row, press(&row, at(3501))));
+    }
+
+    #[test]
+    fn once_the_pointer_has_left_the_spot_of_retry_a_press_there_is_meant() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let spot = point(px(1085.), px(110.));
+        let removes = |pointer: &[Point<Pixels>], ms| {
+            let (mut presses, row) = retried(JobState::Probing, 250, start);
+            for &position in pointer {
+                presses.pointer_at(position);
+            }
+            presses.removes(&row, press(&row, at(ms)))
+        };
+        // The hand trembles.
+        let near = spot + point(px(4.), px(-3.));
+        assert!(!removes(&[near, spot], 2000));
+        // It went to the row below and came back.
+        let away = spot + point(px(0.), px(ROW_H));
+        assert!(removes(&[near, away, spot], 2000));
+        // That was quick: not enough time to see what Retry did.
+        assert!(!removes(&[away, spot], 600));
+        // Never on that spot: it was meant for Remove from the start.
+        let (mut presses, row) = retried(JobState::Probing, 250, start);
+        let beside = Press {
+            position: spot - point(px(CONTROL_MD + SP_4), px(0.)),
+            ..press(&row, at(2000))
+        };
+        assert!(presses.removes(&row, beside));
+    }
+
+    #[test]
+    fn an_answer_to_retry_has_to_stand_for_a_second() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        // Pressed again while nothing had come, then the server answers
+        // after 3 s.
+        let removes = |ms| {
+            let (mut presses, waiting) = retried(JobState::Probing, 250, start);
+            assert!(!presses.removes(&waiting, press(&waiting, at(1200))));
+            let mut answered = waiting.clone();
+            answered.job.state = JobState::Downloading;
+            answered.changed = Some(at(3000));
+            presses.removes(&answered, press(&answered, at(ms)))
+        };
+        assert!(!removes(3000) && !removes(3999));
+        assert!(removes(4000));
     }
 
     #[test]

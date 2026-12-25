@@ -5,8 +5,8 @@ use std::{collections::VecDeque, path::PathBuf, time::Duration};
 
 use allmedia_core::{AddRequest, CoreError, CoreEvent, CoreHandle, JobId, JobView, Settings};
 use gpui::{
-    AsyncApp, ClipboardItem, Context, Entity, FocusHandle, Focusable, SharedString, Subscription,
-    Task, UniformListScrollHandle, WeakEntity, Window, div, prelude::*,
+    AsyncApp, ClipboardItem, Context, Entity, FocusHandle, Focusable, MouseMoveEvent, SharedString,
+    Subscription, Task, UniformListScrollHandle, WeakEntity, Window, div, prelude::*,
 };
 use tokio::sync::broadcast::{Receiver, error::RecvError};
 use tracing::{error, info, warn};
@@ -445,6 +445,9 @@ impl Render for MainView {
             .child(self.render_status_bar(&t));
 
         self.window_actions(div(), cx)
+            .on_mouse_move(cx.listener(|this, moved: &MouseMoveEvent, _, _| {
+                this.presses.pointer_at(moved.position);
+            }))
             .relative()
             .size_full()
             .flex()

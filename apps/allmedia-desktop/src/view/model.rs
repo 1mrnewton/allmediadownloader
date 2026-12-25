@@ -186,6 +186,12 @@ impl Row {
         matches!(self.state(), State::Done | State::Failed) && !self.loses_data_when_removed()
     }
 
+    /// Whether the download has been asked for and nothing has come of it
+    /// yet: it waits its turn, or for the server.
+    pub(super) fn is_awaiting_answer(&self) -> bool {
+        matches!(self.state(), State::Queued | State::FindingMedia)
+    }
+
     /// The first thing to do with this row.
     pub(super) fn action(&self) -> Option<Action> {
         match self.state() {
@@ -1678,6 +1684,14 @@ mod tests {
         assert_eq!(action(JobState::Finalizing), None);
         assert_eq!(action(JobState::Completed), Some(Action::Reveal));
         assert_eq!(action(failed()), Some(Action::Retry));
+    }
+
+    #[test]
+    fn finding_media_offers_pause_as_soon_as_there_is_data_on_disk() {
+        let action = |downloaded| row(JobState::Probing, downloaded, None).action();
+        assert_eq!(action(0), Some(Action::Cancel));
+        assert_eq!(action(1), Some(Action::Pause));
+        assert_eq!(action(12_000_000), Some(Action::Pause));
     }
 
     #[test]
