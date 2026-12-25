@@ -177,6 +177,9 @@ fn explain(ctx: &Ctx<'_>, failure: Failure, step: Step) -> JsError {
 /// Describes the value a script threw.
 fn explain_thrown(ctx: &Ctx<'_>, step: Step) -> JsError {
     let thrown = ctx.catch();
+    if is_out_of_memory(&thrown) {
+        return JsError::MemoryLimit;
+    }
     let error = match thrown.as_object() {
         Some(object) if thrown.is_error() => {
             let name = convert::string_property(object, "name").unwrap_or_default();
@@ -203,6 +206,24 @@ fn explain_thrown(ctx: &Ctx<'_>, step: Step) -> JsError {
     error
 }
 
+/// True when a thrown value is the engine saying it ran out of memory.
+///
+/// Normally that is an `InternalError` the engine marks so that no script can
+/// catch it. When memory is so full that even this error object cannot be
+/// built, the engine throws a bare `null`, or fails with nothing thrown at
+/// all. A script that executes `throw null` itself looks exactly the same
+/// from here and is counted as out of memory too.
+fn is_out_of_memory(thrown: &rquickjs::Value<'_>) -> bool {
+    match thrown.type_of() {
+        Type::Null | Type::Uninitialized => true,
+        _ if thrown.is_uncatchable_error() => thrown
+            .as_object()
+            .and_then(|object| convert::string_property(object, "message"))
+            .is_some_and(|message| message.starts_with("out of memory")),
+        _ => false,
+    }
+}
+
 /// A short text for a thrown value that is not an `Error` object.
 fn describe_thrown_value(thrown: &rquickjs::Value<'_>) -> String {
     match thrown.type_of() {
@@ -215,8 +236,7 @@ fn describe_thrown_value(thrown: &rquickjs::Value<'_>) -> String {
             .map(|n| n.to_string())
             .unwrap_or_default(),
         Type::Bool => thrown.as_bool().map(|b| b.to_string()).unwrap_or_default(),
-        Type::Undefined | Type::Uninitialized => "undefined".to_owned(),
-        Type::Null => "null".to_owned(),
+        Type::Undefined => "undefined".to_owned(),
         _ => thrown
             .as_object()
             .and_then(|object| convert::string_property(object, "message"))
