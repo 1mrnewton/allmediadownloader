@@ -55,7 +55,7 @@ const SECOND: Time = 1_000_000_000_000;
 
 /// The longest stretch without a sample of any track that is taken as a
 /// hole and held. A longer one is a break in the clock.
-pub(crate) const LONGEST_HOLE: Time = 10 * SECOND;
+const LONGEST_HOLE: Time = 10 * SECOND;
 
 /// A step back of up to this much is rounding in the input's times.
 const ROUNDING: Time = SECOND / 20;
@@ -96,6 +96,8 @@ struct Track {
 struct Stretch {
     /// The time of the sample that opened it.
     first: Time,
+    /// The track that sample is of.
+    opened_by: usize,
     /// The furthest end of any sample while this is the newest stretch.
     reach: Time,
     /// How far back the clock jumped to get here; negative for a jump
@@ -179,6 +181,7 @@ impl Clock {
                     .map_or(end, |before| before.reach);
                 self.stretches.push(Stretch {
                     first: at,
+                    opened_by: track,
                     reach: end.max(reached),
                     back,
                     crossings: vec![Crossing::default(); self.tracks.len()],
@@ -299,9 +302,11 @@ impl Clock {
             .filter_map(|crossing| crossing.head)
             .min()
             .unwrap_or(stretch.first);
+        // Whether the step is short enough to be one track's own overlap,
+        // if another track says so.
+        let overlap = (0..=LONGEST_OVERLAP).contains(&stretch.back);
         let mut smallest: Option<Time> = None;
-        for (track, crossing) in self.tracks.iter().zip(&stretch.crossings) {
-            let overlap = (0..=LONGEST_OVERLAP).contains(&stretch.back);
+        for (number, (track, crossing)) in self.tracks.iter().zip(&stretch.crossings).enumerate() {
             let from = match (crossing.from, track.position) {
                 (Some(from), _) => from,
                 // It has had no sample yet, or its first one is here.
@@ -319,6 +324,7 @@ impl Clock {
             };
             if let Some(head) = crossing.head
                 && overlap
+                && number != stretch.opened_by
                 && head - from.1 >= -ROUNDING
             {
                 // The clock went on for this track. The step was an overlap
@@ -551,6 +557,16 @@ mod tests {
             run(&mut clock, SOUND, 0, sound_ends);
             run(&mut clock, PICTURE, 1800, 2400);
             assert_eq!(off(&mut clock, 1, true), Some(wanted));
+        }
+    }
+
+    #[test]
+    fn a_restart_is_seen_however_short_the_stretch_was() {
+        let mut clock = Clock::new([1000]);
+        for piece in 0..5 {
+            assert_eq!(clock.place(0, 500, 40), piece);
+            let wanted = -40 * i64::try_from(piece).expect("small");
+            assert_eq!(clock.correction(piece, 0, false), Some(wanted));
         }
     }
 
