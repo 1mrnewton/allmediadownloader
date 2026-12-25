@@ -30,11 +30,29 @@
 //! BEP 3 says text is UTF-8. Older torrents hold names in other encodings,
 //! and some carry a second key with the UTF-8 form: `name.utf-8` beside
 //! `name`, `path.utf-8` beside `path`. That form is used when it is there
-//! and is valid UTF-8. Otherwise the plain key is read, and any bytes that
-//! are not UTF-8 become U+FFFD, the replacement character: such a name is
-//! only good for showing, but nothing else depends on it. The info-hash and
-//! the piece hashes are taken from the bytes, so the torrent stays the same
-//! torrent and downloads.
+//! and is valid UTF-8. Otherwise the plain key is read.
+//!
+//! A name that is not UTF-8 cannot be decoded here, as this crate has no
+//! tables for other encodings. It gets two forms:
+//!
+//! - **Shown** ([`Info::name`], [`File::path`]): every byte that is not
+//!   UTF-8 is U+FFFD, the replacement character. Names that differ can look
+//!   the same.
+//! - **On disk** ([`Info::safe_path`]): what is plain is kept and every
+//!   other byte is written as `%XX`, so `Песня.mp3` in Windows-1251 is
+//!   `%CF%E5%F1%ED%FF.mp3`. That covers the bytes that are not UTF-8, the
+//!   characters a disk cannot hold and `%` itself, so nothing is lost: files
+//!   whose names differ stay different files, and torrents whose names
+//!   differ get a folder each.
+//!
+//! A `\` in such a name is not a separator. 0x5C is the second byte of many
+//! characters in Shift-JIS, GBK and Big5 (`表紙.jpg` has one), so next to
+//! bytes that are not UTF-8 it is shown as U+FFFD and written as `%5C`. A
+//! `/` is no byte of a character in those encodings and is refused there as
+//! anywhere else.
+//!
+//! The info-hash and the piece hashes are taken from the bytes, so the
+//! torrent stays the same torrent and downloads.
 //!
 //! # Paths
 //!
@@ -44,9 +62,10 @@
 //!
 //! A torrent is **refused** if its name or any part of a file's path is
 //! empty, is `.` or `..`, holds a `/` or a `\` (on every system, so a
-//! torrent means the same everywhere), is a drive such as `C:`, or holds a
-//! NUL byte. A path with no parts and a path starting with an empty part
-//! (an absolute path, split) are refused as well. See [`PathProblem`].
+//! torrent means the same everywhere; for the one case where a `\` is let
+//! through see [Text](#text)), is a drive such as `C:`, or holds a NUL
+//! byte. A path with no parts and a path starting with an empty part (an
+//! absolute path, split) are refused as well. See [`PathProblem`].
 //!
 //! What is left is **made safe** by [`Info::safe_path`], the only path that
 //! should reach the disk: characters Windows refuses (`< > : " | ? *`) and
@@ -55,6 +74,13 @@
 //! a `_` in front. The rules are the same on every system. A torrent is
 //! refused if two of its files would land on the same safe path, or if one
 //! file's path is a folder in another's ([`Error::PathConflict`]).
+//!
+//! **Padding files** (BEP 47, `p` in `attr`) are zeros that fill the pieces
+//! up between files; a hybrid torrent of several files needs them. They are
+//! not written, so [`Info::safe_path`] has no path for them. The path the torrent gives
+//! one is checked like any other, but it may be missing, and it takes no
+//! part in the conflict check: BEP 47 recommends `.pad/<length>`, which is
+//! the same for every padding file of one length.
 //!
 //! Not covered here, because it depends on the disk: names that differ only
 //! in letter case, and names too long for the file system.

@@ -87,6 +87,9 @@ fn escape(bytes: &[u8]) -> String {
 /// empty part, `.`, `..`, a `/` or `\` inside a part (a `\` is an ordinary
 /// character on Unix but a separator on Windows, and a torrent must mean the
 /// same on both), a drive (`C:`), and a NUL byte.
+///
+/// The part is the shown form of a [`Name`], in which a `\` that stood next
+/// to bytes that are not UTF-8 is no longer there.
 pub(crate) fn check_part(part: &str, first: bool, last: bool) -> Result<(), PathProblem> {
     if part.is_empty() {
         // What "/etc/passwd" looks like once split at its separators.

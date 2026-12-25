@@ -71,8 +71,8 @@ impl File {
     }
 
     /// True if the file is padding (BEP 47): zero bytes put between files so
-    /// that the next file starts on a piece boundary. Hybrid torrents always
-    /// have them. The bytes count in pieces and offsets, but the file is not
+    /// that the next file starts on a piece boundary. A hybrid torrent of
+    /// several files needs them. The bytes count in pieces and offsets, but the file is not
     /// content and is not written to disk: [`Info::safe_path`] gives it no
     /// path.
     pub fn is_padding(&self) -> bool {

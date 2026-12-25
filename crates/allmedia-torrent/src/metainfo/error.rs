@@ -44,8 +44,9 @@ pub enum Error {
         /// What is wrong with its path.
         problem: PathProblem,
     },
-    /// Two files have the same path, or one file's path is a folder in
-    /// another's. Holds the index of the later file.
+    /// Two files have the same path on disk, or one file's path is a folder
+    /// in another's. Holds the index of the later file. Padding files are
+    /// not written and never conflict.
     PathConflict(usize),
     /// A valid torrent of a kind this crate does not read.
     Unsupported(Unsupported),
@@ -64,7 +65,8 @@ pub enum PathProblem {
     /// The path is absolute: it starts with an empty part, a separator or a
     /// drive letter.
     Absolute,
-    /// A part contains `/` or `\`.
+    /// A part contains `/`, or a `\` that is not half of a character in an
+    /// older encoding.
     Separator,
     /// A part contains a NUL byte.
     Nul,
