@@ -1365,6 +1365,99 @@ fn protection_that_is_easily_missed() {
     assert_eq!(reason, "it is of a kind that is not known here");
 }
 
+/// The description of a file in fragments, and each fragment.
+fn fragments(file: &Path) -> (Vec<u8>, Vec<Vec<u8>>) {
+    let bytes = fs::read(file).expect("read");
+    let (mut init, mut fragments) = (Vec::new(), Vec::<Vec<u8>>::new());
+    let mut rest = &bytes[..];
+    while let Some((size, _)) = rest.split_first_chunk::<4>() {
+        let (one, more) = rest.split_at(u32::from_be_bytes(*size) as usize);
+        match &one[4..8] {
+            b"moof" => fragments.push(one.to_vec()),
+            b"mdat" => fragments.last_mut().expect("a moof").extend(one),
+            b"mfra" => {}
+            _ => init.extend(one),
+        }
+        rest = more;
+    }
+    (init, fragments)
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn a_protected_programme_after_a_clear_opening() {
+    let folder = scratch("protected-fragments");
+    let movflags = "-movflags +frag_keyframe+empty_moov+default_base_moof";
+    let encryption = "-encryption_scheme cenc-aes-ctr \
+                      -encryption_key 00112233445566778899aabbccddeeff \
+                      -encryption_kid 112233445566778899aabbccddeeff00";
+    let clear = mux(&folder, "h264+aac", "clear.mp4", movflags);
+    ffmpeg(
+        &folder,
+        &format!("-i clear.mp4 -c copy {movflags} {encryption} cenc.mp4"),
+    );
+    let (init, clear) = fragments(&clear);
+    let (_, encrypted) = fragments(&folder.join("cenc.mp4"));
+    assert!(clear.len() >= 4 && clear.len() == encrypted.len());
+
+    let out = Output::new(folder.join("out.mp4"), Container::Mp4);
+    let codecs: [Codec; 2] = [VideoCodec::H264.into(), AudioCodec::Aac.into()];
+    let in_mp4 = codecs.map(|codec| stream(codec, Container::Mp4)).to_vec();
+    let write = |name: String, bytes: &[u8]| {
+        let path = folder.join(name);
+        fs::write(&path, bytes).expect("write");
+        path
+    };
+    let join = |segments: &[PathBuf]| MediaOp::JoinSegments {
+        init: Some(folder.join("init")),
+        segments: segments.to_vec(),
+        streams: in_mp4.clone(),
+        out: out.clone(),
+    };
+    write("init".into(), &init);
+    // Which of the fragments are the encrypted ones.
+    for protected in [&[][..], &[2, 3], &[1], &[0], &[3]] {
+        let pieces: Vec<&[u8]> = (0..4)
+            .map(|n| {
+                if protected.contains(&n) {
+                    &encrypted[n][..]
+                } else {
+                    &clear[n]
+                }
+            })
+            .collect();
+        let segments: Vec<PathBuf> = pieces
+            .iter()
+            .enumerate()
+            .map(|(n, piece)| write(format!("{n}.m4s"), piece))
+            .collect();
+        let whole = write("whole.mp4".into(), &[&init, &pieces.concat()[..]].concat());
+        let remuxes = [in_mp4.clone(), codecs.map(StreamDesc::new).to_vec()].map(|streams| {
+            let input = Input::new(&whole, streams);
+            MediaOp::Remux {
+                input,
+                out: out.clone(),
+            }
+        });
+        let Some(first) = protected.first() else {
+            for op in remuxes.into_iter().chain([join(&segments)]) {
+                run(op).expect("nothing wrong with it");
+                plays(&out.path);
+                fs::remove_file(&out.path).expect("removed");
+            }
+            continue;
+        };
+        let (path, reason) = refused(join(&segments));
+        assert_eq!(path, segments[*first]);
+        assert!(reason.starts_with("it is protected (DRM, "), "{reason}");
+        for op in remuxes {
+            let (path, reason) = refused(op);
+            assert_eq!(path, whole);
+            assert!(reason.starts_with("it is protected (DRM, "), "{reason}");
+        }
+    }
+}
+
 #[test]
 #[ignore = "needs ffmpeg"]
 fn holes_and_scraps() {

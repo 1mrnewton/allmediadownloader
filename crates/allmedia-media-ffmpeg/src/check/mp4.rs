@@ -20,6 +20,20 @@ const PROTECTED: &[&[u8; 4]] = &[
     b"encv", b"enca", b"encs", b"enct", b"encm", b"encu", b"drmi", b"drms",
 ];
 
+/// Marks of encryption in a box that carries something for each sample: the
+/// ways of common encryption.
+const SCHEMES: &[&[u8; 4]] = &[b"cenc", b"cbc1", b"cens", b"cbcs"];
+
+/// What common encryption has boxes of its own for, in the form it had
+/// before it was a standard: what each sample was encrypted with, and what a
+/// DRM system needs to hand out the key.
+const OLD_SENC: [u8; 16] = [
+    0xa2, 0x39, 0x4f, 0x52, 0x5a, 0x9b, 0x4f, 0x14, 0xa2, 0x44, 0x6c, 0x42, 0x7c, 0x64, 0x8d, 0xf4,
+];
+const OLD_PSSH: [u8; 16] = [
+    0xd0, 0x8a, 0x4f, 0x18, 0x10, 0xf3, 0x4a, 0x82, 0xb6, 0xc8, 0x32, 0xd8, 0xab, 0xa1, 0x83, 0xd3,
+];
+
 /// How many boxes nobody knows may come before one that says it is MP4.
 const STRANGERS: usize = 8;
 
@@ -164,11 +178,14 @@ fn look(bytes: &mut Bytes<'_, impl Read + Seek>) -> Result<Boxes, Fault> {
         match &header.name {
             b"moov" => {
                 found.describes_streams = true;
-                found.fragmented |= descend(bytes, &header, PATH)?;
+                found.fragmented |= descend(bytes, &header, DEEPEST)?;
             }
-            b"moof" => (found.fragmented, found.media) = (true, true),
+            b"moof" => {
+                (found.fragmented, found.media) = (true, true);
+                descend(bytes, &header, DEEPEST)?;
+            }
             b"mdat" => found.media = true,
-            _ => {}
+            _ => clear(bytes, &header)?,
         }
         found.open = header.open;
         at = header.end;
@@ -176,8 +193,12 @@ fn look(bytes: &mut Bytes<'_, impl Read + Seek>) -> Result<Boxes, Fault> {
     Ok(found)
 }
 
-/// From the description of a file to the sample entries of a track.
-const PATH: &[&[u8; 4]] = &[b"trak", b"mdia", b"minf", b"stbl", b"stsd"];
+/// Boxes that hold what is looked for: the description of a track, and the
+/// tracks of a fragment.
+const HOLDERS: &[&[u8; 4]] = &[b"trak", b"mdia", b"minf", b"stbl", b"traf"];
+
+/// How far down a box in a box is looked for. A sound file needs five.
+const DEEPEST: usize = 10;
 
 struct Header {
     name: [u8; 4],
@@ -226,40 +247,83 @@ fn header(
     }))
 }
 
-/// Follows one path of nested boxes through every track, to the list of
-/// sample entries at its end. Says whether the file is said to go on in
-/// fragments, which stands beside the tracks.
+/// Goes through what is in a `moov` or a `moof`, and refuses it when
+/// anything there says that samples are encrypted. Says whether the file is
+/// said to go on in fragments.
 fn descend(
     bytes: &mut Bytes<'_, impl Read + Seek>,
     parent: &Header,
-    path: &[&[u8; 4]],
+    deeper: usize,
 ) -> Result<bool, Fault> {
-    let Some((next, rest)) = path.split_first() else {
-        // `stsd`: a version and a count come before the entries.
-        let mut at = parent.body + 8;
-        while let Some(entry) = header(bytes, at, parent.end)? {
-            if PROTECTED.contains(&&entry.name) {
-                let name = String::from_utf8_lossy(&entry.name).into_owned();
-                return Err(Fault::Protected(name));
-            }
-            at = entry.end;
-        }
-        return Ok(false);
-    };
     let mut fragmented = false;
     let mut at = parent.body;
     while let Some(child) = header(bytes, at, parent.end)? {
-        fragmented |= child.name == *b"mvex";
-        if child.name == **next {
-            let inside = Header {
-                end: child.end.min(parent.end),
-                ..child
-            };
-            descend(bytes, &inside, rest)?;
+        let inside = Header {
+            end: child.end.min(parent.end),
+            ..child
+        };
+        match &inside.name {
+            b"mvex" => fragmented = true,
+            b"stsd" => entries(bytes, &inside)?,
+            name if HOLDERS.contains(&name) => {
+                if deeper > 0 {
+                    descend(bytes, &inside, deeper - 1)?;
+                }
+            }
+            _ => clear(bytes, &inside)?,
         }
-        at = child.end;
+        at = inside.end;
     }
     Ok(fragmented)
+}
+
+/// Looks at the sample entries of a track, each of which is named after its
+/// codec, or after its protection.
+fn entries(bytes: &mut Bytes<'_, impl Read + Seek>, stsd: &Header) -> Result<(), Fault> {
+    // A version and a count come before them.
+    let mut at = stsd.body + 8;
+    while let Some(entry) = header(bytes, at, stsd.end)? {
+        if PROTECTED.contains(&&entry.name) {
+            let name = String::from_utf8_lossy(&entry.name).into_owned();
+            return Err(Fault::Protected(name));
+        }
+        at = entry.end;
+    }
+    Ok(())
+}
+
+/// Refuses a box that is there only because samples are encrypted.
+///
+/// The sample entries do not tell the whole story. A programme can have a
+/// clear opening and go on protected, and when the description that belongs
+/// to the second part was left out, the first one's says nothing of it. The
+/// fragments do: each has what its samples were encrypted with. Where one
+/// key and one start serve all samples there is no such list, and what the
+/// DRM system needs, `pssh`, may be the only sign. A clear file has no use
+/// for any of them.
+fn clear(bytes: &mut Bytes<'_, impl Read + Seek>, header: &Header) -> Result<(), Fault> {
+    let room = usize::try_from(header.end.saturating_sub(header.body)).unwrap_or(usize::MAX);
+    let body = bytes.at(header.body, room.min(16))?;
+    let mark = match &header.name {
+        b"senc" => "senc",
+        b"pssh" => "pssh",
+        b"saiz" if is_for_encryption(body) => "saiz",
+        b"saio" if is_for_encryption(body) => "saio",
+        b"sgpd" | b"sbgp" | b"csgp" if body.get(4..8) == Some(b"seig") => "seig",
+        b"uuid" if body == OLD_SENC => "senc",
+        b"uuid" if body == OLD_PSSH => "pssh",
+        _ => return Ok(()),
+    };
+    Err(Fault::Protected(mark.into()))
+}
+
+/// Whether the boxes that say where the extras of each sample are speak of
+/// encryption. They do when no type is given, and there are types for other
+/// things.
+fn is_for_encryption(body: &[u8]) -> bool {
+    let has_a_type = body.get(3).is_some_and(|flags| flags & 1 != 0);
+    let kind = body.get(4..8).unwrap_or(&[]);
+    !has_a_type || SCHEMES.iter().any(|scheme| *scheme == kind)
 }
 
 #[cfg(test)]
@@ -366,6 +430,93 @@ pub(super) mod tests {
         assert!(starts(&piece));
         let boxes = look_at(&piece).expect("sound");
         assert!(boxes.fragmented && !boxes.describes_streams);
+    }
+
+    /// A piece of a stream with one more box in its track.
+    pub(crate) fn fragment_with(name: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let track = [
+            boxed(b"tfhd", &[0; 8]),
+            boxed(b"trun", &[0; 60]),
+            boxed(name, body),
+        ];
+        let moof = [
+            boxed(b"mfhd", &[0; 8]),
+            boxed(b"traf", &[&track[..2]].concat().concat()),
+            boxed(b"traf", &track.concat()),
+        ];
+        [boxed(b"moof", &moof.concat()), boxed(b"mdat", &[7; 300])].concat()
+    }
+
+    #[test]
+    fn encrypted_samples_under_a_clear_description() {
+        let old_pssh = [&OLD_PSSH[..], &[0; 20]].concat();
+        let old_senc = [&OLD_SENC[..], &[0; 20]].concat();
+        for (name, body, mark) in [
+            (b"senc", &[0; 30][..], "senc"),
+            (b"uuid", &old_senc, "senc"),
+            (b"pssh", &[0; 30], "pssh"),
+            (b"uuid", &old_pssh, "pssh"),
+            // Without a type, and with the type of an encryption.
+            (b"saiz", b"\0\0\0\0\0\0\0\0\x08\x10", "saiz"),
+            (b"saiz", b"\0\0\0\x01cbcs\0\0\0\0", "saiz"),
+            (b"saio", b"\0\0\0\0\0\0\0\x01\0\0\0\xd8", "saio"),
+            (b"saio", b"\0\0\0\x01cenc\0\0\0\0", "saio"),
+            (b"sbgp", b"\0\0\0\0seig\0\0\0\x01", "seig"),
+            (b"sgpd", b"\x01\0\0\0seig\0\0\0\x14", "seig"),
+            (b"csgp", b"\0\0\0\0seig\0\0\0\x01", "seig"),
+        ] {
+            let bad = fragment_with(name, body);
+            let clear = fragment();
+            let same_file = [&init()[..], &clear, &bad, &clear].concat();
+            // A track that is described whole has them beside its samples.
+            let stbl = [boxed(b"stsd", &[0; 8]), boxed(name, body)].concat();
+            let track = boxed(b"mdia", &boxed(b"minf", &boxed(b"stbl", &stbl)));
+            let described = boxed(b"moov", &boxed(b"trak", &track));
+            for found in [
+                super::piece(&mut bytes(&bad), false, false),
+                super::file(&mut bytes(&same_file)),
+                super::file(&mut bytes(&described)),
+            ] {
+                match found {
+                    Err(Fault::Protected(found)) => assert_eq!(found, mark),
+                    other => panic!("{name:?} was not noticed: {other:?}"),
+                }
+            }
+        }
+        // Keys for what comes after them.
+        let file = [init(), boxed(b"pssh", &[0; 30]), fragment()].concat();
+        let found = super::file(&mut bytes(&file));
+        assert!(matches!(found, Err(Fault::Protected(_))), "{found:?}");
+    }
+
+    #[test]
+    fn boxes_of_clear_samples() {
+        for (name, body) in [
+            (b"sbgp", &b"\0\0\0\0roll\0\0\0\x01"[..]),
+            (b"sgpd", b"\x01\0\0\0rap \0\0\0\x01"),
+            (b"saiz", b"\0\0\0\x01what\0\0\0\0"),
+            (b"uuid", &[9; 40]),
+            (b"uuid", &[9; 3]),
+            (b"sbgp", &[]),
+        ] {
+            let piece = fragment_with(name, body);
+            let found = super::piece(&mut bytes(&piece), false, false);
+            assert!(found.is_ok(), "{name:?}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn boxes_in_boxes_without_end() {
+        let mut deep = boxed(b"senc", &[]);
+        for _ in 0..50_000 {
+            deep = [
+                &u32::try_from(deep.len() + 8).expect("small").to_be_bytes()[..],
+                b"traf",
+                &deep,
+            ]
+            .concat();
+        }
+        assert!(look_at(&boxed(b"moof", &deep)).is_ok());
     }
 
     fn whole() -> Vec<u8> {
