@@ -176,6 +176,12 @@ pub struct AssemblyOptions {
     /// alone. Without this, and with several parts, a part that lacks a
     /// stream it was said to have is an error.
     pub guessed: bool,
+    /// Leave the work folder after success, with nothing in it but a note
+    /// that the file is at its place. If the app is cut off before it has
+    /// stored that the assembly is complete, starting it again then ends with
+    /// the file that is there, and not with an error or a second file. Call
+    /// [`discard`](crate::discard) once it is stored.
+    pub keep_note: bool,
 }
 
 /// One download made of several parts.
@@ -188,8 +194,9 @@ pub struct Assembly {
     /// The finished file.
     pub dest: PathBuf,
     /// A folder for this assembly alone. It is created when it is missing
-    /// and removed, with everything in it, after success. A folder that
-    /// holds other files already is refused.
+    /// and removed, with everything in it, after success (see
+    /// [`AssemblyOptions::keep_note`]). A folder that holds other files
+    /// already is refused.
     pub work: PathBuf,
     /// What can be tuned.
     pub options: AssemblyOptions,

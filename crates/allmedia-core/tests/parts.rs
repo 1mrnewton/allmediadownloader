@@ -13,12 +13,24 @@ use allmedia_core::{
 };
 use allmedia_extract::types::Format;
 use allmedia_media::MediaError;
-use allmedia_store::{JobRecord, Store};
+use allmedia_store::{JobRecord, ProgressUpdate, Store};
 use allmedia_testkit::{Page, Server, ServerConfig, serve, serve_pages_logged};
 use support::{av::*, *};
 
 const VIDEO: &str = "/v.mp4?sig=1";
 const SOUND: &str = "/a.m4a?sig=1";
+
+/// A database that cannot be told that a job is complete until it has the
+/// setting `max_active`: with it, the app is cut off right after a file got
+/// its place. It is the first version of the schema, and
+///
+/// ```sql
+/// CREATE TRIGGER refuse_completion BEFORE UPDATE OF state ON jobs
+/// WHEN NEW.state LIKE '%completed%'
+/// AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'max_active')
+/// BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END;
+/// ```
+const REFUSES_COMPLETION: &[u8] = include_bytes!("fixtures/refuses-completion.sqlite3");
 
 /// Long enough to be stopped on the way: see [`hold_back`].
 const LONG: usize = 9 * 1024 * KIB;
@@ -395,6 +407,56 @@ async fn a_crash_during_the_finish_costs_only_the_finish() {
     };
     s.is_all_there_is(id, &joined()).await;
     assert_eq!(s.requests_to(VIDEO), requests);
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crash_after_the_file_got_its_place_costs_nothing() {
+    let mut s = Setup::new("parts-placed", |cfg| {
+        std::fs::write(cfg.database.as_ref().unwrap(), REFUSES_COMPLETION).unwrap();
+    })
+    .await;
+    s.offer_pair(200 * KIB);
+    let id = s.add().await;
+    let done = s.completes(id).await;
+    let work = format!(".amd-{id}");
+    // Nothing on disk says that it is complete but the note in the folder.
+    assert_eq!(s.files(), [work.as_str(), "Sunset.mp4"]);
+    let left = files_in(&s.dir.join("downloads").join(&work));
+    assert_eq!(left, ["assembly.lock", "output.json"], "the parts are gone");
+    assert!(s.core.shutdown().await.is_err(), "it could not be saved");
+
+    // The job runs again, and ends with the file that is there.
+    let bytes = [VIDEO, SOUND].map(|part| s.server.state.bytes_served_on(part));
+    s.core = Core::spawn(s.cfg.clone()).await.unwrap();
+    let again = s.completes(id).await;
+    assert_eq!((again.dest, again.total), (done.dest, done.total));
+    assert_eq!(s.files(), [work.as_str(), "Sunset.mp4"]);
+    let now = [VIDEO, SOUND].map(|part| s.server.state.bytes_served_on(part));
+    assert_eq!(now, bytes);
+
+    // Once it is saved, the note is not needed any more.
+    s.core.set_max_active(3).await.unwrap();
+    s.core.shutdown().await.unwrap();
+    assert_eq!(s.files(), ["Sunset.mp4"]);
+    s.core = Core::spawn(s.cfg.clone()).await.unwrap();
+    assert_eq!(job(&s.core, id).await.state, JobState::Completed);
+    s.core.shutdown().await.unwrap();
+
+    // Cut off between the two: the next start removes it.
+    let folder = s.dir.join("downloads").join(&work);
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("assembly.lock"), "").unwrap();
+    let store = Store::open(&s.dir.join("amd.sqlite3")).unwrap();
+    let progress = ProgressUpdate {
+        total: again.total,
+        downloaded: again.downloaded,
+        resume: Some("{}".into()),
+    };
+    store.save_progress(vec![(id, progress)]).await.unwrap();
+    drop(store);
+    s.core = Core::spawn(s.cfg.clone()).await.unwrap();
+    assert_eq!(s.files(), ["Sunset.mp4"]);
     s.core.shutdown().await.unwrap();
 }
 

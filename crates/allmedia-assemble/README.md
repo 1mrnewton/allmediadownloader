@@ -69,7 +69,10 @@ async fn run(router: Arc<MediaRouter>) -> Result<(), Box<dyn std::error::Error>>
   if that is all there is.
 - **Work folder.** Everything lies in the assembly's own work folder until the
   end, and the folder goes with success. `discard` removes it for a download
-  that is given up.
+  that is given up. With `options.keep_note` the folder stays after success,
+  empty but for a note about the result: an app that is cut off before it has
+  stored the success starts again and gets the same file. It calls `discard`
+  once the success is stored.
 - **Result.** It is written beside the destination under a temporary name and
   renamed. A file that is already there is left alone, unless
   `options.overwrite` is set.

@@ -93,8 +93,19 @@ impl WorkFolder {
 
     /// Removes everything but the claim on the folder. Blocks.
     pub(crate) fn clear(&self) -> Result<(), AssembleError> {
+        self.clear_but(&[LOCK_FILE])
+    }
+
+    /// Removes everything but the claim and the note, which goes on telling
+    /// that the result has its place. Blocks.
+    pub(crate) fn clear_but_the_note(&self) -> Result<(), AssembleError> {
+        self.clear_but(&[LOCK_FILE, NOTE_FILE])
+    }
+
+    fn clear_but(&self, kept: &[&str]) -> Result<(), AssembleError> {
         for entry in entries(&self.path)? {
-            if entry.file_name().is_some_and(|name| name == LOCK_FILE) {
+            let stays = |name: &std::ffi::OsStr| kept.iter().any(|kept| name == *kept);
+            if entry.file_name().is_some_and(stays) {
                 continue;
             }
             let removed = match fs::symlink_metadata(&entry) {
@@ -302,6 +313,9 @@ pub(crate) struct Note {
     dest: PathBuf,
     /// The size of the result, once it is written.
     bytes: Option<u64>,
+    /// What the parts are that it is made of. Holds no link.
+    #[serde(default)]
+    parts: Vec<String>,
 }
 
 impl Note {
@@ -310,7 +324,7 @@ impl Note {
     /// The temporary name is made from the folder's path. So it is the same
     /// at the next start, no other assembly uses it, and it is short however
     /// long the destination's name is. Media backends add to it.
-    pub(crate) fn new(work: &Path, dest: &Path) -> Self {
+    pub(crate) fn new(work: &Path, dest: &Path, parts: Vec<String>) -> Self {
         let dest = absolute(dest);
         let name = format!(
             ".amd-{:016x}.part",
@@ -320,7 +334,13 @@ impl Note {
             temporary: dest.with_file_name(name),
             dest,
             bytes: None,
+            parts,
         }
+    }
+
+    /// Whether the finish was one of parts like these.
+    pub(crate) fn is_of(&self, parts: &[String]) -> bool {
+        self.parts == parts
     }
 
     pub(crate) fn temporary(&self) -> &Path {
@@ -638,7 +658,7 @@ mod tests {
         let home = folder("note");
         let (work, dest) = (home.join("work"), home.join("clip.mp4"));
         fs::create_dir_all(&work).expect("a folder");
-        let mut note = Note::new(&work, &dest);
+        let mut note = Note::new(&work, &dest, Vec::new());
         note.write(&work).expect("written");
         assert_eq!(Note::read(&work), Some(note.clone()));
         assert_eq!(note.temporary().parent(), absolute(&dest).parent());
@@ -668,7 +688,7 @@ mod tests {
         let home = folder("withdrawn");
         let (work, dest) = (home.join("work"), home.join("clip.mp4"));
         fs::create_dir_all(&work).expect("a folder");
-        let mut note = Note::new(&work, &dest);
+        let mut note = Note::new(&work, &dest, Vec::new());
         note.finished(5);
         note.write(&work).expect("written");
         fs::write(note.temporary(), "12345").expect("write");
@@ -701,6 +721,7 @@ mod tests {
                 temporary: home.join(name),
                 dest: home.join("clip.mp4"),
                 bytes: None,
+                parts: Vec::new(),
             }
             .clean_up();
         }

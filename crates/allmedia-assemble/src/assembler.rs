@@ -106,7 +106,9 @@ impl fmt::Debug for Assembler {
 /// How an assembly ended, when it didn't fail.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
-    /// The file is at its place, and the work folder is gone.
+    /// The file is at its place, and the work folder is gone, unless
+    /// [`AssemblyOptions::keep_note`](crate::AssemblyOptions::keep_note) is
+    /// set.
     Completed {
         /// The finished file.
         path: PathBuf,
@@ -239,6 +241,7 @@ async fn run(
     let Some(folder) = claimed.transpose()? else {
         return paused();
     };
+    let shapes: Vec<String> = assembly.parts.iter().map(Part::shape).collect();
     let run = Arc::new(Run {
         engine: assembler.engine,
         options: assembly.options.clone(),
@@ -254,7 +257,11 @@ async fn run(
         let overwrite = assembly.options.overwrite;
         move || {
             let note = Note::read(&work);
-            let ours = note.as_ref().filter(|_| carries_on);
+            // Without a record everything is made anew, but not beside a
+            // result that is there. The record may not have been stored.
+            let ours = note
+                .as_ref()
+                .filter(|note| carries_on || !overwrite && note.is_of(&shapes));
             let placed = ours.and_then(|note| note.placed(&dest));
             if placed.is_none() && !overwrite && folder::exists(&dest) {
                 run.folder.remove_if_empty()?;
@@ -310,10 +317,18 @@ async fn files<T: Send + 'static>(
         .map_err(|error| AssembleError::io(about, error))?
 }
 
-/// The end of an assembly whose file is at its place. The work folder goes.
-/// If some of it can't be removed, the download is a success all the same.
+/// The end of an assembly whose file is at its place. The work folder goes,
+/// or is emptied but for the note. If some of it can't be removed, the
+/// download is a success all the same.
 async fn complete(run: Arc<Run>, path: PathBuf, bytes: u64) -> Outcome {
-    let _ = blocking(move || run.folder.remove()).await;
+    let _ = blocking(move || {
+        if run.options.keep_note {
+            run.folder.clear_but_the_note()
+        } else {
+            run.folder.remove()
+        }
+    })
+    .await;
     Outcome::Completed { path, bytes }
 }
 
@@ -393,7 +408,8 @@ async fn finish(
 ) -> Result<Option<u64>, AssembleError> {
     run.shared.finishing(Some(0.0));
     let work = assembly.work.clone();
-    let mut note = Note::new(&work, &assembly.dest);
+    let shapes = assembly.parts.iter().map(Part::shape).collect();
+    let mut note = Note::new(&work, &assembly.dest, shapes);
 
     // The note first: whatever is written beside the destination from here
     // on is found again after a crash.

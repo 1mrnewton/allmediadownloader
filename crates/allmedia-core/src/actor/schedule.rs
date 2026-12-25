@@ -395,14 +395,21 @@ impl Actor {
             .or(entry.rec.total);
             // `None` leaves the saved progress as it is.
             let (update, end) = match result {
-                Ok(Ended::Completed { bytes, .. }) => (
-                    Some(ProgressUpdate {
+                Ok(Ended::Completed { bytes, .. }) => {
+                    // Kept for as long as there is a work folder: see
+                    // `drop_work`.
+                    let parts = match &run.phase {
+                        Phase::Downloading(control) => control.saved(),
+                        Phase::Probing | Phase::Starting => None,
+                    }
+                    .filter(|saved| matches!(saved, Saved::Parts(_)));
+                    let update = ProgressUpdate {
                         total: Some(bytes),
                         downloaded: bytes,
-                        resume: None,
-                    }),
-                    Ok(JobState::Completed),
-                ),
+                        resume: parts.and_then(|saved| saved.to_json()),
+                    };
+                    (Some(update), Ok(JobState::Completed))
+                }
                 Ok(Ended::Paused(saved)) => {
                     // Stopped by a shutdown, or by a pause the user has
                     // taken back since: it goes on when it can.

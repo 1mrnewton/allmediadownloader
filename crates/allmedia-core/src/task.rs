@@ -416,6 +416,8 @@ impl JobTask {
         let mut assembly = Assembly::new(inputs, how, dest, work.clone());
         assembly.options.files.connections = self.connections;
         assembly.options.guessed = guessed;
+        // The actor removes the folder once it has stored the success.
+        assembly.options.keep_note = true;
         let mut resume = match &self.resume {
             Some(Saved::Parts(record)) => Some(record.clone()),
             Some(Saved::File(_)) | None => None,

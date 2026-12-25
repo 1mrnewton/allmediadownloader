@@ -124,6 +124,11 @@ impl Entry {
         self.meta.awaiting_choice && self.rec.state == JobState::Paused
     }
 
+    /// Complete, and what it was made with is there still.
+    fn has_leftovers(&self) -> bool {
+        self.rec.state == JobState::Completed && self.rec.resume.is_some()
+    }
+
     /// Told to pause, and its download has not stopped yet.
     fn is_stopping(&self) -> bool {
         self.run.as_ref().is_some_and(|r| r.pause_requested)
@@ -230,6 +235,11 @@ impl Actor {
             order.push(rec.id);
             jobs.insert(rec.id, Entry::new(rec, meta));
         }
+        let finished: Vec<JobId> = order
+            .iter()
+            .filter(|id| jobs.get(id).is_some_and(Entry::has_leftovers))
+            .copied()
+            .collect();
         // The first `list` tells these places; only later moves are news.
         let mut place = 0;
         for id in &order {
@@ -243,7 +253,7 @@ impl Actor {
         info!(jobs = order.len(), "core loaded");
 
         let (itx, irx) = mpsc::unbounded_channel();
-        Ok(Self {
+        let mut actor = Self {
             config,
             store,
             engine,
@@ -261,7 +271,12 @@ impl Actor {
             unsaved: Unsaved::default(),
             closing: watch::Sender::new(false),
             done: false,
-        })
+        };
+        // The app was cut off right after these were complete.
+        for id in finished {
+            actor.drop_work(id).await;
+        }
+        Ok(actor)
     }
 
     pub(crate) async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>) {
@@ -660,6 +675,7 @@ impl Actor {
             if let Some(entry) = self.jobs.get_mut(&id) {
                 entry.rec.completed_at = saved.or_else(|| Some(now_ms()));
             }
+            self.drop_work(id).await;
         }
         self.announce(id);
     }

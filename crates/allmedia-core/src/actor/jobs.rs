@@ -203,6 +203,27 @@ impl Actor {
         }
         self.save(id, Part::Removal).await;
     }
+
+    /// Removes the work folder of a complete job, once the database knows
+    /// that it is complete. If the app were cut off before that, the job
+    /// would run again, and what is in the folder tells that the file is
+    /// there. The record goes last, so a start of the app can make up for a
+    /// removal that was cut off.
+    pub(super) async fn drop_work(&mut self, id: JobId) {
+        let Some(entry) = self.jobs.get(&id).filter(|e| e.has_leftovers()) else {
+            return;
+        };
+        if self.unsaved.has(id, Part::State) {
+            return;
+        }
+        if let Some(dest) = &entry.rec.dest {
+            remove_work_folder(work_path(dest, id)).await;
+        }
+        if let Some(entry) = self.jobs.get_mut(&id) {
+            entry.rec.resume = None;
+        }
+        self.save(id, Part::Progress).await;
+    }
 }
 
 /// A link the core can work with.
