@@ -37,7 +37,10 @@ pub fn ext_from_mime(mime: &str) -> Option<&'static str> {
         "audio/webm" => "webm",
         "audio/flac" | "audio/x-flac" => "flac",
         "audio/wav" | "audio/x-wav" | "audio/wave" => "wav",
-        "application/vnd.apple.mpegurl" | "application/x-mpegurl" | "audio/mpegurl" => "m3u8",
+        "application/vnd.apple.mpegurl"
+        | "application/x-mpegurl"
+        | "audio/mpegurl"
+        | "audio/x-mpegurl" => "m3u8",
         "application/dash+xml" => "mpd",
         _ => return None,
     })
@@ -72,6 +75,23 @@ pub fn kind_from_ext(ext: &str) -> FormatKind {
         FormatKind::AudioOnly
     } else {
         FormatKind::Muxed
+    }
+}
+
+/// Like [`kind_from_ext`], but believes a MIME type that says audio: WebM and
+/// MP4 hold either, and an unknown extension says nothing. Stream manifests
+/// stay "video with audio" even under their `audio/...` MIME types.
+pub fn kind_from_mime(mime: &str, ext: &str) -> FormatKind {
+    let is_audio = mime
+        .trim_start()
+        .get(..6)
+        .is_some_and(|start| start.eq_ignore_ascii_case("audio/"));
+    let is_manifest =
+        protocol_from_ext(ext) != Protocol::Http || ext_from_mime(mime) == Some("m3u8");
+    if is_audio && !is_manifest {
+        FormatKind::AudioOnly
+    } else {
+        kind_from_ext(ext)
     }
 }
 
@@ -292,6 +312,26 @@ mod tests {
         assert!(!is_media_mime("text/html; charset=utf-8"));
         assert_eq!(protocol_from_ext("m3u8"), Protocol::Hls);
         assert_eq!(kind_from_ext("m4a"), FormatKind::AudioOnly);
+    }
+
+    #[test]
+    fn kinds_from_mime() {
+        use FormatKind::{AudioOnly, Muxed};
+        for (mime, ext, want) in [
+            ("audio/webm", "webm", AudioOnly),
+            ("Audio/WebM; codecs=opus", "webm", AudioOnly),
+            ("audio/mp4", "mp4", AudioOnly),
+            ("audio/x-anything", "bin", AudioOnly),
+            ("video/webm", "webm", Muxed),
+            ("video/mp4", "m4a", AudioOnly), // the extension is clear enough
+            ("application/octet-stream", "mp3", AudioOnly),
+            ("", "webm", Muxed),
+            ("é", "webm", Muxed),
+            ("audio/mpegurl", "m3u8", Muxed),
+            ("audio/x-mpegurl", "bin", Muxed),
+        ] {
+            assert_eq!(kind_from_mime(mime, ext), want, "{mime} {ext}");
+        }
     }
 
     #[test]
