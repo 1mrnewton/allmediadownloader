@@ -59,10 +59,42 @@ fn a_script_can_catch_its_own_overflow_and_go_on() {
 #[test]
 fn recursion_that_ends_is_left_alone() {
     let mut js = sandbox();
+    // Eighty deep fits the default stack in a debug build too, where one
+    // nested call takes about nine times the stack it does when optimised.
     let value = js
-        .eval("function sum(n) { return n === 0 ? 0 : n + sum(n - 1); } sum(20)")
+        .eval("function sum(n) { return n === 0 ? 0 : n + sum(n - 1); } sum(80)")
         .expect("eval");
-    assert_eq!(value, Value::Number(210.0));
+    assert_eq!(value, Value::Number(3240.0));
+}
+
+#[test]
+fn the_limit_does_not_depend_on_the_callers_thread() {
+    // The sandbox runs on its own thread, so a caller with a very small
+    // stack gets the same depth as one with a large stack, and its own stack
+    // is never at risk.
+    let depth_on_a_thread_with = |stack_size: usize| {
+        std::thread::Builder::new()
+            .stack_size(stack_size)
+            .spawn(|| {
+                let mut js = sandbox();
+                js.eval(
+                    "var depth = 0;
+                     function down() { depth++; down(); }
+                     try { down(); } catch (error) {}
+                     depth",
+                )
+                .expect("eval")
+                .as_f64()
+                .expect("a number")
+            })
+            .expect("spawn")
+            .join()
+            .expect("join")
+    };
+    let small = depth_on_a_thread_with(128 * 1024);
+    let large = depth_on_a_thread_with(8 * 1024 * 1024);
+    assert_eq!(small, large);
+    assert!(small >= 80.0, "{small}");
 }
 
 #[test]
