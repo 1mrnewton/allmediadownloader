@@ -2018,6 +2018,33 @@ mod tests {
         assert_eq!(default_of(&m).url.path(), "/l.mp4");
     }
 
+    /// The first source is listed as the best. Between files that are as good
+    /// as each other the selector takes MP4, which plays everywhere.
+    #[test]
+    fn mp4_is_the_default_between_equal_sources() {
+        for types in [
+            ["video/webm", "video/mp4"],
+            [
+                "video/webm; codecs=&quot;vp9, opus&quot;",
+                "video/mp4; codecs=&quot;avc1.42E01E, mp4a.40.2&quot;",
+            ],
+        ] {
+            let [webm, mp4] = types;
+            let webm = format!(r#"<source src="/a.webm" type="{webm}">"#);
+            let mp4 = format!(r#"<source src="/b.mp4" type="{mp4}">"#);
+            let m = media_of(&format!("<video>{webm}{mp4}</video>"));
+            assert_eq!(paths(&m), "/b.mp4 /a.webm");
+            assert_eq!(default_of(&m).url.path(), "/b.mp4");
+            let m = media_of(&format!("<video>{mp4}{webm}</video>"));
+            assert_eq!(default_of(&m).url.path(), "/b.mp4");
+        }
+        // A size that differs goes before that.
+        let m = media_of(
+            r#"<video><source src="/a.webm" label="720p"><source src="/b.mp4" label="480p">"#,
+        );
+        assert_eq!(default_of(&m).url.path(), "/a.webm");
+    }
+
     #[test]
     fn codecs_of_a_source_are_those_of_its_format() {
         let m = media_of(
