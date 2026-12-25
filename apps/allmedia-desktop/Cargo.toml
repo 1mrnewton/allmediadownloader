@@ -13,6 +13,14 @@ publish = false
 name = "allmedia"
 path = "src/main.rs"
 
+# Registers the bundled font with the system's text system. gpui builds
+# that on the main thread only, so this test has no harness: its `main` is
+# the test.
+[[test]]
+name = "font_registration"
+path = "tests/font_registration.rs"
+harness = false
+
 [dependencies]
 allmedia-core.workspace = true
 gpui = "0.2.2"
