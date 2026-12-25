@@ -152,8 +152,9 @@ impl CategoryDialog {
         }
         match self.read(cx) {
             Ok(category) => {
-                self.overlay.close(window, cx);
+                // First what is wanted: nobody listens to a closed dialog.
                 cx.emit(Saved(category));
+                self.overlay.close(window, cx);
             }
             Err((field, wrong)) => {
                 window.focus(&field.focus_handle(cx));
@@ -210,10 +211,11 @@ impl CategoryDialog {
         }
     }
 
-    /// Tab goes round inside, and no other key gets out.
+    /// Tab goes round inside. The other keys go on: a key that was stopped is
+    /// a letter that is not typed.
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        cx.stop_propagation();
         if let Some(back) = tab_direction(&event.keystroke) {
+            cx.stop_propagation();
             cycle_focus(self.overlay.panel(), back, window, cx);
         }
     }
