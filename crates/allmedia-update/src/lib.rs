@@ -1,5 +1,6 @@
 //! Finds, downloads and checks a new version of an app. It installs nothing.
 
+mod download;
 mod error;
 mod folder;
 mod link;
