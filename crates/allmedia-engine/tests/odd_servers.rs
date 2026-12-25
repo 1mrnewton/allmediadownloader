@@ -404,14 +404,21 @@ async fn a_cap_of_one_is_kept_to_without_ranges_too() {
 struct Signed {
     first: Url,
     fresh: Url,
+    /// How long it takes to find the fresh one.
+    takes: Duration,
     refreshes: AtomicUsize,
 }
 
 impl Signed {
     fn new(server: &Odd) -> Arc<Self> {
+        Self::found_in(server, Duration::ZERO)
+    }
+
+    fn found_in(server: &Odd, takes: Duration) -> Arc<Self> {
         Arc::new(Self {
             first: server.url("/file.bin"),
             fresh: server.url("/fresh.bin"),
+            takes,
             refreshes: AtomicUsize::new(0),
         })
     }
@@ -424,16 +431,20 @@ impl Source for Signed {
 
     fn refresh(&self) -> BoxFuture<'_, Result<SourceRequest, EngineError>> {
         self.refreshes.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async { Ok(SourceRequest::new(self.fresh.clone())) })
+        Box::pin(async {
+            tokio::time::sleep(self.takes).await;
+            Ok(SourceRequest::new(self.fresh.clone()))
+        })
     }
 }
 
 /// The link answers the probe and then nobody. So do the fresh ones. With
-/// eight connections and the default waits.
+/// eight connections and the default waits: 3.5 seconds on the first link,
+/// and 0.5, 1 and 2 on the fresh ones.
 #[tokio::test]
 async fn a_dead_link_is_given_up_after_a_few_requests() {
     let dir = TempDir::new("dead");
-    for (status, most, longest) in [(403, 20, 5.0), (410, 20, 1.0), (401, 20, 1.0)] {
+    for (status, most, longest) in [(403, 20, 9.0), (410, 20, 1.0), (401, 20, 1.0)] {
         let server = Odd::serve(16 * MIB, Manners::default()).await;
         let engine = engine();
         let source = Signed::new(&server);
@@ -517,6 +528,48 @@ async fn all_connections_come_back_with_a_fresh_link() {
         assert!(fresh >= at_least, "{status}: only {fresh} came back");
         // One goes first, and the others follow when it receives.
         assert!(on_fresh[1].at > on_fresh[0].at);
+    }
+}
+
+/// A signed link expires on a server that allows one connection and counts a
+/// closed one for a while longer. The last request to the old link is such a
+/// one, so the server also refuses the first request to the fresh link. That
+/// doesn't make it a dead one, however often the old link was tried.
+#[tokio::test]
+async fn a_fresh_link_is_not_given_up_for_a_connection_the_server_still_counts() {
+    // 800 ms are longer than the wait the first fresh link gets.
+    let downloads = [(0, 300), (20, 300), (150, 300), (20, 800)].map(|(takes, linger)| {
+        tokio::spawn(async move {
+            let manners = Manners {
+                cap: 1,
+                linger: Duration::from_millis(linger),
+                chunk_delay: Duration::from_millis(5),
+                ..Manners::default()
+            };
+            let server = Odd::serve(8 * MIB, manners).await;
+            let dir = TempDir::new(&format!("cap-and-expiry-{takes}-{linger}"));
+            let dest = dir.path("out.bin");
+            let source = Signed::found_in(&server, Duration::from_millis(takes));
+            // With the default waits.
+            let request = DownloadRequest::new(source.clone(), &dest);
+
+            let handle = engine().start(request);
+            until("300 KB", || handle.progress().downloaded > 300_000).await;
+            server.change(|m| {
+                m.alive = "/fresh.bin";
+                m.chunk_delay = Duration::ZERO;
+            });
+            assert_complete(handle.wait().await, &dest, &server.content());
+
+            let log = server.log();
+            let fresh = log.iter().find(|asked| asked.path == "/fresh.bin");
+            if linger == 800 {
+                assert_eq!(fresh.unwrap().status, 403, "still counted");
+            }
+        })
+    });
+    for download in downloads {
+        download.await.unwrap();
     }
 }
 

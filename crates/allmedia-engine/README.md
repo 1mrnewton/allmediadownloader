@@ -110,9 +110,11 @@ No global state, no AMD-specific types. Needs a tokio runtime and
   while the others wait: after 0.5, 1 and 2 seconds (`retry_delay`, doubled
   each time) if nothing has come from the link yet or the server has shown a
   cap, and once if the link has delivered. If that doesn't help, the link has
-  expired and the source is asked for a fresh one, at most three times. A dead
-  link with eight connections takes 11 requests and 3.5 seconds, and one more
-  request for each fresh link that is dead too.
+  expired and the source is asked for a fresh one, at most three times. The
+  server may still count the last request to the old link, so each fresh one
+  gets at least one repeat too, after 0.5, 1 and 2 seconds. A dead link with
+  eight connections takes 11 requests and 3.5 seconds. Three fresh links that
+  are all dead add two requests each and another 3.5 seconds.
 - **403, 429 or 503 to the first request.** The probe is repeated after 0.5, 1
   and 2 seconds as well, on top of the repeats of `allmedia-net` for 429 and
   503. A link that is dead with a 403 is reported after 3.5 seconds.

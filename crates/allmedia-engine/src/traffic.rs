@@ -9,7 +9,7 @@
 //! When nobody gets data it takes another request or two to tell. One
 //! connection sends them, and the others wait for what it finds: this is a
 //! [`Trial`]. The first bytes that arrive end it. A fresh link starts with
-//! one, so a link that is dead costs one request and not one per connection.
+//! one, so a link that is dead costs two requests and not two per connection.
 
 use tokio::sync::watch;
 
@@ -42,12 +42,13 @@ struct Trial {
     /// The worker that asks. `None`: it has left, and the next one that
     /// would ask takes over.
     holder: Option<usize>,
-    /// Requests repeated so far. They also count when the link was replaced
-    /// meanwhile: the time that has passed is what a server needs to forget
-    /// a closed connection, whatever the link.
+    /// Requests repeated so far, whatever the link: a fresh one is not
+    /// doubted all over again.
     repeats: u32,
     /// The link of the last repeat.
     generation: u64,
+    /// Links that got a repeat although `repeats` was used up.
+    extra: u32,
 }
 
 impl State {
@@ -96,7 +97,7 @@ pub(crate) enum Refusal {
 /// What a connection does after a [`Refusal::Doubtful`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Doubt {
-    /// Ask again after a wait. This is repeat number so many.
+    /// Ask again after a wait, which is longer the higher the number.
     Repeat(u32),
     /// Another connection is asking. Wait for it ([`Traffic::turn`]).
     Wait,
@@ -184,6 +185,11 @@ impl Traffic {
     /// `worker` was refused by the link of this generation, and the verdict
     /// was [`Refusal::Doubtful`]. The first one it happens to asks again, up
     /// to `repeats` times.
+    ///
+    /// A fresh link gets one repeat even when they are used up. Its first
+    /// request goes out right behind the last one to the old link, which the
+    /// server may still count, so a refusal without a wait says nothing. The
+    /// wait is longer with each fresh link, for a server that counts longer.
     pub(crate) fn doubt(&self, worker: usize, generation: u64, repeats: u32) -> Doubt {
         let mut next = Doubt::Wait;
         self.0.send_modify(|state| {
@@ -191,6 +197,7 @@ impl Traffic {
                 holder: None,
                 repeats: 0,
                 generation,
+                extra: 0,
             });
             if *trial.holder.get_or_insert(worker) != worker {
                 return;
@@ -199,6 +206,10 @@ impl Traffic {
                 trial.repeats += 1;
                 trial.generation = generation;
                 Doubt::Repeat(trial.repeats)
+            } else if trial.generation != generation {
+                trial.extra += 1;
+                trial.generation = generation;
+                Doubt::Repeat(trial.extra)
             } else {
                 Doubt::Over
             };
@@ -216,6 +227,7 @@ impl Traffic {
                 holder: None,
                 repeats: 0,
                 generation,
+                extra: 0,
             });
             trial.holder.get_or_insert(worker);
         });
@@ -479,18 +491,23 @@ mod tests {
         assert_eq!(traffic.doubt(7, 0, 3), Doubt::Over);
         traffic.refreshed(7, 1);
         assert!(traffic.ask(1, 8).is_none());
+        // Once, though, and after a wait that grows with each link.
+        assert_eq!(traffic.doubt(7, 1, 3), Doubt::Repeat(1));
         assert_eq!(traffic.doubt(7, 1, 3), Doubt::Over);
+        traffic.refreshed(7, 2);
+        assert_eq!(traffic.doubt(7, 2, 3), Doubt::Repeat(2));
+        assert_eq!(traffic.doubt(7, 2, 3), Doubt::Over);
 
         // It works after all. That says nothing about a cap.
-        traffic.refreshed(7, 2);
-        let mut fresh = traffic.ask(2, 7).unwrap();
+        traffic.refreshed(7, 3);
+        let mut fresh = traffic.ask(3, 7).unwrap();
         fresh.received();
         drop(fresh);
-        let refused = traffic.ask(2, 8).unwrap().refused();
+        let refused = traffic.ask(3, 8).unwrap().refused();
         assert_eq!(now(traffic.judge(refused)), DEAD);
         // And the next doubt starts anew.
-        assert_eq!(traffic.doubt(8, 2, 1), Doubt::Repeat(1));
-        assert_eq!(traffic.doubt(8, 2, 1), Doubt::Over);
+        assert_eq!(traffic.doubt(8, 3, 1), Doubt::Repeat(1));
+        assert_eq!(traffic.doubt(8, 3, 1), Doubt::Over);
     }
 
     #[test]
