@@ -228,7 +228,8 @@ it as they do in the stream (tried with ffmpeg and AVFoundation). A change of
 sample rate, channels or profile that lasts is refused. So are channel layouts
 that only the stream itself describes, and several blocks in one frame.
 
-**Refused by name:** scrambled packets, SAMPLE-AES, sound that is MP3, MP2,
+**Refused by name:** scrambled packets (a few among clear ones are enough, one
+alone is taken for damage), SAMPLE-AES, sound that is MP3, MP2,
 AC-3, E-AC-3, Opus or AAC in LATM frames, video that is MPEG-2 or MPEG-4 part 2,
 and a stream that changes from one codec to another part-way.
 

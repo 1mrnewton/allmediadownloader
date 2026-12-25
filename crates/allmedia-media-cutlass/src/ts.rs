@@ -163,6 +163,9 @@ pub(crate) fn open<'a>(
     for (lane, from) in stream.lanes.iter().zip(&chosen) {
         // A track that is listed and has nothing in it is left out.
         if !lane.heard {
+            if let Some(reason) = lane.why_silent() {
+                return Err(unreadable(reason.into()).into());
+            }
             continue;
         }
         let (mut params, wrote, media) = match &lane.media {

@@ -14,8 +14,15 @@ use cutlass_mpegts::{
 
 use super::{Frame, LARGEST, picture::Picture, sets::Refused, sound::Sound, tables};
 
-/// So many scrambled packets in a row are protection and no damage.
+/// So many scrambled packets are protection and no damage.
 const SCRAMBLED: u32 = 4;
+
+/// So many clear packets weigh as much as a scrambled one. Protection may
+/// leave most packets clear; damage that hits the two bits is far more rare.
+const CLEAR: u32 = 64;
+
+const PROTECTED: &str =
+    "it is protected (its packets are scrambled), and protected media can't be copied";
 
 /// How far two times that follow each other may be apart to belong
 /// together: ten seconds.
@@ -71,6 +78,8 @@ pub(crate) struct Lane {
     assembler: Assembler,
     /// The last packet and the number in it that counts them.
     last: Option<(u8, [u8; TS_PACKET_BYTES])>,
+    /// Goes up by [`CLEAR`] with every scrambled packet, and down by one with
+    /// every clear one.
     scrambled: u32,
     /// Whether the file that is read has had a packet of it.
     pub(crate) in_file: bool,
@@ -118,6 +127,11 @@ impl Lane {
         self.ready_bytes = 0;
     }
 
+    /// Why there is nothing of it, if that is for a reason.
+    pub(crate) fn why_silent(&self) -> Option<&'static str> {
+        (self.scrambled > 0).then_some(PROTECTED)
+    }
+
     /// The bytes of the frames that are complete.
     pub(crate) fn waiting(&self) -> usize {
         self.ready_bytes
@@ -143,17 +157,14 @@ impl Lane {
     ) -> Result<(), Refused> {
         let header = parsed.header;
         if header.scrambling != 0 {
-            self.scrambled += 1;
-            if self.scrambled >= SCRAMBLED {
-                return Err(Refused::Because(
-                    "it is protected (its packets are scrambled), and protected media can't be copied"
-                        .into(),
-                ));
+            self.scrambled += CLEAR;
+            if self.scrambled > (SCRAMBLED - 1) * CLEAR {
+                return Err(Refused::Because(PROTECTED.into()));
             }
             // It is missing, which the next one's number tells.
             return Ok(());
         }
-        self.scrambled = 0;
+        self.scrambled = self.scrambled.saturating_sub(1);
 
         let first_in_file = !std::mem::replace(&mut self.in_file, true);
         if let Some((number, last)) = &self.last {

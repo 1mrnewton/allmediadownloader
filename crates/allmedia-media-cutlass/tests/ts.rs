@@ -347,10 +347,55 @@ fn a_stream_without_tables_or_media_says_what_it_lacks() {
     }
 }
 
+const SCRAMBLED: &str =
+    "it is protected (its packets are scrambled), and protected media can't be copied";
+
+#[test]
+fn a_stream_with_some_packets_scrambled_is_refused_as_protected() {
+    for which in [ts::PICTURE, ts::SOUND] {
+        // Three of four, every other one, and every eighth.
+        for (every, clear) in [(4, 1), (2, 1), (8, 7)] {
+            let mut pieces = Pieces::of("h264");
+            let mut number = 0;
+            pieces.each(|_, packet| {
+                if pid(packet) == which {
+                    number += 1;
+                    if number % every >= clear {
+                        packet[3] |= 0x80;
+                    }
+                }
+            });
+            let (_, reason) = refused(&format!("ts-some-scrambled-{which}-{every}"), &pieces);
+            assert_eq!(reason, SCRAMBLED, "{which}: {every}");
+        }
+    }
+    // A track of which there is one packet, and that one scrambled.
+    let mut pieces = Pieces::of("h264");
+    pieces.keep(|_, packet| pid(packet) != ts::SOUND);
+    let mut sound = ts::packets(ts::SOUND, &ts::pes(0xC0, 0, &[0; 100]), &mut 0);
+    sound[3] |= 0x80;
+    pieces.0[0].extend(sound);
+    assert_eq!(refused("ts-one-scrambled", &pieces).1, SCRAMBLED);
+}
+
+#[test]
+fn a_damaged_packet_that_looks_scrambled_is_no_protection() {
+    // One in every piece.
+    let mut pieces = Pieces::of("h264");
+    let mut damaged = [false; 3];
+    pieces.each(|number, packet| {
+        if pid(packet) == ts::SOUND && !ts::starts(packet) && !damaged[number] {
+            damaged[number] = true;
+            packet[3] |= 0x40;
+        }
+    });
+    assert_eq!(damaged, [true; 3]);
+    let got = joined("ts-one-damaged", &pieces);
+    assert_eq!(got.video().samples.len(), 75);
+}
+
 #[test]
 fn a_scrambled_piece_is_refused_as_protected() {
-    let scrambled =
-        "it is protected (its packets are scrambled), and protected media can't be copied";
     for from in [0, 1] {
         for which in [ts::PICTURE, ts::SOUND] {
             let mut pieces = Pieces::of("h264");
@@ -363,7 +408,7 @@ fn a_scrambled_piece_is_refused_as_protected() {
             let (file, reason) = refused(&name, &pieces);
             assert_eq!(
                 (file, reason.as_str()),
-                (format!("piece-{from}.ts"), scrambled)
+                (format!("piece-{from}.ts"), SCRAMBLED)
             );
         }
     }
