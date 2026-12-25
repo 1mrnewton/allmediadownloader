@@ -92,7 +92,9 @@ name = "allmedia-desktop"
 version = "0.1.0"
 dependencies = [
  "allmedia-core",
+ "allmedia-extract",
  "allmedia-log",
+ "allmedia-testkit",
  "gpui",
  "libc",
  "tokio",

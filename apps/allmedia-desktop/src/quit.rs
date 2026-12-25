@@ -95,3 +95,240 @@ fn wait_for<T>(future: impl Future<Output = T>, wait: Duration) -> Option<T> {
         thread::park_timeout(left);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        env, fs, process,
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    use allmedia_core::{AddRequest, Core, CoreConfig, CoreEvent, JobState, JobView, Registry};
+    use allmedia_extract::{BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Url};
+    use allmedia_testkit::{ServerConfig, serve};
+    use tokio::runtime::Runtime;
+
+    use super::*;
+    use crate::{paths::Paths, start_core};
+
+    const MIB: usize = 1024 * 1024;
+    /// Long enough for anything that is going to happen.
+    const PATIENCE: Duration = Duration::from_secs(60);
+    /// An answer that needed no waiting, on a busy machine.
+    const AT_ONCE: Duration = Duration::from_millis(500);
+
+    /// The app's folders for one test, deleted when it passes.
+    struct Folders(Paths);
+
+    impl Folders {
+        fn new(name: &str) -> Self {
+            let dir = env::temp_dir().join(format!("allmedia-desktop-{name}-{}", process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            let paths = Paths {
+                data: dir.join("data"),
+                downloads: dir.join("downloads"),
+            };
+            fs::create_dir_all(&paths.data).unwrap();
+            Self(paths)
+        }
+    }
+
+    impl Drop for Folders {
+        fn drop(&mut self) {
+            if !thread::panicking() {
+                let _ = fs::remove_dir_all(self.0.data.parent().unwrap());
+            }
+        }
+    }
+
+    fn only_job(core: &CoreHandle) -> JobView {
+        let mut jobs = wait_for(core.list(), PATIENCE).unwrap().unwrap();
+        assert_eq!(jobs.len(), 1);
+        jobs.remove(0)
+    }
+
+    fn wait_until(what: &str, holds: impl Fn() -> bool) {
+        let until = Instant::now() + PATIENCE;
+        while !holds() {
+            assert!(Instant::now() < until, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn timed(run: impl FnOnce() -> bool) -> (bool, Duration) {
+        let start = Instant::now();
+        (run(), start.elapsed())
+    }
+
+    /// The bytes a `Range` header such as `bytes=100-199` asks for.
+    fn asked(range: &str) -> (usize, usize) {
+        let (start, end) = range
+            .strip_prefix("bytes=")
+            .and_then(|r| r.split_once('-'))
+            .unwrap();
+        (start.parse().unwrap(), end.parse().unwrap())
+    }
+
+    /// How many bytes are in at least one of the ranges. Two may overlap: a
+    /// connection that is done takes over the end of a slower one's.
+    fn covered(mut ranges: Vec<(usize, usize)>) -> usize {
+        ranges.sort_unstable();
+        let mut next = 0;
+        let mut bytes = 0;
+        for (start, end) in ranges {
+            let start = start.max(next);
+            bytes += (end + 1).saturating_sub(start);
+            next = next.max(end + 1);
+        }
+        bytes
+    }
+
+    #[test]
+    fn a_download_goes_on_after_quitting_in_the_middle_of_it() {
+        const LEN: usize = 16 * MIB;
+        let server_runtime = Runtime::new().unwrap();
+        // 16 KiB every 50 ms on each of the 8 connections: over 6 seconds for
+        // the whole file.
+        let server = server_runtime.block_on(serve(ServerConfig {
+            chunk_delay: Duration::from_millis(50),
+            ..ServerConfig::new(LEN)
+        }));
+        let folders = Folders::new("quit");
+        let core = start_core(&folders.0).unwrap();
+        let mut events = core.subscribe();
+        wait_for(core.add(AddRequest::new(server.url())), PATIENCE)
+            .unwrap()
+            .unwrap();
+        let seen = loop {
+            let event = wait_for(events.recv(), PATIENCE).unwrap().unwrap();
+            if let CoreEvent::Progress(jobs) = event
+                && let Some(job) = jobs.iter().find(|job| job.downloaded >= MIB as u64)
+            {
+                break job.downloaded;
+            }
+        };
+
+        // Our own quit, then the system's hook.
+        let last_save = LastSave::new(core.clone(), QUIT_WAIT);
+        assert!(last_save.run());
+        let (saved, took) = timed(|| last_save.run());
+        assert!(saved);
+        assert!(took < AT_ONCE, "{took:?}");
+        drop((core, last_save));
+
+        // The app starts again.
+        server.state.chunk_delay_ms.store(0, Ordering::SeqCst);
+        let ranges_before = server.state.range_log.lock().unwrap().len();
+        let core = start_core(&folders.0).unwrap();
+        let found = only_job(&core);
+        assert!(!matches!(found.state, JobState::Paused), "{found:?}");
+        let kept = usize::try_from(found.downloaded).unwrap();
+        assert!(found.downloaded >= seen, "{kept} kept of {seen}");
+        assert!(kept < LEN, "it was done before the quit");
+
+        wait_until("the download to end", || {
+            let job = only_job(&core);
+            assert!(!matches!(job.state, JobState::Failed { .. }), "{job:?}");
+            job.state == JobState::Completed
+        });
+        let done = only_job(&core);
+        // Not `assert_eq`: it would print 16 MiB twice.
+        assert!(fs::read(done.dest.unwrap()).unwrap() == *server.body);
+
+        // The server was asked for what was missing at the quit, and for
+        // nothing that was there.
+        let log = server.state.range_log.lock().unwrap();
+        let ranges: Vec<_> = log[ranges_before..]
+            .iter()
+            .filter(|range| *range != "bytes=0-0")
+            .map(|range| asked(range))
+            .collect();
+        assert_eq!(covered(ranges.clone()), LEN - kept, "{ranges:?}");
+        assert!(LastSave::new(core, QUIT_WAIT).run());
+    }
+
+    /// Stands in for a core that hangs: it holds on to the thread it is
+    /// called on until it is let go.
+    struct Stuck {
+        holding: Arc<AtomicUsize>,
+        let_go: Arc<AtomicBool>,
+    }
+
+    impl Extractor for Stuck {
+        fn id(&self) -> &'static str {
+            "stuck"
+        }
+
+        fn matches(&self, _: &Url) -> bool {
+            true
+        }
+
+        fn extract<'a>(
+            &'a self,
+            _: &'a ExtractCx,
+            _: &'a Url,
+        ) -> BoxFuture<'a, Result<Extraction, ExtractError>> {
+            self.holding.fetch_add(1, Ordering::SeqCst);
+            while !self.let_go.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Box::pin(async { Err(ExtractError::NotFound) })
+        }
+    }
+
+    #[test]
+    fn a_core_that_never_answers_is_given_up_on() {
+        const WAIT: Duration = Duration::from_millis(300);
+        let folders = Folders::new("stuck");
+        let holding = Arc::new(AtomicUsize::new(0));
+        let let_go = Arc::new(AtomicBool::new(false));
+        let mut extractors = Registry::new();
+        extractors.add(Stuck {
+            holding: holding.clone(),
+            let_go: let_go.clone(),
+        });
+        let core = Core::start(CoreConfig {
+            extractors,
+            ..CoreConfig::new(&folders.0.downloads)
+        })
+        .unwrap();
+        // The core has two threads. Two jobs take both.
+        for n in 0..2 {
+            let link = AddRequest::new(format!("http://127.0.0.1:9/{n}"));
+            let _ = wait_for(core.add(link), WAIT);
+        }
+        wait_until("the core to be stuck", || {
+            holding.load(Ordering::SeqCst) == 2
+        });
+
+        let last_save = LastSave::new(core, WAIT);
+        let (saved, took) = timed(|| last_save.run());
+        assert!(!saved);
+        assert!((WAIT..WAIT + AT_ONCE).contains(&took), "{took:?}");
+        // The system's hook that follows does not wait all over again.
+        let (saved, took) = timed(|| last_save.run());
+        assert!(!saved);
+        assert!(took < AT_ONCE && took < WAIT, "{took:?}");
+        let_go.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn two_ways_out_at_once_share_one_save() {
+        let folders = Folders::new("twice");
+        let last_save = LastSave::new(start_core(&folders.0).unwrap(), QUIT_WAIT);
+        // The core stops for the first of them. The other must not take a
+        // core that is gone for a loss.
+        thread::scope(|scope| {
+            let ways: Vec<_> = (0..4).map(|_| scope.spawn(|| last_save.run())).collect();
+            assert!(ways.into_iter().all(|way| way.join().unwrap()));
+        });
+    }
+
+    #[test]
+    fn a_core_that_stopped_by_itself_is_reported() {
+        let folders = Folders::new("gone");
+        let core = start_core(&folders.0).unwrap();
+        wait_for(core.shutdown(), PATIENCE).unwrap().unwrap();
+        assert!(!LastSave::new(core, QUIT_WAIT).run());
+    }
+}
