@@ -19,11 +19,15 @@ pub struct MasterPlaylist {
     /// The variants, in the order written (`EXT-X-STREAM-INF`).
     pub variants: Vec<Variant>,
     /// Variants that hold only key frames, for seeking previews
-    /// (`EXT-X-I-FRAME-STREAM-INF`). They are not playable streams.
+    /// (`EXT-X-I-FRAME-STREAM-INF`). They are not playable streams. One
+    /// without a link that resolves is left out.
     pub iframe_variants: Vec<IFrameVariant>,
-    /// Alternative tracks (`EXT-X-MEDIA`), in the order written.
+    /// Alternative tracks (`EXT-X-MEDIA`), in the order written. One
+    /// without `TYPE` or `GROUP-ID` belongs to no group and is left out.
     pub renditions: Vec<Rendition>,
-    /// Keys announced for the whole presentation (`EXT-X-SESSION-KEY`).
+    /// Keys announced for the whole presentation (`EXT-X-SESSION-KEY`). One
+    /// that cannot be read is left out: the media playlists state their
+    /// keys again.
     pub session_keys: Vec<Key>,
 }
 
