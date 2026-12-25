@@ -100,6 +100,21 @@ fn system_in(text: &str, base: &Url) -> Option<DrmSystem> {
     }
 }
 
+/// The DRM system named in a manifest its parser refuses, if any. No I/O.
+///
+/// One that parses says more: `manifest` asks it, for each format. This is
+/// for a manifest that is broken, or cut off at the page limit. A key that
+/// names a DRM system still says what it says.
+pub(crate) fn system_in_broken(text: &str, base: &Url) -> Option<DrmSystem> {
+    if !is_hls(text) {
+        return dash_system(text);
+    }
+    text.lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("#EXT-X-KEY:") || line.starts_with("#EXT-X-SESSION-KEY:"))
+        .find_map(|line| drm(key_protection(line, base).ok()?))
+}
+
 /// What one key tag means, read as a playlist of its own.
 fn key_protection(line: &str, base: &Url) -> Result<Protection, HlsError> {
     Ok(allmedia_hls::parse(&format!("#EXTM3U\n{line}\n"), base)?.protection())
@@ -124,13 +139,15 @@ fn first_variant(text: &str, base: &Url) -> Option<Url> {
     matches!(variant.uri.scheme(), "http" | "https").then_some(variant.uri)
 }
 
-fn is_hls(text: &str) -> bool {
+/// Whether `text` starts as an HLS playlist does.
+pub(crate) fn is_hls(text: &str) -> bool {
     text.trim_start_matches('\u{feff}')
         .trim_start()
         .starts_with("#EXTM3U")
 }
 
-fn is_dash(text: &str) -> bool {
+/// Whether `text` is XML with a DASH manifest at its root.
+pub(crate) fn is_dash(text: &str) -> bool {
     start_tags(text)
         .next()
         .is_some_and(|tag| local_name(tag) == "MPD")
