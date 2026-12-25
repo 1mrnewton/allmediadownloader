@@ -2,8 +2,8 @@
 
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url,
-    types::{FileInfo, Playlist, PlaylistEntry},
-    util::{link, text, title_from_text},
+    types::{FileInfo, Format, Playlist, PlaylistEntry},
+    util::{link, new_format, new_media, text, title_from_text},
 };
 use serde_json::Value;
 
@@ -189,6 +189,10 @@ fn from_post(
     let view = post.embed;
     let page = post.page().unwrap_or_else(|| asked.clone());
 
+    if let Some(stream) = link(&view["playlist"]) {
+        return video(post, stream, page).map(Some);
+    }
+
     let pictures: Vec<Url> = view["images"]
         .as_array()
         .into_iter()
@@ -217,6 +221,17 @@ fn from_post(
     Ok(link(&view["external"]["uri"]).map(Extraction::Redirect))
 }
 
+fn video(post: &Post<'_>, stream: Url, page: Url) -> Result<Extraction, ExtractError> {
+    // The ladder behind the playlist tops out at its own sizes, so the
+    // post's aspect ratio says nothing about this format.
+    let formats = vec![Format {
+        ext: "mp4".into(),
+        ..new_format("hls", stream, "m3u8")
+    }];
+    let info = new_media(ID, post_id(post)?, post.title(), page, formats);
+    Ok(Extraction::Media(Box::new(info)))
+}
+
 fn post_id(post: &Post<'_>) -> Result<String, ExtractError> {
     post.rkey()
         .filter(|k| !k.is_empty())
@@ -236,6 +251,7 @@ fn picture_ext(url: &Url, patches: &PatchSet) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use allmedia_extract::types::{FormatKind, Protocol};
 
     fn url(s: &str) -> Url {
         Url::parse(s).expect("url")
@@ -282,6 +298,7 @@ mod tests {
         }
     }
 
+    const VIDEO: &str = include_str!("../tests/fixtures/bluesky-video.json");
     const PICTURES: &str = include_str!("../tests/fixtures/bluesky-pictures.json");
     const LINK: &str = include_str!("../tests/fixtures/bluesky-link.json");
     const SIGNED_IN: &str = include_str!("../tests/fixtures/bluesky-signed-in-only.json");
@@ -293,6 +310,24 @@ mod tests {
     fn parse(thread: &Value) -> Result<Extraction, ExtractError> {
         let asked = url("https://bsky.app/profile/sample.example/post/3k");
         from_thread(thread, &asked, &PatchSet::new())
+    }
+
+    #[test]
+    fn reads_a_video_post() {
+        let Ok(Extraction::Media(info)) = parse(&json(VIDEO)) else {
+            panic!("expected a video");
+        };
+        assert_eq!(info.id, "3kvideo000001");
+        assert_eq!(info.title, "Morning walk by the lagoon 🌅");
+        assert_eq!(
+            info.webpage_url.as_str(),
+            "https://bsky.app/profile/sample.example/post/3kvideo000001"
+        );
+        let [hls] = info.formats.as_slice() else {
+            panic!("{:?}", info.formats);
+        };
+        assert_eq!((hls.id.as_str(), hls.protocol), ("hls", Protocol::Hls));
+        assert_eq!(hls.kind, FormatKind::Muxed);
     }
 
     #[test]
