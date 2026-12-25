@@ -193,12 +193,14 @@ impl Api<'_> {
                 ),
             ];
             let mut reply = self.call("get_content.php", &query).await?;
-            let content = &mut reply["folder_content"];
-            let Value::Array(entries) = content[kind].take() else {
+            // Not by index, here and in `answer`: to change a value that way
+            // panics where the site sends a list instead of an object.
+            let entries = reply.pointer_mut(&format!("/folder_content/{kind}"));
+            let Some(Value::Array(entries)) = entries.map(Value::take) else {
                 return Err(ExtractError::parse(ID, format!("a folder without {kind}")));
             };
             // An empty chunk that announces more would go on for ever.
-            let more = content["more_chunks"] == "yes" && !entries.is_empty();
+            let more = reply["folder_content"]["more_chunks"] == "yes" && !entries.is_empty();
             found.extend(entries);
             if !more || found.len() >= room {
                 return Ok((found, more));
@@ -262,7 +264,10 @@ fn answer(body: &str, error: Option<ExtractError>) -> Result<Value, ExtractError
         Some(e) if e.http_status().is_some_and(|s| s >= 500) => return Err(e),
         _ => {}
     }
-    let reply = serde_json::from_str::<Value>(body).map(|mut reply| reply["response"].take());
+    let reply = serde_json::from_str::<Value>(body).map(|mut reply| {
+        let response = reply.get_mut("response").map(Value::take);
+        response.unwrap_or_default()
+    });
     let reply = match (reply, error) {
         (Ok(reply), None) if reply["result"] == "Success" => return Ok(reply),
         (Ok(reply), _) if reply["error"].is_number() => reply,

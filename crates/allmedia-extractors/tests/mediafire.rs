@@ -279,6 +279,41 @@ async fn folders_without_a_list() {
     assert!(matches!(got, Err(ExtractError::Parse { .. })), "{got:?}");
 }
 
+/// JSON of any shape is an error, not a crash.
+#[tokio::test]
+async fn replies_that_are_no_objects() {
+    let top = info_path(TOP);
+    for body in ["[]", "\"no\"", "5", "true", "null", r#"{"response": []}"#] {
+        let got = list(vec![json_page(&top, body)]).await;
+        assert!(
+            matches!(got, Err(ExtractError::Parse { .. })),
+            "{body}: {got:?}"
+        );
+        let got = list(vec![json_page(&top, body).with_status(403)]).await;
+        assert!(
+            matches!(&got, Err(e) if e.http_status() == Some(403)),
+            "{body}: {got:?}"
+        );
+    }
+    for content in ["[]", "\"x\"", "5", "null", r#"{"files": 1, "folders": 1}"#] {
+        let reply =
+            format!(r#"{{"response": {{"folder_content": {content}, "result": "Success"}}}}"#);
+        let odd = |kind| json_page(&chunk_path(TOP, kind, 1), &reply);
+        let got = list(vec![info(1, 0), odd("files")]).await;
+        assert!(
+            matches!(got, Err(ExtractError::Parse { .. })),
+            "{content}: {got:?}"
+        );
+        // The files were fine, the folders are not.
+        let pages = vec![info(1, 1), files(TOP, 1, 0, 1, false), odd("folders")];
+        let got = list(pages).await;
+        assert!(
+            matches!(got, Err(ExtractError::Parse { .. })),
+            "{content}: {got:?}"
+        );
+    }
+}
+
 /// A refused file leads to an error page whose address holds the reason.
 #[tokio::test]
 async fn refusals_explained_by_the_error_page() {
