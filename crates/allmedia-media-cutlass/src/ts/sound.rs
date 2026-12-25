@@ -138,6 +138,34 @@ impl Sound {
         self.carry.len()
     }
 
+    /// How long the frames last that start in a PES packet, in ticks of the
+    /// stream's clock, as far as its settings are known.
+    pub(crate) fn lasts(&self, payload: &[u8]) -> Option<i64> {
+        let rate = i64::from(self.settings?.rate);
+        let like = |at: usize| {
+            let header = payload.get(at..).and_then(adts::header);
+            header.filter(|header| self.is_like(header))
+        };
+        // The first that another one, or the end, follows.
+        let mut at = 0;
+        loop {
+            at = next(payload, at);
+            let end = at + like(at).map_or(0, |header| header.frame_len);
+            if at >= payload.len() || end > at && (end >= payload.len() || like(end).is_some()) {
+                break;
+            }
+            at += 1;
+        }
+        let mut frames = 0;
+        while let Some(header) = like(at) {
+            frames += 1;
+            at += header.frame_len;
+        }
+        // The next may start so near the end that its header is cut.
+        frames += i64::from(at < payload.len());
+        Some(frames * i64::from(SAMPLES) * 90_000 / rate)
+    }
+
     /// Gives up a frame whose end is not coming.
     pub(crate) fn cut(&mut self) {
         self.carry.clear();
@@ -394,6 +422,20 @@ mod tests {
         let params = sound.settings().expect("known").params();
         assert_eq!(params.extradata, [0x11, 0x90]);
         assert_eq!(params.timescale, Timescale(48_000));
+    }
+
+    #[test]
+    fn the_length_of_a_packet_is_that_of_the_frames_that_start_in_it() {
+        let known = Settings::of(&adts::header(&frame(0, 1)).expect("a header"));
+        let sound = Sound::new(known.ok());
+        let whole = [frame(1, 50), frame(2, 60), frame(3, 70)].concat();
+        assert_eq!(sound.lasts(&whole), Some(3 * 1920));
+        // From inside the first, and up to inside the last.
+        assert_eq!(sound.lasts(&whole[20..]), Some(2 * 1920));
+        assert_eq!(sound.lasts(&whole[20..140]), Some(2 * 1920));
+        assert_eq!(sound.lasts(&whole[..127]), Some(3 * 1920));
+        assert_eq!(sound.lasts(&[]), Some(0));
+        assert_eq!(Sound::new(None).lasts(&whole), None);
     }
 
     #[test]

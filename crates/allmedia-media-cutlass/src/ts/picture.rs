@@ -45,6 +45,8 @@ const USUAL: i64 = 3000;
 /// longest it may be decoded ahead of being shown: ten seconds.
 const LONGEST: i64 = 900_000;
 
+const SECOND: i64 = 90_000;
+
 pub(crate) struct Picture {
     codec: Codec,
     framer: Framer,
@@ -227,10 +229,18 @@ impl Picture {
     /// what time it is.
     fn times(&mut self, unit: &Unit) -> Result<Option<(i64, i64)>, Refused> {
         if let (Some(decode), Some(show)) = (unit.dts, unit.pts) {
-            // So far apart they are not both right.
             let delay = show.saturating_sub(decode);
-            let delay = if delay.abs() > LONGEST { 0 } else { delay };
-            self.reordered |= *self.delay.get_or_insert(delay) != delay;
+            // Further apart, or the wrong way round, they are not both right.
+            // Then it is shown as long after it as the first picture was.
+            let most = self.delay.map_or(LONGEST, |first| {
+                LONGEST.min(first.saturating_mul(4).saturating_add(SECOND))
+            });
+            let delay = if (0..=most).contains(&delay) {
+                self.reordered |= *self.delay.get_or_insert(delay) != delay;
+                delay
+            } else {
+                self.delay.unwrap_or(0)
+            };
             return Ok(Some((decode, decode.saturating_add(delay))));
         }
         // It follows the one before. When it is shown can only be told
@@ -375,6 +385,17 @@ mod tests {
     fn a_picture_is_not_shown_long_after_it_is_decoded() {
         let got = read(vec![picture(true, Some((5_000_000, 3600)))]);
         assert_eq!(got.expect("read"), [(3600, 3600, 3000)]);
+
+        // One that differs from all others is wrong, and no sign that the
+        // pictures are stored in another order.
+        let got = read(vec![
+            picture(true, Some((0, 0))),
+            picture(false, Some((500_000, 3600))),
+            picture(false, Some((3600, 7200))),
+            picture(false, None),
+        ]);
+        let want = [0, 3600, 7200, 10800].map(|at| (at, at, 3600));
+        assert_eq!(got.expect("read"), want);
     }
 
     /// The units of a payload, with the mark in front of each.

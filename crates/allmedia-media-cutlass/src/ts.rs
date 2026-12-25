@@ -7,6 +7,8 @@
 //! - [`tables`] says which of them carry the picture and the sound.
 //! - [`lane`] puts the packets of one of the two together, and notices when
 //!   one is missing or scrambled.
+//! - [`times`] says when each of its PES packets is, and which times are
+//!   wrong.
 //! - [`picture`], [`sets`] and [`sound`] make of that what an MP4 takes.
 //! - [`stream`] has all of it work together and gives the copy the same
 //!   samples it gets from an MP4 file.
@@ -34,6 +36,7 @@ mod sets;
 mod sound;
 mod stream;
 mod tables;
+mod times;
 
 use std::collections::BTreeSet;
 

@@ -208,6 +208,18 @@ one piece and ends in the next belongs to the first. A picture without a time
 follows the one before it by the same step; when pictures are shown in another
 order than they are stored in, that can't be told, and the input is refused.
 
+**A time that is wrong**, by a damaged bit for instance, moves nothing but the
+picture or the sound it is of. Every PES packet waits for the next one of its
+stream, which says whether the clock has gone to a new place or the time was
+wrong. In the second case it is put between its neighbours. Only the first
+sound of a stream is left out then, because nothing says when it was. Less than
+50 ms is not noticed. A wrong time to show a picture at is noticed when it is
+more than a second away from what is usual. When the times of the pictures go
+back and forth all the time, the input is refused. One case is left: where a
+clock starts anew between two pieces, a time right beside that place that is
+wrong by less than ten seconds can't be told from the new clock. The rest of the
+file may then be off by about as much, or the input is refused.
+
 **What is damaged or missing** is left out, and what follows keeps its time:
 
 | Input | What happens |

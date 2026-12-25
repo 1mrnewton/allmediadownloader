@@ -107,16 +107,39 @@ impl Pieces {
     /// Changes every time in the stream. `to` is given the number of the
     /// piece and the time.
     pub(crate) fn retime(&mut self, to: impl Fn(usize, i64) -> i64) {
+        self.retime_each(|piece, _, _, time| to(piece, time));
+    }
+
+    /// Changes one bit of one time: of the PES packet with this number of
+    /// this stream, the time it is shown at or the one it is decoded at.
+    /// Returns whether it has that time.
+    pub(crate) fn damage_time(&mut self, stream: u16, pes: usize, shown: bool, bit: u32) -> bool {
+        let mut number = 0;
+        let mut done = false;
+        self.retime_each(|_, of, is_shown, time| {
+            // The time it is shown at comes first.
+            number += usize::from(of == stream && is_shown);
+            let is_it = of == stream && number == pes + 1 && is_shown == shown;
+            done |= is_it;
+            if is_it { time ^ (1 << bit) } else { time }
+        });
+        done
+    }
+
+    /// Changes every time in the stream. `to` is given the number of the
+    /// piece, the stream, whether it is the time to show and the time.
+    fn retime_each(&mut self, mut to: impl FnMut(usize, u16, bool, i64) -> i64) {
         self.each(|number, packet| {
             if !starts(packet) || !matches!(pid(packet), PICTURE | SOUND) {
                 return;
             }
+            let stream = pid(packet);
             let header = contents(packet);
             let flags = packet[header + 7] >> 6;
             for (bit, at) in [(2, header + 9), (1, header + 14)] {
                 if flags & bit != 0 {
                     let time = &mut packet[at..at + 5];
-                    let new = to(number, timestamp(time));
+                    let new = to(number, stream, bit == 2, timestamp(time));
                     set_timestamp(time, new);
                 }
             }

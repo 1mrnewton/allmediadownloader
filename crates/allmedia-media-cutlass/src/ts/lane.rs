@@ -9,10 +9,16 @@ use cutlass_mpegts::{
     packet::Parsed,
     pes::{Assembler, RawPes},
     psi::Kind,
-    time,
 };
 
-use super::{Frame, LARGEST, picture::Picture, sets::Refused, sound::Sound, tables};
+use super::{
+    Frame, LARGEST,
+    picture::Picture,
+    sets::Refused,
+    sound::Sound,
+    tables,
+    times::{Line, Part, Times, Which},
+};
 
 /// So many scrambled packets are protection and no damage.
 const SCRAMBLED: u32 = 4;
@@ -24,50 +30,10 @@ const CLEAR: u32 = 64;
 const PROTECTED: &str =
     "it is protected (its packets are scrambled), and protected media can't be copied";
 
-/// How far two times that follow each other may be apart to belong
-/// together: ten seconds.
-const NEAR: i64 = 900_000;
-
 /// What is made of the stream.
 pub(crate) enum Media {
     Picture(Box<Picture>),
     Sound(Sound),
-}
-
-/// The clock of a transport stream, which has 33 bits and starts again from
-/// zero after 26.5 hours. All times are put on one line that goes on.
-#[derive(Default)]
-pub(crate) struct Line {
-    /// Where the stream is on the line.
-    at: Option<i64>,
-    /// A time far from there. It is where the stream went if the next one
-    /// is near it, and damage if not.
-    far: Option<i64>,
-}
-
-impl Line {
-    /// Puts a time on the line, at the place that is nearest to the last.
-    fn place(&mut self, raw: u64) -> i64 {
-        // The line starts one turn in, so that what comes a little before
-        // the first time is not below zero.
-        let first = time::WRAP.saturating_add(i64::try_from(raw).unwrap_or(0));
-        let from = *self.at.get_or_insert(first);
-        let is_near = |a: i64, b: i64| (a - b).abs() <= NEAR;
-        if let Some(far) = self.far.take() {
-            let at = time::unwrap(raw, far);
-            if is_near(at, far) {
-                self.at = Some(at);
-                return at;
-            }
-        }
-        let at = time::unwrap(raw, from);
-        if is_near(at, from) {
-            self.at = Some(at);
-        } else {
-            self.far = Some(at);
-        }
-        at
-    }
 }
 
 /// Whether the packets of the stream are counted on from one file to the
@@ -126,6 +92,7 @@ pub(crate) struct Lane {
     /// The number its packets have at present, if the program has it now.
     pub(crate) pid: Option<u16>,
     assembler: Assembler,
+    times: Times,
     /// The last packet and the number in it that counts them.
     last: Option<(u8, [u8; TS_PACKET_BYTES])>,
     /// Whether the last packet had filling in it.
@@ -148,11 +115,16 @@ pub(crate) struct Lane {
 
 impl Lane {
     pub(crate) fn new(media: Media, kind: Kind, pid: u16) -> Self {
+        let which = match media {
+            Media::Picture(_) => Which::Picture,
+            Media::Sound(_) => Which::Sound,
+        };
         Self {
             media,
             kind,
             pid: Some(pid),
             assembler: Assembler::default(),
+            times: Times::new(which),
             last: None,
             filled: false,
             scrambled: 0,
@@ -197,7 +169,7 @@ impl Lane {
             Media::Picture(picture) => picture.held(),
             Media::Sound(sound) => sound.held(),
         };
-        self.ready_bytes + self.assembler.buffered() + media
+        self.ready_bytes + self.assembler.buffered() + self.times.waiting() + media
     }
 
     /// Takes a packet of the stream that has contents.
@@ -256,19 +228,44 @@ impl Lane {
 
     fn contents(&mut self, pes: RawPes, common: &mut Common) -> Result<(), Refused> {
         self.heard = true;
-        let is_short = pes.short;
-        let pes = timed(pes, &mut common.line);
-        let done = match &mut self.media {
-            Media::Picture(picture) if is_short => picture.break_off(Some(pes), &mut self.out),
-            Media::Picture(picture) => picture.push(pes, &mut self.out),
-            Media::Sound(sound) => {
-                let done = sound.push(pes, &mut self.out);
-                if is_short {
-                    sound.cut();
-                }
-                done.map_err(Refused::Because)
-            }
+        let short = pes.short;
+        self.part(Part::Pes { pes, short }, common)
+    }
+
+    /// Takes the next part of the stream. It goes on from here when its time
+    /// is known for certain.
+    fn part(&mut self, part: Part<RawPes>, common: &mut Common) -> Result<(), Refused> {
+        let lasts = match (&self.media, &part) {
+            (Media::Sound(sound), Part::Pes { pes, .. }) => sound.lasts(&pes.payload),
+            _ => None,
         };
+        let mut timed = Vec::new();
+        let done = self.times.take(part, lasts, &mut common.line, &mut timed);
+        self.timed(timed)?;
+        done.map_err(Refused::Because)
+    }
+
+    fn timed(&mut self, parts: Vec<Part<Pes>>) -> Result<(), Refused> {
+        let out = &mut self.out;
+        let done = parts.into_iter().try_for_each(|part| {
+            match (&mut self.media, part) {
+                (Media::Picture(picture), Part::Pes { pes, short: false }) => {
+                    picture.push(pes, out)?;
+                }
+                (Media::Picture(picture), Part::Pes { pes, .. }) => {
+                    picture.break_off(Some(pes), out)?;
+                }
+                (Media::Picture(picture), Part::Break) => picture.break_off(None, out)?,
+                (Media::Sound(sound), Part::Pes { pes, short }) => {
+                    sound.push(pes, out).map_err(Refused::Because)?;
+                    if short {
+                        sound.cut();
+                    }
+                }
+                (Media::Sound(sound), Part::Break) => sound.cut(),
+            }
+            Ok(())
+        });
         self.keep();
         done
     }
@@ -291,16 +288,10 @@ impl Lane {
         }
         let mut part = None;
         self.assembler.flush(&mut |pes| part = pes.ok());
-        if let Some(pes) = &mut part {
-            pes.short = true;
+        match part {
+            Some(pes) => self.contents(RawPes { short: true, ..pes }, common),
+            None => self.part(Part::Break, common),
         }
-        match (part, &mut self.media) {
-            (Some(pes), _) => return self.contents(pes, common),
-            (None, Media::Picture(picture)) => picture.break_off(None, &mut self.out)?,
-            (None, Media::Sound(sound)) => sound.cut(),
-        }
-        self.keep();
-        Ok(())
     }
 
     /// The PES packet that is on its way is over.
@@ -316,6 +307,10 @@ impl Lane {
     /// on its way becomes ready.
     pub(crate) fn finish(&mut self, common: &mut Common) -> Result<(), Refused> {
         self.flush(common)?;
+        let mut timed = Vec::new();
+        let done = self.times.settle(None, &mut common.line, &mut timed);
+        self.timed(timed)?;
+        done.map_err(Refused::Because)?;
         match &mut self.media {
             Media::Picture(picture) => picture.finish(&mut self.out)?,
             Media::Sound(sound) => sound.cut(),
@@ -361,23 +356,9 @@ fn is_filled(packet: &[u8; TS_PACKET_BYTES]) -> bool {
     length == 0 || (flags & 0x03 == 0 && usize::from(length) > used)
 }
 
-/// A PES packet with its times on the line.
-fn timed(pes: RawPes, line: &mut Line) -> Pes {
-    let pts = pes.pts.map(|raw| line.place(raw));
-    let dts = pes.dts.map(|raw| line.place(raw)).or(pts);
-    Pes {
-        payload: pes.payload,
-        pts,
-        dts,
-        position: pes.position,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const START: i64 = time::WRAP;
 
     #[test]
     fn filling_is_told_from_the_fields_of_a_packet() {
@@ -418,37 +399,5 @@ mod tests {
         counting.joins(true);
         counting.joins(true);
         assert!(!counting.goes_on());
-    }
-
-    #[test]
-    fn times_go_on_over_the_turn_of_the_clock() {
-        let mut line = Line::default();
-        let turn = time::WRAP as u64;
-        let placed = [turn - 6000, turn - 3000, 0, 3000].map(|raw| line.place(raw));
-        assert_eq!(placed, [-6000, -3000, 0, 3000].map(|at| 2 * START + at));
-        // And back, for what is stored a little out of order.
-        assert_eq!(line.place(turn - 3000), 2 * START - 3000);
-    }
-
-    #[test]
-    fn one_wrong_time_does_not_move_those_after_it() {
-        let mut line = Line::default();
-        line.place(3000);
-        // A little less than half a turn ahead.
-        line.place(4_200_000_000);
-        assert_eq!(line.place(6000), START + 6000);
-        assert_eq!(line.place(9000), START + 9000);
-    }
-
-    #[test]
-    fn a_jump_that_stays_is_followed() {
-        let mut line = Line::default();
-        line.place(3000);
-        for raw in [4_200_000_000, 4_200_003_000, 8_400_000_000, 8_400_003_000] {
-            assert_eq!(line.place(raw), START + raw as i64);
-        }
-        // Further than half a turn from the first time by now, and still on
-        // the same line.
-        assert_eq!(line.place(8_400_006_000), START + 8_400_006_000);
     }
 }
