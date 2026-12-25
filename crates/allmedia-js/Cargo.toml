@@ -1,0 +1,17 @@
+[package]
+name = "allmedia-js"
+description = "A sandboxed JavaScript runtime: runs untrusted scripts with no file, network or process access, and with bounded memory and time."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["javascript", "sandbox", "quickjs", "interpreter"]
+categories = ["api-bindings", "virtualization"]
+
+[dependencies]
+
+[lints]
+workspace = true
