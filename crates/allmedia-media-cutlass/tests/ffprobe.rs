@@ -621,7 +621,7 @@ fn colour_formats_and_depths_are_described_as_ffmpeg_does() {
 #[ignore = "needs ffprobe and ffmpeg"]
 fn pictures_that_stand_for_long_are_shown_when_the_stream_says() {
     // The frames of a test source at these moments, and pieces of so many
-    // seconds.
+    // seconds, with pictures that are stored in another order and without.
     let cases = [
         ("one", "25", "lt(t,4)+eq(n,400)+gte(t,28.05)", 32, 4),
         (
@@ -635,7 +635,7 @@ fn pictures_that_stand_for_long_are_shown_when_the_stream_says() {
         ("every-10.4", "5/52", "1", 104, 10),
     ];
     for (name, rate, which, seconds, piece) in cases {
-        for between in [0] {
+        for between in [0, 2] {
             let name = format!("{name}-{between}");
             let dir = support::scratch(&format!("ffprobe-still-{name}"));
             let list = dir.join("list.m3u8");

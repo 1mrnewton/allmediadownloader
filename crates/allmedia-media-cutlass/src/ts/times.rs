@@ -123,6 +123,11 @@ impl Line {
         self.at = Some(at);
         at
     }
+
+    /// The last time that one of the streams had.
+    pub(crate) fn reached(&self, which: Which) -> Option<i64> {
+        Some(time::unwrap(self.heard[which as usize]?, self.at?))
+    }
 }
 
 /// The times of one stream.
@@ -468,7 +473,7 @@ impl Times {
             .filter(|(at, next)| self.which == Which::Picture && !follows(*at, *next))
             .and_then(|(at, next)| self.far_from_both(at, next, around));
         let time = match (self.at, around.next) {
-            (Some(_), Some(_)) if let Some(far) = far => far,
+            (Some(at), Some(_)) if far.is_some() => far.unwrap_or(at),
             (Some(at), None) => moved(at, step),
             (Some(at), Some(next)) if follows(at, next) => {
                 let between = distance(at, next);

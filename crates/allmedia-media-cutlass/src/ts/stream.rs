@@ -110,7 +110,7 @@ impl<'a> Stream<'a> {
                 let mut lanes = self.lanes.iter_mut();
                 lanes.try_for_each(|lane| match std::mem::replace(&mut lane.in_file, false) {
                     true => Ok(()),
-                    false => lane.finish(&mut self.common),
+                    false => lane.finish(false, &mut self.common),
                 })
             }
             None => {
@@ -127,7 +127,7 @@ impl<'a> Stream<'a> {
 
     fn finish(&mut self, which: impl Fn(&Lane) -> bool) -> Result<(), Refused> {
         let mut lanes = self.lanes.iter_mut().filter(|lane| which(lane));
-        lanes.try_for_each(|lane| lane.finish(&mut self.common))
+        lanes.try_for_each(|lane| lane.finish(self.over, &mut self.common))
     }
 
     fn refused(&self, refused: Refused) -> Stop {

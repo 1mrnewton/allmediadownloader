@@ -146,10 +146,10 @@ impl Pieces {
         });
     }
 
-    /// The pictures of a fixture at other times, one for each of these
+    /// The pictures of a fixture shown at other times, one at each of these
     /// seconds, with its sound over and over until `end`. The sound comes
     /// `ahead` seconds before the pictures that belong to it. A new piece
-    /// starts at the first picture after `long` seconds.
+    /// starts at the first picture that is decoded after `long` seconds.
     pub(crate) fn paced(name: &str, pictures: &[f64], end: f64, ahead: f64, long: f64) -> Self {
         const START: f64 = 2.0;
         let whole = Self::of(name).whole();
@@ -164,6 +164,33 @@ impl Pieces {
         let stamped = |pes: &[u8], seconds: f64| {
             let mut pes = pes.to_vec();
             set_timestamp(&mut pes[9..14], ticks(START + seconds));
+            pes
+        };
+        // Shown in the order the fixture has them in, and decoded at the times
+        // of those shown so many before as the first one waits.
+        let of_pictures = &all[0][..pictures.len()];
+        let ranks: Vec<usize> = of_pictures
+            .iter()
+            .map(|pes| timestamp(&pes[9..14]))
+            .map(|at| {
+                let before = of_pictures.iter().filter(|pes| timestamp(&pes[9..14]) < at);
+                before.count()
+            })
+            .collect();
+        let ranked = ranks.iter().enumerate();
+        let depth = ranked.map(|(at, rank)| at.saturating_sub(*rank)).max();
+        let depth = depth.expect("a picture");
+        let decoded = |number: usize| match number.checked_sub(depth) {
+            Some(number) => pictures[number],
+            None => pictures[0] - (depth - number) as f64 / 25.0,
+        };
+        let picture_at = |number: usize| {
+            let old = &of_pictures[number];
+            let mut pes = vec![0, 0, 1, 0xE0, 0, 0, 0x80, 0xC0, 10];
+            pes.extend([0x31, 0, 1, 0, 1, 0x11, 0, 1, 0, 1]);
+            set_timestamp(&mut pes[9..14], ticks(START + pictures[ranks[number]]));
+            set_timestamp(&mut pes[14..19], ticks(START + decoded(number)));
+            pes.extend(&old[9 + usize::from(old[8])..]);
             pes
         };
         let mut counts = [0, 0];
@@ -181,17 +208,17 @@ impl Pieces {
                 number += 1;
             }
         };
-        for (picture, at) in pictures.iter().enumerate() {
+        for picture in 0..pictures.len() {
+            let at = decoded(picture);
             let mut piece = pieces.pop().expect("a piece");
             sound_until(at + ahead, &mut piece, &mut counts[1]);
             pieces.push(piece);
             if at - began >= long {
                 pieces.push(tables.clone());
-                began = *at;
+                began = at;
             }
             let piece = pieces.last_mut().expect("a piece");
-            let pes = stamped(&all[0][picture], *at);
-            piece.extend(packets(PICTURE, &pes, &mut counts[0]));
+            piece.extend(packets(PICTURE, &picture_at(picture), &mut counts[0]));
         }
         sound_until(end, pieces.last_mut().expect("a piece"), &mut counts[1]);
         Self(pieces)

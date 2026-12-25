@@ -311,14 +311,17 @@ impl Lane {
 
     /// The stream ends here, or stays away for a while: everything that is
     /// on its way becomes ready.
-    pub(crate) fn finish(&mut self, common: &mut Common) -> Result<(), Refused> {
+    pub(crate) fn finish(&mut self, over: bool, common: &mut Common) -> Result<(), Refused> {
         self.flush(common)?;
         let mut timed = Vec::new();
         let done = self.times.settle(None, &mut common.line, &mut timed);
         self.timed(timed)?;
         done.map_err(Refused::Because)?;
         match &mut self.media {
-            Media::Picture(picture) => picture.finish(&mut self.out)?,
+            Media::Picture(picture) => {
+                let end = over.then(|| common.line.reached(Which::Sound));
+                picture.finish(end, &mut self.out)?;
+            }
             Media::Sound(sound) => sound.cut(),
         }
         self.keep();

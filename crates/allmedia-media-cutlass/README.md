@@ -220,7 +220,8 @@ stream, which says whether the clock has gone to a new place or the time was
 wrong. In the second case it is put between its neighbours. Only the first
 sound of a stream is left out then, because nothing says when it was. Less than
 50 ms is not noticed. A wrong time to show a picture at is noticed when it is
-more than a second away from what is usual. When the times of the pictures go
+more than a second away from what is usual, and none of the 16 pictures decoded
+after it comes that late as well. When the times of the pictures go
 back and forth all the time, the input is refused.
 
 **Pictures may stand for as long as they like.** Times that come in order are
@@ -234,6 +235,7 @@ stream is taken for a damaged one, in these cases:
 | Among pictures that stand long, a wrong time still lies between its neighbours | It is taken as it is |
 | There is no sound, and the last picture's time is wrong by up to a minute | It is taken as it is, and the file is longer by as much |
 | The first picture stands for more than a minute, and neither the sound nor the pictures after it say so | It is shown just before the second |
+| Pictures are stored in another order than they are shown in, the last one is shown long after it is decoded, and there is no sound until then | It is shown soon after the others |
 | The sound ends together with a moving picture, and one more picture comes more than a second after that | It is shown right after the others |
 
 **What is damaged or missing** is left out, and what follows keeps its time:

@@ -994,20 +994,24 @@ fn pictures_of_a_transport_stream_may_stand_for_long() {
         for ahead in [-0.7, 0.0, 0.7] {
             // Cut at every picture, in pieces as they usually are, and whole.
             for long in [0.01, 10.0, f64::MAX] {
-                let name = format!("ts-still-{number}, {ahead}, {long}");
-                let pieces = Pieces::paced("plain", pictures, end, ahead, long);
-                let dir = support::scratch("ts-still");
-                let output = pieces.join(&dir).unwrap_or_else(|e| panic!("{name}: {e}"));
-                let got = read(&output.path).expect("read back");
-                let sound = got.audio().shown();
-                for (number, at) in sound.iter().enumerate() {
-                    let due = number as f64 * ONE_PACKET;
-                    assert!((at - due).abs() < EXACT, "{name}: sound {number} at {at}");
-                }
-                let shown = got.video().shown();
-                assert_eq!(shown.len(), pictures.len(), "{name}");
-                for (got, want) in shown.iter().zip(pictures) {
-                    assert!((got - want).abs() < EXACT, "{name}: {got}, not {want}");
+                for fixture in ["plain", "h264", "hevc"] {
+                    let name = format!("{fixture} {number}, {ahead}, {long}");
+                    let pieces = Pieces::paced(fixture, pictures, end, ahead, long);
+                    let dir = support::scratch("ts-still");
+                    let output = pieces.join(&dir).unwrap_or_else(|e| panic!("{name}: {e}"));
+                    let got = read(&output.path).expect("read back");
+                    let sound = got.audio().shown();
+                    for (number, at) in sound.iter().enumerate() {
+                        let due = sound[0] + number as f64 * ONE_PACKET;
+                        assert!((at - due).abs() < EXACT, "{name}: sound {number} at {at}");
+                    }
+                    let mut shown = got.video().shown();
+                    shown.sort_by(f64::total_cmp);
+                    assert_eq!(shown.len(), pictures.len(), "{name}");
+                    for (got, want) in shown.iter().zip(pictures) {
+                        let got = got - sound[0];
+                        assert!((got - want).abs() < EXACT, "{name}: {got}, not {want}");
+                    }
                 }
             }
         }
