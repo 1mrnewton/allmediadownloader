@@ -180,6 +180,14 @@ impl Row {
             State::Failed => Some(Action::Retry),
         }
     }
+
+    /// Whether Remove stands beside the first action. Only Cancel is alone:
+    /// it is Remove by another name. Everywhere else both have their places,
+    /// so Pause stays under the pointer when a server answers and the
+    /// download starts.
+    pub(super) fn has_remove(&self) -> bool {
+        self.action() != Some(Action::Cancel)
+    }
 }
 
 /// The columns a row has room for. Columns leave whole as the window
@@ -1659,12 +1667,28 @@ mod tests {
             };
             list.apply(CoreEvent::Changed(job));
             let row = list.get(id).expect("the row");
-            (row.action(), row.is_record())
+            (row.action(), row.has_remove(), row.is_record())
         };
-        assert_eq!(change(JobState::Queued), (Some(Action::Pause), false));
-        assert_eq!(change(JobState::Probing), (Some(Action::Pause), false));
+        // Pause has its place beside Remove from the start and keeps it: a
+        // press meant for it never lands on Remove.
+        for state in [JobState::Queued, JobState::Probing, JobState::Downloading] {
+            let seen = change(state.clone());
+            assert_eq!(seen, (Some(Action::Pause), true, false), "{state:?}");
+        }
         // It fails again: what is on disk is still there to go on from.
-        assert_eq!(change(failed.state.clone()), (Some(Action::Retry), false));
+        let again = change(failed.state.clone());
+        assert_eq!(again, (Some(Action::Retry), true, false));
+    }
+
+    #[test]
+    fn only_cancel_stands_alone() {
+        for state in every_state() {
+            for done in [0, 250] {
+                let row = row(state.clone(), done, Some(1000));
+                let is_cancel = state == JobState::Probing && done == 0;
+                assert_eq!(row.has_remove(), !is_cancel, "{state:?} with {done}");
+            }
+        }
     }
 
     #[test]

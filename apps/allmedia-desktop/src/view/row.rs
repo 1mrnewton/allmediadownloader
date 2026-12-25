@@ -11,7 +11,7 @@ use gpui::{
 
 use super::{
     MainView,
-    model::{Action, Bar, Columns, Row, SEPARATOR, State, Tone},
+    model::{Action, Bar, Columns, Row, SEPARATOR, Tone},
 };
 use crate::{
     theme::{
@@ -188,9 +188,8 @@ impl MainView {
         cx.notify();
     }
 
-    /// The row's first action, then removing it. While media is looked for
-    /// there is the one button: cancelling is removing, and a download with
-    /// something to lose is paused first.
+    /// The row's first action, then removing it, unless the first action is
+    /// that already.
     fn row_buttons(&self, row: &Row, t: &Theme, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
         let id = row.job.id;
         let mut buttons = Vec::new();
@@ -209,7 +208,7 @@ impl MainView {
                 }
             })));
         }
-        if row.state() != State::FindingMedia {
+        if row.has_remove() {
             buttons.push(self.remove_button(id, t, cx));
         }
         buttons
