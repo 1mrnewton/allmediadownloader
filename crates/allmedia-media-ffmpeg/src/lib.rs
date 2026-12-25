@@ -1,21 +1,92 @@
 //! A media backend that runs an installed ffmpeg as a separate process.
 
-#![allow(dead_code)] // while the parts are put together
-
 mod check;
+mod discovery;
 mod encoders;
 mod job;
 mod kind;
 mod language;
 mod log;
 mod look;
+mod perform;
 mod plan;
 mod process;
 mod scratch;
 mod support;
 mod version;
 
+use allmedia_media::{
+    BoxFuture, CancelToken, MediaBackend, MediaError, MediaOp, MediaOutput, OpSpec, ProgressSink,
+    Support, Unsupported,
+};
+
+pub use discovery::{Discovery, PassedOver, Status, Tool};
 pub use version::Version;
 
 /// The backend's name, in a router and in errors.
 const NAME: &str = "ffmpeg";
+
+/// The backend. Make one with [`Discovery::run`], or with
+/// [`FfmpegBackend::find`] when this machine's usual places will do.
+#[derive(Debug, Clone)]
+pub struct FfmpegBackend {
+    status: Status,
+    passed_over: Vec<PassedOver>,
+}
+
+impl FfmpegBackend {
+    /// Looks for ffmpeg in the usual places; see [`Discovery::run`]. It
+    /// starts programs and waits for them.
+    pub fn find() -> Self {
+        Discovery::new().run()
+    }
+
+    /// Which ffmpeg this backend runs, or why it has none.
+    pub fn status(&self) -> &Status {
+        &self.status
+    }
+
+    /// The programs that were tried before one was taken, and what was
+    /// wrong with each.
+    pub fn passed_over(&self) -> &[PassedOver] {
+        &self.passed_over
+    }
+}
+
+impl MediaBackend for FfmpegBackend {
+    fn name(&self) -> &'static str {
+        NAME
+    }
+
+    fn supports(&self, spec: &OpSpec) -> Support {
+        match &self.status {
+            Status::Ready(tool) => support::supports(spec, &tool.encoders),
+            Status::TooOld(_) => Support::no("Needs a newer ffmpeg"),
+            Status::Missing => Support::no("Needs ffmpeg"),
+        }
+    }
+
+    fn run<'a>(
+        &'a self,
+        op: MediaOp,
+        progress: &'a dyn ProgressSink,
+        cancel: CancelToken,
+    ) -> BoxFuture<'a, Result<MediaOutput, MediaError>> {
+        Box::pin(async move {
+            let spec = op.spec();
+            let refuse = |spec, reason: String| {
+                Err(MediaError::Unsupported(Unsupported::by(NAME, spec, reason)))
+            };
+            let tool = match (self.supports(&spec), &self.status) {
+                (Support::Yes, Status::Ready(tool)) => tool.clone(),
+                (Support::No { reason }, _) => return refuse(spec, reason),
+                (Support::Yes, _) => return refuse(spec, "Needs ffmpeg".into()),
+            };
+            if cancel.is_cancelled() {
+                return Err(MediaError::Cancelled);
+            }
+            let work = move |control: &_| perform::perform(&tool, &op, control);
+            job::start(work, progress, &cancel)?.await
+        })
+    }
+}

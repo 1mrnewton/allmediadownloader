@@ -607,6 +607,34 @@ fn metadata(tags: &Tags) -> Vec<u8> {
     out.into_bytes()
 }
 
+/// The cover in a file, with its number, when it is a picture that can be
+/// put back.
+pub(crate) fn picture(seen: &Seen) -> Option<(usize, Picture)> {
+    seen.streams
+        .iter()
+        .filter(|stream| stream.kind == SeenKind::Picture)
+        .find_map(|stream| {
+            let picture = match stream.codec.as_str() {
+                "mjpeg" => Picture::Jpeg,
+                "png" => Picture::Png,
+                _ => return None,
+            };
+            Some((stream.index, picture))
+        })
+}
+
+/// The arguments that take a cover out of a file, as the picture file it
+/// was.
+pub(crate) fn picture_out(source: &Source, stream: usize, to: &Path) -> Vec<OsString> {
+    let mut args = common();
+    push(&mut args, ["-y"]);
+    input(&mut args, source, None);
+    push(&mut args, ["-map", &format!("0:{stream}")]);
+    push(&mut args, ["-c", "copy", "-f", "image2pipe"]);
+    args.push(local(to));
+    args
+}
+
 /// The streams of the output, for whoever asked for it.
 pub(crate) fn described(tracks: &[Track]) -> Vec<StreamDesc> {
     tracks

@@ -1,0 +1,383 @@
+//! One operation from beginning to end, on the thread that may wait.
+
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    process::ExitStatus,
+    sync::{Arc, Mutex, PoisonError},
+};
+
+use allmedia_media::{
+    Container, Input, MediaError, MediaOp, MediaOutput, OpKind, StreamDesc, SubtitleFormat, Tags,
+};
+
+use crate::{
+    NAME, check,
+    discovery::Tool,
+    job::Control,
+    log::Log,
+    look::{Look, Seen},
+    plan::{self, Cover, Reader, Source, Wish},
+    process::{self, Ended, Fed, Feed, Listeners},
+    scratch::Scratch,
+};
+
+/// Carries out an operation that [`supports`](crate::support::supports)
+/// said yes to. Returns when nothing of it is left but the output.
+pub(crate) fn perform(
+    tool: &Tool,
+    op: &MediaOp,
+    control: &Arc<Control>,
+) -> Result<MediaOutput, MediaError> {
+    let out = op.out();
+    let run = Run { tool, control };
+    let job = Job::read(op, control)?;
+    let seen = run.look(&job)?;
+
+    let mut wish = Wish {
+        kind: op.kind(),
+        out: out.container,
+        convert: job.convert,
+        tags: job.tags,
+        cover: job.cover,
+    };
+    let mut tracks = plan::tracks(&wish, &job.sources, &seen)?;
+    plan::drop_unwritable(&mut tracks, &tool.encoders);
+
+    let failed = |error: io::Error| MediaError::io(&out.path, error);
+    let scratch = Scratch::beside(&out.path).map_err(failed)?;
+    let kept = run.kept_cover(&wish, &job, &seen, &out.path)?;
+    if let Some((file, picture)) = &kept {
+        wish.cover = Some(Cover {
+            path: file.path(),
+            picture: *picture,
+        });
+    }
+
+    let (args, text) = plan::work(&wish, &job.sources, &seen, &tracks, scratch.path());
+    let measure = Measure::of(&job, &seen);
+    let feed = text.map_or_else(|| job.feed.clone(), Feed::Text);
+    let log = run.work(&args, feed, measure, &out.path)?;
+    drop(kept);
+
+    if log.cut_short() || log.says("Output file is empty") {
+        let reason = if log.cut_short() {
+            "it is cut short"
+        } else {
+            "there is nothing in it"
+        };
+        return Err(match job.sources.as_slice() {
+            [only] => MediaError::unreadable(&only.path, reason),
+            _ => MediaError::backend(NAME, log.message()),
+        });
+    }
+    if fs::metadata(scratch.path()).map_err(failed)?.len() == 0 {
+        return Err(MediaError::backend(NAME, "it wrote nothing"));
+    }
+    if !control.stopper.commit() {
+        return Err(MediaError::Cancelled);
+    }
+    scratch.move_to(&out.path).map_err(failed)?;
+    Ok(MediaOutput::of(out, plan::described(&tracks)))
+}
+
+/// An operation with its inputs checked.
+struct Job<'a> {
+    sources: Vec<Source>,
+    feed: Feed,
+    /// How many bytes the feed is, when it is files.
+    fed: u64,
+    convert: Option<allmedia_media::AudioTarget>,
+    tags: Option<&'a Tags>,
+    cover: Option<Cover<'a>>,
+}
+
+impl<'a> Job<'a> {
+    fn read(op: &'a MediaOp, control: &Control) -> Result<Self, MediaError> {
+        let mut job = Self {
+            sources: Vec::new(),
+            feed: Feed::Nothing,
+            fed: 0,
+            convert: None,
+            tags: None,
+            cover: None,
+        };
+        match op {
+            MediaOp::Merge {
+                video,
+                audio,
+                subtitles,
+                ..
+            } => {
+                job.sources.push(media(video)?);
+                for input in audio {
+                    job.sources.push(media(input)?);
+                }
+                for subtitle in subtitles {
+                    let format = subtitle.format.unwrap_or(SubtitleFormat::Srt);
+                    check::subtitles(&subtitle.path, format)?;
+                    job.sources.push(Source {
+                        path: subtitle.path.clone(),
+                        kind: Reader::Subtitles(match format {
+                            SubtitleFormat::WebVtt => "webvtt",
+                            SubtitleFormat::Ass => "ass",
+                            _ => "srt",
+                        }),
+                        piped: false,
+                        said: vec![subtitle.stream()],
+                    });
+                }
+            }
+            MediaOp::Remux { input, .. } => job.sources.push(media(input)?),
+            MediaOp::JoinSegments {
+                init,
+                segments,
+                streams,
+                ..
+            } => {
+                let pieces: Vec<PathBuf> = init.iter().chain(segments).cloned().collect();
+                let Some(first) = pieces.first().cloned() else {
+                    return Err(MediaError::backend(NAME, "there are no pieces to join"));
+                };
+                let stopped = || control.stopper.is_stopped();
+                let Some((kind, all)) = check::pieces(&pieces, container(streams), stopped)? else {
+                    return Err(MediaError::Cancelled);
+                };
+                job.fed = all;
+                job.feed = Feed::Files(pieces);
+                job.sources.push(Source {
+                    path: first,
+                    kind: Reader::Media(kind),
+                    piped: true,
+                    said: streams.clone(),
+                });
+            }
+            MediaOp::ExtractAudio { input, convert, .. } => {
+                job.convert = *convert;
+                job.sources.push(media(input)?);
+            }
+            MediaOp::Tag {
+                input, tags, cover, ..
+            } => {
+                job.sources.push(media(input)?);
+                job.tags = Some(tags);
+                if let Some(path) = cover {
+                    let picture = check::cover(path)?;
+                    job.cover = Some(Cover { path, picture });
+                }
+            }
+        }
+        Ok(job)
+    }
+}
+
+fn media(input: &Input) -> Result<Source, MediaError> {
+    let kind = check::media(&input.path, container(&input.streams))?;
+    Ok(Source {
+        path: input.path.clone(),
+        kind: Reader::Media(kind),
+        piped: false,
+        said: input.streams.clone(),
+    })
+}
+
+/// The container a file's streams are said to be in.
+fn container(streams: &[StreamDesc]) -> Option<Container> {
+    streams.iter().find_map(|stream| stream.container)
+}
+
+/// What progress is measured by. One operation keeps to one measure.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Measure {
+    /// Bytes of pieces handed over, out of so many.
+    Fed(u64),
+    /// Seconds of media written, out of so many.
+    Time(f64),
+    /// Bytes written, when nothing says how many there will be.
+    Written,
+}
+
+impl Measure {
+    fn of(job: &Job<'_>, seen: &[Seen]) -> Self {
+        match job.feed {
+            Feed::Files(_) => Self::Fed(job.fed),
+            _ => plan::duration(&job.sources, seen).map_or(Self::Written, Self::Time),
+        }
+    }
+
+    /// Reads a line of ffmpeg's own progress.
+    fn read(self, line: &str, control: &Control) {
+        let Some((key, value)) = line.trim().split_once('=') else {
+            return;
+        };
+        match (self, key) {
+            (Self::Time(all), "out_time_us") => {
+                if let Ok(micros) = value.trim().parse::<f64>() {
+                    control.fraction(micros / 1e6 / all);
+                }
+            }
+            (Self::Written, "total_size") => {
+                if let Ok(bytes) = value.trim().parse() {
+                    control.bytes(bytes);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Runs of the program for one operation.
+struct Run<'a> {
+    tool: &'a Tool,
+    control: &'a Arc<Control>,
+}
+
+impl Run<'_> {
+    /// What the inputs hold, as ffmpeg sees them.
+    fn look(&self, job: &Job<'_>) -> Result<Vec<Seen>, MediaError> {
+        let heard = Arc::new(Mutex::new((Look::default(), Log::default())));
+        let listener = Arc::clone(&heard);
+        let args = plan::look(&job.sources);
+        let ended = self.run(
+            &args,
+            job.feed.clone(),
+            Listeners {
+                stdout: Box::new(|_| {}),
+                stderr: Box::new(move |line| {
+                    let mut heard = listener.lock().unwrap_or_else(PoisonError::into_inner);
+                    heard.0.push(line);
+                    heard.1.push(line);
+                }),
+                fed: Box::new(|_| {}),
+            },
+        )?;
+        let (look, log) =
+            std::mem::take(&mut *heard.lock().unwrap_or_else(PoisonError::into_inner));
+        let (status, fed) = ended;
+        if let Fed::Failed(path, error) = fed {
+            return Err(MediaError::input(path, &error));
+        }
+        let seen = look.finish();
+        // It says "no output" when all went well, and that is an error to it
+        // as well, so its exit status means nothing here.
+        match job.sources.get(seen.len()) {
+            None => Ok(seen),
+            Some(source) if log.blames_an_input() => Err(MediaError::unreadable(
+                &source.path,
+                log.reason()
+                    .unwrap_or_else(|| "ffmpeg can't read it".into()),
+            )),
+            Some(_) => Err(MediaError::backend(NAME, account(&log, status))),
+        }
+    }
+
+    /// The work itself. Returns what ffmpeg had to say about it.
+    fn work(
+        &self,
+        args: &[std::ffi::OsString],
+        feed: Feed,
+        measure: Measure,
+        out: &Path,
+    ) -> Result<Log, MediaError> {
+        let heard = Arc::new(Mutex::new(Log::default()));
+        let listener = Arc::clone(&heard);
+        let (told, fed) = (Arc::clone(self.control), Arc::clone(self.control));
+        let (status, fed) = self.run(
+            args,
+            feed,
+            Listeners {
+                stdout: Box::new(move |line| measure.read(line, &told)),
+                stderr: Box::new(move |line| {
+                    let mut log = listener.lock().unwrap_or_else(PoisonError::into_inner);
+                    log.push(line);
+                }),
+                fed: Box::new(move |bytes| {
+                    if let Measure::Fed(all) = measure {
+                        #[allow(clippy::cast_precision_loss)]
+                        fed.fraction(bytes as f64 / all.max(1) as f64);
+                    }
+                }),
+            },
+        )?;
+        let log = std::mem::take(&mut *heard.lock().unwrap_or_else(PoisonError::into_inner));
+        if let Fed::Failed(path, error) = fed {
+            return Err(MediaError::input(path, &error));
+        }
+        if !status.success() {
+            return Err(match no_room(&log) {
+                Some(kind) => MediaError::io(out, kind.into()),
+                None => MediaError::backend(NAME, account(&log, status)),
+            });
+        }
+        if matches!(fed, Fed::Unread) {
+            return Err(MediaError::backend(
+                NAME,
+                format!("it stopped before the end of its input\n{}", log.message()),
+            ));
+        }
+        Ok(log)
+    }
+
+    /// A cover that is in the file already, for the containers ffmpeg does
+    /// not carry it over in: Matroska holds it as an attached file, and
+    /// copied like the other streams it would turn into a second video.
+    fn kept_cover(
+        &self,
+        wish: &Wish<'_>,
+        job: &Job<'_>,
+        seen: &[Seen],
+        out: &Path,
+    ) -> Result<Option<(Scratch, check::Picture)>, MediaError> {
+        if wish.kind != OpKind::Tag || wish.out != Container::Mkv || wish.cover.is_some() {
+            return Ok(None);
+        }
+        let Some((stream, picture)) = seen.first().and_then(plan::picture) else {
+            return Ok(None);
+        };
+        let scratch = Scratch::beside(out).map_err(|error| MediaError::io(out, error))?;
+        let args = plan::picture_out(&job.sources[0], stream, scratch.path());
+        self.work(&args, Feed::Nothing, Measure::Fed(0), out)?;
+        Ok(Some((scratch, picture)))
+    }
+
+    fn run(
+        &self,
+        args: &[std::ffi::OsString],
+        feed: Feed,
+        listeners: Listeners,
+    ) -> Result<(ExitStatus, Fed), MediaError> {
+        let program = &self.tool.program;
+        let stopper = &self.control.stopper;
+        match process::run(program, args, feed, listeners, stopper, None) {
+            Ok(Ended::Exited(status, fed)) => Ok((status, fed)),
+            Ok(Ended::Stopped | Ended::TimedOut) => Err(MediaError::Cancelled),
+            Err(error) => Err(MediaError::backend(
+                NAME,
+                format!("can't run {}: {error}", program.display()),
+            )),
+        }
+    }
+}
+
+/// ffmpeg's account of a failure, and how it ended when that adds anything.
+fn account(log: &Log, status: ExitStatus) -> String {
+    let message = log.message();
+    if message.is_empty() {
+        return format!("it ended with {status} and said nothing");
+    }
+    message
+}
+
+/// The file system's reason for a failure, when it was that.
+fn no_room(log: &Log) -> Option<io::ErrorKind> {
+    [
+        ("No space left on device", io::ErrorKind::StorageFull),
+        ("not enough space on the disk", io::ErrorKind::StorageFull),
+        ("Disk quota exceeded", io::ErrorKind::QuotaExceeded),
+        ("Read-only file system", io::ErrorKind::ReadOnlyFilesystem),
+        ("File too large", io::ErrorKind::FileTooLarge),
+    ]
+    .into_iter()
+    .find(|(words, _)| log.says(words))
+    .map(|(_, kind)| kind)
+}

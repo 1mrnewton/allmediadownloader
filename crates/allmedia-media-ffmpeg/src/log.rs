@@ -125,6 +125,16 @@ impl Log {
         Some(text.trim_end_matches('.').to_owned())
     }
 
+    /// Whether an input is what went wrong, and not the program itself.
+    pub(crate) fn blames_an_input(&self) -> bool {
+        self.lines.iter().any(|(level, text)| {
+            *level == Level::Error
+                && ["Error opening input", "file:", "pipe:"]
+                    .iter()
+                    .any(|start| text.starts_with(start))
+        })
+    }
+
     /// Whether any kept line holds these words.
     pub(crate) fn says(&self, words: &str) -> bool {
         self.lines.iter().any(|(_, text)| text.contains(words))
@@ -243,6 +253,9 @@ mod tests {
             Some("Invalid data found when processing input")
         );
         assert_eq!(Log::default().reason(), None);
+        assert!(new.blames_an_input() && bare.blames_an_input() && old.blames_an_input());
+        let own = log(&["[fatal] Unrecognized option 'stats_period'."]);
+        assert!(!own.blames_an_input());
     }
 
     #[test]
