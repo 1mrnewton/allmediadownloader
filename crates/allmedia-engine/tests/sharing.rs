@@ -586,3 +586,85 @@ async fn a_download_that_cannot_resume_keeps_its_connection_through_the_turns() 
         ));
     }
 }
+
+// ---------------------------------------------------------------------------
+// The engine-wide speed limit
+// ---------------------------------------------------------------------------
+
+const LIMIT: u64 = MIB as u64;
+
+/// Bytes each download has received, as the downloads report it.
+fn received(handles: &[&allmedia_engine::DownloadHandle]) -> Vec<u64> {
+    handles.iter().map(|h| h.progress().downloaded).collect()
+}
+
+/// What each download received over `window`, measured from now.
+async fn gains(handles: &[&allmedia_engine::DownloadHandle], window: Duration) -> (Vec<u64>, f64) {
+    let from = received(handles);
+    let start = Instant::now();
+    tokio::time::sleep(window).await;
+    let to = received(handles);
+    let took = start.elapsed().as_secs_f64();
+    let gained = to.iter().zip(&from).map(|(to, from)| to - from).collect();
+    (gained, took)
+}
+
+#[tokio::test]
+#[ignore = "reproduces the fault; the fix follows"]
+async fn a_speed_limit_is_shared_evenly_between_downloads() {
+    // Two downloads on eight connections each and a stream of unknown
+    // length on one, under a limit of 1 MiB/s. The host has slots for all
+    // of them, so nothing here is about connections.
+    let server = three_files(24 * MIB, 24 * MIB, Duration::ZERO).await;
+    server.add_stream("/live", 24 * MIB);
+    let dir = TempDir::new("limit-shared");
+    let engine = engine(64);
+    engine.global_limit().set_rate(LIMIT);
+
+    let a = engine.start(request(server.url(), &dir.path("a.bin")));
+    let b = engine.start(request(server.url_for("/b.bin"), &dir.path("b.bin")));
+    let live = engine.start(request(server.url_for("/live"), &dir.path("live.bin")));
+    let all = [&a, &b, &live];
+
+    // Six seconds, measured once all three are under way.
+    eventually(Duration::from_secs(30), "all three receive", || {
+        received(&all).iter().all(|&n| n > 0).then_some(())
+    })
+    .await;
+    let (gained, took) = gains(&all, Duration::from_secs(6)).await;
+    let total: u64 = gained.iter().sum();
+    for (n, name) in gained.iter().zip(["a", "b", "the stream"]) {
+        let part = *n as f64 / total as f64;
+        assert!(
+            (0.25..=0.42).contains(&part),
+            "{name} got {:.0}% of {total} bytes: {gained:?}",
+            part * 100.0
+        );
+    }
+    let rate = total as f64 / took;
+    assert!(
+        (0.85..=1.15).contains(&(rate / LIMIT as f64)),
+        "{rate:.0} B/s under a limit of {LIMIT}"
+    );
+
+    // One of the three is paused: the other two share the whole limit.
+    b.pause();
+    assert!(matches!(b.wait().await.unwrap(), Outcome::Paused(Some(_))));
+    let two = [&a, &live];
+    let (gained, took) = gains(&two, Duration::from_secs(4)).await;
+    let total: u64 = gained.iter().sum();
+    for n in &gained {
+        let part = *n as f64 / total as f64;
+        assert!((0.40..=0.60).contains(&part), "{gained:?}");
+    }
+    let rate = total as f64 / took;
+    assert!(
+        (0.85..=1.15).contains(&(rate / LIMIT as f64)),
+        "{rate:.0} B/s under a limit of {LIMIT}"
+    );
+
+    a.pause();
+    live.pause();
+    assert!(matches!(a.wait().await.unwrap(), Outcome::Paused(Some(_))));
+    assert!(matches!(live.wait().await.unwrap(), Outcome::Paused(None)));
+}
