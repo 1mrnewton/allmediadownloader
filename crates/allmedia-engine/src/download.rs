@@ -1107,6 +1107,110 @@ mod tests {
         assert_eq!(meta(None, Some(OLD)).difference(seen), None);
     }
 
+    /// A `200` with the whole 1000-byte file, as a server sends when it
+    /// can't confirm the `If-Range` it was asked with.
+    fn whole_file() -> Answer<'static> {
+        Answer {
+            status: StatusCode::OK,
+            content_length: Some(1000),
+            ..Answer::default()
+        }
+    }
+
+    #[test]
+    fn a_whole_file_without_an_etag_does_not_condemn_ours() {
+        // The server has no ETag for the file: it could not have matched
+        // ours. Asking again without If-Range is the way on.
+        let m = meta(Some("\"a\""), Some(OLD));
+        let unconfirmed = |answer| {
+            matches!(
+                check_partial(&answer, 0, &m, true),
+                Err(FetchError::Unconfirmed)
+            )
+        };
+        assert!(unconfirmed(whole_file()));
+        // Neither does it need to state the length, or repeat the date.
+        assert!(unconfirmed(Answer {
+            content_length: None,
+            last_modified: Some(OLD),
+            ..whole_file()
+        }));
+    }
+
+    #[test]
+    fn a_whole_file_that_differs_is_a_changed_file() {
+        let m = meta(Some("\"a\""), Some(OLD));
+        let changed = |answer| {
+            matches!(
+                check_partial(&answer, 0, &m, true),
+                Err(FetchError::Other(EngineError::FileChanged(_)))
+            )
+        };
+        assert!(changed(Answer {
+            etag: Some("\"b\""),
+            ..whole_file()
+        }));
+        assert!(changed(Answer {
+            content_length: Some(1001),
+            ..whole_file()
+        }));
+        assert!(changed(Answer {
+            last_modified: Some(NEW),
+            ..whole_file()
+        }));
+    }
+
+    #[test]
+    fn a_whole_file_is_never_taken_for_a_range() {
+        let m = meta(Some("\"a\""), None);
+        let refused = |answer, sent_if_range| {
+            matches!(
+                check_partial(&answer, 0, &m, sent_if_range),
+                Err(FetchError::Other(EngineError::Protocol(_)))
+            )
+        };
+        // Our ETag came back: the server just doesn't do ranges here.
+        let ours = Answer {
+            etag: Some("\"a\""),
+            ..whole_file()
+        };
+        assert!(refused(ours, true));
+        // No If-Range was sent, so a 200 is no answer to it.
+        assert!(refused(whole_file(), false));
+        assert!(refused(ours, false));
+    }
+
+    #[test]
+    fn a_range_of_our_file_is_accepted() {
+        let m = meta(Some("\"a\""), None);
+        let range = Answer {
+            status: StatusCode::PARTIAL_CONTENT,
+            content_range: Some("bytes 100-199/1000"),
+            content_length: Some(100),
+            etag: Some("\"a\""),
+            ..Answer::default()
+        };
+        assert!(check_partial(&range, 100, &m, true).is_ok());
+        // A server without an ETag can't contradict us.
+        let bare = Answer {
+            etag: None,
+            ..range
+        };
+        assert!(check_partial(&bare, 100, &m, false).is_ok());
+        assert!(matches!(
+            check_partial(&range, 200, &m, true),
+            Err(FetchError::Other(EngineError::Protocol(_)))
+        ));
+        let other = Answer {
+            etag: Some("\"b\""),
+            ..range
+        };
+        assert!(matches!(
+            check_partial(&other, 100, &m, true),
+            Err(FetchError::Other(EngineError::FileChanged(_)))
+        ));
+    }
+
     #[test]
     fn retry_waits_double_up_to_a_cap() {
         let base = Duration::from_millis(500);
