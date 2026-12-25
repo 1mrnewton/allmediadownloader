@@ -302,8 +302,14 @@ dependencies = [
 name = "allmedia-sign"
 version = "0.1.0"
 dependencies = [
+ "allmedia-net",
  "allmedia-patches",
  "allmedia-signed",
+ "allmedia-testkit",
+ "allmedia-update",
+ "serde_json",
+ "tokio",
+ "url",
 ]
 
 [[package]]
@@ -361,6 +367,20 @@ dependencies = [
  "serde",
  "serde_json",
  "url",
+]
+
+[[package]]
+name = "allmedia-update"
+version = "0.1.0"
+dependencies = [
+ "allmedia-net",
+ "allmedia-signed",
+ "allmedia-testkit",
+ "ring",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
