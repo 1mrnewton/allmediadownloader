@@ -355,6 +355,7 @@ impl Node {
             }
         }
         self.advance_all(now);
+        self.start_waiting(now);
     }
 
     /// Says whether more bootstrap nodes will follow, because their names
@@ -365,6 +366,7 @@ impl Node {
     pub fn expect_bootstrap(&mut self, more: bool, now: Duration) {
         self.expects_bootstrap = more;
         self.advance_all(now);
+        self.start_waiting(now);
     }
 
     /// Pings a node somebody named: a peer in its `port` message, or a
@@ -462,6 +464,7 @@ impl Node {
                 self.unanswered(pending, now);
             }
         }
+        self.start_waiting(now);
         if now >= self.housekeeping_at {
             self.keep_house(now);
         }
@@ -512,6 +515,11 @@ impl Node {
         id
     }
 
+    /// Starts lookups that wait while there is room for them. Whatever may
+    /// have ended a lookup calls this when it is done. [`finish`](Self::finish)
+    /// does not: a lookup can end as soon as it starts, and thousands of
+    /// them, each started by the end of the one before, would use up the
+    /// stack.
     fn start_waiting(&mut self, now: Duration) {
         while self.running.len() < MAX_LOOKUPS
             && let Some(wanted) = self.waiting.pop_front()
@@ -614,6 +622,8 @@ impl Node {
         }
     }
 
+    /// Removes a lookup that is over and says how it went. Its place is free
+    /// for [`start_waiting`](Self::start_waiting).
     fn finish(&mut self, id: LookupId, now: Duration) {
         let Some(running) = self.running.remove(&id) else {
             return;
@@ -634,7 +644,6 @@ impl Node {
                 },
             });
         }
-        self.start_waiting(now);
     }
 
     /// Sends a query. False if there were no random bytes for it.
@@ -767,6 +776,7 @@ impl Node {
             }
             Err(Unreadable::Noise) => self.stats.ignored += 1,
         }
+        self.start_waiting(now);
     }
 
     /// The query this is the answer to. It has to have the right number and

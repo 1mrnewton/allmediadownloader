@@ -962,6 +962,38 @@ fn a_lookup_ends_when_no_bootstrap_node_is_to_come() {
     assert!(node.poll_event().is_none());
 }
 
+#[test]
+fn any_number_of_lookups_can_end_at_once() {
+    const LOOKUPS: usize = 100_000;
+    // Started without a network: all of them wait for a bootstrap node, and
+    // then there is none.
+    let wait_in_vain = || {
+        let mut node = quiet_node(1);
+        node.expect_bootstrap(true, START);
+        let lookups: Vec<LookupId> = (0..LOOKUPS)
+            .map(|n| node.find_peers(InfoHash::of(&n.to_be_bytes()), START))
+            .collect();
+        assert_eq!(node.stats(START).lookups, LOOKUPS);
+        assert!(node.poll_event().is_none());
+        node.expect_bootstrap(false, SECOND);
+        assert_eq!(node.stats(SECOND).lookups, 0);
+        let ended: Vec<LookupId> = std::iter::from_fn(|| node.poll_event())
+            .map(|event| match event {
+                Event::Finished { lookup, .. } => lookup,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(ended, lookups);
+    };
+    // An eighth of the stack a thread of the runtime has.
+    std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(wait_in_vain)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 // Hostile input
 
 /// Nodes with something to lose: a full table, lookups under way.
