@@ -144,21 +144,13 @@ fn open_main(
         cx.spawn(async move |_| {
             for link in links {
                 if let Err(e) = core.add(AddRequest::new(&link)).await {
-                    let link = without_secrets(&link);
+                    let link = allmedia_log::bare_link(&link);
                     warn!(link, "link from the command line refused: {e}");
                 }
             }
         })
         .detach();
     }
-}
-
-/// What the log may hold of a text that is not a link the core takes: no
-/// query, no fragment, no login. The log does the same for whole links; this
-/// text may lack the scheme it goes by.
-fn without_secrets(link: &str) -> &str {
-    let link = link.split(['?', '#']).next().unwrap_or(link);
-    link.rsplit_once('@').map_or(link, |(_, host)| host)
 }
 
 /// Sets the theme from the window's appearance, now and whenever the system
@@ -209,21 +201,4 @@ fn quit(core: CoreHandle, cx: &mut App) {
         let _ = cx.update(|cx| cx.quit());
     })
     .detach();
-}
-
-#[cfg(test)]
-mod tests {
-    use super::without_secrets;
-
-    #[test]
-    fn a_refused_link_is_logged_without_its_secrets() {
-        for (link, kept) in [
-            ("example.com/v?token=1", "example.com/v"),
-            ("ama:secret@example.com/v#t=1", "example.com/v"),
-            ("ftp://ama:secret@example.com/v", "example.com/v"),
-            ("not a link", "not a link"),
-        ] {
-            assert_eq!(without_secrets(link), kept);
-        }
-    }
 }

@@ -19,6 +19,7 @@ use std::{
     sync::Arc,
 };
 
+pub use line::bare_link;
 pub use tracing::Level;
 
 use subscriber::FileLog;

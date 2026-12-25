@@ -68,4 +68,5 @@ are left out, also of a link inside another one's path. If what stands for the
 host cannot be one (a password with a `/` in it does that), nothing of the
 link stays. Of a link that is only a query, like `magnet:?…`, the scheme stays.
 The net knows nothing about other secrets, nor about a link written without
-its scheme, and a space ends a link.
+its scheme, and a space ends a link. For those two there is `bare_link`, which
+takes a text that is meant to be one link.

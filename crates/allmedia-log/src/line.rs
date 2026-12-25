@@ -140,6 +140,24 @@ fn without_link_secrets(text: &str) -> String {
     out
 }
 
+/// One link as the log may hold it: scheme, host and path. Events are cleaned
+/// of whole links as they are written; this is for a text that is meant to be
+/// a link and may lack the scheme, or have a space in its query.
+pub fn bare_link(link: &str) -> String {
+    let mut out = String::with_capacity(link.len());
+    let is_scheme = |s: &str| s.chars().all(|c| c.is_ascii_alphanumeric());
+    let link = match link.split_once("://") {
+        Some((scheme, link)) if is_scheme(scheme) => {
+            out.push_str(scheme);
+            out.push_str("://");
+            link
+        }
+        _ => link,
+    };
+    push_link(link, &mut out);
+    out
+}
+
 /// Where a link at the start of `text` ends. Brackets and commas may be part
 /// of a query, so they do not end it: losing a bracket after a link is better
 /// than keeping a token.
@@ -283,6 +301,22 @@ mod tests {
             ("MAGNET:?xt=1", "MAGNET:"),
         ] {
             assert_eq!(without_link_secrets(given), kept);
+        }
+    }
+
+    #[test]
+    fn a_link_alone_needs_no_scheme() {
+        for (link, kept) in [
+            ("https://u:p@a.test/v?t=1", "https://a.test/v"),
+            ("a.test/v?t=1&u=https://b.test/", "a.test/v"),
+            ("a.test/v?q=two words", "a.test/v"),
+            ("u:p@a.test/v#t=1", "a.test/v"),
+            ("u:p?w@a.test/v", "…"),
+            ("magnet:?xt=1", "magnet:"),
+            ("not a link", "not a link"),
+            ("", ""),
+        ] {
+            assert_eq!(bare_link(link), kept);
         }
     }
 
