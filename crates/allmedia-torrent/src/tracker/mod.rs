@@ -6,6 +6,7 @@
 //!   [`Swarm`] the counts of a scrape.
 //! - [`http`] turns an announce into a link and reads the bencoded reply
 //!   (BEP 3, 7, 23, 48).
+//! - [`udp`] has the packets of the UDP protocol (BEP 15, 41).
 //!
 //! # Links hold secrets
 //!
@@ -18,6 +19,7 @@ mod error;
 pub mod http;
 mod link;
 mod reply;
+pub mod udp;
 
 pub use announce::{Announce, Event, random_key};
 pub use error::Error;
