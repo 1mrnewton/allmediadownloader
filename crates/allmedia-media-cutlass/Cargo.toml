@@ -1,0 +1,29 @@
+[package]
+name = "allmedia-media-cutlass"
+description = "A media backend for allmedia-media written on Cutlass's container crates: MP4 merge, remux, segment join and audio extraction in pure Rust, with no external program."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["media", "mux", "remux", "mp4", "fmp4"]
+categories = ["multimedia", "multimedia::video", "multimedia::audio"]
+# Cutlass is not on crates.io yet, and crates.io takes no git dependency.
+publish = false
+
+[dependencies]
+allmedia-media = { path = "../allmedia-media", version = "0.1.0" }
+
+# Cutlass's ISO base media reader and writer: the MP4 demuxer (plain and
+# fragmented) and the MP4 muxer this backend is written on. It is pure Rust
+# and brings two crates with it, `cutlass-codec` and `cutlass-container`,
+# which hold types only; nothing of Cutlass's editor, GPU or UI code is in
+# its tree. Cutlass is not published, so this is a git dependency, pinned to
+# one commit so that every build reads the same code. Move the pin on
+# purpose, with the tests, never by a branch name.
+cutlass-isobmff = { git = "https://github.com/1mrnewton/cutlass", rev = "2be38c521417c8ac7b59197fe3bfc467929f6f02" }
+
+[lints]
+workspace = true
