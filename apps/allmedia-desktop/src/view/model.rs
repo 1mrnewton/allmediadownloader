@@ -79,13 +79,23 @@ impl Row {
 
     /// The facts after the state word, in order. The last one may be cut.
     pub(super) fn facts(&self) -> Vec<String> {
+        let mut facts = Vec::new();
         match self.state() {
-            State::Downloading if self.connections > 1 => {
-                vec![format!("{} connections", self.connections)]
-            }
-            State::Failed => vec![FAILED_MESSAGE.to_owned()],
-            _ => Vec::new(),
+            State::Failed => return vec![FAILED_MESSAGE.to_owned()],
+            // The fact here is what it is doing, which the core does not
+            // say yet.
+            State::Finishing => return facts,
+            State::Queued
+            | State::FindingMedia
+            | State::Downloading
+            | State::Paused
+            | State::Done => facts.extend(format::host(&self.job.url)),
         }
+        // Without a size there is no split into connections to speak of.
+        if self.state() == State::Downloading && self.job.total.is_some() && self.connections > 1 {
+            facts.push(format!("{} connections", self.connections));
+        }
+        facts
     }
 
     /// The technical text of a failure, as the core gave it. It is for a
@@ -114,9 +124,12 @@ impl Row {
                 Some(format::percent(done, total)),
                 Some(format::of_total(done, total)),
             ),
-            // Size unknown: only what has arrived.
-            (_, None) if done > 0 => (None, Some(format::size(done))),
-            (_, None) => (None, None),
+            // At rest with nothing on disk: that is 0% of any size.
+            (State::Queued | State::Paused, None) if done == 0 => {
+                (Some(format::PERCENT_NONE.to_owned()), None)
+            }
+            // Size unknown: there is no percentage, only what has arrived.
+            (_, None) => (None, Some(format::size(done))),
         }
     }
 
@@ -1102,14 +1115,36 @@ mod tests {
     #[test]
     fn connections_are_a_fact_only_above_one() {
         let mut r = row(JobState::Downloading, 250, Some(1000));
-        assert!(r.facts().is_empty());
+        assert_eq!(r.facts(), ["example.com"]);
         r.connections = 1;
-        assert!(r.facts().is_empty());
+        assert_eq!(r.facts(), ["example.com"]);
         r.connections = 8;
-        assert_eq!(r.facts(), ["8 connections"]);
-        // Only while transferring.
+        assert_eq!(r.facts(), ["example.com", "8 connections"]);
+        // Only while transferring, and only with a size to split.
+        r.job.total = None;
+        assert_eq!(r.facts(), ["example.com"]);
+        r.job.total = Some(1000);
         r.job.state = JobState::Paused;
-        assert!(r.facts().is_empty());
+        assert_eq!(r.facts(), ["example.com"]);
+    }
+
+    #[test]
+    fn the_source_host_is_a_fact_of_the_states_that_name_it() {
+        for state in [
+            JobState::Queued,
+            JobState::Probing,
+            JobState::Downloading,
+            JobState::Paused,
+            JobState::Completed,
+        ] {
+            let mut r = row(state.clone(), 0, None);
+            r.job.url = "https://www.media.example.org:8080/v/1?t=2".to_owned();
+            assert_eq!(r.facts(), ["media.example.org"], "{state:?}");
+            // A link without a host leaves the fact out.
+            r.job.url = "magnet:?xt=urn:btih:abc".to_owned();
+            assert!(r.facts().is_empty(), "{state:?}");
+        }
+        assert!(row(JobState::Finalizing, 0, None).facts().is_empty());
     }
 
     #[test]
@@ -1176,12 +1211,19 @@ mod tests {
             text(JobState::Queued, 0, Some(10 * MB)),
             (some("0%"), some("0 B of 10.0 MB"))
         );
-        // Size unknown: the bytes so far, and nothing before any arrive.
+        // Size unknown: the bytes so far.
+        for state in [JobState::Downloading, JobState::Paused, JobState::Queued] {
+            assert_eq!(text(state, 3 * MB, None), (None, some("3.00 MB")));
+        }
         assert_eq!(
-            text(JobState::Downloading, 3 * MB, None),
-            (None, some("3.00 MB"))
+            text(JobState::Finalizing, MB, None),
+            (None, some("1.00 MB"))
         );
-        assert_eq!(text(JobState::Queued, 0, None), (None, None));
+        assert_eq!(text(JobState::Completed, MB, None), (None, some("1.00 MB")));
+        // Nothing yet of an unknown size: never an empty line under a bar.
+        assert_eq!(text(JobState::Queued, 0, None), (some("0%"), None));
+        assert_eq!(text(JobState::Paused, 0, None), (some("0%"), None));
+        assert_eq!(text(JobState::Downloading, 0, None), (None, some("0 B")));
         assert_eq!(
             text(JobState::Finalizing, 86 * MB, Some(86 * MB)),
             (some("100%"), some("86.0 MB"))
