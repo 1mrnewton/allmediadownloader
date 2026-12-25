@@ -9,11 +9,14 @@ use std::{
 };
 
 use allmedia_extract::{
-    ExtractCx, ExtractError, Extraction, PatchSet, Selection, Selector, Url,
+    ExtractCx, ExtractError, Extraction, PatchSet, Url,
     types::{Format, FormatKind, MediaInfo, PlaylistEntry, Protocol},
 };
-use allmedia_net::{Net, NetConfig, RetryPolicy};
+use allmedia_net::Net;
 use allmedia_testkit::{Page, PageServer, serve_pages, serve_pages_logged};
+
+mod common;
+use common::{UNREADABLE, default_choice, ids, no_retries};
 
 const CARD_PLAYER: &str = include_str!("fixtures/x-card-player.json");
 const GONE: &str = include_str!("fixtures/x-gone.json");
@@ -36,14 +39,7 @@ fn cx(base: &str) -> ExtractCx {
     ] {
         patches.set("x", name, value.into());
     }
-    let config = NetConfig {
-        retry: RetryPolicy {
-            max_attempts: 1,
-            ..RetryPolicy::default()
-        },
-        ..NetConfig::default()
-    };
-    ExtractCx::new(Net::new(&config).expect("net")).with_patches(Arc::new(patches))
+    ExtractCx::new(Net::new(&no_retries()).expect("net")).with_patches(Arc::new(patches))
 }
 
 /// The address the extractor asks for post `id` at, under those patches.
@@ -114,20 +110,6 @@ fn answer_all(status: &'static str, body: &'static str) -> (String, Arc<Mutex<Ve
 
 fn url(s: &str) -> Url {
     Url::parse(s).expect("url")
-}
-
-fn ids(info: &MediaInfo) -> Vec<&str> {
-    info.formats.iter().map(|f| f.id.as_str()).collect()
-}
-
-/// What the app downloads when nobody chose, as ids.
-fn default_choice(info: &MediaInfo) -> String {
-    let selector = Selector::parse("bv*+ba/b/ba").expect("selector");
-    match selector.select(&info.formats, info.duration_ms) {
-        Some(Selection::Single(f)) => f.id.clone(),
-        Some(Selection::Merge { video, audio }) => format!("{}+{}", video.id, audio.id),
-        None => "nothing".to_owned(),
-    }
 }
 
 #[tokio::test]
@@ -490,34 +472,14 @@ async fn a_file_goes_before_a_stream_of_its_size() {
 
 #[tokio::test]
 async fn a_stream_that_cannot_be_read() {
-    let protected = "#EXTM3U\n#EXT-X-SESSION-KEY:METHOD=SAMPLE-AES,\
-        URI=\"skd://key\",KEYFORMAT=\"com.apple.streamingkeydelivery\"\n\
-        #EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=728x720\nv.m3u8\n";
     let mut only_stream: serde_json::Value = serde_json::from_str(VIDEO).expect("json");
     let removed = keep_streams(&mut only_stream);
     assert!(removed > 0);
     let only_stream = only_stream.to_string();
 
-    let cases: [(&str, u16, &str, Expected); 5] = [
-        ("refused", 403, "", |e| e.http_status() == Some(403)),
-        ("no playlist", 200, "<html></html>", |e| {
-            matches!(e, ExtractError::NoMedia(_))
-        }),
-        (
-            "broken",
-            200,
-            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=9\n",
-            |e| matches!(e, ExtractError::Parse { .. }),
-        ),
-        ("protected", 200, protected, |e| {
-            matches!(e, ExtractError::Drm)
-        }),
-        ("too many", 429, "", |e| {
-            matches!(e, ExtractError::RateLimited)
-        }),
-    ];
-    for (name, status, body, expected) in cases {
-        let page = || vec![playlist(body).with_status(status)];
+    for case in &UNREADABLE {
+        let name = case.name;
+        let page = || vec![playlist(case.body).with_status(case.status)];
         let (info, _) = video_post(VIDEO, page()).await;
         let info = info.expect(name);
         assert_eq!(ids(&info), ["http-288", "http-832", "http-2176"], "{name}");
@@ -525,11 +487,9 @@ async fn a_stream_that_cannot_be_read() {
 
         let (error, _) = video_post(&only_stream, page()).await;
         let error = error.expect_err(name);
-        assert!(expected(&error), "{name}: {error:?}");
+        assert!((case.is_reported)(&error), "{name}: {error:?}");
     }
 }
-
-type Expected = fn(&ExtractError) -> bool;
 
 /// Takes the files out of every list of variants. Returns how many.
 fn keep_streams(value: &mut serde_json::Value) -> usize {

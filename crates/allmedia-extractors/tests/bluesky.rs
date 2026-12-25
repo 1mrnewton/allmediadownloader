@@ -3,11 +3,14 @@
 use std::sync::Arc;
 
 use allmedia_extract::{
-    ExtractCx, ExtractError, Extraction, PatchSet, Selection, Selector, Url,
+    ExtractCx, ExtractError, Extraction, PatchSet, Url,
     types::{FormatKind, MediaInfo, Protocol},
 };
-use allmedia_net::{Net, NetConfig, RetryPolicy};
+use allmedia_net::Net;
 use allmedia_testkit::{Page, PageServer, serve_pages_logged};
+
+mod common;
+use common::{UNREADABLE, default_choice, ids, no_retries};
 
 const VIDEO: &str = include_str!("fixtures/bluesky-video.json");
 const SIGNED_IN: &str = include_str!("fixtures/bluesky-signed-in-only.json");
@@ -34,14 +37,7 @@ async fn cx_logged(pages: Vec<Page>) -> (ExtractCx, PageServer) {
     let mut patches = PatchSet::new();
     patches.set("bluesky", "api_base", server.base.clone().into());
     patches.set("bluesky", "did_directory", server.base.clone().into());
-    let config = NetConfig {
-        retry: RetryPolicy {
-            max_attempts: 1,
-            ..RetryPolicy::default()
-        },
-        ..NetConfig::default()
-    };
-    let net = Net::new(&config).expect("net");
+    let net = Net::new(&no_retries()).expect("net");
     (ExtractCx::new(net).with_patches(Arc::new(patches)), server)
 }
 
@@ -92,19 +88,6 @@ async fn video(original: bool, stream: Page) -> (Result<MediaInfo, ExtractError>
     (info, videos)
 }
 
-fn ids(info: &MediaInfo) -> Vec<&str> {
-    info.formats.iter().map(|f| f.id.as_str()).collect()
-}
-
-/// What the app downloads when nobody chose.
-fn default_choice(info: &MediaInfo) -> &str {
-    let selector = Selector::parse("bv*+ba/b/ba").expect("selector");
-    match selector.select(&info.formats, info.duration_ms) {
-        Some(Selection::Single(f)) => &f.id,
-        other => panic!("expected one format, got {other:?}"),
-    }
-}
-
 #[tokio::test]
 async fn a_video_post_with_its_original_file() {
     let (info, videos) = video(true, playlist(master("one"))).await;
@@ -145,29 +128,14 @@ async fn the_stream_is_enough_without_the_data_server() {
 
 #[tokio::test]
 async fn a_stream_that_cannot_be_read() {
-    let protected = "#EXTM3U\n#EXT-X-SESSION-KEY:METHOD=SAMPLE-AES,\
-        URI=\"skd://key\",KEYFORMAT=\"com.apple.streamingkeydelivery\"\n\
-        #EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=720x1280\nv.m3u8\n";
-    type Expected = fn(&ExtractError) -> bool;
-    let cases: [(&str, u16, &str, Expected); 4] = [
-        ("refused", 403, "", |e| e.http_status() == Some(403)),
-        ("no playlist", 200, "<html></html>", |e| {
-            matches!(e, ExtractError::NoMedia(_))
-        }),
-        ("protected", 200, protected, |e| {
-            matches!(e, ExtractError::Drm)
-        }),
-        ("too many", 429, "", |e| {
-            matches!(e, ExtractError::RateLimited)
-        }),
-    ];
-    for (name, status, body, expected) in cases {
-        let page = || playlist(body).with_status(status);
+    for case in &UNREADABLE {
+        let name = case.name;
+        let page = || playlist(case.body).with_status(case.status);
         let (info, _) = video(true, page()).await;
         assert_eq!(ids(&info.expect(name)), ["source"], "{name}");
         let (error, _) = video(false, page()).await;
         let error = error.expect_err(name);
-        assert!(expected(&error), "{name}: {error:?}");
+        assert!((case.is_reported)(&error), "{name}: {error:?}");
     }
 }
 
