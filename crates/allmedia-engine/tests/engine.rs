@@ -900,3 +900,32 @@ async fn probe_reads_filename_from_content_disposition() {
     assert_eq!(info.total, Some(100));
     assert_eq!(info.etag.as_deref(), Some("\"v1\""));
 }
+
+#[tokio::test]
+async fn very_long_filename_still_downloads() {
+    // A media title far beyond what a filesystem takes as a name. The name
+    // from the probe must leave room for the suffixes used while
+    // downloading, and keep its extension.
+    let server = serve(ServerConfig {
+        content_disposition: Some(format!("attachment; filename=\"{}.mp4\"", "t".repeat(300))),
+        ..ServerConfig::new(300 * KIB)
+    })
+    .await;
+    let engine = engine();
+    let info = engine.probe(&UrlSource::new(server.url())).await.unwrap();
+    assert_eq!(info.filename.len(), allmedia_engine::MAX_FILENAME_BYTES);
+    assert!(info.filename.ends_with(".mp4"));
+
+    // The worst case the apps produce: a ` (99)` counter and `.amdpart`.
+    let dir = TempDir::new("long-name");
+    let (stem, ext) = info.filename.rsplit_once('.').unwrap();
+    let dest = dir.path(&format!("{stem} (99).{ext}"));
+    let mut part = dest.clone().into_os_string();
+    part.push(".amdpart");
+    let mut req = request(server.url(), &dest);
+    req.options.part_path = Some(part.into());
+    req.probe = Some(info);
+
+    engine.start(req).wait().await.unwrap();
+    assert_file(&dest, &server.body);
+}
