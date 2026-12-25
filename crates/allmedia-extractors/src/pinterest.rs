@@ -303,7 +303,8 @@ fn video(list: &Value) -> Option<Video> {
         (
             !is_stream(key, url),
             v["height"].as_u64(),
-            !key.starts_with("V_EXP"),
+            encoding(key).is_none(),
+            encoding(key),
             key.as_str(),
         )
     });
@@ -328,7 +329,7 @@ fn video(list: &Value) -> Option<Video> {
         } else {
             let ext = ext_from_url(url).unwrap_or_else(|| "mp4".into());
             // The numbered encodings state the size of the upload, not theirs.
-            let stated = |side: &str| size(&v[side]).filter(|_| !key.starts_with("V_EXP"));
+            let stated = |side: &str| size(&v[side]).filter(|_| encoding(key).is_none());
             Format {
                 width: stated("width"),
                 height: stated("height"),
@@ -345,6 +346,11 @@ fn video(list: &Value) -> Option<Video> {
             .map(|d| d.round() as u64),
         thumbnail: variants.iter().find_map(|(_, v, _)| link(&v["thumbnail"])),
     })
+}
+
+/// The number of a `V_EXP<n>` encoding.
+fn encoding(key: &str) -> Option<u32> {
+    key.strip_prefix("V_EXP")?.parse().ok()
 }
 
 fn is_stream(key: &str, url: &Url) -> bool {
@@ -586,6 +592,26 @@ mod tests {
         assert_eq!(file.kind, FormatKind::Muxed);
         assert_eq!(file.ext, "mp4");
         assert_eq!((file.width, file.height), (Some(1080), Some(1920)));
+    }
+
+    #[test]
+    fn encodings_are_ordered_by_number() {
+        let entry = |name: &str| {
+            json!({
+                "url": format!("https://v1.pinimg.com/{name}.mp4"),
+                "width": 640,
+                "height": 1138,
+            })
+        };
+        let list = json!({
+            "V_720P": entry("full"),
+            "V_EXP10": entry("t10"),
+            "V_EXP3": entry("t3"),
+            "V_EXP9": entry("t9"),
+        });
+        let video = video(&list).expect("video");
+        let ids: Vec<&str> = video.formats.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, ["v_exp3", "v_exp9", "v_exp10", "v_720p"]);
     }
 
     #[test]
