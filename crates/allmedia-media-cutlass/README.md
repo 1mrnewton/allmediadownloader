@@ -219,35 +219,47 @@ order than they are stored in, that can't be told, and the input is refused.
 **A time that is wrong**, by a damaged bit for instance, moves nothing but the
 picture or the sound it is of. Every PES packet waits for the next one of its
 stream, which says whether the clock has gone to a new place or the time was
-wrong. In the second case it is put between its neighbours. Only the first
-sound of a stream is left out then, because nothing says when it was. Less than
-50 ms is not noticed. A wrong time to show a picture at is noticed when it is
-more than a second away from what is usual, and none of the 16 pictures decoded
-after it comes that late as well. When the times of the pictures go
-back and forth all the time, the input is refused.
+wrong. In the second case it is put between its neighbours. The first sound of a
+stream gets its time from the next one and from its own length. Less than 50 ms
+is not noticed, and refuses nothing. A wrong time to show a picture at is
+noticed when it is more than a second away from what is usual, and none of the
+16 pictures decoded after it comes that late as well. When the times of the
+pictures go back and forth all the time, the input is refused.
 
-**Pictures may stand for as long as they like.** Times that come in order are
-right, however far apart they are. Where they don't, the other stream is asked
-where it was when the picture started. At the start of a piece a time may lie
-anywhere when the other stream went there in the same piece, and the last time
-before a clock that goes back is not judged by the one after it. Inside a piece
-no time goes back, however near the other stream is.
+**Pictures may stand for as long as they like, and the sound may be written long
+before them.** An encoder that is given few pictures puts all the sound of a
+clip in front of the first one. So where the sound was when a picture was
+written says nothing. Inside a piece times only go forward: those that come in
+order are right, however far apart they are. The sound says whether the clock
+went on between two pieces. The first and the last picture of a clip, which have
+a neighbour on one side only, are right when they lie among the times of the
+sound that belongs to their piece.
+
+**A first picture that is decoded early.** Encoders that store pictures in
+another order than they are shown in have the first one decoded one or two whole
+pictures before it is shown. With slides that is half a minute. Picture and
+sound of a piece belong together when their first times are near each other,
+decoded or shown, and a break between two clips is closed up by when they are
+shown, so it leaves no gap. The pictures of the second clip that would have to
+be decoded before the end of the first are decoded later, and shown on time.
 
 **In a stream of video alone** nothing says whether a picture stood for long
 between two pieces or the clock jumped. So the rule for holes holds there too:
 with more than ten seconds between the last picture of one piece and the first
 of the next, the gap is closed up, and the picture before it lasts as long as
-the one before that in its piece, or a thirtieth of a second. Up to ten seconds, and inside a piece, every picture stands
-for as long as it did. Pictures stay in their order, and none lies before the
-start of the file.
+the one before that in its piece, or a thirtieth of a second. Up to ten seconds,
+and inside a piece, every picture stands for as long as it did. Pictures stay in
+their order, and none lies before the start of the file.
 
 Damage goes unnoticed, or an unusual stream is taken for a damaged one, in these
 cases:
 
 | Case | What happens |
 |---|---|
-| A clock starts anew between two pieces, and a time right beside that place is wrong by less than ten seconds, or lies between the old clock and the new | It is taken as it is. The rest of the file may be off by about as much, or the input is refused |
-| Among pictures that stand long, a wrong time still lies between its neighbours | It is taken as it is |
+| A clock starts anew between two pieces, and a time right beside that place is wrong by less than ten seconds, or lies between the old clock and the new, or the clip after it has a first picture that is decoded early | It is taken as it is. The rest of the file may be off by about as much, or the input is refused |
+| Among pictures that stand long, a wrong time still lies between its neighbours, or a picture says it is shown later but before the sound of its clip is over | It is taken as it is. A clip after it starts later by as much as the picture is shown after the end |
+| A clip whose first picture is decoded early is cut before its sound starts, so that its first piece has pictures alone. That takes a key picture among the first three or so | Picture and sound of that clip may be out of step, by seconds |
+| The first picture of slides is decoded early, and the time it is shown at is wrong | It is shown when it is decoded, and the sound starts after it by as much as that is early |
 | There is no sound, and the last picture's time is wrong by up to a minute | It is taken as it is, and the file is longer by as much |
 | The first picture stands for more than a minute, and neither the sound nor the pictures after it say so | It is shown just before the second |
 | Pictures are stored in another order than they are shown in, one more than the rest is shown over ten seconds after it is decoded, and the sound ends together with the pictures before it | That one picture, the last, is shown right after the others. Without any sound, or when the sound was over earlier, it is shown when it says if that is within a minute |
@@ -343,6 +355,7 @@ both are set right here.
 ```sh
 cargo test -p allmedia-media-cutlass
 cargo test -p allmedia-media-cutlass --test ffprobe -- --ignored   # needs ffprobe and ffmpeg
+cargo test -p allmedia-media-cutlass --test encoded -- --ignored   # needs ffmpeg with x264 and x265
 ```
 
 - `tests/conformance.rs` runs the shared harness of `allmedia-media` over
@@ -362,25 +375,30 @@ cargo test -p allmedia-media-cutlass --test ffprobe -- --ignored   # needs ffpro
   merge of an input made large at test time, and a cancel in the middle of a
   long transport stream.
 - `tests/timing.rs`: streams made from the fixtures by rewriting the decode
-  times of their pieces, one file per piece: holes, steps of any size,
-  restarts, pieces without one of the tracks, sound that is a constant bit
-  before or after the picture, and a thousand random mixtures of these. Each
-  with the picture first, the sound first, and each track in a fragment of
-  its own. The distance between every picture and every sound of a piece is
-  compared with the input's. Then several fragments in one file: exact with
-  a steady clock, refused when it starts again. For transport streams: a
-  clock that breaks between pieces or turns over, a missing piece, pictures
-  that stand for up to minutes while the sound goes on, clips that start with a
-  still picture on a clock of their own, 1500 mixtures of clips at any pace on
-  clocks that break anywhere, pictures without sound, and single bits
-  changed in the times of pictures and sound.
+  times of their pieces, one file per piece: holes, steps of any size, restarts,
+  pieces without one of the tracks, sound that is a constant bit before or after
+  the picture, and a thousand random mixtures of these. Each with the picture
+  first, the sound first, and each track in a fragment of its own. The distance
+  between every picture and every sound of a piece is compared with the input's.
+  Then several fragments in one file: exact with a steady clock, refused when it
+  starts again. For transport streams: a clock that breaks between pieces or
+  turns over, a missing piece, pictures that stand for up to minutes while the
+  sound goes on, clips that start with a still picture on a clock of their own,
+  sound that is written up to a whole clip before its pictures, first pictures
+  that are decoded early, 1500 mixtures of clips at any pace on clocks that
+  break anywhere, pictures without sound, and single bits changed in the times
+  of pictures and sound.
 - `tests/edges.rs`: holes, pieces from the middle, bad and mislabelled
   inputs, protected and turned files, existing outputs, progress.
-- `tests/ffprobe.rs` (ignored by default) asks ffprobe about each output
-  and compares an ffmpeg decode of it with a decode of its inputs. It also
-  checks a stream whose times had to be mended, transport streams made on the
-  spot whose parameter sets change or whose pictures stand for long, and the description of eight colour
-  formats and depths against ffmpeg's.
+- `tests/ffprobe.rs` (ignored by default) asks ffprobe about each output and
+  compares an ffmpeg decode of it with a decode of its inputs. It also checks a
+  stream whose times had to be mended, transport streams made on the spot whose
+  parameter sets change or whose pictures stand for long, and the description of
+  eight colour formats and depths against ffmpeg's.
+- `tests/encoded.rs` (ignored by default) has x264, with and without pictures
+  stored in another order, and x265 encode slides and clips that open with a
+  still picture, and joins them in 1360 ways: on one clock, on clocks that go
+  back by 1 to 60 seconds, and beside a moving clip.
 
 The fixtures in `tests/fixtures` are one second of a test pattern and a
 tone, under 100 kB together, and in `ts` three seconds as an MP4 and as the
