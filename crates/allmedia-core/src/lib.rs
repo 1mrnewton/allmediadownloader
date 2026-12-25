@@ -25,6 +25,7 @@
 
 mod actor;
 mod error;
+mod failure;
 mod media;
 mod naming;
 mod task;
@@ -39,6 +40,7 @@ pub use allmedia_extract::Registry;
 use allmedia_net::NetConfig;
 pub use allmedia_store::{JobId, JobState};
 pub use error::CoreError;
+pub use failure::{Failure, FailureKind};
 use tokio::{
     runtime::Runtime,
     sync::{broadcast, mpsc, oneshot},
