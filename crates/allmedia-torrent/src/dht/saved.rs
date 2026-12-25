@@ -61,14 +61,16 @@ impl Saved {
         let (id, rest) = rest.split_first_chunk::<{ NodeId::LEN }>()?;
         let (count, nodes) = rest.split_first_chunk::<2>()?;
         let count = usize::from(u16::from_be_bytes(*count));
-        if *version != VERSION || count > MAX_NODES || nodes.len() != count * Contact::COMPACT_LEN {
+        let (nodes, left) = nodes.as_chunks::<{ Contact::COMPACT_LEN }>();
+        let is_whole = nodes.len() == count && left.is_empty();
+        if *version != VERSION || count > MAX_NODES || !is_whole {
             return None;
         }
         Some(Self {
             id: NodeId::new(*id),
             nodes: nodes
-                .chunks_exact(Contact::COMPACT_LEN)
-                .filter_map(Contact::from_compact)
+                .iter()
+                .filter_map(|node| Contact::from_compact(node))
                 .collect(),
         })
     }

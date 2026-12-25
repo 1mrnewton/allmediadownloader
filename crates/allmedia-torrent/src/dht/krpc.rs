@@ -137,8 +137,10 @@ impl CompactNodes {
     /// out.
     pub fn iter(&self) -> impl Iterator<Item = Contact> {
         self.0
-            .chunks_exact(Contact::COMPACT_LEN)
-            .filter_map(Contact::from_compact)
+            .as_chunks::<{ Contact::COMPACT_LEN }>()
+            .0
+            .iter()
+            .filter_map(|node| Contact::from_compact(node))
     }
 
     /// The bytes as they were received.
