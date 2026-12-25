@@ -1,6 +1,8 @@
 //! What the window shows, as plain data: no gpui types, so it can be tested
 //! without a window.
 
+use std::collections::HashSet;
+
 use allmedia_core::{CoreEvent, JobId, JobProgress, JobState, JobView, Settings};
 
 use crate::{
@@ -145,6 +147,18 @@ impl Row {
         )
     }
 
+    /// Whether taking this row off the list throws away work: what an
+    /// unfinished download has on disk goes with its row.
+    pub(super) fn loses_data_when_removed(&self) -> bool {
+        match self.state() {
+            State::Done => false,
+            State::Downloading | State::Finishing => true,
+            State::Queued | State::FindingMedia | State::Paused | State::Failed => {
+                self.job.downloaded > 0
+            }
+        }
+    }
+
     /// The first thing to do with this row.
     pub(super) fn action(&self) -> Option<Action> {
         match self.state() {
@@ -201,12 +215,16 @@ impl Columns {
     }
 }
 
-/// The left of the status bar: how many items are listed and how much is
-/// still to come, with a part that is zero left out.
-pub(super) fn status_text(items: usize, bytes_left: u64) -> String {
+/// The left of the status bar: how many items are listed, how many of them
+/// are selected and how much is still to come, with a part that is zero
+/// left out.
+pub(super) fn status_text(items: usize, selected: usize, bytes_left: u64) -> String {
     let mut parts = Vec::new();
     if items > 0 {
         parts.push(format::items(items));
+    }
+    if selected > 0 {
+        parts.push(format!("{} selected", format::count(selected)));
     }
     if bytes_left > 0 {
         parts.push(format!("{} left", format::size(bytes_left)));
@@ -424,6 +442,151 @@ impl State {
     }
 }
 
+/// Which rows are selected, by download, so an update, a filter or a new
+/// row on top changes nothing about it.
+///
+/// Rows a filter hides stay selected and are selected again when it shows
+/// them, but nothing acts on what cannot be seen: every action takes
+/// [`Selection::shown`], and a new selection made by hand starts from the
+/// rows on screen. `order` is always the rows on screen, from the top.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Selection {
+    ids: HashSet<JobId>,
+    /// Where a range starts: the row last clicked or moved to.
+    anchor: Option<JobId>,
+    /// The row the keyboard is on.
+    cursor: Option<JobId>,
+}
+
+/// Which way an arrow key moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Step {
+    Up,
+    Down,
+}
+
+impl Selection {
+    pub(super) fn contains(&self, id: JobId) -> bool {
+        self.ids.contains(&id)
+    }
+
+    pub(super) fn cursor(&self) -> Option<JobId> {
+        self.cursor
+    }
+
+    /// The selected rows that are on screen, from the top.
+    pub(super) fn shown(&self, order: &[JobId]) -> Vec<JobId> {
+        let selected = order.iter().filter(|id| self.ids.contains(id));
+        selected.copied().collect()
+    }
+
+    /// A click: this row and no other.
+    pub(super) fn select(&mut self, id: JobId) {
+        self.ids = HashSet::from([id]);
+        self.anchor = Some(id);
+        self.cursor = Some(id);
+    }
+
+    /// A click with the platform's modifier: this row changes, the others
+    /// on screen stay as they are.
+    pub(super) fn toggle(&mut self, id: JobId, order: &[JobId]) {
+        self.ids = self.shown(order).into_iter().collect();
+        if !self.ids.remove(&id) {
+            self.ids.insert(id);
+        }
+        self.anchor = Some(id);
+        self.cursor = Some(id);
+    }
+
+    /// A click with Shift: every row from the one last chosen to this one.
+    /// The start stays, so a second Shift-click changes the same range.
+    pub(super) fn select_to(&mut self, id: JobId, order: &[JobId]) {
+        let place = |id| order.iter().position(|&other| other == id);
+        let start = self.anchor.and_then(place);
+        let (Some(start), Some(end)) = (start, place(id)) else {
+            return self.select(id);
+        };
+        let range = start.min(end)..=start.max(end);
+        self.ids = order[range].iter().copied().collect();
+        self.cursor = Some(id);
+    }
+
+    pub(super) fn select_all(&mut self, order: &[JobId]) {
+        self.ids = order.iter().copied().collect();
+        let on_screen = |id: &JobId| order.contains(id);
+        self.anchor = self.anchor.filter(on_screen).or(order.first().copied());
+        self.cursor = self.cursor.filter(on_screen).or(order.first().copied());
+    }
+
+    /// The keyboard arrives in the list: on the selected row it was on, else
+    /// on the first selected row, else it selects the first row. Returns the
+    /// row it is on.
+    pub(super) fn land(&mut self, order: &[JobId]) -> Option<JobId> {
+        let shown = self.shown(order);
+        let on = self.cursor.filter(|id| shown.contains(id));
+        if let Some(id) = on.or(shown.first().copied()) {
+            self.cursor = Some(id);
+            return Some(id);
+        }
+        let first = *order.first()?;
+        self.select(first);
+        Some(first)
+    }
+
+    /// An arrow key: the next row that way and no other, stopping at the
+    /// ends. When the row the keyboard is on is not selected (its
+    /// neighbour was removed, or it was just taken out of the selection),
+    /// the first press selects it. Returns the row it is on.
+    pub(super) fn step(&mut self, step: Step, order: &[JobId]) -> Option<JobId> {
+        let at = self
+            .cursor
+            .and_then(|id| order.iter().position(|&other| other == id));
+        let Some(at) = at else {
+            return self.land(order);
+        };
+        let to = if !self.ids.contains(&order[at]) {
+            at
+        } else {
+            match step {
+                Step::Up => at.saturating_sub(1),
+                Step::Down => (at + 1).min(order.len() - 1),
+            }
+        };
+        self.select(order[to]);
+        Some(order[to])
+    }
+
+    /// A row leaves the list. `order` still holds it. The keyboard goes to
+    /// the row that takes its place, which is not selected: a key pressed
+    /// twice must not act on a row nobody chose.
+    pub(super) fn removed(&mut self, id: JobId, order: &[JobId]) {
+        self.ids.remove(&id);
+        let neighbour = order.iter().position(|&other| other == id).and_then(|at| {
+            let after = order.get(at + 1);
+            after.or(at.checked_sub(1).and_then(|before| order.get(before)))
+        });
+        for place in [&mut self.anchor, &mut self.cursor] {
+            if *place == Some(id) {
+                *place = neighbour.copied();
+            }
+        }
+    }
+
+    /// The list was read again: what is no longer in it is forgotten.
+    pub(super) fn keep(&mut self, exists: impl Fn(JobId) -> bool) {
+        self.ids.retain(|&id| exists(id));
+        self.anchor = self.anchor.filter(|&id| exists(id));
+        self.cursor = self.cursor.filter(|&id| exists(id));
+    }
+}
+
+/// What pausing or resuming a selection does: one direction for all of it.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Toggle {
+    Pause(Vec<JobId>),
+    Resume(Vec<JobId>),
+}
+
 /// How many downloads each filter holds, counted in one pass.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Counts {
@@ -456,6 +619,10 @@ impl Counts {
             JobState::Failed { .. } => self.attention += 1,
         }
     }
+}
+
+fn ids_of(rows: &[&Row]) -> Vec<JobId> {
+    rows.iter().map(|row| row.job.id).collect()
 }
 
 /// Every download the core knows, oldest first, kept current from its events.
@@ -607,6 +774,83 @@ impl Downloads {
             .filter(|r| Filter::Active.matches(&r.job.state))
             .filter_map(|r| Some(r.job.total?.saturating_sub(r.job.downloaded)))
             .sum()
+    }
+
+    pub(super) fn get(&self, id: JobId) -> Option<&Row> {
+        self.position(id).map(|i| &self.rows[i])
+    }
+
+    /// The downloads a filter holds, in the order they are listed.
+    pub(super) fn order(&self, filter: Filter) -> Vec<JobId> {
+        let visible = self.visible(filter);
+        visible.into_iter().map(|i| self.rows[i].job.id).collect()
+    }
+
+    /// What Space does to these downloads: while any of them can be paused
+    /// it pauses, otherwise it resumes, and tries a failed one again. None
+    /// when neither would do anything.
+    pub(super) fn toggle(&self, ids: &[JobId]) -> Option<Toggle> {
+        let mut pause = self.those(ids, |row| row.job.state.can_pause());
+        if !pause.is_empty() {
+            // Waiting ones first: pausing a running one frees its place,
+            // and one that waits would start just to be paused.
+            pause.sort_by_key(|row| row.job.state.is_active());
+            return Some(Toggle::Pause(ids_of(&pause)));
+        }
+        let resume = self.those(ids, |row| row.job.state.can_resume());
+        // Listed newest first; the oldest is first in the queue.
+        let oldest_first: Vec<&Row> = resume.into_iter().rev().collect();
+        (!oldest_first.is_empty()).then(|| Toggle::Resume(ids_of(&oldest_first)))
+    }
+
+    /// The failed ones of these downloads.
+    pub(super) fn failed(&self, ids: &[JobId]) -> Vec<JobId> {
+        ids_of(&self.those(ids, |row| row.state() == State::Failed))
+    }
+
+    /// The finished one to open or to show: the one the keyboard is on, or
+    /// the first of them.
+    pub(super) fn finished(&self, ids: &[JobId], cursor: Option<JobId>) -> Option<JobId> {
+        let done = ids_of(&self.those(ids, |row| {
+            row.state() == State::Done && row.job.dest.is_some()
+        }));
+        let on = cursor.filter(|id| done.contains(id));
+        on.or(done.first().copied())
+    }
+
+    /// These downloads, split into those that can leave the list with
+    /// nothing lost and how many cannot.
+    pub(super) fn removable(&self, ids: &[JobId]) -> (Vec<JobId>, usize) {
+        let safe = ids_of(&self.those(ids, |row| !row.loses_data_when_removed()));
+        let kept = ids.len() - safe.len();
+        (safe, kept)
+    }
+
+    /// The links of these downloads, one on a line.
+    pub(super) fn links(&self, ids: &[JobId]) -> String {
+        let rows = self.those(ids, |_| true);
+        let links: Vec<&str> = rows.iter().map(|row| row.job.url.as_str()).collect();
+        links.join("\n")
+    }
+
+    /// What a report about these downloads needs: for each failed one its
+    /// name, its link, the message and the technical text.
+    pub(super) fn failure_report(&self, ids: &[JobId]) -> String {
+        let rows = self.those(ids, |_| true);
+        let reports: Vec<String> = rows
+            .iter()
+            .filter_map(|row| {
+                let detail = row.failure_detail()?;
+                let (name, url) = (&row.job.name, &row.job.url);
+                Some(format!("{name}\n{url}\n{FAILED_MESSAGE}\n{detail}"))
+            })
+            .collect();
+        reports.join("\n\n")
+    }
+
+    fn those(&self, ids: &[JobId], keep: impl Fn(&Row) -> bool) -> Vec<&Row> {
+        let rows = ids.iter().filter_map(|&id| self.get(id));
+        rows.filter(|row| keep(row)).collect()
     }
 
     /// Whether anything is transferring: the meter shows a speed, not "Idle".
@@ -1389,15 +1633,20 @@ mod tests {
 
     #[test]
     fn the_status_line_leaves_out_what_is_zero() {
-        assert_eq!(status_text(0, 0), "");
-        assert_eq!(status_text(1, 0), "1 item");
-        assert_eq!(status_text(8, 0), "8 items");
+        assert_eq!(status_text(0, 0, 0), "");
+        assert_eq!(status_text(1, 0, 0), "1 item");
+        assert_eq!(status_text(8, 0, 0), "8 items");
         assert_eq!(
-            status_text(8, 3 * 1024 * MB + 51 * MB),
+            status_text(8, 0, 3 * 1024 * MB + 51 * MB),
             "8 items · 3.05 GB left"
         );
-        assert_eq!(status_text(0, 5 * MB), "5.00 MB left");
-        assert_eq!(status_text(1204, 0), "1,204 items");
+        assert_eq!(
+            status_text(8, 1, 3 * 1024 * MB + 51 * MB),
+            "8 items · 1 selected · 3.05 GB left"
+        );
+        assert_eq!(status_text(1204, 1204, 0), "1,204 items · 1,204 selected");
+        assert_eq!(status_text(0, 0, 5 * MB), "5.00 MB left");
+        assert_eq!(status_text(1204, 0, 0), "1,204 items");
     }
 
     #[test]
@@ -1438,5 +1687,243 @@ mod tests {
             max_active: 3,
         }));
         assert_eq!(list.speed_limit(), None);
+    }
+
+    fn ids<const N: usize>() -> [JobId; N] {
+        std::array::from_fn(|_| JobId::new())
+    }
+
+    #[test]
+    fn a_click_selects_one_row_and_the_modifier_toggles() {
+        let order = ids::<4>();
+        let [a, b, c, _] = order;
+        let mut s = Selection::default();
+        assert!(s.shown(&order).is_empty());
+        s.select(a);
+        s.select(b);
+        assert_eq!(s.shown(&order), [b]);
+        s.toggle(a, &order);
+        s.toggle(c, &order);
+        // Always from the top, in whatever order they were clicked.
+        assert_eq!(s.shown(&order), [a, b, c]);
+        s.toggle(b, &order);
+        assert_eq!(s.shown(&order), [a, c]);
+        assert_eq!(s.cursor(), Some(b));
+        assert!(s.contains(a) && !s.contains(b));
+    }
+
+    #[test]
+    fn a_range_runs_from_the_row_last_chosen_either_way() {
+        let order = ids::<5>();
+        let mut s = Selection::default();
+        // With nothing chosen before, it is a click.
+        s.select_to(order[2], &order);
+        assert_eq!(s.shown(&order), [order[2]]);
+        s.select_to(order[4], &order);
+        assert_eq!(s.shown(&order), order[2..=4]);
+        // The start stays: the range turns around it.
+        s.select_to(order[0], &order);
+        assert_eq!(s.shown(&order), order[0..=2]);
+        assert_eq!(s.cursor(), Some(order[0]));
+        // A toggled row is the next range's start.
+        s.toggle(order[4], &order);
+        s.select_to(order[3], &order);
+        assert_eq!(s.shown(&order), order[3..=4]);
+    }
+
+    #[test]
+    fn arrows_move_the_selection_and_stop_at_the_ends() {
+        let order = ids::<3>();
+        let mut s = Selection::default();
+        // The first press lands on the first row.
+        assert_eq!(s.step(Step::Down, &order), Some(order[0]));
+        assert_eq!(s.step(Step::Down, &order), Some(order[1]));
+        assert_eq!(s.shown(&order), [order[1]]);
+        assert_eq!(s.step(Step::Down, &order), Some(order[2]));
+        assert_eq!(s.step(Step::Down, &order), Some(order[2]));
+        s.select_all(&order);
+        // From many rows it moves on from the one the keyboard is on.
+        assert_eq!(s.step(Step::Up, &order), Some(order[1]));
+        assert_eq!(s.shown(&order), [order[1]]);
+        s.step(Step::Up, &order);
+        assert_eq!(s.step(Step::Up, &order), Some(order[0]));
+        assert_eq!(Selection::default().step(Step::Down, &[]), None);
+    }
+
+    #[test]
+    fn the_keyboard_lands_on_the_selected_row_or_on_the_first() {
+        let order = ids::<3>();
+        let mut s = Selection::default();
+        assert_eq!(s.land(&[]), None);
+        assert_eq!(s.land(&order), Some(order[0]));
+        assert_eq!(s.shown(&order), [order[0]]);
+        s.select(order[2]);
+        assert_eq!(s.land(&order), Some(order[2]));
+        // Landing changes nothing about a selection that is there.
+        s.toggle(order[1], &order);
+        s.toggle(order[1], &order);
+        assert_eq!(s.land(&order), Some(order[2]));
+        assert_eq!(s.shown(&order), [order[2]]);
+    }
+
+    #[test]
+    fn a_filter_hides_selected_rows_and_brings_them_back() {
+        let order = ids::<4>();
+        let [a, b, c, d] = order;
+        let mut s = Selection::default();
+        s.select(b);
+        s.toggle(d, &order);
+        let filtered = [a, d];
+        // Only what is on screen is acted on.
+        assert_eq!(s.shown(&filtered), [d]);
+        assert!(s.shown(&[a, c]).is_empty());
+        assert_eq!(s.shown(&order), [b, d]);
+        // A range cannot start at a row that is not there.
+        s.select(b);
+        s.select_to(d, &filtered);
+        assert_eq!(s.shown(&order), [d]);
+        // A selection made by hand under a filter leaves nothing behind it.
+        s.select(b);
+        s.toggle(a, &filtered);
+        assert_eq!(s.shown(&order), [a]);
+        s.select(b);
+        s.select_all(&filtered);
+        assert_eq!(s.shown(&order), [a, d]);
+        assert_eq!(s.cursor(), Some(a));
+        // The row the keyboard was on is hidden: it starts at the top.
+        s.select(b);
+        assert_eq!(s.step(Step::Down, &filtered), Some(a));
+    }
+
+    #[test]
+    fn removed_rows_leave_the_selection_and_the_keyboard_keeps_its_place() {
+        let order = ids::<4>();
+        let [a, b, c, d] = order;
+        let mut s = Selection::default();
+        s.select(b);
+        s.toggle(c, &order);
+        s.removed(c, &order);
+        assert_eq!(s.shown(&order), [b]);
+        assert_eq!(s.cursor(), Some(d));
+        let order = [a, b, d];
+        s.removed(d, &order);
+        assert_eq!(s.cursor(), Some(b));
+        // With the only selected row gone nothing is selected, so a second
+        // press of the key does nothing; an arrow takes the next row.
+        let order = [a, b];
+        s.removed(b, &order);
+        assert!(s.shown(&order).is_empty());
+        assert_eq!(s.step(Step::Down, &[a]), Some(a));
+        s.removed(a, &[a]);
+        assert_eq!(s, Selection::default());
+        // A row that was not selected takes nothing with it.
+        s.select(b);
+        s.removed(a, &[a, b]);
+        assert_eq!((s.shown(&[b]), s.cursor()), (vec![b], Some(b)));
+    }
+
+    #[test]
+    fn a_fresh_list_drops_what_it_no_longer_holds() {
+        let order = ids::<3>();
+        let mut s = Selection::default();
+        s.select_all(&order);
+        s.keep(|id| id != order[0]);
+        assert_eq!(s.shown(&order), order[1..]);
+        assert_eq!(s.cursor(), None);
+    }
+
+    #[test]
+    fn the_selection_follows_its_rows_through_updates() {
+        let mut list = Downloads::default();
+        let (a, b) = (job(JobState::Downloading), job(JobState::Paused));
+        list.reset(vec![a.clone(), b.clone()]);
+        let mut s = Selection::default();
+        s.select(a.id);
+        list.apply(CoreEvent::Added(job(JobState::Queued)));
+        list.apply(progress(a.id, 600));
+        assert_eq!(list.order(Filter::All)[2], a.id);
+        assert_eq!(s.shown(&list.order(Filter::All)), [a.id]);
+        // It leaves the filter it is shown in, and waits in the next.
+        assert_eq!(s.shown(&list.order(Filter::Active)), [a.id]);
+        list.apply(changed(&a, JobState::Completed));
+        assert!(s.shown(&list.order(Filter::Active)).is_empty());
+        assert_eq!(s.shown(&list.order(Filter::Done)), [a.id]);
+    }
+
+    fn list_of(states: &[JobState]) -> (Downloads, Vec<JobId>) {
+        let jobs: Vec<JobView> = states.iter().cloned().map(job).collect();
+        let ids = jobs.iter().map(|job| job.id).collect();
+        let mut list = Downloads::default();
+        list.reset(jobs);
+        (list, ids)
+    }
+
+    #[test]
+    fn space_goes_one_way_for_the_whole_selection() {
+        let (list, ids) = list_of(&[
+            JobState::Downloading,
+            JobState::Queued,
+            JobState::Paused,
+            failed(),
+            JobState::Completed,
+        ]);
+        // Anything that can pause: it pauses, those that wait first.
+        assert_eq!(list.toggle(&ids), Some(Toggle::Pause(vec![ids[1], ids[0]])));
+        // As listed, newest first; resumed oldest first.
+        assert_eq!(
+            list.toggle(&[ids[4], ids[3], ids[2]]),
+            Some(Toggle::Resume(vec![ids[2], ids[3]]))
+        );
+        assert_eq!(list.toggle(&[ids[4]]), None);
+        assert_eq!(list.toggle(&[]), None);
+        assert_eq!(list.failed(&ids), [ids[3]]);
+    }
+
+    #[test]
+    fn return_opens_the_finished_download_the_keyboard_is_on() {
+        let (mut list, ids) = list_of(&[
+            JobState::Completed,
+            JobState::Paused,
+            JobState::Completed,
+            JobState::Completed,
+        ]);
+        // Without a file there is nothing to open.
+        assert_eq!(list.finished(&ids, None), None);
+        for row in &mut list.rows[..3] {
+            row.job.dest = Some("/tmp/file.zip".into());
+        }
+        assert_eq!(list.finished(&ids, Some(ids[2])), Some(ids[2]));
+        assert_eq!(list.finished(&ids, Some(ids[1])), Some(ids[0]));
+        assert_eq!(list.finished(&ids[1..2], Some(ids[1])), None);
+    }
+
+    #[test]
+    fn a_row_whose_removal_loses_data_is_kept() {
+        let loses = |state, done| row(state, done, None).loses_data_when_removed();
+        assert!(!loses(JobState::Completed, 1000));
+        assert!(!loses(JobState::Queued, 0) && !loses(JobState::Paused, 0));
+        assert!(!loses(JobState::Probing, 0) && !loses(failed(), 0));
+        assert!(loses(JobState::Paused, 1) && loses(JobState::Queued, 1));
+        assert!(loses(failed(), 1));
+        // Under way: bytes arrive before the window hears of them.
+        assert!(loses(JobState::Downloading, 0));
+
+        // Each of these has 250 bytes on disk.
+        let (list, ids) = list_of(&[JobState::Completed, JobState::Paused]);
+        assert_eq!(list.removable(&ids), (vec![ids[0]], 1));
+        assert_eq!(list.removable(&[]), (Vec::new(), 0));
+    }
+
+    #[test]
+    fn links_and_failures_are_copied_as_text() {
+        let (list, ids) = list_of(&[JobState::Paused, failed()]);
+        let link = "https://example.com/file.zip";
+        assert_eq!(list.links(&ids), format!("{link}\n{link}"));
+        let report = list.failure_report(&ids);
+        assert_eq!(
+            report,
+            format!("file.zip\n{link}\n{FAILED_MESSAGE}\nthe server said no")
+        );
+        assert_eq!(list.failure_report(&ids[..1]), "");
     }
 }
