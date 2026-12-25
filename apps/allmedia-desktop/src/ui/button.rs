@@ -16,7 +16,7 @@ use super::{
     tooltip::{TooltipExt, tip_text},
 };
 use crate::theme::{
-    BORDER, BUTTON_PRIMARY_MIN_W, CONTROL_LG, CONTROL_MD, CONTROL_SM, R_MD, Ring, SP_6, SP_8,
+    BORDER, BUTTON_PRIMARY_MIN_W, CONTROL_LG, CONTROL_MD, CONTROL_SM, R_MD, Ring, SP_4, SP_6, SP_8,
     SP_12, SP_16, TEXT_MD_HEAVY, TEXT_MD_STRONG, TEXT_SM_STRONG, TextExt, TextToken, Theme,
 };
 
@@ -65,6 +65,15 @@ impl ButtonSize {
         }
     }
 
+    /// Between a spinner and the label. A small button has less room at its
+    /// sides, and the two together must stay inside it.
+    fn busy_gap(self) -> f32 {
+        match self {
+            Self::Small => SP_4,
+            Self::Default | Self::Large => SP_6,
+        }
+    }
+
     fn text(self, kind: ButtonKind) -> TextToken {
         let filled = matches!(kind, ButtonKind::Primary | ButtonKind::Danger);
         match self {
@@ -80,6 +89,19 @@ enum Phase {
     Ready,
     Busy,
     Disabled,
+}
+
+impl Phase {
+    /// A quiet button and a link have no busy look in the design: while they
+    /// work they look disabled.
+    fn of(kind: ButtonKind, disabled: bool, busy: bool) -> Self {
+        let boxed = !matches!(kind, ButtonKind::Quiet | ButtonKind::Link);
+        match (disabled, busy) {
+            (false, false) => Self::Ready,
+            (false, true) if boxed => Self::Busy,
+            _ => Self::Disabled,
+        }
+    }
 }
 
 /// The box of a button in one of its states, with the hover and the pressed
@@ -137,8 +159,7 @@ fn face(
         ButtonKind::Quiet => {
             let (hover, pressed, primary) = (t.fill_hover, t.fill_pressed, t.text_primary);
             match phase {
-                Phase::Disabled => button.text_color(t.text_disabled),
-                Phase::Busy => button.text_color(t.text_secondary),
+                Phase::Disabled | Phase::Busy => button.text_color(t.text_disabled),
                 Phase::Ready => button
                     .text_color(t.text_secondary)
                     .hover(move |s| s.bg(hover).text_color(primary))
@@ -146,8 +167,7 @@ fn face(
             }
         }
         ButtonKind::Link => match phase {
-            Phase::Disabled => button.text_color(t.text_disabled),
-            Phase::Busy => button.text_color(t.accent_text),
+            Phase::Disabled | Phase::Busy => button.text_color(t.text_disabled),
             Phase::Ready => button
                 .text_color(t.accent_text)
                 .cursor(CursorStyle::PointingHand)
@@ -245,7 +265,7 @@ impl Button {
     }
 
     /// Working on the last press: a spinner before the label, no clicks, and
-    /// the same width as before.
+    /// the same width as before. Quiet buttons and links look disabled.
     pub(crate) fn busy(mut self, busy: bool) -> Self {
         self.busy = busy;
         self
@@ -276,12 +296,9 @@ impl RenderOnce for Button {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = Theme::of(cx);
         let (kind, size) = (self.kind, self.size);
-        let phase = match (self.disabled, self.busy) {
-            (true, _) => Phase::Disabled,
-            (false, true) => Phase::Busy,
-            (false, false) => Phase::Ready,
-        };
-        let focus = control_focus(&self.id, self.focus, !self.disabled, window, cx);
+        let phase = Phase::of(kind, self.disabled, self.busy);
+        let enabled = phase != Phase::Disabled;
+        let focus = control_focus(&self.id, self.focus, enabled, window, cx);
         // An icon has the colour of the label. A quiet button's label
         // changes under the pointer, and its icon follows.
         let ink = match (phase, kind) {
@@ -303,11 +320,11 @@ impl RenderOnce for Button {
             _ => (R_MD, BORDER),
         };
 
-        let row = || div().flex().flex_none().items_center().gap(px(SP_6));
+        let row = |gap| div().flex().flex_none().items_center().gap(px(gap));
         let busy = phase == Phase::Busy;
         // What gives the button its width. While it works, this keeps its
         // room and is not drawn.
-        let content = row()
+        let content = row(SP_6)
             .when(busy, |content| content.invisible())
             .children(self.icon.map(|name| {
                 let hover = t.text_primary;
@@ -324,19 +341,21 @@ impl RenderOnce for Button {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(row().child(spinner("busy", spinner_ink)).child(self.label))
+                .child(
+                    row(size.busy_gap())
+                        .child(spinner("busy", spinner_ink))
+                        .child(self.label),
+                )
         });
 
-        face(self.id, kind, size, phase, &t)
+        let button = face(self.id, kind, size, phase, &t);
+        let press = self.on_press.filter(|_| phase == Phase::Ready);
+        on_press(button, is_press, press)
             .track_focus(&focus)
             .min_w(px(self.min_width))
             .child(content)
             .children(working)
             .when_some(self.tooltip, |b, text| b.tip(text))
-            .when_some(
-                self.on_press.filter(|_| phase == Phase::Ready),
-                |b, press| on_press(b, is_press, press),
-            )
             .children(ring(&focus, Ring::Outside, radius, border, window, cx))
     }
 }
@@ -412,12 +431,10 @@ impl RenderOnce for IconButton {
         let t = Theme::of(cx);
         let enabled = !self.disabled;
         let focus = control_focus(&self.id, self.focus, enabled, window, cx);
-        icon_face(self.id, self.icon, self.size, enabled, self.on, &t)
+        let button = icon_face(self.id, self.icon, self.size, enabled, self.on, &t);
+        on_press(button, is_press, self.on_press.filter(|_| enabled))
             .track_focus(&focus)
             .tip(self.name)
-            .when_some(self.on_press.filter(|_| enabled), |b, press| {
-                on_press(b, is_press, press)
-            })
             .children(ring(&focus, Ring::Outside, R_MD, 0., window, cx))
     }
 }
@@ -499,4 +516,33 @@ pub(crate) fn icon_button(
     t: &Theme,
 ) -> Stateful<Div> {
     icon_face(id.into(), icon_name, size, enabled, false, t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::MARK;
+
+    #[test]
+    fn only_a_button_with_a_box_shows_that_it_works() {
+        use ButtonKind::*;
+        for kind in [Primary, Secondary, Danger] {
+            assert_eq!(Phase::of(kind, false, true), Phase::Busy);
+        }
+        for kind in [Quiet, Link] {
+            assert_eq!(Phase::of(kind, false, true), Phase::Disabled);
+        }
+        for kind in [Primary, Secondary, Quiet, Danger, Link] {
+            assert_eq!(Phase::of(kind, false, false), Phase::Ready);
+            assert_eq!(Phase::of(kind, true, true), Phase::Disabled);
+        }
+    }
+
+    #[test]
+    fn the_spinner_fits_beside_the_label() {
+        for size in [ButtonSize::Small, ButtonSize::Default, ButtonSize::Large] {
+            // A busy button keeps its width: the padding is all there is.
+            assert!(MARK + size.busy_gap() <= 2. * size.side(), "{size:?}");
+        }
+    }
 }

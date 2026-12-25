@@ -5,7 +5,9 @@ use std::rc::Rc;
 
 use gpui::{
     App, ClickEvent, DispatchPhase, Div, ElementId, FocusHandle, KeyDownEvent, Keystroke,
-    MouseDownEvent, Window, canvas, prelude::*, px,
+    MouseDownEvent, Window, canvas,
+    prelude::{FluentBuilder, *},
+    px,
 };
 
 use crate::theme::{KeyboardNav, Ring, focus_ring};
@@ -228,23 +230,28 @@ pub(super) fn is_space(stroke: &Keystroke) -> bool {
 /// key that `keys` accepts goes down. gpui's own keyboard click is left out:
 /// it comes when the key goes up, and by then a dialog or a menu may have
 /// closed and given the focus to another control.
-pub(super) fn on_press<E: StatefulInteractiveElement>(
+///
+/// Without a `press`, the control is busy or disabled. It may still have the
+/// focus, and then the key does nothing: it does not go on to the list behind.
+pub(super) fn on_press<E: StatefulInteractiveElement + FluentBuilder>(
     element: E,
     keys: fn(&Keystroke) -> bool,
-    press: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    press: Option<impl Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
 ) -> E {
-    let press = Rc::new(press);
+    let press = press.map(Rc::new);
     let click = press.clone();
     element
-        .on_click(move |event, window, cx| {
-            if !event.is_keyboard() {
-                click(event, window, cx);
-            }
+        .when_some(click, |element, click| {
+            element.on_click(move |event, window, cx| {
+                if !event.is_keyboard() {
+                    click(event, window, cx);
+                }
+            })
         })
         .on_key_down(move |event: &KeyDownEvent, window, cx| {
             if keys(&event.keystroke) {
                 cx.stop_propagation();
-                if !event.is_held {
+                if let Some(press) = press.as_ref().filter(|_| !event.is_held) {
                     press(&ClickEvent::default(), window, cx);
                 }
             }

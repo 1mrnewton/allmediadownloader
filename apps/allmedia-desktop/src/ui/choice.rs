@@ -6,8 +6,8 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, Div, ElementId, FocusHandle, Hsla, IntoElement, SharedString, Stateful,
-    Window, div, prelude::*, px,
+    AnyElement, App, ClickEvent, Div, ElementId, FocusHandle, Hsla, IntoElement, SharedString,
+    Stateful, Window, div, prelude::*, px,
 };
 
 use super::{
@@ -15,8 +15,8 @@ use super::{
     mark,
 };
 use crate::theme::{
-    BORDER, CHECK_DASH, CHECKBOX, CONTROL_MD, CONTROL_SM, R_MD, R_SM, RADIO_DOT, Ring, SP_4, SP_8,
-    SP_12, TEXT_MD, TEXT_MD_STRONG, TextExt, Theme,
+    BORDER, CHECK_DASH, CHECKBOX, CONTROL_MD, CONTROL_SM, R_MD, R_SM, RADIO_DOT, Ring, SP_2, SP_4,
+    SP_8, SP_12, TEXT_MD, TEXT_MD_STRONG, TextExt, Theme,
 };
 
 /// The hover group of a checkbox or radio line: the pointer anywhere on the
@@ -116,17 +116,19 @@ impl RenderOnce for Checkbox {
         let square = choice_box(R_SM, check != Check::Off, enabled, &t)
             .children(sign)
             .children(ring(&focus, Ring::Outside, R_SM, BORDER, window, cx));
-        line(self.id, square, self.label, enabled, &t)
-            .track_focus(&focus)
-            .when_some(self.on_change.filter(|_| enabled), |line, change| {
-                on_press(line, is_space, move |_, window, cx| {
-                    change(&check.pressed(), window, cx);
-                })
-            })
+        let press = self.on_change.filter(|_| enabled).map(|change| {
+            move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                change(&check.pressed(), window, cx);
+            }
+        });
+        let line = line(self.id, square, self.label, enabled, &t);
+        on_press(line, is_space, press).track_focus(&focus)
     }
 }
 
-/// The line of a checkbox or a radio button: its box, then its label.
+/// The line of a checkbox or a radio button: its box, then its label. A
+/// label that is too long for the room goes on below, and the box stays with
+/// its first line.
 fn line(
     id: ElementId,
     choice_box: Div,
@@ -138,18 +140,25 @@ fn line(
         .id(id)
         .group(LINE)
         .flex()
-        .flex_none()
-        .items_center()
+        .min_w_0()
+        .items_start()
         .gap(px(SP_8))
-        .min_h(px(CONTROL_SM))
         .text(TEXT_MD)
         .text_color(if enabled {
             t.text_primary
         } else {
             t.text_disabled
         })
-        .child(choice_box)
-        .child(div().min_w_0().child(label))
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .h(px(CONTROL_SM))
+                .child(choice_box),
+        )
+        // One line of the label is as high as the box's place.
+        .child(div().min_w_0().py(px(SP_2)).child(label))
 }
 
 /// The 16 px box or circle.
@@ -270,6 +279,7 @@ impl RenderOnce for RadioGroup {
             .track_focus(&focus)
             .flex()
             .flex_col()
+            .min_w_0()
             .items_start()
             .gap(px(SP_4))
             .when_some(change, |group, change| {

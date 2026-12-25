@@ -2,12 +2,12 @@
 //! opens a menu of the others.
 
 use gpui::{
-    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, Render,
-    SharedString, Subscription, Window, div, prelude::*, px,
+    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
+    Keystroke, Render, SharedString, Subscription, Window, div, prelude::*, px,
 };
 
 use super::{
-    focus::{control_focus, on_press, ring},
+    focus::{control_focus, is_press, on_press, ring},
     mark,
     menu::{Menu, MenuItem, menu_below},
     tooltip::cut_text,
@@ -95,6 +95,11 @@ impl Select {
     }
 }
 
+/// Space, Return or Down, alone.
+fn opens(stroke: &Keystroke) -> bool {
+    is_press(stroke) || (stroke.key == "down" && !stroke.modifiers.modified())
+}
+
 impl Render for Select {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::of(cx);
@@ -137,18 +142,13 @@ impl Render for Select {
             )
             .child(mark("chevron-down", chevron))
             .when(enabled, |button| {
-                on_press(
-                    button
-                        .hover(move |s| s.bg(hover).border_color(strong))
-                        .active(move |s| s.bg(pressed).border_color(strong)),
-                    |stroke| {
-                        !stroke.modifiers.modified()
-                            && matches!(stroke.key.as_str(), "space" | "enter" | "down")
-                    },
-                    cx.listener(|select, _, window, cx| select.open(window, cx)),
-                )
+                button
+                    .hover(move |s| s.bg(hover).border_color(strong))
+                    .active(move |s| s.bg(pressed).border_color(strong))
             })
             .children(ring(&focus, Ring::Outside, R_MD, BORDER, window, cx));
+        let press = enabled.then(|| cx.listener(|select, _, window, cx| select.open(window, cx)));
+        let button = on_press(button, opens, press);
         // The menu is placed by the outside of the button, border included.
         div()
             .relative()
