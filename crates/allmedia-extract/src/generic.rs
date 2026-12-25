@@ -62,10 +62,25 @@ impl Extractor for Generic {
             if !html_page {
                 return Err(ExtractError::PlainFile(final_url));
             }
+            if !same_host(url, &final_url) {
+                // A short link to a page elsewhere: that site may have an
+                // extractor of its own. If not, the registry comes back here
+                // with the final link, which stays on its host.
+                return Ok(Extraction::Redirect(final_url));
+            }
             let (page_url, page) = cx.read_text(response).await?;
             from_page(&page_url, &page)
         })
     }
+}
+
+/// Whether both are on one host, not counting a leading `www.`: moving
+/// between `site.com` and `www.site.com` is not leaving the site.
+fn same_host(a: &Url, b: &Url) -> bool {
+    fn host(url: &Url) -> Option<&str> {
+        url.host_str().map(|h| h.strip_prefix("www.").unwrap_or(h))
+    }
+    host(a) == host(b)
 }
 
 /// A link straight to a media file or manifest.
@@ -468,6 +483,17 @@ mod tests {
             from_page(&page_url(), "<html><title>Blog</title><p>text</p></html>"),
             Err(ExtractError::NoMedia(_))
         ));
+    }
+
+    #[test]
+    fn hosts_that_count_as_one() {
+        let same = |a: &str, b: &str| {
+            same_host(&Url::parse(a).expect("url"), &Url::parse(b).expect("url"))
+        };
+        assert!(same("http://site.example/a", "https://www.site.example/b"));
+        assert!(same("https://WWW.site.example/a", "https://site.example/a"));
+        assert!(!same("https://sho.rt/x", "https://site.example/a"));
+        assert!(!same("https://m.site.example/", "https://site.example/"));
     }
 
     #[test]
