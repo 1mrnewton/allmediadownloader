@@ -6,7 +6,7 @@ use std::fs;
 
 use allmedia_media::{Container, Input, MediaError, MediaOp, Output, VideoCodec};
 use support::{
-    Movie, Track, fixture, listing, read,
+    Movie, fixture, listing, read,
     ts::{self, Pieces, both, is_whole, missing, origin, pid, same_samples, shifts},
 };
 
@@ -147,12 +147,12 @@ fn what_is_not_a_packet_or_not_of_the_streams_is_passed_over() {
     let mut pieces = Pieces::of("h264");
     // Empty pieces, one with tables only, and packets sent twice.
     pieces.0.insert(1, Vec::new());
-    let first = pieces.0[0].chunks_exact(ts::PACKET);
-    let tables = first.filter(|packet| matches!(pid(packet), ts::PAT | ts::PMT));
+    let first = ts::packets_of(&pieces.0[0]).iter();
+    let tables = first.filter(|packet| matches!(pid(packet.as_slice()), ts::PAT | ts::PMT));
     pieces.0.insert(0, tables.flatten().copied().collect());
     pieces.0.insert(0, Vec::new());
     for piece in &mut pieces.0 {
-        let twice = piece.chunks_exact(ts::PACKET).enumerate();
+        let twice = ts::packets_of(piece).iter().enumerate();
         *piece = twice
             .flat_map(|(number, packet)| packet.repeat(1 + usize::from(number % 3 == 0)))
             .collect();
@@ -251,8 +251,8 @@ fn a_lost_packet_loses_the_picture_it_was_of() {
     let whole = Pieces::of("h264");
     let want = origin("h264");
     // A packet of a picture that has several, and not the first of them.
-    let lost = whole.0[1]
-        .chunks_exact(ts::PACKET)
+    let lost = ts::packets_of(&whole.0[1])
+        .iter()
         .position(|packet| pid(packet) == ts::PICTURE && !ts::starts(packet))
         .expect("a picture of several packets");
     let mut pieces = whole.clone();

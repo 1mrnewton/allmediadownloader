@@ -33,6 +33,11 @@ pub(crate) const TURN: i64 = 1 << 33;
 #[derive(Clone, PartialEq)]
 pub(crate) struct Pieces(pub(crate) Vec<Vec<u8>>);
 
+/// The packets of a piece.
+pub(crate) fn packets_of(piece: &[u8]) -> &[[u8; PACKET]] {
+    piece.as_chunks().0
+}
+
 /// The number of a packet: which stream it is of.
 pub(crate) fn pid(packet: &[u8]) -> u16 {
     u16::from_be_bytes([packet[1] & 0x1F, packet[2]])
@@ -81,7 +86,7 @@ impl Pieces {
     /// All packets, one after the other, with the number of their piece.
     pub(crate) fn each(&mut self, mut change: impl FnMut(usize, &mut [u8])) {
         for (number, piece) in self.0.iter_mut().enumerate() {
-            for packet in piece.chunks_exact_mut(PACKET) {
+            for packet in piece.as_chunks_mut::<PACKET>().0 {
                 change(number, packet);
             }
         }
@@ -90,9 +95,9 @@ impl Pieces {
     /// Leaves out the packets that `keep` does not want.
     pub(crate) fn keep(&mut self, keep: impl Fn(usize, &[u8]) -> bool) {
         for (number, piece) in self.0.iter_mut().enumerate() {
-            let packets = piece.chunks_exact(PACKET);
+            let packets = packets_of(piece).iter();
             *piece = packets
-                .filter(|p| keep(number, p))
+                .filter(|p| keep(number, p.as_slice()))
                 .flatten()
                 .copied()
                 .collect();
