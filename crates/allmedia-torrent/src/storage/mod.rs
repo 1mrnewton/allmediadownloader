@@ -1,4 +1,53 @@
-//! Pieces on disk.
+//! Pieces on disk: which part of which file a block belongs to, writing and
+//! reading blocks, and checking pieces against their hashes.
+//!
+//! - [`Layout`] is the arithmetic: where the bytes of a piece are in the
+//!   files. No I/O.
+//! - [`Storage`] is a place for the pieces of one torrent. [`DiskStorage`]
+//!   keeps them in files, [`MemoryStorage`] in memory.
+//! - [`Selection`] says which files are wanted.
+//!
+//! ```no_run
+//! use std::sync::atomic::AtomicBool;
+//!
+//! use allmedia_torrent::Metainfo;
+//! use allmedia_torrent::storage::{DiskStorage, Selection, Storage};
+//!
+//! # fn next_block() -> Option<(allmedia_torrent::peer::Block, Vec<u8>, bool)> { None }
+//! let torrent = Metainfo::from_bytes(&std::fs::read("some.torrent")?)?;
+//! let storage = DiskStorage::open("Downloads", torrent.info(), Selection::all())?;
+//!
+//! // What an earlier download left, helped by the state it saved.
+//! let saved = std::fs::read("some.state").unwrap_or_default();
+//! let cancel = AtomicBool::new(false);
+//! let have = storage.resume(&saved, &mut |_progress| {}, &cancel)?;
+//! println!("{have:?}");
+//!
+//! // Blocks as peers send them, in any order.
+//! while let Some((block, data, completes_its_piece)) = next_block() {
+//!     storage.write_block(block, &data)?;
+//!     if completes_its_piece && !storage.verify(block.index)? {
+//!         // A peer sent something wrong: ask for the piece again.
+//!     }
+//! }
+//! std::fs::write("some.state", storage.save_state()?)?;
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! # Blocking
+//!
+//! Nothing here knows of an async runtime. Every function that touches the
+//! disk blocks until the disk has answered, and checking a piece reads and
+//! hashes all of it, so in async code call them on a thread that may block
+//! (`tokio::task::spawn_blocking`). A storage can be shared by several such
+//! threads.
+//!
+//! # What is trusted
+//!
+//! Neither the torrent nor its peers. A block is held against the length of
+//! its piece before anything is written, a piece counts only after its hash
+//! was right, only such pieces are read for others, and no path leads out of
+//! the download folder: see [`DiskStorage`].
 
 use std::fmt;
 use std::sync::atomic::AtomicBool;
