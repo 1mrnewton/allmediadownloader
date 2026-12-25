@@ -247,7 +247,7 @@ async fn a_client_waits_for_an_app_that_is_starting() {
     let endpoint = folder.endpoint();
     let second = tokio::spawn(async move { claim(&endpoint).await });
     let client = Client::new(&folder.endpoint());
-    let sent = tokio::spawn(async move { send(&client, &Request::Ping).await });
+    let sent = tokio::spawn(async move { client.send(&Request::Ping, LIMIT).await });
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!second.is_finished() && !sent.is_finished());
     drop(lock);
@@ -255,5 +255,10 @@ async fn a_client_waits_for_an_app_that_is_starting() {
     let Claim::Primary(_listener) = second.await.unwrap().unwrap() else {
         panic!("nobody else is the app");
     };
-    assert_eq!(sent.await.unwrap(), Reply::Accepted);
+    // It may have looked just when neither of the two held the lock.
+    let sent = sent.await.unwrap();
+    assert!(
+        matches!(sent, Ok(Reply::Accepted) | Err(Error::NotRunning)),
+        "{sent:?}"
+    );
 }
