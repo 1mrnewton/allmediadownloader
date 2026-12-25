@@ -88,8 +88,13 @@ impl AssetSource for Assets {
 }
 
 /// The path of an icon, for `svg().path(...)`.
+///
+/// gpui draws nothing for a path that doesn't exist, so a debug build stops
+/// here on a name that isn't in the set.
 pub(crate) fn icon(name: &str) -> SharedString {
-    format!("icons/{name}.svg").into()
+    let path = format!("icons/{name}.svg");
+    debug_assert!(ICONS.iter().any(|(p, _)| *p == path), "no icon {name:?}");
+    path.into()
 }
 
 #[cfg(test)]
