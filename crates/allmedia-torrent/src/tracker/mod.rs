@@ -7,6 +7,7 @@
 //! - [`http`] turns an announce into a link and reads the bencoded reply
 //!   (BEP 3, 7, 23, 48).
 //! - [`udp`] has the packets of the UDP protocol (BEP 15, 41).
+//! - [`Tiers`] is the order trackers are asked in (BEP 12).
 //!
 //! # Links hold secrets
 //!
@@ -19,12 +20,14 @@ mod error;
 pub mod http;
 mod link;
 mod reply;
+mod tiers;
 pub mod udp;
 
 pub use announce::{Announce, Event, random_key};
 pub use error::Error;
 pub use link::TrackerName;
 pub use reply::{DEFAULT_INTERVAL, MAX_INTERVAL, MAX_PEERS, MIN_INTERVAL, Peer, Reply, Swarm};
+pub use tiers::Tiers;
 
 /// The most info-hashes one scrape may carry, over HTTP as over UDP. It is
 /// what fits a UDP packet that no network has to split (BEP 15).
