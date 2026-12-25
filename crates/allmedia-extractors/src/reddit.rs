@@ -3,7 +3,7 @@
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, host_matches, html,
     types::{Author, FileInfo, Format, FormatKind, MediaInfo, Playlist, PlaylistEntry, Thumbnail},
-    util::{ext_from_url, is_media_ext, new_format, new_media, title_from_text},
+    util::{ext_from_url, is_media_ext, new_format, new_media, text, title_from_text},
 };
 use serde_json::Value;
 
@@ -800,11 +800,6 @@ fn thumbnails(image: &Value) -> Vec<Thumbnail> {
 
 fn dimension(v: &Value) -> Option<u32> {
     v.as_u64().and_then(|n| u32::try_from(n).ok())
-}
-
-fn text(v: &Value) -> Option<String> {
-    let s = v.as_str()?.trim();
-    (!s.is_empty()).then(|| s.to_owned())
 }
 
 /// An http(s) link. `raw_json=1` asks for links without HTML escapes, but
