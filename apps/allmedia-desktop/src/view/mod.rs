@@ -12,10 +12,11 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crate::{
     input::{Submit, TextInput},
-    theme::{self, FeaturesExt, SPEED_SAMPLES_METER, TEXT_MD, TextExt, Theme},
+    theme::{self, FeaturesExt, SIDEBAR_W, SPEED_SAMPLES_METER, TEXT_MD, TextExt, Theme},
 };
 
 mod empty;
+mod header;
 mod list;
 mod meter;
 mod model;
@@ -25,7 +26,7 @@ mod status;
 mod toast;
 mod toolbar;
 
-use model::{Downloads, Filter};
+use model::{Columns, Downloads, Filter};
 use toast::Toast;
 
 /// Height of one list item, including the gap below it.
@@ -43,6 +44,8 @@ pub(crate) struct MainView {
     filter: Filter,
     /// Indices into `rows` that pass `filter`; rebuilt every render.
     visible: Vec<usize>,
+    /// The columns the window has room for; set every render.
+    columns: Columns,
     /// Total speed, one sample per second, newest last.
     speeds: VecDeque<u64>,
     toast: Option<Toast>,
@@ -93,6 +96,7 @@ impl MainView {
             list: Downloads::default(),
             filter: Filter::All,
             visible: Vec::new(),
+            columns: Columns::default(),
             speeds: VecDeque::from(vec![0; SPEED_SAMPLES_METER]),
             toast: None,
             next_toast: 0,
@@ -237,6 +241,8 @@ impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::of(cx);
         self.visible = self.list.visible(self.filter);
+        let main_column = f32::from(window.viewport_size().width) - SIDEBAR_W;
+        self.columns = Columns::for_width(main_column);
 
         let main = div()
             .flex_1()
@@ -245,6 +251,7 @@ impl Render for MainView {
             .flex()
             .flex_col()
             .child(self.render_toolbar(window, cx))
+            .child(self.render_list_header(&t))
             .child(self.render_list(cx))
             .child(self.render_status_bar(&t));
 

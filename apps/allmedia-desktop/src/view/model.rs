@@ -7,7 +7,10 @@
 
 use allmedia_core::{CoreEvent, JobId, JobProgress, JobState, JobView, Settings};
 
-use crate::format;
+use crate::{
+    format,
+    theme::{COL_PROGRESS_NARROW_W, COL_PROGRESS_W, ROW_BREAK_ACTIONS, ROW_BREAK_PROGRESS},
+};
 
 /// One line in the list.
 #[derive(Clone, Debug, PartialEq)]
@@ -132,6 +135,49 @@ impl Row {
             State::Done => Some(Action::Reveal),
             State::Failed => Some(Action::Retry),
         }
+    }
+}
+
+/// The columns a row has room for. Columns leave whole as the window
+/// narrows; the name never gives up its least width.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Columns {
+    /// Name, progress, rate and the actions.
+    #[default]
+    Full,
+    /// The actions leave their column and are drawn over the row's end
+    /// while the pointer is on it.
+    NoActions,
+    /// As `NoActions`, with a narrower bar and only the percentage under it.
+    Narrow,
+}
+
+impl Columns {
+    /// For a width of the main column, the window less the sidebar.
+    pub(super) fn for_width(main_column: f32) -> Self {
+        if main_column >= ROW_BREAK_ACTIONS {
+            Self::Full
+        } else if main_column >= ROW_BREAK_PROGRESS {
+            Self::NoActions
+        } else {
+            Self::Narrow
+        }
+    }
+
+    pub(super) fn has_actions(self) -> bool {
+        self == Self::Full
+    }
+
+    pub(super) fn progress_width(self) -> f32 {
+        match self {
+            Self::Full | Self::NoActions => COL_PROGRESS_W,
+            Self::Narrow => COL_PROGRESS_NARROW_W,
+        }
+    }
+
+    /// Whether the bytes fit under the bar beside the percentage.
+    pub(super) fn shows_bytes(self) -> bool {
+        self != Self::Narrow
     }
 }
 
@@ -975,6 +1021,52 @@ mod tests {
         assert!(list.any_can_pause() && !list.any_can_resume());
         list.reset(vec![job(JobState::Paused)]);
         assert!(!list.any_can_pause() && list.any_can_resume());
+    }
+
+    #[test]
+    fn columns_leave_whole_at_the_two_widths() {
+        use crate::theme::{
+            COL_ACTIONS_W, COL_RATE_W, NAME_MIN_W, SIDEBAR_W, SLOT, SP_12, SP_16, WINDOW_DEFAULT,
+            WINDOW_MIN,
+        };
+        assert_eq!(
+            Columns::for_width(WINDOW_DEFAULT.0 - SIDEBAR_W),
+            Columns::Full
+        );
+        assert_eq!(Columns::for_width(728.), Columns::Full);
+        assert_eq!(Columns::for_width(727.), Columns::NoActions);
+        assert_eq!(Columns::for_width(648.), Columns::NoActions);
+        assert_eq!(Columns::for_width(647.), Columns::Narrow);
+        assert_eq!(
+            Columns::for_width(WINDOW_MIN.0 - SIDEBAR_W),
+            Columns::Narrow
+        );
+        assert!(Columns::Full.has_actions());
+        assert!(!Columns::NoActions.has_actions() && !Columns::Narrow.has_actions());
+        assert!(Columns::NoActions.shows_bytes() && !Columns::Narrow.shows_bytes());
+
+        // At each width where a layout begins, and at the smallest window,
+        // the name still has its least width.
+        let fixed = |columns: Columns| {
+            let actions = if columns.has_actions() {
+                SP_16 + COL_ACTIONS_W
+            } else {
+                0.
+            };
+            SP_16
+                + SLOT.0
+                + SP_12
+                + SP_16
+                + columns.progress_width()
+                + SP_16
+                + COL_RATE_W
+                + actions
+                + SP_16
+        };
+        for width in [728., 648., WINDOW_MIN.0 - SIDEBAR_W] {
+            let name = width - fixed(Columns::for_width(width));
+            assert!(name >= NAME_MIN_W, "{width}: the name has {name}");
+        }
     }
 
     #[test]
