@@ -4,7 +4,7 @@
 //! caller fetches the playlist and hands over its text and the URL it came
 //! from. Every link in the result is resolved against that URL.
 //!
-//! ```no_run
+//! ```
 //! use allmedia_hls::{Playlist, parse};
 //! use url::Url;
 //!
