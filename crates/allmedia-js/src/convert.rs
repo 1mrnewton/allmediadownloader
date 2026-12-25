@@ -27,12 +27,13 @@ pub(crate) enum Failure {
     Engine(rquickjs::Error),
     /// The value has no place in [`Value`].
     Conversion(String),
-    /// The copy would be larger than the sandbox's memory limit.
-    TooLarge,
+    /// The copy would be larger than the sandbox's memory limit, or the
+    /// engine ran out of memory.
+    OutOfMemory,
     /// The call ran out of time while the value was being copied.
     OutOfTime,
     /// The name given to `call` does not name a function.
-    NotAFunction,
+    NotAFunction(String),
 }
 
 impl From<rquickjs::Error> for Failure {
@@ -72,7 +73,7 @@ impl<'a> Budget<'a> {
         self.bytes_left = self
             .bytes_left
             .checked_sub(bytes)
-            .ok_or(Failure::TooLarge)?;
+            .ok_or(Failure::OutOfMemory)?;
         Ok(())
     }
 
@@ -156,12 +157,12 @@ fn read_array(
     budget.spend(
         length
             .checked_mul(size_of::<Value>())
-            .ok_or(Failure::TooLarge)?,
+            .ok_or(Failure::OutOfMemory)?,
     )?;
     let mut items = Vec::new();
     items
         .try_reserve_exact(length)
-        .map_err(|_| Failure::TooLarge)?;
+        .map_err(|_| Failure::OutOfMemory)?;
     for index in 0..length {
         let item: rquickjs::Value<'_> = array.get(index)?;
         items.push(read(&item, budget, depth + 1)?);
@@ -179,12 +180,12 @@ fn read_object(
     budget.spend(
         count
             .checked_mul(size_of::<(String, Value)>())
-            .ok_or(Failure::TooLarge)?,
+            .ok_or(Failure::OutOfMemory)?,
     )?;
     let mut properties = Vec::new();
     properties
         .try_reserve_exact(count)
-        .map_err(|_| Failure::TooLarge)?;
+        .map_err(|_| Failure::OutOfMemory)?;
     for key in keys {
         let key = key?;
         let name = match key.to_string() {
@@ -246,14 +247,70 @@ fn write<'js>(
     })
 }
 
-/// The text of a property, when the property exists and is a string. Never
-/// asks the engine to convert anything, so it runs no `toString`.
-pub(crate) fn string_property(object: &rquickjs::Object<'_>, key: &str) -> Option<String> {
+/// The text of a property, when the property exists and is a string, cut to
+/// at most `longest` bytes. Never asks the engine to convert anything, so it
+/// runs no `toString`.
+pub(crate) fn string_property(
+    object: &rquickjs::Object<'_>,
+    key: &str,
+    longest: usize,
+) -> Option<String> {
     let value: rquickjs::Value<'_> = object.get(key).ok()?;
-    value.as_string()?.to_string().ok()
+    let text = value.as_string()?.to_string().ok()?;
+    Some(clip(text, longest))
+}
+
+/// Cuts `text` to at most `longest` bytes, at a character boundary, and
+/// marks the cut. A script chooses the text of its errors, and those end up
+/// in logs and on screen.
+pub(crate) fn clip(mut text: String, longest: usize) -> String {
+    const MARK: &str = "...";
+    if text.len() <= longest {
+        return text;
+    }
+    let mut end = longest.saturating_sub(MARK.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text.push_str(MARK);
+    text
 }
 
 /// Forgets an exception left pending in the context, if there is one.
 pub(crate) fn clear_pending_exception(ctx: &Ctx<'_>) {
     drop(ctx.catch());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clip;
+
+    #[test]
+    fn short_text_is_left_alone() {
+        assert_eq!(clip("short".to_owned(), 5), "short");
+        assert_eq!(clip(String::new(), 0), "");
+    }
+
+    #[test]
+    fn long_text_is_cut_and_marked_within_the_bound() {
+        assert_eq!(clip("abcdefghij".to_owned(), 8), "abcde...");
+        assert_eq!(clip("x".repeat(100_000), 4096).len(), 4096);
+    }
+
+    #[test]
+    fn the_cut_never_splits_a_character() {
+        // Each of these is three bytes long.
+        let text = "\u{65e5}\u{672c}\u{8a9e}\u{65e5}\u{672c}\u{8a9e}".to_owned();
+        for longest in 3..text.len() {
+            let clipped = clip(text.clone(), longest);
+            assert!(clipped.len() <= longest, "{longest}: {clipped}");
+            assert!(clipped.ends_with("..."), "{longest}: {clipped}");
+        }
+    }
+
+    #[test]
+    fn a_bound_smaller_than_the_mark_still_holds_nothing_of_the_text() {
+        assert_eq!(clip("abcdef".to_owned(), 2), "...");
+    }
 }

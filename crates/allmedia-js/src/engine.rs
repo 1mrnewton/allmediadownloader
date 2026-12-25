@@ -152,10 +152,6 @@ impl Engine {
             let returned: rquickjs::Value<'_> = list.apply(&function)?;
             convert::from_js(&returned, &mut Budget::new(size_limit, watch))
         })
-        .map_err(|error| match error {
-            JsError::NotAFunction(_) => JsError::NotAFunction(name.to_owned()),
-            other => other,
-        })
     }
 
     /// Runs `body` inside the engine and turns what went wrong, if anything,
@@ -232,11 +228,20 @@ fn is_plain_identifier(name: &str) -> bool {
 /// `let`, `const` and `class` at the top level of a script make names that
 /// are not properties of the global object.
 fn find_function<'js>(ctx: &Ctx<'js>, name: &str) -> Result<rquickjs::Function<'js>, Failure> {
-    let found = evaluate(ctx, name).map_err(|_| {
-        convert::clear_pending_exception(ctx);
-        Failure::NotAFunction
-    })?;
-    found.into_function().ok_or(Failure::NotAFunction)
+    let not_a_function = || Failure::NotAFunction(name.to_owned());
+    match evaluate(ctx, name) {
+        Ok(found) => found.into_function().ok_or_else(not_a_function),
+        // Most likely the name is not defined. Whatever was thrown, it is not
+        // the caller's function failing, so it is not reported as one.
+        Err(Failure::Engine(rquickjs::Error::Exception)) => {
+            if is_out_of_memory(&ctx.catch()) {
+                Err(Failure::OutOfMemory)
+            } else {
+                Err(not_a_function())
+            }
+        }
+        Err(other) => Err(other),
+    }
 }
 
 /// Evaluates `source` as a global script.
@@ -251,9 +256,9 @@ fn evaluate<'js>(ctx: &Ctx<'js>, source: &str) -> Result<rquickjs::Value<'js>, F
 fn explain(ctx: &Ctx<'_>, failure: Failure, step: Step) -> JsError {
     match failure {
         Failure::Conversion(reason) => JsError::Conversion(reason),
-        Failure::TooLarge => JsError::MemoryLimit,
+        Failure::OutOfMemory => JsError::MemoryLimit,
         Failure::OutOfTime => JsError::TimeLimit,
-        Failure::NotAFunction => JsError::NotAFunction(String::new()),
+        Failure::NotAFunction(name) => JsError::NotAFunction(name),
         Failure::Engine(rquickjs::Error::Exception) => explain_thrown(ctx, step),
         Failure::Engine(rquickjs::Error::Allocation) => JsError::MemoryLimit,
         Failure::Engine(other) => {
@@ -263,6 +268,13 @@ fn explain(ctx: &Ctx<'_>, failure: Failure, step: Step) -> JsError {
     }
 }
 
+/// The most text kept of an error's message and of its stack, in bytes. The
+/// script chooses these texts and the caller is going to log or show them.
+const LONGEST_ERROR_TEXT: usize = 8 * 1024;
+
+/// The most text kept of an error's name, in bytes.
+const LONGEST_ERROR_NAME: usize = 256;
+
 /// Describes the value a script threw.
 fn explain_thrown(ctx: &Ctx<'_>, step: Step) -> JsError {
     let thrown = ctx.catch();
@@ -271,9 +283,11 @@ fn explain_thrown(ctx: &Ctx<'_>, step: Step) -> JsError {
     }
     let error = match thrown.as_object() {
         Some(object) if thrown.is_error() => {
-            let name = convert::string_property(object, "name").unwrap_or_default();
-            let message = convert::string_property(object, "message").unwrap_or_default();
-            let stack = convert::string_property(object, "stack").unwrap_or_default();
+            let text =
+                |key, longest| convert::string_property(object, key, longest).unwrap_or_default();
+            let name = text("name", LONGEST_ERROR_NAME);
+            let message = text("message", LONGEST_ERROR_TEXT);
+            let stack = text("stack", LONGEST_ERROR_TEXT);
             if step == Step::Load && name == "SyntaxError" {
                 JsError::Syntax { message, stack }
             } else {
@@ -307,7 +321,7 @@ fn is_out_of_memory(thrown: &rquickjs::Value<'_>) -> bool {
         Type::Null | Type::Uninitialized => true,
         _ if thrown.is_uncatchable_error() => thrown
             .as_object()
-            .and_then(|object| convert::string_property(object, "message"))
+            .and_then(|object| convert::string_property(object, "message", LONGEST_ERROR_TEXT))
             .is_some_and(|message| message.starts_with("out of memory")),
         _ => false,
     }
@@ -319,7 +333,10 @@ fn describe_thrown_value(thrown: &rquickjs::Value<'_>) -> String {
         Type::String => thrown
             .as_string()
             .and_then(|text| text.to_string().ok())
-            .unwrap_or_else(|| "a string that is not valid Unicode".to_owned()),
+            .map_or_else(
+                || "a string that is not valid Unicode".to_owned(),
+                |text| convert::clip(text, LONGEST_ERROR_TEXT),
+            ),
         Type::Int | Type::Float => thrown
             .as_number()
             .map(|n| n.to_string())
@@ -328,7 +345,7 @@ fn describe_thrown_value(thrown: &rquickjs::Value<'_>) -> String {
         Type::Undefined => "undefined".to_owned(),
         _ => thrown
             .as_object()
-            .and_then(|object| convert::string_property(object, "message"))
+            .and_then(|object| convert::string_property(object, "message", LONGEST_ERROR_TEXT))
             .unwrap_or_else(|| format!("a value of type {} was thrown", thrown.type_name())),
     }
 }
