@@ -159,7 +159,7 @@ impl Folder {
     }
 
     pub fn note(&self) -> PathBuf {
-        self.0.join("patches.json")
+        self.0.join("patches.seen.json")
     }
 
     /// Every file and what is in it.

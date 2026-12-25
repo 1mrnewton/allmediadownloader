@@ -31,6 +31,8 @@ From the creator of the All Media Downloader iOS Shortcut (1MrNewton on RoutineH
 | `crates/allmedia-hls` | HLS playlist parser and AES-128 for openly keyed streams, no I/O |
 | `crates/allmedia-dash` | DASH manifest parser, no I/O |
 | `crates/allmedia-stream` | Fetches a stream's segments in parallel, with resume |
+| `crates/allmedia-signed` | One envelope for signed files, checked with ed25519, no I/O |
+| `crates/allmedia-patches` | Fetches, checks and caches signed values that fix a site without a release |
 | `crates/allmedia-js` | Small JavaScript sandbox for a site's own player code |
 | `crates/allmedia-media` | Media operations as data, the backend trait and the router |
 | `crates/allmedia-media-cutlass` | Media backend in pure Rust: MP4 merge, join and audio extraction |
@@ -42,6 +44,7 @@ From the creator of the All Media Downloader iOS Shortcut (1MrNewton on RoutineH
 | `crates/allmedia-testkit` | Local test server used by the tests |
 | `apps/allmedia-desktop` | The gpui desktop app (`allmedia`) |
 | `apps/allmedia-cli` | The `amd` command-line tool |
+| `apps/allmedia-sign` | The maintainer's tool that signs patch files; not shipped |
 | `ROADMAP.md` | Milestones and what's next |
 
 More crates arrive milestone by milestone; see [ROADMAP.md](ROADMAP.md).

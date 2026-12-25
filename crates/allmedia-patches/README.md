@@ -89,12 +89,12 @@ Two files in the folder of the caller's choice, each written whole or not at
 all:
 
 - `patches.signed`: the file as it came.
-- `patches.json`: the highest serial number seen with each key, and the ETag of
+- `patches.seen.json`: the highest serial number seen with each key, and the ETag of
   the cached file. The next request sends it, so an unchanged file is not sent
   again.
 
 A damaged or exchanged `patches.signed` is ignored, and the next refresh
-replaces it. If `patches.json` is lost, the number in the signed file still
+replaces it. If `patches.seen.json` is lost, the number in the signed file still
 counts.
 
 The numbers are kept by key. When a key is taken out of the app, its numbers no

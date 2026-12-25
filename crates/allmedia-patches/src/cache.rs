@@ -67,7 +67,7 @@ impl Cache {
     }
 
     fn note(&self) -> PathBuf {
-        self.folder.join("patches.json")
+        self.folder.join("patches.seen.json")
     }
 
     /// The signed file, not checked in any way. `None` if there is none.
