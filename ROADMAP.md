@@ -14,7 +14,7 @@ Status legend: ✅ done · 🚧 in progress · ⏳ next · ○ planned
 | ✅ | [M2 Core + desktop window](#m2-core--desktop-window-) | Queue, persistence and crash recovery behind a gpui window |
 | ⏳ | [M3 Extractors I](#m3-extractors-i-) | Paste a TikTok/X/Reddit link, get the video |
 | ○ | [M4 Streams + YouTube](#m4-streams--youtube-) | HLS/DASH, merging on Cutlass, YouTube |
-| ○ | [M5 Browser](#m5-browser-) | Extension, native host, single instance, clipboard |
+| ○ | [M5 Browser](#m5-browser-) | Extension that catches videos on a page, native host, single instance, clipboard |
 | ○ | [M6 Torrents](#m6-torrents-) | BitTorrent engine written from scratch |
 | ○ | [M7 Polish & ship](#m7-polish--ship-) | Scheduler, tray, installers, signed releases, updates |
 | ○ | [M8 Live fixes](#m8-live-fixes-) | Fix broken sites without a new release |
@@ -119,14 +119,33 @@ with MP4 output produced by Cutlass and no ffmpeg installed.
 
 - [ ] `allmedia-ipc`: single instance; a second launch forwards its links to the running app
 - [ ] `allmedia-native-host` + manifests for Chrome, Edge, Firefox
-- [ ] MV3 extension: take over browser downloads, "Download with AMD" menu, detect page media
+- [ ] MV3 extension: take over browser downloads, "Download with AMD" menu
+- [ ] Install route for the extension, which is not published on the Chrome Web Store: Chrome on Windows and macOS installs self-hosted extensions only through enterprise policy, which leaves "Load unpacked" in developer mode; Firefox takes a self-hosted `.xpi` signed through AMO as unlisted (§15)
 - [ ] Link refresh through the browser for expired, session-bound links
 - [ ] Opt-in cookie import from the user's browser for login-gated media
 - [ ] Opt-in clipboard monitor
 
-**Note:** Chrome Web Store policy doesn't allow extensions that download
-from YouTube, so the extension stays generic and all site-specific logic
-lives in the app (§15).
+**Catch videos playing on a page** (the "Download this video" button, as in IDM; §8)
+- [ ] Extension watches each tab's requests (`webRequest`, observe only) for media files and for HLS (`.m3u8`) / DASH (`.mpd`) manifests, by file extension and MIME type; also reads `<video>` / `<audio>` tags that have a direct `src`
+- [ ] One entry per video per tab: skip stream segments, ads and tiny clips; clear the list when the tab navigates
+- [ ] "Download this video" button next to the player, and a count on the toolbar icon that opens the list of what was caught
+- [ ] Hand-off to the app through the native host: media link, page link, page title and the headers the browser sent (Referer, Origin)
+- [ ] In the app: a page from a supported site goes to its extractor; anything else downloads from the caught link. A file goes to the accelerator, a manifest to the M4 fetchers, with its qualities shown in the format sheet from M3
+- [ ] DRM-protected video (Netflix and other film and TV streaming): the button says so and nothing downloads
+- [ ] Switch it off per site or everywhere
+
+Direct files need only the accelerator (M1). HLS/DASH needs the fetchers and
+merging from M4.
+
+**Done when:** a direct MP4 and an HLS video on test pages, and a YouTube
+video, each show the button and download in the app, on Chrome and Firefox.
+
+**Limits:** the extension is not published on the Chrome Web Store, so the
+store's rules put no limit on which sites the button works on. YouTube is
+caught like any other site, with the page link going to the YouTube
+extractor from M4. The limit is DRM: Netflix and other film and TV streaming
+services protect their video, and AMD reports that and downloads nothing
+(see [Never](#never)).
 
 ## M6 Torrents ○
 
