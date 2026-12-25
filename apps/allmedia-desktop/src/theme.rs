@@ -655,7 +655,7 @@ pub(crate) fn glow(color: Rgba, strength: f32) -> Vec<BoxShadow> {
 
 // ---- file kinds ------------------------------------------------------------
 
-/// What a file is, from its extension; picks the tile's icon and colour.
+/// What a file is, from its extension; picks the glyph and its colour.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FileKind {
     Video,
@@ -698,15 +698,16 @@ impl FileKind {
         }
     }
 
-    pub(crate) fn color(self) -> Rgba {
+    /// The glyph's colour: one muted hue per kind, from the theme.
+    pub(crate) fn color(self, t: &Theme) -> Hsla {
         match self {
-            Self::Video => rgb(0xa78bfa),
-            Self::Audio => rgb(0xf472b6),
-            Self::Image => rgb(0x2dd4bf),
-            Self::Archive => rgb(0xfbbf24),
-            Self::Document => rgb(0x60a5fa),
-            Self::App => rgb(0x34d399),
-            Self::Other => rgb(0x9ca3af),
+            Self::Video => t.type_video,
+            Self::Audio => t.type_audio,
+            Self::Image => t.type_image,
+            Self::Archive => t.type_archive,
+            Self::Document => t.type_document,
+            Self::App => t.type_app,
+            Self::Other => t.type_other,
         }
     }
 }

@@ -9,7 +9,7 @@ use gpui::{
 use crate::{
     assets::icon as icon_path,
     theme::{
-        FileKind, accent, accent_gradient, alpha, border, border_strong, glow, surface_hover, text,
+        accent, accent_gradient, alpha, border, border_strong, glow, surface_hover, text,
         text_secondary,
     },
 };
@@ -117,21 +117,4 @@ pub(crate) fn progress_bar(fraction: Option<f32>, fill: Option<Rgba>) -> Div {
 /// A small coloured dot (status, legend).
 pub(crate) fn dot(color: Rgba) -> Div {
     div().size(px(6.)).flex_none().rounded_full().bg(color)
-}
-
-/// The rounded, tinted square with a file-type icon at the start of a row.
-pub(crate) fn file_tile(kind: FileKind) -> AnyElement {
-    let color = kind.color();
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .size(px(40.))
-        .rounded_xl()
-        .bg(alpha(color, 0.12))
-        .border_1()
-        .border_color(alpha(color, 0.18))
-        .child(icon(kind.icon(), 19., color))
-        .into_any_element()
 }

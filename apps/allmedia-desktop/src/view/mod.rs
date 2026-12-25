@@ -29,8 +29,6 @@ mod toolbar;
 use model::{Columns, Downloads, Filter};
 use toast::Toast;
 
-/// Height of one list item, including the gap below it.
-const ROW_HEIGHT: f32 = 72.;
 /// How long an error message stays up.
 const TOAST_SECS: u64 = 6;
 

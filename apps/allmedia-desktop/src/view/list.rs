@@ -3,6 +3,7 @@
 use gpui::{AnyElement, Context, prelude::*, uniform_list};
 
 use super::MainView;
+use crate::theme::Theme;
 
 impl MainView {
     pub(super) fn render_list(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -13,16 +14,15 @@ impl MainView {
             "downloads",
             self.visible.len(),
             cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
+                let t = Theme::of(cx);
                 range
                     .filter_map(|ix| this.visible.get(ix).copied())
-                    .map(|row| this.render_row(row, cx))
+                    .map(|row| this.render_row(row, &t, cx))
                     .collect::<Vec<_>>()
             }),
         )
         .track_scroll(self.scroll.clone())
         .flex_1()
-        .px_6()
-        .pb_4()
         .into_any_element()
     }
 }
