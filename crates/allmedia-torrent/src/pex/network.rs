@@ -1,6 +1,6 @@
 //! Which addresses are of use to whom.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 
 /// Where an address can be reached from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,14 +40,24 @@ impl Network {
                 [169, 254, ..] => Some(Self::Link),
                 _ => Some(Self::Public),
             },
+            IpAddr::V6(Ipv6Addr::LOCALHOST) => Some(Self::Loopback),
             IpAddr::V6(ip) => match ip.segments() {
-                // A link-local address (fe80::/10) needs the name of an
-                // interface, which a message does not have.
-                [0xfe80..=0xfebf | 0xff00.., ..] => None,
-                _ if ip.is_unspecified() => None,
-                _ if ip.is_loopback() => Some(Self::Loopback),
                 [a @ 0xfc00..=0xfdff, b, c, ..] => Some(Self::UniqueLocal([a, b, c])),
-                _ => Some(Self::Public),
+                // Through a gateway to IPv4 (RFC 6052), and from one (6to4, RFC
+                // 3056). Both are only for addresses that are public.
+                [0x64, 0xff9b, 0, 0, 0, 0, high, low] | [0x2002, high, low, ..] => {
+                    let [a, b] = high.to_be_bytes();
+                    let [c, d] = low.to_be_bytes();
+                    let inside = Self::of(IpAddr::from([a, b, c, d]));
+                    inside.filter(|network| *network == Self::Public)
+                }
+                // All that has been given out so far for the whole world.
+                [0x2000..=0x3fff, ..] => Some(Self::Public),
+                // Among the rest are the unspecified address, multicast, old
+                // forms with an IPv4 address (::/96), site-local ones
+                // (fec0::/10), and link-local ones (fe80::/10), which need the
+                // name of an interface that a message does not have.
+                _ => None,
             },
         }
     }
@@ -90,6 +100,9 @@ mod tests {
             "100.128.0.1:80",
             "223.255.255.255:65535",
             "[2001:db8::1]:6881",
+            "[3fff:ffff::1]:80",
+            "[64:ff9b::102:304]:80",
+            "[2002:102:304::1]:80",
         ];
         for address in everybody {
             let address = address.parse().unwrap();
@@ -109,6 +122,23 @@ mod tests {
             "[fe80::1]:80",
             "[::ffff:224.0.0.1]:80",
             "[::ffff:0.0.0.0]:80",
+            // 127.0.0.1, 10.0.0.1 and 1.2.3.4 in the oldest form.
+            "[::7f00:1]:80",
+            "[::a00:1]:80",
+            "[::102:304]:80",
+            // 10.0.0.1, 192.168.0.1, 127.0.0.1 and 224.0.0.1 behind gateways.
+            "[64:ff9b::a00:1]:80",
+            "[64:ff9b::c0a8:1]:80",
+            "[64:ff9b::7f00:1]:80",
+            "[2002:a00:1::]:80",
+            "[2002:7f00:1::1]:80",
+            "[2002:e000:1::1]:80",
+            // A gateway of a private network (RFC 8215).
+            "[64:ff9b:1::102:304]:80",
+            "[fec0::1]:80",
+            "[feff::1]:80",
+            "[100::1]:80",
+            "[4000::1]:80",
             "[2001:db8::1]:0",
         ];
         for address in nobody {
