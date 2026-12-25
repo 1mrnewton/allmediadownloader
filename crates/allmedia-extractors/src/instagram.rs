@@ -3,7 +3,7 @@
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url,
     types::{Author, FileInfo, Format, MediaInfo, Playlist, PlaylistEntry, Thumbnail},
-    util::{ext_from_url, new_format, new_media, title_from_text},
+    util::{cookies_set_by, ext_from_url, new_format, new_media, title_from_text},
 };
 use serde_json::Value;
 
@@ -15,7 +15,16 @@ const SITE: &str = "https://www.instagram.com";
 /// Defaults for values kept in the [`PatchSet`].
 const MEDIA_KEY: &str = "xdt_shortcode_media";
 const REFERER: &str = "https://www.instagram.com/";
+const API_BASE: &str = "https://www.instagram.com";
+const POST_PATH: &str = "/p/{shortcode}/";
+const QUERY_PATH: &str = "/graphql/query";
+/// The site answers its own web app, so the requests look like a browser's.
+const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 \
+    (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const APP_ID: &str = "936619743392459";
 const APP_ID_HEADER: &str = "X-IG-App-ID";
+const TOKEN_HEADER: &str = "X-FB-LSD";
+const CSRF_HEADER: &str = "X-CSRFToken";
 /// The query the site's own post page sends for a shortcode.
 const DOC_ID: &str = "8845758582119845";
 const QUERY_NAME: &str = "PolarisPostActionLoadPostQueryQuery";
@@ -110,18 +119,143 @@ impl Extractor for Instagram {
 
     fn extract<'a>(
         &'a self,
-        _cx: &'a ExtractCx,
+        cx: &'a ExtractCx,
         url: &'a Url,
     ) -> BoxFuture<'a, Result<Extraction, ExtractError>> {
         Box::pin(async move {
-            match classify(url) {
-                Some(Link::Story) => Err(ExtractError::LoginRequired),
-                Some(Link::Post(_) | Link::Share) => {
-                    Err(ExtractError::NotSupported("Instagram posts"))
+            let patches = cx.patches();
+            let (code, page) = match classify(url) {
+                Some(Link::Post(code)) => {
+                    let path = patches
+                        .str(ID, "post_path", POST_PATH)
+                        .replace("{shortcode}", &code);
+                    let page = fetch_page(cx, &api_url(patches, &path)?).await?;
+                    (code, page)
                 }
-                None => Err(ExtractError::Unsupported(url.clone())),
-            }
+                Some(Link::Share) => {
+                    // The site answers a share link with a redirect to the
+                    // post, so the page that arrives is the post's own.
+                    let page = fetch_page(cx, &api_url(patches, url.path())?).await?;
+                    match classify_path(&page.url) {
+                        Some(Link::Post(code)) => (code, page),
+                        Some(Link::Story) => return Err(ExtractError::LoginRequired),
+                        _ if is_login_page(&page.url) => return Err(ExtractError::LoginRequired),
+                        _ => return Err(ExtractError::Unsupported(page.url)),
+                    }
+                }
+                Some(Link::Story) => return Err(ExtractError::LoginRequired),
+                None => return Err(ExtractError::Unsupported(url.clone())),
+            };
+            let reply = ask(cx, &code, &page).await?;
+            from_json(&reply, &code, patches)
         })
+    }
+}
+
+/// A fetched page and the cookies its response set.
+struct Page {
+    /// Where the request ended up after redirects.
+    url: Url,
+    body: String,
+    cookies: Option<String>,
+}
+
+async fn fetch_page(cx: &ExtractCx, url: &Url) -> Result<Page, ExtractError> {
+    let headers = [
+        ("User-Agent", cx.patches().str(ID, "user_agent", USER_AGENT)),
+        ("Accept", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8"),
+        ("Accept-Language", "en-US,en;q=0.9"),
+    ];
+    let response = cx
+        .get(url, &headers)
+        .await
+        .map_err(|e| by_status(e, Step::Page))?;
+    let cookies = cookies_set_by(response.headers());
+    let (url, body) = cx.read_text(response).await?;
+    Ok(Page { url, body, cookies })
+}
+
+/// Sends the post query for `code` with the keys of `page`. One request:
+/// a refusal is final and is not tried again.
+async fn ask(cx: &ExtractCx, code: &str, page: &Page) -> Result<Value, ExtractError> {
+    let patches = cx.patches();
+    let keys = page_keys(&page.body, patches);
+    // A patched id wins, then the page's own, then the one built in.
+    let app_id = patches
+        .get(ID, "app_id")
+        .and_then(Value::as_str)
+        .or(keys.app_id.as_deref())
+        .unwrap_or(APP_ID);
+    let referer = page_url("p", code);
+
+    let mut headers = vec![
+        ("User-Agent", patches.str(ID, "user_agent", USER_AGENT)),
+        ("Accept", "*/*"),
+        ("Accept-Language", "en-US,en;q=0.9"),
+        ("Content-Type", "application/x-www-form-urlencoded"),
+        ("Origin", SITE),
+        ("Referer", referer.as_str()),
+        ("X-Requested-With", "XMLHttpRequest"),
+        (
+            "X-FB-Friendly-Name",
+            patches.str(ID, "query_name", QUERY_NAME),
+        ),
+        (patches.str(ID, "app_id_header", APP_ID_HEADER), app_id),
+    ];
+    if let Some(token) = &keys.token {
+        headers.push((patches.str(ID, "token_header", TOKEN_HEADER), token));
+    }
+    if let Some(csrf) = &keys.csrf {
+        headers.push((patches.str(ID, "csrf_header", CSRF_HEADER), csrf));
+    }
+    if let Some(cookies) = &page.cookies {
+        headers.push(("Cookie", cookies));
+    }
+
+    let endpoint = api_url(patches, patches.str(ID, "query_path", QUERY_PATH))?;
+    let form = query_form(code, keys.token.as_deref(), patches);
+    let response = cx
+        .post(&endpoint, &headers, form)
+        .await
+        .map_err(|e| by_status(e, Step::Query))?;
+    let (_, body) = cx.read_text(response).await?;
+    read_reply(&body)
+}
+
+/// An address under the base the requests go to.
+fn api_url(patches: &PatchSet, path: &str) -> Result<Url, ExtractError> {
+    let base = patches.str(ID, "api_base", API_BASE).trim_end_matches('/');
+    Url::parse(&format!("{base}{path}"))
+        .map_err(|e| ExtractError::parse(ID, format!("address {base}{path}: {e}")))
+}
+
+/// The sign-in page, where the site sends visitors it wants to sign in.
+fn is_login_page(url: &Url) -> bool {
+    url.path().starts_with("/accounts/login")
+}
+
+/// Which of the two requests failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Page,
+    Query,
+}
+
+/// Sorts a failed request by its HTTP status. The body of such an answer
+/// cannot be read, so the status is all there is.
+fn by_status(err: ExtractError, step: Step) -> ExtractError {
+    match (err.http_status(), step) {
+        (Some(404 | 410), Step::Page) => ExtractError::NotFound,
+        (Some(404 | 410), Step::Query) => {
+            ExtractError::parse(ID, "the post query is no longer at its address")
+        }
+        // 401 is how "Please wait a few minutes before you try again"
+        // arrives for anonymous visitors (seen on 2026-12-25).
+        (Some(401 | 429), _) => ExtractError::RateLimited,
+        (Some(403), _) => {
+            ExtractError::Refused("Instagram turned away a request made without signing in".into())
+        }
+        _ => err,
     }
 }
 
@@ -885,6 +1019,65 @@ mod tests {
         assert!(page.to_string().contains("web page"), "{page}");
         assert!(matches!(
             read_reply("not json"),
+            Err(ExtractError::Parse { .. })
+        ));
+    }
+
+    #[test]
+    fn failed_requests_by_status() {
+        use allmedia_net::{NetError, StatusCode};
+        let failed = |status: u16, step: Step| {
+            let net = NetError::Status {
+                status: StatusCode::from_u16(status).expect("status"),
+                url: url("https://www.instagram.com/graphql/query"),
+            };
+            by_status(ExtractError::Net(net), step)
+        };
+        assert!(matches!(failed(404, Step::Page), ExtractError::NotFound));
+        // The query's address answering 404 says nothing about the post.
+        assert!(matches!(
+            failed(404, Step::Query),
+            ExtractError::Parse { .. }
+        ));
+        for step in [Step::Page, Step::Query] {
+            assert!(matches!(failed(401, step), ExtractError::RateLimited));
+            assert!(matches!(failed(429, step), ExtractError::RateLimited));
+            assert!(matches!(failed(403, step), ExtractError::Refused(_)));
+            // Anything else stays what it was.
+            assert_eq!(failed(500, step).http_status(), Some(500));
+        }
+        assert!(matches!(
+            by_status(ExtractError::Drm, Step::Page),
+            ExtractError::Drm
+        ));
+    }
+
+    #[test]
+    fn the_sign_in_page_is_recognised() {
+        assert!(is_login_page(&url(
+            "https://www.instagram.com/accounts/login/?next=%2Fp%2FCxAmPlE0001%2F"
+        )));
+        assert!(!is_login_page(&url(
+            "https://www.instagram.com/p/CxAmPlE0001/"
+        )));
+    }
+
+    #[test]
+    fn requests_go_to_the_patched_base() {
+        let none = PatchSet::new();
+        assert_eq!(
+            api_url(&none, QUERY_PATH).expect("url").as_str(),
+            "https://www.instagram.com/graphql/query"
+        );
+        let mut patches = PatchSet::new();
+        patches.set(ID, "api_base", "http://127.0.0.1:8080/".into());
+        assert_eq!(
+            api_url(&patches, "/p/CxAmPlE0001/").expect("url").as_str(),
+            "http://127.0.0.1:8080/p/CxAmPlE0001/"
+        );
+        patches.set(ID, "api_base", "not a link".into());
+        assert!(matches!(
+            api_url(&patches, "/p/CxAmPlE0001/"),
             Err(ExtractError::Parse { .. })
         ));
     }
