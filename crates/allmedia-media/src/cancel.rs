@@ -102,25 +102,40 @@ impl Future for Cancelled {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         let this = self.get_mut();
-        let mut waiters = this.shared.waiters();
         if this.shared.cancelled.load(Ordering::SeqCst) {
             return Poll::Ready(());
         }
-        let known = this.id.and_then(|id| {
-            waiters
-                .wakers
-                .iter_mut()
-                .find(|(waiting, _)| *waiting == id)
-        });
-        match known {
-            Some((_, waker)) => waker.clone_from(cx.waker()),
-            None => {
-                let id = waiters.next_id;
-                waiters.next_id += 1;
-                waiters.wakers.push((id, cx.waker().clone()));
-                this.id = Some(id);
+        // No waker is cloned or dropped while the list is held. Both run the
+        // executor's code, and dropping one may drop another wait on this
+        // token, which locks the list. So the new waker is made before the
+        // lock is taken, and the one it replaces goes after it is released.
+        let waker = cx.waker().clone();
+        let replaced = {
+            let mut waiters = this.shared.waiters();
+            // Asked again with the list held, so that a cancel cannot fall
+            // between the answer and the place in the list; see `cancel`.
+            // Leaving here releases the list first, then the unused waker.
+            if this.shared.cancelled.load(Ordering::SeqCst) {
+                return Poll::Ready(());
             }
-        }
+            let known = this.id.and_then(|id| {
+                waiters
+                    .wakers
+                    .iter_mut()
+                    .find(|(waiting, _)| *waiting == id)
+            });
+            match known {
+                Some((_, old)) => Some(std::mem::replace(old, waker)),
+                None => {
+                    let id = waiters.next_id;
+                    waiters.next_id += 1;
+                    waiters.wakers.push((id, waker));
+                    this.id = Some(id);
+                    None
+                }
+            }
+        };
+        drop(replaced);
         Poll::Pending
     }
 }
