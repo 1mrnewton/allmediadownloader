@@ -184,6 +184,40 @@ fn after_a_60_s_stall_speed_is_back_in_5_s_and_time_left_in_2_s() {
 }
 
 #[test]
+fn after_an_8_s_stall_the_time_left_is_within_5_percent_as_soon_as_it_shows() {
+    let counter = |ms: u64| (ms.min(20_000) + ms.saturating_sub(28_000)) * RATE / 1000;
+    for r in feed(every(100, 60_000), 200 * RATE, counter) {
+        if r.ms > 28_000 {
+            let truth = (200 * RATE - r.downloaded) / RATE;
+            match r.eta {
+                Some(eta) => assert!(off_by(eta, truth) < 0.05, "{r:?}, wanted {truth}"),
+                None => assert!(r.ms <= 29_100, "{r:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn a_4_s_hiccup_adds_at_most_half_to_the_time_left_and_is_gone_in_16_s() {
+    let counter = |ms: u64| (ms.min(20_000) + ms.saturating_sub(24_000)) * RATE / 1000;
+    for r in feed(every(100, 60_000), 200 * RATE, counter) {
+        let truth = (200 * RATE - r.downloaded) / RATE;
+        if r.ms > 2000 {
+            assert!(
+                off_by(r.eta.unwrap(), truth) < 0.50,
+                "{r:?}, wanted {truth}"
+            );
+        }
+        if r.ms >= 40_000 {
+            assert!(
+                off_by(r.eta.unwrap(), truth) < 0.02,
+                "{r:?}, wanted {truth}"
+            );
+        }
+    }
+}
+
+#[test]
 fn restart_from_a_lower_count_resets_to_0_then_reads_the_new_rate() {
     // A resumed download: the counter does not start at 0.
     let counter = |ms: u64| {
