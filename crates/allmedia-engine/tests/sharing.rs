@@ -591,6 +591,50 @@ async fn more_downloads_than_slots_take_turns() {
 }
 
 #[tokio::test]
+async fn a_turn_goes_to_the_other_download_not_to_the_next_connection_of_the_same() {
+    // One slot, two downloads that want eight connections each: seven or
+    // eight of each are always waiting. The slot has to change hands with
+    // every turn, not after each connection of one download had it. The
+    // order of the requests shows that, however slow the machine is.
+    let server = three_files(32 * MIB, 32 * MIB, Duration::from_millis(20)).await;
+    let dir = TempDir::new("turns-order");
+    let engine = engine_with_turns(1, Duration::from_millis(300));
+
+    let a = engine.start(request(server.url(), &dir.path("a.bin")));
+    eventually(Duration::from_secs(20), "a is running", || {
+        (a.progress().downloaded > 0).then_some(())
+    })
+    .await;
+    let b = engine.start(request(server.url_for("/b.bin"), &dir.path("b.bin")));
+
+    // From the newcomer's first request (its probe) on.
+    let paths = eventually(Duration::from_secs(60), "a dozen requests", || {
+        let log = server.state.request_log.lock().unwrap();
+        let paths: Vec<String> = log
+            .iter()
+            .map(|r| r.path.clone())
+            .skip_while(|path| path != "/b.bin")
+            .collect();
+        (paths.len() >= 12).then_some(paths)
+    })
+    .await;
+    let longest = paths.chunk_by(|x, y| x == y).map(<[_]>::len).max();
+    // One each is the rule. A connection that loses its slot before it has
+    // sent its request leaves a gap, so allow for a few.
+    assert!(longest <= Some(3), "{paths:?}");
+    assert!(!a.is_finished() && !b.is_finished());
+
+    a.pause();
+    b.pause();
+    for handle in [a, b] {
+        assert!(matches!(
+            handle.wait().await.unwrap(),
+            Outcome::Paused(Some(_))
+        ));
+    }
+}
+
+#[tokio::test]
 async fn a_download_that_cannot_resume_keeps_its_connection_through_the_turns() {
     // Two slots: a stream without ranges and two ordinary downloads. Taking
     // the stream's connection away would throw its bytes away, so the other
