@@ -12,15 +12,15 @@ use std::{
 
 use gpui::{
     App, Context, DismissEvent, Div, Entity, EventEmitter, FocusHandle, Focusable, Global,
-    IntoElement, KeyDownEvent, Keystroke, Pixels, Point, Render, SharedString, Stateful,
-    WeakEntity, Window, WindowId, div, prelude::*, px,
+    IntoElement, KeyDownEvent, Keystroke, Pixels, Point, Render, ScrollHandle, SharedString,
+    Stateful, WeakEntity, Window, WindowId, div, point, prelude::*, px,
 };
 
 use super::{
     choice::step,
     focus::{FocusBack, MENU, keyboard_nav},
     mark,
-    popup::{Place, Popup},
+    popup::{Place, Popup, tallest},
     surface::floating,
 };
 use crate::theme::{
@@ -302,10 +302,32 @@ fn height(entry: &MenuEntry) -> f32 {
     }
 }
 
+/// How far down a level of the menu is scrolled so that an entry is all in
+/// view: as little as it takes. `room` is what the level can show at once.
+fn scrolled(shown: f32, entries: &[MenuEntry], ix: usize, room: f32) -> f32 {
+    let top: f32 = entries[..ix].iter().map(height).sum();
+    let bottom = top + height(&entries[ix]);
+    if top < shown {
+        top
+    } else if bottom > shown + room {
+        bottom - room
+    } else {
+        shown
+    }
+}
+
+/// What the entries of one level can take up: the window without the menu's
+/// own edges.
+fn room(window: &Window) -> Pixels {
+    tallest(window) - px(2. * (SP_4 + BORDER))
+}
+
 /// An open menu.
 pub(crate) struct Menu {
     entries: Vec<MenuEntry>,
     highlight: Highlight,
+    /// One for each open level: a menu taller than the window scrolls.
+    scroll: Vec<ScrollHandle>,
     typed: Typed,
     focus: FocusHandle,
     back: FocusBack,
@@ -359,20 +381,44 @@ impl Menu {
             // The view that opened it may be dropped, and the menu with it.
             cx.on_release_in(window, |menu: &mut Self, window, _| menu.give_back(window))
                 .detach();
-            Self {
+            let menu = Self {
                 entries,
                 highlight: Highlight::new(first),
+                scroll: vec![ScrollHandle::new()],
                 typed: Typed::default(),
                 focus,
                 back,
                 closed: false,
-            }
+            };
+            menu.show_highlight(window);
+            menu
         });
         cx.set_global(OpenMenu {
             menu: menu.downgrade(),
             window: window_id,
         });
         menu
+    }
+
+    /// The highlight has moved from where it was `before`.
+    fn moved(&mut self, before: &Highlight, cx: &mut Context<Self>) {
+        // A level is the same one while the items that lead to it are.
+        let path = before.0.iter().zip(&self.highlight.0);
+        let same = path.take_while(|(before, now)| before == now).count();
+        self.scroll.truncate(same + 1);
+        self.scroll
+            .resize_with(self.highlight.0.len(), ScrollHandle::new);
+        cx.notify();
+    }
+
+    /// Scrolls the deepest level so that the highlighted item is in view.
+    fn show_highlight(&self, window: &Window) {
+        if let (Some(scroll), Some(&Some(ix))) = (self.scroll.last(), self.highlight.0.last()) {
+            let entries = self.highlight.entries(&self.entries);
+            let shown = f32::from(-scroll.offset().y);
+            let to = scrolled(shown, entries, ix, room(window).into());
+            scroll.set_offset(point(px(0.), px(-to)));
+        }
     }
 
     fn give_back(&mut self, window: &mut Window) {
@@ -411,12 +457,14 @@ impl Menu {
         // An open menu holds the keyboard: no key gets past it.
         cx.stop_propagation();
         let (stroke, now) = (&event.keystroke, Instant::now());
+        let before = self.highlight.clone();
         // A space can be in a name, not at its start.
         let letter = letter(stroke).filter(|l| *l != " " || self.typed.goes_on(now));
         if let Some(letter) = letter {
             let typed = self.typed.add(letter, now);
             self.highlight.type_to(typed, &self.entries);
-            cx.notify();
+            self.moved(&before, cx);
+            self.show_highlight(window);
             return;
         }
         self.typed = Typed::default();
@@ -424,7 +472,10 @@ impl Menu {
             return;
         }
         match self.highlight.key(&stroke.key, &self.entries) {
-            Outcome::Stay => cx.notify(),
+            Outcome::Stay => {
+                self.moved(&before, cx);
+                self.show_highlight(window);
+            }
             Outcome::Close => self.close(window, cx),
             Outcome::Choose => self.choose(window, cx),
         }
@@ -436,6 +487,7 @@ impl Menu {
         level: usize,
         entries: &[MenuEntry],
         t: &Theme,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let marked = self.highlight.0[level];
@@ -489,18 +541,28 @@ impl Menu {
                     cx.notify();
                 }
             }))
-            .children(lines)
+            .child(
+                div()
+                    .id("lines")
+                    .flex()
+                    .flex_col()
+                    .max_h(room(window))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll[level])
+                    .children(lines),
+            )
             .children(open.map(|(ix, submenu)| {
                 let above: f32 = entries[..ix].iter().map(height).sum();
+                let above = px(above) + self.scroll[level].offset().y;
                 // Stands exactly over the item and to the menu's outer edges.
                 div()
                     .absolute()
-                    .top(px(SP_4 + above))
+                    .top(px(SP_4) + above)
                     .left(px(-BORDER))
                     .right(px(-BORDER))
                     .h(px(MENU_ITEM_H))
                     .child(Popup::nested(
-                        self.level(level + 1, submenu, t, cx),
+                        self.level(level + 1, submenu, t, window, cx),
                         Place::Beside,
                     ))
             }))
@@ -547,13 +609,15 @@ impl Menu {
                 let before = menu.highlight.clone();
                 menu.highlight.point(level, ix, &menu.entries);
                 if menu.highlight != before {
-                    cx.notify();
+                    menu.moved(&before, cx);
                 }
             }))
             .when(!item.disabled, |line| {
                 line.active(move |s| s.bg(pressed)).on_click(cx.listener(
                     move |menu, _, window, cx| {
+                        let before = menu.highlight.clone();
                         menu.highlight.point(level, ix, &menu.entries);
+                        menu.moved(&before, cx);
                         // An item with a submenu has opened it instead.
                         if menu.highlight.depth() == level {
                             menu.choose(window, cx);
@@ -596,9 +660,9 @@ impl Menu {
 }
 
 impl Render for Menu {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::of(cx);
-        self.level(0, &self.entries, &t, cx)
+        self.level(0, &self.entries, &t, window, cx)
             .track_focus(&self.focus)
             .key_context(MENU)
             .on_key_down(cx.listener(Self::on_key))
@@ -772,6 +836,21 @@ mod tests {
         // The time counts from the last letter.
         assert!(typed.goes_on(at(2 * MS_TYPE_SELECT - 2)));
         assert_eq!(typed.add("o", at(2 * MS_TYPE_SELECT - 1)), "o");
+    }
+
+    #[test]
+    fn a_tall_menu_scrolls_as_little_as_it_must() {
+        let menu: Vec<_> = (0..20).map(|_| item("Item")).collect();
+        let room = 10. * MENU_ITEM_H;
+        // In view already.
+        assert_eq!(scrolled(0., &menu, 9, room), 0.);
+        // Below: it becomes the last line. Above: the first.
+        assert_eq!(scrolled(0., &menu, 12, room), 3. * MENU_ITEM_H);
+        assert_eq!(scrolled(8. * MENU_ITEM_H, &menu, 5, room), 5. * MENU_ITEM_H);
+        // A separator counts with its own height.
+        let menu = [MenuEntry::Separator, item("One"), item("Two")];
+        let above = SP_4 + BORDER + SP_4;
+        assert_eq!(scrolled(0., &menu, 2, MENU_ITEM_H), above + MENU_ITEM_H);
     }
 
     #[test]

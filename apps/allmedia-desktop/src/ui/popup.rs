@@ -8,6 +8,15 @@ use gpui::{
 
 use crate::theme::{BORDER, SP_4};
 
+/// The distance a popup keeps from what it belongs to, and from the edges of
+/// a window it can't stand in otherwise.
+const GAP: f32 = SP_4;
+
+/// The most room a popup has from top to bottom.
+pub(super) fn tallest(window: &Window) -> Pixels {
+    window.viewport_size().height - px(GAP + GAP)
+}
+
 /// Where a popup stands.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Place {
@@ -143,7 +152,7 @@ fn origin(
     content: Size<Pixels>,
     window: Size<Pixels>,
 ) -> Point<Pixels> {
-    let gap = px(SP_4);
+    let gap = px(GAP);
     // (first choice, second choice) along each axis.
     let (across, down) = match place {
         Place::Below => (
@@ -176,7 +185,8 @@ fn inside((first, second): (Pixels, Pixels), length: Pixels, limit: Pixels) -> P
     } else if fits(second) {
         second
     } else {
-        first.min(limit - length).max(px(0.))
+        let gap = px(GAP);
+        first.min(limit - gap - length).max(gap)
     }
 }
 
@@ -230,9 +240,9 @@ mod tests {
     fn a_menu_that_fits_nowhere_stays_inside() {
         let tall = size(px(200.), px(580.));
         let at = origin(Place::Below, button(100., 300.), tall, WINDOW);
-        assert_eq!(at.y, px(20.));
+        assert_eq!(at.y, px(20. - GAP));
         let taller = size(px(200.), px(700.));
         let at = origin(Place::Below, button(100., 300.), taller, WINDOW);
-        assert_eq!(at.y, px(0.));
+        assert_eq!(at.y, px(GAP));
     }
 }
