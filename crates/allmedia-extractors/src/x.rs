@@ -2,12 +2,18 @@
 
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Url, host_matches,
-    types::{Format, FormatKind},
-    util::{ext_from_mime, ext_from_url, new_format},
+    types::{Author, Format, FormatKind},
+    util::{ext_from_mime, ext_from_url, new_format, title_from_text},
 };
 use serde_json::Value;
 
 const ID: &str = "x";
+
+/// Where posts and profiles live.
+const SITE: &str = "https://x.com";
+
+/// Longest title made from a post's text.
+const TITLE_CHARS: usize = 80;
 
 /// What `NotSupported` says for the live kinds.
 const LIVE_KINDS: &str = "X broadcasts and Spaces";
@@ -92,6 +98,68 @@ impl Extractor for X {
             }
         })
     }
+}
+
+/// What a post says about itself, shared by everything attached to it.
+#[derive(Debug)]
+struct Post {
+    id: String,
+    /// The post's own page.
+    page: Url,
+    title: String,
+    description: Option<String>,
+    timestamp: Option<i64>,
+    uploader: Option<Author>,
+    /// Pictures, videos and GIFs, in the site's order.
+    attachments: Vec<Value>,
+}
+
+fn read_post(post: &Value) -> Result<Post, ExtractError> {
+    let legacy = &post["legacy"];
+    let id = text(&post["rest_id"])
+        .or_else(|| text(&legacy["id_str"]))
+        .ok_or_else(|| ExtractError::parse(ID, "a post without an id"))?;
+    let user = &post["core"]["user_results"]["result"];
+    let of_user = |field: &str| text(&user["legacy"][field]).or_else(|| text(&user["core"][field]));
+    let (name, handle) = (of_user("name"), of_user("screen_name"));
+    let page = match handle {
+        Some(handle) => format!("{SITE}/{handle}/status/{id}"),
+        None => format!("{SITE}/i/status/{id}"),
+    };
+    let page =
+        Url::parse(&page).map_err(|_| ExtractError::parse(ID, "a post id that makes no link"))?;
+    let description = post_text(post);
+    let title = description
+        .as_deref()
+        .and_then(|words| title_from_text(words, TITLE_CHARS))
+        .or_else(|| name.map(|name| format!("{name} on X")))
+        .unwrap_or_else(|| format!("X post {id}"));
+    Ok(Post {
+        id: id.to_owned(),
+        page,
+        title,
+        description,
+        timestamp: text(&legacy["created_at"]).and_then(timestamp),
+        uploader: handle.map(|handle| Author {
+            name: name.unwrap_or(handle).to_owned(),
+            id: Some(handle.to_owned()),
+            url: Url::parse(&format!("{SITE}/{handle}")).ok(),
+        }),
+        attachments: attachments(post),
+    })
+}
+
+/// The post's own pictures, videos and GIFs.
+fn attachments(post: &Value) -> Vec<Value> {
+    let legacy = &post["legacy"];
+    [
+        &legacy["extended_entities"]["media"],
+        &legacy["entities"]["media"],
+    ]
+    .into_iter()
+    .find_map(|list| list.as_array().filter(|list| !list.is_empty()))
+    .cloned()
+    .unwrap_or_default()
 }
 
 /// The formats of one video or GIF attachment, worst to best: the streams
@@ -521,5 +589,66 @@ mod tests {
         assert!(formats[0].url.path().ends_with("/a.m3u8"));
 
         assert!(super::formats(&json!({"type": "video"})).is_empty());
+    }
+
+    /// The post in a sample reply.
+    fn post_in(reply: &str) -> Value {
+        let reply: Value = serde_json::from_str(reply).expect("json");
+        reply["data"]["tweetResult"]["result"].clone()
+    }
+
+    #[test]
+    fn reads_what_a_post_says_about_itself() {
+        let post = read_post(&post_in(VIDEO)).expect("post");
+        assert_eq!(post.id, "1700000000000000001");
+        assert_eq!(
+            post.page.as_str(),
+            "https://x.com/sample_creator/status/1700000000000000001"
+        );
+        // Trailing hashtags and the attachment's short link are not title.
+        assert_eq!(post.title, "Morning walk by the lagoon & back 🌅🌅");
+        assert_eq!(
+            post.description.as_deref(),
+            Some("Morning walk by the lagoon & back 🌅🌅 #walk #lagoon")
+        );
+        assert_eq!(post.timestamp, Some(1_715_756_000));
+        let uploader = post.uploader.expect("uploader");
+        assert_eq!(uploader.name, "Sample Creator");
+        assert_eq!(uploader.id.as_deref(), Some("sample_creator"));
+        assert_eq!(
+            uploader.url.as_ref().map(Url::as_str),
+            Some("https://x.com/sample_creator")
+        );
+        assert_eq!(post.attachments.len(), 1);
+    }
+
+    #[test]
+    fn a_post_with_little_to_say() {
+        // No words: the title names who posted.
+        let wordless = json!({
+            "rest_id": "1700000000000000003",
+            "core": {"user_results": {"result": {"legacy": {
+                "name": "Sample Creator", "screen_name": "sample_creator"
+            }}}},
+            "legacy": {"full_text": "https://t.co/AbCdEfGh03"}
+        });
+        let post = read_post(&wordless).expect("post");
+        assert_eq!(post.title, "Sample Creator on X");
+        assert_eq!(post.description, None);
+        assert_eq!(post.timestamp, None);
+        assert!(post.attachments.is_empty());
+
+        // Nobody named either: the link still works without a handle.
+        let anonymous = json!({"legacy": {"id_str": "1700000000000000003"}});
+        let post = read_post(&anonymous).expect("post");
+        assert_eq!(post.title, "X post 1700000000000000003");
+        assert_eq!(
+            post.page.as_str(),
+            "https://x.com/i/status/1700000000000000003"
+        );
+        assert!(post.uploader.is_none());
+
+        let err = read_post(&json!({"legacy": {}})).expect_err("no id");
+        assert!(matches!(err, ExtractError::Parse { .. }), "{err}");
     }
 }
