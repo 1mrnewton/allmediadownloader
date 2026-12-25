@@ -28,7 +28,8 @@ while let Some(chunk) = res.chunk().await? {
 
 `send` returns only 2xx replies. Anything else is a `NetError::Status` with the
 status and the link, which is what a download wants. The error prints the link
-without its query, which can hold keys; `NetError::url` gives it in full.
+without its query and login, which can hold secrets; `NetError::url` gives it in
+full.
 
 `send_any` returns the last reply whatever its status, so you can read its
 headers and body. Use it for APIs that explain a refusal in the reply.
