@@ -84,6 +84,13 @@ ff $THREE -c:v libx265 -preset medium -crf 40 -pix_fmt yuv420p -tag:v hvc1 \
     -x265-params keyint=25:min-keyint=25:log-level=error $AAC $PLAIN ts/hevc.mp4
 pieces hevc
 
+# A few pictures with parameter sets that differ from those of h264: under
+# another number, and of a larger picture.
+SHORT="-f lavfi -i testsrc=size=64x48:rate=25 -f lavfi -i sine=frequency=440:sample_rate=44100 -t 0.2"
+WIDE="-f lavfi -i testsrc=size=96x64:rate=25 -f lavfi -i sine=frequency=440:sample_rate=44100 -t 0.2"
+ff $SHORT -c:v libx264 -preset veryslow -crf 40 -pix_fmt yuv420p -x264-params sps-id=1 $AAC $PLAIN ts/numbered.ts
+ff $WIDE -c:v libx264 -preset veryslow -crf 40 -pix_fmt yuv420p $AAC $PLAIN ts/wide.ts
+
 # Sound a transport stream can have and this crate does not copy.
 ff $PICTURE $TONE -t 0.2 $H264 -c:a libmp3lame -b:a 32k -ac 1 $PLAIN ts/mp3.ts
 ff $PICTURE $TONE -t 0.2 $H264 -c:a ac3 -b:a 64k -ac 1 $PLAIN ts/ac3.ts

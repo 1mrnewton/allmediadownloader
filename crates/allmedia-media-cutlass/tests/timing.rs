@@ -10,7 +10,7 @@ mod support;
 
 use std::{
     fs,
-    ops::RangeInclusive,
+    ops::{Range, RangeInclusive},
     path::Path,
     sync::atomic::{AtomicUsize, Ordering},
     thread,
@@ -21,6 +21,7 @@ use allmedia_media::{Container, Input, MediaError, MediaOp, Output};
 use support::{
     Layout, Movie, ONE_FRAME, PICTURE, PICTURE_SCALE, PIECE_SECONDS, SOUND, SOUND_SCALE, Stream,
     aac, h264, listing, read, stream,
+    ts::{self, Pieces},
 };
 
 /// One packet of the fixtures' sound: 1024 samples at 44.1 kHz.
@@ -859,5 +860,120 @@ fn a_file_whose_clock_starts_again_inside_is_refused() {
                 }
             }
         }
+    }
+}
+
+/// The pictures of each piece of a transport stream. The pieces start at a
+/// key picture. In the one with HEVC some that are stored after it are shown
+/// before it.
+fn pictures_of(fixture: &str) -> [Range<usize>; 3] {
+    match fixture {
+        "hevc" => [0..22, 22..47, 47..75],
+        _ => [0..25, 25..50, 50..75],
+    }
+}
+
+/// Joins changed pieces of a transport stream and says how much later than
+/// in the origin each sample is shown, picture by picture and sound by
+/// sound. `pictures` and `sounds` are the samples that have to be there.
+fn moved(
+    name: &str,
+    (fixture, pieces): (&str, &Pieces),
+    pictures: Range<usize>,
+    sounds: Range<usize>,
+) -> [Vec<f64>; 2] {
+    let dir = support::scratch(&format!("{name}-{fixture}"));
+    let output = pieces.join(&dir).expect("joined");
+    let (got, want) = (read(&output.path).expect("read back"), ts::origin(fixture));
+    [
+        (got.video(), want.video(), pictures),
+        (got.audio(), want.audio(), sounds),
+    ]
+    .map(|(got, want, which)| {
+        ts::same_samples(got, want, which.clone(), name);
+        ts::shifts(got, want, which)
+    })
+}
+
+#[test]
+fn the_clock_of_a_transport_stream_may_turn_over() {
+    for fixture in ["h264", "plain", "hevc"] {
+        // The first time of the fixtures is 1.4 s. The turn comes in the
+        // middle of the stream, between two pieces, and between the time a
+        // picture is decoded and the time it is shown.
+        for before in [2.9, 2.4, 1.48, 1.44] {
+            let by = ts::TURN - (before * ts::SECOND as f64) as i64;
+            let mut pieces = Pieces::of(fixture);
+            pieces.retime(|_, time| time + by);
+            let name = format!("ts-turn-{before}");
+            let shifts = moved(&name, (fixture, &pieces), 0..75, 0..131).concat();
+            for shift in &shifts {
+                assert!((shift - shifts[0]).abs() < EXACT, "{name}: {shift}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_transport_stream_whose_clock_breaks_between_pieces_stays_in_step() {
+    let hour = 3600 * ts::SECOND;
+    // How far each piece is moved: ahead, back to where it started, over the
+    // turn of the clock, and far more than half a turn.
+    let cases = [
+        [0, hour, 2 * hour],
+        [hour, 0, 5 * hour],
+        [0, -ts::SECOND, -2 * ts::SECOND],
+        [20 * hour, 0, 26 * hour],
+        [0, 14 * hour, 0],
+    ];
+    for fixture in ["h264", "plain", "hevc"] {
+        for (number, by) in cases.iter().enumerate() {
+            let mut pieces = Pieces::of(fixture);
+            pieces.retime(|piece, time| time + by[piece]);
+            let name = format!("ts-break-{number}");
+            let [picture, sound] = moved(&name, (fixture, &pieces), 0..75, 0..131);
+            // The sound starts a packet before the picture, and the pieces
+            // start with the pictures' second.
+            for (piece, pictures) in pictures_of(fixture).into_iter().enumerate() {
+                let shift = picture[pictures.start];
+                for other in &picture[pictures] {
+                    assert!(
+                        (other - shift).abs() < EXACT,
+                        "{name}: {other}, not {shift}"
+                    );
+                }
+                // Closed up, with no more than what one track runs over the
+                // other left between.
+                assert!((shift - picture[0]).abs() < 0.1, "{name}: moved by {shift}");
+                // Sound from well inside the piece.
+                let at = |second: f64| (second * 44_100.0 / 1024.0) as usize;
+                let inside = at(piece as f64 + 0.2)..at(piece as f64 + 0.8);
+                for other in &sound[inside] {
+                    assert!(
+                        (other - shift).abs() < EXACT,
+                        "{name}: sound {other}, picture {shift}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_missing_piece_of_a_transport_stream_leaves_a_hole() {
+    for fixture in ["h264", "plain", "hevc"] {
+        let mut pieces = Pieces::of(fixture);
+        pieces.0.remove(1);
+        let dir = support::scratch(&format!("ts-hole-{fixture}"));
+        let output = pieces.join(&dir).expect("joined");
+        let (got, want) = (read(&output.path).expect("read back"), ts::origin(fixture));
+        let start = ts::shifts(got.audio(), want.audio(), 0..10)[0];
+        // What there is has kept its time, picture and sound.
+        let pictures = ts::missing(got.video(), want.video(), start, fixture);
+        assert_eq!(pictures, Vec::from_iter(pictures_of(fixture)[1].clone()));
+        let sounds = ts::missing(got.audio(), want.audio(), start, fixture);
+        let (first, last) = (sounds[0], sounds[sounds.len() - 1]);
+        assert_eq!(sounds, Vec::from_iter(first..=last));
+        assert!((40..50).contains(&sounds.len()), "{sounds:?}");
     }
 }

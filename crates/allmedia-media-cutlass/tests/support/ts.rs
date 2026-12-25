@@ -164,10 +164,93 @@ impl Pieces {
         self.0.iter().enumerate().map(write).collect()
     }
 
+    /// Puts packets in front of the first piece.
+    pub(crate) fn begin_with(&mut self, packets: &[u8]) {
+        self.0[0].splice(0..0, packets.iter().copied());
+    }
+
     /// Joins the pieces with the picture and the sound of a fixture.
     pub(crate) fn join(&self, dir: &Path) -> Result<MediaOutput, MediaError> {
         run(join(self.write(dir), dir, Container::Mp4))
     }
+}
+
+/// Packets with these contents, a PES packet or a table that starts in the
+/// first of them. What is left over in the last is filled up.
+pub(crate) fn packets(pid: u16, contents: &[u8], count: &mut u8) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (number, part) in contents.chunks(PACKET - 4).enumerate() {
+        let start = if number == 0 { 0x40 } else { 0 };
+        let [high, low] = pid.to_be_bytes();
+        let spare = PACKET - 4 - part.len();
+        let kind = if spare == 0 { 0x10 } else { 0x30 };
+        out.extend([0x47, start | high, low, kind | *count]);
+        *count = (*count + 1) & 0x0F;
+        if spare > 0 {
+            out.push(u8::try_from(spare - 1).expect("small"));
+        }
+        if spare > 1 {
+            out.push(0);
+            out.resize(out.len() + spare - 2, 0xFF);
+        }
+        out.extend(part);
+    }
+    out
+}
+
+/// A table with its checksum, in one packet.
+fn table(pid: u16, id: u8, number: u16, body: &[u8]) -> Vec<u8> {
+    let len = u16::try_from(5 + body.len() + 4).expect("small");
+    let mut section = vec![id];
+    section.extend((0xB000 | len).to_be_bytes());
+    section.extend(number.to_be_bytes());
+    section.extend([0xC1, 0, 0]);
+    section.extend(body);
+    let mut sum = u32::MAX;
+    for byte in &section {
+        sum ^= u32::from(*byte) << 24;
+        for _ in 0..8 {
+            sum = (sum << 1) ^ if sum >> 31 == 1 { 0x04C1_1DB7 } else { 0 };
+        }
+    }
+    section.extend(sum.to_be_bytes());
+    section.insert(0, 0);
+    section.resize(PACKET - 4, 0xFF);
+    packets(pid, &section, &mut 0)
+}
+
+/// The list of programs: the number of each, and where its table is.
+pub(crate) fn programs(all: &[(u16, u16)]) -> Vec<u8> {
+    let entry = |(number, pid): &(u16, u16)| {
+        let (number, pid) = (number.to_be_bytes(), (0xE000 | pid).to_be_bytes());
+        [number, pid].concat()
+    };
+    table(PAT, 0, 1, &all.iter().flat_map(entry).collect::<Vec<_>>())
+}
+
+/// The table of a program: the type of each stream, and its packets.
+pub(crate) fn program(pid: u16, number: u16, streams: &[(u8, u16)]) -> Vec<u8> {
+    let mut body = vec![0xFF, 0xFF, 0xF0, 0];
+    for (kind, stream) in streams {
+        body.push(*kind);
+        body.extend((0xE000 | stream).to_be_bytes());
+        body.extend([0xF0, 0]);
+    }
+    table(pid, 2, number, &body)
+}
+
+/// The types of streams in the table of a program.
+pub(crate) const H264: u8 = 0x1B;
+pub(crate) const HEVC: u8 = 0x24;
+pub(crate) const AAC: u8 = 0x0F;
+pub(crate) const ID3: u8 = 0x15;
+
+/// A PES packet of a picture (`0xE0`) or sound (`0xC0`).
+pub(crate) fn pes(stream: u8, time: i64, contents: &[u8]) -> Vec<u8> {
+    let mut out = vec![0, 0, 1, stream, 0, 0, 0x80, 0x80, 5, 0x21, 0, 1, 0, 1];
+    set_timestamp(&mut out[9..14], time);
+    out.extend(contents);
+    out
 }
 
 /// The streams of a transport stream with a picture and sound.
@@ -272,7 +355,11 @@ pub(crate) fn is_whole(got: &Movie, name: &str) {
         same_samples(got, want, every.clone(), name);
         all.extend(shifts(got, want, every));
     }
+    // It starts at zero.
     let start = all[0];
+    let first = got.video().shown().into_iter().fold(f64::MAX, f64::min);
+    let first = got.audio().shown()[0].min(first);
+    assert!(first.abs() < 0.0005, "{name}: starts at {first}");
     for shift in all {
         assert!(
             (shift - start).abs() < 0.0005,
@@ -283,4 +370,30 @@ pub(crate) fn is_whole(got: &Movie, name: &str) {
         (got.ends() - want.ends() - start).abs() < ONE_FRAME,
         "{name}"
     );
+}
+
+/// Checks that every sample of a track is one of the origin's, in its order
+/// and at its time, and returns the numbers of those that are missing.
+pub(crate) fn missing(got: &Track, origin: &Track, start: f64, name: &str) -> Vec<usize> {
+    let (shown, wanted) = (got.shown(), origin.shown());
+    let mut missing = Vec::new();
+    let mut at = 0;
+    for (sample, shown) in got.samples.iter().zip(shown) {
+        let is_same = |number: usize| (wanted[number] + start - shown).abs() < 0.0005;
+        while !is_same(at) {
+            missing.push(at);
+            at += 1;
+            assert!(at < wanted.len(), "{name}: nothing is shown at {shown}");
+        }
+        let want = &origin.samples[at];
+        if got.is_video() {
+            let units = units(origin, &sample.payload);
+            assert_eq!(units, all_units(&want.payload), "{name}: {at}");
+        } else {
+            assert_eq!(sample.payload, want.payload, "{name}: {at}");
+        }
+        at += 1;
+    }
+    missing.extend(at..wanted.len());
+    missing
 }

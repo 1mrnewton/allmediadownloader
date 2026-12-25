@@ -2,10 +2,12 @@
 
 mod support;
 
-use allmedia_media::{Container, MediaOp, Output, VideoCodec};
+use std::fs;
+
+use allmedia_media::{Container, Input, MediaError, MediaOp, Output, VideoCodec};
 use support::{
-    listing, read,
-    ts::{Pieces, both, is_whole, origin},
+    Movie, Track, fixture, listing, read,
+    ts::{self, Pieces, both, is_whole, missing, origin, pid, same_samples, shifts},
 };
 
 /// The fixtures, and the codec of their picture.
@@ -51,4 +53,461 @@ fn the_pieces_of_a_stream_become_the_file_they_were_cut_from() {
         assert_eq!(settings.len(), 2, "{name}");
         assert!(want.audio().extradata.starts_with(settings), "{name}");
     }
+}
+
+/// Joins changed pieces of the first fixture and reads the result.
+fn joined(name: &str, pieces: &Pieces) -> Movie {
+    let dir = support::scratch(name);
+    let output = pieces.join(&dir).unwrap_or_else(|e| panic!("{name}: {e}"));
+    assert_eq!(listing(&dir).len(), pieces.0.len() + 1, "{name}");
+    support::plain_layout(&output.path, b"isom").expect("a plain file");
+    read(&output.path).expect("read back")
+}
+
+/// Joins pieces that can't be, and returns the name of the file the error
+/// is about, and the reason.
+fn refused(name: &str, pieces: &Pieces) -> (String, String) {
+    let dir = support::scratch(name);
+    let error = pieces.join(&dir).expect_err(name);
+    // Nothing is left of the output.
+    assert_eq!(listing(&dir).len(), pieces.0.len(), "{name}");
+    match error {
+        MediaError::InputUnreadable { path, reason } => {
+            let file = path.file_name().expect("a name").to_string_lossy();
+            (file.into_owned(), reason)
+        }
+        other => panic!("{name}: {other:?}"),
+    }
+}
+
+#[test]
+fn one_file_is_remuxed() {
+    let dir = support::scratch("ts-remux");
+    let file = dir.join("whole.ts");
+    fs::write(&file, Pieces::of("h264").whole()).expect("write");
+    let op = MediaOp::Remux {
+        input: Input::new(&file, both(VideoCodec::H264)),
+        out: Output::new(dir.join("out.mp4"), Container::Mp4),
+    };
+    let output = support::run(op).expect("remuxed");
+    is_whole(&read(&output.path).expect("read back"), "h264");
+}
+
+#[test]
+fn sound_alone_goes_into_an_m4a() {
+    let pieces = Pieces::of("hevc");
+    // With a picture beside it, which stays behind, and without.
+    let mut alone = pieces.clone();
+    alone.keep(|_, packet| pid(packet) != ts::PICTURE);
+    for (name, pieces) in [("beside", pieces), ("alone", alone)] {
+        let dir = support::scratch(&format!("ts-sound-{name}"));
+        let op = ts::join(pieces.write(&dir), &dir, Container::M4a);
+        let output = support::run(op).expect("joined");
+        assert_eq!(output.streams.len(), 1);
+        support::plain_layout(&output.path, b"M4A ").expect("a plain file");
+        let got = read(&output.path).expect("read back");
+        assert_eq!(got.tracks.len(), 1);
+        let want = origin("hevc");
+        let all = 0..want.audio().samples.len();
+        same_samples(got.audio(), want.audio(), all.clone(), name);
+        let shift = shifts(got.audio(), want.audio(), all);
+        for one in &shift {
+            assert!((one - shift[0]).abs() < 0.0005, "{name}: {one}");
+        }
+        assert_eq!(got.audio().shown()[0], 0.0, "{name}");
+    }
+}
+
+#[test]
+fn pieces_may_be_cut_anywhere() {
+    let mut pieces = Pieces::of("h264");
+    pieces.recount(true);
+    let packets = pieces.whole().len() / ts::PACKET;
+    // Through pictures, PES packets and frames of sound.
+    for cuts in [[40, 41], [57, 111], [73, 74], [90, 150]] {
+        let name = format!("ts-cut-{}-{}", cuts[0], cuts[1]);
+        assert!(cuts[1] < packets);
+        is_whole(&joined(&name, &pieces.cut_at(&cuts)), "h264");
+    }
+    let single: Vec<usize> = (1..packets).collect();
+    is_whole(&joined("ts-cut-all", &pieces.cut_at(&single)), "h264");
+}
+
+#[test]
+fn packets_may_be_counted_on_or_from_zero_in_every_piece() {
+    for through in [true, false] {
+        let mut pieces = Pieces::of("h264");
+        pieces.recount(through);
+        is_whole(&joined(&format!("ts-count-{through}"), &pieces), "h264");
+    }
+}
+
+#[test]
+fn what_is_not_a_packet_or_not_of_the_streams_is_passed_over() {
+    let mut pieces = Pieces::of("h264");
+    // Empty pieces, one with tables only, and packets sent twice.
+    pieces.0.insert(1, Vec::new());
+    let first = pieces.0[0].chunks_exact(ts::PACKET);
+    let tables = first.filter(|packet| matches!(pid(packet), ts::PAT | ts::PMT));
+    pieces.0.insert(0, tables.flatten().copied().collect());
+    pieces.0.insert(0, Vec::new());
+    for piece in &mut pieces.0 {
+        let twice = piece.chunks_exact(ts::PACKET).enumerate();
+        *piece = twice
+            .flat_map(|(number, packet)| packet.repeat(1 + usize::from(number % 3 == 0)))
+            .collect();
+    }
+    is_whole(&joined("ts-passed-over", &pieces), "h264");
+
+    // Bytes that are no packets, in front of the first.
+    let mut pieces = Pieces::of("h264");
+    pieces.0[1].splice(0..0, [0x11; 100]);
+    is_whole(&joined("ts-rubbish", &pieces), "h264");
+    // Between two of them something may be missing, so the picture that was
+    // on its way is not taken.
+    let middle = pieces.0[2].len() / 2 / ts::PACKET * ts::PACKET;
+    pieces.0[2].splice(middle..middle, [0x22; 333]);
+    let (got, want) = (joined("ts-rubbish-inside", &pieces), origin("h264"));
+    let start = shifts(got.audio(), want.audio(), 0..10)[0];
+    assert_eq!(
+        missing(got.video(), want.video(), start, "picture").len(),
+        1
+    );
+    assert!(missing(got.audio(), want.audio(), start, "sound").is_empty());
+}
+
+/// The fixture with its own tables taken out and others put in front.
+fn with_tables(tables: &[Vec<u8>]) -> Pieces {
+    let mut pieces = Pieces::of("h264");
+    pieces.keep(|_, packet| matches!(pid(packet), ts::PICTURE | ts::SOUND));
+    pieces.begin_with(&tables.concat());
+    pieces
+}
+
+#[test]
+fn the_first_program_with_media_is_taken() {
+    let pieces = with_tables(&[
+        ts::programs(&[(1, 0x200), (2, 0x201), (3, 0x202)]),
+        ts::program(0x200, 1, &[(ts::H264, 0x300), (ts::AAC, 0x301)]),
+        ts::program(0x201, 2, &[(ts::H264, ts::PICTURE), (ts::AAC, ts::SOUND)]),
+        ts::program(0x202, 3, &[(ts::H264, 0x302)]),
+    ]);
+    is_whole(&joined("ts-programs", &pieces), "h264");
+}
+
+#[test]
+fn timed_metadata_is_left_out() {
+    let mut pieces = with_tables(&[
+        ts::programs(&[(1, 0x200)]),
+        ts::program(
+            0x200,
+            1,
+            &[
+                (ts::ID3, 0x300),
+                (ts::H264, ts::PICTURE),
+                (ts::AAC, ts::SOUND),
+            ],
+        ),
+    ]);
+    let note = ts::pes(0xBD, 9000, b"ID3\x04\0\0\0\0\0\0");
+    pieces.begin_with(&ts::packets(0x300, &note, &mut 0));
+    is_whole(&joined("ts-metadata", &pieces), "h264");
+}
+
+#[test]
+fn a_stream_may_move_to_other_packets() {
+    let mut pieces = Pieces::of("h264");
+    pieces.each(|number, packet| {
+        if number > 0 && pid(packet) == ts::SOUND {
+            packet[2] = 0x55;
+        }
+    });
+    for piece in [1, 2] {
+        pieces.keep(|number, packet| number != piece || pid(packet) != ts::PMT);
+        let table = ts::program(ts::PMT, 1, &[(ts::H264, ts::PICTURE), (ts::AAC, 0x155)]);
+        pieces.0[piece].splice(0..0, table);
+    }
+    is_whole(&joined("ts-moved", &pieces), "h264");
+}
+
+#[test]
+fn a_piece_that_is_cut_short_loses_only_what_was_cut() {
+    let mut pieces = Pieces::of("h264");
+    let half = pieces.0[1].len() / 2 + 50;
+    pieces.0[1].truncate(half);
+    let (got, want) = (joined("ts-cut-short", &pieces), origin("h264"));
+    let start = shifts(got.audio(), want.audio(), 0..10)[0];
+    let pictures = missing(got.video(), want.video(), start, "picture");
+    let sounds = missing(got.audio(), want.audio(), start, "sound");
+    // One hole in each, inside the second piece, and no more than half.
+    for (missing, second) in [(pictures, 25..50), (sounds, 40..90)] {
+        assert!(!missing.is_empty() && missing.len() < 25 + 5, "{missing:?}");
+        assert!(missing.iter().all(|at| second.contains(at)), "{missing:?}");
+    }
+}
+
+#[test]
+fn a_lost_packet_loses_the_picture_it_was_of() {
+    let whole = Pieces::of("h264");
+    let want = origin("h264");
+    // A packet of a picture that has several, and not the first of them.
+    let lost = whole.0[1]
+        .chunks_exact(ts::PACKET)
+        .position(|packet| pid(packet) == ts::PICTURE && !ts::starts(packet))
+        .expect("a picture of several packets");
+    let mut pieces = whole.clone();
+    pieces.0[1].drain(lost * ts::PACKET..(lost + 1) * ts::PACKET);
+    let got = joined("ts-lost", &pieces);
+    let start = shifts(got.audio(), want.audio(), 0..10)[0];
+    assert_eq!(
+        missing(got.video(), want.video(), start, "picture").len(),
+        1
+    );
+    assert!(missing(got.audio(), want.audio(), start, "sound").is_empty());
+}
+
+#[test]
+fn what_comes_before_the_first_key_picture_is_left_out() {
+    // The stream from the middle of its first piece on.
+    let mut pieces = Pieces::of("h264");
+    let packets = pieces.0[0].len() / ts::PACKET;
+    let first = pieces.0[0][..3 * ts::PACKET].to_vec();
+    pieces.0[0].drain(..packets / 2 * ts::PACKET);
+    pieces.0[0].splice(0..0, first);
+    let (got, want) = (joined("ts-middle", &pieces), origin("h264"));
+    let videos = got.video();
+    assert!(videos.samples[0].keyframe);
+    same_samples(videos, want.video(), 25..75, "picture");
+    // In step with the sound, which is there from the start.
+    let picture = shifts(videos, want.video(), 25..75);
+    let sounds = got.audio().samples.len();
+    let sound = shifts(got.audio(), want.audio(), 131 - sounds..131);
+    assert!(sounds > 131 - 43 && sounds < 131);
+    for shift in picture.iter().chain(&sound) {
+        assert!((shift - picture[0]).abs() < 0.0005, "{shift}");
+    }
+}
+
+#[test]
+fn a_piece_that_is_something_else_is_named() {
+    let mut random = Noise(7);
+    let bytes: Vec<u8> = (0..20_000).map(|_| random.byte()).collect();
+    for (name, at) in [("first", 0), ("later", 1)] {
+        let mut pieces = Pieces::of("h264");
+        pieces.0[at] = bytes.clone();
+        let (file, reason) = refused(&format!("ts-random-{name}"), &pieces);
+        assert_eq!(file, format!("piece-{at}.ts"));
+        assert_eq!(reason, "it is not an MPEG transport stream");
+    }
+    let (_, reason) = refused("ts-random-all", &Pieces(vec![bytes]));
+    assert_eq!(reason, "it is not an MPEG transport stream");
+}
+
+#[test]
+fn a_stream_without_tables_or_media_says_what_it_lacks() {
+    let mut pieces = Pieces::of("h264");
+    pieces.keep(|_, packet| pid(packet) != ts::PMT);
+    let (_, reason) = refused("ts-no-tables", &pieces);
+    assert_eq!(
+        reason,
+        "it has no table that says which picture and sound it holds"
+    );
+
+    for (name, left_out, lacks) in [
+        ("picture", ts::PICTURE, "it has no video track"),
+        ("sound", ts::SOUND, "it has no audio track"),
+    ] {
+        let mut pieces = Pieces::of("h264");
+        pieces.keep(|_, packet| pid(packet) != left_out);
+        let (_, reason) = refused(&format!("ts-no-{name}"), &pieces);
+        assert_eq!(reason, lacks);
+    }
+}
+
+#[test]
+fn a_scrambled_piece_is_refused_as_protected() {
+    let scrambled =
+        "it is protected (its packets are scrambled), and protected media can't be copied";
+    for from in [0, 1] {
+        for which in [ts::PICTURE, ts::SOUND] {
+            let mut pieces = Pieces::of("h264");
+            pieces.each(|number, packet| {
+                if number >= from && pid(packet) == which {
+                    packet[3] |= 0x80;
+                }
+            });
+            let name = format!("ts-scrambled-{from}-{which}");
+            let (file, reason) = refused(&name, &pieces);
+            assert_eq!(
+                (file, reason.as_str()),
+                (format!("piece-{from}.ts"), scrambled)
+            );
+        }
+    }
+}
+
+#[test]
+fn sample_encryption_is_refused_as_protected() {
+    let tables = |picture, sound| {
+        [
+            ts::programs(&[(1, 0x200)]),
+            ts::program(0x200, 1, &[(picture, ts::PICTURE), (sound, ts::SOUND)]),
+        ]
+    };
+    for (picture, sound) in [(0xDB, 0xCF), (ts::H264, 0xCF), (0xDB, ts::AAC)] {
+        // From the start, and from the second piece on.
+        let (_, reason) = refused("ts-encrypted", &with_tables(&tables(picture, sound)));
+        assert_eq!(
+            reason,
+            "it is protected (SAMPLE-AES), and protected media can't be copied"
+        );
+
+        let mut later = with_tables(&tables(ts::H264, ts::AAC));
+        later.0[1].splice(0..0, tables(picture, sound).concat());
+        let (file, reason) = refused("ts-encrypted-later", &later);
+        assert_eq!(file, "piece-1.ts");
+        assert_eq!(
+            reason,
+            "it is protected (SAMPLE-AES), and protected media can't be copied"
+        );
+    }
+}
+
+#[test]
+fn sound_that_is_not_copied_is_named() {
+    for (name, called) in [("mp3", "MPEG audio (MP3 or MP2)"), ("ac3", "AC-3")] {
+        let file = fs::read(fixture(&format!("ts/{name}.ts"))).expect("read");
+        let (_, reason) = refused(&format!("ts-{name}"), &Pieces(vec![file]));
+        assert_eq!(
+            reason,
+            format!("its audio is {called}, which can't be copied yet")
+        );
+    }
+    // And when it changes to that on the way.
+    let mut pieces = Pieces::of("h264");
+    pieces.0[1] = fs::read(fixture("ts/mp3.ts")).expect("read");
+    let (file, reason) = refused("ts-becomes-mp3", &pieces);
+    assert_eq!(file, "piece-1.ts");
+    assert_eq!(
+        reason,
+        "its audio changes part-way from AAC to MPEG audio (MP3 or MP2), which one MP4 track can't hold"
+    );
+}
+
+#[test]
+fn parameter_sets_that_change_go_among_the_pictures() {
+    // Two encodings of the same moments, whose sets have the same numbers
+    // and other contents.
+    let (one, other) = (Pieces::of("plain"), Pieces::of("h264"));
+    let pieces = Pieces(vec![one.0[0].clone(), other.0[1].clone(), one.0[2].clone()]);
+    let got = joined("ts-sets", &pieces);
+    let video = got.video();
+    assert_eq!(&video.entry, b"avc3");
+    let (one, other) = (origin("plain"), origin("h264"));
+    let (one, other) = (one.video(), other.video());
+    // The description has the first ones.
+    assert_eq!(video.extradata, one.extradata);
+    for (number, sample) in video.samples.iter().enumerate() {
+        let from = if (25..50).contains(&number) {
+            other
+        } else {
+            one
+        };
+        let want = &from.samples[number];
+        assert_eq!(
+            ts::units(from, &sample.payload),
+            ts::all_units(&want.payload),
+            "{number}"
+        );
+        // Every key picture brings the sets it needs.
+        let sets: Vec<Vec<u8>> = ts::all_units(&sample.payload)
+            .into_iter()
+            .filter(|unit| matches!(unit[0] & 0x1F, 7 | 8))
+            .collect();
+        assert_eq!(sets.len(), if want.keyframe { 2 } else { 0 }, "{number}");
+        for set in sets {
+            let mut known = from.extradata.windows(set.len());
+            assert!(known.any(|part| part == set), "{number}");
+        }
+    }
+}
+
+#[test]
+fn a_set_with_a_new_number_goes_into_the_description() {
+    let mut pieces = Pieces::of("h264");
+    pieces.0[1] = fs::read(fixture("ts/numbered.ts")).expect("read");
+    let video = joined("ts-numbered", &pieces).video().clone();
+    assert_eq!(&video.entry, b"avc1");
+    // Two SPS.
+    assert_eq!(video.extradata[5] & 0x1F, 2);
+    assert_eq!(video.samples.len(), 25 + 5 + 25);
+}
+
+#[test]
+fn another_picture_size_is_refused() {
+    let mut pieces = Pieces::of("h264");
+    pieces.0[1] = fs::read(fixture("ts/wide.ts")).expect("read");
+    let (file, reason) = refused("ts-wide", &pieces);
+    assert_eq!(file, "piece-1.ts");
+    assert_eq!(
+        reason,
+        "its picture changes part-way from 64x48 to 96x64, which one MP4 track can't hold"
+    );
+}
+
+/// Numbers that look random and are the same every time.
+struct Noise(u64);
+
+impl Noise {
+    fn next(&mut self) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        usize::try_from(self.0 >> 33).expect("31 bits")
+    }
+
+    fn byte(&mut self) -> u8 {
+        self.next().to_le_bytes()[0]
+    }
+}
+
+#[test]
+fn damage_of_any_kind_gives_a_file_or_a_reason() {
+    let mut random = Noise(0x5EED);
+    let mut whole = 0;
+    for round in 0..300 {
+        let name = if round % 2 == 0 { "h264" } else { "hevc" };
+        let mut pieces = Pieces::of(name);
+        for _ in 0..1 + random.next() % 12 {
+            let number = random.next() % 3;
+            let piece = &mut pieces.0[number];
+            if piece.is_empty() {
+                continue;
+            }
+            let at = random.next() % piece.len();
+            let to = (at + random.next() % 400).min(piece.len());
+            match random.next() % 5 {
+                0 => piece[at] = random.byte(),
+                1 => piece[at] ^= 1 << (random.next() % 8),
+                2 => piece.truncate(at),
+                3 => drop(piece.drain(at..to)),
+                _ => piece[at..to].iter_mut().for_each(|b| *b = random.byte()),
+            }
+        }
+        let dir = support::scratch("ts-damage");
+        match pieces.join(&dir) {
+            Ok(output) => {
+                support::plain_layout(&output.path, b"isom").expect("a plain file");
+                let got = read(&output.path).expect("read back");
+                assert!(got.tracks.iter().all(|track| !track.samples.is_empty()));
+                whole += 1;
+            }
+            Err(MediaError::InputUnreadable { .. }) => {
+                assert_eq!(listing(&dir).len(), 3, "round {round}");
+            }
+            Err(other) => panic!("round {round}: {other:?}"),
+        }
+    }
+    // Most of it is read past.
+    assert!(whole > 200, "{whole}");
 }
