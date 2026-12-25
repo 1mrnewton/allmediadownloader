@@ -367,15 +367,15 @@ fn from_folder_page(page: &str, patches: &PatchSet) -> Result<Contents<Shared>, 
         entries.pop();
     }
     for entry in entries {
-        if found.files.len() + found.folders.len() + found.others == MAX_FILES {
-            found.cut = true;
-            break;
-        }
         let link = html::tags(entry, "a")
             .first()
             .and_then(|tag| Url::parse(tag.attr("href")?).ok())
             .ok_or_else(|| ExtractError::parse(ID, "an entry of the folder has no link"))?;
         match classify(&link) {
+            Some(Link::File(_) | Link::Either(_)) if found.files.len() == MAX_FILES => {
+                found.cut = true;
+                break;
+            }
             Some(Link::File(_) | Link::Either(_)) => found.files.push(link),
             Some(Link::Folder(folder)) => found.folders.push(folder),
             None => found.others += 1,

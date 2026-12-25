@@ -264,6 +264,75 @@ async fn a_folder_with_too_many_files_is_cut_and_says_so() {
     assert_eq!(found.title.as_deref(), Some("Many"));
 }
 
+/// Only files count towards the limit, whatever else is on the page and
+/// wherever it is.
+#[tokio::test]
+async fn documents_and_folders_do_not_use_up_the_limit_of_files() {
+    let page = |kinds: &[(&str, usize)]| {
+        let mut n = 0;
+        let mut entries = Vec::new();
+        for (kind, count) in kinds {
+            for _ in 0..*count {
+                let link = match *kind {
+                    "file" => "https://drive.google.com/file/d/{id}/view",
+                    "folder" => "https://drive.google.com/drive/folders/{id}",
+                    _ => "https://docs.google.com/document/d/{id}/edit",
+                };
+                let id = format!("1SampleSampleSampleSample{n:09}");
+                entries.push((n.to_string(), link.replace("{id}", &id)));
+                n += 1;
+            }
+        }
+        Page::new(TOP, HTML, folder_page("Mix", entries))
+    };
+    for (kinds, files, title) in [
+        (
+            &[("document", 990), ("file", 500)][..],
+            500,
+            "Mix (without Google documents)",
+        ),
+        (
+            &[("document", 1000), ("file", 5)],
+            5,
+            "Mix (without Google documents)",
+        ),
+        // As many files as fit are not too many, whatever follows.
+        (
+            &[("document", 600), ("file", 1000), ("document", 1)],
+            1000,
+            "Mix (without Google documents)",
+        ),
+        (
+            &[("document", 600), ("file", 1001)],
+            1000,
+            "Mix (first 1000 files, without Google documents)",
+        ),
+        // Nobody looks into the folder, so there may be more.
+        (
+            &[("file", 1000), ("folder", 1)],
+            1000,
+            "Mix (first 1000 files)",
+        ),
+    ] {
+        let found = list(vec![page(kinds)], FOLDER_LINK).await.expect("list");
+        assert_eq!(found.entries.len(), files, "{kinds:?}");
+        assert_eq!(found.title.as_deref(), Some(title), "{kinds:?}");
+    }
+
+    // 200 folders are opened, and all of these are empty.
+    let mut pages = vec![page(&[("folder", 1000), ("file", 5)])];
+    pages.extend((0..200).map(|n| {
+        let path = format!("/folder?id=1SampleSampleSampleSample{n:09}");
+        Page::new(&path, HTML, EMPTY)
+    }));
+    let found = list(pages, FOLDER_LINK).await.expect("list");
+    assert_eq!(found.entries.len(), 5);
+    assert_eq!(
+        found.title.as_deref(),
+        Some("Mix (without 800 more folders)")
+    );
+}
+
 /// Of a page longer than an extractor reads, the rest is missing.
 #[tokio::test]
 async fn a_folder_page_that_is_too_long_is_cut_and_says_so() {
