@@ -125,6 +125,29 @@ fn a_script_can_catch_running_out_through_a_promise_and_the_bound_still_holds() 
 }
 
 #[test]
+fn a_script_cannot_give_the_engines_out_of_memory_error_another_message() {
+    let mut js = sandbox();
+    // The engine would hand every error it builds a stack for to a function
+    // stored here, its own out-of-memory error included. The sandbox takes
+    // that hook away, so storing a function there does nothing.
+    assert_eq!(
+        js.eval("typeof Error.prepareStackTrace"),
+        Ok(Value::from("undefined"))
+    );
+    let error = js
+        .eval(
+            "Error.prepareStackTrace = function (error) {
+                 error.message = 'nothing to see';
+                 return 'no stack';
+             };
+             (function () { new Uint8Array(1e9); })()",
+        )
+        .expect_err("far too much memory");
+    assert_eq!(error, JsError::MemoryLimit);
+    assert!(js.is_poisoned());
+}
+
+#[test]
 fn the_host_process_is_still_alive_and_well_afterwards() {
     for _ in 0..5 {
         assert_out_of_memory("var all = []; for (;;) { all.push('item ' + all.length); }");
