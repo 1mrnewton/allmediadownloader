@@ -8,9 +8,9 @@
 
 mod support;
 
-use std::{fs, ops::RangeInclusive};
+use std::{fs, ops::RangeInclusive, path::Path};
 
-use allmedia_media::{Container, MediaOp, Output};
+use allmedia_media::{Container, Input, MediaError, MediaOp, Output};
 
 use support::{
     Layout, Movie, ONE_FRAME, PICTURE, PICTURE_SCALE, PIECE_SECONDS, SOUND, SOUND_SCALE, Stream,
@@ -677,5 +677,154 @@ fn a_thousand_random_streams_stay_in_step() {
         Clocked::new(offset, &steps).join(&name, &made, layout, |piece, track| {
             lacks[piece] != Some(track)
         });
+    }
+}
+
+#[test]
+fn several_fragments_in_a_file_with_a_steady_clock_are_exact() {
+    const PIECES: usize = 9;
+    let made = stream(PIECES, everywhere);
+    for offset in OFFSETS {
+        for layout in Layout::ALL {
+            // All pieces in one file, and three in each file.
+            for pieces in [PIECES, 3] {
+                let mut stream = made.clone();
+                stream.lay_out(layout, |_, _| true);
+                stream.retime(|_, track, time| {
+                    time + ticks(track, 5000 + if track == SOUND { offset } else { 0 })
+                });
+                stream.in_files_of(pieces);
+                let name = format!("steady-{offset}-{layout:?}-{pieces}");
+                let joined = join(&name, &stream);
+                for (got, want) in joined.output.tracks.iter().zip(&joined.input.tracks) {
+                    let first = want.samples[0].dts;
+                    for (got, want) in got.samples.iter().zip(&want.samples) {
+                        assert_eq!(got.dts, want.dts - first, "{name}");
+                        assert_eq!(got.duration, want.duration, "{name}");
+                    }
+                }
+                let shifts = joined.shifts().concat();
+                for shift in &shifts {
+                    assert!((shift - shifts[0]).abs() < EXACT, "{name}: {shift}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_break_between_files_of_several_fragments_is_closed_up() {
+    // Three files of three pieces each. The clock is back at zero in the
+    // second and half a minute further in the third.
+    let made = stream(9, everywhere);
+    for offset in OFFSETS {
+        for layout in Layout::ALL {
+            let mut stream = made.clone();
+            stream.lay_out(layout, |_, _| true);
+            stream.retime(|piece, track, time| {
+                let start = [5000, 400 - 3 * 480, 30_000][piece / 3];
+                time + ticks(track, start + if track == SOUND { offset } else { 0 })
+            });
+            let firsts = firsts(&stream);
+            stream.in_files_of(3);
+            let name = format!("files-{offset}-{layout:?}");
+            let [picture, sound] = join(&name, &stream).shifts();
+            for file in 0..3 {
+                let [from, to] = [firsts[3 * file], firsts[3 * file + 3]];
+                let wanted = picture[from[0]];
+                for shift in picture[from[0]..to[0]].iter().chain(&sound[from[1]..to[1]]) {
+                    assert!((shift - wanted).abs() < EXACT, "{name}, {file}: {shift}");
+                }
+            }
+        }
+    }
+}
+
+/// Runs an operation that must be refused because the times inside `file`
+/// start again, and checks that the folder is as it was, an older output in
+/// it included.
+fn starts_again(op: MediaOp, dir: &Path, file: &Path) {
+    let out = dir.join("out.mp4");
+    fs::write(&out, b"an older download").expect("write");
+    let before = listing(dir);
+    let error = support::run(op).expect_err("refused");
+    let MediaError::InputUnreadable { path, reason } = &error else {
+        panic!("expected an unreadable input, got {error:?}");
+    };
+    assert_eq!(path, file);
+    assert!(
+        reason.contains("the times inside it start again"),
+        "{reason}"
+    );
+    assert_eq!(listing(dir), before);
+    assert_eq!(fs::read(&out).expect("read"), b"an older download");
+}
+
+#[test]
+fn a_file_whose_clock_starts_again_inside_is_refused() {
+    let mp4 = Container::Mp4;
+    let streams = || vec![h264(mp4), aac(mp4)];
+    let made = stream(9, everywhere);
+    for layout in Layout::ALL {
+        for (what, restarts) in [
+            ("both", &[PICTURE, SOUND][..]),
+            ("picture", &[PICTURE]),
+            ("sound", &[SOUND]),
+        ] {
+            // The fifth piece starts the clock again, or steps back a second.
+            for (how, back) in [("zero", 4 * 480), ("second", 1000)] {
+                let mut stream = made.clone();
+                stream.lay_out(layout, |_, _| true);
+                stream.retime(|piece, track, time| {
+                    let restarted = piece >= 4 && restarts.contains(&track);
+                    time - ticks(track, if restarted { back } else { 0 })
+                });
+                let dir = support::scratch(&format!("inside-{what}-{how}-{layout:?}"));
+                let whole = dir.join("whole.mp4");
+                fs::write(&whole, stream.as_one_file()).expect("write");
+
+                // In the second of three files, and in the only one.
+                for pieces in [3, 9] {
+                    let mut stream = stream.clone();
+                    stream.in_files_of(pieces);
+                    let paths = stream.write(&dir);
+                    let op = MediaOp::JoinSegments {
+                        init: Some(paths[0].clone()),
+                        segments: paths[1..].to_vec(),
+                        streams: streams(),
+                        out: Output::new(dir.join("out.mp4"), mp4),
+                    };
+                    starts_again(op, &dir, &paths[1 + 4 / pieces]);
+                }
+
+                let input = || Input::new(whole.clone(), streams());
+                let out = || Output::new(dir.join("out.mp4"), mp4);
+                let remux = MediaOp::Remux {
+                    input: input(),
+                    out: out(),
+                };
+                starts_again(remux, &dir, &whole);
+                let sound = support::place("aac.m4a", &dir).expect("place");
+                let merge = MediaOp::Merge {
+                    video: Input::new(whole.clone(), vec![h264(mp4)]),
+                    audio: vec![Input::new(sound, vec![aac(Container::M4a)])],
+                    subtitles: vec![],
+                    out: out(),
+                };
+                starts_again(merge, &dir, &whole);
+
+                // Taking the sound out, only the sound counts.
+                let extract = MediaOp::ExtractAudio {
+                    input: input(),
+                    out: Output::new(dir.join("out.mp4"), Container::M4a),
+                    convert: None,
+                };
+                if restarts.contains(&SOUND) {
+                    starts_again(extract, &dir, &whole);
+                } else {
+                    support::run(extract).expect("the sound is whole");
+                }
+            }
+        }
     }
 }
