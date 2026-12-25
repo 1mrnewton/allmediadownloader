@@ -172,19 +172,30 @@ impl SegmentTable {
         self.steal(worker)
     }
 
-    fn steal(&mut self, worker: usize) -> Option<SegmentIdx> {
-        let (victim, unclaimed) = self
-            .slots
+    /// Whether [`SegmentTable::claim`] would hand something out right now.
+    /// For a worker that has to wait for a connection first: no point in
+    /// asking for one when there is no range to use it on.
+    pub fn claimable(&self) -> bool {
+        self.slots
+            .iter()
+            .any(|s| s.owner.is_none() && !s.seg.is_done())
+            || self.victim().is_some()
+    }
+
+    /// The segment in progress with the most bytes nobody has claimed, if
+    /// both of its halves would stay worth a connection of their own.
+    fn victim(&self) -> Option<(SegmentIdx, u64)> {
+        self.slots
             .iter()
             .enumerate()
             .filter(|(_, s)| s.owner.is_some())
             .map(|(i, s)| (i, s.unclaimed()))
-            .max_by_key(|&(_, unclaimed)| unclaimed)?;
+            .max_by_key(|&(_, unclaimed)| unclaimed)
+            .filter(|&(_, unclaimed)| unclaimed >= self.min_split * 2)
+    }
 
-        // Both halves must stay worth a connection of their own.
-        if unclaimed < self.min_split * 2 {
-            return None;
-        }
+    fn steal(&mut self, worker: usize) -> Option<SegmentIdx> {
+        let (victim, unclaimed) = self.victim()?;
         let slot = &mut self.slots[victim];
         let mid = slot.free_cursor() + unclaimed / 2;
         let old_end = slot.seg.end;
@@ -334,6 +345,28 @@ mod tests {
         t.commit(0, len);
         // 1 MiB left: splitting would make halves under min_split.
         assert_eq!(t.claim(1), None);
+    }
+
+    #[test]
+    fn claimable_says_what_claim_would_do() {
+        let mut t = SegmentTable::plan(4 * MIB, 2, MIB);
+        assert!(t.claimable(), "two free segments");
+        t.claim(0);
+        assert!(t.claimable(), "one free segment");
+        t.claim(1);
+        // Both taken, each 2 MiB: enough to split in two halves of 1 MiB.
+        assert!(t.claimable());
+        assert!(t.claim(2).is_some());
+        assert!(t.claim(3).is_some());
+        // Four segments of 1 MiB, all taken: nothing left to split.
+        assert!(!t.claimable());
+        assert_eq!(t.claim(4), None);
+        // A worker lets go of its unfinished segment: there is work again.
+        t.release(0);
+        assert!(t.claimable());
+        assert_eq!(t.claim(4), Some(0));
+        // A finished file has nothing to claim.
+        assert!(!SegmentTable::plan(0, 4, MIB).claimable());
     }
 
     #[test]
