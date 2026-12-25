@@ -87,9 +87,11 @@
 //!
 //! - A turn ends when the copy is complete, when nobody who adds to it can be
 //!   asked any more, or when nothing was added to it for 90 seconds while
-//!   others wait for theirs.
-//! - An honest peer that fills its own copy needs one turn if it sends a piece
-//!   at least every 70 seconds, and does not reject twice in a row. A shared
+//!   others wait for theirs. A piece that a peer sends for its own copy again
+//!   counts as added too, but only eight times in a turn: a slow peer may have
+//!   been asked for so many before its turn, and answers them first.
+//! - An honest peer that answers in order and fills its own copy needs one
+//!   turn if it always sends the next piece in less than 70 seconds. A shared
 //!   copy needs one if there is a peer that is never silent for 10 seconds.
 //!   Peers that are slower than that get through when there is memory for all
 //!   the copies.
@@ -102,7 +104,7 @@
 //! right size still shares a copy and one more after that, and can make the
 //! shared copy start again once, by which it is named. So the dictionary is
 //! here after at most `3p + 2` times filling a copy, each of which takes at
-//! most `90 (n + 1)` seconds. It only takes that long if liars hold all the
+//! most `90 (n + 9)` seconds. It only takes that long if liars hold all the
 //! memory all the time and send a piece every 90 seconds. Who comes later gets
 //! in line behind the honest peer.
 //!
@@ -119,9 +121,10 @@
 //! - A peer has four requests open at a time. It is silent when nothing has
 //!   come from it for 10 seconds, however many answers it owes, so a slow peer
 //!   that keeps sending is not. A silent one gets one more request and twice
-//!   as long, as it may have forgotten the others. After the third silence in
-//!   a row it is given up, until something comes from it after all. Its copy
-//!   is kept until then, unless others need the memory.
+//!   as long, as it may have forgotten the others. It never owes more than
+//!   eight answers: from then on it only gets the time. After the third
+//!   silence in a row it is given up, until something comes from it after all.
+//!   Its copy is kept until then, unless others need the memory.
 //! - It is not asked twice for the same piece while there is another. What it
 //!   owes is in its queue, and the same again would only make that longer.
 //! - Others are asked for a piece that was asked for 10 seconds ago, but
