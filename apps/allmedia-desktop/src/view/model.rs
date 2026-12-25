@@ -223,11 +223,11 @@ impl Row {
         }
     }
 
-    /// Whether the row only tells of something past: nothing is under way
-    /// or waiting, and taking the row away loses nothing. Every other row
-    /// leaves the list only after a question.
-    pub(super) fn is_record(&self) -> bool {
-        matches!(self.state(), State::Done | State::Failed) && !self.loses_data_when_removed()
+    /// Whether the download has arrived. Only then nothing is lost with its
+    /// row: any other takes at least its link with it, and leaves the list
+    /// only after a question.
+    pub(super) fn is_done(&self) -> bool {
+        self.state() == State::Done
     }
 
     /// Whether the download has been asked for and nothing has come of it
@@ -1038,28 +1038,21 @@ impl Downloads {
     }
 
     /// What is asked before these downloads leave the list, or `None` when
-    /// all of them are records and nothing is asked.
+    /// all of them are done and nothing is asked.
     pub(super) fn remove_question(&self, ids: &[JobId]) -> Option<Question> {
-        let losing = self.those(ids, |row| !row.is_record());
-        if losing.is_empty() {
+        let unfinished = self.those(ids, |row| !row.is_done());
+        if unfinished.is_empty() {
             return None;
         }
         let only = match self.those(ids, |_| true)[..] {
             [row] => Some(row.name()),
             _ => None,
         };
-        let on_disk = losing.iter().map(|row| row.job.downloaded).sum();
-        // One that failed with nothing on disk isn't finished either, and is
-        // counted with those that are there with something.
-        let unfinished = if on_disk > 0 {
-            self.those(ids, |row| row.state() != State::Done).len()
-        } else {
-            losing.len()
-        };
+        let on_disk = unfinished.iter().map(|row| row.job.downloaded).sum();
         Some(words::remove_question(
             ids.len(),
             only.as_deref(),
-            unfinished,
+            unfinished.len(),
             on_disk,
             self.with_file(ids).len(),
         ))
@@ -1921,17 +1914,15 @@ mod tests {
             };
             list.apply(CoreEvent::Changed(job));
             let row = list.get(id).expect("the row");
-            (row.action(), row.is_record())
+            row.action()
         };
         // Pause has its place from the start and keeps it: a press meant for
         // it never lands on Cancel.
         for state in [JobState::Queued, JobState::Probing, JobState::Downloading] {
-            let seen = change(state.clone());
-            assert_eq!(seen, (Some(Action::Pause), false), "{state:?}");
+            assert_eq!(change(state.clone()), Some(Action::Pause), "{state:?}");
         }
         // It fails again: what is on disk is still there to go on from.
-        let again = change(failed.state.clone());
-        assert_eq!(again, (Some(Action::Retry), false));
+        assert_eq!(change(failed.state.clone()), Some(Action::Retry));
     }
 
     #[test]
@@ -1991,16 +1982,6 @@ mod tests {
         // The last leaves, or nothing does.
         assert_eq!(moved(&[a, b, c, d], &[a, b, c]), [false; 4]);
         assert_eq!(moved(&[a, b, c, d], &[a, b, c, d]), [false; 4]);
-    }
-
-    #[test]
-    fn a_record_is_at_rest_and_has_nothing_to_lose() {
-        let is_record = |state, done| row(state, done, None).is_record();
-        assert!(is_record(JobState::Completed, 1000));
-        assert!(is_record(failed(), 0));
-        assert!(!is_record(failed(), 1));
-        assert!(!is_record(JobState::Probing, 0));
-        assert!(!is_record(JobState::Paused, 0));
     }
 
     #[test]
@@ -2510,11 +2491,10 @@ mod tests {
             for downloaded in [0, 250] {
                 let (mut list, ids) = list_of(&[state.clone(), JobState::Completed]);
                 list.rows[0].job.downloaded = downloaded;
-                // What failed with nothing on disk has nothing left to lose.
-                let is_over = state == JobState::Completed || state == failed() && downloaded == 0;
+                let is_done = state == JobState::Completed;
                 for ids in [&ids[..1], &ids] {
                     let question = list.remove_question(ids);
-                    assert_eq!(question.is_none(), is_over, "{state:?} with {downloaded}");
+                    assert_eq!(question.is_none(), is_done, "{state:?} with {downloaded}");
                 }
             }
         }

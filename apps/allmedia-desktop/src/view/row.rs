@@ -477,9 +477,9 @@ impl Presses {
             Some(last)
                 if press.is_soon_after(last.at) || last.row == press.row && is_new(row.changed) =>
             {
-                row.is_record()
+                row.is_done()
             }
-            _ => row.is_record() || !is_new(row.remove_moved),
+            _ => row.is_done() || !is_new(row.remove_moved),
         }
     }
 }
@@ -844,16 +844,17 @@ mod tests {
         // while it was on Pause.
         let reason = "gone".to_owned();
         for state in [JobState::Queued, JobState::Failed { reason }] {
-            let mut row = row(state, 250);
-            row.remove_moved = Some(start);
-            assert!(!after(&row, 100) && !after(&row, 999));
-            assert!(after(&row, 1000));
+            for downloaded in [0, 250] {
+                let mut row = row(state.clone(), downloaded);
+                row.remove_moved = Some(start);
+                assert!(!after(&row, 100) && !after(&row, 999));
+                assert!(after(&row, 1000));
+            }
         }
-        // With nothing on disk there is nothing to miss.
-        let reason = "gone".to_owned();
-        let mut failed = row(JobState::Failed { reason }, 0);
-        failed.remove_moved = Some(start);
-        assert!(after(&failed, 100));
+        // A download that has arrived stays on disk, whatever its row does.
+        let mut done = row(JobState::Completed, 1000);
+        done.remove_moved = Some(start);
+        assert!(after(&done, 100));
     }
 
     #[test]

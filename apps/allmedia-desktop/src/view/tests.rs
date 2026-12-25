@@ -491,11 +491,13 @@ fn removing_a_running_download_asks_first(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_download_without_a_byte_is_not_dropped_without_a_question(cx: &mut TestAppContext) {
     let mut screen = open("remove-empty", cx);
-    // Waiting its turn, stopped before it began, waiting for the server.
+    // Waiting its turn, stopped before it began, failed before it began,
+    // waiting for the server.
     for (name, state) in [
         ("a.zip", JobState::Queued),
         ("b.zip", JobState::Paused),
-        ("c.zip", JobState::Probing),
+        ("c.zip", failed()),
+        ("d.zip", JobState::Probing),
     ] {
         let id = screen.show_with(name, state, 0);
         screen.select(&[id]);
@@ -509,8 +511,8 @@ fn a_download_without_a_byte_is_not_dropped_without_a_question(cx: &mut TestAppC
     }
 
     // Cancel, the button before More, is the only one on a row that removes.
-    screen.point_at("row c.zip");
-    let more = screen.place("more c.zip");
+    screen.point_at("row d.zip");
+    let more = screen.place("more d.zip");
     let cancel = more.center() - point(more.size.width + px(4.), px(0.));
     // A press on a button that has only just come there is ignored.
     screen.until("the row to have stood for a second", |view| {
@@ -519,7 +521,7 @@ fn a_download_without_a_byte_is_not_dropped_without_a_question(cx: &mut TestAppC
     });
     screen.cx.simulate_click(cancel, Modifiers::default());
     screen.cx.run_until_parked();
-    assert_eq!(screen.asks().as_deref(), Some("Remove “c.zip”?"));
+    assert_eq!(screen.asks().as_deref(), Some("Remove “d.zip”?"));
 }
 
 #[gpui::test]
