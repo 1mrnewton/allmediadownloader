@@ -5,15 +5,19 @@ use std::sync::atomic::AtomicBool;
 
 use crate::peer::{Bitfield, Block};
 
+mod disk;
 mod error;
 mod handles;
 mod layout;
 mod memory;
 mod names;
+mod parts;
 mod pieces;
 mod root;
+mod saved;
 mod selection;
 
+pub use disk::DiskStorage;
 pub use error::Error;
 pub use layout::{Layout, Span};
 pub use memory::MemoryStorage;
