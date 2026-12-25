@@ -1,0 +1,29 @@
+[package]
+name = "allmedia-patches"
+description = "Fetches, checks and caches the signed file with newer values for the constants of the site extractors."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+
+[dependencies]
+allmedia-extract.workspace = true
+allmedia-net.workspace = true
+# The envelope and its signature. By path: only this crate and the signing
+# tool use it.
+allmedia-signed = { path = "../allmedia-signed", version = "0.1.0" }
+serde.workspace = true
+serde_json.workspace = true
+# The time limit of a fetch, and the disk work off the async threads.
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+allmedia-signed = { path = "../allmedia-signed", features = ["sign"] }
+tokio = { workspace = true, features = ["net", "io-util"] }
+
+[lints]
+workspace = true
