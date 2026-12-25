@@ -471,22 +471,20 @@ fn steps_on_both_sides_of_a_limit_keep_picture_and_sound_in_step() {
 #[test]
 fn a_first_piece_laid_out_unlike_the_others_changes_nothing() {
     const PIECES: usize = 20;
-    let back_at = |at: usize, by: i64| move |piece: usize| if piece == at { by } else { 0 };
-    let every = |by: i64| move |_: usize| by;
-    // How far the clock steps at each piece, and how many breaks that is.
-    let cases: [(&str, Box<dyn Fn(usize) -> i64>, usize); 9] = [
-        ("steady", Box::new(every(0)), 0),
-        ("restart-once", Box::new(back_at(8, restart(8))), 1),
-        ("back-1s", Box::new(back_at(8, -1000)), 1),
-        ("back-2s", Box::new(back_at(8, -2000)), 1),
-        ("back-5s", Box::new(back_at(8, -5000)), 1),
-        ("back-10s", Box::new(back_at(8, -10_000)), 1),
-        ("back-60ms", Box::new(every(-60)), PIECES - 1),
-        ("back-200ms", Box::new(every(-200)), PIECES - 1),
-        ("restarts", Box::new(every(restart(1))), PIECES - 1),
-    ];
-    for (name, steps, breaks) in cases {
-        let made = stepped(PIECES, |piece, _| steps(piece));
+    // How far the clock steps at the ninth piece, and at every other.
+    for (name, ninth, others) in [
+        ("steady", 0, 0),
+        ("restart-once", restart(8), 0),
+        ("back-1s", -1000, 0),
+        ("back-2s", -2000, 0),
+        ("back-5s", -5000, 0),
+        ("back-10s", -10_000, 0),
+        ("back-60ms", -60, -60),
+        ("back-200ms", -200, -200),
+        ("restarts", restart(1), restart(1)),
+    ] {
+        let breaks = if others < 0 { PIECES - 1 } else { 1 };
+        let made = stepped(PIECES, |piece, _| if piece == 8 { ninth } else { others });
         for layout in LAYOUTS {
             for one_file in [false, true] {
                 // Pieces that all start at the same time look the same
@@ -571,16 +569,11 @@ fn a_track_that_comes_back_at_a_break_is_in_step() {
                 let step = if piece >= 5 { back } else { 0 };
                 time + ticks(track, 5000 + away - step)
             });
-            stream.lay_out(layout);
-            let joined = join(&format!("comes-back-{back}-{layout:?}"), &stream);
-            let [picture, sound] = joined.shifts();
-            for piece in 5..PIECES {
-                let [pictures, sounds] = first_of(&stream, piece);
-                let apart = sound[sounds] - picture[pictures];
-                assert!(
-                    apart.abs() < ONE_FRAME,
-                    "{back} ms, {layout:?}, piece {piece}: {apart} s apart"
-                );
+            in_step(&format!("comes-back-{back}"), &stream, layout, false);
+            // In one file, a step back by a whole piece makes the new sound
+            // look like that of the last piece without any.
+            if back != 500 {
+                in_step(&format!("comes-back-{back}"), &stream, layout, true);
             }
         }
     }
