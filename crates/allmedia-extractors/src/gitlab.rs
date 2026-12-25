@@ -264,8 +264,12 @@ fn from_release(page: &Url, project: &str, release: &Value) -> Result<Extraction
         .iter()
         // Runbooks are web pages, and images live in a container registry.
         .filter(|l| !matches!(l["link_type"].as_str(), Some("runbook" | "image")))
-        .map(|l| asset(page, l))
-        .filter(|f| !f.as_ref().is_ok_and(|f| is_web_page(&f.url)))
+        .map(|l| (l, asset(page, l)))
+        // A package is a file whatever its link looks like.
+        .filter(|(l, f)| {
+            l["link_type"] == "package" || !f.as_ref().is_ok_and(|f| is_web_page(&f.url))
+        })
+        .map(|(_, f)| f)
         .collect::<Result<Vec<FileInfo>, _>>()?;
     if files.is_empty() {
         files = assets["sources"]
@@ -538,6 +542,20 @@ mod tests {
         assert!(!is_web_page(&url(
             "https://gitlab.com/g/p/-/releases/v1/downloads/index.html"
         )));
+    }
+
+    #[test]
+    fn a_package_is_never_a_page() {
+        let got = read(
+            r#"{"tag_name": "v1", "assets": {
+                "sources": [{"format": "zip", "url": "https://gitlab.com/g/p/-/archive/v1/p-v1.zip"}],
+                "links": [{"name": "app.deb", "url": "https://example.com/get.php?id=1",
+                           "link_type": "package"}]}}"#,
+        );
+        let Ok(Extraction::File(file)) = got else {
+            panic!("expected the package: {got:?}");
+        };
+        assert_eq!(file.url.as_str(), "https://example.com/get.php?id=1");
     }
 
     #[test]
