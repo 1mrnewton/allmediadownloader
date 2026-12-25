@@ -667,3 +667,111 @@ async fn a_speed_limit_is_shared_evenly_between_downloads() {
     assert!(matches!(a.wait().await.unwrap(), Outcome::Paused(Some(_))));
     assert!(matches!(live.wait().await.unwrap(), Outcome::Paused(None)));
 }
+
+#[tokio::test]
+async fn a_slow_download_leaves_the_rest_of_the_limit_to_the_others() {
+    // The stream's server sends about 100 KiB/s (16 KiB every 160 ms), far
+    // less than a third of the limit. It keeps that; the other two divide
+    // what it leaves, instead of a third each.
+    let server = three_files(24 * MIB, 24 * MIB, Duration::ZERO).await;
+    server.add_stream("/live", 8 * MIB);
+    server.set_chunk_delay("/live", Duration::from_millis(160));
+    let dir = TempDir::new("limit-slow");
+    let engine = engine(64);
+    engine.global_limit().set_rate(LIMIT);
+
+    let a = engine.start(request(server.url(), &dir.path("a.bin")));
+    let b = engine.start(request(server.url_for("/b.bin"), &dir.path("b.bin")));
+    let live = engine.start(request(server.url_for("/live"), &dir.path("live.bin")));
+    let all = [&a, &b, &live];
+    eventually(Duration::from_secs(30), "all three receive", || {
+        received(&all).iter().all(|&n| n > 0).then_some(())
+    })
+    .await;
+    // Time for the limit to find out who wants what.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    let (gained, took) = gains(&all, Duration::from_secs(6)).await;
+    let rates: Vec<f64> = gained.iter().map(|n| *n as f64 / took).collect();
+    let kib = KIB as f64;
+    // The stream isn't held back: it gets what its server sends (a busy
+    // machine can only make that less, so the bound is a loose one).
+    assert!(rates[2] >= 60.0 * kib, "the stream: {rates:?}");
+    assert!(rates[2] <= 130.0 * kib, "the stream: {rates:?}");
+    // The other two get more than a third each: what the stream leaves.
+    for rate in &rates[..2] {
+        assert!(*rate >= 380.0 * kib, "{rates:?}");
+    }
+    let total: f64 = rates.iter().sum();
+    assert!(
+        (0.85..=1.15).contains(&(total / LIMIT as f64)),
+        "{total:.0} B/s under a limit of {LIMIT}"
+    );
+
+    for handle in [a, b, live] {
+        handle.pause();
+        handle.wait().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn the_limit_can_be_changed_and_lifted_while_downloads_run() {
+    let server = three_files(48 * MIB, 48 * MIB, Duration::ZERO).await;
+    let dir = TempDir::new("limit-live");
+    let engine = engine(64);
+    let kib = KIB as u64;
+    engine.global_limit().set_rate(256 * kib);
+
+    let a = engine.start(request(server.url(), &dir.path("a.bin")));
+    let b = engine.start(request(server.url_for("/b.bin"), &dir.path("b.bin")));
+    let both = [&a, &b];
+    eventually(Duration::from_secs(30), "both receive", || {
+        received(&both).iter().all(|&n| n > 0).then_some(())
+    })
+    .await;
+    let total = |gained: Vec<u64>| gained.iter().sum::<u64>() as f64;
+
+    // The limit holds: a quarter second of burst is all it may be over. (A
+    // busy machine can make a download slower, never faster.)
+    let (gained, took) = gains(&both, Duration::from_secs(2)).await;
+    let allowed = 256.0 * 1024.0 * (took + 0.25) * 1.1;
+    assert!(
+        total(gained.clone()) <= allowed,
+        "{gained:?} in {took:.2} s"
+    );
+
+    // Four times the rate. Had it taken longer than a second to apply, the
+    // three seconds that follow could not bring more than 2.3 MiB; at the
+    // old rate they would bring 0.8.
+    engine.global_limit().set_rate(1024 * kib);
+    let (gained, took) = gains(&both, Duration::from_secs(3)).await;
+    assert!(
+        total(gained.clone()) >= 2.4 * MIB as f64,
+        "{gained:?} in {took:.2} s: the higher rate came late"
+    );
+    assert!(total(gained.clone()) <= 1024.0 * 1024.0 * (took + 0.25) * 1.1);
+
+    // An eighth of that. One second later the new rate holds.
+    engine.global_limit().set_rate(128 * kib);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (gained, took) = gains(&both, Duration::from_secs(2)).await;
+    let allowed = 128.0 * 1024.0 * (took + 0.25) * 1.1;
+    assert!(
+        total(gained.clone()) <= allowed,
+        "{gained:?} in {took:.2} s: the lower rate came late"
+    );
+    assert_eq!(engine.global_limit().rate(), 128 * kib);
+
+    // No limit: the 90 MiB that are left would take twelve minutes at the
+    // last rate. They arrive in a fraction of that.
+    engine.global_limit().set_rate(0);
+    for (handle, name) in [(a, "a.bin"), (b, "b.bin")] {
+        let outcome = tokio::time::timeout(Duration::from_secs(120), handle.wait())
+            .await
+            .expect("the limit is lifted")
+            .unwrap();
+        assert!(matches!(outcome, Outcome::Completed { .. }), "{outcome:?}");
+        assert!(dir.path(name).exists());
+    }
+    assert_file(&dir.path("a.bin"), &server.body);
+}
