@@ -997,15 +997,19 @@ impl Picker {
         if before == after {
             return;
         }
-        if let Some(before) = before {
-            self.order.remove(&before);
+        if let Some(before) = &before {
+            self.order.remove(before);
         }
         if let Some(after) = after {
             self.order.insert(after);
-            for peer in self.peers.values_mut() {
-                if peer.pieces.get(index) {
-                    peer.walk.offer(after);
-                }
+        }
+        let holders = self.peers.values_mut();
+        for peer in holders.filter(|peer| peer.pieces.get(index)) {
+            if let Some(before) = &before {
+                peer.walk.withdraw(before);
+            }
+            if let Some(after) = after {
+                peer.walk.offer(after);
             }
         }
     }

@@ -113,8 +113,7 @@ const BEHIND_LIMIT: usize = 1024;
 pub(super) struct Walk {
     edition: u64,
     from: Key,
-    /// Pieces before `from` that the peer has. May name pieces that have
-    /// left the order or changed places since.
+    /// The pieces before `from` that the peer has.
     behind: BTreeSet<Key>,
     /// The walk leaves out pieces that others have begun.
     alone: bool,
@@ -160,6 +159,14 @@ impl Walk {
         }
     }
 
+    /// Takes note that the piece at `key`, which the peer has, is no longer
+    /// there.
+    pub(super) fn withdraw(&mut self, key: &Key) {
+        if *key < self.from {
+            self.behind.remove(key);
+        }
+    }
+
     /// The first piece in a stage before `end`, or in any stage without it,
     /// for which `fit` says yes. Counts in `looked` how many pieces it had to
     /// look at.
@@ -176,24 +183,12 @@ impl Walk {
         }
         let before_end = |key: &Key| end.is_none_or(|end| key.stage < end);
 
-        let mut stale = Vec::new();
-        let mut found = None;
         for key in self.behind.iter().take_while(|key| before_end(key)) {
             *looked += 1;
-            if !order.keys.contains(key) {
-                stale.push(*key);
-            } else if fit(key.index) == Fit::Yes {
-                found = Some(*key);
-                break;
+            if fit(key.index) == Fit::Yes {
+                return Some(*key);
             }
         }
-        for key in stale {
-            self.behind.remove(&key);
-        }
-        if found.is_some() {
-            return found;
-        }
-
         for key in order.keys.range(self.from..) {
             if !before_end(key) {
                 self.from = *key;
@@ -252,7 +247,9 @@ mod tests {
         let first = walk.find(&order, None, &mut looked, has);
         assert_eq!((first.map(|key| key.index), looked), (Some(900), 901));
 
-        order.remove(&key(Stage::Untouched, 1, 900));
+        let gone = key(Stage::Untouched, 1, 900);
+        order.remove(&gone);
+        walk.withdraw(&gone);
         looked = 0;
         let second = walk.find(&order, None, &mut looked, has);
         assert_eq!((second.map(|key| key.index), looked), (Some(901), 1));
@@ -277,6 +274,7 @@ mod tests {
 
         // It has left again.
         order.remove(&new);
+        walk.withdraw(&new);
         assert_eq!(walk.find(&order, None, &mut looked, has), None);
         assert!(walk.behind.is_empty());
     }
