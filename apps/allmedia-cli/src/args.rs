@@ -25,7 +25,8 @@ GET OPTIONS:
     -f, --format <SELECTOR>     Which format of a page's media to download
                                 (default b/ba: the best single file with video
                                 and sound, else the best audio)
-    -c, --connections <N>       Connections per file (default 8)
+    -c, --connections <N>       Connections per file, 1 to 32 (default 8). Many
+                                servers allow fewer; then fewer are used
     -l, --limit <RATE>          Speed limit, e.g. 500K, 2M, 1.5MB (per second)
 
 OPTIONS OF GET AND INFO:
@@ -54,6 +55,10 @@ logins, no header values and no queries of links. At 1 MiB it is renamed to
 amd.log.1 and a new one starts; if several commands do that at the same
 moment, all that was in it can be lost. ALLMEDIA_LOG sets how much is written:
 error, warn, info (the default) or debug.";
+
+/// The most `-c` takes. More would only be refused, or slow the server down
+/// for others.
+const MAX_CONNECTIONS: usize = 32;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
@@ -148,8 +153,10 @@ fn parse_get(mut args: impl Iterator<Item = String>) -> Result<Command, String> 
                 let n: usize = v
                     .parse()
                     .map_err(|_| format!("`{v}` isn't a number of connections"))?;
-                if !(1..=32).contains(&n) {
-                    return Err("connections must be between 1 and 32".into());
+                if !(1..=MAX_CONNECTIONS).contains(&n) {
+                    return Err(format!(
+                        "connections must be between 1 and {MAX_CONNECTIONS}"
+                    ));
                 }
                 out.connections = Some(n);
             }
@@ -335,6 +342,7 @@ mod tests {
     fn errors() {
         assert!(p(&["get"]).is_err());
         assert!(p(&["get", "u", "-c", "0"]).is_err());
+        assert!(p(&["get", "u", "-c", "33"]).is_err());
         assert!(p(&["get", "u", "-o", "a", "-d", "b"]).is_err());
         assert!(p(&["get", "u", "--bogus"]).is_err());
         assert!(p(&["get", "u", "v"]).is_err());

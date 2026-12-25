@@ -125,6 +125,14 @@ fn finish(mut child: Child) -> Ran {
     }
 }
 
+async fn until(what: &str, f: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !f() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 impl Ran {
     #[track_caller]
     fn ok(self) -> Self {
@@ -308,6 +316,32 @@ async fn a_plain_file_uses_all_connections_and_sends_the_headers() {
     }
     let requests = server.state.requests_to("/file.bin");
     assert!(requests.iter().all(|r| r.header("x-test") == Some("yes")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn as_many_connections_as_asked_for_are_open_at_once() {
+    let server = serve(ServerConfig {
+        chunk_delay: Duration::from_millis(20),
+        ..ServerConfig::new(40 * MIB)
+    })
+    .await;
+    let sandbox = Sandbox::new("connections");
+    let link = server.url();
+    let args = ["get", link.as_str(), "-c", "32"];
+    let child = sandbox.command(&args).spawn().unwrap();
+    // Before one of them can have finished its part of the file. When one
+    // follows another, the server counts both for a moment.
+    until("a quarter of the file", || {
+        server.state.bytes_served_on("/file.bin") > 10 * MIB as u64
+    })
+    .await;
+    let open = server.state.max_active_on("/file.bin");
+    assert!(open >= 32, "{open}");
+    finish(child).ok();
+    assert_eq!(
+        std::fs::read(sandbox.path("out/file.bin")).unwrap(),
+        *server.body
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -932,14 +966,6 @@ mod interrupted {
             .status()
             .unwrap();
         assert!(sent.success());
-    }
-
-    async fn until(what: &str, f: impl Fn() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while !f() {
-            assert!(Instant::now() < deadline, "timed out waiting for {what}");
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
     }
 
     /// Runs the command until the server has sent `bytes`, then Ctrl-C.

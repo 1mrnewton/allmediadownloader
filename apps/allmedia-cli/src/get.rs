@@ -74,6 +74,10 @@ pub(crate) async fn get(url: Url, args: GetArgs) -> Result<()> {
     config.resume_on_start = false;
     if let Some(n) = args.connections {
         config.connections = n;
+        // The app opens no more than this to one server for all its downloads
+        // together. Here there is one download, and the user said how many.
+        let per_host = &mut config.net.max_connections_per_host;
+        *per_host = n.max(*per_host);
     }
 
     let interrupts = interrupts()?;
