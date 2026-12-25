@@ -70,17 +70,27 @@ struct Table {
 }
 
 /// Goes through a file, or a piece of a stream, packet by packet.
+///
+/// A recording ends wherever the recorder did, in the middle of a packet as
+/// well. A `piece` is whole packets.
 pub(super) fn look(
     bytes: &mut Bytes<'_, impl Read + Seek>,
     stream: &mut Stream,
+    piece: bool,
 ) -> Result<(), Fault> {
     let scrap = usize::try_from(SCRAP).unwrap_or(usize::MAX);
     let (mut at, mut step) = (0, 0);
     while at < bytes.len() {
         let packet = bytes.at(at, PACKET)?;
         if step > 0 && packet.first() == Some(&SYNC) {
-            if let Some(mark) = packet.first_chunk().and_then(|p| stream.protection(p)) {
-                return Err(Fault::Protected(mark.into()));
+            match packet.first_chunk() {
+                Some(packet) => {
+                    if let Some(mark) = stream.protection(packet) {
+                        return Err(Fault::Protected(mark.into()));
+                    }
+                }
+                None if piece => return Err(Fault::CutShort),
+                None => {}
             }
             at += step as u64;
             continue;
@@ -335,14 +345,14 @@ pub(super) mod tests {
         let packets = long_table(&[0xdb], 300);
         let mut seen = Stream::default();
         let first = with(&packets[..1]);
-        look(&mut bytes(&first), &mut seen).expect("nothing yet");
-        let found = look(&mut bytes(&packets[1]), &mut seen);
+        look(&mut bytes(&first), &mut seen, true).expect("nothing yet");
+        let found = look(&mut bytes(&packets[1]), &mut seen, true);
         assert!(
             matches!(found, Err(Fault::Damaged(0))),
             "one packet proves nothing"
         );
         let rest = [&packets[1][..], &stream(&[])[..PACKET]].concat();
-        let found = look(&mut bytes(&rest), &mut seen);
+        let found = look(&mut bytes(&rest), &mut seen, true);
         assert!(matches!(found, Err(Fault::Protected(_))), "{found:?}");
     }
 
@@ -417,7 +427,7 @@ pub(super) mod tests {
     }
 
     fn look_at(file: &[u8]) -> Result<(), Fault> {
-        look(&mut bytes(file), &mut Stream::default())
+        look(&mut bytes(file), &mut Stream::default(), false)
     }
 
     #[track_caller]
@@ -472,12 +482,12 @@ pub(super) mod tests {
     #[test]
     fn a_later_piece_need_not_say_which_streams_there_are() {
         let mut seen = Stream::default();
-        look(&mut bytes(&stream(&[0x1b])), &mut seen).expect("clear");
+        look(&mut bytes(&stream(&[0x1b])), &mut seen, true).expect("clear");
         // The programme's own table, and not the list of programmes.
         let later = &stream(&[0xdb])[PACKET..];
         assert!(look_at(later).is_ok(), "nothing says what that packet is");
         assert!(matches!(
-            look(&mut bytes(later), &mut seen),
+            look(&mut bytes(later), &mut seen, true),
             Err(Fault::Protected(_))
         ));
     }
@@ -517,6 +527,25 @@ pub(super) mod tests {
                 Err(Fault::Damaged(found)) => assert_eq!(found, at as u64),
                 other => panic!("not noticed: {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn a_piece_is_whole_packets() {
+        let whole = stream(&[0x1b]).repeat(4);
+        let piece = |piece: &[u8]| look(&mut bytes(piece), &mut Stream::default(), true);
+        for cut in 0..2 * PACKET {
+            let part = &whole[..whole.len() - cut];
+            let found = piece(part);
+            match cut % PACKET {
+                0 => assert!(found.is_ok(), "{cut}: {found:?}"),
+                _ => assert!(matches!(found, Err(Fault::CutShort)), "{cut}: {found:?}"),
+            }
+            assert!(look_at(part).is_ok(), "{cut}");
+        }
+        assert!(piece(&[&whole[..], &[7; 128]].concat()).is_ok());
+        for (before, after) in [(4, 0), (0, 16)] {
+            assert!(piece(&spread(&whole, before, after)).is_ok());
         }
     }
 

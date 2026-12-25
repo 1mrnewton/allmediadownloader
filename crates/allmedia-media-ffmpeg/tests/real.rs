@@ -234,17 +234,29 @@ fn ts_pieces_into_mp4() {
     let segments = segments(&folder, "ts");
     assert!(segments.len() >= 4, "{segments:?}");
     let out = folder.join("clip.mp4");
-    run(MediaOp::JoinSegments {
+    let join = |out: &Path| MediaOp::JoinSegments {
         init: None,
-        segments,
+        segments: segments.clone(),
         streams: vec![
             stream(VideoCodec::H264, Container::Ts),
             stream(AudioCodec::Aac, Container::Ts),
         ],
-        out: Output::new(&out, Container::Mp4),
-    })
-    .expect("joined");
+        out: Output::new(out, Container::Mp4),
+    };
+    run(join(&out)).expect("joined");
     holds(&out, &["h264", "aac"], SECONDS);
+    for segment in &segments {
+        half_is_refused(segment, join(&folder.join("half.mp4")));
+    }
+}
+
+/// Checks that an operation refuses this input when it is cut short.
+#[track_caller]
+fn half_is_refused(input: &Path, op: MediaOp) {
+    let whole = fs::read(input).expect("read");
+    fs::write(input, &whole[..whole.len() / 2 + 3]).expect("write");
+    assert_eq!(refused(op), (input.to_owned(), "it is cut short".into()));
+    fs::write(input, whole).expect("write");
 }
 
 #[test]
@@ -551,14 +563,17 @@ fn raw_aac_pieces_with_tags_between() {
         })
         .collect();
     let out = folder.join("clip.m4a");
-    run(MediaOp::JoinSegments {
+    let join = |out: &Path| MediaOp::JoinSegments {
         init: None,
-        segments,
+        segments: segments.clone(),
         streams: vec![stream(AudioCodec::Aac, Container::Aac)],
-        out: Output::new(&out, Container::M4a),
-    })
-    .expect("joined");
+        out: Output::new(out, Container::M4a),
+    };
+    run(join(&out)).expect("joined");
     holds(&out, &["aac"], SECONDS);
+    for segment in &segments[..segments.len() - 1] {
+        half_is_refused(segment, join(&folder.join("half.m4a")));
+    }
 }
 
 #[test]

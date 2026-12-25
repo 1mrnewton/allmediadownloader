@@ -46,11 +46,20 @@ pub(super) fn file(bytes: &mut Bytes<'_, impl Read + Seek>, kind: Frames) -> Res
     }
 }
 
+/// How a piece of a stream begins and ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Edges {
+    /// Whether it begins with a frame, or with a tag before one.
+    pub(super) begins: bool,
+    /// Whether its last frame is all there.
+    pub(super) ends: bool,
+}
+
 /// Goes through a piece of a stream, which has a tag with the time before
 /// its first frame, or none.
-pub(super) fn piece(bytes: &mut Bytes<'_, impl Read + Seek>, kind: Frames) -> Result<(), Fault> {
+pub(super) fn piece(bytes: &mut Bytes<'_, impl Read + Seek>, kind: Frames) -> Result<Edges, Fault> {
     let len = bytes.len();
-    let (mut at, mut found) = (0, false);
+    let (mut at, mut found, mut begins) = (0, false, true);
     while at < len {
         let header = bytes.at(at, 10)?;
         if let Some(tag) = id3_length(header) {
@@ -65,15 +74,23 @@ pub(super) fn piece(bytes: &mut Bytes<'_, impl Read + Seek>, kind: Frames) -> Re
         let rest = usize::try_from(len - at).unwrap_or(usize::MAX);
         let next = (0..near.len().min(LONGEST)).find(|from| kind.is_proven(near, *from, rest));
         match next {
-            Some(skip) => (at, found) = (at + skip as u64, true),
-            // The beginning of a frame that the next piece goes on with, or
-            // a tag at the end.
-            None if found && rest <= LONGEST => break,
+            Some(skip) => {
+                begins &= found || skip == 0;
+                (at, found) = (at + skip as u64, true);
+            }
+            // A tag at the end.
+            None if found && rest <= LONGEST => {
+                at = len;
+                break;
+            }
             None => return Err(Fault::Damaged(at)),
         }
     }
     if found {
-        Ok(())
+        Ok(Edges {
+            begins,
+            ends: at == len,
+        })
     } else {
         Err(Fault::Wrong("there is no sound in it"))
     }
@@ -232,6 +249,25 @@ pub(super) mod tests {
             assert!(check(&frames[..one]).is_ok());
             assert!(check(&[tag, &frames[..one]].concat()).is_ok());
             assert!(check(tag).is_err());
+        }
+    }
+
+    #[test]
+    fn where_a_piece_begins_and_ends() {
+        let tag = b"ID3\x04\0\0\0\0\0\x0aPRIV\0\0\0\0\0\0";
+        for (kind, frames) in [(Frames::Aac, aac_frames(40)), (Frames::Mp3, mp3_frames(40))] {
+            let edges = |piece: &[u8]| {
+                let edges = super::piece(&mut bytes(piece), kind).expect("frames");
+                (edges.begins, edges.ends)
+            };
+            let len = frames.len();
+            assert_eq!(edges(&frames), (true, true));
+            assert_eq!(edges(&[tag, &frames[..]].concat()), (true, true));
+            assert_eq!(edges(&[&frames[..], &[b'T'; 128]].concat()), (true, true));
+            assert_eq!(edges(&frames[..len - 50]), (true, false));
+            assert_eq!(edges(&[tag, &frames[..len - 50]].concat()), (true, false));
+            assert_eq!(edges(&frames[50..]), (false, true));
+            assert_eq!(edges(&frames[50..len - 50]), (false, false));
         }
     }
 

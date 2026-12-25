@@ -232,7 +232,7 @@ pub(crate) fn media(
     match kind {
         Kind::Mp4 => mp4::file(&mut bytes),
         Kind::Matroska => matroska::look(&mut bytes, false),
-        Kind::Ts => ts::look(&mut bytes, &mut ts::Stream::default()),
+        Kind::Ts => ts::look(&mut bytes, &mut ts::Stream::default(), false),
         Kind::Ogg => ogg::look(&mut bytes, id3_length(&head).unwrap_or(0), false),
         Kind::Aac => announced(&head).and_then(|()| frames::file(&mut bytes, Frames::Aac)),
         Kind::Mp3 => announced(&head).and_then(|()| frames::file(&mut bytes, Frames::Mp3)),
@@ -266,6 +266,7 @@ pub(crate) fn pieces(
     let mut stream = None;
     let mut packets = ts::Stream::default();
     let mut begins = Vec::new();
+    let mut in_a_frame = false;
     for path in pieces {
         if stopped() {
             return Err(MediaError::Cancelled);
@@ -293,9 +294,24 @@ pub(crate) fn pieces(
         let mut bytes = Bytes::new(file, len, stopped);
         match kind {
             Kind::Mp4 => mp4::piece(&mut bytes, first, last),
-            Kind::Ts => ts::look(&mut bytes, &mut packets),
-            Kind::Aac => announced(&head).and_then(|()| frames::piece(&mut bytes, Frames::Aac)),
-            Kind::Mp3 => announced(&head).and_then(|()| frames::piece(&mut bytes, Frames::Mp3)),
+            Kind::Ts => ts::look(&mut bytes, &mut packets, true),
+            Kind::Aac | Kind::Mp3 => {
+                let of = if kind == Kind::Aac {
+                    Frames::Aac
+                } else {
+                    Frames::Mp3
+                };
+                let found = announced(&head).and_then(|()| frames::piece(&mut bytes, of));
+                // Such pieces may be cut anywhere, and then the next one goes
+                // on with the rest of the frame. It has a frame of its own.
+                let before = files.last().filter(|_| in_a_frame);
+                if let (Ok(edges), Some((before, _))) = (&found, before)
+                    && edges.begins
+                {
+                    return Err(Fault::CutShort.of(before, kind));
+                }
+                found.map(|edges| in_a_frame = !edges.ends)
+            }
             Kind::Matroska | Kind::Ogg => {
                 begins.push(has_a_beginning(&head));
                 Ok(())
@@ -861,18 +877,51 @@ mod tests {
         let folder = folder("check-ends-early");
         let paths: Vec<PathBuf> = (0..4).map(|n| folder.join(n.to_string())).collect();
         for (name, container, stream) in streams() {
-            if name != "MP4" && !name.contains(", cut between ") {
+            if name == "Ogg" || name.ends_with("anywhere") {
                 continue;
             }
-            for n in 1..4 {
+            let len = stream[1].len();
+            for (n, less) in [1, 2, 3]
+                .into_iter()
+                .flat_map(|n| [(n, 15), (n, len / 2 + 7)])
+            {
                 for (path, piece) in paths.iter().zip(&stream) {
                     fs::write(path, piece).expect("write");
                 }
-                let half = &stream[n][..stream[n].len() - 15];
-                fs::write(&paths[n], half).expect("write");
-                let error = pieces(&paths, Some(container), &go_on).expect_err(name);
+                let part = &stream[n][..stream[n].len() - less];
+                fs::write(&paths[n], part).expect("write");
+                let found = pieces(&paths, Some(container), &go_on);
+                if n == 3 && ["AAC", "MP3"].contains(&name) {
+                    // Nothing comes after it that would show it.
+                    assert_eq!(verdict(found), "fine", "{name}");
+                    continue;
+                }
+                let error = found.expect_err(name);
                 assert_eq!(error.path(), Some(paths[n].as_path()), "{name}: {error}");
                 assert_eq!(verdict::<()>(Err(error)), "it is cut short", "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn raw_audio_may_be_cut_anywhere() {
+        let folder = folder("check-cut-anywhere");
+        for (container, whole) in [
+            (Container::Aac, frames::tests::aac_frames(100)),
+            (Container::Mp3, frames::tests::mp3_frames(60)),
+        ] {
+            for size in [3000, 4001, 4170, 7777] {
+                let paths: Vec<PathBuf> = whole
+                    .chunks(size)
+                    .enumerate()
+                    .map(|(n, piece)| {
+                        let path = folder.join(n.to_string());
+                        fs::write(&path, piece).expect("write");
+                        path
+                    })
+                    .collect();
+                let found = pieces(&paths, Some(container), &go_on);
+                assert_eq!(verdict(found), "fine", "{container}, {size}");
             }
         }
     }
@@ -932,13 +981,13 @@ mod tests {
                 matroska::look(bytes, true)
             }),
             ("TS", ts::tests::stream(&[0x1b]).repeat(50), |bytes| {
-                ts::look(bytes, &mut ts::Stream::default())
+                ts::look(bytes, &mut ts::Stream::default(), true)
             }),
             ("Ogg", ogg::tests::pages(50), |bytes| {
                 ogg::look(bytes, 0, false)
             }),
             ("AAC", frames::tests::aac_frames(50), |bytes| {
-                frames::piece(bytes, Frames::Aac)
+                frames::piece(bytes, Frames::Aac).map(|_| ())
             }),
         ];
         for (name, file, look) in films {
