@@ -225,8 +225,12 @@ async fn personal(
         share,
     };
     let mut item = visit.open().await?;
-    // A visitor who has opened the share may see what is in it.
-    if let Some(inside) = inside {
+    // A visitor who has opened a shared folder may see what is in it. The
+    // address of a shared file has an id as well, which is its own.
+    if let Some(inside) = inside
+        && item["folder"].is_object()
+        && item["id"] != *inside.id
+    {
         item = visit.get(&visit.link(&inside, &[])?).await?;
     }
     if item["package"].is_object() || !item["folder"].is_object() {

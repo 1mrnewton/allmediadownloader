@@ -192,6 +192,47 @@ async fn an_entry_of_a_folder_is_a_file() {
     assert!(matches!(got, Err(ExtractError::NotFound)), "{got:?}");
 }
 
+/// The address a browser shows for a share has an id too, that of the share.
+#[tokio::test]
+async fn an_id_of_the_share_itself_asks_no_more() {
+    let link = |id: &str| {
+        format!(
+            "https://onedrive.live.com/?cid={DRIVE}&id={DRIVE}%21{id}\
+             &redeem=aHR0cHM6Ly8xZHJ2Lm1zL3UvcyFhYmM"
+        )
+    };
+    let got = personal_from(
+        &serve_pages(vec![
+            reply("/token", TOKEN),
+            reply(ITEM_PATH, include_str!("fixtures/onedrive-item.json")),
+        ])
+        .await,
+        &link("sabc"),
+    )
+    .await;
+    assert!(matches!(got, Ok(Extraction::File(_))), "{got:?}");
+
+    let base = serve_pages(vec![
+        reply("/token", TOKEN),
+        reply(ITEM_PATH, FOLDER),
+        files(&children_path(TOP), 0, 2, None),
+    ])
+    .await;
+    let got = personal_from(&base, &link("105")).await;
+    assert!(matches!(got, Ok(Extraction::Playlist(_))), "{got:?}");
+}
+
+/// Needs a cookie from the share link, which the client doesn't keep.
+#[tokio::test]
+async fn sharepoint_folders_are_not_there_yet() {
+    let link = "https://sample.sharepoint.com/:f:/s/team/EToken";
+    let got = extract(PatchSet::new(), link).await;
+    assert!(
+        matches!(got, Err(ExtractError::NotSupported("SharePoint folders"))),
+        "{got:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_folder_on_several_pages() {
     let top = children_path(TOP);
