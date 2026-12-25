@@ -8,6 +8,8 @@
 
 mod support;
 
+use std::{fs, ops::RangeInclusive};
+
 use allmedia_media::{Container, MediaOp, Output};
 
 use support::{
@@ -69,6 +71,8 @@ fn join(name: &str, stream: &Stream) -> Joined {
             clock += i64::from(got.duration);
         }
     }
+    // Hundreds of folders are not left behind.
+    fs::remove_dir_all(&dir).expect("clear up");
     Joined { input, output }
 }
 
@@ -359,29 +363,65 @@ fn larger_overlaps_leave_picture_and_sound_in_step() {
     }
 }
 
-const LAYOUTS: [Layout; 7] = [
-    Layout::PictureFirst,
-    Layout::SoundFirst,
-    Layout::Apart,
-    Layout::ApartAfterSound,
-    Layout::ApartAfterPicture,
-    Layout::ApartAfterSoundAlone,
-    Layout::ApartAfterPictureAlone,
-];
+/// The random numbers of these tests: the same in every run.
+struct Random(u64);
+
+impl Random {
+    fn new() -> Self {
+        Self(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn next(&mut self, range: RangeInclusive<i64>) -> i64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        let count = (range.end() - range.start() + 1) as u64;
+        range.start() + (self.0 % count) as i64
+    }
+}
+
+/// The shift of each track's last sample in each piece, by which time what
+/// the first ones had to give way for is made up for. `None` where the piece
+/// does not have the track.
+type Settled = Vec<[Option<f64>; 2]>;
+
+/// Joins a stream laid out like this, each piece a file of its own, and
+/// checks that **every sample** of the picture is as far from every sample of
+/// the sound in its piece as in the input, to within one frame. `holds` says
+/// whether a piece has a track.
+fn in_step(
+    name: &str,
+    made: &Stream,
+    layout: Layout,
+    holds: impl Fn(usize, u32) -> bool,
+) -> (Joined, Settled) {
+    let mut stream = made.clone();
+    stream.lay_out(layout, holds);
+    let firsts = firsts(&stream);
+    let joined = join(&format!("{name}-{layout:?}"), &stream);
+    let shifts = joined.shifts();
+    let settled = firsts.windows(2).enumerate().map(|(piece, ends)| {
+        let of = |track: usize| &shifts[track][ends[0][track]..ends[1][track]];
+        let [picture, sound] = [of(0), of(1)];
+        for picture in picture {
+            for sound in sound {
+                let apart = sound - picture;
+                assert!(
+                    apart.abs() < ONE_FRAME,
+                    "{name}, {layout:?}, piece {piece}: {apart} s apart"
+                );
+            }
+        }
+        [picture.last().copied(), sound.last().copied()]
+    });
+    let settled = settled.collect();
+    (joined, settled)
+}
 
 /// Makes a stream in which each piece starts `steps(piece, track)`
 /// milliseconds from the end of the one before it, joins it in every
 /// layout, and checks that picture and sound are in step in every piece.
 fn stays_in_step(name: &str, pieces: usize, steps: impl Fn(usize, u32) -> i64) {
-    let made = stepped(pieces, steps);
-    for layout in LAYOUTS {
-        in_step(name, &made, layout);
-    }
-}
-
-/// A stream in which each piece starts `steps(piece, track)` milliseconds
-/// from the end of the one before it.
-fn stepped(pieces: usize, steps: impl Fn(usize, u32) -> i64) -> Stream {
     // Far enough in that no step leads to before zero.
     let start = 1000 * 1000;
     let moved = |piece: usize, track| start + (1..=piece).map(|n| steps(n, track)).sum::<i64>();
@@ -390,41 +430,9 @@ fn stepped(pieces: usize, steps: impl Fn(usize, u32) -> i64) -> Stream {
         .map(|piece| [moved(piece, PICTURE), moved(piece, SOUND)])
         .collect();
     made.retime(|piece, track, time| time + ticks(track, times[piece][track as usize - 1]));
-    made
-}
-
-/// Joins a stream in one layout, each piece a file of its own, and checks that picture and sound are in step in every piece.
-/// Returns the length of the output.
-fn in_step(name: &str, made: &Stream, layout: Layout) -> f64 {
-    let pieces = made.pieces.len();
-    let mut stream = Stream {
-        init: made.init.clone(),
-        pieces: made.pieces.clone(),
-    };
-    stream.lay_out(layout);
-    let firsts = firsts(&stream);
-    let name = format!("{name}-{layout:?}");
-    let joined = join(&name, &stream);
-    let [picture, sound] = joined.shifts();
-    for piece in 0..pieces {
-        if (0..2).any(|track| firsts[piece][track] == firsts[piece + 1][track]) {
-            // Only one track is in it.
-            continue;
-        }
-        // The middle and the end of the piece.
-        for part in [2, 1] {
-            let at = |track: usize| {
-                let (from, to) = (firsts[piece][track], firsts[piece + 1][track]);
-                from + (to - from - 1) / part
-            };
-            let apart = sound[at(1)] - picture[at(0)];
-            assert!(
-                apart.abs() < ONE_FRAME,
-                "{name}, piece {piece}: {apart} s apart"
-            );
-        }
+    for layout in Layout::ALL {
+        in_step(name, &made, layout, |_, _| true);
     }
-    joined.output.ends()
 }
 
 /// A restart: how far back it is from the end of piece `piece - 1` to the
@@ -461,27 +469,19 @@ fn steps_on_both_sides_of_a_limit_keep_picture_and_sound_in_step() {
 
 #[test]
 fn steps_of_any_size_keep_picture_and_sound_in_step() {
-    // A small generator of numbers that look random and are the same in
-    // every run.
-    let mut state = 0x2545_F491_4F6C_DD1Du64;
-    let mut next = |from: i64, to: i64| {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        from + (state % (to - from + 1) as u64) as i64
-    };
-    for (name, from, to, pieces) in [
-        ("around-rounding", -55, -45, 300),
-        ("larger", -200, -51, 300),
-        ("around-overlap", -1005, -995, 100),
-        ("around-hole", 9990, 10_010, 60),
-        ("mixed", -1500, 1500, 200),
+    let mut random = Random::new();
+    for (name, range, pieces) in [
+        ("around-rounding", -55..=-45, 300),
+        ("larger", -200..=-51, 300),
+        ("around-overlap", -1005..=-995, 100),
+        ("around-hole", 9990..=10_010, 60),
+        ("mixed", -1500..=1500, 200),
     ] {
         // Both tracks step together, but for a few milliseconds.
         let steps: Vec<[i64; 2]> = (0..pieces)
             .map(|_| {
-                let step = next(from, to);
-                [step, step + next(-3, 3)]
+                let step = random.next(range.clone());
+                [step, step + random.next(-3..=3)]
             })
             .collect();
         // What one track is off by is put right in the next piece.
@@ -501,21 +501,181 @@ fn steps_of_any_size_keep_picture_and_sound_in_step() {
 fn a_track_that_comes_back_at_a_break_is_in_step() {
     // No sound in the pieces two to four. The clock steps back at the
     // fifth, by as much as the sound was away for, or nearly.
-    const PIECES: usize = 12;
     for back in [500, 940, 1200, 1400, 1440, 1480, 1700, 2400] {
-        for layout in LAYOUTS {
-            // A piece without sound can only be laid out one way.
-            let mut stream = stream(PIECES, |piece| !(2..5).contains(&piece));
-            stream.retime(|piece, track, time| {
-                let away = if track == SOUND && piece >= 5 {
-                    1440
-                } else {
-                    0
-                };
-                let step = if piece >= 5 { back } else { 0 };
-                time + ticks(track, 5000 + away - step)
-            });
-            in_step(&format!("comes-back-{back}"), &stream, layout);
+        let mut stream = stream(12, everywhere);
+        stream.retime(|piece, track, time| {
+            time + ticks(track, 5000 - if piece >= 5 { back } else { 0 })
+        });
+        for layout in Layout::ALL {
+            in_step(
+                &format!("comes-back-{back}"),
+                &stream,
+                layout,
+                |piece, track| track == PICTURE || !(2..5).contains(&piece),
+            );
         }
+    }
+}
+
+/// What the clock does where a piece starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// It goes on this many milliseconds from the end of the piece before.
+    By(i64),
+    /// It is back at zero.
+    ToZero,
+}
+
+/// A stream with one clock for picture and sound, as its pieces show it.
+struct Clocked {
+    /// When the picture of each piece starts, in milliseconds.
+    starts: Vec<i64>,
+    /// How much later than the picture the sound starts, everywhere.
+    offset: i64,
+}
+
+impl Clocked {
+    fn new(offset: i64, steps: &[Step]) -> Self {
+        // No track starts before zero.
+        let zero = (-offset).max(0);
+        let mut starts: Vec<i64> = vec![100_000];
+        for step in &steps[1..] {
+            let goes_on = starts[starts.len() - 1] + 480;
+            starts.push(match step {
+                Step::By(step) => (goes_on + step).max(zero),
+                Step::ToZero => zero,
+            });
+        }
+        Self { starts, offset }
+    }
+
+    /// Joins the stream and checks that every sample is in step, that a
+    /// piece keeps its time when the clock did not break before it, and that
+    /// it follows on when it did. `made` is a stream of as many pieces or more.
+    fn join(&self, name: &str, made: &Stream, layout: Layout, holds: impl Fn(usize, u32) -> bool) {
+        let mut stream = made.clone();
+        stream.pieces.truncate(self.starts.len());
+        stream.retime(|piece, track, time| {
+            let offset = if track == SOUND { self.offset } else { 0 };
+            time + ticks(track, self.starts[piece] - 480 * piece as i64 + offset)
+        });
+        let (_, settled) = in_step(name, &stream, layout, holds);
+        let shifts: Vec<f64> = settled
+            .iter()
+            .map(|[picture, sound]| picture.or(*sound).expect("a track"))
+            .collect();
+        for piece in 1..shifts.len() {
+            let step = self.starts[piece] - self.starts[piece - 1] - 480;
+            let moved = shifts[piece] - shifts[piece - 1];
+            let what = format!("{name}, {layout:?}, piece {piece}, {step} ms: moved {moved} s");
+            if (-50..=10_000).contains(&step) {
+                assert!(moved.abs() < 2.0 * EXACT, "{what}");
+            } else {
+                // One of the tracks follows on. The other may have ended
+                // before it by the offset and a packet.
+                let pause = moved + step as f64 / 1000.0;
+                let most = self.offset.abs() as f64 / 1000.0 + ONE_PACKET + EXACT;
+                assert!((-EXACT..most).contains(&pause), "{what}");
+            }
+        }
+    }
+}
+
+/// How much later than the picture the sound starts, in milliseconds.
+const OFFSETS: [i64; 7] = [-400, -300, -40, 0, 200, 250, 300];
+
+/// What can happen between two pieces.
+const STEPS: [(&str, Step); 6] = [
+    ("steady", Step::By(0)),
+    ("small", Step::By(-30)),
+    ("back", Step::By(-900)),
+    ("zero", Step::ToZero),
+    ("hole", Step::By(5000)),
+    ("jump", Step::By(20_000)),
+];
+
+#[test]
+fn sound_with_a_constant_offset_keeps_it_over_any_step() {
+    const PIECES: usize = 8;
+    let made = stream(PIECES, everywhere);
+    for offset in OFFSETS {
+        for (what, step) in STEPS {
+            for (when, at) in [("once", 4..5), ("always", 1..PIECES)] {
+                let steps: Vec<Step> = (0..PIECES)
+                    .map(|piece| {
+                        if at.contains(&piece) {
+                            step
+                        } else {
+                            Step::By(0)
+                        }
+                    })
+                    .collect();
+                for layout in Layout::ALL {
+                    let name = format!("offset-{offset}-{what}-{when}");
+                    Clocked::new(offset, &steps).join(&name, &made, layout, |_, _| true);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_piece_without_one_track_changes_nothing() {
+    const PIECES: usize = 8;
+    let made = stream(PIECES, everywhere);
+    // The piece without the track is the first, the one before the step, the
+    // one with it, and the one after it.
+    for (without, missing) in [PICTURE, SOUND]
+        .into_iter()
+        .flat_map(|track| [0, 3, 4, 5].map(|piece| (track, piece)))
+    {
+        for offset in OFFSETS {
+            for (what, step) in STEPS {
+                let steps: Vec<Step> = (0..PIECES)
+                    .map(|piece| if piece == 4 { step } else { Step::By(0) })
+                    .collect();
+                let name = format!("without-{without}-{missing}-{offset}-{what}");
+                Clocked::new(offset, &steps).join(&name, &made, Layout::Apart, |piece, track| {
+                    (piece, track) != (missing, without)
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn a_thousand_random_streams_stay_in_step() {
+    const MOST: usize = 10;
+    let made = stream(MOST, everywhere);
+    let mut random = Random::new();
+    for number in 0..1000 {
+        let pieces = random.next(3..=MOST as i64) as usize;
+        let steps: Vec<Step> = (0..pieces)
+            .map(|_| match random.next(0..=7) {
+                0..=2 => Step::By(0),
+                3 => Step::By(random.next(-45..=45)),
+                4 => Step::By(random.next(-5000..=-60)),
+                5 => Step::ToZero,
+                6 => Step::By(random.next(100..=9000)),
+                _ => Step::By(random.next(11_000..=60_000)),
+            })
+            .collect();
+        // Which track a piece lacks. Two pieces in a row that have no track
+        // in common say nothing about the clock between them.
+        let mut lacks: Vec<Option<u32>> = Vec::new();
+        for _ in 0..pieces {
+            let before = lacks.last().copied().flatten();
+            lacks.push(match random.next(0..=9) {
+                0 if before != Some(SOUND) => Some(PICTURE),
+                1 if before != Some(PICTURE) => Some(SOUND),
+                _ => None,
+            });
+        }
+        let offset = random.next(-400..=300);
+        let layout = Layout::ALL[random.next(0..=3) as usize];
+        let name = format!("random-{number}");
+        Clocked::new(offset, &steps).join(&name, &made, layout, |piece, track| {
+            lacks[piece] != Some(track)
+        });
     }
 }
