@@ -2,15 +2,20 @@
 
 use std::{error::Error, fmt, io, path::PathBuf};
 
+use allmedia_dash::DashError;
 use allmedia_hls::HlsError;
 use allmedia_net::NetError;
 
 /// One piece of a stream: what a failure is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PieceId {
-    /// The initialization section (`EXT-X-MAP`).
+    /// The initialization section (`EXT-X-MAP`, or `Initialization` in a
+    /// DASH manifest).
     Init,
-    /// A segment, by its place in the playlist counted from 0: the same
+    /// The index in front of a DASH file, which says where its segments
+    /// are. It is read and not kept.
+    Index,
+    /// A segment, by its place in the stream counted from 0: the same
     /// number as its index in [`Fetched::segments`](crate::Fetched::segments).
     Segment(usize),
 }
@@ -19,12 +24,16 @@ impl fmt::Display for PieceId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Init => f.write_str("the initialization section"),
+            Self::Index => f.write_str("the segment index"),
             Self::Segment(index) => write!(f, "segment {index}"),
         }
     }
 }
 
 /// Why a plan or a fetch ended without a result.
+///
+/// Where this speaks of a playlist, a DASH manifest is meant as well, unless
+/// it says otherwise.
 ///
 /// The messages never print a link: signed links are secrets, and messages
 /// end up in logs. The link is still there for a caller that wants it, in
@@ -44,6 +53,24 @@ pub enum StreamError {
     Net(NetError),
     /// The playlist was fetched and cannot be read.
     Playlist(HlsError),
+    /// The DASH manifest was fetched and cannot be read.
+    Manifest(DashError),
+    /// The DASH manifest has no track to fetch by this id.
+    Track {
+        /// The id that was asked for: at most 64 characters of it, and no
+        /// control characters.
+        track: String,
+        /// Why there is none.
+        reason: &'static str,
+    },
+    /// The DASH manifest gives a piece a link that cannot be used. No piece
+    /// was asked for.
+    PieceLink {
+        /// The piece whose link it is.
+        piece: PieceId,
+        /// What is wrong with it.
+        cause: DashError,
+    },
     /// The playlist is longer than [`Limits::max_playlist_bytes`].
     ///
     /// [`Limits::max_playlist_bytes`]: crate::Limits::max_playlist_bytes
@@ -94,7 +121,8 @@ pub enum StreamError {
     NotMediaPlaylist,
     /// The playlist is complete and lists no segment.
     NoSegments,
-    /// The stream is still running (the playlist has no `EXT-X-ENDLIST`).
+    /// The stream is still running: the playlist has no `EXT-X-ENDLIST`, or
+    /// the manifest is a live one or does not say where the stream ends.
     Live,
     /// The stream is encrypted the ordinary way (`METHOD=AES-128`) and no
     /// [`Decryptor`](crate::Decryptor) was given.
@@ -208,7 +236,7 @@ impl StreamError {
     /// The piece the error is about, when it is about one.
     pub fn piece(&self) -> Option<PieceId> {
         match self {
-            Self::Piece { piece, .. } => Some(*piece),
+            Self::Piece { piece, .. } | Self::PieceLink { piece, .. } => Some(*piece),
             Self::BadLink { piece }
             | Self::LinkTooLong { piece, .. }
             | Self::Expired { piece, .. }
@@ -220,13 +248,16 @@ impl StreamError {
     /// DRM, with what the playlist or manifest calls the system. That name is
     /// text from a server and ends up in messages and logs.
     pub(crate) fn drm(system: &impl fmt::Display) -> Self {
-        let name = plain(&system.to_string());
         Self::Drm {
-            system: if name.trim().is_empty() {
-                "a system not named".to_owned()
-            } else {
-                name
-            },
+            system: system_name(system),
+        }
+    }
+
+    /// `id` comes from the caller, who has it from a manifest.
+    pub(crate) fn track(id: &str, reason: &'static str) -> Self {
+        Self::Track {
+            track: plain(id),
+            reason,
         }
     }
 
@@ -240,6 +271,15 @@ impl StreamError {
 
 /// The longest a name from a server may be in a message, in characters.
 const MAX_NAME_CHARS: usize = 64;
+
+/// What a DRM system is called in messages.
+pub(crate) fn system_name(system: &impl fmt::Display) -> String {
+    let name = plain(&system.to_string());
+    if name.trim().is_empty() {
+        return "a system not named".to_owned();
+    }
+    name
+}
 
 /// A name from a server, fit for a message: no control characters, and cut
 /// when it is long.
@@ -261,6 +301,13 @@ impl fmt::Display for StreamError {
                 None => f.write_str("the playlist could not be fetched: network error"),
             },
             Self::Playlist(error) => write!(f, "the playlist cannot be read: {error}"),
+            Self::Manifest(error) => write!(f, "the manifest cannot be read: {error}"),
+            Self::Track { track, reason } => {
+                write!(f, "track \"{track}\" cannot be downloaded: {reason}")
+            }
+            Self::PieceLink { piece, cause } => {
+                write!(f, "the link of {piece} cannot be used: {cause}")
+            }
             Self::PlaylistTooLarge { limit } => {
                 write!(f, "the playlist is larger than {limit} bytes")
             }
@@ -340,6 +387,7 @@ impl Error for StreamError {
         match self {
             Self::Net(error) => Some(error),
             Self::Playlist(error) => Some(error),
+            Self::Manifest(error) | Self::PieceLink { cause: error, .. } => Some(error),
             Self::Piece { cause, .. } => Some(cause),
             Self::Io { source, .. } => Some(source),
             _ => None,

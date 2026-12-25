@@ -1,6 +1,6 @@
 [package]
 name = "allmedia-stream"
-description = "Brings an HLS stream's pieces to disk: in parallel, resumable, with bounds on what a server can make it do. Does not mux."
+description = "Brings the pieces of an HLS or DASH stream to disk: in parallel, resumable, with bounds on what a server can make it do. Does not mux."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,10 +8,12 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 readme = "README.md"
-keywords = ["hls", "m3u8", "download", "streaming", "segments"]
+keywords = ["hls", "dash", "download", "streaming", "segments"]
 categories = ["multimedia", "network-programming"]
 
 [dependencies]
+# The manifest parser: representations, their segments, the segment index.
+allmedia-dash = { path = "../allmedia-dash", version = "0.1.0" }
 # The playlist parser: master and media playlists, byte ranges, keys.
 allmedia-hls = { path = "../allmedia-hls", version = "0.1.0" }
 # The shared HTTP client: per-host limits and retries of transport errors.

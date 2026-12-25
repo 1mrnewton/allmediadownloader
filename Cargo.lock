@@ -219,6 +219,7 @@ dependencies = [
 name = "allmedia-stream"
 version = "0.1.0"
 dependencies = [
+ "allmedia-dash",
  "allmedia-hls",
  "allmedia-net",
  "tokio",
