@@ -78,7 +78,7 @@ impl Extractor for Generic {
             // Read, or let go, before anything else is asked for: a page that
             // is kept waiting keeps its place among the connections to the host.
             let page = if same_host(url, &final_url) {
-                Some(cx.read_text(page).await?)
+                Some(cx.read_text(*page).await?)
             } else {
                 drop(page);
                 None
@@ -120,7 +120,7 @@ enum Answer {
     /// A media file or a stream.
     File(Box<MediaInfo>),
     /// A web page to read.
-    Page(NetResponse),
+    Page(Box<NetResponse>),
 }
 
 /// Tells a web page from a file. A file that is no media, or one the server
@@ -152,7 +152,7 @@ async fn read_file(cx: &ExtractCx, response: NetResponse) -> Result<Answer, Extr
     if !html_page || to_save {
         return Err(ExtractError::PlainFile(final_url));
     }
-    Ok(Answer::Page(response))
+    Ok(Answer::Page(Box::new(response)))
 }
 
 /// Asks once more for a link that ends like a picture or a media file and
