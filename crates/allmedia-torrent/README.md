@@ -1,8 +1,186 @@
 # allmedia-torrent
 
-BitTorrent, written from scratch. This crate starts with the data formats and
-does no I/O: it reads and writes bytes you hand it.
+BitTorrent, written from scratch. This crate starts with the data formats:
 
-- **`bencode`**: the encoding every BitTorrent structure uses.
-- **`metainfo`**: `.torrent` files.
-- **`magnet`**: magnet links.
+- **`bencode`**: the encoding every BitTorrent structure uses (BEP 3).
+- **`metainfo`**: `.torrent` files, single-file and multi-file, with tracker
+  tiers (BEP 12) and web seeds (BEP 19).
+- **`magnet`**: magnet links (BEP 9), parsed and printed.
+
+It does no I/O. Every function works on bytes or text you already hold:
+nothing opens a file, a socket or a clock, and nothing needs an async
+runtime, so it runs the same in sync code, under any runtime, or in WASM.
+Its only dependency is `ring`, for SHA-1.
+
+Trackers, the peer protocol, pieces and storage are not here yet.
+
+## bencode
+
+`decode` gives a `Value` that borrows from the input (byte strings are slices
+of it, nothing is copied) and remembers the exact bytes each value was read
+from. `Item` is the owned counterpart for building data; it always encodes
+canonically, with dictionary keys sorted.
+
+```rust
+use allmedia_torrent::bencode::{self, Item};
+
+fn main() -> Result<(), bencode::Error> {
+    let value = bencode::decode(b"d3:cow3:moo4:spaml1:a1:bee")?;
+    assert_eq!(value.get("cow").and_then(|v| v.as_str()), Some("moo"));
+    let spam = value.get("spam").and_then(|v| v.as_list()).unwrap_or_default();
+    assert_eq!(spam.len(), 2);
+    // The bytes a value was decoded from, untouched.
+    assert_eq!(value.get("spam").map(|v| v.raw()), Some(&b"l1:a1:be"[..]));
+
+    let item = Item::dict([
+        ("spam", Item::list([Item::from("a"), Item::from("b")])),
+        ("cow", Item::from("moo")),
+    ]);
+    assert_eq!(item.encode(), b"d3:cow3:moo4:spaml1:a1:bee");
+    Ok(())
+}
+```
+
+`decode_prefix` reads one value and hands back the bytes after it, for
+messages that carry a bencoded header followed by raw data.
+
+## metainfo
+
+```rust
+use allmedia_torrent::bencode::Item;
+use allmedia_torrent::metainfo::{Error, Metainfo};
+
+fn main() -> Result<(), Error> {
+    // Normally the bytes of a .torrent file. Here one is built on the spot:
+    // two files, 40 000 bytes, in pieces of 16 384 bytes.
+    let file = |length: i64, path: &[&str]| {
+        Item::dict([
+            ("length", Item::from(length)),
+            ("path", Item::list(path.iter().map(|part| Item::from(*part)))),
+        ])
+    };
+    let info = Item::dict([
+        ("name", Item::from("album")),
+        ("piece length", Item::from(16_384)),
+        ("pieces", Item::from(vec![0; 3 * 20])),
+        ("files", Item::list([file(30_000, &["one.flac"]), file(10_000, &["art", "cover.jpg"])])),
+    ]);
+    let bytes = Item::dict([
+        ("announce", Item::from("http://tracker.example/announce")),
+        ("info", info),
+    ])
+    .encode();
+
+    let torrent = Metainfo::from_bytes(&bytes)?;
+    let info = torrent.info();
+    println!("{} names {}", torrent.info_hash(), info.name());
+    assert_eq!(info.total_length(), 40_000);
+    assert_eq!(info.piece_count(), 3);
+    assert_eq!(info.files()[1].offset(), 30_000);
+    assert_eq!(torrent.tracker_tiers(), [["http://tracker.example/announce"]]);
+
+    // Where a file belongs on disk, relative to the download folder.
+    let path = info.safe_path(1).unwrap_or_default();
+    assert!(path.ends_with("album/art/cover.jpg"));
+
+    // The same torrent as a magnet link.
+    println!("{}", torrent.magnet());
+    Ok(())
+}
+```
+
+`Info::from_bytes` reads an `info` dictionary on its own, which is how a
+download that starts from a magnet link receives it from peers.
+
+## magnet
+
+```rust
+use allmedia_torrent::magnet::{Error, Magnet};
+
+fn main() -> Result<(), Error> {
+    let magnet: Magnet = "magnet:?xt=urn:btih:a9993e364706816aba3e25717850c26c9cd0d89d\
+        &dn=Some+file.iso&xl=1048576\
+        &tr=udp%3A%2F%2Ftracker.example%3A6969%2Fannounce\
+        &ws=https%3A%2F%2Fmirror.example%2Fsome%20file.iso"
+        .parse()?;
+    assert_eq!(magnet.info_hash().to_string(), "a9993e364706816aba3e25717850c26c9cd0d89d");
+    assert_eq!(magnet.name(), Some("Some file.iso"));
+    assert_eq!(magnet.length(), Some(1_048_576));
+    assert_eq!(magnet.trackers(), ["udp://tracker.example:6969/announce"]);
+    assert_eq!(magnet.web_seeds(), ["https://mirror.example/some file.iso"]);
+
+    // Printing gives a link that parses to the same value.
+    let again: Magnet = magnet.to_string().parse()?;
+    assert_eq!(again, magnet);
+
+    // The older base32 form names the same torrent.
+    let base32: Magnet = "magnet:?xt=urn:btih:VGMT4NSHA2AWVOR6EVYXQUGCNSONBWE5".parse()?;
+    assert_eq!(base32.info_hash(), magnet.info_hash());
+    Ok(())
+}
+```
+
+## Input from strangers
+
+Torrent files and magnet links come from anyone, so everything here expects
+the worst of its input.
+
+- **No panics.** Every failure is an error value. The tests feed 23 000
+  random and damaged inputs through the decoder and the torrent reader.
+- **Nesting is bounded.** Lists and dictionaries may sit 100 deep
+  (`bencode::MAX_DEPTH`); a `.torrent` file needs five levels. A megabyte of
+  `l` is refused after 101 bytes.
+- **No length is trusted.** A string length is compared with the bytes left
+  before it is used; integers are `i64` and overflow is an error; file
+  lengths are added with an overflow check. Memory use follows the size of
+  the input, never a number inside it.
+- **Paths cannot leave the download folder.** See below.
+
+### What is accepted, and what is not
+
+| Input | Treatment |
+|---|---|
+| Integers with leading zeros, `-0`, no digits | Rejected |
+| A string longer than the data left, bytes after the top value | Rejected |
+| Dictionary keys out of order | Accepted; the bytes are kept as they are, because such files exist and their info-hash is that of those bytes. `Dict::is_sorted` tells |
+| The same dictionary key twice | Rejected: two readers could pick different values |
+| Names that are not UTF-8 | The `name.utf-8` / `path.utf-8` variant is used when present; otherwise bytes that are not UTF-8 become U+FFFD. The hashes do not depend on names, so the torrent still downloads |
+| Piece length of zero or less, `pieces` not a multiple of 20 bytes, a piece count that does not match the lengths, a negative length, no files, both `length` and `files` | Rejected |
+| Malformed keys around `info` (trackers, web seeds, comment, dates) | Skipped; they are hints |
+| A version 2 torrent or magnet link without a version 1 hash | `Unsupported`. A hybrid is read as version 1 |
+| Unknown magnet parameters | Kept, in order, and printed again |
+
+### The info-hash
+
+It is the SHA-1 of the `info` dictionary as its bytes stood in the file, never
+of a re-encoding. A file with unsorted keys, or with keys this crate does not
+know, gets the same hash every other client gives it.
+
+### File paths
+
+A torrent is refused if its name or any part of a file's path is empty, is
+`.` or `..`, contains `/` or `\`, is a drive such as `C:`, or contains a NUL
+byte; an absolute path is refused in every form it can take.
+
+What remains goes through `Info::safe_path`, the only path that should reach
+the disk. It replaces what some file systems cannot hold (`< > : " | ? *`,
+control characters, dots and spaces at the end of a name) with `_` and puts a
+`_` before names Windows keeps for devices (`CON`, `NUL`, `COM1` ...). The
+rules are the same on every system, so a torrent lands on the same paths
+everywhere. Two files that would land on one path, or a file standing where
+another needs a folder, make the torrent invalid.
+
+Left to the code that writes files, because it depends on the disk: names
+that differ only in letter case, and names too long for the file system.
+
+## Example
+
+`torrent-info` prints what a `.torrent` file or a magnet link says:
+
+```text
+cargo run -p allmedia-torrent --example torrent-info -- some.torrent
+cargo run -p allmedia-torrent --example torrent-info -- "magnet:?xt=urn:btih:..."
+```
+
+Part of [All Media Downloader](https://github.com/1mrnewton/allmediadownloader).
+Licensed under MIT or Apache-2.0, at your option.

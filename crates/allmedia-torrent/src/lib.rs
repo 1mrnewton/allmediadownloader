@@ -41,3 +41,8 @@ pub mod metainfo;
 pub use info_hash::{InfoHash, ParseInfoHashError};
 pub use magnet::Magnet;
 pub use metainfo::{Info, Metainfo};
+
+/// Runs the examples of the README as tests, so they cannot go stale.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeExamples;
