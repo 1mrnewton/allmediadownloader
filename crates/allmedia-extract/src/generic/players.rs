@@ -20,14 +20,14 @@ impl Player {
 }
 
 /// The players in the markup of `page`, in document order. What is commented
-/// out isn't on the page, and markup in a script is text that the script may
-/// or may not put there.
+/// out isn't on the page, and markup in a script or a `<template>` is there
+/// for a script that may or may not show it.
 pub(super) fn on_page(page: &str) -> Vec<Player> {
     scan(page, false)
 }
 
-/// The players in the markup of `page` and in its scripts. A tag in a script
-/// may be a template, whose links are no links yet.
+/// The players in the markup of `page` and in its scripts and templates.
+/// Their links may have yet to be filled in.
 pub(super) fn with_scripts(page: &str) -> Vec<Player> {
     scan(page, true)
 }
@@ -35,6 +35,8 @@ pub(super) fn with_scripts(page: &str) -> Vec<Player> {
 fn scan(page: &str, scripts: bool) -> Vec<Player> {
     let lower = page.to_ascii_lowercase();
     let mut players: Vec<Player> = Vec::new();
+    // How many templates are open, one in the other.
+    let mut templates = 0_usize;
     // Whether the last player is an element that is still open.
     let mut is_open = false;
     // Where the last `<source>` outside of an element ended, or what may stand
@@ -60,6 +62,17 @@ fn scan(page: &str, scripts: bool) -> Vec<Player> {
                 break;
             };
             at += end;
+        } else if is_named(rest, "template") {
+            let (tag, end) = html::start_tag(page, at + "template".len());
+            // One with this attribute is shown where it stands.
+            if templates > 0 || tag.attr("shadowrootmode").is_none() {
+                templates += 1;
+            }
+            at = end;
+        } else if is_named(rest, "/template") {
+            templates = templates.saturating_sub(1);
+        } else if !scripts && templates > 0 {
+            // Not on the page.
         } else if is_named(rest, "/video") || is_named(rest, "/audio") {
             is_open = false;
         } else if let Some(name) = ["video", "audio"].into_iter().find(|n| is_named(rest, n)) {
@@ -185,6 +198,24 @@ mod tests {
     }
 
     #[test]
+    fn templates_are_no_markup() {
+        let page = r#"<video src="a"><template></video><source src="{{ url }}"></template>
+            <source src="b"></video>
+            <template id="t"><template><video src="{{ a }}"></video></template>
+            <script>"</template>"</script><!-- </template> --><video src="{{ b }}"></video></template>
+            <video src="c"></video>"#;
+        assert_eq!(links(&on_page(page)), ["a b", "c"]);
+        let all = ["a", "{{ url }}", "b", "{{ a }}", "{{ b }}", "c"];
+        assert_eq!(links(&with_scripts(page)), all);
+
+        // The inside of a component that comes with the page is shown.
+        let page = r#"<my-player><template shadowrootmode="open"><video src="a"></video>
+            <template><video src="{{ b }}"></video></template><video src="c"></video></template>
+            </my-player><video src="d"></video>"#;
+        assert_eq!(links(&on_page(page)), ["a", "c", "d"]);
+    }
+
+    #[test]
     fn other_tags_and_broken_ones() {
         assert!(on_page("<videos src=a><video-js src=b><sources src=c></video>").is_empty());
         for (page, want) in [
@@ -196,6 +227,9 @@ mod tests {
             ("<!--", 0),
             ("<!-- <video src=a>", 0),
             ("<script><video src=a>", 0),
+            ("<template><video src=a>", 0),
+            ("</template><video src=a>", 1),
+            ("<template-x><video src=a>", 1),
             ("é<é<video src=é>é", 1),
         ] {
             assert_eq!(on_page(page).len(), want, "{page}");
@@ -210,6 +244,7 @@ mod tests {
             "<!--",
             "<!-->",
             "<script>",
+            "<template>",
             "<source>",
             "<source src=a>",
             "<source src=a></source",

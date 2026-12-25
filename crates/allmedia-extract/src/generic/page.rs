@@ -1064,6 +1064,10 @@ mod tests {
         let player = r#"<!-- <video src="/old.mp4"> --><video src="/a.mp4"></video>"#;
         assert_eq!(paths(&format!("{player}{script}")), ["/a.mp4"]);
         assert_eq!(paths(script), ["/b.mp4"]);
+        let template = |link: &str| format!(r#"<template><video src="{link}"></video></template>"#);
+        let page = template("{{ url }}.mp4") + player;
+        assert_eq!(paths(&page), ["/a.mp4"]);
+        assert_eq!(paths(&template("/c.mp4")), ["/c.mp4"]);
     }
 
     #[test]
