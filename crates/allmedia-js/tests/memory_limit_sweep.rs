@@ -69,3 +69,10 @@ fn an_object_filled_with_objects_ends_at_the_limit_wherever_it_falls() {
         "var bag = {}; for (var i = 0; ; i++) { bag['key' + i] = { index: i }; }",
     );
 }
+
+#[test]
+fn a_map_filled_with_arrays_ends_at_the_limit_wherever_it_falls() {
+    assert_always_the_memory_limit(
+        "var map = new Map(); for (var i = 0; ; i++) { map.set('key' + i, [i]); }",
+    );
+}
