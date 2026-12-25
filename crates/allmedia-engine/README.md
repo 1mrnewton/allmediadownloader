@@ -35,9 +35,11 @@ A multi-connection HTTP download engine ("download accelerator") for tokio apps.
   downloads on it. A download that starts gets a connection at once and its
   even part soon after: the others close connections they hold beyond theirs
   at their next chunk, or within a quarter second when none arrives, and
-  those ranges stay open to their remaining connections. When a download ends, the others grow back. With more
-  downloads than connections they take turns, except one that cannot resume,
-  which keeps its connection.
+  those ranges stay open to their remaining connections. When a download
+  ends, the others grow back. With more downloads than connections they take
+  turns of about two seconds: one that starts then waits until a turn ends,
+  and the download that has been without a connection longest goes first. A
+  download that cannot resume keeps its connection.
 - **Speed limits**: per download and engine-wide, adjustable live. The
   engine-wide limit is divided evenly between the running downloads, whatever
   their number of connections; what one doesn't use goes to the others, and
