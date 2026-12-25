@@ -302,7 +302,7 @@ fn unavailable(reason: Option<&str>) -> ExtractError {
         return ExtractError::NotFound;
     };
     let lower = reason.to_ascii_lowercase();
-    if lower.starts_with("nsfw") || lower.contains("age") {
+    if lower.starts_with("nsfw") || lower.starts_with("age") {
         ExtractError::LoginRequired
     } else if lower.contains("withheld") || lower.contains("geo") {
         ExtractError::GeoBlocked
@@ -1417,6 +1417,15 @@ mod tests {
             ExtractError::NotFound
         ));
         assert!(matches!(unavailable(json!(null)), ExtractError::NotFound));
+        assert!(matches!(
+            unavailable(json!("NsfwViewerHasNoStatedAge")),
+            ExtractError::LoginRequired
+        ));
+        // "age" inside another word is not an age check.
+        assert!(matches!(
+            unavailable(json!("Damaged")),
+            ExtractError::Refused(_)
+        ));
         match unavailable(json!("SomethingNew")) {
             ExtractError::Refused(why) => assert_eq!(why, "the post is unavailable (SomethingNew)"),
             other => panic!("expected a refusal, got {other}"),
