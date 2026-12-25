@@ -113,7 +113,7 @@ test("a page that changes its address by script keeps only what it has just fetc
   await browser.settle();
   expect((await browser.rows(1)).map((row) => row.id)).toEqual([2]);
   // The page may have reported its players before the event came.
-  expect(browser.told).toEqual(Array(2).fill([1, { type: "again" }]));
+  expect(browser.told).toEqual(Array(2).fill([1, { type: "again", on: true }]));
 });
 
 test("a new document in a frame clears what that frame had", async () => {

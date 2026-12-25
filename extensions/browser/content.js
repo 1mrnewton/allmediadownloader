@@ -22,7 +22,7 @@ globalThis.AllMedia.watch = (window, runtime) => {
 
   /** Sends a message; `null` when there is nobody any more to answer it. */
   async function ask(message) {
-    if (stopped) return null;
+    if (stopped || document.prerendering) return null;
     try {
       return await runtime.sendMessage(message);
     } catch {
@@ -255,10 +255,13 @@ globalThis.AllMedia.watch = (window, runtime) => {
   runtime.onMessage.addListener(onMessage);
 
   function onMessage(message, from, reply) {
-    if (from.id !== runtime.id) return;
+    if (from.id !== runtime.id || document.prerendering) return;
     if (message.type === "alone") reply(alone());
     if (message.type === "catch") setOn(message.on);
-    if (message.type === "again") lookAgain(message.round);
+    if (message.type === "again") {
+      setOn(message.on);
+      lookAgain(message.round);
+    }
     if (message.type === "notice") {
       forget();
       say(outcome(message));
@@ -294,7 +297,15 @@ globalThis.AllMedia.watch = (window, runtime) => {
     button.host.remove();
   }
 
-  ask({ type: "hello" }).then((answer) => setOn(answer?.on));
+  async function begin() {
+    const answer = await ask({ type: "hello" });
+    if (answer) setOn(answer.on);
+  }
+
+  // Chrome can load a page before the user goes there. Until then the tab
+  // belongs to the page that is shown, and this one has nothing to say.
+  if (document.prerendering) document.addEventListener("prerenderingchange", begin, { once: true });
+  else begin();
 };
 
 {

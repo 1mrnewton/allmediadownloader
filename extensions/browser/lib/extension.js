@@ -14,6 +14,8 @@ const MENU = "download";
 const BADGE = "#0B7285"; // the light theme's accent, tested against theme.css
 const WEB = { urls: ["http://*/*", "https://*/*"] };
 const REQUESTS = { ...WEB, types: ["media", "xmlhttprequest", "object", "main_frame", "sub_frame", "other"] };
+/** So many pages loaded ahead are remembered; most are never gone to. */
+const MAX_EARLY = 10;
 const CAUGHT_TYPES = new Set(["media", "xmlhttprequest", "object"]);
 
 export function start(api) {
@@ -62,16 +64,25 @@ export function start(api) {
 
   /**
    * The tab has a new list. Its scripts may have spoken before that: when the
-   * page's address was changed by script, or when the page was in the browser's
-   * cache all the time. So they are asked to report everything again.
+   * page's address was changed by script, or when the page was loaded already,
+   * in the browser's cache or ahead of the click. So they are told whether they
+   * have anything to do here, and asked to report everything again.
    */
   async function begun(tabId) {
     await changed(tabId);
-    const { round, unsure } = store.get(tabId);
-    api.tabs.sendMessage(tabId, { type: "again", ...(unsure.length && { round }) }).catch(() => {});
+    const { url, round, unsure } = store.get(tabId);
+    const message = { type: "again", on: settings.catches(url), ...(unsure.length && { round }) };
+    api.tabs.sendMessage(tabId, message).catch(() => {});
+  }
+
+  function take(tabId, tab, caught, request) {
+    const id = tabs.answered(tab, caught);
+    if (id !== null && request) book.keep(tabId, id, request.headers);
   }
 
   // Requests
+
+  const early = new Early();
 
   const { OnSendHeadersOptions } = api.webRequest;
   api.webRequest.onSendHeaders.addListener(
@@ -87,7 +98,7 @@ export function start(api) {
   api.webRequest.onResponseStarted.addListener(
     (details) => {
       const request = book.take(details.requestId);
-      if (!CAUGHT_TYPES.has(details.type) || details.documentLifecycle === "prerender") return;
+      if (!CAUGHT_TYPES.has(details.type)) return;
       // Nearly all requests end here, without a look at the tab.
       const caught = {
         url: details.url,
@@ -97,14 +108,15 @@ export function start(api) {
         headers: details.responseHeaders,
         script: details.type === "xmlhttprequest",
         frame: details.frameId,
-        at: request?.at ?? details.timeStamp,
+        // Begun before the tab belonged to this very page, it is not an earlier one's.
+        at: request && !request.ahead ? request.at : details.timeStamp,
       };
       if (!tabs.worthALook(caught)) return;
+      if (details.documentLifecycle === "prerender") return early.add(details.documentId, { caught, request });
       inOrder(async () => {
         const tab = await watched(details.tabId);
         if (!tab) return;
-        const id = tabs.answered(tab, caught);
-        if (id !== null && request) book.keep(details.tabId, id, request.headers);
+        take(details.tabId, tab, caught, request);
         await changed(details.tabId);
       });
     },
@@ -116,11 +128,18 @@ export function start(api) {
 
   // Pages
 
-  api.webNavigation.onCommitted.addListener(({ tabId, frameId, url, timeStamp, documentLifecycle }) => {
+  // A page loaded ahead of the click is committed twice: then, and when the
+  // user goes there. Only then does the tab belong to it.
+  api.webNavigation.onCommitted.addListener(({ tabId, frameId, url, timeStamp, documentId, documentLifecycle }) => {
     if (documentLifecycle === "prerender") return;
     inOrder(async () => {
       if (frameId === 0) {
-        tabs.navigated(store.open(tabId), url, timeStamp);
+        const tab = store.open(tabId);
+        tabs.navigated(tab, url, timeStamp);
+        const waiting = early.take(documentId);
+        if (settings.catches(url)) {
+          for (const { caught, request } of waiting) take(tabId, tab, { ...caught, frame: 0, at: timeStamp }, request);
+        }
         await begun(tabId);
       } else if (store.get(tabId) && tabs.frameNavigated(store.get(tabId), frameId, timeStamp)) {
         await changed(tabId);
@@ -128,8 +147,8 @@ export function start(api) {
     });
   });
 
-  api.webNavigation.onHistoryStateUpdated.addListener(({ tabId, frameId, url, timeStamp }) => {
-    if (frameId !== 0) return;
+  api.webNavigation.onHistoryStateUpdated.addListener(({ tabId, frameId, url, timeStamp, documentLifecycle }) => {
+    if (frameId !== 0 || documentLifecycle === "prerender") return;
     inOrder(async () => {
       if (tabs.moved(store.open(tabId), url, timeStamp)) await begun(tabId);
     });
@@ -271,6 +290,28 @@ export function start(api) {
     for (const { id, url } of await api.tabs.query({})) {
       api.tabs.sendMessage(id, { type: "catch", on: settings.catches(url) }).catch(() => {});
     }
+  }
+}
+
+/**
+ * What pages fetched that the browser loads ahead of the click, by document.
+ * In memory only, like the headers that come with it.
+ */
+class Early {
+  #documents = new Map();
+
+  add(documentId, one) {
+    if (!documentId) return;
+    const all = this.#documents.get(documentId) ?? [];
+    this.#documents.set(documentId, all);
+    if (all.length < tabs.MAX_ENTRIES) all.push(one);
+    if (this.#documents.size > MAX_EARLY) this.#documents.delete(this.#documents.keys().next().value);
+  }
+
+  take(documentId) {
+    const all = this.#documents.get(documentId) ?? [];
+    this.#documents.delete(documentId);
+    return all;
   }
 }
 

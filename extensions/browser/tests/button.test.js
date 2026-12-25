@@ -187,7 +187,7 @@ test("players are reported again when the list was cleared", async () => {
   expect(page.of("media")).toHaveLength(1);
   page.show({ persisted: true });
   await page.later(600);
-  page.tell({ type: "again" });
+  page.tell({ type: "again", on: true });
   await page.later(600);
   expect(page.of("media")).toHaveLength(3);
 });

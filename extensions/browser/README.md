@@ -145,6 +145,9 @@ Reload pages that were open before.
 
 Worth a closer look, because the documentation leaves it open:
 
+- a video page that Chrome loads ahead of the click (its "Preload pages"
+  setting), and going back to a protected video: Chrome documents a second
+  `onCommitted` for both, and here only stand-ins sent it;
 - whether `Authorization` is in what Chrome shows. Its page says that
   `onBeforeSendHeaders` does not get it, and nothing about `onSendHeaders`,
   which is used here;
@@ -191,10 +194,13 @@ Read on 2026-12-25.
   [webNavigation](https://developer.chrome.com/docs/extensions/reference/api/webNavigation),
   [native messaging](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging),
   [the life of a service worker](https://developer.chrome.com/docs/extensions/develop/concepts/service-workers/lifecycle),
-  [content scripts](https://developer.chrome.com/docs/extensions/reference/manifest/content-scripts)
+  [content scripts](https://developer.chrome.com/docs/extensions/reference/manifest/content-scripts),
+  [pages loaded ahead or kept in the cache](https://developer.chrome.com/blog/extension-instantnav),
+  [prerendering](https://developer.chrome.com/docs/web-platform/prerender-pages)
 - MDN: [webRequest](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/webRequest),
   [onSendHeaders](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/webRequest/onSendHeaders),
   [DownloadItem](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/downloads/DownloadItem),
+  [getAllFrames](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/webNavigation/getAllFrames),
   [background scripts](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Background_scripts),
   the manifest keys [background](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/background),
   [action](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/action),

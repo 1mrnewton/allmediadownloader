@@ -181,6 +181,122 @@ describe("a protected video stays protected", () => {
   });
 });
 
+describe("a page that the browser loads ahead of the click", () => {
+  const VIDEO = "https://video.test/watch";
+  const AHEAD = { documentId: "ahead", documentLifecycle: "prerender" };
+
+  /** A search page with the video's page loaded behind it. */
+  async function ahead(browser = new Browser()) {
+    await browser.visit(1, "https://search.test/", "Search");
+    browser.api.webNavigation.onCommitted.fire({ tabId: 1, frameId: 5, url: VIDEO, timeStamp: browser.now(), ...AHEAD });
+    const page = new Page();
+    page.location.href = VIDEO;
+    page.document.prerendering = true;
+    await browser.join(AllMedia, 1, page, 5);
+    page.player("video", "blob:https://video.test/1");
+    await page.later(600);
+    return { browser, page };
+  }
+
+  const start = (page) => {
+    page.document.prerendering = false;
+    page.document.fire("prerenderingchange");
+  };
+  const show = async (browser) => {
+    browser.scripts[0].frameId = 0;
+    await browser.visit(1, VIDEO, "The film", { documentId: "ahead", documentLifecycle: "active" });
+  };
+
+  test("adds nothing to the page in front of it", async () => {
+    const { browser, page } = await ahead();
+    await browser.request(1, "https://cdn.test/v/master.m3u8", { ...HLS, frameId: 5, document: AHEAD });
+    browser.api.webNavigation.onHistoryStateUpdated.fire({ tabId: 1, frameId: 0, url: `${VIDEO}?1`, timeStamp: browser.now(), ...AHEAD });
+    await page.later(600);
+    expect(await browser.rows(1)).toEqual([]);
+    expect((await browser.popup(1, { type: "view" })).site).toBe("search.test");
+    expect(browser.badges.get(1)).toBe("");
+  });
+
+  for (const first of ["the script", "the browser"]) {
+    test(`has its video once it is shown, if ${first} speaks first`, async () => {
+      const { browser, page } = await ahead();
+      if (first === "the script") {
+        start(page);
+        await page.later(600);
+        await show(browser);
+      } else {
+        page.document.prerendering = false;
+        await show(browser);
+        start(page);
+      }
+      await page.later(600);
+      await browser.settle();
+      expect(await browser.rows(1)).toMatchObject([{ title: "The film", facts: { stream: true } }]);
+      expect(browser.badges.get(1)).toBe("1");
+      await page.point(100, 100);
+      await browser.settle();
+      page.document.querySelector("allmedia-button").shadow.querySelector(".main").fire("click");
+      await browser.settle();
+      expect(browser.messages("add")[0].links[0].url).toBe(VIDEO);
+    });
+  }
+
+  test("keeps the manifest it fetched before, with its headers", async () => {
+    const { browser, page } = await ahead();
+    await browser.request(1, "https://cdn.test/v/master.m3u8", { ...HLS, frameId: 5, document: AHEAD });
+    await browser.request(1, "https://cdn.test/x/master.m3u8", { ...HLS, frameId: 6, document: { ...AHEAD, documentId: "another" } });
+    start(page);
+    await show(browser);
+    await page.later(600);
+    await browser.settle();
+    const rows = await browser.rows(1);
+    expect(rows).toHaveLength(1);
+    await browser.popup(1, { type: "download", id: rows[0].id });
+    const [link] = browser.messages("add")[0].links;
+    expect(link.url).toBe("https://cdn.test/v/master.m3u8");
+    expect(link.headers).not.toEqual([]);
+  });
+
+  test("has the manifest that was answered only once it was shown", async () => {
+    const { browser, page } = await ahead();
+    const request = { requestId: "slow", tabId: 1, type: "xmlhttprequest", method: "GET", url: "https://cdn.test/v/master.m3u8" };
+    browser.api.webRequest.onSendHeaders.fire({ ...request, frameId: 5, timeStamp: browser.now(), requestHeaders: [], ...AHEAD });
+    start(page);
+    await show(browser);
+    browser.api.webRequest.onResponseStarted.fire({
+      ...request,
+      frameId: 0,
+      timeStamp: browser.now(),
+      statusCode: 200,
+      responseHeaders: [{ name: "Content-Type", value: HLS.mime }],
+      ...AHEAD,
+      documentLifecycle: "active",
+    });
+    await page.later(600);
+    await browser.settle();
+    await browser.popup(1, { type: "download", id: (await browser.rows(1))[0].id });
+    expect(browser.messages("add")[0].links[0].url).toBe("https://cdn.test/v/master.m3u8");
+  });
+
+  test("goes by the switch of its own site, not of the page before", async () => {
+    for (const [off, rows] of [["https://search.test/", 1], [VIDEO, 0]]) {
+      const browser = new Browser();
+      await browser.visit(1, off);
+      await browser.popup(1, { type: "set", name: "site", on: false });
+      const { page } = await ahead(browser);
+      await browser.request(1, "https://cdn.test/v/master.m3u8", { ...HLS, frameId: 5, document: AHEAD });
+      // It asks while the tab still counts as the search page.
+      start(page);
+      await page.later(10);
+      await show(browser);
+      await page.later(600);
+      await browser.settle();
+      expect(await browser.rows(1)).toHaveLength(rows);
+      expect(page.observers[0].on).toBe(rows === 1);
+    }
+  });
+});
+
 describe("streams and players", () => {
   test("with two players and two streams there is no button, and the popup has both", async () => {
     const { browser, page, later, point, links } = await open();

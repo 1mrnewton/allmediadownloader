@@ -163,10 +163,12 @@ export class Browser {
 
   /** Lets the real script run in a stand-in page, as the one of a tab's frame. */
   async join(AllMedia, tabId, page, frameId = 0) {
+    // The browser gives a page loaded ahead another frame's number once it is shown.
+    const script = { tabId, frameId };
     AllMedia.watch(page, {
       id: ID,
-      onMessage: { addListener: (hear) => this.scripts.push({ tabId, frameId, hear }) },
-      sendMessage: (message) => this.page(tabId, message, { frameId, url: page.location.href }),
+      onMessage: { addListener: (hear) => this.scripts.push(Object.assign(script, { hear })) },
+      sendMessage: (message) => this.page(tabId, message, { frameId: script.frameId, url: page.location.href }),
     });
     await this.settle();
   }
@@ -189,9 +191,9 @@ export class Browser {
     return this.#clock;
   }
 
-  async visit(tabId, url, title = "A page", { later = 0 } = {}) {
+  async visit(tabId, url, title = "A page", { later = 0, ...document } = {}) {
     this.tabs.set(tabId, { url, title });
-    this.api.webNavigation.onCommitted.fire({ tabId, frameId: 0, url, timeStamp: this.now(later) });
+    this.api.webNavigation.onCommitted.fire({ tabId, frameId: 0, url, timeStamp: this.now(later), ...document });
     await this.settle();
   }
 
@@ -203,9 +205,10 @@ export class Browser {
 
   /** One request of a page and its answer. */
   async request(tabId, url, options = {}) {
+    const { document = {} } = options;
     const { type = "xmlhttprequest", mime = "", size, status = 200, send = {}, answer = {}, frameId = 0, method = "GET", from, later } = options;
     const requestId = String(++this.#requests);
-    const common = { requestId, tabId, frameId, type, method };
+    const common = { requestId, tabId, frameId, type, method, ...document };
     const list = (headers) => Object.entries(headers).map(([name, value]) => ({ name, value }));
     const requestHeaders = list({ Referer: "https://site.test/", "User-Agent": "Test/1.0", Accept: "*/*", ...send });
     if (from) this.api.webRequest.onSendHeaders.fire({ ...common, url: from, timeStamp: this.now(later), requestHeaders });

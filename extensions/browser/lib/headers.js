@@ -27,12 +27,14 @@ export class HeaderBook {
   /** What is needed of a page load that may become a download, by address. */
   #loads = new Map();
 
-  sent({ requestId, url, method, type, timeStamp, requestHeaders }) {
+  sent({ requestId, url, method, type, timeStamp, requestHeaders, documentLifecycle }) {
     const before = this.#open.get(requestId);
     // Redirects keep the id: the first address stays, the headers are the last ones.
     this.#open.set(requestId, {
       first: before?.first ?? url,
       at: before?.at ?? timeStamp,
+      /** Whether the page was still being loaded ahead of the click. */
+      ahead: before?.ahead ?? documentLifecycle === "prerender",
       headers: pick(requestHeaders, { clicked: true }),
     });
     trim(this.#open, MAX_OPEN);
