@@ -102,8 +102,9 @@ pub struct SpeedMeter {
     latest: Point,
     /// The first time the counter rose, and its value.
     first: Option<Point>,
-    /// When the last stall ended.
-    resumed: Duration,
+    /// When bytes began to flow: the first rise, or the one that ended the last
+    /// stall.
+    flowing_since: Duration,
     /// When the last reading was taken.
     read: Duration,
     /// The displayed speed, in bytes per second. 0 in a stall.
@@ -132,7 +133,7 @@ impl SpeedMeter {
             points,
             latest: Point::default(),
             first: None,
-            resumed: Duration::ZERO,
+            flowing_since: Duration::ZERO,
             read: Duration::ZERO,
             speed: 0,
             eta: None,
@@ -156,27 +157,20 @@ impl SpeedMeter {
             self.record(now, downloaded);
         }
         let step = now - std::mem::replace(&mut self.read, now);
-        let Some(first) = self.first else {
+        if self.first.is_none() {
             return 0;
-        };
+        }
 
         self.speed = if now - self.latest.at >= SPEED_WINDOW {
             0
         } else {
-            self.average(now, SPEED_WINDOW, self.since()).0.round() as u64
+            self.average(now, SPEED_WINDOW).0.round() as u64
         };
 
-        let flowing = now - first.at.max(self.resumed);
+        let flowing = now - self.flowing_since;
         let before = self.eta.take();
         if flowing >= SETTLED {
-            // The wait for the first write says little about the rest: the
-            // server may have been slow to answer. It is left out as soon as
-            // there is enough without it.
-            let mut since = self.since();
-            if self.latest.at - first.at >= first.at * 2 {
-                since = since.max(first.at);
-            }
-            let (speed, pending) = self.average(now, ETA_WINDOW, since);
+            let (speed, pending) = self.average(now, ETA_WINDOW);
             let counted = self.latest.bytes as f64 + pending;
             let arrived = before.map_or(counted, |before| {
                 let expected = before.arrived + speed * step.as_secs_f64();
@@ -221,8 +215,9 @@ impl SpeedMeter {
         let rise = Point { at: now, bytes };
         if self.first.is_none() {
             self.first = Some(rise);
+            self.flowing_since = now;
         } else if now - self.latest.at >= SPEED_WINDOW {
-            self.resumed = now;
+            self.flowing_since = now;
         }
         // Keeps the first rise, and one that a silence follows.
         let last = self.points.back().map_or(Duration::ZERO, |p| p.at);
@@ -237,20 +232,14 @@ impl SpeedMeter {
         self.latest = rise;
     }
 
-    /// How far back an average may look: to the start, or to the end of the last
-    /// stall once bytes have flowed for a moment since.
-    fn since(&self) -> Duration {
-        if self.latest.at >= self.resumed + SETTLED {
-            self.resumed
-        } else {
-            Duration::ZERO
-        }
-    }
-
-    /// The weighted average speed over the last `window`, but not from before
-    /// `since`. Also the bytes that have arrived for the next write by now,
+    /// The weighted average speed over the last `window`. Also the bytes that have arrived for the next write by now,
     /// going by the longest wait for one.
-    fn average(&self, now: Duration, window: Duration, since: Duration) -> (f64, f64) {
+    fn average(&self, now: Duration, window: Duration) -> (f64, f64) {
+        // Not from before the bytes began to flow, but over a second of rises at
+        // least.
+        let since = self
+            .flowing_since
+            .min(self.latest.at.saturating_sub(SETTLED));
         let start = now.saturating_sub(window).max(since);
         let length = (now - start).as_secs_f64();
         let rises = || self.rises().take_while(|rise| rise.to > start);
@@ -364,14 +353,15 @@ mod tests {
         let at = |secs| t0 + Duration::from_secs(secs);
         assert_eq!(m.sample(at(0), 0), 0);
         assert_eq!(m.sample(at(1), 1000), 1000);
-        // The lower of 3000 bytes in 2 s and, from the first rise on, 2000 in 1.
-        assert_eq!(m.sample(at(2), 3000), 1500);
-        // The middle of the 3 s counts most.
-        assert_eq!(m.sample(at(3), 5000), 1708);
+        // From the first rise on: how long it took to gather is not known.
+        assert_eq!(m.sample(at(2), 3000), 2000);
+        assert_eq!(m.sample(at(3), 5000), 2000);
+        // The last of the 3 s counts less than its third.
+        assert_eq!(m.sample(at(4), 10_000), 2875);
 
         let p = Progress {
-            downloaded: 5000,
-            total: Some(20_000),
+            downloaded: 10_000,
+            total: Some(30_000),
             connections: 1,
         };
         assert_eq!(m.eta_secs(&p), Some(8));

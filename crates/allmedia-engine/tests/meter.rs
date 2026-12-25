@@ -195,11 +195,14 @@ fn stall_at_2_mib_s_halves_in_3_s_reads_0_within_5_s_and_never_rises() {
 }
 
 #[test]
-fn after_a_60_s_stall_speed_is_back_in_5_s_and_time_left_in_2_s() {
+fn after_a_60_s_stall_speed_climbs_at_once_and_is_back_in_1_2_s_and_time_left_in_2_s() {
     let counter = |ms: u64| (ms.min(20_000) + ms.saturating_sub(80_000)) * RATE / 1000;
     for r in feed(every(100, 100_000), 200 * RATE, counter) {
         assert!(r.speed <= RATE + RATE / 1000, "{r:?}");
-        if r.ms > 85_000 {
+        if r.ms >= 80_600 {
+            assert!(r.speed > RATE / 4, "{r:?}");
+        }
+        if r.ms >= 81_200 {
             assert!(off_by(r.speed, RATE) < 0.01, "{r:?}");
         }
         if r.ms > 80_000 {
@@ -686,6 +689,10 @@ fn a_40_s_stall_reads_0_when_promised_and_speed_is_right_10_s_after_it() {
             // reading more, as a write counts from when it is seen.
             for s in after(&seen, 55.65).iter().take_while(|s| s.at < 89.0) {
                 assert_eq!((s.speed, s.eta), (0, None), "{seed}: {s:?}");
+            }
+            // Not close to 0 first and then a jump.
+            for s in after(&seen, 92.0).iter() {
+                assert!(s.off() < 0.35, "{seed}: {s:?}");
             }
             for s in after(&seen, 100.0).iter() {
                 assert!(s.off() < 0.15, "{seed}: {s:?}");
