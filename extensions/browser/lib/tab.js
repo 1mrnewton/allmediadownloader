@@ -3,7 +3,7 @@
 // of it. Every function that changes something returns whether it did.
 
 import { isAd, isProtectedService, web } from "./hosts.js";
-import { MAX_URL, belongsTo, classify, describe, fileName, goesBefore, isLike, isQuality, keyOf, liesBy, namedAsPiece, placeKey } from "./media.js";
+import { MAX_URL, belongsTo, classify, describe, fileName, goesBefore, isBeside, isLike, isQuality, keyOf, liesBy, namedAsPiece, placeKey } from "./media.js";
 
 export const MAX_ENTRIES = 50;
 /** So many different files fetched by the script of one player are pieces. */
@@ -122,7 +122,7 @@ export function answered(tab, request) {
   if (!known) {
     if (found.kind === "hls" && joinsFamily(tab, request, key)) return null;
     const before = tab.aside.find(isIt);
-    const piece = found.kind === "file" && isPieceOfTag(tab, request);
+    const piece = found.kind === "file" && (isPieceOfTag(tab, request) || (before && piecesOfTag(tab, before).length > 0));
     if (before && !piece) restore(tab, before);
     known = before;
   }
@@ -143,10 +143,15 @@ export function answered(tab, request) {
     script: !!request.script,
   });
   if (found.kind === "file" && isPieceOfTag(tab, request)) {
-    tab.aside = [...tab.aside, entry].slice(-MAX_ENTRIES);
+    setAside(tab, [entry]);
     return entry.id;
   }
   add(tab, entry);
+  const pieces = piecesOfTag(tab, entry);
+  if (pieces.length) {
+    setAside(tab, pieces);
+    return entry.id;
+  }
   settle(tab, request.frame);
   return tab.entries.includes(entry) ? entry.id : null;
 }
@@ -176,6 +181,7 @@ export function reported(tab, items, { frame, url, at }) {
       }
     }
     if (known) {
+      known.named = true;
       if (item.height && known.height !== item.height) {
         known.height = item.height;
         changed = true;
@@ -183,7 +189,7 @@ export function reported(tab, items, { frame, url, at }) {
       continue;
     }
     const found = describe(item.src, item.media);
-    add(tab, make(tab, { ...found, url: item.src, keys: [key], frame, at, height: item.height ?? null }));
+    add(tab, make(tab, { ...found, url: item.src, keys: [key], frame, at, height: item.height ?? null, named: true }));
     changed = true;
   }
   return changed;
@@ -254,11 +260,17 @@ export function rowsOf(tab, pageTitle) {
   }));
 }
 
-const make = (tab, entry) => ({ id: tab.nextId++, format: null, size: null, height: null, script: false, variants: [], ...entry });
+const make = (tab, entry) => ({ id: tab.nextId++, format: null, size: null, height: null, script: false, named: false, variants: [], ...entry });
 
 function add(tab, entry) {
   tab.entries.push(entry);
   if (tab.entries.length > MAX_ENTRIES) tab.entries.shift();
+}
+
+function setAside(tab, entries) {
+  const others = (entry) => !entries.includes(entry);
+  tab.entries = tab.entries.filter(others);
+  tab.aside = [...tab.aside.filter(others), ...entries].slice(-MAX_ENTRIES);
 }
 
 /** An entry that was set aside counts again, with its id and so with its headers. As it is old, it comes first. */
@@ -329,9 +341,22 @@ function joinsFamily(tab, { url, frame, at }, key) {
  */
 const isPieceOfTag = (tab, { url, script, frame, at }) =>
   !script &&
-  manifestsOf(tab, frame).some(
-    (entry) => !entry.script && at >= entry.at && (namedAsPiece(url) || [entry.url, ...entry.variants].some((one) => liesBy(one, url))),
-  );
+  playedByTag(tab, frame, at).some((entry) => namedAsPiece(url) || [entry.url, ...entry.variants].some((one) => liesBy(one, url)));
+
+/** The manifests that a tag of the frame played already at the time `at`. */
+const playedByTag = (tab, frame, at) => manifestsOf(tab, frame).filter((entry) => !entry.script && at >= entry.at);
+
+/**
+ * The segments may also lie elsewhere and have any name. Then it is their
+ * number that tells: the files of the folder of `entry`, once so many
+ * different ones were asked for after the manifest, and no player named them.
+ */
+function piecesOfTag(tab, entry) {
+  const isOne = (one) =>
+    one.kind === "file" && !one.script && !one.named && one.frame === entry.frame && isBeside(one.url, entry.url) && playedByTag(tab, one.frame, one.at).length > 0;
+  const all = isOne(entry) ? [...tab.aside, ...tab.entries].filter(isOne) : [];
+  return all.length < PIECES ? [] : all;
+}
 
 /**
  * Decides, for a frame with a script's player, whether its own page has to

@@ -374,3 +374,9 @@ export function liesBy(manifest, url) {
   const [one, other] = [place(manifest), place(url)];
   return !!one && !!other && one.origin === other.origin && other.folder.startsWith(one.folder);
 }
+
+/** Whether two files lie in the same folder. */
+export function isBeside(url, another) {
+  const [one, other] = [place(url), place(another)];
+  return !!one && !!other && one.origin === other.origin && one.folder === other.folder;
+}

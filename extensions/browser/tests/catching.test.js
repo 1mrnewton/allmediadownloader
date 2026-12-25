@@ -270,6 +270,59 @@ describe("a manifest that a tag plays, with files that are called like any other
   });
 });
 
+describe("a manifest that a tag plays, with its files in another place", () => {
+  const media = { type: "media", mime: "video/mp4", size: MB };
+  const played = async () => {
+    const browser = await on();
+    await browser.request(1, "https://cdn.test/pl/master.m3u8", { type: "media", mime: HLS });
+    return browser;
+  };
+
+  for (const folder of ["https://cdn.test/media", "https://edge.test/x/y"]) {
+    test(`is one entry, with them in ${folder}`, async () => {
+      const browser = await played();
+      for (let i = 0; i < 30; i++) await browser.request(1, `${folder}/fileSequence${i}.mp4`, media);
+      // The user goes back to an earlier place.
+      for (const i of [0, 28, 29]) await browser.request(1, `${folder}/fileSequence${i}.mp4`, media);
+      expect(await facts(browser)).toEqual([STREAM]);
+      expect(browser.badges.get(1)).toBe("1");
+      await browser.popup(1, { type: "download", id: 1 });
+      expect(browser.messages("add")[0].links[0].url).toBe("https://cdn.test/pl/master.m3u8");
+    });
+  }
+
+  test("and the files of other players stay, whether they or their requests are told first", async () => {
+    const browser = await played();
+    const [one, two, three] = ["a", "b", "c"].map((name) => `https://cdn.test/media/${name}.mp4`);
+    const tell = (src) => browser.page(1, { type: "media", items: [{ src, media: "video" }] });
+    await tell(one);
+    await browser.request(1, one, media);
+    await browser.request(1, two, { ...media, send: { Cookie: "a=1" } });
+    await tell(two);
+    for (let i = 0; i < 30; i++) await browser.request(1, `https://cdn.test/media/fileSequence${i}.mp4`, media);
+    await browser.request(1, three, media);
+    expect((await browser.rows(1)).map(({ title }) => title)).toEqual(["A page", "a.mp4", "b.mp4"]);
+    // A player that names one of the files brings it back, with its headers.
+    await tell(three);
+    expect(browser.badges.get(1)).toBe("4");
+    const { id } = await browser.page(1, { type: "player", src: two });
+    await browser.page(1, { type: "download", id });
+    expect(browser.messages("add")[0].links[0].headers).toContainEqual({ name: "Cookie", value: "a=1" });
+  });
+
+  test("but two files are two files, and so are many without such a manifest, or before it", async () => {
+    const browser = await played();
+    for (const name of ["a", "b"]) await browser.request(1, `https://cdn.test/media/${name}.mp4`, media);
+    expect(await facts(browser)).toHaveLength(3);
+
+    const before = await on();
+    for (const name of ["a", "b", "c", "d"]) await before.request(1, `https://cdn.test/media/${name}.mp4`, media);
+    await before.request(1, "https://cdn.test/pl/master.m3u8", { type: "media", mime: HLS });
+    await before.request(1, "https://cdn.test/media/e.mp4", media);
+    expect(await facts(before)).toHaveLength(6);
+  });
+});
+
 describe("a page that changes its address while the video plays on", () => {
   const src = "https://cdn.test/film.mp4";
   const report = { type: "media", items: [{ src, media: "video" }] };
