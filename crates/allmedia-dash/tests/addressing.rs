@@ -391,6 +391,42 @@ fn a_template_without_times_is_one_segment() {
 }
 
 #[test]
+fn a_template_for_one_file_lists_it_once() {
+    for template in [
+        "<SegmentTemplate initialization='all.mp4' media='all.mp4'/>",
+        "<SegmentTemplate duration='16' initialization='all.mp4' media='all.mp4'/>",
+        "<SegmentTemplate media='all.mp4'>\
+         <Initialization sourceURL='all.mp4' range='0-99'/></SegmentTemplate>",
+    ] {
+        let single = one("16", template, "");
+        assert_eq!(names(&single), ["all.mp4"], "{template}");
+        assert_eq!(init(&single), None, "{template}");
+    }
+    let by_id = "<SegmentTemplate duration='16' initialization='$RepresentationID$.mp4' \
+                 media='$RepresentationID$.mp4'/>";
+    let single = one("16", by_id, "");
+    assert_eq!(
+        (names(&single), init(&single)),
+        (vec!["v.mp4".into()], None)
+    );
+
+    // One of several segments cannot be the section as well.
+    let numbered = "<SegmentTemplate duration='4' initialization='2.mp4' media='$Number$.mp4'/>";
+    let several = one("12", numbered, "");
+    let segments: Vec<_> = several.segments().unwrap().collect();
+    let good: Vec<bool> = segments.iter().map(Result::is_ok).collect();
+    assert_eq!(good, [true, false, true]);
+    assert_eq!(
+        segments[1],
+        Err(DashError::InvalidElement {
+            line: 1,
+            element: "SegmentTemplate",
+            reason: "the initialization section is the whole file the segments are in",
+        })
+    );
+}
+
+#[test]
 fn a_fixed_duration_also_gives_times() {
     let template = one(
         "7",

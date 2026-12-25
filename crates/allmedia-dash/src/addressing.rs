@@ -450,7 +450,7 @@ impl SegmentTemplate {
             }
         }
 
-        let template = Self {
+        let mut template = Self {
             initialization,
             start_number,
             timescale: schedule.timescale,
@@ -464,10 +464,17 @@ impl SegmentTemplate {
         };
         let first = Clock::new(&template.schedule, 1).next();
         let number = first.as_ref().and_then(|tick| tick.number);
-        template.link(
+        let first = template.link(
             number.unwrap_or(start_number),
             first.map_or(0, |tick| tick.media_time),
         )?;
+        // One segment that is the whole file holds the section. Among
+        // several it is an error in the list of them.
+        if count == Some(1) {
+            let section = template.initialization.take();
+            template.initialization =
+                section.filter(|section| section.overlaps(&first, None).is_none());
+        }
         Ok(template)
     }
 
@@ -799,12 +806,22 @@ impl Iterator for Segments<'_> {
                 let this = this.unwrap_or(*number);
                 *number = this.saturating_add(1);
                 let time = tick.as_ref().map_or(0, |tick| tick.media_time);
-                template.link(this, time).map(|url| Segment {
-                    number: this,
-                    url,
-                    byte_range: None,
-                    start: tick.as_ref().map(|tick| tick.start),
-                    duration: tick.as_ref().and_then(|tick| tick.duration),
+                let section = self.initialization.as_ref();
+                template.link(this, time).and_then(|url| {
+                    if let Some(reason) = section.and_then(|it| it.overlaps(&url, None)) {
+                        return Err(DashError::InvalidElement {
+                            line: template.line,
+                            element: "SegmentTemplate",
+                            reason,
+                        });
+                    }
+                    Ok(Segment {
+                        number: this,
+                        url,
+                        byte_range: None,
+                        start: tick.as_ref().map(|tick| tick.start),
+                        duration: tick.as_ref().and_then(|tick| tick.duration),
+                    })
                 })
             }
             Walk::Index { file, pieces } => {

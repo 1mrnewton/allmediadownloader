@@ -66,7 +66,9 @@
 //!   `sourceURL` nor `range`, or one that is the whole file the first segment
 //!   of a `SegmentList` is a part of, or the other way round. (A list of one
 //!   segment that is the whole file is let through: the file holds the
-//!   section, which is then not listed beside it.)
+//!   section, which is then not listed beside it. The same goes for a
+//!   template with one segment. In a longer template such a segment is an
+//!   error in the list.)
 //! - **`SegmentTemplate`**: no `media`; a placeholder that is not known, has
 //!   no partner `$`, or a format other than `%0Nd`; `$RepresentationID$` or
 //!   `$Bandwidth$` where the representation has none; `$Number$` or `$Time$`
