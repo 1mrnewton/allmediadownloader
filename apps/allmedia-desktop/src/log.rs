@@ -75,20 +75,58 @@ fn closest(path: &Path) -> Option<&Path> {
 
 #[cfg(test)]
 mod tests {
-    use std::{env, fs, process};
+    use std::fs;
+
+    use allmedia_core::{AddRequest, JobState};
+    use allmedia_testkit::serve_pages;
+    use tokio::runtime::Runtime;
 
     use super::*;
+    use crate::{
+        quit::wait_for,
+        start_core,
+        testing::{Folders, PATIENCE, only_job, wait_until},
+    };
 
     #[test]
     fn a_missing_folder_leads_to_what_exists_above_it() {
-        let dir = env::temp_dir().join(format!("allmedia-desktop-log-{}", process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let folders = Folders::new("closest");
+        let dir = folders.0.data.as_path();
         let file = dir.join("file");
         fs::write(&file, "").unwrap();
-        assert_eq!(closest(&dir), Some(dir.as_path()));
-        assert_eq!(closest(&dir.join("a").join("b")), Some(dir.as_path()));
+        assert_eq!(closest(dir), Some(dir));
+        assert_eq!(closest(&dir.join("a").join("b")), Some(dir));
         // A file where a folder should be is the thing to see.
         assert_eq!(closest(&file.join("data")), Some(file.as_path()));
-        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The only test that starts the log: a process has one.
+    #[test]
+    fn a_failed_download_leaves_its_reason_in_the_log() {
+        let server_runtime = Runtime::new().unwrap();
+        let base = server_runtime.block_on(serve_pages(Vec::new()));
+        let folders = Folders::new("failed");
+        let file = start(&folders.0.data).unwrap();
+        assert_eq!(file, folders.0.data.join("logs").join("allmedia.log"));
+
+        let core = start_core(&folders.0).unwrap();
+        let link = AddRequest::new(format!("{base}/gone.mp4?token=t0psecret"));
+        wait_for(core.add(link), PATIENCE).unwrap().unwrap();
+        wait_until("the download to fail", || {
+            matches!(only_job(&core).state, JobState::Failed { .. })
+        });
+        let JobState::Failed { reason } = only_job(&core).state else {
+            unreachable!()
+        };
+
+        assert!(reason.contains("404"), "{reason}");
+
+        // The reason, as the log may hold it: without the link's query.
+        let reason = reason.replace("?token=t0psecret", "");
+        let text = fs::read_to_string(&file).unwrap();
+        let line = text.lines().find(|line| line.contains("download failed"));
+        assert!(line.unwrap().contains(&reason), "{reason}: {text}");
+        assert!(!text.contains("token"), "{text}");
+        assert!(!text.contains("t0psecret"), "{text}");
     }
 }

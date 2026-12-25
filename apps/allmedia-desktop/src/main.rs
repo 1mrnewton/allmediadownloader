@@ -11,6 +11,8 @@ mod log;
 mod paths;
 mod quit;
 mod startup;
+#[cfg(test)]
+mod testing;
 mod theme;
 mod ui;
 mod view;

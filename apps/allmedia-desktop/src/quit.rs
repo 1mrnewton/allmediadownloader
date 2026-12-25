@@ -70,7 +70,7 @@ impl LastSave {
 /// Polls a future on this thread until it is done, or gives up on it after
 /// `wait`. Good for futures that need no runtime under them, like the answers
 /// of the core, which runs on threads of its own.
-fn wait_for<T>(future: impl Future<Output = T>, wait: Duration) -> Option<T> {
+pub(crate) fn wait_for<T>(future: impl Future<Output = T>, wait: Duration) -> Option<T> {
     struct Unpark(Thread);
 
     impl Wake for Unpark {
@@ -99,61 +99,24 @@ fn wait_for<T>(future: impl Future<Output = T>, wait: Duration) -> Option<T> {
 #[cfg(test)]
 mod tests {
     use std::{
-        env, fs, process,
+        fs,
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
-    use allmedia_core::{AddRequest, Core, CoreConfig, CoreEvent, JobState, JobView, Registry};
+    use allmedia_core::{AddRequest, Core, CoreConfig, CoreEvent, JobState, Registry};
     use allmedia_extract::{BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Url};
     use allmedia_testkit::{ServerConfig, serve};
     use tokio::runtime::Runtime;
 
     use super::*;
-    use crate::{paths::Paths, start_core};
+    use crate::{
+        start_core,
+        testing::{Folders, PATIENCE, only_job, wait_until},
+    };
 
     const MIB: usize = 1024 * 1024;
-    /// Long enough for anything that is going to happen.
-    const PATIENCE: Duration = Duration::from_secs(60);
     /// An answer that needed no waiting, on a busy machine.
     const AT_ONCE: Duration = Duration::from_millis(500);
-
-    /// The app's folders for one test, deleted when it passes.
-    struct Folders(Paths);
-
-    impl Folders {
-        fn new(name: &str) -> Self {
-            let dir = env::temp_dir().join(format!("allmedia-desktop-{name}-{}", process::id()));
-            let _ = fs::remove_dir_all(&dir);
-            let paths = Paths {
-                data: dir.join("data"),
-                downloads: dir.join("downloads"),
-            };
-            fs::create_dir_all(&paths.data).unwrap();
-            Self(paths)
-        }
-    }
-
-    impl Drop for Folders {
-        fn drop(&mut self) {
-            if !thread::panicking() {
-                let _ = fs::remove_dir_all(self.0.data.parent().unwrap());
-            }
-        }
-    }
-
-    fn only_job(core: &CoreHandle) -> JobView {
-        let mut jobs = wait_for(core.list(), PATIENCE).unwrap().unwrap();
-        assert_eq!(jobs.len(), 1);
-        jobs.remove(0)
-    }
-
-    fn wait_until(what: &str, holds: impl Fn() -> bool) {
-        let until = Instant::now() + PATIENCE;
-        while !holds() {
-            assert!(Instant::now() < until, "timed out waiting for {what}");
-            thread::sleep(Duration::from_millis(5));
-        }
-    }
 
     fn timed(run: impl FnOnce() -> bool) -> (bool, Duration) {
         let start = Instant::now();
