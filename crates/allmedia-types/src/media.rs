@@ -111,12 +111,12 @@ pub struct Format {
     pub kind: FormatKind,
     pub protocol: Protocol,
     pub url: Url,
-    /// Container extension without the dot, e.g. `"mp4"`, `"webm"`, `"m4a"`.
     /// Which track of a manifest this is, for a format whose `url` is a
     /// manifest that lists several: the `id` of a DASH `Representation`.
     /// `None` when `url` leads to this format alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub track: Option<String>,
+    /// Container extension without the dot, e.g. `"mp4"`, `"webm"`, `"m4a"`.
     pub ext: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vcodec: Option<String>,
