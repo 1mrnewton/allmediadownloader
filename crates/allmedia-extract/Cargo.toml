@@ -21,7 +21,7 @@ url.workspace = true
 
 [dev-dependencies]
 allmedia-testkit.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util"] }
 
 [lints]
 workspace = true

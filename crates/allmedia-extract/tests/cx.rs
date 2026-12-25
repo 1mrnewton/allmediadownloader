@@ -1,0 +1,99 @@
+//! `ExtractCx` requests over real HTTP, against a one-shot local server.
+
+use allmedia_extract::{ExtractCx, ExtractError, Url};
+use allmedia_net::{Net, NetConfig, RetryPolicy};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    sync::oneshot,
+};
+
+fn cx() -> ExtractCx {
+    let config = NetConfig {
+        retry: RetryPolicy {
+            max_attempts: 1,
+            ..RetryPolicy::default()
+        },
+        ..NetConfig::default()
+    };
+    ExtractCx::new(Net::new(&config).expect("net"))
+}
+
+/// Answers one request with `status` and `reply`, and hands back the request
+/// as it arrived (head and body).
+async fn serve_once(status: &'static str, reply: &'static str) -> (Url, oneshot::Receiver<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = Url::parse(&format!(
+        "http://{}/api",
+        listener.local_addr().expect("addr")
+    ))
+    .expect("url");
+    let (seen, request) = oneshot::channel();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 2048];
+        loop {
+            let text = String::from_utf8_lossy(&buf).into_owned();
+            if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                let length = head
+                    .lines()
+                    .filter_map(|l| l.split_once(':'))
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if body.len() >= length {
+                    let _ = seen.send(text);
+                    break;
+                }
+            }
+            let n = socket.read(&mut chunk).await.expect("read");
+            if n == 0 {
+                return;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+            reply.len()
+        );
+        let _ = socket.write_all(response.as_bytes()).await;
+    });
+    (url, request)
+}
+
+#[tokio::test]
+async fn post_json_sends_the_body_and_reads_the_reply() {
+    let (url, request) = serve_once("200 OK", r#"{"token":"abc"}"#).await;
+    let reply: Value = cx()
+        .post_json("test", &url, &[("X-Client", "web")], &json!({"id": 7}))
+        .await
+        .expect("post");
+    assert_eq!(reply["token"], "abc");
+
+    let request = request.await.expect("request").to_ascii_lowercase();
+    assert!(request.starts_with("post /api "), "{request}");
+    assert!(request.contains("content-type: application/json"));
+    assert!(request.contains("x-client: web"));
+    assert!(request.ends_with(r#"{"id":7}"#), "{request}");
+}
+
+#[tokio::test]
+async fn post_sends_a_form_as_written() {
+    let (url, request) = serve_once("200 OK", "{}").await;
+    let headers = [("Content-Type", "application/x-www-form-urlencoded")];
+    let response = cx().post(&url, &headers, "a=1&b=two").await.expect("post");
+    assert_eq!(response.status().as_u16(), 200);
+
+    let request = request.await.expect("request");
+    assert!(request.ends_with("a=1&b=two"), "{request}");
+}
+
+#[tokio::test]
+async fn a_refusal_keeps_its_status() {
+    let (url, _request) = serve_once("404 Not Found", "{}").await;
+    let err = cx().get(&url, &[]).await.expect_err("404");
+    assert_eq!(err.http_status(), Some(404));
+    assert_eq!(ExtractError::NotFound.http_status(), None);
+}
