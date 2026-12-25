@@ -5,7 +5,11 @@
 //! about it: with a little room left it builds an error with a message, with
 //! less an error without one, with none it throws a bare `null`. One fixed
 //! limit only ever meets one of these, so every script here is run under a
-//! few hundred limits a few hundred bytes apart.
+//! thousand limits a few hundred bytes apart.
+//!
+//! The scripts allocate in the ordinary ways. What the sweeps show is that
+//! the bound works for those, not that no script can break it (see
+//! `known_abort.rs`).
 
 use std::time::Duration;
 

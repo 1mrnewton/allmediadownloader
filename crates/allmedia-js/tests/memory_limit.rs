@@ -1,5 +1,9 @@
-//! A script that keeps allocating is stopped by the memory limit, and the
-//! process that hosts it carries on.
+//! A script that keeps allocating in the ordinary ways is stopped by the
+//! memory limit, and the process that hosts it carries on.
+//!
+//! These are the scripts the memory bound is promised for. A script written
+//! to run the engine out of memory in a place where the engine does not
+//! recover is not among them; that one is in `known_abort.rs`.
 
 use std::time::Duration;
 
