@@ -199,11 +199,14 @@ impl ToastQueue {
         }
     }
 
-    /// Starts to take a toast away.
-    fn close(&mut self, id: u64, now: Instant) {
-        if let Some(stage @ Stage::Shown(_)) = self.stage(id) {
-            *stage = Stage::Leaving(now);
-        }
+    /// Starts to take a toast away. Says whether it did: one that is leaving
+    /// already, or has left, is not closed again.
+    fn close(&mut self, id: u64, now: Instant) -> bool {
+        let Some(stage @ Stage::Shown(_)) = self.stage(id) else {
+            return false;
+        };
+        *stage = Stage::Leaving(now);
+        true
     }
 
     fn stage(&mut self, id: u64) -> Option<&mut Stage> {
@@ -265,9 +268,13 @@ impl Toasts {
         self.changed(cx);
     }
 
-    fn close(&mut self, id: u64, cx: &mut Context<Self>) {
-        self.queue.close(id, Instant::now());
-        self.changed(cx);
+    /// Says whether this is what closed it.
+    fn close(&mut self, id: u64, cx: &mut Context<Self>) -> bool {
+        let closed = self.queue.close(id, Instant::now());
+        if closed {
+            self.changed(cx);
+        }
+        closed
     }
 
     fn pointer(&mut self, id: u64, over: bool, cx: &mut Context<Self>) {
@@ -301,13 +308,18 @@ impl Toasts {
             Button::new("action", label)
                 .kind(ButtonKind::Link)
                 .on_press(cx.listener(move |toasts, _, window, cx| {
-                    toasts.close(id, cx);
-                    let run = run.clone();
-                    window.defer(cx, move |window, cx| run(window, cx));
+                    // The button is still there while the toast fades out: a
+                    // double click must not undo twice.
+                    if toasts.close(id, cx) {
+                        let run = run.clone();
+                        window.defer(cx, move |window, cx| run(window, cx));
+                    }
                 }))
         });
         let card = toast_card(toast.kind, toast.text.clone(), action, t, {
-            cx.listener(move |toasts, _: &ClickEvent, _, cx| toasts.close(id, cx))
+            cx.listener(move |toasts, _: &ClickEvent, _, cx| {
+                toasts.close(id, cx);
+            })
         })
         .child(watch_pointer(id, cx.weak_entity()));
         // The id keeps the parts of one toast apart from those of the next.
@@ -552,5 +564,21 @@ mod tests {
         queue.close(id, start + ms(100));
         queue.tick(start + FADE);
         assert!(ids(&queue).is_empty());
+    }
+
+    /// The action runs only for the press that closes the toast.
+    #[test]
+    fn only_the_first_press_closes_a_toast() {
+        let (mut queue, start) = (ToastQueue::default(), Instant::now());
+        let undo = || plain().action("Undo", |_, _| {});
+        let id = queue.push(undo(), start);
+        assert!(queue.close(id, start));
+        assert!(!queue.close(id, start + ms(80)));
+        queue.tick(start + FADE);
+        assert!(!queue.close(id, start + FADE));
+        // Nor does a press on one whose time is up.
+        let late = queue.push(undo(), start);
+        queue.tick(start + ms(MS_TOAST_ACTION));
+        assert!(!queue.close(late, start + ms(MS_TOAST_ACTION + 80)));
     }
 }
