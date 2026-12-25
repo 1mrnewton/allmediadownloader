@@ -7,6 +7,7 @@
 mod backend;
 mod cancel;
 mod codec;
+pub mod conformance;
 mod container;
 mod error;
 mod op;
