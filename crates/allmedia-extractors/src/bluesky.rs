@@ -62,8 +62,8 @@ impl Extractor for Bluesky {
         Box::pin(async move {
             let post = classify(url).ok_or_else(|| ExtractError::Unsupported(url.clone()))?;
             let request = thread_url(&post, cx.patches())?;
-            let _thread: Value = cx.get_json(ID, &request, &[]).await.map_err(explain)?;
-            Err(ExtractError::NoMedia(url.clone()))
+            let thread: Value = cx.get_json(ID, &request, &[]).await.map_err(explain)?;
+            from_thread(&thread, url)
         })
     }
 }
@@ -90,6 +90,21 @@ fn explain(e: ExtractError) -> ExtractError {
         Some(429) => ExtractError::RateLimited,
         _ => e,
     }
+}
+
+/// Reads the media from a post-thread reply. No I/O.
+fn from_thread(thread: &Value, asked: &Url) -> Result<Extraction, ExtractError> {
+    let node = &thread["thread"];
+    if let Some("app.bsky.feed.defs#notFoundPost" | "app.bsky.feed.defs#blockedPost") =
+        node["$type"].as_str()
+    {
+        return Err(ExtractError::NotFound);
+    }
+    let post = &node["post"];
+    if !post["record"].is_object() {
+        return Err(ExtractError::parse(ID, "no post in the thread"));
+    }
+    Err(ExtractError::NoMedia(asked.clone()))
 }
 
 #[cfg(test)]
@@ -139,5 +154,27 @@ mod tests {
             });
             assert_eq!(classify(&url(link)), want, "{link}");
         }
+    }
+
+    fn json(s: &str) -> Value {
+        serde_json::from_str(s).expect("json")
+    }
+
+    fn parse(thread: &Value) -> Result<Extraction, ExtractError> {
+        let asked = url("https://bsky.app/profile/sample.example/post/3k");
+        from_thread(thread, &asked)
+    }
+
+    #[test]
+    fn failures() {
+        for kind in ["notFoundPost", "blockedPost"] {
+            let thread = serde_json::json!({
+                "thread": { "$type": format!("app.bsky.feed.defs#{kind}") }
+            });
+            assert!(matches!(parse(&thread), Err(ExtractError::NotFound)));
+        }
+
+        let err = parse(&json("{}")).expect_err("unknown shape");
+        assert!(err.to_string().contains("may need an update"), "{err}");
     }
 }
