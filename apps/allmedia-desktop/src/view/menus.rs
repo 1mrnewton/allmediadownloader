@@ -1,6 +1,10 @@
 //! The macOS menu bar. The menus are the system's own; this is what they
 //! hold. Other systems have no menu bar: there the same actions are reached
 //! by their keys and in the window.
+//!
+//! An item that can't act now is disabled, never left out, so a menu does
+//! not change under the hand. The system asks for each item whether its
+//! action has a handler.
 
 use gpui::{App, Menu, MenuItem, OsAction};
 
@@ -23,7 +27,7 @@ pub(super) fn set(labels: Labels, cx: &App) {
     }
 }
 
-const APP: &str = "All Media Downloader";
+pub(super) const APP: &str = "All Media Downloader";
 
 fn menus(labels: Labels) -> Vec<Menu> {
     let line = MenuItem::separator;
@@ -34,6 +38,10 @@ fn menus(labels: Labels) -> Vec<Menu> {
         menu(
             APP,
             vec![
+                MenuItem::action(format!("About {APP}"), keys::ShowAbout),
+                line(),
+                MenuItem::action("Settings…", keys::OpenSettings),
+                line(),
                 MenuItem::action(format!("Hide {APP}"), keys::HideApp),
                 MenuItem::action("Hide others", keys::HideOtherApps),
                 MenuItem::action("Show all", keys::ShowAllApps),
@@ -53,6 +61,9 @@ fn menus(labels: Labels) -> Vec<Menu> {
         menu(
             "Edit",
             vec![
+                MenuItem::os_action("Undo", keys::Undo, OsAction::Undo),
+                MenuItem::os_action("Redo", keys::Redo, OsAction::Redo),
+                line(),
                 MenuItem::os_action("Cut", input::Cut, OsAction::Cut),
                 MenuItem::os_action("Copy", input::Copy, OsAction::Copy),
                 MenuItem::os_action("Paste", input::Paste, OsAction::Paste),
@@ -79,6 +90,8 @@ fn menus(labels: Labels) -> Vec<Menu> {
                     keys::ToggleSelected,
                 ),
                 MenuItem::action("Retry", keys::RetrySelected),
+                MenuItem::action("Start now", keys::StartSelectedNow),
+                MenuItem::action("Choose quality…", keys::ChooseQuality),
                 line(),
                 MenuItem::action("Open", keys::OpenFromMenu),
                 MenuItem::action("Show in Finder", keys::RevealSelected),
@@ -90,6 +103,7 @@ fn menus(labels: Labels) -> Vec<Menu> {
                 ),
                 line(),
                 MenuItem::action("Remove from list", keys::RemoveSelected),
+                MenuItem::action("Delete file…", keys::DeleteFiles),
             ],
         ),
         menu(
@@ -101,11 +115,15 @@ fn menus(labels: Labels) -> Vec<Menu> {
                 MenuItem::action("Zoom", keys::ZoomWindow),
                 line(),
                 MenuItem::action(APP, keys::ShowWindow),
+                MenuItem::action("Bring all to front", keys::BringAllToFront),
             ],
         ),
         menu(
             "Help",
             vec![
+                MenuItem::action(format!("{APP} help"), keys::OpenHelp),
+                MenuItem::action("Report a problem…", keys::ReportProblem),
+                line(),
                 MenuItem::action("Open log", OpenLog),
                 MenuItem::action("Open data folder", keys::OpenDataFolder),
             ],
@@ -133,18 +151,41 @@ mod tests {
     }
 
     #[test]
-    fn the_menus_stand_in_the_systems_order() {
+    fn the_menus_hold_what_the_design_names() {
         let menus = menus(Labels::default());
-        let titles: Vec<&str> = menus.iter().map(|menu| menu.name.as_ref()).collect();
-        assert_eq!(
-            titles,
-            [APP, "File", "Edit", "View", "Download", "Window", "Help"]
-        );
-        assert_eq!(
-            names(&menus[0]).last().expect("an item"),
-            &format!("Quit {APP}")
-        );
-        assert!(names(&menus[6]).contains(&"Open log".to_owned()));
+        let held: Vec<(&str, String)> = menus
+            .iter()
+            .map(|menu| (menu.name.as_ref(), names(menu).join(" · ")))
+            .collect();
+        // Left out are the items of later milestones, and full screen,
+        // which the system adds itself.
+        let expected = [
+            (
+                APP,
+                "About All Media Downloader · Settings… · Hide All Media Downloader · \
+                 Hide others · Show all · Quit All Media Downloader",
+            ),
+            ("File", "Add link · Add link from clipboard · Close window"),
+            ("Edit", "Undo · Redo · Cut · Copy · Paste · Select all"),
+            ("View", "All · Active · Paused · Done · Needs attention"),
+            (
+                "Download",
+                "Pause · Retry · Start now · Choose quality… · Open · Show in Finder · \
+                 Copy details · Pause all · Remove from list · Delete file…",
+            ),
+            (
+                "Window",
+                "Minimise · Zoom · All Media Downloader · Bring all to front",
+            ),
+            (
+                "Help",
+                "All Media Downloader help · Report a problem… · Open log · Open data folder",
+            ),
+        ];
+        for ((name, items), (expected_name, expected_items)) in held.iter().zip(expected) {
+            assert_eq!((*name, items.as_str()), (expected_name, expected_items));
+        }
+        assert_eq!(held.len(), expected.len());
     }
 
     #[test]

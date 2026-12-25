@@ -4,10 +4,13 @@
 //! An action's handler is on the window only while the action would do
 //! something. That is what makes its menu item enabled or not.
 
-use gpui::{App, Context, Div, Focusable, KeyBinding, Window, actions, prelude::*};
+use gpui::{
+    AnyWindowHandle, App, Context, Div, Focusable, KeyBinding, PromptLevel, Window, actions,
+    prelude::*,
+};
 
 use super::{
-    MainView,
+    MainView, menus,
     model::{Filter, Step},
 };
 use crate::{input, paths::Paths, theme::KeyboardNav};
@@ -45,12 +48,27 @@ actions!(
         ZoomWindow,
         ToggleFullScreen,
         ShowWindow,
+        BringAllToFront,
+        ShowAbout,
         HideApp,
         HideOtherApps,
         ShowAllApps,
+        OpenHelp,
+        ReportProblem,
         OpenDataFolder,
+        // Nothing runs these yet, so their menu items are disabled. Whatever
+        // brings one to life puts its handler on the window.
+        Undo,
+        Redo,
+        OpenSettings,
+        StartSelectedNow,
+        ChooseQuality,
+        DeleteFiles,
     ]
 );
+
+const PROJECT_PAGE: &str = env!("CARGO_PKG_REPOSITORY");
+const NEW_ISSUE: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/issues/new");
 
 /// Where a key counts: anywhere in the main window, in the link field, or
 /// while the list has the focus.
@@ -58,18 +76,42 @@ pub(super) const WINDOW: &str = "MainWindow";
 pub(super) const LINK_FIELD: &str = "LinkField";
 pub(super) const LIST: &str = "DownloadList";
 
-/// Binds the keys and the actions that need no window. Called once, when
-/// the window is made and before the menu bar, which shows the keys.
-pub(super) fn init(cx: &mut App) {
+/// Binds the keys and the actions that work from anywhere, a minimised
+/// window included. Called once, when the main window is made and before
+/// the menu bar, which shows the keys.
+pub(super) fn init(main: AnyWindowHandle, cx: &mut App) {
     cx.bind_keys(bindings());
     if cfg!(target_os = "macos") {
         cx.bind_keys(mac_bindings());
     }
+    cx.on_action(move |_: &ShowWindow, cx| {
+        on_window(main, cx, |window, _| window.activate_window())
+    });
+    cx.on_action(move |_: &ShowAbout, cx| {
+        on_window(main, cx, |window, cx| {
+            window.activate_window();
+            // There is one button and nothing to decide.
+            drop(window.prompt(PromptLevel::Info, menus::APP, Some(VERSION), &["Close"], cx));
+        });
+    });
+    cx.on_action(|_: &BringAllToFront, cx| cx.activate(true));
+    cx.on_action(|_: &OpenHelp, cx| cx.open_url(PROJECT_PAGE));
+    cx.on_action(|_: &ReportProblem, cx| cx.open_url(NEW_ISSUE));
     cx.on_action(|_: &HideApp, cx| cx.hide());
     cx.on_action(|_: &HideOtherApps, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAllApps, cx| cx.unhide_other_apps());
     cx.on_action(|_: &OpenDataFolder, cx| cx.open_with_system(&Paths::detect().data));
 }
+
+/// An action can arrive from inside the window's own update, where the
+/// window can't be reached a second time, so this waits for its end.
+fn on_window(main: AnyWindowHandle, cx: &mut App, f: impl FnOnce(&mut Window, &mut App) + 'static) {
+    cx.defer(move |cx| {
+        let _ = main.update(cx, |_, window, cx| f(window, cx));
+    });
+}
+
+const VERSION: &str = concat!("Version ", env!("CARGO_PKG_VERSION"));
 
 fn bindings() -> Vec<KeyBinding> {
     let (window, field, list) = (Some(WINDOW), Some(LINK_FIELD), Some(LIST));
@@ -87,6 +129,7 @@ fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new("secondary-4", FilterDone, window),
         KeyBinding::new("secondary-5", FilterNeedsAttention, window),
         KeyBinding::new("secondary-w", CloseWindow, window),
+        KeyBinding::new("secondary-,", OpenSettings, window),
         KeyBinding::new("escape", LeaveLinkField, field),
         KeyBinding::new("down", FocusList, field),
         KeyBinding::new("up", SelectPrevious, list),
@@ -111,6 +154,8 @@ fn mac_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-m", MinimiseWindow, window),
         KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, window),
         KeyBinding::new("cmd-0", ShowWindow, window),
+        KeyBinding::new("cmd-z", Undo, window),
+        KeyBinding::new("shift-cmd-z", Redo, window),
     ]
 }
 
@@ -168,7 +213,6 @@ impl MainView {
             .on_action(|_: &MinimiseWindow, window, _| window.minimize_window())
             .on_action(|_: &ZoomWindow, window, _| window.zoom_window())
             .on_action(|_: &ToggleFullScreen, window, _| window.toggle_fullscreen())
-            .on_action(|_: &ShowWindow, window, _| window.activate_window())
             .when(can_pause_all, |root| {
                 root.on_action(cx.listener(|this, _: &TogglePauseAll, _, cx| {
                     this.toggle_all(cx);

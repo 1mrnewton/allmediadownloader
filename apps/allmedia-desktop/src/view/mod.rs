@@ -77,7 +77,7 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        keys::init(cx);
+        keys::init(window.window_handle(), cx);
         cx.set_global(KeyboardNav::default());
         let input = cx.new(|cx| TextInput::new("Paste a link", cx));
         let subscriptions = [
