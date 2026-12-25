@@ -10,6 +10,10 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// What to fetch: a URL plus any headers the server requires (cookies,
 /// referer, a specific user agent, ...).
+///
+/// The headers are meant for the host of `url`. If that link redirects to
+/// another host, the ones that carry credentials (`Cookie`, `Authorization`,
+/// `Proxy-Authorization`) stay behind; the rest go along.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceRequest {
     pub url: Url,
@@ -35,7 +39,9 @@ impl SourceRequest {
 /// Links from extractors expire (signed CDN URLs, YouTube after ~6 hours), so
 /// the engine downloads a `Source` instead of a bare URL. When the server
 /// answers 401/403/410, the engine calls [`Source::refresh`] and continues
-/// the same file with the new link.
+/// the same file with the new link. The new link must lead to the same
+/// file: if its size or ETag differ, the download stops with
+/// [`EngineError::FileChanged`] instead of mixing two files.
 pub trait Source: Send + Sync + fmt::Debug {
     /// The request to use right now.
     fn request(&self) -> BoxFuture<'_, Result<SourceRequest, EngineError>>;
