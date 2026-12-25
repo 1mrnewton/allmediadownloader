@@ -14,6 +14,9 @@ const STATE_SCRIPT_ID: &str = "__UNIVERSAL_DATA_FOR_REHYDRATION__";
 const DETAIL_KEY: &str = "webapp.video-detail";
 const REFERER: &str = "https://www.tiktok.com/";
 
+/// What [`ExtractError::NotSupported`] calls photo posts.
+const PHOTO_POSTS: &str = "TikTok photo posts";
+
 /// Longest title made from a caption.
 const TITLE_CHARS: usize = 80;
 
@@ -79,7 +82,7 @@ impl Extractor for TikTok {
                 Some(Link::VideoId(id)) => {
                     video_page(&id).ok_or_else(|| ExtractError::Unsupported(url.clone()))?
                 }
-                Some(Link::Photo) => return Err(ExtractError::NotSupported("TikTok photo posts")),
+                Some(Link::Photo) => return Err(ExtractError::NotSupported(PHOTO_POSTS)),
                 None => return Err(ExtractError::Unsupported(url.clone())),
             };
             let response = cx.get(&page, &[]).await?;
@@ -87,11 +90,40 @@ impl Extractor for TikTok {
             let (final_url, body) = cx.read_text(response).await?;
             // A short link may lead to a photo post.
             if classify(&final_url) == Some(Link::Photo) {
-                return Err(ExtractError::NotSupported("TikTok photo posts"));
+                return Err(ExtractError::NotSupported(PHOTO_POSTS));
             }
             let info = from_page(&final_url, &body, cookies.as_deref(), cx.patches())?;
             Ok(Extraction::Media(Box::new(info)))
         })
+    }
+}
+
+/// Why the page shows no video, from the `statusCode` of the video detail.
+/// The names on the right are the ones TikTok's own web app gives the codes.
+fn refusal(status: u64) -> ExtractError {
+    match status {
+        10202 // UserNotExist
+        | 10204 // VideoNotExist
+        | 10217 // VideoFirstReviewUnshelve
+        | 10220 // VideoUnshelveByMusic
+        | 10221 // UserBan
+        | 10241 // VideoDeleted
+        | 10246 // StoryUnavailable
+        => ExtractError::NotFound,
+        10102 // UserNotLogin
+        | 10213 // VideoLowAgeM
+        | 10214 // VideoLowAgeT
+        | 10216 // VideoPrivateByUser
+        | 10222 // UserPrivate
+        | 10240 // VideoFriendsOnly
+        | 203005 // VideoSubscribersOnly
+        => ExtractError::LoginRequired,
+        10231 // VideoGeofenceBlock
+        | 203007 // VideoStateFencing
+        => ExtractError::GeoBlocked,
+        10239 // VideoPhoto
+        => ExtractError::NotSupported(PHOTO_POSTS),
+        _ => ExtractError::Refused(format!("TikTok answered with status {status}")),
     }
 }
 
@@ -114,16 +146,14 @@ fn from_page(
         .ok_or_else(|| ExtractError::parse(ID, "no video detail in the page state"))?;
     match number(&detail["statusCode"]) {
         Some(0) | None => {}
-        // 10204: doesn't exist; 10216 / 10222: private. All look the same
-        // to the user.
-        Some(_) => return Err(ExtractError::NotFound),
+        Some(status) => return Err(refusal(status)),
     }
     let item = &detail["itemInfo"]["itemStruct"];
     if !item.is_object() {
         return Err(ExtractError::parse(ID, "no item in the video detail"));
     }
     if item.get("imagePost").is_some_and(|v| !v.is_null()) {
-        return Err(ExtractError::NotSupported("TikTok photo posts"));
+        return Err(ExtractError::NotSupported(PHOTO_POSTS));
     }
     let id = text(&item["id"]).ok_or_else(|| ExtractError::parse(ID, "item has no id"))?;
 
@@ -359,6 +389,39 @@ mod tests {
         assert_eq!(pick("b"), "bytevc1_1080_1");
         assert_eq!(pick("b[height<=1280]"), "normal_720_0");
         assert_eq!(pick("ba"), "sound");
+    }
+
+    #[test]
+    fn status_codes() {
+        let page = url("https://www.tiktok.com/@/video/1");
+        let error = |status: u64| {
+            let html = format!(
+                r#"<script id="{STATE_SCRIPT_ID}">{{"__DEFAULT_SCOPE__":{{"{DETAIL_KEY}":{{"statusCode":{status}}}}}}}</script>"#
+            );
+            from_page(&page, &html, None, &PatchSet::new()).expect_err("refused")
+        };
+        for gone in [10202, 10204, 10217, 10220, 10221, 10241, 10246] {
+            assert!(matches!(error(gone), ExtractError::NotFound), "{gone}");
+        }
+        for login in [10102, 10213, 10214, 10216, 10222, 10240, 203005] {
+            assert!(
+                matches!(error(login), ExtractError::LoginRequired),
+                "{login}"
+            );
+        }
+        for region in [10231, 203007] {
+            assert!(
+                matches!(error(region), ExtractError::GeoBlocked),
+                "{region}"
+            );
+        }
+        assert!(matches!(error(10239), ExtractError::NotSupported(_)));
+        for other in [10101, 10215, 99999] {
+            assert_eq!(
+                error(other).to_string(),
+                format!("the site refused: TikTok answered with status {other}")
+            );
+        }
     }
 
     #[test]
