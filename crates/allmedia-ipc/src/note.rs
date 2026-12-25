@@ -9,7 +9,7 @@ use std::{fmt, fs, io, io::Write, path::Path};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, endpoint::io_error};
+use crate::{Endpoint, Error, endpoint::io_error, sys};
 
 /// Known to the app and to those who can read its data folder.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,14 +37,26 @@ impl fmt::Debug for Token {
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Note {
     pub(crate) token: Token,
+    /// Where the app listens, if others may not come to the same answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    address: Option<String>,
 }
 
 impl Note {
     /// With a token that nobody has seen yet.
-    pub(crate) fn new() -> Result<Self, Error> {
+    pub(crate) fn new(address: &sys::Address) -> Result<Self, Error> {
         Ok(Self {
             token: Token::new()?,
+            address: address.told(),
         })
+    }
+
+    /// Where to find the app that wrote this note.
+    pub(crate) fn address(&self, endpoint: &Endpoint) -> sys::Address {
+        match &self.address {
+            Some(told) => sys::Address::at(told),
+            None => endpoint.address().clone(),
+        }
     }
 
     /// Puts the note at `path`, whole or not at all. Only for whoever holds
@@ -90,7 +102,10 @@ mod tests {
 
     #[test]
     fn tokens_are_random_and_never_shown() {
-        let (a, b) = (Note::new().unwrap(), Note::new().unwrap());
+        let folder = Path::new("/a");
+        let address = sys::Address::new(folder, folder, folder);
+        let note = || Note::new(&address).unwrap();
+        let (a, b) = (note(), note());
         assert_eq!(a.token.0.len(), 32);
         assert_ne!(a.token, b.token);
         assert!(!format!("{a:?}").contains(&a.token.0));

@@ -7,7 +7,7 @@ mod support;
 use std::{
     env,
     io::{BufRead, BufReader},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, ChildStderr, Command, Stdio},
     time::{Duration, Instant},
 };
@@ -114,11 +114,12 @@ impl Drop for Process {
     }
 }
 
-fn hand_over_three(data: &Path) {
+fn hand_over_three(data: &Path, second: &[(&str, &str)]) {
     let mut first = Process::start("app", data, &[(EXPECT, "3")]);
     assert_eq!(first.line(), "primary");
     let links = "https://a.example/1 https://a.example/2 magnet:?xt=urn:btih:3";
-    let mut second = Process::start("app", data, &[(LINKS, links)]);
+    let env = [&[(LINKS, links)], second].concat();
+    let mut second = Process::start("app", data, &env);
     assert_eq!(second.rest(), ["accepted"]);
     let got: Vec<String> = links.split(' ').map(|link| format!("got {link}")).collect();
     assert_eq!(first.rest(), got);
@@ -126,15 +127,28 @@ fn hand_over_three(data: &Path) {
 
 #[test]
 fn a_second_process_hands_three_links_to_the_first() {
-    hand_over_three(Folder::new().path());
+    hand_over_three(Folder::new().path(), &[]);
+}
+
+fn long_path(folder: &Folder) -> PathBuf {
+    let data = folder.path().join("a long name ".repeat(10)).join("data");
+    assert!(data.as_os_str().len() > 108);
+    data
 }
 
 #[test]
 fn a_data_folder_with_a_long_path_works() {
+    hand_over_three(&long_path(&Folder::new()), &[]);
+}
+
+/// The socket is then in the temporary folder of the first one.
+#[test]
+fn two_processes_with_different_temporary_folders_meet() {
     let folder = Folder::new();
-    let data = folder.path().join("a long name ".repeat(10)).join("data");
-    assert!(data.as_os_str().len() > 108);
-    hand_over_three(&data);
+    let other = folder.path().join("temp");
+    std::fs::create_dir(&other).unwrap();
+    let other = other.to_str().unwrap();
+    hand_over_three(&long_path(&folder), &[("TMPDIR", other), ("TMP", other)]);
 }
 
 #[test]

@@ -100,7 +100,7 @@ pub struct Listener {
 impl Listener {
     pub(crate) async fn start(endpoint: &Endpoint, lock: Lock) -> Result<Self, Error> {
         let address = endpoint.address().clone();
-        let note = Note::new()?;
+        let note = Note::new(&address)?;
         note.write(&endpoint.note_path())?;
         let acceptor = sys::Acceptor::new(&address).await?;
         let (sender, events) = mpsc::channel(MAX_CLIENTS);

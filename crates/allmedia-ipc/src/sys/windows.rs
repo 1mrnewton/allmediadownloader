@@ -40,6 +40,18 @@ impl Address {
         }
     }
 
+    /// The one that [`Address::told`] gave.
+    pub(crate) fn at(told: &str) -> Self {
+        Self {
+            name: told.to_owned(),
+        }
+    }
+
+    /// For other processes, which may have another environment.
+    pub(crate) fn told(&self) -> Option<String> {
+        Some(self.name.clone())
+    }
+
     /// A pipe goes with the last handle to it.
     pub(crate) fn remove(&self) {}
 }

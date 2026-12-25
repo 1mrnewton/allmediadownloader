@@ -50,7 +50,7 @@ on macOS and 107 on Linux. If it would be longer, the socket is in
 `allmedia-<hash of the data folder>` under the system's temporary folder, or
 under `/tmp` if that is too long as well. The lock stays in the data folder
 all the same: temporary folders are cleaned, and two processes may be told
-different ones.
+different ones (`TMPDIR`).
 
 On Windows, a pipe whose name is a hash of the data folder and the user's
 name.
@@ -59,8 +59,12 @@ Beside the lock the app leaves a note, `<data folder>/ipc/app`, for those who
 look for it. Every start writes a new one before it listens:
 
 ```text
-{"token":"<32 hexadecimal digits>"}
+{"token":"<32 hexadecimal digits>","address":"…"}
 ```
+
+`address` is the folder of the socket, or the name of the pipe, so that a
+process with another environment finds it. It is left out where the socket is
+in the data folder.
 
 ## Security
 

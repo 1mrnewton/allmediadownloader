@@ -54,6 +54,21 @@ impl Address {
         }
     }
 
+    /// The one that [`Address::told`] gave.
+    pub(crate) fn at(told: &str) -> Self {
+        Self {
+            folder: told.into(),
+            temporary: true,
+        }
+    }
+
+    /// For other processes, which may have another temporary folder. `None`
+    /// if they find it without help, or if it can't be written as text.
+    pub(crate) fn told(&self) -> Option<String> {
+        let folder = self.folder.to_str().filter(|_| self.temporary)?;
+        Some(folder.to_owned())
+    }
+
     pub(crate) fn socket(&self) -> PathBuf {
         self.folder.join(SOCKET)
     }
