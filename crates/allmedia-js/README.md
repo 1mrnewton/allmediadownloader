@@ -119,11 +119,13 @@ case.
 
 **A script can sometimes catch running out of memory and carry on.** The
 engine's out-of-memory error passes `try`/`catch` untouched, but there are two
-ways around that. Thrown inside a promise's function, it becomes a rejection
-the script can handle. And when memory is so full that the engine cannot build
-its error object, it throws a bare `null`, which `catch` takes like any other
-value. A script that does this goes on inside the same memory bound, the call
-returns whatever the script makes of it, and the sandbox is not poisoned.
+ways around that. Thrown inside a promise's function, it becomes a rejection,
+and a script that handles the rejection goes on. And when memory is so full
+that the engine cannot build its error object, it throws a bare `null`, which
+`catch` takes like any other value. A script that does this goes on inside the
+same memory bound, the call returns whatever the script makes of it, and the
+sandbox is not poisoned. A rejection of this kind that nobody has handled when
+the call ends is not lost: the call returns `JsError::MemoryLimit`.
 `JsError::MemoryLimit` says that running out ended a call; it does not promise
 that a call which returned normally never ran out on the way.
 
@@ -131,11 +133,16 @@ that a call which returned normally never ran out on the way.
 `InternalError` without a message of its own. Those are what the engine throws
 when memory is nearly gone, so a script that really executes `throw null` or
 `throw new InternalError()` and does not catch it looks the same and is
-reported as `JsError::MemoryLimit`.
+reported as `JsError::MemoryLimit`. The same goes for a promise rejected with
+`null` or with an `InternalError` and left unhandled when the call ends; there
+the error's message is not looked at.
 
 **No event loop.** Promise callbacks a script queues are run before the call
 returns, under the same time limit. There are no timers, so nothing runs
-between calls, and a promise cannot be returned as a value.
+between calls, and a promise cannot be returned as a value. An error a
+callback throws, and a rejection nobody handles, are dropped as nobody's
+error, except when it is the engine running out of memory: that ends the call
+with `JsError::MemoryLimit`.
 
 ## Values in detail
 
