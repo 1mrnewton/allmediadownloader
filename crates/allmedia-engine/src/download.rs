@@ -883,7 +883,7 @@ async fn fetch_segment(
     check_partial(&answer, seg.cursor(), &ctx.meta, if_range.is_some())?;
     debug!(segment = idx, %range, "connection open");
 
-    let _active = ActiveGuard::new(&ctx.shared.active);
+    let active = ActiveGuard::new(&ctx.shared.active);
     let mut buf = Vec::with_capacity(ctx.options.write_buffer);
     let mut flushed = std::time::Instant::now();
     loop {
@@ -943,8 +943,11 @@ async fn fetch_segment(
             // Another download on this host waits for its share. Closing
             // the connection first frees the slot without delay; what
             // arrived is written, and the rest of the range stays
-            // claimable.
+            // claimable. The connection is no longer counted from the
+            // moment it is closed: by the time its last bytes are written
+            // another download may be using the slot.
             drop(res);
+            drop(active);
             if flush(ctx, idx, &mut buf).await? {
                 return Ok(SegmentEnd::Done);
             }
