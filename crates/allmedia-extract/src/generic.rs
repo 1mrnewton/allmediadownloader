@@ -175,6 +175,9 @@ pub fn from_page(page_url: &Url, page: &str) -> Result<Extraction, ExtractError>
         .unwrap_or_else(|| name_from_url(page_url));
 
     let mut info = media(page_url, title, found.formats);
+    // Many hosts serve a file only to visitors of the page it is on.
+    info.http_headers
+        .insert("Referer".into(), referer(page_url));
     info.description = get("og:description")
         .or_else(|| get("description"))
         .map(str::to_owned)
@@ -204,6 +207,16 @@ pub fn from_page(page_url: &Url, page: &str) -> Result<Extraction, ExtractError>
         }
     }
     Ok(Extraction::Media(Box::new(info)))
+}
+
+/// The page as a `Referer`: without the parts a browser never sends.
+fn referer(page: &Url) -> String {
+    let mut page = page.clone();
+    page.set_fragment(None);
+    // These fail only for URLs without a host, which have no login either.
+    let _ = page.set_username("");
+    let _ = page.set_password(None);
+    page.into()
 }
 
 /// Candidate links, de-duplicated, in the order found.
@@ -432,6 +445,21 @@ mod tests {
             Ok(Extraction::Redirect(u)) => assert_eq!(u.as_str(), "https://player.example/embed/9"),
             other => panic!("expected redirect, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn page_media_carries_a_referer() {
+        let page = Url::parse("https://me:pw@site.example/watch?v=42#t=9").expect("url");
+        let Ok(Extraction::Media(m)) = from_page(&page, r#"<video src="/a.mp4">"#) else {
+            panic!("expected media");
+        };
+        assert_eq!(
+            m.http_headers.get("Referer").map(String::as_str),
+            Some("https://site.example/watch?v=42")
+        );
+        // A direct link was not found on a page.
+        let file = Url::parse("https://cdn.example/a.mp4").expect("url");
+        assert!(direct(&file, "video/mp4", None).http_headers.is_empty());
     }
 
     #[test]
