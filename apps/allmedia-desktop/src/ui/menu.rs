@@ -231,20 +231,30 @@ impl Highlight {
         }
     }
 
-    /// The pointer is on an entry of a level. Deeper levels close, and an
-    /// item with a submenu opens it.
-    fn point(&mut self, level: usize, ix: usize, root: &[MenuEntry]) {
+    /// The pointer is on an entry of the level that `path` leads to. Deeper
+    /// levels close, and an item with a submenu opens it.
+    ///
+    /// Says whether that level is open. gpui draws no frame before it sends a
+    /// mouse event, so the pointer may be on a submenu that has just closed.
+    /// Nothing happens then.
+    fn point(&mut self, path: &[Option<usize>], ix: usize, root: &[MenuEntry]) -> bool {
+        let level = path.len();
+        if level > self.depth() || self.0[..level] != *path {
+            return false;
+        }
         if level < self.depth() && self.0[level] == Some(ix) {
             // Back on the item whose submenu is open.
             self.0.truncate(level + 2);
             self.set(None);
-            return;
+            return true;
         }
         self.0.truncate(level + 1);
-        self.set(can_choose(&self.entries(root)[ix]).then_some(ix));
+        let on = self.entries(root).get(ix).is_some_and(can_choose);
+        self.set(on.then_some(ix));
         if self.item(root).is_some_and(|item| !item.submenu.is_empty()) {
             self.0.push(None);
         }
+        true
     }
 
     /// The pointer has left a level. The way to an open submenu stays marked.
@@ -510,6 +520,7 @@ impl Menu {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let marked = self.highlight.0[level];
+        let path: Rc<[_]> = self.highlight.0[..level].into();
         let open = (level < self.highlight.depth())
             .then_some(marked)
             .flatten()
@@ -522,7 +533,7 @@ impl Menu {
             .enumerate()
             .map(|(ix, entry)| match entry {
                 MenuEntry::Item(item) => self
-                    .item(level, ix, item, marked == Some(ix), t, cx)
+                    .item(&path, ix, item, marked == Some(ix), t, cx)
                     .into_any_element(),
                 MenuEntry::Separator => div()
                     .flex_none()
@@ -587,9 +598,10 @@ impl Menu {
             }))
     }
 
+    /// One item of the level that `path` leads to.
     fn item(
         &self,
-        level: usize,
+        path: &Rc<[Option<usize>]>,
         ix: usize,
         item: &MenuItem,
         marked: bool,
@@ -613,6 +625,7 @@ impl Menu {
             t.text_tertiary
         };
         let pressed = t.fill_pressed;
+        let (path, clicked) = (path.clone(), path.clone());
         div()
             .id(ix)
             .flex()
@@ -626,7 +639,7 @@ impl Menu {
             .when(marked, |line| line.bg(t.fill_hover))
             .on_mouse_move(cx.listener(move |menu, _, _, cx| {
                 let before = menu.highlight.clone();
-                menu.highlight.point(level, ix, &menu.entries);
+                menu.highlight.point(&path, ix, &menu.entries);
                 if menu.highlight != before {
                     menu.moved(&before, cx);
                 }
@@ -635,10 +648,12 @@ impl Menu {
                 line.active(move |s| s.bg(pressed)).on_click(cx.listener(
                     move |menu, _, window, cx| {
                         let before = menu.highlight.clone();
-                        menu.highlight.point(level, ix, &menu.entries);
+                        if !menu.highlight.point(&clicked, ix, &menu.entries) {
+                            return;
+                        }
                         menu.moved(&before, cx);
                         // An item with a submenu has opened it instead.
-                        if menu.highlight.depth() == level {
+                        if menu.highlight.depth() == clicked.len() {
                             menu.choose(window, cx);
                         }
                     },
@@ -908,23 +923,53 @@ mod tests {
     #[test]
     fn the_pointer_moves_the_highlight_and_opens_submenus() {
         let (menu, mut at) = (menu(), Highlight::new(None));
-        at.point(0, 0, &menu);
+        at.point(&[], 0, &menu);
         assert_eq!(at.0, [Some(0)]);
         // A disabled item takes no highlight.
-        at.point(0, 2, &menu);
+        at.point(&[], 2, &menu);
         assert_eq!(at.0, [None]);
-        at.point(0, 3, &menu);
+        at.point(&[], 3, &menu);
         assert_eq!(at.0, [Some(3), None]);
         // Leaving the first level for the submenu keeps the way there.
         at.leave(0);
-        at.point(1, 2, &menu);
+        at.point(&[Some(3)], 2, &menu);
         assert_eq!(at.0, [Some(3), Some(2)]);
         // Back on the parent the submenu stays, and closes on another item.
-        at.point(0, 3, &menu);
+        at.point(&[], 3, &menu);
         assert_eq!(at.0, [Some(3), None]);
-        at.point(0, 4, &menu);
+        at.point(&[], 4, &menu);
         assert_eq!(at.0, [Some(4)]);
         at.leave(0);
         assert_eq!(at.0, [None]);
+    }
+
+    #[test]
+    fn the_pointer_does_nothing_on_a_submenu_that_has_closed() {
+        let submenu = |count| (0..count).map(|_| item("Item")).collect();
+        let menu: Vec<MenuEntry> = vec![
+            MenuItem::new("Long").submenu(submenu(8)).into(),
+            MenuItem::new("Short").submenu(submenu(2)).into(),
+            item("Plain"),
+        ];
+        let long = [Some(0)];
+        // The key that closes it comes first, then the pointer moves on it.
+        // Once the parent has no such entry, once it has.
+        for ix in [6, 2] {
+            for key in ["escape", "left"] {
+                let mut at = Highlight::new(None);
+                assert!(at.point(&[], 0, &menu));
+                assert!(at.point(&long, ix, &menu));
+                press(&mut at, &[key], &menu);
+                assert!(!at.point(&long, ix, &menu), "{key}, {ix}");
+                assert_eq!(at.0, long, "{key}, {ix}");
+            }
+        }
+        // The pointer itself has opened another submenu in its place.
+        let mut at = Highlight::new(None);
+        at.point(&[], 0, &menu);
+        at.point(&[], 1, &menu);
+        assert!(!at.point(&long, 6, &menu));
+        assert!(!at.point(&long, 0, &menu));
+        assert_eq!(at.0, [Some(1), None]);
     }
 }
