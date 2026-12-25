@@ -34,6 +34,16 @@ impl NetError {
         }
     }
 
+    /// The full link that answered with an error status, after redirects.
+    /// Messages leave out its query, so read the link from here and not from
+    /// the text. It can hold secrets: don't log it.
+    pub fn url(&self) -> Option<&Url> {
+        match self {
+            Self::Status { url, .. } => Some(url),
+            _ => None,
+        }
+    }
+
     /// The link probably expired or lost its signature. Worth re-extracting
     /// rather than failing the job.
     pub fn is_link_expired(&self) -> bool {
@@ -130,6 +140,7 @@ mod tests {
             err.to_string(),
             "server returned 403 Forbidden for https://cdn.example.com/v.mp4"
         );
-        assert!(matches!(err, NetError::Status { url: kept, .. } if kept == url));
+        assert_eq!(err.url(), Some(&url));
+        assert_eq!(NetError::Config("x".into()).url(), None);
     }
 }
