@@ -83,3 +83,20 @@ fn a_getter_that_never_returns_ends_the_call_at_the_time_limit() {
     assert!(took < TIME * 2, "took {took:?}");
     assert!(js.is_poisoned());
 }
+
+#[test]
+fn a_getter_that_throws_an_error_with_the_same_getter_is_not_followed() {
+    // Each read of the message throws a new error whose message is read by
+    // the same getter. Nobody follows that chain: the first failed read
+    // decides. The error is one no script can catch, so the engine counts as
+    // having given up.
+    assert_ends_at(
+        &JsError::MemoryLimit,
+        "function again() {
+             var error = new InternalError('x');
+             Object.defineProperty(error, 'message', { get: again });
+             throw error;
+         }
+         again();",
+    );
+}
