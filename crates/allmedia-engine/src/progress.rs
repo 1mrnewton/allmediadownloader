@@ -199,9 +199,10 @@ impl SpeedMeter {
         if left == 0 {
             return Some(0);
         }
-        // Rounds up, but a hair over a whole second is that second. Otherwise a
-        // figure on the edge would flip back and forth.
-        let secs = left as f64 / speed;
+        // Counts down between two writes too. Rounds up, but a hair over a
+        // whole second is that second. Otherwise a figure on the edge would
+        // flip back and forth.
+        let secs = left as f64 / speed - self.waiting.as_secs_f64();
         Some((secs - 0.1).ceil().max(1.0) as u64)
     }
 

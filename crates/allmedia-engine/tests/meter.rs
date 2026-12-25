@@ -328,6 +328,29 @@ fn writes_that_come_sooner_than_before_never_read_as_a_stall() {
 const WRITE: u64 = 256 * KIB;
 const EIGHT: u64 = 8 * WRITE;
 
+/// Checks readings of a transfer that is steady but for its writes and ends
+/// at `end` ms: the speed is within `speed_off` of `rate`, and the time left
+/// within `eta_off` of the real one, or `secs_off` seconds if that is more.
+fn assert_steady(
+    readings: &[Reading],
+    end: u64,
+    rate: f64,
+    speed_off: f64,
+    (eta_off, secs_off): (f64, f64),
+) {
+    assert!(!readings.is_empty());
+    for r in readings {
+        let off = (r.speed as f64 - rate).abs() / rate;
+        assert!(off <= speed_off, "{r:?}, wanted {rate}");
+        let truth = (end - r.ms) as f64 / 1000.0;
+        let off = (r.eta.unwrap() as f64 - truth).abs();
+        assert!(
+            off <= secs_off.max(truth * eta_off),
+            "{r:?}, wanted {truth}"
+        );
+    }
+}
+
 /// The bytes written by `ms`: each connection writes once every so many ms, its
 /// first write one period after its start.
 fn written(connections: &[(u64, u64)], ms: u64) -> u64 {
@@ -337,6 +360,43 @@ fn written(connections: &[(u64, u64)], ms: u64) -> u64 {
 
 fn from(readings: &[Reading], ms: u64) -> &[Reading] {
     &readings[readings.partition_point(|r| r.ms < ms)..]
+}
+
+#[test]
+fn eight_writes_together_read_within_2_percent_and_time_left_within_2_percent_or_1_s_to_the_end() {
+    for period in [2100, 10_500] {
+        let end = 40 * period;
+        let readings = feed(every(100, end - 100), 40 * EIGHT, |ms| ms / period * EIGHT);
+        let rate = EIGHT as f64 * 1000.0 / period as f64;
+        let settled = from(&readings, period + 1000);
+        assert_steady(settled, end, rate, 0.02, (0.02, 1.0));
+        // Between two writes as well, about a second at a time.
+        for pair in settled.windows(2) {
+            let (a, b) = (pair[0].eta.unwrap(), pair[1].eta.unwrap());
+            assert!(b <= a + 1 && a <= b + 2, "{pair:?}");
+        }
+    }
+}
+
+#[test]
+fn seven_writes_and_a_late_eighth_every_10_5_s_read_within_5_percent_from_the_third_round() {
+    let period = 10_500;
+    let mut connections = [(300, period); 8];
+    connections[7].0 += 500;
+    let end = 800 + 40 * period;
+    let counter = |ms| written(&connections, ms);
+    let readings = feed(every(100, end - 1000), 40 * EIGHT, counter);
+    let rate = EIGHT as f64 * 1000.0 / period as f64;
+    let settled = from(&readings, 3 * period + 800);
+    assert_steady(settled, end, rate, 0.05, (0.05, 2.0));
+}
+
+#[test]
+fn one_write_every_13_s_reads_within_1_percent_and_time_left_within_2_percent_or_2_s_to_the_end() {
+    let end = 40 * 13_000;
+    let readings = feed(every(100, end - 100), 40 * WRITE, |ms| ms / 13_000 * WRITE);
+    let settled = from(&readings, 14_000);
+    assert_steady(settled, end, WRITE as f64 / 13.0, 0.01, (0.02, 2.0));
 }
 
 /// Transfers whose connections each keep a steady pace, but not the same one
