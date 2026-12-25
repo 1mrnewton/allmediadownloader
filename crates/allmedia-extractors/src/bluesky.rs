@@ -78,9 +78,9 @@ impl Extractor for Bluesky {
             match from_thread(&thread, url, cx.patches())? {
                 Found::Done(extraction) => Ok(extraction),
                 Found::Video { mut info, upload } => {
-                    // The stream is usable on its own, so a data server we
-                    // can't find only costs the original file.
-                    if let Some(server) = data_server(cx, &upload.did).await {
+                    // The stream is usable on its own, so an account without
+                    // a usable data server only costs the original file.
+                    if let Some(server) = data_server(cx, &upload.did).await? {
                         add_upload(&mut info, &upload, &server);
                     }
                     Ok(Extraction::Media(info))
@@ -400,12 +400,27 @@ fn add_upload(info: &mut MediaInfo, upload: &Upload, server: &Url) {
 }
 
 /// The server that keeps an account's files, from the account's DID document.
-async fn data_server(cx: &ExtractCx, did: &str) -> Option<Url> {
-    let document: Value = cx
-        .get_json(ID, &did_document_url(did, cx.patches())?, &[])
-        .await
-        .ok()?;
-    server_in(&document)
+/// `None` if the account has no document or none that names a usable server.
+async fn data_server(cx: &ExtractCx, did: &str) -> Result<Option<Url>, ExtractError> {
+    let Some(url) = did_document_url(did, cx.patches()) else {
+        return Ok(None);
+    };
+    match cx.get_json::<Value>(ID, &url, &[]).await {
+        Ok(document) => Ok(server_in(&document)),
+        Err(e) => lookup_failed(e, did).map_or(Ok(None), Err),
+    }
+}
+
+/// The error to report when a DID document can't be had, or `None` if there
+/// just isn't one. A failed lookup is worth another try; keeping quiet about
+/// it would make the original file look as if it didn't exist.
+fn lookup_failed(e: ExtractError, did: &str) -> Option<ExtractError> {
+    match e.http_status() {
+        Some(429) => Some(ExtractError::RateLimited),
+        Some(status) if status < 500 => None,
+        // An author's own site may be gone for good. The directory isn't.
+        _ => (did.starts_with("did:plc:") && matches!(e, ExtractError::Net(_))).then_some(e),
+    }
 }
 
 fn did_document_url(did: &str, patches: &PatchSet) -> Option<Url> {
@@ -731,6 +746,37 @@ mod tests {
             ]});
             assert_eq!(server_in(&doc), None, "{server}");
         }
+    }
+
+    #[test]
+    fn a_failed_lookup_is_not_a_missing_document() {
+        use allmedia_net::{NetError, StatusCode};
+
+        const PLC: &str = "did:plc:abc123";
+        const WEB: &str = "did:web:sample.example";
+        let page = url("https://plc.directory/did:plc:abc123");
+        let answer = |status: StatusCode, did: &str| {
+            let url = page.clone();
+            lookup_failed(ExtractError::Net(NetError::Status { status, url }), did)
+        };
+        for did in [PLC, WEB] {
+            assert!(matches!(
+                answer(StatusCode::TOO_MANY_REQUESTS, did),
+                Some(ExtractError::RateLimited)
+            ));
+            assert!(answer(StatusCode::NOT_FOUND, did).is_none());
+            assert!(answer(StatusCode::GONE, did).is_none());
+            assert!(lookup_failed(ExtractError::parse(ID, "not JSON"), did).is_none());
+        }
+        let down = StatusCode::SERVICE_UNAVAILABLE;
+        assert!(matches!(answer(down, PLC), Some(ExtractError::Net(_))));
+        assert!(answer(down, WEB).is_none());
+        let silent = || ExtractError::Net(NetError::NoHost(page.clone()));
+        assert!(matches!(
+            lookup_failed(silent(), PLC),
+            Some(ExtractError::Net(_))
+        ));
+        assert!(lookup_failed(silent(), WEB).is_none());
     }
 
     #[test]
