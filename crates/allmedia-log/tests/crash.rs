@@ -48,7 +48,8 @@ const NO_ABORT: i32 = 134;
 /// The name of the user, whose home folder has a space in it.
 const USER: &str = "ama owusu";
 
-const CHECKS: [(&str, fn()); 13] = [
+const CHECKS: [(&str, fn()); 14] = [
+    ("the_arguments_choose_checks", the_arguments_choose_checks),
     ("a_panic_on_the_main_thread", a_panic_on_the_main_thread),
     ("a_panic_on_another_thread", a_panic_on_another_thread),
     ("a_panic_inside_the_hook", a_panic_inside_the_hook),
@@ -67,23 +68,99 @@ const CHECKS: [(&str, fn()); 13] = [
     ("a_folder_that_cannot_be_made", a_folder_that_cannot_be_made),
 ];
 
+/// The checks for which there is nothing to see without an abort.
+const NEEDS_ABORT: [&str; 1] = ["a_panic_inside_a_panics_message"];
+
 fn main() {
     if let Ok(name) = env::var(ROLE) {
         role(&name, &PathBuf::from(env::var_os(FOLDER).unwrap()));
         return;
     }
-    // As the harness has it: `cargo test <part of a name>`.
-    let wanted = env::args().skip(1).find(|arg| !arg.starts_with('-'));
-    for (name, check) in CHECKS {
-        if wanted.as_ref().is_none_or(|wanted| name.contains(wanted)) {
+    let asked = Asked::from(env::args().skip(1));
+    let wanted = CHECKS.iter().filter(|(name, _)| asked.wants(name));
+    if asked.list {
+        wanted.for_each(|(name, _)| println!("{name}: test"));
+        return;
+    }
+    let (mut passed, mut ignored) = (0, 0);
+    for (name, check) in wanted {
+        print!("test {name} ... ");
+        // A check that fails ends the program right behind its name.
+        let _ = io::stdout().flush();
+        if !aborts() && NEEDS_ABORT.contains(name) {
+            println!("ignored, needs {ABORT}=1");
+            ignored += 1;
+        } else {
             check();
-            println!("test {name} ... ok");
+            println!("ok");
+            passed += 1;
         }
     }
+    let result = if passed > 0 {
+        "ok"
+    } else {
+        "nothing was checked"
+    };
+    let others = CHECKS.len() - passed - ignored;
+    println!("\ntest result: {result}. {passed} passed; {ignored} ignored; {others} filtered out");
 }
 
 fn aborts() -> bool {
     !cfg!(target_os = "macos") || env::var_os(ABORT).is_some()
+}
+
+/// What the arguments ask for. `cargo test` hands the same ones to all the
+/// tests of a run, so they mean here what they mean to the usual harness.
+#[derive(Default)]
+struct Asked {
+    /// Parts of names. Without any, every check is meant.
+    names: Vec<String>,
+    skipped: Vec<String>,
+    /// The names are whole ones.
+    exact: bool,
+    list: bool,
+    /// Only what is ignored otherwise, which is nothing here.
+    ignored: bool,
+}
+
+impl Asked {
+    fn from(args: impl IntoIterator<Item = String>) -> Self {
+        let mut asked = Self::default();
+        let mut args = args.into_iter();
+        while let Some(arg) = args.next() {
+            let (flag, value) = match arg.split_once('=') {
+                Some((flag, value)) if flag.starts_with('-') => (flag, Some(value.to_owned())),
+                _ => (arg.as_str(), None),
+            };
+            match flag {
+                "--exact" => asked.exact = true,
+                "--list" => asked.list = true,
+                "--ignored" => asked.ignored = true,
+                "--skip" => asked.skipped.extend(value.or_else(|| args.next())),
+                // The next argument is theirs, and not the name of a check.
+                "--test-threads" | "--color" | "--format" | "--logfile" | "--shuffle-seed"
+                | "-Z" => {
+                    let _ = value.or_else(|| args.next());
+                }
+                _ if flag.starts_with('-') => {}
+                _ => asked.names.push(arg),
+            }
+        }
+        asked
+    }
+
+    fn wants(&self, name: &str) -> bool {
+        let is_meant = |part: &String| {
+            if self.exact {
+                name == part
+            } else {
+                name.contains(part.as_str())
+            }
+        };
+        !self.ignored
+            && (self.names.is_empty() || self.names.iter().any(is_meant))
+            && !self.skipped.iter().any(is_meant)
+    }
 }
 
 // ---- the program that crashes ------------------------------------------------
@@ -358,6 +435,32 @@ fn issue(report: &Report) -> String {
     body.unwrap().1.into_owned()
 }
 
+fn the_arguments_choose_checks() {
+    let chosen = |args: &str| -> Vec<&str> {
+        let asked = Asked::from(args.split_whitespace().map(str::to_owned));
+        let names = ["one", "two", "two_more"].into_iter();
+        names.filter(|name| asked.wants(name)).collect()
+    };
+    let all = ["one", "two", "two_more"];
+    for args in [
+        "",
+        "--test-threads 1",
+        "--test-threads=1 --nocapture",
+        "--skip nothing",
+        "--color always --format pretty -Z unstable-options",
+        "--include-ignored",
+    ] {
+        assert_eq!(chosen(args), all, "{args}");
+    }
+    assert_eq!(chosen("--test-threads 1 two"), ["two", "two_more"]);
+    assert_eq!(chosen("one more"), ["one", "two_more"]);
+    assert_eq!(chosen("--exact two"), ["two"]);
+    assert_eq!(chosen("two --skip more"), ["two"]);
+    assert_eq!(chosen("--skip=two"), ["one"]);
+    assert!(chosen("three").is_empty());
+    assert!(chosen("--ignored").is_empty());
+}
+
 fn a_panic_on_the_main_thread() {
     let app = App::new("main");
     let run = app.run("main");
@@ -444,10 +547,6 @@ fn a_panic_inside_the_hook() {
 }
 
 fn a_panic_inside_a_panics_message() {
-    if !aborts() {
-        println!("(left out: it needs {ABORT}=1)");
-        return;
-    }
     let app = App::new("in-message");
     let run = app.run("in message");
     // The standard library calls no hook for either of the two.
