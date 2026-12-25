@@ -468,3 +468,120 @@ pub(crate) fn units(picture: &[u8]) -> impl Iterator<Item = &[u8]> {
     })
     .filter(|unit| !unit.is_empty())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The sets of an MP4 among the fixtures, from its `hvcC`: VPS, SPS, PPS.
+    fn hevc_sets() -> [Vec<u8>; 3] {
+        let file = include_bytes!("../../tests/fixtures/ts/hevc.mp4");
+        let at = file.windows(4).position(|name| name == b"hvcC");
+        let mut lists = &file[at.expect("hvcC") + 4 + 23..];
+        [32, 33, 34].map(|kind| {
+            assert_eq!(lists[..3], [0x80 | kind, 0, 1]);
+            let len = usize::from(u16::from_be_bytes([lists[3], lists[4]]));
+            let (set, rest) = lists[5..].split_at(len);
+            lists = rest;
+            set.to_vec()
+        })
+    }
+
+    /// Units with a mark in front of each.
+    fn marked(units: &[&[u8]]) -> Vec<u8> {
+        units
+            .iter()
+            .flat_map(|unit| [&[0, 0, 0, 1], *unit].concat())
+            .collect()
+    }
+
+    /// Units with their length in front of each.
+    fn measured(units: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        units.iter().for_each(|unit| append(&mut out, unit));
+        out
+    }
+
+    const MARK: &[u8] = &[35 << 1, 1, 0x50];
+    const PICTURE: &[u8] = &[19 << 1, 1, 0xAF, 0x10];
+
+    #[test]
+    fn units_are_found_and_padding_is_not_one() {
+        let bytes = [0, 0, 1, 7, 8, 0, 0, 0, 1, 0, 0, 1, 9, 0, 0, 0, 0];
+        let found: Vec<&[u8]> = units(&bytes).collect();
+        assert_eq!(found, [&[7, 8][..], &[9]]);
+        assert_eq!(units(&[]).count(), 0);
+        assert_eq!(units(&[1, 2, 3]).count(), 0);
+        assert_eq!(units(&[0, 0, 1]).count(), 0);
+    }
+
+    #[test]
+    fn sets_go_into_the_description_and_out_of_the_pictures() {
+        let [vps, sps, pps] = hevc_sets();
+        let mut sets = Sets::new(Codec::Hevc, Place::Description);
+        let first = marked(&[MARK, &vps, &sps, PICTURE]);
+        let out = sets.convert(&first, true).expect("converted");
+        assert_eq!(out, measured(&[MARK, PICTURE]));
+        assert!(!sets.is_complete() && sets.description().is_none());
+
+        let next = marked(&[MARK, &vps, &sps, &pps, PICTURE]);
+        sets.convert(&next, true).expect("converted");
+        let description = sets.description().expect("complete");
+        assert_eq!((description.width, description.height), (64, 48));
+        // Every list of sets is complete.
+        assert_eq!(description.record[23], 0x80 | 32);
+    }
+
+    #[test]
+    fn a_change_has_the_sets_put_among_the_pictures() {
+        let [vps, sps, pps] = hevc_sets();
+        let mut other = pps.clone();
+        *other.last_mut().expect("contents") ^= 0x40;
+        let first = marked(&[MARK, &vps, &sps, &pps, PICTURE]);
+        let changed = marked(&[MARK, &other, PICTURE]);
+        let bare = marked(&[MARK, PICTURE]);
+
+        let mut sets = Sets::new(Codec::Hevc, Place::Description);
+        sets.convert(&first, true).expect("converted");
+        assert_eq!(sets.convert(&changed, true), Err(Refused::Change));
+
+        let mut sets = Sets::new(Codec::Hevc, Place::Pictures);
+        sets.convert(&first, true).expect("converted");
+        // A key picture has all sets, those that came with it and those in
+        // force, in front of the picture and behind the mark.
+        let out = sets.convert(&changed, true).expect("converted");
+        assert_eq!(out, measured(&[MARK, &vps, &sps, &other, PICTURE]));
+        let out = sets.convert(&bare, true).expect("converted");
+        assert_eq!(out, measured(&[MARK, &vps, &sps, &other, PICTURE]));
+        // Another has only its own.
+        let out = sets.convert(&bare, false).expect("converted");
+        assert_eq!(out, measured(&[MARK, PICTURE]));
+        // The lists in the description say that there may be more.
+        let record = sets.description().expect("complete").record;
+        assert_eq!(record[23], 32);
+        let second = 23 + 3 + 2 + vps.len();
+        assert_eq!(record[second], 33);
+        assert_eq!(record[second + 3 + 2 + sps.len()], 34);
+    }
+
+    #[test]
+    fn a_damaged_set_is_passed_over() {
+        let [vps, sps, pps] = hevc_sets();
+        let mut sets = Sets::new(Codec::Hevc, Place::Description);
+        for len in 0..sps.len() {
+            let _ = sets.convert(&marked(&[&sps[..len]]), true);
+        }
+        for codec in [Codec::H264, Codec::Hevc] {
+            for set in [&vps, &sps, &pps] {
+                for at in 0..set.len() * 8 {
+                    let mut set = set.clone();
+                    set[at / 8] ^= 1 << (at % 8);
+                    // Taken or not, but never a crash.
+                    let mut sets = Sets::new(codec, Place::Pictures);
+                    let _ = sets.convert(&marked(&[&set, PICTURE]), true);
+                    let _ = sets.description();
+                }
+            }
+        }
+    }
+}

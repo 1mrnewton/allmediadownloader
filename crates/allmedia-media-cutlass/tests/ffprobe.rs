@@ -573,3 +573,46 @@ fn pictures(path: &Path) -> Vec<String> {
         .map(|line| line.rsplit(", ").next().expect("a sum").to_owned())
         .collect()
 }
+
+#[test]
+#[ignore = "needs ffprobe and ffmpeg"]
+fn colour_formats_and_depths_are_described_as_ffmpeg_does() {
+    let x264 = "libx264 -x264-params log-level=error";
+    let x265 = "libx265 -x265-params log-level=error -tag:v hvc1";
+    for (codec, encoder, format) in [
+        (VideoCodec::H264, x264, "yuv420p10le"),
+        (VideoCodec::H264, x264, "yuv422p10le"),
+        (VideoCodec::H264, x264, "yuv444p"),
+        (VideoCodec::H264, x264, "gray"),
+        (VideoCodec::Hevc, x265, "yuv420p10le"),
+        (VideoCodec::Hevc, x265, "yuv420p12le"),
+        (VideoCodec::Hevc, x265, "yuv422p"),
+        (VideoCodec::Hevc, x265, "yuv444p10le"),
+    ] {
+        let name = format!("{format}-{codec}").replace('.', "");
+        let dir = support::scratch(&format!("ffprobe-format-{name}"));
+        let (origin, stream) = (dir.join("origin.mp4"), dir.join("stream.ts"));
+        // A size that is no multiple of the blocks a codec works in, so that
+        // something is cut off the edges.
+        let source = "-f lavfi -i testsrc=size=66x50:rate=25 \
+            -f lavfi -i sine=frequency=440:sample_rate=48000 -t 0.4 -c:a aac -ac 2";
+        made(
+            &format!("{source} -pix_fmt {format} -c:v {encoder}"),
+            &origin,
+        );
+        let from = origin.display();
+        made(&format!("-i {from} -c copy"), &stream);
+        let out = joined(&format!("of-{name}"), vec![stream], codec);
+
+        let (got, want) = (support::read(&out), support::read(&origin));
+        let (got, want) = (got.expect("read"), want.expect("read"));
+        let (mut ours, theirs) = (got.video().extradata.clone(), &want.video().extradata);
+        if codec == VideoCodec::Hevc {
+            // ffmpeg has the encoder's note there as well.
+            ours[22] = theirs[22];
+        }
+        assert_eq!(ours, theirs[..ours.len()], "{name}");
+        assert_eq!(got.video().kind, want.video().kind, "{name}");
+        assert_eq!(pictures(&out), pictures(&origin), "{name}");
+    }
+}

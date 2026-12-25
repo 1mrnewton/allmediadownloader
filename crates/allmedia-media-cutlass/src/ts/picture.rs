@@ -171,3 +171,106 @@ impl Picture {
         Ok(Some((decode, decode.saturating_add(delay))))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Units of an H.264 stream from the `avcC` of a fixture: SPS and PPS.
+    fn sets() -> [Vec<u8>; 2] {
+        let file = include_bytes!("../../tests/fixtures/ts/plain.mp4");
+        let at = file.windows(4).position(|name| name == b"avcC");
+        let record = &file[at.expect("avcC") + 4 + 6..];
+        let len = usize::from(u16::from_be_bytes([record[0], record[1]]));
+        let (sps, rest) = record[2..].split_at(len);
+        let len = usize::from(u16::from_be_bytes([rest[1], rest[2]]));
+        [sps.to_vec(), rest[3..3 + len].to_vec()]
+    }
+
+    /// A picture as a PES packet brings it.
+    fn picture(key: bool, times: Option<(i64, i64)>) -> Pes {
+        let [sps, pps] = sets();
+        let mut units: Vec<&[u8]> = vec![&[9, 0xF0]];
+        if key {
+            units.extend([&sps[..], &pps[..]]);
+        }
+        // The first bit of a slice says that it starts a picture.
+        units.push(if key {
+            &[0x65, 0x88, 0x80]
+        } else {
+            &[0x41, 0x9A, 0x80]
+        });
+        Pes {
+            payload: units
+                .iter()
+                .flat_map(|unit| [&[0, 0, 0, 1], *unit].concat())
+                .collect(),
+            pts: times.map(|(show, _)| show),
+            dts: times.map(|(_, decode)| decode),
+            position: 0,
+        }
+    }
+
+    /// The decode time, show time and length of every picture that comes out.
+    fn read(pictures: Vec<Pes>) -> Result<Vec<(i64, i64, u32)>, Refused> {
+        let mut out = Vec::new();
+        let mut track = Picture::new(Codec::H264, Place::Description);
+        for picture in pictures {
+            track.push(picture, &mut out)?;
+        }
+        track.finish(&mut out)?;
+        let packets = out.iter().map(|frame| &frame.packet);
+        Ok(packets.map(|p| (p.dts, p.pts, p.duration)).collect())
+    }
+
+    #[test]
+    fn a_picture_lasts_until_the_next_is_decoded() {
+        let got = read(vec![
+            picture(true, Some((7200, 0))),
+            picture(false, Some((14400, 3600))),
+            picture(false, Some((10800, 9000))),
+        ]);
+        let want = [(0, 7200, 3600), (3600, 14400, 5400), (9000, 10800, 5400)];
+        assert_eq!(got.expect("read"), want);
+    }
+
+    #[test]
+    fn a_picture_without_a_time_follows_the_one_before() {
+        let got = read(vec![
+            picture(true, Some((0, 0))),
+            picture(false, Some((3600, 3600))),
+            picture(false, None),
+            picture(false, None),
+        ]);
+        let want = [0, 3600, 7200, 10800].map(|at| (at, at, 3600));
+        assert_eq!(got.expect("read"), want);
+
+        // When it is shown can't be told when others are shown out of order.
+        let got = read(vec![
+            picture(true, Some((7200, 0))),
+            picture(false, Some((14400, 3600))),
+            picture(false, None),
+        ]);
+        assert!(
+            matches!(got, Err(Refused::Because(reason)) if reason.contains("when it is shown"))
+        );
+    }
+
+    #[test]
+    fn a_picture_is_not_shown_long_after_it_is_decoded() {
+        let got = read(vec![picture(true, Some((5_000_000, 3600)))]);
+        assert_eq!(got.expect("read"), [(3600, 3600, 3000)]);
+    }
+
+    #[test]
+    fn nothing_comes_out_before_the_first_key_picture() {
+        let got = read(vec![
+            picture(false, Some((0, 0))),
+            picture(true, Some((3600, 3600))),
+            picture(false, Some((7200, 7200))),
+        ]);
+        let want = [(3600, 3600, 3600), (7200, 7200, 3600)];
+        assert_eq!(got.expect("read"), want);
+        assert_eq!(read(vec![picture(false, Some((0, 0)))]), Ok(vec![]));
+    }
+}
