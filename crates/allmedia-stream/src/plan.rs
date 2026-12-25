@@ -34,6 +34,10 @@ pub struct MasterPlan {
 pub struct MediaPlan {
     /// Where the playlist came from, after redirects.
     pub url: Url,
+    /// The segments need an initialization section (`EXT-X-MAP`), which
+    /// makes them fragmented MP4. Without one, a stream with a picture is a
+    /// transport stream, and sound alone can also be bare AAC or MP3 frames.
+    pub has_init: bool,
 }
 
 /// One quality of a stream.
@@ -89,8 +93,8 @@ pub struct AudioTrack {
 ///
 /// A master playlist comes back as its variants and audio tracks, every
 /// link absolute. Relative links are resolved against the playlist's
-/// address after redirects. A media playlist comes back as just that; it is
-/// not looked at further, and [`fetch`](crate::fetch) reads it again.
+/// address after redirects. Of a media playlist only the kind of its segments
+/// is told; [`fetch`](crate::fetch) reads it again.
 ///
 /// # Errors
 ///
@@ -109,7 +113,10 @@ pub async fn plan(
     }
     Ok(match loaded.playlist {
         Playlist::Master(master) => Plan::Master(master_plan(master, loaded.url)),
-        Playlist::Media(_) => Plan::Media(MediaPlan { url: loaded.url }),
+        Playlist::Media(media) => Plan::Media(MediaPlan {
+            url: loaded.url,
+            has_init: media.segments.iter().any(|segment| segment.map.is_some()),
+        }),
     })
 }
 

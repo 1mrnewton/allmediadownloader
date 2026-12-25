@@ -115,13 +115,17 @@ async fn a_media_playlist_is_planned_as_one() {
     let server = Server::start(|request| match request.path() {
         "/old.m3u8" => Reply::redirect("/v/index.m3u8"),
         "/v/index.m3u8" => playlist(MEDIA),
+        "/v/mp4.m3u8" => {
+            playlist(&MEDIA.replacen("#EXTINF", "#EXT-X-MAP:URI=\"i.mp4\"\n#EXTINF", 1))
+        }
         _ => Reply::status(404),
     })
     .await;
 
-    for (asked, found) in [
-        ("/v/index.m3u8", "/v/index.m3u8"),
-        ("/old.m3u8", "/v/index.m3u8"),
+    for (asked, found, has_init) in [
+        ("/v/index.m3u8", "/v/index.m3u8", false),
+        ("/old.m3u8", "/v/index.m3u8", false),
+        ("/v/mp4.m3u8", "/v/mp4.m3u8", true),
     ] {
         let request = StreamRequest::new(server.url(asked));
         let planned = plan(&support::net(), &request, &Limits::default())
@@ -131,6 +135,7 @@ async fn a_media_playlist_is_planned_as_one() {
             panic!("expected a media playlist, got {planned:?}");
         };
         assert_eq!(media.url, server.url(found));
+        assert_eq!(media.has_init, has_init, "{asked}");
     }
     // No segment was asked for.
     assert!(
