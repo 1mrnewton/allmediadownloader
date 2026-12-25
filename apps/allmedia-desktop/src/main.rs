@@ -12,11 +12,14 @@ mod view;
 
 use allmedia_core::{AddRequest, Core, CoreConfig, CoreHandle};
 use gpui::{
-    App, AppContext, Application, Bounds, KeyBinding, TitlebarOptions, WindowBackgroundAppearance,
-    WindowBounds, WindowOptions, actions, point, px, size,
+    App, AppContext, Application, Bounds, KeyBinding, TitlebarOptions, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowOptions, actions, point, px, size,
 };
 
-use crate::view::MainView;
+use crate::{
+    theme::{Theme, ThemeChoice},
+    view::MainView,
+};
 
 actions!(allmedia, [Quit]);
 
@@ -40,6 +43,10 @@ fn main() {
         .with_assets(assets::Assets)
         .run(move |cx: &mut App| {
             input::bind_keys(cx);
+            // Views read the theme from a global, so it exists before any
+            // window does. Each window then sets it from its own appearance.
+            let choice = ThemeChoice::from_env();
+            cx.set_global(choice.theme(cx.window_appearance()));
             cx.bind_keys([KeyBinding::new("secondary-q", Quit, None)]);
             cx.on_action({
                 let core = core.clone();
@@ -82,6 +89,7 @@ fn main() {
             let opened = cx.open_window(options, {
                 let core = core.clone();
                 move |window, cx| {
+                    follow_appearance(choice, window, cx);
                     // Closing the main window quits, after saving.
                     let on_close = core.clone();
                     window.on_window_should_close(cx, move |_, cx| {
@@ -112,6 +120,19 @@ fn main() {
                 .detach();
             }
         });
+}
+
+/// Sets the theme from the window's appearance, now and whenever the system
+/// switches between light and dark. Replacing the global and redrawing the
+/// window re-themes every surface in one frame.
+fn follow_appearance(choice: ThemeChoice, window: &mut Window, cx: &mut App) {
+    cx.set_global::<Theme>(choice.theme(window.appearance()));
+    window
+        .observe_window_appearance(move |window, cx| {
+            cx.set_global::<Theme>(choice.theme(window.appearance()));
+            window.refresh();
+        })
+        .detach();
 }
 
 /// Pauses and saves every download, then exits. gpui only waits ~100 ms for
