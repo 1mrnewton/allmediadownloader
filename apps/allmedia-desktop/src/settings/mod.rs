@@ -24,7 +24,6 @@ mod pick;
 mod reveal;
 mod rows;
 mod schedule;
-mod scrollbar;
 #[cfg(test)]
 mod tests;
 mod times;

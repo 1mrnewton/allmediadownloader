@@ -18,7 +18,6 @@ use super::{
     parts::{ReturnHeld, is_keyboard_nav, is_press, shows_ring},
     reveal::Reveal,
     schedule::Schedule,
-    scrollbar::Scrollbar,
     values::{
         CONNECTIONS, Change, ChangeId, DOWNLOADS_AT_ONCE, Limit, Numbers, Reported, Row, SPEED,
         SettingsValues,
@@ -32,7 +31,7 @@ use crate::{
         SIDEBAR_TOP_MAC, SP_8, SP_12, SP_16, SP_24, TEXT_LG, TEXT_MD, TEXT_MD_STRONG,
         TRAFFIC_LIGHTS, TextExt, Theme, features_ui, focus_ring,
     },
-    ui::{Dialog, Select, Selected, icon, keyboard_root},
+    ui::{Dialog, Scrollbar, Select, Selected, icon, keyboard_root},
 };
 
 /// The window as it opens. The id of the app is still to be added.

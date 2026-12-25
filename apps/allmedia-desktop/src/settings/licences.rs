@@ -9,14 +9,13 @@ use gpui::{
 use super::{
     overlay::Overlay,
     parts::{cycle_focus, shows_ring, tab_direction},
-    scrollbar::Scrollbar,
 };
 use crate::{
     theme::{
         BORDER, BUTTON_MIN_W, FeaturesExt, R_MD, Ring, SHEET_W, SHEET_WINDOW_MARGIN, SP_8, SP_12,
         SP_20, TEXT_LG, TEXT_SM, TextExt, Theme, features_data, focus_ring,
     },
-    ui::{Button, ButtonSize},
+    ui::{Button, ButtonSize, Scrollbar},
 };
 
 /// The texts, one after the other: the app's own two, then what is built into

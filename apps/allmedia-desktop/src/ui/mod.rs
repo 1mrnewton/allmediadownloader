@@ -14,6 +14,7 @@ mod icon;
 mod menu;
 mod motion;
 mod popup;
+mod scrollbar;
 #[allow(dead_code)] // For the format sheet and the settings.
 mod select;
 mod surface;
@@ -29,6 +30,7 @@ pub(crate) use {
     icon::{icon, mark},
     menu::{Menu, MenuEntry, MenuItem, menu_at, menu_below},
     motion::{Motion, Stage},
+    scrollbar::Scrollbar,
     surface::floating,
     toast::{Toast, ToastKind, Toasts},
     tooltip::{TooltipExt, cut_text},
