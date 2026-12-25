@@ -180,7 +180,7 @@ async fn video(cx: &ExtractCx, id: &str, link: &Url) -> Result<Extraction, Extra
 
 /// Follows a share link to its post.
 async fn share(cx: &ExtractCx, url: &Url) -> Result<Extraction, ExtractError> {
-    let landed = match cx.get(url, &[]).await {
+    let landed = match cx.get(url, &headers(cx)).await {
         Ok(response) => response.url().clone(),
         // The redirect works even where the post's page behind it is
         // refused, and where it leads is all we need.
@@ -217,10 +217,14 @@ fn address(url: &str) -> Result<Url, ExtractError> {
 
 /// GETs a page, with refusals turned into their own kinds.
 async fn fetch(cx: &ExtractCx, url: &Url) -> Result<(Url, String), ExtractError> {
-    let agent = cx.patches().str(ID, "user_agent", USER_AGENT);
-    let headers = [("User-Agent", agent)];
-    let headers = if agent.is_empty() { &[][..] } else { &headers };
-    cx.get_text(url, headers).await.map_err(refusal)
+    cx.get_text(url, &headers(cx)).await.map_err(refusal)
+}
+
+fn headers(cx: &ExtractCx) -> Vec<(&str, &str)> {
+    match cx.patches().str(ID, "user_agent", USER_AGENT) {
+        "" => Vec::new(),
+        agent => vec![("User-Agent", agent)],
+    }
 }
 
 fn refusal(e: ExtractError) -> ExtractError {
@@ -1066,5 +1070,17 @@ mod tests {
             embed("<html><h1>Page not found</h1></html>"),
             Err(ExtractError::Parse { .. })
         ));
+    }
+
+    #[test]
+    fn a_refused_redirect_still_says_where_it_led() {
+        let post = "https://www.reddit.com/r/aww/comments/1abc23/a_slug/?share_id=x";
+        let refused = ExtractError::from(allmedia_net::NetError::Status {
+            status: allmedia_net::StatusCode::FORBIDDEN,
+            url: url(post),
+        });
+        assert_eq!(refused_at(&refused), Some(url(post)));
+        assert!(matches!(refusal(refused), ExtractError::LoginRequired));
+        assert_eq!(refused_at(&ExtractError::NotFound), None);
     }
 }
