@@ -2,7 +2,8 @@
 
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, html,
-    types::FileInfo, util::percent_decode,
+    types::FileInfo,
+    util::{from_base64, percent_decode},
 };
 
 use crate::gdrive::name_from_disposition;
@@ -125,30 +126,6 @@ fn embedded_data(page: &str) -> impl Iterator<Item = Vec<u8>> {
 
 fn contains(data: &[u8], what: &[u8]) -> bool {
     !what.is_empty() && data.windows(what.len()).any(|w| w == what)
-}
-
-/// Decodes standard base64. `None` if `s` is anything else.
-fn from_base64(s: &str) -> Option<Vec<u8>> {
-    let s = s.trim_end_matches('=').as_bytes();
-    let mut out = Vec::with_capacity(s.len() / 4 * 3 + 2);
-    let (mut bits, mut held) = (0u32, 0u32);
-    for b in s {
-        let value = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return None,
-        };
-        bits = (bits << 6 | u32::from(value)) & 0xffff;
-        held += 6;
-        if held >= 8 {
-            held -= 8;
-            out.push((bits >> held) as u8);
-        }
-    }
-    Some(out)
 }
 
 impl Extractor for Dropbox {
@@ -350,12 +327,5 @@ mod tests {
                 "the site refused: this Dropbox link is protected by a password"
             );
         }
-    }
-
-    #[test]
-    fn base64() {
-        assert_eq!(from_base64("Zm9vYmE=").as_deref(), Some(&b"fooba"[..]));
-        assert_eq!(from_base64("+/8A").as_deref(), Some(&[0xfb, 0xff, 0][..]));
-        assert_eq!(from_base64("not base64"), None);
     }
 }

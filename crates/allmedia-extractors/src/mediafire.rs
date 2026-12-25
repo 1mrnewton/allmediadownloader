@@ -2,7 +2,8 @@
 
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, host_matches, html,
-    types::FileInfo, util::percent_decode,
+    types::FileInfo,
+    util::{from_base64, percent_decode},
 };
 
 use crate::github::url_with;
@@ -217,7 +218,7 @@ fn from_page(url: &Url, page: &str, patches: &PatchSet) -> Result<FileInfo, Extr
     let link = button.as_ref().and_then(|b| {
         // Where the page hides the link, `href` is only a script stub.
         b.attr(patches.str(ID, "encoded_attr", ENCODED_ATTR))
-            .and_then(decode_base64)
+            .and_then(|text| String::from_utf8(from_base64(text.trim())?).ok())
             .and_then(|link| web_link(&link))
             .or_else(|| web_link(b.attr("href")?))
     });
@@ -251,30 +252,6 @@ fn web_link(link: &str) -> Option<Url> {
         None => Url::parse(link),
     };
     link.ok().filter(|u| matches!(u.scheme(), "http" | "https"))
-}
-
-/// Standard base64, padding optional.
-fn decode_base64(text: &str) -> Option<String> {
-    let mut out = Vec::with_capacity(text.len() * 3 / 4);
-    let (mut bits, mut held) = (0u32, 0u32);
-    for b in text.trim().trim_end_matches('=').bytes() {
-        let value = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return None,
-        };
-        bits = (bits << 6) | u32::from(value);
-        held += 6;
-        if held >= 8 {
-            held -= 8;
-            out.push((bits >> held) as u8);
-            bits &= (1 << held) - 1;
-        }
-    }
-    String::from_utf8(out).ok()
 }
 
 #[cfg(test)]
@@ -477,19 +454,6 @@ mod tests {
                 Some("the site refused: MediaFire is holding this file back"),
                 "{heading}"
             );
-        }
-    }
-
-    #[test]
-    fn base64() {
-        for (text, expected) in [
-            ("", Some("")),
-            ("YQ==", Some("a")),
-            ("YWI", Some("ab")),
-            ("aHR0cDovL2EvPz8/fn5+", Some("http://a/???~~~")),
-            ("a b", None),
-        ] {
-            assert_eq!(decode_base64(text).as_deref(), expected, "{text}");
         }
     }
 }

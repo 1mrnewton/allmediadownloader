@@ -4,8 +4,8 @@ use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, html,
     types::{Author, FileInfo, Format, FormatKind, MediaInfo, Playlist, PlaylistEntry, Thumbnail},
     util::{
-        ext_from_mime, ext_from_url, link, new_format, new_media, number, parse_iso_duration,
-        scaled_side, text, title_from_text,
+        ext_from_mime, ext_from_url, from_base64, link, new_format, new_media, number,
+        parse_iso_duration, scaled_side, text, title_from_text,
     },
 };
 use serde_json::Value;
@@ -497,36 +497,13 @@ fn file_size(url: &Url, post: (u32, u32), patches: &PatchSet) -> (u32, u32) {
 fn encoded_short_side(url: &Url, patches: &PatchSet) -> Option<u32> {
     let param = patches.str(ID, "encoding_param", ENCODING_PARAM);
     let (_, packed) = url.query_pairs().find(|(name, _)| name == param)?;
-    let about: Value = serde_json::from_slice(&base64(&packed)?).ok()?;
+    // A plus sign in a query string reads back as a space.
+    let packed = from_base64(&packed.replace(' ', "+"))?;
+    let about: Value = serde_json::from_slice(&packed).ok()?;
     about[patches.str(ID, "encoding_key", ENCODING_KEY)]
         .as_str()?
         .split('.')
         .find_map(|part| part.parse().ok())
-}
-
-/// Decodes base64 in either alphabet, padded or not.
-fn base64(text: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(text.len() * 3 / 4);
-    let (mut bits, mut held) = (0u32, 0u8);
-    for byte in text.bytes() {
-        let six = match byte {
-            b'A'..=b'Z' => byte - b'A',
-            b'a'..=b'z' => byte - b'a' + 26,
-            b'0'..=b'9' => byte - b'0' + 52,
-            // A plus sign in a query string reads back as a space.
-            b'+' | b'-' | b' ' => 62,
-            b'/' | b'_' => 63,
-            b'=' => break,
-            _ => return None,
-        };
-        bits = (bits << 6) | u32::from(six);
-        held += 6;
-        if held >= 8 {
-            held -= 8;
-            out.push((bits >> held) as u8);
-        }
-    }
-    Some(out)
 }
 
 /// The cover pictures of a video. Unlike a picture's, their candidates
@@ -1032,6 +1009,11 @@ mod tests {
         // Never larger than the post.
         assert_eq!(file_size(&wide, (640, 360), &none), (640, 360));
 
+        // A tag whose plus signs were not escaped.
+        let plain = url("https://media.instagram.example/o1/v/clip.mp4\
+             ?efg=eyJ2ZW5jb2RlX3RhZyI6ImF4Pn4+fi40ODAuYiJ9");
+        assert_eq!(file_size(&plain, (720, 1280), &none), (480, 854));
+
         // No tag, or one that says nothing: the post's size stands.
         let bare = url("https://media.instagram.example/o1/v/clip.mp4?ccb=17-1");
         assert_eq!(file_size(&bare, (720, 1280), &none), (720, 1280));
@@ -1093,18 +1075,6 @@ mod tests {
             .expect("selector")
             .select(&info.formats, info.duration_ms);
         assert!(matches!(best, Some(Selection::Single(f)) if f.id == "video-101"));
-    }
-
-    #[test]
-    fn base64_in_both_alphabets() {
-        assert_eq!(base64("eyJhIjoxfQ==").as_deref(), Some(&b"{\"a\":1}"[..]));
-        assert_eq!(base64("eyJhIjoxfQ").as_deref(), Some(&b"{\"a\":1}"[..]));
-        assert_eq!(base64("+/8=").as_deref(), Some(&[0xfb, 0xff][..]));
-        assert_eq!(base64("-_8").as_deref(), Some(&[0xfb, 0xff][..]));
-        // A plus sign that went through a query string.
-        assert_eq!(base64(" /8=").as_deref(), Some(&[0xfb, 0xff][..]));
-        assert_eq!(base64("").as_deref(), Some(&[][..]));
-        assert_eq!(base64("{}"), None);
     }
 
     #[test]

@@ -173,6 +173,32 @@ pub fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Decodes base64 in either alphabet (`+/` or `-_`), padded or not. `None` if
+/// `s` is anything else.
+pub fn from_base64(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim_end_matches('=').as_bytes();
+    let mut out = Vec::with_capacity(s.len() / 4 * 3 + 2);
+    let (mut bits, mut held) = (0u32, 0u32);
+    for byte in s {
+        let six = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        bits = bits << 6 | u32::from(six);
+        held += 6;
+        if held >= 8 {
+            held -= 8;
+            out.push((bits >> held) as u8);
+            bits &= (1 << held) - 1;
+        }
+    }
+    Some(out)
+}
+
 /// A format with only the essentials set; kind and protocol are guessed
 /// from the extension. Fill in the rest with struct update syntax.
 pub fn new_format(id: impl Into<String>, url: Url, ext: &str) -> Format {
@@ -652,6 +678,30 @@ mod tests {
             ("x%FFy", "x\u{fffd}y"),
         ] {
             assert_eq!(percent_decode(text), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn base64() {
+        for (text, want) in [
+            ("", &b""[..]),
+            ("YQ==", b"a"),
+            ("YQ", b"a"),
+            ("YWI=", b"ab"),
+            ("YWI", b"ab"),
+            ("Zm9vYmE=", b"fooba"),
+            ("eyJhIjoxfQ", b"{\"a\":1}"),
+            ("+/8A", &[0xfb, 0xff, 0]),
+            ("-_8A", &[0xfb, 0xff, 0]),
+            ("+_8=", &[0xfb, 0xff]),
+        ] {
+            assert_eq!(from_base64(text).as_deref(), Some(want), "{text}");
+        }
+        // Longer than what the bits held back could overflow.
+        let long = "/".repeat(4_000);
+        assert_eq!(from_base64(&long), Some(vec![0xff; 3_000]));
+        for bad in ["a b", "{}", "YQ==YQ==", "YQ\n", "é"] {
+            assert_eq!(from_base64(bad), None, "{bad}");
         }
     }
 
