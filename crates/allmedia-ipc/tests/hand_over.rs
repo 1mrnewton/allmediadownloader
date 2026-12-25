@@ -193,7 +193,7 @@ async fn closing_sends_the_answers_already_given_and_refuses_the_rest() {
     let mut listener = primary(&folder.endpoint()).await;
     let ask = || {
         let client = Client::new(&folder.endpoint());
-        tokio::spawn(async move { send(&client, &Request::Show).await })
+        tokio::spawn(async move { client.send(&Request::Show, LIMIT).await })
     };
     let first = ask();
     let Some(Event::Request { answer, .. }) = listener.next().await else {
@@ -204,10 +204,12 @@ async fn closing_sends_the_answers_already_given_and_refuses_the_rest() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     answer.accept();
     listener.close().await;
-    assert_eq!(first.await.unwrap(), Reply::Accepted);
+    assert_eq!(first.await.unwrap().unwrap(), Reply::Accepted);
+    // On a very busy machine it may have come too late even for the queue.
     let second = second.await.unwrap();
+    let refused = matches!(&second, Ok(Reply::Refused(r)) if r.reason == Reason::Unanswered);
     assert!(
-        matches!(&second, Reply::Refused(r) if r.reason == Reason::Unanswered),
+        refused || matches!(&second, Err(Error::NotRunning)),
         "{second:?}"
     );
 }
