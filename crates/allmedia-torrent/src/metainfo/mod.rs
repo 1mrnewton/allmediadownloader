@@ -92,4 +92,5 @@ mod torrent;
 
 pub use error::{Error, PathProblem, Unsupported};
 pub use info::{File, Info};
+pub(crate) use path::PathTree;
 pub use torrent::Metainfo;

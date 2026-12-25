@@ -19,6 +19,10 @@ net = ["dep:allmedia-net", "dep:tokio", "dep:tracing"]
 
 [dependencies]
 ring.workspace = true
+# Two names that differ only in how Unicode spells them (`é` as one character
+# or as two) are one file on macOS. Finding them takes the Unicode tables;
+# this is the crate `url` brings into the app already.
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 # HTTP trackers: one client, with its proxy and connection limits, for the
 # whole app.
 allmedia-net = { workspace = true, optional = true }
