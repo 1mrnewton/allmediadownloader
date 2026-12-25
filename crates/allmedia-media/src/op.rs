@@ -263,3 +263,253 @@ impl fmt::Display for OpSpec {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AudioCodec, SubtitleFormat, VideoCodec};
+
+    fn vp9() -> StreamDesc {
+        StreamDesc::video(VideoCodec::Vp9).in_container(Container::WebM)
+    }
+
+    fn opus() -> StreamDesc {
+        StreamDesc::audio(AudioCodec::Opus).in_container(Container::WebM)
+    }
+
+    fn h264() -> StreamDesc {
+        StreamDesc::video(VideoCodec::H264).in_container(Container::Mp4)
+    }
+
+    fn aac() -> StreamDesc {
+        StreamDesc::audio(AudioCodec::Aac).in_container(Container::Mp4)
+    }
+
+    fn merge() -> MediaOp {
+        MediaOp::Merge {
+            video: Input::new("/dl/v.webm", vec![vp9()]),
+            audio: vec![
+                Input::new("/dl/a.en.webm", vec![opus().with_language("en")]),
+                Input::new("/dl/a.fr.m4a", vec![aac().with_language("fr")]),
+            ],
+            subtitles: vec![
+                SubtitleInput::new("/dl/s.en.vtt", SubtitleFormat::WebVtt).with_language("en"),
+                SubtitleInput::new("/dl/s.srv3", None),
+            ],
+            out: Output::new("/dl/clip.mkv", Container::Mkv),
+        }
+    }
+
+    fn remux() -> MediaOp {
+        MediaOp::Remux {
+            input: Input::new("/dl/clip.ts", vec![h264().in_container(Container::Ts)]),
+            out: Output::new("/dl/clip.mp4", Container::Mp4),
+        }
+    }
+
+    fn join() -> MediaOp {
+        MediaOp::JoinSegments {
+            init: Some("/dl/parts/init.mp4".into()),
+            segments: vec!["/dl/parts/1.m4s".into(), "/dl/parts/2.m4s".into()],
+            streams: vec![h264(), aac()],
+            out: Output::new("/dl/clip.mp4", Container::Mp4),
+        }
+    }
+
+    fn extract(convert: Option<AudioTarget>) -> MediaOp {
+        MediaOp::ExtractAudio {
+            input: Input::new("/dl/clip.mp4", vec![h264(), aac()]),
+            out: Output::new("/dl/clip.mp3", Container::Mp3),
+            convert,
+        }
+    }
+
+    fn tag() -> MediaOp {
+        let mut tags = Tags::default();
+        tags.title = Some("A clip".into());
+        MediaOp::Tag {
+            input: Input::new("/dl/clip.m4a", vec![aac().in_container(Container::M4a)]),
+            out: Output::new("/dl/clip.m4a", Container::M4a),
+            tags,
+            cover: Some("/dl/cover.jpg".into()),
+        }
+    }
+
+    #[test]
+    fn spec_of_a_merge_lists_every_stream_in_order() {
+        let spec = merge().spec();
+        assert_eq!(spec.kind, OpKind::Merge);
+        assert_eq!(
+            spec.inputs,
+            [
+                vp9(),
+                opus().with_language("en"),
+                aac().with_language("fr"),
+                StreamDesc::subtitle(SubtitleFormat::WebVtt).with_language("en"),
+                StreamDesc::subtitle(None),
+            ]
+        );
+        assert_eq!(spec.out, Container::Mkv);
+        assert_eq!(spec.convert, None);
+    }
+
+    #[test]
+    fn spec_of_a_merge_without_extras_is_the_video_file_alone() {
+        let op = MediaOp::Merge {
+            video: Input::new("/dl/v.mp4", vec![h264(), aac()]),
+            audio: vec![],
+            subtitles: vec![],
+            out: Output::new("/dl/clip.mp4", Container::Mp4),
+        };
+        assert_eq!(
+            op.spec(),
+            OpSpec::new(OpKind::Merge, vec![h264(), aac()], Container::Mp4)
+        );
+    }
+
+    #[test]
+    fn spec_of_a_remux() {
+        assert_eq!(
+            remux().spec(),
+            OpSpec::new(
+                OpKind::Remux,
+                vec![h264().in_container(Container::Ts)],
+                Container::Mp4
+            )
+        );
+    }
+
+    #[test]
+    fn spec_of_a_join_is_the_streams_it_was_told() {
+        assert_eq!(
+            join().spec(),
+            OpSpec::new(OpKind::JoinSegments, vec![h264(), aac()], Container::Mp4)
+        );
+    }
+
+    #[test]
+    fn spec_of_an_audio_extraction_keeps_the_video_and_the_target() {
+        assert_eq!(
+            extract(None).spec(),
+            OpSpec::new(OpKind::ExtractAudio, vec![h264(), aac()], Container::Mp3)
+        );
+        let target = AudioTarget::new(AudioCodec::Mp3).at_kbps(192);
+        let spec = extract(Some(target)).spec();
+        assert_eq!(spec.convert, Some(target));
+        assert_eq!(
+            spec,
+            OpSpec::new(OpKind::ExtractAudio, vec![h264(), aac()], Container::Mp3)
+                .converting_to(target)
+        );
+    }
+
+    #[test]
+    fn spec_of_a_tag() {
+        assert_eq!(
+            tag().spec(),
+            OpSpec::new(
+                OpKind::Tag,
+                vec![aac().in_container(Container::M4a)],
+                Container::M4a
+            )
+        );
+    }
+
+    #[test]
+    fn a_spec_holds_no_path() {
+        // Two operations on different files have the same shape.
+        let mut elsewhere = merge();
+        elsewhere.out_mut().path = "/other/place.mkv".into();
+        assert_ne!(elsewhere, merge());
+        assert_eq!(elsewhere.spec(), merge().spec());
+    }
+
+    #[test]
+    fn kinds() {
+        let kinds = [merge(), remux(), join(), extract(None), tag()].map(|op| op.kind());
+        assert_eq!(
+            kinds,
+            [
+                OpKind::Merge,
+                OpKind::Remux,
+                OpKind::JoinSegments,
+                OpKind::ExtractAudio,
+                OpKind::Tag
+            ]
+        );
+        assert_eq!(merge().spec().kind, merge().kind());
+    }
+
+    #[test]
+    fn every_operation_names_its_output() {
+        let outs = [merge(), remux(), join(), extract(None), tag()].map(|op| op.out().path.clone());
+        assert_eq!(
+            outs,
+            [
+                "/dl/clip.mkv",
+                "/dl/clip.mp4",
+                "/dl/clip.mp4",
+                "/dl/clip.mp3",
+                "/dl/clip.m4a"
+            ]
+            .map(PathBuf::from)
+        );
+    }
+
+    #[test]
+    fn every_operation_names_the_files_it_reads() {
+        let read = |op: MediaOp| -> Vec<String> {
+            op.input_paths()
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect()
+        };
+        assert_eq!(
+            read(merge()),
+            [
+                "/dl/v.webm",
+                "/dl/a.en.webm",
+                "/dl/a.fr.m4a",
+                "/dl/s.en.vtt",
+                "/dl/s.srv3"
+            ]
+        );
+        assert_eq!(read(remux()), ["/dl/clip.ts"]);
+        assert_eq!(
+            read(join()),
+            ["/dl/parts/init.mp4", "/dl/parts/1.m4s", "/dl/parts/2.m4s"]
+        );
+        assert_eq!(read(extract(None)), ["/dl/clip.mp4"]);
+        assert_eq!(read(tag()), ["/dl/clip.m4a", "/dl/cover.jpg"]);
+    }
+
+    #[test]
+    fn specs_read_as_words() {
+        let words = |op: MediaOp| op.spec().to_string();
+        assert_eq!(
+            words(merge()),
+            "merge VP9 (WebM) + Opus (WebM) + AAC (MP4) + WebVTT subtitles + unknown subtitles \
+             into MKV"
+        );
+        assert_eq!(words(remux()), "remux H.264 (MPEG-TS) into MP4");
+        assert_eq!(
+            words(join()),
+            "join segments of H.264 (MP4) + AAC (MP4) into MP4"
+        );
+        assert_eq!(
+            words(extract(None)),
+            "extract audio from H.264 (MP4) + AAC (MP4) into MP3"
+        );
+        assert_eq!(
+            words(extract(Some(
+                AudioTarget::new(AudioCodec::Mp3).at_kbps(192)
+            ))),
+            "extract audio from H.264 (MP4) + AAC (MP4) into MP3, converted to MP3 at 192 kbit/s"
+        );
+        assert_eq!(words(tag()), "tag AAC (M4A) in M4A");
+        assert_eq!(
+            OpSpec::new(OpKind::JoinSegments, vec![], Container::Mp4).to_string(),
+            "join segments into MP4"
+        );
+    }
+}
