@@ -78,8 +78,9 @@ impl SourceRequest {
 ///
 /// Links from extractors expire (signed CDN URLs, YouTube after ~6 hours), so
 /// the engine downloads a `Source` instead of a bare URL. When the server
-/// answers 401/403/410, the engine calls [`Source::refresh`] and continues
-/// the same file with the new link. The new link must lead to the same
+/// answers 401 or 410, or 403 with no other connection getting data from the
+/// same link, the engine calls [`Source::refresh`] and continues the same
+/// file with the new link. The new link must lead to the same
 /// file: if its size or ETag differ, the download stops with
 /// [`EngineError::FileChanged`] instead of mixing two files.
 pub trait Source: Send + Sync + fmt::Debug {
