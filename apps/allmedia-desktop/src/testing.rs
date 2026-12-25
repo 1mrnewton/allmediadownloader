@@ -30,8 +30,16 @@ impl Folders {
 
 impl Drop for Folders {
     fn drop(&mut self) {
-        if !thread::panicking() {
-            let _ = fs::remove_dir_all(self.0.data.parent().unwrap());
+        if thread::panicking() {
+            return;
+        }
+        // A core that is stopping, or a test beside this one that logs a
+        // line, may add a file while the folder is being emptied.
+        for _ in 0..100 {
+            if fs::remove_dir_all(self.0.data.parent().unwrap()).is_ok() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
         }
     }
 }
