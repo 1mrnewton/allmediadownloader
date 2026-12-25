@@ -1,6 +1,14 @@
-//! A small HTTP/1.1 file server for AMD tests. Supports `Range`, and can be
-//! told to throttle, drop connections, change its ETag, or expire links.
-//! Written by hand to avoid a mock-server dependency.
+//! Local HTTP/1.1 servers for AMD tests, written by hand to avoid a
+//! mock-server dependency.
+//!
+//! - [`serve`]: a file server with `Range` support that can be told, while a
+//!   download runs, to throttle, drop connections, change or replace its
+//!   file, expire its link, redirect, and cap connections. It records every
+//!   request it receives.
+//! - [`serve_pages`] and [`serve_pages_logged`]: fixed responses by path, for
+//!   code that reads pages and APIs.
+//!
+//! The README lists every knob.
 
 #![allow(clippy::unwrap_used, missing_debug_implementations)]
 
@@ -32,11 +40,16 @@ pub fn body_salted(len: usize, salt: usize) -> Vec<u8> {
         .collect()
 }
 
+/// How a file server starts. Build it with [`ServerConfig::new`] and struct
+/// update syntax; everything that can change later is in [`State`].
 pub struct ServerConfig {
+    /// Size of the file in bytes.
     pub len: usize,
+    /// Honour `Range` requests (on by default).
     pub ranges: bool,
     /// Delay after each 16 KiB written.
     pub chunk_delay: Duration,
+    /// A `Content-Disposition` header for the main file.
     pub content_disposition: Option<String>,
 }
 
@@ -67,15 +80,24 @@ pub struct State {
     /// Only this path is served; anything else gets 403. Connections on an
     /// old path are cut at their next chunk.
     pub valid_path: Mutex<String>,
-    /// The next N range responses are cut after `drop_after` bytes.
+    /// The next N range responses are cut after `drop_after` bytes
+    /// (`usize::MAX`: every one). The 1-byte probe counts as one.
     pub drops_left: AtomicUsize,
+    /// Body bytes a cut response still delivers. 0: headers, then nothing.
     pub drop_after: AtomicUsize,
+    /// Delay after each 16 KiB written.
     pub chunk_delay_ms: AtomicU64,
+    /// Requests received.
     pub requests: AtomicUsize,
+    /// Requests with a `Range` header, while ranges are on.
     pub range_requests: AtomicUsize,
+    /// Body bytes written to sockets.
     pub bytes_served: AtomicU64,
+    /// Body transfers in flight.
     pub active: AtomicUsize,
+    /// The most body transfers in flight at once.
     pub max_active: AtomicUsize,
+    /// Off: `Range` is ignored and every answer is a `200`.
     pub ranges: AtomicBool,
     /// Every `Range` header received, in order.
     pub range_log: Mutex<Vec<String>>,
@@ -88,6 +110,7 @@ pub struct State {
     /// If set, range requests beyond this many concurrent body transfers get
     /// 429, like servers that cap connections per client.
     pub max_conns: AtomicUsize,
+    /// Requests refused with 429 because of `max_conns`.
     pub rejected: AtomicUsize,
     /// Every request received, in order, with its headers: lets a test
     /// assert which headers reached this server (cookies after a redirect,
@@ -145,18 +168,23 @@ impl RequestRecord {
     }
 }
 
+/// A running file server: see [`serve`].
 pub struct Server {
+    /// The base URL, e.g. `http://127.0.0.1:1234`.
     pub base: String,
     pub state: Arc<State>,
+    /// The main file's content (as served at start).
     pub body: Arc<Vec<u8>>,
 }
 
 impl Server {
+    /// The main file's URL (its current `valid_path`).
     pub fn url(&self) -> Url {
         let path = self.state.valid_path.lock().unwrap().clone();
         Url::parse(&format!("{}{}", self.base, path)).unwrap()
     }
 
+    /// Any path on this server.
     pub fn url_for(&self, path: &str) -> Url {
         Url::parse(&format!("{}{}", self.base, path)).unwrap()
     }
@@ -210,6 +238,9 @@ impl Server {
     }
 }
 
+/// Starts a file server on a free local port. It serves one file at
+/// `/file.bin` (content from [`body`], ETag `"v1"`), honours `Range` and
+/// `If-Range`, and answers other paths with 403.
 pub async fn serve(config: ServerConfig) -> Server {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
