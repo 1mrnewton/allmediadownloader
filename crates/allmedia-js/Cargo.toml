@@ -1,0 +1,27 @@
+[package]
+name = "allmedia-js"
+description = "An in-process JavaScript sandbox for a site's own scripts: no file, network or process access, a time bound for the caller, bounded stack, and a memory bound for ordinary scripts. Two limits: a script written to exhaust memory can end the process, and some built-ins cannot be interrupted."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["javascript", "quickjs", "interpreter", "sandbox", "in-process"]
+categories = ["api-bindings"]
+
+[dependencies]
+# The JavaScript engine: QuickJS (the maintained quickjs-ng line) behind safe
+# Rust bindings. Chosen because it is a complete, current ECMAScript engine in
+# four C files, has an interrupt hook, an allocator limit and a stack limit
+# built in, and builds with the platform C compiler through `cc` alone, which
+# bundled SQLite already needs. Bindings for our six desktop targets ship with
+# the crate, so there is no bindgen or CMake step. Only this crate uses it
+# (ARCHITECTURE section 2.2).
+# Feature: `std` only (a panic inside the interrupt hook is caught). Not
+# enabled, on purpose: `loader` (module loading), `futures`, `parallel`, `macro`.
+rquickjs = { version = "0.15", default-features = false, features = ["std"] }
+
+[lints]
+workspace = true
