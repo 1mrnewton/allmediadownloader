@@ -114,7 +114,13 @@ fn from_json(
     if !result.is_object() {
         return Err(no_post(reply));
     }
-    hand_back(read_post(visible(result)?)?, pick, patches)
+    let mut post = visible(result)?;
+    // A repost carries the original inside, and that is the post to read:
+    // its words and its author, not "RT @..." and whoever passed it on.
+    if let Ok(original) = visible(&post["legacy"]["retweeted_status_result"]["result"]) {
+        post = original;
+    }
+    hand_back(read_post(post)?, pick, patches)
 }
 
 /// The post inside a result, or why there is none to read.
@@ -583,6 +589,7 @@ mod tests {
     const PICTURE: &str = include_str!("../tests/fixtures/x-picture.json");
     const PICTURES: &str = include_str!("../tests/fixtures/x-pictures.json");
     const GONE: &str = include_str!("../tests/fixtures/x-gone.json");
+    const REPOST: &str = include_str!("../tests/fixtures/x-repost.json");
     const SIGN_IN: &str = include_str!("../tests/fixtures/x-sign-in.json");
     const SUSPENDED: &str = include_str!("../tests/fixtures/x-suspended.json");
     const TOMBSTONE: &str = include_str!("../tests/fixtures/x-tombstone.json");
@@ -1232,5 +1239,35 @@ mod tests {
         let mut both: Value = serde_json::from_str(VIDEO).expect("json");
         both["errors"] = json!([{"message": "Dependency: Unspecified"}]);
         assert!(from_json(&both, None, &PatchSet::new()).is_ok());
+    }
+
+    #[test]
+    fn a_repost_is_read_as_the_original() {
+        // The sample also comes wrapped with a note on what readers may do.
+        let Extraction::Media(info) = parse(REPOST, None).expect("extraction") else {
+            panic!("expected media");
+        };
+        assert_eq!(info.id, "1690000000000000011");
+        assert_eq!(info.title, "Whoopsie-daisy");
+        assert_eq!(
+            info.webpage_url.as_str(),
+            "https://x.com/other_creator/status/1690000000000000011"
+        );
+        assert_eq!(
+            info.uploader.as_ref().and_then(|u| u.id.as_deref()),
+            Some("other_creator")
+        );
+        assert_eq!(info.formats.len(), 4);
+
+        // If the original cannot be read, the repost itself still can.
+        let mut reply: Value = serde_json::from_str(REPOST).expect("json");
+        reply["data"]["tweetResult"]["result"]["tweet"]["legacy"]["retweeted_status_result"] =
+            json!({"result": {"__typename": "TweetTombstone"}});
+        let Extraction::Media(info) = from_json(&reply, None, &PatchSet::new()).expect("repost")
+        else {
+            panic!("expected media");
+        };
+        assert_eq!(info.id, "1700000000000000011");
+        assert_eq!(info.title, "RT @other_creator: Whoopsie-daisy");
     }
 }
