@@ -112,17 +112,21 @@ fn is_device_name(name: &str) -> bool {
 /// size of the torrent and not the depth of its paths.
 #[derive(Debug)]
 pub(crate) struct PathTree {
-    /// (parent, name) to node. Node 0 is the root folder.
-    children: HashMap<(usize, String), usize>,
-    /// For every node: is it a file (true) or a folder (false)?
-    is_file: Vec<bool>,
+    /// Node 0 is the root folder.
+    nodes: Vec<Node>,
+}
+
+#[derive(Debug, Default)]
+struct Node {
+    is_file: bool,
+    /// Name to node, for a folder.
+    children: HashMap<String, usize>,
 }
 
 impl PathTree {
     pub(crate) fn new() -> Self {
         Self {
-            children: HashMap::new(),
-            is_file: vec![false],
+            nodes: vec![Node::default()],
         }
     }
 
@@ -135,13 +139,13 @@ impl PathTree {
         };
         let mut node = 0;
         for folder in folders {
-            node = match self.children.get(&(node, folder.clone())) {
-                Some(&existing) if self.is_file[existing] => return false,
+            node = match self.nodes[node].children.get(folder.as_str()) {
+                Some(&existing) if self.nodes[existing].is_file => return false,
                 Some(&existing) => existing,
                 None => self.insert(node, folder, false),
             };
         }
-        if self.children.contains_key(&(node, file.clone())) {
+        if self.nodes[node].children.contains_key(file.as_str()) {
             return false;
         }
         self.insert(node, file, true);
@@ -149,9 +153,12 @@ impl PathTree {
     }
 
     fn insert(&mut self, parent: usize, name: &str, is_file: bool) -> usize {
-        let node = self.is_file.len();
-        self.is_file.push(is_file);
-        self.children.insert((parent, name.to_owned()), node);
+        let node = self.nodes.len();
+        self.nodes.push(Node {
+            is_file,
+            children: HashMap::new(),
+        });
+        self.nodes[parent].children.insert(name.to_owned(), node);
         node
     }
 }
