@@ -23,7 +23,7 @@ use super::{
 };
 use crate::{
     instance::Refused,
-    ui::{Banner, BannerKind, Dialog, DialogEvent, DialogText, Toast, ToastKind},
+    ui::{Banner, BannerKind, Button, Dialog, DialogEvent, DialogText, Toast, ToastKind},
 };
 
 /// The dialog that is open, and what listens to it.
@@ -142,7 +142,7 @@ impl MainView {
     }
 
     /// `files`: the files of the finished ones go too.
-    fn remove(&mut self, ids: &[JobId], files: bool, cx: &mut Context<Self>) {
+    pub(super) fn remove(&mut self, ids: &[JobId], files: bool, cx: &mut Context<Self>) {
         let ids = self.list.present(ids);
         let with_file = if files {
             self.list.with_file(&ids)
@@ -203,17 +203,26 @@ impl MainView {
         }));
     }
 
-    /// The one lasting problem of the whole app, under the toolbar.
-    pub(super) fn render_banner(&self) -> Option<impl IntoElement + use<>> {
-        self.folder_blocked.then(|| -> Div {
-            let text = words::folder_blocked(&self.folder_name);
+    /// The one lasting matter of the whole app, under the toolbar: a problem
+    /// before downloads that wait for their quality.
+    pub(super) fn render_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let banner = if self.folder_blocked {
             // It gets "Choose folder…" with the settings that can change it.
-            div()
-                .flex_none()
-                .debug_selector(|| "banner".to_owned())
-                .tab_place(TabPlace::Banner)
-                .child(Banner::new("folder", BannerKind::Error, text))
-        })
+            let text = words::folder_blocked(&self.folder_name);
+            Banner::new("folder", BannerKind::Error, text)
+        } else {
+            let waiting = self.waiting_banner()?;
+            let choose = Button::new("choose-waiting", "Choose…")
+                .focus_handle(&self.choosing.banner_button)
+                .busy(waiting.is_busy)
+                .on_press(cx.listener(|this, _, window, cx| this.choose_all(window, cx)));
+            Banner::new("waiting", BannerKind::Info, words::waiting(waiting.count)).button(choose)
+        };
+        let at = div()
+            .flex_none()
+            .debug_selector(|| "banner".to_owned())
+            .tab_place(TabPlace::Banner);
+        Some(at.child(banner))
     }
 }
 

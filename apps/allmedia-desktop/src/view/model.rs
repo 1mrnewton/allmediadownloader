@@ -4,7 +4,7 @@
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use allmedia_core::{CoreEvent, JobId, JobProgress, JobState, JobView, Settings};
@@ -12,6 +12,7 @@ use allmedia_core::{CoreEvent, JobId, JobProgress, JobState, JobView, Settings};
 use super::{failures, words};
 use crate::{
     format::{self, Day},
+    sheet::media_length,
     theme::{COL_PROGRESS_NARROW_W, COL_PROGRESS_W, ROW_BREAK_ACTIONS, ROW_BREAK_PROGRESS},
 };
 
@@ -75,7 +76,7 @@ impl Row {
     }
 
     pub(super) fn state(&self) -> State {
-        State::of(&self.job.state)
+        State::of(&self.job)
     }
 
     /// What the bar shows. The core gives one figure per download, so what
@@ -108,7 +109,7 @@ impl Row {
             // The moment a row turns from live to record is marked on
             // the bar, once; after it a record has no bar.
             State::Done if self.completing => Bar::Completed,
-            State::Done | State::Failed => Bar::None,
+            State::ChooseQuality | State::Done | State::Failed => Bar::None,
         }
     }
 
@@ -124,6 +125,11 @@ impl Row {
                 [place.map(words::queue_place), host(), None]
             }
             State::FindingMedia | State::Paused => [host(), None, None],
+            State::ChooseQuality => {
+                let length = details.duration_ms.filter(|ms| *ms > 0);
+                let length = length.map(|ms| media_length(Duration::from_millis(ms)));
+                [host(), length, None]
+            }
             // Without a size there is no split into connections to speak of,
             // and the row names only its host.
             State::Downloading if self.job.total.is_none() => [host(), None, None],
@@ -169,7 +175,7 @@ impl Row {
     pub(super) fn progress_text(&self) -> (Option<String>, Option<String>) {
         let (done, total) = (self.job.downloaded, self.job.total);
         match (self.state(), total) {
-            (State::FindingMedia | State::Failed, _) => (None, None),
+            (State::FindingMedia | State::ChooseQuality | State::Failed, _) => (None, None),
             (State::Done, Some(total)) => (None, Some(format::size(total))),
             (State::Done, None) => (None, Some(format::size(done))),
             // Every byte is in and checked: the one state that says 100%.
@@ -218,6 +224,11 @@ impl Row {
         self.state() == State::Done
     }
 
+    /// Whether the download waits for the user to pick its quality.
+    pub(super) fn waits(&self) -> bool {
+        self.state() == State::ChooseQuality
+    }
+
     /// Whether the download has been asked for and nothing has come of it
     /// yet: it waits its turn, or for the server.
     pub(super) fn is_awaiting_answer(&self) -> bool {
@@ -233,6 +244,7 @@ impl Row {
             // that way.
             State::FindingMedia if self.job.downloaded > 0 => Some(Action::Pause),
             State::FindingMedia => Some(Action::Cancel),
+            State::ChooseQuality => Some(Action::Choose),
             State::Paused => Some(Action::Resume),
             State::Finishing => None,
             State::Done => Some(Action::Reveal),
@@ -245,10 +257,10 @@ impl Row {
         self.action() == Some(Action::Cancel)
     }
 
-    /// Whether More is the button at the row's end. On a failed row that is
-    /// Retry, and More stands before it.
+    /// Whether More is the button at the row's end. On a row that needs its
+    /// user that is Retry or "Choose…", and More stands before it.
     pub(super) fn is_more_last(&self) -> bool {
-        self.action() != Some(Action::Retry)
+        !matches!(self.action(), Some(Action::Retry | Action::Choose))
     }
 }
 
@@ -351,6 +363,8 @@ pub(super) enum Action {
     Pause,
     Resume,
     Retry,
+    /// Pick the quality the download waits for.
+    Choose,
     /// Stop reading the page and take the row away. Only while nothing is
     /// on disk: a download with something to keep is paused instead.
     Cancel,
@@ -365,6 +379,7 @@ impl Action {
             Self::Pause => "Pause",
             Self::Resume => "Resume",
             Self::Retry => "Retry",
+            Self::Choose => "Choose quality…",
             Self::Cancel => "Cancel",
             Self::Reveal => words::SHOW_IN_FOLDER,
         }
@@ -375,6 +390,7 @@ impl Action {
             Self::Pause => "pause",
             Self::Resume => "play",
             Self::Retry => "retry",
+            Self::Choose => "download",
             Self::Cancel => "close",
             Self::Reveal => "folder",
         }
@@ -442,17 +458,23 @@ impl Filter {
         }
     }
 
-    pub(super) fn matches(self, state: &JobState) -> bool {
-        match self {
-            Self::All => true,
+    pub(super) fn matches(self, state: State) -> bool {
+        self == Self::All || self == Self::of(state)
+    }
+
+    /// The one filter below All that holds this state.
+    fn of(state: State) -> Self {
+        match state {
             // Waiting for a slot counts as active: it will start by itself.
-            Self::Active => matches!(
-                state,
-                JobState::Queued | JobState::Probing | JobState::Downloading | JobState::Finalizing
-            ),
-            Self::Paused => *state == JobState::Paused,
-            Self::Done => *state == JobState::Completed,
-            Self::NeedsAttention => matches!(state, JobState::Failed { .. }),
+            // Nobody has paused a download that waits for its quality.
+            State::Queued
+            | State::FindingMedia
+            | State::ChooseQuality
+            | State::Downloading
+            | State::Finishing => Self::Active,
+            State::Paused => Self::Paused,
+            State::Done => Self::Done,
+            State::Failed => Self::NeedsAttention,
         }
     }
 }
@@ -462,6 +484,8 @@ impl Filter {
 pub(super) enum State {
     Queued,
     FindingMedia,
+    /// Read, and waiting for the user to say what to download.
+    ChooseQuality,
     Downloading,
     Paused,
     Finishing,
@@ -481,8 +505,10 @@ pub(super) enum Tone {
 }
 
 impl State {
-    pub(super) fn of(state: &JobState) -> Self {
-        match state {
+    fn of(job: &JobView) -> Self {
+        match &job.state {
+            // To the core it is one more that is stopped.
+            JobState::Paused if job.details.awaiting_choice => Self::ChooseQuality,
             JobState::Queued => Self::Queued,
             JobState::Probing => Self::FindingMedia,
             JobState::Downloading => Self::Downloading,
@@ -498,6 +524,7 @@ impl State {
         match self {
             Self::Queued => "Queued",
             Self::FindingMedia => "Finding media",
+            Self::ChooseQuality => "Choose quality",
             Self::Downloading => "Downloading",
             Self::Paused => "Paused",
             Self::Finishing => "Finishing",
@@ -511,7 +538,7 @@ impl State {
     /// the word tells them apart.
     pub(super) fn mark(self) -> &'static str {
         match self {
-            Self::Queued => "mark-queued",
+            Self::Queued | Self::ChooseQuality => "mark-queued",
             Self::FindingMedia | Self::Finishing => "mark-spinner",
             Self::Downloading => "mark-down",
             Self::Paused => "mark-paused",
@@ -529,7 +556,7 @@ impl State {
         match self {
             Self::FindingMedia | Self::Downloading | Self::Finishing => Tone::Downloading,
             Self::Paused => Tone::Paused,
-            Self::Queued => Tone::Queued,
+            Self::Queued | Self::ChooseQuality => Tone::Queued,
             Self::Done => Tone::Done,
             Self::Failed => Tone::Failed,
         }
@@ -723,15 +750,14 @@ impl Counts {
         }
     }
 
-    fn add(&mut self, state: &JobState) {
+    fn add(&mut self, state: State) {
         self.all += 1;
-        match state {
-            JobState::Queued | JobState::Probing | JobState::Downloading | JobState::Finalizing => {
-                self.active += 1
-            }
-            JobState::Paused => self.paused += 1,
-            JobState::Completed => self.done += 1,
-            JobState::Failed { .. } => self.attention += 1,
+        match Filter::of(state) {
+            Filter::All => {}
+            Filter::Active => self.active += 1,
+            Filter::Paused => self.paused += 1,
+            Filter::Done => self.done += 1,
+            Filter::NeedsAttention => self.attention += 1,
         }
     }
 }
@@ -792,7 +818,7 @@ impl Downloads {
         match self.known {
             Known::NotYet => Area::Blank,
             Known::Unreadable => Area::Unreadable,
-            Known::Yes if self.rows.iter().any(|r| filter.matches(&r.job.state)) => Area::Rows,
+            Known::Yes if self.rows.iter().any(|r| filter.matches(r.state())) => Area::Rows,
             Known::Yes => match filter.empty_text() {
                 Some(text) if !self.rows.is_empty() => Area::EmptyFilter(text),
                 _ => Area::NoDownloads,
@@ -944,7 +970,7 @@ impl Downloads {
     pub(super) fn bytes_left(&self) -> u64 {
         self.rows
             .iter()
-            .filter(|r| Filter::Active.matches(&r.job.state))
+            .filter(|r| Filter::Active.matches(r.state()) && r.state() != State::ChooseQuality)
             .filter_map(|r| Some(r.job.total?.saturating_sub(r.job.downloaded)))
             .sum()
     }
@@ -992,10 +1018,30 @@ impl Downloads {
     }
 
     /// Those that can be resumed, or tried again. They are listed newest
-    /// first; the oldest is first in the queue.
+    /// first; the oldest is first in the queue. One that waits for its
+    /// quality goes on with an answer and not without.
     pub(super) fn resumable(&self, ids: &[JobId]) -> Vec<JobId> {
-        let resume = self.those(ids, |row| row.job.state.can_resume());
+        let can = |row: &Row| row.job.state.can_resume() && row.state() != State::ChooseQuality;
+        let resume = self.those(ids, can);
         ids_of(&resume.into_iter().rev().collect::<Vec<_>>())
+    }
+
+    /// Every download that waits for its quality, the oldest first.
+    pub(super) fn waiting(&self) -> Vec<JobId> {
+        let waiting = self.rows.iter().filter(|row| row.waits());
+        waiting.map(|row| row.job.id).collect()
+    }
+
+    /// Those of these downloads that wait for their quality, the oldest
+    /// first as they are asked about.
+    pub(super) fn waiting_of(&self, ids: &[JobId]) -> Vec<JobId> {
+        let mut waiting = self.waiting();
+        waiting.retain(|id| ids.contains(id));
+        waiting
+    }
+
+    pub(super) fn waits(&self, id: JobId) -> bool {
+        self.get(id).is_some_and(Row::waits)
     }
 
     /// Those of these downloads that are in the list.
@@ -1103,13 +1149,13 @@ impl Downloads {
     /// Whether "resume all" would do anything. A failed download is not
     /// resumed with the rest: it is retried on its own.
     pub(super) fn any_can_resume(&self) -> bool {
-        self.rows.iter().any(|r| r.job.state == JobState::Paused)
+        self.rows.iter().any(|r| r.state() == State::Paused)
     }
 
     pub(super) fn counts(&self) -> Counts {
         let mut counts = Counts::default();
         for row in &self.rows {
-            counts.add(&row.job.state);
+            counts.add(row.state());
         }
         counts
     }
@@ -1118,7 +1164,7 @@ impl Downloads {
     pub(super) fn visible(&self, filter: Filter) -> Vec<usize> {
         (0..self.rows.len())
             .rev()
-            .filter(|&i| filter.matches(&self.rows[i].job.state))
+            .filter(|&i| filter.matches(self.rows[i].state()))
             .collect()
     }
 }
@@ -1143,6 +1189,18 @@ mod tests {
             created_at: 0,
             details: JobDetails::default(),
         }
+    }
+
+    /// Read, and waiting for its quality.
+    fn waiting() -> JobView {
+        let mut job = job(JobState::Paused);
+        (job.total, job.downloaded) = (None, 0);
+        job.details.awaiting_choice = true;
+        job
+    }
+
+    fn state_of(state: &JobState) -> State {
+        State::of(&job(state.clone()))
     }
 
     fn failed() -> JobState {
@@ -1183,7 +1241,7 @@ mod tests {
     #[test]
     fn all_holds_every_state() {
         for state in every_state() {
-            assert!(Filter::All.matches(&state), "{state:?}");
+            assert!(Filter::All.matches(state_of(&state)), "{state:?}");
         }
     }
 
@@ -1192,7 +1250,7 @@ mod tests {
         for state in every_state() {
             let holders = Filter::EVERY
                 .iter()
-                .filter(|f| **f != Filter::All && f.matches(&state))
+                .filter(|f| **f != Filter::All && f.matches(state_of(&state)))
                 .count();
             assert_eq!(holders, 1, "{state:?}");
         }
@@ -1206,11 +1264,11 @@ mod tests {
             JobState::Downloading,
             JobState::Finalizing,
         ] {
-            assert!(Filter::Active.matches(&state), "{state:?}");
+            assert!(Filter::Active.matches(state_of(&state)), "{state:?}");
         }
-        assert!(Filter::Paused.matches(&JobState::Paused));
-        assert!(Filter::Done.matches(&JobState::Completed));
-        assert!(Filter::NeedsAttention.matches(&failed()));
+        assert!(Filter::Paused.matches(State::Paused));
+        assert!(Filter::Done.matches(State::Done));
+        assert!(Filter::NeedsAttention.matches(State::Failed));
     }
 
     #[test]
@@ -1431,7 +1489,7 @@ mod tests {
     fn states_use_the_fixed_words() {
         let words: Vec<&str> = every_state()
             .iter()
-            .map(|state| State::of(state).word())
+            .map(|state| state_of(state).word())
             .collect();
         assert_eq!(
             words,
@@ -1451,7 +1509,7 @@ mod tests {
     fn every_state_has_a_mark_and_only_working_states_turn() {
         let marks: Vec<&str> = every_state()
             .iter()
-            .map(|state| State::of(state).mark())
+            .map(|state| state_of(state).mark())
             .collect();
         assert_eq!(
             marks,
@@ -1466,7 +1524,7 @@ mod tests {
             ]
         );
         for state in every_state() {
-            let state = State::of(&state);
+            let state = state_of(&state);
             assert_eq!(state.is_busy(), state.mark() == "mark-spinner");
         }
     }
@@ -2009,6 +2067,56 @@ mod tests {
         assert!(list.any_can_pause() && !list.any_can_resume());
         list.reset(vec![job(JobState::Paused)]);
         assert!(!list.any_can_pause() && list.any_can_resume());
+    }
+
+    #[test]
+    fn a_download_that_waits_for_its_quality_is_not_a_paused_one() {
+        let mut list = Downloads::default();
+        let (paused, waits) = (job(JobState::Paused), waiting());
+        let (first, second) = (paused.id, waits.id);
+        list.reset(vec![waits.clone()]);
+        let counts = list.counts();
+        assert_eq!((counts.active, counts.paused), (1, 0));
+        assert_eq!(list.visible(Filter::Active), [0]);
+        assert!(list.visible(Filter::Paused).is_empty());
+        // Resuming says nothing about the quality: the core would refuse.
+        assert!(!list.any_can_resume() && !list.any_can_pause());
+        assert_eq!(list.toggle(&[second]), None);
+        assert_eq!(list.bytes_left(), 0);
+        list.reset(vec![paused, waits]);
+        assert_eq!(list.resumable(&[first, second]), [first]);
+
+        let mut row = list.get(second).unwrap().clone();
+        assert_eq!(row.state().word(), "Choose quality");
+        assert_eq!(
+            (row.state().mark(), row.state().tone()),
+            ("mark-queued", Tone::Queued)
+        );
+        assert_eq!(row.bar(), Bar::None);
+        assert_eq!(row.progress_text(), (None, None));
+        assert_eq!(row.rate_text(Day::today()), (None, None));
+        assert_eq!(row.facts(), ["example.com"]);
+        row.job.details.duration_ms = Some(768_000);
+        assert_eq!(row.facts(), ["example.com", "12:48"]);
+        // Its button stands at the end, as Retry does, and takes nothing away.
+        assert_eq!(row.action(), Some(Action::Choose));
+        assert!(!row.is_more_last() && !row.has_cancel());
+        // Chosen: the mark of the choice may outlive the state.
+        row.job.state = JobState::Queued;
+        assert_eq!(row.state(), State::Queued);
+    }
+
+    #[test]
+    fn those_that_wait_are_counted_from_the_oldest() {
+        let mut list = Downloads::default();
+        let jobs = [waiting(), job(JobState::Paused), waiting()];
+        let ids = jobs.each_ref().map(|job| job.id);
+        list.reset(jobs.to_vec());
+        assert_eq!(list.waiting(), [ids[0], ids[2]]);
+        // Whatever the order they are asked for in.
+        assert_eq!(list.waiting_of(&[ids[2], ids[1], ids[0]]), [ids[0], ids[2]]);
+        assert_eq!(list.waiting_of(&[ids[1]]), []);
+        assert!(list.waits(ids[0]) && !list.waits(ids[1]) && !list.waits(JobId::new()));
     }
 
     #[test]

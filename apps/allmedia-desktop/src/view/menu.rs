@@ -87,7 +87,7 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.asking.is_some() {
+        if self.asking.is_some() || self.choosing.is_open() {
             return;
         }
         if !self.selection.contains(id) {

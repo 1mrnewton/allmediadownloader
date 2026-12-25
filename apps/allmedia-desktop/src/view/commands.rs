@@ -120,9 +120,9 @@ impl Downloads {
             Command::CopyLink | Command::Remove => {
                 ids.iter().any(|&id| self.position(id).is_some())
             }
-            // The core can't start one before its turn, and there is no
-            // sheet to choose in yet.
-            Command::StartNow | Command::ChooseQuality => false,
+            Command::ChooseQuality => !self.waiting_of(ids).is_empty(),
+            // The core can't start one before its turn.
+            Command::StartNow => false,
         }
     }
 
@@ -244,8 +244,9 @@ impl MainView {
             }
             Command::Remove => self.ask_to_remove(ids, window, cx),
             Command::DeleteFiles => self.ask_to_delete(ids, window, cx),
+            Command::ChooseQuality => self.choose_quality(ids, window, cx),
             // Never on offer: see `Downloads::allows`.
-            Command::StartNow | Command::ChooseQuality => {}
+            Command::StartNow => {}
         }
     }
 

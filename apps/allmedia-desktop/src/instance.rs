@@ -368,6 +368,8 @@ fn request_for(link: Link) -> AddRequest {
         headers: headers.map(|h| (h.name, h.value)).collect(),
         // It can be `../../evil`. The core makes every name safe.
         filename: link.file_name,
+        // One that leads to media waits for the user to pick the quality.
+        ask: true,
         ..AddRequest::new(link.url)
     }
 }

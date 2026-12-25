@@ -290,7 +290,6 @@ impl Button {
 
     /// Working on the last press: a spinner before the label, no clicks, and
     /// the same width as before. Quiet buttons and links look disabled.
-    #[allow(dead_code)] // For the format sheet: reading the page.
     pub(crate) fn busy(mut self, busy: bool) -> Self {
         self.busy = busy;
         self
