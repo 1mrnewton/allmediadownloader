@@ -261,8 +261,31 @@ fn hand_back(
     match found.pop() {
         Some(Attachment::Video(info)) => Ok(Extraction::Media(info)),
         Some(Attachment::Picture(file)) => Ok(Extraction::File(file)),
-        None => Err(ExtractError::NoMedia(post.page)),
+        // Nothing to fetch. The site may say why on the attachment itself.
+        None => Err(post
+            .attachments
+            .iter()
+            .find_map(held_back)
+            .unwrap_or(ExtractError::NoMedia(post.page))),
     }
+}
+
+/// Why the site holds an attachment back, if it says so.
+fn held_back(item: &Value) -> Option<ExtractError> {
+    let availability = &item["ext_media_availability"];
+    let status = text(&availability["status"])?;
+    if status.eq_ignore_ascii_case("available") {
+        return None;
+    }
+    let reason = text(&availability["reason"]).unwrap_or(status);
+    let lower = reason.to_ascii_lowercase();
+    Some(if lower.contains("geo") || lower.contains("country") {
+        ExtractError::GeoBlocked
+    } else if lower.contains("dmca") || lower.contains("copyright") {
+        ExtractError::Refused("the media was removed after a copyright claim".to_owned())
+    } else {
+        ExtractError::Refused(format!("the media is unavailable ({reason})"))
+    })
 }
 
 /// One attachment, ready to hand back.
@@ -1459,5 +1482,35 @@ mod tests {
                 "X broadcasts and Spaces aren't supported yet"
             );
         }
+    }
+
+    #[test]
+    fn media_the_site_holds_back() {
+        // The attachment is listed, without files and with a reason.
+        let held = |availability: Value| {
+            let mut reply: Value = serde_json::from_str(VIDEO).expect("json");
+            let item = &mut reply["data"]["tweetResult"]["result"]["legacy"]["extended_entities"]["media"]
+                [0];
+            item["video_info"]["variants"] = json!([]);
+            item["ext_media_availability"] = availability;
+            from_json(&reply, None, &PatchSet::new()).expect_err("held back")
+        };
+        assert!(matches!(
+            held(json!({"status": "Unavailable", "reason": "Geoblocked"})),
+            ExtractError::GeoBlocked
+        ));
+        match held(json!({"status": "Unavailable", "reason": "Dmcaed"})) {
+            ExtractError::Refused(why) => assert!(why.contains("copyright"), "{why}"),
+            other => panic!("expected a refusal, got {other}"),
+        }
+        match held(json!({"status": "Unavailable"})) {
+            ExtractError::Refused(why) => assert_eq!(why, "the media is unavailable (Unavailable)"),
+            other => panic!("expected a refusal, got {other}"),
+        }
+        // No files and no reason: there is simply nothing there.
+        assert!(matches!(
+            held(json!({"status": "Available"})),
+            ExtractError::NoMedia(_)
+        ));
     }
 }
