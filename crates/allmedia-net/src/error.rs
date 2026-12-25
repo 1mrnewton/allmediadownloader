@@ -9,7 +9,7 @@ use rustls::CertificateError;
 use tower_service::Service;
 use url::Url;
 
-use crate::link::ShortUrl;
+use crate::link::{ShortUrl, shown};
 
 /// How a proxy failed to open a connection to an `https` server. The type is
 /// not exported, but it can be named as what [`Tunnel`] returns.
@@ -75,7 +75,7 @@ impl fmt::Display for NetError {
                 match (cause(e), e.url()) {
                     (Some(cause), Some(url)) => write!(f, "{cause} ({})", ShortUrl(url)),
                     (Some(cause), None) => f.write_str(&cause),
-                    (None, _) => e.fmt(f),
+                    (None, _) => f.write_str(&link_shortened(e.to_string(), e)),
                 }
             }
             Self::Status { status, url } => {
@@ -90,7 +90,12 @@ impl fmt::Debug for NetError {
         match self {
             Self::Config(msg) => f.debug_tuple("Config").field(msg).finish(),
             Self::NoHost(url) => f.debug_tuple("NoHost").field(&ShortUrl(url)).finish(),
-            Self::Transport(e) => f.debug_tuple("Transport").field(e).finish(),
+            Self::Transport(e) => {
+                let inner = link_shortened(format!("{e:?}"), e);
+                f.debug_tuple("Transport")
+                    .field(&format_args!("{inner}"))
+                    .finish()
+            }
             Self::Status { status, url } => f
                 .debug_struct("Status")
                 .field("status", status)
@@ -123,6 +128,18 @@ impl From<reqwest::Error> for NetError {
     }
 }
 
+/// `text`, which `reqwest` printed for `e`, with the link in it cut short.
+/// `From` cuts the link itself, but an error can also be put into
+/// [`NetError::Transport`] by hand.
+fn link_shortened(text: String, e: &reqwest::Error) -> String {
+    let Some(url) = e.url() else {
+        return text;
+    };
+    let quoted = format!("{:?}", url.as_str());
+    text.replace(&quoted, &format!("{:?}", shown(url)))
+        .replace(url.as_str(), &shown(url))
+}
+
 /// What went wrong, in words for the user. `reqwest` itself only says which
 /// step failed ("error sending request"); the reason is further down the chain
 /// of sources. `None` when no reason is recognised.
@@ -147,14 +164,13 @@ fn cause(e: &reqwest::Error) -> Option<String> {
         });
     }
     if e.is_builder() {
-        let header = chain(e).find_map(|e| e.downcast_ref::<http::Error>())?;
-        return if header.is::<InvalidHeaderName>() {
-            Some("invalid header name in the request".into())
-        } else if header.is::<InvalidHeaderValue>() {
-            Some("invalid header value in the request".into())
-        } else {
-            None
-        };
+        let header = chain(e).find_map(|e| e.downcast_ref::<http::Error>());
+        return Some(match header {
+            Some(e) if e.is::<InvalidHeaderName>() => "invalid header name in the request".into(),
+            Some(e) if e.is::<InvalidHeaderValue>() => "invalid header value in the request".into(),
+            // Its scheme is not `http` or `https`, or it is far too long.
+            _ => "the link can't be fetched".into(),
+        });
     }
 
     // The innermost one: the layers above wrap it as `ErrorKind::Other`.
@@ -190,14 +206,22 @@ fn cause(e: &reqwest::Error) -> Option<String> {
                 | io::ErrorKind::BrokenPipe
         )
     );
+    let http = || chain(e).filter_map(|e| e.downcast_ref::<hyper::Error>());
     // A connection closed before the first byte of a reply has no `io::Error`
     // behind it, only hyper's own error.
-    let no_reply = || {
-        chain(e)
-            .filter_map(|e| e.downcast_ref::<hyper::Error>())
-            .any(hyper::Error::is_incomplete_message)
-    };
-    (cut || no_reply()).then(|| "the connection closed before the reply was complete".into())
+    if cut || http().any(hyper::Error::is_incomplete_message) {
+        return Some("the connection closed before the reply was complete".into());
+    }
+    // How hyper reports the sizes between the pieces of a chunked body, and
+    // how the gzip decoder reports what is not gzip.
+    let garbled = matches!(
+        kind,
+        Some(io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData)
+    );
+    if http().any(|e| e.is_parse() || garbled) {
+        return Some("the server's reply was not valid HTTP".into());
+    }
+    (e.is_decode() && garbled).then(|| "the server's reply could not be unpacked".into())
 }
 
 /// Why a server's certificate was turned down.
@@ -289,6 +313,47 @@ mod tests {
             "the server's certificate is not valid".into()
         };
         assert_eq!(bad_certificate(&other), words);
+    }
+
+    /// Every way a link gets into an error, each with a link full of secrets,
+    /// put there by hand: not even `From` had a chance to cut it.
+    #[test]
+    fn no_variant_prints_a_secret_of_its_link() {
+        let link =
+            Url::parse("https://someone:hunter2@files.example/v.mp4?Signature=s3cr3t#fr4gment")
+                .unwrap();
+        let headless = Url::parse("someone:hunter2@files.example/v.mp4?Signature=s3cr3t#fr4gment")
+            .expect("a link of the scheme `someone`");
+        let reply = http::Response::builder().status(404).body("").unwrap();
+        // One that has words of ours, and one that is left to `reqwest`.
+        let ours = || {
+            reqwest::Request::try_from(http::Request::new(""))
+                .unwrap_err()
+                .with_url(link.clone())
+        };
+        let theirs = reqwest::Response::from(reply)
+            .error_for_status()
+            .unwrap_err()
+            .with_url(link.clone());
+
+        for e in [
+            NetError::NoHost(headless),
+            NetError::NoHost(link.clone()),
+            NetError::Transport(ours()),
+            NetError::Transport(theirs),
+            NetError::from(ours()),
+            NetError::Status {
+                status: StatusCode::FORBIDDEN,
+                url: link.clone(),
+            },
+        ] {
+            for text in [e.to_string(), format!("{e:?}"), format!("{e:#?}")] {
+                assert!(text.contains("files.example/v.mp4"), "{text}");
+                for secret in ["someone", "hunter2", "Signature", "s3cr3t", "fr4gment"] {
+                    assert!(!text.contains(secret), "{secret} in {text}");
+                }
+            }
+        }
     }
 
     #[test]
