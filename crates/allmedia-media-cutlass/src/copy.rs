@@ -1,5 +1,5 @@
-//! The copy itself: tracks out of one or more MP4 inputs into one plain MP4
-//! or M4A file, sample for sample, with nothing decoded.
+//! The copy itself: tracks out of one or more inputs into one plain MP4 or M4A
+//! file, sample for sample, with nothing decoded.
 //!
 //! Every operation this backend takes is this one job with different
 //! inputs. A merge reads two files, a join reads the pieces of a stream as
@@ -35,10 +35,11 @@ use crate::{
     clock::{Clock, StartsAgain},
     fault,
     files::{Scratch, Sink, Watch, WriteFault},
-    input::{self, Found, Input, Opened, Samples, Step},
+    input::{self, Found, Input, Opened, Samples, Step, Stop},
     job::Control,
     language,
     timing::{self, Cut, Span},
+    ts::Place,
 };
 
 /// A whole copy: what is read and where it goes.
@@ -196,10 +197,10 @@ impl<'a> Reading<'a> {
 
     /// Reads ahead until the next sample to copy is there or the input has
     /// ended.
-    fn advance(&mut self, control: &Control) -> Result<(), MediaError> {
+    fn advance(&mut self, control: &Control) -> Result<(), Stop> {
         while self.next.is_none() {
             if control.stopped() {
-                return Err(MediaError::Cancelled);
+                return Err(MediaError::Cancelled.into());
             }
             let (track, packet) = match self.samples.next(control)? {
                 None => break,
@@ -249,17 +250,43 @@ impl<'a> Reading<'a> {
 
 /// Runs the copy on the calling thread.
 pub(crate) fn run(job: &Job, control: &Control) -> Result<MediaOutput, MediaError> {
-    if control.stopped() {
-        return Err(MediaError::Cancelled);
-    }
     let watch = Watch::new(control);
+    // Nearly always the parameter sets of the pictures stay as they are, and
+    // belong into the description of the track. That they do not shows only
+    // on the way, and then it is all done again, with the sets among the
+    // pictures. That can't stop for the same reason.
+    let stop = match attempt(job, Place::Description, &watch) {
+        Err(Stop::SetsChange) => match attempt(job, Place::Pictures, &watch) {
+            Ok(output) => return Ok(output),
+            Err(stop) => stop,
+        },
+        Ok(output) => return Ok(output),
+        Err(stop) => stop,
+    };
+    Err(match stop {
+        Stop::Failed(error) => error,
+        Stop::SetsChange => MediaError::backend(NAME, "the parameter sets have no place"),
+    })
+}
+
+/// Does the whole copy, with the parameter sets of pictures in this place.
+fn attempt(job: &Job, place: Place, watch: &Watch<'_>) -> Result<MediaOutput, Stop> {
+    let control = watch.control;
+    if control.stopped() {
+        return Err(MediaError::Cancelled.into());
+    }
 
     // Every input is opened and understood before anything is written, so
     // an input that is missing or is not what was promised leaves the
     // output's folder as it was.
     let mut readings = Vec::with_capacity(job.inputs.len());
     for input in &job.inputs {
-        readings.push(Reading::new(input::open(input, &watch)?));
+        readings.push(Reading::new(input::open(
+            input,
+            job.out.container,
+            place,
+            watch,
+        )?));
     }
     number(&mut readings);
     let total: u64 = readings.iter().map(|reading| reading.samples.len()).sum();
@@ -294,7 +321,7 @@ pub(crate) fn run(job: &Job, control: &Control) -> Result<MediaOutput, MediaErro
                 .add_stream(&track.outgoing())
                 .map_err(|e| write_failed(&e))?;
             if id != track.to {
-                return Err(MediaError::backend(NAME, "the tracks were numbered apart"));
+                return Err(MediaError::backend(NAME, "the tracks were numbered apart").into());
             }
         }
     }
@@ -326,10 +353,9 @@ pub(crate) fn run(job: &Job, control: &Control) -> Result<MediaOutput, MediaErro
     }
     if tracks(&readings).all(|track| track.samples == 0) {
         let path = job.inputs.first().and_then(|input| input.paths.first());
-        return Err(MediaError::unreadable(
-            path.cloned().unwrap_or_default(),
-            "it holds no media",
-        ));
+        return Err(
+            MediaError::unreadable(path.cloned().unwrap_or_default(), "it holds no media").into(),
+        );
     }
 
     let shapes: Vec<timing::Track> = readings
@@ -366,6 +392,15 @@ pub(crate) fn run(job: &Job, control: &Control) -> Result<MediaOutput, MediaErro
             .map_err(|e| write_failed(&e))?;
     }
 
+    for reading in &readings {
+        for (track, settings) in reading.tracks.iter().zip(reading.samples.settings()) {
+            if let Some(settings) = settings {
+                mux.set_extradata(track.to, settings)
+                    .map_err(|e| write_failed(&e))?;
+            }
+        }
+    }
+
     let sink = mux.finish_into().map_err(|e| write_failed(&e))?;
     let file = sink.into_file().map_err(|error| {
         if control.stopped() {
@@ -382,7 +417,7 @@ pub(crate) fn run(job: &Job, control: &Control) -> Result<MediaOutput, MediaErro
     // one of them.
     drop(readings);
     if control.stopped() {
-        return Err(MediaError::Cancelled);
+        return Err(MediaError::Cancelled.into());
     }
     scratch.rename_onto(&job.out.path)?;
     control.report(Progress::Fraction(1.0));

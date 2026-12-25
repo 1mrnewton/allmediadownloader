@@ -3,11 +3,12 @@
 //! The copy does not know what kind of file its samples come from. It is
 //! given the tracks of an input and then its samples in the order they are
 //! stored, with word of every file they go on to. [`crate::mp4`] gives them
-//! from MP4 files and the pieces of a fragmented one.
+//! from MP4 files and the pieces of a fragmented one, [`crate::ts`] from MPEG
+//! transport streams.
 
 use std::path::{Path, PathBuf};
 
-use allmedia_media::{MediaError, StreamDesc, StreamKind};
+use allmedia_media::{Container, MediaError, StreamDesc, StreamKind};
 use cutlass_isobmff::{Packet, StreamParams};
 
 use crate::{
@@ -16,6 +17,7 @@ use crate::{
     job::Control,
     mp4,
     timing::Cut,
+    ts::{self, Place},
 };
 
 /// Which tracks of an input go into the output.
@@ -60,16 +62,38 @@ pub(crate) enum Step {
     },
 }
 
+/// Why the copy can't go on.
+#[derive(Debug)]
+pub(crate) enum Stop {
+    /// The parameter sets of a picture track change, which its description
+    /// can't hold. It can be done when they are put among the pictures from
+    /// the start.
+    SetsChange,
+    Failed(MediaError),
+}
+
+impl From<MediaError> for Stop {
+    fn from(error: MediaError) -> Self {
+        Self::Failed(error)
+    }
+}
+
 /// The samples of an input, one after the other.
 pub(crate) trait Samples {
     /// The next step, or `None` at the end of the input.
-    fn next(&mut self, control: &Control) -> Result<Option<Step>, MediaError>;
+    fn next(&mut self, control: &Control) -> Result<Option<Step>, Stop>;
 
     /// The size of all files of the input together.
     fn len(&self) -> u64;
 
     /// The file the last sample came from.
     fn path(&self) -> &Path;
+
+    /// The settings of the tracks as they turned out to be once all samples
+    /// were read, for those where they may be others than at the start.
+    fn settings(&self) -> Vec<Option<Vec<u8>>> {
+        Vec::new()
+    }
 }
 
 /// An input that has been opened and understood.
@@ -80,14 +104,31 @@ pub(crate) struct Opened<'a> {
     pub(crate) tracks: Vec<Found>,
 }
 
-/// Opens an input and picks the tracks to copy from it.
-pub(crate) fn open<'a>(input: &Input, watch: &'a Watch<'a>) -> Result<Opened<'a>, MediaError> {
-    let pieces = Pieces::open(&input.paths, watch)?;
+/// Opens an input and picks the tracks to copy from it into a file of the
+/// kind `out`. `place` is where the parameter sets of its pictures go, when
+/// they come among them.
+pub(crate) fn open<'a>(
+    input: &Input,
+    out: Container,
+    place: Place,
+    watch: &'a Watch<'a>,
+) -> Result<Opened<'a>, Stop> {
+    let mut pieces = Pieces::open(&input.paths, watch)?;
     let path = pieces
         .first_path()
         .map(Path::to_path_buf)
         .unwrap_or_default();
-    let opened = mp4::open(pieces, input, watch.control)?;
+    let opened = if ts::is_one(&mut pieces, input, watch.control)? {
+        // The program of a transport stream may well have a picture that
+        // nobody mentioned.
+        let take = match out {
+            Container::M4a => Take::FirstAudio,
+            _ => input.take,
+        };
+        ts::open(pieces, input, take, place, watch.control)?
+    } else {
+        mp4::open(pieces, input, watch.control)?
+    };
     check(input, &opened.tracks).map_err(|reason| MediaError::unreadable(path, reason))?;
     Ok(opened)
 }

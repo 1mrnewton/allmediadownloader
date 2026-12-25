@@ -1,0 +1,262 @@
+//! A transport stream while it is read: its packets go to the streams they
+//! belong to, and the frames that come out go on in an order the copy can
+//! use.
+//!
+//! The copy wants to be told when a file starts, with the time each track
+//! starts in it, before it gets the first frame of that file, and after the
+//! last of the files before. In a transport stream the end of a frame shows
+//! only when the next one starts, and picture and sound do not end together:
+//! the last picture of a file comes out after the first sound of the next. So
+//! the frames of a file wait until each track has a frame in it, or it is
+//! clear that it will have none. That is a few pictures' worth of data. When
+//! it is more than [`CROWDED`], the wait is over in any case, so what is held
+//! does not depend on how long a file or a stream is.
+
+use std::path::Path;
+
+use allmedia_media::MediaError;
+use cutlass_mpegts::packet;
+
+use super::{
+    LARGEST,
+    lane::{Lane, Line, Media},
+    packets::{Event, Packets},
+    sets::Refused,
+    tables::{self, Tables},
+};
+use crate::{
+    files::Pieces,
+    heads::Head,
+    input::{Samples, Step, Stop},
+    job::Control,
+};
+
+/// How many bytes of frames may wait for a file to be started: half of the
+/// largest picture.
+const CROWDED: usize = LARGEST / 2;
+
+pub(crate) struct Stream<'a> {
+    pub(crate) pieces: Pieces<'a>,
+    packets: Packets,
+    tables: Tables,
+    /// The number of the program that is copied.
+    program: u16,
+    pub(crate) lanes: Vec<Lane>,
+    line: Line,
+    /// The file whose frames go to the copy at present.
+    entered: Option<usize>,
+    /// Whether everything has been read.
+    over: bool,
+}
+
+impl<'a> Stream<'a> {
+    pub(crate) fn new(pieces: Pieces<'a>, counted: bool, program: u16, lanes: Vec<Lane>) -> Self {
+        Self {
+            pieces,
+            packets: Packets::new(counted),
+            tables: Tables::default(),
+            program,
+            lanes,
+            line: Line::default(),
+            entered: None,
+            over: false,
+        }
+    }
+
+    /// Reads one packet and has it do what it does. Returns `false` at the
+    /// end of the stream.
+    pub(crate) fn read(&mut self, control: &Control) -> Result<bool, Stop> {
+        if control.stopped() {
+            return Err(MediaError::Cancelled.into());
+        }
+        let done = match self.packets.next(&mut self.pieces, control)? {
+            Some(Event::Packet(bytes)) => {
+                let bytes = *bytes;
+                self.packet(&bytes)
+            }
+            Some(Event::Lost) => {
+                let mut lanes = self.lanes.iter_mut();
+                lanes.try_for_each(|lane| lane.lose(&mut self.line))
+            }
+            Some(Event::Ended(_)) => {
+                // A track that was not in the file does not go on in the
+                // next as if it had been.
+                let mut lanes = self.lanes.iter_mut();
+                lanes.try_for_each(|lane| match std::mem::replace(&mut lane.in_file, false) {
+                    true => Ok(()),
+                    false => lane.finish(&mut self.line),
+                })
+            }
+            None => {
+                self.over = true;
+                self.finish(|_| true)
+            }
+        };
+        match done {
+            Ok(()) => Ok(!self.over),
+            Err(refused) => Err(self.refused(refused)),
+        }
+    }
+
+    fn finish(&mut self, which: impl Fn(&Lane) -> bool) -> Result<(), Refused> {
+        let mut lanes = self.lanes.iter_mut().filter(|lane| which(lane));
+        lanes.try_for_each(|lane| lane.finish(&mut self.line))
+    }
+
+    fn refused(&self, refused: Refused) -> Stop {
+        match refused {
+            Refused::Change => Stop::SetsChange,
+            Refused::Because(reason) => {
+                let last = self.pieces.files().saturating_sub(1);
+                let file = self.packets.file().min(last);
+                MediaError::unreadable(self.file_path(file), reason).into()
+            }
+        }
+    }
+
+    fn file_path(&self, file: usize) -> &Path {
+        self.pieces.path(file).unwrap_or(Path::new(""))
+    }
+
+    fn packet(&mut self, bytes: &[u8; 188]) -> Result<(), Refused> {
+        // A packet that says of itself that it is damaged is missing.
+        let Ok(parsed) = packet::parse(bytes) else {
+            return Ok(());
+        };
+        let header = parsed.header;
+        if header.error || !header.payload {
+            return Ok(());
+        }
+        if let Some(lane) = self
+            .lanes
+            .iter_mut()
+            .find(|lane| lane.pid == Some(header.pid))
+        {
+            return lane.packet(&parsed, bytes, self.packets.file(), &mut self.line);
+        }
+        let payload = bytes.get(parsed.payload_at..).unwrap_or_default();
+        if self.tables.has(header.pid) && self.tables.take(header.pid, payload, header.start) {
+            return self.assign();
+        }
+        Ok(())
+    }
+
+    /// Follows the tables: finds the packets each track is in from here on.
+    fn assign(&mut self) -> Result<(), Refused> {
+        let Some(table) = self.tables.program(Some(self.program)) else {
+            return Ok(());
+        };
+        self.program = table.program;
+        if table.streams.iter().any(tables::is_encrypted) {
+            return Err(Refused::Because(super::ENCRYPTED.into()));
+        }
+        for lane in &mut self.lanes {
+            let mut same = table.streams.iter().filter(|s| s.kind == lane.kind);
+            let stays = same.clone().any(|stream| Some(stream.pid) == lane.pid);
+            let to = if stays {
+                lane.pid
+            } else {
+                same.next().map(|s| s.pid)
+            };
+            if to.is_none() {
+                let alike = |kind| match lane.media {
+                    Media::Picture(_) => tables::is_picture(kind),
+                    Media::Sound(_) => tables::is_sound(kind),
+                };
+                if let Some(other) = table.streams.iter().find(|stream| alike(stream.kind)) {
+                    return Err(Refused::Because(format!(
+                        "its {} changes part-way from {} to {}, which one MP4 track can't hold",
+                        lane.what(),
+                        tables::name(lane.kind),
+                        tables::name(other.kind)
+                    )));
+                }
+            }
+            lane.move_to(to, &mut self.line)?;
+        }
+        Ok(())
+    }
+
+    /// The next step for the copy out of what is ready. `now` does not wait
+    /// for the tracks that have nothing yet.
+    fn release(&mut self, now: bool) -> Option<Step> {
+        let next = self.lanes.iter().filter_map(Lane::front);
+        let next = next.map(|frame| frame.file).min()?;
+        let entered = *self.entered.get_or_insert(next);
+        if next <= entered {
+            let (track, _) = self
+                .lanes
+                .iter()
+                .enumerate()
+                .filter_map(|(track, lane)| Some((track, lane.front()?)))
+                .filter(|(_, frame)| frame.file <= entered)
+                .min_by(|(_, a), (_, b)| {
+                    // Which is earlier, in seconds without a division.
+                    let at = |time: i64, scale: u32| i128::from(time) * i128::from(scale);
+                    let (a, b) = (&a.packet, &b.packet);
+                    at(a.dts, b.timescale.get()).cmp(&at(b.dts, a.timescale.get()))
+                })?;
+            let packet = self.lanes[track].pop()?.packet;
+            return Some(Step::Sample { track, packet });
+        }
+        let read = self.packets.file() > next;
+        let waits = |lane: &Lane| lane.front().is_none() && !(read && lane.quiet);
+        if !now && !self.over && self.lanes.iter().any(waits) {
+            return None;
+        }
+        self.entered = Some(next);
+        let heads = self.lanes.iter().map(|lane| {
+            let frame = lane.front().filter(|frame| frame.file == next)?;
+            Some(Head::At(frame.packet.dts))
+        });
+        Some(Step::File(heads.collect()))
+    }
+
+    /// All bytes that are held.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> usize {
+        self.lanes.iter().map(Lane::held).sum()
+    }
+}
+
+impl Samples for Stream<'_> {
+    fn next(&mut self, control: &Control) -> Result<Option<Step>, Stop> {
+        loop {
+            if let Some(step) = self.release(false) {
+                return Ok(Some(step));
+            }
+            if self.over {
+                return Ok(None);
+            }
+            if self.lanes.iter().map(Lane::waiting).sum::<usize>() > CROWDED {
+                // What the others still have on the way may belong to the
+                // file before, and goes first.
+                self.finish(|lane| lane.front().is_none())
+                    .map_err(|refused| self.refused(refused))?;
+                if let Some(step) = self.release(true) {
+                    return Ok(Some(step));
+                }
+            }
+            self.read(control)?;
+        }
+    }
+
+    fn len(&self) -> u64 {
+        self.pieces.len()
+    }
+
+    fn path(&self) -> &Path {
+        self.file_path(self.entered.unwrap_or(0))
+    }
+
+    /// Parameter sets may have been added on the way.
+    fn settings(&self) -> Vec<Option<Vec<u8>>> {
+        let lanes = self.lanes.iter();
+        lanes
+            .map(|lane| match &lane.media {
+                Media::Picture(picture) => Some(picture.description()?.record),
+                Media::Sound(_) => None,
+            })
+            .collect()
+    }
+}

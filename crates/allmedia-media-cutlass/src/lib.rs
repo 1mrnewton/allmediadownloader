@@ -76,6 +76,7 @@ mod language;
 mod mp4;
 mod support;
 mod timing;
+mod ts;
 
 use allmedia_media::{
     BoxFuture, CancelToken, MediaBackend, MediaError, MediaOp, MediaOutput, OpSpec, ProgressSink,

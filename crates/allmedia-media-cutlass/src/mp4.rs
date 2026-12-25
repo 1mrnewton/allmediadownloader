@@ -10,7 +10,7 @@ use crate::{
     NAME, fault,
     files::Pieces,
     heads::{self, Head},
-    input::{self, Found, Input, Opened, Samples, Step, Take},
+    input::{self, Found, Input, Opened, Samples, Step, Stop, Take},
     job::Control,
     language,
     timing::Cut,
@@ -32,13 +32,13 @@ struct Mp4<'a> {
 }
 
 impl Samples for Mp4<'_> {
-    fn next(&mut self, control: &Control) -> Result<Option<Step>, MediaError> {
+    fn next(&mut self, control: &Control) -> Result<Option<Step>, Stop> {
         if let Some((track, packet)) = self.waiting.take() {
             return Ok(Some(Step::Sample { track, packet }));
         }
         loop {
             if control.stopped() {
-                return Err(MediaError::Cancelled);
+                return Err(MediaError::Cancelled.into());
             }
             let packet = match self.demux.read_packet(&mut self.pieces) {
                 Ok(Some(packet)) => packet,
@@ -48,7 +48,7 @@ impl Samples for Mp4<'_> {
                     return Ok(None);
                 }
                 Err(error) => {
-                    return Err(misread(&mut self.pieces, control, self.looked_at, &error));
+                    return Err(misread(&mut self.pieces, control, self.looked_at, &error).into());
                 }
             };
             // The files in between hold no fragments, but have to end where
