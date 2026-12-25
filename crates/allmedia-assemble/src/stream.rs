@@ -1,0 +1,200 @@
+//! Parts that come in pieces.
+
+use std::{
+    fmt,
+    path::Path,
+    sync::{Arc, Mutex, PoisonError},
+};
+
+use allmedia_net::Net;
+use allmedia_stream::{
+    BoxFuture, Decryptor, FetchOptions, Fetched, StreamError, StreamRequest, fetch,
+};
+
+/// Brings the pieces of one stream into a folder.
+///
+/// This is where a kind of stream plugs in. [`HlsStream`] is one.
+///
+/// What an implementation keeps to, as [`allmedia_stream::fetch`] does:
+///
+/// - The folder is the stream's own, and holds the progress. A fetch into a
+///   folder an earlier one left asks only for what is missing. How it knows
+///   that a piece is still the right one is its own affair, but links that
+///   were signed anew must not make it start over: see [`HlsStream`].
+/// - Every file it names in [`Fetched`] is inside the folder.
+/// - It stops promptly when [`FetchOptions::cancel`] is used, returns
+///   [`StreamError::Cancelled`] once nothing touches the folder any more,
+///   and keeps the complete pieces.
+/// - Every byte goes through [`FetchOptions::throttle`], and progress to
+///   [`FetchOptions::progress`].
+pub trait StreamFetch: Send + Sync + fmt::Debug {
+    /// Downloads every piece that is missing in `folder`.
+    fn fetch<'a>(
+        &'a self,
+        folder: &'a Path,
+        options: FetchOptions,
+    ) -> BoxFuture<'a, Result<Fetched, StreamError>>;
+
+    /// Gets a fresh link after [`StreamError::Expired`]. The next
+    /// [`fetch`](Self::fetch) uses it. The future is dropped when the
+    /// assembly is paused.
+    ///
+    /// The default has no way to get one. Any `Expired` returned here means
+    /// the same, and the assembly then reports the error of the fetch.
+    fn refresh(&self) -> BoxFuture<'_, Result<(), StreamError>> {
+        Box::pin(async {
+            Err(StreamError::Expired {
+                piece: None,
+                status: 0,
+            })
+        })
+    }
+}
+
+/// Looks an HLS stream up again: returns the request with a fresh link.
+type Lookup =
+    dyn Fn() -> BoxFuture<'static, Result<StreamRequest, StreamError>> + Send + Sync + 'static;
+
+/// An HLS stream, fetched with [`allmedia_stream::fetch`].
+///
+/// # Say what the stream is
+///
+/// Give the request a [`StreamRequest::identity`]: a text that stays the
+/// same for this stream at this quality, such as `job 42, format hls-720`,
+/// and is never used for another. Many sites sign their links anew at every
+/// look, and without that text a piece under a new link counts as another
+/// piece. Then a fresh link, or a start after a pause, downloads the whole
+/// stream again.
+pub struct HlsStream {
+    net: Net,
+    request: Mutex<StreamRequest>,
+    lookup: Option<Arc<Lookup>>,
+    decryptor: Option<Arc<dyn Decryptor>>,
+}
+
+impl HlsStream {
+    /// The stream of the media playlist at `request.url`.
+    pub fn new(net: Net, request: StreamRequest) -> Self {
+        Self {
+            net,
+            request: Mutex::new(request),
+            lookup: None,
+            decryptor: None,
+        }
+    }
+
+    /// Says how to get a fresh link when this one runs out. A request that
+    /// comes without an identity gets the one of the request before it.
+    pub fn refresh_with(
+        mut self,
+        lookup: impl Fn() -> BoxFuture<'static, Result<StreamRequest, StreamError>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.lookup = Some(Arc::new(lookup));
+        self
+    }
+
+    /// Decrypts this stream with `decryptor`, instead of the one in
+    /// [`AssemblyOptions::streams`](crate::AssemblyOptions::streams).
+    pub fn decrypt_with(mut self, decryptor: Arc<dyn Decryptor>) -> Self {
+        self.decryptor = Some(decryptor);
+        self
+    }
+
+    fn request(&self) -> StreamRequest {
+        self.request
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl StreamFetch for HlsStream {
+    fn fetch<'a>(
+        &'a self,
+        folder: &'a Path,
+        mut options: FetchOptions,
+    ) -> BoxFuture<'a, Result<Fetched, StreamError>> {
+        Box::pin(async move {
+            if self.decryptor.is_some() {
+                options.decryptor.clone_from(&self.decryptor);
+            }
+            fetch(&self.net, &self.request(), folder, &options).await
+        })
+    }
+
+    fn refresh(&self) -> BoxFuture<'_, Result<(), StreamError>> {
+        Box::pin(async move {
+            let Some(lookup) = &self.lookup else {
+                return Err(StreamError::Expired {
+                    piece: None,
+                    status: 0,
+                });
+            };
+            let mut fresh = lookup().await?;
+            let mut request = self.request.lock().unwrap_or_else(PoisonError::into_inner);
+            if fresh.identity.is_none() {
+                fresh.identity = request.identity.take();
+            }
+            *request = fresh;
+            Ok(())
+        })
+    }
+}
+
+/// Leaves out the link and the headers, which can be secrets.
+impl fmt::Debug for HlsStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HlsStream")
+            .field("identity", &self.request().identity)
+            .field("can_refresh", &self.lookup.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use allmedia_net::NetConfig;
+    use allmedia_stream::Url;
+
+    use super::*;
+
+    fn request(link: &str) -> StreamRequest {
+        StreamRequest::new(Url::parse(link).expect("a url")).header("Cookie", "session=abc")
+    }
+
+    #[tokio::test]
+    async fn a_fresh_link_keeps_the_identity() {
+        let net = Net::new(&NetConfig::default()).expect("a client");
+        let old = request("https://cdn.example/a.m3u8?sig=1").identity("job 1");
+        let stream = HlsStream::new(net.clone(), old.clone())
+            .refresh_with(|| Box::pin(async { Ok(request("https://cdn.example/a.m3u8?sig=2")) }));
+        stream.refresh().await.expect("a fresh link");
+        let now = stream.request();
+        assert_eq!(now.url.query(), Some("sig=2"));
+        assert_eq!(now.identity.as_deref(), Some("job 1"));
+
+        // Without a way to look it up, the old link stays.
+        let stream = HlsStream::new(net, old.clone());
+        assert!(
+            stream
+                .refresh()
+                .await
+                .is_err_and(|error| error.is_expired())
+        );
+        assert_eq!(stream.request(), old);
+    }
+
+    #[test]
+    fn the_debug_form_shows_no_secret() {
+        let net = Net::new(&NetConfig::default()).expect("a client");
+        let stream = HlsStream::new(net, request("https://cdn.example/a.m3u8?sig=s3cr3t"));
+        let printed = format!("{stream:?}");
+        assert!(
+            !printed.contains("s3cr3t") && !printed.contains("abc"),
+            "{printed}"
+        );
+    }
+}
