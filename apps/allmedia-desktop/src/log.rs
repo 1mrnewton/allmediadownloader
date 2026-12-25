@@ -1,14 +1,94 @@
 //! The app's log: where the technical text of a failure goes, and how the
 //! user gets to it.
-//!
-//! Not built yet. The action exists so that the menu bar and a failed row
-//! can offer it; running it does nothing until the log file does.
 
-use gpui::{App, actions};
+use std::{
+    io::{self, IsTerminal},
+    path::{Path, PathBuf},
+};
+
+use allmedia_log::Config;
+use gpui::{App, Global, actions};
+use tracing::{info, warn};
 
 actions!(allmedia, [OpenLog]);
 
+/// Where the log is, for [`OpenLog`].
+struct LogFile {
+    /// `None` if the log could not be started.
+    file: Option<PathBuf>,
+    data: PathBuf,
+}
+
+impl Global for LogFile {}
+
+/// Starts writing `logs/allmedia.log` in the data folder and returns the
+/// file. The app runs without a log if there can be none.
+pub(crate) fn start(data: &Path) -> Option<PathBuf> {
+    let config = Config {
+        // For a developer. Started from the desktop there is no terminal.
+        stderr: io::stderr().is_terminal(),
+        ..Config::new(data.join("logs").join("allmedia.log"))
+    };
+    match allmedia_log::init(config) {
+        Ok(log) => Some(log.path().to_owned()),
+        Err(e) => {
+            // The only place left to say it.
+            eprintln!("{e}");
+            None
+        }
+    }
+}
+
 /// Registers what the log needs on the app.
-pub(crate) fn init(cx: &mut App) {
-    cx.on_action(|_: &OpenLog, _cx| {});
+pub(crate) fn init(file: Option<PathBuf>, data: PathBuf, cx: &mut App) {
+    cx.set_global(LogFile { file, data });
+    cx.on_action(|_: &OpenLog, cx| {
+        let log = cx.global::<LogFile>();
+        match log.file.as_deref().filter(|file| file.is_file()) {
+            Some(file) => {
+                info!("opening the log");
+                cx.open_with_system(file);
+            }
+            // No log, or it was deleted since: its folder is the next best.
+            None => {
+                warn!("no log file to open; showing the data folder");
+                show_folder(&log.data, cx);
+            }
+        }
+    });
+}
+
+/// Opens a folder in the system's file manager. For a folder that does not
+/// exist, shows the closest thing above it that does: often what is in the
+/// way of making it.
+pub(crate) fn show_folder(folder: &Path, cx: &App) {
+    match closest(folder) {
+        Some(found) if found.is_dir() => cx.open_with_system(found),
+        Some(found) => cx.reveal_path(found),
+        None => warn!("nothing of the data folder's path exists"),
+    }
+}
+
+fn closest(path: &Path) -> Option<&Path> {
+    path.ancestors().find(|p| p.exists())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{env, fs, process};
+
+    use super::*;
+
+    #[test]
+    fn a_missing_folder_leads_to_what_exists_above_it() {
+        let dir = env::temp_dir().join(format!("allmedia-desktop-log-{}", process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("file");
+        fs::write(&file, "").unwrap();
+        assert_eq!(closest(&dir), Some(dir.as_path()));
+        assert_eq!(closest(&dir.join("a").join("b")), Some(dir.as_path()));
+        // A file where a folder should be is the thing to see.
+        assert_eq!(closest(&file.join("data")), Some(file.as_path()));
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

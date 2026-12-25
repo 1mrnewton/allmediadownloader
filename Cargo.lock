@@ -92,9 +92,11 @@ name = "allmedia-desktop"
 version = "0.1.0"
 dependencies = [
  "allmedia-core",
+ "allmedia-log",
  "gpui",
  "libc",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
