@@ -1,0 +1,47 @@
+{
+  "playabilityStatus": {"status": "OK"},
+  "streamingData": {
+    "adaptiveFormats": [
+      {"itag": 133, "mimeType": "video/mp4; codecs=\"avc1.4D400C\"", "bitrate": 183848, "averageBitrate": 182995, "width": 320, "height": 240, "fps": 15, "qualityLabel": "240p", "contentLength": "433081"},
+      {"itag": 134, "mimeType": "video/mp4; codecs=\"avc1.4D400C\"", "bitrate": 150749, "averageBitrate": 136218, "width": 320, "height": 240, "fps": 15, "qualityLabel": "240p", "contentLength": "322379"},
+      {"itag": 242, "mimeType": "video/webm; codecs=\"vp9\"", "bitrate": 139537, "averageBitrate": 123838, "width": 320, "height": 240, "fps": 15, "qualityLabel": "240p", "contentLength": "293080"},
+      {"itag": 395, "mimeType": "video/mp4; codecs=\"av01.0.00M.08.0.110.05.01.06.0\"", "bitrate": 105337, "averageBitrate": 94556, "width": 320, "height": 240, "fps": 15, "qualityLabel": "240p", "contentLength": "223779"},
+      {"itag": 160, "mimeType": "video/mp4; codecs=\"avc1.4D400B\"", "bitrate": 83327, "averageBitrate": 82513, "width": 192, "height": 144, "fps": 15, "qualityLabel": "144p", "contentLength": "195278"},
+      {"itag": 278, "mimeType": "video/webm; codecs=\"vp9\"", "bitrate": 81831, "averageBitrate": 78293, "width": 192, "height": 144, "fps": 15, "qualityLabel": "144p", "contentLength": "185292"},
+      {"itag": 140, "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "bitrate": 130171, "averageBitrate": 129796, "contentLength": "309288"},
+      {"itag": 140, "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "bitrate": 130072, "averageBitrate": 129757, "contentLength": "309197", "isDrc": true},
+      {"itag": 249, "mimeType": "audio/webm; codecs=\"opus\"", "bitrate": 48248, "averageBitrate": 47356, "contentLength": "112596"},
+      {"itag": 249, "mimeType": "audio/webm; codecs=\"opus\"", "bitrate": 50981, "averageBitrate": 50012, "contentLength": "118912", "isDrc": true},
+      {"itag": 250, "mimeType": "audio/webm; codecs=\"opus\"", "bitrate": 61101, "averageBitrate": 60478, "contentLength": "143795"},
+      {"itag": 250, "mimeType": "audio/webm; codecs=\"opus\"", "bitrate": 64072, "averageBitrate": 63755, "contentLength": "151586", "isDrc": true},
+      {"itag": 251, "mimeType": "audio/webm; codecs=\"opus\"", "bitrate": 106944, "averageBitrate": 106064, "contentLength": "252182"},
+      {"itag": 251, "mimeType": "audio/webm; codecs=\"opus\"", "bitrate": 108013, "averageBitrate": 107429, "contentLength": "255427", "isDrc": true}
+    ]
+  },
+  "videoDetails": {
+    "title": "Me at the zoo",
+    "lengthSeconds": "19",
+    "channelId": "UC4QobU6STFB0P71PMvOGN5A",
+    "author": "jawed",
+    "shortDescription": "Microplastics are accumulating in human brains at an alarming rate",
+    "thumbnail": {
+      "thumbnails": [
+        {"url": "https://i.ytimg.com/vi/jNQXAC9IVRw/hqdefault.jpg?crop=168x94", "width": 168, "height": 94},
+        {"url": "https://i.ytimg.com/vi/jNQXAC9IVRw/hqdefault.jpg?crop=196x110", "width": 196, "height": 110},
+        {"url": "https://i.ytimg.com/vi/jNQXAC9IVRw/hqdefault.jpg?crop=246x138", "width": 246, "height": 138},
+        {"url": "https://i.ytimg.com/vi/jNQXAC9IVRw/hqdefault.jpg?crop=336x188", "width": 336, "height": 188}
+      ]
+    }
+  },
+  "microformat": {
+    "playerMicroformatRenderer": {
+      "title": {"simpleText": "Me at the zoo"},
+      "ownerChannelName": "jawed",
+      "ownerProfileUrl": "http://www.youtube.com/@jawed",
+      "externalChannelId": "UC4QobU6STFB0P71PMvOGN5A",
+      "publishDate": "2005-04-23T20:31:52-07:00",
+      "uploadDate": "2005-04-23T20:31:52-07:00",
+      "thumbnail": {"thumbnails": [{"url": "https://i.ytimg.com/vi/jNQXAC9IVRw/hqdefault.jpg?crop=480x360", "width": 480, "height": 360}]}
+    }
+  }
+}

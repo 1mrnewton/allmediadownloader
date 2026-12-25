@@ -1,0 +1,11 @@
+{
+  "playabilityStatus": {
+    "status": "LOGIN_REQUIRED",
+    "reason": "Private video",
+    "errorScreen": {
+      "playerInterstitialRenderer": {
+        "content": {"interstitialViewModel": {"description": {"content": "If the owner of this video has granted you access, please sign in."}}}
+      }
+    }
+  }
+}
