@@ -92,12 +92,7 @@ impl Extractor for MediaFire {
                     Refusal::Known(error) => error,
                     Refusal::OnThePage => {
                         let page = cx.read_refusal(response).await;
-                        match blocked_reason(&page, cx.patches()) {
-                            Some(reason) => {
-                                ExtractError::Refused(format!("MediaFire says \"{reason}\""))
-                            }
-                            None => ExtractError::NotFound,
-                        }
+                        reason_on(&page, cx.patches()).unwrap_or(ExtractError::NotFound)
                     }
                 });
             }
@@ -143,8 +138,9 @@ fn error_number(url: &Url) -> Option<u32> {
     number.parse().ok()
 }
 
-/// The heading of an error page about a file that exists but is held back.
-fn blocked_reason(page: &str, patches: &PatchSet) -> Option<String> {
+/// Why a file that exists is held back, from its error page. `None` if the
+/// page is not about such a file.
+fn reason_on(page: &str, patches: &PatchSet) -> Option<ExtractError> {
     let blocked = patches.str(ID, "blocked_class", BLOCKED_CLASS);
     if !html::tags(page, "body")
         .iter()
@@ -152,12 +148,55 @@ fn blocked_reason(page: &str, patches: &PatchSet) -> Option<String> {
     {
         return None;
     }
-    let class = patches.str(ID, "error_class", ERROR_CLASS);
-    let heading = &page[page.find(&format!("class=\"{class}"))?..];
-    let text = &heading[heading.find('>')? + 1..];
-    let text = html::unescape(text[..text.find('<')?].trim());
-    let text = text.trim().trim_end_matches('.');
-    (!text.is_empty()).then(|| text.to_owned())
+    let heading = text_in(page, patches.str(ID, "error_class", ERROR_CLASS));
+    Some(ExtractError::Refused(match heading {
+        Some(heading) => format!("MediaFire says \"{heading}\""),
+        None => "MediaFire is holding this file back".into(),
+    }))
+}
+
+/// The text of the page's first element of this class, on one line and
+/// without its full stop.
+fn text_in(page: &str, class: &str) -> Option<String> {
+    let mut rest = page;
+    loop {
+        rest = &rest[rest.find('<')? + 1..];
+        let name = rest
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .next()
+            .filter(|name| !name.is_empty())
+            .map(str::to_ascii_lowercase);
+        // Also `</h2>`, `<!-- -->` and a bare "<".
+        let Some(name) = name else { continue };
+        let (tag, after) = rest.split_once('>')?;
+        if html::tags(&format!("<{tag}>"), &name)
+            .iter()
+            .any(|t| has_class(t, class))
+        {
+            let end = after.to_ascii_lowercase().find(&format!("</{name}"))?;
+            return plain_text(&after[..end]);
+        }
+        rest = after;
+    }
+}
+
+/// What a piece of HTML shows, on one line. Control characters are dropped:
+/// the text is printed in terminals, which obey them.
+fn plain_text(html: &str) -> Option<String> {
+    let mut parts = html.split('<');
+    let mut text = parts.next()?.to_owned();
+    for part in parts {
+        // The rest of a tag, then text.
+        text.push_str(part.split_once('>').map_or("", |(_, text)| text));
+    }
+    let text: String = html::unescape(&text)
+        .chars()
+        .filter(|c| c.is_whitespace() || !c.is_control())
+        .collect();
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let line = words.join(" ");
+    let line = line.trim_end_matches('.');
+    (!line.is_empty()).then(|| line.to_owned())
 }
 
 fn has_class(tag: &html::Tag, class: &str) -> bool {
@@ -402,10 +441,43 @@ mod tests {
 
     #[test]
     fn reasons_on_the_page() {
-        let read = |page: &str| blocked_reason(page, &PatchSet::new());
-        assert_eq!(read(BLOCKED).as_deref(), Some("File Held & Reviewed"));
+        let read = |page: &str| reason_on(page, &PatchSet::new()).map(|e| e.to_string());
+        let says = |words: &str| Some(format!("the site refused: MediaFire says \"{words}\""));
+        assert_eq!(read(BLOCKED), says("File Held & Reviewed"));
         assert_eq!(read(&BLOCKED.replace("errorFileBlocked", "x")), None);
         assert_eq!(read(""), None);
+
+        let page = |inside: &str| format!("<body class='errorFileBlocked'>{inside}</body>");
+        for heading in [
+            "<h2 class=\"x error_msg_title\">Held</h2>",
+            "<h2 class='error_msg_title'>Held</h2>",
+            "<h2 id=a class=error_msg_title>Held.</h2>",
+            "<H2 class=\"error_msg_title\"><b>Held</b></H2>",
+            "<h2 class=\"error_msg_title\"><!-- why -->Held<br></h2>",
+            "a < b <p>x</p><div class=\"error_msg_title\">Held</div>",
+        ] {
+            assert_eq!(read(&page(heading)), says("Held"), "{heading}");
+        }
+        assert_eq!(
+            read(&page(
+                "<h2 class=\"error_msg_title\">File\u{1b}]0;x\u{7}\r\n  <i>Held</i> &#27;back&#10;now </h2>"
+            )),
+            says("File]0;x Held back now")
+        );
+        // Held back, whether or not the page can be read further.
+        for heading in [
+            "",
+            "<h2>Held</h2>",
+            "<h2 class=\"error_msg_title\"> </h2>",
+            "<h2 class=\"error_msg_title\">Hel",
+            "<h2 class=\"error_msg",
+        ] {
+            assert_eq!(
+                read(&page(heading)).as_deref(),
+                Some("the site refused: MediaFire is holding this file back"),
+                "{heading}"
+            );
+        }
     }
 
     #[test]
