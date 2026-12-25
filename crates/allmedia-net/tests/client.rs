@@ -17,7 +17,7 @@ use std::{
 use allmedia_net::{Net, NetConfig, NetError, RetryPolicy, StatusCode, Url};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
 };
 
 /// One canned reply: status line + extra headers + body, sent after `delay`.
@@ -54,11 +54,16 @@ struct Stats {
     requests: AtomicUsize,
     active: AtomicUsize,
     max_active: AtomicUsize,
+    /// Method of every request, in order.
+    methods: Mutex<Vec<String>>,
 }
 
 /// Serves `script` in order (the last reply repeats once the script runs out).
 async fn serve(script: Vec<Reply>) -> (Url, Arc<Stats>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    serve_on(TcpListener::bind("127.0.0.1:0").await.unwrap(), script)
+}
+
+fn serve_on(listener: TcpListener, script: Vec<Reply>) -> (Url, Arc<Stats>) {
     let url = Url::parse(&format!("http://{}/file", listener.local_addr().unwrap())).unwrap();
     let script = Arc::new(Mutex::new(VecDeque::from(script)));
     let stats = Arc::new(Stats::default());
@@ -70,17 +75,12 @@ async fn serve(script: Vec<Reply>) -> (Url, Arc<Stats>) {
             let script = script.clone();
             let stats = server_stats.clone();
             tokio::spawn(async move {
-                // Read until the end of the request headers.
-                let mut buf = Vec::new();
-                let mut chunk = [0u8; 1024];
-                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                    let n = socket.read(&mut chunk).await.unwrap();
-                    if n == 0 {
-                        return;
-                    }
-                    buf.extend_from_slice(&chunk[..n]);
-                }
+                let Some(head) = read_request(&mut socket).await else {
+                    return;
+                };
 
+                let method = head.split(' ').next().unwrap().to_owned();
+                stats.methods.lock().unwrap().push(method);
                 stats.requests.fetch_add(1, Ordering::SeqCst);
                 let now = stats.active.fetch_add(1, Ordering::SeqCst) + 1;
                 stats.max_active.fetch_max(now, Ordering::SeqCst);
@@ -109,6 +109,31 @@ async fn serve(script: Vec<Reply>) -> (Url, Arc<Stats>) {
     });
 
     (url, stats)
+}
+
+/// Reads one request and returns its head. The body is read too: closing a
+/// socket with unread data resets it, and the client could lose the reply.
+async fn read_request(socket: &mut TcpStream) -> Option<String> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+            let body: usize = head
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                .map_or(0, |(_, len)| len.trim().parse().unwrap());
+            if buf.len() >= end + 4 + body {
+                return Some(head);
+            }
+        }
+        let n = socket.read(&mut chunk).await.unwrap();
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
 }
 
 fn fast_retry_config() -> NetConfig {
