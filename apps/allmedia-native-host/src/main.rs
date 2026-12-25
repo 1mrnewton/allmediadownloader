@@ -3,25 +3,44 @@
 //! answers on stdout. See the README.
 
 mod app;
+mod command;
 mod frame;
+mod manifest;
 mod message;
 mod paths;
 mod relay;
 
 use std::{
-    io::{self, ErrorKind},
+    env,
+    io::{self, ErrorKind, IsTerminal, Write},
     process::ExitCode,
 };
 
 use allmedia_ipc::MAX_FRAME;
 
 use crate::{
+    command::Command,
     frame::Frame,
     message::{Answer, Code},
     relay::{Relay, report},
 };
 
 fn main() -> ExitCode {
+    let mut args = env::args_os().skip(1);
+    if let Some(command) = args.next().as_ref().and_then(Command::from_arg) {
+        return match command::run(command, args) {
+            Ok(text) => done(io::stdout().write_all(text.as_bytes())),
+            Err(problem) => {
+                report(&problem);
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if io::stdin().is_terminal() {
+        // No browser, but a person who wonders what this is.
+        let _ = io::stderr().write_all(command::USAGE.as_bytes());
+        return ExitCode::from(2);
+    }
     done(serve())
 }
 
