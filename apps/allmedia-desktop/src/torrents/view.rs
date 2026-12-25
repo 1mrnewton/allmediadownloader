@@ -133,7 +133,7 @@ impl TorrentSheet {
             .detach();
         let tree = Tree::new(torrent);
         let sheet = Self {
-            title: names::shown(&torrent.name),
+            title: names::title(&torrent.name),
             facts: words::facts(torrent, &tree),
             cursor: if tree.has_folder() {
                 Row::All

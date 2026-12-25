@@ -12,28 +12,46 @@ const MOST: usize = 300;
 const VISIBLE: char = '\u{FFFD}';
 
 /// Stands for a name that says nothing (section 8.4 of the design system).
-const NO_NAME: &str = "–";
+const NO_NAME: char = '–';
 
 /// Stands for what was left out of a long name.
 const LEFT_OUT: char = '…';
 
-/// A name as it is shown, on one line. Control characters become visible.
-/// Characters that turn the direction of the text are left out, so that
-/// `photo\u{202E}gpj.exe` reads as the program it is.
+/// A name as it is shown, on one line. One that is far too long loses its
+/// middle.
 pub(super) fn shown(name: &str) -> SharedString {
-    let mut chars: Vec<char> = name
-        .chars()
-        .filter(|c| !is_hidden(*c))
-        .map(|c| if breaks_the_line(c) { VISIBLE } else { c })
-        .collect();
-    if chars.iter().all(|c| is_blank(*c)) {
-        return NO_NAME.into();
-    }
+    let mut chars = visible(name);
     if chars.len() > MOST {
         let half = MOST / 2;
         chars.splice(half..chars.len() - half, [LEFT_OUT]);
     }
     chars.into_iter().collect::<String>().into()
+}
+
+/// A name for a place that cuts a long text at its end. One that is far too
+/// long loses its end here too, so that it is never cut in two places.
+pub(super) fn title(name: &str) -> SharedString {
+    let mut chars = visible(name);
+    if chars.len() > MOST {
+        chars.truncate(MOST);
+        chars.push(LEFT_OUT);
+    }
+    chars.into_iter().collect::<String>().into()
+}
+
+/// The characters of a name that can be shown, or a sign for no name. Control
+/// characters become visible. Characters that turn the direction of the text
+/// are left out, so that `photo\u{202E}gpj.exe` reads as the program it is.
+fn visible(name: &str) -> Vec<char> {
+    let chars: Vec<char> = name
+        .chars()
+        .filter(|c| !is_hidden(*c))
+        .map(|c| if breaks_the_line(c) { VISIBLE } else { c })
+        .collect();
+    if chars.iter().all(|c| is_blank(*c)) {
+        return vec![NO_NAME];
+    }
+    chars
 }
 
 fn breaks_the_line(c: char) -> bool {
@@ -172,6 +190,19 @@ mod tests {
         assert_eq!(shown.chars().count(), MOST + 1);
         assert!(shown.starts_with("begin") && shown.ends_with("end.mkv"));
         assert!(shown.contains('…'));
+    }
+
+    #[test]
+    fn a_very_long_title_is_cut_once_at_its_end() {
+        let name = format!("begin\n{}end.mkv", "é".repeat(1_000_000));
+        let cut = title(&name);
+        assert_eq!(cut.chars().count(), MOST + 1);
+        assert!(cut.starts_with("begin\u{FFFD}é"));
+        assert_eq!(cut.find('…'), Some(cut.len() - '…'.len_utf8()));
+        // One that is not that long is left to the place that shows it.
+        let name = "é".repeat(MOST);
+        assert_eq!(title(&name), name);
+        assert_eq!(title("\u{202E} "), "–");
     }
 
     #[test]
