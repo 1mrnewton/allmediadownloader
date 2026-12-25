@@ -651,7 +651,7 @@ async fn run_segmented(
         Some(r) => SegmentTable::from_segments(&r.segments, opts.min_split),
         None => SegmentTable::plan(total, opts.connections, opts.min_split),
     };
-    let missing = total - table.downloaded();
+    let missing = total.saturating_sub(table.downloaded());
     room::check(part_path.clone(), total, missing).await?;
     // One that is there already was reserved for this download, or is its
     // own from an earlier run.
