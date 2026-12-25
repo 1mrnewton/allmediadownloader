@@ -107,6 +107,11 @@ impl Harness<'_> {
         self.cx.simulate_click(at, Modifiers::default());
     }
 
+    fn is_in_sight(&mut self, name: &'static str) -> bool {
+        let (body, row) = (self.bounds("body"), self.bounds(name));
+        row.top() >= body.top() && row.bottom() <= body.bottom()
+    }
+
     fn make_window_smallest(&mut self) {
         let (width, height) = WINDOW_MIN;
         self.cx.simulate_resize(size(px(width), px(height)));
@@ -315,11 +320,58 @@ fn the_choice_comes_into_sight(cx: &mut TestAppContext) {
         sheet.keys("down");
     }
     assert_eq!(sheet.chosen(), picked("13"));
-    let (body, row) = (sheet.bounds("body"), sheet.bounds("format 13"));
-    assert!(row.top() >= body.top() && row.bottom() <= body.bottom());
+    assert!(sheet.is_in_sight("format 13"));
     for _ in 0..17 {
         sheet.keys("up");
     }
+    assert_eq!(sheet.scrolled(), px(0.));
+}
+
+#[gpui::test]
+fn a_choice_far_down_is_in_sight_from_the_start(cx: &mut TestAppContext) {
+    let ids: Vec<String> = (0..24).map(|ix| ix.to_string()).collect();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let mut offer = one(&ids);
+    for preset in &mut offer.presets {
+        preset.reason = Some(Reason::not_offered());
+    }
+    for format in &mut formats(&mut offer)[..20] {
+        format.reason = Some(Reason::Protected);
+    }
+    let mut sheet = open(offer, cx);
+    assert_eq!(sheet.chosen(), picked("20"));
+    assert!(sheet.is_in_sight("format 20"));
+    // The table's button closes the table and opens it again.
+    sheet.keys("tab space");
+    assert_eq!(sheet.scrolled(), px(0.));
+    sheet.keys("space");
+    assert!(sheet.is_in_sight("format 20"));
+}
+
+#[gpui::test]
+fn a_kept_choice_is_in_sight_after_the_page_was_read_again(cx: &mut TestAppContext) {
+    let ids: Vec<String> = (0..14).map(|ix| ix.to_string()).collect();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let mut sheet = open(one(&ids), cx);
+    sheet.make_window_smallest();
+    sheet.click("all formats");
+    for _ in 0..17 {
+        sheet.keys("down");
+    }
+    sheet.keys("enter");
+    sheet.update(|sheet, cx| sheet.set_message(Some(Message::Expired), cx));
+    assert_eq!(sheet.scrolled(), px(0.), "the message is in sight");
+    sheet.keys("enter");
+    sheet.update(|sheet, cx| sheet.set_offer(one(&ids), cx));
+    assert!(sheet.is_in_sight("format 13"));
+    // The same when a message only goes away.
+    sheet.update(|sheet, cx| sheet.set_message(Some(Message::Expired), cx));
+    sheet.update(|sheet, cx| sheet.set_message(None, cx));
+    assert!(sheet.is_in_sight("format 13"));
+    sheet.events();
+    assert_eq!(sheet.chosen(), picked("13"));
+    // Only once: the user can scroll away from it.
+    sheet.scroll_down(px(-1000.));
     assert_eq!(sheet.scrolled(), px(0.));
 }
 

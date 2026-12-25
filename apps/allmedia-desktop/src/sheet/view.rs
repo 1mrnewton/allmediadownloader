@@ -115,6 +115,9 @@ pub(crate) struct FormatSheet {
     sound_at: Place,
     subtitles_at: Place,
     list_at: Place,
+    /// The choice is to come into sight once the rows have their places: they
+    /// are new, or something over them has come or gone.
+    to_reveal: bool,
 }
 
 impl EventEmitter<SheetEvent> for FormatSheet {}
@@ -168,6 +171,7 @@ impl FormatSheet {
             sound_at: Place::default(),
             subtitles_at: Place::default(),
             list_at: Place::default(),
+            to_reveal: true,
             offer,
         };
         sheet.offer_languages(None, None, cx);
@@ -188,6 +192,7 @@ impl FormatSheet {
         self.message = None;
         self.busy = false;
         self.cursor = 0;
+        self.to_reveal = true;
         // The focus may be in one of the selects.
         if !same_languages {
             self.offer_languages(sound, subtitles, cx);
@@ -197,11 +202,15 @@ impl FormatSheet {
 
     /// Says what is wrong, or that it no longer is. The user can act again.
     pub(crate) fn set_message(&mut self, message: Option<Message>, cx: &mut Context<Self>) {
+        let had_one = self.message.is_some();
         self.message = message;
         self.busy = false;
         if self.message.is_some() {
             // It stands at the top of the body.
             self.scroll.set_offset(point(px(0.), px(0.)));
+            self.to_reveal = false;
+        } else if had_one {
+            self.to_reveal = true;
         }
         cx.notify();
     }
@@ -349,6 +358,8 @@ impl FormatSheet {
             let rows = TABLE_ROW_H * self.offer.formats().len() as f32;
             let table = TABLE_BUTTON_ROW_H + TABLE_HEADER_H + rows;
             self.reveal_row(&self.table_button_at, 0, table, cx);
+            // It may be far down in the table.
+            self.to_reveal = matches!(self.chosen.row(), Some(Row::Format(_)));
         }
         cx.notify();
     }
@@ -499,6 +510,14 @@ impl FormatSheet {
         }
     }
 
+    /// Runs after a layout, which says where the choice is.
+    fn reveal_if_due(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.to_reveal) {
+            self.reveal_chosen(cx);
+            cx.notify();
+        }
+    }
+
     fn reveal_chosen(&self, cx: &mut Context<Self>) {
         match self.chosen.row() {
             // The first row brings the label over it and a message back.
@@ -545,6 +564,9 @@ impl FormatSheet {
         } else {
             return;
         };
+        if y == offset.y {
+            return;
+        }
         self.scroll.set_offset(point(offset.x, y));
         self.scrollbar.update(cx, Scrollbar::show);
     }
@@ -1152,7 +1174,11 @@ impl Render for FormatSheet {
             .child(
                 canvas(|_, _, _| (), {
                     let sheet = cx.weak_entity();
-                    move |_, (), window, _| {
+                    move |_, (), window, cx| {
+                        let laid_out = sheet.clone();
+                        cx.defer(move |cx| {
+                            let _ = laid_out.update(cx, Self::reveal_if_due);
+                        });
                         window.on_next_frame(move |window, cx| {
                             if let Some(sheet) = sheet.upgrade() {
                                 Self::keep_focus(sheet, window, cx);
