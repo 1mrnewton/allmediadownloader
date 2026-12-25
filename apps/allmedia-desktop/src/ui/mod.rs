@@ -39,6 +39,7 @@ pub(crate) use {
 #[allow(unused_imports)]
 pub(crate) use {
     badge::{TagKind, count, state_dot, tag},
+    bar::{BarRange, RangeTip, Work, details_bar, details_working_bar},
     choice::{Check, Checkbox, RadioGroup, Segmented},
     select::{Select, Selected},
     toast::toast_card,
