@@ -6,6 +6,7 @@
 
 use std::mem::size_of;
 
+use rquickjs::object::Property;
 use rquickjs::{Ctx, Type};
 
 use crate::Value;
@@ -30,6 +31,8 @@ pub(crate) enum Failure {
     TooLarge,
     /// The call ran out of time while the value was being copied.
     OutOfTime,
+    /// The name given to `call` does not name a function.
+    NotAFunction,
 }
 
 impl From<rquickjs::Error> for Failure {
@@ -196,6 +199,51 @@ fn read_object(
         properties.push((name, read(&item, budget, depth + 1)?));
     }
     Ok(Value::Object(properties))
+}
+
+/// Copies a value into the engine.
+///
+/// The value comes from our own caller, so there is no size budget here; the
+/// engine's memory limit applies to what gets built.
+pub(crate) fn to_js<'js>(ctx: &Ctx<'js>, value: &Value) -> Result<rquickjs::Value<'js>, Failure> {
+    write(ctx, value, 0)
+}
+
+fn write<'js>(
+    ctx: &Ctx<'js>,
+    value: &Value,
+    depth: usize,
+) -> Result<rquickjs::Value<'js>, Failure> {
+    if depth > MAX_DEPTH {
+        return refuse("arrays and objects nested too deeply");
+    }
+    Ok(match value {
+        Value::Undefined => rquickjs::Value::new_undefined(ctx.clone()),
+        Value::Null => rquickjs::Value::new_null(ctx.clone()),
+        Value::Bool(flag) => rquickjs::Value::new_bool(ctx.clone(), *flag),
+        Value::Number(number) => rquickjs::Value::new_number(ctx.clone(), *number),
+        Value::String(text) => rquickjs::String::from_str(ctx.clone(), text)?.into_value(),
+        Value::Array(items) => {
+            let array = rquickjs::Array::new(ctx.clone())?;
+            for (index, item) in items.iter().enumerate() {
+                array.set(index, write(ctx, item, depth + 1)?)?;
+            }
+            array.into_value()
+        }
+        Value::Object(properties) => {
+            let object = rquickjs::Object::new(ctx.clone())?;
+            for (name, item) in properties {
+                // Defined, not assigned: assigning `__proto__` would change
+                // the object's prototype instead of making a property.
+                let property = Property::from(write(ctx, item, depth + 1)?)
+                    .writable()
+                    .enumerable()
+                    .configurable();
+                object.prop(name.as_str(), property)?;
+            }
+            object.into_value()
+        }
+    })
 }
 
 /// The text of a property, when the property exists and is a string. Never
