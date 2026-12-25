@@ -388,7 +388,8 @@ async fn a_login_named_by_a_redirect_appears_in_no_error_text() {
         .unwrap_err();
     assert!(all_text(&err).contains("403"), "{}", all_text(&err));
     check(all_text(&err), "/nope");
-    assert_eq!(cdn.state.requests_to("/nope").len(), 1);
+    let asked = cdn.state.requests_to("/nope").len();
+    assert_eq!(asked, 4, "a refused probe is repeated three times");
 
     // Never reached: nothing listens on the port.
     let port = {
