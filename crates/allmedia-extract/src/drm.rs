@@ -19,19 +19,33 @@ use crate::{
 };
 
 /// The patch set entry that names more streaming services whose video is
-/// protected: `{"streaming": {"domains": ["service.example"]}}`.
+/// protected: `{"streaming": {"domains": ["service.example"]}}`. One that is
+/// only a part of a site has its path as well: `"shop.example/video"`.
 const SERVICES: (&str, &str) = ("streaming", "domains");
 
-/// Whether the patch set lists the host of `url` as a streaming service
-/// whose video is protected.
+/// Whether the patch set lists the place `url` leads to as a streaming
+/// service whose video is protected.
 pub(crate) fn is_listed_service(cx: &ExtractCx, url: &Url) -> bool {
     let (extractor, name) = SERVICES;
     let domains = cx.patches().get(extractor, name).and_then(|v| v.as_array());
     domains.into_iter().flatten().any(|domain| {
         domain
             .as_str()
-            .is_some_and(|domain| crate::host_matches(url, domain.trim()))
+            .is_some_and(|domain| is_at(url, domain.trim()))
     })
+}
+
+/// Whether `url` is on a domain or one of its subdomains, and below the path
+/// that may follow the domain. A path is compared part by part, so `/video`
+/// is not the start of `/videos`.
+fn is_at(url: &Url, place: &str) -> bool {
+    let (domain, path) = place.split_once('/').unwrap_or((place, ""));
+    let mut parts = url.path().split('/').filter(|part| !part.is_empty());
+    crate::host_matches(url, domain)
+        && path
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .all(|wanted| parts.next() == Some(wanted))
 }
 
 /// Whether a file of this extension or MIME type is a stream manifest.
@@ -211,6 +225,27 @@ mod tests {
 
     fn protection(scheme: &str) -> String {
         format!("<ContentProtection schemeIdUri=\"{scheme}\"/>")
+    }
+
+    #[test]
+    fn a_service_is_a_domain_or_a_part_of_one() {
+        let at = |link: &str, place| is_at(&Url::parse(link).expect("url"), place);
+        for (link, place, want) in [
+            // As every version of the list writes them.
+            ("https://www.service.example/a", "service.example", true),
+            ("https://other.example/a", "service.example", false),
+            ("https://service.example/a", "", false),
+            // One that is a part of a site.
+            ("https://www.shop.example/tv/a/1", "shop.example/tv/a", true),
+            ("https://shop.example/tv/a", "shop.example/tv/a/", true),
+            ("https://shop.example/tv/ab", "shop.example/tv/a", false),
+            ("https://shop.example/tv", "shop.example/tv/a", false),
+            ("https://shop.example/", "shop.example/tv/a", false),
+            ("https://other.example/tv/a", "shop.example/tv/a", false),
+            ("https://shop.example/tv/a", "/tv/a", false),
+        ] {
+            assert_eq!(at(link, place), want, "{link} at {place:?}");
+        }
     }
 
     #[test]
