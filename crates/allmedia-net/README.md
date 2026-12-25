@@ -8,7 +8,9 @@ A small async HTTP layer for download tools, built on `reqwest` + `rustls` (ring
   backoff, honouring `Retry-After`. A `POST` is never carried out twice.
 - **Streaming bodies** chunk by chunk, so large files never sit in memory.
 - **Errors that say what went wrong**: host not found, connection refused, timed
-  out, TLS failure, too many redirects, a reply cut short, an invalid header.
+  out, a bad certificate or other TLS failure, a proxy that refuses, too many
+  redirects, a reply cut short, an invalid header. After a redirect they name
+  the link that failed, not the first one.
 - `NetError::is_link_expired()` flags 401/403/410, so callers can refresh signed URLs.
 
 ```rust
