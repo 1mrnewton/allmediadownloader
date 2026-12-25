@@ -398,18 +398,35 @@ async fn run_segmented(
     let total = info.total.expect("segmentable implies a known size");
     let opts = &request.options;
 
-    let resumed = request.resume.as_ref().filter(|r| {
-        let ok = r.matches(info);
-        if !ok {
-            info!("file changed on the server since the pause; starting over");
-        }
-        ok
-    });
+    let part_path = request.part_path();
+    let resumed = request
+        .resume
+        .as_ref()
+        .filter(|r| {
+            let ok = r.matches(info);
+            if !ok {
+                info!("file changed on the server since the pause; starting over");
+            }
+            ok
+        })
+        .filter(|_| {
+            // The saved segments describe bytes in the part file. If that
+            // file is gone or isn't the full length any more, they describe
+            // nothing: opening it again would create zeros where data is
+            // claimed to be.
+            let ok = part_file_is_intact(&part_path, total);
+            if !ok {
+                warn!(
+                    path = %part_path.display(),
+                    "partial file is missing or was cut short; starting over"
+                );
+            }
+            ok
+        });
     let table = match resumed {
         Some(r) => SegmentTable::from_segments(&r.segments, opts.min_split),
         None => SegmentTable::plan(total, opts.connections, opts.min_split),
     };
-    let part_path = request.part_path();
     let file = PartFile::open(&part_path, resumed.is_none())?;
     file.set_len(total)?;
 
@@ -466,6 +483,12 @@ async fn run_segmented(
         path: request.dest.clone(),
         bytes: total,
     })
+}
+
+/// A resume may only trust its saved segments if the part file they were
+/// written to is still there at its full, preallocated length.
+fn part_file_is_intact(path: &std::path::Path, total: u64) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == total)
 }
 
 async fn worker(ctx: Arc<Ctx>, id: usize) -> Result<(), EngineError> {
