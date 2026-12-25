@@ -302,8 +302,14 @@ dependencies = [
 name = "allmedia-sign"
 version = "0.1.0"
 dependencies = [
+ "allmedia-net",
  "allmedia-patches",
  "allmedia-signed",
+ "allmedia-testkit",
+ "allmedia-update",
+ "serde_json",
+ "tokio",
+ "url",
 ]
 
 [[package]]

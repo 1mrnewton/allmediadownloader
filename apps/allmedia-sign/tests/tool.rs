@@ -196,7 +196,7 @@ fn a_payload_the_app_can_not_read_is_not_signed() {
     }
     fs::write(folder.0.join("payload.json"), vec![b' '; 300 * 1024]).unwrap();
     assert!(folder.fails(SIGN).contains("larger"));
-    // Nobody can read these yet.
+    // Values for the extractors are no update manifest.
     folder.fails(&SIGN.replace("patches ", "update "));
     assert!(!folder.0.join("patches.signed").exists());
 }
