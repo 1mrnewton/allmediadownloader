@@ -1,8 +1,8 @@
 //! Cutlass's errors in this pipeline's terms.
 //!
-//! Nothing of Cutlass leaves the crate, its error type included. A failure
-//! to read an input becomes [`MediaError::InputUnreadable`] with the reason
-//! in plain words, a failure of the file system becomes
+//! Nothing of Cutlass leaves the crate, its error type included. An input
+//! that is damaged becomes [`MediaError::InputUnreadable`] with the reason in
+//! plain words, a failure of the file system, also to read an input, becomes
 //! [`MediaError::Io`] with the system's own error, and what is left is the
 //! backend's failure with Cutlass's message kept whole for a bug report.
 

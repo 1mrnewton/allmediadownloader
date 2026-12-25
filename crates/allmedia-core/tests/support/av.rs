@@ -4,7 +4,7 @@
 use std::{
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -169,6 +169,8 @@ pub(crate) fn files_in(folder: &Path) -> Vec<String> {
 pub(crate) struct Gate {
     shut: Arc<AtomicBool>,
     waiting: Arc<AtomicUsize>,
+    /// How the next operation fails, given the first file it reads.
+    trouble: Arc<Mutex<Option<fn(&Path) -> MediaError>>>,
 }
 
 impl Gate {
@@ -185,6 +187,11 @@ impl Gate {
     /// How many operations have begun while it was shut.
     pub(crate) fn begun(&self) -> usize {
         self.waiting.load(Ordering::SeqCst)
+    }
+
+    /// The next operation fails like this, given the first file it reads.
+    pub(crate) fn fail_once(&self, how: fn(&Path) -> MediaError) {
+        *self.trouble.lock().unwrap() = Some(how);
     }
 
     pub(crate) fn router(&self) -> MediaRouter {
@@ -229,6 +236,9 @@ impl MediaBackend for Gate {
                     }
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
+            }
+            if let Some(how) = self.trouble.lock().unwrap().take() {
+                return Err(how(op.input_paths()[0]));
             }
             CutlassBackend::new().run(op, progress, cancel).await
         })

@@ -134,8 +134,9 @@ pub enum MediaError {
     Unsupported(Unsupported),
     /// A file the operation reads is not there.
     InputMissing { path: PathBuf },
-    /// A file the operation reads is there but cannot be used: it cannot be
-    /// opened, it is damaged, or it is not what the operation said it was.
+    /// A file the operation reads is there but cannot be used: it is
+    /// damaged, or it is not what the operation said it was. When the system
+    /// could not open or read it, that is [`MediaError::Io`].
     InputUnreadable { path: PathBuf, reason: String },
     /// The backend tried and failed. `message` is the backend's own account,
     /// kept whole so it can go into a bug report.
@@ -146,8 +147,9 @@ pub enum MediaError {
     },
     /// The caller cancelled. No output was left behind.
     Cancelled,
-    /// Reading or writing `path` failed for a reason of the file system's:
-    /// the disk is full, the folder is gone, permission is denied.
+    /// Reading or writing `path` failed for a reason of the system's: the
+    /// disk is full, the folder is gone, permission is denied, too many files
+    /// are open. It says nothing about what is in the file.
     Io { path: PathBuf, source: io::Error },
 }
 
@@ -169,17 +171,30 @@ impl MediaError {
     }
 
     /// The error for a failure to open or read an input file:
-    /// [`MediaError::InputMissing`] when the file is not there,
-    /// [`MediaError::InputUnreadable`] with the system's reason otherwise.
+    ///
+    /// - [`MediaError::InputMissing`] when the file is not there;
+    /// - [`MediaError::InputUnreadable`] when it ends too early or holds what
+    ///   it should not, which is about the file itself;
+    /// - [`MediaError::Io`] otherwise. Permission denied, too many open
+    ///   files, a drive that went to sleep: the file may well be sound, and
+    ///   the same operation can work the next time.
     pub fn input(path: impl Into<PathBuf>, error: &io::Error) -> Self {
         let path = path.into();
-        if error.kind() == io::ErrorKind::NotFound {
-            Self::InputMissing { path }
-        } else {
-            Self::InputUnreadable {
+        match error.kind() {
+            io::ErrorKind::NotFound => Self::InputMissing { path },
+            io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData => Self::InputUnreadable {
                 path,
                 reason: error.to_string(),
-            }
+            },
+            // An `io::Error` can't be cloned. One of the system's is its
+            // number, and any other its kind and words.
+            kind => Self::Io {
+                path,
+                source: error.raw_os_error().map_or_else(
+                    || io::Error::new(kind, error.to_string()),
+                    io::Error::from_raw_os_error,
+                ),
+            },
         }
     }
 
@@ -383,18 +398,33 @@ mod tests {
     }
 
     #[test]
-    fn an_input_failure_is_missing_or_unreadable() {
+    fn a_failure_to_read_an_input_says_whose_fault_it_is() {
+        let v = Path::new("/dl/v.mp4");
         let gone = io::Error::from(io::ErrorKind::NotFound);
         assert!(matches!(
-            MediaError::input("/dl/v.mp4", &gone),
-            MediaError::InputMissing { path } if path == Path::new("/dl/v.mp4")
+            MediaError::input(v, &gone),
+            MediaError::InputMissing { path } if path == v
         ));
-        let denied = io::Error::new(io::ErrorKind::PermissionDenied, "permission denied");
+        let short = io::Error::new(io::ErrorKind::UnexpectedEof, "it ended");
         assert!(matches!(
-            MediaError::input("/dl/v.mp4", &denied),
-            MediaError::InputUnreadable { path, reason }
-                if path == Path::new("/dl/v.mp4") && reason == "permission denied"
+            MediaError::input(v, &short),
+            MediaError::InputUnreadable { path, reason } if path == v && reason == "it ended"
         ));
+        // The system's trouble, not the file's. 24: too many open files.
+        for system in [
+            io::Error::new(io::ErrorKind::PermissionDenied, "permission denied"),
+            io::Error::from_raw_os_error(24),
+        ] {
+            match MediaError::input(v, &system) {
+                MediaError::Io { path, source } => {
+                    assert_eq!(path, v);
+                    assert_eq!(source.kind(), system.kind());
+                    assert_eq!(source.raw_os_error(), system.raw_os_error());
+                    assert_eq!(source.to_string(), system.to_string());
+                }
+                other => panic!("{other:?}"),
+            }
+        }
     }
 
     #[test]

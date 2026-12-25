@@ -12,6 +12,7 @@ use allmedia_core::{
     JobState, JobView,
 };
 use allmedia_extract::types::Format;
+use allmedia_media::MediaError;
 use allmedia_store::{JobRecord, Store};
 use allmedia_testkit::{Page, Server, ServerConfig, serve, serve_pages_logged};
 use support::{av::*, *};
@@ -386,6 +387,43 @@ async fn a_crash_during_the_finish_costs_only_the_finish() {
     };
     s.is_all_there_is(id, &joined()).await;
     assert_eq!(s.requests_to(VIDEO), requests);
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finish_that_could_not_read_a_part_keeps_all_of_them() {
+    let gate = Gate::default();
+    let s = Setup::new("parts-unread", gated(&gate)).await;
+    s.offer_pair(200 * KIB);
+    // 24: too many open files.
+    gate.fail_once(|part| MediaError::input(part, &std::io::Error::from_raw_os_error(24)));
+    let id = s.add().await;
+    expect_failure(&s.core, id, FailureKind::Disk).await;
+    assert_eq!(s.files(), [format!(".amd-{id}")]);
+
+    let bytes = [VIDEO, SOUND].map(|path| s.server.state.bytes_served_on(path));
+    s.core.resume(id).await.unwrap();
+    s.is_all_there_is(id, &joined()).await;
+    let now = [VIDEO, SOUND].map(|path| s.server.state.bytes_served_on(path));
+    assert_eq!(now, bytes, "nothing was downloaded again");
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_that_is_damaged_is_downloaded_anew() {
+    let s = Setup::new("parts-damaged", |_| {}).await;
+    s.offer_pair(200 * KIB);
+    let whole = fixture("h264.mp4");
+    let half = whole[..whole.len() / 2].to_vec();
+    s.server.add_body(VIDEO, half, "\"half\"");
+    let id = s.add().await;
+    expect_failure(&s.core, id, FailureKind::Server).await;
+    assert_eq!(s.files(), [""; 0]);
+
+    // The server has got over it.
+    s.server.add_body(VIDEO, whole, "\"v\"");
+    s.core.resume(id).await.unwrap();
+    s.is_all_there_is(id, &joined()).await;
     s.core.shutdown().await.unwrap();
 }
 
