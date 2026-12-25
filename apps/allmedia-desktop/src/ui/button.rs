@@ -272,7 +272,7 @@ impl Button {
     }
 
     /// A 16 px icon before the label.
-    #[allow(dead_code)] // For the settings: "Choose folder…".
+    #[allow(dead_code)] // Drawn as §5.6 has it. No window has such a button yet.
     pub(crate) fn icon(mut self, name: &'static str) -> Self {
         self.icon = Some(name);
         self
@@ -290,7 +290,6 @@ impl Button {
 
     /// Working on the last press: a spinner before the label, no clicks, and
     /// the same width as before. Quiet buttons and links look disabled.
-    #[allow(dead_code)] // For the format sheet: reading the page.
     pub(crate) fn busy(mut self, busy: bool) -> Self {
         self.busy = busy;
         self
@@ -309,7 +308,7 @@ impl Button {
         self
     }
 
-    #[allow(dead_code)] // For the format sheet: why a choice is off.
+    #[allow(dead_code)] // For a button that says why it is off. No window has one yet.
     pub(crate) fn tooltip(mut self, text: impl Into<SharedString>) -> Self {
         self.tooltip = Some(text.into());
         self
@@ -444,7 +443,6 @@ impl IconButton {
     }
 
     /// Toggled on.
-    #[allow(dead_code)] // For the details pane: its button in the toolbar.
     pub(crate) fn on(mut self, on: bool) -> Self {
         self.on = on;
         self
@@ -462,7 +460,6 @@ impl IconButton {
         self
     }
 
-    #[allow(dead_code)] // For the details pane: its button gets the focus back.
     pub(crate) fn focus_handle(mut self, focus: &FocusHandle) -> Self {
         self.focus = Some(focus.clone());
         self

@@ -56,7 +56,7 @@ impl Scrollbar {
     /// those that are drawn. The list has no padding of its own at the top and
     /// the bottom: gpui would count it twice, and the thumb would never come
     /// to the end.
-    #[allow(dead_code)] // For the download list; until then only the gallery has such a list.
+    #[allow(dead_code)] // For the download list, which has no bar yet.
     pub(crate) fn of_list(list: &UniformListScrollHandle) -> Self {
         Self::new(list.0.borrow().base_handle.clone())
     }
