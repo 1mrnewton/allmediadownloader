@@ -26,7 +26,10 @@ impl Input {
     }
 
     /// The file a format was downloaded to; see [`StreamDesc::from_format`]
-    /// for how its streams are read.
+    /// for how its streams are read. For an HLS or DASH format that leaves
+    /// the container unknown: the file is whatever the join wrote, and the
+    /// caller who ran the join says so on each stream with
+    /// [`StreamDesc::in_container`].
     pub fn from_format(path: impl Into<PathBuf>, format: &Format) -> Self {
         Self::new(path, StreamDesc::from_format(format))
     }
