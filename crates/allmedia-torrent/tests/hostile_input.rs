@@ -383,6 +383,31 @@ fn nesting_of_any_depth_is_bounded() {
 }
 
 #[test]
+fn the_deepest_input_allowed_fits_a_small_stack() {
+    // Decoding calls itself once per level, and so does everything that
+    // walks the result. At the limit all of it must fit a stack far smaller
+    // than the 2 MiB a thread gets by default.
+    let walk = || {
+        for open in [&b"l"[..], b"d1:k"] {
+            let mut input = open.repeat(MAX_DEPTH);
+            input.extend_from_slice(b"i1e");
+            input.resize(input.len() + MAX_DEPTH, b'e');
+
+            let value = bencode::decode(&input).expect("nesting at the limit is allowed");
+            assert_eq!(depth(&value), MAX_DEPTH);
+            let item = value.to_item();
+            assert_eq!(item.encode(), input);
+            assert!(!format!("{value:?}{item:?}").is_empty());
+        }
+    };
+    let thread = std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(walk)
+        .expect("a thread can be started");
+    assert!(thread.join().is_ok());
+}
+
+#[test]
 fn a_megabyte_of_open_brackets_is_refused_at_once() {
     for open in [&b"l"[..], b"d1:k", b"d"] {
         let input = open.repeat(1_000_000);

@@ -55,5 +55,7 @@ pub use value::{Dict, Kind, Value};
 ///
 /// A `.torrent` file needs five levels. The limit keeps the decoder, and any
 /// code that walks its result, from running out of stack on input made of
-/// nothing but `l` bytes.
+/// nothing but `l` bytes: the decoder calls itself once per level, and at
+/// the limit decoding, copying, encoding and debug-printing a value together
+/// fit in 512 KiB of stack (a test holds them to that).
 pub const MAX_DEPTH: usize = 100;
