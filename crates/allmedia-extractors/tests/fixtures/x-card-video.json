@@ -1,0 +1,66 @@
+{
+  "data": {
+    "tweetResult": {
+      "result": {
+        "__typename": "Tweet",
+        "rest_id": "1700000000000000009",
+        "core": {
+          "user_results": {
+            "result": {
+              "__typename": "User",
+              "rest_id": "1000001",
+              "legacy": {
+                "name": "Sample Creator",
+                "screen_name": "sample_creator"
+              }
+            }
+          }
+        },
+        "is_translatable": false,
+        "legacy": {
+          "created_at": "Wed May 15 06:53:20 +0000 2024",
+          "conversation_id_str": "1700000000000000009",
+          "full_text": "WATCH: the full media session 🎙",
+          "id_str": "1700000000000000009",
+          "is_quote_status": false,
+          "lang": "en",
+          "possibly_sensitive": false,
+          "user_id_str": "1000001",
+          "entities": {
+            "hashtags": [],
+            "symbols": [],
+            "urls": [],
+            "user_mentions": []
+          }
+        },
+        "views": {
+          "count": "1234",
+          "state": "EnabledWithCount"
+        },
+        "card": {
+          "rest_id": "card://1700000000000000900",
+          "legacy": {
+            "binding_values": [
+              {
+                "key": "unified_card",
+                "value": {
+                  "string_value": "{\"type\":\"video_website\",\"component_objects\":{\"media_1\":{\"type\":\"media\",\"data\":{\"id\":\"13_1700000000000000901\"}}},\"components\":[\"media_1\"],\"media_entities\":{\"13_1700000000000000901\":{\"id_str\":\"1700000000000000901\",\"media_key\":\"7_1700000000000000901\",\"media_url_https\":\"https://pbs.twimg.com/amplify_video_thumb/1700000000000000901/pu/img/Th0901eeeeFFFF.jpg\",\"original_info\":{\"height\":720,\"width\":1280},\"sizes\":{\"large\":{\"h\":720,\"resize\":\"fit\",\"w\":1280},\"medium\":{\"h\":720,\"resize\":\"fit\",\"w\":1280},\"small\":{\"h\":360,\"resize\":\"fit\",\"w\":640}},\"type\":\"video\",\"video_info\":{\"aspect_ratio\":[1280,720],\"duration_millis\":324484,\"variants\":[{\"content_type\":\"application/x-mpegURL\",\"url\":\"https://video.twimg.com/amplify_video/1700000000000000901/pl/Pl0901aaaaBBBB.m3u8?tag=14&v=cfc\"},{\"bitrate\":2176000,\"content_type\":\"video/mp4\",\"url\":\"https://video.twimg.com/amplify_video/1700000000000000901/vid/1280x720/Vd09010cccDDDD.mp4?tag=14\"},{\"bitrate\":288000,\"content_type\":\"video/mp4\",\"url\":\"https://video.twimg.com/amplify_video/1700000000000000901/vid/480x270/Vd09011cccDDDD.mp4?tag=14\"},{\"bitrate\":832000,\"content_type\":\"video/mp4\",\"url\":\"https://video.twimg.com/amplify_video/1700000000000000901/vid/640x360/Vd09012cccDDDD.mp4?tag=14\"}]}}}}",
+                  "type": "STRING"
+                }
+              },
+              {
+                "key": "card_url",
+                "value": {
+                  "string_value": "https://x.com",
+                  "type": "STRING"
+                }
+              }
+            ],
+            "name": "unified_card",
+            "url": "card://1700000000000000900"
+          }
+        }
+      }
+    }
+  }
+}
