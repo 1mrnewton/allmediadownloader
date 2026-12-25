@@ -509,6 +509,19 @@ async fn a_script_can_go_by_the_exit_code() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_link_without_https_is_shown_with_it() {
+    let sandbox = Sandbox::new("no-https");
+    for command in ["get", "info"] {
+        let ran = sandbox
+            .run(&[command, "www.example.com/a.zip"])
+            .refused_with("`https://` is missing in front of the link\n");
+        let fixed = format!("\nTry: amd {command} https://www.example.com/a.zip\n");
+        assert!(ran.err.ends_with(&fixed), "{}", ran.err);
+    }
+    assert!(sandbox.files("").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn help_and_refused_arguments() {
     let sandbox = Sandbox::new("args");
     for args in [&["get", "--help"][..], &["info", "--help"], &["--help"]] {
@@ -830,6 +843,9 @@ async fn a_failure_tells_no_secrets() {
         "ftp:/alice:hunter2@h.test/v",
         "http//alice:hunter2@h.test/v",
         "http://alice:hunter2@:x/v",
+        "h.test/v?token=t0psecret",
+        // The rest of a header without quotes.
+        "s=ch0colate",
     ] {
         for command in ["get", "info"] {
             let ran = sandbox.run(&[command, "-v", link]).refused_with("");
@@ -838,7 +854,9 @@ async fn a_failure_tells_no_secrets() {
                     !text.contains("alice") && !text.contains("hunter2"),
                     "{link}: {text}"
                 );
-                assert!(!text.contains("t0psecret"), "{link}: {text}");
+                for secret in ["t0psecret", "ch0colate"] {
+                    assert!(!text.contains(secret), "{link}: {text}");
+                }
             }
         }
     }

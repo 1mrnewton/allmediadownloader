@@ -20,7 +20,7 @@ use std::{
 
 use allmedia_core::{
     AddRequest, Core, CoreConfig, CoreError, CoreEvent, CoreHandle, DEFAULT_FORMAT, JobId,
-    JobProgress, JobState, JobView,
+    JobProgress, JobState, JobView, Url,
 };
 use tokio::sync::{
     broadcast::{self, error::RecvError, error::TryRecvError},
@@ -31,7 +31,7 @@ use crate::{
     Result,
     args::GetArgs,
     dest::{Dest, options_key},
-    parse_url, paths,
+    paths,
     stop::Stop,
     ui,
 };
@@ -43,8 +43,7 @@ const DRAW_LINES: Duration = Duration::from_secs(5);
 /// How long to wait for the core to close its database.
 const CLOSE_WAIT: Duration = Duration::from_secs(2);
 
-pub(crate) async fn get(args: GetArgs) -> Result<()> {
-    let url = parse_url(&args.url)?;
+pub(crate) async fn get(url: Url, args: GetArgs) -> Result<()> {
     let format = args.format.as_deref().unwrap_or(DEFAULT_FORMAT);
     let default = match paths::downloads() {
         Some(dir) => dir,

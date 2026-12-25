@@ -12,6 +12,7 @@
 
 use std::{fmt::Display, path::PathBuf};
 
+use allmedia_core::Url;
 use allmedia_log::{Config, Level, bare_link};
 use tracing::{error, info};
 
@@ -26,8 +27,9 @@ pub(crate) fn file() -> PathBuf {
 }
 
 /// Starts the log and writes down which command runs. Without a log the
-/// command works all the same, after a warning.
-pub(crate) fn start(command: &str, link: &str, verbose: bool) {
+/// command works all the same, after a warning. A text that is no link is
+/// not written down: nobody knows what it is.
+pub(crate) fn start(command: &str, link: Option<&Url>, verbose: bool) {
     let config = Config {
         level: if verbose { Level::DEBUG } else { Level::INFO },
         stderr: verbose,
@@ -41,7 +43,7 @@ pub(crate) fn start(command: &str, link: &str, verbose: bool) {
         target: TARGET,
         version = env!("CARGO_PKG_VERSION"),
         pid = std::process::id(),
-        link = bare_link(link),
+        link = link.map_or("none".into(), |link| bare_link(link.as_str())),
         "amd {command}"
     );
 }

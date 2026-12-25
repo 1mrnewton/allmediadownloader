@@ -7,6 +7,7 @@ mod args;
 mod dest;
 mod get;
 mod info;
+mod link;
 mod log;
 mod paths;
 mod stop;
@@ -14,7 +15,6 @@ mod ui;
 
 use std::{io::Write, process::ExitCode};
 
-use allmedia_core::Url;
 use args::Command;
 use stop::Stop;
 
@@ -36,12 +36,14 @@ fn main() -> ExitCode {
         )),
         Command::Version => print(&format!("amd {}\n", env!("CARGO_PKG_VERSION"))),
         Command::Info(i) => {
-            log::start("info", &i.url, i.verbose);
-            run(async { print(&info::info(i).await?) })
+            let url = link::parse(&i.url, "info");
+            log::start("info", url.as_ref().ok(), i.verbose);
+            url.and_then(|url| run(async { print(&info::info(url, i.headers).await?) }))
         }
         Command::Get(g) => {
-            log::start("get", &g.url, g.verbose);
-            run(get::get(g))
+            let url = link::parse(&g.url, "get");
+            log::start("get", url.as_ref().ok(), g.verbose);
+            url.and_then(|url| run(get::get(url, g)))
         }
     };
     let Err(stop) = result else {
@@ -79,22 +81,4 @@ fn print(text: &str) -> Result<()> {
         }
         _ => Ok(()),
     }
-}
-
-/// The link the user typed, if it is one this tool can open. What it says
-/// about another names no login: it goes in the log.
-fn parse_url(s: &str) -> Result<Url> {
-    let url = Url::parse(s.trim()).map_err(|e| {
-        let link = allmedia_log::bare_link(s);
-        Stop::usage(format!("`{link}` isn't a valid URL: {e}"))
-    })?;
-    if !matches!(url.scheme(), "http" | "https") {
-        let mut why = "only http and https links are supported".to_owned();
-        // In `name:password@host` the scheme is the name.
-        if !s.contains('@') && !s.contains("%40") {
-            why.push_str(&format!(", got `{}`", url.scheme()));
-        }
-        return Err(Stop::usage(why));
-    }
-    Ok(url)
 }

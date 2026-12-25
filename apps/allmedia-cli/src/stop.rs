@@ -37,6 +37,19 @@ impl Stop {
         Self::Failed(Words::new(why))
     }
 
+    /// The same, with advice below the error.
+    pub(crate) fn with_next(self, next: impl Into<String>) -> Self {
+        let add = |words: Words| Words {
+            next: Some(next.into()),
+            ..words
+        };
+        match self {
+            Self::Usage(words) => Self::Usage(add(words)),
+            Self::Failed(words) => Self::Failed(add(words)),
+            Self::Interrupted => Self::Interrupted,
+        }
+    }
+
     pub(crate) fn code(&self) -> u8 {
         match self {
             Self::Failed(_) => 1,
