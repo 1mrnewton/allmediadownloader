@@ -41,7 +41,8 @@ pub enum FailureKind {
     RateLimited,
     /// The site said no for a reason of its own (a quota, an age check).
     Refused,
-    /// The server could not be reached: no connection, a timeout, TLS.
+    /// The server, or the proxy on the way to it, could not be reached: no
+    /// connection, a timeout, TLS.
     Network,
     /// The server answered with an HTTP error, or broke the protocol.
     Server,
@@ -99,9 +100,9 @@ fn net_kind(e: &NetError) -> FailureKind {
         };
     }
     match e {
-        NetError::Transport(_) => FailureKind::Network,
-        // The server answered; `status()` covered it above.
-        NetError::Status { .. } => FailureKind::Server,
+        NetError::Transport(_) | NetError::Proxy { .. } => FailureKind::Network,
+        // The server answered; `status()` covered the first above.
+        NetError::Status { .. } | NetError::BadRedirect { .. } => FailureKind::Server,
         // A proxy setting or a link without a host got past the checks that
         // should have stopped them: that is ours to fix.
         NetError::Config(_) | NetError::NoHost(_) => FailureKind::Internal,
@@ -227,6 +228,18 @@ mod tests {
                 K::Internal,
             ),
             (EngineError::Net(NetError::NoHost(url())), K::Internal),
+            (
+                EngineError::Net(NetError::Proxy {
+                    failure: allmedia_net::ProxyFailure::LoginRequired,
+                    proxy: Box::new(url()),
+                    source: None,
+                }),
+                K::Network,
+            ),
+            (
+                EngineError::Net(NetError::BadRedirect { to: url() }),
+                K::Server,
+            ),
             (EngineError::Io(disk), K::Disk),
             (
                 EngineError::Protocol("wrong Content-Range".into()),

@@ -8,9 +8,12 @@ A small async HTTP layer for download tools, built on `reqwest` + `rustls` (ring
   backoff, honouring `Retry-After`. A `POST` is never carried out twice.
 - **Streaming bodies** chunk by chunk, so large files never sit in memory.
 - **Errors that say what went wrong**: host not found, connection refused, timed
-  out, a bad certificate or other TLS failure, a proxy that refuses, too many
-  redirects, a reply cut short, an invalid header. After a redirect they name
-  the link that failed, not the first one.
+  out, a bad certificate or other TLS failure, too many redirects, a reply cut
+  short or not HTTP at all, an invalid header. After a redirect they name the
+  link that failed, not the first one.
+- **A failing proxy is not blamed on the site.** The message names the proxy, and
+  `NetError::proxy_failure()` says whether it can't be reached, wants a login,
+  refused the connection or took too long.
 - `NetError::is_link_expired()` flags 401/403/410, so callers can refresh signed URLs.
 
 ```rust
@@ -62,9 +65,45 @@ Both take one host slot and follow the same retry rules.
 | any other (`POST`, `PUT`, `DELETE`...) | 429, 503, a connection that could not be made; nothing once a redirect was followed |
 
 - Four tries in all by default, with waits of 0.5 s, 1 s and 2 s between them.
+- A proxy that wants another login (407) is not asked again, whatever the method.
+  Its other failures are failed connections: the request never reached the site.
 - `Retry-After` replaces those waits, in seconds or as a date. No wait is longer
   than `RetryPolicy::max_delay` (30 s by default).
 - A request with a streaming body is sent once, because it can't be copied.
+
+## What it promises
+
+Credentials
+
+- `Cookie`, `Authorization` and a login in the link go to the link's own origin
+  (scheme, host and port) and to no other. A redirect to another origin leaves
+  them behind, and a redirect back does not bring them back.
+- A login in a link that a server redirects to is not sent. It is part of
+  `NetResponse::url`, so the caller can use it.
+- The proxy's login goes to the proxy only, with every request it sees.
+- No error and no `Debug` output of this crate shows a link's query, fragment or
+  login, a reply's headers or the proxy's login. `shown(&url)` prints a link the
+  same way, for messages of your own. The fields of an error (`NetError::url`)
+  hold the link in full: don't log those.
+
+`Referer`
+
+- The client never makes one up.
+- One that you set stays on a redirect within the origin and is left behind on a
+  redirect to another. Other headers of yours always go along.
+
+Redirects
+
+- Up to `NetConfig::max_redirects` are followed, 10 by default, counted over all
+  sites. One more is an error.
+- 303, and 301 or 302 after a `POST`, turn the request into a `GET` without its
+  body (a `HEAD` stays one). 307 and 308 repeat it as it was.
+- A redirect to a link that is not `http` or `https` is
+  `NetError::BadRedirect`, which holds that link. One without a link that can be
+  read is a reply like any other.
+
+This is about requests sent with `send` and its variants. `Net::client` is the
+bare client below them: a `Referer` you give it goes along to every site.
 
 Part of [All Media Downloader](https://github.com/1mrnewton/allmediadownloader).
 Licensed under MIT or Apache-2.0, at your option.
