@@ -3,6 +3,7 @@
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Url,
     types::{FileInfo, Playlist, PlaylistEntry},
+    util::ext_from_url,
 };
 use serde_json::Value;
 
@@ -232,6 +233,7 @@ fn from_release(page: &Url, project: &str, release: &Value) -> Result<Extraction
         // Runbooks are web pages, and images live in a container registry.
         .filter(|l| !matches!(l["link_type"].as_str(), Some("runbook" | "image")))
         .map(|l| asset(page, l))
+        .filter(|f| !f.as_ref().is_ok_and(|f| is_web_page(&f.url)))
         .collect::<Result<Vec<FileInfo>, _>>()?;
     if files.is_empty() {
         files = assets["sources"]
@@ -268,6 +270,21 @@ fn link(value: &Value) -> Option<Url> {
 fn last_segment(url: &Url) -> Option<String> {
     let last = url.path_segments()?.next_back()?;
     (!last.is_empty()).then(|| percent_decode(last))
+}
+
+/// Whether a link on a release leads to a page, such as release notes on the
+/// project's own site. Only the look of the link can tell. What GitLab
+/// itself holds is always a file, even an `index.html`.
+fn is_web_page(url: &Url) -> bool {
+    if matches!(classify(url), Some(Link::File(_) | Link::Unnamed)) {
+        return false;
+    }
+    ext_from_url(url).is_none_or(|ext| {
+        matches!(
+            ext.as_str(),
+            "html" | "htm" | "php" | "asp" | "aspx" | "jsp"
+        )
+    })
 }
 
 /// A link somebody added to the release. Its label can be anything ("Linux,
@@ -432,6 +449,25 @@ mod tests {
         assert_eq!(file.name, "p-linux.tar.gz");
         assert_eq!(file.url.as_str(), "https://example.com/dl/p-linux.tar.gz");
         assert_eq!(file.size, None);
+    }
+
+    #[test]
+    fn links_to_pages_are_not_files() {
+        let got = read(
+            r#"{"tag_name": "v1", "assets": {
+                "sources": [{"format": "zip", "url": "https://gitlab.com/g/p/-/archive/v1/p-v1.zip"}],
+                "links": [
+                    {"name": "Notes", "url": "https://example.com/index.php?title=1", "link_type": "other"},
+                    {"name": "Home", "url": "https://example.com/p/", "link_type": "other"}]}}"#,
+        );
+        let Ok(Extraction::File(file)) = got else {
+            panic!("expected the source: {got:?}");
+        };
+        assert_eq!(file.name, "p-v1.zip");
+        // A file that looks like a page, but is kept by GitLab.
+        assert!(!is_web_page(&url(
+            "https://gitlab.com/g/p/-/releases/v1/downloads/index.html"
+        )));
     }
 
     #[test]
