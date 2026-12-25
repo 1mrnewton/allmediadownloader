@@ -110,6 +110,9 @@ impl Engine {
         // The built-in objects are created before the memory limit applies:
         // that code is the engine's own, and it does not expect to run out.
         let context = Context::custom::<Globals>(&runtime).map_err(|_| JsError::MemoryLimit)?;
+        context
+            .with(|ctx| remove_stack_trace_hook(&ctx))
+            .map_err(|_| JsError::MemoryLimit)?;
         runtime.set_memory_limit(limits.engine_memory_bytes());
         runtime.set_max_stack_size(limits.engine_stack_bytes());
         // The engine calls this hook at every loop turn and function call,
@@ -222,6 +225,18 @@ impl Engine {
         watch.stop();
         outcome
     }
+}
+
+/// Takes `Error.prepareStackTrace` away before any script runs.
+///
+/// It is not part of the language. The engine calls the function a script
+/// stores there with every error it builds a stack for, its own
+/// out-of-memory error included, before that error reaches anyone. A script
+/// could use it to give that error another message and have it reported as
+/// an ordinary exception.
+fn remove_stack_trace_hook(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+    let error: rquickjs::Object<'_> = ctx.globals().get(PredefinedAtom::Error)?;
+    error.remove("prepareStackTrace")
 }
 
 /// Runs the promise callbacks and microtasks waiting in the queue, and the
