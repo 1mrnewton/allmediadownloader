@@ -144,6 +144,30 @@ fn close_to_others(file: &File) {
     }
 }
 
+/// The lines in the last `max` bytes of the log at `path`, and of the older
+/// file beside it. Reads the files as they are and waits for no lock: a
+/// panic may come from a thread that is writing a line.
+pub(crate) fn newest_lines(path: &Path, max: u64) -> String {
+    let tail = |path: &Path| -> io::Result<Vec<u8>> {
+        let mut file = File::open(path)?;
+        let from = file.metadata()?.len().saturating_sub(max);
+        file.seek(SeekFrom::Start(from))?;
+        let mut text = Vec::new();
+        // Bounded: another thread may write as fast as this one reads.
+        file.take(max).read_to_end(&mut text)?;
+        if from > 0 {
+            // The first line is most likely cut.
+            let whole = text.iter().position(|&b| b == b'\n').map_or(0, |i| i + 1);
+            text.drain(..whole);
+        }
+        Ok(text)
+    };
+    // A log that has just started over is nearly empty.
+    let mut text = tail(&older(path)).unwrap_or_default();
+    text.extend(tail(path).unwrap_or_default());
+    String::from_utf8_lossy(&text).into_owned()
+}
+
 /// `<name>.1`, beside the file.
 pub(crate) fn older(path: &Path) -> PathBuf {
     let mut name = OsString::from(path);
@@ -240,6 +264,23 @@ mod tests {
         let kept = text.lines().count();
         assert!(kept >= 5, "{text}");
         assert_eq!(text, (51 - kept..51).map(line).collect::<String>());
+    }
+
+    #[test]
+    fn the_newest_lines_go_back_into_the_older_file() {
+        let folder = Folder::new("newest");
+        let path = folder.path().join("test.log");
+        assert_eq!(newest_lines(&path, 100), "");
+        let mut log = CappedFile::open(&path, 20).unwrap();
+        for n in 1..=5 {
+            log.write(&format!("line {n}\n"));
+        }
+        assert_eq!(newest_lines(&path, 100), "line 3\nline 4\nline 5\n");
+        // A line that is not all there is left out.
+        assert_eq!(newest_lines(&path, 10), "line 4\nline 5\n");
+        fs::write(&path, [0xff, b'a', b'\n']).unwrap();
+        fs::remove_file(older(&path)).unwrap();
+        assert_eq!(newest_lines(&path, 100), "\u{fffd}a\n");
     }
 
     #[cfg(unix)]
