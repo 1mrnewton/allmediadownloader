@@ -1,6 +1,6 @@
 //! What the markup of a page says about its videos. No I/O.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 use allmedia_types::{Format, MediaInfo, Playlist, PlaylistEntry};
 use serde_json::{Map, Value};
@@ -166,7 +166,10 @@ pub(super) fn read(url: &Url, html: &str) -> (Page, Vec<Video>) {
 /// The videos that JSON-LD describes, some perhaps without a link.
 fn described(page: &Url, html: &str) -> Vec<Found> {
     let mut places: Vec<Found> = Vec::new();
-    let mut nodes: HashMap<String, usize> = HashMap::new();
+    // Where the first object of a node went, and what that place is called.
+    // A place can hold thousands of objects: looking for the name again for
+    // each of them would not end.
+    let mut nodes: HashMap<String, (usize, Option<String>)> = HashMap::new();
     for object in json_ld_media(html) {
         let links = object_links(page, &object);
         let is_any_file = !has_type(&object, &["VideoObject", "AudioObject"]);
@@ -182,10 +185,18 @@ fn described(page: &Url, html: &str) -> Vec<Found> {
                 ..About::default()
             },
         };
-        match nodes.get(&key) {
-            Some(&i) if may_be_one(&places[i], &place) => places[i].join(place),
-            _ => {
-                nodes.entry(key).or_insert(places.len());
+        let own_name = name(&place);
+        match nodes.entry(key) {
+            Entry::Occupied(mut node)
+                if may_be_one(node.get().1.as_deref(), own_name.as_deref()) =>
+            {
+                let (first, name) = node.get_mut();
+                places[*first].join(place);
+                *name = name.take().or(own_name);
+            }
+            Entry::Occupied(_) => places.push(place),
+            Entry::Vacant(node) => {
+                node.insert((places.len(), own_name));
                 places.push(place);
             }
         }
@@ -241,13 +252,11 @@ fn node(page: &Url, object: &Map<String, Value>) -> String {
     }
 }
 
-/// Whether two objects with one `@id` are of one video. Some sites repeat the
-/// id of the first for all their videos, which have other names then.
-fn may_be_one(a: &Found, b: &Found) -> bool {
-    match (name(a), name(b)) {
-        (Some(a), Some(b)) => a == b,
-        _ => true,
-    }
+/// Whether two objects with one `@id` are of one video, by their names. Some
+/// sites repeat the id of the first for all their videos, which have other
+/// names then.
+fn may_be_one(a: Option<&str>, b: Option<&str>) -> bool {
+    a.is_none() || b.is_none() || a == b
 }
 
 /// A player, with what it says of itself.
@@ -677,6 +686,8 @@ fn unescape_script(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use allmedia_types::{FormatKind, MediaInfo, Protocol};
 
     use super::*;
@@ -1376,6 +1387,58 @@ mod tests {
         let sources = players.replace("video", "source").replace("</source>", "");
         let m = media_of(&format!("<video>{sources}</video>"));
         assert_eq!(m.formats.len(), MAX_LINKS);
+    }
+
+    #[test]
+    fn a_hostile_page_takes_no_longer_than_its_length() {
+        // Anything that looks at all the places before for each one would
+        // not end.
+        let objects = |object: fn(usize) -> String| {
+            let objects: Vec<_> = (0..40_000).map(object).collect();
+            json_ld(&format!("[{}]", objects.join(",")))
+        };
+        let players: String = (0..MAX_VIDEOS)
+            .map(|n| format!(r#"<video src="/{n}.mp4"></video>"#))
+            .collect();
+        for (what, page) in [
+            (
+                "one description",
+                objects(|_| r#"{"@type":"VideoObject","a":1}"#.into()),
+            ),
+            (
+                "one id",
+                objects(|n| {
+                    format!(r#"{{"@type":"VideoObject","@id":"v","contentUrl":"/{n}.mp4"}}"#)
+                }),
+            ),
+            (
+                "one id for all names",
+                objects(|n| format!(r#"{{"@type":"VideoObject","@id":"v","name":"{n}"}}"#)),
+            ),
+            (
+                "no links",
+                objects(|n| format!(r#"{{"@type":"VideoObject","a":{n}}}"#)),
+            ),
+            (
+                "links",
+                objects(|n| format!(r#"{{"@type":"VideoObject","contentUrl":"/{n}.mp4"}}"#)),
+            ),
+            (
+                "meta tags",
+                players + &r#"<meta name="a" content="b">"#.repeat(40_000),
+            ),
+            (
+                "manifests",
+                (0..40_000)
+                    .map(|n| format!("'http://a.test/{n}.m3u8'"))
+                    .collect(),
+            ),
+        ] {
+            let started = Instant::now();
+            let _ = from_page(&page_url(), &page);
+            let took = started.elapsed();
+            assert!(took < Duration::from_secs(20), "{what}: {took:?}");
+        }
     }
 
     #[test]
