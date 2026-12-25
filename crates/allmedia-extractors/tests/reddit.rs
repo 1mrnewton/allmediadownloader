@@ -171,6 +171,21 @@ async fn video_link_without_its_post() {
         from_pages(link, Vec::new()).await,
         Err(ExtractError::NotFound)
     ));
+
+    // A plain 403 is the answer for a video that doesn't exist; the block page
+    // says nothing about the video.
+    let answer = async |body: &str| {
+        let manifest = "/video/vid0example1/HLSPlaylist.m3u8";
+        let page = Page::new(manifest, "text/html", body).with_status(403);
+        from_pages(link, vec![page]).await
+    };
+    let got = answer("<Error><Code>AccessDenied</Code></Error>").await;
+    assert!(matches!(got, Err(ExtractError::NotFound)), "{got:?}");
+    let got = answer(blocked).await;
+    assert!(
+        matches!(&got, Err(ExtractError::Refused(why)) if why.contains("this network")),
+        "{got:?}"
+    );
 }
 
 /// Where Reddit says which post a video belongs to, both links to the video

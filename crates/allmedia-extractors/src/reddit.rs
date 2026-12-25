@@ -210,7 +210,8 @@ async fn video(cx: &ExtractCx, id: &str, link: &Url) -> Result<Extraction, Extra
         .ok_or_else(|| ExtractError::parse(ID, "no link for the video"))?;
     let response = cx.get_any(&hls.url, &headers(cx)).await?;
     if let Some(e) = response.status_error() {
-        return Err(match refusal(e.into(), "", cx.patches()) {
+        let body = cx.read_refusal(response).await;
+        return Err(match refusal(e.into(), &body, cx.patches()) {
             // The answer for a video that doesn't exist.
             ExtractError::LoginRequired => ExtractError::NotFound,
             e => e,
