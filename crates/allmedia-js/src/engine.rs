@@ -13,7 +13,7 @@ use rquickjs::context::intrinsic;
 use rquickjs::function::Args;
 use rquickjs::{Context, Ctx, Runtime, Type};
 
-use crate::convert::{self, Budget, Failure};
+use crate::convert::{self, Budget, Failure, Unreadable};
 use crate::{JsError, Limits, Value};
 
 /// The parts of the language a script gets, and nothing else: no `std` or
@@ -277,18 +277,28 @@ const LONGEST_ERROR_TEXT: usize = 8 * 1024;
 const LONGEST_ERROR_NAME: usize = 256;
 
 /// Describes the value a script threw.
+///
+/// Reading the texts of the value runs the getters the script may have
+/// defined for them. That is still the script running: a getter that uses up
+/// the memory ends the call with [`JsError::MemoryLimit`] like any other
+/// code, and one that runs out of time is seen by the caller of this
+/// function, which looks at the clock afterwards.
 fn explain_thrown(ctx: &Ctx<'_>, step: Step) -> JsError {
     let thrown = ctx.catch();
     if is_out_of_memory(&thrown) {
         return JsError::MemoryLimit;
     }
+    describe_thrown(&thrown, step).unwrap_or(JsError::MemoryLimit)
+}
+
+/// The error for a thrown value, or `None` when the engine gave up while
+/// the value's texts were being read.
+fn describe_thrown(thrown: &rquickjs::Value<'_>, step: Step) -> Option<JsError> {
     let error = match thrown.as_object() {
         Some(object) if thrown.is_error() => {
-            let text =
-                |key, longest| convert::string_property(object, key, longest).unwrap_or_default();
-            let name = text("name", LONGEST_ERROR_NAME);
-            let message = text("message", LONGEST_ERROR_TEXT);
-            let stack = text("stack", LONGEST_ERROR_TEXT);
+            let name = thrown_text(object, "name", LONGEST_ERROR_NAME)?.unwrap_or_default();
+            let message = thrown_text(object, "message", LONGEST_ERROR_TEXT)?.unwrap_or_default();
+            let stack = thrown_text(object, "stack", LONGEST_ERROR_TEXT)?.unwrap_or_default();
             if step == Step::Load && name == "SyntaxError" {
                 JsError::Syntax { message, stack }
             } else {
@@ -301,13 +311,22 @@ fn explain_thrown(ctx: &Ctx<'_>, step: Step) -> JsError {
         }
         _ => JsError::Exception {
             name: String::new(),
-            message: describe_thrown_value(&thrown),
+            message: describe_thrown_value(thrown)?,
             stack: String::new(),
         },
     };
-    // Reading the properties may itself have thrown.
-    convert::clear_pending_exception(ctx);
-    error
+    Some(error)
+}
+
+/// One text of a thrown value. The outer `None` means the engine gave up
+/// while it was being read; the inner one that there is no such text, or
+/// that the script's own getter for it threw.
+fn thrown_text(object: &rquickjs::Object<'_>, key: &str, longest: usize) -> Option<Option<String>> {
+    match convert::string_property(object, key, longest) {
+        Ok(text) => Some(text),
+        Err(Unreadable::Threw) => Some(None),
+        Err(Unreadable::EngineGaveUp) => None,
+    }
 }
 
 /// True when a thrown value is the engine saying it ran out of memory.
@@ -342,12 +361,13 @@ fn is_about_something_else(error: &rquickjs::Value<'_>) -> bool {
     };
     convert::has_own_property(object, PredefinedAtom::Message) == Some(true)
         && convert::string_property(object, "message", LONGEST_ERROR_TEXT)
-            .is_some_and(|message| !message.starts_with("out of memory"))
+            .is_ok_and(|message| message.is_some_and(|text| !text.starts_with("out of memory")))
 }
 
-/// A short text for a thrown value that is not an `Error` object.
-fn describe_thrown_value(thrown: &rquickjs::Value<'_>) -> String {
-    match thrown.type_of() {
+/// A short text for a thrown value that is not an `Error` object, or `None`
+/// when the engine gave up while the value's message was being read.
+fn describe_thrown_value(thrown: &rquickjs::Value<'_>) -> Option<String> {
+    let text = match thrown.type_of() {
         Type::String => thrown
             .as_string()
             .and_then(|text| text.to_string().ok())
@@ -361,9 +381,13 @@ fn describe_thrown_value(thrown: &rquickjs::Value<'_>) -> String {
             .unwrap_or_default(),
         Type::Bool => thrown.as_bool().map(|b| b.to_string()).unwrap_or_default(),
         Type::Undefined => "undefined".to_owned(),
-        _ => thrown
-            .as_object()
-            .and_then(|object| convert::string_property(object, "message", LONGEST_ERROR_TEXT))
-            .unwrap_or_else(|| format!("a value of type {} was thrown", thrown.type_name())),
-    }
+        _ => {
+            let message = match thrown.as_object() {
+                Some(object) => thrown_text(object, "message", LONGEST_ERROR_TEXT)?,
+                None => None,
+            };
+            message.unwrap_or_else(|| format!("a value of type {} was thrown", thrown.type_name()))
+        }
+    };
+    Some(text)
 }

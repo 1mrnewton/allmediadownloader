@@ -248,17 +248,61 @@ fn write<'js>(
     })
 }
 
+/// Why a text of a thrown value could not be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unreadable {
+    /// The engine gave up while reading it: it ran out of memory, or it
+    /// stopped a getter of the script's with an error no script can catch.
+    EngineGaveUp,
+    /// A getter of the script's threw something of its own.
+    Threw,
+}
+
 /// The text of a property, when the property exists and is a string, cut to
-/// at most `longest` bytes. Never asks the engine to convert anything, so it
-/// runs no `toString`.
+/// at most `longest` bytes.
+///
+/// Never asks the engine to convert anything, so it runs no `toString`. A
+/// getter the script defined for the property does run, and it can fail like
+/// any other code of the script's; so can the read itself, which needs a
+/// little memory in the engine. Whatever a failed read threw is taken out of
+/// the context, so nothing is left pending.
 pub(crate) fn string_property(
     object: &rquickjs::Object<'_>,
     key: &str,
     longest: usize,
-) -> Option<String> {
-    let value: rquickjs::Value<'_> = object.get(key).ok()?;
-    let text = value.as_string()?.to_string().ok()?;
-    Some(clip(text, longest))
+) -> Result<Option<String>, Unreadable> {
+    let ctx = object.ctx();
+    let value: rquickjs::Value<'_> = object.get(key).map_err(|_| why_unreadable(ctx))?;
+    let Some(text) = value.as_string() else {
+        return Ok(None);
+    };
+    match text.to_string() {
+        Ok(text) => Ok(Some(clip(text, longest))),
+        // Half of a surrogate pair: not text that can be shown.
+        Err(rquickjs::Error::Utf8(_)) => Ok(None),
+        Err(_) => Err(why_unreadable(ctx)),
+    }
+}
+
+/// Takes what a failed read left pending in the context and says which kind
+/// of failure it was.
+fn why_unreadable(ctx: &Ctx<'_>) -> Unreadable {
+    if engine_gave_up(&ctx.catch()) {
+        Unreadable::EngineGaveUp
+    } else {
+        Unreadable::Threw
+    }
+}
+
+/// True when a thrown value is not one a script throws and catches in the
+/// ordinary way: an error the engine marks so that no script can catch it,
+/// or the bare `null` (or nothing at all) the engine is left with when it
+/// has no memory to build an error.
+///
+/// This looks at the value and reads nothing from it, so it runs none of
+/// the script's code.
+pub(crate) fn engine_gave_up(thrown: &rquickjs::Value<'_>) -> bool {
+    matches!(thrown.type_of(), Type::Null | Type::Uninitialized) || thrown.is_uncatchable_error()
 }
 
 /// Whether `object` has a property of its own under `key`, of any kind,
