@@ -328,6 +328,68 @@ fn writes_that_come_sooner_than_before_never_read_as_a_stall() {
 const WRITE: u64 = 256 * KIB;
 const EIGHT: u64 = 8 * WRITE;
 
+/// The bytes written by `ms`: each connection writes once every so many ms, its
+/// first write one period after its start.
+fn written(connections: &[(u64, u64)], ms: u64) -> u64 {
+    let writes = |&(start, period): &(u64, u64)| ms.saturating_sub(start) / period;
+    connections.iter().map(writes).sum::<u64>() * WRITE
+}
+
+fn from(readings: &[Reading], ms: u64) -> &[Reading] {
+    &readings[readings.partition_point(|r| r.ms < ms)..]
+}
+
+/// Transfers whose connections each keep a steady pace, but not the same one
+/// or not in step.
+fn out_of_step() -> [Vec<(u64, u64)>; 6] {
+    let together = |periods: &[u64]| periods.iter().map(|p| (0, *p)).collect::<Vec<_>>();
+    let starts = [1859, 9333, 2556, 4208, 4664, 4467, 6873, 4514];
+    [
+        together(&[8400, 9000, 9600, 10_200, 10_800, 11_400, 12_000, 12_600]),
+        together(&[
+            10_000, 10_150, 10_300, 10_450, 10_600, 10_750, 10_900, 11_050,
+        ]),
+        starts.map(|start| (start, 10_486)).to_vec(),
+        together(&[3360, 3600, 3840, 4080, 4320, 4560, 4800, 5040]),
+        together(&[1680, 1800, 1920, 2040, 2160, 2280, 2400, 2520]),
+        together(&[4200, 4800, 5400, 6000]),
+    ]
+}
+
+#[test]
+fn writes_out_of_step_read_within_5_percent_and_time_left_within_5_after_40_s() {
+    for connections in out_of_step() {
+        let rate: f64 = connections
+            .iter()
+            .map(|(_, period)| WRITE as f64 * 1000.0 / *period as f64)
+            .sum();
+        let total = (rate * 800.0) as u64;
+        let counter = |ms| written(&connections, ms);
+        let readings = feed(every(100, 600_000), total, counter);
+        for pair in from(&readings, 40_000).windows(2) {
+            let r = pair[1];
+            let off = (r.speed as f64 - rate).abs() / rate;
+            assert!(off < 0.05, "{connections:?}: {r:?}, wanted {rate}");
+            let (a, b) = (pair[0].eta.unwrap(), r.eta.unwrap());
+            let truth = (total - r.downloaded) as f64 / rate;
+            let off = (b as f64 - truth).abs() / truth;
+            assert!(off < 0.05, "{connections:?}: {r:?}, wanted {truth}");
+            // One write that lands early hardly moves it.
+            assert!(off_by(b, a) < 0.03, "{connections:?}: {pair:?}");
+        }
+    }
+}
+
+#[test]
+fn writes_out_of_step_never_read_0_from_the_first_on() {
+    for connections in out_of_step() {
+        let counter = |ms| written(&connections, ms);
+        for r in feed(every(100, 600_000), u64::MAX, counter) {
+            assert!(r.downloaded == 0 || r.speed > 0, "{connections:?}: {r:?}");
+        }
+    }
+}
+
 #[test]
 fn a_stall_after_writes_13_s_apart_reads_0_within_30_s() {
     let last = 65_000;
