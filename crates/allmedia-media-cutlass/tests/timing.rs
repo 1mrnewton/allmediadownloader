@@ -1044,6 +1044,128 @@ fn a_clock_that_breaks_between_pictures_that_stand_for_long_is_closed_up() {
     }
 }
 
+/// A part of a stream with a clock of its own.
+struct Clip {
+    /// When its pictures are shown, in seconds from its start, and when its
+    /// sound ends.
+    pictures: Vec<f64>,
+    end: f64,
+    /// What its clock says at its start, in seconds.
+    clock: f64,
+    /// How long its pieces are.
+    long: f64,
+}
+
+/// Joins clips, one after the other, and says how far off each picture is.
+/// That is how much further it is from the first sound of its clip than it
+/// was there.
+fn off(name: &str, fixture: &str, ahead: f64, clips: &[Clip]) -> Vec<(f64, f64)> {
+    let mut pieces = Vec::new();
+    let mut sounds = Vec::new();
+    for clip in clips {
+        let mut made = Pieces::paced(fixture, &clip.pictures, clip.end, ahead, clip.long);
+        let by = ((clip.clock - 2.0) * ts::SECOND as f64).round() as i64;
+        made.retime(|_, time| time + by);
+        sounds.push(made.sounds());
+        pieces.extend(made.0);
+    }
+    let dir = support::scratch(name);
+    let output = Pieces(pieces).join(&dir);
+    let output = output.unwrap_or_else(|e| panic!("{name}: {e}"));
+    let got = read(&output.path).expect("read back");
+    std::fs::remove_dir_all(&dir).expect("clean up");
+    let (pictures, sound) = (got.video().shown(), got.audio().shown());
+    let count: usize = clips.iter().map(|clip| clip.pictures.len()).sum();
+    assert_eq!(pictures.len(), count, "{name}");
+    assert_eq!(sound.len(), sounds.iter().sum::<usize>(), "{name}");
+    let (mut pictures, mut sound) = (&pictures[..], &sound[..]);
+    let (mut all, mut ended) = (Vec::new(), 0.0);
+    for (clip, sounds) in clips.iter().zip(sounds) {
+        let (mine, after) = pictures.split_at(clip.pictures.len());
+        let (heard, later) = sound.split_at(sounds);
+        (pictures, sound) = (after, later);
+        for (number, at) in heard.iter().enumerate() {
+            let due = heard[0] + number as f64 * ONE_PACKET;
+            assert!((at - due).abs() < 0.1, "{name}: sound {number} at {at}");
+        }
+        assert!(
+            (heard[0] - ended).abs() < 1.6,
+            "{name}: {} at {ended}",
+            heard[0]
+        );
+        ended = heard[sounds - 1] + ONE_PACKET;
+        let mut mine = mine.to_vec();
+        mine.sort_by(f64::total_cmp);
+        let wanted = clip.pictures.iter().zip(mine);
+        all.extend(wanted.map(|(want, got)| (*want, got - heard[0] - want)));
+    }
+    all
+}
+
+#[test]
+fn a_clip_that_starts_with_a_still_picture_is_in_step() {
+    let mut cases = Vec::new();
+    for first in [6.0, 10.0, 15.0, 20.0] {
+        for still in [11.0, 12.0, 15.0, 20.0, 25.0] {
+            for fixture in ["plain", "h264", "hevc"] {
+                for ahead in [-0.5, 0.0, 0.5] {
+                    cases.push((first, still, fixture, ahead));
+                }
+            }
+        }
+    }
+    each(&cases, |(first, still, fixture, ahead)| {
+        for long in [6.0, f64::MAX] {
+            let name = format!("ts-clips-{fixture}-{first}-{still}-{ahead}-{}", long < 9.0);
+            let clip = |pictures, end| Clip {
+                pictures,
+                end,
+                clock: 1.4,
+                long,
+            };
+            let second = [vec![0.0], moving(*still, still + 8.0)].concat();
+            let clips = [clip(moving(0.0, *first), *first), clip(second, still + 8.0)];
+            for (at, off) in off(&name, fixture, *ahead, &clips) {
+                assert!(
+                    off.abs() < 0.1,
+                    "{name}: the picture at {at} is off by {off}"
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn a_clock_that_goes_back_between_still_pictures_moves_none_of_them() {
+    let mut cases = Vec::new();
+    for back in 1..=60 {
+        for fixture in ["plain", "h264", "hevc"] {
+            for ahead in [-0.5, 0.0, 0.5] {
+                for seconds in [11.0, 12.0, 15.0, 20.0, 30.0] {
+                    cases.push((f64::from(back), fixture, ahead, seconds));
+                }
+            }
+        }
+    }
+    each(&cases, |(back, fixture, ahead, seconds)| {
+        let name = format!("ts-back-{fixture}-{back}-{ahead}-{seconds}");
+        let clip = |clock| Clip {
+            pictures: standing(6, *seconds),
+            end: 6.0 * seconds,
+            clock,
+            long: 10.0,
+        };
+        let first = clip(100.0);
+        let second = clip(100.0 + first.end - back);
+        for (at, off) in off(&name, fixture, *ahead, &[first, second]) {
+            assert!(
+                off.abs() < 0.1,
+                "{name}: the picture at {at} is off by {off}"
+            );
+        }
+    });
+}
+
 #[test]
 fn a_wrong_time_moves_nothing_but_what_it_is_of() {
     // Pictures in the middle of a piece, and the last, first and second of

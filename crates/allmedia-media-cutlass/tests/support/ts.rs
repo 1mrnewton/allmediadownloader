@@ -146,8 +146,8 @@ impl Pieces {
         });
     }
 
-    /// The pictures of a fixture shown at other times, one at each of these
-    /// seconds, with its sound over and over until `end`. The sound comes
+    /// The pictures of a fixture, over and over, shown at other times: one at
+    /// each of these seconds, with its sound until `end`. The sound comes
     /// `ahead` seconds before the pictures that belong to it. A new piece
     /// starts at the first picture that is decoded after `long` seconds.
     pub(crate) fn paced(name: &str, pictures: &[f64], end: f64, ahead: f64, long: f64) -> Self {
@@ -168,14 +168,14 @@ impl Pieces {
         };
         // Shown in the order the fixture has them in, and decoded at the times
         // of those shown so many before as the first one waits.
-        let of_pictures = &all[0][..pictures.len()];
-        let ranks: Vec<usize> = of_pictures
+        let of_pictures = || all[0].iter().cycle().take(pictures.len());
+        let numbered = of_pictures().enumerate();
+        let orders: Vec<(usize, i64)> = numbered
+            .map(|(number, pes)| (number / all[0].len(), timestamp(&pes[9..14])))
+            .collect();
+        let ranks: Vec<usize> = orders
             .iter()
-            .map(|pes| timestamp(&pes[9..14]))
-            .map(|at| {
-                let before = of_pictures.iter().filter(|pes| timestamp(&pes[9..14]) < at);
-                before.count()
-            })
+            .map(|order| orders.iter().filter(|other| *other < order).count())
             .collect();
         let ranked = ranks.iter().enumerate();
         let depth = ranked.map(|(at, rank)| at.saturating_sub(*rank)).max();
@@ -185,7 +185,7 @@ impl Pieces {
             None => pictures[0] - (depth - number) as f64 / 25.0,
         };
         let picture_at = |number: usize| {
-            let old = &of_pictures[number];
+            let old = &all[0][number % all[0].len()];
             let mut pes = vec![0, 0, 1, 0xE0, 0, 0, 0x80, 0xC0, 10];
             pes.extend([0x31, 0, 1, 0, 1, 0x11, 0, 1, 0, 1]);
             set_timestamp(&mut pes[9..14], ticks(START + pictures[ranks[number]]));
@@ -222,6 +222,12 @@ impl Pieces {
         }
         sound_until(end, pieces.last_mut().expect("a piece"), &mut counts[1]);
         Self(pieces)
+    }
+
+    /// How many frames of sound there are.
+    pub(crate) fn sounds(&self) -> usize {
+        let frames = pes_of(&self.whole(), SOUND);
+        frames.iter().map(|pes| frames_in(pes) as usize).sum()
     }
 
     /// Counts the packets of each stream on through all pieces, or from
