@@ -1,7 +1,9 @@
 //! Bluesky posts (bsky.app). See `docs/extractors/bluesky.md`.
 
 use allmedia_extract::{
-    BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, util::link,
+    BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url,
+    types::FileInfo,
+    util::{link, text, title_from_text},
 };
 use serde_json::Value;
 
@@ -10,6 +12,10 @@ const ID: &str = "bluesky";
 /// Defaults for values kept in the [`PatchSet`].
 const API_BASE: &str = "https://public.api.bsky.app";
 const SIGNED_IN_LABEL: &str = "!no-unauthenticated";
+const PICTURE_EXT: &str = "webp";
+
+/// Longest title made from a post's text.
+const TITLE_CHARS: usize = 80;
 
 /// Bluesky posts (bsky.app): videos, pictures and links to other sites.
 #[derive(Debug, Clone, Copy, Default)]
@@ -95,6 +101,57 @@ fn explain(e: ExtractError) -> ExtractError {
     }
 }
 
+/// A post as the API lays it out.
+#[derive(Clone, Copy)]
+struct Post<'a> {
+    uri: &'a Value,
+    author: &'a Value,
+    record: &'a Value,
+    embed: &'a Value,
+}
+
+impl<'a> Post<'a> {
+    /// The author asked apps not to show their posts to signed-out people.
+    fn signed_in_only(&self, label: &str) -> bool {
+        self.author["labels"]
+            .as_array()
+            .is_some_and(|l| l.iter().any(|l| l["val"] == label))
+    }
+
+    fn rkey(&self) -> Option<&'a str> {
+        self.uri.as_str()?.rsplit('/').next()
+    }
+
+    /// The handle, unless the network marked it as not checking out.
+    fn handle(&self) -> Option<String> {
+        text(&self.author["handle"]).filter(|h| h != "handle.invalid")
+    }
+
+    fn author_name(&self) -> Option<String> {
+        text(&self.author["displayName"])
+            .or_else(|| self.handle())
+            .or_else(|| text(&self.author["did"]))
+    }
+
+    fn title(&self) -> String {
+        text(&self.record["text"])
+            .and_then(|t| title_from_text(&t, TITLE_CHARS))
+            .unwrap_or_else(|| match self.author_name() {
+                Some(name) => format!("{name} on Bluesky"),
+                None => "Bluesky post".into(),
+            })
+    }
+
+    fn page(&self) -> Option<Url> {
+        let actor = self.handle().or_else(|| text(&self.author["did"]))?;
+        Url::parse(&format!(
+            "https://bsky.app/profile/{actor}/post/{}",
+            self.rkey()?
+        ))
+        .ok()
+    }
+}
+
 /// Reads the media from a post-thread reply. No I/O.
 fn from_thread(
     thread: &Value,
@@ -111,18 +168,46 @@ fn from_thread(
     if !post["record"].is_object() {
         return Err(ExtractError::parse(ID, "no post in the thread"));
     }
-    // The author asked apps not to show their posts to signed-out people.
+    let post = Post {
+        uri: &post["uri"],
+        author: &post["author"],
+        record: &post["record"],
+        embed: &post["embed"],
+    };
     let label = patches.str(ID, "signed_in_label", SIGNED_IN_LABEL);
-    if post["author"]["labels"]
-        .as_array()
-        .is_some_and(|l| l.iter().any(|l| l["val"] == label))
-    {
+    if post.signed_in_only(label) {
         return Err(ExtractError::LoginRequired);
     }
-    if let Some(to) = link(&post["embed"]["external"]["uri"]) {
-        return Ok(Extraction::Redirect(to));
+    from_post(&post, asked, patches).ok_or_else(|| ExtractError::NoMedia(asked.clone()))
+}
+
+fn from_post(post: &Post<'_>, asked: &Url, patches: &PatchSet) -> Option<Extraction> {
+    let view = post.embed;
+    let page = post.page().unwrap_or_else(|| asked.clone());
+
+    let pictures: Vec<Url> = view["images"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|i| link(&i["fullsize"]))
+        .collect();
+    if let [picture] = pictures.as_slice() {
+        let ext = picture_ext(picture, patches);
+        let name = format!("{}.{ext}", post.title());
+        let file = FileInfo::new(ID, name, picture.clone(), page);
+        return Some(Extraction::File(Box::new(file)));
     }
-    Err(ExtractError::NoMedia(asked.clone()))
+
+    link(&view["external"]["uri"]).map(Extraction::Redirect)
+}
+
+/// Picture links name no type, or name it after an `@`.
+fn picture_ext(url: &Url, patches: &PatchSet) -> String {
+    match url.path().rsplit_once('@') {
+        Some((_, "jpeg")) => "jpg".into(),
+        Some((_, ext @ ("jpg" | "png" | "webp"))) => ext.into(),
+        _ => patches.str(ID, "picture_ext", PICTURE_EXT).into(),
+    }
 }
 
 #[cfg(test)]
@@ -174,6 +259,7 @@ mod tests {
         }
     }
 
+    const PICTURES: &str = include_str!("../tests/fixtures/bluesky-pictures.json");
     const LINK: &str = include_str!("../tests/fixtures/bluesky-link.json");
     const SIGNED_IN: &str = include_str!("../tests/fixtures/bluesky-signed-in-only.json");
 
@@ -184,6 +270,25 @@ mod tests {
     fn parse(thread: &Value) -> Result<Extraction, ExtractError> {
         let asked = url("https://bsky.app/profile/sample.example/post/3k");
         from_thread(thread, &asked, &PatchSet::new())
+    }
+
+    #[test]
+    fn pictures() {
+        let mut thread = json(PICTURES);
+        if let Some(images) = thread["thread"]["post"]["embed"]["images"].as_array_mut() {
+            images.truncate(1);
+        }
+        let Ok(Extraction::File(file)) = parse(&thread) else {
+            panic!("expected a file");
+        };
+        assert_eq!(file.name, "Sample Author on Bluesky.webp");
+        assert!(file.url.path().contains("/feed_fullsize/"));
+
+        let none = PatchSet::new();
+        for (path, ext) in [("a@jpeg", "jpg"), ("a@png", "png"), ("a", "webp")] {
+            let link = url(&format!("https://cdn.example/{path}"));
+            assert_eq!(picture_ext(&link, &none), ext);
+        }
     }
 
     #[test]
