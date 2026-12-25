@@ -258,7 +258,10 @@ fn number<T: TryFrom<i64>>(value: &[u8]) -> Option<T> {
 /// Calls `entry` with each key of the dictionary `input` starts with and the
 /// bytes of its value. `None` if it is not a dictionary to its end; the
 /// entries before the fault have been passed on by then.
-fn for_each_entry<'a>(input: &'a [u8], mut entry: impl FnMut(&'a [u8], &'a [u8])) -> Option<()> {
+pub(crate) fn for_each_entry<'a>(
+    input: &'a [u8],
+    mut entry: impl FnMut(&'a [u8], &'a [u8]),
+) -> Option<()> {
     let mut rest = input.strip_prefix(b"d")?;
     while !rest.starts_with(b"e") {
         let (key, after) = byte_string(rest)?;
@@ -270,7 +273,7 @@ fn for_each_entry<'a>(input: &'a [u8], mut entry: impl FnMut(&'a [u8], &'a [u8])
 }
 
 /// The byte string `input` starts with, and what follows it.
-fn byte_string(input: &[u8]) -> Option<(&[u8], &[u8])> {
+pub(crate) fn byte_string(input: &[u8]) -> Option<(&[u8], &[u8])> {
     let digits = input.iter().position(|byte| !byte.is_ascii_digit())?;
     let length: usize = str::from_utf8(&input[..digits]).ok()?.parse().ok()?;
     input[digits..].strip_prefix(b":")?.split_at_checked(length)
