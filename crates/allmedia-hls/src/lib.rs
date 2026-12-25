@@ -8,8 +8,10 @@ mod attributes;
 mod error;
 mod key;
 mod master;
+mod media;
 
 pub use attributes::{AttributeList, AttributeValue, Resolution};
 pub use error::HlsError;
 pub use key::{DrmSystem, Key, KeyMethod, Protection, default_iv};
 pub use master::{IFrameVariant, MasterPlaylist, MediaType, Rendition, Variant, VariantRenditions};
+pub use media::{Aes128, ByteRange, Map, MediaPlaylist, PlaylistType, Segment};
