@@ -106,6 +106,27 @@ fn a_title_keeps_its_commas_and_an_empty_one_is_absent() {
 }
 
 #[test]
+fn a_tab_after_the_comma_is_not_a_title() {
+    // Some packagers end every EXTINF with a comma and a tab.
+    let media = media("#EXTM3U\n#EXTINF:6.00000,\t\nmain.mp4\n");
+    assert_eq!(media.segments[0].duration, 6.0);
+    assert_eq!(media.segments[0].title, None);
+}
+
+#[test]
+fn links_with_spaces_and_letters_outside_ascii_are_escaped() {
+    let media =
+        media("#EXTM3U\n#EXTINF:2,\nmy clip é.ts?name=a b\n#EXTINF:2,\nalready%20escaped.ts\n");
+    assert_eq!(
+        links(&media),
+        [
+            "https://media.test/vod/show-42/720p/my%20clip%20%C3%A9.ts?name=a%20b",
+            "https://media.test/vod/show-42/720p/already%20escaped.ts",
+        ]
+    );
+}
+
+#[test]
 fn total_duration_is_the_sum_of_the_segments() {
     let total = media(VOD).total_duration();
     assert!((total - 20.38).abs() < 1e-9, "{total}");
