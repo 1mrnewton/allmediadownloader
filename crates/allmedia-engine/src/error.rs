@@ -40,7 +40,7 @@ pub enum EngineError {
     /// to a range request mid-download, a body shorter than promised, ...).
     Protocol(String),
     /// The link stopped working (401/403/410) and the source couldn't give a
-    /// fresh one.
+    /// fresh one, or three fresh ones didn't work either.
     LinkExpired,
     /// The server now has another file behind the link than the one this
     /// download started with (another size, ETag or date). Carrying on would
@@ -76,7 +76,9 @@ impl EngineError {
     ///
     /// It is noticed when a write fails or when the download is complete.
     /// Most systems go on writing to a deleted file without complaint, so
-    /// it can take until the end.
+    /// it can take until the end. A pause, or another error, that comes
+    /// first says nothing about it: look whether the partial file is there
+    /// before telling the user that progress was kept.
     ///
     /// [`DownloadControl::resume_state`]: crate::DownloadControl::resume_state
     pub fn is_partial_file_gone(&self) -> bool {

@@ -666,7 +666,7 @@ struct Ctx {
     /// they wait where the download is then: a fresh link can be on another
     /// host.
     refreshing: watch::Sender<bool>,
-    /// The generation of the link in use, for [`run_workers`].
+    /// The generation of the link in use, for [`Workers`].
     generation: watch::Sender<u64>,
     file: PartFile,
     shared: Arc<Shared>,

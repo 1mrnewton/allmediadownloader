@@ -12,13 +12,14 @@
 //!   the same file continues.
 //! - **Connection caps**: when the server refuses a connection (429, 503, or
 //!   403 while others get data from the same link), the download goes on
-//!   with fewer.
+//!   with fewer, until there is a fresh link.
 //! - **One file, start to end**: every range response is checked against
 //!   the size, ETag and date of the first one (and asked for with
 //!   `If-Range` when the probe returned a strong ETag). A file replaced in
 //!   mid-download, or a fresh link to another file, ends with
 //!   [`EngineError::FileChanged`]. A server that sends no ETag for the
-//!   same file, on resume or after a link refresh, is not mistaken for one.
+//!   same file, another one with every reply, or the whole file to every
+//!   `If-Range`, is not mistaken for one.
 //! - **Files stay whole**: a finished download never replaces what is at its
 //!   place by then, but takes the next free name
 //!   ([`DownloadOptions::replace`]). [`reserve`] keeps two downloads,
