@@ -67,6 +67,8 @@ const PROFILES: &str = "X profiles";
 const NOT_USERS: &[&str] = &[
     "about",
     "account",
+    "bookmarks",
+    "communities",
     "compose",
     "download",
     "explore",
@@ -79,6 +81,7 @@ const NOT_USERS: &[&str] = &[
     "logout",
     "messages",
     "notifications",
+    "premium",
     "privacy",
     "search",
     "settings",
@@ -895,6 +898,8 @@ mod tests {
             ("https://x.com/sample_user/lists", None),
             ("https://x.com/explore", None),
             ("https://x.com/Settings", None),
+            ("https://x.com/premium", None),
+            ("https://x.com/favicon.ico", None),
             ("https://x.com/a_name_too_long_for_x", None),
             (
                 "https://x.com/sample_user/status/1700000000000000001/likes",
