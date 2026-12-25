@@ -1193,8 +1193,74 @@ struct Harm {
     involved: usize,
 }
 
+/// Takes out who sent the blocks of a piece.
+fn take_senders(senders: &mut BTreeMap<Block, PeerKey>, index: u32) -> BTreeSet<PeerKey> {
+    let of_piece = |block: &&Block| block.index == index;
+    let blocks: Vec<Block> = senders.keys().filter(of_piece).copied().collect();
+    let taken = blocks.iter().filter_map(|block| senders.remove(block));
+    taken.collect()
+}
+
+/// Peer 0 spoils what it shares, and sends good blocks where it would be
+/// named. Returns how many pieces fail until the torrent is here, and the most
+/// that the peer had a part in at one time.
+fn hunt_cunning(seed: u64, good_peers: u64) -> (u32, u32) {
+    let mut random = Random::new(seed);
+    let info = even(400, 2 + random.below(7) as u32);
+    let mut picker = Picker::new(&info, &Bitfield::none(400), seed).expect("a picker");
+    for peer in 0..=good_peers {
+        join(&mut picker, PeerKey(peer), Bitfield::all(400));
+    }
+    let bad = PeerKey(0);
+    let mut senders: BTreeMap<Block, PeerKey> = BTreeMap::new();
+    let (mut failures, mut involved) = (0, 0);
+    while !picker.is_complete() {
+        let peer = PeerKey(random.below(good_peers as usize + 1) as u64);
+        let room = 8 - picker.requested(peer).len();
+        picker.next(peer, room, NOW);
+        let open: Vec<Block> = picker.requested(peer).collect();
+        if open.is_empty() {
+            continue;
+        }
+        let block = *random.pick(&open);
+        let received = picker.received(peer, block, NOW);
+        senders.insert(block, peer);
+        if let Received::New { complete: true, .. } = received {
+            let from = take_senders(&mut senders, block.index);
+            if from.len() > 1 && from.contains(&bad) {
+                assert_eq!(picker.failed(block.index).bad, None);
+                failures += 1;
+            } else {
+                picker.verified(block.index);
+            }
+        }
+        let sent = senders.iter().filter(|(_, sender)| **sender == bad);
+        let mut parts: BTreeSet<u32> = sent.map(|(block, _)| block.index).collect();
+        parts.extend(picker.requested(bad).map(|block| block.index));
+        involved = involved.max(parts.len() as u32);
+    }
+    (failures, involved)
+}
+
+#[test]
+fn a_peer_that_spoils_only_what_it_shares_has_to_send_more_and_more() {
+    let mut worst = 0;
+    for seed in 0..300 {
+        let (failures, involved) = hunt_cunning(seed, 1 + seed % 30);
+        // After `f` failures it sends `f` good pieces before it may share
+        // again, and there are 400.
+        let rounds = 1 + (2_f64 * 400.0).sqrt() as u32;
+        let bound = rounds * (1 + involved) + 1;
+        assert!(failures <= bound, "seed {seed}: {failures}, {bound}");
+        worst = worst.max(failures);
+    }
+    println!("at most {worst} failed");
+    assert!(worst > 3, "it was never let in again");
+}
+
 /// Peers with a speed each, and a torrent that comes in by a fake clock.
 struct Race {
+    seed: u64,
     picker: Picker,
     links: BTreeMap<PeerKey, Link>,
     next_key: u64,
@@ -1210,6 +1276,8 @@ struct Race {
     /// peers are asked in the order in which they came.
     random: Option<Random>,
     now: Duration,
+    /// When it should have ended.
+    limit: Duration,
     /// All bytes that came, also those that were of no use.
     bytes: u64,
     /// How many pieces failed.
@@ -1232,6 +1300,7 @@ impl Race {
     fn new(info: &Info, seed: u64) -> Self {
         let count = info.piece_count() as u32;
         Self {
+            seed,
             picker: Picker::new(info, &Bitfield::none(count), seed).expect("a picker"),
             links: BTreeMap::new(),
             next_key: 0,
@@ -1241,6 +1310,7 @@ impl Race {
             latency: Duration::ZERO,
             random: None,
             now: Duration::ZERO,
+            limit: s(20_000),
             bytes: 0,
             failures: 0,
             harm: BTreeMap::new(),
@@ -1277,20 +1347,30 @@ impl Race {
     /// In random order, with some latency.
     fn run_random(info: &Info, seed: u64, racers: &[Racer]) -> Self {
         let mut race = Self::new(info, seed);
-        race.latency = Duration::from_millis(100);
-        race.random = Some(Random::new(seed));
-        for racer in racers {
-            race.join(*racer);
-        }
-        race.finish(None);
+        race.run_random_with(racers);
         race
+    }
+
+    fn run_random_with(&mut self, racers: &[Racer]) {
+        self.latency = Duration::from_millis(100);
+        self.random = Some(Random::new(self.seed));
+        for racer in racers {
+            self.join(*racer);
+        }
+        self.finish(None);
+    }
+
+    /// The most pieces that a bad peer had a part in when it was found out.
+    fn most_involved(&self) -> usize {
+        let involved = self.harm.values().map(|harm| harm.involved);
+        involved.max().unwrap_or(0)
     }
 
     /// Goes on until every piece is here.
     fn finish(&mut self, joiners: Option<Joiners>) {
         let mut next_joins = joiners.map(|joiners| joiners.every);
         while !self.picker.is_complete() {
-            assert!(self.now < s(20_000), "stuck: {:?}", self.harm);
+            assert!(self.now < self.limit, "stuck: {:?}", self.harm);
             if let Some(joiners) = joiners
                 && next_joins.is_some_and(|at| at <= self.now)
             {
@@ -1490,8 +1570,7 @@ impl Race {
     }
 
     fn check(&mut self, index: u32) {
-        let here = self.senders.extract_if(.., |block, _| block.index == index);
-        let senders: BTreeSet<PeerKey> = here.map(|(_, sender)| sender).collect();
+        let senders = take_senders(&mut self.senders, index);
         let is_bad = |peer: &&PeerKey| self.harm.contains_key(peer);
         let bad: Vec<PeerKey> = senders.iter().filter(is_bad).copied().collect();
         if bad.is_empty() {
@@ -1660,6 +1739,19 @@ fn middle_and_most(races: &[Race], number: impl Fn(&Race) -> u64) -> (u64, u64) 
     (numbers[numbers.len() / 2], numbers[numbers.len() - 1])
 }
 
+/// The bound of the module's documentation, for each of `bad` peers.
+fn check_bound(race: &Race, bad: usize) {
+    for harm in race.harm.values() {
+        let bound = if bad == 1 {
+            3 + harm.involved
+        } else {
+            // The count starts anew for each other one that is named.
+            (3 + race.most_involved()) * (1 + race.named)
+        };
+        assert!(harm.failures <= bound, "{harm:?}, {bound}");
+    }
+}
+
 /// Lets eight good peers and `bad` ones race for 160 MiB, and checks what the
 /// bad ones can do. [`Race::check`] sees to it that no good one is named.
 fn check_harm(seeds: std::ops::Range<u64>, turns: Turns, bad: &[Racer]) {
@@ -1668,23 +1760,16 @@ fn check_harm(seeds: std::ops::Range<u64>, turns: Turns, bad: &[Racer]) {
     let races = for_seeds(seeds, |seed| {
         Race::run_random(&info, seed, &crowd(seed, 8, turns, bad))
     });
-    let most_involved = |race: &Race| race.harm.values().map(|harm| harm.involved).max();
     let time = middle_and_most(&races, |race| race.now.as_secs());
     let mib = middle_and_most(&races, |race| race.bytes / MIB);
     let failures = middle_and_most(&races, |race| race.failures as u64);
-    let involved = middle_and_most(&races, |race| most_involved(race).unwrap_or(0) as u64);
+    let involved = middle_and_most(&races, |race| race.most_involved() as u64);
     println!(
         "{turns:?}, {} bad: {time:?} s, {mib:?} MiB, {failures:?} failed, {involved:?} involved",
         bad.len()
     );
     for race in &races {
-        for harm in race.harm.values() {
-            // The bound of the module's documentation. The count starts anew
-            // for each other one that is named.
-            let rounds = if bad.len() == 1 { 1 } else { 1 + race.named };
-            let bound = rounds * (3 + most_involved(race).unwrap_or(0));
-            assert!(harm.failures <= bound, "{harm:?}, {bound}");
-        }
+        check_bound(race, bad.len());
     }
     // One good peer alone would need up to 6400 seconds.
     assert!(time.1 < 3000, "{time:?} s");
@@ -1739,6 +1824,52 @@ fn a_bad_peer_does_limited_harm_with_many_seeds() {
             check_harm(0..1000, turns, bad);
         }
     }
+}
+
+/// A swarm of any kind that has at least one good peer.
+fn any_racers(random: &mut Random) -> Vec<Racer> {
+    let turns = |random: &mut Random| {
+        let from = *random.pick(&[1, 5, 20, 100]);
+        *random.pick(&[
+            Turns::Always,
+            Turns::Choking(from, 4 * from),
+            Turns::Leaving(from, 4 * from),
+        ])
+    };
+    let mut racers = Vec::new();
+    for _ in 0..1 + random.below(8) {
+        let speed = 30 + random.below(300) as u64;
+        racers.push(Racer::good(speed).turns(turns(random)));
+    }
+    for _ in 0..1 + random.below(4) {
+        let speed = *random.pick(&[0, 1, 5, 20, 100, 1000]);
+        let turns = match turns(random) {
+            // As somebody new it could begin anew.
+            Turns::Leaving(from, to) => Turns::Choking(from, to),
+            turns => turns,
+        };
+        racers.push(Racer::bad(speed).turns(turns));
+    }
+    racers
+}
+
+#[test]
+fn any_mix_of_peers_comes_to_an_end_within_the_bound() {
+    let races = for_seeds(0..600, |seed| {
+        let mut random = Random::new(seed ^ 0xfeed);
+        let piece = *random.pick(&[1, 4, 16]) << 20;
+        let info = info(piece, &[piece * (1 + random.below(12) as u64)]);
+        let racers = any_racers(&mut random);
+        let mut race = Race::new(&info, seed);
+        // A single good peer among several bad ones may need this long.
+        race.limit = s(100_000);
+        race.run_random_with(&racers);
+        check_bound(&race, racers.iter().filter(|racer| racer.is_bad).count());
+        race
+    });
+    let time = middle_and_most(&races, |race| race.now.as_secs());
+    let failures = middle_and_most(&races, |race| race.failures as u64);
+    println!("{time:?} s, {failures:?} failed");
 }
 
 #[test]
