@@ -117,19 +117,23 @@ distance.
 
 **Picture and sound that were shown together in an input are shown together
 in the output**, within one frame or one packet of sound, however many
-pieces the input came in. An input has one clock, and what happens to it is
-decided once for all its tracks:
+pieces the input came in. An input has one clock. Where a new piece (a
+fragment) starts, what happened to the clock is decided once, from the first
+samples of all tracks in the piece, and holds for all of them. So picture and
+sound can't end up on different sides of the limits below:
 
 - **Small steps.** A piece often starts a few milliseconds before or after
   the stated end of the one before it. That is rounding. Every sample keeps
   the time the input gave it, and the sample before the step is made
   shorter or longer to fit, down to one tick. What it is too short for is
   taken from the next, so nothing adds up. A step back counts as rounding
-  up to 50 ms, or when only the last sample's length was overstated.
+  up to 50 ms, or when only the last sample's length was overstated. It is
+  enough that one track goes on like this.
 - **An overlap in one track only.** When one track steps back by up to a
-  second and another carries on where it was, the clock did not break.
+  second and another goes on where it was, the clock did not break.
   Everything keeps its time, and the samples of the overlap, for which
-  there is no room, are still in the file but pass by in an instant.
+  there is no room, are still in the file but pass by in an instant. While
+  they do, that track is late, by no more than the overlap.
 - **A hole** (a piece that is missing) of up to ten seconds is held: the
   sample before it lasts until the next one is due, so everything after it
   plays at its own time. The hole is the stretch in which no track has a
@@ -139,12 +143,24 @@ decided once for all its tracks:
   broadcast restarts) or a longer stretch with nothing in it, is closed up
   by one amount of time for all tracks. It is the largest that puts no
   track's new samples before the end of its old ones: one track follows on
-  directly, the others are held for the bit they were shorter.
+  directly, the others are held for the bit they were shorter. A track that
+  was away and comes back at a break is moved with the others, whatever time
+  it left at.
 
-To close up a break the first sample of every track after it has to be
-known. Until then samples wait in memory: normally one piece of the stream,
-at most 64 MB. A track that has not come by then counts as starting with
-the others.
+To decide, the first sample of every track in a piece has to be known. Until
+then samples wait in memory: normally one piece of the stream, at most
+64 MB. A track that has not come by then counts as starting with the others.
+
+Two kinds of input are outside this:
+
+- **Tracks on clocks of their own.** When one track jumps back and another
+  goes on more than ten seconds away from it, they have no common clock. Each
+  goes on from its own end, until their times are near each other again.
+- **Pieces that hold one track each**, cut at different moments. Such pieces
+  are taken together, one of each track. When a break of one to ten seconds
+  falls between two that are taken together, it is closed up in two steps,
+  and the output has a pause as long as the break. Picture and sound stay in
+  step by the input's clock.
 
 The two files of a merge have a clock each. A break in one is closed up
 without looking at the other, so two files that both lack a stretch of
@@ -194,7 +210,10 @@ cargo test -p allmedia-media-cutlass --test ffprobe -- --ignored   # needs ffpro
 - `tests/timing.rs`: streams with holes, small and large steps, restarts and
   tracks that are away for a while, made from the fixtures by rewriting the
   decode times of their pieces. Every sample's time in the output is
-  compared with the one the input gave it.
+  compared with the one the input gave it. Steps that put the two tracks on
+  either side of a limit, and hundreds of steps of mixed sizes, are checked
+  piece by piece, with the picture first, the sound first, and each track in
+  a fragment of its own.
 - `tests/edges.rs`: holes, pieces from the middle, bad and mislabelled
   inputs, protected and turned files, existing outputs, progress.
 - `tests/ffprobe.rs` (ignored by default) asks ffprobe about each output
