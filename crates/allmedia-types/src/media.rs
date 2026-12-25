@@ -181,6 +181,48 @@ pub enum PlaylistEntry {
     Media(Box<MediaInfo>),
 }
 
+/// An ordinary file behind a link, such as a shared cloud file or a release
+/// asset. There are no formats to choose from: it downloads as it is.
+///
+/// Build it with [`FileInfo::new`] and set the optional fields after, so a
+/// field added later does not break callers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct FileInfo {
+    /// Extractor that produced this, e.g. `"dropbox"`.
+    pub extractor: String,
+    /// The file's own name as the site shows it, extension included.
+    pub name: String,
+    /// The direct link to the file's bytes.
+    pub url: Url,
+    /// The page the user gave us (after redirects).
+    pub webpage_url: Url,
+    /// Size in bytes, when the site states it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    /// Headers the request for `url` needs (a cookie, a Referer).
+    #[serde(default, skip_serializing_if = "Headers::is_empty")]
+    pub http_headers: Headers,
+}
+
+impl FileInfo {
+    pub fn new(
+        extractor: impl Into<String>,
+        name: impl Into<String>,
+        url: Url,
+        webpage_url: Url,
+    ) -> Self {
+        Self {
+            extractor: extractor.into(),
+            name: name.into(),
+            url,
+            webpage_url,
+            size: None,
+            http_headers: Headers::new(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,6 +329,25 @@ mod tests {
         assert!(!json.contains("thumbnails"));
         let back: MediaInfo = serde_json::from_str(&json).unwrap();
         assert_eq!(back, info);
+    }
+
+    #[test]
+    fn file_info_json_roundtrip_skips_empty_fields() {
+        let mut file = FileInfo::new(
+            "test",
+            "notes.tar.gz",
+            url("https://cdn.example.com/f/1"),
+            url("https://example.com/share/1"),
+        );
+        let json = serde_json::to_string(&file).unwrap();
+        assert!(!json.contains("size"));
+        assert!(!json.contains("http_headers"));
+        assert_eq!(serde_json::from_str::<FileInfo>(&json).unwrap(), file);
+
+        file.size = Some(42);
+        file.http_headers.insert("Cookie".into(), "a=b".into());
+        let json = serde_json::to_string(&file).unwrap();
+        assert_eq!(serde_json::from_str::<FileInfo>(&json).unwrap(), file);
     }
 
     #[test]
