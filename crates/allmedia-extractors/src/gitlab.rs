@@ -7,13 +7,75 @@ use allmedia_extract::{
 };
 use serde_json::Value;
 
-use crate::github::{release_title, url_with};
+use crate::github::{release_title, url_at, url_with};
 
 const ID: &str = "gitlab";
 
 /// Defaults for values kept in the patch set.
 const API_BASE: &str = "https://gitlab.com/api/v4";
 const WEB_BASE: &str = "https://gitlab.com";
+
+/// What [`ExtractError::NotSupported`] calls the pages that are no file, and
+/// where the files are.
+const PROJECTS: &str = "GitLab projects and groups; open a release and copy the link of a file";
+const RELEASE_LISTS: &str = "lists of GitLab releases; open a release and copy the link of a file";
+const FOLDERS: &str = "GitLab folders; open a file and copy the link of its Download button";
+const FILE_PAGES: &str = "GitLab file pages; copy the link of the Download button";
+const ISSUES: &str = "GitLab issues and merge requests; copy the link of an attached file";
+
+/// First parts of an address that are no group, two or more parts deep. From
+/// GitLab's list of reserved names.
+const SITE_PAGES: &[&str] = &[
+    "admin",
+    "api",
+    "assets",
+    "dashboard",
+    "explore",
+    "files",
+    "groups",
+    "help",
+    "import",
+    "jwt",
+    "login",
+    "oauth",
+    "profile",
+    "projects",
+    "public",
+    "s",
+    "search",
+    "snippets",
+    "unsubscribes",
+    "uploads",
+    "users",
+    "v2",
+];
+
+/// What follows a project in old links, which have no `-` in between. The
+/// first ones are names no project can have; the others can be the name of
+/// one, but hardly ever are.
+const OLD_ROUTES: &[&str] = &[
+    "badges",
+    "blame",
+    "blob",
+    "builds",
+    "commits",
+    "edit",
+    "files",
+    "find_file",
+    "new",
+    "raw",
+    "refs",
+    "tree",
+    "wikis",
+    "issues",
+    "merge_requests",
+    "releases",
+    "tags",
+    "uploads",
+];
+
+/// Where a project closed to visitors sends them.
+const SIGN_IN: &str = "/users/sign_in";
 
 const ARCHIVES: [&str; 5] = [".zip", ".tar.gz", ".tar.bz2", ".tar", ".tgz"];
 
@@ -34,6 +96,8 @@ enum Link {
         project: String,
         tag: Tag,
     },
+    /// A page we know but can't download from, and what it is called.
+    Page(&'static str),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -56,6 +120,11 @@ fn classify(url: &Url) -> Option<Link> {
         .map(percent_decode)
         .collect();
     let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+    offer(&parts, url).or_else(|| page(&parts).map(Link::Page))
+}
+
+/// A file or a release, from the parts of a path.
+fn offer(parts: &[&str], url: &Url) -> Option<Link> {
     let file = |name: &str| Some(Link::File(name.to_owned()));
 
     // What a release made by a CI job usually links to.
@@ -70,11 +139,11 @@ fn classify(url: &Url) -> Option<Link> {
         _,
         ..,
         name,
-    ] = parts.as_slice()
+    ] = parts
     {
         return file(name);
     }
-    if let ["api", "v4", "projects", _, "jobs", job @ ..] = parts.as_slice() {
+    if let ["api", "v4", "projects", _, "jobs", job @ ..] = parts {
         return job_file(job, url);
     }
     // Everything before `-` is the project: at least a group and a name.
@@ -114,6 +183,29 @@ fn classify(url: &Url) -> Option<Link> {
                 tag,
             })
         }
+        _ => None,
+    }
+}
+
+/// The name of a page that is no file, if it is one people take for one.
+fn page(parts: &[&str]) -> Option<&'static str> {
+    let (project, rest) = match parts.iter().position(|p| *p == "-") {
+        Some(at) => (&parts[..at], &parts[at + 1..]),
+        // The first two parts are always a group and a name.
+        None => {
+            let old = parts.iter().skip(2).position(|p| OLD_ROUTES.contains(p));
+            parts.split_at(old.map_or(parts.len(), |at| at + 2))
+        }
+    };
+    if project.len() < 2 || SITE_PAGES.contains(&project[0]) {
+        return None;
+    }
+    match rest {
+        [] => Some(PROJECTS),
+        ["releases"] => Some(RELEASE_LISTS),
+        ["tree", ..] => Some(FOLDERS),
+        ["blob", ..] => Some(FILE_PAGES),
+        ["issues" | "work_items" | "merge_requests", ..] => Some(ISSUES),
         _ => None,
     }
 }
@@ -163,14 +255,22 @@ impl Extractor for GitLab {
         Box::pin(async move {
             let (project, tag) = match classify(url) {
                 Some(Link::File(name)) => {
-                    let file = FileInfo::new(ID, name, url.clone(), url.clone());
+                    // The link gives a name whether or not there is a file.
+                    let base = cx.patches().str(ID, "web_base", WEB_BASE);
+                    let link = url_at(ID, base, url)?;
+                    let head = probe_file(cx, &link).await.map_err(refusal)?;
+                    // Not `is_page`: a job can keep a web page as its file.
+                    if head.url.path() == SIGN_IN {
+                        return Err(ExtractError::LoginRequired);
+                    }
+                    let mut file = FileInfo::new(ID, name, url.clone(), url.clone());
+                    file.size = head.size;
                     return Ok(Extraction::File(Box::new(file)));
                 }
+                Some(Link::Page(what)) => return Err(ExtractError::NotSupported(what)),
                 Some(Link::Unnamed) => {
                     let base = cx.patches().str(ID, "web_base", WEB_BASE);
-                    let mut link = url_with(ID, base, &[])?;
-                    link.set_path(url.path());
-                    link.set_query(url.query());
+                    let link = url_at(ID, base, url)?;
                     let head = probe(cx, &link).await.map_err(refusal)?;
                     // A project closed to visitors sends them to its sign-in page.
                     if head.is_page {
@@ -209,8 +309,10 @@ fn refusal(error: ExtractError) -> ExtractError {
 }
 
 /// What a server says about a file before sending it.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Head {
+    /// Where the request ended up, after redirects.
+    pub url: Url,
     /// From `Content-Disposition`.
     pub name: Option<String>,
     pub size: Option<u64>,
@@ -227,6 +329,7 @@ pub(crate) async fn probe(cx: &ExtractCx, url: &Url) -> Result<Head, ExtractErro
         .get("content-disposition")
         .and_then(|v| name_from_disposition(v.as_bytes()));
     Ok(Head {
+        url: response.url().clone(),
         is_page: name.is_none()
             && header("content-type").is_some_and(|t| t.trim_start().starts_with("text/html")),
         size: match header("content-range") {
@@ -235,6 +338,20 @@ pub(crate) async fn probe(cx: &ExtractCx, url: &Url) -> Result<Head, ExtractErro
         },
         name,
     })
+}
+
+/// The same for a link that names its file already, to learn whether there is
+/// one. A server answers 416 for an empty file: it has no first byte.
+pub(crate) async fn probe_file(cx: &ExtractCx, url: &Url) -> Result<Head, ExtractError> {
+    match probe(cx, url).await {
+        Err(e) if e.http_status() == Some(416) => Ok(Head {
+            url: url.clone(),
+            name: None,
+            size: Some(0),
+            is_page: false,
+        }),
+        other => other,
+    }
 }
 
 /// Reads the API's description of a release. No I/O.
@@ -301,8 +418,10 @@ fn is_other_scheme(asset: &Value) -> bool {
 /// without one stays. What GitLab itself holds is a file, even an
 /// `index.html`.
 fn is_web_page(url: &Url) -> bool {
-    if matches!(classify(url), Some(Link::File(_) | Link::Unnamed)) {
-        return false;
+    match classify(url) {
+        Some(Link::File(_) | Link::Unnamed) => return false,
+        Some(Link::Page(_)) => return true,
+        _ => {}
     }
     url.path().ends_with('/')
         || ext_from_url(url).is_some_and(|ext| {
@@ -451,14 +570,39 @@ mod tests {
     }
 
     #[test]
+    fn pages_that_are_no_file() {
+        for (link, what) in [
+            ("https://gitlab.com/g/p", PROJECTS),
+            ("https://www.gitlab.com/g/s/t/p/", PROJECTS),
+            ("https://gitlab.com/g/p/-/releases", RELEASE_LISTS),
+            ("https://gitlab.com/g/s/p/-/releases/?page=2", RELEASE_LISTS),
+            ("https://gitlab.com/g/p/-/tree/main/docs", FOLDERS),
+            ("https://gitlab.com/g/p/-/blob/main/a.zip", FILE_PAGES),
+            ("https://gitlab.com/g/p/-/issues", ISSUES),
+            ("https://gitlab.com/g/p/-/issues/1#note_2", ISSUES),
+            ("https://gitlab.com/g/p/-/work_items/1", ISSUES),
+            ("https://gitlab.com/g/p/-/merge_requests/1/diffs", ISSUES),
+            // Old links, without the `-`.
+            ("https://gitlab.com/g/p/tree/main/docs", FOLDERS),
+            ("https://gitlab.com/g/s/p/issues/1", ISSUES),
+            ("https://gitlab.com/g/p/releases", RELEASE_LISTS),
+        ] {
+            assert_eq!(classify(&url(link)), Some(Link::Page(what)), "{link}");
+        }
+    }
+
+    #[test]
     fn other_links_are_left_alone() {
         for link in [
             "https://gitlab.com/",
-            "https://gitlab.com/g/p",
-            "https://gitlab.com/g/p/-/releases",
+            "https://gitlab.com/g",
+            "https://gitlab.com/users/sign_in",
+            "https://gitlab.com/explore/projects",
+            "https://gitlab.com/groups/g/-/issues",
+            "https://gitlab.com/g/p/raw/main/a.zip",
+            "https://gitlab.com/g/p/uploads/0123abc/a.mp4",
+            "https://gitlab.com/g/p/-/raw/main/a.zip",
             "https://gitlab.com/p/-/releases/v1",
-            "https://gitlab.com/g/p/-/issues/1",
-            "https://gitlab.com/g/p/-/blob/main/a.zip",
             "https://gitlab.com/g/p/-/archive/main",
             "https://gitlab.com/g/p/-/package_files/12",
             "https://gitlab.com/g/p/-/jobs/123",
@@ -583,6 +727,8 @@ mod tests {
             ("https://example.com/index.php?title=1", true),
             ("https://example.com/dl/app-linux-amd64", false),
             ("https://example.com/dl/app.tar.gz", false),
+            ("https://gitlab.com/g/p/-/blob/main/NOTES.md", true),
+            ("https://gitlab.com/g/p", true),
             ("https://gitlab.com/g/p/-/jobs/1/artifacts/download", false),
             (
                 "https://gitlab.com/g/p/-/jobs/1/artifacts/raw/index.html",

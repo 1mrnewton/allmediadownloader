@@ -7,14 +7,76 @@ use allmedia_extract::{
 };
 use serde_json::Value;
 
+use crate::gitlab::probe_file;
+
 const ID: &str = "github";
 
 /// Defaults for values kept in the patch set.
 const API_BASE: &str = "https://api.github.com";
 const API_VERSION: &str = "2022-11-28";
+/// Where a file is asked for before it is offered.
+const WEB_BASE: &str = "https://github.com";
 
 /// The source archives GitHub makes for every tag.
 const ARCHIVES: [&str; 2] = ["zip", "tar.gz"];
+
+/// What [`ExtractError::NotSupported`] calls the pages that are no file, and
+/// where the files are.
+const REPOSITORIES: &str = "GitHub repositories; open a release and copy the link of a file";
+const RELEASE_LISTS: &str = "lists of GitHub releases; open a release and copy the link of a file";
+const FOLDERS: &str = "GitHub folders; open a file and copy the link of its Raw button";
+const FILE_PAGES: &str = "GitHub file pages; copy the link of the Raw button";
+const ISSUES: &str = "GitHub issues and pull requests; copy the link of an attached file";
+
+/// First parts of an address that are pages of the site and not accounts, so
+/// that `/features/actions` is not called a repository. GitHub publishes no
+/// list of them; these are the ones its own pages lead to.
+const SITE_PAGES: &[&str] = &[
+    "about",
+    "account",
+    "apps",
+    "codespaces",
+    "collections",
+    "contact",
+    "customer-stories",
+    "dashboard",
+    "education",
+    "enterprise",
+    "events",
+    "explore",
+    "features",
+    "git-guides",
+    "issues",
+    "login",
+    "marketplace",
+    "mobile",
+    "new",
+    "newsletter",
+    "notifications",
+    "open-source",
+    "organizations",
+    "orgs",
+    "partners",
+    "pricing",
+    "pulls",
+    "readme",
+    "resources",
+    "search",
+    "security",
+    "sessions",
+    "settings",
+    "site",
+    "solutions",
+    "sponsors",
+    "stars",
+    "team",
+    "topics",
+    "trending",
+    "trust-center",
+    "user-attachments",
+    "users",
+    "why-github",
+];
 
 /// GitHub releases, release assets and source archives.
 #[derive(Debug, Clone, Copy, Default)]
@@ -26,6 +88,8 @@ enum Link {
     /// The link is the file itself, with this name.
     File(String),
     Release(Release),
+    /// A page we know but can't download from, and what it is called.
+    Page(&'static str),
 }
 
 /// A release page. Without a tag, the latest one.
@@ -71,6 +135,15 @@ fn classify(url: &Url) -> Option<Link> {
         ["archive", "refs", "tags" | "heads", name @ ..] | ["archive", name @ ..] => {
             archive_name(repo, &name.join("/")).map(Link::File)
         }
+        _ if SITE_PAGES.contains(&owner.as_str()) => None,
+        [] => Some(Link::Page(REPOSITORIES)),
+        ["releases"] => Some(Link::Page(RELEASE_LISTS)),
+        ["tree", ..] => Some(Link::Page(FOLDERS)),
+        // With `?raw=true` the site sends the file itself.
+        ["blob", ..] if !url.query_pairs().any(|(key, _)| key == "raw") => {
+            Some(Link::Page(FILE_PAGES))
+        }
+        ["issues" | "pulls" | "pull", ..] => Some(Link::Page(ISSUES)),
         _ => None,
     }
 }
@@ -81,6 +154,15 @@ fn archive_name(repo: &str, file: &str) -> Option<String> {
         let name = file.strip_suffix(ext)?.strip_suffix('.')?;
         (!name.is_empty()).then(|| format!("{repo}-{}.{ext}", name.replace('/', "-")))
     })
+}
+
+/// `url` as it is on another server: `base` is the site itself, unless the
+/// patch set names one that stands in for it.
+pub(crate) fn url_at(extractor: &'static str, base: &str, url: &Url) -> Result<Url, ExtractError> {
+    let mut link = url_with(extractor, base, &[])?;
+    link.set_path(url.path());
+    link.set_query(url.query());
+    Ok(link)
 }
 
 /// `base` with `segments` added to its path, each one encoded whole (a slash
@@ -116,9 +198,15 @@ impl Extractor for GitHub {
         Box::pin(async move {
             let release = match classify(url) {
                 Some(Link::File(name)) => {
-                    let file = FileInfo::new(ID, name, url.clone(), url.clone());
+                    // The link gives a name whether or not there is a file.
+                    let base = cx.patches().str(ID, "web_base", WEB_BASE);
+                    let link = url_at(ID, base, url)?;
+                    let head = probe_file(cx, &link).await.map_err(file_refusal)?;
+                    let mut file = FileInfo::new(ID, name, url.clone(), url.clone());
+                    file.size = head.size;
                     return Ok(Extraction::File(Box::new(file)));
                 }
+                Some(Link::Page(what)) => return Err(ExtractError::NotSupported(what)),
                 Some(Link::Release(release)) => release,
                 None => return Err(ExtractError::Unsupported(url.clone())),
             };
@@ -152,6 +240,15 @@ fn refusal(error: ExtractError) -> ExtractError {
             ExtractError::Refused("GitHub took this repository down for legal reasons".into())
         }
         _ => error,
+    }
+}
+
+/// The same for a file. Its server knows no hourly limit, so a 403 is no
+/// reason to try again later.
+fn file_refusal(error: ExtractError) -> ExtractError {
+    match error.http_status() {
+        Some(403) => error,
+        _ => refusal(error),
     }
 }
 
@@ -251,7 +348,7 @@ mod tests {
     fn file_name(link: &str) -> Option<String> {
         match classify(&url(link))? {
             Link::File(name) => Some(name),
-            Link::Release(_) => None,
+            Link::Release(_) | Link::Page(_) => None,
         }
     }
 
@@ -261,7 +358,7 @@ mod tests {
                 assert_eq!((r.owner.as_str(), r.repo.as_str()), ("o", "r"));
                 Some(r.tag)
             }
-            Link::File(_) => None,
+            Link::File(_) | Link::Page(_) => None,
         }
     }
 
@@ -314,15 +411,45 @@ mod tests {
     }
 
     #[test]
+    fn pages_that_are_no_file() {
+        for (link, what) in [
+            ("https://github.com/o/r", REPOSITORIES),
+            ("https://www.github.com/o/r/", REPOSITORIES),
+            (
+                "https://github.com/o/r?tab=readme-ov-file#use",
+                REPOSITORIES,
+            ),
+            ("https://github.com/o/r.git", REPOSITORIES),
+            ("https://github.com/o/r/releases", RELEASE_LISTS),
+            ("https://github.com/o/r/releases/?page=2", RELEASE_LISTS),
+            ("https://github.com/o/r/tree/main", FOLDERS),
+            ("https://github.com/o/r/tree/main/docs/old", FOLDERS),
+            ("https://github.com/o/r/blob/main/a.zip", FILE_PAGES),
+            ("https://github.com/o/r/blob/main/a.zip?plain=1", FILE_PAGES),
+            ("https://github.com/o/r/issues", ISSUES),
+            ("https://github.com/o/r/issues/1#issuecomment-2", ISSUES),
+            ("https://github.com/o/r/pull/1/files", ISSUES),
+        ] {
+            assert_eq!(classify(&url(link)), Some(Link::Page(what)), "{link}");
+        }
+    }
+
+    #[test]
     fn other_links_are_left_alone() {
         for link in [
             "https://github.com/",
-            "https://github.com/o/r",
-            "https://github.com/o/r/releases",
+            "https://github.com/o",
+            "https://github.com/features/actions",
+            "https://github.com/orgs/o/repositories",
+            "https://github.com/topics/rust",
+            "https://github.com/user-attachments/assets/0a1b2c3d",
+            "https://github.com/user-attachments/files/1/a.zip",
+            "https://github.com/o/r/files/1/a.zip",
+            "https://github.com/o/r/assets/1/0a1b2c3d",
+            "https://github.com/o/r/wiki",
             "https://github.com/o/r/releases/tag/",
             "https://github.com/o/r/releases/download/v1",
-            "https://github.com/o/r/issues/1",
-            "https://github.com/o/r/blob/main/a.zip",
+            "https://github.com/o/r/blob/main/a.zip?raw=true",
             "https://github.com/o/r/raw/main/a.zip",
             "https://github.com/o/r/archive/main.exe",
             "https://github.com/o/r/archive/.zip",

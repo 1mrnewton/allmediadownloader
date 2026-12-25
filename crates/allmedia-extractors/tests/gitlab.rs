@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use allmedia_extract::{ExtractCx, ExtractError, Extraction, PatchSet, Url, types::PlaylistEntry};
-use allmedia_net::{Net, NetConfig};
+use allmedia_net::{Net, NetConfig, RetryPolicy};
 use allmedia_testkit::{Page, ServerConfig, serve, serve_pages};
 use serde_json::{Value, json};
 
@@ -137,6 +137,105 @@ async fn a_package_file_is_named_by_its_headers() {
     let sign_in = Page::new(path, "text/html; charset=utf-8", "<html>Sign in</html>");
     let got = ask(&serve_pages(vec![sign_in]).await).await;
     assert!(matches!(got, Err(ExtractError::LoginRequired)), "{got:?}");
+}
+
+/// Extracts `link` with the site itself at `web_base`.
+async fn ask(link: &str, web_base: &str) -> Result<Extraction, ExtractError> {
+    let mut patches = PatchSet::new();
+    patches.set("gitlab", "web_base", json!(web_base));
+    let cx = ExtractCx::new(Net::new(&NetConfig::default()).expect("net"))
+        .with_patches(Arc::new(patches));
+    allmedia_extractors::registry()
+        .extract(&cx, &url(link))
+        .await
+}
+
+#[tokio::test]
+async fn a_file_is_asked_for_and_not_loaded() {
+    let path = "/g/p/-/releases/v1/downloads/a.zip";
+    let link = format!("https://gitlab.com{path}");
+    let server = serve(ServerConfig::new(5000)).await;
+    *server.state.valid_path.lock().expect("lock") = "/packages/a%2Ezip".into();
+    server.redirect(path, "/packages/a%2Ezip");
+    let got = ask(&link, &server.base).await;
+    let Ok(Extraction::File(file)) = got else {
+        panic!("expected a file: {got:?}");
+    };
+    assert_eq!(
+        (file.name.as_str(), file.url.as_str(), file.size),
+        ("a.zip", link.as_str(), Some(5000))
+    );
+
+    // Nothing at the address.
+    let missing = "https://gitlab.com/g/p/-/releases/v1/downloads/b.zip";
+    let got = ask(missing, &serve_pages(vec![]).await).await;
+    assert!(matches!(got, Err(ExtractError::NotFound)), "{got:?}");
+}
+
+#[tokio::test]
+async fn a_kept_web_page_is_a_file_and_a_sign_in_page_is_not() {
+    let path = "/g/p/-/jobs/12/artifacts/raw/report/index.html";
+    let link = format!("https://gitlab.com{path}");
+    let report = Page::new(path, "text/html", "<html>Report</html>");
+    let got = ask(&link, &serve_pages(vec![report]).await).await;
+    let Ok(Extraction::File(file)) = got else {
+        panic!("expected a file: {got:?}");
+    };
+    assert_eq!((file.name.as_str(), file.size), ("index.html", Some(19)));
+
+    let closed = vec![
+        Page::redirect(path, "/users/sign_in"),
+        Page::new("/users/sign_in", "text/html", "<html>Sign in</html>"),
+    ];
+    let got = ask(&link, &serve_pages(closed).await).await;
+    assert!(matches!(got, Err(ExtractError::LoginRequired)), "{got:?}");
+}
+
+#[tokio::test]
+async fn pages_are_named_without_a_request() {
+    // Every request of this client goes to a proxy that isn't there.
+    let config = NetConfig {
+        proxy: Some(url("http://127.0.0.1:1")),
+        retry: RetryPolicy::NONE,
+        ..NetConfig::default()
+    };
+    let cx = ExtractCx::new(Net::new(&config).expect("net"));
+    for (link, words) in [
+        (
+            "https://gitlab.com/gitlab-org/cli",
+            "GitLab projects and groups aren't supported yet; \
+             open a release and copy the link of a file",
+        ),
+        (
+            "https://gitlab.com/gitlab-org/cli/-/releases",
+            "lists of GitLab releases aren't supported yet; \
+             open a release and copy the link of a file",
+        ),
+        (
+            "https://gitlab.com/gitlab-org/cli/-/tree/main/docs",
+            "GitLab folders aren't supported yet; \
+             open a file and copy the link of its Download button",
+        ),
+        (
+            "https://gitlab.com/gitlab-org/cli/-/blob/main/README.md",
+            "GitLab file pages aren't supported yet; copy the link of the Download button",
+        ),
+        (
+            "https://gitlab.com/gitlab-org/cli/-/issues/1",
+            "GitLab issues and merge requests aren't supported yet; \
+             copy the link of an attached file",
+        ),
+    ] {
+        let got = allmedia_extractors::registry()
+            .extract(&cx, &url(link))
+            .await;
+        let Err(error @ ExtractError::NotSupported(_)) = got else {
+            panic!("{link}: {got:?}");
+        };
+        assert_eq!(error.to_string(), words, "{link}");
+        // The longest message a row of the list has room for.
+        assert!(words.len() <= 100, "{words}");
+    }
 }
 
 #[tokio::test]
