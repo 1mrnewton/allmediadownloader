@@ -2,8 +2,8 @@
 
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url,
-    types::FileInfo,
-    util::{ext_from_url, link},
+    types::{Author, FileInfo},
+    util::{ext_from_url, link, text, title_from_text},
 };
 use serde_json::{Value, json};
 
@@ -16,6 +16,9 @@ const FIELD_SET: &str = "unauth_react_main_pin";
 /// Without one the site answers 403.
 const HANDLER: &str = "www/pin/[id].js";
 const HANDLER_HEADER: &str = "X-Pinterest-PWS-Handler";
+
+/// Longest title made from a description.
+const TITLE_CHARS: usize = 80;
 
 /// Pinterest pins (pinterest.com, pin.it): videos, pictures and players of
 /// other sites.
@@ -154,9 +157,10 @@ fn from_reply(reply: &Value, id: &str) -> Result<Extraction, ExtractError> {
     }
     let page = Url::parse(&format!("https://www.pinterest.com/pin/{id}/"))
         .map_err(|e| ExtractError::parse(ID, format!("pin id: {e}")))?;
+    let title = title(pin).unwrap_or_else(|| format!("Pinterest pin {id}"));
     if let Some(url) = largest_picture(&pin["images"]) {
         let ext = ext_from_url(&url).unwrap_or_else(|| "jpg".into());
-        let name = format!("Pinterest pin {id}.{ext}");
+        let name = format!("{title}.{ext}");
         return Ok(Extraction::File(Box::new(FileInfo::new(
             ID, name, url, page,
         ))));
@@ -175,6 +179,26 @@ fn largest_picture(images: &Value) -> Option<Url> {
         })
         .max_by_key(|(area, url)| (*area, url.path().starts_with("/originals/")))
         .map(|(_, url)| url)
+}
+
+fn title(pin: &Value) -> Option<String> {
+    ["title", "grid_title", "description"]
+        .iter()
+        .find_map(|k| text(&pin[*k]))
+        .and_then(|t| title_from_text(&t, TITLE_CHARS))
+        .or_else(|| Some(format!("{} on Pinterest", uploader(pin)?.name)))
+}
+
+fn uploader(pin: &Value) -> Option<Author> {
+    let pinner = &pin["pinner"];
+    let username = text(&pinner["username"]);
+    Some(Author {
+        name: text(&pinner["full_name"]).or_else(|| username.clone())?,
+        url: username
+            .as_deref()
+            .and_then(|u| Url::parse(&format!("https://www.pinterest.com/{u}/")).ok()),
+        id: username,
+    })
 }
 
 #[cfg(test)]
@@ -255,11 +279,21 @@ mod tests {
 
     #[test]
     fn a_picture_is_a_file() {
-        let Ok(Extraction::File(file)) = from_reply(&reply(PICTURE), PIN) else {
+        let mut picture = reply(PICTURE);
+        let Ok(Extraction::File(file)) = from_reply(&picture, PIN) else {
             panic!("expected a file");
         };
-        assert_eq!(file.name, "Pinterest pin 1000000000000001.png");
+        assert_eq!(file.name, "Paper boat.png");
         assert!(file.url.path().starts_with("/originals/"), "{}", file.url);
+
+        // Without words the pin is named after who pinned it.
+        for field in ["title", "grid_title", "description"] {
+            picture["resource_response"]["data"][field] = " ".into();
+        }
+        let Ok(Extraction::File(file)) = from_reply(&picture, PIN) else {
+            panic!("expected a file");
+        };
+        assert_eq!(file.name, "Sample Pinner on Pinterest.png");
     }
 
     #[test]
