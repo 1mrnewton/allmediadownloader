@@ -3,7 +3,7 @@
 use allmedia_hls::{HlsError, Playlist};
 use url::Url;
 
-use crate::{Limits, StreamError, request::Sender};
+use crate::{Limits, StreamError, estimate, request::Sender};
 
 /// A playlist and where it really came from.
 #[derive(Debug)]
@@ -20,7 +20,9 @@ pub(crate) struct Loaded {
 /// server declares less or nothing, and the bound counts the text after any
 /// compression is undone. An address longer than
 /// [`Limits::max_link_bytes`] is refused: the one asked for before it is
-/// asked for, and the one a redirect led to before its answer is read.
+/// asked for, and the one a redirect led to before its answer is read. A
+/// playlist whose links come to more than [`Limits::max_resolved_bytes`] is
+/// refused before it is parsed.
 pub(crate) async fn load(
     sender: &Sender,
     url: &Url,
@@ -71,6 +73,10 @@ pub(crate) async fn load(
     drop(response);
 
     let text = String::from_utf8_lossy(&body);
+    let limit = limits.max_resolved_bytes;
+    if estimate::resolved_bytes(&text, url.as_str().len()) > limit {
+        return Err(StreamError::LinksTooLarge { limit });
+    }
     let parser_limits = allmedia_hls::Limits {
         max_segments: limits.max_segments,
         ..allmedia_hls::Limits::default()

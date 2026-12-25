@@ -12,7 +12,8 @@ use std::{
 };
 
 use allmedia_stream::{
-    FetchOptions, Fetched, Limits, PieceError, PieceId, StreamError, StreamRequest, fetch,
+    FetchOptions, Fetched, Limits, PieceError, PieceId, Plan, StreamError, StreamRequest, fetch,
+    plan,
 };
 use support::{Length, Reply, Server, Vod, bytes, playlist};
 
@@ -585,5 +586,68 @@ async fn a_piece_that_redirects_for_ever_fails_after_a_bounded_number_of_request
     // Four tries of at most ten redirects each, and their first requests.
     let hops = server.hits("/v/loop") + server.hits("/v/seg-1.ts");
     assert!(hops <= 4 * 11, "{hops} requests");
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// A playlist of 100 000 segments with short relative links, and one line
+/// that cannot be parsed at its top when `broken`.
+fn hundred_thousand(broken: bool) -> String {
+    let mut text = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:6\n");
+    if broken {
+        text.push_str("#EXTINF:not a number,\n");
+    }
+    for index in 0..100_000 {
+        text.push_str(&format!("#EXTINF:6.0,\ns{index}.ts\n"));
+    }
+    text + "#EXT-X-ENDLIST\n"
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn links_that_come_to_too_much_are_refused_before_parsing() {
+    // The link is short and the playlist is ordinary in size. The address
+    // the server sends it on to has 8000 bytes, within the limit for one
+    // link, and 100 000 segments would each repeat it: 800 MB.
+    let long = format!("/{}/index.m3u8", "d".repeat(8000 - 50));
+    let (broken, whole) = (hundred_thousand(true), hundred_thousand(false));
+    let server = Server::start({
+        let long = long.clone();
+        move |request| match request.path() {
+            "/v/index.m3u8" => Reply::redirect(&long),
+            "/short/index.m3u8" => playlist(&whole),
+            "/short/broken.m3u8" => playlist(&broken),
+            path if path == long => playlist(&broken),
+            _ => Reply::status(404),
+        }
+    })
+    .await;
+    let folder = support::folder("too-much");
+
+    // The parser would trip over the playlist's third line. That the limit
+    // is named shows that the parser never saw it.
+    let result = fetch_from(&server, &folder, Limits::default()).await;
+    match result {
+        Err(error @ StreamError::LinksTooLarge { limit }) => {
+            assert_eq!(limit, 64 * 1024 * 1024);
+            assert_eq!(
+                error.to_string(),
+                "the playlist's links, written out in full, come to more than 67108864 bytes"
+            );
+        }
+        other => panic!("expected the links to be refused, got {other:?}"),
+    }
+    assert_eq!(server.targets(), ["/v/index.m3u8".to_owned(), long]);
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+
+    // The same playlists at a short address: parsed.
+    let limits = Limits::default();
+    let short = StreamRequest::new(server.url("/short/index.m3u8"));
+    let planned = plan(&support::net(), &short, &limits).await;
+    assert!(matches!(planned, Ok(Plan::Media(_))), "{planned:?}");
+    let short = StreamRequest::new(server.url("/short/broken.m3u8"));
+    let planned = plan(&support::net(), &short, &limits).await;
+    assert!(
+        matches!(planned, Err(StreamError::Playlist(_))),
+        "{planned:?}"
+    );
     std::fs::remove_dir_all(&folder).unwrap();
 }

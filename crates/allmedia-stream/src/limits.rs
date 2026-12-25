@@ -4,8 +4,8 @@
 ///
 /// A playlist is text from a server nobody vouches for, and every number in
 /// it decides how much is downloaded. These limits are checked before
-/// anything is trusted: the playlist's own size, how many segments it lists,
-/// and how many bytes a piece may bring.
+/// anything is trusted: the playlist's own size, what its links come to, how
+/// many segments it lists, and how many bytes a piece may bring.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Limits {
     /// The most bytes of playlist text that are read. The default is 16 MiB.
@@ -15,8 +15,18 @@ pub struct Limits {
     /// and as it is after redirects, and the link of every piece. The
     /// default is 8 KiB. A server decides where a playlist redirects to,
     /// and every relative link in the playlist is resolved against that
-    /// address.
+    /// address. The link of a piece's key has the same limit.
     pub max_link_bytes: usize,
+    /// The most bytes a playlist may come to once every link in it is
+    /// written out in full: its text, and for each line that holds a link
+    /// the playlist's address and the link. The default is 64 MiB.
+    ///
+    /// This is the bound on memory. A short relative link takes as much of
+    /// it as the address it is resolved against, so a playlist at a long
+    /// address may list fewer segments: at the default, 100 000 with an
+    /// address of up to about 600 bytes. It is counted from the text, before
+    /// the playlist is parsed, and errs upwards.
+    pub max_resolved_bytes: u64,
     /// The most segments a media playlist may list. The default is 100 000:
     /// almost a week of six-second segments.
     pub max_segments: usize,
@@ -34,6 +44,7 @@ impl Default for Limits {
         Self {
             max_playlist_bytes: 16 * 1024 * 1024,
             max_link_bytes: 8 * 1024,
+            max_resolved_bytes: 64 * 1024 * 1024,
             max_segments: 100_000,
             max_piece_bytes: 4 * 1024 * 1024 * 1024,
             max_total_bytes: None,

@@ -41,6 +41,7 @@ mod container;
 mod control;
 mod disk;
 mod error;
+mod estimate;
 mod fetch;
 mod limits;
 mod pieces;
