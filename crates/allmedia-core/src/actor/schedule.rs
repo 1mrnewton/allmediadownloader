@@ -104,12 +104,15 @@ impl Actor {
                 generation,
                 control,
             } => {
+                let stopping = self.shutdown.is_some();
                 let Some(run) = self.run_mut(id, generation) else {
                     // Stale run: make sure it stops.
                     control.pause();
                     return;
                 };
-                if run.pause_requested {
+                // A pause or a shutdown that came while the engine was being
+                // started had no control to signal yet.
+                if run.pause_requested || stopping {
                     control.pause();
                 }
                 run.phase = Phase::Downloading(control);
