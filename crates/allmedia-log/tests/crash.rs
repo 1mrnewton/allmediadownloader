@@ -5,8 +5,16 @@
 //! catches their panics. Here `main` is the main thread, and a panic on it is
 //! the end.
 //!
-//! Three of the roles end with an abort. On macOS the system keeps a log of its
-//! own of each, in `~/Library/Logs/DiagnosticReports`.
+//! Some roles end with an abort. macOS writes a file about every process that
+//! does, into `~/Library/Logs/DiagnosticReports`, and a test leaves nothing
+//! outside of the project. So there, a role exits at the last place where the
+//! standard library calls a hook before it aborts: all of our code has run by
+//! then. The role that has no such place is left out. To see the aborts all the
+//! same, and remove the files afterwards:
+//!
+//! ```text
+//! ALLMEDIA_KNOWN_ABORT=1 cargo test -p allmedia-log --test crash
+//! ```
 
 #![allow(clippy::unwrap_used)]
 
@@ -31,6 +39,12 @@ use url::Url;
 
 const ROLE: &str = "ALLMEDIA_CRASH_TEST_ROLE";
 const FOLDER: &str = "ALLMEDIA_CRASH_TEST_FOLDER";
+/// Asks for aborts on macOS, too. Other tests of the workspace that would leave
+/// a file of the system's behind ask for the same.
+const ABORT: &str = "ALLMEDIA_KNOWN_ABORT";
+/// What a role that does not abort exits with. A shell says the same of a
+/// process that did.
+const NO_ABORT: i32 = 134;
 /// The name of the user, whose home folder has a space in it.
 const USER: &str = "ama owusu";
 
@@ -66,6 +80,10 @@ fn main() {
             println!("test {name} ... ok");
         }
     }
+}
+
+fn aborts() -> bool {
+    !cfg!(target_os = "macos") || env::var_os(ABORT).is_some()
 }
 
 // ---- the program that crashes ------------------------------------------------
@@ -120,7 +138,12 @@ fn role(name: &str, folder: &Path) {
             installed.ended();
         }
         "in hook" => {
-            panic::set_hook(Box::new(|_| panic!("the hook before panics, too")));
+            panic::set_hook(Box::new(|_| {
+                if !aborts() {
+                    process::exit(NO_ABORT);
+                }
+                panic!("the hook before panics, too");
+            }));
             let installed = start();
             let _ = thread::spawn(|| panic!("the first one")).join();
             println!("goes on");
@@ -136,6 +159,7 @@ fn role(name: &str, folder: &Path) {
             extern "C" fn callback() {
                 panic!("inside a callback of the system");
             }
+            exit_before_abort();
             let installed = start();
             let _ = thread::spawn(|| callback()).join();
             println!("goes on");
@@ -204,6 +228,16 @@ fn role(name: &str, folder: &Path) {
         }
         other => unreachable!("{other}"),
     }
+}
+
+/// Sets the hook that is called after ours. The standard library's last panic
+/// is the one that says why it is about to abort.
+fn exit_before_abort() {
+    panic::set_hook(Box::new(|info| {
+        if !aborts() && info.to_string().contains("cannot unwind") {
+            process::exit(NO_ABORT);
+        }
+    }));
 }
 
 struct Broken;
@@ -293,7 +327,11 @@ impl Run {
         self.said().contains("goes on") && self.0.status.success()
     }
 
+    /// Whether the process aborted, or got to where it would have.
     fn aborted(&self) -> bool {
+        if !aborts() {
+            return self.0.status.code() == Some(NO_ABORT);
+        }
         #[cfg(unix)]
         {
             const SIGABRT: i32 = 6;
@@ -406,6 +444,10 @@ fn a_panic_inside_the_hook() {
 }
 
 fn a_panic_inside_a_panics_message() {
+    if !aborts() {
+        println!("(left out: it needs {ABORT}=1)");
+        return;
+    }
     let app = App::new("in-message");
     let run = app.run("in message");
     // The standard library calls no hook for either of the two.
