@@ -7,7 +7,7 @@ use allmedia_net::Url;
 use allmedia_store::{JobId, JobRecord, JobState};
 use tracing::warn;
 
-use super::{Actor, Entry, Phase};
+use super::{Actor, Entry, Phase, save::Part};
 use crate::{
     AddRequest, Choice, CoreError, CoreEvent,
     choice::Offer,
@@ -183,10 +183,7 @@ impl Actor {
                 remove_file_quietly(dest);
             }
         }
-        if let Err(e) = self.store.delete_job(id).await {
-            warn!(%id, "couldn't delete job from database: {e}");
-            self.last_writes.failed(&e);
-        }
+        self.save(id, Part::Removal).await;
     }
 }
 

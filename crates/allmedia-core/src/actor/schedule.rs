@@ -12,7 +12,7 @@ use allmedia_net::Url;
 use allmedia_store::{JobId, JobState, ProgressUpdate};
 use tracing::{info, warn};
 
-use super::{Actor, Entry, Phase, Run, progress::resume_update};
+use super::{Actor, Entry, Phase, Run, progress::resume_update, save::Part};
 use crate::{
     Failure, FailureKind,
     choice::Offer,
@@ -233,7 +233,7 @@ impl Actor {
         self.save_meta(id).await;
         self.set_state(id, JobState::Paused).await;
         self.schedule().await;
-        self.check_shutdown();
+        self.check_shutdown().await;
     }
 
     async fn assign_dest(
@@ -293,13 +293,6 @@ impl Actor {
             return None;
         }
 
-        if let Err(e) = self
-            .store
-            .set_destination(id, name.clone(), dest.clone())
-            .await
-        {
-            warn!(%id, "couldn't save destination: {e}");
-        }
         let entry = self.jobs.get_mut(&id)?;
         entry.rec.filename = Some(name);
         entry.rec.dest = Some(dest.clone());
@@ -309,6 +302,7 @@ impl Actor {
         if let Some(run) = &mut entry.run {
             run.phase = Phase::Starting;
         }
+        self.save(id, Part::Destination).await;
         self.set_state(id, JobState::Downloading).await;
         Some(dest)
     }
@@ -373,11 +367,8 @@ impl Actor {
             if let Some(update) = update {
                 entry.rec.total = update.total;
                 entry.rec.downloaded = update.downloaded;
-                entry.rec.resume.clone_from(&update.resume);
-                if let Err(e) = self.store.save_progress(vec![(id, update)]).await {
-                    warn!(%id, "couldn't save progress: {e}");
-                    self.last_writes.failed(&e);
-                }
+                entry.rec.resume = update.resume;
+                self.save(id, Part::Progress).await;
             }
             match end {
                 Ok(state) => self.set_state(id, state).await,
@@ -386,6 +377,6 @@ impl Actor {
         }
 
         self.schedule().await;
-        self.check_shutdown();
+        self.check_shutdown().await;
     }
 }

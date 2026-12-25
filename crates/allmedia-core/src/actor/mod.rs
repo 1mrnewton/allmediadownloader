@@ -7,6 +7,7 @@
 //! - `jobs`: what the user does to one job (add, pause, resume, remove)
 //! - `schedule`: the queue, and a run from its start to its result
 //! - `progress`: progress events and the periodic save
+//! - `save`: writing jobs to the database, and what did not get there
 //! - `shutdown`: stopping without losing progress
 //!
 //! Rules every part keeps:
@@ -16,7 +17,8 @@
 //! 2. Every `Internal` message carries the generation of its run; a message
 //!    from an earlier run is ignored.
 //! 3. State changes go through `set_state`, which updates memory, saves and
-//!    tells the UIs.
+//!    tells the UIs. What is written about a job after it was added goes
+//!    through `save`, which remembers what failed.
 //! 4. A job holds a queue slot exactly while `entry.run` is set. Whatever
 //!    clears `run` is followed by `schedule()` (by the command dispatcher,
 //!    for commands) and, during shutdown, by `check_shutdown()`.
@@ -38,6 +40,7 @@
 
 mod jobs;
 mod progress;
+mod save;
 mod schedule;
 mod shutdown;
 
@@ -57,7 +60,8 @@ use tokio::{
 };
 use tracing::{debug, error, info, warn};
 
-use shutdown::{Closing, LastWrites, SHUTDOWN_GRACE};
+use save::{Part, Unsaved};
+use shutdown::{Closing, SHUTDOWN_GRACE};
 
 use crate::{
     Command, CoreConfig, CoreError, CoreEvent, Failure, FailureKind, Inspection, JobDetails,
@@ -160,7 +164,8 @@ pub(crate) struct Actor {
     shutdown: Option<Closing>,
     /// How long a shutdown waits: [`SHUTDOWN_GRACE`], less in tests.
     grace: Duration,
-    last_writes: LastWrites,
+    /// What the database lacks because writing it failed.
+    unsaved: Unsaved,
     /// Raised when a shutdown begins, for the looks at links that belong to
     /// no job ([`Actor::inspect`]).
     closing: watch::Sender<bool>,
@@ -244,7 +249,7 @@ impl Actor {
             irx,
             shutdown: None,
             grace: SHUTDOWN_GRACE,
-            last_writes: LastWrites::default(),
+            unsaved: Unsaved::default(),
             closing: watch::Sender::new(false),
             done: false,
         })
@@ -274,10 +279,7 @@ impl Actor {
                     self.emit_progress();
                     self.announce_queue();
                 }
-                _ = save.tick() => {
-                    // Tried again at the next tick.
-                    let _ = self.save_progress().await;
-                }
+                _ = save.tick() => self.save_progress().await,
                 () = sleep_until(deadline), if deadline.is_some() => {
                     self.give_up_waiting().await;
                 }
@@ -578,17 +580,11 @@ impl Actor {
             return;
         };
         let text = entry.meta.to_json();
-        if entry.rec.meta == text {
+        if entry.rec.meta == text && !self.unsaved.has(id, Part::Meta) {
             return;
         }
-        match self.store.set_meta(id, text.clone()).await {
-            Ok(()) => entry.rec.meta = text,
-            // Left as it was, so the next change tries again.
-            Err(e) => {
-                warn!(%id, "couldn't save what is known about the download: {e}");
-                self.last_writes.failed(&e);
-            }
-        }
+        entry.rec.meta = text;
+        self.save(id, Part::Meta).await;
     }
 
     /// Ends a job as failed: the kind goes into its details, the words into
@@ -638,12 +634,9 @@ impl Actor {
         if entry.rec.state == state {
             return;
         }
-        entry.rec.state = state.clone();
         let completed = state == JobState::Completed;
-        if let Err(e) = self.store.set_state(id, state).await {
-            warn!(%id, "couldn't save state: {e}");
-            self.last_writes.failed(&e);
-        }
+        entry.rec.state = state;
+        self.save(id, Part::State).await;
         if completed {
             // The store stamps the time; read it back so the view shows
             // the same moment now as after a restart.
@@ -651,7 +644,9 @@ impl Actor {
                 Ok(job) => job.and_then(|j| j.completed_at),
                 Err(_) => None,
             };
-            entry.rec.completed_at = saved.or_else(|| Some(now_ms()));
+            if let Some(entry) = self.jobs.get_mut(&id) {
+                entry.rec.completed_at = saved.or_else(|| Some(now_ms()));
+            }
         }
         self.announce(id);
     }

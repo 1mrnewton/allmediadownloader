@@ -500,10 +500,12 @@ impl CoreHandle {
     /// Pauses running downloads, saves their progress and stops the core.
     /// Call before the app quits so nothing is lost.
     ///
-    /// Downloads get 5 seconds to stop. If one takes longer, or if the last
-    /// save fails, the core stops all the same and this answers
-    /// [`CoreError::NotSaved`]: the latest progress may be missing at the
-    /// next start. [`CoreError::Shutdown`]: the core had stopped before.
+    /// Downloads get 5 seconds to stop. What could not be saved earlier, on
+    /// a full disk for example, is tried once more. If a download takes
+    /// longer or something can't be saved even now, the core stops all the
+    /// same and this answers [`CoreError::NotSaved`]: at the next start some
+    /// downloads may be as they were before their last change.
+    /// [`CoreError::Shutdown`]: the core had stopped before.
     pub async fn shutdown(&self) -> Result<(), CoreError> {
         self.ask(Command::Shutdown).await?
     }
