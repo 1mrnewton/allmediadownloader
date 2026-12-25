@@ -17,15 +17,15 @@ const GAPS = [SOON, 45_000, 10 * 60_000];
 
 const token = (seed) => seed.repeat(15);
 
-/** What servers call the first and the second video, where all playlists of both lie in one folder. */
+/** What servers call three videos, where all playlists of both lie in one folder. */
 const IDS = {
-  film: ["film1", "film2"],
-  number: ["1001", "2002"],
-  "short id": ["a81f22c", "b72e11d"],
-  "random name": ["aB3x9Kd2", "cD4y8Le3"],
-  "word and number": ["video-1001", "video-2002"],
-  uuid: ["0b9a1c5e-7d3f-4a2b-8c6d-1e2f3a4b5c6d", "f1e2d3c4-b5a6-4978-8695-a4b3c2d1e0f9"],
-  "long id": [token("9f8e"), token("7d6c")],
+  film: ["film1", "film2", "film3"],
+  number: ["1001", "2002", "3003"],
+  "short id": ["a81f22c", "b72e11d", "c63d00e"],
+  "random name": ["aB3x9Kd2", "cD4y8Le3", "eF5z7Mf4"],
+  "word and number": ["video-1001", "video-2002", "video-3003"],
+  uuid: ["0b9a1c5e-7d3f-4a2b-8c6d-1e2f3a4b5c6d", "f1e2d3c4-b5a6-4978-8695-a4b3c2d1e0f9", "3c4d5e6f-1a2b-4c3d-9e8f-7a6b5c4d3e2f"],
+  "long id": [token("9f8e"), token("7d6c"), token("5b4a")],
 };
 /** With a size behind the name in each of the usual ways. */
 const SIZES = [["_720p", "_1080p"], ["_720", "_1080"], ["-720p", "-1080p"]];
@@ -36,7 +36,7 @@ const FLAT = Object.fromEntries(
 );
 
 /**
- * Each makes the video number `n` (1 or 2): its master, then two qualities.
+ * Each makes the video number `n` (1 to 3): its master, then two qualities.
  * A video of the first list is known by names and places at any time.
  */
 const NAMED = {
@@ -195,6 +195,38 @@ describe("two videos on one page", () => {
     // The player has the one that came last.
     expect(await press()).toBe(videos[1][0]);
     expect(await listed(browser)).toEqual(videos.map(([master]) => master).sort());
+  });
+});
+
+/** From the start of one video to the start of the next. */
+const NEXT = [4000, 10 * 60_000];
+const THREE = [...Object.entries(NAMED), ...Object.entries(TIMED)].flatMap(([name, make]) =>
+  NEXT.flatMap((second) => NEXT.map((third) => [name, second, third, make])),
+);
+
+describe("three videos, one after the other in one player", () => {
+  test.concurrent.each(THREE)("%s, the second after %d ms and the third after %d", async (_, second, third, make) => {
+    const browser = await tab();
+    const { page, press } = await open(browser);
+    page.player("video", "blob:https://site.test/1");
+    const videos = [1, 2, 3].map((n) => whole(make(n)));
+    for (const [i, [master, one, other]] of videos.entries()) {
+      await browser.request(1, master, { ...HLS, later: [0, second - 2 * SOON, third - 2 * SOON][i] });
+      await browser.request(1, one, { ...HLS, later: SOON });
+      await browser.request(1, other, { ...HLS, later: SOON });
+      expect(browser.badges.get(1)).toBe(String(i + 1));
+      expect(await press()).toBe(master);
+    }
+    expect(await listed(browser)).toEqual(videos.map(([master]) => master).sort());
+  });
+
+  test("feeds without a master, of which the first two came quickly", async () => {
+    for (const ids of [["1001", "2002", "3003", "4004"], ["aB3x9Kd2", "cD4y8Le3", "eF5z7Mf4", "gH6w6Ng5"], ["a81f22c", "b72e11d", "c63d00e", "d54c99f"]]) {
+      for (const folder of ["/hls", "/hd", "/video", "/v2"]) {
+        const urls = ids.map((id) => `${folder}/${id}.m3u8`);
+        for (const count of [3, 4]) expect(await play(urls.slice(0, count), 4000, 60_000, 60_000)).toEqual([count, whole(urls)[count - 1]]);
+      }
+    }
   });
 });
 
