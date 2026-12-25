@@ -69,7 +69,8 @@ enum Link {
 /// The kinds of post page: `/p/<code>/`, `/reel/<code>/` and so on.
 const POST_KINDS: &[&str] = &["p", "reel", "reels", "tv"];
 
-/// First path segments that are never a user name.
+/// First path segments that are never a user name: pages of the site, and the
+/// files at its root (a user name may hold a dot too).
 const NOT_USERS: &[&str] = &[
     "share",
     "stories",
@@ -82,13 +83,21 @@ const NOT_USERS: &[&str] = &[
     "reels",
     "tv",
     "about",
+    "ajax",
     "challenge",
+    "client_error",
     "developer",
     "direct",
     "directory",
+    "favicon.ico",
     "graphql",
     "legal",
+    "logging",
     "oauth",
+    "publicapi",
+    "qp",
+    "query",
+    "robots.txt",
     "web",
 ];
 
@@ -884,6 +893,8 @@ mod tests {
             // Tags, explore and the rest belong to nobody here.
             ("https://www.instagram.com/about/", None),
             ("https://www.instagram.com/direct/", None),
+            ("https://www.instagram.com/favicon.ico", None),
+            ("https://www.instagram.com/robots.txt", None),
             ("https://www.instagram.com/some.user_1/saved/", None),
             ("https://www.instagram.com/explore/tags/sunset/", None),
             ("https://www.instagram.com/explore/", None),
