@@ -47,7 +47,7 @@ impl Net {
                 )));
             }
             let proxy = reqwest::Proxy::all(proxy.as_str())
-                .map_err(|e| NetError::Config(format!("proxy {proxy}: {e}")))?;
+                .map_err(|e| NetError::Config(format!("proxy {}: {e}", ShortUrl(proxy))))?;
             builder = builder.proxy(proxy);
         }
 
