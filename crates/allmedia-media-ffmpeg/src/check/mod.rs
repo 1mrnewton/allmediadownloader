@@ -54,6 +54,9 @@ enum Fault {
     CutShort,
     /// From this byte on it is not what it was, or never was.
     Damaged(u64),
+    /// The part between these two bytes is not what it was, and whether
+    /// another one starts where it should end. Everything before it is sound.
+    Broken { from: u64, to: u64, goes_on: bool },
     /// Anything else, in the words for it.
     Wrong(&'static str),
     /// With the mark it was known by.
@@ -70,6 +73,7 @@ impl Fault {
             Self::CutShort => "it is cut short".into(),
             Self::Damaged(0) => format!("it is not {kind}"),
             Self::Damaged(at) => format!("it is damaged from byte {at} on"),
+            Self::Broken { from, .. } => return Self::Damaged(from).of(path, kind),
             Self::Wrong(reason) => reason.into(),
             Self::Protected(mark) => {
                 format!("it is protected (DRM, \"{mark}\"), and protected media can't be copied")
@@ -84,28 +88,51 @@ impl Fault {
     /// and counts its bytes alone. `begins` says which of them start with a
     /// part of their own.
     fn of_one(self, files: &[(&Path, u64)], begins: &[bool], kind: Kind) -> MediaError {
-        let place = match self {
-            Self::Damaged(at) | Self::Io(at, _) => at,
-            Self::CutShort => u64::MAX,
-            _ => 0,
-        };
-        let last = files.len().saturating_sub(1);
-        let (mut n, mut start) = (0, 0);
-        while n < last && place >= start + files[n].1 {
-            start += files[n].1;
-            n += 1;
+        let mut starts = Vec::with_capacity(files.len());
+        let mut len = 0;
+        for (_, size) in files {
+            starts.push(len);
+            len += size;
         }
-        let Some((path, _)) = files.get(n) else {
-            return MediaError::backend(NAME, "there are no pieces to join");
+        // The file that a byte is in, or the last for one behind the end.
+        let holding = |at: u64| {
+            starts
+                .partition_point(|start| *start <= at)
+                .saturating_sub(1)
         };
-        match self {
-            // It is sound where it starts, and the walk came upon it in the
-            // middle of something: the one before it ended too early.
-            Self::Damaged(at) if at > start && n > 0 && begins.get(n) == Some(&true) => {
-                Self::CutShort.of(files[n - 1].0, kind)
+        let begins = |n: usize| begins.get(n) == Some(&true);
+        let (n, fault) = match self {
+            Self::CutShort => (files.len().saturating_sub(1), self),
+            Self::Io(at, _) => (holding(at), self),
+            Self::Damaged(at) => match holding(at) {
+                // It is sound where it starts, and the walk came upon it in
+                // the middle of something: the one before it ended too early.
+                n if n > 0 && at > starts[n] && begins(n) => (n - 1, Self::CutShort),
+                n => (n, Self::Damaged(at - starts.get(n).unwrap_or(&0))),
+            },
+            Self::Broken { from, to, goes_on } => {
+                let first = holding(from);
+                let last = holding(to.saturating_sub(1));
+                // One that is sound where it starts, and in the middle of the
+                // broken part, shows that the one before it ended too early.
+                match (first + 1..=last).find(|n| begins(*n)) {
+                    Some(n) => (n - 1, Self::CutShort),
+                    None if first == last => {
+                        let start = starts.get(first).unwrap_or(&0);
+                        (first, Self::Damaged(from - start))
+                    }
+                    // All before the part was sound, so it is not the first
+                    // one. When what comes behind is as it should be, it is
+                    // the next, as far as anyone can tell.
+                    None if goes_on => (first + 1, Self::Wrong("it is damaged")),
+                    None => (holding(to), Self::Wrong("it is damaged")),
+                }
             }
-            Self::Damaged(at) => Self::Damaged(at - start).of(path, kind),
-            other => other.of(path, kind),
+            other => (0, other),
+        };
+        match files.get(n) {
+            Some((path, _)) => fault.of(path, kind),
+            None => MediaError::backend(NAME, "there are no pieces to join"),
         }
     }
 }
@@ -743,6 +770,11 @@ mod tests {
                 cut([webm, clusters.repeat(3)].concat()),
             ),
             ("Ogg", Container::Ogg, cut(ogg::tests::pages(30))),
+            (
+                "Ogg, cut between pages",
+                Container::Ogg,
+                vec![ogg::tests::pages(8); 4],
+            ),
         ]
     }
 
@@ -780,7 +812,7 @@ mod tests {
                     );
                     // A few bytes in the middle of a block look like part of
                     // it, so the next piece is the first that makes no sense.
-                    if !(name.ends_with("anywhere") || name == "Ogg") {
+                    if !(name.ends_with("anywhere") || name == "Ogg" && bad == b"Gone") {
                         assert_eq!(
                             error.path(),
                             Some(paths[n].as_path()),
@@ -828,7 +860,7 @@ mod tests {
         let folder = folder("check-ends-early");
         let paths: Vec<PathBuf> = (0..4).map(|n| folder.join(n.to_string())).collect();
         for (name, container, stream) in streams() {
-            if !["MP4", "WebM, cut between clusters"].contains(&name) {
+            if name != "MP4" && !name.contains(", cut between ") {
                 continue;
             }
             for n in 1..4 {

@@ -1,17 +1,22 @@
-//! Ogg pages: is there one after the other, to the end of the file.
+//! Ogg pages: is there one after the other, to the end of the file, and is
+//! each what it was when it was written.
 //!
-//! ffmpeg looks for the next page when something else comes, and says
-//! nothing of what it passed over.
+//! ffmpeg looks for the next page when something else comes. It drops one
+//! whose checksum is wrong, a second of sound mostly, and calls the rest a
+//! success.
 
 use std::io::{Read, Seek};
 
-use super::{Bytes, Fault, SCRAP};
+use super::{Bytes, Fault, SCRAP, crc::crc};
 
 const MARK: &[u8] = b"OggS";
 
 /// What comes before the list of lengths, and the most there is with it.
 const HEADER: usize = 27;
 const LONGEST_HEADER: usize = HEADER + 255;
+
+/// Where in the header the checksum of the page is.
+const CHECKSUM: std::ops::Range<usize> = 22..26;
 
 /// Whether a page starts here.
 pub(super) fn starts(head: &[u8]) -> bool {
@@ -32,18 +37,35 @@ pub(super) fn look(
     while at < len {
         let header = bytes.at(at, LONGEST_HEADER)?;
         if starts(header) {
-            let end = page(header).map(|page| at + page as u64);
-            at = end.filter(|end| *end <= len).ok_or(Fault::CutShort)?;
+            let page = page(header).ok_or(Fault::CutShort)?;
+            let end = at + page as u64;
+            if end > len {
+                return Err(Fault::CutShort);
+            }
+            if !is_sound(bytes.at(at, page)?) {
+                let goes_on = end == len || starts(bytes.at(end, MARK.len())?);
+                return Err(Fault::Broken {
+                    from: at,
+                    to: end,
+                    goes_on,
+                });
+            }
+            at = end;
             continue;
         }
+        let nothing = Fault::Broken {
+            from: at,
+            to: len.min(at + MARK.len() as u64),
+            goes_on: false,
+        };
         if in_pieces {
-            return Err(Fault::Damaged(at));
+            return Err(nothing);
         }
         let near = bytes.at(at, scrap + MARK.len())?;
         match near.windows(MARK.len()).position(|bytes| bytes == MARK) {
             Some(skip) => at += skip as u64,
             None if at > 0 && len - at <= SCRAP => break,
-            None => return Err(Fault::Damaged(at)),
+            None => return Err(nothing),
         }
     }
     Ok(())
@@ -57,12 +79,28 @@ fn page(header: &[u8]) -> Option<usize> {
     Some(HEADER + count + body)
 }
 
+/// Whether a page is what its checksum says. That is made with zeros in its
+/// own place.
+fn is_sound(page: &[u8]) -> bool {
+    let (Some(before), Some(checksum), Some(after)) = (
+        page.get(..CHECKSUM.start),
+        page.get(CHECKSUM),
+        page.get(CHECKSUM.end..),
+    ) else {
+        return false;
+    };
+    let found = crc(crc(crc(0, before), &[0; 4]), after);
+    checksum == found.to_le_bytes()
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use super::{super::bytes::tests::bytes, *};
 
     pub(crate) fn pages(count: usize) -> Vec<u8> {
-        let one = [&b"OggS\0\0"[..], &[0; 20], &[3, 255, 255, 10], &[7; 520]].concat();
+        let mut one = [&b"OggS\0\0"[..], &[0; 20], &[3, 255, 255, 10], &[7; 520]].concat();
+        let checksum = crc(0, &one).to_le_bytes();
+        one[CHECKSUM].copy_from_slice(&checksum);
         one.repeat(count)
     }
 
@@ -91,13 +129,38 @@ pub(super) mod tests {
         // Between two pieces nothing is a trifle.
         for file in [some, [&file[..], b"Gone"].concat()] {
             let found = look(&mut bytes(&file), 0, true);
-            assert!(matches!(found, Err(Fault::Damaged(_))), "{found:?}");
+            assert!(matches!(found, Err(Fault::Broken { .. })), "{found:?}");
         }
 
         let mut hole = file.clone();
         hole[at..at + 5000].fill(0);
         let found = look_at(&hole);
-        assert!(matches!(found, Err(Fault::Damaged(where_)) if where_ == at as u64));
-        assert!(matches!(look_at(&[9; 50]), Err(Fault::Damaged(0))));
+        assert!(matches!(found, Err(Fault::Broken { from, .. }) if from == at as u64));
+        assert!(matches!(
+            look_at(&[9; 50]),
+            Err(Fault::Broken { from: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn wrong_bytes_inside_a_page() {
+        let file = pages(50);
+        let page = pages(1).len();
+        assert!(is_sound(&file[..page]));
+        for place in [4, 22, 25, 27, 30, 100, page - 1] {
+            let mut bad = file.clone();
+            bad[20 * page + place] ^= 1;
+            for in_pieces in [false, true] {
+                let found = look(&mut bytes(&bad), 0, in_pieces);
+                assert!(
+                    matches!(found, Err(Fault::Broken { from, .. }) if from == 20 * page as u64),
+                    "{place}: {found:?}"
+                );
+            }
+        }
+        let mut blank = file.clone();
+        blank[20 * page + 50..20 * page + 400].fill(0);
+        assert!(look_at(&blank).is_err());
+        assert!(!is_sound(b"OggS"));
     }
 }

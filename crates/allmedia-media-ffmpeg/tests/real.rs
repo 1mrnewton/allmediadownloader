@@ -480,6 +480,50 @@ fn a_piece_that_is_something_else() {
 
 #[test]
 #[ignore = "needs ffmpeg"]
+fn wrong_bytes_inside_an_ogg_page() {
+    let folder = scratch("ogg-pages");
+    let file = mux(&folder, "opus", "whole.ogg", "");
+    let good = fs::read(&file).expect("read");
+    let noise: Vec<u8> = (0..20_000_u32)
+        .map(|n| n.wrapping_mul(2_654_435_761).to_be_bytes()[1])
+        .collect();
+    let streams = vec![stream(AudioCodec::Opus, Container::Ogg)];
+    let out = Output::new(folder.join("out.mkv"), Container::Mkv);
+    for size in [1000, 2048] {
+        let paths = cut(&folder, &file, good.len().div_ceil(size));
+        let join = || MediaOp::JoinSegments {
+            init: None,
+            segments: paths.clone(),
+            streams: streams.clone(),
+            out: out.clone(),
+        };
+        run(join()).expect("nothing wrong with it");
+        fs::remove_file(&out.path).expect("removed");
+        for path in &paths {
+            let piece = fs::read(path).expect("read");
+            for bad in [vec![0; piece.len()], noise[..piece.len()].to_vec()] {
+                fs::write(path, bad).expect("write");
+                let (blamed, reason) = refused(join());
+                assert!(paths.contains(&blamed), "{reason}");
+            }
+            fs::write(path, piece).expect("write");
+        }
+    }
+    for at in [300, 5000, good.len() - 200] {
+        let mut bad = good.clone();
+        bad[at..at + 100].copy_from_slice(&noise[..100]);
+        fs::write(&file, bad).expect("write");
+        let (path, reason) = refused(MediaOp::Remux {
+            input: Input::new(&file, streams.clone()),
+            out: out.clone(),
+        });
+        assert_eq!(path, file);
+        assert!(reason.starts_with("it is damaged from byte "), "{reason}");
+    }
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
 fn raw_aac_pieces_with_tags_between() {
     // HLS puts an ID3 tag with the time before each piece of raw audio.
     let folder = scratch("join-aac");
