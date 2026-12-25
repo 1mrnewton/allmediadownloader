@@ -56,9 +56,11 @@
 //!
 //! What the output keeps of an input: every sample byte for byte, each
 //! track's codec configuration, timescale, language and colour tags, the
-//! decode order and the time every sample is shown. What changes is the
-//! layout: one index at the end of the file and the media in one piece
-//! before it.
+//! decode order and the time every sample is shown. Where the times of a
+//! stream's pieces do not join up they are mended for all tracks together,
+//! so that picture and sound stay in step; the README has the rule. What
+//! changes is the layout: one index at the end of the file and the media in
+//! one piece before it.
 //!
 //! Protected media is recognised and refused by name. Nothing here
 //! decrypts.

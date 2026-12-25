@@ -49,7 +49,7 @@ but whether it handles real files from sites is not known.
 
 | Operation | Cutlass crates | State | What was checked |
 |---|---|---|---|
-| Merge H.264/AV1 video + AAC audio → MP4 | `cutlass-isobmff` (reader `IsoBmff`, writer `IsoBmffMux`) | **Ready, done here** | Run. H.264, HEVC and AV1 with AAC, from plain and fragmented inputs. Sample entries read and written: `avc1`/`avc3`, `hvc1`/`hev1`, `av01`, `mp4a`. Outputs read back sample for sample, and checked with ffprobe and an ffmpeg decode. |
+| Merge H.264/HEVC/AV1 video + AAC audio → MP4 | `cutlass-isobmff` (reader `IsoBmff`, writer `IsoBmffMux`) | **Ready, done here** | Run. H.264, HEVC and AV1 with AAC, from plain and fragmented inputs. Sample entries read and written: `avc1`/`avc3`, `hvc1`/`hev1`, `av01`, `mp4a`. Outputs read back sample for sample, and checked with ffprobe and an ffmpeg decode. |
 | DASH fMP4 segments → progressive MP4 | `cutlass-isobmff` | **Ready, done here** | Run on an init piece and `moof`+`mdat` pieces laid end to end; the reader takes them as one fragmented file. The fixture's pieces come from an HLS packager; DASH pieces are the same boxes. Not run: pieces cut by byte range from one file whose `sidx` was not downloaded. |
 | HLS with fMP4 segments | `cutlass-isobmff` | **Ready, done here** | Run, including a missing piece and pieces from the middle of a stream. |
 | Extract audio → M4A (no re-encode) | `cutlass-isobmff` | **Ready, done here** | Run, from plain and fragmented MP4. Writes the `M4A ` brand. |
@@ -104,8 +104,8 @@ ignored ffprobe test.
 
 ### What the output keeps
 
-Every sample's bytes, length, key-frame mark and distance from decode to
-show; each track's codec configuration, sample entry code, timescale,
+Every sample's bytes, key-frame mark and distance from decode to show, and
+their number and order; each track's codec configuration, sample entry code, timescale,
 language and colour tags; and the moment every sample is shown.
 
 Samples get decode times from zero, because that is what a plain MP4 holds.
@@ -115,10 +115,40 @@ middle of a stream, or a stream that begins at ten seconds), all tracks
 move up together until it starts at zero; picture and sound keep their
 distance.
 
-A hole in the stream (a piece that is missing) of up to ten seconds is
-bridged by holding the sample before it, so everything after the hole plays
-at its own time. A longer jump, or one backwards, is taken as a break in
-the stream's clock and closed up.
+**Picture and sound that were shown together in an input are shown together
+in the output**, within one frame or one packet of sound, however many
+pieces the input came in. An input has one clock, and what happens to it is
+decided once for all its tracks:
+
+- **Small steps.** A piece often starts a few milliseconds before or after
+  the stated end of the one before it. That is rounding. Every sample keeps
+  the time the input gave it, and the sample before the step is made
+  shorter or longer to fit, down to one tick. What it is too short for is
+  taken from the next, so nothing adds up. A step back counts as rounding
+  up to 50 ms, or when only the last sample's length was overstated.
+- **An overlap in one track only.** When one track steps back by up to a
+  second and another carries on where it was, the clock did not break.
+  Everything keeps its time, and the samples of the overlap, for which
+  there is no room, are still in the file but pass by in an instant.
+- **A hole** (a piece that is missing) of up to ten seconds is held: the
+  sample before it lasts until the next one is due, so everything after it
+  plays at its own time. The hole is the stretch in which no track has a
+  sample. A track that pauses while another plays on, ends early or starts
+  late leaves no hole.
+- **A break in the clock**, which is a jump back (to zero, say, when a
+  broadcast restarts) or a longer stretch with nothing in it, is closed up
+  by one amount of time for all tracks. It is the largest that puts no
+  track's new samples before the end of its old ones: one track follows on
+  directly, the others are held for the bit they were shorter.
+
+To close up a break the first sample of every track after it has to be
+known. Until then samples wait in memory: normally one piece of the stream,
+at most 64 MB. A track that has not come by then counts as starting with
+the others.
+
+The two files of a merge have a clock each. A break in one is closed up
+without looking at the other, so two files that both lack a stretch of
+almost exactly ten seconds could still be treated differently.
 
 The layout is `ftyp`, `mdat`, `moov`: the index comes last, which lets the
 file be written in one pass whatever its size.
@@ -161,10 +191,15 @@ cargo test -p allmedia-media-cutlass --test ffprobe -- --ignored   # needs ffpro
   with only this backend planning the MP4 merge on it.
 - `tests/cancel.rs`: a cancel, and a dropped future, in the middle of a
   merge of an input made large at test time.
+- `tests/timing.rs`: streams with holes, small and large steps, restarts and
+  tracks that are away for a while, made from the fixtures by rewriting the
+  decode times of their pieces. Every sample's time in the output is
+  compared with the one the input gave it.
 - `tests/edges.rs`: holes, pieces from the middle, bad and mislabelled
   inputs, protected and turned files, existing outputs, progress.
 - `tests/ffprobe.rs` (ignored by default) asks ffprobe about each output
-  and compares an ffmpeg decode of it with a decode of its inputs.
+  and compares an ffmpeg decode of it with a decode of its inputs. It also
+  checks a stream whose times had to be mended.
 
 The fixtures in `tests/fixtures` are one second of a test pattern and a
 tone, under 100 kB together. `tests/fixtures/make.sh` says how each was
