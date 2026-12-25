@@ -53,18 +53,25 @@ pub(crate) enum Reader {
     Subtitles(&'static str),
 }
 
+/// What a run is asked to say.
+#[derive(Debug, Clone, Copy)]
+enum Say {
+    /// What is in the inputs, and with that whatever their tags say.
+    Everything,
+    /// Only what went wrong, in ffmpeg's own words.
+    Trouble,
+}
+
 /// The switches of every run: no banner, no keyboard, no status line, and
 /// messages that say how bad they are.
-fn common() -> Vec<OsString> {
-    [
-        "-hide_banner",
-        "-nostdin",
-        "-nostats",
-        "-loglevel",
-        "level+info",
-    ]
-    .map(OsString::from)
-    .into()
+fn common(say: Say) -> Vec<OsString> {
+    let level = match say {
+        Say::Everything => "level+info",
+        Say::Trouble => "level+warning",
+    };
+    ["-hide_banner", "-nostdin", "-nostats", "-loglevel", level]
+        .map(OsString::from)
+        .into()
 }
 
 /// `file:` and the path. Without it ffmpeg would take `-i` for an option
@@ -106,7 +113,7 @@ fn input(args: &mut Vec<OsString>, source: &Source, offset: Option<f64>) {
 /// The arguments for a look at the inputs. ffmpeg opens them, describes
 /// them and stops for want of an output.
 pub(crate) fn look(sources: &[Source]) -> Vec<OsString> {
-    let mut args = common();
+    let mut args = common(Say::Everything);
     for source in sources {
         input(&mut args, source, None);
     }
@@ -416,7 +423,7 @@ pub(crate) fn work(
     tracks: &[Track],
     to: &Path,
 ) -> (Vec<OsString>, Option<Vec<u8>>) {
-    let mut args = common();
+    let mut args = common(Say::Trouble);
     push(
         &mut args,
         ["-progress", "pipe:1", "-stats_period", "0.25", "-y"],
@@ -693,7 +700,7 @@ pub(crate) fn picture(seen: &Seen) -> Option<(usize, Picture)> {
 /// The arguments that take a cover out of a file, as the picture file it
 /// was.
 pub(crate) fn picture_out(source: &Source, stream: usize, to: &Path) -> Vec<OsString> {
-    let mut args = common();
+    let mut args = common(Say::Trouble);
     push(&mut args, ["-y"]);
     input(&mut args, source, None);
     push(&mut args, ["-map", &format!("0:{stream}")]);
@@ -827,7 +834,7 @@ mod tests {
         let (args, text) = work(&wish, &sources, &seen, &tracks, Path::new("/dl/out"));
         assert_eq!(
             line(&args[..10], 0),
-            "-hide_banner -nostdin -nostats -loglevel level+info \
+            "-hide_banner -nostdin -nostats -loglevel level+warning \
              -progress pipe:1 -stats_period 0.25 -y"
         );
         assert_eq!(text, None);

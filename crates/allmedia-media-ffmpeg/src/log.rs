@@ -1,7 +1,7 @@
 //! What ffmpeg writes to stderr.
 //!
-//! It is asked to put the level in front of each message
-//! (`-loglevel level+info`), so an error can be told from chatter:
+//! It is asked to put the level in front of each message (`-loglevel
+//! level+info`, or `level+warning`), so an error can be told from chatter:
 //!
 //! ```text
 //! [info] Input #0, matroska,webm, from 'file:clip.webm':
@@ -9,6 +9,10 @@
 //! [info]   Stream #0:0(eng): Video: vp9 (Profile 0), yuv420p(tv), 160x120, 25 fps
 //! [mov,mp4 @ 0x7accc51180] [error] moov atom not found
 //! ```
+//!
+//! A line without a level can be anything: the second line of a file's
+//! description, for one. So it may be shown, but nothing is concluded from
+//! it.
 
 use std::{collections::VecDeque, io::Read};
 
@@ -61,17 +65,24 @@ pub(crate) struct Log {
     lines: VecDeque<(Level, String)>,
     /// Set when ffmpeg said that an input ended before it should.
     cut_short: bool,
+    /// Whether the last line was chatter, which a line without a level goes
+    /// on with.
+    in_chatter: bool,
 }
 
 impl Log {
     pub(crate) fn push(&mut self, line: &str) {
         let (level, text) = split(line.trim_end());
-        if level == Level::Chatter || text.trim().is_empty() {
+        if level != Level::Plain {
+            self.in_chatter = level == Level::Chatter;
+        }
+        if self.in_chatter || text.trim().is_empty() {
             return;
         }
-        self.cut_short |= text.ends_with(": partial file")
-            || text.starts_with("File ended prematurely")
-            || text.starts_with("Truncating packet");
+        self.cut_short |= level > Level::Plain
+            && (text.ends_with(": partial file")
+                || text.starts_with("File ended prematurely")
+                || text.starts_with("Truncating packet"));
         if self.lines.len() == KEPT_LINES {
             self.lines.pop_front();
         }
@@ -135,9 +146,11 @@ impl Log {
         })
     }
 
-    /// Whether any kept line holds these words.
+    /// Whether ffmpeg used these words in a warning or an error.
     pub(crate) fn says(&self, words: &str) -> bool {
-        self.lines.iter().any(|(_, text)| text.contains(words))
+        self.lines
+            .iter()
+            .any(|(level, text)| *level > Level::Plain && text.contains(words))
     }
 }
 
@@ -218,6 +231,24 @@ mod tests {
             log.message(),
             "dyld: Library not loaded: libx264.164.dylib\n[x] y"
         );
+    }
+
+    #[test]
+    fn what_a_file_says_of_itself_is_not_ffmpegs_word() {
+        let log = log(&[
+            "[info]     comment         : one",
+            "                    : Output file is empty, nothing was encoded",
+            "                    : a: partial file",
+            "[error] something else",
+            "Output file is empty: partial file",
+        ]);
+        assert_eq!(
+            log.message(),
+            "something else\nOutput file is empty: partial file"
+        );
+        assert!(!log.cut_short() && !log.says("Output file is empty"));
+        let own = super::tests::log(&["[warning] Output file is empty, nothing was encoded"]);
+        assert!(own.says("Output file is empty"));
     }
 
     #[test]

@@ -100,6 +100,9 @@ pub(crate) struct Look {
     inputs: Vec<Seen>,
     /// Outputs are described in the same words, after the inputs.
     past_inputs: bool,
+    /// Whether the newest input's own tags are over. They come between its
+    /// name and its length, and can be called anything.
+    past_tags: bool,
 }
 
 impl Look {
@@ -115,19 +118,26 @@ impl Look {
         }
         if text.starts_with("Input #") {
             self.inputs.push(Seen::default());
+            self.past_tags = false;
             return;
         }
         let Some(input) = self.inputs.last_mut() else {
             return;
         };
-        let text = text.trim_start();
-        if let Some(times) = text.strip_prefix("Duration: ") {
+        if let Some(times) = text.strip_prefix("  Duration: ") {
+            self.past_tags = true;
             let mut parts = times.split(", ");
             input.duration = parts.next().and_then(clock);
             input.start = parts
                 .find_map(|part| part.strip_prefix("start: "))
                 .and_then(|start| start.trim().parse().ok());
-        } else if let Some(stream) = text.strip_prefix("Stream #").and_then(stream)
+            return;
+        }
+        // Streams stand further out than their tags do.
+        let line = text.trim_start();
+        if self.past_tags
+            && text.len() - line.len() <= 4
+            && let Some(stream) = line.strip_prefix("Stream #").and_then(stream)
             // One that is part of two programs is listed under both.
             && input.streams.iter().all(|seen| seen.index != stream.index)
         {
@@ -309,6 +319,7 @@ mod tests {
         let seen = look(
             "\
 [info] Input #0, mpegts, from 'pipe:0':
+[info]   Duration: N/A, start: 1.400000, bitrate: N/A
 [info]   Stream #0:0[0x100]: Video: h264 ([27][0][0][0] / 0x001B), none, 90k tbr, 90k tbn
 [info]   Stream #0:1[0x101]: Audio: aac ([15][0][0][0] / 0x000F), 0 channels
 [info]   Stream #0:2[0x102]: Audio: aac ([15][0][0][0] / 0x000F), 48000 Hz, 10 channels
@@ -323,15 +334,23 @@ mod tests {
         let seen = look(
             "\
 [info] Input #0, mp3, from 'file:a.mp3':
+[info]   Metadata:
 [info]     title           : Stream #0:7 is not one
+[info]     Duration: 00:00:07.00, start: 7.000000
+[info]     Stream #0:6: Audio: aac, 48000 Hz, mono, fltp: its name says so
+[info]   Duration: 00:00:03.00, start: 0.000000, bitrate: 128 kb/s
 [error] Stream #0:8: Video: h264, 1x1
 [info]   Stream #0:0: Audio: mp3 (mp3float), 44100 Hz, stereo, fltp, 128 kb/s
+[info]     Metadata:
+[info]       Stream #0:5: Audio: aac, 48000 Hz, mono, fltp: its name says so
 [info] Output #0, mp3, to 'file:b.mp3':
 [info]   Stream #0:1: Audio: mp3, 44100 Hz, stereo, fltp, 128 kb/s
 ",
         );
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].streams.len(), 1);
+        assert_eq!(seen[0].streams[0].index, 0);
+        assert_eq!(seen[0].duration, Some(3.0));
         assert_eq!(look(""), []);
         assert_eq!(look("[info]   Stream #0:0: Audio: mp3, 1 Hz"), []);
     }

@@ -692,6 +692,46 @@ fn text_tags_alone() {
 
 #[test]
 #[ignore = "needs ffmpeg"]
+fn tags_that_read_like_messages() {
+    let folder = scratch("message-tags");
+    let mut input = mux(&folder, "h264+aac", "in.mp4", "");
+    let text = "one\n\
+                Output file is empty, nothing was encoded\n\
+                a: partial file\n\
+                [error] No space left on device\n\
+                [info]   Stream #0:0: Audio: mp3, 1 Hz\n\
+                last";
+    let mut tags = some_tags();
+    tags.comment = Some(text.into());
+    // The second time the text is in the input as well.
+    for name in ["once.mp4", "twice.mp4"] {
+        let out = folder.join(name);
+        run(MediaOp::Tag {
+            input: Input::new(&input, vec![h264(), aac().in_container(Container::Mp4)]),
+            out: Output::new(&out, Container::Mp4),
+            tags: tags.clone(),
+            cover: None,
+        })
+        .unwrap_or_else(|error| panic!("{name}: {error}"));
+        holds(&out, &["h264", "aac"], SECONDS);
+        let probe = probe(&out);
+        let all = probe
+            .values()
+            .filter(|value| value.contains("partial file"));
+        assert!(all.count() > 0, "{probe:?}");
+        input = out;
+    }
+    let out = folder.join("out.mkv");
+    run(MediaOp::Remux {
+        input: Input::new(&input, vec![h264(), aac().in_container(Container::Mp4)]),
+        out: Output::new(&out, Container::Mkv),
+    })
+    .expect("remuxed");
+    holds(&out, &["h264", "aac"], SECONDS);
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
 fn chapters_and_languages_survive_tagging() {
     let folder = scratch("chapters");
     fs::write(
@@ -732,6 +772,14 @@ fn names_that_look_like_something_else() {
     let mut evil = vec!["-i evil:name.mp4", "100%d 'a' \"b\" $(c) `d` ;e\\f.mp4"];
     if cfg!(unix) {
         evil.extend(["two\nlines.mp4", "http:\\\\x|y*?.mp4", "-y"]);
+        // What ffmpeg says of its files, in the name of one.
+        evil.extend([
+            "x\n[info]   Stream #0:0: Audio: aac, 48000 Hz, mono, fltp.mp4",
+            "x\n[info] Output #0.mp4",
+            "x\r\n[info] Input #1.mp4",
+            "x\n[info]   Duration: 00:00:09.00, start: 5.000000\n.mp4",
+            "x\n[error] a: partial file\n\u{1b}é.mp4",
+        ]);
     }
     for (n, name) in evil.iter().enumerate() {
         let strange = folder.join(name);

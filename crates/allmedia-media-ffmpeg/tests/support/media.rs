@@ -73,6 +73,10 @@ impl Probe {
         self.values.get(key).map(String::as_str)
     }
 
+    pub(crate) fn values(&self) -> impl Iterator<Item = &String> {
+        self.values.values()
+    }
+
     pub(crate) fn stream(&self, n: usize, key: &str) -> Option<&str> {
         self.get(&format!("streams/stream/{n}/{key}"))
     }

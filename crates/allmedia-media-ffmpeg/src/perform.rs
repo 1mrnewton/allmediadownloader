@@ -1,6 +1,7 @@
 //! One operation from beginning to end, on the thread that may wait.
 
 use std::{
+    ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
     process::ExitStatus,
@@ -17,6 +18,7 @@ use crate::{
     job::Control,
     log::Log,
     look::{Look, Seen},
+    names::Names,
     plan::{self, Cover, Reader, Source, Wish},
     process::{self, Ended, Fed, Feed, Listeners},
     scratch::Scratch,
@@ -241,6 +243,51 @@ impl Measure {
     }
 }
 
+/// What a run said, line by line, with each name in one line whatever is in
+/// the name.
+#[derive(Debug, Default)]
+struct Heard {
+    names: Names,
+    look: Look,
+    log: Log,
+}
+
+impl Heard {
+    fn of(args: &[OsString]) -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(Self {
+            names: Names::of(args),
+            ..Self::default()
+        }))
+    }
+
+    fn listener(heard: &Arc<Mutex<Self>>) -> Box<dyn FnMut(&str) + Send> {
+        let heard = Arc::clone(heard);
+        Box::new(move |line| {
+            let mut heard = heard.lock().unwrap_or_else(PoisonError::into_inner);
+            let Self { names, look, log } = &mut *heard;
+            names.push(line, |line| {
+                look.push(line);
+                log.push(line);
+            });
+        })
+    }
+
+    /// Everything, once the run is over.
+    fn all(heard: &Mutex<Self>) -> (Look, Log) {
+        let mut heard = heard.lock().unwrap_or_else(PoisonError::into_inner);
+        let Self {
+            mut names,
+            mut look,
+            mut log,
+        } = std::mem::take(&mut *heard);
+        names.finish(|line| {
+            look.push(line);
+            log.push(line);
+        });
+        (look, log)
+    }
+}
+
 /// Runs of the program for one operation.
 struct Run<'a> {
     tool: &'a Tool,
@@ -250,24 +297,18 @@ struct Run<'a> {
 impl Run<'_> {
     /// What the inputs hold, as ffmpeg sees them.
     fn look(&self, job: &Job<'_>) -> Result<Vec<Seen>, MediaError> {
-        let heard = Arc::new(Mutex::new((Look::default(), Log::default())));
-        let listener = Arc::clone(&heard);
         let args = plan::look(&job.sources);
+        let heard = Heard::of(&args);
         let ended = self.run(
             &args,
             job.feed.clone(),
             Listeners {
                 stdout: Box::new(|_| {}),
-                stderr: Box::new(move |line| {
-                    let mut heard = listener.lock().unwrap_or_else(PoisonError::into_inner);
-                    heard.0.push(line);
-                    heard.1.push(line);
-                }),
+                stderr: Heard::listener(&heard),
                 fed: Box::new(|_| {}),
             },
         )?;
-        let (look, log) =
-            std::mem::take(&mut *heard.lock().unwrap_or_else(PoisonError::into_inner));
+        let (look, log) = Heard::all(&heard);
         let (status, fed) = ended;
         if let Fed::Failed(path, error) = fed {
             return Err(MediaError::input(path, &error));
@@ -291,23 +332,19 @@ impl Run<'_> {
     /// The work itself. Returns what ffmpeg had to say about it.
     fn work(
         &self,
-        args: &[std::ffi::OsString],
+        args: &[OsString],
         feed: Feed,
         measure: Measure,
         out: &Path,
     ) -> Result<Log, MediaError> {
-        let heard = Arc::new(Mutex::new(Log::default()));
-        let listener = Arc::clone(&heard);
+        let heard = Heard::of(args);
         let (told, fed) = (Arc::clone(self.control), Arc::clone(self.control));
         let (status, fed) = self.run(
             args,
             feed,
             Listeners {
                 stdout: Box::new(move |line| measure.read(line, &told)),
-                stderr: Box::new(move |line| {
-                    let mut log = listener.lock().unwrap_or_else(PoisonError::into_inner);
-                    log.push(line);
-                }),
+                stderr: Heard::listener(&heard),
                 fed: Box::new(move |bytes| {
                     if let Measure::Fed(all) = measure {
                         #[allow(clippy::cast_precision_loss)]
@@ -316,7 +353,7 @@ impl Run<'_> {
                 }),
             },
         )?;
-        let log = std::mem::take(&mut *heard.lock().unwrap_or_else(PoisonError::into_inner));
+        let (_, log) = Heard::all(&heard);
         if let Fed::Failed(path, error) = fed {
             return Err(MediaError::input(path, &error));
         }
@@ -367,7 +404,7 @@ impl Run<'_> {
 
     fn run(
         &self,
-        args: &[std::ffi::OsString],
+        args: &[OsString],
         feed: Feed,
         listeners: Listeners,
     ) -> Result<(ExitStatus, Fed), MediaError> {

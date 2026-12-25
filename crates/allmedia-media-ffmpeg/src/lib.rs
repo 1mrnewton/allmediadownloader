@@ -21,6 +21,7 @@ mod kind;
 mod language;
 mod log;
 mod look;
+mod names;
 mod perform;
 mod plan;
 mod process;
