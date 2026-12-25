@@ -33,6 +33,12 @@ pub enum ExtractError {
     GeoBlocked,
     /// DRM-protected. Never downloaded; reported instead.
     Drm,
+    /// The site is limiting how often we may ask. Trying again later works.
+    RateLimited,
+    /// The site refused for a reason of its own that fits nothing above (a
+    /// download quota, an age check, a post taken down for a rights claim).
+    /// The text is the reason, in words for the user, without a full stop.
+    Refused(String),
     /// Extractors handed the link to each other in a loop.
     RedirectLoop(Url),
     Net(NetError),
@@ -63,6 +69,10 @@ impl fmt::Display for ExtractError {
             Self::NotFound => f.write_str("this media is private, deleted or doesn't exist"),
             Self::GeoBlocked => f.write_str("this media isn't available in your country"),
             Self::Drm => f.write_str("this content is DRM-protected and can't be downloaded"),
+            Self::RateLimited => {
+                f.write_str("the site is limiting requests right now; try again later")
+            }
+            Self::Refused(why) => write!(f, "the site refused: {why}"),
             Self::RedirectLoop(url) => write!(f, "too many redirects between sites at {url}"),
             Self::Net(e) => e.fmt(f),
         }
