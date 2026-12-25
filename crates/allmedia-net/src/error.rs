@@ -1,11 +1,17 @@
 use std::{error::Error, fmt, io};
 
+use hyper_util::client::legacy::connect::{HttpConnector, proxy::Tunnel};
 use reqwest::{
     StatusCode,
     header::{InvalidHeaderName, InvalidHeaderValue},
 };
 use rustls::CertificateError;
+use tower_service::Service;
 use url::Url;
+
+/// How a proxy failed to open a connection to an `https` server. The type is
+/// not exported, but it can be named as what [`Tunnel`] returns.
+type TunnelError = <Tunnel<HttpConnector> as Service<http::Uri>>::Error;
 
 /// Errors from the HTTP layer. Written by hand instead of with `thiserror` to
 /// keep the dependency tree small.
@@ -157,6 +163,14 @@ fn cause(e: &reqwest::Error) -> Option<String> {
         .filter_map(|e| e.downcast_ref::<io::Error>())
         .last();
     let kind = io.map(io::Error::kind);
+    let tunnel = chain(e).find(|e| e.is::<TunnelError>());
+    if tunnel.is_some_and(|e| e.source().is_none()) {
+        // It answered, but not with a connection. The usual reason is a 407;
+        // which one it was can't be told apart by type.
+        return Some(
+            "the proxy did not open the connection; it may need a user name and password".into(),
+        );
+    }
     if e.is_connect() {
         let https = e.url().is_some_and(|url| url.scheme() == "https");
         return match (kind?, io?) {

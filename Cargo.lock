@@ -164,9 +164,11 @@ dependencies = [
  "bytes",
  "http",
  "hyper",
+ "hyper-util",
  "reqwest",
  "rustls",
  "tokio",
+ "tower-service",
  "tracing",
  "url",
 ]
