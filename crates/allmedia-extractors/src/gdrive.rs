@@ -2,7 +2,7 @@
 
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, host_matches, html,
-    types::FileInfo,
+    types::FileInfo, util::percent_decode,
 };
 
 const ID: &str = "gdrive";
@@ -148,26 +148,6 @@ fn unquote(value: &str) -> String {
         out.extend(if c == '\\' { chars.next() } else { Some(c) });
     }
     out
-}
-
-/// Decodes `%XX`; anything else, `+` included, stays as it is.
-pub(crate) fn percent_decode(s: &str) -> String {
-    let hex = |b: Option<&u8>| b.and_then(|b| char::from(*b).to_digit(16));
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && let (Some(high), Some(low)) = (hex(bytes.get(i + 1)), hex(bytes.get(i + 2)))
-        {
-            out.push((high * 16 + low) as u8);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Reads the page Google Drive sends instead of a file. For the "can't scan
@@ -477,7 +457,6 @@ mod tests {
         ] {
             assert_eq!(name_from_disposition(value).as_deref(), want, "{value}");
         }
-        assert_eq!(percent_decode("100%25 é%zz%4"), "100% é%zz%4");
     }
 
     fn read(page: &str, patches: &PatchSet) -> Result<(Url, Option<String>), ExtractError> {

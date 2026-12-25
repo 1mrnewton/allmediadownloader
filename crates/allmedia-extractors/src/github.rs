@@ -3,6 +3,7 @@
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Url,
     types::{FileInfo, Playlist, PlaylistEntry},
+    util::percent_decode,
 };
 use serde_json::Value;
 
@@ -80,26 +81,6 @@ fn archive_name(repo: &str, file: &str) -> Option<String> {
         let name = file.strip_suffix(ext)?.strip_suffix('.')?;
         (!name.is_empty()).then(|| format!("{repo}-{}.{ext}", name.replace('/', "-")))
     })
-}
-
-/// Decodes `%2F` and the like in one path segment.
-pub(crate) fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let hex = |i: usize| bytes.get(i).and_then(|b| (*b as char).to_digit(16));
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && let (Some(high), Some(low)) = (hex(i + 1), hex(i + 2))
-        {
-            out.push((high * 16 + low) as u8);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// `base` with `segments` added to its path, each one encoded whole (a slash

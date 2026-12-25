@@ -1,10 +1,11 @@
 //! Shared Dropbox links. See `docs/extractors/dropbox.md`.
 
 use allmedia_extract::{
-    BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, html, types::FileInfo,
+    BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, html,
+    types::FileInfo, util::percent_decode,
 };
 
-use crate::gdrive::{name_from_disposition, percent_decode};
+use crate::gdrive::name_from_disposition;
 
 const ID: &str = "dropbox";
 

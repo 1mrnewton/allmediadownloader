@@ -2,10 +2,10 @@
 
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, host_matches, html,
-    types::FileInfo,
+    types::FileInfo, util::percent_decode,
 };
 
-use crate::github::{percent_decode, url_with};
+use crate::github::url_with;
 
 const ID: &str = "mediafire";
 

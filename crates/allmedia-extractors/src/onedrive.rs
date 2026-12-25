@@ -2,13 +2,11 @@
 
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Url, host_matches, types::FileInfo,
+    util::percent_decode,
 };
 use serde_json::{Value, json};
 
-use crate::{
-    github::{percent_decode, url_with},
-    gitlab::probe,
-};
+use crate::{github::url_with, gitlab::probe};
 
 const ID: &str = "onedrive";
 

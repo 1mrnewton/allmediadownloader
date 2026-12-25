@@ -149,7 +149,9 @@ pub fn name_from_url(url: &Url) -> String {
     }
 }
 
-fn percent_decode(s: &str) -> String {
+/// Decodes `%XX`. Anything else stays as it is, a `+` and a broken escape
+/// (`%zz`) included; bytes that aren't UTF-8 are replaced.
+pub fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -501,6 +503,26 @@ mod tests {
         h.append(header::SET_COOKIE, "junk".parse().unwrap());
         assert_eq!(cookies_set_by(&h).as_deref(), Some("a=1; tok=x=="));
         assert_eq!(cookies_set_by(&HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn percent_escapes() {
+        for (text, want) in [
+            ("", ""),
+            ("a+b c", "a+b c"),
+            ("a%2Fb%2fc", "a/b/c"),
+            ("caf%C3%A9", "café"),
+            // Decoded once, not until nothing is left.
+            ("%2541", "%41"),
+            ("100%25 é%zz%4", "100% é%zz%4"),
+            ("%", "%"),
+            ("%%41", "%A"),
+            ("%é1", "%é1"),
+            ("%+1", "%+1"),
+            ("x%FFy", "x\u{fffd}y"),
+        ] {
+            assert_eq!(percent_decode(text), want, "{text}");
+        }
     }
 
     #[test]

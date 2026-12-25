@@ -3,11 +3,11 @@
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Url,
     types::{FileInfo, Playlist, PlaylistEntry},
-    util::{ext_from_url, link},
+    util::{ext_from_url, link, percent_decode},
 };
 use serde_json::Value;
 
-use crate::github::{percent_decode, release_title, url_with};
+use crate::github::{release_title, url_with};
 
 const ID: &str = "gitlab";
 
