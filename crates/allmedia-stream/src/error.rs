@@ -98,7 +98,10 @@ pub enum StreamError {
     Unsupported(&'static str),
     /// The server refused with 401, 403 or 410: a signed link has run out.
     /// Planning again gives fresh links, and a fetch into the same folder
-    /// then downloads only what is missing.
+    /// then downloads only what is missing, if both fetches were told what
+    /// the stream is ([`StreamRequest::identity`]).
+    ///
+    /// [`StreamRequest::identity`]: crate::StreamRequest::identity
     Expired {
         /// The piece that was refused, or `None` for the playlist itself.
         piece: Option<PieceId>,

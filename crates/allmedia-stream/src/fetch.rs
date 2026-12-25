@@ -108,6 +108,11 @@ pub struct Fetched {
 /// into a folder an earlier fetch left downloads only what is missing, and
 /// downloads again any piece whose file is gone or not the recorded size.
 ///
+/// A piece an earlier fetch left counts only if its whole link is still the
+/// same. Links that are signed anew every time therefore bring everything
+/// again, unless the caller says what the stream is with
+/// [`StreamRequest::identity`].
+///
 /// Nothing partial comes back as success: either every piece is on disk, or
 /// the result is an error and the complete pieces wait in the folder.
 ///
@@ -117,7 +122,8 @@ pub struct Fetched {
 ///   [`StreamError::Drm`] for streams this crate does not download, each
 ///   before any piece is asked for.
 /// - [`StreamError::Expired`] when the server refuses the playlist or a
-///   piece with 401, 403 or 410. Plan again and fetch into the same folder.
+///   piece with 401, 403 or 410. Plan again and fetch into the same folder,
+///   with the same [`StreamRequest::identity`] as before.
 /// - [`StreamError::Piece`] when a piece is still missing after its
 ///   retries, with the piece's number.
 /// - [`StreamError::Cancelled`] when [`FetchOptions::cancel`] was used.
@@ -129,18 +135,18 @@ pub async fn fetch(
     options: &FetchOptions,
 ) -> Result<Fetched, StreamError> {
     let sender = Sender::new(net, request)?;
-    let layout = tokio::select! {
+    let loaded = tokio::select! {
         biased;
         () = options.cancel.cancelled() => return Err(StreamError::Cancelled),
-        loaded = playlist::load(&sender, &request.url, &options.limits) => {
-            match loaded?.playlist {
-                Playlist::Media(media) => {
-                    pieces::layout(media, &options.limits, options.decryptor.is_some())?
-                }
-                Playlist::Master(_) => return Err(StreamError::NotMediaPlaylist),
-            }
-        }
+        loaded = playlist::load(&sender, &request.url, &options.limits) => loaded?,
     };
+    let Playlist::Media(media) = loaded.playlist else {
+        return Err(StreamError::NotMediaPlaylist);
+    };
+    let can_decrypt = options.decryptor.is_some();
+    // An empty text says nothing about the stream.
+    let stream = request.identity.as_deref().filter(|text| !text.is_empty());
+    let layout = pieces::layout(media, &options.limits, can_decrypt, stream)?;
     download(sender, layout, folder, options).await
 }
 

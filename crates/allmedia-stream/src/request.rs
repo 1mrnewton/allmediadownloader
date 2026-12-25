@@ -24,6 +24,9 @@ pub struct StreamRequest {
     pub url: Url,
     /// Header names and values, sent as written.
     pub headers: Vec<(String, String)>,
+    /// What the stream is, in the caller's words: see
+    /// [`StreamRequest::identity`].
+    pub identity: Option<String>,
 }
 
 impl StreamRequest {
@@ -32,12 +35,32 @@ impl StreamRequest {
         Self {
             url,
             headers: Vec::new(),
+            identity: None,
         }
     }
 
     /// Adds a header.
     pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers.push((name.into(), value.into()));
+        self
+    }
+
+    /// Says what the stream is: `job 42, format hls-720`. The text is for
+    /// [`fetch`](crate::fetch) alone and is never sent.
+    ///
+    /// It decides which pieces in a folder a later fetch accepts. Without
+    /// it, a piece is the same piece only if its whole link is the same, so
+    /// links that were signed anew bring everything again. With it, a piece
+    /// is known by this text, the file name at the end of its link and its
+    /// byte range, and a fetch carries on when the rest of the link has
+    /// changed.
+    ///
+    /// In return the caller promises that the same text always means the
+    /// same stream: the same content at the same quality. A text used for
+    /// two streams can mix their pieces. An empty text says nothing and
+    /// counts as none.
+    pub fn identity(mut self, text: impl Into<String>) -> Self {
+        self.identity = Some(text.into());
         self
     }
 }

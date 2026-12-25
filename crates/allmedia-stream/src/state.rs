@@ -3,7 +3,7 @@
 //! A small text file, one line per complete piece:
 //!
 //! ```text
-//! allmedia-stream 1
+//! allmedia-stream 2
 //! seg-000000.ts 564 9f3ac0d2e41b7a55
 //! seg-000002.ts 940 0c11d6a09e3b2f84
 //! ```
@@ -29,7 +29,10 @@ use tokio::{
 /// The state file's name inside the folder.
 pub(crate) const FILE_NAME: &str = "stream.state";
 
-const HEADER: &str = "allmedia-stream 1";
+/// The number goes up when older files must not be believed any more. In
+/// version 1 an identity covered no more of a link than the file name at its
+/// end, which two qualities of one video can share.
+const HEADER: &str = "allmedia-stream 2";
 
 /// What the state file says about one piece.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,7 +168,7 @@ mod tests {
         let text = std::fs::read_to_string(folder.join(FILE_NAME)).expect("the file");
         assert_eq!(
             text,
-            "allmedia-stream 1\ninit.mp4 0 0000000000000011\nseg-000000.ts 564 9f3ac0d2e41b7a55\n"
+            "allmedia-stream 2\ninit.mp4 0 0000000000000011\nseg-000000.ts 564 9f3ac0d2e41b7a55\n"
         );
         let entries = load(&folder).await.expect("readable");
         assert_eq!(entries.len(), 2);
@@ -185,7 +188,7 @@ mod tests {
 
     #[test]
     fn a_line_cut_short_does_not_count() {
-        let whole = "allmedia-stream 1\nseg-000000.ts 564 9f3ac0d2e41b7a55\n";
+        let whole = "allmedia-stream 2\nseg-000000.ts 564 9f3ac0d2e41b7a55\n";
         assert_eq!(parse(whole).len(), 1);
         // Every way the last line can be cut: none of them is a piece.
         let last = "seg-000001.ts 940 0c11d6a09e3b2f84\n";
@@ -200,7 +203,7 @@ mod tests {
 
     #[test]
     fn lines_that_are_not_ours_are_skipped() {
-        let text = "allmedia-stream 1\n\
+        let text = "allmedia-stream 2\n\
             \n\
             seg-000000.ts 564 9f3ac0d2e41b7a55 extra\n\
             seg-000001.ts many 9f3ac0d2e41b7a55\n\
@@ -221,13 +224,14 @@ mod tests {
     #[test]
     fn another_header_means_nothing_is_complete() {
         assert!(parse("").is_empty());
-        assert!(parse("allmedia-stream 2\nseg-000000.ts 564 9f3ac0d2e41b7a55\n").is_empty());
+        assert!(parse("allmedia-stream 1\nseg-000000.ts 564 9f3ac0d2e41b7a55\n").is_empty());
+        assert!(parse("allmedia-stream 9\nseg-000000.ts 564 9f3ac0d2e41b7a55\n").is_empty());
         assert!(parse("seg-000000.ts 564 9f3ac0d2e41b7a55\n").is_empty());
     }
 
     #[test]
     fn a_later_line_replaces_an_earlier_one() {
-        let text = "allmedia-stream 1\n\
+        let text = "allmedia-stream 2\n\
             seg-000000.ts 1 0000000000000001\n\
             seg-000000.ts 2 0000000000000002\n";
         assert_eq!(

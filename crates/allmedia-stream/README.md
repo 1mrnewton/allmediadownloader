@@ -9,7 +9,8 @@ files in playback order. It does not join them. A muxer takes it from there.
   limits and retries apply.
 - **Resumable**: a small state file in the folder records the complete
   pieces. A second fetch into the same folder asks only for what is missing,
-  also after the links were signed anew.
+  also after the links were signed anew, if the caller says what the stream
+  is.
 - **All or an error**: a piece is written under a temporary name and renamed
   when it is complete and checked. A fetch returns every piece or an error
   that names what failed; nothing partial is reported as success.
@@ -94,22 +95,42 @@ The folder belongs to one stream. Besides the pieces it holds `stream.state`,
 a text file with one line per complete piece:
 
 ```text
-allmedia-stream 1
+allmedia-stream 2
 seg-000000.ts 564 9f3ac0d2e41b7a55
 seg-000002.ts 940 0c11d6a09e3b2f84
 ```
 
 The fields are the piece's file name, its size and its identity. A line is
 added only after the piece has its final name. A fetch trusts a line only if
-it is whole, the identity is the one the playlist gives the piece now, and
+it is whole, the identity is the one the piece has now, and
 the file is there with exactly that size; any other piece is downloaded
 again. So a file that was deleted, cut short or grown by hand comes again,
 and a folder without its state file proves nothing.
 
-A piece's identity is its place in the playlist, the file name at the end of
-its link's path, and its byte range. The host, the folders and the query
-string are left out, because signed links change them every time a stream is
-looked up. That is what lets a fetch carry on after its links ran out.
+**What makes a piece the same piece.** Two qualities of one video often name
+their segments alike, `720p/seg-0.ts` and `360p/seg-0.ts`, so a piece is
+known by its place in the playlist, its whole link (host, path and query)
+and its byte range. A folder with one quality's pieces is worth nothing to a
+fetch of the other.
+
+Links that are signed anew for every visit are other links by that rule, and
+bring everything again: wasteful, never wrong. A caller who knows what the
+stream is can say so:
+
+```rust
+use allmedia_stream::{StreamRequest, Url};
+
+fn request(media: Url) -> StreamRequest {
+    StreamRequest::new(media).identity("job 42, format hls-720")
+}
+```
+
+Then a piece is known by its place, that text, the file name at the end of
+its link and its byte range, and a fetch carries on after its links ran out.
+In return the same text must always mean the same stream, the same content
+at the same quality. The text is never sent; an empty one counts as none.
+
+A state file with another version in its first line counts as no state file.
 
 `FetchOptions::cancel` stops a fetch within moments, also in the middle of a
 piece. It ends with `StreamError::Cancelled` once all its disk work has
@@ -124,7 +145,7 @@ fetch too, but nobody waits for the disk work then.
 | No answer, a timeout, 408, 429, 5xx | The client retries the request itself (`NetConfig::retry`) |
 | Any failure after that: a status such as 404, an answer that is not 200 or 206, a connection that breaks, a body that stops short or has no bytes at all | The whole piece is asked for again, `piece_retries` times (3 by default), waiting 250 ms, then twice as long each time |
 | Still missing after the retries | `StreamError::Piece` with the piece's number, the number of tries and the last cause |
-| 401, 403 or 410, for the playlist or a piece | `StreamError::Expired` at once, with no retry. Look the stream up again and fetch into the same folder |
+| 401, 403 or 410, for the playlist or a piece | `StreamError::Expired` at once, with no retry. Look the stream up again and fetch into the same folder, with the same identity text as before |
 | A server that breaks the rules (see the limits) | `StreamError::Piece` after one try |
 
 A failed or cancelled fetch keeps the complete pieces for the next one.

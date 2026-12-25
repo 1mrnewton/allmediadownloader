@@ -3,7 +3,7 @@
 use std::{sync::Arc, time::Duration};
 
 use allmedia_hls::{ByteRange, MediaPlaylist, Protection};
-use url::Url;
+use url::{Position, Url};
 
 use crate::{Limits, PieceId, StreamError, request::is_http};
 
@@ -56,12 +56,14 @@ pub(crate) struct Layout {
 /// nobody can undo, a link that is not http, a declared size past the
 /// limits.
 ///
+/// `stream` is the caller's word for what the stream is: see [`identity`].
 /// The playlist is taken apart on the way, so its links are not in memory
 /// twice.
 pub(crate) fn layout(
     media: MediaPlaylist,
     limits: &Limits,
     can_decrypt: bool,
+    stream: Option<&str>,
 ) -> Result<Layout, StreamError> {
     let protection = media.protection();
     if let Protection::Drm(system) = &protection {
@@ -107,7 +109,7 @@ pub(crate) fn layout(
             url: map.uri.clone(),
             range: map.byte_range,
             name: format!("init.{}", extension(&map.uri)),
-            identity: identity(&map.uri, map.byte_range),
+            identity: identity(stream, &map.uri, map.byte_range),
             key,
         });
     }
@@ -141,7 +143,7 @@ pub(crate) fn layout(
             url: segment.uri.clone(),
             range: segment.byte_range,
             name: format!("seg-{index:06}.{}", extension(&segment.uri)),
-            identity: identity(&segment.uri, segment.byte_range),
+            identity: identity(stream, &segment.uri, segment.byte_range),
             key,
         });
     }
@@ -239,14 +241,20 @@ fn extension(url: &Url) -> String {
         .map_or_else(|| "bin".to_owned(), str::to_ascii_lowercase)
 }
 
-/// What makes a piece the same piece when the stream is planned again: the
-/// file name at the end of its link's path, and its byte range.
+/// What makes a piece the same piece when the stream is planned again.
 ///
-/// The host, the folders and the query string are left out on purpose.
-/// Signed links change them every time a stream is planned, and a fetch that
-/// carries on after an expired link must still know its pieces. The piece's
-/// place in the playlist is part of its name on disk, so that counts too.
-fn identity(url: &Url, range: Option<ByteRange>) -> u64 {
+/// Without a word from the caller that is its whole link as it is asked for
+/// (host, path and query) and its byte range. Two qualities of a video often
+/// name their segments alike and differ in a folder or in the query, so
+/// nothing less tells them apart.
+///
+/// Signed links change with every plan. A caller who says what the `stream`
+/// is vouches for the rest of the link: then it is that text, the file name
+/// at the end of the link's path, and the byte range.
+///
+/// The piece's place in the playlist is part of its name on disk, so that
+/// counts too, either way.
+fn identity(stream: Option<&str>, url: &Url, range: Option<ByteRange>) -> u64 {
     // FNV-1a, 64 bits: small, and the same on every system and in every
     // version, which a hasher from the standard library does not promise.
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -256,7 +264,20 @@ fn identity(url: &Url, range: Option<ByteRange>) -> u64 {
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         }
     };
-    feed(file_name(url).as_bytes());
+    // The first byte keeps the two kinds apart, and the length keeps the
+    // text and the file name from running into each other.
+    match stream {
+        Some(text) => {
+            feed(&[1]);
+            feed(&(text.len() as u64).to_le_bytes());
+            feed(text.as_bytes());
+            feed(file_name(url).as_bytes());
+        }
+        None => {
+            feed(&[0]);
+            feed(url[..Position::AfterQuery].as_bytes());
+        }
+    }
     match range {
         Some(range) => {
             feed(&[1]);
@@ -283,7 +304,7 @@ mod tests {
     }
 
     fn plain(text: &str) -> Result<Layout, StreamError> {
-        layout(media(text), &Limits::default(), false)
+        layout(media(text), &Limits::default(), false, None)
     }
 
     const TS: &str = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n\
@@ -337,24 +358,64 @@ mod tests {
         assert_ne!(layout.pieces[1].identity, layout.pieces[2].identity);
     }
 
+    fn url(link: &str) -> Url {
+        Url::parse(link).expect("a url")
+    }
+
     #[test]
-    fn a_piece_keeps_its_identity_when_its_link_is_signed_again() {
-        let at = |link: &str| identity(&Url::parse(link).expect("a url"), None);
-        let first = at("https://a.cdn.example/t/111/seg-7.ts?sig=aaa&exp=1");
+    fn without_a_text_only_the_same_link_is_the_same_piece() {
+        let at = |link: &str| identity(None, &url(link), None);
+        let first = at("https://a.example/v/720p/seg-7.ts?sig=aaa");
+        assert_eq!(first, at("https://a.example/v/720p/seg-7.ts?sig=aaa"));
+        // A fragment is not part of what is asked for.
+        assert_eq!(first, at("https://a.example/v/720p/seg-7.ts?sig=aaa#x"));
+        for other in [
+            "https://a.example/v/360p/seg-7.ts?sig=aaa",
+            "https://b.example/v/720p/seg-7.ts?sig=aaa",
+            "https://a.example/v/720p/seg-7.ts?sig=bbb",
+            "https://a.example/v/720p/seg-7.ts",
+            "https://a.example/v/720p/seg-8.ts?sig=aaa",
+        ] {
+            assert_ne!(first, at(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn with_a_text_a_piece_keeps_its_identity_when_its_link_is_signed_again() {
+        let at = |text: &str, link: &str| identity(Some(text), &url(link), None);
+        let first = at("job 42", "https://a.cdn.example/t/111/seg-7.ts?sig=aaa");
         assert_eq!(
             first,
-            at("https://b.cdn.example/t/222/seg-7.ts?sig=bbb&exp=2")
+            at("job 42", "https://b.cdn.example/t/222/seg-7.ts?sig=bbb")
         );
         assert_ne!(
             first,
-            at("https://a.cdn.example/t/111/seg-8.ts?sig=aaa&exp=1")
+            at("job 42", "https://a.cdn.example/t/111/seg-8.ts?sig=aaa")
         );
+        assert_ne!(
+            first,
+            at("job 43", "https://a.cdn.example/t/111/seg-7.ts?sig=aaa")
+        );
+        // The end of the text is not taken for the start of the file name.
+        assert_ne!(
+            at("job 4", "https://a.example/2.ts"),
+            at("job 42", "https://a.example/.ts")
+        );
+        // A text never matches the absence of one.
+        let link = url("https://a.example/seg-7.ts");
+        assert_ne!(identity(Some(""), &link, None), identity(None, &link, None));
+    }
 
-        let url = Url::parse("https://a.cdn.example/all.ts").expect("a url");
+    #[test]
+    fn the_byte_range_counts_with_and_without_a_text() {
+        let file = url("https://a.cdn.example/all.ts");
         let range = |offset, length| Some(ByteRange { length, offset });
-        assert_ne!(identity(&url, None), identity(&url, range(0, 10)));
-        assert_ne!(identity(&url, range(0, 10)), identity(&url, range(10, 10)));
-        assert_eq!(identity(&url, range(5, 10)), identity(&url, range(5, 10)));
+        for text in [None, Some("job 42")] {
+            let of = |range| identity(text, &file, range);
+            assert_ne!(of(None), of(range(0, 10)));
+            assert_ne!(of(range(0, 10)), of(range(10, 10)));
+            assert_eq!(of(range(5, 10)), of(range(5, 10)));
+        }
     }
 
     #[test]
@@ -385,7 +446,7 @@ mod tests {
 
     #[test]
     fn with_a_decryptor_every_encrypted_piece_carries_its_key() {
-        let layout = layout(media(AES), &Limits::default(), true).expect("a layout");
+        let layout = layout(media(AES), &Limits::default(), true, None).expect("a layout");
         let first = layout.pieces[0].key.as_ref().expect("a key");
         assert_eq!(
             first.uri.as_str(),
@@ -419,7 +480,7 @@ mod tests {
              #EXTINF:6,\ns-0.ts\n#EXTINF:6,\ns-1.ts\n#EXT-X-ENDLIST\n",
             "k".repeat(300)
         );
-        let whole = layout(media(&text), &Limits::default(), true).expect("a layout");
+        let whole = layout(media(&text), &Limits::default(), true, None).expect("a layout");
         let link = |index: usize| &whole.pieces[index].key.as_ref().expect("a key").uri;
         assert!(Arc::ptr_eq(link(0), link(1)));
 
@@ -428,7 +489,7 @@ mod tests {
             ..Limits::default()
         };
         assert!(matches!(
-            layout(media(&text), &limits, true),
+            layout(media(&text), &limits, true, None),
             Err(StreamError::LinkTooLong {
                 piece: Some(PieceId::Segment(0)),
                 limit: 300
@@ -442,7 +503,7 @@ mod tests {
             #EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://key\",KEYFORMAT=\"com.apple.streamingkeydelivery\"\n\
             #EXTINF:6,\nseg-0.ts\n";
         for can_decrypt in [false, true] {
-            match layout(media(fairplay), &Limits::default(), can_decrypt) {
+            match layout(media(fairplay), &Limits::default(), can_decrypt, None) {
                 Err(StreamError::Drm { system }) => assert_eq!(system, "FairPlay"),
                 other => panic!("expected a DRM error, got {other:?}"),
             }
@@ -489,13 +550,13 @@ mod tests {
             ..Limits::default()
         };
         assert!(matches!(
-            layout(media(&long), &limits, false),
+            layout(media(&long), &limits, false, None),
             Err(StreamError::LinkTooLong {
                 piece: Some(PieceId::Segment(1)),
                 limit: 200
             })
         ));
-        assert!(layout(media(&long), &Limits::default(), false).is_ok());
+        assert!(layout(media(&long), &Limits::default(), false, None).is_ok());
     }
 
     #[test]
@@ -509,7 +570,7 @@ mod tests {
             ..Limits::default()
         };
         assert!(matches!(
-            layout(media(ranges), &piece, false),
+            layout(media(ranges), &piece, false, None),
             Err(StreamError::TooLarge {
                 piece: Some(PieceId::Segment(1)),
                 limit: 1000
@@ -520,13 +581,13 @@ mod tests {
             ..Limits::default()
         };
         assert!(matches!(
-            layout(media(ranges), &total, false),
+            layout(media(ranges), &total, false, None),
             Err(StreamError::TooLarge {
                 piece: None,
                 limit: 5000
             })
         ));
-        assert!(layout(media(ranges), &Limits::default(), false).is_ok());
+        assert!(layout(media(ranges), &Limits::default(), false, None).is_ok());
     }
 
     #[test]
@@ -536,7 +597,7 @@ mod tests {
             ..Limits::default()
         };
         assert!(matches!(
-            layout(media(TS), &limits, false),
+            layout(media(TS), &limits, false, None),
             Err(StreamError::TooManySegments { limit: 2 })
         ));
     }

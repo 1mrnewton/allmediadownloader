@@ -21,7 +21,7 @@ use support::{Reply, Server, Vod, playlist, segment_index};
 fn recorded(folder: &Path) -> BTreeSet<usize> {
     let text = std::fs::read_to_string(folder.join("stream.state")).unwrap();
     let mut lines = text.lines();
-    assert_eq!(lines.next(), Some("allmedia-stream 1"));
+    assert_eq!(lines.next(), Some("allmedia-stream 2"));
     lines
         .map(|line| {
             let name = line.split(' ').next().unwrap();
@@ -355,7 +355,8 @@ async fn after_an_expired_link_freshly_signed_links_bring_only_the_rest() {
 
     let first = fetch(
         &net,
-        &StreamRequest::new(server.url("/v/index.m3u8?token=old")),
+        &StreamRequest::new(server.url("/v/index.m3u8?token=old"))
+            .identity("job 42, format hls-720"),
         &folder,
         &options,
     )
@@ -376,7 +377,8 @@ async fn after_an_expired_link_freshly_signed_links_bring_only_the_rest() {
     server.forget();
     let second = fetch(
         &net,
-        &StreamRequest::new(server.url("/v/index.m3u8?token=new")),
+        &StreamRequest::new(server.url("/v/index.m3u8?token=new"))
+            .identity("job 42, format hls-720"),
         &folder,
         &options,
     )
@@ -384,6 +386,14 @@ async fn after_an_expired_link_freshly_signed_links_bring_only_the_rest() {
     .unwrap();
     assert_eq!(asked(&server), (8..20).collect());
     assert_byte_exact(&second, &vod);
+
+    // Without the text nothing says that the new links are the same
+    // stream: all of it comes again.
+    server.forget();
+    let plain = StreamRequest::new(server.url("/v/index.m3u8?token=new"));
+    let third = fetch(&net, &plain, &folder, &options).await.unwrap();
+    assert_eq!(asked(&server), (0..20).collect());
+    assert_byte_exact(&third, &vod);
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
@@ -452,5 +462,113 @@ async fn another_stream_in_the_same_folder_is_not_mixed_with_the_first() {
             "segment {index}"
         );
     }
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// Two qualities of one video, `/720p/index.m3u8` and `/360p/index.m3u8`:
+/// segments of the same names and the same sizes, with other bytes.
+async fn two_qualities() -> (Server, Arc<Vod>, Arc<Vod>) {
+    let high = Arc::new(Vod::ts(12));
+    let mut low = Vod::ts(12);
+    for (index, segment) in low.segments.iter_mut().enumerate() {
+        *segment = support::ts_segment(500 + index, segment.len() / 188);
+    }
+    let low = Arc::new(low);
+    for (a, b) in high.segments.iter().zip(&low.segments) {
+        assert_eq!(a.len(), b.len());
+        assert_ne!(a, b);
+    }
+    let server = Server::start({
+        let (high, low) = (Arc::clone(&high), Arc::clone(&low));
+        move |request| match request.path() {
+            path if path.starts_with("/720p/") => high.reply(request),
+            path if path.starts_with("/360p/") => low.reply(request),
+            _ => Reply::status(404),
+        }
+    })
+    .await;
+    (server, high, low)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_quality_with_the_same_names_and_sizes_is_downloaded_whole() {
+    let (server, high, low) = two_qualities().await;
+    let folder = support::folder("two-qualities");
+    let net = support::net();
+    let options = FetchOptions::default();
+
+    // An empty identity text says nothing, so it changes nothing.
+    for text in [None, Some("")] {
+        let request = |path: &str| StreamRequest {
+            identity: text.map(str::to_owned),
+            ..StreamRequest::new(server.url(path))
+        };
+        let first = request("/720p/index.m3u8");
+        let fetched = fetch(&net, &first, &folder, &options).await.unwrap();
+        assert_byte_exact(&fetched, &high);
+
+        server.forget();
+        let second = request("/360p/index.m3u8");
+        let fetched = fetch(&net, &second, &folder, &options).await.unwrap();
+        // Every piece was asked for, in the second quality's folder.
+        assert_eq!(asked(&server), (0..12).collect());
+        assert!(server.targets().iter().all(|t| t.starts_with("/360p/")));
+        assert_byte_exact(&fetched, &low);
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pieces_of_one_identity_text_are_not_accepted_for_another() {
+    let (server, high, low) = two_qualities().await;
+    let folder = support::folder("two-texts");
+    let net = support::net();
+    let options = FetchOptions::default();
+
+    let first = StreamRequest::new(server.url("/720p/index.m3u8")).identity("job 42, hls-720");
+    let fetched = fetch(&net, &first, &folder, &options).await.unwrap();
+    assert_byte_exact(&fetched, &high);
+
+    server.forget();
+    let second = StreamRequest::new(server.url("/360p/index.m3u8")).identity("job 42, hls-360");
+    let fetched = fetch(&net, &second, &folder, &options).await.unwrap();
+    assert_eq!(asked(&server), (0..12).collect());
+    assert_byte_exact(&fetched, &low);
+
+    // Nor does a fetch without a text accept what a text vouched for, on
+    // the very same links.
+    server.forget();
+    let plain = StreamRequest::new(server.url("/360p/index.m3u8"));
+    let fetched = fetch(&net, &plain, &folder, &options).await.unwrap();
+    assert_eq!(asked(&server), (0..12).collect());
+    assert_byte_exact(&fetched, &low);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_folder_with_an_older_state_file_counts_as_empty() {
+    let vod = Arc::new(Vod::ts(6));
+    let server = slow_server(&vod, Duration::ZERO).await;
+    let folder = support::folder("older-state");
+    let net = support::net();
+    let options = FetchOptions::default();
+    let request = StreamRequest::new(server.url("/v/index.m3u8")).identity("job 42");
+    fetch(&net, &request, &folder, &options).await.unwrap();
+
+    // Everything is there and every line would match; only the header is
+    // of the version whose identities said too little.
+    let state = folder.join("stream.state");
+    let text = std::fs::read_to_string(&state).unwrap();
+    std::fs::write(
+        &state,
+        text.replace("allmedia-stream 2", "allmedia-stream 1"),
+    )
+    .unwrap();
+
+    server.forget();
+    let fetched = fetch(&net, &request, &folder, &options).await.unwrap();
+    assert_eq!(asked(&server), (0..6).collect());
+    assert_byte_exact(&fetched, &vod);
+    assert_eq!(recorded(&folder), (0..6).collect());
     std::fs::remove_dir_all(&folder).unwrap();
 }
