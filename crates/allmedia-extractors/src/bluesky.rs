@@ -9,6 +9,7 @@ const ID: &str = "bluesky";
 
 /// Defaults for values kept in the [`PatchSet`].
 const API_BASE: &str = "https://public.api.bsky.app";
+const SIGNED_IN_LABEL: &str = "!no-unauthenticated";
 
 /// Bluesky posts (bsky.app): videos, pictures and links to other sites.
 #[derive(Debug, Clone, Copy, Default)]
@@ -65,7 +66,7 @@ impl Extractor for Bluesky {
             let post = classify(url).ok_or_else(|| ExtractError::Unsupported(url.clone()))?;
             let request = thread_url(&post, cx.patches())?;
             let thread: Value = cx.get_json(ID, &request, &[]).await.map_err(explain)?;
-            from_thread(&thread, url)
+            from_thread(&thread, url, cx.patches())
         })
     }
 }
@@ -95,7 +96,11 @@ fn explain(e: ExtractError) -> ExtractError {
 }
 
 /// Reads the media from a post-thread reply. No I/O.
-fn from_thread(thread: &Value, asked: &Url) -> Result<Extraction, ExtractError> {
+fn from_thread(
+    thread: &Value,
+    asked: &Url,
+    patches: &PatchSet,
+) -> Result<Extraction, ExtractError> {
     let node = &thread["thread"];
     if let Some("app.bsky.feed.defs#notFoundPost" | "app.bsky.feed.defs#blockedPost") =
         node["$type"].as_str()
@@ -105,6 +110,14 @@ fn from_thread(thread: &Value, asked: &Url) -> Result<Extraction, ExtractError> 
     let post = &node["post"];
     if !post["record"].is_object() {
         return Err(ExtractError::parse(ID, "no post in the thread"));
+    }
+    // The author asked apps not to show their posts to signed-out people.
+    let label = patches.str(ID, "signed_in_label", SIGNED_IN_LABEL);
+    if post["author"]["labels"]
+        .as_array()
+        .is_some_and(|l| l.iter().any(|l| l["val"] == label))
+    {
+        return Err(ExtractError::LoginRequired);
     }
     if let Some(to) = link(&post["embed"]["external"]["uri"]) {
         return Ok(Extraction::Redirect(to));
@@ -162,6 +175,7 @@ mod tests {
     }
 
     const LINK: &str = include_str!("../tests/fixtures/bluesky-link.json");
+    const SIGNED_IN: &str = include_str!("../tests/fixtures/bluesky-signed-in-only.json");
 
     fn json(s: &str) -> Value {
         serde_json::from_str(s).expect("json")
@@ -169,7 +183,7 @@ mod tests {
 
     fn parse(thread: &Value) -> Result<Extraction, ExtractError> {
         let asked = url("https://bsky.app/profile/sample.example/post/3k");
-        from_thread(thread, &asked)
+        from_thread(thread, &asked, &PatchSet::new())
     }
 
     #[test]
@@ -182,6 +196,11 @@ mod tests {
 
     #[test]
     fn failures() {
+        assert!(matches!(
+            parse(&json(SIGNED_IN)),
+            Err(ExtractError::LoginRequired)
+        ));
+
         for kind in ["notFoundPost", "blockedPost"] {
             let thread = serde_json::json!({
                 "thread": { "$type": format!("app.bsky.feed.defs#{kind}") }
