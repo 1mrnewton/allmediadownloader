@@ -11,14 +11,13 @@ use gpui::{
     LayoutId, Pixels, Render, SharedString, Style, Window, div, prelude::*, px, relative,
 };
 
-use super::fitted::text_width;
 use crate::{
     input::{SelectAll, Submit, TextInput},
     theme::{
         BORDER, CARET_W, CONTROL_MD, FeaturesExt, R_MD, Ring, SP_8, SP_12, TEXT_MD, TextExt, Theme,
         features_data, focus_ring,
     },
-    ui::is_keyboard_nav,
+    ui::{is_keyboard_nav, text_width},
 };
 
 /// What the user did in the field.

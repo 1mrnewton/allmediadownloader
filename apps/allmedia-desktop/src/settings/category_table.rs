@@ -9,9 +9,8 @@ use gpui::{
 };
 
 use super::{
-    categories::{Category, OTHER, moved, standard},
+    categories::{Category, OTHER, matches_line, moved, standard},
     dialog::{CategoryDialog, Saved},
-    fitted::{path_line, rules_line},
     parts::{column_gap, note},
     values::{Change, Row},
     view::{Over, SettingsView},
@@ -24,7 +23,7 @@ use crate::{
     },
     ui::{
         Button, ButtonKind, Dialog, DialogEvent, DialogText, IconButton, Menu, MenuEntry, MenuItem,
-        cut_text, icon, menu_below, shows_ring,
+        cut_text, fitted_line, icon, menu_below, path_line, shows_ring,
     },
 };
 
@@ -556,6 +555,15 @@ fn columns(
         )
         .child(column(CAT_COL_FOLDER).child(folder))
         .child(column(CONTROL_SM).child(more))
+}
+
+/// What a category matches, and how much more.
+fn rules_line(id: &'static str, category: &Category) -> impl IntoElement + use<> {
+    let rules: Vec<_> = category.rules().map(str::to_owned).collect();
+    let whole = rules.join(" ");
+    fitted_line(id, whole.clone(), whole, move |fits| {
+        matches_line(rules.iter().map(String::as_str), fits)
+    })
 }
 
 fn folder(path: &Path, t: &Theme) -> Div {

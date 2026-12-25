@@ -5,10 +5,12 @@ use std::{cell::Cell, path::Path, rc::Rc};
 
 use gpui::{Div, Hsla, KeyDownEvent, KeyUpEvent, Window, div, prelude::*, px};
 
-use super::fitted::path_line;
-use crate::theme::{
-    BORDER, CONTROL_MD, FeaturesExt, SETTINGS_CONTENT_W, SETTINGS_NAV_W, SP_4, SP_8, SP_12, SP_24,
-    TEXT_MD, TEXT_SM, TextExt, Theme, features_data,
+use crate::{
+    theme::{
+        BORDER, CONTROL_MD, FeaturesExt, SETTINGS_CONTENT_W, SETTINGS_NAV_W, SP_4, SP_8, SP_12,
+        SP_24, TEXT_MD, TEXT_SM, TextExt, Theme, features_data,
+    },
+    ui::path_line,
 };
 
 // ---- text and lines --------------------------------------------------------------

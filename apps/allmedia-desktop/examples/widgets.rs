@@ -26,6 +26,12 @@ mod check;
 mod drive;
 #[path = "../src/fonts.rs"]
 mod fonts;
+#[allow(dead_code)] // The path line needs two of these.
+#[path = "../src/format.rs"]
+mod format;
+#[allow(dead_code)] // As above.
+#[path = "../src/paths.rs"]
+mod paths;
 #[path = "../src/theme.rs"]
 mod theme;
 // The gallery shows the controls, not everything the window draws with.
