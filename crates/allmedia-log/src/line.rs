@@ -142,19 +142,38 @@ fn without_link_secrets(text: &str) -> String {
 
 /// One link as the log may hold it: scheme, host and path. Events are cleaned
 /// of whole links as they are written; this is for a text that is meant to be
-/// a link and may lack the scheme, or have a space in its query.
+/// a link and may lack the scheme, have a space in its query, or be broken in
+/// another way. Where it cannot be told whether something is part of a login,
+/// `…` stands for the link.
 pub fn bare_link(link: &str) -> String {
-    let mut out = String::with_capacity(link.len());
-    let is_scheme = |s: &str| s.chars().all(|c| c.is_ascii_alphanumeric());
-    let link = match link.split_once("://") {
-        Some((scheme, link)) if is_scheme(scheme) => {
-            out.push_str(scheme);
-            out.push_str("://");
-            link
-        }
-        _ => link,
+    let link = link.trim();
+    let is_scheme = |s: &str| {
+        s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
     };
-    push_link(link, &mut out);
+    let (scheme, rest) = match link.split_once("://") {
+        Some((scheme, rest)) if is_scheme(scheme) => (&link[..scheme.len() + 3], rest),
+        _ => ("", link),
+    };
+    let mut out = scheme.to_owned();
+    // A login ends at an `@`, which may be encoded. With a slash, `?` or `#`
+    // before it, the login may have ended earlier, or its password holds that
+    // character, or what looks like a scheme is its name. Without a colon or
+    // a `//` it is only a path with an `@` in it.
+    let start = rest.trim_start_matches(SLASHES);
+    let unsure = start
+        .rfind('@')
+        .max(start.rfind("%40"))
+        .map(|at| &start[..at])
+        .is_some_and(|before| {
+            before.contains(['/', '\\', '?', '#'])
+                && (before.contains(':') || before.contains("//"))
+        });
+    if unsure {
+        out.push('…');
+    } else {
+        push_link(rest, &mut out);
+    }
     out
 }
 
@@ -166,11 +185,18 @@ fn link_end(text: &str) -> usize {
         .unwrap_or(text.len())
 }
 
+/// Browsers and URL parsers take one for the other.
+const SLASHES: [char; 2] = ['/', '\\'];
+
 /// Appends what may be known of a link, given without its `scheme://`.
 fn push_link(link: &str, out: &mut String) {
     let mut link = link.split(['?', '#']).next().unwrap_or("");
     loop {
-        let host_end = link.find(['/', '\\']).unwrap_or(link.len());
+        // More slashes than two do not make the host a part of the path.
+        let host = link.trim_start_matches(SLASHES);
+        out.push_str(&link[..link.len() - host.len()]);
+        link = host;
+        let host_end = link.find(SLASHES).unwrap_or(link.len());
         let (host, path) = link.split_at(host_end);
         let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
         if !is_host(host) {
@@ -189,8 +215,12 @@ fn push_link(link: &str, out: &mut String) {
 }
 
 /// Whether this can be `host` or `host:port`. Anything else after a colon is
-/// a password with a `/`, `?` or `#` in it that cut the link short.
+/// a password with a `/`, `?` or `#` in it that cut the link short. With a `%`
+/// it is a link that was encoded as a whole, its login and query too.
 fn is_host(text: &str) -> bool {
+    if text.contains('%') {
+        return false;
+    }
     match text.rsplit_once(':') {
         // The colons of an IPv6 address are inside brackets.
         Some((host, _)) if host.starts_with('[') && !host.ends_with(']') => true,
@@ -283,6 +313,11 @@ mod tests {
                 "http://[::1]:80/a http://[::1] http://a.test:8080: refused",
                 "http://[::1]:80/a http://[::1] http://a.test:8080: refused",
             ),
+            // Slashes that are too many.
+            (
+                "https:///u:p@a.test/v?t=1 file:///C:/a.mp4",
+                "https:///a.test/v file:///C:/a.mp4",
+            ),
             // A link inside another one's path.
             (
                 "https://old.test/web/https://u:p@a.test/v?t=1 n=1",
@@ -293,6 +328,7 @@ mod tests {
             ("https://u:pa?ss@a.test/v n=1", "https://… n=1"),
             ("https://u:pa/ss@a.test/v n=1", "https://… n=1"),
             ("https://u:pa#ss@a.test/v n=1", "https://… n=1"),
+            ("https://u%3Apass%40a.test%2Fv%3Ft=1 n=1", "https://… n=1"),
             // Links without a host carry everything in the query.
             (
                 "magnet:?xt=urn:btih:ab&tr=http://t.test/key/announce n=1",
@@ -315,8 +351,56 @@ mod tests {
             ("magnet:?xt=1", "magnet:"),
             ("not a link", "not a link"),
             ("", ""),
+            ("  https://u:p@a.test/v ", "https://a.test/v"),
+            ("git+https://u:p@a.test/v", "git+https://a.test/v"),
+            ("//u:p@a.test/v?t=1", "//a.test/v"),
+            ("https:///u:p@a.test/v", "https:///a.test/v"),
+            ("\\\\u:p@a.test\\v", "\\\\a.test\\v"),
+            ("u:p@a.test", "a.test"),
+            ("//token@a.test/v", "//a.test/v"),
+            // Without a login there is nothing to be unsure about.
+            ("ftp:/a.test/v?t=1", "ftp:/a.test/v"),
+            (
+                "view-source:https://a.test/v?t=1",
+                "view-source:https://a.test/v",
+            ),
+            // An `@` in a path, with no colon that could be a login's.
+            ("a.test/@name/v", "a.test/@name/v"),
+            ("https://a.test/pkg@1.2/v", "https://a.test/pkg@1.2/v"),
+            ("a.test/v?mail=me@b.test", "a.test/v"),
         ] {
-            assert_eq!(bare_link(link), kept);
+            assert_eq!(bare_link(link), kept, "{link}");
+        }
+    }
+
+    #[test]
+    fn a_broken_link_that_may_hold_a_login_is_left_out() {
+        for link in [
+            "ftp:/user:SECRET@h.test/x?token=1",
+            "https:/user:SECRET@h.test/v",
+            "https:\\\\user:SECRET@h.test\\v",
+            "view-source:https://user:SECRET@h.test/v",
+            "\"https://user:SECRET@h.test/v\"",
+            "ht\ttps://user:SECRET@h.test/v",
+            "https//SECRET@h.test/v",
+            // A password with a character that ends the host.
+            "user:12/SECRET@h.test/v",
+            "user:12?SECRET@h.test/v",
+            "user:12#SECRET@h.test/v",
+            "user:/SECRET@h.test/v",
+            // The whole link percent-encoded, its query with it.
+            "https%3A%2F%2Fuser%3ASECRET%40h.test%2Fv%3Ftoken%3DSECRET",
+            "https:%2F%2Fuser:SECRET%40h.test/v",
+            "https:/user:SECRET%40h.test/v",
+        ] {
+            assert_eq!(bare_link(link), "…", "{link}");
+        }
+        for link in [
+            "https://user:12/SECRET@h.test/v",
+            "https://user:12?SECRET@h.test/v",
+            "https://a.test/web/https://user:SECRET@h.test/v",
+        ] {
+            assert_eq!(bare_link(link), "https://…", "{link}");
         }
     }
 
