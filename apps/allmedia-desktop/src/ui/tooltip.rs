@@ -57,6 +57,9 @@ pub(crate) fn cut_text(
         })
 }
 
+/// See [`fitted`].
+const WIDTH_SLACK: f32 = 1.001;
+
 /// Text of at most `lines` lines, ended by "…" where it does not fit. `cut`
 /// is set to whether that was needed.
 ///
@@ -71,8 +74,12 @@ fn fitted(text: SharedString, lines: usize, cut: Rc<Cell<bool>>) -> Div {
     let drawn = canvas(
         |_, _, _| (),
         move |bounds, (), window, cx| {
-            // Layout rounds sizes: do not cut a text for a hair.
-            let width = bounds.size.width.ceil();
+            // A hair more than the box. Layout rounds sizes, and a text must
+            // not be cut for that. It also keeps these lines apart from those
+            // of `whole`: gpui keeps shaped lines by their width and forgets
+            // that they were clamped, so at the same width the line count
+            // would never be over `lines`.
+            let width = bounds.size.width.ceil() * WIDTH_SLACK;
             let fits = |text| line_count(&shape(text, width, window)) <= lines;
             let shown = fit(&text, fits);
             cut.set(shown != text);
