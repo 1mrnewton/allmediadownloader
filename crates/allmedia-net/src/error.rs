@@ -4,6 +4,7 @@ use reqwest::{
     StatusCode,
     header::{InvalidHeaderName, InvalidHeaderValue},
 };
+use rustls::CertificateError;
 use url::Url;
 
 /// Errors from the HTTP layer. Written by hand instead of with `thiserror` to
@@ -135,7 +136,10 @@ fn cause(e: &reqwest::Error) -> Option<String> {
         return Some("host not found".into());
     }
     if let Some(tls) = chain(e).find_map(|e| e.downcast_ref::<rustls::Error>()) {
-        return Some(format!("the secure connection (TLS) failed: {tls}"));
+        return Some(match tls {
+            rustls::Error::InvalidCertificate(e) => bad_certificate(e),
+            _ => format!("the secure connection (TLS) failed: {tls}"),
+        });
     }
     if e.is_builder() {
         let header = chain(e).find_map(|e| e.downcast_ref::<http::Error>())?;
@@ -181,6 +185,25 @@ fn cause(e: &reqwest::Error) -> Option<String> {
             .any(hyper::Error::is_incomplete_message)
     };
     (cut || no_reply()).then(|| "the connection closed before the reply was complete".into())
+}
+
+/// Why a server's certificate was turned down.
+fn bad_certificate(e: &CertificateError) -> String {
+    use CertificateError as C;
+    let what = match e {
+        C::Expired | C::ExpiredContext { .. } => "has expired",
+        C::NotValidYet | C::NotValidYetContext { .. } => "is not valid yet",
+        C::NotValidForName | C::NotValidForNameContext { .. } => "is for another name",
+        C::Revoked => "was revoked",
+        C::UnknownIssuer => "is not trusted",
+        // Here the check is the system's, which gives its reason in words only:
+        // "“localhost” certificate is not trusted".
+        C::Other(reason) if cfg!(any(windows, target_vendor = "apple")) => {
+            return format!("the server's certificate was not accepted: {reason}");
+        }
+        _ => "is not valid",
+    };
+    format!("the server's certificate {what}")
 }
 
 /// Every error below `e`, outermost first. Looks inside `io::Error` too, whose
@@ -248,6 +271,46 @@ mod tests {
         );
         assert_eq!(err.url(), Some(&url));
         assert_eq!(NetError::Config("x".into()).url(), None);
+    }
+
+    #[test]
+    fn certificate_faults_in_words() {
+        use std::{sync::Arc, time::Duration};
+
+        use rustls::{OtherError, pki_types::UnixTime};
+
+        use super::CertificateError as C;
+
+        let time = UnixTime::since_unix_epoch(Duration::from_secs(1_800_000_000));
+        for (fault, words) in [
+            (C::Expired, "the server's certificate has expired"),
+            (
+                C::ExpiredContext {
+                    time,
+                    not_after: UnixTime::since_unix_epoch(Duration::ZERO),
+                },
+                "the server's certificate has expired",
+            ),
+            (C::NotValidYet, "the server's certificate is not valid yet"),
+            (
+                C::NotValidForName,
+                "the server's certificate is for another name",
+            ),
+            (C::Revoked, "the server's certificate was revoked"),
+            (C::UnknownIssuer, "the server's certificate is not trusted"),
+            (C::BadEncoding, "the server's certificate is not valid"),
+        ] {
+            assert_eq!(bad_certificate(&fault), words);
+        }
+
+        let reason = "“localhost” certificate is not trusted: -67843";
+        let other = C::Other(OtherError(Arc::new(io::Error::other(reason))));
+        let words = if cfg!(any(windows, target_vendor = "apple")) {
+            format!("the server's certificate was not accepted: {reason}")
+        } else {
+            "the server's certificate is not valid".into()
+        };
+        assert_eq!(bad_certificate(&other), words);
     }
 
     #[test]
