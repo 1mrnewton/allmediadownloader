@@ -1,4 +1,252 @@
 //! Which block to ask which peer for next, and which peers to serve.
+//!
+//! [`Picker`] chooses the requests of one torrent and [`Choker`] the peers
+//! that get something back. Both only decide. They open no socket and no
+//! file, and they read no clock: every time is a [`Duration`] since a moment
+//! that the caller has chosen once, such as the start of the download. What
+//! looks random in them comes from a seed. The same calls with the same
+//! seed therefore give the same answers.
+//!
+//! [`Duration`]: std::time::Duration
+//!
+//! # What is asked for first
+//!
+//! [`Picker::next`] gives a peer blocks of 16 KiB of pieces that the peer has
+//! and that are [wanted](Picker::set_files), in this order:
+//!
+//! 1. pieces of which other blocks were asked for already, because only a
+//!    whole piece can be checked and passed on;
+//! 2. while fewer than four pieces are complete, any piece, chosen by the
+//!    seed: the first ones should come quickly, and rare pieces do not;
+//! 3. then the piece that the fewest peers have, before it is gone. Among
+//!    equals one that the peer [suggested](Picker::suggested), else the seed
+//!    decides.
+//!
+//! In each of the three a piece of a higher [`Priority`] comes first. While a
+//! peer chokes us, only the pieces count that it
+//! [allows all the same](Picker::allowed_fast).
+//!
+//! [Sequential mode](Picker::set_sequential) replaces 2 and 3 by the order of
+//! the torrent, behind the first and the last piece of every file.
+//!
+//! **Endgame.** When no wanted block is free any more, the ones that are
+//! still on their way are asked from further peers, each from three at most.
+//! The first one to arrive ends the other requests, and
+//! [`Received::New`] names the peers to send a cancel to.
+//!
+//! # Time limits
+//!
+//! The picker does not know how long is too long. The caller decides that and
+//! says so with [`Picker::timed_out`]. Without it, a piece would wait for as
+//! long as a silent peer stays connected.
+//!
+//! # Bad peers
+//!
+//! The hash of a piece says that something in it is wrong, but not what.
+//!
+//! - If one peer sent the whole piece, [`Failed::bad`] names it.
+//! - If several did, the piece is fetched again from a single peer, and each
+//!   of the senders is on probation: it is only asked for whole pieces, by
+//!   itself, until it has sent as many good ones as it had a part in failed
+//!   ones.
+//!
+//! So a peer whose blocks are always bad is named by the **first piece it
+//! completes after its first failure**. Besides these two, only pieces can
+//! fail because of it in which it already had a part at the time of that
+//! first failure: it had sent a block of them or been asked for one. With `n`
+//! such pieces that makes at most **`2 + n` failed pieces**, however many
+//! good peers there are.
+//!
+//! A piece that is reserved for one peer is started over by another if the
+//! first one leaves, or if it chokes us or sends nothing and there is nothing
+//! else left to do. The blocks that had come are then asked for again, also
+//! those that [`Picker::received`] had called new. After the third time the
+//! piece is open to everyone, those on probation included, so that a swarm of
+//! slow peers gets it done. That is the one exception to the bound: such a
+//! piece can fail once more, and then the count starts anew.
+//!
+//! # What it costs
+//!
+//! The pieces are kept in order, so `next` looks at the best ones only. A
+//! peer passes over those it does not have, and remembers how far it has
+//! come: a piece is passed over once and not again in the next call. All
+//! pieces are gone through when a peer with many of them joins or leaves,
+//! when files are chosen, when the mode changes and when the fourth piece is
+//! complete. [`Picker::looked_at`] counts.
+//!
+//! # Whom to serve
+//!
+//! [`Choker::round`] is due every 10 seconds and returns what changes.
+//!
+//! - While downloading, the slots go to the interested peers that sent us
+//!   most in the last 20 seconds.
+//! - While seeding they go to those that took most, except for one, which
+//!   goes to the peer that has waited longest, for 30 seconds.
+//! - Beside the slots one peer is served on trial ("optimistic unchoke"),
+//!   another one every 30 seconds. One that was never served is three times
+//!   as likely to be drawn. It is how peers get to show what they can send,
+//!   and how we get to know them.
+//! - A peer that left our requests open for 60 seconds without sending a
+//!   block is snubbed: it gets no slot, only the trial.
+//!
+//! # Together with a connection
+//!
+//! [`Connection`](crate::peer::Connection) knows what may be said, and these
+//! two decide what is said. Every [`Event`](crate::peer::Event) of a
+//! connection has its method here, and what comes out goes through
+//! [`Connection::send`](crate::peer::Connection::send) before it is written.
+//!
+//! When a peer is choked, the choke is sent first, and then a reject for each
+//! block in [`Connection::to_reject`](crate::peer::Connection::to_reject).
+//!
+//! ```
+//! use std::collections::BTreeMap;
+//! use std::time::Duration;
+//!
+//! use allmedia_torrent::peer::{Block, Connection, Event, Message, Violation};
+//! use allmedia_torrent::picker::{Choker, Picker, PeerKey, Received};
+//!
+//! struct Swarm {
+//!     picker: Picker,
+//!     choker: Choker,
+//!     connections: BTreeMap<PeerKey, Connection>,
+//!     /// What is to be written to the sockets.
+//!     outbox: Vec<(PeerKey, Vec<u8>)>,
+//! }
+//!
+//! impl Swarm {
+//!     /// After the handshakes.
+//!     fn join(&mut self, peer: PeerKey, connection: Connection, now: Duration) {
+//!         if let Some(pieces) = connection.peer_pieces() {
+//!             self.picker.join(peer, pieces.clone());
+//!         }
+//!         self.choker.join(peer, now);
+//!         self.connections.insert(peer, connection);
+//!     }
+//!
+//!     fn send(&mut self, peer: PeerKey, message: &Message<'_>) -> Result<(), Violation> {
+//!         let Some(connection) = self.connections.get_mut(&peer) else {
+//!             return Ok(());
+//!         };
+//!         connection.send(message)?;
+//!         let mut bytes = Vec::new();
+//!         message.encode_into(&mut bytes);
+//!         self.outbox.push((peer, bytes));
+//!         Ok(())
+//!     }
+//!
+//!     /// For every event of a connection.
+//!     fn event(&mut self, peer: PeerKey, event: Event<'_>, now: Duration) -> Result<(), Violation> {
+//!         match event {
+//!             Event::Pieces => {
+//!                 let connection = self.connections.get(&peer);
+//!                 if let Some(pieces) = connection.and_then(|c| c.peer_pieces()) {
+//!                     self.picker.set_pieces(peer, pieces.clone());
+//!                 }
+//!             }
+//!             Event::Have(piece) => self.picker.have(peer, piece),
+//!             Event::Choked { dropped } => self.picker.choked(peer, &dropped),
+//!             Event::Unchoked => self.picker.unchoked(peer),
+//!             Event::AllowedFast(piece) => self.picker.allowed_fast(peer, piece),
+//!             Event::Suggested(piece) => self.picker.suggested(peer, piece),
+//!             Event::Rejected(block) => self.picker.rejected(peer, block, now),
+//!             Event::Interested => self.choker.interested(peer, true),
+//!             Event::NotInterested => self.choker.interested(peer, false),
+//!             Event::ExtendedHandshake(handshake) => {
+//!                 if let Some(requests) = handshake.request_queue {
+//!                     self.picker.set_queue_limit(peer, requests);
+//!                 }
+//!             }
+//!             Event::Block { block, data } => {
+//!                 self.choker.received(peer, block.length, now);
+//!                 if let Received::New { complete, cancel } = self.picker.received(peer, block, now) {
+//!                     for other in cancel {
+//!                         self.send(other, &Message::Cancel(block))?;
+//!                     }
+//!                     // Write `data`. If the piece is `complete`, check its
+//!                     // hash and tell the picker: `verified` or `failed`.
+//!                     # let _ = (data, complete);
+//!                 }
+//!             }
+//!             _ => {}
+//!         }
+//!         self.ask(peer, now)
+//!     }
+//!
+//!     /// Says whether we want something, and keeps enough requests open.
+//!     fn ask(&mut self, peer: PeerKey, now: Duration) -> Result<(), Violation> {
+//!         let interesting = self.picker.is_interesting(peer);
+//!         let told = self.connections.get(&peer).map(|c| c.is_interested());
+//!         if told.is_some_and(|told| told != interesting) {
+//!             let message = if interesting { Message::Interested } else { Message::NotInterested };
+//!             self.send(peer, &message)?;
+//!         }
+//!         let wanted = self.picker.wanted_requests(peer, now);
+//!         let room = wanted.saturating_sub(self.picker.requested(peer).len());
+//!         for block in self.picker.next(peer, room, now) {
+//!             self.send(peer, &Message::Request(block))?;
+//!         }
+//!         let asking = self.picker.requested(peer).len() > 0;
+//!         self.choker.asking(peer, asking, now);
+//!         Ok(())
+//!     }
+//!
+//!     /// When `choker.next_round()` has come.
+//!     fn round(&mut self, now: Duration) -> Result<(), Violation> {
+//!         let changes = self.choker.round(now);
+//!         for peer in changes.choke {
+//!             self.send(peer, &Message::Choke)?;
+//!             let open: Vec<Block> = match self.connections.get(&peer) {
+//!                 Some(connection) => connection.to_reject().collect(),
+//!                 None => Vec::new(),
+//!             };
+//!             for block in open {
+//!                 self.send(peer, &Message::Reject(block))?;
+//!             }
+//!         }
+//!         for peer in changes.unchoke {
+//!             self.send(peer, &Message::Unchoke)?;
+//!         }
+//!         Ok(())
+//!     }
+//! }
+//! #
+//! # use allmedia_torrent::{Info, bencode::Item, peer::{Bitfield, Reserved}};
+//! # let info = Item::dict([
+//! #     ("length", Item::from(20_000)),
+//! #     ("name", Item::from("file")),
+//! #     ("piece length", Item::from(32_768)),
+//! #     ("pieces", Item::from(vec![0; 20])),
+//! # ]);
+//! # let info = Info::from_bytes(&info.encode())?;
+//! # let fast = Reserved::NONE.with_fast();
+//! # let (peer, now) = (PeerKey(1), Duration::ZERO);
+//! # let mut swarm = Swarm {
+//! #     picker: Picker::new(&info, &Bitfield::none(1), 7)?,
+//! #     choker: Choker::new(7),
+//! #     connections: BTreeMap::new(),
+//! #     outbox: Vec::new(),
+//! # };
+//! # swarm.join(peer, Connection::new(fast, fast, Some(1)), now);
+//! # let (first, second) = (vec![1; 16_384], vec![1; 3_616]);
+//! # for message in [
+//! #     Message::HaveAll,
+//! #     Message::Interested,
+//! #     Message::Unchoke,
+//! #     Message::Piece { index: 0, begin: 0, data: &first },
+//! #     Message::Piece { index: 0, begin: 16_384, data: &second },
+//! # ] {
+//! #     let event = swarm.connections.get_mut(&peer).map(|c| c.receive(message));
+//! #     swarm.event(peer, event.unwrap_or(Ok(Event::Nothing))?, now)?;
+//! # }
+//! # swarm.round(now)?;
+//! # assert!(swarm.picker.verified(0).is_empty() && swarm.picker.is_complete());
+//! # let sent: Vec<u8> = swarm.outbox.iter().map(|(_, bytes)| bytes[4]).collect();
+//! # assert_eq!(sent, [2, 6, 6, 1]); // interested, two requests, unchoke
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! When the connection ends, both are told with `leave`.
 
 mod begun;
 mod choker;
