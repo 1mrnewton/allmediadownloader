@@ -597,6 +597,70 @@ async fn files_found_by_an_extractor_download_under_their_own_name() {
     core.shutdown().await.unwrap();
 }
 
+/// Stands in for an extractor with a bug: it panics instead of answering.
+struct Broken;
+
+impl Extractor for Broken {
+    fn id(&self) -> &'static str {
+        "broken"
+    }
+
+    fn matches(&self, url: &Url) -> bool {
+        url.path().starts_with("/broken/")
+    }
+
+    fn extract<'a>(
+        &'a self,
+        _cx: &'a ExtractCx,
+        _url: &'a Url,
+    ) -> BoxFuture<'a, Result<Extraction, ExtractError>> {
+        Box::pin(async move { panic!("an extractor bug, made up for this test") })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crashing_job_fails_and_frees_its_queue_slot() {
+    let server = serve(ServerConfig::new(64 * KIB)).await;
+    let dir = temp_dir("crash");
+    let mut c = config(&dir);
+    c.max_active = 1;
+    let mut registry = Registry::new();
+    registry.add(Broken);
+    registry.set_fallback(Generic);
+    c.extractors = registry;
+    let core = Core::spawn(c).await.unwrap();
+
+    // One slot: the second job can only start once the first has let go.
+    let broken = core
+        .add(AddRequest::new(format!("{}/broken/1", server.base)))
+        .await
+        .unwrap();
+    let behind = core
+        .add(AddRequest::new(server.url().as_str()))
+        .await
+        .unwrap();
+
+    let failed = wait_for(&core, broken, "failure", |j| {
+        matches!(j.state, JobState::Failed { .. })
+    })
+    .await;
+    let JobState::Failed { reason } = failed.state else {
+        unreachable!()
+    };
+    assert!(reason.contains("internal error"), "{reason}");
+    let done = wait_for(&core, behind, "completion", is(JobState::Completed)).await;
+    assert_eq!(std::fs::read(done.dest.unwrap()).unwrap(), *server.body);
+
+    // It is an ordinary failed job: it can be tried again, and fails again
+    // without getting stuck.
+    core.resume(broken).await.unwrap();
+    wait_for(&core, broken, "second failure", |j| {
+        matches!(j.state, JobState::Failed { .. })
+    })
+    .await;
+    core.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn bad_format_selectors_are_rejected() {
     let dir = temp_dir("selector");
