@@ -64,11 +64,11 @@ dependencies = [
 name = "allmedia-cli"
 version = "0.1.0"
 dependencies = [
- "allmedia-engine",
+ "allmedia-core",
  "allmedia-extract",
  "allmedia-extractors",
  "allmedia-net",
- "serde_json",
+ "allmedia-testkit",
  "tokio",
 ]
 
