@@ -1,7 +1,7 @@
 //! Pinterest pins (pinterest.com, pin.it). See `docs/extractors/pinterest.md`.
 
 use allmedia_extract::{
-    BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url,
+    BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, host_matches,
     types::{Author, FileInfo, Format, MediaInfo, Playlist, PlaylistEntry, Protocol, Thumbnail},
     util::{ext_from_url, link, new_format, new_media, text, title_from_text},
 };
@@ -173,6 +173,11 @@ fn from_reply(reply: &Value, id: &str) -> Result<Extraction, ExtractError> {
         .map_err(|e| ExtractError::parse(ID, format!("pin id: {e}")))?;
 
     let mut items = items(pin);
+    if items.iter().all(|i| matches!(i, Item::Picture(_)))
+        && let Some(player) = other_sites_player(pin)
+    {
+        return Ok(Extraction::Redirect(player));
+    }
     let title = title(pin).unwrap_or_else(|| format!("Pinterest pin {id}"));
     match items.len() {
         0 => Err(ExtractError::NoMedia(page)),
@@ -342,6 +347,13 @@ fn largest_picture(images: &Value) -> Option<Url> {
         .map(|(_, url)| url)
 }
 
+/// The player of another site, for a pin that only shows it.
+fn other_sites_player(pin: &Value) -> Option<Url> {
+    // GIF pins name their own file here.
+    link(&pin["embed"]["src"])
+        .filter(|url| !host_matches(url, "pinimg.com") && !url.host_str().is_some_and(is_pinterest))
+}
+
 fn title(pin: &Value) -> Option<String> {
     ["title", "grid_title", "description"]
         .iter()
@@ -493,6 +505,7 @@ mod tests {
     const STORY: &str = include_str!("../tests/fixtures/pinterest-story.json");
     const CAROUSEL: &str = include_str!("../tests/fixtures/pinterest-carousel.json");
     const PICTURE: &str = include_str!("../tests/fixtures/pinterest-picture.json");
+    const EMBED: &str = include_str!("../tests/fixtures/pinterest-embed.json");
     const GONE: &str = include_str!("../tests/fixtures/pinterest-not-found.json");
     const PIN: &str = "1000000000000001";
 
@@ -600,6 +613,19 @@ mod tests {
             panic!("expected a file");
         };
         assert_eq!(file.name, "Sample Pinner on Pinterest.png");
+    }
+
+    #[test]
+    fn another_sites_player_is_handed_over() {
+        let mut pin = reply(EMBED);
+        assert!(matches!(
+            from_reply(&pin, PIN),
+            Ok(Extraction::Redirect(to)) if to.host_str() == Some("player.video.example")
+        ));
+        // A GIF pin names its own file there.
+        pin["resource_response"]["data"]["embed"]["src"] =
+            "https://i.pinimg.com/originals/aa/00/01/aa0001.gif".into();
+        assert!(matches!(from_reply(&pin, PIN), Ok(Extraction::File(_))));
     }
 
     #[test]
