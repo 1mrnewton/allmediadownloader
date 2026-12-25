@@ -8,7 +8,11 @@ use allmedia_engine::{
     SourceRequest, UrlSource,
 };
 use allmedia_store::JobId;
-use tokio::sync::{mpsc, oneshot};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::AbortHandle,
+};
+use tracing::error;
 
 use crate::{media::Media, naming::part_path};
 
@@ -35,6 +39,9 @@ pub(crate) enum Internal {
         /// The error is already a message for the user.
         result: Result<Outcome, String>,
     },
+    /// The task panicked, so no `Finished` will come. Sent by the watcher
+    /// that [`JobTask::spawn`] starts.
+    Crashed { id: JobId, generation: u64 },
 }
 
 /// One download's life: find the media, probe, get a destination, download.
@@ -51,7 +58,29 @@ pub(crate) struct JobTask {
 }
 
 impl JobTask {
-    pub(crate) async fn run(self) {
+    /// Runs the job in a task of its own and returns the handle that aborts
+    /// it (safe only until the engine has been started).
+    ///
+    /// A panic ends the task without a `Finished`, and the job would hold its
+    /// queue slot for ever. So a second task waits for the first and reports
+    /// a panic as `Crashed`. An abort is not reported: whoever aborted the
+    /// task has already dealt with the job.
+    pub(crate) fn spawn(self) -> AbortHandle {
+        let (id, generation, itx) = (self.id, self.generation, self.itx.clone());
+        let task = tokio::spawn(self.run());
+        let abort = task.abort_handle();
+        tokio::spawn(async move {
+            if let Err(e) = task.await
+                && e.is_panic()
+            {
+                error!(%id, "download task crashed: {e}");
+                let _ = itx.send(Internal::Crashed { id, generation });
+            }
+        });
+        abort
+    }
+
+    async fn run(self) {
         let (id, generation) = (self.id, self.generation);
         let finish = |result| {
             let _ = self.itx.send(Internal::Finished {

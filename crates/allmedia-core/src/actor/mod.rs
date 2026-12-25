@@ -14,7 +14,7 @@ use allmedia_net::Net;
 use allmedia_store::{JobId, JobRecord, JobState, Store};
 use tokio::{
     sync::{broadcast, mpsc, oneshot},
-    task::JoinHandle,
+    task::AbortHandle,
     time::{MissedTickBehavior, interval},
 };
 use tracing::{debug, info, warn};
@@ -42,7 +42,9 @@ struct Run {
     /// Distinguishes this run from earlier ones of the same job, so a late
     /// message from a cancelled run can't touch the new one.
     generation: u64,
-    task: JoinHandle<()>,
+    /// Stops the job's task. Only for [`Phase::Probing`]: later the engine
+    /// runs in a task of its own and is stopped through its control.
+    task: AbortHandle,
     phase: Phase,
     pause_requested: bool,
 }

@@ -16,6 +16,9 @@ use crate::{
     task::{Internal, JobTask},
 };
 
+/// What the user reads when a job's task panicked. The details are in the log.
+const CRASHED: &str = "the app hit an internal error with this download; try again";
+
 impl Actor {
     /// Starts queued jobs, oldest first, while there are free slots.
     pub(super) async fn schedule(&mut self) {
@@ -69,7 +72,7 @@ impl Actor {
         self.next_generation += 1;
 
         let generation = job.generation;
-        let task = tokio::spawn(job.run());
+        let task = job.spawn();
         if let Some(entry) = self.jobs.get_mut(&id) {
             entry.meter = SpeedMeter::new();
             entry.run = Some(Run {
@@ -119,6 +122,18 @@ impl Actor {
                 if self.run_mut(id, generation).is_some() {
                     self.finished(id, result).await;
                 }
+            }
+            Internal::Crashed { id, generation } => {
+                let Some(run) = self.run_mut(id, generation) else {
+                    return;
+                };
+                // The engine has a task of its own, which outlives the
+                // job's: stop it, or it would go on writing the file of a
+                // job that has failed.
+                if let Phase::Downloading(control) = &run.phase {
+                    control.pause();
+                }
+                self.finished(id, Err(CRASHED.into())).await;
             }
         }
     }
