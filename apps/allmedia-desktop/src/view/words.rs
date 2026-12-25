@@ -159,8 +159,8 @@ pub(super) fn refused_link(text: &str) -> &'static str {
 }
 
 /// Said when the core did not take `texts`, which are some or all of the `of`
-/// links the app was opened with: how many, and why. They are not repeated:
-/// there is no telling what they were.
+/// links the app was given from outside: how many, and why. They are not
+/// repeated: there is no telling what they were.
 pub(super) fn opened_with(texts: &[String], of: usize, error: &CoreError) -> String {
     let count = texts.len();
     let verb = if count == 1 { "wasn’t" } else { "weren’t" };

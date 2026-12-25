@@ -29,7 +29,7 @@ use std::{
 };
 
 use allmedia_core::{Core, CoreConfig, CoreHandle};
-use allmedia_ipc::{Answer, Link};
+use allmedia_ipc::Link;
 use gpui::{
     App, AppContext, Application, Bounds, KeyBinding, TitlebarOptions, Window,
     WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowOptions, actions, point, px,
@@ -39,7 +39,7 @@ use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
 use crate::{
-    instance::{Claimed, Place},
+    instance::{Claimed, Place, WindowTask},
     paths::Paths,
     quit::{LastSave, QUIT_WAIT},
     startup::{Cause, Failure},
@@ -167,7 +167,7 @@ fn open_main(
         claimed,
         links,
     } = started;
-    let (reception, shows) = claimed.map(|claimed| claimed.serve(core.clone())).unzip();
+    let (reception, tasks) = claimed.map(|claimed| claimed.serve(core.clone())).unzip();
     let last_save = Arc::new(LastSave::new(core.clone(), QUIT_WAIT).closing(reception));
     save_on_every_way_out(&last_save, cx);
 
@@ -214,8 +214,8 @@ fn open_main(
         }
     };
     cx.activate(true);
-    if let Some(shows) = shows {
-        show_when_asked(window, shows, cx);
+    if let Some(tasks) = tasks {
+        do_for_others(window, tasks, cx);
     }
 
     // Links passed on the command line (or by "Open with") are added.
@@ -232,22 +232,32 @@ fn open_main(
     }
 }
 
-/// Brings the window to the front whenever the user starts the app again.
-fn show_when_asked(
+/// Has the window do what comes of the requests of other processes. It comes
+/// to the front whenever the user starts the app again.
+fn do_for_others(
     window: WindowHandle<MainView>,
-    mut shows: mpsc::UnboundedReceiver<Answer>,
+    mut tasks: mpsc::UnboundedReceiver<WindowTask>,
     cx: &mut App,
 ) {
     cx.spawn(async move |cx| {
-        while let Some(answer) = shows.recv().await {
-            let shown = cx.update(|cx| {
-                cx.activate(true);
-                window.update(cx, |_, window, _| window.activate_window())
-            });
-            // Without a window the app is ending. The answer is dropped, and
-            // the other process starts in its place.
-            if matches!(shown, Ok(Ok(()))) {
-                answer.accept();
+        while let Some(task) = tasks.recv().await {
+            match task {
+                WindowTask::Show(answer) => {
+                    let shown = cx.update(|cx| {
+                        cx.activate(true);
+                        window.update(cx, |_, window, _| window.activate_window())
+                    });
+                    // Without a window the app is ending. The answer is
+                    // dropped, and the other process starts in its place.
+                    if matches!(shown, Ok(Ok(()))) {
+                        answer.accept();
+                    }
+                }
+                WindowTask::Tell(refused) => {
+                    let _ = window.update(cx, |view, _, cx| {
+                        view.opened_links_refused(&refused, cx);
+                    });
+                }
             }
         }
     })

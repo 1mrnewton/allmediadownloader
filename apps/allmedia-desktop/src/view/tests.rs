@@ -14,8 +14,8 @@ use tokio::runtime::Runtime;
 
 use super::{commands::Command, model::Area, *};
 use crate::{
-    input,
-    instance::add_each,
+    do_for_others, input,
+    instance::{Place, add_each, take_place},
     quit::wait_for,
     testing::{Folders, PATIENCE},
     theme::{ReduceMotion, ThemeChoice},
@@ -754,6 +754,35 @@ fn links_refused_at_launch_are_told_in_a_toast(cx: &mut TestAppContext) {
         toasts.read_with(screen.cx, |toasts, _| toasts.texts()),
         ["2 links weren’t added. Only http and https links can be downloaded."]
     );
+}
+
+#[gpui::test]
+fn links_of_a_second_start_that_are_refused_are_told_in_a_toast(cx: &mut TestAppContext) {
+    let mut screen = open("second-refused", cx);
+    let data = screen.folders.0.data.clone();
+    let Place::App(Ok(claimed)) = take_place(&data, &[]) else {
+        panic!("not the app");
+    };
+    let (_reception, tasks) = claimed.serve(screen.read(|view| view.core.clone()));
+    let window = screen.cx.window_handle().downcast::<MainView>().unwrap();
+    screen.cx.update(|_, cx| do_for_others(window, tasks, cx));
+
+    let good = screen.server.url().to_string();
+    let links = ["magnet:?xt=urn:btih:abc", &good].map(Link::new);
+    let second = thread::spawn(move || take_place(&data, &links));
+    // It ends once the window has come forward.
+    while !second.is_finished() {
+        screen.a_while();
+    }
+    assert!(matches!(second.join().unwrap(), Place::HandedOver));
+    let toasts = screen.read(|view| view.toasts.clone());
+    assert_eq!(
+        toasts.read_with(screen.cx, |toasts, _| toasts.texts()),
+        ["1 of 2 links wasn’t added. Magnet links can’t be downloaded yet."]
+    );
+    screen.until("the good link", |view| {
+        view.list.order(Filter::All).len() == 1
+    });
 }
 
 // ---- the buttons of a row ---------------------------------------------------

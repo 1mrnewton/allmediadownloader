@@ -55,8 +55,9 @@ impl MainView {
         self.complain(words::error_text(error), cx);
     }
 
-    /// The core did not take some of the links the app was opened with.
-    /// Whoever asked it has written the log's line.
+    /// The core did not take some of the links the app was opened with, or
+    /// another process has handed to it. Whoever asked it has written the
+    /// log's line.
     pub(crate) fn opened_links_refused(&mut self, refused: &Refused, cx: &mut Context<Self>) {
         let Refused { why, texts, of } = refused;
         self.complain(words::opened_with(texts, *of, why), cx);
