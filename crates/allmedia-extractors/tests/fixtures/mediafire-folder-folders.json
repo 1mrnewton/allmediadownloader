@@ -1,0 +1,38 @@
+{
+  "response": {
+    "action": "folder\/get_content",
+    "asynchronous": "no",
+    "folder_content": {
+      "chunk_size": "1000",
+      "content_type": "folders",
+      "chunk_number": "1",
+      "folderkey": "abcde12345fgh",
+      "folders": [
+        {
+          "folderkey": "zyxwv98765utr",
+          "name": "Older",
+          "description": "",
+          "tags": "",
+          "privacy": "public",
+          "created": "2017-02-02 16:14:42",
+          "revision": "1",
+          "flag": "0",
+          "permissions": {
+            "value": "1",
+            "explicit": "0",
+            "read": "1",
+            "write": "0"
+          },
+          "file_count": "1",
+          "folder_count": "0",
+          "dropbox_enabled": "no",
+          "created_utc": "2017-02-02T22:14:42Z"
+        }
+      ],
+      "more_chunks": "no",
+      "revision": "1"
+    },
+    "result": "Success",
+    "current_api_version": "1.5"
+  }
+}

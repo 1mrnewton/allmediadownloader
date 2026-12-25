@@ -1,0 +1,74 @@
+{
+  "response": {
+    "action": "folder\/get_content",
+    "asynchronous": "no",
+    "folder_content": {
+      "chunk_size": "1000",
+      "content_type": "files",
+      "chunk_number": "1",
+      "folderkey": "abcde12345fgh",
+      "files": [
+        {
+          "quickkey": "abcde12345fghij",
+          "hash": "0000000000000000000000000000000000000000000000000000000000000000",
+          "filename": "Notes & drafts (final).tar.gz",
+          "description": "",
+          "size": "1642669",
+          "privacy": "public",
+          "created": "2017-04-14 14:57:54",
+          "password_protected": "no",
+          "mimetype": "application\/x-gzip",
+          "filetype": "archive",
+          "view": "0",
+          "edit": "0",
+          "revision": "1",
+          "flag": "0",
+          "permissions": {
+            "value": "1",
+            "explicit": "0",
+            "read": "1",
+            "write": "0"
+          },
+          "downloads": "48",
+          "views": "0",
+          "links": {
+            "normal_download": "https:\/\/www.mediafire.com\/file\/abcde12345fghij\/Notes_%26_drafts_%28final%29.tar.gz\/file"
+          },
+          "created_utc": "2017-04-14T19:57:54Z"
+        },
+        {
+          "quickkey": "bcdef12345fghij",
+          "hash": "0000000000000000000000000000000000000000000000000000000000000000",
+          "filename": "locked.zip",
+          "description": "",
+          "size": "1642669",
+          "privacy": "public",
+          "created": "2017-04-14 14:57:54",
+          "password_protected": "yes",
+          "mimetype": "application\/x-gzip",
+          "filetype": "archive",
+          "view": "0",
+          "edit": "0",
+          "revision": "1",
+          "flag": "0",
+          "permissions": {
+            "value": "1",
+            "explicit": "0",
+            "read": "1",
+            "write": "0"
+          },
+          "downloads": "48",
+          "views": "0",
+          "links": {
+            "normal_download": "https:\/\/www.mediafire.com\/file\/bcdef12345fghij\/locked.zip\/file"
+          },
+          "created_utc": "2017-04-14T19:57:54Z"
+        }
+      ],
+      "more_chunks": "no",
+      "revision": "1"
+    },
+    "result": "Success",
+    "current_api_version": "1.5"
+  }
+}
