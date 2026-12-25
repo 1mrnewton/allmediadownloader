@@ -25,7 +25,9 @@ use allmedia_media::{
     StreamDesc, VideoCodec,
 };
 use allmedia_media_cutlass::CutlassBackend;
-use cutlass_isobmff::{CodecId, Demux, Edit, IsoBmff, MediaKind, SliceSource};
+use cutlass_isobmff::{
+    CodecId, Demux, Edit, IsoBmff, IsoBmffMux, MediaKind, Mux, MuxOptions, SliceSource,
+};
 
 /// How long a test may wait for anything before it is counted as hung.
 pub(crate) const PATIENCE: Duration = Duration::from_secs(60);
@@ -305,6 +307,51 @@ fn read_bytes(bytes: &[u8]) -> Result<Movie, String> {
         movie_timescale,
         tracks: tracks.into_iter().map(|(_, track)| track).collect(),
     })
+}
+
+/// Writes `to` as a plain MP4 holding the one track of a fixture `times`
+/// over, end to end: a larger input for the tests that need a run to take
+/// a while. It is made with Cutlass's writer, so no program is needed.
+pub(crate) fn grow(name: &str, times: u32, to: &Path) {
+    let bytes = fs::read(fixture(name)).expect("read the fixture");
+    let mut source = SliceSource::new(&bytes);
+    let mut demux = IsoBmff::open(&mut source).expect("open the fixture");
+    let stream = demux.streams().first().expect("one track").clone();
+    let mut packets = Vec::new();
+    while let Some(packet) = demux.read_packet(&mut source).expect("read a sample") {
+        packets.push(packet);
+    }
+
+    let file = io::BufWriter::new(fs::File::create(to).expect("create the larger file"));
+    let mut mux = IsoBmffMux::new(file, MuxOptions::default());
+    let mut params = stream.params.clone();
+    params.track_id = 0;
+    let id = mux.add_stream(&params).expect("add the track");
+    let mut clock = 0i64;
+    for _ in 0..times {
+        for packet in &packets {
+            let mut packet = packet.clone();
+            let offset = packet.pts - packet.dts;
+            packet.track_id = id;
+            packet.dts = clock;
+            packet.pts = clock + offset;
+            clock += i64::from(packet.duration);
+            mux.write_packet(&packet).expect("write a sample");
+        }
+    }
+    // The same start as the fixture, and a length left open: the writer
+    // fills in the whole track.
+    let edits: Vec<Edit> = stream
+        .edits
+        .iter()
+        .map(|edit| Edit {
+            segment_duration: 0,
+            ..*edit
+        })
+        .collect();
+    mux.set_edits(id, edits).expect("set the edits");
+    let mut file = mux.finish_into().expect("finish the larger file");
+    io::Write::flush(&mut file).expect("flush the larger file");
 }
 
 /// The top-level boxes of a file, in order, by their four letters.
