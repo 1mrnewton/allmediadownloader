@@ -380,6 +380,24 @@ async fn post_is_not_repeated_after_a_redirect() {
 }
 
 #[tokio::test]
+async fn stops_after_max_redirects() {
+    let (url, stats) = serve(vec![Reply {
+        headers: "Location: /file\r\n",
+        ..Reply::status("302 Found")
+    }])
+    .await;
+    let net = Net::new(&NetConfig {
+        max_redirects: 2,
+        ..fast_retry_config()
+    })
+    .unwrap();
+
+    let err = net.send_builder(net.get(url)).await.unwrap_err();
+    assert!(matches!(err, NetError::Transport(e) if e.is_redirect()));
+    assert_eq!(stats.requests.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
 async fn get_is_repeated_after_server_errors_and_lost_connections() {
     let (url, stats) = serve(vec![
         Reply::status("500 Internal Server Error"),
