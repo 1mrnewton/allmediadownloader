@@ -7,7 +7,7 @@ use crate::html::{self, Tag};
 pub(super) struct Player {
     /// The start tag. `None` for `<source>` tags outside of `<video>` and
     /// `<audio>`, which some player components take: neighbours are the
-    /// choices of one player.
+    /// choices of one player, with its subtitles perhaps between them.
     pub(super) tag: Option<Tag>,
     pub(super) sources: Vec<Tag>,
 }
@@ -37,19 +37,24 @@ fn scan(page: &str, scripts: bool) -> Vec<Player> {
     let mut players: Vec<Player> = Vec::new();
     // Whether the last player is an element that is still open.
     let mut is_open = false;
-    // Where the last `<source>` outside of an element ended.
+    // Where the last `<source>` outside of an element ended, or what may stand
+    // between it and a neighbour. `None` once something else came.
     let mut stray_end: Option<usize> = None;
     let mut at = 0;
     while let Some(i) = lower[at..].find('<') {
         let start = at + i;
         at = start + 1;
         let rest = &lower[at..];
+        let is_adjacent = stray_end
+            .take()
+            .is_some_and(|end| page[end..start].trim().is_empty());
         if rest.starts_with("!--") {
             // Looked for from the opening dashes on: `<!-->` is a comment.
             let Some(end) = rest[1..].find("-->") else {
                 break;
             };
             at += 1 + end + "-->".len();
+            stray_end = is_adjacent.then_some(at);
         } else if !scripts && is_named(rest, "script") {
             let Some(end) = rest.find("</script") else {
                 break;
@@ -72,17 +77,23 @@ fn scan(page: &str, scripts: bool) -> Vec<Player> {
             if !is_open {
                 if source.attr("src").is_none() {
                     // A picture's: those have a `srcset`.
+                    stray_end = is_adjacent.then_some(at);
                     continue;
                 }
-                let is_neighbour = stray_end.is_some_and(|e| page[e..start].trim().is_empty());
-                if !is_neighbour {
+                if !is_adjacent {
                     players.push(Player::default());
                 }
-                stray_end = Some(end);
+                stray_end = Some(at);
             }
             if let Some(player) = players.last_mut() {
                 player.sources.push(source);
             }
+        } else if let Some(name) = ["/source", "track", "/track"]
+            .into_iter()
+            .find(|n| is_named(rest, n))
+        {
+            (_, at) = html::start_tag(page, at + name.len());
+            stray_end = is_adjacent.then_some(at);
         }
     }
     players
@@ -138,6 +149,22 @@ mod tests {
         assert_eq!(links(&on_page(page)), ["a b", "c", "d", "e f", "g"]);
         assert_eq!(on_page(page)[0].tag, None);
 
+        // What may stand between two of one player, and what may not.
+        for (between, one) in [
+            ("<!-- better --> <!---->\n", true),
+            ("</source>", true),
+            (r#"<track src="en.vtt"></track> <TRACK src="de.vtt">"#, true),
+            (r#"<source data-src="c">"#, true),
+            ("<!-- a -->x<!-- b -->", false),
+            ("<track src=\"en.vtt\">Or", false),
+            ("</my-player><my-player>", false),
+            ("<video></video>", false),
+        ] {
+            let page = format!(r#"<source src="a">{between}<source src="b">"#);
+            let strays = on_page(&page).into_iter().filter(|p| p.tag.is_none());
+            assert_eq!(strays.count(), if one { 1 } else { 2 }, "{between}");
+        }
+
         // Pictures have sources as well.
         let picture = r#"<picture><source srcset="a.webp"><source srcset="a.avif">
             <img src="a.jpg"></picture>"#;
@@ -184,6 +211,11 @@ mod tests {
             "<!-->",
             "<script>",
             "<source>",
+            "<source src=a>",
+            "<source src=a></source",
+            "<source src=a><!---->",
+            "<source src=a> x ",
+            "<track",
             "<video a=\"",
             "<video><source>",
         ] {
