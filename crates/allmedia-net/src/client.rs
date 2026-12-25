@@ -109,7 +109,8 @@ impl Net {
     /// returns the last reply whatever its status, so the caller can read the
     /// headers and body of a refusal. Check [`NetResponse::status`] first.
     ///
-    /// An `Err` means there was no reply at all.
+    /// An `Err` means no reply was reached: the connection failed, or there
+    /// were too many redirects.
     pub async fn send_any(&self, request: Request) -> Result<NetResponse, NetError> {
         let url = request.url().clone();
         let method = request.method().clone();
