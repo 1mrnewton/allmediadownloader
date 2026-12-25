@@ -18,6 +18,12 @@
 //! to be decoded before it is shown. So the picture is held until one of them
 //! says so ([`Held`]).
 //!
+//! When none can say so any longer, because the stream is over or its clock
+//! starts anew, the sound does: a picture is shown when it says if the sound
+//! went on until then. If the sound was over before, one picture alone is
+//! taken for damaged when the sound ended together with the pictures before
+//! it. That can move the last picture of a stream, and no other.
+//!
 //! What comes before the first key picture of the whole stream can't be
 //! decoded and is left out. After that nothing is: a later file that does not
 //! start with a key picture is copied as it is, and players show what they
@@ -94,6 +100,9 @@ pub(crate) struct Picture {
     /// is the same for all.
     delay: Option<i64>,
     reordered: bool,
+    /// The latest time that is right and that a picture is shown at, since
+    /// the clock last started anew.
+    shown: Option<i64>,
 }
 
 impl Picture {
@@ -112,6 +121,7 @@ impl Picture {
             step: USUAL,
             delay: None,
             reordered: false,
+            shown: None,
         }
     }
 
@@ -200,13 +210,46 @@ impl Picture {
         self.adrift = true;
         self.collect(out)?;
         self.held.extend(self.last.take());
-        self.release(|frame| match end {
-            // The sound went on until it is shown.
-            Some(sound) => sound.is_some_and(|sound| frame.pts <= sound.saturating_add(SECOND)),
-            None => is_short(frame),
-        });
+        self.close(end.flatten());
         out.extend(self.held.drain(..).map(|held| held.frame));
         Ok(())
+    }
+
+    /// Decides for all pictures that wait when no other comes that could say
+    /// it: the stream is over, or its clock starts anew. `sound` is the last
+    /// time the sound had, where that is known.
+    fn close(&mut self, sound: Option<i64>) {
+        let held = self.held.iter().enumerate();
+        let mut waiting: Vec<(i64, usize)> = held
+            .filter(|(_, held)| held.passed.is_some())
+            .map(|(at, held)| (held.frame.packet.pts, at))
+            .collect();
+        waiting.sort_unstable();
+        // The sound went on until these are shown.
+        let is_heard = |show: i64| sound.is_some_and(|sound| show <= sound.saturating_add(SECOND));
+        let silent = waiting.iter().filter(|(show, _)| !is_heard(*show)).count();
+        for (show, at) in waiting {
+            let decode = self.held[at].frame.packet.dts;
+            let before = self.shown.map_or(decode, |shown| shown.max(decode));
+            // Damage hits one of them. It is no sign of any when the sound had
+            // gone on without a picture before, or was over long ago.
+            let is_told = |sound: i64| silent > 1 || (sound - before).abs() > SECOND;
+            let in_order = show <= before
+                || (show - before <= MINUTE && !self.is_in_step() && sound.is_none_or(is_told));
+            self.decide(at, is_heard(show) || in_order);
+        }
+    }
+
+    /// Whether a picture that waits would be shown after this time.
+    fn is_waiting_beyond(&self, show: i64) -> bool {
+        let mut waiting = self.held.iter().filter(|held| held.passed.is_some());
+        waiting.any(|held| held.frame.packet.pts > show)
+    }
+
+    /// Whether every picture so far was shown when it was decoded. Then none
+    /// waits for others.
+    fn is_in_step(&self) -> bool {
+        self.delay == Some(0) && !self.reordered
     }
 
     /// Decides for all pictures that wait, by `is_right`.
@@ -230,6 +273,7 @@ impl Picture {
         if is_right {
             let delay = packet.pts.saturating_sub(packet.dts);
             self.reordered |= *self.delay.get_or_insert(delay) != delay;
+            self.shown = self.shown.max(Some(packet.pts));
         } else {
             packet.pts = packet.dts.saturating_add(self.delay.unwrap_or(0));
         }
@@ -293,15 +337,28 @@ impl Picture {
         };
         if let Some(mut last) = self.last.take() {
             let step = decode.saturating_sub(last.frame.packet.dts);
+            let is_new = last.frame.file != file;
+            let is_due = (step - self.step).abs() <= self.step.max(ROUNDING);
             if last.frame.file == file && (1..=LONGEST).contains(&step) {
                 self.step = step;
             }
             last.frame.packet.duration = u32::try_from(self.step).unwrap_or(1);
             self.held.push_back(last);
+            // A key picture is shown after all that are decoded before it.
+            let is_before = unit.keyframe && self.is_waiting_beyond(show.at());
+            if step < -ROUNDING || (is_new && !is_due && is_before) {
+                // The clock starts anew, and this one says nothing of those
+                // before it.
+                self.close(None);
+                self.shown = None;
+            }
             self.pass(decode, out);
         }
         let (show, passed) = match show {
-            Show::At(show) => (show, None),
+            Show::At(show) => {
+                self.shown = self.shown.max(Some(show));
+                (show, None)
+            }
             Show::Perhaps(show) => (show, Some(0)),
         };
         let frame = Frame {
@@ -365,6 +422,14 @@ enum Show {
     At(i64),
     /// At this time, or it is wrong.
     Perhaps(i64),
+}
+
+impl Show {
+    fn at(&self) -> i64 {
+        match self {
+            Self::At(at) | Self::Perhaps(at) => *at,
+        }
+    }
 }
 
 /// A picture that is complete and waits.
@@ -509,7 +574,7 @@ mod tests {
 
     #[test]
     fn a_picture_is_not_shown_long_after_it_is_decoded() {
-        let got = read(vec![picture(true, Some((5_000_000, 3600)))]);
+        let got = read(vec![picture(true, Some((6_000_000, 3600)))]);
         assert_eq!(got.expect("read"), [(3600, 3600, 3000)]);
 
         // One that differs from all others is wrong, and no sign that the
@@ -558,12 +623,48 @@ mod tests {
         let slow: Vec<_> = slow.into_iter().zip((0..).map(|at| at * far)).collect();
         assert_eq!(shown(&slow, None), slow);
 
-        // At the end only the sound can say it.
+        // At the end the sound says it.
         let end = &stands[..5];
         assert_eq!(shown(end, Some(2 * far)), end);
+        // Without it, or when it is over long before, they are trusted, as
+        // more than one of them says the same.
+        assert_eq!(shown(end, None), end);
+        assert_eq!(shown(end, Some(30_000)), end);
+        // One alone is taken for damaged when the sound ends with the
+        // pictures before it, and not when it was over earlier or goes on.
+        let end = &stands[..4];
         let mut early = end.to_vec();
-        (early[3].0, early[4].0) = (18_000, 25_200);
+        early[3].0 = 18_000;
         assert_eq!(shown(end, Some(30_000)), early);
+        for sound in [None, Some(-100_000), Some(200_000), Some(far)] {
+            assert_eq!(shown(end, sound), end, "{sound:?}");
+        }
+    }
+
+    #[test]
+    fn pictures_that_wait_are_not_judged_by_a_clock_that_starts_anew() {
+        // The last of the first file is shown after one that stands for long.
+        let far = 1_080_000;
+        let first = [(7200, 0), (18_000, 3600), (10_800, 7200), (far, 10_800)];
+        for start in [0, 5000, 100_000] {
+            let mut track = Picture::new(Codec::H264, Place::Description);
+            let mut out = Vec::new();
+            for (number, (show, decode)) in first.into_iter().enumerate() {
+                let pes = picture(number == 0, Some((show, decode)));
+                track.push(pes, &mut out).expect("read");
+            }
+            for number in 0..40 {
+                let decode = start + number * 3600;
+                let pes = picture(number == 0, Some((decode + 7200, decode)));
+                let pes = Pes { position: 1, ..pes };
+                track.push(pes, &mut out).expect("read");
+            }
+            track.finish(Some(None), &mut out).expect("read");
+            let shown: Vec<i64> = out.iter().map(|frame| frame.packet.pts).collect();
+            assert_eq!(shown[..4], [7200, 18_000, 10_800, far], "{start}");
+            let later = (0..40).map(|number| start + number * 3600 + 7200);
+            assert!(shown[4..].iter().copied().eq(later), "{start}");
+        }
     }
 
     #[test]
