@@ -391,24 +391,11 @@ impl<'a> Post<'a> {
             })
             .collect();
         let manifest = item["video_dash_manifest"].as_str().unwrap_or_default();
-        for encoding in manifest_encodings(manifest) {
-            // A video in one encoding has the same file in both places. The
-            // manifest knows more about it.
-            match formats
-                .iter_mut()
-                .find(|f| f.url.path() == encoding.url.path())
-            {
-                Some(same) => {
-                    same.width = encoding.width.or(same.width);
-                    same.height = encoding.height.or(same.height);
-                    same.fps = encoding.fps;
-                    same.tbr_kbps = encoding.tbr_kbps;
-                    same.filesize = encoding.filesize;
-                    same.vcodec = encoding.vcodec;
-                }
-                None => formats.push(encoding),
-            }
-        }
+        // Never matched with the direct files, though the links often share a
+        // path: the query decides which file is served, and the two differ in
+        // size and tracks. So the manifest's figures say nothing about a
+        // direct file.
+        formats.extend(manifest_encodings(manifest));
         // By frame size (sound has none), then by bitrate. Stable: the rest
         // stays in the site's order.
         formats.sort_by_key(|f| {
@@ -1256,41 +1243,84 @@ mod tests {
         assert_eq!(picked("b"), "video");
     }
 
+    /// The reel with sound checked on 2026-12-25: the direct file and the
+    /// manifest's largest encoding share a path, and are two files.
     #[test]
-    fn a_reel_with_sound_has_it_in_a_file_of_its_own() {
+    fn a_reel_with_sound_lists_every_file_with_its_own_figures() {
         let (formats, length) = formats_of(SOUND_PAGE);
-        assert_eq!(formats.len(), 7);
+        let listed: Vec<_> = formats
+            .iter()
+            .map(|f| (f.id.as_str(), f.kind, f.width.zip(f.height), f.filesize))
+            .collect();
+        let video = FormatKind::VideoOnly;
+        assert_eq!(
+            listed,
+            [
+                (
+                    "dash-5000000000000006a",
+                    FormatKind::AudioOnly,
+                    None,
+                    Some(221_135)
+                ),
+                (
+                    "dash-5000000000000005v",
+                    video,
+                    Some((240, 426)),
+                    Some(207_035)
+                ),
+                (
+                    "dash-5000000000000004v",
+                    video,
+                    Some((240, 426)),
+                    Some(391_979)
+                ),
+                (
+                    "dash-5000000000000003v",
+                    video,
+                    Some((322, 572)),
+                    Some(755_239)
+                ),
+                (
+                    "dash-5000000000000002v",
+                    video,
+                    Some((504, 896)),
+                    Some(1_609_552)
+                ),
+                ("video", FormatKind::Muxed, Some((720, 1280)), None),
+                (
+                    "dash-5000000000000001v",
+                    video,
+                    Some((720, 1280)),
+                    Some(3_030_145)
+                ),
+            ]
+        );
+
         let sound = &formats[0];
-        assert_eq!(sound.id, "dash-5000000000000006a");
-        assert_eq!(sound.kind, FormatKind::AudioOnly);
         assert_eq!(sound.ext, "m4a");
         assert_eq!(sound.acodec.as_deref(), Some("mp4a.40.2"));
         assert_eq!((sound.vcodec.as_ref(), sound.note.as_ref()), (None, None));
-        assert_eq!((sound.tbr_kbps, sound.filesize), (Some(131), Some(221_135)));
+        assert_eq!(sound.tbr_kbps, Some(131));
 
-        let direct = formats.iter().find(|f| f.id == "video").expect("direct");
-        assert_eq!(direct.kind, FormatKind::Muxed);
-        assert_eq!(direct.note, None);
-        assert_eq!((direct.width, direct.height), (Some(720), Some(1280)));
+        // One path, two links. The page gives no size, bitrate or codec for
+        // the direct file, so none is shown.
+        let (direct, largest) = (&formats[5], &formats[6]);
+        assert_eq!(direct.url.path(), largest.url.path());
+        assert_ne!(direct.url, largest.url);
+        assert_eq!((direct.tbr_kbps, direct.fps), (None, None));
+        assert_eq!((direct.vcodec.as_ref(), direct.note.as_ref()), (None, None));
 
-        let selector = Selector::parse("bv+ba").expect("selector");
+        let select = |s: &str| {
+            Selector::parse(s)
+                .expect("selector")
+                .select(&formats, length)
+        };
+        assert!(matches!(select("bv"), Some(Selection::Single(f)) if f.id == largest.id));
         assert!(matches!(
-            selector.select(&formats, length),
+            select("bv+ba"),
             Some(Selection::Merge { video, audio })
-                if video.id == "dash-5000000000000001v" && audio.id == sound.id
+                if video.id == largest.id && audio.id == sound.id
         ));
-    }
-
-    #[test]
-    fn a_file_in_both_places_is_listed_once() {
-        let page = ENCODINGS_PAGE.replace("reel-6.mp4", "direct-0007.mp4");
-        let (formats, _) = formats_of(&page);
-        assert_eq!(formats.len(), 6);
-        let direct = &formats[0];
-        assert_eq!(direct.id, "video");
-        assert_eq!((direct.width, direct.height), (Some(472), Some(840)));
-        assert_eq!(direct.filesize, Some(63_867));
-        assert_eq!(direct.vcodec.as_deref(), Some("avc1.64001F"));
     }
 
     #[test]
