@@ -186,6 +186,27 @@ fn wrong_lengths_are_errors_and_other_keys_are_not() {
     ]);
     assert_eq!(extra.unwrap().added.len(), 1);
     assert_eq!(read(vec![]), Ok(PexMessage::default()));
+    // Whatever it is, also what we could not read.
+    for value in [
+        "i9e",
+        "i99999999999999999999e",
+        "i-0e",
+        "ld1:bi007eee",
+        "0:",
+    ] {
+        for payload in [
+            format!("d5:added6:\x01\x02\x03\x04\x1a\x011:x{value}e"),
+            format!("d1:a{value}5:added6:\x01\x02\x03\x04\x1a\x01e"),
+        ] {
+            let message = PexMessage::from_bytes(payload.as_bytes()).unwrap();
+            assert_eq!(addresses(&message), ["1.2.3.4:6657".parse().unwrap()]);
+        }
+    }
+    let number = b"d5:addedi99999999999999999999ee";
+    assert_eq!(
+        PexMessage::from_bytes(number),
+        Err(ExtensionError::Key("added"))
+    );
     for payload in [&b""[..], b"le", b"i1e", b"d5:added"] {
         assert_eq!(
             PexMessage::from_bytes(payload),

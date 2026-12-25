@@ -5,8 +5,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::ops::BitOr;
 
 use super::network::canonical;
-use crate::bencode::{self, Item, Value};
-use crate::peer::ExtensionError;
+use crate::bencode::Item;
+use crate::peer::{self, ExtensionError};
 
 /// What the sender of a [`PexMessage`] knows about a peer.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Hash)]
@@ -89,6 +89,11 @@ pub struct PexMessage {
     pub dropped: Vec<SocketAddr>,
 }
 
+/// The keys of a message.
+const KEYS: [&str; 6] = [
+    "added", "added.f", "dropped", "added6", "added6.f", "dropped6",
+];
+
 impl PexMessage {
     /// The extension's name in the extended handshake.
     pub const NAME: &'static str = "ut_pex";
@@ -107,26 +112,21 @@ impl PexMessage {
     /// Of longer lists the first [`MAX_PEERS`](Self::MAX_PEERS) are kept, IPv4
     /// before IPv6. A list that is no whole number of addresses is an error,
     /// and so are flags that are not one byte for each. Absent lists are empty
-    /// and absent flags are none. Other keys are ignored.
+    /// and absent flags are none. Other keys are ignored, whatever they hold.
     pub fn from_bytes(payload: &[u8]) -> Result<Self, ExtensionError> {
-        // Before decoding, which takes more memory than its input does.
         if payload.len() > Self::MAX_LEN {
             return Err(ExtensionError::TooLong {
                 length: payload.len(),
                 limit: Self::MAX_LEN,
             });
         }
-        let (dict, _) =
-            bencode::decode_prefix(payload).map_err(|_| ExtensionError::NotADictionary)?;
-        if dict.as_dict().is_none() {
-            return Err(ExtensionError::NotADictionary);
-        }
+        let lists = Lists::read(payload)?;
         let mut added = Vec::new();
         for (list, key) in [
-            (v4(&dict, "added")?, "added.f"),
-            (v6(&dict, "added6")?, "added6.f"),
+            (lists.v4("added")?, "added.f"),
+            (lists.v6("added6")?, "added6.f"),
         ] {
-            let flags = bytes(&dict, key)?;
+            let flags = lists.bytes(key)?;
             if flags.is_some_and(|flags| flags.len() != list.len()) {
                 return Err(ExtensionError::Key(key));
             }
@@ -137,8 +137,8 @@ impl PexMessage {
                 flags: PexFlags(flags),
             }));
         }
-        let mut dropped = v4(&dict, "dropped")?;
-        dropped.extend(v6(&dict, "dropped6")?);
+        let mut dropped = lists.v4("dropped")?;
+        dropped.extend(lists.v6("dropped6")?);
         added.truncate(Self::MAX_PEERS);
         dropped.truncate(Self::MAX_PEERS);
         Ok(Self { added, dropped })
@@ -160,10 +160,7 @@ impl PexMessage {
         for address in self.dropped.iter().take(Self::MAX_PEERS) {
             write(*address, dropped, dropped6);
         }
-        let keys = [
-            "added", "added.f", "dropped", "added6", "added6.f", "dropped6",
-        ];
-        let entries = keys.into_iter().zip(lists);
+        let entries = KEYS.into_iter().zip(lists);
         // One of the lists has to be there, even if there is nothing to say.
         let entries = entries.filter(|(key, list)| *key == "added" || !list.is_empty());
         Item::dict(entries.map(|(key, list)| (key, Item::from(list)))).encode()
@@ -193,37 +190,59 @@ fn write(address: SocketAddr, v4: &mut Vec<u8>, v6: &mut Vec<u8>) -> bool {
     address.is_ipv4()
 }
 
-/// The byte string under `key`, if there is anything.
-fn bytes<'a>(dict: &Value<'a>, key: &'static str) -> Result<Option<&'a [u8]>, ExtensionError> {
-    match dict.get(key) {
-        Some(value) => value.as_bytes().map(Some).ok_or(ExtensionError::Key(key)),
-        None => Ok(None),
+/// The bencoded values under [`KEYS`]. The rest of a message is passed over
+/// and never decoded, so that an integer too large for us in a key we do not
+/// know does not cost the whole.
+struct Lists<'a>([Option<&'a [u8]>; KEYS.len()]);
+
+impl<'a> Lists<'a> {
+    fn read(payload: &'a [u8]) -> Result<Self, ExtensionError> {
+        let mut lists = Self([None; KEYS.len()]);
+        peer::for_each_entry(payload, |key, value| {
+            let known = KEYS.iter().zip(&mut lists.0);
+            for (_, list) in known.filter(|(known, _)| known.as_bytes() == key) {
+                *list = Some(value);
+            }
+        })
+        .ok_or(ExtensionError::NotADictionary)?;
+        Ok(lists)
     }
-}
 
-fn v4(dict: &Value<'_>, key: &'static str) -> Result<Vec<SocketAddr>, ExtensionError> {
-    compact::<4, 6>(dict, key, |ip| Ipv4Addr::from(ip).into())
-}
-
-fn v6(dict: &Value<'_>, key: &'static str) -> Result<Vec<SocketAddr>, ExtensionError> {
-    compact::<16, 18>(dict, key, |ip| Ipv6Addr::from(ip).into())
-}
-
-/// A list of addresses, each followed by two bytes of port.
-fn compact<const IP: usize, const ENTRY: usize>(
-    dict: &Value<'_>,
-    key: &'static str,
-    address: fn([u8; IP]) -> IpAddr,
-) -> Result<Vec<SocketAddr>, ExtensionError> {
-    let list = bytes(dict, key)?.unwrap_or_default();
-    let (entries, rest) = list.as_chunks::<ENTRY>();
-    if !rest.is_empty() {
-        return Err(ExtensionError::Key(key));
+    /// The byte string under `key`, if there is anything.
+    fn bytes(&self, key: &'static str) -> Result<Option<&'a [u8]>, ExtensionError> {
+        let known = KEYS.iter().zip(self.0);
+        let value = known.filter(|(known, _)| **known == key);
+        let Some(value) = value.filter_map(|(_, value)| value).next() else {
+            return Ok(None);
+        };
+        let (bytes, _) = peer::byte_string(value).ok_or(ExtensionError::Key(key))?;
+        Ok(Some(bytes))
     }
-    let entries = entries.iter().filter_map(|entry| {
-        let (ip, port) = entry.split_first_chunk::<IP>()?;
-        let port = u16::from_be_bytes(port.try_into().ok()?);
-        Some(canonical(SocketAddr::new(address(*ip), port)))
-    });
-    Ok(entries.collect())
+
+    fn v4(&self, key: &'static str) -> Result<Vec<SocketAddr>, ExtensionError> {
+        self.compact::<4, 6>(key, |ip| Ipv4Addr::from(ip).into())
+    }
+
+    fn v6(&self, key: &'static str) -> Result<Vec<SocketAddr>, ExtensionError> {
+        self.compact::<16, 18>(key, |ip| Ipv6Addr::from(ip).into())
+    }
+
+    /// A list of addresses, each followed by two bytes of port.
+    fn compact<const IP: usize, const ENTRY: usize>(
+        &self,
+        key: &'static str,
+        address: fn([u8; IP]) -> IpAddr,
+    ) -> Result<Vec<SocketAddr>, ExtensionError> {
+        let list = self.bytes(key)?.unwrap_or_default();
+        let (entries, rest) = list.as_chunks::<ENTRY>();
+        if !rest.is_empty() {
+            return Err(ExtensionError::Key(key));
+        }
+        let entries = entries.iter().filter_map(|entry| {
+            let (ip, port) = entry.split_first_chunk::<IP>()?;
+            let port = u16::from_be_bytes(port.try_into().ok()?);
+            Some(canonical(SocketAddr::new(address(*ip), port)))
+        });
+        Ok(entries.collect())
+    }
 }
