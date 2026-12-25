@@ -101,52 +101,52 @@ fn parts(manifest: &Manifest) -> impl Iterator<Item = (usize, &str, Part<'_>)> {
     })
 }
 
-/// The parts found for one id so far.
+/// Everything found under one id so far, usable or not: an id that also names
+/// subtitles does not name one track.
 struct Found<'m> {
     parts: Vec<Part<'m>>,
-    kind: TrackKind,
+    /// What the parts are, or why this is no track after all.
+    kind: Result<TrackKind, &'static str>,
     last_period: usize,
-    /// Why this is no track after all.
-    fault: Option<&'static str>,
 }
 
 impl<'m> Found<'m> {
-    fn new(period: usize, part: Part<'m>, kind: TrackKind) -> Self {
+    fn new(period: usize, part: Part<'m>) -> Self {
         Self {
             parts: vec![part],
-            kind,
+            kind: part.kind(),
             last_period: period,
-            fault: None,
         }
     }
 
-    fn add(&mut self, period: usize, part: Part<'m>, kind: TrackKind) {
+    fn add(&mut self, period: usize, part: Part<'m>) {
         if period == self.last_period {
-            self.fault = Some(TWICE);
+            self.kind = Err(TWICE);
             return;
         }
-        if kind != self.kind {
-            self.fault = self.fault.or(Some(KINDS));
-        }
+        self.kind = match (self.kind, part.kind()) {
+            (Ok(kind), Ok(more)) if kind != more => Err(KINDS),
+            (Ok(_), more) => more,
+            (fault, _) => fault,
+        };
         self.last_period = period;
         self.parts.push(part);
     }
 
-    /// The parts, one for each of the `periods`, or why it is no track.
-    fn whole(self, periods: usize) -> Result<Vec<Part<'m>>, &'static str> {
-        match self.fault {
-            Some(fault) => Err(fault),
-            None if self.parts.len() != periods => Err(MISSING),
-            None => Ok(self.parts),
+    /// What the track is and its parts, one for each of the `periods`, or
+    /// why it is no track.
+    fn whole(self, periods: usize) -> Result<(TrackKind, Vec<Part<'m>>), &'static str> {
+        let kind = self.kind?;
+        if self.parts.len() != periods {
+            return Err(MISSING);
         }
+        Ok((kind, self.parts))
     }
 }
 
 /// The track `id`, one part for each period. DRM comes first, then a live
 /// stream, then whether the id names a track at all.
 pub(super) fn select<'m>(manifest: &'m Manifest, id: &str) -> Result<Vec<Part<'m>>, StreamError> {
-    let mut found: Option<Found<'_>> = None;
-    let mut fault = NOT_THERE;
     let named = || parts(manifest).filter(|(_, name, _)| *name == id);
     for (_, _, part) in named() {
         if let Protection::Drm(system) = part.protection() {
@@ -156,16 +156,17 @@ pub(super) fn select<'m>(manifest: &'m Manifest, id: &str) -> Result<Vec<Part<'m
     if manifest.is_live() {
         return Err(StreamError::Live);
     }
+    let mut found: Option<Found<'_>> = None;
     for (period, _, part) in named() {
-        match (part.kind(), &mut found) {
-            (Ok(kind), Some(found)) => found.add(period, part, kind),
-            (Ok(kind), None) => found = Some(Found::new(period, part, kind)),
-            (Err(why), _) => fault = why,
+        match &mut found {
+            Some(found) => found.add(period, part),
+            None => found = Some(Found::new(period, part)),
         }
     }
     found
-        .ok_or(fault)
+        .ok_or(NOT_THERE)
         .and_then(|found| found.whole(manifest.periods.len()))
+        .map(|(_, parts)| parts)
         .map_err(|reason| StreamError::track(id, reason))
 }
 
@@ -179,12 +180,11 @@ pub(super) fn plan(
     let mut found: Vec<(&str, Found<'_>)> = Vec::new();
     let mut places: HashMap<&str, usize> = HashMap::new();
     for (period, id, part) in parts(manifest) {
-        let Ok(kind) = part.kind() else { continue };
         match places.get(id) {
-            Some(place) => found[*place].1.add(period, part, kind),
+            Some(place) => found[*place].1.add(period, part),
             None => {
                 places.insert(id, found.len());
-                found.push((id, Found::new(period, part, kind)));
+                found.push((id, Found::new(period, part)));
             }
         }
     }
@@ -194,8 +194,7 @@ pub(super) fn plan(
     let mut protected = None;
     let mut live = manifest.is_live();
     for (id, found) in found {
-        let kind = found.kind;
-        let Ok(parts) = found.whole(manifest.periods.len()) else {
+        let Ok((kind, parts)) = found.whole(manifest.periods.len()) else {
             continue;
         };
         let drm = parts.iter().find_map(|part| match part.protection() {

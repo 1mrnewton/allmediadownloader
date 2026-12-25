@@ -950,6 +950,42 @@ async fn a_plan_lists_what_can_be_fetched_and_says_what_it_is() {
     std::fs::remove_dir_all(folder).unwrap();
 }
 
+/// Also when only one of the two could be fetched: the id does not say which
+/// of them is meant.
+#[tokio::test]
+async fn an_id_that_is_there_twice_names_no_track() {
+    let twin = |set: &str, inside: &str, encoding: &str| {
+        format!(
+            "<AdaptationSet {set}>{inside}<Representation id='v' {encoding}>\
+             <BaseURL>other</BaseURL></Representation></AdaptationSet>"
+        )
+    };
+    let trick =
+        "<EssentialProperty schemeIdUri='http://dashif.org/guidelines/trickmode' value='1'/>";
+    let good = video("v", BY_NUMBER);
+    for other in [
+        twin("mimeType='video/mp4'", trick, ""),
+        twin("mimeType='text/vtt'", "", ""),
+        twin("mimeType='video/mp4'", "", "dependencyId='x'"),
+        twin("mimeType='video/mp4'", "", ""),
+    ] {
+        let both = |first: &str, second: &str| format!("<Period>{first}{second}</Period>");
+        for period in [both(&good, &other), both(&other, &good)] {
+            let server = serve(&on_demand(8, &period), Files::new()).await;
+            assert_eq!(plan(&server).await.unwrap().tracks, []);
+            let folder = folder("dash-twins");
+            let error = fetch(&server, "v", &folder).await.unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "track \"v\" cannot be downloaded: the manifest has two of that name",
+                "{period}"
+            );
+            assert_eq!(server.targets(), [MANIFEST, MANIFEST]);
+            std::fs::remove_dir_all(folder).unwrap();
+        }
+    }
+}
+
 #[tokio::test]
 async fn pictures_and_sound_are_told_apart_by_what_the_manifest_does_say() {
     for (set, encoding, kind) in [
