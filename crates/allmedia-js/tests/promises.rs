@@ -1,9 +1,31 @@
 //! Promise callbacks run when the script that queued them is done.
 
+use std::time::Duration;
+
 use allmedia_js::{JsError, Limits, Sandbox, Value};
 
 fn sandbox() -> Sandbox {
     Sandbox::new(Limits::default()).expect("a sandbox")
+}
+
+/// A sandbox with little memory and plenty of time, for scripts that are
+/// meant to run out of the first.
+fn small_sandbox() -> Sandbox {
+    Sandbox::new(Limits {
+        memory_bytes: 8 * 1024 * 1024,
+        time_per_call: Duration::from_secs(20),
+        ..Limits::default()
+    })
+    .expect("a sandbox")
+}
+
+/// Runs `source` in a small sandbox and expects the memory limit, with the
+/// sandbox poisoned afterwards.
+fn assert_out_of_memory(source: &str) {
+    let mut js = small_sandbox();
+    assert_eq!(js.eval(source), Err(JsError::MemoryLimit), "{source}");
+    assert!(js.is_poisoned(), "{source}");
+    assert_eq!(js.eval("1 + 1"), Err(JsError::Poisoned), "{source}");
 }
 
 #[test]
@@ -93,4 +115,18 @@ fn a_promise_itself_cannot_be_returned() {
     let mut js = sandbox();
     let error = js.eval("Promise.resolve(1)").expect_err("a promise");
     assert!(matches!(error, JsError::Conversion(_)), "{error:?}");
+}
+
+#[test]
+fn an_async_function_that_fills_the_memory_ends_the_call_at_the_memory_limit() {
+    // Inside an async function running out of memory does not end the
+    // script: it rejects the promise the function returned. Nobody handles
+    // that promise, and the failure must not vanish with it.
+    assert_out_of_memory(
+        "(async function () {
+             var all = [];
+             for (;;) { all.push('item ' + all.length); }
+         })();
+         'returned'",
+    );
 }
