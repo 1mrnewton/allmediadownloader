@@ -12,7 +12,7 @@ use allmedia_core::{
     Inspection, JobId, JobState, JobView,
 };
 use allmedia_extract::{
-    Extraction,
+    ExtractError, Extraction,
     types::{FileInfo, Protocol},
 };
 use allmedia_store::Store;
@@ -381,5 +381,59 @@ async fn a_selector_given_with_the_question_is_a_suggestion() {
     assert_eq!(pick.unwrap().ids, ["360"]);
     s.core.choose(id, formats(&["720"])).await.unwrap();
     completes(&s.core, id, &s.server.body).await;
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_choice_the_page_does_not_have_is_asked_for_again() {
+    let s = setup("choice-unknown").await;
+    let bad = [
+        (formats(&["9999"]), FailureKind::FormatGone, "you chose"),
+        (formats(&["hls"]), FailureKind::NeedsStreams, "stream"),
+        (selector("b[height<=10]"), FailureKind::Other, "quality"),
+    ];
+    let mut ids = Vec::new();
+    for _ in &bad {
+        ids.push(s.waiting().await);
+    }
+    s.core.shutdown().await.unwrap();
+    drop(s.core);
+
+    // After a restart nobody knows yet what the pages offer.
+    let core = Core::spawn(s.cfg.clone()).await.unwrap();
+    for (id, (choice, kind, word)) in ids.into_iter().zip(bad) {
+        core.choose(id, choice.clone()).await.unwrap();
+        let reason = expect_failure(&core, id, kind).await;
+        assert!(reason.contains(word), "{choice:?}: {reason}");
+        assert!(reason.contains("choose another"), "{choice:?}: {reason}");
+
+        core.resume(id).await.unwrap();
+        let j = wait_for(&core, id, "the question", waits).await;
+        assert_eq!(j.details.failure, None);
+        let Inspection::Media { pick, .. } = core.choices(id).await.unwrap() else {
+            panic!("not media");
+        };
+        assert_eq!(pick.unwrap().ids, ["720"], "the bad choice is forgotten");
+        core.choose(id, formats(&["360"])).await.unwrap();
+        completes(&core, id, &s.small).await;
+    }
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_choice_outlives_a_page_that_cannot_be_read() {
+    let s = setup("choice-kept").await;
+    let id = s.waiting().await;
+    s.site.set(|_| Err(ExtractError::RateLimited));
+    s.core.choose(id, formats(&["360"])).await.unwrap();
+    expect_failure(&s.core, id, FailureKind::RateLimited).await;
+
+    let (low, high) = (s.server.url_for("/360.mp4"), s.server.url());
+    s.site.set(move |url| {
+        let both = vec![mp4("360", 360, low.clone()), mp4("720", 720, high.clone())];
+        page(url, "Two sizes", both)
+    });
+    s.core.resume(id).await.unwrap();
+    completes(&s.core, id, &s.small).await;
     s.core.shutdown().await.unwrap();
 }

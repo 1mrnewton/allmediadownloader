@@ -537,6 +537,17 @@ fn format_gone(remembered: &FormatPick) -> Failure {
     )
 }
 
+/// The failure of a job that never got as far as a file, because what the
+/// user chose for it cannot be had. Trying again asks for another choice.
+pub(crate) fn choice_gone(why: Failure) -> Failure {
+    let words = match why.kind {
+        // Nothing has started with this format, whatever `why` says.
+        FailureKind::FormatGone => "the format you chose is not offered here".to_owned(),
+        _ => why.message,
+    };
+    Failure::new(why.kind, format!("{words}; try again to choose another"))
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]

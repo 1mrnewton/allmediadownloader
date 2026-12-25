@@ -16,8 +16,8 @@ use tokio::{
 use tracing::error;
 
 use crate::{
-    Failure,
-    media::{Download, Facts, Looked, Media, Plan, can_choose},
+    Failure, FailureKind,
+    media::{Download, Facts, Looked, Media, Plan, can_choose, choice_gone},
     naming::part_path,
     source::{PageSource, RefreshFailure},
 };
@@ -39,6 +39,13 @@ pub(crate) enum Internal {
         id: JobId,
         generation: u64,
         info: Box<MediaInfo>,
+    },
+    /// What the user chose is not on the page ([`JobTask::chosen`]). The run
+    /// is over: no `Finished` follows.
+    ChoiceGone {
+        id: JobId,
+        generation: u64,
+        failure: Failure,
     },
     /// The probe finished; the actor decides where the file goes (it knows
     /// every other job's destination). `None` means "stop quietly".
@@ -104,6 +111,9 @@ pub(crate) struct JobTask {
     /// Stop once a media has been found, so that the user can choose its
     /// format.
     pub(crate) ask: bool,
+    /// The user chose what `plan` says, and no run has begun a file with it.
+    /// The choice may have been made without knowing what the page offers.
+    pub(crate) chosen: bool,
     pub(crate) connections: usize,
     pub(crate) resume: Option<ResumeState>,
 }
@@ -149,7 +159,9 @@ impl JobTask {
         } = self.media.resolve(&self.link, &self.plan).await;
         // If no format can be downloaded there is nothing to ask, and the
         // job fails below with the reason.
-        let offered = media.filter(|info| self.ask && can_choose(info).is_ok());
+        let choosable = media.filter(|info| can_choose(info).is_ok());
+        let has_others = choosable.is_some();
+        let offered = choosable.filter(|_| self.ask);
         if offered.is_some()
             && let Some(facts) = &mut facts
         {
@@ -180,6 +192,16 @@ impl JobTask {
         }
         let Download { request, name } = match download {
             Ok(download) => download,
+            // Another choice may work where this one does not. A page that
+            // offers nothing, or could not be read, says so itself.
+            Err(e) if self.chosen && (has_others || e.kind == FailureKind::FormatGone) => {
+                let _ = self.itx.send(Internal::ChoiceGone {
+                    id,
+                    generation,
+                    failure: choice_gone(e),
+                });
+                return;
+            }
             Err(e) => return finish(Err(e)),
         };
         let no_fresh_link = RefreshFailure::default();

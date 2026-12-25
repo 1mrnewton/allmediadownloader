@@ -453,7 +453,8 @@ impl CoreHandle {
     }
 
     /// Takes the user's choice for a job that waits for one and puts the job
-    /// in the queue. The choice stays with the job for good.
+    /// in the queue. Once the download has begun, the choice stays with the
+    /// job for good.
     ///
     /// The job goes on waiting when the choice is refused:
     ///
@@ -461,6 +462,13 @@ impl CoreHandle {
     ///   job has no format with that id.
     /// - [`CoreError::Failed`]: nothing the page offered fits the selector,
     ///   or the format can't be downloaded yet (more than one id, a stream).
+    ///
+    /// That is checked against what the page told last. When that isn't in
+    /// memory (after a restart, until [`CoreHandle::choices`] has answered,
+    /// or while it is reading the page again), any format and any selector
+    /// that parses is taken. If the page then doesn't have it, the job fails
+    /// and says so, and a [`CoreHandle::resume`] reads the page and waits
+    /// for a new choice.
     ///
     /// A job that doesn't wait is [`CoreError::NotAllowed`].
     pub async fn choose(&self, id: JobId, choice: Choice) -> Result<(), CoreError> {

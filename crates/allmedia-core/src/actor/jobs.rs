@@ -132,6 +132,7 @@ impl Actor {
         }
         entry.meta.ask = false;
         entry.meta.awaiting_choice = false;
+        entry.meta.chosen = true;
         entry.offer = Offer::default();
         self.save_meta(id).await;
         self.set_state(id, JobState::Queued).await;

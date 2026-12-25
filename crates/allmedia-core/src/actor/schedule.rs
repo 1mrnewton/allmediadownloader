@@ -92,6 +92,7 @@ impl Actor {
             plan,
             // A job that has a file already is past the question.
             ask: entry.meta.ask && entry.rec.dest.is_none(),
+            chosen: entry.meta.chosen && entry.rec.dest.is_none(),
             connections: usize::from(entry.rec.connections.max(1)),
             resume,
         };
@@ -143,6 +144,16 @@ impl Actor {
             } => {
                 if self.run_mut(id, generation).is_some() {
                     self.offered(id, *info).await;
+                }
+            }
+            Internal::ChoiceGone {
+                id,
+                generation,
+                failure,
+            } => {
+                if self.run_mut(id, generation).is_some() {
+                    self.ask_again(id);
+                    self.finished(id, Err(failure)).await;
                 }
             }
             Internal::NeedDest {
@@ -234,6 +245,20 @@ impl Actor {
         self.set_state(id, JobState::Paused).await;
         self.schedule().await;
         self.check_shutdown().await;
+    }
+
+    /// What the user chose cannot be had, and nothing was downloaded yet:
+    /// the next try asks again instead of failing the same way for ever.
+    fn ask_again(&mut self, id: JobId) {
+        let Some(entry) = self.jobs.get_mut(&id) else {
+            return;
+        };
+        entry.meta.ask = true;
+        entry.meta.chosen = false;
+        if entry.meta.format.take().is_none() {
+            // They chose with a selector, which is no suggestion any more.
+            entry.meta.selector = None;
+        }
     }
 
     async fn assign_dest(
