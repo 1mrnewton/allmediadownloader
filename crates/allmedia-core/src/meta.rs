@@ -176,6 +176,7 @@ mod tests {
             item: Some(Item {
                 id: "x-2".into(),
                 index: 1,
+                unclear_among: Some(3),
             }),
             no_expand: true,
             list_len: Some(3),

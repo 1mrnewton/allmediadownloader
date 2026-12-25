@@ -45,36 +45,35 @@ pub(crate) struct Member {
 pub(crate) struct Item {
     /// `MediaInfo::id`.
     pub(crate) id: String,
-    /// Its place in the list: decides between items of the same id, and for
-    /// one without any.
+    /// Its place in the list, counted from 0.
     pub(crate) index: usize,
+    /// How many entries the list had, if the id does not tell which of them
+    /// this is: it was empty, or on several. `None` where it does.
+    #[serde(default)]
+    pub(crate) unclear_among: Option<usize>,
 }
 
 impl Item {
-    /// Whether this can be the item's media, going by its id.
-    pub(crate) fn is(&self, info: &MediaInfo) -> bool {
-        self.id == info.id
-    }
-
-    /// The item as `list` has it now. Something else is never taken for it:
-    /// where the id is on no item, or on several and none is at the old
-    /// place, there is no telling.
-    pub(crate) fn take_from(&self, list: Playlist) -> Option<Box<MediaInfo>> {
-        let mut same: Vec<_> = list
-            .entries
-            .into_iter()
-            .enumerate()
-            .filter_map(|(index, entry)| match entry {
-                PlaylistEntry::Media(info) if self.is(&info) => Some((index, info)),
-                _ => None,
-            })
-            .collect();
-        let at = if same.len() == 1 && !self.id.is_empty() {
-            0
-        } else {
-            same.iter().position(|(index, _)| *index == self.index)?
+    /// The item as the page has it now; `entries` are those of its list, or
+    /// the one media that is left. Something else is never taken for it.
+    ///
+    /// An id that was the item's alone finds it wherever it is now. Any
+    /// other says nothing, so the place has to, and it can only while the
+    /// list is as long as it was: when an entry goes, those behind it move
+    /// up, and the last one with the id need not be this one.
+    pub(crate) fn take_from(&self, mut entries: Vec<PlaylistEntry>) -> Option<Box<MediaInfo>> {
+        let is_it = |entry: &PlaylistEntry| matches!(entry, PlaylistEntry::Media(info) if info.id == self.id);
+        let mut same = (0..entries.len()).filter(|index| is_it(&entries[*index]));
+        let at = match (self.unclear_among, same.next(), same.next()) {
+            (None, Some(only), None) => only,
+            (Some(count), ..) if count != entries.len() => return None,
+            _ if entries.get(self.index).is_some_and(is_it) => self.index,
+            _ => return None,
         };
-        Some(same.swap_remove(at).1)
+        match entries.swap_remove(at) {
+            PlaylistEntry::Media(info) => Some(info),
+            PlaylistEntry::Url { .. } => None,
+        }
     }
 }
 
@@ -203,6 +202,12 @@ pub(crate) fn children(
         None => (rec.id, Vec::new(), Vec::new()),
     };
     trail.push(rec.url.clone());
+    let mut with_id: HashMap<&str, usize> = HashMap::new();
+    for entry in &list.entries {
+        if let PlaylistEntry::Media(info) = entry {
+            *with_id.entry(&info.id).or_default() += 1;
+        }
+    }
 
     let entries = list.entries.iter().enumerate();
     let taken = entries.filter(|(index, _)| is_chosen(index));
@@ -225,8 +230,12 @@ pub(crate) fn children(
         let (url, is_same_origin) = match entry {
             PlaylistEntry::Url { url } => (url.as_str(), Some(url.origin()) == origin),
             PlaylistEntry::Media(info) => {
-                let id = info.id.clone();
-                child.item = Some(Item { id, index });
+                let is_clear = !info.id.is_empty() && with_id[info.id.as_str()] == 1;
+                child.item = Some(Item {
+                    id: info.id.clone(),
+                    index,
+                    unclear_among: (!is_clear).then_some(list.entries.len()),
+                });
                 let facts = Facts::of(info);
                 child.title = facts.title;
                 child.site = Some(facts.site);
@@ -333,32 +342,57 @@ mod tests {
         }
     }
 
+    /// The titles `now` has for the items that a list `then` became.
+    fn found(then: &[PlaylistEntry], now: &[PlaylistEntry]) -> Vec<Option<String>> {
+        let rec = JobRecord::new("https://site.example/p", "/d");
+        let new = children(&rec, &JobMeta::default(), &list(then.to_vec()), None);
+        let items = new.into_iter().filter_map(|(_, meta)| meta.item);
+        items
+            .map(|item| item.take_from(now.to_vec()).map(|info| info.title))
+            .collect()
+    }
+
     #[test]
-    fn an_item_is_found_by_its_id_and_then_by_its_place() {
-        let find = |id: &str, index, entries: &[PlaylistEntry]| {
-            let item = Item {
-                id: id.into(),
-                index,
-            };
-            item.take_from(list(entries.to_vec())).map(|i| i.title)
-        };
+    fn an_item_with_an_id_of_its_own_is_found_wherever_it_is() {
+        let then = [info("a", "A"), info("b", "B"), info("c", "C")];
+        let some = |title: &str| Some(title.to_owned());
+        assert_eq!(found(&then, &then), [some("A"), some("B"), some("C")]);
         let moved = [
             link("https://site.example/1"),
-            info("b", "B"),
+            info("c", "C"),
             info("a", "A"),
         ];
-        assert_eq!(find("a", 0, &moved).as_deref(), Some("A"));
-        assert_eq!(find("c", 1, &moved), None);
-        // The same id twice, as where a site gives all videos the post's.
-        let twins = [info("p", "one"), info("p", "two"), info("q", "three")];
-        assert_eq!(find("p", 0, &twins).as_deref(), Some("one"));
-        assert_eq!(find("p", 1, &twins).as_deref(), Some("two"));
-        assert_eq!(find("p", 2, &twins), None, "no telling which it is");
-        // No ids at all.
-        let nameless = [info("", "one"), info("", "two")];
-        assert_eq!(find("", 1, &nameless).as_deref(), Some("two"));
-        assert_eq!(find("", 2, &nameless), None);
-        assert_eq!(find("", 1, &nameless[..1]), None);
+        assert_eq!(found(&then, &moved), [some("A"), None, some("C")]);
+        assert_eq!(found(&then, &[info("b", "B")]), [None, some("B"), None]);
+        assert_eq!(found(&then, &[]), [None, None, None]);
+        // The id is on two by now: the one at the old place, or neither.
+        let twice = [info("a", "A"), info("a", "D"), info("b", "B")];
+        assert_eq!(found(&then, &twice), [some("A"), some("B"), None]);
+        assert_eq!(found(&then[1..], &twice[..2]), [None, None]);
+        let twice = [info("c", "C"), info("a", "A"), info("a", "D")];
+        assert_eq!(found(&then, &twice), [None, None, some("C")]);
+    }
+
+    #[test]
+    fn an_item_without_an_id_of_its_own_is_found_by_its_place_in_the_same_list() {
+        let some = |title: &str| Some(title.to_owned());
+        for id in ["p", ""] {
+            let then = [info(id, "one"), info(id, "two"), info("q", "three")];
+            assert_eq!(
+                found(&then, &then),
+                [some("one"), some("two"), some("three")],
+                "{id:?}"
+            );
+            // One is gone: which, nobody can tell.
+            assert_eq!(found(&then, &then[1..]), [None, None, some("three")]);
+            assert_eq!(found(&then[..2], &then[1..2]), [None, None], "{id:?}");
+            // As many as before, but something else at the first place.
+            let other = [info("q", "three"), info(id, "two"), info("r", "four")];
+            assert_eq!(found(&then, &other), [None, some("two"), some("three")]);
+        }
+        // An empty id tells nothing even where only one is empty.
+        let then = [info("", "one"), info("q", "two")];
+        assert_eq!(found(&then, &[info("", "new")]), [None, None]);
     }
 
     #[test]

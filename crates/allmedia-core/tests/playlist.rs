@@ -288,6 +288,57 @@ async fn an_item_that_is_gone_is_not_replaced_by_another() {
     core.shutdown().await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn an_item_that_shared_its_id_is_not_replaced_by_the_one_left() {
+    let server = serve(ServerConfig::new(10)).await;
+    // The two have one id between them, or none. The first is taken out of
+    // the post, which is a list of one from then on, or that one by itself.
+    for (id, is_list) in [("p", true), ("p", false), ("", true), ("", false)] {
+        let file = server.url();
+        let clip = move |url: &Url, title: &str| {
+            let mut info = media(url, title, vec![mp4("720", 720, file.clone())]);
+            info.id = id.into();
+            info
+        };
+        let both = clip.clone();
+        let site = Site::new(|_| Err(ExtractError::NotFound));
+        let silent = site.clone();
+        // The post is read as a list once and then never answers.
+        site.set(move |url| {
+            silent.go_silent(true);
+            list(
+                url,
+                None,
+                ["one", "two"].map(|t| whole(both(url, t))).into(),
+            )
+        });
+        let (_dir, _cfg, core) = start("list-shared-id", &site).await;
+        let page = format!("{}/watch/post", server.base);
+        core.add(AddRequest::new(page)).await.unwrap();
+        wait_for_list(&core, "the items", |jobs| jobs.len() == 2).await;
+        core.pause_all().await.unwrap();
+
+        let left = clip.clone();
+        site.set(move |url| {
+            let two = left(url, "two");
+            if is_list {
+                list(url, None, vec![whole(two)])
+            } else {
+                Ok(Extraction::Media(Box::new(two)))
+            }
+        });
+        site.go_silent(false);
+        core.resume_all().await.unwrap();
+        for job in all_end(&core, 2).await {
+            let gone = Some(FailureKind::NotFound);
+            assert_eq!(job.details.failure, gone, "{id:?} {is_list} {job:?}");
+            assert!(reason(&job).contains("no longer in the post"));
+            assert_eq!(job.dest, None, "no file of another item");
+        }
+        core.shutdown().await.unwrap();
+    }
+}
+
 /// The rows of a database, for a test that changes them.
 async fn rows(cfg: &CoreConfig) -> (Store, Vec<JobRecord>) {
     let store = Store::open(cfg.database.as_ref().unwrap()).unwrap();

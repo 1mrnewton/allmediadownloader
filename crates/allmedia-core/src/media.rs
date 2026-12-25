@@ -6,7 +6,7 @@ use std::sync::Arc;
 use allmedia_engine::{Engine, SourceRequest, UrlSource};
 use allmedia_extract::{
     ExtractCx, ExtractError, Extraction, Registry, Selector,
-    types::{FileInfo, Format, MediaInfo, Playlist},
+    types::{FileInfo, Format, MediaInfo, Playlist, PlaylistEntry},
 };
 use allmedia_media::Container;
 use allmedia_net::{NetError, StatusCode, Url};
@@ -209,16 +209,19 @@ impl Media {
     pub(crate) async fn resolve(&self, link: &SourceRequest, plan: &Plan, read: bool) -> Looked {
         let looked = match self.extract(link).await {
             Ok(Extraction::Media(info)) => {
-                // A post can lose items until a single one is left.
-                return if plan.item.as_ref().is_none_or(|item| item.is(&info)) {
-                    self.media(info, plan, link, read).await
-                } else {
-                    item_gone().into()
+                let info = match &plan.item {
+                    // A post can lose items until a single one is left.
+                    Some(item) => item.take_from(vec![PlaylistEntry::Media(info)]),
+                    None => Some(info),
+                };
+                return match info {
+                    Some(info) => self.media(info, plan, link, read).await,
+                    None => item_gone().into(),
                 };
             }
             Ok(Extraction::Playlist(list)) if plan.item.is_some() => {
-                let item = plan.item.as_ref().and_then(|item| item.take_from(list));
-                return match item {
+                let item = plan.item.as_ref();
+                return match item.and_then(|item| item.take_from(list.entries)) {
                     Some(info) => self.media(info, plan, link, read).await,
                     None => item_gone().into(),
                 };
