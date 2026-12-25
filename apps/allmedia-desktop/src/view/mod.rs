@@ -99,9 +99,19 @@ impl MainView {
         // Subscribe first, then read: a change racing the list is applied
         // twice, which is harmless, instead of being lost.
         let events = core.subscribe();
+        // The window's first frame can be on screen for long: gpui draws no
+        // frame while another window covers this one, and takes a moment to
+        // start again after. So the list is in the first frame. The core
+        // answers in well under a millisecond, on threads of its own; should
+        // it be busy, the window opens without the list.
+        let first = cx
+            .background_executor()
+            .block_with_timeout(FIRST_LIST_WAIT, read_list(core.clone()))
+            .ok();
+        let is_read = first.is_some();
         let events = cx.spawn({
             let core = core.clone();
-            async move |this, cx| pump_events(core, events, this, cx).await
+            async move |this, cx| pump_events(core, events, is_read, this, cx).await
         });
         let sampler = cx.spawn(async move |this, cx| {
             loop {
@@ -114,7 +124,7 @@ impl MainView {
             }
         });
 
-        Self {
+        let mut view = Self {
             core,
             font: font.into(),
             folder,
@@ -133,7 +143,11 @@ impl MainView {
             _events: events,
             _sampler: sampler,
             _subscriptions: subscriptions,
+        };
+        if let Some(read) = first {
+            view.reset(read, cx);
         }
+        view
     }
 
     // ---- core events --------------------------------------------------------
@@ -449,6 +463,9 @@ async fn each(
     first
 }
 
+/// How long the window may wait for the list before its first frame.
+const FIRST_LIST_WAIT: Duration = Duration::from_millis(100);
+
 /// What the window starts from: every download, and the settings it shows.
 type ListRead = (Vec<JobView>, Settings);
 
@@ -461,10 +478,10 @@ async fn read_list(core: CoreHandle) -> Result<ListRead, CoreError> {
 async fn pump_events(
     core: CoreHandle,
     mut events: Receiver<CoreEvent>,
+    mut is_read: bool,
     this: WeakEntity<MainView>,
     cx: &mut AsyncApp,
 ) {
-    let mut is_read = false;
     loop {
         if !is_read {
             let read = read_list(core.clone()).await;
@@ -510,7 +527,8 @@ mod tests {
         }
     }
 
-    /// Waits for a call to the core.
+    /// Waits for a call to the core, as the window does before its first
+    /// frame.
     fn wait<T>(future: impl Future<Output = T>) -> T {
         let waker = Waker::from(Arc::new(Unpark(thread::current())));
         let mut future = pin!(future);
