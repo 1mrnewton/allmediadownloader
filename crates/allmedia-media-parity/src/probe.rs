@@ -5,6 +5,11 @@
 //! It does come from the same project as ffmpeg: what that writes wrong and
 //! reads wrong in the same way does not show here. The tests of
 //! `allmedia-media-cutlass` read their outputs with another reader.
+//!
+//! One thing it is known to misread: a picture in fragments whose
+//! composition offsets go below zero, as CMAF has them. It takes the lowest
+//! offset for zero and shows every picture late. No output is such a file; an
+//! input that is one is judged by the file it was cut from.
 
 use std::{
     collections::BTreeMap,

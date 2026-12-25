@@ -340,6 +340,27 @@ pub fn all() -> Vec<Job> {
             Mp4,
         )
         .language("fra"),
+        // Judged by the file it was cut from: ffprobe misreads this one the
+        // way ffmpeg does. The media reader of macOS 27 has its first picture
+        // at zero, as the offsets say.
+        Job {
+            tracks: Vec::new(),
+            ..merge(
+                "merge CMAF H.264 + AAC into MP4",
+                ("cmaf.mp4", h264()),
+                sound(),
+                Mp4,
+            )
+        }
+        .needs(&[Made::Cmaf])
+        .picture("h264.mp4")
+        .sound("aac.m4a")
+        .known(
+            "ffmpeg",
+            &[About::Sync],
+            "it reads offsets below zero as if they began at zero, so the picture comes late by \
+             the frames that are held back for reordering",
+        ),
         merge(
             "merge HEVC + AAC into MP4",
             ("hevc.mp4", stream(Hevc, Mp4)),

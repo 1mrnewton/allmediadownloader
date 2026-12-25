@@ -19,6 +19,9 @@ pub enum Made {
     Dash,
     /// The pieces of an HLS stream in MPEG-TS.
     Ts,
+    /// `cmaf.mp4`: the picture in fragments the way CMAF has them, with
+    /// offsets below zero instead of an edit list.
+    Cmaf,
     /// `hev1.mp4`: HEVC under its other name.
     Hev1,
     /// `wide.mp4`: a picture whose pixels are not square.
@@ -34,9 +37,10 @@ pub enum Made {
 }
 
 impl Made {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Dash,
         Self::Ts,
+        Self::Cmaf,
         Self::Hev1,
         Self::Wide,
         Self::Titled,
@@ -58,6 +62,7 @@ impl Made {
             Self::Ts => {
                 "-i av.mp4 -c copy -f segment -segment_time 0.4 -segment_format mpegts piece%d.ts"
             }
+            Self::Cmaf => "-i h264.mp4 -c copy -movflags +cmaf cmaf.mp4",
             Self::Hev1 => "-i hevc.mp4 -c copy -tag:v hev1 hev1.mp4",
             Self::Wide => "-i av.mp4 -c copy -aspect 16:9 wide.mp4",
             Self::Titled => "-i av.mp4 -c copy -metadata title=Before titled.mp4",
