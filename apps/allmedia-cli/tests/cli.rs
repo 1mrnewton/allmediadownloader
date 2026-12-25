@@ -294,11 +294,13 @@ async fn headers_go_to_the_page_and_its_server_only() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stream_link_with_headers_is_not_saved_as_the_video() {
     let hls = "#EXTM3U\n#EXTINF:4,\na.ts\n#EXT-X-ENDLIST\n";
+    let dash = r#"<MPD><Period><AdaptationSet mimeType="video/mp4"><Representation id="1">
+        <BaseURL>1.mp4</BaseURL></Representation></AdaptationSet></Period></MPD>"#;
     let site = serve_pages_logged(vec![
         Page::new("/live.m3u8", "application/vnd.apple.mpegurl", hls),
         Page::new("/text.m3u8", "text/plain", hls),
         Page::new("/play", "application/x-mpegURL", hls),
-        Page::new("/dash.mpd", "application/dash+xml", "<MPD/>"),
+        Page::new("/dash.mpd", "application/dash+xml", dash),
     ])
     .await;
     let sandbox = Sandbox::new("stream-headers");
@@ -451,6 +453,51 @@ async fn info_marks_only_what_can_be_downloaded() {
     let marked: Vec<_> = ran.out.lines().filter(|l| l.starts_with("* ")).collect();
     assert_eq!(marked.len(), 2, "one format and the legend: {}", ran.out);
     assert!(marked[0].contains("mp4"), "{}", ran.out);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn info_lists_every_quality_of_a_stream() {
+    let hls = "application/vnd.apple.mpegurl";
+    let master = "#EXTM3U\n\
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"English\",LANGUAGE=\"en\",URI=\"en\"\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,AUDIO=\"a\"\n360\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720,AUDIO=\"a\"\n720\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080,AUDIO=\"a\"\n1080\n";
+    let quality = "#EXTM3U\n#EXTINF:8,\na.ts\n#EXT-X-ENDLIST\n";
+    let base = serve_pages(vec![
+        Page::new(
+            "/watch",
+            "text/html",
+            "<title>Show</title><video src=\"/v/master.m3u8\"></video>",
+        ),
+        Page::new("/v/master.m3u8", hls, master),
+        Page::new("/v/360", hls, quality),
+    ])
+    .await;
+    let sandbox = Sandbox::new("info-stream");
+    let ran = sandbox.run(&["info", &format!("{base}/watch")]).ok();
+    let rows: Vec<Vec<&str>> = ran
+        .out
+        .lines()
+        .filter(|line| line.starts_with("  hls-"))
+        .map(|line| line.split_whitespace().take(4).collect())
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ["hls-360p-800", "mp4", "640x360", "hls"],
+            ["hls-720p-2500", "mp4", "1280x720", "hls"],
+            ["hls-1080p-5000", "mp4", "1920x1080", "hls"],
+            ["hls-audio-en", "m4a", "audio", "only"],
+        ],
+        "{}",
+        ran.out
+    );
+    assert!(
+        ran.out.contains("~4.8 MiB"),
+        "5 Mbit/s for 8 s: {}",
+        ran.out
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

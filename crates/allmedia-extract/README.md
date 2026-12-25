@@ -26,6 +26,12 @@ media files behind it.
 - **`Generic`**: the fallback extractor. Handles direct media links and pages
   that describe their media with Open Graph, Twitter cards, JSON-LD or HTML5
   `<video>`/`<audio>` tags, plus HLS/DASH manifests linked from the page.
+- **`manifest`**: turns an HLS playlist or a DASH manifest into ordinary
+  formats, one for each quality and each sound track, with ids that stay the
+  same when the links are signed anew. `read` fetches the manifest;
+  `hls_formats` and `dash_formats` work on a parsed one. What is under DRM is
+  left out. Subtitle tracks are left out too: they are neither video nor
+  sound.
 - **`html`** and **`util`**: tolerant tag/attribute/`<meta>` reading, entity
   decoding, ISO 8601 durations, MIME and extension helpers.
 - **`PatchSet`**: site constants that change over time, read with a

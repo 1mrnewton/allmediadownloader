@@ -4,10 +4,12 @@
 
 use allmedia_types::{Format, FormatKind, MediaInfo, Protocol, Thumbnail};
 use serde_json::{Map, Value};
+use tracing::debug;
 use url::Url;
 
 use crate::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, drm, html,
+    manifest::{self, Offer, Seen},
     util::{
         ext_from_mime, ext_from_url, is_media_ext, is_media_mime, kind_from_mime, name_from_url,
         new_format, new_media, parse_iso_duration, protocol_from_ext,
@@ -67,17 +69,13 @@ impl Extractor for Generic {
                 let size = response.content_length();
                 let info = direct(&final_url, &mime, size);
                 if drm::is_manifest_type(&info.formats[0].ext, &mime) {
-                    // Offered all the same if it can't be read to the end.
-                    if let Ok((_, text)) = cx.read_text(response).await
-                        && drm::is_protected(cx, &final_url, &text, &[]).await
-                    {
-                        return Err(ExtractError::Drm);
-                    }
-                } else {
-                    // Dropping the response stops the transfer; the
-                    // accelerator fetches the file itself.
-                    drop(response);
+                    let page = cx.read_text(response).await;
+                    let info = direct_stream(cx, info, page).await?;
+                    return Ok(Extraction::Media(Box::new(info)));
                 }
+                // Dropping the response stops the transfer; the accelerator
+                // fetches the file itself.
+                drop(response);
                 return Ok(Extraction::Media(Box::new(info)));
             }
             if !html_page {
@@ -93,14 +91,13 @@ impl Extractor for Generic {
             let ext = ext_from_url(&page_url).unwrap_or_default();
             if drm::is_manifest_type(&ext, "") && drm::is_manifest(&page) {
                 // A manifest the server calls a web page.
-                if drm::is_protected(cx, &page_url, &page, &[]).await {
-                    return Err(ExtractError::Drm);
-                }
-                return Ok(Extraction::Media(Box::new(direct(&page_url, "", None))));
+                let info = direct(&page_url, "", None);
+                let info = direct_stream(cx, info, Ok((page_url, page))).await?;
+                return Ok(Extraction::Media(Box::new(info)));
             }
             match from_page(&page_url, &page) {
                 Ok(Extraction::Media(info)) => {
-                    let info = without_protected(cx, *info).await?;
+                    let info = read_streams(cx, *info).await?;
                     Ok(Extraction::Media(Box::new(info)))
                 }
                 // Some servers call every file a web page.
@@ -113,36 +110,135 @@ impl Extractor for Generic {
     }
 }
 
-/// Reads the manifest behind every stream of `info` and leaves out the
-/// streams under DRM. [`ExtractError::Drm`] if nothing else was offered.
-async fn without_protected(cx: &ExtractCx, mut info: MediaInfo) -> Result<MediaInfo, ExtractError> {
-    let mut clear = Vec::with_capacity(info.formats.len());
+/// Puts what the manifests of `info` offer in the place of the streams that
+/// stand for them. [`ExtractError::Drm`] if nothing but protected streams
+/// was found.
+async fn read_streams(cx: &ExtractCx, mut info: MediaInfo) -> Result<MediaInfo, ExtractError> {
+    let mut list = Listing::default();
+    let mut seen = Seen::default();
     let mut manifests = 0;
-    for format in std::mem::take(&mut info.formats) {
-        if format.protocol != Protocol::Http {
-            manifests += 1;
-            if manifests > MAX_MANIFESTS {
-                // Not checked, so not offered.
+    // The headers the streams themselves would be fetched with.
+    let headers: Vec<(String, String)> = info
+        .http_headers
+        .iter()
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    for found in std::mem::take(&mut info.formats) {
+        if found.protocol == Protocol::Http {
+            list.add_file(found);
+            continue;
+        }
+        if list.has(&found.url) {
+            // One quality of a stream that is listed already.
+            continue;
+        }
+        manifests += 1;
+        if manifests > MAX_MANIFESTS {
+            // Not checked, so not offered.
+            continue;
+        }
+        let offer = manifest::read_once(cx, &found.url, &headers, &mut seen).await;
+        list.add_stream(found, offer);
+    }
+    list.into_media(info)
+}
+
+/// [`read_streams`] for a link straight to a manifest, whose reply is here.
+async fn direct_stream(
+    cx: &ExtractCx,
+    mut info: MediaInfo,
+    reply: Result<(Url, String), ExtractError>,
+) -> Result<MediaInfo, ExtractError> {
+    let mut list = Listing::default();
+    for found in std::mem::take(&mut info.formats) {
+        let offer = match &reply {
+            Ok((url, text)) => {
+                manifest::read_text(cx, &found.url, url, text, &[], &mut Seen::default()).await
+            }
+            Err(_) => {
+                // Broken off on the way.
+                list.add_unread(found);
                 continue;
             }
-            // The headers the stream itself would be fetched with.
-            let headers: Vec<(&str, &str)> = info
-                .http_headers
-                .iter()
-                .chain(&format.http_headers)
-                .map(|(name, value)| (name.as_str(), value.as_str()))
-                .collect();
-            if drm::is_protected_at(cx, &format.url, &headers).await {
-                continue;
+        };
+        list.add_stream(found, offer);
+    }
+    list.into_media(info)
+}
+
+/// The formats of a page while its manifests are read.
+#[derive(Default)]
+struct Listing {
+    formats: Vec<Format>,
+    duration_ms: Option<u64>,
+    /// A format is not from a live stream, or not known to be.
+    any_recorded: bool,
+    /// Why a stream is not in the list. DRM goes before other reasons.
+    refusal: Option<ExtractError>,
+}
+
+impl Listing {
+    fn has(&self, url: &Url) -> bool {
+        self.formats.iter().any(|f| f.url == *url)
+    }
+
+    fn add_file(&mut self, file: Format) {
+        self.any_recorded = true;
+        self.formats.push(file);
+    }
+
+    /// A manifest the network kept from us: offered as found, because the
+    /// download may have better luck.
+    fn add_unread(&mut self, found: Format) {
+        self.add_file(found);
+    }
+
+    fn add_stream(&mut self, found: Format, offer: Result<Offer, ExtractError>) {
+        let offer = match offer {
+            Ok(offer) => offer,
+            Err(ExtractError::Net(error)) => {
+                debug!(url = %found.url, %error, "manifest not read");
+                return self.add_unread(found);
+            }
+            Err(error) => {
+                debug!(url = %found.url, %error, "stream not offered");
+                if self.refusal.is_none() || matches!(error, ExtractError::Drm) {
+                    self.refusal = Some(error);
+                }
+                return;
+            }
+        };
+        self.any_recorded |= !offer.is_live;
+        self.duration_ms = self.duration_ms.or(offer.duration_ms);
+        match offer.formats.as_slice() {
+            // The link has one quality, and is that quality's own.
+            [only] if offer.is_one_quality(&found.url) => self.formats.push(Format {
+                ext: only.ext.clone(),
+                ..found
+            }),
+            // The page may have named one of these qualities before.
+            several => {
+                self.formats
+                    .retain(|f| !several.iter().any(|s| s.url == f.url));
+                self.formats.extend(offer.formats);
             }
         }
-        clear.push(format);
     }
-    if clear.is_empty() {
-        return Err(ExtractError::Drm);
+
+    fn into_media(self, mut info: MediaInfo) -> Result<MediaInfo, ExtractError> {
+        if self.formats.is_empty() {
+            return Err(match self.refusal {
+                None | Some(ExtractError::NoMedia(_)) => ExtractError::NoMedia(info.webpage_url),
+                Some(error) => error,
+            });
+        }
+        info.formats = self.formats;
+        // Two manifests on a page may use the same ids.
+        manifest::unique_ids(&mut info.formats);
+        info.duration_ms = info.duration_ms.or(self.duration_ms);
+        info.is_live = !self.any_recorded;
+        Ok(info)
     }
-    info.formats = clear;
-    Ok(info)
 }
 
 /// Whether the link's last path segment has an extension, and not one of a
@@ -185,8 +281,9 @@ fn fallback_ext(mime: &str) -> &'static str {
 }
 
 /// Finds media described by a page's markup. No I/O; `page_url` resolves
-/// relative links. Streams are listed as found: only [`Generic`] reads their
-/// manifests and leaves out those under DRM.
+/// relative links. A stream is listed as found, as one format: only
+/// [`Generic`] reads its manifest, lists what is in it and leaves out what is
+/// under DRM.
 pub fn from_page(page_url: &Url, page: &str) -> Result<Extraction, ExtractError> {
     let meta = html::meta(page);
     let get = |key: &str| html::meta_value(&meta, key);
@@ -283,8 +380,9 @@ pub fn from_page(page_url: &Url, page: &str) -> Result<Extraction, ExtractError>
             get("og:video:duration")
                 .or_else(|| get("video:duration"))
                 .and_then(|s| s.parse::<u64>().ok())
-                .map(|secs| secs * 1000)
-        });
+                .and_then(|secs| secs.checked_mul(1000))
+        })
+        .and_then(manifest::real_duration);
     let thumbs = get("og:image")
         .or_else(|| get("twitter:image"))
         .map(str::to_owned)
