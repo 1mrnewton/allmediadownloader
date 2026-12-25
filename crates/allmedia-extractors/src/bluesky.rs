@@ -11,6 +11,7 @@ const ID: &str = "bluesky";
 
 /// Defaults for values kept in the [`PatchSet`].
 const API_BASE: &str = "https://public.api.bsky.app";
+const DID_DIRECTORY: &str = "https://plc.directory";
 const SIGNED_IN_LABEL: &str = "!no-unauthenticated";
 const PICTURE_EXT: &str = "webp";
 
@@ -301,6 +302,47 @@ fn picture_ext(url: &Url, patches: &PatchSet) -> String {
     }
 }
 
+/// The server that keeps an account's files, from the account's DID document.
+#[allow(dead_code)] // The original file comes next.
+async fn data_server(cx: &ExtractCx, did: &str) -> Option<Url> {
+    let document: Value = cx
+        .get_json(ID, &did_document_url(did, cx.patches())?, &[])
+        .await
+        .ok()?;
+    server_in(&document)
+}
+
+fn did_document_url(did: &str, patches: &PatchSet) -> Option<Url> {
+    if let Some(host) = did.strip_prefix("did:web:") {
+        // The host is whatever the account claims: take public names only.
+        let url = Url::parse(&format!("https://{host}/.well-known/did.json")).ok()?;
+        return is_public_name(&url).then_some(url);
+    }
+    let key = did.strip_prefix("did:plc:")?;
+    if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let base = patches.str(ID, "did_directory", DID_DIRECTORY);
+    Url::parse(&format!("{}/{did}", base.trim_end_matches('/'))).ok()
+}
+
+fn server_in(document: &Value) -> Option<Url> {
+    document["service"]
+        .as_array()?
+        .iter()
+        .filter(|s| s["type"] == "AtprotoPersonalDataServer")
+        .find_map(|s| link(&s["serviceEndpoint"]))
+        .filter(|url| url.scheme() == "https" && is_public_name(url))
+}
+
+/// A plain host with a dot in it: no address, port or local name.
+fn is_public_name(url: &Url) -> bool {
+    url.port().is_none()
+        && url.domain().is_some_and(|d| {
+            d.contains('.') && !d.ends_with(".local") && !d.ends_with(".localhost")
+        })
+}
+
 fn two_digits(n: &i64) -> bool {
     (0..100).contains(n)
 }
@@ -526,6 +568,39 @@ mod tests {
 
         let err = parse(&json("{}")).expect_err("unknown shape");
         assert!(err.to_string().contains("may need an update"), "{err}");
+    }
+
+    #[test]
+    fn only_public_servers_are_asked() {
+        let none = PatchSet::new();
+        let document = |did: &str| did_document_url(did, &none).map(String::from);
+        assert_eq!(
+            document("did:plc:abc123").as_deref(),
+            Some("https://plc.directory/did:plc:abc123")
+        );
+        assert_eq!(
+            document("did:web:sample.example").as_deref(),
+            Some("https://sample.example/.well-known/did.json")
+        );
+        for did in [
+            "did:web:localhost",
+            "did:web:127.0.0.1",
+            "did:web:sample.example:8080",
+            "did:plc:../x",
+            "did:key:abc",
+        ] {
+            assert_eq!(document(did), None, "{did}");
+        }
+        for server in [
+            "http://data.example",
+            "https://10.0.0.1",
+            "https://localhost",
+        ] {
+            let doc = serde_json::json!({ "service": [
+                { "type": "AtprotoPersonalDataServer", "serviceEndpoint": server }
+            ]});
+            assert_eq!(server_in(&doc), None, "{server}");
+        }
     }
 
     #[test]

@@ -18,7 +18,8 @@ fn thread(actor: &str, rkey: &str) -> String {
 async fn cx(pages: Vec<Page>) -> ExtractCx {
     let base = serve_pages(pages).await;
     let mut patches = PatchSet::new();
-    patches.set("bluesky", "api_base", base.into());
+    patches.set("bluesky", "api_base", base.clone().into());
+    patches.set("bluesky", "did_directory", base.into());
     ExtractCx::new(Net::new(&NetConfig::default()).expect("net")).with_patches(Arc::new(patches))
 }
 
