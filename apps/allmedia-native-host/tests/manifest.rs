@@ -6,13 +6,14 @@ mod support;
 
 use std::{
     fs,
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, Output},
 };
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use support::{Folder, HOST};
 
+#[cfg(unix)]
 const FILE: &str = "app.allmedia.host.json";
 
 fn run(command: &str, root: &Path, more: &[&str]) -> Output {
@@ -26,7 +27,8 @@ fn run(command: &str, root: &Path, more: &[&str]) -> Output {
 }
 
 /// The folder that the browser's own page names.
-fn folder_of(browser: &str, home: &Path) -> PathBuf {
+#[cfg(unix)]
+fn folder_of(browser: &str, home: &Path) -> std::path::PathBuf {
     let folder = match (browser, cfg!(target_os = "macos")) {
         ("chrome", true) => "Library/Application Support/Google/Chrome/NativeMessagingHosts",
         ("edge", true) => "Library/Application Support/Microsoft Edge/NativeMessagingHosts",
@@ -79,9 +81,9 @@ fn a_manifest_is_installed_and_removed() {
         }
         let text = fs::read(folder.join(FILE)).unwrap();
         let manifest: Value = serde_json::from_slice(&text).unwrap();
-        assert_eq!(manifest["name"], json!("app.allmedia.host"));
-        assert_eq!(manifest["type"], json!("stdio"));
-        assert_eq!(manifest[key], json!([listed]));
+        assert_eq!(manifest["name"], "app.allmedia.host");
+        assert_eq!(manifest["type"], "stdio");
+        assert_eq!(manifest[key], serde_json::json!([listed]));
         let path = Path::new(manifest["path"].as_str().unwrap());
         assert!(path.is_absolute());
         assert_eq!(
@@ -163,7 +165,6 @@ fn a_command_that_can_not_work_is_an_error_and_writes_nothing() {
 #[test]
 fn windows_is_told_the_registry_key() {
     let home = Folder::new();
-    let _ = folder_of("chrome", home.path());
     let output = run(
         "install",
         home.path(),
