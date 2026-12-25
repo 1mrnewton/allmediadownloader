@@ -547,11 +547,19 @@ fn a_stall_reads_0_within_30_s_however_far_apart_the_writes_were() {
 /// A transfer as the engine runs one, on a link that delivers a set number of
 /// bytes per second.
 ///
-/// Each connection fills a buffer of [`WRITE`] bytes and only then adds it to
-/// the counter. At the end of its range it writes what it has and takes half of
-/// the largest range left, or leaves for good if that is under 2 MiB.
+/// What a connection receives is passed on in pieces of [`PIECE`] bytes. It adds
+/// them to the counter once it holds [`WRITE`] bytes, or with the first piece
+/// 250 ms after it last did. A timer that ticks every 250 ms does the same for
+/// pieces that would have to wait for the next. At the end of its range a
+/// connection writes what it has and takes half of the largest range left, or
+/// leaves for good if that is under 2 MiB.
 mod simulated {
-    use super::{MIB, WRITE};
+    use super::{KIB, MIB, WRITE};
+
+    const PIECE: f64 = (16 * KIB) as f64;
+    const FLUSH_EVERY: f64 = 0.25;
+    /// The time between two looks at the connections, in seconds.
+    const STEP: f64 = 0.005;
 
     /// SplitMix64: a few lines, and the same numbers everywhere.
     pub(crate) struct Random(pub(crate) u64);
@@ -572,15 +580,6 @@ mod simulated {
         }
     }
 
-    /// What the buffers hold when the readings start.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(crate) enum Start {
-        /// Nothing, as in a download that has just begun.
-        Empty,
-        /// Any part of a write each.
-        AnyPhase,
-    }
-
     struct Connection {
         /// Its share of the link, against that of the others.
         weight: f64,
@@ -590,6 +589,10 @@ mod simulated {
         left: f64,
         /// When its request is answered, in seconds.
         opens: f64,
+        /// When it last wrote.
+        flushed: f64,
+        /// When its timer ticks next.
+        tick: f64,
         gone: bool,
     }
 
@@ -605,25 +608,18 @@ mod simulated {
     impl Transfer {
         /// `total` bytes over up to `count` connections, whose rates differ by
         /// up to 30%.
-        pub(crate) fn new(
-            rate: f64,
-            count: usize,
-            total: f64,
-            start: Start,
-            mut random: Random,
-        ) -> Self {
+        pub(crate) fn new(rate: f64, count: usize, total: f64, mut random: Random) -> Self {
             let count = count.min((total / MIB as f64) as usize).max(1);
             let connections = (0..count)
                 .map(|_| {
-                    let buffer = match start {
-                        Start::Empty => 0.0,
-                        Start::AnyPhase => random.between(0.0, WRITE as f64),
-                    };
+                    let opens = random.between(0.0, 0.3);
                     Connection {
                         weight: random.between(1.0, 1.3),
-                        buffer,
-                        left: total / count as f64 - buffer,
-                        opens: random.between(0.0, 0.3),
+                        buffer: 0.0,
+                        left: total / count as f64,
+                        opens,
+                        flushed: opens,
+                        tick: opens + random.between(0.0, FLUSH_EVERY),
                         gone: false,
                     }
                 })
@@ -645,38 +641,37 @@ mod simulated {
         pub(crate) fn run(&mut self, until: f64) -> u64 {
             while self.now < until {
                 let now = self.now;
+                self.now += STEP;
                 let open = |c: &Connection| !c.gone && c.opens <= now;
                 let receiving = self.connections.iter().filter(|c| open(c));
                 let per_weight = self.rate / receiving.map(|c| c.weight).sum::<f64>();
-
-                // Until the next write, end of a range, or answer.
-                let mut step = until - now;
-                for c in self.connections.iter().filter(|c| !c.gone) {
-                    step = step.min(if open(c) {
-                        c.left.min(WRITE as f64 - c.buffer) / (per_weight * c.weight)
-                    } else {
-                        c.opens - now
-                    });
-                }
                 for i in 0..self.connections.len() {
                     let c = &mut self.connections[i];
                     if !open(c) {
                         continue;
                     }
-                    let got = (per_weight * c.weight * step).min(c.left);
+                    let pieces = (c.buffer / PIECE).floor();
+                    let got = (per_weight * c.weight * STEP).min(c.left);
                     c.buffer += got;
                     c.left -= got;
-                    let ended = c.left < 1.0;
-                    if ended || c.buffer > WRITE as f64 - 1.0 {
-                        self.written += c.buffer;
-                        c.buffer = 0.0;
-                    }
-                    if ended {
+                    if c.left < 1.0 {
+                        self.written += std::mem::take(&mut c.buffer);
+                        c.flushed = now;
                         self.take_over(i);
+                        continue;
+                    }
+                    let ticks = now >= c.tick;
+                    if ticks {
+                        c.tick += FLUSH_EVERY;
+                    }
+                    let held = (c.buffer / PIECE).floor();
+                    let due = now >= c.flushed + FLUSH_EVERY && (held > pieces || ticks);
+                    if due || held * PIECE >= WRITE as f64 {
+                        self.written += held * PIECE;
+                        c.buffer -= held * PIECE;
+                        c.flushed = now;
                     }
                 }
-                // Never stuck on a step too small to add.
-                self.now += step.max(1e-9);
             }
             self.written.round() as u64
         }
@@ -698,7 +693,7 @@ mod simulated {
     }
 }
 
-use simulated::{Random, Start, Transfer};
+use simulated::{Random, Transfer};
 
 /// What the meter said about a [`Transfer`] at one reading.
 #[derive(Debug, Clone, Copy)]
@@ -762,7 +757,6 @@ fn watch(
 fn simulate(
     seed: u64,
     (low, high): (f64, f64),
-    start: Start,
     until: f64,
     link: impl Fn(f64, f64) -> f64,
 ) -> Vec<Seen> {
@@ -770,7 +764,7 @@ fn simulate(
     let rate = random.scale(low, high);
     let count = random.between(1.0, 9.0) as usize;
     let total = rate * random.between(90.0, 240.0);
-    let transfer = Transfer::new(rate, count, total, start, random);
+    let transfer = Transfer::new(rate, count, total, random);
     watch(transfer, total, seed, until, link)
 }
 
@@ -778,15 +772,14 @@ fn after(seen: &[Seen], secs: f64) -> &[Seen] {
     &seen[seen.partition_point(|s| s.at < secs)..]
 }
 
-/// Runs `check` for this many seeds with either start, on eight threads.
-fn each_seed(seeds: u64, check: impl Fn(Start, u64) + Sync) {
+/// Runs `check` for this many seeds, on eight threads.
+fn each_seed(seeds: u64, check: impl Fn(u64) + Sync) {
     let check = &check;
     std::thread::scope(|scope| {
         for first in 0..8 {
             scope.spawn(move || {
                 for seed in (first..seeds).step_by(8) {
-                    check(Start::Empty, seed);
-                    check(Start::AnyPhase, seed);
+                    check(seed);
                 }
             });
         }
@@ -800,10 +793,10 @@ const USUAL: (f64, f64) = (200e3, 100e6);
 fn steady_transfers_read_within_15_percent_and_time_left_moves_under_20_percent_a_second() {
     // Until one connection is left: the speed from 15 s on, the time left from
     // 30 s on and beyond the time that has passed.
-    each_seed(200, |start, seed| {
-        let seen = simulate(seed, USUAL, start, f64::INFINITY, |_, rate| rate);
+    each_seed(200, |seed| {
+        let seen = simulate(seed, USUAL, f64::INFINITY, |_, rate| rate);
         for s in after(&seen, 15.0) {
-            assert!(s.speed > 0 && s.off() < 0.15, "{start:?} {seed}: {s:?}");
+            assert!(s.speed > 0 && s.off() < 0.15, "{seed}: {s:?}");
         }
         let seen = after(&seen, 30.0);
         // The first reading at least a second later.
@@ -814,21 +807,21 @@ fn steady_transfers_read_within_15_percent_and_time_left_moves_under_20_percent_
             let was = a.eta.unwrap() as f64;
             let moved = (b.eta.unwrap() as f64 - (was - (b.at - a.at))).abs();
             // Whole seconds are shown, so one more is only rounding.
-            assert!(moved <= was * 0.20 + 1.0, "{start:?} {seed}: {a:?} {b:?}");
+            assert!(moved <= was * 0.20 + 1.0, "{seed}: {a:?} {b:?}");
         }
     });
 }
 
 #[test]
 fn time_left_on_slow_transfers_is_within_40_percent_of_the_truth_from_15_s_on() {
-    each_seed(60, |start, seed| {
-        let seen = simulate(seed, (200e3, 2e6), start, f64::INFINITY, |_, rate| rate);
+    each_seed(60, |seed| {
+        let seen = simulate(seed, (200e3, 2e6), f64::INFINITY, |_, rate| rate);
         let end = seen.last().unwrap().at;
         for s in after(&seen, 15.0).iter().take_while(|s| s.at < 45.0) {
             // The last connection is done a little later than this.
             let truth = end - s.at;
             let off = (s.eta.unwrap() as f64 - truth).abs() / truth;
-            assert!(off < 0.40, "{start:?} {seed}: {s:?}, wanted {truth}");
+            assert!(off < 0.40, "{seed}: {s:?}, wanted {truth}");
         }
     });
 }
@@ -837,10 +830,10 @@ fn time_left_on_slow_transfers_is_within_40_percent_of_the_truth_from_15_s_on() 
 fn transfers_of_100_to_200_kb_s_read_within_50_percent_after_30_s_and_never_0() {
     // Eight connections take up to 20 s for a write each: the window holds one
     // and a half.
-    each_seed(60, |start, seed| {
-        let seen = simulate(seed, (100e3, 200e3), start, f64::INFINITY, |_, rate| rate);
+    each_seed(60, |seed| {
+        let seen = simulate(seed, (100e3, 200e3), f64::INFINITY, |_, rate| rate);
         for s in after(&seen, 30.0) {
-            assert!(s.speed > 0 && s.off() < 0.50, "{start:?} {seed}: {s:?}");
+            assert!(s.speed > 0 && s.off() < 0.50, "{seed}: {s:?}");
         }
     });
 }
@@ -851,8 +844,8 @@ fn stall_shows_after(rate: f64) -> f64 {
 }
 
 /// Transfers that stop from 50 s to 90 s.
-fn stalled(seed: u64, rates: (f64, f64), start: Start) -> Vec<Seen> {
-    simulate(seed, rates, start, 125.0, |at, rate| {
+fn stalled(seed: u64, rates: (f64, f64)) -> Vec<Seen> {
+    simulate(seed, rates, 125.0, |at, rate| {
         if (50.0..90.0).contains(&at) {
             0.0
         } else {
@@ -863,15 +856,16 @@ fn stalled(seed: u64, rates: (f64, f64), start: Start) -> Vec<Seen> {
 
 #[test]
 fn a_40_s_stall_reads_0_when_promised_and_speed_is_right_10_s_after_it() {
-    each_seed(60, |start, seed| {
-        let seen = stalled(seed, (500e3, 100e6), start);
-        // The window follows the measured speed, which can be a bit low.
-        let shows = 50.0 + stall_shows_after(seen[0].rate) * 1.1;
+    each_seed(60, |seed| {
+        let seen = stalled(seed, (500e3, 100e6));
+        // What the connections hold is written up to half a second later, and the
+        // window follows the measured speed, which can be a bit low.
+        let shows = 50.5 + stall_shows_after(seen[0].rate) * 1.1;
         for s in after(&seen, shows).iter().take_while(|s| s.at < 89.0) {
-            assert_eq!((s.speed, s.eta), (0, None), "{start:?} {seed}: {s:?}");
+            assert_eq!((s.speed, s.eta), (0, None), "{seed}: {s:?}");
         }
         for s in after(&seen, 100.0).iter() {
-            assert!(s.off() < 0.15, "{start:?} {seed}: {s:?}");
+            assert!(s.off() < 0.15, "{seed}: {s:?}");
         }
     });
 }
@@ -879,13 +873,13 @@ fn a_40_s_stall_reads_0_when_promised_and_speed_is_right_10_s_after_it() {
 #[test]
 fn a_40_s_stall_at_200_to_500_kb_s_reads_0_within_30_s_and_speed_is_right_20_s_after_it() {
     // In 10 s eight connections write about once each, which is too little.
-    each_seed(60, |start, seed| {
-        let seen = stalled(seed, (200e3, 500e3), start);
+    each_seed(60, |seed| {
+        let seen = stalled(seed, (200e3, 500e3));
         for s in after(&seen, 80.1).iter().take_while(|s| s.at < 89.0) {
-            assert_eq!((s.speed, s.eta), (0, None), "{start:?} {seed}: {s:?}");
+            assert_eq!((s.speed, s.eta), (0, None), "{seed}: {s:?}");
         }
         for s in after(&seen, 110.0).iter() {
-            assert!(s.off() < 0.20, "{start:?} {seed}: {s:?}");
+            assert!(s.off() < 0.20, "{seed}: {s:?}");
         }
     });
 }
@@ -902,15 +896,15 @@ fn a_second_stall_shows_as_soon_as_the_first() {
 
 #[test]
 fn a_limit_that_changes_half_way_reads_right_within_32_s_and_never_0() {
-    each_seed(60, |start, seed| {
+    each_seed(60, |seed| {
         let factor = Random(!seed).scale(0.25, 4.0);
-        let seen = simulate(seed, (500e3, 100e6), start, 95.0, |at, rate| {
+        let seen = simulate(seed, (500e3, 100e6), 95.0, |at, rate| {
             if at < 45.0 { rate } else { rate * factor }
         });
         for s in after(&seen, 15.0) {
-            assert!(s.speed > 0, "{start:?} {seed}: {s:?}");
+            assert!(s.speed > 0, "{seed}: {s:?}");
             if s.at >= 77.0 {
-                assert!(s.off() < 0.15, "{start:?} {seed}: {s:?}");
+                assert!(s.off() < 0.15, "{seed}: {s:?}");
             }
         }
     });
