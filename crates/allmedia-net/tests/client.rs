@@ -11,7 +11,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use allmedia_net::{Method, Net, NetConfig, NetError, RetryPolicy, StatusCode, Url};
@@ -377,6 +377,62 @@ async fn post_is_not_repeated_after_a_redirect() {
     let err = net.send_builder(request).await.unwrap_err();
     assert!(matches!(err, NetError::Transport(_)), "got {err:?}");
     assert_eq!(stats.methods(), ["POST"]);
+}
+
+#[tokio::test]
+async fn retry_after_date_is_honoured_and_capped() {
+    let (url, stats) = serve(vec![
+        Reply {
+            headers: "Retry-After: Fri, 31 Dec 9999 23:59:59 GMT\r\n",
+            ..Reply::status("503 Service Unavailable")
+        },
+        Reply::ok("back"),
+    ])
+    .await;
+    // No backoff of its own, so any wait comes from the header.
+    let cap = Duration::from_millis(200);
+    let net = Net::new(&NetConfig {
+        retry: RetryPolicy {
+            max_attempts: 2,
+            base_delay: Duration::ZERO,
+            max_delay: cap,
+        },
+        ..NetConfig::default()
+    })
+    .unwrap();
+
+    let start = Instant::now();
+    let res = net.send_builder(net.get(url)).await.unwrap();
+    assert!(start.elapsed() >= cap, "waited {:?}", start.elapsed());
+    assert_eq!(res.text().await.unwrap(), "back");
+    assert_eq!(stats.requests.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn retry_after_is_readable_on_a_refusal() {
+    for (headers, wait) in [
+        ("Retry-After: 120\r\n", Some(120)),
+        (
+            "Date: Wed, 21 Oct 2015 07:28:00 GMT\r\n\
+             Retry-After: Wed, 21 Oct 2015 07:30:00 GMT\r\n",
+            Some(120),
+        ),
+        ("", None),
+    ] {
+        let (url, _) = serve(vec![Reply {
+            headers,
+            ..Reply::status("429 Too Many Requests")
+        }])
+        .await;
+        let net = Net::new(&NetConfig {
+            retry: RetryPolicy::NONE,
+            ..NetConfig::default()
+        })
+        .unwrap();
+
+        let res = net.send_builder_any(net.get(url)).await.unwrap();
+        assert_eq!(res.retry_after(), wait.map(Duration::from_secs));
+    }
 }
 
 #[tokio::test]

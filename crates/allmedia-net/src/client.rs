@@ -1,11 +1,11 @@
-use std::cell::Cell;
+use std::{cell::Cell, time::Duration};
 
 use bytes::Bytes;
 use reqwest::{Method, Request, RequestBuilder, Response, StatusCode, header::HeaderMap, redirect};
 use tracing::{debug, warn};
 use url::Url;
 
-use crate::{HostLimiter, HostPermit, NetConfig, NetError, RetryPolicy};
+use crate::{HostLimiter, HostPermit, NetConfig, NetError, RetryPolicy, retry::retry_after};
 
 tokio::task_local! {
     /// Set when the request being sent in this task follows a redirect.
@@ -190,6 +190,13 @@ impl NetResponse {
     /// Final URL after redirects.
     pub fn url(&self) -> &Url {
         self.response.url()
+    }
+
+    /// How long the server asks to wait before the next request
+    /// (`Retry-After`, given in seconds or as a date). This is the server's
+    /// own figure, not capped by [`RetryPolicy::max_delay`].
+    pub fn retry_after(&self) -> Option<Duration> {
+        retry_after(self.headers())
     }
 
     /// `Content-Length`, if the server sent one.
