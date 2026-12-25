@@ -371,7 +371,7 @@ pub fn all() -> Vec<Job> {
             .map(|n| format!("dash{track}-{n}.m4s"))
             .collect()
     };
-    let ts = (0..PIECES).map(|n| format!("piece{n}.ts")).collect();
+    let ts = || -> Vec<String> { (0..PIECES).map(|n| format!("piece{n}.ts")).collect() };
 
     vec![
         merge(
@@ -630,12 +630,22 @@ pub fn all() -> Vec<Job> {
         join(
             "join HLS pieces (MPEG-TS) into MP4",
             "",
-            ts,
+            ts(),
             vec![stream(H264, Ts), stream(Aac, Ts)],
             Mp4,
         )
         .needs(&[Made::Ts])
         .picture("av.mp4")
+        .sound("av.mp4")
+        .bare(),
+        join(
+            "join HLS pieces (MPEG-TS), the sound alone, into M4A",
+            "",
+            ts(),
+            vec![stream(Aac, Ts)],
+            M4a,
+        )
+        .needs(&[Made::Ts])
         .sound("av.mp4")
         .bare(),
         tag(

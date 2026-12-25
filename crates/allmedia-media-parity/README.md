@@ -42,7 +42,8 @@ merge H.264 + Opus into MP4                               -        pass    -
 merge VP9 + Opus into WebM                                -        pass    -
 merge VP9 + Opus into MKV                                 -        pass    -
 merge AV1 + Opus into WebM                                -        pass    -
-join HLS pieces (MPEG-TS) into MP4                        -        pass    -
+join HLS pieces (MPEG-TS) into MP4                        pass     pass    same
+join HLS pieces (MPEG-TS), the sound alone, into M4A      pass     pass    same
 write tags and a cover into MP4                           -        pass    -
 write tags and a cover into M4A                           -        pass    -
 merge H.264 + AAC + WebVTT into MP4                       -        pass    -
