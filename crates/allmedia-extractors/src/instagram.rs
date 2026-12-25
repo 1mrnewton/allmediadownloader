@@ -16,6 +16,10 @@ const SITE: &str = "https://www.instagram.com";
 const MEDIA_KEY: &str = "xdt_shortcode_media";
 const REFERER: &str = "https://www.instagram.com/";
 const APP_ID_HEADER: &str = "X-IG-App-ID";
+/// The query the site's own post page sends for a shortcode.
+const DOC_ID: &str = "8845758582119845";
+const QUERY_NAME: &str = "PolarisPostActionLoadPostQueryQuery";
+const VARIABLES: &str = r#"{"shortcode":"{shortcode}","fetch_tagged_user_count":null,"hoisted_comment_id":null,"hoisted_reply_id":null}"#;
 /// What stands right before each value in the post page.
 const TOKEN_MARKER: &str = r#""LSD",[],{"token":""#;
 const CSRF_MARKER: &str = r#""csrf_token":""#;
@@ -153,6 +157,46 @@ fn quoted_after(page: &str, marker: &str) -> Option<String> {
         && value.len() <= 200
         && value.bytes().all(|b| b.is_ascii_graphic() && b != b'\\');
     plain.then(|| value.to_owned())
+}
+
+/// The form the post query is sent as.
+fn query_form(code: &str, token: Option<&str>, patches: &PatchSet) -> String {
+    let variables = patches
+        .str(ID, "variables", VARIABLES)
+        .replace("{shortcode}", code);
+    // A link's query string is encoded the way a form is.
+    let mut scratch = page_url("p", code);
+    {
+        let mut form = scratch.query_pairs_mut();
+        form.clear();
+        if let Some(token) = token {
+            form.append_pair("lsd", token);
+        }
+        form.append_pair("fb_api_caller_class", "RelayModern")
+            .append_pair(
+                "fb_api_req_friendly_name",
+                patches.str(ID, "query_name", QUERY_NAME),
+            )
+            .append_pair("variables", &variables)
+            .append_pair("server_timestamps", "true")
+            .append_pair("doc_id", patches.str(ID, "doc_id", DOC_ID));
+    }
+    scratch.query().unwrap_or_default().to_owned()
+}
+
+/// The answer of the post query as JSON.
+fn read_reply(body: &str) -> Result<Value, ExtractError> {
+    // Some of the site's answers put a loop statement in front of the JSON.
+    let json = body.trim_start();
+    let json = json.strip_prefix("for (;;);").unwrap_or(json).trim_start();
+    if json.starts_with('<') {
+        return Err(ExtractError::parse(
+            ID,
+            "the post query answered with a web page instead of data",
+        ));
+    }
+    serde_json::from_str(json)
+        .map_err(|e| ExtractError::parse(ID, format!("answer of the post query: {e}")))
 }
 
 /// Reads the answer of the post query. No I/O. `asked` is the shortcode
@@ -787,5 +831,61 @@ mod tests {
             page_keys(&moved, &patches).token.as_deref(),
             Some("AdExampleTokenExample00001")
         );
+    }
+
+    #[test]
+    fn the_query_is_sent_as_a_form() {
+        let form = query_form("Cx-_mPlE002", Some("Ad+Token/1"), &PatchSet::new());
+        let sent: Vec<(String, String)> = url(&format!("https://form.example/?{form}"))
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        let field = |name: &str| {
+            sent.iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(field("lsd"), Some("Ad+Token/1"));
+        assert_eq!(field("doc_id"), Some(DOC_ID));
+        assert_eq!(field("fb_api_req_friendly_name"), Some(QUERY_NAME));
+        let variables: Value =
+            serde_json::from_str(field("variables").expect("variables")).expect("json");
+        assert_eq!(variables["shortcode"], "Cx-_mPlE002");
+        assert!(variables["hoisted_comment_id"].is_null());
+        // Nothing is left for the server to misread.
+        assert!(!form.contains(['{', '"', ' ', '+']), "{form}");
+
+        // Without a token the field is left out, not sent empty.
+        assert!(!query_form("CxAmPlE0001", None, &PatchSet::new()).contains("lsd="));
+
+        // A new query is a patch away.
+        let mut patches = PatchSet::new();
+        patches.set(ID, "doc_id", "123".into());
+        patches.set(ID, "variables", r#"{"code":"{shortcode}"}"#.into());
+        let form = query_form("CxAmPlE0001", None, &patches);
+        assert!(form.contains("doc_id=123"), "{form}");
+        assert!(
+            form.contains("variables=%7B%22code%22%3A%22CxAmPlE0001%22%7D"),
+            "{form}"
+        );
+    }
+
+    #[test]
+    fn the_answer_is_read_as_json() {
+        assert_eq!(
+            read_reply(r#" {"status":"ok"}"#).expect("json")["status"],
+            "ok"
+        );
+        assert_eq!(
+            read_reply(r#"for (;;);{"status":"ok"}"#).expect("guarded")["status"],
+            "ok"
+        );
+        // Seen on 2026-12-25: a query the site did not run came back as a page.
+        let page = read_reply("<!DOCTYPE html><html></html>").expect_err("page");
+        assert!(page.to_string().contains("web page"), "{page}");
+        assert!(matches!(
+            read_reply("not json"),
+            Err(ExtractError::Parse { .. })
+        ));
     }
 }
