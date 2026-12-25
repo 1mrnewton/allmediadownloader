@@ -224,6 +224,18 @@ impl Pieces {
         Self(pieces)
     }
 
+    /// When every PES packet of a stream says that it is shown, in ticks from
+    /// the first time that is decoded there.
+    pub(crate) fn shown(&self, stream: u16) -> Vec<i64> {
+        let first = |pes: &Vec<u8>| timestamp(&pes[if pes[7] >> 6 == 3 { 14 } else { 9 }..]);
+        let whole = self.whole();
+        let start = pes_of(&whole, PICTURE).first().map_or(0, first);
+        let half = TURN / 2;
+        let since = |time: i64| (time - start + half).rem_euclid(TURN) - half;
+        let all = pes_of(&whole, stream);
+        all.iter().map(|pes| since(timestamp(&pes[9..]))).collect()
+    }
+
     /// How many PES packets this stream has.
     pub(crate) fn count_of(&self, stream: u16) -> usize {
         pes_of(&self.whole(), stream).len()
