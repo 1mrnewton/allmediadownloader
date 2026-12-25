@@ -16,9 +16,6 @@ const MAX_OPEN: usize = 4;
 /// is left to ask for.
 const MAX_ASKED: usize = 2;
 
-/// Peers of one size that fill a copy of their own at a time.
-const MAX_ALONE: usize = 4;
-
 /// How long a peer that owes answers may say nothing, until it has been
 /// silent once. Also how long nobody else is asked for the last pieces.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -31,6 +28,9 @@ const REST: Duration = Duration::from_secs(30);
 
 /// A peer that rejected this many times in a row is given up.
 const MAX_REFUSALS: u32 = 5;
+
+/// How many of its last pieces tell how fast a peer is, at most.
+const RECENT: u32 = 16;
 
 /// Sizes of which pieces are kept while no peer is there that claims them.
 const MAX_ORPHANS: usize = 16;
@@ -199,6 +199,12 @@ struct Peer<K> {
     refusals: u32,
     /// Not to be asked before this.
     rest_until: Duration,
+    /// How many pieces it has sent lately.
+    sent: u32,
+    /// How long it has taken for them, while it owed something.
+    worked: Duration,
+    /// Since when it has owed something that is not in `worked` yet.
+    works_since: Option<Duration>,
     /// Its own copy, once its group no longer shares one.
     own: Assembly<K>,
 }
@@ -215,6 +221,9 @@ impl<K: Copy + Eq> Peer<K> {
             silent: 0,
             refusals: 0,
             rest_until: Duration::ZERO,
+            sent: 0,
+            worked: Duration::ZERO,
+            works_since: None,
             own: Assembly::default(),
         }
     }
@@ -258,6 +267,27 @@ impl<K: Copy + Eq> Peer<K> {
             late: false,
         });
         self.asked += 1;
+        self.works_since.get_or_insert(now);
+    }
+
+    /// Counts a piece. The older ones weigh less and less, or a peer could be
+    /// fast once and live on that.
+    fn has_sent(&mut self) {
+        self.sent += 1;
+        if self.sent >= RECENT {
+            self.sent /= 2;
+            self.worked /= 2;
+        }
+    }
+
+    /// How long it will need for the rest of its own copy, if it goes on as
+    /// before. It gets one piece for free, so a peer that has not been tried
+    /// yet is the fastest of all.
+    fn needs(&self, now: Duration) -> Duration {
+        let since = self.works_since.unwrap_or(now);
+        let worked = self.worked + now.saturating_sub(since);
+        let missing = piece_count(self.size).saturating_sub(self.own.len() as u32);
+        worked.saturating_mul(missing) / (self.sent + 1)
     }
 
     /// Takes note of an answer. False if nobody asked for it.
@@ -270,6 +300,10 @@ impl<K: Copy + Eq> Peer<K> {
             self.lost.extend(passed.map(|owed| owed.piece));
         } else if !self.lost.remove(&piece) {
             return false;
+        }
+        if let Some(since) = self.works_since.take() {
+            self.worked += now.saturating_sub(since);
+            self.works_since = (!self.owed.is_empty()).then_some(now);
         }
         // It is there, so the rest can be expected again.
         self.silent = 0;
@@ -381,6 +415,7 @@ impl<K: Copy + Ord> Fetch<K> {
         }
         sender.state = State::Useful;
         sender.refusals = 0;
+        sender.has_sent();
 
         let group = self.groups.entry(size).or_default();
         if group.alone {
@@ -608,14 +643,16 @@ impl<K: Copy + Ord> Fetch<K> {
         }
     }
 
-    /// Opens one more request, at the peer that has the fewest.
+    /// Opens one more request, at the peer that has the fewest. Of those that
+    /// fill their own copies, first at the one that will be ready first.
     fn ask(&mut self) -> Option<Action<K>> {
         let peers = self.peers.iter();
         let mut free: Vec<_> = peers
             .filter(|(_, peer)| peer.may_be_asked(self.now))
             .map(|(key, peer)| {
-                let pieces = Reverse(peer.own.len());
-                (peer.silent, peer.open(), pieces, *key)
+                let alone = self.is_alone(peer.size);
+                let needs = alone.then(|| peer.needs(self.now));
+                (peer.silent, needs, peer.open(), *key)
             })
             .collect();
         free.sort_unstable();
@@ -634,6 +671,11 @@ impl<K: Copy + Ord> Fetch<K> {
         None
     }
 
+    /// True if the peers that claim this size no longer share a copy.
+    fn is_alone(&self, size: u32) -> bool {
+        self.groups.get(&size).is_some_and(|group| group.alone)
+    }
+
     /// What to ask a peer for: the first of the pieces that are the least
     /// likely to be on their way already.
     fn choose(&self, key: K) -> Option<u32> {
@@ -642,18 +684,22 @@ impl<K: Copy + Ord> Fetch<K> {
         // Those of the same size.
         let others = self.peers.iter();
         let others = others.filter(|(other, state)| **other != key && state.size == peer.size);
-        let others = others.map(|(_, other)| other);
         if group.alone {
-            // Who waits for memory or has gone silent does not count, or those
-            // that hold the memory might never be asked for the rest.
-            let busy = others.filter(|other| {
-                other.state == State::Useful && other.silent == 0 && other.open() > 0
+            // More copies than there is memory for would only push each other
+            // out. Those that are ready first go on, not those that were
+            // there first, or slow peers could make a fast one wait.
+            let mine = (peer.needs(self.now), key);
+            let ahead = others.filter(|(key, other)| {
+                let busy = other.state == State::Useful && other.silent == 0 && other.open() > 0;
+                busy && (other.needs(self.now), **key) < mine
             });
-            if peer.open() == 0 && busy.count() >= MAX_ALONE {
+            let copies = Self::MAX_MEMORY / (piece_count(peer.size) as usize * PIECE_SIZE);
+            if ahead.count() >= copies {
                 return None;
             }
             return self.least(peer, &peer.own, |_| Some(0));
         }
+        let others = others.map(|(_, other)| other);
         // By how many each piece is owed, and by how many of those that are
         // expected to send it soon.
         let mut asked: BTreeMap<u32, (usize, usize)> = BTreeMap::new();

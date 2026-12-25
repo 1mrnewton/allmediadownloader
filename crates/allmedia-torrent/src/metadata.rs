@@ -61,9 +61,12 @@
 //!   the same copy.
 //! - Peers that claim **one size** share the work at first. If the hash is
 //!   wrong and one peer sent everything, that peer is named. If several did,
-//!   each peer of that size fills a copy of its own from then on, at most
-//!   four of them at a time, starting with what it has sent already. A copy
-//!   that is wrong names its peer; one that is right ends the search.
+//!   each peer of that size fills a copy of its own from then on, starting
+//!   with what it has sent already. A copy that is wrong names its peer; one
+//!   that is right ends the search. Only as many are filled at a time as there
+//!   is memory for, and those that will be ready first, as fast as each peer
+//!   has been lately, go before the others. One that has not been tried counts
+//!   as the fastest. So slow peers never keep a fast one waiting.
 //! - Then the right bytes are known. Everybody is named who is still there
 //!   and claimed another size, and who had a false piece in the shared copy,
 //!   also after it has left.

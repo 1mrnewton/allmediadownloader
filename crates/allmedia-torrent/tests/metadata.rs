@@ -390,6 +390,8 @@ struct Line {
     forgets: u32,
     /// The first piece it sends is false.
     lies: bool,
+    /// When the peer arrives, in seconds.
+    from: u32,
 }
 
 fn line(speed: u32) -> Line {
@@ -397,6 +399,15 @@ fn line(speed: u32) -> Line {
         speed,
         forgets: 0,
         lies: false,
+        from: 0,
+    }
+}
+
+/// The same, but one piece is false.
+fn liar(speed: u32) -> Line {
+    Line {
+        lies: true,
+        ..line(speed)
     }
 }
 
@@ -409,15 +420,22 @@ fn on_lines(raw: &[u8], lines: &[Line]) -> (f64, u32) {
     let mut through = vec![Duration::ZERO; lines.len()];
     let mut asked = vec![0u32; lines.len()];
     let mut lied = vec![false; lines.len()];
-    let takes = |peer: usize, piece| {
+    let sent_at = |peer: usize, piece, now| {
         let length = MetadataMessage::piece_len(size, piece).expect("it is one of them");
-        Duration::from_secs_f64(f64::from(length) / f64::from(lines[peer].speed))
+        let line: &Line = &lines[peer];
+        now + Duration::from_secs_f64(f64::from(length) / f64::from(line.speed))
     };
-    for peer in 0..lines.len() {
-        fetch.arrived(peer as Peer, size);
-    }
+    let mut coming: BTreeSet<(Duration, usize)> = lines
+        .iter()
+        .enumerate()
+        .map(|(peer, line)| (Duration::from_secs(line.from.into()), peer))
+        .collect();
     let mut now = Duration::ZERO;
     loop {
+        while let Some((_, peer)) = coming.first().filter(|(at, _)| *at <= now).copied() {
+            coming.pop_first();
+            fetch.arrived(peer as Peer, size);
+        }
         while let Some(action) = fetch.poll(now) {
             match action {
                 Action::Ask { peer, piece } => {
@@ -427,7 +445,7 @@ fn on_lines(raw: &[u8], lines: &[Line]) -> (f64, u32) {
                         continue;
                     }
                     if queues[peer].is_empty() {
-                        through[peer] = now + takes(peer, piece);
+                        through[peer] = sent_at(peer, piece, now);
                     }
                     queues[peer].push_back(piece);
                 }
@@ -441,7 +459,8 @@ fn on_lines(raw: &[u8], lines: &[Line]) -> (f64, u32) {
         }
         let busy = (0..lines.len()).filter(|peer| !queues[*peer].is_empty());
         let sent = busy.min_by_key(|peer| through[*peer]);
-        let deadline = fetch.deadline();
+        let arrival = coming.first().map(|(at, _)| *at);
+        let deadline = fetch.deadline().into_iter().chain(arrival).min();
         let Some(sent) = sent.filter(|sent| deadline.is_none_or(|time| through[*sent] <= time))
         else {
             now = deadline.unwrap_or_else(|| panic!("{lines:?}: it stopped at {now:?}"));
@@ -450,7 +469,7 @@ fn on_lines(raw: &[u8], lines: &[Line]) -> (f64, u32) {
         now = through[sent];
         let piece = queues[sent].pop_front().expect("it is busy");
         if let Some(next) = queues[sent].front() {
-            through[sent] = now + takes(sent, *next);
+            through[sent] = sent_at(sent, *next, now);
         }
         let start = piece as usize * PIECE;
         let mut data = raw[start..raw.len().min(start + PIECE)].to_vec();
@@ -497,12 +516,8 @@ fn slow_peers_get_through_beside_a_liar_and_when_they_forget_requests() {
     let raw = info(20_000, 9);
     for speed in [300, 1_000, 2_000, 5_000, 50_000] {
         let best = raw.len() as f64 / f64::from(speed);
-        let liar = Line {
-            lies: true,
-            ..line(speed)
-        };
         // Together once, and then the honest ones all of it alone.
-        let (time, _) = on_lines(&raw, &[line(speed), liar, line(speed)]);
+        let (time, _) = on_lines(&raw, &[line(speed), liar(speed), line(speed)]);
         assert!(time < 1.2 * best, "{speed}: {time} s, not {best} s");
         for forgets in [2, 3, 5, 10] {
             let forgetful = Line {
@@ -515,6 +530,64 @@ fn slow_peers_get_through_beside_a_liar_and_when_they_forget_requests() {
             assert!(time < most, "{speed}, {forgets}: {time} s, not {best} s");
             assert!(requests < 4 * 25 + 16, "{speed}, {forgets}: {requests}");
         }
+    }
+}
+
+/// Once each peer sends all of it alone, the fastest decides how long it takes,
+/// whoever was there first.
+#[test]
+fn slow_peers_do_not_hold_up_a_fast_one_after_a_lie() {
+    // 62 pieces.
+    let raw = info(50_000, 10);
+    for speed in [1_000, 1_700, 2_500, 4_000, 10_000] {
+        for slow in [4, 10] {
+            for from in [0, 50] {
+                let fast = Line {
+                    from,
+                    ..line(1_000_000)
+                };
+                let mut lines = vec![liar(speed)];
+                lines.resize(1 + slow, line(speed));
+                lines.push(fast);
+                let (time, _) = on_lines(&raw, &lines);
+                // Some seconds until the shared copy turns out to be wrong,
+                // for which each slow peer has to send up to four pieces.
+                let shared = 4.0 * PIECE as f64 / f64::from(speed);
+                let most = f64::from(from) + shared + 3.0;
+                assert!(time < most, "{slow} of {speed}, {from}: {time} s");
+            }
+        }
+    }
+    // Liars that send just enough not to be silent.
+    let lines = [liar(1_672); 4].into_iter().chain([Line {
+        from: 50,
+        ..line(1_000_000)
+    }]);
+    let (time, _) = on_lines(&raw, &lines.collect::<Vec<_>>());
+    assert!(time < 60.0, "{time} s");
+}
+
+/// Eight MB are 489 pieces, so there is memory for four copies.
+#[test]
+fn many_peers_after_a_lie_do_not_push_each_other_out_for_ever() {
+    let raw = info(400_000, 12);
+    let fits = (Fetch::<Peer>::MAX_MEMORY / PIECE) as u32;
+    let mut lines = vec![liar(20_000)];
+    lines.resize(41, line(20_000));
+    let (time, requests) = on_lines(&raw, &lines);
+    let best = raw.len() as f64 / 20_000.0;
+    assert!(time < 1.1 * best, "{time} s, not {best} s");
+    assert!(requests < 4 * fits, "{requests} requests");
+    // Neither do slow ones hold the four places against a fast one.
+    for from in [0, 50] {
+        let mut lines = vec![liar(1_700)];
+        lines.resize(5, line(1_700));
+        lines.push(Line {
+            from,
+            ..line(1_000_000)
+        });
+        let (time, _) = on_lines(&raw, &lines);
+        assert!(time < f64::from(from) + 60.0, "{from}: {time} s");
     }
 }
 
