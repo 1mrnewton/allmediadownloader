@@ -10,7 +10,8 @@ use allmedia_core::{AddRequest, Core, CoreConfig, JobState};
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "downloads a TikTok video (about 2 MB)"]
 async fn tiktok_link_downloads_the_video() {
-    let dir = std::env::temp_dir().join(format!("allmedia-core-live-{}", std::process::id()));
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("core-live-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let core = Core::spawn(CoreConfig::new(&dir)).await.unwrap();
     let id = core
