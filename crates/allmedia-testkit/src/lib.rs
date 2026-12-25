@@ -80,9 +80,20 @@ pub struct State {
     /// the `Last-Modified` date gets `200` and the whole file, as HTTP says.
     /// Set this to answer `206` anyway, like servers that ignore `If-Range`.
     pub ignore_if_range: AtomicBool,
-    /// Only this path is served; anything else gets 403. Connections on an
-    /// old path are cut at their next chunk.
+    /// Only this path is served; anything else gets `expired_status`.
+    /// Connections on an old path are cut at their next chunk, unless
+    /// `expired_run_on` is set.
     pub valid_path: Mutex<String>,
+    /// The status of a request for a path that is not `valid_path`: 403 (at
+    /// start), 401 or 410.
+    pub expired_status: AtomicU16,
+    /// Transfers that were open when `valid_path` changed go on to their
+    /// end, like on servers that check a link only when it is asked for.
+    pub expired_run_on: AtomicBool,
+    /// If set, the main file claims to have this many bytes: as the total in
+    /// `Content-Range`, and as the `Content-Length` of a `200`. Only the
+    /// real bytes are sent. For a file too large to exist in a test.
+    pub announced_len: AtomicU64,
     /// The next N range responses are cut after `drop_after` bytes
     /// (`usize::MAX`: every one). The 1-byte probe counts as one.
     pub drops_left: AtomicUsize,
@@ -346,7 +357,7 @@ impl Server {
 
 /// Starts a file server on a free local port. It serves one file at
 /// `/file.bin` (content from [`body`], ETag `"v1"`), honours `Range` and
-/// `If-Range`, and answers other paths with 403.
+/// `If-Range`, and answers other paths with 403 ([`State::expired_status`]).
 pub async fn serve(config: ServerConfig) -> Server {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -359,6 +370,7 @@ pub async fn serve(config: ServerConfig) -> Server {
         .store(config.chunk_delay.as_millis() as u64, Ordering::SeqCst);
     state.ranges.store(config.ranges, Ordering::SeqCst);
     state.cap_status.store(429, Ordering::SeqCst);
+    state.expired_status.store(403, Ordering::SeqCst);
     let disposition = Arc::new(config.content_disposition);
 
     let (s, b) = (state.clone(), body.clone());
@@ -479,8 +491,7 @@ async fn handle(
     let is_main = extra.is_none();
     let is_stream = extra.as_ref().is_some_and(|f| f.stream);
     if is_main && req.path != *state.valid_path.lock().unwrap() {
-        let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-        return socket.write_all(resp.as_bytes()).await;
+        return refuse(&mut socket, state.expired_status.load(Ordering::SeqCst)).await;
     }
 
     let (body, etag, last_modified) = match extra {
@@ -539,8 +550,13 @@ async fn handle(
     }
 
     let mut head = format!("HTTP/1.1 {status}\r\nConnection: close\r\n");
+    let total = match state.announced_len.load(Ordering::SeqCst) {
+        announced if is_main && announced > 0 => announced,
+        _ => len as u64,
+    };
     if !is_stream {
-        head.push_str(&format!("Content-Length: {}\r\n", slice.len()));
+        let length = if ranged { slice.len() as u64 } else { total };
+        head.push_str(&format!("Content-Length: {length}\r\n"));
     }
     if !etag.is_empty() {
         head.push_str(&format!("ETag: {etag}\r\n"));
@@ -550,7 +566,7 @@ async fn handle(
     }
     if ranged {
         head.push_str(&format!(
-            "Content-Range: bytes {start}-{end}/{len}\r\nAccept-Ranges: bytes\r\n"
+            "Content-Range: bytes {start}-{end}/{total}\r\nAccept-Ranges: bytes\r\n"
         ));
     }
     if let Some(d) = disposition.as_ref().as_ref().filter(|_| is_main) {
@@ -648,7 +664,9 @@ async fn stream_body(
 
     let mut sent = 0;
     for piece in slice.chunks(16 * 1024) {
-        if expires_with.is_some_and(|path| *state.valid_path.lock().unwrap() != path) {
+        if expires_with.is_some_and(|path| *state.valid_path.lock().unwrap() != path)
+            && !state.expired_run_on.load(Ordering::SeqCst)
+        {
             return Ok(()); // link "expired": cut the connection
         }
         if state.epoch.load(Ordering::SeqCst) != epoch {

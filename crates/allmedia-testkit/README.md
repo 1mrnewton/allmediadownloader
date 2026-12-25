@@ -32,6 +32,9 @@ offset shows up as wrong content.
 | `last_modified` | The `Last-Modified` header. Empty (default): not sent |
 | `ignore_if_range` | Answer `206` even when `If-Range` names another version. Default: such a request gets `200` and the whole file |
 | `valid_path` | The only path of the main file; other paths get 403 and transfers on the old path are cut (an expired link) |
+| `expired_status` | The status of those other paths: 403 (default), 401 or 410 |
+| `expired_run_on` | Transfers that were open when `valid_path` changed go on to their end |
+| `announced_len` | The size the main file claims to have, in `Content-Range` and in the `Content-Length` of a `200`. Only the real bytes are sent. 0 (default): the real size |
 | `ranges` | Off: `Range` is ignored and every answer is a `200` |
 | `drops_left`, `drop_after` | The next `drops_left` range responses are cut after `drop_after` bytes. `usize::MAX` cuts every one; `drop_after = 0` sends headers and no body |
 | `chunk_delay_ms` | Delay after each 16 KiB written |
