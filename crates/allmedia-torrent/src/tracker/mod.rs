@@ -1,2 +1,26 @@
-//! Trackers: the servers a client asks for the other peers of a torrent
-//! (BEP 3, BEP 15, BEP 23).
+//! Trackers: the servers a client asks for the other peers of a torrent.
+//!
+//! What a client says and hears is plain data here, with no I/O:
+//!
+//! - [`Announce`] is what it tells a tracker, [`Reply`] what comes back, and
+//!   [`Swarm`] the counts of a scrape.
+//!
+//! # Links hold secrets
+//!
+//! A private tracker knows its members by a key in the path or the query of
+//! its link. No error, `Debug` output or log line of this module holds
+//! either: they name a tracker by a [`TrackerName`], its scheme and host.
+
+mod announce;
+mod error;
+mod link;
+mod reply;
+
+pub use announce::{Announce, Event, random_key};
+pub use error::Error;
+pub use link::TrackerName;
+pub use reply::{DEFAULT_INTERVAL, MAX_INTERVAL, MAX_PEERS, MIN_INTERVAL, Peer, Reply, Swarm};
+
+/// The most info-hashes one scrape may carry, over HTTP as over UDP. It is
+/// what fits a UDP packet that no network has to split (BEP 15).
+pub const MAX_SCRAPE_HASHES: usize = 74;
