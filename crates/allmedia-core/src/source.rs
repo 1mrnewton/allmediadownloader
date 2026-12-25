@@ -64,7 +64,7 @@ impl Source for PageSource {
     fn refresh(&self) -> BoxFuture<'_, Result<SourceRequest, EngineError>> {
         Box::pin(async move {
             info!(page = %self.link.url, "the download link expired; looking at the page again");
-            match self.media.resolve(&self.link, &self.plan).await {
+            match self.media.resolve(&self.link, &self.plan).await.download {
                 Ok(found) => {
                     let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
                     current.clone_from(&found.request);

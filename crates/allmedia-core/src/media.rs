@@ -28,15 +28,31 @@ pub(crate) struct Plan {
     pub(crate) remembered: Option<FormatPick>,
 }
 
-/// What a job's link turned out to be.
-pub(crate) struct Found {
+/// What a look at a job's link found.
+pub(crate) struct Looked {
+    /// What the page told, whether or not something can be downloaded from
+    /// it: a media that is only a stream still has a title. `None`: the
+    /// link is an ordinary file (looking again would find nothing new), or
+    /// the look itself failed.
+    pub(crate) facts: Option<Facts>,
+    pub(crate) download: Result<Download, Failure>,
+}
+
+/// What to download for a job.
+pub(crate) struct Download {
     /// Where the bytes are.
     pub(crate) request: SourceRequest,
     /// A filename from the media's title, or the file's own name.
     pub(crate) name: Option<String>,
-    /// What the page told. `None`: the link is an ordinary file, and
-    /// looking at it again would find nothing new.
-    pub(crate) facts: Option<Facts>,
+}
+
+impl From<Failure> for Looked {
+    fn from(failure: Failure) -> Self {
+        Self {
+            facts: None,
+            download: Err(failure),
+        }
+    }
 }
 
 /// What an extraction told about a job.
@@ -46,7 +62,8 @@ pub(crate) struct Facts {
     pub(crate) site: String,
     pub(crate) thumbnail: Option<String>,
     pub(crate) duration_ms: Option<u64>,
-    /// `None` for a file a site shares: there is nothing to choose.
+    /// `None` for a file a site shares, where there is nothing to choose,
+    /// and for a media no format of which can be downloaded.
     pub(crate) format: Option<FormatPick>,
 }
 
@@ -69,33 +86,34 @@ impl Media {
     /// What to download for `link`: the format `plan` chooses from the
     /// media on the page, the file a site shares there, or the link itself
     /// if it is an ordinary file.
-    pub(crate) async fn resolve(
-        &self,
-        link: &SourceRequest,
-        plan: &Plan,
-    ) -> Result<Found, Failure> {
-        let found = match self.registry.extract(&self.cx, &link.url).await {
+    pub(crate) async fn resolve(&self, link: &SourceRequest, plan: &Plan) -> Looked {
+        let looked = match self.registry.extract(&self.cx, &link.url).await {
             Ok(Extraction::Media(info)) => return media(&info, plan),
             Ok(Extraction::File(file)) => shared_file(*file),
             Ok(Extraction::Playlist(_)) => {
-                return Err(Failure::new(
+                return Failure::new(
                     FailureKind::Unsupported,
                     "posts with several items aren't supported yet",
-                ));
+                )
+                .into();
             }
             // The registry follows these itself.
-            Ok(Extraction::Redirect(url)) => return Err(ExtractError::RedirectLoop(url).into()),
-            Err(ExtractError::PlainFile(_)) => Found {
-                request: link.clone(),
-                name: None,
+            Ok(Extraction::Redirect(url)) => {
+                return Failure::from(ExtractError::RedirectLoop(url)).into();
+            }
+            Err(ExtractError::PlainFile(_)) => Looked {
                 facts: None,
+                download: Ok(Download {
+                    request: link.clone(),
+                    name: None,
+                }),
             },
-            Err(e) => return Err(e.into()),
+            Err(e) => return Failure::from(e).into(),
         };
         // The job started as one format of a media; a file is not that.
         match &plan.remembered {
-            Some(pick) => Err(format_gone(pick)),
-            None => Ok(found),
+            Some(pick) => format_gone(pick).into(),
+            None => looked,
         }
     }
 }
@@ -146,49 +164,55 @@ fn label(format: &Format) -> String {
 }
 
 /// A file a site shares on a page: its own link, headers and name.
-fn shared_file(file: FileInfo) -> Found {
+fn shared_file(file: FileInfo) -> Looked {
     let mut request = SourceRequest::new(file.url);
     request.headers = file.http_headers.into_iter().collect();
     let name = file.name.trim();
-    Found {
-        request,
-        name: (!name.is_empty()).then(|| name.to_owned()),
+    Looked {
         facts: Some(Facts {
             site: file.extractor,
             ..Facts::default()
+        }),
+        download: Ok(Download {
+            request,
+            name: (!name.is_empty()).then(|| name.to_owned()),
         }),
     }
 }
 
 /// The download of one format of `info`, chosen by `plan`.
-fn media(info: &MediaInfo, plan: &Plan) -> Result<Found, Failure> {
-    let format = match &plan.remembered {
-        Some(remembered) => same_format(info, remembered)?,
-        None => pick(info, &plan.selector)?,
-    };
-    let mut request = SourceRequest::new(format.url.clone());
-    request.headers = info
-        .http_headers
-        .iter()
-        .chain(&format.http_headers)
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
+fn media(info: &MediaInfo, plan: &Plan) -> Looked {
     let title = info.title.trim();
-    // A link straight to a file: the server's filename is better than one
-    // made up from the URL.
-    let name = (format.url != info.webpage_url && !title.is_empty())
-        .then(|| format!("{title}.{}", format.ext));
-    Ok(Found {
-        request,
-        name,
-        facts: Some(Facts {
-            title: (!title.is_empty()).then(|| title.to_owned()),
-            site: info.extractor.clone(),
-            thumbnail: info.best_thumbnail().map(|t| t.url.to_string()),
-            duration_ms: info.duration_ms,
-            format: Some(FormatPick::of(format)),
-        }),
-    })
+    let mut facts = Facts {
+        title: (!title.is_empty()).then(|| title.to_owned()),
+        site: info.extractor.clone(),
+        thumbnail: info.best_thumbnail().map(|t| t.url.to_string()),
+        duration_ms: info.duration_ms,
+        format: None,
+    };
+    let chosen = match &plan.remembered {
+        Some(remembered) => same_format(info, remembered),
+        None => pick(info, &plan.selector),
+    };
+    let download = chosen.map(|format| {
+        facts.format = Some(FormatPick::of(format));
+        let mut request = SourceRequest::new(format.url.clone());
+        request.headers = info
+            .http_headers
+            .iter()
+            .chain(&format.http_headers)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        // A link straight to a file: the server's filename is better than
+        // one made up from the URL.
+        let name = (format.url != info.webpage_url && !title.is_empty())
+            .then(|| format!("{title}.{}", format.ext));
+        Download { request, name }
+    });
+    Looked {
+        facts: Some(facts),
+        download,
+    }
 }
 
 /// The format an earlier run chose, as the page offers it now.

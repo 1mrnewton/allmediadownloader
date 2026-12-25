@@ -16,7 +16,7 @@ use tracing::error;
 
 use crate::{
     Failure,
-    media::{Facts, Found, Media, Plan},
+    media::{Download, Facts, Looked, Media, Plan},
     naming::part_path,
     source::{PageSource, RefreshFailure},
 };
@@ -24,8 +24,9 @@ use crate::{
 /// Messages from download tasks back to the actor.
 pub(crate) enum Internal {
     /// The link was a page, and this is what it told: the title, the site,
-    /// the format chosen. Sent before the probe, so a job that fails there
-    /// still has its title.
+    /// the format chosen. Sent before anything else, so a job that fails
+    /// later (no format to download, a probe that is refused) still has its
+    /// title.
     Learned {
         id: JobId,
         generation: u64,
@@ -104,39 +105,35 @@ impl JobTask {
             });
         };
 
-        let Found {
-            request,
-            name,
-            facts,
-        } = match self.media.resolve(&self.link, &self.plan).await {
-            Ok(found) => found,
+        let Looked { facts, download } = self.media.resolve(&self.link, &self.plan).await;
+        // An ordinary file has nothing to tell, and its link is all there
+        // is. What was found on a page can be found there again when the
+        // link stops working; the format is the one this run chose.
+        let again = facts.as_ref().map(|facts| Plan {
+            selector: self.plan.selector.clone(),
+            remembered: facts.format.clone(),
+        });
+        if let Some(facts) = facts {
+            let _ = self.itx.send(Internal::Learned {
+                id,
+                generation,
+                facts,
+            });
+        }
+        let Download { request, name } = match download {
+            Ok(download) => download,
             Err(e) => return finish(Err(e)),
         };
         let no_fresh_link = RefreshFailure::default();
-        let source: Arc<dyn Source> = match facts {
-            // An ordinary file: its link is all there is.
+        let source: Arc<dyn Source> = match again {
             None => Arc::new(UrlSource(request)),
-            // Found on a page, where it can be found again when the link
-            // stops working. The format is the one this run chose.
-            Some(facts) => {
-                let plan = Plan {
-                    selector: self.plan.selector.clone(),
-                    remembered: facts.format.clone(),
-                };
-                let source = PageSource::new(
-                    self.media.clone(),
-                    self.link.clone(),
-                    plan,
-                    request,
-                    no_fresh_link.clone(),
-                );
-                let _ = self.itx.send(Internal::Learned {
-                    id,
-                    generation,
-                    facts,
-                });
-                Arc::new(source)
-            }
+            Some(plan) => Arc::new(PageSource::new(
+                self.media.clone(),
+                self.link.clone(),
+                plan,
+                request,
+                no_fresh_link.clone(),
+            )),
         };
         let probe = match self.engine.probe(&*source).await {
             Ok(p) => p,
