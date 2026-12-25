@@ -17,6 +17,10 @@ use crate::{
     theme::{self, FeaturesExt, FileKind, OneLine},
 };
 
+mod model;
+
+use model::{Filter, Row};
+
 /// Height of one list item, including the gap below it.
 const ROW_HEIGHT: f32 = 72.;
 const SIDEBAR_WIDTH: f32 = 236.;
@@ -24,86 +28,6 @@ const SIDEBAR_WIDTH: f32 = 236.;
 const SPEED_SAMPLES: usize = 40;
 /// How long an error message stays up.
 const TOAST_SECS: u64 = 6;
-
-/// One line in the list.
-struct Row {
-    job: JobView,
-    speed: u64,
-    eta: Option<u64>,
-    connections: u16,
-}
-
-impl Row {
-    fn new(job: JobView) -> Self {
-        Self {
-            job,
-            speed: 0,
-            eta: None,
-            connections: 0,
-        }
-    }
-
-    fn fraction(&self) -> Option<f32> {
-        match self.job.total {
-            Some(0) => Some(1.0),
-            Some(t) => Some(self.job.downloaded as f32 / t as f32),
-            None => None,
-        }
-    }
-}
-
-/// The sidebar's sections.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Filter {
-    All,
-    Active,
-    Paused,
-    Completed,
-    Failed,
-}
-
-impl Filter {
-    const EVERY: [Self; 5] = [
-        Self::All,
-        Self::Active,
-        Self::Paused,
-        Self::Completed,
-        Self::Failed,
-    ];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::All => "All downloads",
-            Self::Active => "Downloading",
-            Self::Paused => "Paused",
-            Self::Completed => "Completed",
-            Self::Failed => "Failed",
-        }
-    }
-
-    fn icon(self) -> &'static str {
-        match self {
-            Self::All => "all",
-            Self::Active => "active",
-            Self::Paused => "paused",
-            Self::Completed => "done",
-            Self::Failed => "failed",
-        }
-    }
-
-    fn matches(self, state: &JobState) -> bool {
-        match self {
-            Self::All => true,
-            Self::Active => matches!(
-                state,
-                JobState::Queued | JobState::Probing | JobState::Downloading | JobState::Finalizing
-            ),
-            Self::Paused => *state == JobState::Paused,
-            Self::Completed => *state == JobState::Completed,
-            Self::Failed => matches!(state, JobState::Failed { .. }),
-        }
-    }
-}
 
 /// An error from the last action, shown in the corner for a few seconds.
 struct Toast {
