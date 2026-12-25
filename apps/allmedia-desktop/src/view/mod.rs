@@ -3,12 +3,12 @@
 
 use std::{collections::VecDeque, path::PathBuf, time::Duration};
 
-use allmedia_core::{AddRequest, CoreError, CoreEvent, CoreHandle, JobId, JobView};
+use allmedia_core::{AddRequest, CoreError, CoreEvent, CoreHandle, JobId, JobView, Settings};
 use gpui::{
     AsyncApp, ClipboardItem, Context, Entity, FocusHandle, Focusable, SharedString, Subscription,
     Task, UniformListScrollHandle, WeakEntity, Window, div, prelude::*,
 };
-use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::broadcast::{Receiver, error::RecvError};
 
 use crate::{
     input::{Submit, TextInput},
@@ -96,9 +96,12 @@ impl MainView {
         ];
         window.focus(&input.focus_handle(cx));
 
+        // Subscribe first, then read: a change racing the list is applied
+        // twice, which is harmless, instead of being lost.
+        let events = core.subscribe();
         let events = cx.spawn({
             let core = core.clone();
-            async move |this, cx| pump_events(core, this, cx).await
+            async move |this, cx| pump_events(core, events, this, cx).await
         });
         let sampler = cx.spawn(async move |this, cx| {
             loop {
@@ -135,8 +138,19 @@ impl MainView {
 
     // ---- core events --------------------------------------------------------
 
-    fn reset(&mut self, jobs: Vec<JobView>, cx: &mut Context<Self>) {
-        self.list.reset(jobs);
+    /// Takes the core's list, or that it could not be read.
+    fn reset(&mut self, read: Result<ListRead, CoreError>, cx: &mut Context<Self>) {
+        match read {
+            Ok((jobs, settings)) => {
+                self.list.reset(jobs);
+                self.list.set_settings(settings);
+            }
+            // Said in the list's own place, for as long as it is so.
+            Err(e) => {
+                eprintln!("can't read the download list: {e}");
+                self.list.set_unreadable();
+            }
+        }
         let list = &self.list;
         self.selection.keep(|id| list.position(id).is_some());
         cx.notify();
@@ -435,36 +449,96 @@ async fn each(
     first
 }
 
-/// Feeds core events into the view until the view or the core goes away.
-async fn pump_events(core: CoreHandle, this: WeakEntity<MainView>, cx: &mut AsyncApp) {
-    // Subscribe first, then list: an event racing the list is applied twice,
-    // which is harmless, instead of being lost.
-    let mut events = core.subscribe();
-    let Ok(jobs) = core.list().await else {
-        return;
-    };
-    if this.update(cx, |v, cx| v.reset(jobs, cx)).is_err() {
-        return;
-    }
-    // Later changes arrive as events.
-    if let Ok(settings) = core.settings().await {
-        let _ = this.update(cx, |v, cx| {
-            if v.list.set_settings(settings) {
-                cx.notify();
-            }
-        });
-    }
+/// What the window starts from: every download, and the settings it shows.
+type ListRead = (Vec<JobView>, Settings);
+
+async fn read_list(core: CoreHandle) -> Result<ListRead, CoreError> {
+    Ok((core.list().await?, core.settings().await?))
+}
+
+/// Feeds core events into the view until the view or the core goes away, or
+/// the list can't be read: events are changes to it and mean nothing alone.
+async fn pump_events(
+    core: CoreHandle,
+    mut events: Receiver<CoreEvent>,
+    this: WeakEntity<MainView>,
+    cx: &mut AsyncApp,
+) {
+    let mut is_read = false;
     loop {
-        let alive = match events.recv().await {
-            Ok(event) => this.update(cx, |v, cx| v.apply(event, cx)).is_ok(),
-            Err(RecvError::Lagged(_)) => match core.list().await {
-                Ok(jobs) => this.update(cx, |v, cx| v.reset(jobs, cx)).is_ok(),
-                Err(_) => false,
-            },
-            Err(RecvError::Closed) => false,
-        };
-        if !alive {
-            return;
+        if !is_read {
+            let read = read_list(core.clone()).await;
+            let readable = read.is_ok();
+            let told = this.update(cx, |v, cx| v.reset(read, cx));
+            if told.is_err() || !readable {
+                return;
+            }
         }
+        let event = events.recv().await;
+        // Too far behind to catch up: start over from the list.
+        is_read = !matches!(event, Err(RecvError::Lagged(_)));
+        match event {
+            Ok(event) => {
+                if this.update(cx, |v, cx| v.apply(event, cx)).is_err() {
+                    return;
+                }
+            }
+            Err(RecvError::Lagged(_)) => {}
+            Err(RecvError::Closed) => return,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        pin::pin,
+        sync::Arc,
+        task::{Context, Poll, Wake, Waker},
+        thread::{self, Thread},
+    };
+
+    use allmedia_core::{Core, CoreConfig};
+
+    use super::{model::Area, *};
+
+    struct Unpark(Thread);
+
+    impl Wake for Unpark {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    /// Waits for a call to the core.
+    fn wait<T>(future: impl Future<Output = T>) -> T {
+        let waker = Waker::from(Arc::new(Unpark(thread::current())));
+        let mut future = pin!(future);
+        loop {
+            match future.as_mut().poll(&mut Context::from_waker(&waker)) {
+                Poll::Ready(value) => return value,
+                Poll::Pending => thread::park(),
+            }
+        }
+    }
+
+    /// The core without a database: nothing is written.
+    fn core() -> CoreHandle {
+        Core::start(CoreConfig::new(std::env::temp_dir())).expect("the core starts")
+    }
+
+    #[test]
+    fn a_new_list_is_read_as_empty() {
+        let (jobs, _) = wait(read_list(core())).expect("the list");
+        let mut list = Downloads::default();
+        list.reset(jobs);
+        assert_eq!(list.area(Filter::All), Area::NoDownloads);
+    }
+
+    #[test]
+    fn a_core_that_is_gone_gives_an_error_and_not_an_empty_list() {
+        let core = core();
+        wait(core.shutdown()).expect("it stops");
+        assert!(wait(read_list(core)).is_err());
     }
 }

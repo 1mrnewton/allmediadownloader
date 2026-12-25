@@ -625,9 +625,38 @@ fn ids_of(rows: &[&Row]) -> Vec<JobId> {
     rows.iter().map(|row| row.job.id).collect()
 }
 
+/// Whether the window has the core's list. Without it there are no rows, and
+/// that says nothing about what there is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Known {
+    /// Asked for and not here yet.
+    #[default]
+    NotYet,
+    Yes,
+    /// The core could not say.
+    Unreadable,
+}
+
+/// What the list area shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Area {
+    /// The downloads the filter holds.
+    Rows,
+    /// Nothing at all: the list has not arrived, so there is nothing true
+    /// to say about it.
+    Blank,
+    /// That the list could not be read.
+    Unreadable,
+    /// That there is no download yet, under whatever filter.
+    NoDownloads,
+    /// One line: there are downloads, and none of them under this filter.
+    EmptyFilter(&'static str),
+}
+
 /// Every download the core knows, oldest first, kept current from its events.
 #[derive(Debug, Default)]
 pub(super) struct Downloads {
+    known: Known,
     rows: Vec<Row>,
     /// Bytes per second over all downloads; 0 is no limit.
     speed_limit: u64,
@@ -638,17 +667,44 @@ impl Downloads {
         &self.rows
     }
 
-    pub(super) fn is_empty(&self) -> bool {
-        self.rows.is_empty()
+    /// Whether the core's list is here. Until it is, the window makes no
+    /// claim: no counts, no "Idle", no empty list.
+    pub(super) fn is_known(&self) -> bool {
+        self.known == Known::Yes
+    }
+
+    pub(super) fn area(&self, filter: Filter) -> Area {
+        match self.known {
+            Known::NotYet => Area::Blank,
+            Known::Unreadable => Area::Unreadable,
+            Known::Yes if self.rows.iter().any(|r| filter.matches(&r.job.state)) => Area::Rows,
+            Known::Yes => match filter.empty_text() {
+                Some(text) if !self.rows.is_empty() => Area::EmptyFilter(text),
+                _ => Area::NoDownloads,
+            },
+        }
     }
 
     /// Replaces everything with a fresh list from the core.
     pub(super) fn reset(&mut self, jobs: Vec<JobView>) {
+        self.known = Known::Yes;
         self.rows = jobs.into_iter().map(Row::new).collect();
     }
 
+    /// The core could not give its list. Rows from an earlier one go too:
+    /// nothing keeps them true any more.
+    pub(super) fn set_unreadable(&mut self) {
+        self.known = Known::Unreadable;
+        self.rows.clear();
+    }
+
     /// Applies one event. Returns whether anything on screen may have changed.
+    /// An event is a change to a list: without one it would make a list of
+    /// one download out of nothing.
     pub(super) fn apply(&mut self, event: CoreEvent) -> bool {
+        if !self.is_known() {
+            return false;
+        }
         match event {
             CoreEvent::Added(job) => match self.position(job.id) {
                 Some(i) => self.rows[i].job = job,
@@ -997,8 +1053,64 @@ mod tests {
     }
 
     #[test]
+    fn before_the_list_arrives_nothing_is_said_about_it() {
+        let mut list = Downloads::default();
+        for filter in Filter::EVERY {
+            assert_eq!(list.area(filter), Area::Blank, "{filter:?}");
+            assert_eq!(list.counts().of(filter), 0);
+        }
+        // Nor is the meter "Idle".
+        assert!(!list.is_known());
+        // News about a download is not the list: it would show as the only
+        // one there is.
+        assert!(!list.apply(CoreEvent::Added(job(JobState::Queued))));
+        assert_eq!(list.area(Filter::All), Area::Blank);
+        assert_eq!(list.counts(), Counts::default());
+
+        list.reset(Vec::new());
+        assert!(list.is_known());
+        for filter in Filter::EVERY {
+            assert_eq!(list.area(filter), Area::NoDownloads, "{filter:?}");
+        }
+        assert!(list.apply(CoreEvent::Added(job(JobState::Queued))));
+        assert_eq!(list.area(Filter::All), Area::Rows);
+    }
+
+    #[test]
+    fn the_list_area_follows_the_filter() {
+        let mut list = Downloads::default();
+        list.reset(vec![job(JobState::Paused), job(JobState::Completed)]);
+        for filter in [Filter::All, Filter::Paused, Filter::Done] {
+            assert_eq!(list.area(filter), Area::Rows, "{filter:?}");
+        }
+        for filter in [Filter::Active, Filter::NeedsAttention] {
+            let line = filter.empty_text().expect("a line");
+            assert_eq!(list.area(filter), Area::EmptyFilter(line));
+        }
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_read_is_not_an_empty_one() {
+        let mut list = Downloads::default();
+        list.set_unreadable();
+        for filter in Filter::EVERY {
+            assert_eq!(list.area(filter), Area::Unreadable, "{filter:?}");
+        }
+        assert!(!list.is_known());
+        // Rows from before go: they may not be true any more.
+        list.reset(vec![job(JobState::Downloading)]);
+        list.set_unreadable();
+        assert!(list.rows().is_empty());
+        assert_eq!(list.counts(), Counts::default());
+        // A list that arrives after all is shown.
+        list.reset(vec![job(JobState::Downloading)]);
+        assert_eq!(list.area(Filter::All), Area::Rows);
+    }
+
+    #[test]
     fn added_twice_updates_and_does_not_duplicate() {
         let mut list = Downloads::default();
+        list.reset(Vec::new());
         let first = job(JobState::Queued);
         assert!(list.apply(CoreEvent::Added(first.clone())));
         assert!(list.apply(CoreEvent::Added(JobView {
@@ -1673,6 +1785,7 @@ mod tests {
     #[test]
     fn the_speed_limit_follows_the_settings() {
         let mut list = Downloads::default();
+        list.reset(Vec::new());
         assert_eq!(list.speed_limit(), None);
         let limited = Settings {
             speed_limit: 2 * MB,

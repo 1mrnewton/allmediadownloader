@@ -5,6 +5,13 @@ use allmedia_core::CoreError;
 
 use super::model::NOT_A_LINK;
 
+/// Said in the list's place when the core can't give the list, in two parts:
+/// what happened, and what to do.
+pub(super) const LIST_UNREADABLE: (&str, &str) = (
+    "The download list can’t be read",
+    "Close the app and open it again. The log has the details.",
+);
+
 /// The plain sentence for an error that has no row to stand in.
 pub(super) fn error_text(error: &CoreError) -> String {
     match error {
@@ -117,6 +124,14 @@ mod tests {
             text(CoreError::Shutdown),
             "The app is closing, so the list can’t be changed."
         );
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_read_is_said_in_the_same_words() {
+        let (what, then) = LIST_UNREADABLE;
+        // A heading has no full stop.
+        assert!(!what.ends_with('.'));
+        check(&format!("{what}. {then}"));
     }
 
     #[test]

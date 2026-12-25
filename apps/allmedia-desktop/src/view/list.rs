@@ -2,7 +2,7 @@
 
 use gpui::{Context, Div, Window, div, prelude::*, uniform_list};
 
-use super::MainView;
+use super::{MainView, model::Area};
 use crate::theme::Theme;
 
 impl MainView {
@@ -11,8 +11,9 @@ impl MainView {
     pub(super) fn render_list(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let place = div().flex_1().min_h_0().w_full().flex().flex_col();
         let place = self.list_actions(place, cx);
-        if self.visible.is_empty() {
-            return place.child(self.render_empty(window, &Theme::of(cx)));
+        let area = self.list.area(self.filter);
+        if area != Area::Rows {
+            return place.children(self.render_no_rows(area, window, &Theme::of(cx)));
         }
         place.child(
             uniform_list(
