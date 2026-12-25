@@ -363,7 +363,13 @@ impl<'a> Reader<'a> {
                 Some(ByteRange { length, offset })
             }
         };
-        self.map = Some(Arc::new(Map { uri, byte_range }));
+        self.map = Some(Arc::new(Map {
+            uri,
+            byte_range,
+            // A key applies to the sections declared after it, just as it
+            // applies to the segments after it.
+            keys: self.keys.clone(),
+        }));
         Ok(())
     }
 

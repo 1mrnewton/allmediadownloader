@@ -34,6 +34,14 @@ pub struct Map {
     /// The part of that file that holds the section, or `None` for the
     /// whole file.
     pub byte_range: Option<ByteRange>,
+    /// The keys that apply to the section itself: those in force where its
+    /// `EXT-X-MAP` stands (RFC 8216, section 4.3.2.4). Empty when the
+    /// section is not encrypted.
+    ///
+    /// These are not always the keys of the segments that use the section.
+    /// A key written after the `EXT-X-MAP` encrypts the segments and leaves
+    /// the section clear.
+    pub keys: Vec<Arc<Key>>,
 }
 
 /// `EXT-X-PLAYLIST-TYPE`

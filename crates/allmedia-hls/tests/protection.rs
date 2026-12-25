@@ -5,8 +5,8 @@
 use std::sync::Arc;
 
 use allmedia_hls::{
-    Aes128, DrmSystem, KeyMethod, MasterPlaylist, MediaPlaylist, Playlist, Protection, default_iv,
-    parse,
+    Aes128, DrmSystem, KeyMethod, Map, MasterPlaylist, MediaPlaylist, Playlist, Protection,
+    default_iv, parse,
 };
 use url::Url;
 
@@ -456,6 +456,36 @@ fn drm_among_several_session_keys_wins() {
     );
     assert_eq!(master.session_keys.len(), 2, "METHOD=NONE is no key");
     assert_eq!(master.protection(), drm(DrmSystem::Widevine));
+}
+
+/// The initialization section of the first segment.
+fn first_map(media: &MediaPlaylist) -> &Map {
+    media.segments[0].map.as_deref().unwrap()
+}
+
+const IV_ONE: &str = "IV=0x00000000000000000000000000000001";
+
+#[test]
+fn a_map_holds_the_keys_in_force_where_it_stands() {
+    // The key stands before the map: it applies to the section too.
+    let after_key = media(&format!(
+        "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k.bin\",{IV_ONE}\n\
+         #EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4,\na.m4s\n"
+    ));
+    let map = first_map(&after_key);
+    assert_eq!(map.keys.len(), 1);
+    assert!(
+        Arc::ptr_eq(&map.keys[0], &after_key.segments[0].keys[0]),
+        "the same key as the segment's, shared"
+    );
+
+    // The map stands before the key: the section is not encrypted.
+    let before_key = media(&format!(
+        "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n\
+         #EXT-X-KEY:METHOD=AES-128,URI=\"k.bin\",{IV_ONE}\n#EXTINF:4,\na.m4s\n"
+    ));
+    assert!(first_map(&before_key).keys.is_empty());
+    assert_eq!(before_key.segments[0].keys.len(), 1);
 }
 
 #[test]
