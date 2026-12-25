@@ -83,6 +83,9 @@ pub(crate) fn percent(done: u64, total: u64) -> String {
 /// The percentage of a download that is complete.
 pub(crate) const PERCENT_COMPLETE: &str = "100%";
 
+/// The percentage of a download that has nothing on disk, whatever its size.
+pub(crate) const PERCENT_NONE: &str = "0%";
+
 /// A length of time in two units at most, the second padded to two digits:
 /// `45s`, `4m 52s`, `1h 02m`, `2d 03h`.
 pub(crate) fn duration(secs: u64) -> String {
@@ -154,6 +157,24 @@ fn link_without_scheme(text: &str) -> Option<&str> {
     is_scheme.then_some(rest)
 }
 
+/// The host a link leads to, as a row names it: without the scheme, a
+/// leading `www.`, a user name or a port. A magnet link has none.
+pub(crate) fn host(link: &str) -> Option<String> {
+    let rest = link_without_scheme(link.trim())?;
+    let authority = rest.split(['/', '?', '#', '\\']).next()?;
+    // A name and a password may stand before the host; they are never shown.
+    let host = authority.rsplit('@').next()?;
+    let host = if host.starts_with('[') {
+        // An IPv6 address has colons of its own.
+        host.split_inclusive(']').next()?
+    } else {
+        host.split(':').next()?
+    };
+    let host = host.to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host);
+    (!host.is_empty()).then(|| host.to_owned())
+}
+
 fn middle_of_link(link: &str) -> String {
     let link = link.strip_prefix("www.").unwrap_or(link);
     // A query and a fragment are not parts of the path.
@@ -215,6 +236,27 @@ mod tests {
         assert_eq!(size(0), "0 B");
         assert_eq!(size(512), "512 B");
         assert_eq!(size(1023), "1023 B");
+    }
+
+    #[test]
+    fn a_host_is_the_name_alone() {
+        let named = |link| host(link).expect("a host");
+        assert_eq!(named("https://example.com/a/file.zip"), "example.com");
+        assert_eq!(named("https://www.Example.com?x=1#y"), "example.com");
+        assert_eq!(named(" http://127.0.0.1:8080/a "), "127.0.0.1");
+        assert_eq!(named("http://[::1]:8080/a"), "[::1]");
+        assert_eq!(named("ftp://example.org"), "example.org");
+        // A password in a link is never put on screen.
+        assert_eq!(named("https://me:secret@example.com/a"), "example.com");
+        // An @ in the path is not a user name.
+        assert_eq!(named("https://example.com/@me/1"), "example.com");
+    }
+
+    #[test]
+    fn what_has_no_host_names_none() {
+        for link in ["magnet:?xt=urn:btih:abc", "example.com/a", "", "https://"] {
+            assert_eq!(host(link), None, "{link}");
+        }
     }
 
     #[test]

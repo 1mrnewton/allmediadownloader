@@ -1,0 +1,696 @@
+//! Stream manifests as lists of formats: the pure functions, and `read` and
+//! the generic extractor against a local server.
+
+use std::collections::HashSet;
+
+use allmedia_extract::{
+    ExtractCx, ExtractError, Extraction, Extractor, Generic, Selection, Selector, Url,
+    manifest::{MAX_FORMATS, dash_formats, hls_formats, read},
+    types::{Format, FormatKind, MediaInfo, Protocol},
+};
+use allmedia_net::{Net, NetConfig, RetryPolicy};
+use allmedia_testkit::{Page, PageServer, serve_pages_logged};
+
+const HLS: &str = "application/vnd.apple.mpegurl";
+const DASH: &str = "application/dash+xml";
+
+const WIDEVINE: &str =
+    r#"<ContentProtection schemeIdUri="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"/>"#;
+const FAIRPLAY: &str = r#"METHOD=SAMPLE-AES,URI="skd://keys.test/1",KEYFORMAT="com.apple.streamingkeydelivery",KEYFORMATVERSIONS="1""#;
+
+/// Four qualities, two languages, subtitles and key frames. Every link ends
+/// in `signature`.
+fn master(signature: &str) -> String {
+    r#"#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aac",NAME="English",LANGUAGE="en",DEFAULT=YES,AUTOSELECT=YES,URI="audio/en.m3u8?SIG"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aac",NAME="Twi (Asante)",LANGUAGE="tw",AUTOSELECT=YES,URI="audio/tw.m3u8?SIG"
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="English",LANGUAGE="en",URI="subs/en.m3u8?SIG"
+#EXT-X-STREAM-INF:BANDWIDTH=900000,AVERAGE-BANDWIDTH=750000,RESOLUTION=640x360,FRAME-RATE=25.000,CODECS="avc1.4d401e,mp4a.40.2",AUDIO="aac",SUBTITLES="subs"
+360/index.m3u8?SIG
+#EXT-X-STREAM-INF:BANDWIDTH=2800000,RESOLUTION=1280x720,FRAME-RATE=50.000,CODECS="avc1.64001f,mp4a.40.2",AUDIO="aac",SUBTITLES="subs"
+720/index.m3u8?SIG
+#EXT-X-STREAM-INF:BANDWIDTH=6500000,RESOLUTION=1920x1080,FRAME-RATE=59.940,CODECS="hvc1.2.4.L123.B0,mp4a.40.2",AUDIO="aac",SUBTITLES="subs"
+/other/1080/index.m3u8?SIG
+#EXT-X-STREAM-INF:BANDWIDTH=6500000,RESOLUTION=1080x1920,CODECS="avc1.640028,mp4a.40.2",AUDIO="aac"
+https://cdn-b.test/portrait/index.m3u8?SIG
+#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=120000,RESOLUTION=1280x720,CODECS="avc1.64001f",URI="720/iframes.m3u8?SIG"
+"#
+    .replace("SIG", signature)
+}
+
+fn quality(tags: &str) -> String {
+    format!("#EXTM3U\n#EXT-X-TARGETDURATION:6\n{tags}#EXTINF:6,\na.ts\n#EXTINF:4.5,\nb.ts\n")
+}
+
+fn representation(id: &str, attributes: &str) -> String {
+    format!("<Representation id=\"{id}\" {attributes}><BaseURL>f</BaseURL></Representation>")
+}
+
+fn set(mime: &str, inside: &str) -> String {
+    format!("<AdaptationSet mimeType=\"{mime}\">{inside}</AdaptationSet>")
+}
+
+fn mpd(periods: &[String]) -> String {
+    let periods: String = periods
+        .iter()
+        .map(|inside| format!("<Period duration=\"PT10S\">{inside}</Period>"))
+        .collect();
+    format!("<?xml version=\"1.0\"?><MPD type=\"static\">{periods}</MPD>")
+}
+
+/// Three pictures, two sounds, each with a signed link.
+fn five(signature: &str) -> String {
+    let one = |id: &str, link: &str, attributes: &str| {
+        format!(
+            "<Representation id=\"{id}\" {attributes}>\
+             <BaseURL>{link}?{signature}</BaseURL></Representation>"
+        )
+    };
+    let video = [
+        one("v/360", "a", r#"bandwidth="800000" width="640" height="360" codecs="avc1.4d401e""#),
+        one("v/720", "b", r#"bandwidth="2500000" width="1280" height="720" codecs="avc1.64001f" frameRate="30000/1001""#),
+        one("v 720", "c", r#"bandwidth="2000000" width="1280" height="720" codecs="hvc1.1.6.L93""#),
+    ]
+    .concat();
+    let sound = format!(
+        r#"<AdaptationSet mimeType="audio/mp4" lang="en"><Label>English</Label>{}</AdaptationSet>
+           <AdaptationSet mimeType="audio/webm" lang="tw">
+           <Role schemeIdUri="urn:mpeg:dash:role:2011" value="dub"/>{}</AdaptationSet>"#,
+        one("a1", "d", r#"bandwidth="128000" codecs="mp4a.40.2""#),
+        one("a2", "e", r#"bandwidth="96000" codecs="opus""#),
+    );
+    let text = set("text/vtt", &one("t", "f", ""));
+    mpd(&[set("video/mp4", &video) + &sound + &text])
+}
+
+fn hls(text: &str) -> Vec<Format> {
+    let base = Url::parse("https://cdn.test/show/master.m3u8").expect("url");
+    let playlist = allmedia_hls::parse(text, &base).expect("playlist");
+    hls_formats(playlist.as_master().expect("master"))
+}
+
+fn dash(text: &str) -> Vec<Format> {
+    let link = Url::parse("https://cdn.test/show/manifest.mpd?t=1").expect("url");
+    dash_formats(&allmedia_dash::parse(text, &link).expect("manifest"), &link)
+}
+
+fn ids(formats: &[Format]) -> Vec<&str> {
+    formats.iter().map(|f| f.id.as_str()).collect()
+}
+
+fn by_id<'a>(formats: &'a [Format], id: &str) -> &'a Format {
+    let found = formats.iter().find(|f| f.id == id);
+    found.unwrap_or_else(|| panic!("no {id} in {:?}", ids(formats)))
+}
+
+fn cx() -> ExtractCx {
+    let config = NetConfig {
+        retry: RetryPolicy {
+            max_attempts: 1,
+            ..RetryPolicy::default()
+        },
+        ..NetConfig::default()
+    };
+    ExtractCx::new(Net::new(&config).expect("net"))
+}
+
+fn url(server: &PageServer, path: &str) -> Url {
+    Url::parse(&format!("{}{path}", server.base)).expect("url")
+}
+
+fn paths(server: &PageServer) -> Vec<String> {
+    let log = server.request_log.lock().expect("log");
+    log.iter().map(|r| r.path.clone()).collect()
+}
+
+async fn page(server: &PageServer) -> Result<MediaInfo, ExtractError> {
+    match Generic.extract(&cx(), &url(server, "/watch")).await? {
+        Extraction::Media(info) => Ok(*info),
+        other => panic!("expected media, got {other:?}"),
+    }
+}
+
+#[test]
+fn an_hls_master_with_separate_sound() {
+    let formats = hls(&master("s=1"));
+    assert_eq!(
+        ids(&formats),
+        [
+            "hls-360p-750",
+            "hls-720p-2800",
+            "hls-1080p-6500-2",
+            "hls-1080p-6500",
+            "hls-audio-tw",
+            "hls-audio-en",
+        ]
+    );
+    for (id, size, fps, codec, link) in [
+        (
+            "hls-360p-750",
+            (640, 360),
+            Some(25.0),
+            "avc1.4d401e",
+            "https://cdn.test/show/360/index.m3u8?s=1",
+        ),
+        (
+            "hls-720p-2800",
+            (1280, 720),
+            Some(50.0),
+            "avc1.64001f",
+            "https://cdn.test/show/720/index.m3u8?s=1",
+        ),
+        (
+            "hls-1080p-6500",
+            (1920, 1080),
+            Some(59.94),
+            "hvc1.2.4.L123.B0",
+            "https://cdn.test/other/1080/index.m3u8?s=1",
+        ),
+        (
+            "hls-1080p-6500-2",
+            (1080, 1920),
+            None,
+            "avc1.640028",
+            "https://cdn-b.test/portrait/index.m3u8?s=1",
+        ),
+    ] {
+        let f = by_id(&formats, id);
+        assert_eq!((f.kind, f.protocol), (FormatKind::VideoOnly, Protocol::Hls));
+        assert_eq!((f.width, f.height), (Some(size.0), Some(size.1)), "{id}");
+        assert_eq!(f.fps, fps, "{id}");
+        assert_eq!(f.vcodec.as_deref(), Some(codec));
+        assert_eq!((&f.acodec, &f.track, f.filesize), (&None, &None, None));
+        assert_eq!((f.url.as_str(), f.ext.as_str()), (link, "mp4"));
+    }
+    for (id, name, language) in [
+        ("hls-audio-en", "English", "en"),
+        ("hls-audio-tw", "Twi (Asante)", "tw"),
+    ] {
+        let f = by_id(&formats, id);
+        assert_eq!((f.kind, f.protocol), (FormatKind::AudioOnly, Protocol::Hls));
+        assert_eq!(f.note.as_deref(), Some(name));
+        assert_eq!(f.language.as_deref(), Some(language));
+        assert_eq!(f.acodec.as_deref(), Some("mp4a.40.2"));
+        assert_eq!((&f.vcodec, &f.track), (&None, &None));
+        let link = format!("https://cdn.test/show/audio/{language}.m3u8?s=1");
+        assert_eq!((f.url.as_str(), f.ext.as_str()), (link.as_str(), "m4a"));
+    }
+
+    // The selector works on them like on anything else.
+    let pick = |selector: &str| match Selector::parse(selector)
+        .expect("ok")
+        .select(&formats, None)
+    {
+        Some(Selection::Merge { video, audio }) => (video.id.as_str(), audio.id.as_str()),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(pick("bv*[res<=720]+ba"), ("hls-720p-2800", "hls-audio-en"));
+    assert_eq!(
+        pick("bv[width>=1920]+ba[language=tw]"),
+        ("hls-1080p-6500", "hls-audio-tw")
+    );
+}
+
+#[test]
+fn a_dash_manifest_with_video_and_sound() {
+    let formats = dash(&five("s=1"));
+    assert_eq!(
+        ids(&formats),
+        [
+            "dash-v-360",
+            "dash-v-720-2",
+            "dash-v-720",
+            "dash-a2",
+            "dash-a1"
+        ]
+    );
+    let tracks: HashSet<_> = formats.iter().map(|f| f.track.as_deref()).collect();
+    let want = ["v/360", "v/720", "v 720", "a1", "a2"].map(Some);
+    assert_eq!(tracks, HashSet::from(want));
+    for f in &formats {
+        assert_eq!(f.protocol, Protocol::Dash);
+        assert_eq!(f.url.as_str(), "https://cdn.test/show/manifest.mpd?t=1");
+        assert_eq!(f.filesize, None);
+    }
+
+    let video = by_id(&formats, "dash-v-720");
+    assert_eq!(video.kind, FormatKind::VideoOnly);
+    assert_eq!((video.width, video.height), (Some(1280), Some(720)));
+    assert_eq!((video.fps, video.tbr_kbps), (Some(29.97003), Some(2500)));
+    assert_eq!(video.vcodec.as_deref(), Some("avc1.64001f"));
+    assert_eq!(video.ext, "mp4");
+
+    let sound = by_id(&formats, "dash-a1");
+    assert_eq!(
+        (sound.kind, sound.ext.as_str()),
+        (FormatKind::AudioOnly, "m4a")
+    );
+    assert_eq!(sound.acodec.as_deref(), Some("mp4a.40.2"));
+    assert_eq!(sound.language.as_deref(), Some("en"));
+    assert_eq!(sound.note.as_deref(), Some("English"));
+    let dub = by_id(&formats, "dash-a2");
+    assert_eq!(
+        (dub.ext.as_str(), dub.note.as_deref()),
+        ("webm", Some("dub"))
+    );
+}
+
+#[test]
+fn ids_do_not_depend_on_the_links() {
+    for (one, other) in [
+        (hls(&master("sig=abc&e=1")), hls(&master("sig=xyz&e=2"))),
+        (dash(&five("sig=abc")), dash(&five("sig=xyz"))),
+    ] {
+        assert_eq!(ids(&one), ids(&other));
+        let unique: HashSet<_> = ids(&one).into_iter().collect();
+        assert_eq!(unique.len(), one.len());
+    }
+}
+
+#[test]
+fn only_what_is_in_every_period() {
+    let video = |ids: &[&str]| {
+        let all: String = ids.iter().map(|id| representation(id, "")).collect();
+        set("video/mp4", &all)
+    };
+    let main = video(&["both", "main", "twice", "dark"]);
+    let protected = set(
+        "video/mp4",
+        &(WIDEVINE.to_owned() + &representation("dark", "")),
+    );
+    let advert = video(&["advert", "twice", "both", "twice"]) + &protected;
+    assert_eq!(ids(&dash(&mpd(&[main.clone(), advert]))), ["dash-both"]);
+    // An id that stands for two is no answer in one period either.
+    assert_eq!(ids(&dash(&mpd(&[video(&["a", "b", "a"])]))), ["dash-b"]);
+    assert!(dash(&mpd(&[main, String::new()])).is_empty());
+}
+
+#[test]
+fn an_id_that_means_something_else_in_another_period() {
+    let avc = r#"codecs="avc1.64001f""#;
+    let first = set(
+        "video/mp4",
+        &(representation("1", avc) + &representation("2", avc) + &representation("4", avc)),
+    ) + &set("audio/mp4", &representation("3", ""));
+    let second = set("audio/mp4", &(representation("1", "") + &representation("3", "")))
+        // It does not say what is in it, so it may be the same.
+        + &set("video/mp4", &representation("2", ""))
+        // Here the sound is in the same stream as the picture.
+        + &set("video/mp4", &representation("4", r#"codecs="avc1.64001f,mp4a.40.2""#));
+    let formats = dash(&mpd(&[first.clone(), second.clone()]));
+    assert_eq!(ids(&formats), ["dash-2", "dash-3"]);
+    assert_eq!(ids(&dash(&mpd(&[second, first]))), ["dash-2", "dash-3"]);
+}
+
+#[test]
+fn representations_that_are_not_for_playing() {
+    let trick =
+        r#"<EssentialProperty schemeIdUri="http://dashif.org/guidelines/trickmode" value="1"/>"#;
+    let text = mpd(&[[
+        set(
+            "video/mp4",
+            &(trick.to_owned() + &representation("keys", "")),
+        ),
+        set(
+            "image/jpeg",
+            &representation("thumbs", r#"width="1" height="1""#),
+        ),
+        set("text/vtt", &representation("text", "")),
+        set(
+            "application/mp4",
+            &representation("ttml", r#"codecs="stpp""#),
+        ),
+        set("video/mp4", &representation("base", "")),
+        set(
+            "video/mp4",
+            &representation("more", r#"dependencyId="base""#),
+        ),
+        set(
+            "video/mp4",
+            "<Representation><BaseURL>f</BaseURL></Representation>",
+        ),
+        set("video/mp4", &representation(&"x".repeat(5000), "")),
+        // Sizes as some sites write them.
+        set(
+            "audio/mp4",
+            &representation("sized", r#"FBContentLength="4321""#),
+        ),
+    ]
+    .concat()]);
+    let formats = dash(&text);
+    assert_eq!(ids(&formats), ["dash-base", "dash-sized"]);
+    assert_eq!(formats[0].kind, FormatKind::VideoOnly, "the sound is apart");
+    assert_eq!(formats[1].filesize, Some(4321));
+
+    let alone = dash(&mpd(&[set("video/webm", &representation("v", ""))]));
+    assert_eq!(
+        (alone[0].kind, alone[0].ext.as_str()),
+        (FormatKind::Muxed, "webm")
+    );
+}
+
+#[test]
+fn hostile_manifests_stay_small_and_clean() {
+    // 5000 qualities, worst first and in no order, and 300 sound tracks.
+    let mut text = String::from("#EXTM3U\n");
+    for n in 0..300 {
+        text += &format!(
+            "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"{n}\",DEFAULT={},URI=\"a{n}\"\n",
+            if n == 7 { "YES" } else { "NO" }
+        );
+    }
+    for n in 0..5000 {
+        let kbps = (n * 7919) % 5000 + 1;
+        text += &format!(
+            "#EXT-X-STREAM-INF:BANDWIDTH={kbps}000,RESOLUTION=1280x720,AUDIO=\"a\"\nv{n}\n"
+        );
+    }
+    let formats = hls(&text);
+    assert_eq!(formats.len(), MAX_FORMATS);
+    let (video, sound): (Vec<_>, Vec<_>) = formats.iter().partition(|f| f.kind.has_video());
+    assert_eq!((video.len(), sound.len()), (100, 100));
+    let rates: Vec<_> = video.iter().filter_map(|f| f.tbr_kbps).collect();
+    assert_eq!(rates, (4901..=5000).collect::<Vec<_>>(), "the best ones");
+    assert_eq!(sound[99].note.as_deref(), Some("7"), "the default is kept");
+
+    let only_video: String = text
+        .lines()
+        .filter(|l| !l.contains("TYPE=AUDIO"))
+        .fold(String::new(), |all, line| all + line + "\n");
+    assert_eq!(hls(&only_video).len(), MAX_FORMATS);
+
+    let all: String = (0..5000)
+        .map(|n| representation(&n.to_string(), ""))
+        .collect();
+    assert_eq!(dash(&mpd(&[set("video/mp4", &all)])).len(), MAX_FORMATS);
+
+    // Names that would write over a terminal, or fill it.
+    let long = "n".repeat(100_000);
+    let nasty = "\u{1b}[2J\u{7}En\u{0}gl\u{202e}ish\u{85}";
+    let text = format!(
+        "#EXTM3U\n\
+         #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"{nasty}\",LANGUAGE=\"e\u{1b}n\",URI=\"1\"\n\
+         #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"{long}\",LANGUAGE=\"{long}\",URI=\"2\"\n\
+         #EXT-X-STREAM-INF:BANDWIDTH=1,CODECS=\"avc1.\u{1b}{long}\",AUDIO=\"a\"\nv\n"
+    );
+    let mut formats = hls(&text);
+    let set = format!(
+        "<AdaptationSet mimeType=\"audio/mp4\" lang=\"e&#x85;n{}\"><Label>a&#x202e;b&#x9b;c{long}</Label>{}</AdaptationSet>",
+        "g".repeat(1000),
+        representation("a&#x85;\u{202e}é", "")
+    );
+    formats.extend(dash(&mpd(&[set])));
+    assert_eq!(formats.len(), 4);
+    for f in &formats {
+        assert!(f.id.chars().count() <= 64 + "hls-audio-".len(), "{}", f.id);
+        let shown = [&f.language, &f.note, &f.vcodec, &f.acodec];
+        for text in shown.into_iter().flatten().chain([&f.id]) {
+            assert!(text.chars().count() <= 74, "{text}");
+            assert!(
+                !text.contains(|c: char| c.is_control() || c == '\u{202e}'),
+                "{text:?}"
+            );
+        }
+        let shown = shown.into_iter().flatten();
+        assert!(shown.clone().all(|text| text.chars().count() <= 64));
+        assert!(f.id.is_ascii(), "{}", f.id);
+    }
+}
+
+#[tokio::test]
+async fn reading_a_manifest() {
+    let sound = set("audio/mp4", &representation("a", ""));
+    let video = set("video/mp4", &representation("v", ""));
+    let dark = set(
+        "video/mp4",
+        &(WIDEVINE.to_owned() + &representation("d", "")),
+    );
+    let live = mpd(std::slice::from_ref(&video)).replace("static", "dynamic");
+    let server = serve_pages_logged(vec![
+        Page::new("/master.m3u8", HLS, master("s=1")),
+        Page::new("/360/index.m3u8?s=1", HLS, quality("") + "#EXT-X-ENDLIST\n"),
+        Page::new("/live.m3u8", HLS, quality("")),
+        Page::new(
+            "/key.m3u8",
+            HLS,
+            quality(&format!("#EXT-X-KEY:{FAIRPLAY}\n")),
+        ),
+        Page::new(
+            "/session.m3u8",
+            HLS,
+            master("").replacen('\n', &format!("\n#EXT-X-SESSION-KEY:{FAIRPLAY}\n"), 1),
+        ),
+        Page::new(
+            "/variant.m3u8",
+            HLS,
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nkey.m3u8\n",
+        ),
+        Page::new(
+            "/nested.m3u8",
+            HLS,
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nsession.m3u8\n",
+        ),
+        Page::new("/five.mpd", DASH, five("")),
+        Page::new("/live.mpd", DASH, live),
+        Page::new("/dark.mpd", DASH, mpd(std::slice::from_ref(&dark))),
+        Page::new("/mixed.mpd", DASH, mpd(&[dark + &sound])),
+        Page::new(
+            "/text.mpd",
+            DASH,
+            mpd(&[set("text/vtt", &representation("t", ""))]),
+        ),
+        Page::new("/page", "text/html", "<html></html>"),
+    ])
+    .await;
+    let cx = cx();
+    let headers = [("Referer".to_owned(), "https://site.test/".to_owned())];
+    let read = async |path: &str| read(&cx, &url(&server, path), &headers).await;
+
+    let offer = read("/master.m3u8").await.expect("master");
+    assert_eq!(offer.formats.len(), 6);
+    assert_eq!((offer.duration_ms, offer.is_live), (Some(10_500), false));
+    // The master, and its first variant for what the master leaves out.
+    assert_eq!(paths(&server), ["/master.m3u8", "/360/index.m3u8?s=1"]);
+    for asked in server.request_log.lock().expect("log").iter() {
+        assert_eq!(asked.header("referer"), Some("https://site.test/"));
+    }
+
+    let offer = read("/live.m3u8").await.expect("media playlist");
+    assert_eq!((offer.duration_ms, offer.is_live), (None, true));
+    let [f] = offer.formats.as_slice() else {
+        panic!("{offer:?}");
+    };
+    assert_eq!((f.id.as_str(), f.ext.as_str()), ("hls", "mp4"));
+    assert_eq!((f.kind, f.protocol), (FormatKind::Muxed, Protocol::Hls));
+    assert_eq!(f.url, url(&server, "/live.m3u8"));
+
+    let offer = read("/five.mpd").await.expect("dash");
+    assert_eq!(offer.formats.len(), 5);
+    assert_eq!((offer.duration_ms, offer.is_live), (Some(10_000), false));
+    let offer = read("/live.mpd").await.expect("dash");
+    assert_eq!((offer.duration_ms, offer.is_live), (None, true));
+
+    // Protection: all of it, or a part.
+    for path in [
+        "/key.m3u8",
+        "/session.m3u8",
+        "/variant.m3u8",
+        "/nested.m3u8",
+        "/dark.mpd",
+    ] {
+        let got = read(path).await;
+        assert!(matches!(got, Err(ExtractError::Drm)), "{path}: {got:?}");
+    }
+    let offer = read("/mixed.mpd").await.expect("the sound is free");
+    assert_eq!(ids(&offer.formats), ["dash-a"]);
+
+    for path in ["/page", "/text.mpd"] {
+        let got = read(path).await;
+        assert!(
+            matches!(got, Err(ExtractError::NoMedia(_))),
+            "{path}: {got:?}"
+        );
+    }
+    let got = read("/gone.m3u8").await;
+    assert!(matches!(got, Err(ExtractError::Net(_))), "{got:?}");
+}
+
+#[tokio::test]
+async fn a_page_with_streams() {
+    let markup = r#"<title>Show</title>
+        <video src="/720/index.m3u8?s=1"></video>
+        <video src="/master.m3u8"></video><video src="/master.m3u8"></video>
+        <video src="/five.mpd"></video><video src="/clip.mp4"></video>
+        <video src="/copy.m3u8"></video><video src="/360/index.m3u8?s=1"></video>"#;
+    let recorded = || quality("") + "#EXT-X-ENDLIST\n";
+    let pages = vec![
+        Page::new("/watch", "text/html", markup),
+        Page::new("/master.m3u8", HLS, master("s=1")),
+        Page::new("/copy.m3u8", HLS, master("s=2")),
+        Page::new("/360/index.m3u8?s=1", HLS, recorded()),
+        Page::new("/360/index.m3u8?s=2", HLS, recorded()),
+        Page::new("/720/index.m3u8?s=1", HLS, recorded()),
+        Page::new("/five.mpd", DASH, five("")),
+    ];
+    let server = serve_pages_logged(pages).await;
+    let info = page(&server).await.expect("media");
+
+    // Every playlist is asked for once: the manifests, and the first quality
+    // of each master for its keys.
+    assert_eq!(
+        paths(&server),
+        [
+            "/watch",
+            "/720/index.m3u8?s=1",
+            "/master.m3u8",
+            "/360/index.m3u8?s=1",
+            "/five.mpd",
+            "/copy.m3u8",
+            "/360/index.m3u8?s=2",
+        ]
+    );
+    let unique: HashSet<_> = ids(&info.formats).into_iter().collect();
+    assert_eq!(unique.len(), info.formats.len());
+    assert_eq!(
+        info.formats.len(),
+        6 + 5 + 1 + 6,
+        "{:?}",
+        ids(&info.formats)
+    );
+    assert_eq!(
+        by_id(&info.formats, "html-3").url,
+        url(&server, "/clip.mp4")
+    );
+    assert_eq!((info.duration_ms, info.is_live), (Some(10_500), false));
+    let again = page(&server).await.expect("media");
+    assert_eq!(again, info);
+}
+
+#[tokio::test]
+async fn a_playlist_is_asked_for_once_in_any_order() {
+    let master = |variant: &str| {
+        format!(
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\n{variant}\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=2000000\nhigh.m3u8\n"
+        )
+    };
+    let pages = || {
+        vec![
+            Page::new("/m.m3u8", HLS, master("q.m3u8")),
+            Page::new("/same.m3u8", HLS, master("q.m3u8")),
+            Page::new("/q.m3u8", HLS, quality("") + "#EXT-X-ENDLIST\n"),
+            Page::new("/dark.m3u8", HLS, master("key.m3u8")),
+            Page::new(
+                "/key.m3u8",
+                HLS,
+                quality(&format!("#EXT-X-KEY:{FAIRPLAY}\n")),
+            ),
+            Page::new("/lost.m3u8", HLS, master("gone.m3u8")),
+        ]
+    };
+    // What the page names, what is asked for, and how many formats come out.
+    for (named, asked, formats) in [
+        (&["q", "m"][..], &["q", "m"][..], Some(2)),
+        (&["m", "q"], &["m", "q"], Some(2)),
+        (&["m", "same"], &["m", "q", "same"], Some(2)),
+        (&["key", "dark"], &["key", "dark"], None),
+        (&["dark", "key"], &["dark", "key"], None),
+        (&["gone", "lost"], &["gone", "lost"], Some(2)),
+    ] {
+        let tags = named
+            .iter()
+            .map(|name| format!("<video src=\"/{name}.m3u8\"></video>"));
+        let mut pages = pages();
+        pages.push(Page::new("/watch", "text/html", tags.collect::<String>()));
+        let server = serve_pages_logged(pages).await;
+        let got = page(&server).await;
+
+        let mut want = vec!["/watch".to_owned()];
+        want.extend(asked.iter().map(|name| format!("/{name}.m3u8")));
+        assert_eq!(paths(&server), want, "{named:?}");
+        match (got, formats) {
+            (Ok(info), Some(count)) => {
+                assert_eq!(info.formats.len(), count, "{named:?}");
+                let known = (!named.contains(&"lost")).then_some(10_500);
+                assert_eq!(info.duration_ms, known, "{named:?}");
+            }
+            (Err(ExtractError::Drm), None) => {}
+            (got, _) => panic!("{named:?}: {got:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn absurd_durations_are_unknown() {
+    let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\nlong.m3u8\n";
+    let long = "#EXTM3U\n#EXTINF:99999999999999999999,\na.ts\n#EXT-X-ENDLIST\n";
+    let fast = set(
+        "video/mp4",
+        &representation("v", r#"bandwidth="4000000000""#),
+    );
+    let endless = mpd(&[fast]).replacen(
+        "<MPD ",
+        r#"<MPD mediaPresentationDuration="PT9000000000000000S" "#,
+        1,
+    );
+    let ld = r#"<script type="application/ld+json">{"@type":"VideoObject",
+        "duration":"PT99999999999999999999S"}</script>"#;
+    let og = r#"<meta property="og:video:duration" content="18446744073709551615">"#;
+    let ordinary = master.replace("long", "short");
+    for (hint, link, want) in [
+        ("", "/master.m3u8", None),
+        ("", "/endless.mpd", None),
+        (ld, "/ordinary.m3u8", Some(10_500)),
+        (og, "/ordinary.m3u8", Some(10_500)),
+        (ld, "/master.m3u8", None),
+    ] {
+        let server = serve_pages_logged(vec![
+            Page::new(
+                "/watch",
+                "text/html",
+                format!("{hint}<video src=\"{link}\"></video>"),
+            ),
+            Page::new("/master.m3u8", HLS, master),
+            Page::new("/ordinary.m3u8", HLS, ordinary.clone()),
+            Page::new("/long.m3u8", HLS, long),
+            Page::new("/short.m3u8", HLS, quality("") + "#EXT-X-ENDLIST\n"),
+            Page::new("/endless.mpd", DASH, endless.clone()),
+        ])
+        .await;
+        let info = page(&server).await.expect("media");
+        assert_eq!(info.duration_ms, want, "{hint}{link}");
+        let [f] = info.formats.as_slice() else {
+            panic!("{:?}", info.formats);
+        };
+        assert!(f.tbr_kbps.is_some(), "a bitrate to work a size out from");
+        assert_eq!(
+            f.estimated_size(info.duration_ms),
+            want.map(|_| 1_312_500),
+            "{hint}{link}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn live_is_said_only_when_everything_is() {
+    for (markup, live) in [
+        (r#"<video src="/live.m3u8"></video>"#, true),
+        (
+            r#"<video src="/live.m3u8"></video><video src="/a.mp4"></video>"#,
+            false,
+        ),
+    ] {
+        let server = serve_pages_logged(vec![
+            Page::new("/watch", "text/html", markup),
+            Page::new("/live.m3u8", HLS, quality("")),
+        ])
+        .await;
+        let info = page(&server).await.expect("media");
+        assert_eq!(info.is_live, live);
+        // One quality: the entry the page gave it.
+        assert_eq!(
+            (info.formats[0].id.as_str(), info.formats[0].ext.as_str()),
+            ("html-0", "mp4")
+        );
+    }
+}

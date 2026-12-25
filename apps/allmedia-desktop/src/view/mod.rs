@@ -1,26 +1,33 @@
 //! The main window: a sidebar with filters and a live speed graph, a link
 //! field, and the download list.
 
-use std::{collections::VecDeque, time::Duration};
-
-use allmedia_core::{AddRequest, CoreError, CoreEvent, CoreHandle, JobId, JobView};
-use gpui::{
-    AsyncApp, Context, Entity, FocusHandle, Focusable, SharedString, Subscription, Task,
-    UniformListScrollHandle, WeakEntity, Window, div, prelude::*,
+use std::{
+    collections::VecDeque,
+    path::PathBuf,
+    time::{Duration, Instant},
 };
-use tokio::sync::broadcast::error::RecvError;
+
+use allmedia_core::{AddRequest, CoreError, CoreEvent, CoreHandle, JobId, JobView, Settings};
+use gpui::{
+    AsyncApp, ClipboardItem, Context, Entity, FocusHandle, Focusable, MouseMoveEvent, SharedString,
+    Subscription, Task, UniformListScrollHandle, WeakEntity, Window, div, prelude::*,
+};
+use tokio::sync::broadcast::{Receiver, error::RecvError};
+use tracing::{error, info, warn};
 
 use crate::{
     input::{Submit, TextInput},
     theme::{
-        self, FeaturesExt, MS_DONE_FADE, MS_DONE_HOLD, MS_SPEED_SAMPLE, MS_TOAST, SIDEBAR_W,
+        self, FeaturesExt, KeyboardNav, MS_DONE_FADE, MS_DONE_HOLD, MS_SPEED_SAMPLE, SIDEBAR_W,
         SPEED_SAMPLES_METER, TEXT_MD, TextExt, Theme,
     },
 };
 
 mod empty;
 mod header;
+mod keys;
 mod list;
+mod menus;
 mod meter;
 mod model;
 mod row;
@@ -28,9 +35,10 @@ mod sidebar;
 mod status;
 mod toast;
 mod toolbar;
+mod words;
 
-use model::{Columns, Downloads, Filter};
-use toast::Toast;
+use model::{Columns, Downloads, Filter, Selection, Toggle};
+use toast::Toasts;
 
 pub(crate) struct MainView {
     core: CoreHandle,
@@ -45,16 +53,21 @@ pub(crate) struct MainView {
     not_a_link: Option<String>,
     list: Downloads,
     filter: Filter,
+    selection: Selection,
+    presses: row::Presses,
     /// Indices into `rows` that pass `filter`; rebuilt every render.
     visible: Vec<usize>,
     /// The columns the window has room for; set every render.
     columns: Columns,
     /// Total speed, one sample per second, newest last.
     speeds: VecDeque<u64>,
-    toast: Option<Toast>,
-    next_toast: u64,
+    toasts: Toasts,
+    /// What the menu bar was last set with.
+    menus: Option<menus::Labels>,
     scroll: UniformListScrollHandle,
-    focus: FocusHandle,
+    /// While the list has it, the arrows and the single keys are the
+    /// list's. The link field has a focus of its own.
+    list_focus: FocusHandle,
     _events: Task<()>,
     _sampler: Task<()>,
     /// Enter in the link field, the field's edits, and the window coming to
@@ -70,6 +83,8 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        keys::init(window.window_handle(), cx);
+        cx.set_global(KeyboardNav::default());
         let input = cx.new(|cx| TextInput::new("Paste a link", cx));
         let subscriptions = [
             cx.subscribe(&input, |this, _, _: &Submit, cx| this.add(cx)),
@@ -87,9 +102,22 @@ impl MainView {
         ];
         window.focus(&input.focus_handle(cx));
 
+        // Subscribe first, then read: a change racing the list is applied
+        // twice, which is harmless, instead of being lost.
+        let events = core.subscribe();
+        // The window's first frame can be on screen for long: gpui draws no
+        // frame while another window covers this one, and takes a moment to
+        // start again after. So the list is in the first frame. The core
+        // answers in well under a millisecond, on threads of its own; should
+        // it be busy, the window opens without the list.
+        let first = cx
+            .background_executor()
+            .block_with_timeout(FIRST_LIST_WAIT, read_list(core.clone()))
+            .ok();
+        let is_read = first.is_some();
         let events = cx.spawn({
             let core = core.clone();
-            async move |this, cx| pump_events(core, this, cx).await
+            async move |this, cx| pump_events(core, events, is_read, this, cx).await
         });
         let sampler = cx.spawn(async move |this, cx| {
             loop {
@@ -102,7 +130,7 @@ impl MainView {
             }
         });
 
-        Self {
+        let mut view = Self {
             core,
             font: font.into(),
             folder,
@@ -110,35 +138,78 @@ impl MainView {
             not_a_link: None,
             list: Downloads::default(),
             filter: Filter::All,
+            selection: Selection::default(),
+            presses: row::Presses::default(),
             visible: Vec::new(),
             columns: Columns::default(),
             speeds: VecDeque::from(vec![0; SPEED_SAMPLES_METER]),
-            toast: None,
-            next_toast: 0,
+            toasts: Toasts::default(),
+            menus: None,
             scroll: UniformListScrollHandle::new(),
-            focus: cx.focus_handle(),
+            list_focus: cx.focus_handle(),
             _events: events,
             _sampler: sampler,
             _subscriptions: subscriptions,
+        };
+        if let Some(read) = first {
+            view.reset(read, cx);
         }
+        view
     }
 
     // ---- core events --------------------------------------------------------
 
-    fn reset(&mut self, jobs: Vec<JobView>, cx: &mut Context<Self>) {
-        self.list.reset(jobs);
+    /// Takes the core's list, or that it could not be read.
+    fn reset(&mut self, read: Result<ListRead, CoreError>, cx: &mut Context<Self>) {
+        let before = self.order();
+        match read {
+            Ok((jobs, settings)) => {
+                self.list.reset(jobs);
+                self.list.set_settings(settings);
+            }
+            // Said in the list's own place, for as long as it is so.
+            Err(e) => {
+                error!("can't read the download list: {e}");
+                self.list.set_unreadable();
+            }
+        }
+        self.selection.follow(&before, &self.order());
+        let list = &self.list;
+        self.selection.keep(|id| list.position(id).is_some());
         cx.notify();
     }
 
     fn apply(&mut self, event: CoreEvent, cx: &mut Context<Self>) {
         // The row says a failure in plain words; the technical text goes
-        // to the log.
+        // to the log. The core's own line there has no name to look for.
         if let Some((name, reason)) = self.list.newly_failed(&event) {
-            eprintln!("{name}: failed: {reason}");
+            info!(name, "couldn't finish: {reason}");
         }
+        let removed = match event {
+            CoreEvent::Removed(id) => Some(id),
+            _ => None,
+        };
+        // Only these can put a row on the screen, or take one off it.
+        let before = matches!(
+            event,
+            CoreEvent::Added(_) | CoreEvent::Changed(_) | CoreEvent::Removed(_)
+        )
+        .then(|| self.order());
         let done = self.list.newly_done(&event);
         if self.list.apply(event) {
             cx.notify();
+        }
+        if let Some(before) = before {
+            let after = self.order();
+            self.selection.follow(&before, &after);
+            // At the end of a long list the rows above the gap close it, and
+            // keep their place in the order.
+            let all_move = after.len() < before.len() && self.is_scrolled_past(after.len());
+            let before = if all_move { &[][..] } else { &before };
+            self.list.note_moved(before, &after, Instant::now());
+        }
+        if let Some(id) = removed {
+            self.selection.forget(id);
         }
         if let Some(id) = done {
             self.end_completion_later(id, cx);
@@ -176,65 +247,142 @@ impl MainView {
 
     // ---- user actions -------------------------------------------------------
 
+    /// Adds what is in the link field.
     fn add(&mut self, cx: &mut Context<Self>) {
         let typed = self.input.read(cx).text().to_owned();
-        let url = typed.trim().to_owned();
-        if url.is_empty() {
-            return;
+        if !typed.trim().is_empty() {
+            self.add_link(typed.trim().to_owned(), Some(typed), cx);
         }
+    }
+
+    /// Adds the link on the clipboard. The field and what is being typed in
+    /// it stay as they are.
+    fn add_from_clipboard(&mut self, cx: &mut Context<Self>) {
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        match words::copied_link(&copied.unwrap_or_default()) {
+            Ok(link) => self.add_link(link.to_owned(), None, cx),
+            Err(why) => self.complain(why, cx),
+        }
+    }
+
+    /// `typed` is the text of the link field, if the link came from there.
+    fn add_link(&mut self, link: String, typed: Option<String>, cx: &mut Context<Self>) {
         let core = self.core.clone();
         cx.spawn(async move |this, cx| {
-            let result = core.add(AddRequest::new(url)).await;
-            let _ = this.update(cx, |this, cx| match result {
-                Ok(_) => {
-                    this.input.update(cx, |input, cx| input.clear(cx));
-                    this.not_a_link = None;
-                    this.toast = None;
+            let result = core.add(AddRequest::new(&link)).await;
+            let _ = this.update(cx, |this, cx| match (result, typed) {
+                (Ok(_), typed) => {
+                    if typed.is_some() {
+                        this.input.update(cx, |input, cx| input.clear(cx));
+                        this.not_a_link = None;
+                    }
                     // Show the new download even if a filter hides it.
                     if this.filter != Filter::All && this.filter != Filter::Active {
                         this.filter = Filter::All;
                     }
                     cx.notify();
                 }
-                // What was typed is wrong: the field says so, under itself,
-                // in its own words. The core's text goes to the log.
-                Err(CoreError::InvalidUrl(detail)) => {
-                    eprintln!("not a link: {typed:?}: {detail}");
-                    this.not_a_link = Some(typed);
-                    this.toast = None;
-                    cx.notify();
+                (Err(e @ CoreError::InvalidUrl(_)), typed) => {
+                    warn!("{}", words::refused_line(&link, &e));
+                    match typed {
+                        // What was typed is wrong: the field says so, under
+                        // itself, in its own words.
+                        Some(typed) => {
+                            this.not_a_link = Some(typed);
+                            cx.notify();
+                        }
+                        None => this.complain(words::error_text(&e), cx),
+                    }
                 }
-                Err(e) => this.show_error(e.to_string(), cx),
+                (Err(e), _) => this.show_error(&e, cx),
             });
         })
         .detach();
     }
 
     fn toggle(&mut self, id: JobId, cx: &mut Context<Self>) {
-        let Some(i) = self.list.position(id) else {
-            return;
-        };
-        let state = self.list.rows()[i].job.state.clone();
+        match self.list.toggle(&[id]) {
+            Some(Toggle::Pause(ids)) => self.pause_each(ids, cx),
+            Some(Toggle::Resume(ids)) => self.resume_each(ids, cx),
+            None => {}
+        }
+    }
+
+    fn toggle_selected(&mut self, cx: &mut Context<Self>) {
+        match self.list.toggle(&self.selected()) {
+            Some(Toggle::Pause(ids)) => self.pause_each(ids, cx),
+            Some(Toggle::Resume(ids)) => self.resume_each(ids, cx),
+            None => {}
+        }
+    }
+
+    fn pause_each(&mut self, ids: Vec<JobId>, cx: &mut Context<Self>) {
         self.run(cx, async move |core| {
-            if state.can_pause() {
-                core.pause(id).await
-            } else {
-                core.resume(id).await
-            }
+            each(ids, async |id| core.pause(id).await).await
         });
+    }
+
+    fn resume_each(&mut self, ids: Vec<JobId>, cx: &mut Context<Self>) {
+        self.run(cx, async move |core| {
+            each(ids, async |id| core.resume(id).await).await
+        });
+    }
+
+    /// Pauses all while anything can be paused, else resumes all.
+    fn toggle_all(&mut self, cx: &mut Context<Self>) {
+        if self.list.any_can_pause() {
+            self.run(cx, async |core| core.pause_all().await);
+        } else if self.list.any_can_resume() {
+            self.run(cx, async |core| core.resume_all().await);
+        }
     }
 
     fn remove(&mut self, id: JobId, cx: &mut Context<Self>) {
         self.run(cx, async move |core| core.remove(id, false).await);
     }
 
-    fn reveal(&mut self, id: JobId, cx: &mut Context<Self>) {
-        let Some(i) = self.list.position(id) else {
-            return;
-        };
-        if let Some(dest) = &self.list.rows()[i].job.dest {
-            cx.reveal_path(dest);
+    /// Takes the selected rows off the list. What an unfinished download
+    /// has on disk would go with its row, and one key press must not throw
+    /// that away unasked: those rows stay until there is a dialog to ask.
+    fn remove_selected(&mut self, cx: &mut Context<Self>) {
+        let (ids, kept) = self.list.removable(&self.selected());
+        if kept > 0 {
+            self.complain(KEPT_UNFINISHED, cx);
         }
+        if !ids.is_empty() {
+            self.run(cx, async move |core| {
+                each(ids, async |id| core.remove(id, false).await).await
+            });
+        }
+    }
+
+    /// Opens a finished file with the app the system has for it.
+    fn open(&mut self, id: JobId, cx: &mut Context<Self>) {
+        if let Some(file) = self.file_of(id, cx) {
+            cx.open_with_system(&file);
+        }
+    }
+
+    fn reveal(&mut self, id: JobId, cx: &mut Context<Self>) {
+        if let Some(file) = self.file_of(id, cx) {
+            cx.reveal_path(&file);
+        }
+    }
+
+    /// Where a download's file is. The user may have moved it since; then
+    /// the system would do nothing, so the window says so.
+    fn file_of(&mut self, id: JobId, cx: &mut Context<Self>) -> Option<PathBuf> {
+        let file = self.list.get(id)?.job.dest.clone()?;
+        if file.exists() {
+            return Some(file);
+        }
+        self.complain("The file isn’t in its folder any more.", cx);
+        None
+    }
+
+    fn copy(&mut self, text: String, said: &'static str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.say(said, cx);
     }
 
     /// Runs a core call in the background; shows its error, if any.
@@ -246,32 +394,41 @@ impl MainView {
         let core = self.core.clone();
         cx.spawn(async move |this, cx| {
             if let Err(e) = f(core).await {
-                let _ = this.update(cx, |this, cx| this.show_error(e.to_string(), cx));
+                let _ = this.update(cx, |this, cx| this.show_error(&e, cx));
             }
         })
         .detach();
     }
 
-    fn show_error(&mut self, text: String, cx: &mut Context<Self>) {
-        let id = self.next_toast;
-        self.next_toast += 1;
-        self.toast = Some(Toast {
-            text: text.into(),
-            id,
-        });
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(MS_TOAST))
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if this.toast.as_ref().is_some_and(|t| t.id == id) {
-                    this.toast = None;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+    // ---- selection ----------------------------------------------------------
+
+    /// The rows on screen under the filter, from the top.
+    fn order(&self) -> Vec<JobId> {
+        self.list.order(self.filter)
+    }
+
+    /// The selected rows an action takes: those the filter shows.
+    fn selected(&self) -> Vec<JobId> {
+        self.selection.shown(&self.order())
+    }
+
+    /// The finished download Return opens.
+    fn selected_file(&self) -> Option<JobId> {
+        self.list
+            .finished(&self.selected(), self.selection.cursor())
+    }
+
+    /// Sets the menu bar when something in it has changed.
+    fn update_menus(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let labels = menus::Labels {
+            resumes: matches!(self.list.toggle(&self.selected()), Some(Toggle::Resume(_))),
+            resumes_all: !self.list.any_can_pause() && self.list.any_can_resume(),
+            in_list: self.list_focus.is_focused(window),
+        };
+        if self.menus != Some(labels) {
+            self.menus = Some(labels);
+            menus::set(labels, cx);
+        }
     }
 
     fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
@@ -281,16 +438,11 @@ impl MainView {
     }
 }
 
-impl Focusable for MainView {
-    fn focus_handle(&self, _: &gpui::App) -> FocusHandle {
-        self.focus.clone()
-    }
-}
-
 impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::of(cx);
         self.visible = self.list.visible(self.filter);
+        self.update_menus(window, cx);
         let main_column = f32::from(window.viewport_size().width) - SIDEBAR_W;
         self.columns = Columns::for_width(main_column);
 
@@ -305,8 +457,10 @@ impl Render for MainView {
             .child(self.render_list(window, cx))
             .child(self.render_status_bar(&t));
 
-        div()
-            .track_focus(&self.focus)
+        self.window_actions(div(), cx)
+            .on_mouse_move(cx.listener(|this, moved: &MouseMoveEvent, _, _| {
+                this.presses.pointer_at(moved.position);
+            }))
             .relative()
             .size_full()
             .flex()
@@ -318,40 +472,104 @@ impl Render for MainView {
             .child(self.render_sidebar(window, cx))
             .child(main)
             .children(self.render_link_message(&t, cx))
-            .children(self.render_toast(&t, cx))
+            .children(self.render_toasts(&t, cx))
     }
 }
 
-/// Feeds core events into the view until the view or the core goes away.
-async fn pump_events(core: CoreHandle, this: WeakEntity<MainView>, cx: &mut AsyncApp) {
-    // Subscribe first, then list: an event racing the list is applied twice,
-    // which is harmless, instead of being lost.
-    let mut events = core.subscribe();
-    let Ok(jobs) = core.list().await else {
-        return;
-    };
-    if this.update(cx, |v, cx| v.reset(jobs, cx)).is_err() {
-        return;
-    }
-    // Later changes arrive as events.
-    if let Ok(settings) = core.settings().await {
-        let _ = this.update(cx, |v, cx| {
-            if v.list.set_settings(settings) {
-                cx.notify();
+/// Said when removing leaves unfinished downloads where they are.
+const KEPT_UNFINISHED: &str =
+    "Unfinished downloads stay in the list. Remove them with the button on their row.";
+
+/// Runs one call for each download, all of them even if one fails. Returns
+/// the first error; the others go to the log.
+async fn each(
+    ids: Vec<JobId>,
+    call: impl AsyncFn(JobId) -> Result<(), CoreError>,
+) -> Result<(), CoreError> {
+    let mut first = Ok(());
+    for id in ids {
+        if let Err(e) = call(id).await {
+            if first.is_ok() {
+                first = Err(e);
+            } else {
+                warn!("{e}");
             }
-        });
-    }
-    loop {
-        let alive = match events.recv().await {
-            Ok(event) => this.update(cx, |v, cx| v.apply(event, cx)).is_ok(),
-            Err(RecvError::Lagged(_)) => match core.list().await {
-                Ok(jobs) => this.update(cx, |v, cx| v.reset(jobs, cx)).is_ok(),
-                Err(_) => false,
-            },
-            Err(RecvError::Closed) => false,
-        };
-        if !alive {
-            return;
         }
+    }
+    first
+}
+
+/// How long the window may wait for the list before its first frame.
+const FIRST_LIST_WAIT: Duration = Duration::from_millis(100);
+
+/// What the window starts from: every download, and the settings it shows.
+type ListRead = (Vec<JobView>, Settings);
+
+async fn read_list(core: CoreHandle) -> Result<ListRead, CoreError> {
+    Ok((core.list().await?, core.settings().await?))
+}
+
+/// Feeds core events into the view until the view or the core goes away, or
+/// the list can't be read: events are changes to it and mean nothing alone.
+async fn pump_events(
+    core: CoreHandle,
+    mut events: Receiver<CoreEvent>,
+    mut is_read: bool,
+    this: WeakEntity<MainView>,
+    cx: &mut AsyncApp,
+) {
+    loop {
+        if !is_read {
+            let read = read_list(core.clone()).await;
+            let readable = read.is_ok();
+            let told = this.update(cx, |v, cx| v.reset(read, cx));
+            if told.is_err() || !readable {
+                return;
+            }
+        }
+        let event = events.recv().await;
+        // Too far behind to catch up: start over from the list.
+        is_read = !matches!(event, Err(RecvError::Lagged(_)));
+        match event {
+            Ok(event) => {
+                if this.update(cx, |v, cx| v.apply(event, cx)).is_err() {
+                    return;
+                }
+            }
+            Err(RecvError::Lagged(_)) => {}
+            Err(RecvError::Closed) => return,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use allmedia_core::{Core, CoreConfig};
+
+    use super::{model::Area, *};
+    use crate::{quit::wait_for, testing::PATIENCE};
+
+    fn wait<T>(future: impl Future<Output = T>) -> T {
+        wait_for(future, PATIENCE).expect("an answer in time")
+    }
+
+    /// The core without a database: nothing is written.
+    fn core() -> CoreHandle {
+        Core::start(CoreConfig::new(std::env::temp_dir())).expect("the core starts")
+    }
+
+    #[test]
+    fn a_new_list_is_read_as_empty() {
+        let (jobs, _) = wait(read_list(core())).expect("the list");
+        let mut list = Downloads::default();
+        list.reset(jobs);
+        assert_eq!(list.area(Filter::All), Area::NoDownloads);
+    }
+
+    #[test]
+    fn a_core_that_is_gone_gives_an_error_and_not_an_empty_list() {
+        let core = core();
+        wait(core.shutdown()).expect("it stops");
+        assert!(wait(read_list(core)).is_err());
     }
 }

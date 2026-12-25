@@ -1,28 +1,60 @@
 //! The list of downloads: virtualized, with rows of one height.
 
-use gpui::{AnyElement, Context, Window, prelude::*, uniform_list};
+use gpui::{Context, Div, Pixels, Window, div, prelude::*, px, uniform_list};
 
-use super::MainView;
-use crate::theme::Theme;
+use super::{MainView, model::Area};
+use crate::theme::{ROW_H, Theme};
 
 impl MainView {
-    pub(super) fn render_list(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        if self.visible.is_empty() {
-            return self.render_empty(window, &Theme::of(cx)).into_any_element();
+    /// The list's place in the window. It is there with or without rows, so
+    /// the keyboard focus never sits on something that is gone.
+    pub(super) fn render_list(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let place = div().flex_1().min_h_0().w_full().flex().flex_col();
+        let place = self.list_actions(place, cx);
+        let area = self.list.area(self.filter);
+        if area != Area::Rows {
+            return place.children(self.render_no_rows(area, window, &Theme::of(cx)));
         }
-        uniform_list(
-            "downloads",
-            self.visible.len(),
-            cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
-                let t = Theme::of(cx);
-                range
-                    .filter_map(|ix| this.visible.get(ix).copied())
-                    .map(|row| this.render_row(row, &t, cx))
-                    .collect::<Vec<_>>()
-            }),
+        place.child(
+            uniform_list(
+                "downloads",
+                self.visible.len(),
+                cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
+                    let t = Theme::of(cx);
+                    range
+                        .filter_map(|ix| this.visible.get(ix).copied())
+                        .map(|row| this.render_row(row, &t, window, cx))
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .track_scroll(self.scroll.clone())
+            .flex_1(),
         )
-        .track_scroll(self.scroll.clone())
-        .flex_1()
-        .into_any_element()
+    }
+
+    /// Whether the list is scrolled further than this many rows allow: the
+    /// next frame brings all of them down.
+    pub(super) fn is_scrolled_past(&self, rows: usize) -> bool {
+        let list = &self.scroll.0.borrow().base_handle;
+        is_past(-list.offset().y, list.bounds().size.height, rows)
+    }
+}
+
+fn is_past(scrolled: Pixels, height: Pixels, rows: usize) -> bool {
+    scrolled > px(0.) && scrolled > px(rows as f32 * ROW_H) - height
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_list_scrolled_to_its_end_comes_down_when_a_row_leaves() {
+        // Ten rows with room for four: the end is six rows down.
+        let is_past = |scrolled, rows| is_past(px(scrolled * ROW_H), px(4. * ROW_H), rows);
+        assert!(!is_past(6., 10));
+        assert!(is_past(6., 9) && is_past(5.5, 9));
+        // Away from the end, and in a list that does not scroll.
+        assert!(!is_past(5., 9) && !is_past(0., 9) && !is_past(0., 3));
     }
 }

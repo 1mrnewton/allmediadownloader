@@ -111,12 +111,12 @@ pub struct Format {
     pub kind: FormatKind,
     pub protocol: Protocol,
     pub url: Url,
-    /// Container extension without the dot, e.g. `"mp4"`, `"webm"`, `"m4a"`.
     /// Which track of a manifest this is, for a format whose `url` is a
     /// manifest that lists several: the `id` of a DASH `Representation`.
     /// `None` when `url` leads to this format alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub track: Option<String>,
+    /// Container extension without the dot, e.g. `"mp4"`, `"webm"`, `"m4a"`.
     pub ext: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vcodec: Option<String>,
@@ -146,12 +146,13 @@ pub struct Format {
 
 impl Format {
     /// Approximate size: the exact size if known, otherwise bitrate × duration.
+    /// `None` for numbers no media has, whose product is past counting.
     pub fn estimated_size(&self, duration_ms: Option<u64>) -> Option<u64> {
         self.filesize.or_else(|| {
             let kbps = u64::from(self.tbr_kbps?);
             let ms = duration_ms?;
             // kbit/s * ms = bits / 1000 * 1000 → bits; / 8 → bytes.
-            Some(kbps * ms / 8)
+            Some(kbps.checked_mul(ms)? / 8)
         })
     }
 }
@@ -280,6 +281,15 @@ mod tests {
         f.tbr_kbps = Some(1000); // 1000 kbit/s = 125_000 B/s
         assert_eq!(f.estimated_size(Some(60_000)), Some(7_500_000));
         assert_eq!(f.estimated_size(None), None);
+    }
+
+    #[test]
+    fn estimated_size_of_absurd_numbers_is_unknown() {
+        let mut f = format("a");
+        f.tbr_kbps = Some(1000);
+        assert_eq!(f.estimated_size(Some(u64::MAX)), None);
+        f.tbr_kbps = Some(u32::MAX);
+        assert_eq!(f.estimated_size(Some(u64::MAX / 1000)), None);
     }
 
     #[test]
