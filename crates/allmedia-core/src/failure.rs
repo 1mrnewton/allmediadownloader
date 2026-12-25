@@ -173,7 +173,7 @@ impl From<NetError> for Failure {
 
 impl From<ExtractError> for Failure {
     fn from(e: ExtractError) -> Self {
-        let kind = match &e {
+        let kind = match e.reason() {
             ExtractError::Unsupported(_) | ExtractError::NotSupported(_) => {
                 FailureKind::Unsupported
             }
@@ -329,6 +329,8 @@ fn crashed(e: &dyn Error) -> Failure {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
+    use allmedia_extract::Elsewhere;
+
     use super::*;
 
     fn url() -> Url {
@@ -363,6 +365,14 @@ mod tests {
             ),
             (ExtractError::Net(status(500)), K::Server),
             (ExtractError::Net(status(429)), K::RateLimited),
+            (
+                ExtractError::Elsewhere(Box::new(Elsewhere {
+                    link: url(),
+                    to: url(),
+                    error: ExtractError::NoMedia(url()),
+                })),
+                K::NoMedia,
+            ),
         ];
         for (error, kind) in cases {
             let text = error.to_string();
@@ -424,6 +434,14 @@ mod tests {
             ExtractError::RedirectLoop(link()),
             ExtractError::parse("site", format!("no data on {}", link())),
             ExtractError::Refused(format!("open {} in the app", link())),
+            ExtractError::Elsewhere(Box::new(Elsewhere {
+                link: link(),
+                to: link(),
+                error: ExtractError::Net(NetError::Status {
+                    status: StatusCode::NOT_FOUND,
+                    url: link(),
+                }),
+            })),
         ] {
             let message = Failure::from(error).message;
             assert!(

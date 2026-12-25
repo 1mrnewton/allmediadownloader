@@ -30,7 +30,7 @@ mod select;
 pub mod util;
 
 pub use cx::{DEFAULT_PAGE_LIMIT, ExtractCx, PatchSet};
-pub use error::ExtractError;
+pub use error::{Elsewhere, ExtractError};
 pub use extractor::{BoxFuture, Extraction, Extractor, host_matches};
 pub use generic::{Generic, from_page};
 pub use registry::Registry;

@@ -8,7 +8,8 @@
 //!   describe its main video.
 //! - Two places share a link.
 //! - A JSON-LD object has the title of the page: it is about the main video of
-//!   the page, or else about what its only player shows.
+//!   the page, or else, if it has no link itself, about what its only player
+//!   shows.
 //! - The page has one of each: its main video, its only JSON-LD object and
 //!   its only player are one video described in different ways. Objects
 //!   without a link and players that a script fills count as well: beside one,
@@ -17,16 +18,73 @@
 //! In doubt they stay apart. A video that is listed twice does less harm than
 //! the wrong file.
 
-use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::{
+    cmp::Reverse,
+    collections::{HashMap, HashSet, hash_map::Entry},
+};
 
-use allmedia_types::{Format, Protocol};
+use allmedia_types::{Format, FormatKind, Protocol};
 use serde_json::{Map, Value};
 use url::{Position, Url};
 
-use super::{format, names_a_file};
-use crate::util::{ext_from_mime, ext_from_url, is_media_ext, protocol_from_ext};
+use super::{
+    ext_from_type, format, media_ext, names_a_file,
+    stated::{Quality, names_codecs},
+};
+use crate::{html, util::protocol_from_ext};
 
-/// Where a link was found, in the order in which formats are listed.
+/// Where a page is, and what its relative links start from.
+#[derive(Debug, Clone)]
+pub(super) struct Address {
+    pub(super) url: Url,
+    base: Url,
+    /// Files that are only a preview of what the page is about: no link of
+    /// the page leads to them.
+    previews: Vec<Url>,
+}
+
+impl Address {
+    pub(super) fn new(url: &Url, html: &str) -> Self {
+        let base = html::base(html).and_then(|base| url.join(&base).ok());
+        Self {
+            url: url.clone(),
+            base: base
+                .filter(|base| matches!(base.scheme(), "http" | "https"))
+                .unwrap_or_else(|| url.clone()),
+            previews: Vec::new(),
+        }
+    }
+
+    pub(super) fn leave_out(&mut self, previews: Vec<Url>) {
+        self.previews = previews;
+    }
+
+    fn is_preview(&self, url: &Url) -> bool {
+        // Sites mix up `http` and `https` for one file.
+        let file = Position::BeforeUsername..Position::AfterQuery;
+        let mut previews = self.previews.iter();
+        previews.any(|preview| preview[file.clone()] == url[file.clone()])
+    }
+
+    /// The address of a link on the page.
+    pub(super) fn join(&self, link: &str) -> Option<Url> {
+        self.base.join(link.trim()).ok()
+    }
+
+    /// Whether a link differs from the page in its query at most.
+    fn is_at_path_of(&self, url: &Url) -> bool {
+        self.url[..Position::AfterPath] == url[..Position::AfterPath]
+    }
+
+    /// Whether a link leads nowhere: to the page itself, or to its base, as an
+    /// empty one does.
+    fn is_here(&self, url: &Url) -> bool {
+        is_same_page(url, &self.url) || is_same_page(url, &self.base)
+    }
+}
+
+/// Where a link was found. Of files that are as good as each other, one from
+/// further down in this list counts as the better one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(super) enum Source {
     OpenGraph,
@@ -58,25 +116,37 @@ pub(super) struct Link {
     /// The extension of the media file. `None` for a page that shows the
     /// video, or a link that says nothing of itself.
     ext: Option<String>,
+    /// What the page says of the picture in this file.
+    quality: Quality,
 }
 
 impl Link {
     /// A link as `page` has it. `None` if it can't lead to media.
-    pub(super) fn new(page: &Url, source: Source, link: &str, mime: Option<&str>) -> Option<Self> {
-        let mut url = page.join(link.trim()).ok()?;
+    pub(super) fn new(
+        page: &Address,
+        source: Source,
+        link: &str,
+        mime: Option<&str>,
+    ) -> Option<Self> {
+        let mut url = page.join(link)?;
         if !matches!(url.scheme(), "http" | "https") {
             return None; // blob:, data:, javascript:
         }
-        let own_ext = ext_from_url(&url).filter(|e| is_media_ext(e));
-        if own_ext.is_none() && is_same_page(&url, page) {
+        if page.is_preview(&url) {
+            return None;
+        }
+        let is_page = mime.is_some_and(|m| m.contains("html"));
+        // A page about a file may be called like the file, and so may the
+        // player that it has for other sites.
+        let own_ext = media_ext(&url).filter(|_| !(is_page && page.is_at_path_of(&url)));
+        if own_ext.is_none() && page.is_here(&url) {
             return None; // Empty until a script fills it in, or `#video`.
         }
-        let ext = own_ext.or_else(|| mime.and_then(ext_from_mime).map(str::to_owned));
+        let ext = own_ext.or_else(|| mime.and_then(ext_from_type).map(str::to_owned));
         if ext.is_some() {
             // Where to start playing (`#t=0.1`): the file is the same.
             url.set_fragment(None);
         }
-        let is_page = mime.is_some_and(|m| m.contains("html"));
         if ext.is_none() && source == Source::Player && !is_page {
             return None;
         }
@@ -85,7 +155,24 @@ impl Link {
             url,
             mime: mime.unwrap_or_default().to_owned(),
             ext,
+            quality: Quality::default(),
         })
+    }
+
+    pub(super) fn with_quality(self, quality: Quality) -> Self {
+        Self { quality, ..self }
+    }
+
+    /// Adds what another place says of the same file. `later` is as near to
+    /// the file as this one or nearer: a player knows it better than the
+    /// tags for other sites.
+    fn join(&mut self, later: Self) {
+        if later.quality.is_known() {
+            self.quality = later.quality;
+        }
+        if self.mime.is_empty() || (names_codecs(&later.mime) && !names_codecs(&self.mime)) {
+            self.mime = later.mime;
+        }
     }
 
     /// A file that is no media: a document, a picture, a Flash player.
@@ -164,25 +251,70 @@ impl Found {
 
     /// The media files as formats, each once, and the first page that shows
     /// the video.
+    ///
+    /// They are listed worst to best: those without sound, those with both,
+    /// and sound on its own, each by the size of the picture. Where the page
+    /// states none, the first link of a place is the best: a browser plays
+    /// the first source that it can. Ids count the links as the page has
+    /// them.
+    ///
+    /// The selector goes by the height, and so do the limits people set. So
+    /// where one file is better than another by a width or a word, each has
+    /// the height that this stands for.
     pub(super) fn into_formats(mut self) -> (Vec<Format>, Option<Url>, About) {
         self.links.sort_by_key(|link| link.source);
-        let mut formats = Vec::new();
         let mut page = None;
-        let mut listed = HashSet::new();
+        let mut files: Vec<(Link, String)> = Vec::new();
+        let mut listed: HashMap<Url, usize> = HashMap::new();
         let mut counts: HashMap<Source, usize> = HashMap::new();
         for link in self.links {
             let Some(ext) = &link.ext else {
                 page.get_or_insert(link.url);
                 continue;
             };
-            if !listed.insert(link.url.clone()) {
-                continue;
+            match listed.entry(link.url.clone()) {
+                Entry::Occupied(known) => files[*known.get()].0.join(link),
+                Entry::Vacant(new) => {
+                    new.insert(files.len());
+                    let ext = ext.clone();
+                    files.push((link, ext));
+                }
             }
-            let n = counts.entry(link.source).or_default();
-            let id = format!("{}-{n}", link.source.id());
-            *n += 1;
-            formats.push(format(&id, link.url, ext, &link.mime));
         }
+        let mut formats: Vec<_> = files
+            .into_iter()
+            .map(|(link, ext)| {
+                let quality = link.quality;
+                let n = counts.entry(link.source).or_default();
+                let id = format!("{}-{n}", link.source.id());
+                let order = (quality.rank(), link.source, Reverse(*n));
+                *n += 1;
+                let mut format = format(&id, link.url, &ext, &link.mime);
+                if format.kind.has_video() {
+                    format.width = quality.width;
+                    format.height = quality.height;
+                }
+                let kind = match format.kind {
+                    FormatKind::VideoOnly => 0,
+                    FormatKind::Muxed => 1,
+                    FormatKind::AudioOnly => 2,
+                };
+                ((kind, order), quality, format)
+            })
+            .collect();
+        formats.sort_by_key(|(order, ..)| *order);
+        let mut pictures = formats
+            .iter()
+            .filter(|(.., format)| format.kind.has_video());
+        let first = pictures.next().map(|(_, quality, _)| quality.rank());
+        if pictures.any(|(_, quality, _)| Some(quality.rank()) != first) {
+            for (_, quality, format) in &mut formats {
+                if format.kind.has_video() {
+                    format.height = quality.about_height();
+                }
+            }
+        }
+        let formats = formats.into_iter().map(|(.., format)| format).collect();
         (formats, page, self.about)
     }
 }
@@ -314,6 +446,14 @@ fn join_descriptions(videos: &mut Vec<Found>) {
         // Without a link it may say the same as the other object.
         let is_namesake = videos[b].about.is_titled && videos[b].links.is_empty();
         if a == b || both(is_played) || (both(is_described) && !is_namesake) {
+            continue;
+        }
+        // An object that says itself where its video is does not need the
+        // player, which may show an advert or a preview. Only where the page
+        // has no other object, the player is likely that of the same video.
+        let is_only_object = only(videos, is_described) == Some(a);
+        let Found { about, links } = &videos[a];
+        if !about.is_main && !is_only_object && !links.is_empty() {
             continue;
         }
         let second = videos.remove(a.max(b));
