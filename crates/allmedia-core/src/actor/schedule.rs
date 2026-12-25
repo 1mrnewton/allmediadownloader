@@ -207,21 +207,18 @@ impl Actor {
         let Some(run) = entry.run.take() else {
             return;
         };
-        let last_resume = match &run.phase {
-            Phase::Downloading(control) => control.resume_state(),
-            _ => None,
-        };
 
         if let Some(delete_files) = entry.removing {
             self.purge(id, delete_files).await;
         } else {
+            // `None` leaves the saved progress as it is.
             let (update, state) = match result {
                 Ok(Outcome::Completed { bytes, .. }) => (
-                    ProgressUpdate {
+                    Some(ProgressUpdate {
                         total: Some(bytes),
                         downloaded: bytes,
                         resume: None,
-                    },
+                    }),
                     JobState::Completed,
                 ),
                 Ok(Outcome::Paused(state)) => {
@@ -231,21 +228,32 @@ impl Actor {
                     } else {
                         JobState::Paused
                     };
-                    (resume_update(entry.rec.total, state.as_ref()), next)
+                    (Some(resume_update(entry.rec.total, state.as_ref())), next)
                 }
                 Err(e) => {
                     info!(%id, "download failed: {e}");
-                    (
-                        resume_update(entry.rec.total, last_resume.as_ref()),
-                        failed(e),
-                    )
+                    let update = match &run.phase {
+                        Phase::Downloading(control) => Some(resume_update(
+                            entry.rec.total,
+                            control.resume_state().as_ref(),
+                        )),
+                        // The run failed before the engine started (the
+                        // link, the site or the network): the partial file
+                        // was not touched, so what an earlier run saved
+                        // still describes it. Erasing it here would make
+                        // the next attempt start from zero.
+                        Phase::Probing | Phase::Starting => None,
+                    };
+                    (update, failed(e))
                 }
             };
-            entry.rec.total = update.total;
-            entry.rec.downloaded = update.downloaded;
-            entry.rec.resume.clone_from(&update.resume);
-            if let Err(e) = self.store.save_progress(vec![(id, update)]).await {
-                warn!(%id, "couldn't save progress: {e}");
+            if let Some(update) = update {
+                entry.rec.total = update.total;
+                entry.rec.downloaded = update.downloaded;
+                entry.rec.resume.clone_from(&update.resume);
+                if let Err(e) = self.store.save_progress(vec![(id, update)]).await {
+                    warn!(%id, "couldn't save progress: {e}");
+                }
             }
             self.set_state(id, state).await;
         }
