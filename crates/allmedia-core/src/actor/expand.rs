@@ -1,0 +1,204 @@
+//! A job whose link leads to several items makes way for one job for each.
+//!
+//! The database has no single step for that, so the order of the writes does
+//! the work of one. First come the rows of the new jobs; each says whose
+//! place it takes and how many there are (`Member`). Then the row of the old
+//! job goes, and only now do the new jobs exist for anybody: until then none
+//! is in memory, starts, or can be changed or removed. So wherever the app is
+//! cut off, the rows tell what to do at the next start (`list::leftovers`):
+//!
+//! - The old job is there and some of the new ones are missing: these rows
+//!   go, and the old job finds its list again.
+//! - The old job is there and so are all of the new ones: the old job goes.
+//! - The old job is gone: it was all done.
+//!
+//! That holds only while the rows of one attempt are all there is, so an
+//! attempt that fails takes its rows back, and the next one does not begin
+//! before they are gone.
+//!
+//! A list can have thousands of items, and an event for each at once would
+//! push others out of the channel before a UI has read them. The new jobs
+//! are told a few at a time, on the progress ticks. A job that has not been
+//! told yet sends no other event: its `Added` shows it as it is by then.
+
+use std::collections::HashMap;
+
+use allmedia_extract::types::Playlist;
+use allmedia_store::{JobId, JobRecord, StoreError};
+use tracing::info;
+
+use super::{Actor, EVENTS_PER_TICK, Entry, save::Part, view};
+use crate::{
+    CoreError, CoreEvent, Failure, FailureKind,
+    list::{checked, children, choose_again, may_expand},
+    meta::JobMeta,
+};
+
+/// An event about a replacement that is still to be sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum News {
+    Added(JobId),
+    Removed(JobId),
+}
+
+impl Actor {
+    /// The run of a job has ended with a list. The job is replaced, or fails
+    /// where that is not possible.
+    ///
+    /// The new jobs are queued, as this one was: a job that was paused
+    /// meanwhile has no run any more and is still whole.
+    pub(super) async fn listed(&mut self, id: JobId, list: Playlist) {
+        let Some(entry) = self.jobs.get(&id) else {
+            return;
+        };
+        let chosen = entry.meta.items.clone();
+        if chosen.is_some() && entry.meta.list_len != Some(list.entries.len()) {
+            // The places the user chose may be other items by now.
+            self.ask_again(id);
+            let failure = choose_again("the list has changed since you chose from it");
+            return self.finished(id, Err(failure)).await;
+        }
+        match self.expand(id, &list, chosen.as_deref()).await {
+            Ok(()) => {
+                self.schedule().await;
+                self.check_shutdown().await;
+            }
+            Err(failure) => self.finished(id, Err(failure)).await,
+        }
+    }
+
+    /// Puts jobs for the items the user took from `list`, which is what the
+    /// waiting job offered, in the place of that job.
+    pub(super) async fn choose_items(
+        &mut self,
+        id: JobId,
+        list: &Playlist,
+        items: Vec<usize>,
+        selector: Option<String>,
+    ) -> Result<(), CoreError> {
+        let items = checked(items, list.entries.len())?;
+        let entry = self.visible_mut(id)?;
+        let before = entry.meta.selector.clone();
+        if selector.is_some() {
+            entry.meta.selector = selector;
+        }
+        let done = self.expand(id, list, Some(&items)).await;
+        if done.is_err()
+            && let Some(entry) = self.jobs.get_mut(&id)
+        {
+            entry.meta.selector = before;
+        }
+        done.map_err(CoreError::Failed)
+    }
+
+    /// Replaces a job by one for each entry of `list`, or for the `chosen`
+    /// ones. When this fails, the job is as it was.
+    async fn expand(
+        &mut self,
+        id: JobId,
+        list: &Playlist,
+        chosen: Option<&[usize]>,
+    ) -> Result<(), Failure> {
+        let Some(Entry { rec, meta, .. }) = self.jobs.get(&id) else {
+            return Ok(());
+        };
+        let member = meta.member.as_ref();
+        let others = member.map_or(0, |m| self.jobs_of(m.root).saturating_sub(1));
+        let adding = chosen.map_or(list.entries.len(), <[_]>::len);
+        may_expand(&rec.url, member, adding, others)?;
+        let new = children(rec, meta, list, chosen);
+        self.store_instead(id, &new).await.map_err(|e| {
+            let words = format!("couldn't save the items of this list: {e}");
+            Failure::new(FailureKind::Disk, words)
+        })?;
+        info!(%id, items = new.len(), "a list became one download for each item");
+        self.take_place(id, new);
+        Ok(())
+    }
+
+    /// How many jobs the link of the job `root` has become by now.
+    fn jobs_of(&self, root: JobId) -> usize {
+        let is_of = |e: &&Entry| e.meta.member.as_ref().is_some_and(|m| m.root == root);
+        self.jobs.values().filter(is_of).count()
+    }
+
+    /// Writes `new` in place of `id`, in the order described above.
+    async fn store_instead(
+        &mut self,
+        id: JobId,
+        new: &[(JobRecord, JobMeta)],
+    ) -> Result<(), StoreError> {
+        self.save_removals().await?;
+        let mut result = Ok(());
+        let mut written = 0;
+        for (rec, _) in new {
+            result = self.store.insert_job(rec.clone()).await;
+            if result.is_err() {
+                break;
+            }
+            written += 1;
+        }
+        if result.is_ok() {
+            result = self.store.delete_job(id).await;
+        }
+        if result.is_err() {
+            for (rec, _) in &new[..written] {
+                self.save(rec.id, Part::Removal).await;
+            }
+        }
+        result
+    }
+
+    /// The same in memory, with the events for it.
+    fn take_place(&mut self, id: JobId, new: Vec<(JobRecord, JobMeta)>) {
+        self.unsaved.forget(id);
+        let was_told = self.jobs.remove(&id).is_some_and(|e| e.is_told);
+        let ids: Vec<JobId> = new.iter().map(|(rec, _)| rec.id).collect();
+        self.news.extend(ids.iter().copied().map(News::Added));
+        if was_told {
+            self.news.push_back(News::Removed(id));
+        }
+        if let Some(at) = self.order.iter().position(|j| *j == id) {
+            self.order.splice(at..=at, ids);
+        }
+        for (rec, meta) in new {
+            let mut entry = Entry::new(rec, meta);
+            entry.is_told = false;
+            self.jobs.insert(entry.rec.id, entry);
+        }
+    }
+
+    /// Tells the UIs of the next few jobs that took another's place. Runs on
+    /// the progress tick.
+    pub(super) fn announce_news(&mut self) {
+        if self.news.is_empty() {
+            return;
+        }
+        let next: Vec<News> = self
+            .news
+            .drain(..EVENTS_PER_TICK.min(self.news.len()))
+            .collect();
+        // All places in one walk: one for each job would add up.
+        let waiting = self.order.iter().filter(|id| {
+            let entry = self.jobs.get(id);
+            entry.is_some_and(Entry::is_waiting)
+        });
+        let places: HashMap<JobId, usize> = waiting.copied().zip(1..).collect();
+        for news in next {
+            let event = match news {
+                News::Removed(id) => CoreEvent::Removed(id),
+                News::Added(id) => {
+                    // It may be gone again.
+                    let Some(entry) = self.jobs.get_mut(&id).filter(|e| e.removing.is_none())
+                    else {
+                        continue;
+                    };
+                    entry.is_told = true;
+                    entry.told_position = places.get(&id).copied();
+                    CoreEvent::Added(view(entry, entry.told_position))
+                }
+            };
+            self.emit(event);
+        }
+    }
+}

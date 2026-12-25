@@ -13,7 +13,8 @@ use allmedia_net::{NetError, StatusCode, Url};
 use allmedia_stream::{Limits, StreamError, StreamRequest};
 
 use crate::{
-    CoreError, Failure, FailureKind, FormatPick,
+    CoreError, Failure, FormatPick,
+    list::{Item, item_gone, not_expanded},
     naming::name_from_url,
     pick::{Offered, Pick, Pieces, Playlists, format_gone, unlisted_stream},
     tools::{Kit, PartShape, Tools},
@@ -70,6 +71,9 @@ pub(crate) struct Plan {
     /// The format an earlier run of the job chose. It is taken again,
     /// whatever the selector would say today.
     pub(crate) remembered: Option<FormatPick>,
+    /// Which item of the page the job is, if the page has several and they
+    /// have no links of their own.
+    pub(crate) item: Option<Item>,
 }
 
 /// What a look at a job's link found.
@@ -82,6 +86,9 @@ pub(crate) struct Looked {
     /// The media on the page, with all its formats. `None` where there is
     /// nothing to choose from.
     pub(crate) media: Option<Box<MediaInfo>>,
+    /// The link leads to several items, and the job is none of them: it is
+    /// not a download but the list of some.
+    pub(crate) list: Option<Box<Playlist>>,
     pub(crate) download: Result<Download, Failure>,
     /// The look itself was refused with a status that an expired link gets
     /// (401, 403, 410).
@@ -131,6 +138,7 @@ impl From<Failure> for Looked {
         Self {
             facts: None,
             media: None,
+            list: None,
             download: Err(failure),
             refused: false,
         }
@@ -147,6 +155,20 @@ pub(crate) struct Facts {
     /// `None` for a file a site shares, where there is nothing to choose,
     /// and for a media no format of which can be downloaded.
     pub(crate) format: Option<FormatPick>,
+}
+
+impl Facts {
+    /// What is known of `info` before a format is chosen.
+    pub(crate) fn of(info: &MediaInfo) -> Self {
+        let title = info.title.trim();
+        Self {
+            title: (!title.is_empty()).then(|| title.to_owned()),
+            site: info.extractor.clone(),
+            thumbnail: info.best_thumbnail().map(|t| t.url.to_string()),
+            duration_ms: info.duration_ms,
+            format: None,
+        }
+    }
 }
 
 impl Media {
@@ -178,22 +200,31 @@ impl Media {
 
     /// What to download for `link`: the formats `plan` chooses from the
     /// media on the page, the file a site shares there, or the link itself
-    /// if it is an ordinary file.
+    /// if it is an ordinary file. Of a page with several items it is the one
+    /// that `plan` names; without a name there is no download, but a list.
     ///
     /// `read` the playlists of the chosen streams, which tell whether they
     /// can be made a file. Without that the answer is the hopeful one: for a
     /// look that only asks what there is, or where the links are now.
     pub(crate) async fn resolve(&self, link: &SourceRequest, plan: &Plan, read: bool) -> Looked {
         let looked = match self.extract(link).await {
-            Ok(Extraction::Media(info)) => return self.media(info, plan, link, read).await,
-            Ok(Extraction::File(file)) => shared_file(*file, link),
-            Ok(Extraction::Playlist(_)) => {
-                return Failure::new(
-                    FailureKind::Unsupported,
-                    "posts with several items aren't supported yet",
-                )
-                .into();
+            Ok(Extraction::Media(info)) => {
+                // A post can lose items until a single one is left.
+                return if plan.item.as_ref().is_none_or(|item| item.is(&info)) {
+                    self.media(info, plan, link, read).await
+                } else {
+                    item_gone().into()
+                };
             }
+            Ok(Extraction::Playlist(list)) if plan.item.is_some() => {
+                let item = plan.item.as_ref().and_then(|item| item.take_from(list));
+                return match item {
+                    Some(info) => self.media(info, plan, link, read).await,
+                    None => item_gone().into(),
+                };
+            }
+            Ok(Extraction::Playlist(list)) => several(list),
+            Ok(Extraction::File(file)) => shared_file(*file, link),
             // The registry follows these itself.
             Ok(Extraction::Redirect(url)) => {
                 return Failure::from(ExtractError::RedirectLoop(url)).into();
@@ -201,6 +232,7 @@ impl Media {
             Err(ExtractError::PlainFile(_)) => Looked {
                 facts: None,
                 media: None,
+                list: None,
                 download: Ok(Download::File {
                     request: link.clone(),
                     name: None,
@@ -215,7 +247,11 @@ impl Media {
                 };
             }
         };
-        // The job started as one format of a media; a file is not that.
+        if plan.item.is_some() {
+            return item_gone().into();
+        }
+        // The job started as one format of a media; a file or a list is not
+        // that.
         match &plan.remembered {
             Some(pick) => format_gone(pick).into(),
             None => looked,
@@ -230,14 +266,7 @@ impl Media {
         link: &SourceRequest,
         read: bool,
     ) -> Looked {
-        let title = info.title.trim();
-        let mut facts = Facts {
-            title: (!title.is_empty()).then(|| title.to_owned()),
-            site: info.extractor.clone(),
-            thumbnail: info.best_thumbnail().map(|t| t.url.to_string()),
-            duration_ms: info.duration_ms,
-            format: None,
-        };
+        let mut facts = Facts::of(&info);
         let kit = self.tools.kit().await;
         let mut playlists = Playlists::default();
         let choose = |offered: &Offered<'_, '_>| match &plan.remembered {
@@ -257,6 +286,7 @@ impl Media {
         Looked {
             facts: Some(facts),
             media: Some(info),
+            list: None,
             download,
             refused: false,
         }
@@ -417,6 +447,22 @@ pub(crate) fn parse_selector(text: &str) -> Result<Selector, CoreError> {
     Selector::parse(text).map_err(|e| CoreError::InvalidFormat(e.to_string()))
 }
 
+/// A list, for a job that is not an item of it.
+fn several(list: Playlist) -> Looked {
+    let title = list.title.as_deref().map(str::trim);
+    Looked {
+        facts: Some(Facts {
+            title: title.filter(|t| !t.is_empty()).map(str::to_owned),
+            site: list.extractor.clone(),
+            ..Facts::default()
+        }),
+        media: None,
+        download: Err(not_expanded(&list)),
+        list: Some(Box::new(list)),
+        refused: false,
+    }
+}
+
 /// A file a site shares on the page at `link`: its own link, headers and
 /// name.
 fn shared_file(file: FileInfo, link: &SourceRequest) -> Looked {
@@ -430,6 +476,7 @@ fn shared_file(file: FileInfo, link: &SourceRequest) -> Looked {
             ..Facts::default()
         }),
         media: None,
+        list: None,
         download: Ok(Download::File {
             request,
             name: (!name.is_empty()).then(|| name.to_owned()),

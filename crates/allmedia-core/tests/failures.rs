@@ -123,7 +123,7 @@ async fn a_silent_clip_downloads_its_video() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_post_with_several_items() {
+async fn a_list_with_nothing_in_it() {
     let site = Site::new(|url| {
         Ok(Extraction::Playlist(Playlist {
             extractor: Site::ID.into(),
@@ -133,9 +133,9 @@ async fn a_post_with_several_items() {
             entries: Vec::new(),
         }))
     });
-    let (_dir, core, id) = job_for_page("fail-several", &site).await;
-    let reason = expect_failure(&core, id, FailureKind::Unsupported).await;
-    assert_eq!(reason, "posts with several items aren't supported yet");
+    let (_dir, core, id) = job_for_page("fail-empty-list", &site).await;
+    let reason = expect_failure(&core, id, FailureKind::NoMedia).await;
+    assert_eq!(reason, "there is nothing in this list");
     core.shutdown().await.unwrap();
 }
 

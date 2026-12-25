@@ -44,7 +44,7 @@ impl Unsaved {
     }
 
     /// The row of a removed job has no parts left to save.
-    fn forget(&mut self, id: JobId) {
+    pub(super) fn forget(&mut self, id: JobId) {
         self.0.retain(|(j, _)| *j != id);
     }
 }
@@ -94,6 +94,19 @@ impl Actor {
             Part::State => self.store.set_state(id, rec.state.clone()).await,
             Part::Removal => Ok(()),
         }
+    }
+
+    /// Deletes the rows whose removal failed before. Fails with the first of
+    /// the errors if one of them is still there.
+    pub(super) async fn save_removals(&mut self) -> Result<(), StoreError> {
+        let is_removal = |(_, part): &&(JobId, Part)| *part == Part::Removal;
+        let removals: Vec<_> = self.unsaved.0.iter().filter(is_removal).copied().collect();
+        let mut result = Ok(());
+        for (id, part) in removals {
+            let saved = self.try_save(id, part).await;
+            result = result.and(saved);
+        }
+        result
     }
 
     /// Writes once more what the database lacks. Fails with the first of the
