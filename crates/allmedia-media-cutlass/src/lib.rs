@@ -63,6 +63,7 @@
 //! Protected media is recognised and refused by name. Nothing here
 //! decrypts.
 
+mod clock;
 mod copy;
 mod fault;
 mod files;

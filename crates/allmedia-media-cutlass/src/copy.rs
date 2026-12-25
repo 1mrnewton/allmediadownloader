@@ -5,8 +5,22 @@
 //! inputs. A merge reads two files, a join reads the pieces of a stream as
 //! one file, a remux reads one file, and taking the audio out reads one
 //! file and keeps one track.
+//!
+//! # Times
+//!
+//! Picture and sound that were shown together in an input are shown together
+//! in the output, within one frame or one packet of sound. Two rules keep it
+//! so. [`Clock`] says for every sample of an input what its time is on the
+//! output's clock, and corrects a break in the input's clock by one amount
+//! for all tracks. [`Track`] then puts the sample there. A plain MP4 stores
+//! no times, only lengths, so the one way to move a sample is to change the
+//! length of the one before it, which is why one sample per track is kept
+//! back. Its length is the distance to the time the next sample is due, and
+//! at least one tick. What one sample is too short to take up is therefore
+//! still owed when the next one comes, and is taken from that one.
 
 use std::{
+    collections::VecDeque,
     path::{Path, PathBuf},
     rc::Rc,
 };
@@ -21,7 +35,9 @@ use cutlass_isobmff::{
 };
 
 use crate::{
-    NAME, fault,
+    NAME,
+    clock::Clock,
+    fault,
     files::{Pieces, Scratch, Sink, Watch, WriteFault},
     job::Control,
     language,
@@ -56,16 +72,18 @@ pub(crate) struct Job {
     pub(crate) out: Output,
 }
 
-/// A jump forward in decode time up to this many seconds is taken as a hole
-/// in the stream, a piece that is missing: the sample before it is held on
-/// screen across the hole, so everything after it plays at its own time.
-/// A longer jump, or one backwards, is a break in the stream's clock, and
-/// the samples after it follow on directly.
-const LONGEST_HOLE_SECONDS: i64 = 10;
+/// How many bytes of samples are kept in memory at most while a break in an
+/// input's clock waits for its last track. The samples between the first
+/// track to cross a break and the last are about one piece of a stream.
+const LONGEST_WAIT_BYTES: usize = 64 * 1024 * 1024;
 
 /// Inputs are read in turns of this many seconds of media, so that the
 /// sound for a stretch of picture lies next to it in the file.
 const TURN_SECONDS: f64 = 0.5;
+
+/// The shortest a sample may last, in ticks, so that every sample keeps a
+/// decode time of its own.
+const SHORTEST_SAMPLE: i64 = 1;
 
 /// One track on its way from an input to the output.
 struct Track {
@@ -78,14 +96,13 @@ struct Track {
     edits: Vec<Cut>,
     /// What the output is told about the track.
     wrote: StreamDesc,
-    /// The decode time the input gave the first sample.
+    /// The decode time of the first sample: the one the input gave it, less
+    /// the correction of the input's clock at that point.
     first_decode: Option<i64>,
-    /// The input decode time the next sample has when nothing is missing.
-    expected: i64,
     /// The output decode time of the next sample written.
     clock: i64,
-    /// The last sample read, kept back until the next one says whether a
-    /// hole follows it.
+    /// The last sample taken, kept back until the next one says how long it
+    /// lasts.
     held: Option<Packet>,
     first_shown: i64,
     last_shown_end: i64,
@@ -94,26 +111,23 @@ struct Track {
 
 impl Track {
     /// Takes the next sample of the track and returns the one before it,
-    /// ready to write.
-    fn take(&mut self, packet: Packet) -> Option<Packet> {
-        if self.first_decode.is_none() {
-            self.first_decode = Some(packet.dts);
-            self.expected = packet.dts;
-        }
-        let jump = packet.dts.saturating_sub(self.expected);
-        let longest = LONGEST_HOLE_SECONDS.saturating_mul(i64::from(self.timescale));
-        if jump > 0
-            && jump <= longest
-            && let Some(held) = self.held.as_mut()
-            && let Some(longer) = u32::try_from(jump)
-                .ok()
-                .and_then(|jump| held.duration.checked_add(jump))
-        {
-            held.duration = longer;
-        }
-        self.expected = packet.dts.saturating_add(i64::from(packet.duration));
+    /// ready to write. `correction` is what the input's clock takes off the
+    /// sample's decode time.
+    ///
+    /// The sample before is made to last until this one is due. When it
+    /// cannot, because this one is due before it or too long after it, the
+    /// output is late or early here, and the samples that follow make up for
+    /// it: when they are due does not depend on where this one went.
+    fn take(&mut self, packet: Packet, correction: i64) -> Option<Packet> {
+        let decode = packet.dts.saturating_sub(correction);
+        let first = *self.first_decode.get_or_insert(decode);
+        let due = decode.saturating_sub(first);
         let ready = self.held.replace(packet);
-        ready.map(|packet| self.stamp(packet))
+        ready.map(|mut held| {
+            let lasts = due.saturating_sub(self.clock).max(SHORTEST_SAMPLE);
+            held.duration = u32::try_from(lasts).unwrap_or(u32::MAX);
+            self.stamp(held)
+        })
     }
 
     /// The sample kept back, at the end of the input.
@@ -152,50 +166,87 @@ impl Track {
     }
 }
 
+/// A sample that has been read and not yet copied.
+struct Waiting {
+    /// The place of its track in [`Reading::tracks`].
+    track: usize,
+    /// The stretch of the input's clock its times belong to.
+    stretch: usize,
+    packet: Packet,
+}
+
 /// One input while it is read.
 struct Reading<'a> {
     pieces: Pieces<'a>,
     demux: IsoBmff,
     movie_timescale: u32,
     tracks: Vec<Track>,
-    /// The next sample of a track that is copied, read ahead to tell whose
-    /// turn it is.
-    next: Option<Packet>,
+    clock: Clock,
+    /// Samples read ahead, in the order they were read. One is enough to
+    /// tell whose turn it is; there are more while a break in the clock
+    /// waits for the other tracks.
+    waiting: VecDeque<Waiting>,
+    waiting_bytes: usize,
+    /// What the clock takes off the times of the first of them, once that
+    /// is known.
+    correction: Option<i64>,
     done: bool,
 }
 
 impl Reading<'_> {
-    /// Reads ahead to the next sample of a track that is copied.
+    /// Reads ahead until the next sample to copy is there and its time is
+    /// known, or the input has ended.
     fn advance(&mut self, control: &Control) -> Result<(), MediaError> {
-        while self.next.is_none() && !self.done {
+        loop {
+            if let Some(next) = self.waiting.front() {
+                let now = self.done || self.waiting_bytes > LONGEST_WAIT_BYTES;
+                self.correction = self.clock.correction(next.stretch, next.track, now);
+            }
+            if self.done || self.correction.is_some() {
+                return Ok(());
+            }
             if control.stopped() {
                 return Err(MediaError::Cancelled);
             }
             match self.demux.read_packet(&mut self.pieces) {
                 Ok(Some(packet)) => {
-                    if self
+                    let track = self
                         .tracks
                         .iter()
-                        .any(|track| track.from == packet.track_id)
-                    {
-                        self.next = Some(packet);
+                        .position(|track| track.from == packet.track_id);
+                    if let Some(track) = track {
+                        let stretch = self.clock.place(track, packet.dts, packet.duration);
+                        self.waiting_bytes += packet.payload.len();
+                        self.waiting.push_back(Waiting {
+                            track,
+                            stretch,
+                            packet,
+                        });
                     }
                 }
                 Ok(None) => self.done = true,
                 Err(error) => return Err(fault::read_failed(&mut self.pieces, control, &error)),
             }
         }
-        Ok(())
+    }
+
+    /// Hands the next sample to its track, and returns the one of that
+    /// track that is ready to write. Call [`Self::advance`] before and
+    /// after.
+    fn take(&mut self) -> Option<Packet> {
+        let correction = self.correction.take()?;
+        let next = self.waiting.pop_front()?;
+        self.waiting_bytes -= next.packet.payload.len();
+        self.tracks[next.track].take(next.packet, correction)
     }
 
     /// The turn the next sample belongs to: how far into its track it is,
-    /// in steps of [`TURN_SECONDS`].
+    /// in steps of [`TURN_SECONDS`]. `None` when there is no next sample.
     fn turn(&self) -> Option<u64> {
-        let packet = self.next.as_ref()?;
-        let track = self.tracks.iter().find(|t| t.from == packet.track_id)?;
-        let since = packet
-            .dts
-            .saturating_sub(track.first_decode.unwrap_or(packet.dts));
+        let next = self.waiting.front()?;
+        let track = &self.tracks[next.track];
+        let decode = next.packet.dts.saturating_sub(self.correction?);
+        let since = decode.saturating_sub(track.first_decode.unwrap_or(decode));
         let seconds = since.max(0) as f64 / f64::from(track.timescale.max(1));
         Some((seconds / TURN_SECONDS) as u64)
     }
@@ -271,15 +322,7 @@ pub(crate) fn run(job: &Job, control: &Control) -> Result<MediaOutput, MediaErro
         .map(|(_, index)| index)
     {
         let reading = &mut readings[index];
-        let Some(packet) = reading.next.take() else {
-            break;
-        };
-        if let Some(track) = reading
-            .tracks
-            .iter_mut()
-            .find(|track| track.from == packet.track_id)
-            && let Some(ready) = track.take(packet)
-        {
+        if let Some(ready) = reading.take() {
             mux.write_packet(&ready).map_err(|e| write_failed(&e))?;
         }
         reading.advance(control)?;
@@ -461,7 +504,6 @@ fn open<'a>(input: &Input, watch: &'a Watch<'a>) -> Result<Reading<'a>, MediaErr
                 .collect(),
             wrote,
             first_decode: None,
-            expected: 0,
             clock: 0,
             held: None,
             first_shown: 0,
@@ -490,12 +532,16 @@ fn open<'a>(input: &Input, watch: &'a Watch<'a>) -> Result<Reading<'a>, MediaErr
     }
 
     let movie_timescale = demux.movie_timescale().get();
+    let clock = Clock::new(tracks.iter().map(|track| track.timescale));
     Ok(Reading {
         pieces,
         demux,
         movie_timescale,
         tracks,
-        next: None,
+        clock,
+        waiting: VecDeque::new(),
+        waiting_bytes: 0,
+        correction: None,
         done: false,
     })
 }
@@ -594,7 +640,6 @@ mod tests {
             edits: vec![],
             wrote: StreamDesc::video(VideoCodec::H264),
             first_decode: None,
-            expected: 0,
             clock: 0,
             held: None,
             first_shown: 0,
@@ -619,9 +664,15 @@ mod tests {
     /// Feeds samples through a track and returns what is written, as
     /// (decode time, show time, length).
     fn written(track: &mut Track, packets: Vec<Packet>) -> Vec<(i64, i64, u32)> {
+        let mut clock = Clock::new([track.timescale]);
         let mut out: Vec<Packet> = packets
             .into_iter()
-            .filter_map(|packet| track.take(packet))
+            .filter_map(|packet| {
+                let stretch = clock.place(0, packet.dts, packet.duration);
+                // A track on its own has no other to wait for.
+                let correction = clock.correction(stretch, 0, false).expect("known");
+                track.take(packet, correction)
+            })
             .collect();
         out.extend(track.last());
         out.iter()
@@ -685,6 +736,42 @@ mod tests {
             out,
             [(0, 0, 40), (40, 40, 40), (80, 80, 40), (120, 120, 40)]
         );
+    }
+
+    #[test]
+    fn an_overlap_shortens_the_sample_before_it() {
+        let mut track = track();
+        // The third sample starts 5 ms before the second ends.
+        let out = written(&mut track, vec![packet(0, 0), packet(40, 0), packet(75, 0)]);
+        assert_eq!(out, [(0, 0, 40), (40, 40, 35), (75, 75, 40)]);
+    }
+
+    #[test]
+    fn what_a_sample_is_too_short_for_is_taken_from_the_next() {
+        let mut track = track();
+        let short = Packet {
+            duration: 2,
+            ..packet(40, 0)
+        };
+        // The third is due 6 ms before the second starts. The second keeps
+        // one tick, the third is 7 ms late, the fourth is on time again.
+        let out = written(
+            &mut track,
+            vec![packet(0, 0), short, packet(34, 0), packet(74, 0)],
+        );
+        assert_eq!(out, [(0, 0, 40), (40, 40, 1), (41, 41, 33), (74, 74, 40)]);
+    }
+
+    #[test]
+    fn a_wait_too_long_for_one_sample_is_shared_with_the_next() {
+        let mut track = track();
+        track.take(packet(0, 0), 0);
+        let far = i64::from(u32::MAX) + 100;
+        let first = track.take(packet(far, 0), 0).expect("the first");
+        assert_eq!((first.dts, first.duration), (0, u32::MAX));
+        let second = track.take(packet(far + 40, 0), 0).expect("the second");
+        assert_eq!((second.dts, second.duration), (i64::from(u32::MAX), 140));
+        assert_eq!(track.last().expect("the third").dts, far + 40);
     }
 
     #[test]
