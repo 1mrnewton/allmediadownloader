@@ -510,6 +510,12 @@ impl TorrentSheet {
         }
     }
 
+    /// The ticked files, and whether in order.
+    #[cfg(test)]
+    pub(super) fn choice(&self) -> (Vec<usize>, bool) {
+        (self.tree.selected(), self.in_order)
+    }
+
     #[cfg(test)]
     pub(super) fn scrolled(&self, _: &App) -> Pixels {
         -self.scroll.offset().y
@@ -819,8 +825,11 @@ impl Render for TorrentSheet {
         }
         if self.closing {
             let fade = Animation::new(Duration::from_millis(MS_PANEL_OUT)).with_easing(quadratic);
+            // The focus is back where it was, and no press may take it again.
+            let cover = div().absolute().inset_0().occlude();
             return scrim
                 .child(panel)
+                .child(cover)
                 .with_animation("out", fade, |all, gone| all.opacity(1. - gone))
                 .into_any_element();
         }

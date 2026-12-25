@@ -403,6 +403,31 @@ fn without_a_file_there_is_only_the_way_out(cx: &mut TestAppContext) {
     assert_eq!(sheet.events(), [TorrentEvent::Cancel], "it has the focus");
 }
 
+#[gpui::test]
+fn nothing_can_be_pressed_while_the_sheet_fades_out(cx: &mut TestAppContext) {
+    let mut sheet = open(nested(), cx);
+    let before = sheet.files();
+    let behind = sheet
+        .host
+        .read_with(sheet.cx, |host, _| host.behind.clone());
+    sheet.cx.update(|_, cx| cx.set_global(ReduceMotion(false)));
+    sheet.update(|_, cx| cx.notify());
+    sheet.click("cancel");
+    assert_eq!(sheet.events(), [TorrentEvent::Cancel]);
+    let below = sheet.bounds("node 6").top();
+    for name in [
+        "change", "node 4", "all", "arrow 1", "in order", "primary", "cancel",
+    ] {
+        sheet.click(name);
+        assert_eq!(sheet.focused(), Some(behind.clone()), "{name}");
+    }
+    assert_eq!(sheet.events(), []);
+    let now = |sheet: &TorrentSheet, _: &gpui::App| sheet.choice();
+    let (files, in_order) = sheet.sheet.read_with(sheet.cx, now);
+    assert_eq!((Some(files), in_order), (before, false));
+    assert_eq!(sheet.bounds("node 6").top(), below);
+}
+
 // ---- messages -------------------------------------------------------------------
 
 #[gpui::test]
