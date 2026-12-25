@@ -307,7 +307,65 @@ fn serve(limits: Limits, requests: &Receiver<Request>, replies: &Sender<Reply>) 
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
+
+    /// Where a sandbox's thread is in its life, to be looked at after the
+    /// sandbox is gone.
+    fn stage_of(sandbox: &Sandbox) -> Arc<Stage> {
+        let worker = sandbox.worker.as_ref().expect("not poisoned");
+        Arc::clone(&worker.stage)
+    }
+
+    /// Waits until a sandbox's thread has freed its engine and ended.
+    /// Dropping a sandbox only tells the thread to finish, so a test about
+    /// what freeing the engine does has to wait for it.
+    fn wait_for_the_end(stage: &Stage) {
+        let started = Instant::now();
+        while stage.0.load(Ordering::SeqCst) != Stage::FINISHED {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "the sandbox's thread did not end"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Drops a sandbox and waits until its engine is freed.
+    fn tear_down(sandbox: Sandbox) {
+        let stage = stage_of(&sandbox);
+        drop(sandbox);
+        wait_for_the_end(&stage);
+    }
+
+    #[test]
+    fn nothing_stored_in_the_stack_trace_limit_stops_the_engine_from_being_freed() {
+        // The engine's own `Error.stackTraceLimit` keeps whatever it is given
+        // and does not let go of the value it held before. An object left
+        // behind that way is still alive when the engine is freed, and the
+        // engine aborts the whole process over it. The sandbox takes that
+        // accessor away, so these are ordinary assignments.
+        for source in [
+            "Error.stackTraceLimit = {}; Error.stackTraceLimit = 1; 1",
+            "Error.stackTraceLimit = function () {}; Error.stackTraceLimit = 1; 1",
+            "Error.stackTraceLimit = [Error, globalThis]; Error.stackTraceLimit = 'ten'; 1",
+            "for (var i = 0; i < 100; i++) {
+                 Error.stackTraceLimit = { turn: i };
+                 Error.stackTraceLimit = function () { return i; };
+                 Error.stackTraceLimit = 'turn ' + i;
+             }
+             1",
+        ] {
+            let mut js = Sandbox::new(Limits::default()).expect("a sandbox");
+            assert_eq!(js.eval(source), Ok(Value::Number(1.0)), "{source}");
+            // The engine is freed on the sandbox's thread, after the drop.
+            tear_down(js);
+        }
+        // Still here: the process outlived every one of those engines.
+        let mut fresh = Sandbox::new(Limits::default()).expect("a sandbox");
+        assert_eq!(fresh.eval("6 * 7"), Ok(Value::Number(42.0)));
+    }
 
     #[test]
     fn a_sandbox_can_be_sent_to_another_thread() {
