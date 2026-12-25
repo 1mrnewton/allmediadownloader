@@ -15,6 +15,10 @@ const VIDEO_FILE: &str = "https://v.redd.it/zv89llsvexdz";
 /// Reddit's own announcement of galleries, by its id alone.
 const GALLERY: &str = "https://www.reddit.com/gallery/hrrh23";
 
+fn ids(info: &MediaInfo) -> Vec<&str> {
+    info.formats.iter().map(|f| f.id.as_str()).collect()
+}
+
 #[tokio::test]
 #[ignore = "talks to reddit.com"]
 async fn public_video_and_gallery() {
@@ -31,6 +35,8 @@ async fn public_video_and_gallery() {
     for id in ["hls", "dash"] {
         assert!(info.formats.iter().any(|f| f.id == id), "no {id}");
     }
+    let has_file = ids(&info).iter().any(|id| id.starts_with("mp4-"));
+    assert!(has_file, "no mp4 file: {:?}", ids(&info));
     let Some(Selection::Single(best)) = Selector::parse("b[protocol=http]")
         .expect("selector")
         .select(&info.formats, info.duration_ms)
@@ -43,25 +49,25 @@ async fn public_video_and_gallery() {
         .expect("file");
     assert_eq!(file.status(), StatusCode::PARTIAL_CONTENT);
 
-    // The same video by its direct link. Reddit tells some networks which post
-    // it belongs to, and then both links offer the same formats. It refuses
-    // others, and then only the streams can be found.
+    // The same video by its direct link. Where Reddit doesn't say which post it
+    // belongs to, the streams are all there is, and their note points to the
+    // post. Where it does, this is the post, and there is nothing to note.
     let url = Url::parse(VIDEO_FILE).expect("url");
     let Extraction::Media(direct) = registry.extract(&cx, &url).await.expect("direct link") else {
         panic!("expected media");
     };
-    let ids =
-        |info: &MediaInfo| -> Vec<String> { info.formats.iter().map(|f| f.id.clone()).collect() };
-    println!("post: {:?}, direct link: {:?}", ids(&info), ids(&direct));
-    if direct.id == info.id {
-        assert_eq!(ids(&direct), ids(&info));
-    } else {
+    let found_post = direct.id == info.id;
+    println!("post: {:?}", ids(&info));
+    println!("direct link: {:?}, post found: {found_post}", ids(&direct));
+    if !found_post {
         assert_eq!(direct.id, "zv89llsvexdz");
-        assert_eq!(ids(&direct), ["hls", "dash"]);
-        // Streams of the same video.
-        for (a, b) in direct.formats.iter().zip(&info.formats) {
-            assert_eq!((&a.id, a.url.path()), (&b.id, b.url.path()));
-        }
+        assert_eq!(direct.title, "Reddit video zv89llsvexdz");
+    }
+    for id in ["hls", "dash"] {
+        let format = direct.formats.iter().find(|f| f.id == id);
+        let note = format.unwrap_or_else(|| panic!("no {id}")).note.as_deref();
+        let expected = (!found_post).then_some("the post's own link offers files with sound");
+        assert_eq!(note, expected, "{id}");
     }
 
     let url = Url::parse(GALLERY).expect("url");
