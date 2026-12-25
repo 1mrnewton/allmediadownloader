@@ -34,11 +34,6 @@ pub(crate) fn perform(
     let out = op.out();
     let run = Run { tool, control };
     let mut job = Job::read(op, control)?;
-    let mut seen = run.look(&job)?;
-    if plan::look_further(&mut job.sources, &seen) {
-        seen = run.look(&job)?;
-    }
-
     let mut wish = Wish {
         kind: op.kind(),
         out: out.container,
@@ -46,6 +41,11 @@ pub(crate) fn perform(
         tags: job.tags,
         cover: job.cover,
     };
+    let mut seen = run.look(&job)?;
+    if plan::look_further(&wish, &mut job.sources, &seen) {
+        seen = run.look(&job)?;
+    }
+
     let mut tracks = plan::tracks(&wish, &job.sources, &seen)?;
     plan::drop_unwritable(&mut tracks, &tool.encoders);
 

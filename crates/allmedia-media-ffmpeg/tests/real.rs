@@ -317,6 +317,68 @@ fn sound_that_starts_late_in_ts() {
 
 #[test]
 #[ignore = "needs ffmpeg"]
+fn sound_that_is_announced_late_in_ts() {
+    let folder = scratch("late-announcement");
+    let x264 = "-c:v libx264 -preset ultrafast -g 12 -pix_fmt yuv420p";
+    let streams = vec![
+        stream(VideoCodec::H264, Container::Ts),
+        stream(AudioCodec::Aac, Container::Ts),
+    ];
+    for opening in [3, 12, 30] {
+        // The table of the opening knows of no sound.
+        let pictures = format!("-f lavfi -i testsrc2=s=128x96:r=25:d={opening}");
+        ffmpeg(&folder, &format!("{pictures} {x264} opening.ts"));
+        ffmpeg(
+            &folder,
+            &format!(
+                "-f lavfi -i testsrc2=s=128x96:r=25:d=4 -f lavfi -i sine=440:r=48000:d=4 \
+                 {x264} -c:a aac -output_ts_offset {opening} rest.ts"
+            ),
+        );
+        let segments = ["opening.ts", "rest.ts"].map(|name| folder.join(name));
+        let whole = folder.join("whole.ts");
+        let bytes = segments
+            .each_ref()
+            .map(|path| fs::read(path).expect("read"));
+        fs::write(&whole, bytes.concat()).expect("write");
+        let out = Output::new(folder.join("out.mp4"), Container::Mp4);
+        for op in [
+            MediaOp::JoinSegments {
+                init: None,
+                segments: segments.to_vec(),
+                streams: streams.clone(),
+                out: out.clone(),
+            },
+            MediaOp::Remux {
+                input: Input::new(&whole, streams.clone()),
+                out: out.clone(),
+            },
+            MediaOp::ExtractAudio {
+                input: Input::new(&whole, streams.clone()),
+                out: Output::new(folder.join("out.m4a"), Container::M4a),
+                convert: None,
+            },
+        ] {
+            let what = format!("{opening} s, {}", op.spec());
+            let done = run(op).unwrap_or_else(|error| panic!("{what}: {error}"));
+            let probe = probe(&done.path);
+            let sound = done.streams.len() - 1;
+            let seconds: f64 = probe
+                .stream(sound, "duration")
+                .and_then(|text| text.parse().ok())
+                .expect("a length");
+            assert_eq!(probe.codecs()[sound], "aac", "{what}");
+            assert!((seconds - 4.0).abs() < 0.15, "{what}: {seconds} s of sound");
+            if sound == 1 {
+                holds(&done.path, &["h264", "aac"], f64::from(opening + 4));
+            }
+            fs::remove_file(&done.path).expect("removed");
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
 fn fragmented_mp4_pieces_into_mp4() {
     let folder = scratch("join-fmp4");
     mux(

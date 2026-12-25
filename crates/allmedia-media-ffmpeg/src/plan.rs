@@ -134,12 +134,15 @@ pub(crate) fn look(sources: &[Source]) -> Vec<OsString> {
 /// MPEG-TS announces its tracks and has no description of them: that comes
 /// with the first of their packets. ffmpeg waits a few seconds of media for
 /// it, and in a stream whose sound starts later it finds a track with
-/// nothing in it.
-pub(crate) fn look_further(sources: &mut [Source], seen: &[Seen]) -> bool {
+/// nothing in it. A stream can also announce its sound only when that
+/// starts, behind an opening that has none. So nothing is said to be missing
+/// from MPEG-TS before ffmpeg has looked further.
+pub(crate) fn look_further(wish: &Wish<'_>, sources: &mut [Source], seen: &[Seen]) -> bool {
     let mut any = false;
     for (source, seen) in sources.iter_mut().zip(seen) {
         source.hidden = source.kind == Reader::Media(Kind::Ts)
-            && seen.streams.iter().any(|stream| stream.empty);
+            && (seen.streams.iter().any(|stream| stream.empty)
+                || named_are_there(wish, source, seen).is_err());
         any |= source.hidden;
     }
     any
@@ -1340,17 +1343,33 @@ mod tests {
             source("/dl/b.ts", Kind::Ts, vec![]),
             source("/dl/c.mp4", Kind::Mp4, vec![]),
         ];
+        let merge = wish(OpKind::Merge, Container::Mp4);
         let mut found = vec![seen(&[VIDEO, AUDIO]); 3];
-        assert!(!look_further(&mut sources, &found));
+        assert!(!look_further(&merge, &mut sources, &found));
         found[0].streams[1].empty = true;
         found[2].streams[1].empty = true;
-        assert!(look_further(&mut sources, &found));
+        assert!(look_further(&merge, &mut sources, &found));
         assert_eq!(
             line(&look(&sources), 5),
             "-protocol_whitelist file -f mpegts -analyzeduration 60M -probesize 200M \
              -i file:/dl/a.ts -protocol_whitelist file -f mpegts -i file:/dl/b.ts \
              -protocol_whitelist file -f mp4 -i file:/dl/c.mp4"
         );
+    }
+
+    #[test]
+    fn a_track_that_is_announced_late_is_worth_another_look() {
+        let named = vec![h264(), aac()];
+        let hidden = |kind, container, found: &[(SeenKind, &str)]| {
+            let mut sources = [source("/dl/a", container, named.clone())];
+            look_further(&wish(kind, Container::Mp4), &mut sources, &[seen(found)])
+        };
+        assert!(hidden(OpKind::Remux, Kind::Ts, &[VIDEO]));
+        assert!(!hidden(OpKind::Remux, Kind::Ts, &[AUDIO, VIDEO]));
+        assert!(!hidden(OpKind::Remux, Kind::Mp4, &[VIDEO]));
+        // Only the sound matters when only the sound is wanted.
+        assert!(hidden(OpKind::ExtractAudio, Kind::Ts, &[VIDEO]));
+        assert!(!hidden(OpKind::ExtractAudio, Kind::Ts, &[AUDIO]));
     }
 
     #[test]
