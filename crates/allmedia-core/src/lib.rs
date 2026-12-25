@@ -25,6 +25,7 @@
 
 mod actor;
 mod error;
+mod media;
 mod naming;
 
 use std::{
