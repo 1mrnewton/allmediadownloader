@@ -1,0 +1,351 @@
+//! Media playlists: playlist-level tags and what each segment carries.
+
+#![allow(clippy::unwrap_used)]
+
+use allmedia_hls::{ByteRange, MediaPlaylist, Playlist, PlaylistType, Protection, parse};
+use url::Url;
+
+const VOD: &str = include_str!("playlists/vod.m3u8");
+const LIVE: &str = include_str!("playlists/live.m3u8");
+const BASE: &str = "https://media.test/vod/show-42/720p/index.m3u8?token=abc";
+
+fn media_at(text: &str, base: &str) -> MediaPlaylist {
+    match parse(text, &Url::parse(base).unwrap()) {
+        Ok(Playlist::Media(media)) => media,
+        other => panic!("expected a media playlist, got {other:?}"),
+    }
+}
+
+fn media(text: &str) -> MediaPlaylist {
+    media_at(text, BASE)
+}
+
+fn links(media: &MediaPlaylist) -> Vec<&str> {
+    media
+        .segments
+        .iter()
+        .map(|segment| segment.uri.as_str())
+        .collect()
+}
+
+fn ranges(media: &MediaPlaylist) -> Vec<Option<(u64, u64)>> {
+    let pair = |range: ByteRange| (range.length, range.offset);
+    media
+        .segments
+        .iter()
+        .map(|segment| segment.byte_range.map(pair))
+        .collect()
+}
+
+#[test]
+fn a_vod_playlist() {
+    let media = media(VOD);
+    assert_eq!(media.version, Some(3));
+    assert_eq!(media.target_duration, Some(6));
+    assert_eq!(media.media_sequence, 0);
+    assert_eq!(media.discontinuity_sequence, 0);
+    assert_eq!(media.playlist_type, Some(PlaylistType::Vod));
+    assert!(media.independent_segments);
+    assert!(!media.i_frames_only);
+    assert!(media.ended);
+    assert!(!media.is_live());
+    assert_eq!(media.protection(), Protection::Clear);
+    assert_eq!(media.segments.len(), 4);
+}
+
+#[test]
+fn each_segment_has_its_duration_link_and_sequence_number() {
+    let media = media(VOD);
+    let durations: Vec<f64> = media
+        .segments
+        .iter()
+        .map(|segment| segment.duration)
+        .collect();
+    assert_eq!(durations, [6.0, 5.88, 6.0, 2.5]);
+    assert_eq!(
+        links(&media),
+        [
+            "https://media.test/vod/show-42/720p/segment-000.ts",
+            "https://media.test/vod/show-42/720p/segment-001.ts?part=1&sig=a%2Fb",
+            "https://media.test/vod/show-42/720p/segment-002.ts",
+            "https://cdn-b.media.test/show-42/720p/segment-003.ts",
+        ]
+    );
+    let numbers: Vec<u64> = media
+        .segments
+        .iter()
+        .map(|segment| segment.sequence)
+        .collect();
+    assert_eq!(numbers, [0, 1, 2, 3]);
+    for segment in &media.segments {
+        assert_eq!(segment.byte_range, None);
+        assert_eq!(segment.map, None);
+        assert!(segment.keys.is_empty());
+        assert!(!segment.discontinuity);
+        assert_eq!(segment.discontinuity_sequence, 0);
+        assert_eq!(segment.program_date_time, None);
+        assert_eq!(segment.protection(), Protection::Clear);
+        assert_eq!(segment.aes128(), None);
+    }
+}
+
+#[test]
+fn a_title_keeps_its_commas_and_an_empty_one_is_absent() {
+    let media = media(VOD);
+    assert_eq!(
+        media.segments[0].title.as_deref(),
+        Some("Opening titles, part one")
+    );
+    assert_eq!(
+        media.segments[1].title, None,
+        "a comma and nothing after it"
+    );
+    assert_eq!(media.segments[3].title, None, "no comma at all");
+}
+
+#[test]
+fn total_duration_is_the_sum_of_the_segments() {
+    let total = media(VOD).total_duration();
+    assert!((total - 20.38).abs() < 1e-9, "{total}");
+    assert_eq!(
+        media("#EXTM3U\n#EXT-X-TARGETDURATION:4\n").total_duration(),
+        0.0
+    );
+}
+
+#[test]
+fn a_live_playlist() {
+    let media = media_at(LIVE, "https://live.test/channel-5/720p/live.m3u8");
+    assert_eq!(media.target_duration, Some(4));
+    assert_eq!(media.media_sequence, 81_532);
+    assert_eq!(media.discontinuity_sequence, 7);
+    assert_eq!(media.playlist_type, None);
+    assert!(!media.ended, "no EXT-X-ENDLIST");
+    assert!(media.is_live());
+
+    let numbers: Vec<u64> = media
+        .segments
+        .iter()
+        .map(|segment| segment.sequence)
+        .collect();
+    assert_eq!(numbers, [81_532, 81_533, 81_534, 81_535]);
+    assert_eq!(
+        media.segments[2].uri.as_str(),
+        "https://live.test/channel-5/720p/break-0001.ts"
+    );
+    assert!((media.total_duration() - 15.2).abs() < 1e-9);
+}
+
+#[test]
+fn discontinuities_mark_their_segment_and_count_up() {
+    let media = media(LIVE);
+    let marks: Vec<bool> = media
+        .segments
+        .iter()
+        .map(|segment| segment.discontinuity)
+        .collect();
+    assert_eq!(marks, [false, false, true, true]);
+    let counts: Vec<u64> = media
+        .segments
+        .iter()
+        .map(|segment| segment.discontinuity_sequence)
+        .collect();
+    assert_eq!(counts, [7, 7, 8, 9]);
+}
+
+#[test]
+fn a_date_belongs_to_the_one_segment_after_it_and_is_kept_as_written() {
+    let media = media(LIVE);
+    let dates: Vec<Option<&str>> = media
+        .segments
+        .iter()
+        .map(|segment| segment.program_date_time.as_deref())
+        .collect();
+    assert_eq!(
+        dates,
+        [
+            Some("2026-12-01T18:30:00.000Z"),
+            None,
+            Some("2026-12-01T18:30:09.500+00:00"),
+            None
+        ]
+    );
+}
+
+#[test]
+fn an_event_playlist_that_has_ended() {
+    let text = "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\na.ts\n#EXT-X-ENDLIST\n";
+    let media = media(text);
+    assert_eq!(media.playlist_type, Some(PlaylistType::Event));
+    assert!(media.ended);
+}
+
+#[test]
+fn byte_ranges_with_and_without_an_offset() {
+    let text = "#EXTM3U\n\
+        #EXT-X-VERSION:4\n\
+        #EXT-X-TARGETDURATION:10\n\
+        #EXT-X-MEDIA-SEQUENCE:10\n\
+        #EXTINF:10.0,\n\
+        #EXT-X-BYTERANGE:75232@0\n\
+        all.ts\n\
+        #EXTINF:10.0,\n\
+        #EXT-X-BYTERANGE:82112\n\
+        all.ts\n\
+        #EXT-X-BYTERANGE:69864\n\
+        #EXTINF:8.5,\n\
+        all.ts\n\
+        #EXTINF:10.0,\n\
+        #EXT-X-BYTERANGE:1000@500000\n\
+        all.ts\n\
+        #EXTINF:10.0,\n\
+        #EXT-X-BYTERANGE:2000\n\
+        other.ts\n\
+        #EXTINF:10.0,\n\
+        whole.ts\n\
+        #EXTINF:10.0,\n\
+        #EXT-X-BYTERANGE:300\n\
+        whole.ts\n\
+        #EXT-X-ENDLIST\n";
+    let media = media(text);
+    assert_eq!(
+        ranges(&media),
+        [
+            Some((75_232, 0)),
+            Some((82_112, 75_232)),  // carries on after the first
+            Some((69_864, 157_344)), // and again, with the tags the other way round
+            Some((1_000, 500_000)),  // an offset of its own
+            Some((2_000, 0)),        // another file: from its top
+            None,                    // a whole file
+            Some((300, 0)),          // the file before was not a range: from the top
+        ]
+    );
+    assert_eq!(media.segments[1].byte_range.unwrap().end(), 157_344);
+    let numbers: Vec<u64> = media
+        .segments
+        .iter()
+        .map(|segment| segment.sequence)
+        .collect();
+    assert_eq!(numbers, [10, 11, 12, 13, 14, 15, 16]);
+}
+
+#[test]
+fn a_range_with_no_offset_carries_on_after_one_with_an_offset() {
+    let text = "#EXTM3U\n\
+        #EXTINF:1,\n#EXT-X-BYTERANGE:100@4000\nf.mp4\n\
+        #EXTINF:1,\n#EXT-X-BYTERANGE:50\nf.mp4\n\
+        #EXTINF:1,\n#EXT-X-BYTERANGE: 25 @ 10 \nf.mp4\n";
+    assert_eq!(
+        ranges(&media(text)),
+        [Some((100, 4_000)), Some((50, 4_100)), Some((25, 10))]
+    );
+}
+
+#[test]
+fn tags_may_come_in_any_order_before_the_link() {
+    let tidy = "#EXTM3U\n\
+        #EXT-X-TARGETDURATION:5\n\
+        #EXT-X-MEDIA-SEQUENCE:40\n\
+        #EXT-X-DISCONTINUITY\n\
+        #EXT-X-PROGRAM-DATE-TIME:2026-12-02T08:00:00Z\n\
+        #EXT-X-BYTERANGE:10@20\n\
+        #EXTINF:5,one\n\
+        a.ts\n\
+        #EXTINF:5,two\n\
+        b.ts\n\
+        #EXT-X-ENDLIST\n";
+    let untidy = "#EXTM3U\n\
+        #EXT-X-ENDLIST\n\
+        #EXTINF:5,one\n\
+        #EXT-X-BYTERANGE:10@20\n\
+        \n\
+        # a comment in the middle\n\
+        #EXT-X-PROGRAM-DATE-TIME:2026-12-02T08:00:00Z\n\
+        #EXT-X-DISCONTINUITY\n\
+        #EXT-X-SOMETHING-NEW:YES\n\
+        a.ts\n\
+        #EXT-X-MEDIA-SEQUENCE:40\n\
+        #EXTINF:5,two\n\
+        b.ts\n\
+        #EXT-X-TARGETDURATION:5\n";
+    let tidy = media(tidy);
+    assert_eq!(media(untidy), tidy);
+    assert_eq!(
+        tidy.segments[0].sequence, 40,
+        "numbered from a tag that came late"
+    );
+    assert_eq!(tidy.segments[1].sequence, 41);
+    assert!(tidy.ended);
+}
+
+#[test]
+fn crlf_a_byte_order_mark_and_stray_spaces_change_nothing() {
+    let plain = media(LIVE);
+    let crlf = LIVE.replace('\n', "\r\n");
+    assert_eq!(media(&crlf), plain);
+    assert_eq!(media(&format!("\u{feff}{crlf}")), plain);
+    let padded: String = LIVE
+        .lines()
+        .map(|line| format!(" \t{line}  \n\n"))
+        .collect();
+    assert_eq!(media(&padded), plain);
+}
+
+#[test]
+fn the_last_of_two_extinf_counts() {
+    let media = media("#EXTM3U\n#EXTINF:1,first\n#EXTINF:2,second\na.ts\n");
+    assert_eq!(media.segments.len(), 1);
+    assert_eq!(media.segments[0].duration, 2.0);
+    assert_eq!(media.segments[0].title.as_deref(), Some("second"));
+}
+
+#[test]
+fn descriptive_tags_that_cannot_be_read_are_left_out() {
+    let text = "#EXTM3U\n\
+        #EXT-X-TARGETDURATION:soon\n\
+        #EXT-X-PLAYLIST-TYPE:PODCAST\n\
+        #EXT-X-PROGRAM-DATE-TIME:\n\
+        #EXTINF:3,\n\
+        a.ts\n";
+    let media = media(text);
+    assert_eq!(media.target_duration, None);
+    assert_eq!(media.playlist_type, None);
+    assert_eq!(media.segments[0].program_date_time, None);
+}
+
+#[test]
+fn a_target_duration_with_a_fraction_is_rounded_up() {
+    for (written, read) in [("6.0", 6), ("5.2", 6), ("0.5", 1), ("10", 10)] {
+        let media = media(&format!("#EXTM3U\n#EXT-X-TARGETDURATION:{written}\n"));
+        assert_eq!(media.target_duration, Some(read), "{written}");
+    }
+}
+
+#[test]
+fn huge_numbers_do_no_harm() {
+    let digits = "8".repeat(4_000);
+    let text = format!(
+        "#EXTM3U\n#EXT-X-TARGETDURATION:{digits}\n#EXT-X-TARGETDURATION:{digits}.5\n\
+         #EXT-X-MEDIA-SEQUENCE:18446744073709551614\n#EXTINF:0.000001,\na.ts\n#EXTINF:1,\nb.ts\n"
+    );
+    let media = media(&text);
+    assert_eq!(media.target_duration, None);
+    assert_eq!(media.segments[0].sequence, u64::MAX - 1);
+    assert_eq!(media.segments[1].sequence, u64::MAX);
+}
+
+#[test]
+fn an_i_frames_only_playlist() {
+    let text = "#EXTM3U\n#EXT-X-I-FRAMES-ONLY\n#EXTINF:2,\n#EXT-X-BYTERANGE:900@376\nmain.ts\n";
+    let media = media(text);
+    assert!(media.i_frames_only);
+    assert_eq!(ranges(&media), [Some((900, 376))]);
+}
+
+#[test]
+fn a_media_playlist_is_not_a_master_playlist() {
+    let playlist = parse(VOD, &Url::parse(BASE).unwrap()).unwrap();
+    assert!(playlist.as_media().is_some());
+    assert!(playlist.as_master().is_none());
+    assert_eq!(playlist.protection(), Protection::Clear);
+}
