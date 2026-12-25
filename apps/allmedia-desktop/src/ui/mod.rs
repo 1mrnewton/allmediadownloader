@@ -12,6 +12,7 @@ mod dialog;
 mod field;
 mod fitted;
 mod focus;
+mod highlight;
 mod icon;
 mod menu;
 mod motion;
@@ -34,6 +35,7 @@ pub(crate) use {
         DIALOG, MENU, cycle_focus, is_keyboard_nav, is_press, keyboard_root, shows_ring,
         tab_direction,
     },
+    highlight::{Typed, named_item, next_item, typed_letter},
     icon::{icon, mark},
     menu::{Menu, MenuEntry, MenuItem, menu_at, menu_below},
     motion::{Motion, Stage},
