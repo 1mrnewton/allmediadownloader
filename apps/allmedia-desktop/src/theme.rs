@@ -14,8 +14,8 @@
 use std::sync::Arc;
 
 use gpui::{
-    App, BoxShadow, Div, FontFeatures, FontWeight, Global, Hsla, Rgba, WindowAppearance, div,
-    linear_color_stop, linear_gradient, point, prelude::*, px, rgb, rgba,
+    App, Div, FontFeatures, FontWeight, Global, Hsla, WindowAppearance, div, prelude::*, px, rgb,
+    rgba,
 };
 
 // ---- colour -----------------------------------------------------------------
@@ -546,7 +546,7 @@ pub(crate) const SCHED_COL_LIMIT: f32 = 132.;
 pub(crate) const CAT_COL_NAME: f32 = 120.;
 pub(crate) const CAT_COL_FOLDER: f32 = 160.;
 
-// ---- elevation: (offset y, blur) in px; spread 0; colour from the theme ------
+// ---- elevation: (offset y, softness) in px; spread 0; colour from the theme --
 pub(crate) const SHADOW_MENU: (f32, f32) = (4., 12.);
 pub(crate) const SHADOW_DIALOG: (f32, f32) = (12., 32.);
 
@@ -567,91 +567,6 @@ pub(crate) const MS_TOAST_ACTION: u64 = 8000;
 pub(crate) const PANEL_RISE: f32 = 8.;
 pub(crate) const SPEED_SAMPLES_METER: usize = 60;
 pub(crate) const SPEED_SAMPLES_GRAPH: usize = 300;
-
-// ---- the old look: goes once the views are restyled -------------------------
-
-/// The main content area.
-pub(crate) fn bg() -> Rgba {
-    rgb(0x0c0d10)
-}
-/// The sidebar. On macOS it's translucent over the window's blur.
-pub(crate) fn sidebar() -> Rgba {
-    if cfg!(target_os = "macos") {
-        rgba(0x121318d0)
-    } else {
-        rgb(0x121318)
-    }
-}
-/// Cards, fields, hovered rows.
-pub(crate) fn surface() -> Rgba {
-    rgb(0x15171c)
-}
-pub(crate) fn surface_hover() -> Rgba {
-    rgb(0x1b1e24)
-}
-pub(crate) fn border() -> Rgba {
-    rgba(0xffffff12)
-}
-pub(crate) fn border_strong() -> Rgba {
-    rgba(0xffffff1f)
-}
-pub(crate) fn text() -> Rgba {
-    rgb(0xf2f3f5)
-}
-pub(crate) fn text_secondary() -> Rgba {
-    rgb(0xa3a7b1)
-}
-pub(crate) fn text_tertiary() -> Rgba {
-    rgb(0x6c717d)
-}
-pub(crate) fn accent() -> Rgba {
-    rgb(0x7a6cff)
-}
-pub(crate) fn accent_from() -> Rgba {
-    rgb(0x8b5cff)
-}
-pub(crate) fn accent_to() -> Rgba {
-    rgb(0x4f8cff)
-}
-pub(crate) fn success() -> Rgba {
-    rgb(0x34d399)
-}
-pub(crate) fn warning() -> Rgba {
-    rgb(0xf5b83d)
-}
-pub(crate) fn danger() -> Rgba {
-    rgb(0xf87171)
-}
-
-pub(crate) fn placeholder() -> Hsla {
-    Hsla::from(text_tertiary())
-}
-pub(crate) fn selection() -> Hsla {
-    Hsla::from(accent()).opacity(0.35)
-}
-
-/// A colour at a lower opacity (tinted backgrounds, glows).
-pub(crate) fn alpha(color: Rgba, opacity: f32) -> Hsla {
-    Hsla::from(color).opacity(opacity)
-}
-
-pub(crate) fn accent_gradient() -> gpui::Background {
-    linear_gradient(
-        135.,
-        linear_color_stop(accent_from(), 0.),
-        linear_color_stop(accent_to(), 1.),
-    )
-}
-
-/// A soft coloured glow under accent elements.
-pub(crate) fn glow(color: Rgba, strength: f32) -> Vec<BoxShadow> {
-    vec![BoxShadow {
-        color: alpha(color, strength),
-        offset: point(px(0.), px(4.)),
-        blur_radius: px(18.),
-        spread_radius: px(-4.),
-    }]
-}
 
 // ---- file kinds ------------------------------------------------------------
 

@@ -1,10 +1,6 @@
 //! What the window shows, as plain data: no gpui types, so it can be tested
 //! without a window.
 
-// Some of this is read only by regions that are restyled in later commits.
-// The allowance goes with the last of them.
-#![allow(dead_code)]
-
 use allmedia_core::{CoreEvent, JobId, JobProgress, JobState, JobView, Settings};
 
 use crate::{
@@ -486,6 +482,22 @@ impl Downloads {
             CoreEvent::Settings(settings) => return self.set_settings(settings),
         }
         true
+    }
+
+    /// The download an event reports as failed, if it had not failed
+    /// before: its name and the technical text of the failure. Asked before
+    /// the event is applied.
+    pub(super) fn newly_failed<'a>(&self, event: &'a CoreEvent) -> Option<(&'a str, &'a str)> {
+        let (CoreEvent::Added(job) | CoreEvent::Changed(job)) = event else {
+            return None;
+        };
+        let known = self
+            .position(job.id)
+            .is_some_and(|i| self.rows[i].failure_detail().is_some());
+        match &job.state {
+            JobState::Failed { reason } if !known => Some((&job.name, reason)),
+            _ => None,
+        }
     }
 
     /// Takes the core's settings. Returns whether anything shown changed.
@@ -1033,6 +1045,31 @@ mod tests {
         assert!(list.any_can_pause() && !list.any_can_resume());
         list.reset(vec![job(JobState::Paused)]);
         assert!(!list.any_can_pause() && list.any_can_resume());
+    }
+
+    #[test]
+    fn a_failure_is_reported_once_with_its_technical_text() {
+        let mut list = Downloads::default();
+        let mut download = job(JobState::Downloading);
+        list.reset(vec![download.clone()]);
+        assert_eq!(
+            list.newly_failed(&CoreEvent::Changed(download.clone())),
+            None
+        );
+
+        download.state = failed();
+        let event = CoreEvent::Changed(download.clone());
+        assert_eq!(
+            list.newly_failed(&event),
+            Some(("file.zip", "the server said no"))
+        );
+        list.apply(event.clone());
+        // The same failure again is not news.
+        assert_eq!(list.newly_failed(&event), None);
+        // A download that arrives failed is.
+        let other = CoreEvent::Added(job(failed()));
+        assert!(list.newly_failed(&other).is_some());
+        assert_eq!(list.newly_failed(&CoreEvent::Removed(download.id)), None);
     }
 
     #[test]

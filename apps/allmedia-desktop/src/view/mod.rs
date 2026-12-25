@@ -29,6 +29,9 @@ mod toolbar;
 use model::{Columns, Downloads, Filter};
 use toast::Toast;
 
+/// How often the total speed is sampled for the meter's graph.
+const SAMPLE_EVERY: Duration = Duration::from_secs(1);
+
 pub(crate) struct MainView {
     core: CoreHandle,
     /// The interface font's family: the bundled one, or the system's if it
@@ -80,7 +83,7 @@ impl MainView {
         });
         let sampler = cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
+                cx.background_executor().timer(SAMPLE_EVERY).await;
                 if this.update(cx, |v, cx| v.sample_speed(cx)).is_err() {
                     return;
                 }
@@ -115,6 +118,11 @@ impl MainView {
     }
 
     fn apply(&mut self, event: CoreEvent, cx: &mut Context<Self>) {
+        // The row says a failure in plain words; the technical text goes
+        // to the log.
+        if let Some((name, reason)) = self.list.newly_failed(&event) {
+            eprintln!("{name}: failed: {reason}");
+        }
         if self.list.apply(event) {
             cx.notify();
         }
