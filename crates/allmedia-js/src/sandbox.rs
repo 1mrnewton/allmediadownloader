@@ -385,6 +385,31 @@ mod tests {
     }
 
     #[test]
+    fn an_engine_thrown_away_at_a_limit_is_freed_whatever_the_stack_trace_limit_held() {
+        let mut js = Sandbox::new(Limits {
+            memory_bytes: 4 * 1024 * 1024,
+            ..Limits::default()
+        })
+        .expect("a sandbox");
+        let stage = stage_of(&js);
+        // Here the sandbox frees the engine by itself, when the limit is hit.
+        let error = js
+            .eval(
+                "Error.stackTraceLimit = { held: [] };
+                 Error.stackTraceLimit = function () {};
+                 Error.stackTraceLimit = 1;
+                 var all = [];
+                 for (;;) { all.push('item ' + all.length); }",
+            )
+            .expect_err("the script must run out of memory");
+        assert_eq!(error, JsError::MemoryLimit);
+        assert!(js.is_poisoned());
+        wait_for_the_end(&stage);
+        let mut fresh = Sandbox::new(Limits::default()).expect("a sandbox");
+        assert_eq!(fresh.eval("6 * 7"), Ok(Value::Number(42.0)));
+    }
+
+    #[test]
     fn a_sandbox_can_be_sent_to_another_thread() {
         fn assert_send<T: Send>() {}
         assert_send::<Sandbox>();
