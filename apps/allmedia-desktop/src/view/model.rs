@@ -565,8 +565,8 @@ impl Selection {
     }
 
     /// The keyboard arrives in the list: on the selected row it was on, else
-    /// on the first selected row. With none selected it selects the row at
-    /// its place, else the first. Returns the row it is on.
+    /// on the first selected row. With none selected it selects the first
+    /// row. Returns the row it is on.
     pub(super) fn land(&mut self, order: &[JobId]) -> Option<JobId> {
         let shown = self.shown(order);
         let on = self.cursor.filter(|id| shown.contains(id));
@@ -574,8 +574,7 @@ impl Selection {
             self.cursor = Some(id);
             return Some(id);
         }
-        let place = self.cursor.filter(|id| order.contains(id));
-        let id = place.or(order.first().copied())?;
+        let id = order.first().copied()?;
         self.select(id);
         Some(id)
     }
@@ -2005,6 +2004,11 @@ mod tests {
         s.toggle(order[1], &order);
         assert_eq!(s.land(&order), Some(order[2]));
         assert_eq!(s.shown(&order), [order[2]]);
+        // With the last row taken out of the selection none is left, and it
+        // is the first row again, not the one the keyboard was on.
+        s.toggle(order[2], &order);
+        assert_eq!(s.cursor(), Some(order[2]));
+        assert_eq!(s.land(&order), Some(order[0]));
     }
 
     #[test]
@@ -2096,8 +2100,6 @@ mod tests {
         assert!(s.shown(&active).is_empty());
         let paused = s.clone();
         assert_eq!(s.step(Step::Down, &active), Some(order[2]));
-        // Down from the link field finds the same row.
-        assert_eq!(paused.clone().land(&active), Some(order[2]));
         // Paused, it is still selected where it can be seen.
         assert_eq!(paused.shown(&jobs), [order[1]]);
 
