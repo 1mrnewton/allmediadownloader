@@ -11,6 +11,7 @@ mod peers;
 mod random;
 mod routing;
 mod rules;
+mod saved;
 mod tokens;
 
 pub use id::{Contact, NodeId};
@@ -19,3 +20,4 @@ pub use lookup::{MAX_PEERS, MAX_QUERIES};
 pub use peers::{MAX_PEERS_PER_TORRENT, MAX_STORED_PEERS, PEER_LIFE};
 pub use random::{RandomBytes, SystemBytes};
 pub use rules::AddressRules;
+pub use saved::Saved;
