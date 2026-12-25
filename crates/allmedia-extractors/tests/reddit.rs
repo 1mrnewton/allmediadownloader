@@ -410,8 +410,14 @@ async fn video_link_without_its_post() {
 
     // A plain 403 is the answer for a video that doesn't exist; the block page
     // says nothing about the video.
-    let answer =
-        async |body: &str| from_pages(link, vec![manifest(HLS, body).with_status(403)]).await;
+    let answer = async |body: &str| {
+        let refused = [HLS, DASH].map(|link| manifest(link, body).with_status(403));
+        let (found, server) = from_pages_logged(link, refused.into()).await;
+        // Once, and once more for the reason. The other manifest is left be.
+        assert_eq!(server.requests_to(HLS).len(), 2);
+        assert_eq!(server.requests_to(DASH).len(), 0);
+        found
+    };
     let got = answer("<Error><Code>AccessDenied</Code></Error>").await;
     assert!(matches!(got, Err(ExtractError::NotFound)), "{got:?}");
     let got = answer(blocked).await;
@@ -423,6 +429,15 @@ async fn video_link_without_its_post() {
     let page = manifest(HLS, protected.expect("case").body);
     let got = from_pages(link, vec![page]).await;
     assert!(matches!(got, Err(ExtractError::Drm)), "{got:?}");
+
+    // Without being turned away, the other one is worth a try.
+    for status in [200, 404, 503] {
+        let pages = vec![manifest(HLS, "").with_status(status), manifest(DASH, MPD)];
+        let (found, server) = from_pages_logged(link, pages).await;
+        assert_eq!(ids(&media(found)), ["dash-4", "dash-5", "dash-7"]);
+        assert_eq!(server.requests_to(HLS).len(), 1, "{status}");
+        assert_eq!(server.requests_to(DASH).len(), 1, "{status}");
+    }
 }
 
 /// Where Reddit says which post a video belongs to, both links to the video

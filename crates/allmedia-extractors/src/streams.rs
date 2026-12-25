@@ -71,6 +71,16 @@ pub(crate) async fn open(
 /// whole video. What the site says of it counts for its qualities too: that
 /// the video has no sound, and the note.
 pub(crate) async fn open_video(cx: &ExtractCx, info: &mut MediaInfo) -> Result<(), ExtractError> {
+    open_video_until(cx, info, |_| false).await
+}
+
+/// [`open_video`], where after some errors the next manifest is not asked for:
+/// those for which `is_enough` holds.
+pub(crate) async fn open_video_until(
+    cx: &ExtractCx,
+    info: &mut MediaInfo,
+    is_enough: fn(&ExtractError) -> bool,
+) -> Result<(), ExtractError> {
     let (files, streams): (Vec<Format>, Vec<Format>) = std::mem::take(&mut info.formats)
         .into_iter()
         .partition(|f| f.protocol == Protocol::Http);
@@ -96,9 +106,10 @@ pub(crate) async fn open_video(cx: &ExtractCx, info: &mut MediaInfo) -> Result<(
                 };
                 // Asked to wait, or told that the video is protected, we don't
                 // try another way to it.
-                let is_enough = matches!(error, ExtractError::RateLimited | ExtractError::Drm);
+                let is_last = matches!(error, ExtractError::RateLimited | ExtractError::Drm)
+                    || is_enough(&error);
                 keep_worse(&mut refusal, error);
-                if is_enough {
+                if is_last {
                     break;
                 }
             }

@@ -223,19 +223,29 @@ async fn video(cx: &ExtractCx, id: &str, link: &Url) -> Result<Extraction, Extra
     let title = format!("Reddit video {id}");
     let mut info = new_media(ID, id, title, link.clone(), formats);
     let manifest = info.formats.first().map(|f| f.url.clone());
-    match (streams::open_video(cx, &mut info).await, manifest) {
+    match (
+        streams::open_video_until(cx, &mut info, is_turned_away).await,
+        manifest,
+    ) {
         (Ok(()), _) => Ok(Extraction::Media(Box::new(info))),
         (Err(e), Some(manifest)) => Err(no_video(cx, e, &manifest).await),
         (Err(e), None) => Err(e),
     }
 }
 
+/// The manifests of a video are refused together: there is none, or this
+/// network gets no answer.
+fn is_turned_away(error: &ExtractError) -> bool {
+    matches!(error.http_status(), Some(401 | 403))
+}
+
 /// What it means that a video can't be opened by its own id. A plain 403 is
 /// the answer for a video that doesn't exist, but also for a network that
-/// Reddit doesn't answer. Only the body tells, so it takes a second look.
+/// Reddit doesn't answer. Only the body tells, so instead of the other
+/// manifest, the refused one is asked for once more.
 async fn no_video(cx: &ExtractCx, error: ExtractError, manifest: &Url) -> ExtractError {
     let mut body = String::new();
-    if matches!(error.http_status(), Some(401 | 403))
+    if is_turned_away(&error)
         && let Ok(response) = cx.get_any(manifest, &headers(cx)).await
         && response.status_error().is_some()
     {
