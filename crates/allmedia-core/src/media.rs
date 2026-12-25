@@ -82,6 +82,9 @@ pub(crate) struct Looked {
     /// nothing to choose from.
     pub(crate) media: Option<Box<MediaInfo>>,
     pub(crate) download: Result<Download, Failure>,
+    /// The look itself was refused with a status that an expired link gets
+    /// (401, 403, 410).
+    pub(crate) refused: bool,
 }
 
 /// What to download for a job.
@@ -98,6 +101,7 @@ impl From<Failure> for Looked {
             facts: None,
             media: None,
             download: Err(failure),
+            refused: false,
         }
     }
 }
@@ -155,8 +159,15 @@ impl Media {
                     request: link.clone(),
                     name: None,
                 }),
+                refused: false,
             },
-            Err(e) => return Failure::from(e).into(),
+            Err(e) => {
+                let refused = matches!(&e, ExtractError::Net(e) if e.is_link_expired());
+                return Looked {
+                    refused,
+                    ..Failure::from(e).into()
+                };
+            }
         };
         // The job started as one format of a media; a file is not that.
         match &plan.remembered {
@@ -290,6 +301,7 @@ fn shared_file(file: FileInfo, link: &SourceRequest) -> Looked {
             request,
             name: (!name.is_empty()).then(|| name.to_owned()),
         }),
+        refused: false,
     }
 }
 
@@ -328,6 +340,7 @@ fn media(info: Box<MediaInfo>, plan: &Plan, link: &SourceRequest) -> Looked {
         facts: Some(facts),
         media: Some(info),
         download,
+        refused: false,
     }
 }
 

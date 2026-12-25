@@ -193,3 +193,25 @@ async fn a_plain_link_that_expires_cannot_be_refreshed() {
     assert!(reason.contains("expired"), "{reason}");
     core.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_direct_media_link_that_expires_fails_as_expired() {
+    // The link is a video file, so "the page" that is looked at again is
+    // the file itself, and it refuses that look too.
+    let server = serve(ServerConfig::new(SIZE)).await;
+    *server.state.valid_path.lock().unwrap() = "/clip.mp4".into();
+    hold_back(&server);
+    let dir = temp_dir("refresh-direct");
+    let mut cfg = config(&dir);
+    cfg.connections = 1;
+    let core = Core::spawn(cfg).await.unwrap();
+    let id = core.add(AddRequest::new(server.url())).await.unwrap();
+    let running = wait_for(&core, id, "saved progress", |j| j.downloaded > 0).await;
+    assert_eq!(running.details.site.as_deref(), Some("generic"));
+
+    expire_link(&server);
+    let reason = expect_failure(&core, id, FailureKind::LinkExpired).await;
+    assert!(reason.contains("expired"), "{reason}");
+    assert!(job(&core, id).await.downloaded > 0, "the progress is kept");
+    core.shutdown().await.unwrap();
+}

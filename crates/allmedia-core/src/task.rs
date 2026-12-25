@@ -145,6 +145,7 @@ impl JobTask {
             mut facts,
             media,
             download,
+            ..
         } = self.media.resolve(&self.link, &self.plan).await;
         // If no format can be downloaded there is nothing to ask, and the
         // job fails below with the reason.
