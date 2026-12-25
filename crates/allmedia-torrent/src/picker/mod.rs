@@ -115,6 +115,16 @@
 //! When a peer is choked, the choke is sent first, and then a reject for each
 //! block in [`Connection::to_reject`](crate::peer::Connection::to_reject).
 //!
+//! What happens at one peer can change what there is to ask of all others: a
+//! block becomes free when its peer leaves, takes too long or spoils a piece,
+//! and a peer runs dry when its last request is cancelled because the block
+//! came from elsewhere. Nothing more may ever come from a peer without
+//! requests, so it is not enough to ask a peer when it has sent something.
+//! **Ask every peer** after such a change, and once a second in any case,
+//! because some of the rules above go by time. The same step tells the choker
+//! that a peer owes us nothing, or it would soon count as snubbed, and tells
+//! the peer when we are no longer interested.
+//!
 //! ```
 //! use std::collections::BTreeMap;
 //! use std::time::Duration;
@@ -178,15 +188,59 @@
 //!                 if let Received::New { complete, cancel } = self.picker.received(peer, block, now) {
 //!                     for other in cancel {
 //!                         self.send(other, &Message::Cancel(block))?;
+//!                         self.ask(other, now)?;
 //!                     }
 //!                     // Write `data`. If the piece is `complete`, check its
-//!                     // hash and tell the picker: `verified` or `failed`.
-//!                     # let _ = (data, complete);
+//!                     // hash and call `checked`.
+//!                     # let _ = data;
+//!                     # if complete { self.checked(block.index, true, now)?; }
 //!                 }
 //!             }
 //!             _ => {}
 //!         }
 //!         self.ask(peer, now)
+//!     }
+//!
+//!     /// The hash of a piece is right or wrong.
+//!     fn checked(&mut self, piece: u32, good: bool, now: Duration) -> Result<(), Violation> {
+//!         if good {
+//!             for (peer, block) in self.picker.verified(piece) {
+//!                 self.send(peer, &Message::Cancel(block))?;
+//!             }
+//!             for peer in self.peers() {
+//!                 self.send(peer, &Message::Have(piece))?;
+//!             }
+//!         } else if let Some(bad) = self.picker.failed(piece).bad {
+//!             return self.leave(bad, now);
+//!         }
+//!         self.ask_all(now)
+//!     }
+//!
+//!     /// The connection has ended, or is to end.
+//!     fn leave(&mut self, peer: PeerKey, now: Duration) -> Result<(), Violation> {
+//!         self.picker.leave(peer);
+//!         self.choker.leave(peer);
+//!         self.connections.remove(&peer);
+//!         self.ask_all(now)
+//!     }
+//!
+//!     /// Once a second.
+//!     fn tick(&mut self, now: Duration) -> Result<(), Violation> {
+//!         // First call `timed_out` for each request that is open for too long,
+//!         // and send a cancel for it.
+//!         self.ask_all(now)?;
+//!         self.round(now)
+//!     }
+//!
+//!     fn peers(&self) -> Vec<PeerKey> {
+//!         self.connections.keys().copied().collect()
+//!     }
+//!
+//!     fn ask_all(&mut self, now: Duration) -> Result<(), Violation> {
+//!         for peer in self.peers() {
+//!             self.ask(peer, now)?;
+//!         }
+//!         Ok(())
 //!     }
 //!
 //!     /// Says whether we want something, and keeps enough requests open.
@@ -202,12 +256,22 @@
 //!         for block in self.picker.next(peer, room, now) {
 //!             self.send(peer, &Message::Request(block))?;
 //!         }
-//!         let asking = self.picker.requested(peer).len() > 0;
-//!         self.choker.asking(peer, asking, now);
+//!         self.count(peer, now);
+//!         // Requests at slow peers, for what this one is asked for now.
+//!         for (slow, block) in self.picker.to_cancel() {
+//!             self.send(slow, &Message::Cancel(block))?;
+//!             self.count(slow, now);
+//!         }
 //!         Ok(())
 //!     }
 //!
-//!     /// When `choker.next_round()` has come.
+//!     /// Tells the choker whether the peer owes us a block.
+//!     fn count(&mut self, peer: PeerKey, now: Duration) {
+//!         let asking = self.picker.requested(peer).len() > 0;
+//!         self.choker.asking(peer, asking, now);
+//!     }
+//!
+//!     /// Changes something every ten seconds only.
 //!     fn round(&mut self, now: Duration) -> Result<(), Violation> {
 //!         let changes = self.choker.round(now);
 //!         for peer in changes.choke {
@@ -235,34 +299,46 @@
 //! #     ("pieces", Item::from(vec![0; 20])),
 //! # ]);
 //! # let info = Info::from_bytes(&info.encode())?;
-//! # let fast = Reserved::NONE.with_fast();
-//! # let (peer, now) = (PeerKey(1), Duration::ZERO);
+//! # let (fast, now) = (Reserved::NONE.with_fast(), Duration::ZERO);
 //! # let mut swarm = Swarm {
 //! #     picker: Picker::new(&info, &Bitfield::none(1), 7)?,
 //! #     choker: Choker::new(7),
 //! #     connections: BTreeMap::new(),
 //! #     outbox: Vec::new(),
 //! # };
-//! # swarm.join(peer, Connection::new(fast, fast, Some(1)), now);
+//! # let (one, two) = (PeerKey(1), PeerKey(2));
 //! # let (first, second) = (vec![1; 16_384], vec![1; 3_616]);
-//! # for message in [
-//! #     Message::HaveAll,
-//! #     Message::Interested,
-//! #     Message::Unchoke,
-//! #     Message::Piece { index: 0, begin: 0, data: &first },
-//! #     Message::Piece { index: 0, begin: 16_384, data: &second },
+//! # for peer in [one, two] {
+//! #     swarm.join(peer, Connection::new(fast, fast, Some(1)), now);
+//! # }
+//! # // Both are asked for both blocks, and the first one sends them.
+//! # for (peer, message) in [
+//! #     (one, Message::HaveAll),
+//! #     (one, Message::Interested),
+//! #     (one, Message::Unchoke),
+//! #     (two, Message::HaveAll),
+//! #     (two, Message::Unchoke),
+//! #     (one, Message::Piece { index: 0, begin: 0, data: &first }),
+//! #     (one, Message::Piece { index: 0, begin: 16_384, data: &second }),
 //! # ] {
 //! #     let event = swarm.connections.get_mut(&peer).map(|c| c.receive(message));
 //! #     swarm.event(peer, event.unwrap_or(Ok(Event::Nothing))?, now)?;
 //! # }
-//! # swarm.round(now)?;
-//! # assert!(swarm.picker.verified(0).is_empty() && swarm.picker.is_complete());
-//! # let sent: Vec<u8> = swarm.outbox.iter().map(|(_, bytes)| bytes[4]).collect();
-//! # assert_eq!(sent, [2, 6, 6, 1]); // interested, two requests, unchoke
+//! # swarm.tick(now)?;
+//! # assert!(swarm.picker.is_complete());
+//! # let sent = |to| -> Vec<u8> {
+//! #     let messages = swarm.outbox.iter().filter(|(peer, _)| *peer == to);
+//! #     messages.map(|(_, bytes)| bytes[4]).collect()
+//! # };
+//! # // Interested, two requests, have, not interested, unchoke.
+//! # assert_eq!(sent(one), [2, 6, 6, 4, 3, 1]);
+//! # // The other one gets two cancels, and hears that we are done.
+//! # assert_eq!(sent(two), [2, 6, 6, 8, 8, 4, 3]);
+//! # // It is not taken for one that owes us something.
+//! # assert!(!swarm.choker.is_snubbed(two, Duration::from_secs(100)));
+//! # swarm.leave(two, now)?;
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
-//!
-//! When the connection ends, both are told with `leave`.
 
 mod begun;
 mod choker;
