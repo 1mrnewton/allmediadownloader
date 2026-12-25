@@ -398,3 +398,49 @@ async fn patches_change_the_request_and_the_reading() {
     assert_eq!(asked.len(), 2);
     assert_eq!(asked[1].header("Accept-Language"), Some("en-GB"));
 }
+
+/// Real replies hold signed links, addresses and ids of whoever asked. What
+/// is kept of them here must not.
+#[test]
+fn fixtures_are_small_and_name_nobody() {
+    let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/youtube");
+    let mut seen = 0;
+    for entry in std::fs::read_dir(folder).expect("folder") {
+        let path = entry.expect("entry").path();
+        let text = std::fs::read_to_string(&path).expect("text");
+        let name = path.display();
+        assert!(text.len() <= 40_000, "{name}: {} bytes", text.len());
+
+        // From here to the end of the string.
+        let rest = |at: usize| text[at..].split('"').next().unwrap_or_default();
+        for (at, _) in text.match_indices("signatureCipher\": \"") {
+            let signed = rest(at + "signatureCipher\": \"".len());
+            assert!(signed.starts_with("s=placeholder&sp=sig&url="), "{name}");
+            assert!(signed.contains("%2F%2Fmedia.example%2F"), "{name}");
+        }
+        let links = ["http://", "https://"].map(|scheme| text.match_indices(scheme));
+        for (at, _) in links.into_iter().flatten() {
+            let link = url(rest(at));
+            let host = link.host_str().unwrap_or_default();
+            assert!(
+                ["media.example", "i.ytimg.com", "www.youtube.com"].contains(&host),
+                "{name}: {link}"
+            );
+            for (parameter, value) in link.query_pairs() {
+                let harmless = match &*parameter {
+                    "itag" | "track" | "crop" => value.len() < 10,
+                    "n" => value == "placeholder",
+                    _ => false,
+                };
+                assert!(harmless, "{name}: {link}");
+            }
+        }
+        let numbers = text.split(|c: char| !c.is_ascii_hexdigit() && c != '.' && c != ':');
+        for number in numbers {
+            let address = number.trim_matches(':').parse::<std::net::IpAddr>();
+            assert!(address.is_err(), "{name}: {number}");
+        }
+        seen += 1;
+    }
+    assert_eq!(seen, 14);
+}
