@@ -66,17 +66,22 @@ pub(crate) fn of_total(done: u64, total: u64) -> String {
     format!("{} of {}", size(done), size(total))
 }
 
-/// A whole percentage with no space: `41%`. `<1%` when something has arrived
-/// but less than one percent, and never `100%` before the last byte.
+/// A whole percentage with no space, for a download that is not complete
+/// yet: `41%`. `<1%` when something has arrived but less than one percent,
+/// and `99%` at most, even with every byte in: until the file is closed and
+/// in its place the download is not complete.
 pub(crate) fn percent(done: u64, total: u64) -> String {
     if done >= total {
-        return "100%".to_owned();
+        return "99%".to_owned();
     }
     match u128::from(done) * 100 / u128::from(total) {
         0 if done > 0 => "<1%".to_owned(),
         whole => format!("{whole}%"),
     }
 }
+
+/// The percentage of a download that is complete.
+pub(crate) const PERCENT_COMPLETE: &str = "100%";
 
 /// A length of time in two units at most, the second padded to two digits:
 /// `45s`, `4m 52s`, `1h 02m`, `2d 03h`.
@@ -219,10 +224,14 @@ mod tests {
         // 99.6% is still 99%: 100% means complete.
         assert_eq!(percent(996, 1000), "99%");
         assert_eq!(percent(999, 1000), "99%");
-        assert_eq!(percent(1000, 1000), "100%");
-        // An empty file is complete, and huge sizes do not overflow.
-        assert_eq!(percent(0, 0), "100%");
+        // Every byte in is not complete yet: the file is still to be closed.
+        assert_eq!(percent(1000, 1000), "99%");
+        assert_eq!(percent(1001, 1000), "99%");
+        // An empty file has every byte too, and huge sizes do not overflow.
+        assert_eq!(percent(0, 0), "99%");
         assert_eq!(percent(u64::MAX / 2, u64::MAX), "49%");
+        assert_eq!(percent(u64::MAX - 1, u64::MAX), "99%");
+        assert_eq!(PERCENT_COMPLETE, "100%");
     }
 
     #[test]

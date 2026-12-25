@@ -97,7 +97,11 @@ impl Row {
             (State::FindingMedia | State::Failed, _) => (None, None),
             (State::Done, Some(total)) => (None, Some(format::size(total))),
             (State::Done, None) => (None, Some(format::size(done))),
-            (State::Finishing, Some(total)) => (Some("100%".to_owned()), Some(format::size(total))),
+            // Every byte is in and checked: the one state that says 100%.
+            (State::Finishing, Some(total)) => (
+                Some(format::PERCENT_COMPLETE.to_owned()),
+                Some(format::size(total)),
+            ),
             (State::Finishing, None) => (None, Some(format::size(done))),
             (_, Some(total)) => (
                 Some(format::percent(done, total)),
@@ -940,6 +944,32 @@ mod tests {
         // The message fits a failed row and uses the curved apostrophe.
         assert!(FAILED_MESSAGE.chars().count() <= 100);
         assert!(FAILED_MESSAGE.contains('’') && !FAILED_MESSAGE.contains('\''));
+    }
+
+    #[test]
+    fn every_byte_in_is_99_percent_until_the_download_finishes() {
+        let text = |state| row(state, 86 * MB, Some(86 * MB)).progress_text();
+        let some = |s: &str| Some(s.to_owned());
+        // All bytes have arrived and the file is not closed or moved yet.
+        assert_eq!(
+            text(JobState::Downloading),
+            (some("99%"), some("86.0 MB of 86.0 MB"))
+        );
+        assert_eq!(
+            text(JobState::Paused),
+            (some("99%"), some("86.0 MB of 86.0 MB"))
+        );
+        assert_eq!(
+            text(JobState::Queued),
+            (some("99%"), some("86.0 MB of 86.0 MB"))
+        );
+        // The core says it is finishing: now it is 100%.
+        assert_eq!(text(JobState::Finalizing), (some("100%"), some("86.0 MB")));
+        // An empty file is the same.
+        assert_eq!(
+            row(JobState::Downloading, 0, Some(0)).progress_text().0,
+            some("99%")
+        );
     }
 
     #[test]
