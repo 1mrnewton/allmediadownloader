@@ -188,6 +188,39 @@ fn a_stream_of_hundreds_of_pieces_is_joined() {
 }
 
 #[test]
+fn a_piece_that_would_hide_the_next_one_is_named() {
+    // Its last box is open-ended, or is an index after which nothing is read.
+    // The demuxer would end there without a word.
+    let bytes = fs::read(fixture(SEGMENTS[1])).expect("read");
+    let open_ended = {
+        let mdat = bytes.windows(4).position(|w| w == b"mdat").expect("media") - 4;
+        let mut bytes = bytes.clone();
+        bytes[mdat..mdat + 4].fill(0);
+        bytes
+    };
+    let indexed = [&bytes[..], b"\0\0\0\x08mfra"].concat();
+    for (name, bytes, wanted) in [
+        (
+            "open-ended",
+            &open_ended,
+            "does not end where the file does",
+        ),
+        ("indexed", &indexed, "\"mfra\""),
+    ] {
+        let dir = support::scratch(&format!("piece-{name}"));
+        let op = join(&dir, &SEGMENTS);
+        let middle = dir.join("seg1.m4s");
+        fs::write(&middle, bytes).expect("write");
+        let before = listing(&dir);
+        let error = support::run(op).expect_err("refused");
+        let (path, reason) = unreadable(&error);
+        assert!(reason.contains(wanted), "{name}: {reason}");
+        assert_eq!(path, middle, "{name}: {reason}");
+        assert_eq!(listing(&dir), before, "{name}");
+    }
+}
+
+#[test]
 fn pieces_without_the_piece_that_describes_them_are_unreadable() {
     let dir = support::scratch("bare-pieces");
     let seg0 = place(SEGMENTS[0], &dir).expect("place");
