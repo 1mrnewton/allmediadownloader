@@ -25,11 +25,18 @@ const TITLE_CHARS: usize = 80;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Pinterest;
 
+/// The pin exists, so "not found" would be wrong.
+const VEILED: ExtractError =
+    ExtractError::NotSupported("Pinterest links with an id that starts with e1_");
+
 /// What a Pinterest link points at.
 #[derive(Debug, PartialEq, Eq)]
 enum Link {
     /// The pin with this id.
     Pin(String),
+    /// A pin named by the kind of id that signed-out visitors see in search
+    /// results. The pin request doesn't know these.
+    Veiled,
     /// A `pin.it` link, which redirects to a pin (or to something else).
     Short,
 }
@@ -51,6 +58,7 @@ fn classify(url: &Url) -> Option<Link> {
     }
     // Shared links go on after the id: `/pin/<id>/sent/`.
     match parts.as_slice() {
+        ["pin", name, ..] if name.starts_with("e1_") => Some(Link::Veiled),
         ["pin", name, ..] => pin_id(name).map(Link::Pin),
         _ => None,
     }
@@ -58,15 +66,6 @@ fn classify(url: &Url) -> Option<Link> {
 
 /// The id in `<id>` or `<words-of-the-title>--<id>`.
 fn pin_id(name: &str) -> Option<String> {
-    let word = |s: &str| {
-        s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-    };
-    // Signed-out visitors see ids like this; they only mean something to the
-    // site, so they are passed on as they are.
-    if name.starts_with("e1_") && word(name) {
-        return Some(name.to_owned());
-    }
     let id = name.rsplit_once("--").map_or(name, |(_, id)| id);
     (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then(|| id.to_owned())
 }
@@ -106,6 +105,7 @@ impl Extractor for Pinterest {
                     let response = cx.get(url, &[]).await.map_err(explain)?;
                     behind_short_link(response.url())?
                 }
+                Some(Link::Veiled) => return Err(VEILED),
                 None => return Err(ExtractError::Unsupported(url.clone())),
             };
             let request = pin_request(&id, cx.patches())?;
@@ -121,6 +121,7 @@ impl Extractor for Pinterest {
 fn behind_short_link(target: &Url) -> Result<String, ExtractError> {
     match classify(target) {
         Some(Link::Pin(id)) => Ok(id),
+        Some(Link::Veiled) => Err(VEILED),
         _ if target.path().len() > 1 => {
             Err(ExtractError::NotSupported("Pinterest boards and profiles"))
         }
@@ -493,7 +494,7 @@ mod tests {
             ),
             (
                 "https://www.pinterest.com/pin/e1_AbC-d--9_x/",
-                pin("e1_AbC-d--9_x"),
+                Some(Link::Veiled),
             ),
             ("https://pin.it/4AbCdEfGh", Some(Link::Short)),
             ("https://pin.it/", None),
@@ -545,6 +546,10 @@ mod tests {
         assert!(matches!(
             behind("https://www.pinterest.com/sample/a-board/"),
             Err(ExtractError::NotSupported(_))
+        ));
+        assert!(matches!(
+            behind("https://www.pinterest.com/pin/e1_AbC/"),
+            Err(ExtractError::NotSupported(what)) if what.contains("e1_")
         ));
     }
 

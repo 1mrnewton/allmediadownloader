@@ -66,6 +66,11 @@ async fn pins_through_the_registry() {
             Err(ExtractError::NotFound)
         ));
     }
+    // Nothing is asked for these, the site doesn't resolve them.
+    assert!(matches!(
+        extract(&cx, "https://www.pinterest.com/pin/e1_AbC/").await,
+        Err(ExtractError::NotSupported(_))
+    ));
     assert!(matches!(
         extract(&cx, "https://www.pinterest.com/pin/5/").await,
         Err(ExtractError::LoginRequired)
