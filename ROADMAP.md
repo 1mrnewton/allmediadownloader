@@ -12,7 +12,7 @@ Status legend: ✅ done · 🚧 in progress · ⏳ next · ○ planned
 | ✅ | [M0 Foundation](#m0-foundation-) | Workspace, shared types, HTTP client, CI |
 | ✅ | [M1 Accelerator](#m1-accelerator-) | Multi-connection downloads with resume, and the `amd` CLI |
 | ✅ | [M2 Core + desktop window](#m2-core--desktop-window-) | Queue, persistence and crash recovery behind a gpui window |
-| ⏳ | [M3 Extractors I](#m3-extractors-i-) | Paste a TikTok/X/Reddit link, get the video |
+| 🚧 | [M3 Extractors I](#m3-extractors-i-) | Paste a TikTok/X/Reddit link, get the video |
 | ○ | [M4 Streams + YouTube](#m4-streams--youtube-) | HLS/DASH, merging on Cutlass, YouTube |
 | ○ | [M5 Browser](#m5-browser-) | Extension that catches videos on a page, native host, single instance, clipboard |
 | ○ | [M6 Torrents](#m6-torrents-) | BitTorrent engine written from scratch |
@@ -64,7 +64,7 @@ both SHA-256 sums matched the official ones.
 - [ ] Move `allmedia-cli` onto `allmedia-core` so the CLI and the app share one path
 - [x] Update the README status and layout table for M2
 
-## M3 Extractors I ⏳
+## M3 Extractors I 🚧
 
 Goal: paste a link from a supported site and get the media file, at the
 quality the user picks. Every extractor is written from scratch (§5); other
