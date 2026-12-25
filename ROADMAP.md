@@ -75,13 +75,13 @@ both SHA-256 sums matched the official ones.
 **Carried over** (small, do alongside M3):
 - [ ] Check Cmd-Q / window close end to end in the real app (covered by tests only so far)
 - [x] Redesigned window: sidebar with filters and a live speed graph, card rows with file-type icons, "…" on long names, pop-up errors
-- [ ] Move `allmedia-cli` onto `allmedia-core` so the CLI and the app share one path. Until then `amd get` on a page link saves the web page
+- [ ] Move `allmedia-cli` onto `allmedia-core` so the CLI and the app share one path. `amd get` runs through the core and a page link downloads its media (done); `amd info` follows
 - [x] Update the README status and layout table for M2
 - [x] A failure before the download starts (extraction or probe) keeps the saved progress
 - [x] A job task that crashes fails its job and frees its queue slot
 - [x] Removing a job with its files also deletes a file that finished at that moment
-- [ ] One unreadable row in the database no longer stops the app from starting
-- [ ] A second copy of the app cannot run the same downloads into the same files (until M5's single instance, the database is opened by one process only)
+- [x] One unreadable row in the database no longer stops the app from starting
+- [x] A second copy of the app cannot run the same downloads into the same files (until M5's single instance, the database is opened by one process only)
 - [ ] Warnings from the core and the engine reach a log file: the app and the CLI each install a log writer
 - [ ] Pause all and Resume all say when a download refused
 
@@ -109,22 +109,22 @@ projects are used only as a reference for how a site works.
 - [x] Bluesky
 - [x] Reddit
 - [x] Pinterest
-- [ ] Instagram (public posts; login-gated posts wait for cookie import in M5). Posts are read and download; the larger encodings the site serves as a stream are not listed yet
+- [x] Instagram (public posts; login-gated posts wait for cookie import in M5). The larger encodings are listed; most carry picture and sound apart, so they download once merging works (M4)
 - [x] Cloud links: Google Drive (incl. the virus-scan confirm page), Dropbox, OneDrive, MediaFire, GitHub/GitLab releases
-- [ ] Fixes from the first end-to-end test: both links to one Reddit video offer the same files; Pinterest lists the size the file really has; an estimated size is marked as one; profiles, listings and dead short links get a message that says what they are; one shared copy of the helpers the sites repeat
-- [ ] A link whose name is clearly a file downloads even when the server calls it a web page
+- [ ] Fixes from the first end-to-end test: a direct `v.redd.it` link says plainly what it can offer (the site does not let us look up its post without signing in); Pinterest lists the size the file really has; an estimated size is marked as one; profiles, listings and dead short links get a message that says what they are; one shared copy of the helpers the sites repeat
+- [x] A link whose name is clearly a file downloads even when the server calls it a web page
 
 **Core + UI**
 - [x] `allmedia-core` runs every new link through the extractors: page → pick format (`CoreConfig::format`) → engine; plain files download as before. Re-extracts on resume, so expired media links refresh
 - [x] Clear failures for streams-only media and pages without media
-- [ ] DRM is reported: a stream whose manifest names Widevine, FairPlay or PlayReady, and every link to a film and TV streaming service, answer "DRM-protected" and offer nothing to download
+- [x] DRM is reported: a stream whose manifest names Widevine, FairPlay or PlayReady, and every link to a film and TV streaming service, answer "DRM-protected" and offer nothing to download
 - [ ] Add flow: a "Finding media" row appears at once (done), then a format sheet (presets first, full list on demand)
 - [ ] Remember the chosen format per job, so a resume can't switch formats if the site's list changes
 - [x] File names from the media's title
 - [ ] Titles and thumbnails in the list
 - [ ] Playlists / folders expand into one job per entry
 - [x] `amd info <link>` lists formats and marks the default pick
-- [ ] `amd get -f <selector>` (comes with moving the CLI onto the core)
+- [x] `amd get -f <selector>`
 - [ ] The headers that came with a link (Referer, cookies) reach the extractor and the download
 - [ ] A link that expires in the middle of a download is refreshed by extracting again
 - [ ] Failures carry a kind (sign-in needed, not found, blocked in this country, DRM, needs M4, no network), not only text
@@ -166,10 +166,10 @@ passes on the running app, in both themes.
 - [ ] `allmedia-media-cutlass`: MP4 + AAC paths (merge, fMP4 → MP4, audio to M4A/AAC)
 - [ ] `allmedia-media-ffmpeg`: everything Cutlass doesn't cover yet, using the user's installed ffmpeg; "Needs ffmpeg" when it's missing (§7.5.1)
 - [ ] Conformance suite: the same inputs through both backends, outputs compared (§7.5)
-- [ ] `allmedia-js`: sandboxed JS for the YouTube player's signature / n transforms
+- [x] `allmedia-js`: a JS sandbox for a site's own player code, with limits on time, stack and memory (what it cannot promise is in its README)
 - [ ] YouTube: fast innertube path, plus the full player-JS path and PO tokens
 - [ ] Sites from M3 that needed merging or streams switched on
-- [ ] DRM detected and reported, never bypassed
+- [ ] DRM detected and reported, never bypassed: also inside the stream fetchers and for media files that turn out to be protected
 
 **Done when:** YouTube up to 4K and the HLS/DASH sites download and play,
 with MP4 output produced by Cutlass and no ffmpeg installed.
