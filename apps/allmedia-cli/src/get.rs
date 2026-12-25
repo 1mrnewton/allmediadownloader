@@ -96,13 +96,10 @@ pub(crate) async fn get(args: GetArgs) -> Result<()> {
         line_open: false,
         last_draw: None,
     };
-    let request = AddRequest {
-        url: url.into(),
-        headers: args.headers,
-        dir: Some(run.dest.folder().to_owned()),
-        filename: run.dest.filename(),
-        paused: false,
-    };
+    let mut request = AddRequest::new(url);
+    request.headers = args.headers;
+    request.dir = Some(run.dest.folder().to_owned());
+    request.filename = run.dest.filename();
     let end = run.drive(request, args.limit.unwrap_or(0)).await;
     run.close().await;
     let (keep, result) = match end {
