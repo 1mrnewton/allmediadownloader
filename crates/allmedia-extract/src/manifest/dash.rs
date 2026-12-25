@@ -24,6 +24,9 @@ const MAX_TRACK: usize = 512;
 /// A video that names no codecs is taken to be silent when the manifest has
 /// sound beside it.
 ///
+/// Where no picture is left because of protection, there is nothing at all:
+/// the sound of a protected video on its own is not what the link stands for.
+///
 /// See the [module](super) for ids, order and limits.
 pub fn dash_formats(manifest: &Manifest, manifest_url: &Url) -> Vec<Format> {
     let Some((first, others)) = manifest.periods.split_first() else {
@@ -80,7 +83,21 @@ pub fn dash_formats(manifest: &Manifest, manifest_url: &Url) -> Vec<Format> {
             },
         });
     }
-    finish(candidates)
+    let formats = finish(candidates);
+    let has_picture = formats.iter().any(|format| format.kind.has_video());
+    if !has_picture && manifest.periods.iter().any(hides_a_picture) {
+        return Vec::new();
+    }
+    formats
+}
+
+/// Whether a period has a picture for playing that is protected.
+fn hides_a_picture(period: &Period) -> bool {
+    representations(period).any(|(set, representation)| {
+        !set.trick_mode
+            && representation.protection.is_drm()
+            && kind(set, representation, false).is_some_and(FormatKind::has_video)
+    })
 }
 
 /// How long a finished presentation is: as the manifest says, or all its

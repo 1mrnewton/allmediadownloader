@@ -7,7 +7,7 @@ use std::{
 };
 
 use allmedia_engine::{SpeedMeter, sanitize_filename};
-use allmedia_extract::{Selector, types::MediaInfo};
+use allmedia_extract::Selector;
 use allmedia_net::Url;
 use allmedia_store::{JobId, JobState, ProgressUpdate};
 use tracing::{info, warn};
@@ -20,7 +20,7 @@ use crate::{
     media::{Facts, Plan, link_request},
     naming::{next_dest, unique_dest},
     saved::Saved,
-    task::{Ended, Internal, JobTask},
+    task::{Ended, Internal, JobTask, Lists},
 };
 
 impl Actor {
@@ -81,6 +81,7 @@ impl Actor {
         let plan = Plan {
             selector,
             remembered: entry.meta.format.clone(),
+            item: entry.meta.item.clone(),
         };
         let link = link_request(url, &entry.rec.headers);
         let job = JobTask {
@@ -94,6 +95,12 @@ impl Actor {
             // A job that has a file already is past the question.
             ask: entry.meta.ask && entry.rec.dest.is_none(),
             chosen: entry.meta.chosen && entry.rec.dest.is_none(),
+            chose_items: entry.meta.items.is_some(),
+            lists: match entry.meta.no_expand {
+                _ if entry.rec.dest.is_some() => Lists::HasFile,
+                true => Lists::Refuse,
+                false => Lists::Expand,
+            },
             connections: usize::from(entry.rec.connections.max(1)),
             resume,
         };
@@ -141,10 +148,20 @@ impl Actor {
             Internal::Offered {
                 id,
                 generation,
-                info,
+                offer,
+                list_len,
             } => {
                 if self.run_mut(id, generation).is_some() {
-                    self.offered(id, *info).await;
+                    self.offered(id, offer, list_len).await;
+                }
+            }
+            Internal::List {
+                id,
+                generation,
+                list,
+            } => {
+                if self.run_mut(id, generation).is_some() {
+                    self.listed(id, *list).await;
                 }
             }
             Internal::ChoiceGone {
@@ -241,12 +258,13 @@ impl Actor {
 
     /// The run has ended with a choice for the user: the job waits, out of
     /// the queue, until [`Actor::choose`].
-    async fn offered(&mut self, id: JobId, info: MediaInfo) {
+    async fn offered(&mut self, id: JobId, offer: Offer, list_len: Option<usize>) {
         let Some(entry) = self.jobs.get_mut(&id) else {
             return;
         };
         entry.run = None;
-        entry.offer = Offer::new(info);
+        entry.offer = offer;
+        entry.meta.list_len = list_len;
         entry.meta.awaiting_choice = true;
         // The mark first: a job that is saved as under way with the mark on
         // it loads as waiting.
@@ -258,12 +276,15 @@ impl Actor {
 
     /// What the user chose cannot be had, and nothing was downloaded yet:
     /// the next try asks again instead of failing the same way for ever.
-    fn ask_again(&mut self, id: JobId) {
+    pub(super) fn ask_again(&mut self, id: JobId) {
         let Some(entry) = self.jobs.get_mut(&id) else {
             return;
         };
         entry.meta.ask = true;
         entry.meta.chosen = false;
+        if entry.meta.items.take().is_some() {
+            return;
+        }
         if entry.meta.format.take().is_none() {
             // They chose with a selector, which is no suggestion any more.
             entry.meta.selector = None;
@@ -367,7 +388,7 @@ impl Actor {
         self.announce(id);
     }
 
-    async fn finished(&mut self, id: JobId, result: Result<Ended, Failure>) {
+    pub(super) async fn finished(&mut self, id: JobId, result: Result<Ended, Failure>) {
         if let Ok(Ended::Completed { path, .. }) = &result
             && let Some(entry) = self.jobs.get(&id)
             && entry.rec.dest.as_ref() != Some(path)

@@ -294,6 +294,38 @@ fn a_clear_encoding_beside_a_protected_one_in_the_same_set() {
 }
 
 #[test]
+fn sound_of_a_protected_picture() {
+    let trick =
+        r#"<EssentialProperty schemeIdUri="http://dashif.org/guidelines/trickmode" value="1"/>"#;
+    let one = |id: &str| representation(id, "");
+    let clear = |id: &str| set("video/mp4", &one(id));
+    let dark = |id: &str| set("video/mp4", &(WIDEVINE.to_owned() + &one(id)));
+    let sound = set("audio/mp4", &one("a"));
+    let dark_sound = set("audio/mp4", &(WIDEVINE.to_owned() + &one("b")));
+    for (periods, want) in [
+        // Every picture is protected, in one set or several.
+        (vec![dark("hd") + &sound], &[][..]),
+        (vec![dark("hd") + &dark("sd") + &sound], &[]),
+        (
+            vec![dark("hd") + &sound + &clear("sd")],
+            &["dash-sd", "dash-a"],
+        ),
+        // An advert in the clear before the film.
+        (vec![clear("ad") + &sound, dark("hd") + &sound], &[]),
+        // Key frames for seeking are no picture to offer.
+        (
+            vec![dark("hd") + &set("video/mp4", &(trick.to_owned() + &one("k"))) + &sound],
+            &[],
+        ),
+        // The protection of sound says nothing about other sound.
+        (vec![dark_sound.clone() + &sound], &["dash-a"]),
+        (vec![clear("sd") + &dark_sound], &["dash-sd"]),
+    ] {
+        assert_eq!(ids(&dash(&mpd(&periods))), want, "{periods:?}");
+    }
+}
+
+#[test]
 fn an_id_that_means_something_else_in_another_period() {
     let avc = r#"codecs="avc1.64001f""#;
     let first = set(
@@ -505,12 +537,11 @@ async fn reading_a_manifest() {
         "/variant.m3u8",
         "/nested.m3u8",
         "/dark.mpd",
+        "/mixed.mpd",
     ] {
         let got = read(path).await;
         assert!(matches!(got, Err(ExtractError::Drm)), "{path}: {got:?}");
     }
-    let offer = read("/mixed.mpd").await.expect("the sound is free");
-    assert_eq!(ids(&offer.formats), ["dash-a"]);
 
     for path in ["/page", "/text.mpd"] {
         let got = read(path).await;
@@ -696,10 +727,7 @@ async fn live_is_said_only_when_everything_is() {
         let info = page(&server).await.expect("media");
         assert_eq!(info.is_live, live);
         // One quality: the entry the page gave it.
-        assert_eq!(
-            (info.formats[0].id.as_str(), info.formats[0].ext.as_str()),
-            ("html-0", "mp4")
-        );
+        assert_eq!(by_id(&info.formats, "html-0").ext, "mp4");
     }
 }
 
@@ -738,11 +766,8 @@ async fn players_that_turn_out_to_show_one_video() {
             other => panic!("{other:?}"),
         })
         .collect();
-    let mut first = ids(&hls(&master("")))
-        .iter()
-        .map(|id| id.to_string())
-        .collect::<Vec<_>>();
-    first.push("html-1".to_owned());
+    let mut first = vec!["html-1".to_owned()];
+    first.extend(ids(&hls(&master(""))).iter().map(|id| id.to_string()));
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0].0, "First part");
     assert_eq!(entries[0].1, first);

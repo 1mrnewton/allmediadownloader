@@ -14,7 +14,8 @@ use tracing::{info, warn};
 use super::{Actor, Entry, Phase, save::Part};
 use crate::{
     AddRequest, Choice, CoreError, CoreEvent,
-    choice::Offer,
+    choice::{Offer, Offering},
+    list::checked,
     media::parse_selector,
     meta::JobMeta,
     naming::{part_path, work_path},
@@ -42,6 +43,7 @@ impl Actor {
             meta.selector = Some(selector.to_owned());
         }
         meta.ask = req.ask;
+        meta.no_expand = !req.expand;
         let mut rec = JobRecord::new(
             url.as_str(),
             req.dir.unwrap_or_else(|| self.config.download_dir.clone()),
@@ -106,9 +108,10 @@ impl Actor {
             return Ok(());
         }
         if entry.awaits_choice() {
-            return Err(CoreError::NotAllowed(
-                "choose a quality for this download first",
-            ));
+            return Err(CoreError::NotAllowed(match entry.meta.list_len {
+                Some(_) => "choose which items to download first",
+                None => "choose a quality for this download first",
+            }));
         }
         if !entry.rec.state.can_resume() || entry.run.is_some() {
             return Err(CoreError::NotAllowed("this download isn't paused"));
@@ -129,13 +132,40 @@ impl Actor {
         if !entry.awaits_choice() {
             return Err(NOT_WAITING);
         }
-        // Without either of these the choice is checked when the job runs.
         let seen = entry.offer.last_seen();
-        let offered = seen
-            .as_ref()
-            .zip(tools.kit_now())
-            .map(|((info, playlists), kit)| Offered::new(info, kit, playlists));
+        // The length of the list, if it is one.
+        let list_len = match &seen {
+            Some(Offering::List(list)) => Some(list.entries.len()),
+            Some(Offering::Media { .. }) => None,
+            None => entry.meta.list_len,
+        };
+        // Without either of these the choice is checked when the job runs.
+        let offered = match (&seen, tools.kit_now()) {
+            (Some(Offering::Media { info, playlists }), Some(kit)) => {
+                Some(Offered::new(info, kit, playlists))
+            }
+            _ => None,
+        };
         match choice {
+            Choice::Items { items, selector } => {
+                let Some(count) = list_len else {
+                    return Err(CoreError::NotAllowed("this download isn't a list of items"));
+                };
+                let selector = selector.map(|text| text.trim().to_owned());
+                if let Some(text) = &selector {
+                    parse_selector(text)?;
+                }
+                if let Some(Offering::List(list)) = &seen {
+                    return self.choose_items(id, list, items, selector).await;
+                }
+                entry.meta.items = Some(checked(items, count)?);
+                entry.meta.selector = selector.or(entry.meta.selector.take());
+            }
+            _ if list_len.is_some() => {
+                return Err(CoreError::NotAllowed(
+                    "this is a list: choose which of its items to download",
+                ));
+            }
             Choice::Selector(text) => {
                 let selector = parse_selector(text.trim())?;
                 if let Some(offered) = offered {
