@@ -538,32 +538,38 @@ fn has_type(object: &Map<String, Value>, types: &[&str]) -> bool {
 
 /// Every `VideoObject`, `AudioObject` or `MediaObject` in the page's JSON-LD,
 /// however deeply nested (`@graph`, `video`, `mainEntity`, ...), without
-/// those that are encodings of another.
+/// those that are encodings of another, or that stand in another and have no
+/// link: they are part of what that says, like the `audio` of a video.
 fn json_ld_media(page: &str) -> Vec<Map<String, Value>> {
-    fn walk(value: &Value, depth: usize, out: &mut Vec<Map<String, Value>>) {
+    fn walk(value: &Value, depth: usize, in_media: bool, out: &mut Vec<Map<String, Value>>) {
         if depth > MAX_JSON_DEPTH {
             return;
         }
         match value {
             Value::Object(object) => {
                 let is_media = is_media_object(object);
-                if is_media {
+                let has_link = || {
+                    ["contentUrl", "embedUrl"]
+                        .iter()
+                        .any(|k| object.contains_key(*k))
+                };
+                if is_media && (!in_media || has_link()) {
                     out.push(object.clone());
                 }
                 for (key, value) in object {
                     if !(is_media && ENCODINGS.contains(&key.as_str())) {
-                        walk(value, depth + 1, out);
+                        walk(value, depth + 1, in_media || is_media, out);
                     }
                 }
             }
-            Value::Array(items) => items.iter().for_each(|v| walk(v, depth + 1, out)),
+            Value::Array(items) => items.iter().for_each(|v| walk(v, depth + 1, in_media, out)),
             _ => {}
         }
     }
     let mut out = Vec::new();
     for script in html::scripts(page, "application/ld+json") {
         if let Ok(value) = serde_json::from_str::<Value>(script.trim()) {
-            walk(&value, 0, &mut out);
+            walk(&value, 0, false, &mut out);
         }
     }
     out
@@ -1050,6 +1056,11 @@ mod tests {
             let page = found.to_owned() + &json_ld(main);
             assert_eq!(say(&media_of(&page)), "Main & more: /v.m3u8 Some(60000) ");
         }
+        // What stands inside of one is part of it.
+        let song = r#"{"@type":"VideoObject","name":"Song","contentUrl":"/song.mp4",
+            "audio":[{"@type":"AudioObject","name":"Sound"}]}"#;
+        let m = media_of(&(og.to_owned() + &json_ld(song)));
+        assert_eq!(paths(&m), "/main.mp4 /song.mp4");
         // Several leave open which of them it is.
         let others = json_ld(&format!(
             "[{main},{}]",
