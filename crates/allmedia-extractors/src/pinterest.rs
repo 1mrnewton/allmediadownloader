@@ -212,9 +212,22 @@ fn from_reply(reply: &Value, id: &str) -> Result<Extraction, ExtractError> {
     }
 }
 
-/// What the pin holds: the pages of a story, or the
-/// one video or picture.
+/// What the pin holds: the slots of a carousel, the pages of a story, or
+/// the one video or picture.
 fn items(pin: &Value) -> Vec<Item> {
+    let slots: Vec<Item> = pin["carousel_data"]["carousel_slots"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|slot| {
+            video(&slot["videos"]["video_list"])
+                .map(Item::Video)
+                .or_else(|| largest_picture(&slot["images"]).map(Item::Picture))
+        })
+        .collect();
+    if slots.len() > 1 {
+        return slots;
+    }
     let pages: Vec<Item> = pin["story_pin_data"]["pages"]
         .as_array()
         .into_iter()
@@ -228,7 +241,12 @@ fn items(pin: &Value) -> Vec<Item> {
     // in the original size there.
     video(&pin["videos"]["video_list"])
         .map(Item::Video)
-        .or_else(|| pages.into_iter().find(|i| matches!(i, Item::Video(_))))
+        .or_else(|| {
+            pages
+                .into_iter()
+                .chain(slots)
+                .find(|i| matches!(i, Item::Video(_)))
+        })
         .or_else(|| largest_picture(&pin["images"]).map(Item::Picture))
         .into_iter()
         .collect()
@@ -473,6 +491,7 @@ mod tests {
 
     const VIDEO: &str = include_str!("../tests/fixtures/pinterest-video.json");
     const STORY: &str = include_str!("../tests/fixtures/pinterest-story.json");
+    const CAROUSEL: &str = include_str!("../tests/fixtures/pinterest-carousel.json");
     const PICTURE: &str = include_str!("../tests/fixtures/pinterest-picture.json");
     const GONE: &str = include_str!("../tests/fixtures/pinterest-not-found.json");
     const PIN: &str = "1000000000000001";
@@ -550,6 +569,18 @@ mod tests {
         };
         assert_eq!(info.id, PIN);
         assert_eq!(info.duration_ms, Some(14_900));
+    }
+
+    #[test]
+    fn a_carousel_is_a_playlist() {
+        let Ok(Extraction::Playlist(list)) = from_reply(&reply(CAROUSEL), PIN) else {
+            panic!("expected a playlist");
+        };
+        assert!(matches!(
+            list.entries.as_slice(),
+            [PlaylistEntry::Media(v), PlaylistEntry::Url { url }]
+                if v.formats.len() == 1 && url.path().starts_with("/736x/")
+        ));
     }
 
     #[test]
