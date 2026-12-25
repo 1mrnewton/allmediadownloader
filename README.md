@@ -29,6 +29,7 @@ From the creator of the All Media Downloader iOS Shortcut (1MrNewton on RoutineH
 | `crates/allmedia-extract` | Extractor framework: registry, format selector, generic page extractor |
 | `crates/allmedia-extractors` | Site extractors, one file per site |
 | `crates/allmedia-hls` | HLS playlist parser (master and media playlists), no I/O |
+| `crates/allmedia-js` | Small JavaScript sandbox for a site's own player code |
 | `crates/allmedia-media` | Media operations as data, the backend trait and the router |
 | `crates/allmedia-torrent` | BitTorrent data formats: bencode, `.torrent` files, magnet links |
 | `crates/allmedia-store` | SQLite storage for jobs and settings |
@@ -36,7 +37,6 @@ From the creator of the All Media Downloader iOS Shortcut (1MrNewton on RoutineH
 | `crates/allmedia-testkit` | Local test server used by the tests |
 | `apps/allmedia-desktop` | The gpui desktop app (`allmedia`) |
 | `apps/allmedia-cli` | The `amd` command-line tool |
-| `docs/ARCHITECTURE.md` | Full design and dependency policy |
 | `ROADMAP.md` | Milestones and what's next |
 
 More crates arrive milestone by milestone; see [ROADMAP.md](ROADMAP.md).
@@ -50,7 +50,9 @@ cargo run --release -p allmedia-cli -- info https://example.com/big.iso
 ```
 
 Ctrl-C pauses and saves progress; run the same command again to resume.
-Options: `-o FILE`, `-d DIR`, `-c CONNECTIONS`, `-l 2M` (speed limit), `-H 'Name: value'`.
+Options: `-o FILE`, `-d DIR`, `-f FORMAT` (which quality of a page's media, such as
+`-f 'b[res<=?720]'`), `-c CONNECTIONS`, `-l 2M` (speed limit), `-H 'Name: value'`.
+`amd --help` lists them all.
 
 ## Develop
 
@@ -63,7 +65,8 @@ cargo fmt --all
 
 ## Ground rules
 
-- **Few dependencies.** Read §2.2 of the architecture doc before adding a crate.
+- **Few dependencies.** Small, well-specified things are written here. A new crate
+  needs a reason, written next to it in the manifest.
 - **No DRM circumvention.** Ever.
 - Users are responsible for what they download and must respect the terms
   and copyright of the sites they use.
