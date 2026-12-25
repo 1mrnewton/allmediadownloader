@@ -651,6 +651,28 @@ async fn a_protected_stream_is_named_as_one() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn protection_that_only_the_media_tells_of_is_named_too() {
+    let s = Setup::new("parts-drm-inside", |_| {}).await;
+    // The video of a pair.
+    s.offer_pair(200 * KIB);
+    let protected = fixture("protected.mp4");
+    s.server.add_body(VIDEO, protected.clone(), "\"drm\"");
+    let id = s.add().await;
+    let pair = expect_failure(&s.core, id, FailureKind::Drm).await;
+    s.core.remove(id, true).await.unwrap();
+
+    // A stream whose playlist names no key: its first piece describes
+    // encrypted tracks.
+    let stream = serve_stream(&s.server, "/quiet/", "");
+    s.server.add_body("/quiet/init.mp4", protected, "\"drm\"");
+    s.offer(vec![hls("hls", 720, stream)]);
+    let id = s.add().await;
+    let stream = expect_failure(&s.core, id, FailureKind::Drm).await;
+    assert_eq!(stream, pair);
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_job_saved_before_there_were_parts_finishes() {
     let server = serve(ServerConfig::new(300 * KIB)).await;
     let dir = temp_dir("parts-old-job");

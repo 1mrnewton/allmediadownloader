@@ -591,15 +591,13 @@ fn protected_media_is_recognised_and_refused() {
     let dir = support::scratch("protected");
     let input = place("protected.mp4", &dir).expect("place");
     let error = support::run(remux(input.clone(), dir.join("out.mp4"))).expect_err("protected");
-    let (path, reason) = unreadable(&error);
-    assert_eq!(path, input);
     assert!(
-        reason.starts_with("it is protected (DRM, \"enc"),
-        "{reason}"
+        matches!(&error, MediaError::Protected { path, mark } if *path == input && mark == "encv"),
+        "{error:?}"
     );
     assert!(
-        reason.ends_with("protected media can't be copied"),
-        "{reason}"
+        error.to_string().contains("it is protected (DRM"),
+        "{error}"
     );
 
     // The sound of a protected file is not taken out either.
@@ -609,7 +607,7 @@ fn protected_media_is_recognised_and_refused() {
         convert: None,
     };
     let error = support::run(extract).expect_err("protected");
-    assert!(unreadable(&error).1.contains("protected"), "{error}");
+    assert!(matches!(error, MediaError::Protected { .. }), "{error:?}");
     assert_eq!(listing(&dir), ["protected.mp4"]);
 }
 

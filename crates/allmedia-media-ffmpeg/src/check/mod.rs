@@ -75,9 +75,7 @@ impl Fault {
             Self::Damaged(at) => format!("it is damaged from byte {at} on"),
             Self::Broken { from, .. } => return Self::Damaged(from).of(path, kind),
             Self::Wrong(reason) => reason.into(),
-            Self::Protected(mark) => {
-                format!("it is protected (DRM, \"{mark}\"), and protected media can't be copied")
-            }
+            Self::Protected(mark) => return MediaError::protected(path, mark),
             Self::Io(_, error) => return MediaError::input(path, &error),
             Self::Stopped => return MediaError::Cancelled,
         };
@@ -573,6 +571,7 @@ mod tests {
             Err(
                 MediaError::InputUnreadable { reason, .. } | MediaError::InputUnfit { reason, .. },
             ) => reason,
+            Err(MediaError::Protected { mark, .. }) => format!("protected: {mark}"),
             Err(other) => other.to_string(),
         }
     }
@@ -697,9 +696,9 @@ mod tests {
             let path = folder.join("file");
             fs::write(&path, bytes).expect("write");
             let reason = verdict(media(&path, None, &go_on));
-            assert!(reason.starts_with("it is protected (DRM, "), "{reason}");
+            assert!(reason.starts_with("protected: "), "{reason}");
             let reason = verdict(pieces(std::slice::from_ref(&path), None, &go_on));
-            assert!(reason.starts_with("it is protected (DRM, "), "{reason}");
+            assert!(reason.starts_with("protected: "), "{reason}");
         }
     }
 
@@ -983,7 +982,7 @@ mod tests {
                 fs::write(path, bytes).expect("write");
             }
             let reason = verdict(pieces(&paths, None, &go_on));
-            assert!(reason.starts_with("it is protected (DRM, "), "{reason}");
+            assert!(reason.starts_with("protected: "), "{reason}");
         }
     }
 
@@ -999,7 +998,7 @@ mod tests {
             fs::write(&path, &file).expect("write");
             for said in [None, Some(Container::Mp4)] {
                 let reason = verdict(media(&path, said, &go_on));
-                assert!(reason.starts_with("it is protected (DRM, "), "{reason}");
+                assert!(reason.starts_with("protected: "), "{reason}");
             }
         }
     }
@@ -1066,7 +1065,7 @@ mod tests {
         let file = matroska::tests::encrypted();
         fs::write(&paths[0], &file[..file.len() - 300]).expect("write");
         let reason = verdict(pieces(&paths, Some(Container::WebM), &go_on));
-        assert!(reason.starts_with("it is protected"), "{reason}");
+        assert!(reason.starts_with("protected: "), "{reason}");
     }
 
     #[test]

@@ -119,8 +119,8 @@ impl MediaOutput {
 /// Errors are told apart: a missing input is
 /// [`MediaError::InputMissing`], one that is damaged for certain
 /// [`MediaError::InputUnreadable`], one that is sound as far as the backend
-/// can tell and still can't be used [`MediaError::InputUnfit`], a file
-/// system failure
+/// can tell and still can't be used [`MediaError::InputUnfit`], one that is
+/// under DRM [`MediaError::Protected`], a file system failure
 /// [`MediaError::Io`], and the backend's own failure
 /// [`MediaError::Backend`] with its [`name`](Self::name) and its full
 /// message. Progress follows the rules on [`ProgressSink`].

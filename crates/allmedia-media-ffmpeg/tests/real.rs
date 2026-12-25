@@ -78,6 +78,7 @@ fn refused(op: MediaOp) -> (PathBuf, String) {
             MediaError::InputUnreadable { path, reason }
             | MediaError::InputUnfit { path, reason, .. },
         ) => (path, reason),
+        Err(MediaError::Protected { path, mark }) => (path, format!("protected: {mark}")),
         other => panic!("not refused: {other:?}"),
     }
 }
@@ -1556,7 +1557,7 @@ fn protected_media_is_refused() {
     ] {
         let (path, reason) = refused(op);
         assert_eq!(path, input.path);
-        assert!(reason.starts_with("it is protected (DRM, "), "{reason}");
+        assert!(reason.starts_with("protected: "), "{reason}");
     }
 }
 
@@ -1598,7 +1599,7 @@ fn protection_that_is_easily_missed() {
         };
         for container in [None, Some(Container::Mp4)] {
             let (_, reason) = refused(remux(&odd("cenc.mp4"), container));
-            assert!(reason.starts_with("it is protected (DRM, "), "{reason}");
+            assert!(reason.starts_with("protected: "), "{reason}");
             if container.is_none() {
                 run(remux(&odd("clear.mp4"), container)).expect("nothing wrong with it");
                 fs::remove_file(&out.path).expect("removed");
@@ -1622,10 +1623,7 @@ fn protection_that_is_easily_missed() {
         fs::write(&scrambled, bytes).expect("write");
         for container in [None, Some(Container::Ts)] {
             let (_, reason) = refused(remux(&scrambled, container));
-            assert_eq!(
-                reason,
-                "it is protected (DRM, \"scrambled\"), and protected media can't be copied"
-            );
+            assert_eq!(reason, "protected: scrambled");
         }
     }
     run(remux(&ts, None)).expect("nothing wrong with it");
@@ -1728,7 +1726,7 @@ fn protection_in_a_table_longer_than_a_packet() {
             for op in ops() {
                 let (path, reason) = refused(op);
                 assert_eq!(path, file);
-                assert!(reason.contains("\"SAMPLE-AES\""), "{about}: {reason}");
+                assert_eq!(reason, "protected: SAMPLE-AES", "{about}");
             }
         }
     }
@@ -1818,11 +1816,11 @@ fn a_protected_programme_after_a_clear_opening() {
         };
         let (path, reason) = refused(join(&segments));
         assert_eq!(path, segments[*first]);
-        assert!(reason.starts_with("it is protected (DRM, "), "{reason}");
+        assert!(reason.starts_with("protected: "), "{reason}");
         for op in remuxes {
             let (path, reason) = refused(op);
             assert_eq!(path, whole);
-            assert!(reason.starts_with("it is protected (DRM, "), "{reason}");
+            assert!(reason.starts_with("protected: "), "{reason}");
         }
     }
 }

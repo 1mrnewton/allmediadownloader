@@ -491,13 +491,8 @@ fn open<'a>(input: &Input, watch: &'a Watch<'a>) -> Result<Reading<'a>, MediaErr
     };
 
     if let Some(stream) = demux.streams().iter().find(|stream| protected(stream)) {
-        return Err(MediaError::unreadable(
-            &path,
-            format!(
-                "it is protected (DRM, \"{}\"), and protected media can't be copied",
-                String::from_utf8_lossy(&stream.params.sample_entry)
-            ),
-        ));
+        let mark = String::from_utf8_lossy(&stream.params.sample_entry);
+        return Err(MediaError::protected(&path, mark));
     }
 
     let mut tracks = Vec::new();

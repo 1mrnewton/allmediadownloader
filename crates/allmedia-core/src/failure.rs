@@ -304,6 +304,7 @@ impl From<AssembleError> for Failure {
                      the log has the details",
                 );
             }
+            AssembleError::Finish(MediaError::Protected { .. }) => return ExtractError::Drm.into(),
             // The site sent something that is damaged, mostly.
             AssembleError::Finish(_) => FailureKind::Server,
             AssembleError::Invalid(_) => FailureKind::Internal,

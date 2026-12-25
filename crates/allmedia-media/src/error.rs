@@ -152,6 +152,14 @@ pub enum MediaError {
         /// did not get that far. A codec without a name here is unknown.
         holds: Vec<StreamDesc>,
     },
+    /// A file the operation reads is protected by a DRM system. It is never
+    /// copied, by any backend.
+    Protected {
+        path: PathBuf,
+        /// What it was known by: a code in the file such as `encv`, or the
+        /// name of a scheme.
+        mark: String,
+    },
     /// The backend tried and failed. `message` is the backend's own account,
     /// kept whole so it can go into a bug report.
     Backend {
@@ -233,6 +241,14 @@ impl MediaError {
         }
     }
 
+    /// Shorthand for [`MediaError::Protected`].
+    pub fn protected(path: impl Into<PathBuf>, mark: impl Into<String>) -> Self {
+        Self::Protected {
+            path: path.into(),
+            mark: mark.into(),
+        }
+    }
+
     pub fn is_cancelled(&self) -> bool {
         matches!(self, Self::Cancelled)
     }
@@ -243,6 +259,7 @@ impl MediaError {
             Self::InputMissing { path }
             | Self::InputUnreadable { path, .. }
             | Self::InputUnfit { path, .. }
+            | Self::Protected { path, .. }
             | Self::Io { path, .. } => Some(path),
             _ => None,
         }
@@ -262,6 +279,11 @@ impl fmt::Display for MediaError {
             Self::InputUnfit { path, reason, .. } => {
                 write!(f, "can't use {}: {reason}", path.display())
             }
+            Self::Protected { path, mark } => write!(
+                f,
+                "can't use {}: it is protected (DRM, \"{mark}\"), and protected media can't be copied",
+                path.display()
+            ),
             Self::Backend { backend, message } => write!(f, "{backend} failed: {message}"),
             Self::Cancelled => f.write_str("cancelled"),
             Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
@@ -417,6 +439,11 @@ mod tests {
         assert_eq!(
             MediaError::unfit("/dl/v.mp4", "its audio is MP3", vec![]).to_string(),
             "can't use /dl/v.mp4: its audio is MP3"
+        );
+        assert_eq!(
+            MediaError::protected("/dl/v.mp4", "encv").to_string(),
+            "can't use /dl/v.mp4: it is protected (DRM, \"encv\"), and protected media \
+             can't be copied"
         );
         assert_eq!(
             MediaError::backend("ffmpeg", "exit code 1").to_string(),
