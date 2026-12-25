@@ -329,6 +329,63 @@ async fn queue_respects_max_active() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn pause_all_starts_no_job() {
+    let server = serve(ServerConfig::new(64 * KIB)).await;
+    // The server is slow to answer, so the first job is still finding out
+    // what its link is (and holds the only slot) when everything is paused.
+    server.state.header_delay_ms.store(30_000, Ordering::SeqCst);
+    let dir = temp_dir("pause-all");
+    let mut cfg = config(&dir);
+    cfg.max_active = 1;
+    let core = Core::spawn(cfg).await.unwrap();
+
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        ids.push(
+            core.add(AddRequest::new(server.url().as_str()))
+                .await
+                .unwrap(),
+        );
+    }
+    wait_until("the first job's request", || {
+        server.state.requests.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert_eq!(job(&core, ids[0]).await.state, JobState::Probing);
+
+    let mut events = core.subscribe();
+    core.pause_all().await.unwrap();
+    for id in &ids {
+        assert_eq!(job(&core, *id).await.state, JobState::Paused);
+    }
+    // Pausing the first job frees the slot, but the jobs behind it are being
+    // paused too: none of them may be started just to be stopped again.
+    let mut started = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let CoreEvent::Changed(j) = event
+            && j.state.is_active()
+        {
+            started.push(j.id);
+        }
+    }
+    assert!(started.is_empty(), "pause_all started {started:?}");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        server.state.requests.load(Ordering::SeqCst),
+        1,
+        "only the job that was already running asked the server anything"
+    );
+
+    server.state.header_delay_ms.store(0, Ordering::SeqCst);
+    core.resume_all().await.unwrap();
+    for id in ids {
+        let done = wait_for(&core, id, "completion", is(JobState::Completed)).await;
+        assert_eq!(std::fs::read(done.dest.unwrap()).unwrap(), *server.body);
+    }
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn restart_restores_jobs_and_finishes_them() {
     let server = serve(ServerConfig {
         chunk_delay: Duration::from_millis(5),
