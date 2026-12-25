@@ -126,6 +126,26 @@ async fn no_header_value_login_or_query_is_ever_shown() {
         assert_eq!(refusal.message, expected);
     }
 
+    // Both kinds of quote, in a message that quotes them once more.
+    let url = "anna:hunter2@h.example/f?q='a'&sig=\"s3cr3t\"";
+    let cookie = "session=s3cr3t; b=\"O'Brien\"";
+    let request = with(|l| {
+        l.url = url.into();
+        l.headers[0].value = cookie.into();
+    });
+    let app = async {
+        let Some(Event::Request { answer, .. }) = listener.next().await else {
+            panic!("no request came");
+        };
+        assert!(answer.refuse(&format!("can't take {url:?}: bad header {cookie:?}")));
+    };
+    let ((), reply) = tokio::join!(app, client.send(&request, LIMIT));
+    show(&reply);
+    let Reply::Refused(refusal) = reply.unwrap() else {
+        panic!("it was refused");
+    };
+    assert_eq!(refusal.message, "can't take \"…\": bad header \"…\"");
+
     // Refused before it is sent.
     for request in [
         with(|l| l.url.push('\n')),

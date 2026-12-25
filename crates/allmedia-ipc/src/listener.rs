@@ -75,7 +75,9 @@ impl Answer {
 
     /// Tells the client that the app does not take the request, and why. The
     /// message is for people. The links of the request are shortened to their
-    /// host in it, and its header values left out. It is cut off at any other
+    /// host in it, and its header values left out, as they are or as `{:?}`
+    /// writes them. Only whole ones are recognised: never put a part of one
+    /// in the message, such as a single cookie. It is cut off at any other
     /// link, so say first what matters.
     pub fn refuse(self, message: &str) -> bool {
         let refusal = Refusal::about(&self.secrets, Reason::Declined, message);

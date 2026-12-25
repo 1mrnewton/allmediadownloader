@@ -95,10 +95,14 @@ output, errors and log lines show the names of headers without their values,
 and of a link its scheme and host. Titles and file names are not shown.
 
 The message of a refusal gets the same care: the links and header values of
-the request are found in it, whatever is in them, and replaced. At any other
-link the message is cut off, because nobody can tell where a link with spaces
-in it ends. An address without a scheme that was not in the request is not
-recognised.
+the request are found in it, whatever is in them, and replaced, also where
+`{:?}` wrote them. At any other link the message is cut off, because nobody
+can tell where a link with spaces in it ends.
+
+**Only whole values are recognised.** With the header `session=s3cr3t; lang=en`
+the message `the cookie session=s3cr3t has expired` goes out as it is, so the
+app must not put parts of a header or link in a message. An address without a
+scheme that was not in the request is not recognised either.
 
 What comes in is checked against the limits below and otherwise left as it
 is. **A suggested file name is only a suggestion**: it may contain `../`.

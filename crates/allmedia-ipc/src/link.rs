@@ -86,11 +86,12 @@ impl Secrets {
             return;
         }
         let shown = if link { shown(text) } else { "…".to_owned() };
-        // As `{:?}` writes it.
-        let quoted = text.escape_debug().to_string();
+        // `str::escape_debug` is not the same: it escapes `'` as well.
+        let quoted = format!("{text:?}");
+        let quoted = &quoted[1..quoted.len() - 1];
         if quoted != text {
             self.0.push(Secret {
-                text: quoted,
+                text: quoted.to_owned(),
                 shown: shown.clone(),
                 link,
             });
@@ -322,11 +323,20 @@ mod tests {
                 assert_eq!(about(request, &[], &message), expected);
             }
         }
-        let quoted = "https://h.example/f?q=\"my s3cr3t\"";
-        assert_eq!(
-            about(quoted, &[], &format!("no {quoted:?}!")),
-            "no \"https://h.example/…\"!"
-        );
+        // As `{:?}` writes them.
+        for (url, shown) in [
+            ("https://h.example/f?q=\"my s3cr3t\"", "https://h.example/…"),
+            ("user:pw@h.example/f?q='a'&t=\"s3cr3t\"", "…"),
+            (
+                "https://h.example/f?q=e\u{301}'s \"s3cr3t\"",
+                "https://h.example/…",
+            ),
+        ] {
+            assert_eq!(
+                about(url, &[], &format!("no {url:?}!")),
+                format!("no \"{shown}\"!")
+            );
+        }
         // With a scheme that the user left out.
         assert_eq!(
             about("u:p@h.example/a b", &[], "no https://u:p@h.example/a b"),
@@ -364,5 +374,13 @@ mod tests {
         assert_eq!(hide("bad: session=s3cr3t; a!"), "bad: …!");
         // Short ones only where they stand alone.
         assert_eq!(hide("DNT=1, 100 files"), "DNT=…, 100 files");
+        let value = "session=s3cr3t; b=\"O'Brien\"";
+        for message in [
+            format!("bad header {value}"),
+            format!("bad header {value:?}"),
+        ] {
+            let hidden = about("https://h.example/f", &[value], &message);
+            assert_eq!(hidden.replace('"', ""), "bad header …");
+        }
     }
 }
