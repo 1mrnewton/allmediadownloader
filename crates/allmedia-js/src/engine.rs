@@ -81,10 +81,14 @@ impl Watch {
 }
 
 /// One JavaScript engine with its limits set. The context keeps its runtime
-/// alive, and the runtime keeps the hook that reads `watch`.
+/// alive, and the runtime keeps the hooks that read `watch` and count
+/// `lost_failures`.
 pub(crate) struct Engine {
     context: Context,
     watch: Rc<Watch>,
+    /// How many promises are rejected with a failure of the engine's own
+    /// (see [`convert::engine_gave_up`]) while no script handles them.
+    lost_failures: Rc<Cell<usize>>,
     limits: Limits,
 }
 
@@ -114,9 +118,29 @@ impl Engine {
         let watch = Rc::new(Watch::default());
         let hook_watch = Rc::clone(&watch);
         runtime.set_interrupt_handler(Some(Box::new(move || hook_watch.out_of_time())));
+        // Inside a promise the engine's failures do not end the call: they
+        // become the rejection of a promise, and when nobody handles that
+        // promise they would vanish. The engine reports every rejection
+        // without a handler here, and reports it again if a handler is
+        // attached later, so the count is of failures nobody has seen.
+        let lost_failures = Rc::new(Cell::new(0_usize));
+        let counter = Rc::clone(&lost_failures);
+        runtime.set_host_promise_rejection_tracker(Some(Box::new(
+            move |_ctx, _promise, reason, is_handled| {
+                if convert::engine_gave_up(&reason) {
+                    let lost = counter.get();
+                    counter.set(if is_handled {
+                        lost.saturating_sub(1)
+                    } else {
+                        lost.saturating_add(1)
+                    });
+                }
+            },
+        )));
         Ok(Self {
             context,
             watch,
+            lost_failures,
             limits,
         })
     }
@@ -170,6 +194,12 @@ impl Engine {
             // would in a browser, also when it ended by throwing.
             if !outcome.as_ref().is_err_and(JsError::is_limit) && run_queued_callbacks(&ctx, watch)
             {
+                outcome = Err(JsError::MemoryLimit);
+            }
+            // A failure of the engine's own that ended up as the rejection
+            // of a promise nobody handles is as uncaught as one that ended
+            // the script.
+            if self.lost_failures.get() > 0 {
                 outcome = Err(JsError::MemoryLimit);
             }
             // An interrupted call is out of time whatever it seemed to
