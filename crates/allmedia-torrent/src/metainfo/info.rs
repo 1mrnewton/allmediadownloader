@@ -46,6 +46,9 @@ impl File {
     /// The path of the file inside the torrent, as the torrent gives it:
     /// folder names, then the file name. For showing to people; a path to
     /// write to comes from [`Info::safe_path`].
+    ///
+    /// Never empty for a file with content. A [padding
+    /// file](Self::is_padding) need not have a path, and then this is empty.
     pub fn path(&self) -> &[String] {
         &self.path
     }
@@ -296,7 +299,7 @@ fn files(list: &Value<'_>) -> Result<Vec<File>, Error> {
             .get("attr")
             .and_then(Value::as_bytes)
             .is_some_and(|flags| flags.contains(&b'p'));
-        let path = file_path(dict, index)?;
+        let path = file_path(dict, index, padding)?;
         // Padding is never written, so its path takes no place on disk and
         // cannot be in the way of anything. It usually is `.pad/<length>`,
         // the same for every padding file of one length.
@@ -319,15 +322,19 @@ fn files(list: &Value<'_>) -> Result<Vec<File>, Error> {
 }
 
 /// The path of file number `file`, each part checked.
-fn file_path(dict: &Dict<'_>, file: usize) -> Result<Vec<String>, Error> {
+///
+/// A padding file may come without one (BEP 47 asks readers not to insist
+/// on it) and then has the empty path. One that is given is held to the
+/// same rules as any other.
+fn file_path(dict: &Dict<'_>, file: usize, padding: bool) -> Result<Vec<String>, Error> {
     let path = match utf8_path(dict) {
         Some(path) => path,
         None => {
-            let parts = dict
-                .get("path")
-                .ok_or(Error::Missing("path"))?
-                .as_list()
-                .ok_or(Error::WrongType("path"))?;
+            let parts = match dict.get("path") {
+                Some(parts) => parts.as_list().ok_or(Error::WrongType("path"))?,
+                None if padding => return Ok(Vec::new()),
+                None => return Err(Error::Missing("path")),
+            };
             let mut path = Vec::new();
             for part in parts {
                 let bytes = part.as_bytes().ok_or(Error::WrongType("path"))?;
@@ -866,6 +873,57 @@ mod tests {
                 Some(PathBuf::from("folder/c")),
             ]
         );
+    }
+
+    #[test]
+    fn a_padding_file_needs_no_path() {
+        let bare = || Item::dict([("attr", Item::from("p")), ("length", Item::from(1))]);
+        let info = parse(multi(vec![
+            file(3, &["a"]),
+            bare(),
+            file(3, &["b"]),
+            bare(),
+        ]))
+        .unwrap();
+        let files = info.files();
+        assert!(files[1].is_padding() && files[3].is_padding());
+        assert!(files[1].path().is_empty() && files[3].path().is_empty());
+        assert_eq!((files[1].offset(), files[1].length()), (3, 1));
+        assert_eq!(files[2].offset(), 4);
+        assert_eq!(info.total_length(), 8);
+        assert_eq!(info.safe_path(1), None);
+        assert_eq!(info.safe_path(2), Some(PathBuf::from("folder/b")));
+        // Only padding is let off.
+        let hidden = Item::dict([("attr", Item::from("h")), ("length", Item::from(1))]);
+        assert_eq!(parse(multi(vec![hidden])), Err(Error::Missing("path")));
+    }
+
+    #[test]
+    fn a_path_given_for_a_padding_file_is_still_checked() {
+        let pad_at = |path: Item| {
+            let pad = Item::dict([
+                ("attr", Item::from("p")),
+                ("length", Item::from(1)),
+                ("path", path),
+            ]);
+            parse(multi(vec![file(3, &["a"]), pad]))
+        };
+        let unsafe_path = |problem| Err(Error::UnsafePath { file: 1, problem });
+        let parts = |parts: &[&str]| Item::list(parts.iter().map(|part| Item::from(*part)));
+        assert_eq!(
+            pad_at(parts(&["..", "1"])),
+            unsafe_path(PathProblem::ParentDir)
+        );
+        assert_eq!(
+            pad_at(parts(&["", "etc"])),
+            unsafe_path(PathProblem::Absolute)
+        );
+        assert_eq!(
+            pad_at(parts(&[".pad/1"])),
+            unsafe_path(PathProblem::Separator)
+        );
+        assert_eq!(pad_at(parts(&[])), unsafe_path(PathProblem::Empty));
+        assert_eq!(pad_at(Item::from(".pad")), Err(Error::WrongType("path")));
     }
 
     #[test]
