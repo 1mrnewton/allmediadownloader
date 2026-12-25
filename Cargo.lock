@@ -92,9 +92,11 @@ name = "allmedia-desktop"
 version = "0.1.0"
 dependencies = [
  "allmedia-core",
+ "allmedia-log",
  "gpui",
  "libc",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -147,6 +149,13 @@ name = "allmedia-js"
 version = "0.1.0"
 dependencies = [
  "rquickjs",
+]
+
+[[package]]
+name = "allmedia-log"
+version = "0.1.0"
+dependencies = [
+ "tracing",
 ]
 
 [[package]]
