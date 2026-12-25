@@ -45,13 +45,22 @@ says so: "Recordings (first 1000 files)".
 
 A video on Bluesky, Pinterest, Reddit or X can be a stream, a plain file, or
 both. The stream's manifest is read, and each quality in it is a format of its
-own beside the files, with its size, codecs and bitrate. A quality that a file
-has in the same size is left out, because a file downloads better.
+own beside the files, with its size, codecs and bitrate. A quality is left out
+where a file has it in the same size and with its sound, because a file
+downloads better.
+
+Sites don't always say how big the picture in a file is. The best file is then
+asked itself: a small part of an MP4 tells. A file whose size stays unknown
+hides no quality, and is not the default beside one whose size is known.
 
 ## Protected media
 
 Protected media is never downloaded. Where a site or a stream says that it is
 under DRM, that is the answer.
+
+In a post with several items, a protected video is left out, and so is one that
+the site doesn't give. The title of the list says so: "Paper boat (without 1
+protected video)".
 
 ## Use
 
