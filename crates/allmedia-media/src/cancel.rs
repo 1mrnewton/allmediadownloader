@@ -415,4 +415,36 @@ mod tests {
             assert_eq!(waiting(&token), 0);
         });
     }
+
+    #[test]
+    fn a_replaced_waker_is_dropped_outside_the_list() {
+        finishes(|| {
+            let token = CancelToken::new();
+            let mut outer = Box::pin(token.cancelled());
+            {
+                // The list ends up with the only copy of this waker.
+                let waker = OwnsAWait::on(&token);
+                assert!(
+                    outer
+                        .as_mut()
+                        .poll(&mut Context::from_waker(&waker))
+                        .is_pending()
+                );
+            }
+            assert_eq!(waiting(&token), 2);
+            // A poll with another waker replaces that one, which drops it
+            // and the wait it owns.
+            let count = Arc::new(Count::default());
+            let other = Waker::from(Arc::clone(&count));
+            assert!(
+                outer
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&other))
+                    .is_pending()
+            );
+            assert_eq!(waiting(&token), 1);
+            token.cancel();
+            assert_eq!(count.woken(), 1);
+        });
+    }
 }
