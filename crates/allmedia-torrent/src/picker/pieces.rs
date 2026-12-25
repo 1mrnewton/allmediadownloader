@@ -37,9 +37,19 @@ const ALLOWED_LIMIT: usize = 128;
 /// may share it.
 const PASSED_LIMIT: u8 = 3;
 
-/// A piece that is reserved for a slow peer is left to it for so long at
-/// least, and also if it needs no longer for the rest.
+/// A slow peer keeps a piece for so long at least, and also if it needs no
+/// longer for the rest.
 const PATIENCE: Duration = Duration::from_secs(10);
+
+/// After a piece was started over so many times because somebody was slow,
+/// [`PATIENCE`] doubles with each further time. So a peer that goes on sending
+/// gets the piece done, however many others come.
+const OVERTAKEN_LIMIT: u8 = 2;
+
+/// The bytes per second expected of a peer that has not sent anything yet.
+/// Low, because a piece that is on its way may be thrown away on the strength
+/// of it.
+const UNKNOWN_SPEED: u64 = 32 * 1024;
 
 /// The requests to keep open at a peer, whatever its speed.
 const FEWEST_REQUESTS: usize = 4;
@@ -195,11 +205,13 @@ impl Peer {
         }
     }
 
-    /// How long it would need for so many bytes. No time at all if that is
-    /// not known, so that a new peer gets to show it.
+    /// How long it would need for so many bytes.
     fn time_for(&self, bytes: u32) -> Duration {
-        let seconds = u64::from(bytes).checked_div(self.best_speed);
-        Duration::from_secs(seconds.unwrap_or(0))
+        let speed = match self.best_speed {
+            0 => UNKNOWN_SPEED,
+            speed => speed,
+        };
+        Duration::from_secs(u64::from(bytes) / speed)
     }
 
     /// True if the peer can be asked for the piece.
@@ -216,12 +228,23 @@ struct Doubt {
     failed: u32,
     /// How often the one peer could not go on with it since it last failed.
     passed: u8,
+    /// How often it was started over because somebody was slow. Not forgotten
+    /// when it fails.
+    overtaken: u8,
+    /// One of those times it went to a peer of unknown speed.
+    guessed: bool,
 }
 
 impl Doubt {
     /// True if the piece is to come from one peer.
     fn is_from_one(&self) -> bool {
         self.failed > 0 && !self.is_open_to_all()
+    }
+
+    /// How long a slow peer has the piece before another may start it over.
+    fn patience(&self) -> Duration {
+        let doubled = self.overtaken.saturating_sub(OVERTAKEN_LIMIT);
+        PATIENCE.saturating_mul(1 << doubled.min(20))
     }
 
     fn is_open_to_all(&self) -> bool {
@@ -709,11 +732,18 @@ impl Picker {
             let shared = shared.into_iter().flatten().flatten().map(|key| key.index);
             let is_open = |index: &u32| self.doubts.get(index).is_some_and(Doubt::is_open_to_all);
             let is_slow = |index: &u32| {
+                let doubt = self.doubts.get(index).copied().unwrap_or_default();
+                if doubt.guessed && known.best_speed == 0 {
+                    // One try for each piece, or peers that never send could
+                    // take turns.
+                    return false;
+                }
+                let patience = doubt.patience();
                 let needed = known.time_for(self.piece_size(*index));
                 self.begun.get(index).is_some_and(|begun| {
                     begun.owner != Some(peer)
-                        && begun.age(now) >= PATIENCE
-                        && begun.time_left(now) >= PATIENCE.max(needed.saturating_mul(2))
+                        && begun.age(now) >= patience
+                        && begun.time_left(now) >= patience.max(needed.saturating_mul(2))
                 })
             };
             found = self
@@ -725,6 +755,10 @@ impl Picker {
                 .find(|index| look(index) && is_slow(index) && !known.is_asked(*index));
             if let Some(index) = found {
                 self.looked += looked;
+                let guessed = known.best_speed == 0;
+                let doubt = self.doubts.entry(index).or_default();
+                doubt.overtaken = doubt.overtaken.saturating_add(1);
+                doubt.guessed |= guessed;
                 self.take_from_slow(index, now);
                 return found;
             }
@@ -1298,15 +1332,13 @@ impl Picker {
 
     /// Drops what there is of a begun piece because somebody else is faster,
     /// and closes the requests for it.
-    ///
-    /// This is not counted: every time the piece is with a peer that is twice
-    /// as fast, so it ends by itself. Whoever has lost it is no longer taken
-    /// to be as fast as it once was, or it would get it back.
     fn take_from_slow(&mut self, index: u32, now: Duration) {
         if let Some(begun) = self.forget(index) {
             for (peer, block) in begun.waiting() {
                 if let Some(known) = self.peers.get_mut(&peer) {
                     known.requests.remove(&block);
+                    // It is no longer taken to be as fast as it once was, or
+                    // it would get the piece back.
                     known.best_speed = known.speed.per_second(now).max(1);
                     self.closed.push((peer, block));
                 }

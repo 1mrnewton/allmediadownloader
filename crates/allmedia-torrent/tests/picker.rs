@@ -783,28 +783,73 @@ fn requests_closed_at_a_peer_that_has_left_need_no_cancel() {
 }
 
 #[test]
-fn a_piece_goes_from_slow_to_faster_peers_and_not_back() {
-    let (mut picker, index) = failed_by_two(1);
-    let peers: Vec<PeerKey> = (10..16).map(PeerKey).collect();
-    for peer in &peers {
-        join(&mut picker, *peer, Bitfield::all(5));
+fn a_piece_that_was_started_over_often_is_left_alone_for_longer() {
+    let info = even(5, 4);
+    let mut picker = past_the_start(&info);
+    let known = [A, B, C, D];
+    for peer in known {
+        join(&mut picker, peer, Bitfield::all(5));
+        let block = picker.next(peer, 1, NOW);
+        deliver(&mut picker, peer, &block);
     }
-    let blocks = picker.next(peers[0], 2, NOW);
-    let mut now = NOW;
-    // Nobody knows yet how fast these are, so each gets to show it.
-    for pair in peers.windows(2) {
-        now += s(9);
-        assert_eq!(picker.next(pair[1], 2, now), []);
-        now += s(1);
-        // This one was slow already.
-        assert_eq!(picker.next(peers[0], 2, now), []);
-        assert_eq!(picker.next(pair[1], 2, now), blocks);
-        assert_eq!(picker.to_cancel().len(), 2);
+    assert_eq!(picker.failed(0).suspects, known);
+    let unknown = [10, 11, 12].map(PeerKey);
+    for peer in unknown {
+        join(&mut picker, peer, Bitfield::all(5));
+    }
+    let blocks = picker.next(unknown[0], 4, NOW);
+    assert_eq!(blocks.len(), 4);
+
+    // Nobody sends anything. One whose speed nobody knows gets one try.
+    assert_eq!(picker.next(unknown[1], 4, NOW + s(9)), []);
+    assert_eq!(picker.next(unknown[1], 4, NOW + s(10)), blocks);
+    assert_eq!(picker.to_cancel().len(), 4);
+    assert_eq!(picker.next(unknown[2], 4, NOW + s(30)), []);
+    // Then the others follow, after 10, 10, 20 and 40 seconds.
+    let mut since = NOW + s(10);
+    for (peer, patience) in known.into_iter().zip([10, 10, 20, 40]) {
+        assert_eq!(picker.next(peer, 4, since + s(patience - 1)), []);
+        since += s(patience);
+        assert_eq!(picker.next(peer, 4, since), blocks, "{peer}");
+        assert_eq!(picker.to_cancel().len(), 4);
+        // Whoever has lost it does not get it back.
+        assert_eq!(picker.next(unknown[0], 4, since + s(1000)), []);
     }
     // However often that was, the piece comes from one peer.
-    assert_eq!(picker.next(A, 2, now), []);
-    deliver(&mut picker, peers[5], &blocks);
-    assert_eq!(picker.failed(index).bad, Some(peers[5]));
+    for block in &blocks {
+        assert_ne!(picker.received(D, *block, since), Received::Unwanted);
+    }
+    assert_eq!(picker.failed(0).bad, Some(D));
+}
+
+#[test]
+fn a_steady_peer_keeps_a_piece_however_many_others_come() {
+    let info = even(5, 256);
+    let mut picker = past_the_start(&info);
+    join(&mut picker, A, Bitfield::all(5));
+    join(&mut picker, B, Bitfield::all(5));
+    for peer in [A, B] {
+        let half = picker.next(peer, 128, NOW);
+        deliver(&mut picker, peer, &half);
+    }
+    picker.failed(0);
+    picker.leave(A);
+    picker.leave(B);
+    join(&mut picker, C, Bitfield::all(5));
+    let blocks = picker.next(C, 256, NOW);
+    // Two blocks a second, and every five seconds somebody new.
+    for (second, pair) in (1..).zip(blocks.chunks(2)) {
+        let now = NOW + s(second);
+        for block in pair {
+            assert_ne!(picker.received(C, *block, now), Received::Unwanted);
+        }
+        if second % 5 == 0 {
+            let new = PeerKey(100 + second);
+            join(&mut picker, new, Bitfield::all(5));
+            assert_eq!(picker.next(new, 4, now), []);
+        }
+    }
+    assert_eq!(picker.failed(0).bad, Some(C));
 }
 
 #[test]
@@ -996,6 +1041,16 @@ struct Race {
     /// Blocks that are wrong as they are on the disk now.
     spoiled: BTreeSet<Block>,
     now: Duration,
+    /// All bytes that came, also those that were of no use.
+    bytes: u64,
+}
+
+/// Peers that join a [`Race`] one after another for as long as it lasts.
+#[derive(Clone, Copy)]
+struct Joiners {
+    every: Duration,
+    /// In KiB a second.
+    speed: u64,
 }
 
 impl Race {
@@ -1005,6 +1060,17 @@ impl Race {
     /// so many KiB a second. With `bad`, the first one spoils every block and
     /// is sent away once it is named.
     fn run(info: &Info, seed: u64, speeds: &[u64], bad: bool) -> Duration {
+        Self::run_with(info, seed, speeds, bad, None).now
+    }
+
+    /// The same with others that join later.
+    fn run_with(
+        info: &Info,
+        seed: u64,
+        speeds: &[u64],
+        bad: bool,
+        joiners: Option<Joiners>,
+    ) -> Self {
         let count = info.piece_count() as u32;
         let mut race = Self {
             picker: Picker::new(info, &Bitfield::none(count), seed).expect("a picker"),
@@ -1012,15 +1078,23 @@ impl Race {
             asked: BTreeMap::new(),
             spoiled: BTreeSet::new(),
             now: Duration::ZERO,
+            bytes: 0,
         };
+        let mut speeds = speeds.to_vec();
         for number in 0..speeds.len() {
-            let peer = PeerKey(number as u64);
-            join(&mut race.picker, peer, Bitfield::all(count));
-            race.peers.insert(peer, (VecDeque::new(), 0));
+            race.join(PeerKey(number as u64));
         }
+        let mut next_joins = joiners.map(|joiners| joiners.every);
         while !race.picker.is_complete() {
             assert!(race.now < s(20_000), "stuck");
-            for (peer, speed) in (0..).map(PeerKey).zip(speeds) {
+            if let Some(joiners) = joiners
+                && next_joins.is_some_and(|at| at <= race.now)
+            {
+                race.join(PeerKey(speeds.len() as u64));
+                speeds.push(joiners.speed);
+                next_joins = Some(race.now + joiners.every);
+            }
+            for (peer, speed) in (0..).map(PeerKey).zip(&speeds) {
                 race.ask(peer);
                 for block in race.sent(peer, speed * 1024) {
                     race.receive(peer, block, bad && peer == PeerKey(0));
@@ -1028,7 +1102,13 @@ impl Race {
             }
             race.now += Self::TICK;
         }
-        race.now
+        race
+    }
+
+    fn join(&mut self, peer: PeerKey) {
+        let count = self.picker.pieces().pieces();
+        join(&mut self.picker, peer, Bitfield::all(count));
+        self.peers.insert(peer, (VecDeque::new(), 0));
     }
 
     fn cancel(&mut self, peer: PeerKey, block: Block) {
@@ -1086,6 +1166,7 @@ impl Race {
             return;
         }
         self.asked.remove(&(peer, block));
+        self.bytes += u64::from(block.length);
         let received = self.picker.received(peer, block, self.now);
         let Received::New { complete, cancel } = received else {
             return;
@@ -1164,6 +1245,40 @@ fn slow_peers_do_not_take_pieces_from_each_other_for_ever() {
             // What the fastest good one needs for two pieces.
             let fastest = speeds[1..].iter().max().copied().unwrap_or(1);
             assert!(mixed < good + s(2 * 4096 / fastest), "{pieces}, {speeds:?}");
+        }
+    }
+}
+
+#[test]
+fn a_spoiled_last_piece_is_done_though_new_peers_keep_joining() {
+    // How long one of the steady peers needs for the whole piece.
+    for (mib, speed, alone) in [
+        (2, 100, 21),
+        (4, 100, 41),
+        (8, 100, 82),
+        (16, 100, 164),
+        // So slow that somebody unknown is given a try.
+        (4, 10, 410),
+    ] {
+        let info = info(mib << 20, &[mib << 20]);
+        let speeds = [5, speed, speed, speed, speed, speed, speed];
+        for joiner in [speed, 0, 1] {
+            for every in [5, 15, 60, 150] {
+                let joiners = Joiners {
+                    every: s(every),
+                    speed: joiner,
+                };
+                let race = Race::run_with(&info, 1, &speeds, true, Some(joiners));
+                let (time, fetched) = (race.now, race.bytes >> 20);
+                println!(
+                    "{mib} MiB, {speed} KiB/s, {joiner} every {every} s: {time:?}, {fetched} MiB"
+                );
+                // Everything once until it fails, and then once more from
+                // one peer. What is slow may be started over a few times.
+                let tries = if speed > 32 { 2 } else { 4 };
+                assert!(time <= s(alone * tries), "{time:?}");
+                assert!(fetched <= mib * tries, "{fetched} MiB");
+            }
         }
     }
 }

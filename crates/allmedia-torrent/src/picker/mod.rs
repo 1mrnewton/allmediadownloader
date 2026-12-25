@@ -74,10 +74,18 @@
 //!   more, and then the count starts anew.
 //! - if the first one is slow: it has had the piece for ten seconds, and will
 //!   need ten more and twice as long for the rest as the other for all of it.
-//!   So one slow peer does not hold up the end of a download. This is as often
-//!   as there is a peer that is so much faster, and the piece still comes from
-//!   one peer. A peer on probation does the same with pieces that others
-//!   share, because it may not add to those.
+//!   So one slow peer does not hold up the end of a download, and the piece
+//!   still comes from one peer. A peer on probation does the same with pieces
+//!   that others share, because it may not add to those.
+//!
+//! How fast the other one will be is only a guess, and new peers may join for
+//! ever. Two things keep a piece from being started over again and again:
+//!
+//! - A peer that has not sent anything yet is expected to be slow, with 32 KiB
+//!   a second, and only one such peer gets a try at each piece.
+//! - From the fourth time on, the ten seconds double with every time a slow
+//!   peer has lost the piece. A peer that needs a time `t` for the piece and
+//!   sends steadily can lose it only until they are more than `t / 2`.
 //!
 //! The blocks that had come are then asked for again, also those that
 //! [`Picker::received`] had called new. The requests that are still open at a
