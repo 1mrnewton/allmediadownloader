@@ -103,6 +103,7 @@ impl Render for Scrollbar {
         lane.child(
             div()
                 .id("thumb")
+                .debug_selector(|| "thumb".into())
                 .absolute()
                 .top(top)
                 .left(px((SCROLLBAR_LANE - SCROLLBAR_THUMB_W) / 2.))

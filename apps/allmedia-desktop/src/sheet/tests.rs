@@ -5,9 +5,9 @@ use std::{cell::RefCell, path::PathBuf, rc::Rc, time::Duration};
 
 use allmedia_core::FormatKind;
 use gpui::{
-    AppContext, Bounds, Context, Entity, FocusHandle, IntoElement, Modifiers, Pixels, Render,
-    ScrollDelta, ScrollWheelEvent, SharedString, TestAppContext, VisualTestContext, Window, div,
-    point, prelude::*, px, size,
+    AppContext, Bounds, Context, Entity, FocusHandle, IntoElement, Modifiers, MouseButton, Pixels,
+    Render, ScrollDelta, ScrollWheelEvent, SharedString, TestAppContext, VisualTestContext, Window,
+    div, point, prelude::*, px, size,
 };
 
 use super::*;
@@ -544,6 +544,26 @@ fn only_the_videos_in_sight_are_drawn(cx: &mut TestAppContext) {
     assert_eq!((items.len(), items.last()), (1999, Some(&1998)));
 }
 
+#[gpui::test]
+fn the_scrollbar_can_be_dragged_to_the_end(cx: &mut TestAppContext) {
+    let mut sheet = open(several(2000), cx);
+    assert!(sheet.cx.debug_bounds("thumb").is_none(), "it is at rest");
+    let focus = sheet.focused();
+    sheet.scroll_down(px(10.));
+    let (thumb, body) = (sheet.bounds("thumb").center(), sheet.bounds("body"));
+    let (left, none) = (MouseButton::Left, Modifiers::default());
+    sheet.cx.simulate_mouse_down(thumb, left, none);
+    // The pointer leaves the bar and the body on its way.
+    let end = point(thumb.x - px(200.), body.bottom() + px(20.));
+    sheet.cx.simulate_mouse_move(end, left, none);
+    sheet.bounds("video 1999");
+    sheet.cx.simulate_mouse_up(end, left, none);
+    let there = sheet.scrolled();
+    sheet.cx.simulate_mouse_move(thumb, None, none);
+    assert_eq!(sheet.scrolled(), there, "it was let go");
+    assert_eq!(sheet.focused(), focus);
+}
+
 // ---- a fresh offer and messages ---------------------------------------------------
 
 #[gpui::test]
@@ -626,6 +646,9 @@ fn the_smallest_window_shows_the_presets_and_the_buttons(cx: &mut TestAppContext
     let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
     let mut sheet = open(one(&ids), cx);
     sheet.make_window_smallest();
+    // At its tallest.
+    sheet.click("all formats");
+    sheet.keys("up");
     let whole = sheet.bounds("sheet");
     let (_, window) = WINDOW_MIN;
     assert_eq!(whole.size.height, px(window - SHEET_WINDOW_MARGIN));
@@ -642,10 +665,8 @@ fn the_smallest_window_shows_the_presets_and_the_buttons(cx: &mut TestAppContext
     assert_eq!(last.size.height, px(PRESET_ROW_H));
     assert!(last.bottom() <= body.bottom());
     // The body scrolls, and nothing else moves.
-    sheet.click("all formats");
-    let before = sheet.scrolled();
-    sheet.scroll_down(px(100.));
-    assert_eq!(sheet.scrolled(), before + px(100.));
+    sheet.scroll_down(px(50.));
+    assert_eq!(sheet.scrolled(), px(50.));
     assert_eq!(sheet.bounds("header"), header);
     assert_eq!(sheet.bounds("footer"), footer);
 }
