@@ -325,8 +325,10 @@ mod tests {
     }
 
     fn tag() -> MediaOp {
-        let mut tags = Tags::default();
-        tags.title = Some("A clip".into());
+        let tags = Tags {
+            title: Some("A clip".into()),
+            ..Tags::default()
+        };
         MediaOp::Tag {
             input: Input::new("/dl/clip.m4a", vec![aac().in_container(Container::M4a)]),
             out: Output::new("/dl/clip.m4a", Container::M4a),

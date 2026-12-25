@@ -222,9 +222,11 @@ mod tests {
 
     #[test]
     fn tags_start_empty() {
-        let mut tags = Tags::default();
-        assert!(tags.is_empty());
-        tags.title = Some("A clip".into());
+        assert!(Tags::default().is_empty());
+        let tags = Tags {
+            date: Some("2024-05-17".into()),
+            ..Tags::default()
+        };
         assert!(!tags.is_empty());
     }
 }
