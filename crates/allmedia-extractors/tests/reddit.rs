@@ -113,3 +113,67 @@ async fn video_link_without_its_post() {
         Err(ExtractError::NotFound)
     ));
 }
+
+/// Where Reddit says which post a video belongs to, both links to the video
+/// offer the same files, also if the post's page itself is refused.
+#[tokio::test]
+async fn video_link_offers_the_files_of_its_post() {
+    let direct = media(from_pages(LINK, vec![Page::new(EMBED_PATH, "text/html", EMBED)]).await);
+    for status in [200, 403] {
+        let post = "/web/r/aww/comments/1abc23/a_slug/?share=x";
+        let pages = vec![
+            Page::redirect("/web/video/vid0example1", post),
+            Page::new(post, "text/html", "").with_status(status),
+            Page::new(EMBED_PATH, "text/html", EMBED),
+        ];
+        let info = media(from_pages("https://v.redd.it/vid0example1", pages).await);
+        assert_eq!(info.id, "1abc23");
+        assert_eq!(ids(&info), ids(&direct));
+        assert!(ids(&info).contains(&"mp4-1280"));
+        let files = |info: &MediaInfo| -> Vec<Url> {
+            let files = info.formats.iter().filter(|f| f.id.starts_with("mp4-"));
+            files.map(|f| f.url.clone()).collect()
+        };
+        assert_eq!(files(&info), files(&direct));
+    }
+}
+
+#[tokio::test]
+async fn rate_limit_on_a_video_link_is_reported() {
+    let page = Page::new("/web/video/vid0example1", "text/html", "")
+        .with_status(429)
+        .with_header("Retry-After", "0");
+    assert!(matches!(
+        from_pages("https://v.redd.it/vid0example1", vec![page]).await,
+        Err(ExtractError::RateLimited)
+    ));
+}
+
+#[tokio::test]
+async fn listings_are_recognised() {
+    for link in [
+        "https://www.reddit.com/r/aww/",
+        "https://www.reddit.com/user/sample_user/submitted/",
+    ] {
+        let got = from_pages(link, Vec::new()).await;
+        assert!(
+            matches!(got, Err(ExtractError::NotSupported("Reddit listings"))),
+            "{link}: {got:?}"
+        );
+    }
+}
+
+/// The JSON form says why it refuses; the embed page only that it does.
+#[tokio::test]
+async fn refusal_with_a_reason() {
+    let body = r#"{"reason":"private","message":"Forbidden","error":403}"#;
+    let pages = vec![
+        Page::new(EMBED_PATH, "text/html", GONE),
+        Page::new(JSON_PATH, "application/json", body).with_status(403),
+    ];
+    let got = from_pages(LINK, pages).await;
+    assert!(
+        matches!(&got, Err(ExtractError::Refused(why)) if why.contains("private")),
+        "{got:?}"
+    );
+}
