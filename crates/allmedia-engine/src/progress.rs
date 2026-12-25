@@ -92,9 +92,10 @@ impl Rise {
 /// The speed is an average over the last few seconds, or over the time since
 /// the start while that is shorter.
 ///
-/// Connections add to the counter one write buffer at a time, each at its own
-/// pace. On a slow transfer the counter can stand still for ten seconds, or
-/// rise twice in a tenth of one. Two things keep a steady transfer steady:
+/// Connections add to the counter one write at a time, each at its own pace.
+/// The meter expects no more than writes of up to 256 KiB. With those, the
+/// counter of a slow transfer can stand still for ten seconds, or rise twice in
+/// a tenth of one. Two things keep a steady transfer steady:
 ///
 /// - The average is weighted: the middle of the window counts most and its ends
 ///   hardly at all. A write then enters and leaves it gradually. In a plain
@@ -107,8 +108,8 @@ impl Rise {
 /// The speed falls during a silence, and one as long as the window is a stall,
 /// with a speed of 0. After a stall the averages start afresh.
 ///
-/// When connections finish they write what is left in their buffers, so in its
-/// last seconds a slow transfer can read up to 20% too fast.
+/// When connections finish they write what is left in their buffers. If those
+/// are large for the speed, the last seconds can read up to 20% too fast.
 #[derive(Debug, Clone)]
 pub struct SpeedMeter {
     /// When the first reading was taken.
