@@ -672,8 +672,7 @@ fn formats(item: &Value) -> Vec<Format> {
 fn frame_in_link(url: &Url) -> Option<(u32, u32)> {
     url.path_segments()?.find_map(|segment| {
         let (w, h) = segment.split_once('x')?;
-        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-        (digits(w) && digits(h)).then(|| Some((w.parse().ok()?, h.parse().ok()?)))?
+        Some((w.parse().ok()?, h.parse().ok()?))
     })
 }
 
