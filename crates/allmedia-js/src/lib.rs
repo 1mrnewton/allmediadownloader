@@ -1,6 +1,7 @@
 //! A sandboxed JavaScript runtime for running small untrusted scripts.
 
 mod convert;
+mod engine;
 mod error;
 mod limits;
 mod sandbox;

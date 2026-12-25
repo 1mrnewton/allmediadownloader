@@ -9,7 +9,7 @@ use std::mem::size_of;
 use rquickjs::{Ctx, Type};
 
 use crate::Value;
-use crate::sandbox::Watch;
+use crate::engine::Watch;
 
 /// How deep arrays and objects may nest. An object that contains itself has
 /// no end, and this is where copying it stops.
