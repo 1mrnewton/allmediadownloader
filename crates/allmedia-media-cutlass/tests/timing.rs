@@ -48,8 +48,7 @@ fn each<T: Sync>(cases: &[T], check: impl Fn(&T) + Sync) {
         for _ in 0..16 {
             scope.spawn(|| {
                 while let Some(case) = cases.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let _dbg =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(case)));
+                    check(case);
                 }
             });
         }
@@ -1562,6 +1561,67 @@ fn one_wrong_bit_in_the_last_time_refuses_nothing() {
                 assert!(off < near, "{name}: {number} is off by {off}");
             }
         }
+    });
+}
+
+#[test]
+fn one_wrong_bit_where_a_piece_starts_refuses_nothing() {
+    let mut cases = Vec::new();
+    for fixture in ["h264", "plain", "hevc"] {
+        let firsts = [0, 1, 2, 25, 26, 27, 50, 51, 52].map(|number| (ts::PICTURE, number));
+        let sounds = [0, 1, 2].map(|number| (ts::SOUND, number));
+        for (stream, number) in firsts.into_iter().chain(sounds) {
+            for shown in [true, false] {
+                cases.extend((12..33).map(|bit| (fixture, stream, number, shown, bit)));
+            }
+        }
+    }
+    each(&cases, |(fixture, stream, number, shown, bit)| {
+        let mut pieces = Pieces::of(fixture);
+        if !pieces.damage_time(*stream, *number, *shown, *bit) {
+            return;
+        }
+        let name = format!("ts-first-{fixture}-{stream}-{number}-{shown}-{bit}");
+        let dir = support::scratch(&name);
+        let output = pieces.join(&dir).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let (got, want) = (read(&output.path).expect("read back"), ts::origin(fixture));
+        std::fs::remove_dir_all(&dir).expect("clean up");
+        ts::same_samples(got.video(), want.video(), 0..75, &name);
+        let pictures = ts::shifts(got.video(), want.video(), 0..75);
+        // Sound may be left out at the start, where nothing says when it was.
+        let (sounds, heard) = (want.audio().samples.len(), got.audio().samples.len());
+        assert!(
+            heard == sounds || (*stream, *number) == (ts::SOUND, 0),
+            "{name}: {heard}"
+        );
+        assert!(heard > sounds - 40, "{name}: {heard}");
+        let sound = ts::shifts(got.audio(), want.audio(), sounds - heard..sounds);
+        let start = pictures[70];
+        // The wrong one, and what makes room for it, by no more than is not
+        // noticed. A picture that says it is shown late hides nothing else.
+        let near = if *shown { 1.5 } else { 0.1 };
+        let off = |shifts: &[f64]| {
+            shifts
+                .iter()
+                .filter(|s| (**s - start).abs() > EXACT)
+                .count()
+        };
+        let most = |shifts: &[f64]| {
+            shifts
+                .iter()
+                .fold(0f64, |most, s| most.max((s - start).abs()))
+        };
+        let (few, none) = match *stream {
+            ts::PICTURE => ((&pictures, 2), &sound),
+            _ => ((&sound, 32), &pictures),
+        };
+        assert!(
+            off(few.0) <= few.1 && most(few.0) < near,
+            "{name}: {} off by {}",
+            off(few.0),
+            most(few.0)
+        );
+        assert_eq!(off(none), 0, "{name}: other off by {}", most(none));
     });
 }
 

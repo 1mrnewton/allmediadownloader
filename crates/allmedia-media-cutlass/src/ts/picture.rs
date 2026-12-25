@@ -383,7 +383,7 @@ impl Picture {
         if let (Some(decode), Some(show)) = (unit.dts, unit.pts) {
             let delay = show.saturating_sub(decode);
             // Further apart, the others have to say whether they are right.
-            let most = self.delay.map_or(LONGEST, |first| {
+            let most = self.delay.map_or(SECOND, |first| {
                 let most = first.saturating_mul(4).saturating_add(SECOND);
                 most.min(LONGEST.max(first))
             });
