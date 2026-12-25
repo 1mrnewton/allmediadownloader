@@ -131,7 +131,12 @@ fn describe(kind: Kind, payload: &[u8]) -> Result<String, String> {
                     true => "no system".into(),
                     false => systems.join(", "),
                 };
-                Ok(format!("version {} for {systems}", manifest.version))
+                let mut links = manifest.files.values().map(|file| &file.url);
+                let note = match links.all(|link| link.scheme() == "https") {
+                    true => "",
+                    false => " (for tests only: not over https)",
+                };
+                Ok(format!("version {} for {systems}{note}", manifest.version))
             }
             Err(e) => Err(e.to_string()),
         },
