@@ -6,8 +6,9 @@
 
 use std::mem::size_of;
 
-use rquickjs::object::Property;
-use rquickjs::{Ctx, Type};
+use rquickjs::atom::PredefinedAtom;
+use rquickjs::object::{Filter, Property};
+use rquickjs::{Atom, Ctx, Type};
 
 use crate::Value;
 use crate::engine::Watch;
@@ -258,6 +259,27 @@ pub(crate) fn string_property(
     let value: rquickjs::Value<'_> = object.get(key).ok()?;
     let text = value.as_string()?.to_string().ok()?;
     Some(clip(text, longest))
+}
+
+/// Whether `object` has a property of its own under `key`, of any kind,
+/// without looking at its prototypes. `None` when the engine could not list
+/// the object's properties, which takes memory it may not have.
+///
+/// Not for a proxy: listing a proxy's properties runs the script's code.
+pub(crate) fn has_own_property(object: &rquickjs::Object<'_>, key: PredefinedAtom) -> Option<bool> {
+    let ctx = object.ctx();
+    let wanted = Atom::from_predefined(ctx.clone(), key);
+    for own in object.own_keys::<Atom<'_>>(Filter::new().string()) {
+        match own {
+            Ok(own) if own == wanted => return Some(true),
+            Ok(_) => {}
+            Err(_) => {
+                clear_pending_exception(ctx);
+                return None;
+            }
+        }
+    }
+    Some(false)
 }
 
 /// Cuts `text` to at most `longest` bytes, at a character boundary, and

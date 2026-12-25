@@ -7,6 +7,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use rquickjs::atom::PredefinedAtom;
 use rquickjs::context::EvalOptions;
 use rquickjs::context::intrinsic;
 use rquickjs::function::Args;
@@ -311,20 +312,37 @@ fn explain_thrown(ctx: &Ctx<'_>, step: Step) -> JsError {
 
 /// True when a thrown value is the engine saying it ran out of memory.
 ///
-/// Normally that is an `InternalError` the engine marks so that no script can
-/// catch it. When memory is so full that even this error object cannot be
-/// built, the engine throws a bare `null`, or fails with nothing thrown at
-/// all. A script that executes `throw null` itself looks exactly the same
-/// from here and is counted as out of memory too.
+/// How the engine says it depends on how much room is left. Normally it
+/// throws an `InternalError` with the message "out of memory", marked so
+/// that no script can catch it. With less room it builds that error but not
+/// its message. With none it throws a bare `null`, or fails with nothing
+/// thrown at all.
+///
+/// So an error no script can catch is out of memory unless it says, in a
+/// message of its own, that it is about something else, as the engine's
+/// "string too long" does. A script that executes `throw null` or
+/// `throw new InternalError()` itself looks exactly the same from here and
+/// is counted as out of memory too.
 fn is_out_of_memory(thrown: &rquickjs::Value<'_>) -> bool {
     match thrown.type_of() {
         Type::Null | Type::Uninitialized => true,
-        _ if thrown.is_uncatchable_error() => thrown
-            .as_object()
-            .and_then(|object| convert::string_property(object, "message", LONGEST_ERROR_TEXT))
-            .is_some_and(|message| message.starts_with("out of memory")),
+        _ if thrown.is_uncatchable_error() => !is_about_something_else(thrown),
         _ => false,
     }
+}
+
+/// True when an error has a message of its own that can be read and that
+/// does not speak of memory.
+///
+/// A message found on the prototype does not count: that is what an error
+/// built without one shows, and a script can put any text there beforehand.
+fn is_about_something_else(error: &rquickjs::Value<'_>) -> bool {
+    let Some(object) = error.as_object() else {
+        return false;
+    };
+    convert::has_own_property(object, PredefinedAtom::Message) == Some(true)
+        && convert::string_property(object, "message", LONGEST_ERROR_TEXT)
+            .is_some_and(|message| !message.starts_with("out of memory"))
 }
 
 /// A short text for a thrown value that is not an `Error` object.
