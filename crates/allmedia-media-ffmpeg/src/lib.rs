@@ -4,11 +4,12 @@
 //!
 //! 1. The inputs are checked here (`check`): present, whole, of the kind the
 //!    operation says, and not protected. ffmpeg would copy half a file or an
-//!    encrypted one and call it a success. MPEG-TS is read from beginning to
-//!    end for this, and of the others the outline. A cancel ends it.
+//!    encrypted one and call it a success. MPEG-TS and Ogg are read from
+//!    beginning to end for this, and of the others the outline. A cancel
+//!    ends it.
 //! 2. ffmpeg describes them, in a run with no output (`look`). An install
 //!    can lack ffprobe, so its messages are read. A second run looks further
-//!    when a track of MPEG-TS starts late.
+//!    when a track of MPEG-TS is empty or missing, for it may start late.
 //! 3. The streams of the output are picked and the arguments written
 //!    (`plan`), both without touching anything.
 //! 4. ffmpeg does the work into a file beside the output (`process`,

@@ -13,12 +13,14 @@ installed, as a separate process. It bundles and downloads nothing.
   only, so a playlist posing as a video reaches no network.
 - **Nothing is left behind.** Output is written beside its place and renamed.
   A cancel, or a dropped future, ends the process and removes the file.
-- **Damage is noticed.** ffmpeg copies what it can read of a file and calls
-  that a success. So each input is looked through first: a file that is cut
-  short, one with a hole in it, and a piece of a stream that is a server's
-  "Not Found" are refused by name.
-- **Protected media is refused**, with the protection named. This crate has
-  no way to decrypt anything.
+- **Damage is looked for.** ffmpeg copies what it can read of a file and
+  calls that a success. So each input is looked through first. A file that
+  ends before it says it does, one with a hole in it, and a piece of a stream
+  that is a server's "Not Found" are refused by name. What a format gives no
+  way to notice is listed under [Limits](#limits).
+- **Protected media is refused**, with the protection named, and one
+  protected piece of a stream is enough. This crate has no way to decrypt
+  anything.
 - **No async runtime.** `run` returns a plain future; a thread of its own
   waits for the process.
 
@@ -87,20 +89,33 @@ the other, so five hundred of them make no longer a command than two.
 ## Limits
 
 - Damage is looked for in how a file is put together, not in the pictures and
-  the sound. Wrong bytes inside a block of WebM, or in the media of an MP4
-  file that is not in fragments, go unnoticed. So does a hole in a single raw
-  AAC or MP3 file, and in the kinds of files that have no name here, such as
-  FLV and WAV. In raw AAC and MP3 that comes in pieces, each piece is looked
-  through.
-- The pieces of WebM and Ogg may be cut anywhere. When one of them is
-  something else, the error can name the piece after it.
+  the sound. Only Ogg has a checksum for all it holds. Elsewhere a few wrong
+  bytes go unnoticed. So does any number of them inside one block of WebM or
+  MKV, or one box of media in MP4, in fragments or not.
+- A little that makes no sense is passed over and not called a hole: up to
+  1 KB in one place in MPEG-TS and between the pages of an Ogg file, up to
+  1.5 KB in a piece of raw AAC or MP3. Whole packets of MPEG-TS and whole
+  frames of raw audio that were left out leave no trace that is looked for.
+- MPEG-TS and raw AAC and MP3 do not say how long they are. A single file of
+  these that is cut short is taken as it is. A piece of a stream that is cut
+  short is refused, unless it is MPEG-TS and the cut is exactly between two
+  packets, or it is the last piece of raw AAC or MP3.
+- A single raw AAC or MP3 file has to begin with a few sound frames, and the
+  rest of it is not looked at. Nor are the kinds of files that have no name
+  here, such as FLV and WAV.
+- The pieces of WebM, Ogg and raw audio may be cut anywhere. When one of them
+  is something else, the error can name a piece next to it, or one near it
+  when they are very short.
 - A recording of a live stream in WebM or MKV that has no length may end in
   the middle of a block. Nothing says how long it was meant to be, so it is
   taken as it is.
 - Protection is looked for in MP4, WebM and MKV, MPEG-TS, raw AAC and MP3,
-  and Windows Media. In other kinds of files nobody looks.
+  and Windows Media. In other kinds of files nobody looks. It is known by the
+  marks these formats have for it. Samples that are encrypted while nothing
+  in the file says so can't be told from any others.
 - Sound that starts more than a minute, or 200 MB, into MPEG-TS is not found,
-  and the file is refused for an empty track if the operation names it.
+  and the file is refused if the operation names it. Sound that the
+  operation does not name can be left out when it starts some seconds in.
 - The clock of a stream may start over at an advertisement. ffmpeg mends that
   in pieces of MPEG-TS, and not in pieces of fragmented MP4.
 - When the program named is a script that starts ffmpeg, a cancel ends the
