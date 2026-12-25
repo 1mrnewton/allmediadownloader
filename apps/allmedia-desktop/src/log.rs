@@ -6,6 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use allmedia_core::CoreError;
 use allmedia_log::Config;
 use gpui::{App, Global, actions};
 use tracing::{info, warn};
@@ -58,6 +59,19 @@ pub(crate) fn init(file: Option<PathBuf>, data: PathBuf, cx: &mut App) {
     });
 }
 
+/// Why the core refused a link, as the log may hold it. The core names a
+/// scheme it does not support, and what it takes for one in
+/// `name:password@host` is the name.
+pub(crate) fn refusal(link: &str, e: &CoreError) -> String {
+    let may_name_a_login = link.split_once(':').is_some_and(|(_, rest)| {
+        !rest.starts_with("//") && (rest.contains('@') || rest.contains("%40"))
+    });
+    match e {
+        CoreError::InvalidUrl(_) if may_name_a_login => "invalid link".to_owned(),
+        e => e.to_string(),
+    }
+}
+
 /// Opens a folder in the system's file manager. For a folder that does not
 /// exist, shows the closest thing above it that does: often what is in the
 /// way of making it.
@@ -98,6 +112,32 @@ mod tests {
         assert_eq!(closest(&dir.join("a").join("b")), Some(dir));
         // A file where a folder should be is the thing to see.
         assert_eq!(closest(&file.join("data")), Some(file.as_path()));
+    }
+
+    #[test]
+    fn a_refusal_names_no_login() {
+        let folders = Folders::new("refused");
+        let core = start_core(&folders.0).unwrap();
+        for (link, said) in [
+            ("name:pass@h.test/v", "invalid link"),
+            ("name:pass%40h.test/v", "invalid link"),
+            ("ftp:/name:pass@h.test/v", "invalid link"),
+            // Here the scheme is certain, or there is no login.
+            (
+                "ftp://name:pass@h.test/v",
+                "invalid link: ftp links aren't supported yet",
+            ),
+            (
+                "magnet:?xt=1",
+                "invalid link: magnet links aren't supported yet",
+            ),
+            ("h.test/v?t=1", "invalid link: relative URL without a base"),
+        ] {
+            let e = wait_for(core.add(AddRequest::new(link)), PATIENCE)
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(refusal(link, &e), said, "{link}");
+        }
     }
 
     /// The only test that starts the log: a process has one.

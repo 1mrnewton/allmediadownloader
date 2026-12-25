@@ -144,8 +144,9 @@ fn open_main(
         cx.spawn(async move |_| {
             for link in links {
                 if let Err(e) = core.add(AddRequest::new(&link)).await {
+                    let why = log::refusal(&link, &e);
                     let link = allmedia_log::bare_link(&link);
-                    warn!(link, "link from the command line refused: {e}");
+                    warn!(link, "link from the command line refused: {why}");
                 }
             }
         })
