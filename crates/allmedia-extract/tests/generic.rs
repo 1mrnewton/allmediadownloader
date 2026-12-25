@@ -3,7 +3,7 @@
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Generic, Registry, Selection,
     Selector, Url,
-    types::{FileInfo, FormatKind},
+    types::{FileInfo, FormatKind, PlaylistEntry},
 };
 use allmedia_net::{Net, NetConfig, RetryPolicy};
 use allmedia_testkit::{Page, serve_pages, serve_pages_logged};
@@ -279,5 +279,43 @@ async fn web_pages_sent_as_attachments_are_files() {
     match Generic.extract(&cx(), &short).await {
         Err(ExtractError::PlainFile(link)) => assert_eq!(link, url("/export")),
         other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn several_videos_on_a_page() {
+    let page = r#"<html><head><title>Three clips</title>
+        <script type="application/ld+json">[
+          {"@context":"https://schema.org","@type":"VideoObject","name":"First clip",
+           "contentUrl":"/one.mp4","duration":"PT10S"},
+          {"@context":"https://schema.org","@type":"VideoObject","name":"Second clip",
+           "contentUrl":"/two.mp4","duration":"PT20S"},
+          {"@context":"https://schema.org","@type":"VideoObject","name":"Third clip",
+           "contentUrl":"/three.mp4","duration":"PT30S"}
+        ]</script></head><body><h1>Three clips</h1></body></html>"#;
+    let base = serve_pages(vec![Page::new("/clips", "text/html", page)]).await;
+    let url = |path: &str| Url::parse(&format!("{base}{path}")).expect("url");
+
+    let got = registry().extract(&cx(), &url("/clips")).await;
+    let Ok(Extraction::Playlist(list)) = got else {
+        panic!("expected a playlist, got {got:?}");
+    };
+    assert_eq!(list.title.as_deref(), Some("Three clips"));
+    assert_eq!(list.webpage_url, url("/clips"));
+    assert_eq!(list.entries.len(), 3);
+    for (entry, (title, path, seconds)) in list.entries.iter().zip([
+        ("First clip", "/one.mp4", 10),
+        ("Second clip", "/two.mp4", 20),
+        ("Third clip", "/three.mp4", 30),
+    ]) {
+        let PlaylistEntry::Media(info) = entry else {
+            panic!("expected media, got {entry:?}");
+        };
+        assert_eq!(info.title, title);
+        assert_eq!(info.duration_ms, Some(seconds * 1000));
+        assert_eq!(info.formats.len(), 1);
+        assert_eq!(info.formats[0].url, url(path));
+        let referer = info.http_headers.get("Referer").map(String::as_str);
+        assert_eq!(referer, Some(url("/clips").as_str()));
     }
 }
