@@ -222,6 +222,174 @@ fn manifest_formats(
         .collect()
 }
 
+/// Reads a post from its embed page. No I/O.
+///
+/// The page describes the post in the `data` attribute of one element and
+/// holds a player or the pictures. Unlike the JSON form it lists MP4 files
+/// that carry the sound.
+fn from_embed(page: &str, patches: &PatchSet) -> Result<Extraction, ExtractError> {
+    let state = html::tags(page, "shreddit-screenview-data")
+        .iter()
+        .find_map(|t| serde_json::from_str::<Value>(t.attr("data")?).ok())
+        .ok_or_else(|| ExtractError::parse(ID, "no post data on the embed page"))?;
+    let data = &state["post"];
+    // A post that can't be shown keeps its id but loses everything else.
+    // Deleted, private and quarantined posts all look like this.
+    let Some(kind) = text(&data["type"]) else {
+        return Err(ExtractError::NotFound);
+    };
+    let id = text(&data["id"])
+        .map(|id| id.trim_start_matches("t3_").to_owned())
+        .ok_or_else(|| ExtractError::parse(ID, "embedded post has no id"))?;
+    let permalink = html::tags(page, "shreddit-embed-copy-link-button")
+        .iter()
+        .find_map(|t| Url::parse(t.attr("permalink")?).ok())
+        .or_else(|| Url::parse(&format!("{WEB_BASE}/comments/{id}/")).ok())
+        .ok_or_else(|| ExtractError::parse(ID, "embedded post has no link"))?;
+    let players = html::tags(page, "shreddit-player");
+    let post = Post {
+        title: heading(page).unwrap_or_else(|| format!("Reddit post {id}")),
+        author: html::tags(page, "a")
+            .iter()
+            .find_map(|t| author_in(t.attr("href")?)),
+        timestamp: data["created_timestamp"].as_i64().map(|ms| ms / 1000),
+        thumbnails: players
+            .iter()
+            .filter_map(|p| Url::parse(p.attr("poster")?).ok())
+            .map(|url| Thumbnail {
+                url,
+                width: None,
+                height: None,
+            })
+            .collect(),
+        id,
+        page: permalink,
+    };
+
+    let mut videos: Vec<_> = players
+        .iter()
+        .filter_map(|p| player_video(&post, p, patches))
+        .collect();
+    if videos.len() == 1 {
+        // The only video goes by the post's id, as in the JSON form.
+        videos[0].id = post.id.clone();
+    }
+    if !videos.is_empty() {
+        return post.items(
+            videos
+                .into_iter()
+                .map(|v| PlaylistEntry::Media(Box::new(v)))
+                .collect(),
+        );
+    }
+    if kind == "gallery" {
+        return post.items(carousel_pictures(page, patches));
+    }
+    match link(&data["url"]) {
+        Some(url) => post.linked(url, patches),
+        None => Err(ExtractError::NoMedia(post.page)),
+    }
+}
+
+/// The video of one player on an embed page.
+fn player_video(post: &Post, player: &html::Tag, patches: &PatchSet) -> Option<MediaInfo> {
+    let src = Url::parse(player.attr("src")?).ok()?;
+    let id = hosted_video_id(&src)?;
+    // Set on videos Reddit shows as GIFs, which have no sound.
+    let kind = if player.attr("gif").is_some() {
+        FormatKind::VideoOnly
+    } else {
+        FormatKind::Muxed
+    };
+    let packaged: Value = player
+        .attr("packaged-media-json")
+        .and_then(|json| serde_json::from_str(json).ok())
+        .unwrap_or_default();
+    let packaged = &packaged["playbackMp4s"];
+    let mut files: Vec<Format> = Vec::new();
+    for file in packaged["permutations"].as_array().into_iter().flatten() {
+        let file = &file["source"];
+        let Some(url) = link(&file["url"]) else {
+            continue;
+        };
+        let height = dimension(&file["dimensions"]["height"]);
+        let id = format!("mp4-{}", height.unwrap_or(0));
+        if files.iter().any(|f| f.id == id) {
+            continue;
+        }
+        files.push(Format {
+            kind,
+            width: dimension(&file["dimensions"]["width"]),
+            height,
+            tbr_kbps: dimension(&file["bitrateBps"]).map(|b| b / 1000),
+            vcodec: text(&file["videoCodec"]).map(|c| c.to_ascii_lowercase()),
+            ..new_format(id, url, "mp4")
+        });
+    }
+    files.sort_by_key(|f| f.height);
+
+    let mut formats = manifests(&id, kind, patches);
+    // The player's own link, which is signed.
+    if let Some(hls) = formats.iter_mut().find(|f| f.id == "hls") {
+        hls.url = src;
+    }
+    formats.extend(files);
+    Some(post.media(&id, packaged["duration"].as_f64(), formats))
+}
+
+/// The originals behind a gallery's pictures, in its order. The page shows
+/// resized copies named `<title>-v0-<file>`.
+fn carousel_pictures(page: &str, patches: &PatchSet) -> Vec<PlaylistEntry> {
+    let Some(start) = page.find("<gallery-carousel") else {
+        return Vec::new();
+    };
+    let end = page[start..]
+        .find("</gallery-carousel")
+        .map_or(page.len(), |len| start + len);
+    let base = patches.str(ID, "image_base", IMAGE_BASE);
+    let mut out = Vec::new();
+    for tag in html::tags(&page[start..end], "img") {
+        let original = tag
+            .attr("src")
+            .and_then(|src| Url::parse(src).ok())
+            .filter(|url| host_matches(url, "preview.redd.it"))
+            .and_then(|url| {
+                let name = url.path().trim_start_matches('/');
+                let name = name.rsplit_once("-v0-").map_or(name, |(_, file)| file);
+                Url::parse(&format!("{base}/{name}")).ok()
+            });
+        if let Some(url) = original {
+            let entry = PlaylistEntry::Url { url };
+            if !out.contains(&entry) {
+                out.push(entry);
+            }
+        }
+    }
+    out
+}
+
+/// The text of the page's first `<h1>`: the post's title.
+fn heading(page: &str) -> Option<String> {
+    let open = page.find("<h1")?;
+    let start = open + page[open..].find('>')? + 1;
+    let end = start + page[start..].find("</h1")?;
+    let title = html::unescape(page[start..end].trim()).trim().to_owned();
+    (!title.is_empty()).then_some(title)
+}
+
+/// The user name in a link to a profile.
+fn author_in(href: &str) -> Option<String> {
+    let url = Url::parse(href).ok()?;
+    if !host_matches(&url, "reddit.com") {
+        return None;
+    }
+    let parts: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
+    match parts.as_slice() {
+        ["user", name] => Some((*name).to_owned()),
+        _ => None,
+    }
+}
+
 /// Reads a post from the JSON form of its page. No I/O.
 fn from_json(json: &Value, patches: &PatchSet) -> Result<Extraction, ExtractError> {
     let data = &json[0]["data"]["children"][0]["data"];
