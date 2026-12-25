@@ -80,6 +80,7 @@
 
 mod aes;
 mod attributes;
+mod decrypt;
 mod error;
 mod key;
 mod master;
@@ -90,6 +91,7 @@ mod parser;
 pub use url::Url;
 
 pub use attributes::{AttributeList, AttributeValue, Resolution};
+pub use decrypt::{AesKey, DecryptError, Decrypter, KeyError, Padding, decrypt};
 pub use error::HlsError;
 pub use key::{DrmSystem, Key, KeyMethod, Protection, default_iv};
 pub use master::{IFrameVariant, MasterPlaylist, MediaType, Rendition, Variant, VariantRenditions};
