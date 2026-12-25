@@ -1,16 +1,67 @@
 //! Site extractors for [`allmedia_extract`], each written from scratch.
 //! How each site works is described in `docs/extractors/<site>.md`.
+//!
+//! One file per site. A site that is not built yet is a placeholder that
+//! claims no link; building it means filling in its own file, nothing here.
 
+mod bluesky;
+mod dropbox;
+mod gdrive;
+mod github;
+mod gitlab;
+mod instagram;
+mod mediafire;
+mod onedrive;
+mod pinterest;
+mod reddit;
 mod tiktok;
+mod x;
 
 use allmedia_extract::{Generic, Registry};
 
+pub use bluesky::Bluesky;
+pub use dropbox::Dropbox;
+pub use gdrive::GoogleDrive;
+pub use github::GitHub;
+pub use gitlab::GitLab;
+pub use instagram::Instagram;
+pub use mediafire::MediaFire;
+pub use onedrive::OneDrive;
+pub use pinterest::Pinterest;
+pub use reddit::Reddit;
 pub use tiktok::TikTok;
+pub use x::X;
 
 /// Every site extractor in this crate, with [`Generic`] as the fallback.
 pub fn registry() -> Registry {
     let mut r = Registry::new();
+    r.add(Bluesky);
+    r.add(Dropbox);
+    r.add(GoogleDrive);
+    r.add(GitHub);
+    r.add(GitLab);
+    r.add(Instagram);
+    r.add(MediaFire);
+    r.add(OneDrive);
+    r.add(Pinterest);
+    r.add(Reddit);
     r.add(TikTok);
+    r.add(X);
     r.set_fallback(Generic);
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::registry;
+
+    #[test]
+    fn every_site_has_its_own_id() {
+        let ids = registry().ids();
+        assert!(ids.len() > 1);
+        for (i, id) in ids.iter().enumerate() {
+            assert!(!id.is_empty());
+            assert!(!ids[..i].contains(id), "{id} is registered twice");
+        }
+    }
 }
