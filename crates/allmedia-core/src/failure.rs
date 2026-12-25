@@ -2,9 +2,12 @@
 
 use std::{error::Error, fmt};
 
+use allmedia_assemble::{AssembleError, PartError};
 use allmedia_engine::EngineError;
 use allmedia_extract::ExtractError;
+use allmedia_media::MediaError;
 use allmedia_net::{NetError, StatusCode, Url};
+use allmedia_stream::{PieceError, StreamError};
 use serde::{Deserialize, Serialize};
 use tracing::error;
 
@@ -29,10 +32,12 @@ pub enum FailureKind {
     GeoBlocked,
     /// DRM-protected. Never downloaded.
     Drm,
-    /// The media is only offered as a stream (HLS/DASH), or its video and
-    /// sound are separate streams. Both need parts of the app that are not
-    /// built yet.
+    /// The media is only offered as a kind of stream the app cannot
+    /// download yet: DASH, or a form of HLS that is not handled.
     NeedsStreams,
+    /// The media could be downloaded if ffmpeg were installed: nothing else
+    /// here can make one file of its parts. The app never installs it.
+    NeedsFfmpeg,
     /// A link or a kind of post the app does not handle.
     Unsupported,
     /// The page has no video or audio.
@@ -215,6 +220,102 @@ impl From<EngineError> for Failure {
         };
         Self::new(kind, e.to_string())
     }
+}
+
+impl From<StreamError> for Failure {
+    fn from(e: StreamError) -> Self {
+        let kind = match &e {
+            // In the words the other ways to find these out have.
+            StreamError::Drm { .. } => return ExtractError::Drm.into(),
+            StreamError::Expired { .. } => return EngineError::LinkExpired.into(),
+            StreamError::Live => {
+                return Self::new(
+                    FailureKind::Unsupported,
+                    "this is a live stream, which can't be downloaded while it runs",
+                );
+            }
+            StreamError::Net(e) => net_kind(e),
+            StreamError::Piece { cause, .. } | StreamError::Index { cause, .. } => {
+                piece_kind(cause)
+            }
+            StreamError::Io { .. } | StreamError::Busy { .. } => FailureKind::Disk,
+            StreamError::NoSegments => FailureKind::NoMedia,
+            // Well formed, and more than the app can do yet.
+            StreamError::Encrypted
+            | StreamError::Unsupported(_)
+            | StreamError::NotMediaPlaylist => FailureKind::NeedsStreams,
+            StreamError::Playlist(_)
+            | StreamError::Manifest(_)
+            | StreamError::PlaylistTooLarge { .. }
+            | StreamError::LinkTooLong { .. }
+            | StreamError::PlaylistLinkTooLong { .. }
+            | StreamError::LinksTooLarge { .. }
+            | StreamError::TooManySegments { .. }
+            | StreamError::TooLarge { .. }
+            | StreamError::BadLink { .. }
+            | StreamError::PieceLink { .. } => FailureKind::Server,
+            // A header an extractor made up, or a fetch nobody cancelled.
+            StreamError::BadHeader(_) | StreamError::Cancelled => FailureKind::Internal,
+            _ => FailureKind::Other,
+        };
+        Self::new(kind, e.to_string())
+    }
+}
+
+/// The kind of a failure to get one piece of a stream.
+fn piece_kind(e: &PieceError) -> FailureKind {
+    match e {
+        PieceError::Status(429) => FailureKind::RateLimited,
+        PieceError::Transport(e) => net_kind(e),
+        PieceError::Status(_)
+        | PieceError::Empty
+        | PieceError::Short { .. }
+        | PieceError::TooLarge { .. }
+        | PieceError::Range(_)
+        | PieceError::WebPage => FailureKind::Server,
+        _ => FailureKind::Other,
+    }
+}
+
+impl From<AssembleError> for Failure {
+    fn from(e: AssembleError) -> Self {
+        let kind = match e {
+            // What went wrong counts, not in which of the parts.
+            AssembleError::Part { cause, .. } => match *cause {
+                PartError::File(e) => return e.into(),
+                PartError::Stream(e) => return e.into(),
+                e => return crashed(&e),
+            },
+            AssembleError::DestinationExists { .. }
+            | AssembleError::Busy { .. }
+            | AssembleError::NotAWorkFolder { .. }
+            | AssembleError::Io { .. }
+            | AssembleError::Finish(MediaError::Io { .. }) => FailureKind::Disk,
+            AssembleError::Unsupported(_) | AssembleError::Finish(MediaError::Unsupported(_)) => {
+                FailureKind::Unsupported
+            }
+            // The words are the backend's own, for a bug report.
+            AssembleError::Finish(MediaError::Backend { .. }) => {
+                error!("{e}");
+                return Self::new(
+                    FailureKind::Internal,
+                    "the video and its sound were downloaded but could not be put together; \
+                     the log has the details",
+                );
+            }
+            // A part that is not what its site said it was, mostly.
+            AssembleError::Finish(_) => FailureKind::Server,
+            AssembleError::Invalid(_) => FailureKind::Internal,
+            _ => return crashed(&e),
+        };
+        Self::new(kind, e.to_string())
+    }
+}
+
+/// The words of a crash are for the log.
+fn crashed(e: &dyn Error) -> Failure {
+    error!("putting a download together crashed: {e}");
+    Failure::new(FailureKind::Internal, CRASHED)
 }
 
 #[cfg(test)]

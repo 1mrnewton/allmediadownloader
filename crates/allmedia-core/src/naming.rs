@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use allmedia_engine::sanitize_filename;
+use allmedia_store::JobId;
 use percent_encoding::percent_decode_str;
 
 /// `<dest>.amdpart`: partial data while downloading.
@@ -10,6 +11,13 @@ pub(crate) fn part_path(dest: &Path) -> PathBuf {
     let mut p = dest.as_os_str().to_owned();
     p.push(".amdpart");
     p.into()
+}
+
+/// `.amd-<job>` beside `dest`: the folder for the parts of a download that is
+/// made of several. It is named after the job, so a download that is renamed
+/// or numbered can never get another's.
+pub(crate) fn work_path(dest: &Path, id: JobId) -> PathBuf {
+    dest.with_file_name(format!(".amd-{id}"))
 }
 
 /// `dir/name`, or `dir/name (1).ext`, `(2)`, … if that's taken on disk or by

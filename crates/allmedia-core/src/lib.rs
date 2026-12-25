@@ -5,13 +5,21 @@
 //! ## Links to pages
 //!
 //! Every new job first goes through the extractors ([`CoreConfig::extractors`]).
-//! A link to a page with video or audio downloads one format, named after
-//! the media's title; a link to an ordinary file downloads as it is.
+//! A link to a page with video or audio downloads one file, named after the
+//! media's title; a link to an ordinary file downloads as it is.
+//!
+//! Where a site serves the picture and the sound apart, or as an HLS stream,
+//! all of it is downloaded and then put together
+//! ([`JobState::Finalizing`]). The media backends do that: Cutlass, which is
+//! part of the app, and an ffmpeg that is installed on the machine
+//! ([`CoreConfig::ffmpeg`]) for what Cutlass can't do. The job is one
+//! download all the same: one progress, one pause, one file at the end.
+//! Until then its parts are in a folder `.amd-<job>` beside that file.
 //!
 //! The format is picked by the job's own selector ([`AddRequest::format`])
 //! or by [`CoreConfig::format`]. The first pick stays with the job: a
 //! resume, a restart of the app and a refreshed link all take the same
-//! format again, and a job whose format the page no longer offers fails
+//! format again (or the same two), and a job whose format the page no longer offers fails
 //! ([`FailureKind::FormatGone`]) instead of quietly taking another.
 //!
 //! Download links found on a page expire. When a server refuses one in the
@@ -59,8 +67,11 @@ mod failure;
 mod media;
 mod meta;
 mod naming;
+mod pick;
+mod saved;
 mod source;
 mod task;
+mod tools;
 
 use std::{
     path::PathBuf,
@@ -75,6 +86,7 @@ pub use allmedia_extract::{
         Protocol, Subtitle, Thumbnail,
     },
 };
+pub use allmedia_media::MediaRouter;
 use allmedia_net::NetConfig;
 pub use allmedia_store::{JobId, JobState};
 pub use error::CoreError;
@@ -109,18 +121,31 @@ pub struct CoreConfig {
     /// Which format to download, in the selector language of
     /// [`allmedia_extract::Selector`].
     pub format: String,
+    /// The ffmpeg program to use, from the user's settings. `None` looks for
+    /// one in the usual places. The app never installs one; without it, what
+    /// only ffmpeg can put together is left out
+    /// ([`FailureKind::NeedsFfmpeg`]).
+    pub ffmpeg: Option<PathBuf>,
+    /// The media backends to use instead of the app's own: Cutlass, then
+    /// ffmpeg. For tests, and for a build with other backends.
+    pub media: Option<MediaRouter>,
 }
 
-/// The default format: the best single file with video and audio, else the
-/// best audio. Formats that need merging or a stream (HLS/DASH) wait for the
-/// media backend.
+/// The default format: the best video with the best sound, joined if the
+/// site serves them apart, else the best file with both, else the best
+/// audio.
 ///
-/// Two cases are decided by what the media is, not by this text. A media
-/// with no sound in any format (a GIF post) downloads its best video file.
-/// A media whose video exists but can't be had as one file with its sound
-/// fails ([`FailureKind::NeedsStreams`]) and is not replaced by its sound
-/// alone.
-pub const DEFAULT_FORMAT: &str = "b/ba";
+/// Which formats count is decided by what can be downloaded here. What no
+/// media backend can put together is passed over for the next best, so the
+/// same media can be a 1080p file on one machine and a larger one where
+/// ffmpeg is installed.
+///
+/// Two more cases are decided by what the media is, not by this text. A
+/// media with no sound in any format (a GIF post) downloads its best video.
+/// A media whose video exists but can't be had with its sound fails
+/// ([`FailureKind::NeedsFfmpeg`], [`FailureKind::NeedsStreams`]) and is not
+/// replaced by its sound alone.
+pub const DEFAULT_FORMAT: &str = "bv*+ba/b/ba";
 
 impl CoreConfig {
     pub fn new(download_dir: impl Into<PathBuf>) -> Self {
@@ -135,6 +160,8 @@ impl CoreConfig {
             save_interval: Duration::from_secs(2),
             extractors: allmedia_extractors::registry(),
             format: DEFAULT_FORMAT.to_owned(),
+            ffmpeg: None,
+            media: None,
         }
     }
 }
@@ -181,8 +208,8 @@ pub enum Choice {
     /// Whatever this selector takes, in the language of
     /// [`allmedia_extract::Selector`].
     Selector(String),
-    /// These formats, by [`Format::id`]. Only one for now: a video and its
-    /// sound cannot be merged yet.
+    /// These formats, by [`Format::id`]: one, or a video without sound and
+    /// a sound alone, which are joined.
     Formats(Vec<String>),
 }
 
@@ -252,8 +279,11 @@ pub struct JobDetails {
 pub struct JobProgress {
     pub id: JobId,
     pub downloaded: u64,
+    /// The size; of a stream an estimate until its last piece has come, so
+    /// it can move.
     pub total: Option<u64>,
-    /// Smoothed bytes per second.
+    /// Smoothed bytes per second. 0 while the parts of a finished download
+    /// are put together.
     pub speed: u64,
     pub connections: u16,
     pub eta_secs: Option<u64>,
@@ -458,10 +488,11 @@ impl CoreHandle {
     ///
     /// The job goes on waiting when the choice is refused:
     ///
-    /// - [`CoreError::InvalidFormat`]: the selector doesn't parse, or the
-    ///   job has no format with that id.
+    /// - [`CoreError::InvalidFormat`]: the selector doesn't parse, the job
+    ///   has no format with that id, or two ids are not a video without
+    ///   sound and a sound.
     /// - [`CoreError::Failed`]: nothing the page offered fits the selector,
-    ///   or the format can't be downloaded yet (more than one id, a stream).
+    ///   or the formats can't be downloaded or joined here.
     ///
     /// That is checked against what the page told last. When that isn't in
     /// memory (after a restart, until [`CoreHandle::choices`] has answered,

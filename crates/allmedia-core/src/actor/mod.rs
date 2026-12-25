@@ -23,7 +23,7 @@
 //!    clears `run` is followed by `schedule()` (by the command dispatcher,
 //!    for commands) and, during shutdown, by `check_shutdown()`.
 //! 5. A job's task may be aborted only in [`Phase::Probing`]. Once the
-//!    engine has started it runs in a task of its own; stop it through its
+//!    download has started it runs in tasks of its own; stop it through its
 //!    control.
 //! 6. Once `rec.dest` is set it is never worked out again, and no other job
 //!    may take it.
@@ -70,8 +70,10 @@ use crate::{
     media::{Media, link_request},
     meta::JobMeta,
     naming::name_from_url,
+    pick::Playlists,
     source::raised,
     task::{Internal, RunControl},
+    tools::Tools,
 };
 
 const SETTING_SPEED_LIMIT: &str = "speed_limit";
@@ -131,8 +133,8 @@ struct Run {
     /// Distinguishes this run from earlier ones of the same job, so a late
     /// message from a cancelled run can't touch the new one.
     generation: u64,
-    /// Stops the job's task. Only for [`Phase::Probing`]: later the engine
-    /// runs in a task of its own and is stopped through its control.
+    /// Stops the job's task. Only for [`Phase::Probing`]: later the
+    /// download runs in tasks of its own and is stopped through its control.
     task: AbortHandle,
     phase: Phase,
     pause_requested: bool,
@@ -142,7 +144,7 @@ enum Phase {
     /// Finding the media and probing; nothing written yet, so the task can
     /// simply be aborted.
     Probing,
-    /// Destination handed out; the engine is about to start.
+    /// Destination handed out; the download is about to start.
     Starting,
     Downloading(RunControl),
 }
@@ -182,12 +184,17 @@ impl Actor {
             None => Store::in_memory()?,
         };
         let net = Net::new(&config.net)?;
+        let engine = Engine::new(net.clone());
+        let tools = Tools::new(engine.clone(), net.clone(), &config);
         let media = Media::new(
-            ExtractCx::new(net.clone()),
+            ExtractCx::new(net),
             config.extractors.clone(),
             &config.format,
+            tools.clone(),
         )?;
-        let engine = Engine::new(net);
+        // Looking for ffmpeg takes a moment, and nobody waits for it here:
+        // by the time a page has been read it is done, as a rule.
+        tokio::spawn(async move { tools.kit().await.assembler.clone() });
 
         let speed_limit = parse_setting(store.setting(SETTING_SPEED_LIMIT).await?).unwrap_or(0);
         engine.global_limit().set_rate(speed_limit);
@@ -276,6 +283,7 @@ impl Actor {
                 },
                 Some(msg) = self.irx.recv() => self.internal(msg).await,
                 _ = progress.tick() => {
+                    self.note_finishing().await;
                     self.emit_progress();
                     self.announce_queue();
                 }
@@ -419,7 +427,10 @@ impl Actor {
         let (media, engine) = (self.media.clone(), self.engine.clone());
         let selector = media.default_selector();
         self.look(reply, async move {
-            media.inspect(&engine, link, &selector).await
+            let mut playlists = Playlists::default();
+            media
+                .inspect(&engine, link, &mut playlists, &selector)
+                .await
         });
     }
 

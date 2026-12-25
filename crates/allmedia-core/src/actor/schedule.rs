@@ -6,7 +6,7 @@ use std::{
     sync::Arc,
 };
 
-use allmedia_engine::{Outcome, ProbeInfo, ResumeState, SpeedMeter, sanitize_filename};
+use allmedia_engine::{SpeedMeter, sanitize_filename};
 use allmedia_extract::{Selector, types::MediaInfo};
 use allmedia_net::Url;
 use allmedia_store::{JobId, JobState, ProgressUpdate};
@@ -19,7 +19,8 @@ use crate::{
     failure::CRASHED,
     media::{Facts, Plan, link_request},
     naming::unique_dest,
-    task::{Internal, JobTask},
+    saved::Saved,
+    task::{Ended, Internal, JobTask},
 };
 
 impl Actor {
@@ -64,7 +65,7 @@ impl Actor {
             }
         };
         let resume = entry.rec.resume.as_deref().and_then(|json| {
-            serde_json::from_str::<ResumeState>(json)
+            Saved::read(json)
                 .inspect_err(|e| {
                     warn!(%id, "couldn't read the saved progress; starting over: {e}");
                 })
@@ -159,11 +160,11 @@ impl Actor {
             Internal::NeedDest {
                 id,
                 generation,
-                probe,
-                name,
+                total,
+                names,
                 reply,
             } => {
-                let dest = self.assign_dest(id, generation, &probe, name).await;
+                let dest = self.assign_dest(id, generation, total, names).await;
                 let _ = reply.send(dest);
             }
             Internal::Started {
@@ -265,8 +266,8 @@ impl Actor {
         &mut self,
         id: JobId,
         generation: u64,
-        probe: &ProbeInfo,
-        media_name: Option<String>,
+        total: Option<u64>,
+        names: Vec<String>,
     ) -> Option<PathBuf> {
         if self.shutdown.is_some() {
             return None;
@@ -282,16 +283,13 @@ impl Actor {
             // Resuming: keep the file we started.
             Some(dest) => dest.clone(),
             None => {
-                let name = [
-                    rec.filename.clone(),
-                    media_name,
-                    Some(probe.filename.clone()),
-                ]
-                .into_iter()
-                .flatten()
-                .map(|n| sanitize_filename(&n))
-                .find(|n| !n.is_empty())
-                .unwrap_or_else(|| "download".into());
+                let own = rec.filename.clone();
+                let name = own
+                    .into_iter()
+                    .chain(names)
+                    .map(|n| sanitize_filename(&n))
+                    .find(|n| !n.is_empty())
+                    .unwrap_or_else(|| "download".into());
                 let taken: Vec<&Path> = self
                     .jobs
                     .values()
@@ -321,8 +319,8 @@ impl Actor {
         let entry = self.jobs.get_mut(&id)?;
         entry.rec.filename = Some(name);
         entry.rec.dest = Some(dest.clone());
-        if probe.total.is_some() {
-            entry.rec.total = probe.total;
+        if total.is_some() {
+            entry.rec.total = total;
         }
         if let Some(run) = &mut entry.run {
             run.phase = Phase::Starting;
@@ -332,7 +330,7 @@ impl Actor {
         Some(dest)
     }
 
-    async fn finished(&mut self, id: JobId, result: Result<Outcome, Failure>) {
+    async fn finished(&mut self, id: JobId, result: Result<Ended, Failure>) {
         let Some(entry) = self.jobs.get_mut(&id) else {
             return;
         };
@@ -341,14 +339,20 @@ impl Actor {
         };
 
         if let Some(delete_files) = entry.removing {
-            // The engine may have finished the file before the pause that
-            // the removal sent could stop it.
-            let completed = matches!(result, Ok(Outcome::Completed { .. }));
+            // The file may have been finished before the pause that the
+            // removal sent could stop it.
+            let completed = matches!(result, Ok(Ended::Completed { .. }));
             self.purge(id, delete_files, completed).await;
         } else {
+            // The run may have found the size since the last save.
+            let total = match &run.phase {
+                Phase::Downloading(control) => control.progress().total,
+                Phase::Probing | Phase::Starting => None,
+            }
+            .or(entry.rec.total);
             // `None` leaves the saved progress as it is.
             let (update, end) = match result {
-                Ok(Outcome::Completed { bytes, .. }) => (
+                Ok(Ended::Completed { bytes }) => (
                     Some(ProgressUpdate {
                         total: Some(bytes),
                         downloaded: bytes,
@@ -356,7 +360,7 @@ impl Actor {
                     }),
                     Ok(JobState::Completed),
                 ),
-                Ok(Outcome::Paused(state)) => {
+                Ok(Ended::Paused(saved)) => {
                     // Stopped by a shutdown, or by a pause the user has
                     // taken back since: it goes on when it can.
                     let next = if run.pause_requested {
@@ -364,10 +368,7 @@ impl Actor {
                     } else {
                         JobState::Queued
                     };
-                    (
-                        Some(resume_update(entry.rec.total, state.as_ref())),
-                        Ok(next),
-                    )
+                    (Some(resume_update(total, saved.as_ref())), Ok(next))
                 }
                 Err(e) => {
                     info!(%id, kind = ?e.kind, "download failed: {e}");
@@ -377,8 +378,8 @@ impl Actor {
                         // for the moment): as below. If it did write one
                         // without ranges, the lengths tell it so next time.
                         Phase::Downloading(control) => control
-                            .resume_state()
-                            .map(|state| resume_update(entry.rec.total, Some(&state))),
+                            .saved()
+                            .map(|saved| resume_update(total, Some(&saved))),
                         // The run failed before the engine started (the
                         // link, the site or the network): the partial file
                         // was not touched, so what an earlier run saved

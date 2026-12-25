@@ -3,23 +3,29 @@
 
 use std::{path::PathBuf, sync::Arc};
 
+use allmedia_assemble::{AssembleError, Assembly, AssemblyControl, HlsStream, Phase};
 use allmedia_engine::{
-    DownloadControl, DownloadRequest, Engine, EngineError, Outcome, ProbeInfo, Progress,
-    ResumeState, Source, SourceRequest, UrlSource,
+    DownloadControl, DownloadRequest, Engine, EngineError, Progress, Source, SourceRequest,
+    UrlSource,
 };
 use allmedia_extract::types::MediaInfo;
+use allmedia_media::{Container, MediaError};
 use allmedia_store::JobId;
+use allmedia_stream::{BoxFuture, StreamError, StreamRequest, aes::Aes128};
 use tokio::{
     sync::{mpsc, oneshot, watch},
     task::AbortHandle,
 };
-use tracing::error;
+use tracing::{error, warn};
 
 use crate::{
     Failure, FailureKind,
-    media::{Download, Facts, Looked, Media, Plan, can_choose, choice_gone},
-    naming::part_path,
-    source::{PageSource, RefreshFailure},
+    media::{Download, Facts, Looked, Media, Part, Plan, stream_request},
+    naming::{part_path, work_path},
+    pick::choice_gone,
+    saved::Saved,
+    source::{NoFreshLink, PageLinks, PageSource},
+    tools::{Kit, finish as finish_as},
 };
 
 /// Messages from download tasks back to the actor.
@@ -47,14 +53,15 @@ pub(crate) enum Internal {
         generation: u64,
         failure: Failure,
     },
-    /// The probe finished; the actor decides where the file goes (it knows
-    /// every other job's destination). `None` means "stop quietly".
+    /// The download is about to start; the actor decides where the file goes
+    /// (it knows every other job's destination). `None` means "stop quietly".
     NeedDest {
         id: JobId,
         generation: u64,
-        probe: ProbeInfo,
-        /// Filename from the media's title, when the link was a page.
-        name: Option<String>,
+        /// The size, if it is known already.
+        total: Option<u64>,
+        /// Filenames for it, the best first.
+        names: Vec<String>,
         reply: oneshot::Sender<Option<PathBuf>>,
     },
     Started {
@@ -65,39 +72,82 @@ pub(crate) enum Internal {
     Finished {
         id: JobId,
         generation: u64,
-        result: Result<Outcome, Failure>,
+        result: Result<Ended, Failure>,
     },
     /// The task panicked, so no `Finished` will come. Sent by the watcher
     /// that [`JobTask::spawn`] starts.
     Crashed { id: JobId, generation: u64 },
 }
 
+/// How a run ended that didn't fail.
+#[derive(Debug)]
+pub(crate) enum Ended {
+    /// The file is at its place.
+    Completed { bytes: u64 },
+    /// Stopped by a pause. `None`: the next run starts from zero.
+    Paused(Option<Saved>),
+}
+
 /// Status and pause of a run whose download has started.
 pub(crate) struct RunControl {
-    download: DownloadControl,
+    download: Running,
     /// Raised to end a look for a fresh link, which the engine waits for
     /// without watching for a pause.
     stop: watch::Sender<bool>,
+}
+
+enum Running {
+    /// One file, in the hands of the engine.
+    File(DownloadControl),
+    /// Parts that become one file.
+    Parts(AssemblyControl),
 }
 
 impl RunControl {
     /// Asks the download to stop; `Finished` follows once it has.
     pub(crate) fn pause(&self) {
         // In this order: whoever sees the flag must find the pause too.
-        self.download.pause();
+        match &self.download {
+            Running::File(control) => control.pause(),
+            Running::Parts(control) => control.pause(),
+        }
         self.stop.send_replace(true);
     }
 
+    /// Of parts, the numbers of all together. The size of a stream is an
+    /// estimate until its last piece is there.
     pub(crate) fn progress(&self) -> Progress {
-        self.download.progress()
+        match &self.download {
+            Running::File(control) => control.progress(),
+            Running::Parts(control) => {
+                let progress = control.progress();
+                Progress {
+                    downloaded: progress.downloaded,
+                    total: progress.total,
+                    connections: progress.connections,
+                }
+            }
+        }
     }
 
-    pub(crate) fn resume_state(&self) -> Option<ResumeState> {
-        self.download.resume_state()
+    /// Everything is downloaded, and one file is being made of it.
+    pub(crate) fn is_finishing(&self) -> bool {
+        match &self.download {
+            Running::File(_) => false,
+            Running::Parts(control) => control.progress().phase == Phase::Finishing,
+        }
+    }
+
+    /// What the next run can go on from, if this one ended now.
+    pub(crate) fn saved(&self) -> Option<Saved> {
+        match &self.download {
+            Running::File(control) => control.resume_state().map(Saved::File),
+            Running::Parts(control) => Some(Saved::Parts(control.resume_record())),
+        }
     }
 }
 
-/// One download's life: find the media, probe, get a destination, download.
+/// One download's life: find the media, get a destination, download.
 pub(crate) struct JobTask {
     pub(crate) id: JobId,
     pub(crate) generation: u64,
@@ -115,12 +165,12 @@ pub(crate) struct JobTask {
     /// The choice may have been made without knowing what the page offers.
     pub(crate) chosen: bool,
     pub(crate) connections: usize,
-    pub(crate) resume: Option<ResumeState>,
+    pub(crate) resume: Option<Saved>,
 }
 
 impl JobTask {
     /// Runs the job in a task of its own and returns the handle that aborts
-    /// it (safe only until the engine has been started).
+    /// it (safe only until the download has been started).
     ///
     /// A panic ends the task without a `Finished`, and the job would hold its
     /// queue slot for ever. So a second task waits for the first and reports
@@ -156,10 +206,13 @@ impl JobTask {
             media,
             download,
             ..
-        } = self.media.resolve(&self.link, &self.plan).await;
+        } = self.media.resolve(&self.link, &self.plan, !self.ask).await;
         // If no format can be downloaded there is nothing to ask, and the
         // job fails below with the reason.
-        let choosable = media.filter(|info| can_choose(info).is_ok());
+        let choosable = match media {
+            Some(info) => self.media.can_choose(&info).await.is_ok().then_some(info),
+            None => None,
+        };
         let has_others = choosable.is_some();
         let offered = choosable.filter(|_| self.ask);
         if offered.is_some()
@@ -190,7 +243,7 @@ impl JobTask {
             });
             return;
         }
-        let Download { request, name } = match download {
+        let download = match download {
             Ok(download) => download,
             // Another choice may work where this one does not. A page that
             // offers nothing, or could not be read, says so itself.
@@ -204,65 +257,194 @@ impl JobTask {
             }
             Err(e) => return finish(Err(e)),
         };
-        let no_fresh_link = RefreshFailure::default();
-        let (stop, stopped) = watch::channel(false);
-        let source: Arc<dyn Source> = match again {
-            None => Arc::new(UrlSource(request)),
-            Some(plan) => Arc::new(PageSource::new(
-                self.media.clone(),
-                self.link.clone(),
-                plan,
-                request,
-                no_fresh_link.clone(),
-                stopped,
-            )),
+        let ended = match download {
+            Download::File { request, name } => self.run_file(request, name, again).await,
+            Download::Parts {
+                parts,
+                container,
+                name,
+            } => self.run_parts(parts, container, name, again).await,
         };
-        let probe = match self.engine.probe(&*source).await {
-            Ok(p) => p,
-            Err(e) => return finish(Err(e.into())),
-        };
-        let (tx, rx) = oneshot::channel();
-        let asked = self.itx.send(Internal::NeedDest {
-            id,
-            generation,
-            probe: probe.clone(),
-            name,
-            reply: tx,
-        });
-        if asked.is_err() {
-            return;
+        if let Some(result) = ended.transpose() {
+            finish(result);
         }
-        // `None`: the actor already dealt with this job (paused, removed,
-        // failed to create the folder, shutting down).
-        let Ok(Some(dest)) = rx.await else {
-            return;
+    }
+
+    /// Asks the actor where the file goes. `None`: the actor has already
+    /// dealt with this job (paused, removed, failed to create the folder,
+    /// shutting down).
+    async fn destination(&self, names: Vec<String>, total: Option<u64>) -> Option<PathBuf> {
+        let (reply, answer) = oneshot::channel();
+        let asked = self.itx.send(Internal::NeedDest {
+            id: self.id,
+            generation: self.generation,
+            total,
+            names,
+            reply,
+        });
+        asked.ok()?;
+        answer.await.ok()?
+    }
+
+    fn started(&self, download: Running, stop: watch::Sender<bool>) {
+        let _ = self.itx.send(Internal::Started {
+            id: self.id,
+            generation: self.generation,
+            control: RunControl { download, stop },
+        });
+    }
+
+    /// Links that can be found again on the job's page, with `plan`.
+    fn page_links(
+        &self,
+        plan: Plan,
+        first: Vec<SourceRequest>,
+        stopped: watch::Receiver<bool>,
+    ) -> Arc<PageLinks> {
+        let (media, link) = (self.media.clone(), self.link.clone());
+        Arc::new(PageLinks::new(media, link, plan, first, stopped))
+    }
+
+    /// Downloads one file and leaves it as it is. `Ok(None)`: the actor has
+    /// already dealt with the job.
+    async fn run_file(
+        &self,
+        request: SourceRequest,
+        name: Option<String>,
+        again: Option<Plan>,
+    ) -> Result<Option<Ended>, Failure> {
+        let (stop, stopped) = watch::channel(false);
+        let links = again.map(|plan| self.page_links(plan, vec![request.clone()], stopped));
+        let source: Arc<dyn Source> = match &links {
+            None => Arc::new(UrlSource(request)),
+            Some(links) => Arc::new(PageSource::new(links.clone(), 0)),
+        };
+        let probe = self.engine.probe(&*source).await?;
+        let names = name.into_iter().chain([probe.filename.clone()]).collect();
+        let Some(dest) = self.destination(names, probe.total).await else {
+            return Ok(None);
         };
 
         let mut request = DownloadRequest::new(source, dest.clone());
         request.options.connections = self.connections;
         request.options.part_path = Some(part_path(&dest));
-        request.resume = self.resume.clone();
+        request.resume = match &self.resume {
+            Some(Saved::File(state)) => Some(state.clone()),
+            Some(Saved::Parts(_)) | None => None,
+        };
         request.probe = Some(probe);
         let handle = self.engine.start(request);
-        let _ = self.itx.send(Internal::Started {
-            id,
-            generation,
-            control: RunControl {
-                download: handle.control(),
-                stop,
-            },
-        });
-        finish(handle.wait().await.map_err(|e| {
-            // The engine only says that the link expired; the source knows
-            // why there was no other.
-            let why = match e {
-                EngineError::LinkExpired => no_fresh_link
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take(),
-                _ => None,
-            };
-            why.unwrap_or_else(|| Failure::from(e))
-        }));
+        self.started(Running::File(handle.control()), stop);
+        match handle.wait().await {
+            Ok(allmedia_engine::Outcome::Completed { bytes, .. }) => {
+                Ok(Some(Ended::Completed { bytes }))
+            }
+            Ok(allmedia_engine::Outcome::Paused(state)) => {
+                Ok(Some(Ended::Paused(state.map(Saved::File))))
+            }
+            Err(e) => {
+                // The engine only says that the link expired; the source
+                // knows why there was no other.
+                let why = match (&e, &links) {
+                    (EngineError::LinkExpired, Some(links)) => links.take_failure(),
+                    _ => None,
+                };
+                Err(why.unwrap_or_else(|| e.into()))
+            }
+        }
+    }
+
+    /// Downloads `parts` into the job's work folder and has them made one
+    /// file. `Ok(None)`: the actor has already dealt with the job.
+    async fn run_parts(
+        &self,
+        parts: Vec<Part>,
+        container: Container,
+        name: String,
+        again: Option<Plan>,
+    ) -> Result<Option<Ended>, Failure> {
+        let Some(dest) = self.destination(vec![name], None).await else {
+            return Ok(None);
+        };
+        let kit = self.media.tools().kit().await;
+        let (stop, stopped) = watch::channel(false);
+        let plan = again.unwrap_or_else(|| self.plan.clone());
+        let first = parts.iter().map(|part| part.request.clone()).collect();
+        let links = self.page_links(plan, first, stopped);
+
+        let merging = parts.len() > 1;
+        let how = finish_as(parts.len(), container);
+        let mut inputs = Vec::with_capacity(parts.len());
+        for (index, part) in parts.into_iter().enumerate() {
+            inputs.push(self.input(kit, &links, index, part)?);
+        }
+        let work = work_path(&dest, self.id);
+        let mut assembly = Assembly::new(inputs, how, dest, work.clone());
+        assembly.options.files.connections = self.connections;
+        let resume = match &self.resume {
+            Some(Saved::Parts(record)) => Some(record.clone()),
+            Some(Saved::File(_)) | None => None,
+        };
+        let handle = kit.assembler.start(assembly, resume);
+        self.started(Running::Parts(handle.control()), stop);
+        match handle.wait().await {
+            Ok(allmedia_assemble::Outcome::Completed { bytes, .. }) => {
+                Ok(Some(Ended::Completed { bytes }))
+            }
+            Ok(allmedia_assemble::Outcome::Paused(record)) => {
+                Ok(Some(Ended::Paused(Some(Saved::Parts(record)))))
+            }
+            Err(e) => {
+                let why = match &e {
+                    e if e.is_expired() => links.take_failure(),
+                    AssembleError::Unsupported(_) => Some(kit.cannot(merging)),
+                    AssembleError::Finish(MediaError::InputUnreadable { .. }) => {
+                        // What was downloaded is no use to anybody, and with
+                        // it every new try would end the same way.
+                        if let Err(e) = allmedia_assemble::discard(&work).await {
+                            warn!(id = %self.id, "couldn't delete the unusable parts: {e}");
+                        }
+                        None
+                    }
+                    _ => None,
+                };
+                Err(why.unwrap_or_else(|| e.into()))
+            }
+        }
+    }
+
+    /// Part `index` of the download, with its bytes from `links`.
+    fn input(
+        &self,
+        kit: &Kit,
+        links: &Arc<PageLinks>,
+        index: usize,
+        part: Part,
+    ) -> Result<allmedia_assemble::Part, Failure> {
+        let streams = part.shape.streams;
+        if !part.shape.is_stream {
+            let source = PageSource::new(links.clone(), index);
+            return Ok(allmedia_assemble::Part::file(Arc::new(source), streams));
+        }
+        // The pieces of a stream are known by this and by their names, so
+        // that they still count under a link that was signed anew.
+        let what = format!("job {}, format {}", self.id, part.format);
+        let request = stream_request(part.request).identity(what);
+        let aes = Aes128::new(kit.net.clone(), &request)?;
+        let links = links.clone();
+        let refresh = move || -> BoxFuture<'static, Result<StreamRequest, StreamError>> {
+            let links = links.clone();
+            Box::pin(async move {
+                let fresh = links.refresh(index).await.map(stream_request);
+                fresh.map_err(|NoFreshLink| StreamError::Expired {
+                    piece: None,
+                    status: 403,
+                })
+            })
+        };
+        let stream = HlsStream::new(kit.net.clone(), request)
+            .refresh_with(refresh)
+            .decrypt_with(Arc::new(aes));
+        Ok(allmedia_assemble::Part::stream(Arc::new(stream), streams))
     }
 }

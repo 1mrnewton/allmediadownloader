@@ -63,9 +63,9 @@ async fn media_comes_with_the_format_a_download_takes() {
 #[tokio::test(flavor = "multi_thread")]
 async fn media_that_cannot_be_downloaded_comes_with_the_failure() {
     let site = Site::new(|url| {
-        let mut hls = mp4("hls", 720, url.join("/master.m3u8").unwrap());
-        hls.protocol = Protocol::Hls;
-        page(url, "Live show", vec![hls])
+        let mut dash = mp4("dash", 720, url.join("/manifest.mpd").unwrap());
+        dash.protocol = Protocol::Dash;
+        page(url, "Live show", vec![dash])
     });
     let dir = temp_dir("inspect-stream");
     let mut cfg = config(&dir);
@@ -77,7 +77,7 @@ async fn media_that_cannot_be_downloaded_comes_with_the_failure() {
         panic!("not media");
     };
     assert_eq!(info.title, "Live show");
-    assert_eq!(info.formats[0].protocol, Protocol::Hls);
+    assert_eq!(info.formats[0].protocol, Protocol::Dash);
     let failure = pick.unwrap_err();
     assert_eq!(failure.kind, FailureKind::NeedsStreams);
     assert!(failure.message.contains("stream"), "{failure}");

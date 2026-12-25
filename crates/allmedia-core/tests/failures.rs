@@ -67,11 +67,11 @@ async fn drm() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn media_that_is_only_a_stream() {
+async fn media_that_is_only_a_dash_stream() {
     let site = Site::new(|url| {
-        let mut hls = mp4("hls", 720, url.join("/master.m3u8").unwrap());
-        hls.protocol = Protocol::Hls;
-        page(url, "Live show", vec![hls])
+        let mut dash = mp4("dash", 720, url.join("/manifest.mpd").unwrap());
+        dash.protocol = Protocol::Dash;
+        page(url, "Live show", vec![dash])
     });
     let (_dir, core, id) = job_for_page("fail-stream", &site).await;
     let reason = expect_failure(&core, id, FailureKind::NeedsStreams).await;
@@ -85,7 +85,7 @@ async fn media_that_is_only_a_stream() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn video_and_sound_in_separate_files() {
+async fn video_and_sound_that_only_ffmpeg_can_join() {
     let server = serve(ServerConfig::new(64 * KIB)).await;
     let file = server.url();
     let site = Site::new(move |url| {
@@ -94,13 +94,14 @@ async fn video_and_sound_in_separate_files() {
         let mut sound = mp4("a", 0, file.clone());
         sound.kind = FormatKind::AudioOnly;
         (sound.width, sound.height) = (None, None);
-        sound.ext = "m4a".into();
+        (video.ext, video.vcodec) = ("webm".into(), Some("vp9".into()));
+        (sound.ext, sound.acodec) = ("webm".into(), Some("opus".into()));
         page(url, "Clip", vec![video, sound])
     });
     let (_dir, core, id) = job_for_page("fail-separate", &site).await;
-    let reason = expect_failure(&core, id, FailureKind::NeedsStreams).await;
-    assert!(reason.contains("merging"), "{reason}");
-    assert_eq!(requests(&server), 0, "the sound alone was not downloaded");
+    let reason = expect_failure(&core, id, FailureKind::NeedsFfmpeg).await;
+    assert!(reason.contains("ffmpeg"), "{reason}");
+    assert_eq!(requests(&server), 0, "neither part was downloaded");
     core.shutdown().await.unwrap();
 }
 

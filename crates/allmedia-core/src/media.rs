@@ -1,16 +1,23 @@
-//! Finding what to download behind a link: the extractors, and the choice of
-//! one format from what they offer.
+//! Finding what to download behind a link: the extractors, and the formats
+//! the job takes from what they offer.
 
 use std::sync::Arc;
 
 use allmedia_engine::{Engine, SourceRequest, UrlSource};
 use allmedia_extract::{
-    ExtractCx, ExtractError, Extraction, Registry, Selection, Selector,
-    types::{FileInfo, Format, FormatKind, MediaInfo, Playlist, Protocol},
+    ExtractCx, ExtractError, Extraction, Registry, Selector,
+    types::{FileInfo, Format, MediaInfo, Playlist},
 };
-use allmedia_net::Url;
+use allmedia_media::Container;
+use allmedia_net::{NetError, StatusCode, Url};
+use allmedia_stream::{Limits, StreamError, StreamRequest};
 
-use crate::{CoreError, Failure, FailureKind, FormatPick};
+use crate::{
+    CoreError, Failure, FailureKind, FormatPick,
+    naming::name_from_url,
+    pick::{Offered, Pick, Pieces, Playlists, format_gone, unlisted_stream},
+    tools::{Kit, PartShape, Tools},
+};
 
 /// What is behind a link, as [`crate::CoreHandle::inspect`] found it.
 #[derive(Debug, Clone, PartialEq)]
@@ -46,19 +53,13 @@ pub enum Inspection {
     },
 }
 
-impl Inspection {
-    pub(crate) fn of_media(info: Box<MediaInfo>, selector: &Selector) -> Self {
-        let pick = pick(&info, selector).map(FormatPick::of);
-        Self::Media { info, pick }
-    }
-}
-
 /// What the core needs to find media behind links. Cheap to clone.
 #[derive(Clone)]
 pub(crate) struct Media {
     cx: ExtractCx,
     registry: Registry,
     selector: Arc<Selector>,
+    tools: Tools,
 }
 
 /// How a job chooses its format.
@@ -88,11 +89,41 @@ pub(crate) struct Looked {
 }
 
 /// What to download for a job.
-pub(crate) struct Download {
-    /// Where the bytes are.
+pub(crate) enum Download {
+    /// One file, saved as it is.
+    File {
+        /// Where the bytes are.
+        request: SourceRequest,
+        /// A filename from the media's title, or the file's own name.
+        name: Option<String>,
+    },
+    /// Parts that a media backend makes one file of.
+    Parts {
+        /// First the picture, then the sound.
+        parts: Vec<Part>,
+        container: Container,
+        /// A filename from the media's title.
+        name: String,
+    },
+}
+
+/// One format of a download that is made of parts.
+pub(crate) struct Part {
+    /// The format's id.
+    pub(crate) format: String,
+    /// Where its file or its playlist is.
     pub(crate) request: SourceRequest,
-    /// A filename from the media's title, or the file's own name.
-    pub(crate) name: Option<String>,
+    pub(crate) shape: PartShape,
+}
+
+impl Download {
+    /// Where the bytes are, in the order of the parts.
+    pub(crate) fn into_requests(self) -> Vec<SourceRequest> {
+        match self {
+            Self::File { request, .. } => vec![request],
+            Self::Parts { parts, .. } => parts.into_iter().map(|part| part.request).collect(),
+        }
+    }
 }
 
 impl From<Failure> for Looked {
@@ -120,13 +151,24 @@ pub(crate) struct Facts {
 
 impl Media {
     /// `format` is the selector from [`crate::CoreConfig::format`].
-    pub(crate) fn new(cx: ExtractCx, registry: Registry, format: &str) -> Result<Self, CoreError> {
+    pub(crate) fn new(
+        cx: ExtractCx,
+        registry: Registry,
+        format: &str,
+        tools: Tools,
+    ) -> Result<Self, CoreError> {
         let selector = parse_selector(format)?;
         Ok(Self {
             cx,
             registry,
             selector: Arc::new(selector),
+            tools,
         })
+    }
+
+    /// The media backends.
+    pub(crate) fn tools(&self) -> &Tools {
+        &self.tools
     }
 
     /// The app's selector, for jobs without one of their own.
@@ -134,12 +176,16 @@ impl Media {
         self.selector.clone()
     }
 
-    /// What to download for `link`: the format `plan` chooses from the
+    /// What to download for `link`: the formats `plan` chooses from the
     /// media on the page, the file a site shares there, or the link itself
     /// if it is an ordinary file.
-    pub(crate) async fn resolve(&self, link: &SourceRequest, plan: &Plan) -> Looked {
+    ///
+    /// `read` the playlists of the chosen streams, which tell whether they
+    /// can be made a file. Without that the answer is the hopeful one: for a
+    /// look that only asks what there is, or where the links are now.
+    pub(crate) async fn resolve(&self, link: &SourceRequest, plan: &Plan, read: bool) -> Looked {
         let looked = match self.extract(link).await {
-            Ok(Extraction::Media(info)) => return media(info, plan, link),
+            Ok(Extraction::Media(info)) => return self.media(info, plan, link, read).await,
             Ok(Extraction::File(file)) => shared_file(*file, link),
             Ok(Extraction::Playlist(_)) => {
                 return Failure::new(
@@ -155,7 +201,7 @@ impl Media {
             Err(ExtractError::PlainFile(_)) => Looked {
                 facts: None,
                 media: None,
-                download: Ok(Download {
+                download: Ok(Download::File {
                     request: link.clone(),
                     name: None,
                 }),
@@ -176,6 +222,66 @@ impl Media {
         }
     }
 
+    /// The download `plan` chooses from `info`, the media at `link`.
+    async fn media(
+        &self,
+        info: Box<MediaInfo>,
+        plan: &Plan,
+        link: &SourceRequest,
+        read: bool,
+    ) -> Looked {
+        let title = info.title.trim();
+        let mut facts = Facts {
+            title: (!title.is_empty()).then(|| title.to_owned()),
+            site: info.extractor.clone(),
+            thumbnail: info.best_thumbnail().map(|t| t.url.to_string()),
+            duration_ms: info.duration_ms,
+            format: None,
+        };
+        let kit = self.tools.kit().await;
+        let mut playlists = Playlists::default();
+        let choose = |offered: &Offered<'_, '_>| match &plan.remembered {
+            Some(remembered) => offered.same(remembered).map(|pick| pick.summary()),
+            None => offered.pick(&plan.selector).map(|pick| pick.summary()),
+        };
+        let chosen = if read {
+            settle(kit, &info, &mut playlists, link, choose).await
+        } else {
+            choose(&Offered::new(&info, kit, &playlists))
+        };
+        let download = chosen.and_then(|chosen| {
+            let pick = Offered::new(&info, kit, &playlists).same(&chosen)?;
+            facts.format = Some(chosen);
+            Ok(download(&info, &pick, &playlists, link))
+        });
+        Looked {
+            facts: Some(facts),
+            media: Some(info),
+            download,
+            refused: false,
+        }
+    }
+
+    /// Whether `info` offers anything that can be downloaded; if not, why.
+    pub(crate) async fn can_choose(&self, info: &MediaInfo) -> Result<(), Failure> {
+        let kit = self.tools.kit().await;
+        Offered::new(info, kit, &Playlists::default()).can_choose()
+    }
+
+    /// The formats `selector` takes from `info`, the media at `link`. The
+    /// playlists read for the answer are added to `playlists`.
+    pub(crate) async fn pick(
+        &self,
+        info: &MediaInfo,
+        playlists: &mut Playlists,
+        link: &SourceRequest,
+        selector: &Selector,
+    ) -> Result<FormatPick, Failure> {
+        let kit = self.tools.kit().await;
+        let choose = |offered: &Offered<'_, '_>| offered.pick(selector).map(|pick| pick.summary());
+        settle(kit, info, playlists, link, choose).await
+    }
+
     /// Looks at `link` with the headers that came with it.
     async fn extract(&self, link: &SourceRequest) -> Result<Extraction, ExtractError> {
         let cx = self.cx.with_link_headers(&link.url, &link.headers);
@@ -183,15 +289,20 @@ impl Media {
     }
 
     /// What is behind `link`, without downloading it, and what `selector`
-    /// would take of it.
+    /// would take of it. The playlists read for that are added to
+    /// `playlists`.
     pub(crate) async fn inspect(
         &self,
         engine: &Engine,
         link: SourceRequest,
+        playlists: &mut Playlists,
         selector: &Selector,
     ) -> Result<Inspection, Failure> {
         match self.extract(&link).await {
-            Ok(Extraction::Media(info)) => Ok(Inspection::of_media(info, selector)),
+            Ok(Extraction::Media(info)) => {
+                let pick = self.pick(&info, playlists, &link, selector).await;
+                Ok(Inspection::Media { info, pick })
+            }
             Ok(Extraction::File(file)) => Ok(Inspection::File(file)),
             Ok(Extraction::Playlist(list)) => Ok(Inspection::Playlist(list)),
             Ok(Extraction::Redirect(url)) => Err(ExtractError::RedirectLoop(url).into()),
@@ -215,6 +326,62 @@ impl std::fmt::Debug for Media {
             .field("registry", &self.registry)
             .finish_non_exhaustive()
     }
+}
+
+/// Has `choose` pick until the playlists of all the streams it takes have
+/// been read: what one tells can rule the stream out, and then the choice is
+/// another.
+async fn settle(
+    kit: &Kit,
+    info: &MediaInfo,
+    playlists: &mut Playlists,
+    link: &SourceRequest,
+    choose: impl Fn(&Offered<'_, '_>) -> Result<FormatPick, Failure>,
+) -> Result<FormatPick, Failure> {
+    loop {
+        let chosen = choose(&Offered::new(info, kit, playlists))?;
+        let taken = info.formats.iter().filter(|f| chosen.ids.contains(&f.id));
+        let mut unread = taken.filter(|f| playlists.lack(f));
+        let Some(format) = unread.next() else {
+            return Ok(chosen);
+        };
+        if info.is_live {
+            return Err(StreamError::Live.into());
+        }
+        let request = stream_request(format_request(info, format, link));
+        let pieces = read_playlist(kit, request, format.kind.has_video()).await?;
+        playlists.add(format, pieces);
+    }
+}
+
+/// What the playlist of a stream says about its pieces, before one of them
+/// is downloaded.
+async fn read_playlist(
+    kit: &Kit,
+    request: StreamRequest,
+    has_video: bool,
+) -> Result<Pieces, StreamError> {
+    use allmedia_stream::Plan;
+    match allmedia_stream::plan(&kit.net, &request, &Limits::default()).await {
+        Ok(Plan::Master(_)) => Ok(Pieces::No(unlisted_stream())),
+        Ok(Plan::Media(media)) if media.has_init => Ok(Pieces::In(Some(Container::Mp4))),
+        Ok(Plan::Media(_)) if has_video => Ok(Pieces::In(Some(Container::Ts))),
+        // A transport stream, or bare AAC or MP3.
+        Ok(Plan::Media(_)) => Ok(Pieces::In(None)),
+        // This can be otherwise in a minute. Another format is for good, so
+        // it is not taken because of this.
+        Err(StreamError::Net(e)) if !is_final(&e) => Err(StreamError::Net(e)),
+        // The link is a moment old, so a refusal is not about its age.
+        Err(e) => Ok(Pieces::No(e.into())),
+    }
+}
+
+/// The server has understood and says no.
+fn is_final(e: &NetError) -> bool {
+    e.status().is_some_and(|status| {
+        let try_later = [StatusCode::REQUEST_TIMEOUT, StatusCode::TOO_MANY_REQUESTS];
+        status.is_client_error() && !try_later.contains(&status)
+    })
 }
 
 /// The request for a link the user gave. Of the headers that came with it,
@@ -252,38 +419,6 @@ pub(crate) fn parse_selector(text: &str) -> Result<Selector, CoreError> {
     Selector::parse(text).map_err(|e| CoreError::InvalidFormat(e.to_string()))
 }
 
-impl FormatPick {
-    fn of(format: &Format) -> Self {
-        Self {
-            ids: vec![format.id.clone()],
-            label: label(format),
-        }
-    }
-}
-
-/// A format in a few words: `1080p mp4`, `audio m4a`. The number is the
-/// frame's short side, which is what people call a video's quality
-/// whichever way up it is.
-fn label(format: &Format) -> String {
-    let ext = format.ext.trim();
-    if format.kind == FormatKind::AudioOnly {
-        return format!("audio {ext}").trim_end().to_owned();
-    }
-    let short_side = match (format.width, format.height) {
-        (Some(w), Some(h)) => Some(w.min(h)),
-        (_, h) => h,
-    };
-    let mut label = match short_side {
-        Some(p) => format!("{p}p {ext}").trim_end().to_owned(),
-        None if ext.is_empty() => "video".to_owned(),
-        None => ext.to_owned(),
-    };
-    if format.kind == FormatKind::VideoOnly {
-        label.push_str(", no sound");
-    }
-    label
-}
-
 /// A file a site shares on the page at `link`: its own link, headers and
 /// name.
 fn shared_file(file: FileInfo, link: &SourceRequest) -> Looked {
@@ -297,7 +432,7 @@ fn shared_file(file: FileInfo, link: &SourceRequest) -> Looked {
             ..Facts::default()
         }),
         media: None,
-        download: Ok(Download {
+        download: Ok(Download::File {
             request,
             name: (!name.is_empty()).then(|| name.to_owned()),
         }),
@@ -305,463 +440,75 @@ fn shared_file(file: FileInfo, link: &SourceRequest) -> Looked {
     }
 }
 
-/// The download of one format of `info`, the media at `link`, chosen by
-/// `plan`.
-fn media(info: Box<MediaInfo>, plan: &Plan, link: &SourceRequest) -> Looked {
+/// The request for one format of `info`, the media at `link`.
+fn format_request(info: &MediaInfo, format: &Format, link: &SourceRequest) -> SourceRequest {
+    let mut request = SourceRequest::new(format.url.clone());
+    request.headers = info
+        .http_headers
+        .iter()
+        .chain(&format.http_headers)
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    add_link_headers(&mut request, link);
+    request
+}
+
+/// The same request, for the playlist of a stream. Its credentials go with
+/// the pieces and keys on the playlist's own server, and to no other.
+pub(crate) fn stream_request(request: SourceRequest) -> StreamRequest {
+    let mut stream = StreamRequest::new(request.url);
+    stream.headers = request.headers;
+    stream
+}
+
+/// The download of `pick` from `info`, the media at `link`.
+fn download(
+    info: &MediaInfo,
+    pick: &Pick<'_>,
+    playlists: &Playlists,
+    link: &SourceRequest,
+) -> Download {
     let title = info.title.trim();
-    let mut facts = Facts {
-        title: (!title.is_empty()).then(|| title.to_owned()),
-        site: info.extractor.clone(),
-        thumbnail: info.best_thumbnail().map(|t| t.url.to_string()),
-        duration_ms: info.duration_ms,
-        format: None,
-    };
-    let chosen = match &plan.remembered {
-        Some(remembered) => same_format(&info, remembered),
-        None => pick(&info, &plan.selector),
-    };
-    let download = chosen.map(|format| {
-        facts.format = Some(FormatPick::of(format));
-        let mut request = SourceRequest::new(format.url.clone());
-        request.headers = info
-            .http_headers
-            .iter()
-            .chain(&format.http_headers)
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        add_link_headers(&mut request, link);
+    if let (None, [format]) = (pick.container, pick.formats.as_slice()) {
         // A link straight to a file: the server's filename is better than
         // one made up from the URL.
         let name = (format.url != info.webpage_url && !title.is_empty())
             .then(|| format!("{title}.{}", format.ext));
-        Download { request, name }
+        return Download::File {
+            request: format_request(info, format, link),
+            name,
+        };
+    }
+    let parts = pick.formats.iter().map(|format| Part {
+        format: format.id.clone(),
+        request: format_request(info, format, link),
+        shape: playlists.shape(format),
     });
-    Looked {
-        facts: Some(facts),
-        media: Some(info),
-        download,
-        refused: false,
-    }
-}
-
-/// Whether there is anything to choose from: `Err` is why no format of
-/// `info` can be downloaded, whichever was chosen.
-pub(crate) fn can_choose(info: &MediaInfo) -> Result<(), Failure> {
-    if info.drm {
-        return Err(ExtractError::Drm.into());
-    }
-    if info.formats.is_empty() {
-        return Err(ExtractError::NoMedia(info.webpage_url.clone()).into());
-    }
-    if info.formats.iter().all(|f| f.protocol != Protocol::Http) {
-        return Err(stream_only());
-    }
-    Ok(())
-}
-
-/// The formats a user picked by their ids. `info` is what the page offered;
-/// without it only the run can tell whether it has them.
-pub(crate) fn pick_ids(
-    info: Option<&MediaInfo>,
-    ids: Vec<String>,
-) -> Result<FormatPick, CoreError> {
-    let id = match ids.as_slice() {
-        [] => return Err(CoreError::InvalidFormat("no format was chosen".into())),
-        [id] => id,
-        _ => return Err(CoreError::Failed(needs_merging())),
-    };
-    if info.is_some_and(|info| info.formats.iter().all(|f| f.id != *id)) {
-        let unknown = format!("this download has no format {id:?}");
-        return Err(CoreError::InvalidFormat(unknown));
-    }
-    let picked = FormatPick {
-        ids,
-        label: String::new(),
-    };
-    match info {
-        Some(info) => same_format(info, &picked)
-            .map(FormatPick::of)
-            .map_err(CoreError::Failed),
-        None => Ok(picked),
-    }
-}
-
-/// The format an earlier run chose, as the page offers it now.
-fn same_format<'a>(info: &'a MediaInfo, remembered: &FormatPick) -> Result<&'a Format, Failure> {
-    if info.drm {
-        return Err(ExtractError::Drm.into());
-    }
-    let [id] = remembered.ids.as_slice() else {
-        // Written by a version of the app that merges; this one cannot.
-        return Err(needs_merging());
-    };
-    let format = info
-        .formats
-        .iter()
-        .find(|f| f.id == *id)
-        .ok_or_else(|| format_gone(remembered))?;
-    if format.protocol != Protocol::Http {
-        return Err(stream_only());
-    }
-    Ok(format)
-}
-
-/// The format `selector` downloads from `info`. The job path and
-/// [`Media::inspect`] both choose here, so what a UI shows before a download
-/// is what the download takes.
-///
-/// Only a single file can be downloaded until streams (HLS/DASH) and merging
-/// are built, so the choice is made among those:
-///
-/// - The selector is asked first, about the files as they are.
-/// - If it wants a video and a sound file merged, it is asked again without
-///   the video-only files. Its limits (a resolution, a container) still
-///   count; the best file that already has sound within them wins.
-/// - A media with no sound anywhere (a GIF post, a silent clip) is whole in
-///   each of its video files, so a selector that asks for a file with sound
-///   gets the video it would have picked.
-/// - A sound-only file is not taken in place of a video that exists but
-///   cannot be had yet. A selector that asks for sound alone still gets it.
-/// - A silent video is not taken in place of one whose sound exists but
-///   cannot be had yet. A selector that asks for the picture alone (`bv`)
-///   still gets it.
-pub(crate) fn pick<'a>(info: &'a MediaInfo, selector: &Selector) -> Result<&'a Format, Failure> {
-    can_choose(info)?;
-    let files: Vec<Format> = info
-        .formats
-        .iter()
-        .filter(|f| f.protocol == Protocol::Http)
-        .cloned()
-        .collect();
-    let has_sound = info.formats.iter().any(|f| f.kind.has_audio());
-    let has_video = info.formats.iter().any(|f| f.kind.has_video());
-    let duration = info.duration_ms;
-    let single = |formats: &[Format]| match selector.select(formats, duration) {
-        Some(Selection::Single(f)) => Some(f.id.clone()),
-        _ => None,
-    };
-
-    let mut choice = match selector.select(&files, duration) {
-        Some(Selection::Single(f)) => Some(f.id.clone()),
-        Some(Selection::Merge { .. }) => {
-            let whole: Vec<Format> = files
-                .iter()
-                .filter(|f| f.kind != FormatKind::VideoOnly)
-                .cloned()
-                .collect();
-            single(&whole)
+    let container = pick.container.unwrap_or(Container::Mp4);
+    // No server names what is made of parts. A page without a title is
+    // called by the end of its link.
+    let stem = if title.is_empty() {
+        let name = name_from_url(info.webpage_url.as_str());
+        match name.rsplit_once('.') {
+            Some((stem, _)) if !stem.is_empty() && !name.contains("://") => stem.to_owned(),
+            _ if name.contains("://") => info.extractor.clone(),
+            _ => name,
         }
-        None => None,
-    };
-    if choice.is_none() && !has_sound {
-        choice = single(&as_whole_files(&files));
-    }
-
-    // What the selector would take if streams and merging worked.
-    let ideal = || {
-        let all = as_whole_files(&info.formats);
-        match selector.select(&all, duration) {
-            Some(Selection::Single(f)) => Some(f.kind),
-            _ => None,
-        }
-    };
-    let out_of_reach = || {
-        if files.iter().any(|f| f.kind.has_video()) {
-            needs_merging()
-        } else {
-            stream_only()
-        }
-    };
-    let Some(format) = choice.and_then(|id| info.formats.iter().find(|f| f.id == id)) else {
-        return Err(match ideal() {
-            Some(_) => out_of_reach(),
-            None => Failure::new(FailureKind::Other, "no format matches the chosen quality"),
-        });
-    };
-    if format.kind == FormatKind::AudioOnly && has_video && ideal() != Some(FormatKind::AudioOnly) {
-        return Err(out_of_reach());
-    }
-    if format.kind == FormatKind::VideoOnly && has_sound {
-        // The sound may be a stream, which the selector was not shown: it
-        // then settles for the silent file (`bv*+ba/b/bv`). Shown
-        // everything, a selector that wants sound does not.
-        let wants_silence = matches!(
-            selector.select(&info.formats, duration),
-            Some(Selection::Single(f)) if f.kind == FormatKind::VideoOnly
-        );
-        if !wants_silence {
-            return Err(out_of_reach());
-        }
-    }
-    Ok(format)
-}
-
-/// `formats` with every video-only one counted as a file with sound.
-fn as_whole_files(formats: &[Format]) -> Vec<Format> {
-    formats
-        .iter()
-        .cloned()
-        .map(|mut f| {
-            if f.kind == FormatKind::VideoOnly {
-                f.kind = FormatKind::Muxed;
-            }
-            f
-        })
-        .collect()
-}
-
-fn stream_only() -> Failure {
-    Failure::new(
-        FailureKind::NeedsStreams,
-        "this media is only offered as a stream (HLS/DASH), which isn't supported yet",
-    )
-}
-
-fn needs_merging() -> Failure {
-    Failure::new(
-        FailureKind::NeedsStreams,
-        "the video and its sound are separate streams, and merging them isn't available yet",
-    )
-}
-
-fn format_gone(remembered: &FormatPick) -> Failure {
-    let label = remembered.label.trim();
-    let which = if label.is_empty() {
-        String::new()
     } else {
-        format!(" ({label})")
+        title.to_owned()
     };
-    Failure::new(
-        FailureKind::FormatGone,
-        format!("the format this download started with{which} is no longer offered"),
-    )
-}
-
-/// The failure of a job that never got as far as a file, because what the
-/// user chose for it cannot be had. Trying again asks for another choice.
-pub(crate) fn choice_gone(why: Failure) -> Failure {
-    let words = match why.kind {
-        // Nothing has started with this format, whatever `why` says.
-        FailureKind::FormatGone => "the format you chose is not offered here".to_owned(),
-        _ => why.message,
-    };
-    Failure::new(why.kind, format!("{words}; try again to choose another"))
+    Download::Parts {
+        parts: parts.collect(),
+        container,
+        name: format!("{stem}.{}", container.extension()),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use allmedia_extract::{DEFAULT_SELECTOR, Preset, types::Headers};
-
     use super::*;
-    use crate::DEFAULT_FORMAT;
-
-    fn format(id: &str, kind: FormatKind, protocol: Protocol, height: Option<u32>) -> Format {
-        let audio = kind == FormatKind::AudioOnly;
-        Format {
-            id: id.into(),
-            kind,
-            protocol,
-            url: Url::parse(&format!("https://cdn.example/{id}")).unwrap(),
-            track: None,
-            ext: if audio { "m4a" } else { "mp4" }.into(),
-            vcodec: None,
-            acodec: None,
-            width: height.map(|h| h * 16 / 9),
-            height,
-            fps: None,
-            tbr_kbps: None,
-            filesize: None,
-            language: None,
-            note: None,
-            http_headers: Headers::new(),
-        }
-    }
-
-    fn file(id: &str, height: u32) -> Format {
-        format(id, FormatKind::Muxed, Protocol::Http, Some(height))
-    }
-
-    fn video(id: &str, height: u32) -> Format {
-        format(id, FormatKind::VideoOnly, Protocol::Http, Some(height))
-    }
-
-    fn sound(id: &str) -> Format {
-        format(id, FormatKind::AudioOnly, Protocol::Http, None)
-    }
-
-    fn info(formats: Vec<Format>) -> MediaInfo {
-        MediaInfo {
-            extractor: "test".into(),
-            id: "1".into(),
-            title: "A clip".into(),
-            webpage_url: Url::parse("https://site.example/watch/1").unwrap(),
-            uploader: None,
-            description: None,
-            timestamp: None,
-            duration_ms: None,
-            thumbnails: vec![],
-            formats,
-            subtitles: vec![],
-            http_headers: Headers::new(),
-            drm: false,
-            is_live: false,
-        }
-    }
-
-    /// The id picked, or the kind of the failure.
-    fn picked(info: &MediaInfo, selector: &str) -> Result<String, FailureKind> {
-        let selector = Selector::parse(selector).unwrap();
-        pick(info, &selector)
-            .map(|f| f.id.clone())
-            .map_err(|e| e.kind)
-    }
-
-    #[test]
-    fn the_default_takes_the_best_file_with_sound() {
-        let page = info(vec![
-            file("360", 360),
-            file("720", 720),
-            video("v1080", 1080),
-            sound("a"),
-        ]);
-        assert_eq!(picked(&page, DEFAULT_FORMAT).unwrap(), "720");
-        assert_eq!(picked(&page, "b[height<=360]").unwrap(), "360");
-        // Asked for by name, a part of the media is given as it is.
-        assert_eq!(picked(&page, "bv").unwrap(), "v1080");
-        assert_eq!(picked(&page, "ba").unwrap(), "a");
-        assert_eq!(picked(&page, "ba/b").unwrap(), "a");
-    }
-
-    #[test]
-    fn a_merge_falls_back_to_a_whole_file_within_the_selectors_limits() {
-        let page = info(vec![
-            file("360", 360),
-            file("720", 720),
-            video("v1080", 1080),
-            video("v480", 480),
-            sound("a"),
-        ]);
-        assert_eq!(picked(&page, DEFAULT_SELECTOR).unwrap(), "720");
-        // The limit holds for the file taken in place of the merge.
-        let at_most_480 = Preset::MaxHeight(480).selector();
-        assert_eq!(picked(&page, &at_most_480).unwrap(), "360");
-    }
-
-    #[test]
-    fn sound_in_a_separate_stream_needs_merging() {
-        let page = info(vec![video("v720", 720), video("v1080", 1080), sound("a")]);
-        for selector in [DEFAULT_FORMAT, DEFAULT_SELECTOR, "b", "b[height<=720]/ba"] {
-            assert_eq!(
-                picked(&page, selector),
-                Err(FailureKind::NeedsStreams),
-                "{selector}"
-            );
-        }
-        let failure = pick(&page, &Selector::parse(DEFAULT_FORMAT).unwrap()).unwrap_err();
-        assert!(failure.message.contains("merging"), "{}", failure.message);
-        // Sound alone, asked for as such, is not a video arriving silent.
-        assert_eq!(picked(&page, "ba").unwrap(), "a");
-        assert_eq!(picked(&page, &Preset::Audio.selector()).unwrap(), "a");
-    }
-
-    #[test]
-    fn a_media_without_any_sound_downloads_its_best_video() {
-        let page = info(vec![video("v360", 360), video("v720", 720)]);
-        assert_eq!(picked(&page, DEFAULT_FORMAT).unwrap(), "v720");
-        assert_eq!(picked(&page, DEFAULT_SELECTOR).unwrap(), "v720");
-        assert_eq!(picked(&page, "b[height<=360]").unwrap(), "v360");
-        assert_eq!(picked(&page, "ba"), Err(FailureKind::Other));
-    }
-
-    #[test]
-    fn audio_alone_downloads_as_audio() {
-        let page = info(vec![sound("low"), sound("high")]);
-        assert_eq!(picked(&page, DEFAULT_FORMAT).unwrap(), "high");
-    }
-
-    #[test]
-    fn streams_are_not_a_download_yet() {
-        let hls = |id: &str, kind| format(id, kind, Protocol::Hls, Some(720));
-        let only_streams = info(vec![hls("hls", FormatKind::Muxed)]);
-        let failure = pick(&only_streams, &Selector::parse(DEFAULT_FORMAT).unwrap()).unwrap_err();
-        assert_eq!(failure.kind, FailureKind::NeedsStreams);
-        assert!(failure.message.contains("stream"), "{}", failure.message);
-
-        // The video is a stream and only the sound is a file: the sound is
-        // not the media.
-        let page = info(vec![hls("hls", FormatKind::Muxed), sound("a")]);
-        assert_eq!(
-            picked(&page, DEFAULT_FORMAT),
-            Err(FailureKind::NeedsStreams)
-        );
-        assert_eq!(picked(&page, "ba").unwrap(), "a");
-    }
-
-    #[test]
-    fn a_video_whose_sound_is_a_stream_is_not_saved_silent() {
-        // The sound is left out of what the selector may take, but the
-        // media has it.
-        let page = info(vec![
-            video("v720", 720),
-            format("a", FormatKind::AudioOnly, Protocol::Hls, None),
-        ]);
-        for selector in [
-            DEFAULT_FORMAT.to_owned(),
-            DEFAULT_SELECTOR.to_owned(),
-            Preset::MaxHeight(1080).selector(),
-            Preset::Compatible.selector(),
-        ] {
-            assert_eq!(
-                picked(&page, &selector),
-                Err(FailureKind::NeedsStreams),
-                "{selector}"
-            );
-        }
-        // Asked for by name, the picture alone is what the user wants.
-        assert_eq!(picked(&page, "bv").unwrap(), "v720");
-        assert_eq!(picked(&page, "v720").unwrap(), "v720");
-
-        // The same with the whole video as a stream beside the silent file.
-        let page = info(vec![
-            video("v720", 720),
-            format("hls", FormatKind::Muxed, Protocol::Hls, Some(720)),
-        ]);
-        assert_eq!(
-            picked(&page, DEFAULT_SELECTOR),
-            Err(FailureKind::NeedsStreams)
-        );
-        assert_eq!(picked(&page, "bv").unwrap(), "v720");
-    }
-
-    #[test]
-    fn what_cannot_be_chosen_says_why() {
-        let mut protected = info(vec![file("720", 720)]);
-        protected.drm = true;
-        assert_eq!(picked(&protected, DEFAULT_FORMAT), Err(FailureKind::Drm));
-        assert_eq!(
-            picked(&info(vec![]), DEFAULT_FORMAT),
-            Err(FailureKind::NoMedia)
-        );
-        let page = info(vec![file("720", 720)]);
-        assert_eq!(picked(&page, "b[height<=100]"), Err(FailureKind::Other));
-    }
-
-    #[test]
-    fn a_remembered_format_is_taken_again_or_reported_gone() {
-        let remembered = FormatPick::of(&file("360", 360));
-        let page = info(vec![file("720", 720), file("360", 360)]);
-        assert_eq!(same_format(&page, &remembered).unwrap().id, "360");
-
-        let without = info(vec![file("720", 720)]);
-        let failure = same_format(&without, &remembered).unwrap_err();
-        assert_eq!(failure.kind, FailureKind::FormatGone);
-        assert_eq!(
-            failure.message,
-            "the format this download started with (360p mp4) is no longer offered"
-        );
-    }
 
     #[test]
     fn link_headers_join_a_request_to_the_links_origin() {
@@ -808,19 +555,5 @@ mod tests {
         ] {
             assert_eq!(file(elsewhere), given(&[own]), "{elsewhere}");
         }
-    }
-
-    #[test]
-    fn labels_are_short() {
-        assert_eq!(label(&file("a", 1080)), "1080p mp4");
-        assert_eq!(label(&video("a", 720)), "720p mp4, no sound");
-        assert_eq!(label(&sound("a")), "audio m4a");
-        // Portrait: the short side is the quality.
-        let mut portrait = file("a", 1920);
-        portrait.width = Some(1080);
-        assert_eq!(label(&portrait), "1080p mp4");
-        let mut unknown = file("a", 0);
-        (unknown.width, unknown.height) = (None, None);
-        assert_eq!(label(&unknown), "mp4");
     }
 }

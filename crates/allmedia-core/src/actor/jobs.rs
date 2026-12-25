@@ -1,6 +1,9 @@
 //! What the user does to one job: add, pause, resume, remove.
 
-use std::path::Path;
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use allmedia_engine::sanitize_filename;
 use allmedia_net::Url;
@@ -11,14 +14,18 @@ use super::{Actor, Entry, Phase, save::Part};
 use crate::{
     AddRequest, Choice, CoreError, CoreEvent,
     choice::Offer,
-    media::{parse_selector, pick, pick_ids},
+    media::parse_selector,
     meta::JobMeta,
-    naming::part_path,
+    naming::{part_path, work_path},
+    pick::{Offered, ids_alone},
 };
 
 /// The answer to a question about the choice of a job that has none open.
 pub(super) const NOT_WAITING: CoreError =
     CoreError::NotAllowed("this download isn't waiting for a choice");
+
+/// How long the other jobs wait for the files of a removed one to go.
+const REMOVAL: Duration = Duration::from_secs(2);
 
 impl Actor {
     pub(super) async fn add(&mut self, req: AddRequest) -> Result<JobId, CoreError> {
@@ -73,7 +80,7 @@ impl Actor {
                     entry.run = None;
                     self.set_state(id, JobState::Paused).await;
                 }
-                // The task reports `Finished` once the engine has stopped and
+                // The task reports `Finished` once the download has stopped and
                 // flushed; the state changes then.
                 Phase::Starting => run.pause_requested = true,
                 Phase::Downloading(control) => {
@@ -113,21 +120,30 @@ impl Actor {
     /// in the queue. What cannot be downloaded is refused where that is
     /// known already, and the job goes on waiting.
     pub(super) async fn choose(&mut self, id: JobId, choice: Choice) -> Result<(), CoreError> {
+        let tools = self.media.tools().clone();
         let entry = self.visible_mut(id)?;
         if !entry.awaits_choice() {
             return Err(NOT_WAITING);
         }
-        let offered = entry.offer.last_seen();
+        // Without either of these the choice is checked when the job runs.
+        let seen = entry.offer.last_seen();
+        let offered = seen
+            .as_ref()
+            .zip(tools.kit_now())
+            .map(|((info, playlists), kit)| Offered::new(info, kit, playlists));
         match choice {
             Choice::Selector(text) => {
                 let selector = parse_selector(text.trim())?;
-                if let Some(info) = offered {
-                    pick(&info, &selector).map_err(CoreError::Failed)?;
+                if let Some(offered) = offered {
+                    offered.pick(&selector).map_err(CoreError::Failed)?;
                 }
                 entry.meta.selector = Some(text.trim().to_owned());
             }
             Choice::Formats(ids) => {
-                entry.meta.format = Some(pick_ids(offered.as_deref(), ids)?);
+                entry.meta.format = Some(match offered {
+                    Some(offered) => offered.chosen(ids)?,
+                    None => ids_alone(ids)?,
+                });
             }
         }
         entry.meta.ask = false;
@@ -149,7 +165,7 @@ impl Actor {
                     entry.run = None;
                 }
                 Phase::Starting | Phase::Downloading(_) => {
-                    // Let the engine stop and close its files first; the rest
+                    // Let the download stop and close its files first; the rest
                     // happens in `finished`.
                     if let Phase::Downloading(control) = &run.phase {
                         control.pause();
@@ -179,6 +195,7 @@ impl Actor {
         if let Some(dest) = &entry.rec.dest {
             // Partial data is useless without its record, so it always goes.
             remove_file_quietly(&part_path(dest));
+            remove_work_folder(work_path(dest, id)).await;
             let file_exists = just_completed || entry.rec.state == JobState::Completed;
             if delete_files && file_exists {
                 remove_file_quietly(dest);
@@ -198,6 +215,18 @@ pub(super) fn parse_link(text: &str) -> Result<Url, CoreError> {
         )));
     }
     Ok(url)
+}
+
+/// Removes the parts of a download that was to be made of several.
+async fn remove_work_folder(work: PathBuf) {
+    let removal = tokio::spawn(async move {
+        if let Err(e) = allmedia_assemble::discard(&work).await {
+            warn!("couldn't delete {}: {e}", work.display());
+        }
+    });
+    // It goes on by itself if it takes longer: a disk that is asleep, or a
+    // download that did not stop in time and still holds the folder.
+    let _ = tokio::time::timeout(REMOVAL, removal).await;
 }
 
 fn remove_file_quietly(path: &Path) {
