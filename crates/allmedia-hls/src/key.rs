@@ -5,6 +5,9 @@ use std::fmt;
 
 use url::Url;
 
+use crate::attributes::{AttributeList, hex_digits};
+use crate::error::HlsError;
+
 /// How a key encrypts the segments it applies to (the `METHOD` attribute).
 ///
 /// `METHOD=NONE` has no entry here: it ends encryption, so no key is kept
@@ -173,6 +176,64 @@ pub fn default_iv(sequence: u64) -> [u8; 16] {
     u128::from(sequence).to_be_bytes()
 }
 
+/// Reads an `IV` value: `0x` and up to 32 hexadecimal digits. Fewer digits
+/// are the same number with zeros in front.
+fn read_iv(text: &str) -> Option<[u8; 16]> {
+    let digits = hex_digits(text)?;
+    if digits.len() > 32 {
+        return None;
+    }
+    u128::from_str_radix(digits, 16).ok().map(u128::to_be_bytes)
+}
+
+/// Reads the attributes of an `EXT-X-KEY` or `EXT-X-SESSION-KEY` tag.
+/// `Ok(None)` is `METHOD=NONE`: no key.
+///
+/// An ordinary AES-128 key is used to decrypt, so its link and IV must be
+/// readable. A DRM key is only reported, so what cannot be read is left out.
+pub(crate) fn read_key(
+    attributes: &AttributeList<'_>,
+    base: &Url,
+    line: usize,
+    tag: &'static str,
+) -> Result<Option<Key>, HlsError> {
+    let invalid = |reason| HlsError::InvalidTag { line, tag, reason };
+
+    let method = attributes
+        .text("METHOD")
+        .filter(|method| !method.is_empty());
+    let method = method.ok_or_else(|| invalid("METHOD is missing"))?;
+    if method == "NONE" {
+        return Ok(None);
+    }
+
+    let link = attributes.text("URI").filter(|link| !link.is_empty());
+    let iv = attributes.text("IV").map(read_iv);
+    let key_format = attributes.text("KEYFORMAT").map(str::trim);
+    let key = Key {
+        method: KeyMethod::from_text(method),
+        uri: link.and_then(|link| base.join(link).ok()),
+        iv: iv.flatten(),
+        key_format: key_format
+            .filter(|format| !format.is_empty() && *format != "identity")
+            .map(str::to_owned),
+        key_format_versions: attributes.text("KEYFORMATVERSIONS").map(str::to_owned),
+    };
+
+    if key.protection() == Protection::Aes128 {
+        if link.is_none() {
+            return Err(invalid("an AES-128 key needs a URI"));
+        }
+        if key.uri.is_none() {
+            return Err(HlsError::InvalidUri { line });
+        }
+        if iv == Some(None) {
+            return Err(invalid("IV is not a 128-bit hexadecimal number"));
+        }
+    }
+    Ok(Some(key))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,5 +367,135 @@ mod tests {
         for method in ["AES-128", "SAMPLE-AES", "SAMPLE-AES-CTR", "ISO-23001-7"] {
             assert_eq!(KeyMethod::from_text(method).as_str(), method);
         }
+    }
+
+    fn read(text: &str) -> Result<Option<Key>, HlsError> {
+        let base = Url::parse("https://media.test/live/index.m3u8").unwrap();
+        read_key(&AttributeList::parse(text), &base, 4, "EXT-X-KEY")
+    }
+
+    fn invalid(reason: &'static str) -> HlsError {
+        HlsError::InvalidTag {
+            line: 4,
+            tag: "EXT-X-KEY",
+            reason,
+        }
+    }
+
+    #[test]
+    fn method_none_is_no_key() {
+        assert_eq!(read("METHOD=NONE"), Ok(None));
+    }
+
+    #[test]
+    fn an_aes_128_key_with_a_relative_link_and_an_iv() {
+        let key =
+            read(r#"METHOD=AES-128,URI="keys/k1.bin?t=5",IV=0x000102030405060708090A0B0C0D0E0F"#)
+                .unwrap()
+                .unwrap();
+        assert_eq!(key.method, KeyMethod::Aes128);
+        assert_eq!(
+            key.uri.unwrap().as_str(),
+            "https://media.test/live/keys/k1.bin?t=5"
+        );
+        assert_eq!(
+            key.iv,
+            Some([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+        );
+        assert_eq!(key.key_format, None);
+    }
+
+    #[test]
+    fn the_identity_key_format_is_the_default() {
+        let key = read(r#"METHOD=AES-128,URI="k",KEYFORMAT="identity",KEYFORMATVERSIONS="1""#)
+            .unwrap()
+            .unwrap();
+        assert_eq!(key.key_format, None);
+        assert_eq!(key.key_format_versions.as_deref(), Some("1"));
+        assert_eq!(key.protection(), Protection::Aes128);
+    }
+
+    #[test]
+    fn a_short_iv_is_padded_in_front() {
+        let key = read(r#"METHOD=AES-128,URI="k",IV=0X1ff"#).unwrap().unwrap();
+        assert_eq!(
+            key.iv,
+            Some([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0xff])
+        );
+    }
+
+    #[test]
+    fn a_key_without_a_method_is_refused() {
+        assert_eq!(read(r#"URI="k""#), Err(invalid("METHOD is missing")));
+        assert_eq!(
+            read(r#"METHOD=,URI="k""#),
+            Err(invalid("METHOD is missing"))
+        );
+    }
+
+    #[test]
+    fn an_aes_128_key_without_a_link_is_refused() {
+        assert_eq!(
+            read("METHOD=AES-128"),
+            Err(invalid("an AES-128 key needs a URI"))
+        );
+        assert_eq!(
+            read(r#"METHOD=AES-128,URI="""#),
+            Err(invalid("an AES-128 key needs a URI"))
+        );
+    }
+
+    #[test]
+    fn an_aes_128_key_whose_link_does_not_resolve_is_refused() {
+        assert_eq!(
+            read(r#"METHOD=AES-128,URI="https://[broken/k""#),
+            Err(HlsError::InvalidUri { line: 4 })
+        );
+    }
+
+    #[test]
+    fn an_aes_128_key_with_a_bad_iv_is_refused() {
+        let bad = invalid("IV is not a 128-bit hexadecimal number");
+        for iv in [
+            "12345",
+            "0x",
+            "0xGG",
+            "0x000102030405060708090A0B0C0D0E0F00",
+            "\"\"",
+        ] {
+            assert_eq!(
+                read(&format!(r#"METHOD=AES-128,URI="k",IV={iv}"#)),
+                Err(bad.clone()),
+                "{iv}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_drm_key_is_kept_with_whatever_can_be_read() {
+        let key = read(
+            r#"METHOD=SAMPLE-AES,URI="skd://vault.test/asset?id=9",KEYFORMAT="com.apple.streamingkeydelivery",KEYFORMATVERSIONS="1",IV=nonsense"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(key.method, KeyMethod::SampleAes);
+        assert_eq!(
+            key.uri.as_ref().map(Url::as_str),
+            Some("skd://vault.test/asset?id=9")
+        );
+        assert_eq!(key.iv, None);
+        assert_eq!(
+            key.key_format.as_deref(),
+            Some("com.apple.streamingkeydelivery")
+        );
+        assert_eq!(key.protection(), Protection::Drm(DrmSystem::FairPlay));
+
+        let key = read(
+            r#"METHOD=SAMPLE-AES-CTR,KEYFORMAT="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed""#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(key.uri, None);
+        assert_eq!(key.protection(), Protection::Drm(DrmSystem::Widevine));
     }
 }
