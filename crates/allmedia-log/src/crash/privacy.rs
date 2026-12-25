@@ -13,8 +13,12 @@ pub(super) fn clean(text: &str, home: &Home) -> String {
     // The home folder first, while it is whole: with a space in its name a
     // `file://` link would end inside it.
     let text = home.hide(text);
-    let text = without_link_secrets(&text, Keep::Host);
+    // What is known by the word before it comes before the links: the log
+    // writes a line break as `\n`, which ends no link, and that word would go
+    // with the link in front of it.
     let text = without_header_values(&text);
+    let text = without_tokens(&text);
+    let text = without_link_secrets(&text, Keep::Host);
     let text = without_loose_secrets(&text);
     let lines: Vec<String> = text.lines().map(one_line).collect();
     lines.join("\n")
@@ -168,33 +172,35 @@ fn header_value(lower: &str, after: usize) -> Option<(usize, usize)> {
     Some((start, end.map_or(lower.len(), |end| start + end)))
 }
 
-/// The text without what looks like a login, a query or a token, though it
-/// is in no link and no header that could be told.
-fn without_loose_secrets(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+/// The text without the word after `Bearer` and `Basic`.
+fn without_tokens(text: &str) -> String {
     let mut token_next = false;
-    for piece in text.split_inclusive(char::is_whitespace) {
-        let word = piece.trim_end();
-        if word.is_empty() {
-            out.push_str(piece);
-            continue;
-        }
-        if token_next {
-            out.push_str(GONE);
-        } else {
-            push_word(word, &mut out);
-        }
-        out.push_str(&piece[word.len()..]);
-        token_next = !token_next && names_a_token(word);
-    }
-    out
+    each_word(text, |word, out| {
+        out.push_str(if token_next { GONE } else { word });
+        let word = word.trim_end_matches(|c: char| !c.is_alphanumeric());
+        let word = word.to_ascii_lowercase();
+        // Not the whole word: in the log it may be `\nBearer`.
+        token_next = word.ends_with("bearer") || word.ends_with("basic");
+    })
 }
 
-/// Whether the next word is the token, as in `Bearer abc`.
-fn names_a_token(word: &str) -> bool {
-    let word = word.trim_end_matches(|c: char| !c.is_alphanumeric());
-    let last = word.rsplit(|c: char| !c.is_alphanumeric()).next();
-    last.is_some_and(|w| w.eq_ignore_ascii_case("bearer") || w.eq_ignore_ascii_case("basic"))
+/// The text without what looks like a login or a query, though no link was
+/// found there.
+fn without_loose_secrets(text: &str) -> String {
+    each_word(text, push_word)
+}
+
+/// The text with every word as `write` writes it.
+fn each_word(text: &str, mut write: impl FnMut(&str, &mut String)) -> String {
+    let mut out = String::with_capacity(text.len());
+    for piece in text.split_inclusive(char::is_whitespace) {
+        let word = piece.trim_end();
+        if !word.is_empty() {
+            write(word, &mut out);
+        }
+        out.push_str(&piece[word.len()..]);
+    }
+    out
 }
 
 fn push_word(word: &str, out: &mut String) {
@@ -329,7 +335,7 @@ mod tests {
     }
 
     #[test]
-    fn logins_queries_and_tokens_are_found_without_a_link() {
+    fn logins_and_queries_are_found_without_a_link() {
         for (given, kept) in [
             ("a.test/v?token=S&b=1 failed", "a.test/v?… failed"),
             ("a.test/v#access_token=S", "a.test/v#…"),
@@ -338,14 +344,24 @@ mod tests {
             ("u%3AS%40h.test/x", "…%40h.test/x"),
             ("mail ama@h.test now", "mail …@h.test now"),
             ("https%3A%2F%2Fa.test%2Fv%3Ft%3DS n", "https… n"),
-            ("used Bearer S.S-S here", "used Bearer … here"),
-            ("scheme=\"Basic  S\"", "scheme=\"Basic  …"),
             // Ordinary text.
             ("what? a = b", "what? a = b"),
             ("song #1 (@name) R&B", "song #1 (@name) R&B"),
             ("  two  spaces ", "  two  spaces "),
         ] {
             assert_eq!(without_loose_secrets(given), kept, "{given}");
+        }
+    }
+
+    #[test]
+    fn the_word_after_bearer_is_left_out() {
+        for (given, kept) in [
+            ("used Bearer S.S-S here", "used Bearer … here"),
+            ("scheme=\"Basic  S\" x", "scheme=\"Basic  … x"),
+            ("bearer basic S", "bearer … …"),
+            ("a bearer", "a bearer"),
+        ] {
+            assert_eq!(without_tokens(given), kept, "{given}");
         }
     }
 
@@ -361,5 +377,72 @@ mod tests {
         );
         // A quote ends a link: what is left of its password is found too.
         assert!(!clean("https://u:p\"SECRET@a.test/v?t=SECRET", &ama).contains("SECRET"));
+    }
+    /// A secret stays one in the forms a text takes on its way into a report:
+    /// as it is, in one line of the log, and quoted once or twice.
+    #[test]
+    fn no_form_of_a_text_keeps_a_secret() {
+        let ama = home("/Users/ama kofi");
+        let before = [
+            "",
+            "failed: ",
+            "GET https://a.test/v\n",
+            "x=\"y\"\n",
+            "a\tb\n",
+        ];
+        let after = ["", " (os error 2)", "\nnext line", "\", \"b"];
+        for text in [
+            "https://u:SECRET@h.test/v",
+            "https://SECRET@h.test/v",
+            "https://h.test/SECRET?a=SECRET&b=SECRET#SECRET",
+            "https://h.test/v?next=https://u:SECRET@h.test/SECRET",
+            "https://u:1/SECRET@h.test/v?a=SECRET",
+            "magnet:?xt=urn:btih:SECRET&tr=http://t.test/SECRET",
+            "https%3A%2F%2Fu%3ASECRET%40h.test%2Fv%3Fa%3DSECRET",
+            "h.test/v?a=SECRET&b=SECRET",
+            "u:SECRET@h.test/v",
+            "Cookie: SECRET=SECRET; SECRET",
+            "cookie=SECRET; SECRET=SECRET",
+            "Set-Cookie: a=SECRET; Path=/; Domain=SECRET",
+            "Authorization: Bearer SECRET",
+            "Authorization: Digest username=\"SECRET\", nonce=\"SECRET\"",
+            "Bearer SECRET",
+            "[(\"cookie\", \"a=SECRET; b=SECRET\"), (\"authorization\", \"Basic SECRET\")]",
+            "{\"Cookie\": \"SECRET=SECRET\"}",
+            "Cookie { name: \"SECRET\", value: \"SECRET\" }",
+            "/Users/ama kofi/x.mp4",
+            "file:///Users/ama kofi/x.mp4",
+        ] {
+            for before in before {
+                for after in after {
+                    let raw = format!("{before}{text}{after}");
+                    let quoted = format!("{raw:?}");
+                    for form in [&raw, &one_line(&raw), &quoted, &format!("{quoted:?}")] {
+                        let kept = clean(form, &ama);
+                        let private = kept.contains("SECRET") || kept.contains("kofi");
+                        assert!(!private, "{form}\n{kept}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_text_takes_no_time() {
+        let ama = home("/Users/ama");
+        for part in [
+            "cookie",
+            "cookie=a ",
+            "Cookie: a\n",
+            "/Users/am",
+            "a@b?",
+            "[",
+            "\\",
+        ] {
+            let text = part.repeat(20_000);
+            let start = std::time::Instant::now();
+            clean(&text, &ama);
+            assert!(start.elapsed().as_secs() < 5, "{part}");
+        }
     }
 }
