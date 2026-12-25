@@ -265,10 +265,10 @@ async fn run(
 
     let streams: Vec<bool> = assembly.parts.iter().map(Part::is_stream).collect();
     files(&assembly.work, {
-        let run = Arc::clone(&run);
+        let (run, work) = (Arc::clone(&run), assembly.work.clone());
         move || {
-            if let Some(note) = note {
-                note.clean_up();
+            if let Some(mut note) = note {
+                note.withdraw(&work)?;
             }
             if !carries_on {
                 return run.folder.clear();
@@ -421,8 +421,10 @@ async fn finish(
                 Ok(bytes)
             });
             if placed.is_err() {
-                // The parts stay. What was made of them is made again.
-                note.clean_up();
+                // The parts stay. What was made of them is made again. If the
+                // note can't be put right, it is at the next start; why this
+                // one ended says more.
+                let _ = note.withdraw(&work);
                 for index in 0..count {
                     let _ = std::fs::remove_file(run.folder.joined(index));
                 }

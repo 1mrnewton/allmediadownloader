@@ -299,6 +299,21 @@ impl Note {
         there.then_some(bytes)
     }
 
+    /// The result did not get its final name. Takes back what
+    /// [`finished`](Self::finished) said, then cleans up; in this order,
+    /// because without the temporary file any file of that size at the
+    /// destination would pass for the result. When it can't be taken back,
+    /// the temporary file stays and says the same. Blocks.
+    pub(crate) fn withdraw(&mut self, work: &Path) -> Result<(), AssembleError> {
+        if self.bytes.take().is_some() && self.write(work).is_err() {
+            // A full disk takes no new note, but lets the old one go.
+            let path = work.join(NOTE_FILE);
+            gone(fs::remove_file(&path)).map_err(|error| AssembleError::io(&path, error))?;
+        }
+        self.clean_up();
+        Ok(())
+    }
+
     /// Removes what was written beside the destination: the temporary file,
     /// and those of a media backend that was cut off, which carry its name
     /// in theirs. Blocks.
@@ -546,6 +561,34 @@ mod tests {
         note.clean_up();
         assert!(!note.temporary().exists() && !backends.exists());
         assert!(dest.exists() && work.exists());
+        fs::remove_dir_all(home).expect("clean up");
+    }
+
+    #[test]
+    fn a_result_that_was_not_placed_leaves_no_claim_on_the_name() {
+        let home = folder("withdrawn");
+        let (work, dest) = (home.join("work"), home.join("clip.mp4"));
+        fs::create_dir_all(&work).expect("a folder");
+        let mut note = Note::new(&work, &dest);
+        note.finished(5);
+        note.write(&work).expect("written");
+        fs::write(note.temporary(), "12345").expect("write");
+        // Somebody else's, of the same size.
+        fs::write(&dest, "abcde").expect("write");
+
+        let mut read = Note::read(&work).expect("a note");
+        read.withdraw(&work).expect("withdrawn");
+        assert!(!note.temporary().exists() && dest.exists());
+        // The note still says what to clean up, and claims nothing.
+        let left = Note::read(&work).expect("a note");
+        assert_eq!(left.temporary(), note.temporary());
+        assert_eq!(left.placed(&dest), None);
+
+        // A note that can't be written anew is removed.
+        note.write(&work).expect("written");
+        fs::create_dir_all(work.join("output.json.new")).expect("a folder in the way");
+        note.withdraw(&work).expect("withdrawn");
+        assert_eq!(Note::read(&work), None);
         fs::remove_dir_all(home).expect("clean up");
     }
 

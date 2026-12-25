@@ -147,6 +147,43 @@ async fn a_file_at_the_destination_is_not_overwritten() {
 }
 
 #[tokio::test]
+async fn a_file_of_the_same_size_does_not_pass_for_the_result() {
+    let world = World::new("same-size", 400_000, Duration::from_millis(5)).await;
+    let assembly = || world.merge(vec![world.video(), world.sound()]);
+    let made = Tape::of("merge", MP4, &[&world.server.body, &world.sound]);
+    let zeros = vec![0; made.len()];
+
+    let handle = world.assembler.start(assembly(), None);
+    let control = handle.control();
+    until(&control, |now| now.downloaded > 0).await;
+    fs::write(world.dest(), &zeros).expect("write");
+    let ended = handle.wait().await;
+    assert!(matches!(
+        ended,
+        Err(AssembleError::DestinationExists { .. })
+    ));
+
+    // Again: it is still somebody else's, and the parts are kept.
+    world.forget();
+    let record = control.resume_record();
+    let ended = world.assembler.start(assembly(), Some(record.clone()));
+    assert!(matches!(
+        ended.wait().await,
+        Err(AssembleError::DestinationExists { .. })
+    ));
+    assert!(fs::read(world.dest()).expect("read") == zeros);
+
+    // With the caller's word it is replaced, and not taken for the result.
+    let mut replacing = assembly();
+    replacing.options.overwrite = true;
+    let handle = world.assembler.start(replacing, Some(record));
+    assert!(result(handle.wait().await.expect("finished")) == made);
+    assert_eq!(world.requests(), Vec::<String>::new());
+    assert_eq!(world.results(), ["clip.mp4"]);
+    world.clean_up();
+}
+
+#[tokio::test]
 async fn an_expired_stream_carries_on_with_a_fresh_link() {
     let world = World::new("fresh-link", 10, Duration::ZERO).await;
     // The server knows no such path and answers 403.
