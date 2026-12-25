@@ -75,8 +75,8 @@ pub(super) struct Pieces {
 /// What is known about the pieces.
 #[derive(Debug, Clone)]
 pub(super) struct Found {
-    /// The pieces that are there and were checked.
-    pub(super) have: Bitfield,
+    /// By piece: it is there and was checked.
+    have: Vec<bool>,
     /// By piece: somebody looked for it to the end, and nothing was written
     /// to it since. If it is not in `have` it is not there then, or wrong.
     looked: Vec<bool>,
@@ -86,39 +86,46 @@ impl Found {
     /// Nothing is known about any piece.
     pub(super) fn nothing(pieces: u32) -> Self {
         Self {
-            have: Bitfield::none(pieces),
+            have: vec![false; pieces as usize],
             looked: vec![false; pieces as usize],
         }
     }
 
+    /// The pieces that are there and were checked.
+    pub(super) fn have(&self) -> Bitfield {
+        bitfield(&self.have)
+    }
+
     /// The pieces somebody looked for.
     pub(super) fn known(&self) -> Bitfield {
-        let mut known = Bitfield::none(self.have.pieces());
-        for (piece, _) in (0..).zip(&self.looked).filter(|(_, looked)| **looked) {
-            known.set(piece);
-        }
-        known
+        bitfield(&self.looked)
+    }
+
+    /// True if a piece is there and was checked.
+    fn has(&self, piece: u32) -> bool {
+        self.have.get(piece as usize).is_some_and(|have| *have)
     }
 
     /// Notes what a look at a piece has found.
     pub(super) fn mark(&mut self, piece: u32, is_there: bool) {
         self.looked[piece as usize] = true;
-        if is_there {
-            self.have.set(piece);
-        } else if self.have.get(piece) {
-            // Rare: a piece that was good has gone bad on the disk.
-            let mut rest = Bitfield::none(self.have.pieces());
-            for other in self.have.iter().filter(|other| *other != piece) {
-                rest.set(other);
-            }
-            self.have = rest;
-        }
+        self.have[piece as usize] = is_there;
     }
 
     /// Notes that a piece has to be looked for again to be sure of it.
     fn doubt(&mut self, piece: u32) {
         self.looked[piece as usize] = false;
     }
+}
+
+/// The pieces for which `pieces` is true. There are never more than a `u32`
+/// counts.
+fn bitfield(pieces: &[bool]) -> Bitfield {
+    let mut set = Bitfield::none(pieces.len() as u32);
+    for (piece, _) in (0..).zip(pieces).filter(|(_, is_in)| **is_in) {
+        set.set(piece);
+    }
+    set
 }
 
 impl Pieces {
@@ -144,7 +151,7 @@ impl Pieces {
     }
 
     pub(super) fn have(&self) -> Bitfield {
-        self.lock_found().have.clone()
+        self.lock_found().have()
     }
 
     pub(super) fn found(&self) -> Found {
@@ -210,7 +217,7 @@ impl Pieces {
             .lock_of(piece)
             .read()
             .unwrap_or_else(PoisonError::into_inner);
-        if self.lock_found().have.get(piece) {
+        if self.lock_found().has(piece) {
             return Err(Error::AlreadyVerified(piece));
         }
         if !self.is_wanted(files, piece) {
@@ -229,7 +236,7 @@ impl Pieces {
     pub(super) fn read_block(&self, files: &dyn Files, block: Block) -> Result<Vec<u8>, Error> {
         self.layout.check_block(block)?;
         let piece = block.index;
-        if !self.lock_found().have.get(piece) {
+        if !self.lock_found().has(piece) {
             return Err(Error::NotVerified(piece));
         }
         // Padding is what no span covers, and stays zero.
@@ -365,5 +372,25 @@ fn stop_if(cancel: &AtomicBool) -> Result<(), Error> {
         Err(Error::Cancelled)
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_was_found_can_change_piece_by_piece() {
+        let mut found = Found::nothing(11);
+        for piece in 0..11 {
+            found.mark(piece, piece != 3);
+        }
+        assert_eq!(found.have().iter_missing().collect::<Vec<_>>(), [3]);
+        assert!(found.known().is_all());
+        found.mark(9, false);
+        found.doubt(10);
+        assert_eq!(found.have().iter_missing().collect::<Vec<_>>(), [3, 9]);
+        assert_eq!(found.known().iter_missing().collect::<Vec<_>>(), [10]);
+        assert!(found.has(10) && !found.has(9) && !found.has(11));
     }
 }

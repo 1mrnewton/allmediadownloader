@@ -125,7 +125,7 @@ impl Saved {
             bytes.extend_from_slice(&stamp.to_bytes());
         }
         bytes.extend_from_slice(found.known().as_bytes());
-        bytes.extend_from_slice(found.have.as_bytes());
+        bytes.extend_from_slice(found.have().as_bytes());
         let hash = InfoHash::of(&bytes);
         bytes.extend_from_slice(hash.as_bytes());
         bytes
