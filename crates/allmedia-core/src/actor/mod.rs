@@ -4,11 +4,9 @@
 mod jobs;
 mod progress;
 mod schedule;
+mod shutdown;
 
-use std::{
-    collections::HashMap,
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, time::Instant};
 
 use allmedia_engine::{DownloadControl, Engine, SpeedMeter};
 use allmedia_extract::ExtractCx;
@@ -28,9 +26,6 @@ use crate::{
 
 const SETTING_SPEED_LIMIT: &str = "speed_limit";
 const SETTING_MAX_ACTIVE: &str = "max_active";
-
-/// How long shutdown waits for downloads to flush before giving up.
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 struct Entry {
     rec: JobRecord,
@@ -270,55 +265,6 @@ impl Actor {
             }
             Command::Shutdown(reply) => self.begin_shutdown(Some(reply)).await,
         }
-    }
-
-    // ---- shutdown -----------------------------------------------------------
-
-    async fn begin_shutdown(&mut self, reply: Option<oneshot::Sender<()>>) {
-        match &mut self.shutdown {
-            Some((replies, _)) => replies.extend(reply),
-            None => {
-                info!("core shutting down");
-                self.shutdown =
-                    Some((reply.into_iter().collect(), Instant::now() + SHUTDOWN_GRACE));
-                for entry in self.jobs.values_mut() {
-                    let Some(run) = &mut entry.run else {
-                        continue;
-                    };
-                    match &run.phase {
-                        // Its saved state is "probing", which loads as queued.
-                        Phase::Probing => {
-                            run.task.abort();
-                            entry.run = None;
-                        }
-                        Phase::Starting => {}
-                        Phase::Downloading(control) => control.pause(),
-                    }
-                }
-            }
-        }
-        self.save_progress().await;
-        self.check_shutdown();
-    }
-
-    fn check_shutdown(&mut self) {
-        if self.shutdown.is_some() && self.jobs.values().all(|e| e.run.is_none()) {
-            self.finish_shutdown();
-        }
-    }
-
-    fn finish_shutdown(&mut self) {
-        if let Some((replies, _)) = self.shutdown.take() {
-            for r in replies {
-                let _ = r.send(());
-            }
-        }
-        for entry in self.jobs.values() {
-            if let Some(run) = &entry.run {
-                run.task.abort();
-            }
-        }
-        self.done = true;
     }
 
     // ---- helpers ------------------------------------------------------------
