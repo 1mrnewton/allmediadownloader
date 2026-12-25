@@ -9,8 +9,10 @@
 //!   the host as a party and asks with [`HostLimiter::acquire_for`]. The
 //!   slots are then shared evenly between the parties: with three of them
 //!   on a host of 16 slots, each is entitled to five.
-//! - A free slot goes to the waiting party that holds the fewest; among
-//!   equals, to the one that has waited longest.
+//! - A free slot goes to the waiting party that holds the fewest. Among
+//!   those that hold none it goes to the one that has been without a
+//!   connection longest, however many requests each of them has queued;
+//!   otherwise, to the oldest request.
 //! - Nothing is taken away by force. A party asks
 //!   [`HostLimiter::should_yield`] between two pieces of work and gives a
 //!   connection up when the answer is yes: because it holds more than its
@@ -20,7 +22,9 @@
 //!
 //! So a download that starts on a busy host has its first connection as
 //! soon as one of the others reaches its next check, and its even share
-//! soon after. When a party leaves, the others take over what it held.
+//! soon after. Where there are fewer slots than parties, it waits until a
+//! turn is over and the parties that have been without longer were served.
+//! When a party leaves, the others take over what it held.
 
 use std::{
     cell::RefCell,
@@ -428,15 +432,27 @@ impl State {
     }
 
     /// Gives free slots to waiting requests: the group that holds the
-    /// fewest first, the oldest request among equals. Returns the requests
-    /// that got one; each is counted as holding its slot from here on.
+    /// fewest first; among those that hold none, the one that has been
+    /// without longest; then the oldest request. Returns the requests that
+    /// got one; each is counted as holding its slot from here on.
+    ///
+    /// The age of a request alone says nothing about whose turn it is. A
+    /// download keeps several queued, so one that has just given its only
+    /// slot up usually has the oldest request on the host, and would get
+    /// that slot straight back.
     fn dispatch(&mut self, cap: usize, now: Instant) -> Vec<Waiter> {
         let mut granted = Vec::new();
         while self.in_use < cap {
-            let held = |w: &Waiter| self.groups.get(&w.group).map_or(0, |g| g.held);
+            // `hungry_since` is set for every waiting group that holds
+            // nothing, and for no other.
+            let standing = |w: &Waiter| {
+                self.groups
+                    .get(&w.group)
+                    .map_or((0, None), |g| (g.held, g.hungry_since))
+            };
             let Some(at) = (0..self.queue.len()).min_by_key(|&i| {
                 let w = &self.queue[i];
-                (held(w), w.seq)
+                (standing(w), w.seq)
             }) else {
                 break;
             };
@@ -548,7 +564,7 @@ impl State {
                     // It had its turn; it waits one before the next.
                     hungry >= turn && (first_in_line || hungry >= turn * 2)
                 } else {
-                    // A newcomer is served at the first chance.
+                    // A newcomer has had no turn to wait for the end of.
                     first_in_line || hungry >= turn
                 }
             })
@@ -966,6 +982,79 @@ mod tests {
         assert!(host.should_yield(c));
         host.release(c);
         assert_eq!(host.held(&[a, b, c]), [1, 1, 0]);
+    }
+
+    /// What a download keeps queued: one request per connection it wants.
+    const WORKERS: usize = 8;
+
+    /// Lets the parties run for `time`, each with [`WORKERS`] connections
+    /// that hold a slot or wait for one, and returns who was given a slot,
+    /// in order. A slot given up must go to another party, and to one that
+    /// has none if there is one.
+    fn run(host: &mut Sim, ids: &[u64], time: Duration) -> Vec<u64> {
+        let mut served = Vec::new();
+        let end = host.now + time;
+        while host.now < end {
+            for (i, &id) in ids.iter().enumerate() {
+                while host.should_yield(id) {
+                    let before = host.held(ids);
+                    host.release(id);
+                    let after = host.held(ids);
+                    let to = (0..ids.len())
+                        .find(|&n| after[n] > before[n])
+                        .unwrap_or_else(|| panic!("{id} got its own slot back: {before:?}"));
+                    let others_have_none = (0..ids.len()).any(|n| n != i && before[n] == 0);
+                    assert!(
+                        !others_have_none || before[to] == 0,
+                        "{before:?}, {after:?}"
+                    );
+                    served.push(ids[to]);
+                    // The connection that closed asks for a new one.
+                    host.ask(id);
+                }
+            }
+            host.wait(MOMENT);
+        }
+        served
+    }
+
+    /// A download starts: it joins and asks for all its connections.
+    fn start(host: &mut Sim) -> u64 {
+        let id = host.join();
+        for _ in 0..WORKERS {
+            host.ask(id);
+        }
+        host.wait(MOMENT);
+        id
+    }
+
+    #[test]
+    fn a_slot_goes_round_however_many_requests_each_party_has_queued() {
+        let mut host = Sim::new(1, TURN);
+        let (a, b, c) = (start(&mut host), start(&mut host), start(&mut host));
+        assert_eq!(host.held(&[a, b, c]), [1, 0, 0]);
+        let served = run(&mut host, &[a, b, c], TURN * 6 + TURN / 2);
+        assert_eq!(served, [b, c, a, b, c, a]);
+    }
+
+    #[test]
+    fn a_newcomer_on_a_full_host_is_next_after_one_turn() {
+        // As many downloads as slots, and then one more.
+        let mut host = Sim::new(16, TURN);
+        let mut ids: Vec<u64> = (0..16).map(|_| start(&mut host)).collect();
+        run(&mut host, &ids, TURN * 2);
+        assert_eq!(host.held(&ids), [1; 16]);
+
+        let new = start(&mut host);
+        ids.push(new);
+        let served = run(&mut host, &ids, TURN);
+        assert_eq!(served.first(), Some(&new));
+
+        // From then on nobody is left out.
+        let served = run(&mut host, &ids, TURN * 40);
+        for id in &ids {
+            assert!(served.contains(id), "{id} is not in {served:?}");
+        }
     }
 
     #[test]
