@@ -47,7 +47,9 @@
 //!
 //! [`CoreHandle::subscribe`] returns a broadcast receiver. Job changes arrive
 //! as they happen; progress for all running jobs arrives as one batched
-//! [`CoreEvent::Progress`] about 10 times a second. If a receiver falls behind
+//! [`CoreEvent::Progress`] about 10 times a second. When the queue moves,
+//! the jobs in it hear of their new places in the same rhythm, the front of
+//! the queue first. If a receiver falls behind
 //! it gets `RecvError::Lagged`; call [`CoreHandle::list`] to resync.
 
 mod actor;

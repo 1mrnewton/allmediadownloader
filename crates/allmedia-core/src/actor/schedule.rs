@@ -46,7 +46,8 @@ impl Actor {
                 }
             }
         }
-        self.announce_queue();
+        // Told on the next progress tick.
+        self.queue_moved = true;
     }
 
     async fn start(&mut self, id: JobId) {

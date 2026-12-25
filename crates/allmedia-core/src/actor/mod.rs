@@ -29,8 +29,9 @@
 //!    `visible_mut` for anything a user asks for.
 //! 8. What the core learns about a job lives in `entry.meta`; whoever
 //!    changes it calls `save_meta`. Views are sent with `announce`, which
-//!    remembers the queue position it told, so `announce_queue` can tell
-//!    the UIs about the jobs whose place moved.
+//!    remembers the queue position it told. `schedule()` notes that places
+//!    may have moved, and `announce_queue` tells the UIs which, a few on
+//!    each progress tick.
 //! 9. A job that waits for its user's choice is `Paused` with a mark in its
 //!    meta (`awaits_choice`) and has no run. Only `choose` ends the wait;
 //!    whatever resumes jobs leaves it alone.
@@ -69,6 +70,9 @@ use crate::{
 
 const SETTING_SPEED_LIMIT: &str = "speed_limit";
 const SETTING_MAX_ACTIVE: &str = "max_active";
+
+/// The most jobs whose new place in the queue is told at one time.
+const PLACES_PER_TICK: usize = 200;
 
 struct Entry {
     rec: JobRecord,
@@ -146,6 +150,8 @@ pub(crate) struct Actor {
     order: Vec<JobId>,
     jobs: HashMap<JobId, Entry>,
     max_active: usize,
+    /// Some jobs' place in the queue may not be the one the UIs were told.
+    queue_moved: bool,
     next_generation: u64,
     itx: mpsc::UnboundedSender<Internal>,
     irx: mpsc::UnboundedReceiver<Internal>,
@@ -228,6 +234,7 @@ impl Actor {
             order,
             jobs,
             max_active,
+            queue_moved: false,
             next_generation: 0,
             itx,
             irx,
@@ -257,7 +264,10 @@ impl Actor {
                     }
                 },
                 Some(msg) = self.irx.recv() => self.internal(msg).await,
-                _ = progress.tick() => self.emit_progress(),
+                _ = progress.tick() => {
+                    self.emit_progress();
+                    self.announce_queue();
+                }
                 _ = save.tick() => self.save_progress().await,
                 () = sleep_until(deadline), if deadline.is_some() => {
                     warn!("shutdown: downloads didn't stop in time; saving what we have");
@@ -520,10 +530,18 @@ impl Actor {
         }
     }
 
-    /// Tells the UIs about every job whose place in the queue is no longer
+    /// Tells the UIs about the jobs whose place in the queue is no longer
     /// the one they were told. A job that starts, pauses or goes away moves
     /// all the jobs behind it, and none of those changed state.
+    ///
+    /// Runs on the progress tick and tells at most [`PLACES_PER_TICK`] jobs,
+    /// from the front of the queue: thousands at once would push other
+    /// events out of the channel before a UI has read them. The rest follow
+    /// on the next ticks.
     fn announce_queue(&mut self) {
+        if !std::mem::take(&mut self.queue_moved) {
+            return;
+        }
         let mut place = 0;
         let mut moved = Vec::new();
         for id in &self.order {
@@ -535,6 +553,10 @@ impl Actor {
                 place
             });
             if entry.told_position != position {
+                if moved.len() == PLACES_PER_TICK {
+                    self.queue_moved = true;
+                    break;
+                }
                 entry.told_position = position;
                 moved.push(view(entry, position));
             }
@@ -714,7 +736,7 @@ mod tests {
     async fn actor_with_paused_jobs(n: usize) -> (Actor, Vec<JobId>) {
         let mut config = CoreConfig::new(std::env::temp_dir().join("amd-never-written"));
         config.extractors = Registry::new();
-        let (events, _) = broadcast::channel(64);
+        let (events, _) = broadcast::channel(1024);
         let mut actor = Actor::load(config, events).await.unwrap();
         let mut ids = Vec::new();
         for i in 0..n {
@@ -805,6 +827,67 @@ mod tests {
         );
         assert_eq!(views[0].details.failure, Some(FailureKind::Other));
         assert_eq!(views[1].state, JobState::Probing);
+    }
+
+    #[tokio::test]
+    async fn new_places_are_told_a_few_at_a_time_from_the_front() {
+        let (mut actor, ids) = actor_with_paused_jobs(1).await;
+        // A run that stays holds the only slot.
+        actor.max_active = 1;
+        let holding = tokio::spawn(std::future::pending::<()>());
+        actor.jobs.get_mut(&ids[0]).unwrap().run = Some(Run {
+            generation: u64::MAX,
+            task: holding.abort_handle(),
+            phase: Phase::Starting,
+            pause_requested: false,
+        });
+        let mut queued = Vec::new();
+        for i in 0..500 {
+            let request = AddRequest::new(format!("http://127.0.0.1:9/{i}.bin"));
+            queued.push(actor.add(request).await.unwrap());
+        }
+        actor.announce_queue();
+
+        let mut events = actor.events.subscribe();
+        let mut told = move || {
+            let mut told = Vec::new();
+            while let Ok(event) = events.try_recv() {
+                if let CoreEvent::Changed(j) = event {
+                    told.push((j.id, j.details.queue_position));
+                }
+            }
+            told
+        };
+        // An added job is told its place with the job itself.
+        assert_eq!(told(), []);
+
+        actor.remove(queued[0], false).await.unwrap();
+        actor.schedule().await;
+        let want: Vec<_> = queued[1..].iter().copied().zip((1..).map(Some)).collect();
+        assert_eq!(told(), [], "nothing before the tick");
+        for part in [&want[..200], &want[200..400], &want[400..], &[]] {
+            actor.announce_queue();
+            assert_eq!(told(), part);
+        }
+
+        // The queue moves again while some have not been told yet: the
+        // front is told first, and nobody is told a place that is over.
+        actor.remove(queued[1], false).await.unwrap();
+        actor.schedule().await;
+        actor.announce_queue();
+        assert_eq!(told().len(), 200);
+        actor.remove(queued[2], false).await.unwrap();
+        actor.schedule().await;
+        let mut last = HashMap::new();
+        for _ in 0..3 {
+            actor.announce_queue();
+            last.extend(told());
+        }
+        assert_eq!(told(), []);
+        for (i, id) in queued[3..].iter().enumerate() {
+            assert_eq!(last.get(id), Some(&Some(i + 1)));
+        }
+        holding.abort();
     }
 
     #[tokio::test]
