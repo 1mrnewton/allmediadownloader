@@ -9,7 +9,7 @@ use rquickjs::context::EvalOptions;
 use rquickjs::context::intrinsic;
 use rquickjs::{Context, Ctx, Runtime, Type};
 
-use crate::convert::{self, Failure};
+use crate::convert::{self, Budget, Failure};
 use crate::{JsError, Limits, Value};
 
 /// The parts of the language a script gets, and nothing else: no `std` or
@@ -152,9 +152,10 @@ impl Sandbox {
     /// Any [`JsError`]. A script whose last value cannot be copied out (a
     /// function, say) fails with [`JsError::Conversion`] even though it ran.
     pub fn eval(&mut self, source: &str) -> Result<Value, JsError> {
-        self.enter(Step::Load, |ctx| {
+        let size_limit = self.limits.memory_bytes;
+        self.enter(Step::Load, |ctx, watch| {
             let last = evaluate(ctx, source)?;
-            convert::from_js(&last)
+            convert::from_js(&last, &mut Budget::new(size_limit, watch))
         })
     }
 
@@ -163,14 +164,14 @@ impl Sandbox {
     fn enter<T>(
         &mut self,
         step: Step,
-        body: impl FnOnce(&Ctx<'_>) -> Result<T, Failure>,
+        body: impl FnOnce(&Ctx<'_>, &Watch) -> Result<T, Failure>,
     ) -> Result<T, JsError> {
         // The runtime is only held so that it outlives the context.
         let _ = &self.engine.runtime;
         let watch = &self.engine.watch;
         watch.start(self.limits.time_per_call);
         let outcome = self.engine.context.with(|ctx| {
-            let outcome = body(&ctx).map_err(|failure| explain(&ctx, failure, step));
+            let outcome = body(&ctx, watch).map_err(|failure| explain(&ctx, failure, step));
             // An interrupted call is out of time whatever it seemed to
             // return: something in it was cut short.
             if watch.ran_out() {
@@ -196,6 +197,8 @@ fn evaluate<'js>(ctx: &Ctx<'js>, source: &str) -> Result<rquickjs::Value<'js>, F
 fn explain(ctx: &Ctx<'_>, failure: Failure, step: Step) -> JsError {
     match failure {
         Failure::Conversion(reason) => JsError::Conversion(reason),
+        Failure::TooLarge => JsError::MemoryLimit,
+        Failure::OutOfTime => JsError::TimeLimit,
         Failure::Engine(rquickjs::Error::Exception) => explain_thrown(ctx, step),
         Failure::Engine(rquickjs::Error::Allocation) => JsError::MemoryLimit,
         Failure::Engine(other) => {

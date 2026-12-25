@@ -4,13 +4,19 @@
 //! example), so everything here is fallible and nothing here may panic on
 //! what a script hands back.
 
+use std::mem::size_of;
+
 use rquickjs::{Ctx, Type};
 
 use crate::Value;
+use crate::sandbox::Watch;
 
 /// How deep arrays and objects may nest. An object that contains itself has
 /// no end, and this is where copying it stops.
 pub(crate) const MAX_DEPTH: usize = 128;
+
+/// How many items are copied between two looks at the clock.
+const ITEMS_PER_CLOCK_CHECK: u32 = 256;
 
 /// Why a value could not be copied.
 #[derive(Debug)]
@@ -20,6 +26,10 @@ pub(crate) enum Failure {
     Engine(rquickjs::Error),
     /// The value has no place in [`Value`].
     Conversion(String),
+    /// The copy would be larger than the sandbox's memory limit.
+    TooLarge,
+    /// The call ran out of time while the value was being copied.
+    OutOfTime,
 }
 
 impl From<rquickjs::Error> for Failure {
@@ -32,30 +42,85 @@ fn refuse<T>(what: &str) -> Result<T, Failure> {
     Err(Failure::Conversion(what.to_owned()))
 }
 
-/// Copies a value out of the engine.
-pub(crate) fn from_js(value: &rquickjs::Value<'_>) -> Result<Value, Failure> {
-    read(value, 0)
+/// What copying one value out of the engine may cost.
+///
+/// The engine's memory limit does not cover the copy, and a script can
+/// describe a value far larger than anything it holds: an array with a
+/// length of four billion and nothing in it, or one big string listed a
+/// million times. So the copy has a size limit of its own, and it keeps an
+/// eye on the clock because it can take long and can run getters.
+pub(crate) struct Budget<'a> {
+    bytes_left: usize,
+    items_until_clock_check: u32,
+    watch: &'a Watch,
 }
 
-fn read(value: &rquickjs::Value<'_>, depth: usize) -> Result<Value, Failure> {
+impl<'a> Budget<'a> {
+    pub(crate) fn new(bytes: usize, watch: &'a Watch) -> Self {
+        Self {
+            bytes_left: bytes,
+            items_until_clock_check: ITEMS_PER_CLOCK_CHECK,
+            watch,
+        }
+    }
+
+    /// Takes `bytes` out of the budget, or fails if they are not there.
+    fn spend(&mut self, bytes: usize) -> Result<(), Failure> {
+        self.bytes_left = self
+            .bytes_left
+            .checked_sub(bytes)
+            .ok_or(Failure::TooLarge)?;
+        Ok(())
+    }
+
+    /// Counts one copied item and looks at the clock now and then.
+    fn tick(&mut self) -> Result<(), Failure> {
+        self.items_until_clock_check -= 1;
+        if self.items_until_clock_check == 0 {
+            self.items_until_clock_check = ITEMS_PER_CLOCK_CHECK;
+            if self.watch.out_of_time() {
+                return Err(Failure::OutOfTime);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Copies a value out of the engine.
+pub(crate) fn from_js(
+    value: &rquickjs::Value<'_>,
+    budget: &mut Budget<'_>,
+) -> Result<Value, Failure> {
+    budget.spend(size_of::<Value>())?;
+    read(value, budget, 0)
+}
+
+/// Copies `value`. The caller has already paid for the `Value` itself; this
+/// pays for whatever hangs off it.
+fn read(
+    value: &rquickjs::Value<'_>,
+    budget: &mut Budget<'_>,
+    depth: usize,
+) -> Result<Value, Failure> {
     if depth > MAX_DEPTH {
         return refuse("arrays and objects nested too deeply, or a value that contains itself");
     }
+    budget.tick()?;
     match value.type_of() {
         Type::Uninitialized | Type::Undefined => Ok(Value::Undefined),
         Type::Null => Ok(Value::Null),
         Type::Bool => Ok(value.as_bool().map_or(Value::Undefined, Value::Bool)),
         Type::Int | Type::Float => Ok(value.as_number().map_or(Value::Undefined, Value::Number)),
         Type::String => match value.as_string() {
-            Some(text) => read_string(text).map(Value::String),
+            Some(text) => read_string(text, budget).map(Value::String),
             None => Ok(Value::Undefined),
         },
         Type::Array => match value.as_array() {
-            Some(array) => read_array(array, depth),
+            Some(array) => read_array(array, budget, depth),
             None => Ok(Value::Undefined),
         },
         Type::Object | Type::Exception => match value.as_object() {
-            Some(object) => read_object(object, depth),
+            Some(object) => read_object(object, budget, depth),
             None => Ok(Value::Undefined),
         },
         Type::Function | Type::Constructor => refuse("a function"),
@@ -67,27 +132,57 @@ fn read(value: &rquickjs::Value<'_>, depth: usize) -> Result<Value, Failure> {
     }
 }
 
-fn read_string(text: &rquickjs::String<'_>) -> Result<String, Failure> {
-    match text.to_string() {
-        Ok(text) => Ok(text),
-        Err(rquickjs::Error::Utf8(_)) => refuse("a string with half of a surrogate pair"),
-        Err(other) => Err(Failure::Engine(other)),
-    }
+fn read_string(text: &rquickjs::String<'_>, budget: &mut Budget<'_>) -> Result<String, Failure> {
+    let text = match text.to_string() {
+        Ok(text) => text,
+        Err(rquickjs::Error::Utf8(_)) => return refuse("a string with half of a surrogate pair"),
+        Err(other) => return Err(Failure::Engine(other)),
+    };
+    budget.spend(text.len())?;
+    Ok(text)
 }
 
-fn read_array(array: &rquickjs::Array<'_>, depth: usize) -> Result<Value, Failure> {
+fn read_array(
+    array: &rquickjs::Array<'_>,
+    budget: &mut Budget<'_>,
+    depth: usize,
+) -> Result<Value, Failure> {
+    // The length is only a claim until it is paid for: a script can set it to
+    // billions without storing anything.
     let length = array.len();
+    budget.spend(
+        length
+            .checked_mul(size_of::<Value>())
+            .ok_or(Failure::TooLarge)?,
+    )?;
     let mut items = Vec::new();
+    items
+        .try_reserve_exact(length)
+        .map_err(|_| Failure::TooLarge)?;
     for index in 0..length {
         let item: rquickjs::Value<'_> = array.get(index)?;
-        items.push(read(&item, depth + 1)?);
+        items.push(read(&item, budget, depth + 1)?);
     }
     Ok(Value::Array(items))
 }
 
-fn read_object(object: &rquickjs::Object<'_>, depth: usize) -> Result<Value, Failure> {
+fn read_object(
+    object: &rquickjs::Object<'_>,
+    budget: &mut Budget<'_>,
+    depth: usize,
+) -> Result<Value, Failure> {
+    let keys = object.keys::<rquickjs::Atom<'_>>();
+    let count = keys.len();
+    budget.spend(
+        count
+            .checked_mul(size_of::<(String, Value)>())
+            .ok_or(Failure::TooLarge)?,
+    )?;
     let mut properties = Vec::new();
-    for key in object.keys::<rquickjs::Atom<'_>>() {
+    properties
+        .try_reserve_exact(count)
+        .map_err(|_| Failure::TooLarge)?;
+    for key in keys {
         let key = key?;
         let name = match key.to_string() {
             Ok(name) => name,
@@ -96,8 +191,9 @@ fn read_object(object: &rquickjs::Object<'_>, depth: usize) -> Result<Value, Fai
             }
             Err(other) => return Err(Failure::Engine(other)),
         };
+        budget.spend(name.len())?;
         let item: rquickjs::Value<'_> = object.get(key)?;
-        properties.push((name, read(&item, depth + 1)?));
+        properties.push((name, read(&item, budget, depth + 1)?));
     }
     Ok(Value::Object(properties))
 }
