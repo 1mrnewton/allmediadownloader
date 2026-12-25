@@ -168,6 +168,9 @@ dependencies = [
 [[package]]
 name = "allmedia-torrent"
 version = "0.1.0"
+dependencies = [
+ "ring",
+]
 
 [[package]]
 name = "allmedia-types"

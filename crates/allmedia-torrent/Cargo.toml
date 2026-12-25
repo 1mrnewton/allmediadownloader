@@ -12,6 +12,7 @@ keywords = ["bittorrent", "torrent", "bencode", "magnet"]
 categories = ["parser-implementations", "encoding"]
 
 [dependencies]
+ring.workspace = true
 
 [lints]
 workspace = true
