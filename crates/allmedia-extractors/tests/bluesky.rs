@@ -73,3 +73,25 @@ async fn a_video_post_with_its_original_file() {
         Err(ExtractError::NotFound)
     ));
 }
+
+#[tokio::test]
+async fn the_stream_is_enough_without_the_data_server() {
+    // No DID document: only the original file is missing.
+    let cx = cx(vec![Page::new(
+        &thread("sample.example", "3kvideo000001"),
+        "application/json",
+        VIDEO,
+    )])
+    .await;
+    let found = extract(
+        &cx,
+        "https://bsky.app/profile/sample.example/post/3kvideo000001",
+    )
+    .await
+    .expect("extract");
+    let Extraction::Media(info) = found else {
+        panic!("expected media");
+    };
+    assert_eq!(info.formats.len(), 1);
+    assert_eq!(info.formats[0].protocol, Protocol::Hls);
+}
