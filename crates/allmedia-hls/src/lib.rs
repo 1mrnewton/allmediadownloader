@@ -1,4 +1,5 @@
-//! An HLS playlist parser: the text of an `.m3u8` in, typed data out.
+//! An HLS playlist parser: the text of an `.m3u8` in, typed data out. And the
+//! decryption of ordinary AES-128 segments, whose key is served openly.
 //!
 //! Written from RFC 8216. This crate does no I/O and has no async code: the
 //! caller fetches the playlist and hands over its text and the URL it came
@@ -71,12 +72,64 @@
 //!
 //! [`MediaPlaylist::protection`] and [`MasterPlaylist::protection`] say
 //! whether a stream is clear, encrypted the ordinary way (AES-128 with a key
-//! any player downloads) or under DRM. This crate decrypts nothing; for an
-//! AES-128 segment, [`Segment::aes128`] gives the key link and the IV.
+//! any player downloads) or under DRM. For an AES-128 segment,
+//! [`Segment::aes128`] gives the key link and the IV; for a stream under DRM
+//! there is nothing but the name of the system.
 //!
 //! An initialization section has keys of its own, those in force where its
 //! `EXT-X-MAP` stands: [`Map::protection`] and [`Map::aes128`]. A key written
 //! after the map encrypts the segments and leaves the section clear.
+//!
+//! # Decryption
+//!
+//! [`AesKey`] is made from what the key link returned, and a [`Decrypter`]
+//! turns a segment into plain media, chunk by chunk, with the IV the playlist
+//! gives. [`decrypt`] does the same for data in memory.
+//!
+//! ```
+//! use allmedia_hls::{AesKey, Decrypter, Playlist, Url, parse};
+//!
+//! let text = r#"#EXTM3U
+//! #EXT-X-TARGETDURATION:4
+//! #EXT-X-MEDIA-SEQUENCE:120
+//! #EXT-X-KEY:METHOD=AES-128,URI="keys/a.bin"
+//! #EXTINF:4.0,
+//! segment-120.ts
+//! #EXT-X-ENDLIST
+//! "#;
+//! let base = Url::parse("https://media.example/show/720p/index.m3u8")?;
+//! let Playlist::Media(media) = parse(text, &base)? else {
+//!     return Err("expected a media playlist".into());
+//! };
+//! let segment = &media.segments[0];
+//! let aes = segment.aes128().ok_or("the segment is not AES-128")?;
+//!
+//! // Your HTTP client's part: fetch the key from `aes.key_uri` and the segment
+//! // from `segment.uri`. These are made up.
+//! let key = AesKey::from_response(b"made-up-key-0001")?;
+//! let encrypted = [
+//!     0x07, 0x2b, 0xa0, 0xa0, 0x10, 0x1d, 0x3d, 0x5a, 0x44, 0xc3, 0x1b, 0xd5, 0x0c, 0xa7, 0x60, 0xf1,
+//!     0xcd, 0x16, 0xce, 0x48, 0xe6, 0xe5, 0xcf, 0x22, 0x1e, 0x0a, 0x98, 0xa8, 0x5d, 0x6e, 0x0e, 0xda,
+//!     0x0c, 0x1d, 0xd5, 0x90, 0xd9, 0x82, 0x35, 0x9f, 0x66, 0xa6, 0x1f, 0x56, 0x31, 0x9b, 0xc4, 0x11,
+//! ];
+//!
+//! let mut decrypter = Decrypter::new(&key, aes.iv);
+//! let mut plain = Vec::new();
+//! for chunk in encrypted.chunks(20) {
+//!     decrypter.update(chunk, &mut plain);
+//! }
+//! decrypter.finish(&mut plain)?;
+//! assert_eq!(plain, b"The first segment, in the clear.");
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! This is for `METHOD=AES-128` with the default key format and nothing
+//! else. No function here takes a DRM system's key format, license or key
+//! link, and none decrypts single samples (`SAMPLE-AES`). `aes128()` returns
+//! `None` for all of these, so they never get as far as a decrypter.
+//!
+//! The cipher is not meant for secrets: how long it takes depends on the key
+//! and the data. The key of an ordinary HLS stream is no secret.
 
 mod aes;
 mod attributes;

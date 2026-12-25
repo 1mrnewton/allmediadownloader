@@ -1,11 +1,13 @@
 # allmedia-hls
 
-An HLS playlist parser: the text of an `.m3u8` in, typed data out. Written
+An HLS playlist parser: the text of an `.m3u8` in, typed data out. And the
+decryption of ordinary AES-128 segments, whose key is served openly. Written
 from [RFC 8216](https://www.rfc-editor.org/rfc/rfc8216).
 
-- **No I/O, no async.** You fetch the playlist; this crate reads its text. It
-  works the same in sync code, in any async runtime and in WASM. The only
-  dependency is `url`.
+- **No I/O, no async.** You fetch the playlist, the keys and the segments;
+  this crate reads the text and decrypts the bytes you hand it. It works the
+  same in sync code, in any async runtime and in WASM. The only dependency is
+  `url`.
 - **Master playlists**: every variant with its bandwidth, resolution, frame
   rate and codecs, joined with the audio, video, subtitle and caption tracks
   of its groups. I-frame variants are kept apart from playable ones.
@@ -16,7 +18,9 @@ from [RFC 8216](https://www.rfc-editor.org/rfc/rfc8216).
   absolute paths and full links, query strings kept.
 - **Protection is one call**: clear, ordinary AES-128 (with the key link and
   the IV for each segment, the default IV included), or DRM with the system
-  named. This crate decrypts nothing.
+  named.
+- **AES-128 is decrypted** chunk by chunk, so a segment never has to be in
+  memory as a whole. DRM is not, and never will be.
 - **Built for text you do not trust**: it never panics, never sizes an
   allocation from a number in the text, and stops at limits you can set.
 
@@ -80,7 +84,7 @@ match media.protection() {
 for segment in &media.segments {
     println!("#{} {} s {}", segment.sequence, segment.duration, segment.uri);
     if let Some(aes) = segment.aes128() {
-        // Fetch 16 bytes from `aes.key_uri`; decrypt AES-128-CBC with `aes.iv`.
+        // What `Decrypter` needs: see "Decryption" below.
         println!("  key {} iv {:02x?}", aes.key_uri, aes.iv);
     }
 }
@@ -180,6 +184,68 @@ assert_eq!(aes.iv[15], 0x2a);
 A segment whose key writes no `IV` uses its sequence number. A section has no
 number, and RFC 8216 requires the `IV` there, so a playlist with an AES-128
 key over an `EXT-X-MAP` and no `IV` is refused.
+
+## Decryption
+
+`AesKey` is made from what the key link returned, and a `Decrypter` turns a
+segment into plain media, chunk by chunk, with the IV the playlist gives:
+
+```rust
+use allmedia_hls::{AesKey, Decrypter, Playlist, Url, parse};
+
+let text = r#"#EXTM3U
+#EXT-X-TARGETDURATION:4
+#EXT-X-MEDIA-SEQUENCE:120
+#EXT-X-KEY:METHOD=AES-128,URI="keys/a.bin"
+#EXTINF:4.0,
+segment-120.ts
+#EXT-X-ENDLIST
+"#;
+let base = Url::parse("https://media.example/show/720p/index.m3u8")?;
+let Playlist::Media(media) = parse(text, &base)? else {
+    return Err("expected a media playlist".into());
+};
+let segment = &media.segments[0];
+let aes = segment.aes128().ok_or("the segment is not AES-128")?;
+
+// Your HTTP client's part: fetch the key from `aes.key_uri` and the segment
+// from `segment.uri`. These are made up.
+let key = AesKey::from_response(b"made-up-key-0001")?;
+let encrypted = [
+    0x07, 0x2b, 0xa0, 0xa0, 0x10, 0x1d, 0x3d, 0x5a, 0x44, 0xc3, 0x1b, 0xd5, 0x0c, 0xa7, 0x60, 0xf1,
+    0xcd, 0x16, 0xce, 0x48, 0xe6, 0xe5, 0xcf, 0x22, 0x1e, 0x0a, 0x98, 0xa8, 0x5d, 0x6e, 0x0e, 0xda,
+    0x0c, 0x1d, 0xd5, 0x90, 0xd9, 0x82, 0x35, 0x9f, 0x66, 0xa6, 0x1f, 0x56, 0x31, 0x9b, 0xc4, 0x11,
+];
+
+let mut decrypter = Decrypter::new(&key, aes.iv);
+let mut plain = Vec::new();
+for chunk in encrypted.chunks(20) {
+    decrypter.update(chunk, &mut plain);
+}
+decrypter.finish(&mut plain)?;
+assert_eq!(plain, b"The first segment, in the clear.");
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+An initialization section is decrypted the same way, with `Map::aes128()`.
+`decrypt` does it in one call for data that is in memory.
+
+- **The key** is exactly 16 bytes. Anything else is a `KeyError` that says
+  what came instead, most often a web page.
+- **The end is checked.** Data that is empty, that does not end at a whole
+  block of 16 bytes, or that does not end in valid padding is a
+  `DecryptError`, each its own. Bad padding is also how a wrong key shows.
+- **Servers that leave the padding out**: `Padding::KeepInvalid` keeps a last
+  block without valid padding as it is instead of failing. A wrong key then
+  goes unnoticed, so it is a choice you make, not the default.
+- **Only `METHOD=AES-128` with the default key format.** No function takes a
+  DRM system's key format, license or key link, and none decrypts
+  `SAMPLE-AES`. `aes128()` returns `None` for all of these.
+- **Not for secrets.** The cipher is written here, from FIPS-197, and how long
+  it takes depends on the key and the data. The key of an ordinary HLS stream
+  is handed to everyone who asks; do not use this code for one that is not.
+- **Speed**: about 600 MB/s on one core of an Apple M5 Pro.
+  `cargo run --release -p allmedia-hls --example aes-speed` measures yours.
 
 ## Try it
 
