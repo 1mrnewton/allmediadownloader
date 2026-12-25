@@ -48,6 +48,11 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 # system library is needed. The `cc` build step uses the platform C compiler.
 rusqlite = { version = "0.41", default-features = false, features = ["bundled"] }
 
+# crypto
+# SHA-1 for torrent info-hashes and pieces. Already in the tree as the TLS
+# provider, so using it directly adds no crate.
+ring = "0.17"
+
 [workspace.lints.rust]
 unsafe_code = "deny"
 missing_debug_implementations = "warn"
