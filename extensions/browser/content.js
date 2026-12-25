@@ -45,6 +45,9 @@ globalThis.AllMedia.watch = (window, runtime) => {
     return /^blob:/i.test(src) ? { stream: true } : null;
   }
 
+  /** Whether only one of the page's players is fed by a script. */
+  const alone = () => [...document.querySelectorAll("video, audio")].filter((player) => sourceOf(player)?.stream).length === 1;
+
   function bigEnough({ width, height }) {
     return width >= MIN_WIDTH && height >= MIN_HEIGHT;
   }
@@ -190,7 +193,7 @@ globalThis.AllMedia.watch = (window, runtime) => {
     // Asked again now and then: the video can change under the same player.
     if (!asked || event.timeStamp - asked >= ASK_AGAIN) {
       asked = event.timeStamp;
-      const found = await ask({ type: "player", ...source });
+      const found = await ask({ type: "player", ...source, ...(source.stream && { alone: alone() }) });
       if (current !== player || busy || closed || !on) return;
       id = found?.state === "ready" ? found.id : null;
       if (found?.state === "protected") return appear("protected", words.protected);
@@ -226,8 +229,9 @@ globalThis.AllMedia.watch = (window, runtime) => {
   });
   runtime.onMessage.addListener(onMessage);
 
-  function onMessage(message, from) {
+  function onMessage(message, from, reply) {
     if (from.id !== runtime.id) return;
+    if (message.type === "alone") reply(alone());
     if (message.type === "catch") setOn(message.on);
     if (message.type === "again") lookAgain();
     if (message.type === "notice") {

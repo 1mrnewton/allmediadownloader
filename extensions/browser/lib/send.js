@@ -54,7 +54,8 @@ export class Sender {
     const tab = this.#store.open(tabId);
     if (mediaType === "video" || mediaType === "audio") {
       const src = web(srcUrl) ? srcUrl : null;
-      const player = playerOf(tab, { src, stream: !src }, frameId);
+      const alone = !src && (await this.#api.tabs.sendMessage(tabId, { type: "alone" }, { frameId }).catch(() => false)) === true;
+      const player = playerOf(tab, { src, stream: !src, alone }, frameId);
       if (player?.protected) return { state: "protected" };
       if (player && this.#settings.catches(tab.url)) return this.entry(tabId, player.entry.id);
       // Nothing was caught, or catching is off. The user has asked all the same.

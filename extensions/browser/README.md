@@ -159,8 +159,11 @@ Worth a closer look, because the documentation leaves it open:
   app. It stays in the browser's list as cancelled and can be retried there.
   Answers to a form and sign-ins by header are left to the browser.
 - Playlists are not read, only watched. Which one belongs to which master goes
-  by place, name and time, so an odd site can show one video twice, or two as
-  one.
+  by place and name, so a site that keeps the qualities of a video in another
+  folder than its master shows one video more than once.
+- Nothing tells which player a stream was fetched for. Where a page has several
+  players fed by scripts, they have no button once a stream was caught; the
+  popup lists the streams.
 - A script that feeds a player without a manifest stands for its page: the app
   gets the page's link and has to find the video there.
 - Players inside a page's own shadow roots are not found, and there is no

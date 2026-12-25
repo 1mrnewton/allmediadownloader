@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { Browser } from "./browser.js";
+import { Page, load } from "./dom.js";
+
+const AllMedia = await load();
 
 const file = { type: "media", mime: "video/mp4", size: 9_000_000 };
 const HLS = { mime: "application/vnd.apple.mpegurl" };
@@ -135,10 +138,25 @@ describe("the menu", () => {
 
   test("sends a caught video as the button does", async () => {
     const browser = await on();
+    const page = new Page();
+    await browser.join(AllMedia, 1, page);
+    page.player("video", "blob:https://site.test/1");
     await browser.request(1, "https://cdn.test/v/master.m3u8", { ...HLS, send: { Cookie: "a=1" } });
     await browser.choose(1, { mediaType: "video", srcUrl: "blob:https://site.test/1" });
     expect(browser.messages("add")[0].links[0]).toMatchObject({ url: "https://cdn.test/v/master.m3u8" });
     expect(browser.messages("add")[0].links[0].headers).toContainEqual({ name: "Cookie", value: "a=1" });
+  });
+
+  test("sends the page's link for one of several players: nothing says which stream is whose", async () => {
+    const browser = await on();
+    const page = new Page();
+    await browser.join(AllMedia, 1, page);
+    for (const name of ["a", "b"]) {
+      page.player("video", `blob:https://site.test/${name}`);
+      await browser.request(1, `https://cdn.test/${name}/master.m3u8`, HLS);
+    }
+    await browser.choose(1, { mediaType: "video", srcUrl: "blob:https://site.test/a" });
+    expect(browser.messages("add")[0].links[0].url).toBe("https://www.site.test/watch");
   });
 
   test("works where catching is off: the user has asked", async () => {

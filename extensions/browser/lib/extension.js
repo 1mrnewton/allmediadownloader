@@ -192,11 +192,12 @@ export function start(api) {
         return {};
       });
     },
-    async player({ src, stream }, { tab, frameId }) {
+    async player({ src, stream, alone }, { tab, frameId }) {
       return inOrder(async () => {
         const state = await watched(tab.id);
         if (!state) return { state: "off" };
-        const found = tabs.playerOf(state, { src: web(src) ? src : null, stream: stream === true }, frameId);
+        const player = { src: web(src) ? src : null, stream: stream === true, alone: alone === true };
+        const found = tabs.playerOf(state, player, frameId);
         if (!found) return { state: "none" };
         return found.protected ? { state: "protected" } : { state: "ready", id: found.entry.id };
       });

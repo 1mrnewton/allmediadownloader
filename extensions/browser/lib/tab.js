@@ -3,7 +3,7 @@
 // of it. Every function that changes something returns whether it did.
 
 import { isAd, isProtectedService, web } from "./hosts.js";
-import { MAX_URL, belongsTo, classify, describe, fileName, keyOf, namedAsPiece } from "./media.js";
+import { MAX_URL, belongsTo, classify, describe, fileName, followsAsVariant, keyOf, namedAsPiece } from "./media.js";
 
 export const MAX_ENTRIES = 50;
 /** So many different files fetched by the script of one player are pieces. */
@@ -156,16 +156,18 @@ export function isProtected(tab, entry) {
 
 /**
  * What the player with this `src`, or with a script behind it, stands for:
- * `{ protected: true }`, `{ entry }` or `null`.
+ * `{ protected: true }`, `{ entry }` or `null`. Nothing tells which script's
+ * player a request was made for, so a caught stream is given only to a player
+ * that is `alone`, the only one of its kind in the frame. The others are left
+ * to the popup, where the user can choose.
  */
-export function playerOf(tab, { src, stream }, frame) {
+export function playerOf(tab, { src, stream, alone }, frame) {
   if (isProtectedService(tab.url) || (stream && tab.protected)) return { protected: true };
   const key = src && keyOf(src);
   if (key && tab.protectedKeys.includes(key)) return { protected: true };
   const mine = tab.entries.filter((entry) => entry.frame === frame);
   const entry = stream
-    ? (mine.findLast((one) => one.kind === "hls" || one.kind === "dash") ??
-      mine.findLast((one) => one.kind === "file" && one.script) ??
+    ? ((alone && (newestManifest(mine) ?? mine.findLast((one) => one.kind === "file" && one.script))) ||
       mine.findLast((one) => one.kind === "page"))
     : tab.entries.find((one) => key && one.keys.includes(key));
   if (!entry) return null;
@@ -203,6 +205,12 @@ function skip(tab, key) {
 
 const manifestsOf = (tab, frame) =>
   tab.entries.filter((entry) => entry.frame === frame && (entry.kind === "hls" || entry.kind === "dash"));
+
+/** The manifest asked for last, but not one that sounds like a quality of an earlier one. */
+function newestManifest(entries) {
+  const manifests = entries.filter((entry) => entry.kind === "hls" || entry.kind === "dash");
+  return manifests.findLast((one, i) => !manifests.slice(0, i).some((before) => followsAsVariant(before, one.url, one.at)));
+}
 
 const isPieceOfStream = (tab, frame) => tab.pieces.includes(frame) || manifestsOf(tab, frame).length > 0;
 

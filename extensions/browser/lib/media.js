@@ -165,26 +165,45 @@ const MASTER_NAME = /master|manifest/i;
 const VARIANT_NAME =
   /(?:^|[-_.])(?:v?\d{3,4}p?\d*|\d+k(?:bps)?|v\d+|audio|video|subs?|subtitles|chunklist|media|low|mid|medium|high|hd|sd)(?:[-_.]|$)/i;
 
+/** The folder of a playlist, its name, and the name of the folder. */
+function place({ pathname }) {
+  const folder = pathname.slice(0, pathname.lastIndexOf("/") + 1);
+  return { folder, name: pathname.slice(folder.length).replace(/\.m3u8$/i, ""), inside: folder.split("/").at(-2) };
+}
+
+/** "1080p" and "720p", or "1234" and "1235": names of one kind, none of them the master. */
+const peers = (one, other) => one.replace(/\d+/g, "0") === other.replace(/\d+/g, "0");
+
+const soundsLikeVariant = ({ name, inside }) => !MASTER_NAME.test(name) && (VARIANT_NAME.test(name) || VARIANT_NAME.test(inside));
+
+/**
+ * Whether the playlist `url`, asked for at `at`, sounds like a quality of the
+ * playlist `entry`: called like one, while `entry` is not, and asked for right
+ * after it.
+ */
+export function followsAsVariant(entry, url, at) {
+  const [first, other] = [web(entry.url), web(url)];
+  if (!first || !other || at < entry.at || at - entry.at > FAMILY_TIME) return false;
+  return soundsLikeVariant(place(other)) && !soundsLikeVariant(place(first));
+}
+
 /**
  * Whether the playlist `url`, asked for at `at`, belongs to the master
- * `entry`. The playlists are not read, so this goes by place, name and time:
- * a folder below the master is its own; beside it or elsewhere the name must
- * fit, or the request must come right after.
+ * `entry`. The playlists are not read. On the master's own server its place
+ * and name decide: below the master's folder, or beside it and named like a
+ * quality. Any other folder is another video's. From another server it must
+ * sound like a variant. Time alone never decides: two players of a page also
+ * start at the same moment.
  */
 export function belongsTo(entry, url, at) {
-  const master = web(entry.url);
-  const other = web(url);
-  if (!master || !other) return false;
-  const folder = master.pathname.slice(0, master.pathname.lastIndexOf("/") + 1);
-  const theirs = other.pathname.slice(0, other.pathname.lastIndexOf("/") + 1);
-  const name = other.pathname.slice(theirs.length).replace(/\.m3u8$/i, "");
-  if (master.origin === other.origin) {
-    // The root is everybody's folder, so being below it says nothing.
-    if (folder !== "/" && theirs !== folder && theirs.startsWith(folder)) return true;
-    const stem = master.pathname.slice(folder.length).replace(/\.m3u8$/i, "");
-    if (theirs === folder && (VARIANT_NAME.test(name) || (stem && name.startsWith(stem) && /^[-_.]/.test(name.slice(stem.length))))) {
-      return true;
-    }
+  const [first, other] = [web(entry.url), web(url)];
+  if (!first || !other) return false;
+  if (first.origin !== other.origin) return followsAsVariant(entry, url, at);
+  const [master, theirs] = [place(first), place(other)];
+  if (theirs.folder === master.folder) {
+    if (peers(theirs.name, master.name)) return false;
+    return VARIANT_NAME.test(theirs.name) || (!!master.name && theirs.name.startsWith(master.name) && /^[-_.]/.test(theirs.name.slice(master.name.length)));
   }
-  return !MASTER_NAME.test(name) && at >= entry.at && at - entry.at <= FAMILY_TIME;
+  // The root is everybody's folder, so being below it says nothing.
+  return master.folder !== "/" && theirs.folder.startsWith(master.folder);
 }

@@ -48,6 +48,8 @@ export class Browser {
   menu = null;
   /** What was sent to the pages' scripts. */
   told = [];
+  /** The scripts that run in pages: `{ tabId, frameId, hear }`. */
+  scripts = [];
   incognitoAllowed = false;
   /** Whether the browser is one that knows "extraHeaders". */
   chrome = true;
@@ -90,7 +92,15 @@ export class Browser {
           return { id, ...browser.tabs.get(id) };
         },
         query: async () => [...browser.tabs].map(([id, tab]) => ({ id, ...tab })),
-        sendMessage: async (id, message) => void browser.told.push([id, message]),
+        sendMessage: async (id, message, { frameId } = {}) => {
+          browser.told.push([id, message]);
+          let answer;
+          for (const script of browser.scripts) {
+            if (script.tabId !== id || (frameId !== undefined && script.frameId !== frameId)) continue;
+            script.hear(message, { id: ID }, (reply) => (answer ??= reply));
+          }
+          return answer;
+        },
       },
       webRequest: {
         ...signals("onErrorOccurred"),
@@ -144,6 +154,19 @@ export class Browser {
     };
     return port;
   }
+
+  /** Lets the real script run in a stand-in page, as the one of a tab's frame. */
+  async join(AllMedia, tabId, page, frameId = 0) {
+    AllMedia.watch(page, {
+      id: ID,
+      onMessage: { addListener: (hear) => this.scripts.push({ tabId, frameId, hear }) },
+      sendMessage: (message) => this.page(tabId, message, { frameId, url: page.location.href }),
+    });
+    await this.settle();
+  }
+
+  /** What was sent to the pages' scripts, of one type. */
+  toldOf = (type) => this.told.filter(([, message]) => message.type === type);
 
   /** The messages of one type. */
   messages(type) {

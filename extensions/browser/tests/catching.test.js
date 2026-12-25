@@ -234,7 +234,7 @@ describe("a player fed by a script", () => {
     await browser.request(1, "https://cdn.test/v/master.m3u8", { mime: HLS });
     const rows = await browser.rows(1);
     expect(rows.map((row) => row.id)).toEqual([2]);
-    expect(await browser.page(1, { type: "player", stream: true })).toEqual({ state: "ready", id: 2 });
+    expect(await browser.page(1, { type: "player", stream: true, alone: true })).toEqual({ state: "ready", id: 2 });
   });
 
   test("gives way to the one file it reads in ranges", async () => {
@@ -321,6 +321,19 @@ describe("what a request is", () => {
   });
 });
 
+test.each([
+  ["/v/1/index.m3u8", "/v/2/index.m3u8"],
+  ["/aaaa/playlist.m3u8", "/bbbb/playlist.m3u8"],
+  ["/AAA.m3u8", "/BBB.m3u8"],
+  ["/hls/1234.m3u8", "/hls/1235.m3u8"],
+])("%s and %s are two videos, though asked for at once", async (one, other) => {
+  const browser = await on();
+  for (const path of [one, other]) await browser.request(1, `https://cdn.test${path}`, { mime: HLS });
+  expect(browser.badges.get(1)).toBe("2");
+  await browser.popup(1, { type: "download", id: 2 });
+  expect(browser.messages("add")[0].links[0].url).toBe(`https://cdn.test${other}`);
+});
+
 describe("which playlist belongs to a master", () => {
   const entry = { url: "https://a.test/v/film.m3u8", at: 0 };
   const LATER = 60_000;
@@ -329,8 +342,12 @@ describe("which playlist belongs to a master", () => {
     ["https://a.test/v/film_720.m3u8", LATER, true],
     ["https://a.test/v/1080p.m3u8", LATER, true],
     ["https://a.test/v/other.m3u8", LATER, false],
-    ["https://b.test/x/y.m3u8", 500, true],
-    ["https://b.test/x/y.m3u8", LATER, false],
+    ["https://a.test/w/720p.m3u8", 500, false],
+    ["https://a.test/w/film.m3u8", 500, false],
+    ["https://b.test/x/y.m3u8", 500, false],
+    ["https://b.test/x/720p.m3u8", 500, true],
+    ["https://b.test/720p/y.m3u8", 500, true],
+    ["https://b.test/x/720p.m3u8", LATER, false],
     ["https://b.test/x/master.m3u8", 500, false],
   ])("%s after %d ms", (url, at, expected) => expect(belongsTo(entry, url, at)).toBe(expected));
 });
