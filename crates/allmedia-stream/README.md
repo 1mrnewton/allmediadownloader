@@ -288,7 +288,7 @@ numbers; these are the defaults.
 | Segments in a media playlist | 100 000 (`max_segments`) | `TooManySegments` |
 | The segments of a DASH track and their links, all periods together | the same `max_segments` and `max_resolved_bytes`; each link counts twice its length | `TooManySegments`, `LinksTooLarge` |
 | Links of all representations in a manifest | `max_resolved_bytes` | `LinksTooLarge` |
-| Elements, depth and entries of a manifest | the parser's own limits: 500 000, 64 and 10 000 | `Manifest` |
+| Elements, their attributes, depth and entries of a manifest | the parser's own limits: 500 000, 1 000 000, 64 and 10 000 | `Manifest` |
 | The index of a DASH file | 4 MiB | the file is fetched whole |
 | Entries in a master playlist | 10 000 (the parser's own limit) | `Playlist` |
 | One piece | 4 GiB (`max_piece_bytes`); for a byte-range piece also never more than its range says | `Piece` with `TooLarge`: the download stops before the extra bytes reach the disk |
@@ -313,10 +313,14 @@ on macOS on 2026-12-25, in debug and release builds, the whole process
 stayed below 125 MB for a plan and below 150 MB for a fetch up to its first
 piece. The test fails at 200 MB.
 
-For DASH it does the same with eight manifests. On the same day seven of them
-stayed below 145 MB, plan or fetch. The eighth is 16 MiB of elements with
-nothing but attributes, which are all kept until the manifest is read: up to
-200 MB for a plan and 290 MB for a fetch. The test fails at 350 MB there.
+For DASH it does the same with nine manifests, on the same day: the whole
+process stayed below 100 MB for a plan and below 160 MB for a fetch, with the
+same 200 MB for the test. The most is taken by a manifest with as many elements
+and attributes as the parser reads, which come to 64 MB by themselves. 16 MiB
+of nothing but attributes are refused part way through, at about 60 MB. A day
+in two-second segments has 43 200 entries in a timeline, with two or three
+attributes on each: pictures, sound and a second language use a quarter of
+the elements and at most two fifths of the attributes.
 
 A whole-file piece must be answered with status 200 and at least one byte.
 Another status that is no error (204, say) and an empty body are failed

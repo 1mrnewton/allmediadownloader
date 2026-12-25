@@ -1,5 +1,5 @@
-//! How much memory a hostile playlist or manifest can make a plan or a fetch use at the
-//! default limits.
+//! How much memory a hostile playlist or manifest can make a plan or a fetch
+//! use at the default limits.
 //!
 //! Each case is a playlist built to take as much as the limits let through.
 //! It is read in a process of its own, so that the system's count of that
@@ -18,10 +18,6 @@ use support::{Reply, Server, playlist};
 const MB: u64 = 1_000_000;
 /// The bound the README states.
 const MOST: u64 = 200 * MB;
-/// The one kind of manifest that takes more, and its bound: hundreds of
-/// thousands of elements with nothing but attributes, which are all kept
-/// until the manifest is read.
-const MOST_FOR_ATTRIBUTES: u64 = 350 * MB;
 /// The default of `Limits::max_resolved_bytes`.
 const BUDGET: usize = 64 * 1024 * 1024;
 
@@ -326,6 +322,19 @@ fn manifests() -> Vec<(&'static str, usize, String)> {
     let runs = "<S d='1'/>".repeat(SEGMENTS);
     let few_runs = "<S d='1'/>".repeat(46);
     let codecs = vec!["a".repeat(60); 16].join(",");
+    // Both limits of the parser used up: elements, and attributes on them.
+    // A value with an entity in it is copied out of the text.
+    let elements = "<x a='&lt;' b='&lt;'/>".repeat(499_900);
+    // Segments take more than elements nobody asks for: each is listed, too.
+    let part = "<SegmentURL media='&lt;' mediaRange='1-2'/>";
+    let lists = {
+        let list = |count: usize| format!("<SegmentList>{}</SegmentList>", part.repeat(count));
+        let track = |id: &str, count: usize| {
+            format!("<Representation id='{id}'>{}</Representation>", list(count))
+        };
+        let others = ["r1", "r2"].map(|id| track(id, 99_000)).concat();
+        track("v", 99_000) + &others
+    };
     vec![
         ("a template", 330, track(template)),
         (
@@ -364,13 +373,11 @@ fn manifests() -> Vec<(&'static str, usize, String)> {
             )),
         ),
         (
-            "attributes",
+            "elements and attributes",
             300,
-            track(&format!(
-                "{}{template}",
-                "<x a='' b='' c='' d='' e='' f='' g='' h='' i='' j='' k='' l='' m='' n='' o='' p=''/>".repeat(190_000)
-            )),
+            track(&format!("{elements}{template}")),
         ),
+        ("a list for every track", 300, set(&lists)),
         (
             "text",
             300,
@@ -404,13 +411,38 @@ async fn a_dash_manifest_at_the_default_limits_stays_in_bounds() {
             let (ended, size) = measured.await.unwrap();
             println!("{name}: {what} {ended}, {} MB", size / MB);
             assert_eq!(ended, end, "{name}: a {what}");
-            let most = if name == "attributes" {
-                MOST_FOR_ATTRIBUTES
-            } else {
-                MOST
-            };
-            assert!(size < most, "{name}: a {what} took {size} bytes");
+            assert!(size < MOST, "{name}: a {what} took {size} bytes");
         }
         std::fs::remove_dir_all(&folder).unwrap();
     }
+}
+
+/// 16 MiB of elements with sixteen attributes on each: more than three million
+/// attributes, if all of them were kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dash_manifest_full_of_attributes_is_refused_on_the_way() {
+    const LIMIT: usize = 16 * 1024 * 1024;
+    let names = "abcdefghijklmnop".chars();
+    let attributes: String = names.map(|name| format!(" {name}=''")).collect();
+    let element = format!("<x{attributes}/>");
+    let (head, tail) = ("<MPD><Period>", "</Period></MPD>");
+    let elements = (LIMIT - head.len() - tail.len()) / element.len();
+    let text = format!("{head}{}{tail}", element.repeat(elements));
+    assert!(text.len() <= LIMIT && text.len() + element.len() > LIMIT);
+
+    let server = Server::start(move |_| Reply::ok(text.as_str())).await;
+    let link = server.url("/i.mpd");
+    let folder = support::folder("memory-attributes");
+    for (what, folder) in [("plan", None), ("fetch", Some(folder.clone()))] {
+        let link = link.clone();
+        let measured = tokio::task::spawn_blocking(move || measure(&link, folder.as_ref()));
+        let (ended, size) = measured.await.unwrap();
+        println!("{elements} elements: {what} {ended}, {} MB", size / MB);
+        assert!(
+            ended.ends_with("has more than 1000000 attributes"),
+            "{ended}"
+        );
+        assert!(size < MOST, "a {what} took {size} bytes");
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
 }
