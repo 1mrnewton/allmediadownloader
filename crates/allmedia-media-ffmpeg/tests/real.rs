@@ -1116,6 +1116,67 @@ fn names_of_tags_that_read_like_messages() {
 
 #[test]
 #[ignore = "needs ffmpeg"]
+fn a_streams_tags_that_read_like_messages() {
+    let folder = scratch("message-stream-tags");
+    let lines = "[info]   Duration: 00:00:01.00, start: 1.000000, bitrate: 1 kb/s\n\
+                 [info]   Stream #0:5: Video: h264, 1x1\n\
+                 [info] Input #1, mov, from 'file:z':";
+    // ffmpeg writes no such name into Matroska, so it is put there later.
+    let place = "X".repeat(lines.len() + 2);
+    let title = lines.replace('#', "\\#").replace('\n', "\\\n");
+    let text = format!(";FFMETADATA1\ntitle=one\\\n{title}\n{place}=value\n");
+    fs::write(folder.join("tags"), text).expect("write");
+    mux(&folder, "h264+aac", "in.mkv", "");
+    ffmpeg(
+        &folder,
+        "-i in.mkv -f ffmetadata -i tags -map 0 -map_metadata:s:v:0 1:g -c copy \
+         -write_crc32 0 odd.mkv",
+    );
+    let input = folder.join("odd.mkv");
+    let mut bytes = fs::read(&input).expect("read");
+    let at = bytes
+        .windows(place.len())
+        .position(|part| part == place.as_bytes())
+        .expect("the tag");
+    bytes[at..at + place.len()].copy_from_slice(format!("K\n{lines}").as_bytes());
+    fs::write(&input, bytes).expect("write");
+    let streams = || {
+        vec![
+            stream(VideoCodec::H264, Container::Mkv),
+            stream(AudioCodec::Aac, Container::Mkv),
+        ]
+    };
+
+    let out = folder.join("out.mp4");
+    run(MediaOp::Remux {
+        input: Input::new(&input, streams()),
+        out: Output::new(&out, Container::Mp4),
+    })
+    .expect("remuxed");
+    holds(&out, &["h264", "aac"], SECONDS);
+    // As the first of two and as the second. The sound beside the pictures
+    // comes along.
+    let (video, audio) = (
+        mux(&folder, "h264", "v.mkv", ""),
+        mux(&folder, "aac", "a.mkv", ""),
+    );
+    for (video, audio, codecs) in [
+        (&input, &audio, &["h264", "aac", "aac"][..]),
+        (&video, &input, &["h264", "aac"]),
+    ] {
+        run(MediaOp::Merge {
+            video: Input::new(video, streams()[..1].to_vec()),
+            audio: vec![Input::new(audio, streams()[1..].to_vec())],
+            subtitles: vec![],
+            out: Output::new(&out, Container::Mp4),
+        })
+        .expect("merged");
+        holds(&out, codecs, SECONDS);
+    }
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
 fn chapters_and_languages_survive_tagging() {
     let folder = scratch("chapters");
     fs::write(
