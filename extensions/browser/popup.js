@@ -50,6 +50,7 @@ export async function open(document, api) {
       button.disabled = true;
       const result = await ask({ type: "download", id });
       busy.delete(id);
+      button.disabled = false;
       say(outcome(result));
       await fill();
     });

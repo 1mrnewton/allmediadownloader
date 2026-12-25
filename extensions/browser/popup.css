@@ -33,7 +33,9 @@ h1 { font: var(--text-md-strong); }
 /* At most five rows show, with the four hairlines between them. */
 #videos {
   max-height: calc(5 * 44px);
-  margin-top: var(--sp-8);
+  margin: var(--sp-8) calc(-1 * var(--sp-4)) 0;
+  /* Room for the focus ring, which the scrolling list would cut off. */
+  padding: 0 var(--sp-4);
   overflow-y: auto;
   list-style: none;
 }
@@ -46,9 +48,6 @@ h1 { font: var(--text-md-strong); }
   height: 44px;
 }
 #videos li + li { border-top: var(--border) solid var(--border-hairline); }
-/* Room for the focus ring, which the scrolling list would cut off. */
-#videos li > :last-child { margin-right: var(--sp-4); }
-
 .text { flex: 1; min-width: 0; }
 .title, .facts { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .facts { min-height: 16px; color: var(--text-secondary); font: var(--text-sm); }
