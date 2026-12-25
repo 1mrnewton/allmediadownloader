@@ -236,6 +236,9 @@ fn from_json(media: &Value, asked: &str, patches: &PatchSet) -> Result<Extractio
     if let Some(info) = post.video(node, code, title, page) {
         return Ok(Extraction::Media(Box::new(info)));
     }
+    if let Some(picture) = picture(node) {
+        return Ok(Extraction::File(Box::new(post.file(picture))));
+    }
     Err(ExtractError::NoMedia(post.page))
 }
 
@@ -300,6 +303,15 @@ impl<'a> Post<'a> {
         Some(info)
     }
 
+    /// A post that is one picture: an ordinary file, named after the post.
+    fn file(&self, picture: Url) -> FileInfo {
+        let name = format!("{}.{}", self.title, picture_ext(&picture));
+        let mut file = FileInfo::new(ID, name, picture, self.page.clone());
+        file.http_headers
+            .insert("Referer".into(), self.referer.to_owned());
+        file
+    }
+
     fn owner(&self) -> Option<Author> {
         let user = &self.node["user"];
         let username = text(&user["username"])?;
@@ -309,6 +321,27 @@ impl<'a> Post<'a> {
             id: Some(username),
         })
     }
+}
+
+/// The picture in `item`. A video has a cover picture in the same places,
+/// which is not what was asked for.
+fn picture(item: &Value) -> Option<Url> {
+    if is_video(item) {
+        return None;
+    }
+    // A picture's candidates come without sizes. The first is the whole
+    // picture; the rest, and `display_uri`, are scaled down.
+    item["image_versions2"]["candidates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|candidate| link(&candidate["url"]))
+        .or_else(|| link(&item["display_uri"]))
+}
+
+/// Whether `item` is a video, with or without a link to fetch.
+fn is_video(item: &Value) -> bool {
+    item["media_type"] == 2 || item["video_versions"].is_array()
 }
 
 /// Sends the post query for `code` with the keys of `page`. One request:
@@ -716,6 +749,7 @@ mod tests {
 
     const VIDEO_PAGE: &str = include_str!("../tests/fixtures/instagram-video.html");
     const REEL_PAGE: &str = include_str!("../tests/fixtures/instagram-reel.html");
+    const PICTURE_PAGE: &str = include_str!("../tests/fixtures/instagram-picture.html");
     const VIDEO: &str = include_str!("../tests/fixtures/instagram-video.json");
     const REEL: &str = include_str!("../tests/fixtures/instagram-reel.json");
     const PICTURE: &str = include_str!("../tests/fixtures/instagram-picture.json");
@@ -1013,6 +1047,41 @@ mod tests {
 
     #[test]
     fn a_picture_post_is_a_file() {
+        let Extraction::File(file) = read(PICTURE_PAGE, "CxAmPlE0003").expect("picture") else {
+            panic!("expected a file");
+        };
+        assert_eq!(file.extractor, "instagram");
+        assert_eq!(file.name, "Blue door, yellow wall.jpg");
+        // The whole picture, not one of the scaled ones.
+        assert!(file.url.path().ends_with("/picture-0003.jpg"));
+        assert!(file.url.as_str().contains("stp=dst-jpg_e35_tt6&"));
+        assert_eq!(
+            file.webpage_url.as_str(),
+            "https://www.instagram.com/p/CxAmPlE0003/"
+        );
+        assert_eq!(file.http_headers["Referer"], "https://www.instagram.com/");
+
+        // Without candidates the display picture is what there is.
+        let mut media = page_media(PICTURE_PAGE, &PatchSet::new()).expect("the post");
+        media["if_not_gated_logged_out"]["image_versions2"] = Value::Null;
+        let Extraction::File(file) =
+            from_json(&media, "CxAmPlE0003", &PatchSet::new()).expect("picture")
+        else {
+            panic!("expected a file");
+        };
+        assert!(file.url.as_str().contains("s640x640"));
+    }
+
+    #[test]
+    fn a_video_without_its_link_is_not_swapped_for_its_cover() {
+        let mut media = page_media(VIDEO_PAGE, &PatchSet::new()).expect("the post");
+        media["if_not_gated_logged_out"]["video_versions"] = Value::Null;
+        let err = from_json(&media, "CxAmPlE0001", &PatchSet::new()).expect_err("no media");
+        assert!(matches!(err, ExtractError::NoMedia(_)), "{err}");
+    }
+
+    #[test]
+    fn a_picture_post_from_the_query() {
         let Extraction::File(file) = parse(PICTURE, "CxAmPlE0003").expect("picture") else {
             panic!("expected a file");
         };
@@ -1027,7 +1096,7 @@ mod tests {
     }
 
     #[test]
-    fn a_video_without_its_link_is_not_swapped_for_its_cover() {
+    fn a_video_without_its_link_from_the_query() {
         let mut reply: Value = serde_json::from_str(VIDEO).expect("fixture");
         reply["data"]["xdt_shortcode_media"]["video_url"] = Value::Null;
         let err = from_reply(&reply, "CxAmPlE0001", &PatchSet::new()).expect_err("no media");
