@@ -435,7 +435,7 @@ impl Render for Gallery {
                 .button(Button::new("new", "What’s new"))
                 .on_close(cx.listener(|this, _, _, cx| this.say("Banner closed", cx))),
             );
-        let column = || div().flex().flex_col().flex_1().min_w_0().gap(px(SP_16));
+        let column = || div().flex().flex_col().min_w_0().gap(px(SP_16));
         let columns = div()
             .flex()
             .flex_1()
@@ -444,12 +444,14 @@ impl Render for Gallery {
             .p(px(SP_16))
             .child(
                 column()
+                    .flex_none()
                     .child(self.buttons(&t, cx))
                     .child(self.icon_buttons(&t, cx))
                     .child(self.popups(&t, cx)),
             )
             .child(
                 column()
+                    .flex_1()
                     .child(self.choices(&t, cx))
                     .child(Self::badges(&t))
                     .child(self.tight_places(&t, cx)),
@@ -505,7 +507,8 @@ fn main() {
             cx.set_global(ThemeChoice::from_env().theme(cx.window_appearance()));
 
             let (width, height) = WINDOW_DEFAULT;
-            let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
+            // Wider than the app's own window: every state stands in one row.
+            let bounds = Bounds::centered(None, size(px(width * 1.25), px(height)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()

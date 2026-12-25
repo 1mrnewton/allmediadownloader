@@ -8,8 +8,8 @@
 use std::{cell::Cell, rc::Rc};
 
 use gpui::{
-    App, Context, Div, ElementId, Pixels, SharedString, Stateful, Window, canvas, div, prelude::*,
-    px,
+    App, Context, Div, ElementId, Pixels, SharedString, Stateful, TextAlign, Window, WrappedLine,
+    canvas, div, prelude::*, px,
 };
 
 use super::surface::floating;
@@ -48,48 +48,78 @@ pub(crate) fn cut_text(
 ) -> Stateful<Div> {
     let text = text.into();
     let cut = Rc::new(Cell::new(false));
-    div()
+    fitted(text.clone(), lines, cut.clone())
         .id(id)
-        .relative()
         .min_w_0()
-        .text_ellipsis()
-        .line_clamp(lines)
-        .child(text.clone())
-        .child(
-            canvas(
-                {
-                    let (text, cut) = (text.clone(), cut.clone());
-                    move |bounds, window, _| {
-                        cut.set(lines_needed(text, bounds.size.width, window) > lines);
-                    }
-                },
-                |_, (), _, _| {},
-            )
-            .absolute()
-            .inset_0(),
-        )
         .tooltip(move |_, cx| {
             let text = cut.get().then(|| text.clone());
             cx.new(|_| Tooltip { text }).into()
         })
 }
 
-/// How many lines `text` takes in a box of `width`, in the text style in
-/// force. The text system keeps the shaped lines, so asking every frame is
-/// cheap.
-fn lines_needed(text: SharedString, width: Pixels, window: &Window) -> usize {
+/// Text of at most `lines` lines, ended by "…" where it does not fit. `cut`
+/// is set to whether that was needed.
+///
+/// gpui's own `text_ellipsis()` is not used: once it has cut a text for a
+/// narrow box, it cannot draw more of it when the same layout pass settles on
+/// a wider one, and the text then ends early and without the "…". So the
+/// whole text only takes the room, unseen, and what fits is worked out when
+/// the size is final.
+fn fitted(text: SharedString, lines: usize, cut: Rc<Cell<bool>>) -> Div {
+    let whole = div().invisible().line_clamp(lines).child(text.clone());
+    // While painting, because only then the text style of the parents holds.
+    let drawn = canvas(
+        |_, _, _| (),
+        move |bounds, (), window, cx| {
+            // Layout rounds sizes: do not cut a text for a hair.
+            let width = bounds.size.width.ceil();
+            let fits = |text| line_count(&shape(text, width, window)) <= lines;
+            let shown = fit(&text, fits);
+            cut.set(shown != text);
+            let line_height = window.line_height();
+            let mut origin = bounds.origin;
+            for line in shape(shown, width, window) {
+                // Failing to draw one glyph is no reason to stop.
+                let _ = line.paint(origin, line_height, TextAlign::Left, None, window, cx);
+                origin.y += line.size(line_height).height;
+            }
+        },
+    );
+    div()
+        .relative()
+        .child(whole)
+        .child(drawn.absolute().inset_0())
+}
+
+/// The whole text when it fits, else the longest beginning that fits with a
+/// "…" behind it.
+fn fit(text: &SharedString, fits: impl Fn(SharedString) -> bool) -> SharedString {
+    if fits(text.clone()) {
+        return text.clone();
+    }
+    let ends: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
+    let short = |end: usize| SharedString::from(format!("{}…", text[..end].trim_end()));
+    let fitting = ends.partition_point(|&end| fits(short(end)));
+    short(ends.get(fitting.saturating_sub(1)).copied().unwrap_or(0))
+}
+
+/// `text` in lines no wider than `width`, in the text style in force. The
+/// text system keeps the shaped lines, so asking every frame is cheap.
+fn shape(text: SharedString, width: Pixels, window: &Window) -> Vec<WrappedLine> {
     let style = window.text_style();
     let runs = [style.to_run(text.len())];
     let size = style.font_size.to_pixels(window.rem_size());
     window
         .text_system()
         .shape_text(text, size, &runs, Some(width), None)
-        .map_or(0, |lines| {
-            lines
-                .iter()
-                .map(|line| line.wrap_boundaries().len() + 1)
-                .sum()
-        })
+        .map_or_else(|_| Vec::new(), |lines| lines.into_vec())
+}
+
+fn line_count(lines: &[WrappedLine]) -> usize {
+    lines
+        .iter()
+        .map(|line| line.wrap_boundaries().len() + 1)
+        .sum()
 }
 
 /// What a tooltip shows. Without a text it draws nothing: the text it stands
@@ -114,9 +144,7 @@ impl Render for Tooltip {
                     .features(features_ui())
                     .text(TEXT_SM)
                     .text_color(t.text_primary)
-                    .text_ellipsis()
-                    .line_clamp(TOOLTIP_MAX_LINES)
-                    .child(text),
+                    .child(fitted(text, TOOLTIP_MAX_LINES, Rc::default())),
             )
         }))
     }
@@ -124,7 +152,19 @@ impl Render for Tooltip {
 
 #[cfg(test)]
 mod tests {
-    use super::tip_text;
+    use super::{fit, tip_text};
+
+    #[test]
+    fn a_text_is_cut_only_when_it_does_not_fit() {
+        let room = |chars: usize| move |text: gpui::SharedString| text.chars().count() <= chars;
+        let text = "Déjà vu".into();
+        assert_eq!(fit(&text, room(7)), "Déjà vu");
+        assert_eq!(fit(&text, room(6)), "Déjà…");
+        assert_eq!(fit(&text, room(5)), "Déjà…");
+        assert_eq!(fit(&text, room(3)), "Dé…");
+        assert_eq!(fit(&text, room(1)), "…");
+        assert_eq!(fit(&text, room(0)), "…");
+    }
 
     #[test]
     fn a_tooltip_names_the_action_and_its_shortcut() {

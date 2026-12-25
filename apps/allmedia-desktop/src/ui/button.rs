@@ -16,8 +16,8 @@ use super::{
     tooltip::{TooltipExt, tip_text},
 };
 use crate::theme::{
-    BORDER, BUTTON_PRIMARY_MIN_W, CONTROL_LG, CONTROL_MD, CONTROL_SM, ICON, MARK, R_MD, Ring, SP_6,
-    SP_8, SP_12, SP_16, TEXT_MD_HEAVY, TEXT_MD_STRONG, TEXT_SM_STRONG, TextExt, TextToken, Theme,
+    BORDER, BUTTON_PRIMARY_MIN_W, CONTROL_LG, CONTROL_MD, CONTROL_SM, R_MD, Ring, SP_6, SP_8,
+    SP_12, SP_16, TEXT_MD_HEAVY, TEXT_MD_STRONG, TEXT_SM_STRONG, TextExt, TextToken, Theme,
 };
 
 /// The hover group of an icon button, so its glyph can follow the hover.
@@ -303,44 +303,35 @@ impl RenderOnce for Button {
             _ => (R_MD, BORDER),
         };
 
-        let content = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(SP_6))
-            .map(|content| match (phase, self.icon) {
-                // The spinner and its gap are taken from the side padding,
-                // half on each side, so the button keeps its width.
-                (Phase::Busy, None) => content
-                    .mx(px(-(MARK + SP_6) / 2.))
-                    .child(spinner("busy", spinner_ink)),
-                // It takes the place of the icon, in a box of the same size.
-                (Phase::Busy, Some(_)) => content.child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .justify_center()
-                        .size(px(ICON))
-                        .child(spinner("busy", spinner_ink)),
-                ),
-                (_, Some(name)) => {
-                    let hover = t.text_primary;
-                    content.child(
-                        icon(name, ink)
-                            .when(phase == Phase::Ready && kind == ButtonKind::Quiet, |icon| {
-                                icon.group_hover(BUTTON, move |s| s.text_color(hover))
-                            }),
-                    )
-                }
-                (_, None) => content,
-            })
-            .child(self.label);
+        let row = || div().flex().flex_none().items_center().gap(px(SP_6));
+        let busy = phase == Phase::Busy;
+        // What gives the button its width. While it works, this keeps its
+        // room and is not drawn.
+        let content = row()
+            .when(busy, |content| content.invisible())
+            .children(self.icon.map(|name| {
+                let hover = t.text_primary;
+                icon(name, ink).when(phase == Phase::Ready && kind == ButtonKind::Quiet, |icon| {
+                    icon.group_hover(BUTTON, move |s| s.text_color(hover))
+                })
+            }))
+            .child(self.label.clone());
+        let working = busy.then(|| {
+            // Over the whole box: the spinner may take from the side padding.
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(row().child(spinner("busy", spinner_ink)).child(self.label))
+        });
 
         face(self.id, kind, size, phase, &t)
             .track_focus(&focus)
             .min_w(px(self.min_width))
             .child(content)
+            .children(working)
             .when_some(self.tooltip, |b, text| b.tip(text))
             .when_some(
                 self.on_press.filter(|_| phase == Phase::Ready),
