@@ -4,7 +4,7 @@
 
 use std::{borrow::Cow, fmt::Display};
 
-use gpui::App;
+use gpui::{App, TextSystem};
 
 use crate::theme::{FONT_FALLBACK, FONT_UI};
 
@@ -29,7 +29,12 @@ const FILES: [(&str, &[u8]); 3] = [
 /// If the system refuses the files, that is the system's interface font: the
 /// app looks different, and still opens.
 pub(crate) fn register(cx: &App) -> &'static str {
-    let text = cx.text_system();
+    register_in(cx.text_system())
+}
+
+/// The registration in a text system. `tests/font_registration.rs` runs it
+/// against the system's own, which only exists on the main thread.
+pub(crate) fn register_in(text: &TextSystem) -> &'static str {
     family_after(|fonts| text.add_fonts(fonts), || text.all_font_names())
 }
 
