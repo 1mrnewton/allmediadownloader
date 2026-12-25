@@ -377,7 +377,7 @@ fn read_post(post: &Value) -> Result<Post, ExtractError> {
     })
 }
 
-/// The post's own pictures, videos and GIFs.
+/// The post's own pictures, videos and GIFs, or the videos of its card.
 fn attachments(post: &Value) -> Vec<Value> {
     let legacy = &post["legacy"];
     [
@@ -387,7 +387,49 @@ fn attachments(post: &Value) -> Vec<Value> {
     .into_iter()
     .find_map(|list| list.as_array().filter(|list| !list.is_empty()))
     .cloned()
-    .unwrap_or_default()
+    .unwrap_or_else(|| card_videos(post))
+}
+
+/// The card under a post (a link preview, a player, a broadcast): its kind
+/// and its values.
+fn card(post: &Value) -> Option<(&str, &Value)> {
+    let card = &post["card"]["legacy"];
+    // Some kinds carry a number in front: `745291183405076480:broadcast`.
+    let kind = text(&card["name"])?.rsplit(':').next()?;
+    Some((kind, &card["binding_values"]))
+}
+
+/// One text value of a card.
+fn card_value<'a>(values: &'a Value, key: &str) -> Option<&'a str> {
+    values
+        .as_array()?
+        .iter()
+        .find(|value| value["key"].as_str() == Some(key))
+        .and_then(|value| text(&value["value"]["string_value"]))
+}
+
+/// Videos that sit in a card instead of being attached, as in posts made
+/// with the site's advertising tools. The card describes itself in JSON
+/// kept as text; its media have the shape of attachments.
+fn card_videos(post: &Value) -> Vec<Value> {
+    let Some(("unified_card", values)) = card(post) else {
+        return Vec::new();
+    };
+    let Some(inner) = card_value(values, "unified_card")
+        .and_then(|json| serde_json::from_str::<Value>(json).ok())
+    else {
+        return Vec::new();
+    };
+    let mut videos: Vec<(&String, &Value)> = inner["media_entities"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, media)| matches!(media["type"].as_str(), Some("video" | "animated_gif")))
+        .collect();
+    // By the site's key for each, so the numbering never depends on the
+    // order they happen to be written in.
+    videos.sort_by_key(|(key, _)| key.as_str());
+    videos.into_iter().map(|(_, media)| media.clone()).collect()
 }
 
 /// The formats of one video or GIF attachment, worst to best: the streams
@@ -594,6 +636,7 @@ mod tests {
     use allmedia_extract::types::Protocol;
     use serde_json::json;
 
+    const CARD_VIDEO: &str = include_str!("../tests/fixtures/x-card-video.json");
     const GIF: &str = include_str!("../tests/fixtures/x-gif.json");
     const MIXED: &str = include_str!("../tests/fixtures/x-mixed.json");
     const PICTURE: &str = include_str!("../tests/fixtures/x-picture.json");
@@ -1324,5 +1367,31 @@ mod tests {
             ),
             other => panic!("expected no media, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_video_in_a_card() {
+        let Extraction::Media(info) = parse(CARD_VIDEO, None).expect("extraction") else {
+            panic!("expected media");
+        };
+        assert_eq!(info.id, "1700000000000000009");
+        assert_eq!(info.title, "WATCH: the full media session 🎙");
+        assert_eq!(info.duration_ms, Some(324_484));
+        let ids: Vec<&str> = info.formats.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, ["hls", "http-288", "http-832", "http-2176"]);
+        assert_eq!(
+            (info.formats[3].width, info.formats[3].height),
+            (Some(1280), Some(720))
+        );
+        assert_eq!(info.thumbnails.len(), 1);
+
+        // A card whose description cannot be read holds nothing.
+        let mut reply: Value = serde_json::from_str(CARD_VIDEO).expect("json");
+        reply["data"]["tweetResult"]["result"]["card"]["legacy"]["binding_values"][0]["value"]["string_value"] =
+            json!("{not json");
+        assert!(matches!(
+            from_json(&reply, None, &PatchSet::new()),
+            Err(ExtractError::NoMedia(_))
+        ));
     }
 }
