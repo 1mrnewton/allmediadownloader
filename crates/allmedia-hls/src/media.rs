@@ -66,6 +66,10 @@ pub struct Segment {
     pub title: Option<String>,
     /// The part of the file that is this segment (`EXT-X-BYTERANGE`), or
     /// `None` for the whole file.
+    ///
+    /// The offset is always filled in. When the tag writes none, the range
+    /// starts where the segment before ended, if that was a range of the
+    /// same file, and at byte 0 otherwise.
     pub byte_range: Option<ByteRange>,
     /// `EXT-X-DISCONTINUITY` stands before this segment: its encoding or
     /// timestamps do not continue those of the segment before.
