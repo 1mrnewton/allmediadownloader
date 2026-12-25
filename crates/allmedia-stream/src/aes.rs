@@ -89,6 +89,9 @@ const BLOCK: usize = 16;
 ///
 /// One case in about 256 gets past this: noise that happens to end like
 /// padding. A stream has many pieces, so a wrong key still ends its fetch.
+/// The piece of noise counts as complete all the same: it stays in the
+/// folder, and a later fetch with the right key does not ask for it again.
+/// After [`Aes128Error::WrongKey`], start over in an empty folder.
 ///
 /// # A key link that changes
 ///
@@ -222,6 +225,7 @@ impl fmt::Display for Aes128Error {
                 let more = if *more { "more than " } else { "" };
                 write!(f, "the key has {more}{length} bytes instead of 16")
             }
+            Self::Damaged { piece, length: 0 } => write!(f, "{piece} is damaged: it is empty"),
             Self::Damaged { piece, length } => write!(
                 f,
                 "{piece} is damaged: its {length} bytes are not a multiple of 16"
@@ -651,6 +655,19 @@ mod tests {
             data.extend_from_slice(&frame);
         }
         data
+    }
+
+    #[test]
+    fn a_damaged_piece_says_how() {
+        let damaged = |length| {
+            let piece = PieceId::Segment(3);
+            Aes128Error::Damaged { piece, length }.to_string()
+        };
+        assert_eq!(damaged(0), "segment 3 is damaged: it is empty");
+        assert_eq!(
+            damaged(501),
+            "segment 3 is damaged: its 501 bytes are not a multiple of 16"
+        );
     }
 
     #[test]
