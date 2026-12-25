@@ -53,3 +53,22 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Items<T> {
         deserializer.deserialize_seq(List(PhantomData))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_list_is_read_to_its_end_and_not_kept() {
+        let max = CookieList::MAX_COOKIES;
+        let list = |length| format!("[{}0]", "0,".repeat(length - 1));
+        let read = |text: &str| serde_json::from_str::<Items<u8>>(text);
+
+        assert_eq!(read(&list(max)).unwrap().all().unwrap().len(), max);
+        let long = read(&list(1_000_000)).unwrap();
+        assert_eq!(long.0.len(), max + 1);
+        assert!(long.all().is_err());
+        // The end is still looked at.
+        assert!(read(&list(1_000_000).replace(']', "")).is_err());
+    }
+}
