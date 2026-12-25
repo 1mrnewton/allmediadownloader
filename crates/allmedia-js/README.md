@@ -191,7 +191,7 @@ ways around that. Thrown inside a promise's function, it becomes a rejection,
 and a script that handles the rejection goes on. And when memory is so full
 that the engine cannot build its error object, it throws a bare `null`, which
 `catch` takes like any other value. A script that does this goes on inside the
-same memory bound, the call returns whatever the script makes of it, and the
+same memory bound, the call returns what the script makes of it, and the
 sandbox is not poisoned. A rejection of this kind that nobody has handled when
 the call ends is not lost: the call returns `JsError::MemoryLimit`.
 `JsError::MemoryLimit` says that running out ended a call; it does not promise

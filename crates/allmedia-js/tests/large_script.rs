@@ -158,7 +158,10 @@ fn a_script_of_two_and_a_half_megabytes_loads_under_the_default_limits() {
     );
     let last = modules - 1;
     assert_eq!(
-        js.call("tail", &[Value::from("signature"), Value::from(last as f64)]),
+        js.call(
+            "tail",
+            &[Value::from("signature"), Value::from(last as f64)]
+        ),
         Ok(Value::from(expected_tail("signature", last)))
     );
     assert!(!js.is_poisoned());

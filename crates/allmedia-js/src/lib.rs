@@ -55,7 +55,7 @@
 //!   engine as this crate builds it.
 //! - **The caller's time bound, always.** A call returns no later than half
 //!   as long again as [`Limits::time_per_call`] (at most one second) after
-//!   the limit, whatever the script does.
+//!   the limit. This one has no exception.
 //! - **The stack bound.** Runaway recursion ends in the language's own
 //!   `RangeError`.
 //! - **A memory bound for a script that is not written to break it.** A

@@ -81,7 +81,7 @@ pub enum JsError {
     ///   object, it throws a bare `null` instead, and `catch` takes that
     ///   like any other value.
     ///
-    /// A call that goes on after that returns whatever the script makes of
+    /// A call that goes on after that returns what the script makes of
     /// it, and the sandbox is not poisoned. So this error says that running
     /// out of memory ended a call; its absence does not say that no script
     /// ever ran out.
