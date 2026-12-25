@@ -4,8 +4,10 @@ on:
   push:
     branches: [main]
   pull_request:
-  schedule:
-    - cron: "0 3 * * *"
+  # The nightly run is off while the repository is private, because it uses
+  # the Actions allowance. Restore these two lines when the repo goes public:
+  # schedule:
+  #   - cron: "0 3 * * *"
   workflow_dispatch:
 
 concurrency:
@@ -44,7 +46,8 @@ jobs:
       - run: cargo test --workspace --locked
 
   # Tests marked #[ignore] hit the real internet (and later, real sites).
-  # They run nightly so a site change doesn't block unrelated PRs.
+  # They run from the nightly schedule (off for now, see `on:` above) or a
+  # manual run, so a site change doesn't block unrelated PRs.
   live:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
