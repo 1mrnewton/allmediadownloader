@@ -106,6 +106,7 @@ cargo build -p allmedia-desktop -p allmedia-native-host
 
 1. Open `chrome://extensions` (`edge://extensions`), switch on "Developer
    mode", choose "Load unpacked" and pick this folder, `extensions/browser`.
+   After a change to its files, reload it on its card.
 2. Copy the id shown on its card, 32 letters, and let it start the host:
    `target/debug/allmedia-native-host install --browser chrome --id <id>`
    (`--browser edge` for Edge). The id belongs to the folder's path: after
@@ -137,8 +138,7 @@ Reload pages that were open before.
    button says "DRM-protected, can’t be downloaded", the popup shows the tag,
    and nothing reaches the app. The same after going to another page and back,
    and after a change to another encrypted video of the page. If you know a
-   site whose player is an element of its own (`<some-player>` with a shadow
-   root), try an encrypted video there, too.
+   site whose player is in a shadow root, try an encrypted video there, too.
 6. The menu on a link, an image and a video.
 7. "Take over downloads from the browser" on, then download a large file: it
    appears in the app and is cancelled in the browser. Quit the app, take its
@@ -172,11 +172,24 @@ Worth a closer look, because the documentation leaves it open:
   while its player keeps the keys, even if the next video is free. Loading the
   page anew clears that.
 - Playlists are not read, only watched. Which one belongs to which master goes
-  by place, name and time (`belongsTo` in `lib/media.js`). So a site that keeps
-  the qualities of a video in another folder of the same server shows one
-  video more than once. And two videos can count as one where their playlists
-  lie beside a playlist called "master", or come from two servers within ten
-  seconds.
+  by place, name and time (`belongsTo` and `isLike` in `lib/media.js`; the
+  layouts that are known to work are in `tests/layouts.test.js`):
+  - Where place and name don't tell, the first quality has to follow its master
+    within ten seconds. A page that loads the master and lets the player start
+    much later then shows two videos, and the button sends the second. Once
+    one quality is known, the others belong to it at any time.
+  - A site that keeps the qualities of a video in quite another folder of the
+    same server shows one video more than once. The button still sends the
+    master, if the first quality came within ten seconds.
+  - Two videos can count as one where their playlists lie beside a playlist
+    called "master", where they come from two servers within ten seconds, or
+    where the second one loads no master and its playlist lies where another
+    quality of the first would: below the same folder, or beside a known one
+    with only another number or token.
+- A tag that plays a manifest fetches the segments itself. Those in another
+  place than the playlists are known by their number, so the first two are
+  listed until the third comes. And where such a page has three or more files
+  in one folder that no player names, they are taken for segments.
 - Playlists of one path that differ only in the query count as one, because
   players ask for the same one with an ever new query. Files are told apart by
   the query; the parameters that sign a link don't count, and neither does any
@@ -188,13 +201,16 @@ Worth a closer look, because the documentation leaves it open:
   popup lists the streams.
 - A script that feeds a player without a manifest stands for its page: the app
   gets the page's link and has to find the video there.
+- In Chrome and Edge a player in a *closed* shadow root of an ordinary element
+  such as a `<div>` has no button at first: asking for the roots of all
+  elements is too much work while a page runs, so it is done only when
+  something is about to be sent. A protected player is found then, and nothing
+  is sent. Those of the page's own elements, `<my-player>`, are always found,
+  and Firefox shows all of them.
 - **DRM can go unnoticed** where the page's script can't see the player: one
-  that was never put into the document, and in Chrome and Edge one in a
-  *closed* shadow root of an ordinary element such as a `<div>` (those of the
-  page's own elements, `<my-player>`, are opened). Such a player has no
-  button, but its stream is listed in the popup and can be sent, unless the
-  site is one of the known services. The app then checks the manifest for
-  protection itself.
+  that was never put into the document. Its stream is listed in the popup and
+  can be sent, unless the site is one of the known services. The app then
+  checks the manifest for protection itself.
 - There is no button over a video that fills the screen. The popup lists it.
 - The button on a player comes only with the pointer. The popup has the same
   videos for the keyboard.
@@ -209,11 +225,14 @@ Read on 2026-12-25.
   [contextMenus](https://developer.chrome.com/docs/extensions/reference/api/contextMenus),
   [webNavigation](https://developer.chrome.com/docs/extensions/reference/api/webNavigation),
   [native messaging](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging),
+  [loading an unpacked extension](https://developer.chrome.com/docs/extensions/get-started/tutorial/hello-world),
   [the life of a service worker](https://developer.chrome.com/docs/extensions/develop/concepts/service-workers/lifecycle),
   [content scripts](https://developer.chrome.com/docs/extensions/reference/manifest/content-scripts),
   [dom](https://developer.chrome.com/docs/extensions/reference/api/dom),
   [pages loaded ahead or kept in the cache](https://developer.chrome.com/blog/extension-instantnav),
   [prerendering](https://developer.chrome.com/docs/web-platform/prerender-pages)
+- Microsoft: [loading an extension in Edge](https://learn.microsoft.com/en-us/microsoft-edge/extensions/getting-started/extension-sideloading).
+- Mozilla: [loading a temporary add-on](https://extensionworkshop.com/documentation/develop/temporary-installation-in-firefox/).
 - MDN: [webRequest](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/webRequest),
   [onSendHeaders](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/webRequest/onSendHeaders),
   [DownloadItem](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/downloads/DownloadItem),
