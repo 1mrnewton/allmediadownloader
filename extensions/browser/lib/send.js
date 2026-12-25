@@ -5,10 +5,12 @@ import { isProtectedService, web } from "./hosts.js";
 import { link } from "./host.js";
 import { fileName, keyOf, MAX_URL } from "./media.js";
 import { pick } from "./headers.js";
-import { isProtected, isProtectedLink, playerOf } from "./tab.js";
+import { isProtected, isProtectedLink, markProtected, playerOf } from "./tab.js";
 
 /** A download that began longer ago is one of the browser's list, not a new one. */
 const FRESH = 60_000;
+/** So long the page's scripts have to answer; a page that is stuck does not hold up a click. */
+const PATIENCE = 1000;
 
 /** What a link is remembered by. Some sites keep a page's address behind the "#". */
 const linkKey = (url) => keyOf(url) + (/^#[!/]/.test(web(url).hash) ? web(url).hash : "");
@@ -19,16 +21,18 @@ export class Sender {
   #store;
   #settings;
   #book;
+  #changed;
   /** Hand-overs under way, by link: who wants the same one waits for that answer. */
   #open = new Map();
   #seen = new Set();
 
-  constructor({ api, host, store, settings, book }) {
+  constructor({ api, host, store, settings, book, changed }) {
     this.#api = api;
     this.#host = host;
     this.#store = store;
     this.#settings = settings;
     this.#book = book;
+    this.#changed = changed;
   }
 
   /** Hands over a caught video after a click. Resolves with `{ state, message }`. */
@@ -41,6 +45,8 @@ export class Sender {
     // The headers now, the page's title later: they may be gone by then.
     const headers = pick(this.#book.of(tabId, entryId), { clicked: true });
     const { url, kind, frame } = entry;
+    await this.#look(tabId, tab);
+    if (isProtected(tab, entry)) return { state: "protected" };
     return this.#once([...new Set([linkKey(url), ...(kind === "page" ? [] : entry.keys)])], async () => {
       const page = await this.#page(tabId, tab);
       return link({
@@ -55,9 +61,9 @@ export class Sender {
   /** Hands over what the context menu was opened on. */
   async menu({ linkUrl, srcUrl, mediaType, frameId = 0 }, tabId) {
     const tab = this.#store.open(tabId);
+    const alone = (await this.#look(tabId, tab)).get(frameId)?.alone === true;
     if (mediaType === "video" || mediaType === "audio") {
       const src = web(srcUrl) ? srcUrl : null;
-      const alone = !src && (await this.#api.tabs.sendMessage(tabId, { type: "alone" }, { frameId }).catch(() => false)) === true;
       const player = playerOf(tab, { src, stream: !src, alone }, frameId);
       if (player?.protected) return { state: "protected" };
       if (player && this.#settings.catches(tab.url)) return this.entry(tabId, player.entry.id);
@@ -65,6 +71,29 @@ export class Sender {
       return this.#link(tabId, tab, src ?? tab.url);
     }
     return this.#link(tabId, tab, linkUrl ?? srcUrl);
+  }
+
+  /**
+   * Has the page's scripts look at their players right now: one that is
+   * protected may have come since they last did. Resolves with the answers, by
+   * frame.
+   */
+  async #look(tabId, tab) {
+    const answers = new Map();
+    const frames = (await this.#api.webNavigation.getAllFrames({ tabId }).catch(() => null)) ?? [{ frameId: 0 }];
+    const asked = frames.map(async ({ frameId }) => {
+      const answer = await this.#api.tabs.sendMessage(tabId, { type: "players" }, { frameId }).catch(() => null);
+      if (answer) answers.set(frameId, answer);
+    });
+    let timer;
+    await Promise.race([Promise.all(asked), new Promise((late) => (timer = setTimeout(late, PATIENCE)))]);
+    clearTimeout(timer);
+    let news = false;
+    for (const [frameId, { locked }] of answers) {
+      for (const one of Array.isArray(locked) ? locked : []) news = markProtected(tab, web(one?.src) ? one.src : null, frameId) || news;
+    }
+    if (news) await this.#changed(tabId);
+    return answers;
   }
 
   async #link(tabId, tab, url) {

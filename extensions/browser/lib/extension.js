@@ -23,7 +23,7 @@ export function start(api) {
   const host = new Host(api);
   const settings = new Settings(api);
   const store = new Store(api);
-  const sender = new Sender({ api, host, store, settings, book });
+  const sender = new Sender({ api, host, store, settings, book, changed });
 
   // Events change the tabs one after the other, in the order they came in.
   let last = Promise.all([settings.ready, store.ready]);

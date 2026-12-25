@@ -4,13 +4,15 @@
 
 globalThis.AllMedia ??= {};
 
-globalThis.AllMedia.watch = (window, runtime) => {
+/** `dom` is Chrome's interface that opens shadow roots; Firefox has it on the elements. */
+globalThis.AllMedia.watch = (window, runtime, dom) => {
   const { document } = window;
   const { makeButton, outcome, words } = globalThis.AllMedia;
 
   const LOOK_EVERY = 500; // between two looks at the page's players
   const MOVE_EVERY = 100; // between two looks at the pointer
   const ASK_AGAIN = 1000; // while nothing was caught for a player
+  const TELL_AGAIN = 5000; // after a report that did not arrive
   const HIDE_AFTER = 2000;
   const MIN_WIDTH = 200;
   const MIN_HEIGHT = 120;
@@ -47,8 +49,61 @@ globalThis.AllMedia.watch = (window, runtime) => {
     return /^blob:/i.test(src) ? { stream: true } : null;
   }
 
+  /** The players inside of shadow roots, as of the last look. */
+  let inside = [];
+  /** Shadow roots with listeners, and those whose changes are watched. */
+  const listened = new WeakSet();
+  let observed = new WeakSet();
+
+  /** The shadow root of an element, a closed one too where the browser lets us. */
+  function rootOf(element) {
+    if (element === button.host) return null;
+    if (element.openOrClosedShadowRoot !== undefined) return element.openOrClosedShadowRoot;
+    // Asking Chrome costs more, so only for elements that the page has made up.
+    if (dom && element.localName.includes("-")) {
+      try {
+        return dom.openOrClosedShadowRoot(element);
+      } catch {
+        // Not an element of HTML.
+      }
+    }
+    return element.shadowRoot ?? null;
+  }
+
+  /**
+   * All players of the page. Out of a shadow root comes no change and none of
+   * the players' events, so each root that is found is watched like the
+   * document.
+   */
+  function findPlayers() {
+    const found = [];
+    inside = [];
+    const search = (root) => {
+      for (const element of root.querySelectorAll("*")) {
+        if (element.localName === "video" || element.localName === "audio") {
+          found.push(element);
+          if (root !== document) inside.push(element);
+        }
+        const shadow = rootOf(element);
+        if (!shadow) continue;
+        if (!listened.has(shadow)) {
+          listened.add(shadow);
+          for (const name of LOCKED) shadow.addEventListener(name, onLocked, passive);
+          for (const name of STARTED) shadow.addEventListener(name, onStarted, passive);
+        }
+        if (on && !observed.has(shadow)) {
+          observed.add(shadow);
+          changes.observe(shadow, CHANGES);
+        }
+        search(shadow);
+      }
+    };
+    search(document);
+    return found;
+  }
+
   /** Whether only one of the page's players is fed by a script. */
-  const alone = () => [...document.querySelectorAll("video, audio")].filter((player) => sourceOf(player)?.stream).length === 1;
+  const alone = (players) => players.filter((player) => sourceOf(player)?.stream).length === 1;
 
   function bigEnough({ width, height }) {
     return width >= MIN_WIDTH && height >= MIN_HEIGHT;
@@ -62,8 +117,9 @@ globalThis.AllMedia.watch = (window, runtime) => {
       closed = false;
     }
     const items = [];
-    for (const player of document.querySelectorAll("video, audio")) {
-      if (isLocked(player)) tellProtected(player);
+    const reports = [];
+    for (const player of findPlayers()) {
+      if (isLocked(player)) reports.push(tellProtected(player));
       const source = on && sourceOf(player);
       if (!source) continue;
       const media = player.localName === "audio" ? "audio" : "video";
@@ -76,8 +132,14 @@ globalThis.AllMedia.watch = (window, runtime) => {
       items.push(item);
     }
     if (items.length) ask({ type: "media", items });
-    if (round !== null) ask({ type: "looked", round });
+    if (round !== null) answer(round, reports);
     round = null;
+  }
+
+  /** Answers the background script's question, but only once it knows all that is protected. */
+  async function answer(asked, reports) {
+    if ((await Promise.all(reports)).includes(false)) round ??= asked;
+    else ask({ type: "looked", round: asked });
   }
 
   /**
@@ -91,7 +153,7 @@ globalThis.AllMedia.watch = (window, runtime) => {
     toldLocked = new WeakMap();
     round = asked;
     if (round === null) {
-      for (const player of document.querySelectorAll("video, audio")) if (isLocked(player)) tellProtected(player);
+      for (const player of findPlayers()) if (isLocked(player)) tellProtected(player);
     }
     // What the button offered belonged to the old list.
     lastAsked = 0;
@@ -114,13 +176,29 @@ globalThis.AllMedia.watch = (window, runtime) => {
   const isLocked = (player) =>
     (player.mediaKeys && playing(player) !== "") || (locked.has(player) && locked.get(player) === playing(player));
 
+  /** Resolves with whether the background script knows. */
   function tellProtected(player) {
     const source = sourceOf(player) ?? { stream: true };
     const report = source.src ?? "stream";
-    if (toldLocked.get(player) === report) return;
-    toldLocked.set(player, report);
-    ask({ type: "protected", ...source });
     if (current === player && button.visible && !busy) show("protected", words.protected);
+    const known = toldLocked;
+    const before = known.get(player);
+    if (before?.report === report) return before.heard;
+    const heard = ask({ type: "protected", ...source }).then((answer) => {
+      if (answer) return true;
+      // It did not arrive, so it was not said.
+      if (known.get(player)?.heard === heard) known.delete(player);
+      if (!stopped && !document.prerendering) retry ??= window.setTimeout(tellAgain, TELL_AGAIN);
+      return false;
+    });
+    known.set(player, { report, heard });
+    return heard;
+  }
+
+  let retry = null;
+  function tellAgain() {
+    retry = null;
+    lookSoon();
   }
 
   // The button
@@ -192,7 +270,8 @@ globalThis.AllMedia.watch = (window, runtime) => {
   }
 
   function playerAt(x, y) {
-    for (const player of document.getElementsByTagName("video")) {
+    for (const player of [...document.getElementsByTagName("video"), ...inside]) {
+      if (player.localName !== "video" || !player.isConnected) continue;
       const box = player.getBoundingClientRect();
       if (bigEnough(box) && x >= box.left && x < box.right && y >= box.top && y < box.bottom) return player;
     }
@@ -208,6 +287,8 @@ globalThis.AllMedia.watch = (window, runtime) => {
       forget();
       current = player;
     }
+    // An element of the page's own can get its player long after it was put there.
+    if (!player && event.target?.localName?.includes("-")) lookSoon();
     if (!player) return;
     if (isLocked(player)) return appear("protected", words.protected);
     const source = sourceOf(player);
@@ -215,7 +296,7 @@ globalThis.AllMedia.watch = (window, runtime) => {
     // Asked again now and then: the video can change under the same player.
     if (!lastAsked || event.timeStamp - lastAsked >= ASK_AGAIN) {
       lastAsked = event.timeStamp;
-      const found = await ask({ type: "player", ...source, ...(source.stream && { alone: alone() }) });
+      const found = await ask({ type: "player", ...source, ...(source.stream && { alone: alone(findPlayers()) }) });
       if (current !== player || busy || closed || !on) return;
       id = found?.state === "ready" ? found.id : null;
       if (found?.state === "protected") return appear("protected", words.protected);
@@ -233,6 +314,9 @@ globalThis.AllMedia.watch = (window, runtime) => {
   // Events
 
   const passive = { capture: true, passive: true };
+  const LOCKED = ["encrypted", "waitingforkey"];
+  const STARTED = ["loadedmetadata", "playing"];
+  const CHANGES = { childList: true, subtree: true, attributes: true, attributeFilter: ["src"] };
   const changes = new window.MutationObserver(lookSoon);
   const onLocked = (event) => {
     const player = event.target;
@@ -240,14 +324,16 @@ globalThis.AllMedia.watch = (window, runtime) => {
     locked.set(player, playing(player));
     tellProtected(player);
   };
+  const onStarted = () => {
+    if (on) lookSoon();
+  };
   const onScroll = () => {
     if (button.visible) place();
   };
 
   // A page's encrypted media is watched for even where catching is off, so
   // that the answer is right when it is switched on again.
-  document.addEventListener("encrypted", onLocked, passive);
-  document.addEventListener("waitingforkey", onLocked, passive);
+  for (const name of LOCKED) document.addEventListener(name, onLocked, passive);
   // Going back can bring a page out of the browser's cache with this script in it.
   window.addEventListener("pageshow", (event) => {
     if (event.persisted) lookAgain();
@@ -256,7 +342,11 @@ globalThis.AllMedia.watch = (window, runtime) => {
 
   function onMessage(message, from, reply) {
     if (from.id !== runtime.id || document.prerendering) return;
-    if (message.type === "alone") reply(alone());
+    if (message.type === "players") {
+      const players = findPlayers();
+      const locked = players.filter(isLocked).map((player) => sourceOf(player) ?? { stream: true });
+      reply({ alone: alone(players), locked });
+    }
     if (message.type === "catch") setOn(message.on);
     if (message.type === "again") {
       setOn(message.on);
@@ -273,14 +363,15 @@ globalThis.AllMedia.watch = (window, runtime) => {
     on = !!now;
     if (on) {
       told = new WeakMap();
-      changes.observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ["src"] });
-      for (const name of ["loadedmetadata", "playing"]) document.addEventListener(name, lookSoon, passive);
+      observed = new WeakSet();
+      changes.observe(document, CHANGES);
+      for (const name of STARTED) document.addEventListener(name, onStarted, passive);
       document.addEventListener("pointermove", pointerMoved, passive);
       document.addEventListener("scroll", onScroll, passive);
       lookSoon();
     } else {
       changes.disconnect();
-      for (const name of ["loadedmetadata", "playing"]) document.removeEventListener(name, lookSoon, passive);
+      for (const name of STARTED) document.removeEventListener(name, onStarted, passive);
       document.removeEventListener("pointermove", pointerMoved, passive);
       document.removeEventListener("scroll", onScroll, passive);
       if (!busy) hide();
@@ -292,8 +383,8 @@ globalThis.AllMedia.watch = (window, runtime) => {
     setOn(false);
     stopped = true;
     window.clearTimeout(looking);
-    document.removeEventListener("encrypted", onLocked, passive);
-    document.removeEventListener("waitingforkey", onLocked, passive);
+    window.clearTimeout(retry);
+    for (const name of LOCKED) document.removeEventListener(name, onLocked, passive);
     button.host.remove();
   }
 
@@ -304,14 +395,26 @@ globalThis.AllMedia.watch = (window, runtime) => {
 
   // Chrome can load a page before the user goes there. Until then the tab
   // belongs to the page that is shown, and this one has nothing to say.
-  if (document.prerendering) document.addEventListener("prerenderingchange", begin, { once: true });
-  else begin();
+  if (document.prerendering) {
+    document.addEventListener(
+      "prerenderingchange",
+      () => {
+        begin();
+        // What was said before was not heard.
+        lookAgain();
+      },
+      { once: true },
+    );
+  } else {
+    begin();
+  }
 };
 
 {
-  const runtime = (globalThis.browser ?? globalThis.chrome)?.runtime;
+  // An element of the page with the id "browser" answers to that name, too.
+  const { runtime, dom } = [globalThis.browser, globalThis.chrome].find((api) => api?.runtime?.id) ?? {};
   if (runtime?.id && !globalThis.AllMedia.watching) {
     globalThis.AllMedia.watching = true;
-    globalThis.AllMedia.watch(window, runtime);
+    globalThis.AllMedia.watch(window, runtime, dom);
   }
 }

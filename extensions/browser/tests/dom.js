@@ -43,20 +43,26 @@ class Node {
     this.parentElement = null;
   }
   get isConnected() {
-    return this === this.document.documentElement || !!this.parentElement?.isConnected;
+    return this === this.document.documentElement || !!(this.parentElement ?? this.host)?.isConnected;
   }
   setAttribute(name, value) {
     this.attributes[name] = String(value);
   }
+  /** A tree of its own: no selector looks into it, and no event of a player gets out. */
   attachShadow({ mode }) {
     this.shadowMode = mode;
-    return (this.shadow = new Node(this.document, "#shadow"));
+    this.shadow = new Node(this.document, "#shadow");
+    this.shadow.host = this;
+    return this.shadow;
   }
-  /** All elements below, in order, that fit "name", ".class" or a list of them. */
+  get shadowRoot() {
+    return this.shadowMode === "open" ? this.shadow : null;
+  }
+  /** All elements below, in order, that fit "*", "name", ".class" or a list of them. */
   querySelectorAll(selectors) {
     const wanted = selectors.split(",").map((one) => one.trim());
     const fits = (node) =>
-      wanted.some((one) => (one[0] === "." ? node.className.split(" ").includes(one.slice(1)) : node.localName === one));
+      wanted.some((one) => one === "*" ? node.localName[0] !== "#" : (one[0] === "." ? node.className.split(" ").includes(one.slice(1)) : node.localName === one));
     return this.children.flatMap((child) => [...(fits(child) ? [child] : []), ...child.querySelectorAll(selectors)]);
   }
   querySelector(selectors) {
@@ -103,13 +109,16 @@ export class Page {
       constructor(changed) {
         this.changed = changed;
         this.on = false;
+        this.roots = [];
         page.observers.push(this);
       }
-      observe() {
+      observe(root) {
         this.on = true;
+        this.roots.push(root);
       }
       disconnect() {
         this.on = false;
+        this.roots = [];
       }
     };
   }
@@ -140,7 +149,10 @@ export class Page {
     await settle();
   }
 
-  player(name, src, { left = 0, top = 0, width = 640, height = 360 } = {}) {
+  /** Chrome's interface for shadow roots. */
+  dom = { openOrClosedShadowRoot: (element) => element.shadow ?? null };
+
+  player(name, src, { left = 0, top = 0, width = 640, height = 360, parent = this.document.documentElement } = {}) {
     const player = this.document.createElement(name);
     Object.assign(player, {
       currentSrc: src,
@@ -148,17 +160,18 @@ export class Page {
       mediaKeys: null,
       getBoundingClientRect: () => ({ left, top, width, height, right: left + width, bottom: top + height }),
     });
-    this.document.documentElement.append(player);
+    parent.append(player);
     return player;
   }
 
-  changed() {
-    for (const observer of this.observers) if (observer.on) observer.changed();
+  /** Something changed in the document, or in the shadow root `root`. */
+  changed(root = this.document) {
+    for (const observer of this.observers) if (observer.roots.includes(root)) observer.changed();
   }
 
-  async point(clientX, clientY) {
+  async point(clientX, clientY, target = this.document) {
     this.now += 200;
-    this.document.fire("pointermove", { clientX, clientY, timeStamp: this.now });
+    this.document.fire("pointermove", { clientX, clientY, timeStamp: this.now, target });
     await settle();
   }
 }

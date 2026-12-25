@@ -162,14 +162,15 @@ export class Browser {
   }
 
   /** Lets the real script run in a stand-in page, as the one of a tab's frame. */
-  async join(AllMedia, tabId, page, frameId = 0) {
+  async join(AllMedia, tabId, page, frameId = 0, dom = page.dom) {
     // The browser gives a page loaded ahead another frame's number once it is shown.
     const script = { tabId, frameId };
-    AllMedia.watch(page, {
+    const runtime = {
       id: ID,
       onMessage: { addListener: (hear) => this.scripts.push(Object.assign(script, { hear })) },
       sendMessage: (message) => this.page(tabId, message, { frameId: script.frameId, url: page.location.href }),
-    });
+    };
+    AllMedia.watch(page, runtime, dom);
     await this.settle();
   }
 

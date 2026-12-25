@@ -181,6 +181,122 @@ describe("a protected video stays protected", () => {
   });
 });
 
+describe("a player inside a shadow root", () => {
+  /** An element of the page with a player in its shadow root. */
+  function hidden(page, { name = "my-player", mode = "closed", parent, src = "blob:https://site.test/1" } = {}) {
+    const host = page.document.createElement(name);
+    (parent ?? page.document.documentElement).append(host);
+    const root = host.attachShadow({ mode });
+    return { host, root, player: page.player("video", src, { parent: root }) };
+  }
+
+  for (const [name, options] of Object.entries({
+    "a closed one": {},
+    "an open one": { mode: "open" },
+    "an open one of an ordinary element": { name: "div", mode: "open" },
+  })) {
+    test(`is known as protected by its event, in ${name}`, async () => {
+      const tab = await open();
+      const { root, player } = hidden(tab.page, options);
+      tab.page.changed();
+      await tab.later(600);
+      await tab.browser.request(1, "https://cdn.test/1/master.m3u8", HLS);
+      root.fire("encrypted", { target: player });
+      await tab.browser.settle();
+      await nothingGoes(tab);
+    });
+  }
+
+  test("is found in a root within a root, and by its keys alone", async () => {
+    const tab = await open();
+    const { root } = hidden(tab.page);
+    root.replaceChildren();
+    hidden(tab.page, { parent: root }).player.mediaKeys = {};
+    tab.page.changed();
+    await tab.later(600);
+    await tab.browser.request(1, "https://cdn.test/1/master.m3u8", HLS);
+    await nothingGoes(tab);
+  });
+
+  test("is found in Firefox, which has the root on the element", async () => {
+    const browser = new Browser();
+    await browser.visit(1, "https://site.test/watch");
+    const page = new Page();
+    await browser.join(AllMedia, 1, page, 0, undefined);
+    const { host, root, player } = hidden(page, { name: "div" });
+    host.openOrClosedShadowRoot = root;
+    player.mediaKeys = {};
+    page.changed();
+    await page.later(600);
+    await browser.request(1, "https://cdn.test/1/master.m3u8", HLS);
+    expect(await browser.rows(1)).toMatchObject([{ protected: true }]);
+  });
+
+  test("that came without a change of the document is seen before anything is sent", async () => {
+    const tab = await open();
+    await tab.later(600);
+    await tab.browser.request(1, "https://cdn.test/1/master.m3u8", HLS);
+    hidden(tab.page).player.mediaKeys = {};
+    const [{ id }] = await tab.browser.rows(1);
+    expect(await tab.browser.popup(1, { type: "download", id })).toEqual({ state: "protected" });
+    await nothingGoes(tab);
+    expect(tab.browser.badges.get(1)).toBe("");
+  });
+
+  test("is seen by the menu where catching is off", async () => {
+    const { browser, page } = await open();
+    await browser.popup(1, { type: "set", name: "catchVideos", on: false });
+    hidden(page).player.mediaKeys = {};
+    await browser.choose(1, { mediaType: "video", srcUrl: "blob:https://site.test/1" });
+    expect(browser.told.at(-1)).toEqual([1, { type: "notice", state: "protected" }]);
+    expect(browser.sent).toEqual([]);
+  });
+
+  test("has the button like any other, and one observer is enough", async () => {
+    const { browser, page, later, point, press, links } = await open();
+    const { host, root } = hidden(page, { src: "" });
+    page.changed();
+    await later(600);
+    // The page puts the player in only now; just the root changes.
+    root.replaceChildren();
+    page.player("video", "blob:https://site.test/2", { parent: root });
+    page.changed(root);
+    await later(600);
+    await browser.request(1, "https://cdn.test/1/master.m3u8", HLS);
+    expect(await point(100, 100)).toBe(LABEL);
+    await press();
+    expect(links()).toEqual(["https://cdn.test/1/master.m3u8"]);
+    expect(page.observers).toHaveLength(1);
+    host.remove();
+    await later(3000);
+    expect(await point(120, 100)).toBeNull();
+  });
+
+  test("that is set up late is found when the pointer comes to it", async () => {
+    const { browser, page, later } = await open();
+    await later(600);
+    await browser.request(1, "https://cdn.test/1/master.m3u8", HLS);
+    const { host } = hidden(page);
+    const label = async (x) => {
+      await page.point(x, 100, host);
+      await browser.settle();
+      return page.document.querySelector("allmedia-button")?.shadow.querySelector("span").textContent ?? null;
+    };
+    expect(await label(100)).toBeNull();
+    await later(600);
+    expect(await label(110)).toBe(LABEL);
+  });
+
+  test("a page that is stuck does not hold up a click", async () => {
+    const { browser } = await open();
+    await browser.request(1, "https://cdn.test/1/master.m3u8", HLS);
+    const { sendMessage } = browser.api.tabs;
+    browser.api.tabs.sendMessage = (id, message, to) => (message.type === "players" ? new Promise(() => {}) : sendMessage(id, message, to));
+    const [{ id }] = await browser.rows(1);
+    expect(await browser.popup(1, { type: "download", id })).toEqual({ state: "sent" });
+  });
+});
+
 describe("a page that the browser loads ahead of the click", () => {
   const VIDEO = "https://video.test/watch";
   const AHEAD = { documentId: "ahead", documentLifecycle: "prerender" };
@@ -240,6 +356,17 @@ describe("a page that the browser loads ahead of the click", () => {
       expect(browser.messages("add")[0].links[0].url).toBe(VIDEO);
     });
   }
+
+  test("tells of a key that was asked for ahead, if the browser speaks first", async () => {
+    const { browser, page } = await ahead();
+    page.document.fire("encrypted", { target: page.document.querySelector("video") });
+    await page.later(10);
+    await show(browser);
+    start(page);
+    await page.later(600);
+    await browser.request(1, "https://cdn.test/v/master.m3u8", HLS);
+    expect(await browser.rows(1)).toMatchObject([{ protected: true }]);
+  });
 
   test("keeps the manifest it fetched before, with its headers", async () => {
     const { browser, page } = await ahead();

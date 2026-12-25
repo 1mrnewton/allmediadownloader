@@ -22,7 +22,7 @@ async function open(answers = {}) {
   page.runtime = runtime;
   page.tell = (message, id = "x") => hear(message, { id });
   page.of = (type) => page.asked.filter((message) => message.type === type);
-  AllMedia.watch(page, runtime);
+  AllMedia.watch(page, runtime, page.dom);
   await settle();
   Object.defineProperty(page, "box", {
     get: () => page.document.querySelector("allmedia-button")?.shadow.querySelector(".box") ?? null,
@@ -123,6 +123,28 @@ test("a protected video is told at once and has no button to press", async () =>
   expect(known.label()).toBe("DRM-protected, can’t be downloaded");
 });
 
+test("a report of a key that did not arrive is made again, and the page is not called free before", async () => {
+  let works = false;
+  const page = await open({
+    protected: () => {
+      if (!works) throw new Error("Could not establish connection.");
+      return {};
+    },
+  });
+  page.document.fire("encrypted", { target: page.player("video", "blob:https://site.test/1") });
+  await page.later(100);
+  page.tell({ type: "again", on: true, round: 4 });
+  await page.later(1000);
+  expect(page.of("protected").length).toBeGreaterThan(0);
+  expect(page.of("looked")).toEqual([]);
+  works = true;
+  await page.later(6000);
+  expect(page.of("looked")).toEqual([{ type: "looked", round: 4 }]);
+  const reports = page.of("protected").length;
+  await page.later(60_000);
+  expect(page.of("protected")).toHaveLength(reports);
+});
+
 test("a player that has keys counts as protected without the event", async () => {
   const page = await open();
   page.player("video", "blob:https://site.test/1").mediaKeys = {};
@@ -149,7 +171,7 @@ test("players are reported once, and looked at no more than twice a second", asy
   let looks = 0;
   const { querySelectorAll } = page.document;
   page.document.querySelectorAll = function (selectors) {
-    if (selectors === "video, audio") looks += 1;
+    if (selectors === "*") looks += 1;
     return querySelectorAll.call(this, selectors);
   };
   const film = page.player("video", FILM);
