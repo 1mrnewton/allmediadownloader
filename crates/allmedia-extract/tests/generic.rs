@@ -203,3 +203,36 @@ async fn audio_webm_is_audio_only() {
     };
     assert_eq!(info.formats[0].kind, FormatKind::AudioOnly);
 }
+
+#[tokio::test]
+async fn files_served_as_web_pages() {
+    let paths = [
+        ("/disk.iso", true),
+        ("/files/setup.EXE?mirror=2", true),
+        ("/saved-page.html", false),
+        ("/index.php", false),
+        ("/watch", false),
+        ("/release-1.2", false),
+        ("/v1.2/", false),
+    ];
+    let pages = paths.map(|(path, _)| Page::new(path, "text/html", "<p>nothing to play</p>"));
+    let mut pages = Vec::from(pages);
+    // A page that has media is a page, whatever its name.
+    let player = r#"<video src="/clip.mp4"></video>"#;
+    pages.push(Page::new("/talk.v2", "text/html", player));
+    let base = serve_pages(pages).await;
+    let url = |path: &str| Url::parse(&format!("{base}{path}")).expect("url");
+
+    for (path, is_file) in paths {
+        match registry().extract(&cx(), &url(path)).await {
+            Err(ExtractError::PlainFile(link)) => {
+                assert!(is_file, "{path}");
+                assert_eq!(link, url(path));
+            }
+            Err(ExtractError::NoMedia(_)) => assert!(!is_file, "{path}"),
+            other => panic!("{path}: {other:?}"),
+        }
+    }
+    let page = registry().extract(&cx(), &url("/talk.v2")).await;
+    assert!(matches!(page, Ok(Extraction::Media(_))), "{page:?}");
+}
