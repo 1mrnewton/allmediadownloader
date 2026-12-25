@@ -168,7 +168,8 @@ pub struct AssemblyOptions {
     /// Replace a file that is at the destination already. Without this, the
     /// assembly ends with
     /// [`AssembleError::DestinationExists`](crate::AssembleError::DestinationExists)
-    /// and the file stays as it is.
+    /// and the file stays as it is. So does one that has the name of the
+    /// result in another container (`other_containers`), also with this.
     pub overwrite: bool,
     /// Nobody said what the only part holds, and that it has a picture and
     /// sound is a guess: a link to a playlist tells neither. When the
@@ -180,7 +181,7 @@ pub struct AssemblyOptions {
     /// the one of the [`Finish`] can't, the best first. The result has the
     /// extension of its container then, if the destination has that of the
     /// other, and [`Outcome::Completed`](crate::Outcome::Completed) says where
-    /// it is. `overwrite` counts for that name too.
+    /// it is.
     pub other_containers: Vec<Container>,
     /// Leave the work folder after success, with nothing in it but a note
     /// that the file is at its place. If the app is cut off before it has
