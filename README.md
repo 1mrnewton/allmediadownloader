@@ -4,7 +4,7 @@ A native download manager for Windows, macOS and Linux, written in Rust:
 
 - **Accelerator**: multi-connection downloads with dynamic segmentation and resume.
 - **Media extractors**: save video and audio from social and video sites. Written
-  from scratch in Rust, no yt-dlp dependency.
+  from scratch in Rust; no other downloader runs behind them.
 - **Torrents**: a BitTorrent engine written from scratch.
 - **gpui** desktop UI, plus a CLI on the same engine.
 
