@@ -81,8 +81,10 @@
 //! - Memory is taken for pieces that have arrived, never for a claim, and all
 //!   copies together with what is on its way stay below
 //!   [`MAX_MEMORY`](Fetch::MAX_MEMORY). If that is too little, a smaller size
-//!   goes before a larger one, which starts again later. A liar can only
-//!   push in front with a small size, and is through with it the sooner.
+//!   goes before a larger one, and of one size the copy that will be ready
+//!   first before the others, which start again later. A liar can only push in
+//!   front with a small size or by being fast, and is through with it the
+//!   sooner.
 //!   While a full copy is put together it exists twice.
 //! - A peer has four requests open at a time. It is silent when nothing has
 //!   come from it for 10 seconds, however many answers it owes, so a slow peer

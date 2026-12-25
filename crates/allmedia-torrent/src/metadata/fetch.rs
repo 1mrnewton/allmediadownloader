@@ -1,6 +1,5 @@
 //! Getting the info dictionary from peers of which some lie.
 
-use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::time::Duration;
@@ -323,8 +322,9 @@ impl<K: Copy + Eq> Peer<K> {
 
 /// How much a copy deserves its memory: the smaller the more. Copies of a
 /// size that nobody claims now come last, then the larger sizes, and of one
-/// size those with the fewest pieces.
-type Rank<K> = (bool, u32, Reverse<usize>, Option<K>);
+/// size those that will take the longest. Slow peers cannot keep the memory
+/// from a fast one that way, however much of it they have filled.
+type Rank<K> = (bool, u32, Duration, Option<K>);
 
 impl<K: Copy + Ord> Fetch<K> {
     /// The largest dictionary that is fetched, in bytes.
@@ -756,9 +756,10 @@ impl<K: Copy + Ord> Fetch<K> {
             return false;
         };
         let size = peer.size;
-        let mine: Rank<K> = match self.groups.get(&size) {
-            Some(group) if !group.alone => (false, size, Reverse(group.shared.len()), None),
-            _ => (false, size, Reverse(peer.own.len()), Some(key)),
+        let mine: Rank<K> = if self.is_alone(size) {
+            (false, size, peer.needs(self.now), Some(key))
+        } else {
+            (false, size, Duration::ZERO, None)
         };
         loop {
             let open: usize = self.peers.values().map(Peer::open).sum();
@@ -777,14 +778,11 @@ impl<K: Copy + Ord> Fetch<K> {
         let groups = self.groups.iter();
         let shared = groups
             .filter(|(_, group)| group.shared.len() > 0)
-            .map(|(size, group)| {
-                let orphan = !claimed.contains(size);
-                (orphan, *size, Reverse(group.shared.len()), None)
-            });
+            .map(|(size, _)| (!claimed.contains(size), *size, Duration::ZERO, None));
         let peers = self.peers.iter();
         let own = peers
             .filter(|(_, peer)| peer.own.len() > 0)
-            .map(|(key, peer)| (false, peer.size, Reverse(peer.own.len()), Some(*key)));
+            .map(|(key, peer)| (false, peer.size, peer.needs(self.now), Some(*key)));
         shared.chain(own).max()
     }
 

@@ -591,6 +591,23 @@ fn many_peers_after_a_lie_do_not_push_each_other_out_for_ever() {
     }
 }
 
+/// 40 copies of 1 MB do not fit, so there is a time when the slow peers have
+/// taken all the memory.
+#[test]
+fn a_fast_peer_gets_the_memory_that_slow_ones_hold() {
+    let raw = info(50_000, 11);
+    for from in [300, 400, 500, 550] {
+        let mut lines = vec![liar(1_700)];
+        lines.resize(41, line(1_700));
+        lines.push(Line {
+            from,
+            ..line(1_000_000)
+        });
+        let (time, _) = on_lines(&raw, &lines);
+        assert!(time < f64::from(from) + 12.0, "{from}: {time} s");
+    }
+}
+
 /// Asks until there is nothing more to ask. Findings go into `faults`.
 fn asked(
     fetch: &mut Fetch<Peer>,
