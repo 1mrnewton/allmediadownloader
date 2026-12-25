@@ -80,9 +80,6 @@ fn join(spec: &OpSpec) -> Option<String> {
     }
     let mut known = spec.inputs.iter().filter_map(|stream| stream.container);
     let first = known.next()?;
-    if first == Container::Ogg {
-        return Some("Can't join pieces of Ogg files".into());
-    }
     if known.any(|other| Kind::of(other) != Kind::of(first)) {
         return Some("The pieces are not all in one container".into());
     }
@@ -544,13 +541,10 @@ mod tests {
             vec![audio(AudioCodec::Aac, Container::Aac)],
             Container::M4a,
         ));
-        no(
-            &join(
-                vec![audio(AudioCodec::Opus, Container::Ogg)],
-                Container::Ogg,
-            ),
-            "Can't join pieces of Ogg files",
-        );
+        yes(&join(
+            vec![audio(AudioCodec::Opus, Container::Ogg)],
+            Container::Ogg,
+        ));
         no(
             &join(vec![ts(h264()), aac()], Container::Mp4),
             "The pieces are not all in one container",

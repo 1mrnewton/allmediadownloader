@@ -134,6 +134,8 @@ pub(crate) struct Cover<'a> {
 pub(crate) struct Track {
     input: usize,
     index: usize,
+    /// ffmpeg's name for the codec it has in the input.
+    codec: String,
     /// What it is in the output, for whoever asked. `None` for a cover or a
     /// font, which are not streams to the pipeline.
     desc: Option<StreamDesc>,
@@ -172,6 +174,7 @@ pub(crate) fn tracks(
                     tracks.push(Track {
                         input,
                         index: stream.index,
+                        codec: stream.codec.clone(),
                         desc: None,
                         said_language: None,
                         work: Work::Copy,
@@ -237,6 +240,7 @@ pub(crate) fn tracks(
             tracks.push(Track {
                 input,
                 index: stream.index,
+                codec: stream.codec.clone(),
                 desc: Some(desc),
                 said_language,
                 work,
@@ -353,32 +357,49 @@ fn comes_along(wish: &Wish<'_>, input: usize, stream: &SeenStream, source: &Sour
     }
 }
 
+/// Whose clock an input's times are read from. Files that count from the
+/// beginning of the recording can be compared with each other, and so can
+/// pieces of one broadcast, whose clock starts anywhere. Raw audio has no
+/// clock.
+fn clock(source: &Source) -> Option<bool> {
+    match source.kind {
+        Reader::Media(Kind::Mp4 | Kind::Matroska) => Some(false),
+        Reader::Media(Kind::Ts) => Some(true),
+        _ => None,
+    }
+}
+
 /// How much each input is moved so that all of them stay in step.
 ///
 /// ffmpeg starts every input at zero. Files that were cut from one
 /// recording may start apart, and the picture and the sound would drift by
 /// that much; giving each its own start back keeps the distance.
 fn offsets(sources: &[Source], seen: &[Seen]) -> Vec<Option<f64>> {
-    let starts: Vec<Option<f64>> = sources
+    let starts: Vec<Option<(bool, f64)>> = sources
         .iter()
         .zip(seen)
-        // Subtitles hold times counted from the beginning of the recording.
-        .map(|(source, seen)| match source.kind {
-            Reader::Media(_) => Some(seen.start),
-            Reader::Subtitles(_) => None,
-        })
-        .map(|start| start.unwrap_or_default())
+        .map(|(source, seen)| Some((clock(source)?, seen.start?)))
         .collect();
-    let known: Vec<f64> = starts.iter().copied().flatten().collect();
-    let first = known.iter().copied().fold(f64::INFINITY, f64::min);
-    let last = known.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    if known.len() < 2 || last - first > FURTHEST_START {
-        return vec![None; sources.len()];
+    let mut known = starts.iter().flatten();
+    let none = vec![None; sources.len()];
+    let Some(&(clock, mut first)) = known.next() else {
+        return none;
+    };
+    let mut last = first;
+    for (other, start) in known {
+        if *other != clock {
+            return none;
+        }
+        first = first.min(*start);
+        last = last.max(*start);
+    }
+    if last - first > FURTHEST_START {
+        return none;
     }
     let zero = first.max(0.0);
     starts
         .into_iter()
-        .map(|start| Some(start? - zero).filter(|offset| offset.abs() > 0.000_5))
+        .map(|start| Some(start?.1 - zero).filter(|offset| offset.abs() > 0.000_5))
         .collect()
 }
 
@@ -483,11 +504,29 @@ pub(crate) fn work(
         Container::Mkv | Container::WebM => push(&mut args, ["-default_mode", "infer_no_subs"]),
         _ => {}
     }
-    if let Some(muxer) = muxer(wish.out) {
-        push(&mut args, ["-f", muxer]);
-    }
+    output_format(&mut args, wish.out, tracks);
     args.push(local(to));
     (args, text.map(|(_, text)| text))
+}
+
+/// The muxer, and what it has to be told.
+fn output_format(args: &mut Vec<OsString>, out: Container, tracks: &[Track]) {
+    let is_mp4 = matches!(out, Container::Mp4 | Container::M4a);
+    let has = |codec: &str| {
+        let mut copied = tracks.iter().filter(|track| track.work == Work::Copy);
+        copied.any(|track| track.codec == codec)
+    };
+    if is_mp4 && has("flac") {
+        // Versions before 5 want to hear that this is meant.
+        push(args, ["-strict", "experimental"]);
+    }
+    if out == Container::M4a && ["opus", "flac", "mp3"].iter().any(|codec| has(codec)) {
+        // The muxer for M4A turns these away, though there are such files,
+        // and tagging one has to work. The one for MP4 writes the same.
+        push(args, ["-f", "mp4", "-brand", "M4A "]);
+    } else if let Some(muxer) = muxer(out) {
+        push(args, ["-f", muxer]);
+    }
 }
 
 /// What is said about one stream of the output.
@@ -833,14 +872,11 @@ mod tests {
         };
         let offsets = |a, b, c| offsets(&sources, &[at(a), at(b), at(c)]);
         assert_eq!(offsets(Some(1.0), Some(0.0), None), [Some(1.0), None, None]);
-        // A broadcast's clock starts anywhere; only the distance counts.
-        let apart = offsets(Some(9.48), Some(9.0), None);
-        assert!((apart[0].expect("later") - 0.48).abs() < 1e-9);
-        assert_eq!(apart[1..], [None, None]);
         assert_eq!(
             offsets(Some(0.0), Some(-0.02), None),
             [None, Some(-0.02), None]
         );
+        assert_eq!(offsets(Some(5.0), Some(5.0), None), [None; 3]);
         // Two clocks that have nothing to do with each other.
         assert_eq!(offsets(Some(9000.0), Some(0.0), None), [None; 3]);
         assert_eq!(offsets(None, Some(5.0), None), [None; 3]);
@@ -859,6 +895,45 @@ mod tests {
         );
         assert!(args.contains("-f mp4 -i file:/dl/a.m4a"), "{args}");
         assert!(args.contains("-f srt -i file:/dl/s.srt"), "{args}");
+    }
+
+    #[test]
+    fn only_times_of_one_clock_are_compared() {
+        let offsets = |kinds: [Kind; 2], starts: [f64; 2]| {
+            let sources = kinds.map(|kind| source("/dl/x", kind, vec![]));
+            let seen = starts.map(|start| Seen {
+                start: Some(start),
+                ..Seen::default()
+            });
+            super::offsets(&sources, &seen)
+        };
+        // A broadcast's clock starts anywhere; only the distance counts.
+        let apart = offsets([Kind::Ts, Kind::Ts], [9.48, 9.0]);
+        assert!((apart[0].expect("later") - 0.48).abs() < 1e-9);
+        assert_eq!(apart[1], None);
+        assert_eq!(offsets([Kind::Mp4, Kind::Ts], [0.0, 1.4]), [None; 2]);
+        assert_eq!(offsets([Kind::Ts, Kind::Mp4], [1.4, 0.0]), [None; 2]);
+        assert_eq!(offsets([Kind::Mp4, Kind::Mp3], [0.0, 0.025]), [None; 2]);
+        assert_eq!(
+            offsets([Kind::Matroska, Kind::Mp4], [1.0, 0.0]),
+            [Some(1.0), None]
+        );
+    }
+
+    #[test]
+    fn m4a_with_something_else_in_it() {
+        let sources = [source("/dl/a", Kind::Mp4, vec![StreamDesc::audio(None)])];
+        let args = |codec| {
+            planned(
+                &wish(OpKind::Tag, Container::M4a),
+                &sources,
+                &[seen(&[(SeenKind::Audio, codec)])],
+            )
+        };
+        assert!(args("aac").ends_with("-c:0 copy -f ipod file:/dl/out"));
+        assert!(args("alac").ends_with("-c:0 copy -f ipod file:/dl/out"));
+        assert!(args("opus").ends_with("-c:0 copy -f mp4 -brand M4A  file:/dl/out"));
+        assert!(args("flac").ends_with("-strict experimental -f mp4 -brand M4A  file:/dl/out"));
     }
 
     #[test]

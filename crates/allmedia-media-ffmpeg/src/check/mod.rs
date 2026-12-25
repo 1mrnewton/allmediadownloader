@@ -226,7 +226,8 @@ pub(crate) fn pieces(
             .map(|()| None),
             Kind::Ts => scrambled(&opened.head).map(|()| None),
             Kind::Aac | Kind::Mp3 => announced(&opened.head).map(|()| None),
-            Kind::Ogg | Kind::Other => Ok(Some("pieces of this kind can't be joined")),
+            Kind::Ogg => Ok(None),
+            Kind::Other => Ok(Some("pieces of this kind can't be joined")),
         };
         if let Some(reason) = checked.map_err(|fault| fault.of(path))? {
             return Err(unreadable(reason.into()));
@@ -594,9 +595,9 @@ mod tests {
         );
         let short = write(&[init, piece()[..40].to_vec()]);
         assert_eq!(verdict(pieces(&short, None, || false)), "it is cut short");
-        let ogg = write(&[b"OggS\0\x02".to_vec()]);
+        let flash = write(&[b"FLV\x01\x05".to_vec()]);
         assert_eq!(
-            verdict(pieces(&ogg, None, || false)),
+            verdict(pieces(&flash, None, || false)),
             "pieces of this kind can't be joined"
         );
     }
