@@ -469,7 +469,9 @@ impl Downloads {
                     } else {
                         job.downloaded
                     };
-                    if !job.state.is_active() {
+                    // Only a transfer has a speed. Finding media and
+                    // finishing are work too, and move no bytes.
+                    if job.state != JobState::Downloading {
                         row.speed = 0;
                         row.eta = None;
                         row.connections = 0;
@@ -534,9 +536,15 @@ impl Downloads {
         self.rows.iter().position(|r| r.job.id == id)
     }
 
-    /// Bytes per second over all downloads.
+    /// Bytes per second over the downloads that are transferring. A speed
+    /// reported late for a download that has since stopped is not counted,
+    /// so the meter never draws a speed beside "Idle".
     pub(super) fn total_speed(&self) -> u64 {
-        self.rows.iter().map(|r| r.speed).sum()
+        self.rows
+            .iter()
+            .filter(|r| r.job.state == JobState::Downloading)
+            .map(|r| r.speed)
+            .sum()
     }
 
     /// Bytes still to come for the downloads that are under way or waiting
@@ -749,6 +757,58 @@ mod tests {
         // At rest the saved figure is the truth.
         assert_eq!(row.job.downloaded, 580);
         assert_eq!((row.speed, row.eta, row.connections), (0, None, 0));
+    }
+
+    #[test]
+    fn a_change_to_finishing_clears_the_live_numbers() {
+        let mut list = Downloads::default();
+        let j = job(JobState::Downloading);
+        list.reset(vec![j.clone()]);
+        list.apply(progress(j.id, 1000));
+        assert_eq!(list.total_speed(), 300);
+        for state in [JobState::Finalizing, JobState::Probing] {
+            list.apply(progress(j.id, 1000));
+            list.apply(CoreEvent::Changed(JobView {
+                state: state.clone(),
+                downloaded: 990,
+                ..j.clone()
+            }));
+            let row = &list.rows()[0];
+            assert_eq!(
+                (row.speed, row.eta, row.connections),
+                (0, None, 0),
+                "{state:?}"
+            );
+            // Still at work, so the live figure is not taken back.
+            assert_eq!(row.job.downloaded, 1000, "{state:?}");
+            // Nothing transfers: the meter says "Idle" and draws no speed.
+            assert!(!list.is_transferring());
+            assert_eq!(list.total_speed(), 0);
+        }
+    }
+
+    #[test]
+    fn a_change_that_keeps_downloading_keeps_the_live_numbers() {
+        let mut list = Downloads::default();
+        let j = job(JobState::Downloading);
+        list.reset(vec![j.clone()]);
+        list.apply(progress(j.id, 600));
+        list.apply(CoreEvent::Changed(JobView {
+            name: "renamed.zip".to_owned(),
+            ..j
+        }));
+        let row = &list.rows()[0];
+        assert_eq!((row.speed, row.eta, row.connections), (300, Some(2), 4));
+    }
+
+    #[test]
+    fn a_late_speed_for_a_stopped_download_is_not_counted() {
+        let mut list = Downloads::default();
+        let j = job(JobState::Paused);
+        list.reset(vec![j.clone()]);
+        // The last progress report of a transfer can arrive after its pause.
+        list.apply(progress(j.id, 600));
+        assert_eq!(list.total_speed(), 0);
     }
 
     #[test]
