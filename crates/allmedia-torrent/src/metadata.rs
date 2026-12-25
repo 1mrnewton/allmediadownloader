@@ -64,8 +64,9 @@
 //!   each peer of that size fills a copy of its own from then on, at most
 //!   four of them at a time, starting with what it has sent already. A copy
 //!   that is wrong names its peer; one that is right ends the search.
-//! - Then the right bytes are known, and everybody is named who sent others
-//!   or claimed another size, also a peer that has left by then.
+//! - Then the right bytes are known. Everybody is named who is still there
+//!   and claimed another size, and who had a false piece in the shared copy,
+//!   also after it has left.
 //!
 //! So lies cost time, but honest peers get through as long as there is one
 //! that hands out everything.
