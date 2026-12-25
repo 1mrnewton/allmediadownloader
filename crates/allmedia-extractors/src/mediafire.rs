@@ -311,6 +311,37 @@ mod tests {
         assert_eq!(error_number("https://h/error.php"), None);
     }
 
+    /// The reason is read from the error's text, so this checks it against
+    /// the error a failed request really gives.
+    #[test]
+    fn reasons_for_a_refusal() {
+        let failed = |status, link: &str| {
+            let error = allmedia_net::NetError::Status {
+                status,
+                url: url(link),
+            };
+            refusal(ExtractError::Net(error))
+        };
+        let gone = allmedia_net::StatusCode::NOT_FOUND;
+        for number in [378, 380, 382] {
+            let link = format!("https://www.mediafire.com/error.php?errno={number}&origin=x");
+            let got = failed(gone, &link);
+            assert!(matches!(got, ExtractError::Refused(_)), "{number}: {got:?}");
+        }
+        for link in [
+            "https://www.mediafire.com/error.php?errno=320",
+            "https://www.mediafire.com/file/abcde12345fghij",
+        ] {
+            let got = failed(gone, link);
+            assert!(matches!(got, ExtractError::NotFound), "{link}: {got:?}");
+        }
+        let got = failed(
+            allmedia_net::StatusCode::TOO_MANY_REQUESTS,
+            "https://www.mediafire.com/",
+        );
+        assert!(matches!(got, ExtractError::RateLimited), "{got:?}");
+    }
+
     #[test]
     fn base64() {
         for (text, expected) in [
