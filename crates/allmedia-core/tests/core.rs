@@ -509,35 +509,27 @@ async fn remove_deletes_files_when_asked() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn removing_a_running_download_cleans_up() {
-    let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(5),
-        ..ServerConfig::new(2048 * KIB)
-    })
-    .await;
+    let server = serve(ServerConfig::new(2048 * KIB)).await;
+    hold_back(&server);
     let dir = temp_dir("remove-running");
-    let core = Core::spawn(config(&dir)).await.unwrap();
+    let mut cfg = config(&dir);
+    cfg.connections = 1;
+    let core = Core::spawn(cfg).await.unwrap();
 
     let id = core
         .add(AddRequest::new(server.url().as_str()))
         .await
         .unwrap();
-    let dest = wait_for(&core, id, "download start", is(JobState::Downloading))
+    let dest = wait_for(&core, id, "saved progress", |j| j.downloaded > 0)
         .await
         .dest
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let part = dest.with_file_name("file.bin.amdpart");
+    assert!(part.exists(), "part-way: there is partial data to clean up");
     core.remove(id, true).await.unwrap();
     assert!(core.list().await.unwrap().is_empty());
 
-    let part = dest.with_file_name("file.bin.amdpart");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while part.exists() {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "partial file left behind"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_until("the partial file to be deleted", || !part.exists()).await;
     assert!(!dest.exists());
     core.shutdown().await.unwrap();
 }
