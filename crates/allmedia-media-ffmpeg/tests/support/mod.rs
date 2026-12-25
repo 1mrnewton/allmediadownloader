@@ -109,9 +109,13 @@ impl StandIn {
         fs::create_dir_all(&folder).expect("a folder for the stand-in");
         let stand_in = Self { folder };
         let built = env!("CARGO_BIN_EXE_ffmpeg-stand-in");
-        // A link where that works: a program that was just written cannot
-        // be started on Linux while another thread is starting one.
-        if fs::hard_link(built, stand_in.program()).is_err() {
+        // Linux does not start a program that is open for writing anywhere
+        // ("text file busy"), and a copy can still be, in a child process
+        // that another thread is starting at that moment. Nobody writes to a
+        // link. macOS is the other way round: it kills some programs at
+        // launch when tests link to one and start it at the same time.
+        let linked = cfg!(target_os = "linux") && fs::hard_link(built, stand_in.program()).is_ok();
+        if !linked {
             fs::copy(built, stand_in.program()).expect("copy the stand-in");
         }
         stand_in.behave(behaviour);
