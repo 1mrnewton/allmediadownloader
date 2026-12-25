@@ -36,8 +36,10 @@ pub enum Samples {
     /// Every byte: they were copied.
     #[default]
     Same,
-    /// Every byte of the media, in a wrapping that depends on the container.
-    /// See [`content`].
+    /// Every byte of the media, in a wrapping that depends on the container:
+    /// start codes or lengths before each part of a picture, with or without
+    /// the decoder settings repeated in it, a header before each frame of
+    /// AAC or none.
     Wrapped,
     /// Nothing but what they sound like: two encoders wrote them.
     Encoded,
