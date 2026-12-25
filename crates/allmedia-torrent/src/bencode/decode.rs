@@ -1,7 +1,10 @@
 //! The decoder.
 
+use std::cmp::Ordering;
+
+use super::MAX_DEPTH;
 use super::error::{Error, ErrorKind};
-use super::value::{Kind, Value};
+use super::value::{Dict, Kind, Value};
 
 /// Decodes `input`, which must be exactly one value.
 ///
@@ -35,7 +38,7 @@ pub fn decode(input: &[u8]) -> Result<Value<'_>, Error> {
 /// ```
 pub fn decode_prefix(input: &[u8]) -> Result<(Value<'_>, &[u8]), Error> {
     let mut parser = Parser { input, position: 0 };
-    let value = parser.value()?;
+    let value = parser.value(0)?;
     Ok((value, &input[parser.position..]))
 }
 
@@ -54,7 +57,10 @@ impl<'a> Parser<'a> {
         Error::new(kind, self.position)
     }
 
-    fn value(&mut self) -> Result<Value<'a>, Error> {
+    /// One value. `depth` is how many lists and dictionaries it sits in.
+    ///
+    /// This calls itself for nested values, at most `MAX_DEPTH` levels deep.
+    fn value(&mut self, depth: usize) -> Result<Value<'a>, Error> {
         let start = self.position;
         let kind = match self.peek() {
             None => return Err(self.error(ErrorKind::UnexpectedEnd)),
@@ -63,12 +69,86 @@ impl<'a> Parser<'a> {
                 Kind::Int(self.integer()?)
             }
             Some(b'0'..=b'9') => Kind::Bytes(self.byte_string()?),
+            Some(b'l') => {
+                self.open(depth)?;
+                Kind::List(self.list(depth + 1)?)
+            }
+            Some(b'd') => {
+                self.open(depth)?;
+                Kind::Dict(self.dict(start, depth + 1)?)
+            }
             Some(other) => return Err(self.error(ErrorKind::UnexpectedByte(other))),
         };
         Ok(Value {
             raw: &self.input[start..self.position],
             kind,
         })
+    }
+
+    /// Steps over the `l` or `d` of a container that sits in `depth` others.
+    fn open(&mut self, depth: usize) -> Result<(), Error> {
+        if depth >= MAX_DEPTH {
+            return Err(self.error(ErrorKind::TooDeep));
+        }
+        self.position += 1;
+        Ok(())
+    }
+
+    /// The rest of a list, after its `l`. Its items are `depth` deep.
+    fn list(&mut self, depth: usize) -> Result<Vec<Value<'a>>, Error> {
+        // Grown one item at a time: every item costs input bytes, so the
+        // input bounds the memory, not a number read from it.
+        let mut items = Vec::new();
+        loop {
+            match self.peek() {
+                Some(b'e') => {
+                    self.position += 1;
+                    return Ok(items);
+                }
+                None => return Err(self.error(ErrorKind::UnexpectedEnd)),
+                Some(_) => items.push(self.value(depth)?),
+            }
+        }
+    }
+
+    /// The rest of a dictionary that began at `start`, after its `d`.
+    fn dict(&mut self, start: usize, depth: usize) -> Result<Dict<'a>, Error> {
+        let mut entries: Vec<(&'a [u8], Value<'a>)> = Vec::new();
+        let mut sorted = true;
+        loop {
+            match self.peek() {
+                Some(b'e') => {
+                    self.position += 1;
+                    break;
+                }
+                None => return Err(self.error(ErrorKind::UnexpectedEnd)),
+                Some(b'0'..=b'9') => {
+                    let key = self.byte_string()?;
+                    if let Some((previous, _)) = entries.last() {
+                        match (*previous).cmp(key) {
+                            Ordering::Less => {}
+                            Ordering::Equal => {
+                                return Err(Error::new(ErrorKind::DuplicateKey, start));
+                            }
+                            Ordering::Greater => sorted = false,
+                        }
+                    }
+                    let value = self.value(depth)?;
+                    entries.push((key, value));
+                }
+                Some(_) => return Err(self.error(ErrorKind::KeyNotString)),
+            }
+        }
+        if !sorted {
+            // Out of order, so equal keys need not be neighbours: sort a copy
+            // of the keys to find them.
+            let mut keys: Vec<&[u8]> = entries.iter().map(|(key, _)| *key).collect();
+            keys.sort_unstable();
+            if keys.windows(2).any(|pair| pair[0] == pair[1]) {
+                return Err(Error::new(ErrorKind::DuplicateKey, start));
+            }
+        }
+        Ok(Dict { entries, sorted })
     }
 
     /// The rest of an integer, after its `i`.
@@ -273,6 +353,152 @@ mod tests {
         assert_eq!(kind_of(b"4"), ErrorKind::UnexpectedEnd);
         assert_eq!(kind_of(b"4spam"), ErrorKind::UnexpectedByte(b's'));
         assert_eq!(kind_of(b"-1:a"), ErrorKind::UnexpectedByte(b'-'));
+    }
+
+    #[test]
+    fn lists() {
+        let value = decode(b"l4:spam4:eggse").unwrap();
+        let items = value.as_list().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].as_str(), Some("spam"));
+        assert_eq!(items[1].as_str(), Some("eggs"));
+        assert!(decode(b"le").unwrap().as_list().unwrap().is_empty());
+        let nested = decode(b"lli1eeli2eee").unwrap();
+        let inner = nested.as_list().unwrap();
+        assert_eq!(inner[1].as_list().unwrap()[0].as_int(), Some(2));
+    }
+
+    #[test]
+    fn lists_cut_short_are_rejected() {
+        assert_eq!(kind_of(b"l"), ErrorKind::UnexpectedEnd);
+        assert_eq!(kind_of(b"l4:spam"), ErrorKind::UnexpectedEnd);
+        assert_eq!(kind_of(b"li1e"), ErrorKind::UnexpectedEnd);
+        assert_eq!(kind_of(b"lx"), ErrorKind::UnexpectedByte(b'x'));
+    }
+
+    #[test]
+    fn dictionaries() {
+        let value = decode(b"d3:cow3:moo4:spam4:eggse").unwrap();
+        let dict = value.as_dict().unwrap();
+        assert_eq!(dict.len(), 2);
+        assert!(dict.is_sorted());
+        assert_eq!(dict.get("cow").and_then(Value::as_str), Some("moo"));
+        assert_eq!(value.get(b"spam").and_then(Value::as_str), Some("eggs"));
+        assert!(value.get("moo").is_none());
+        let empty = decode(b"de").unwrap();
+        assert!(empty.as_dict().unwrap().is_empty());
+        assert!(empty.as_dict().unwrap().is_sorted());
+    }
+
+    #[test]
+    fn dictionary_keys_may_be_any_bytes_and_sort_as_bytes() {
+        // An empty key, then "B" before "a" (byte order, not alphabetical),
+        // then a key that is not UTF-8.
+        let value = decode(b"d0:i0e1:Bi1e1:ai2e1:\xffi3ee").unwrap();
+        let dict = value.as_dict().unwrap();
+        assert!(dict.is_sorted());
+        assert_eq!(dict.get("").and_then(Value::as_int), Some(0));
+        assert_eq!(dict.get(b"\xff").and_then(Value::as_int), Some(3));
+        let keys: Vec<&[u8]> = dict.iter().map(|(key, _)| key).collect();
+        assert_eq!(keys, [&b""[..], b"B", b"a", b"\xff"]);
+    }
+
+    #[test]
+    fn unsorted_keys_are_accepted_and_reported() {
+        let input = b"d4:spam4:eggs3:cow3:moo1:zi1e1:ai2ee";
+        let value = decode(input).unwrap();
+        let dict = value.as_dict().unwrap();
+        assert!(!dict.is_sorted());
+        assert_eq!(dict.get("cow").and_then(Value::as_str), Some("moo"));
+        assert_eq!(dict.get("spam").and_then(Value::as_str), Some("eggs"));
+        assert_eq!(dict.get("a").and_then(Value::as_int), Some(2));
+        assert!(dict.get("b").is_none());
+        // File order is kept, and so are the bytes.
+        let keys: Vec<&[u8]> = dict.iter().map(|(key, _)| key).collect();
+        assert_eq!(keys, [&b"spam"[..], b"cow", b"z", b"a"]);
+        assert_eq!(value.raw(), input);
+    }
+
+    #[test]
+    fn duplicate_keys_are_rejected() {
+        // Next to each other.
+        let error = decode(b"d1:ai1e1:ai2ee").unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::DuplicateKey);
+        assert_eq!(error.offset(), 0);
+        // Apart, in a dictionary that is out of order.
+        assert_eq!(kind_of(b"d1:bi1e1:ai2e1:bi3ee"), ErrorKind::DuplicateKey);
+        assert_eq!(
+            kind_of(b"d1:ai1e1:ci2e1:bi3e1:ai4ee"),
+            ErrorKind::DuplicateKey
+        );
+        // In a nested dictionary: the offset is that dictionary's.
+        let error = decode(b"d1:xd1:ai1e1:ai2eee").unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::DuplicateKey);
+        assert_eq!(error.offset(), 4);
+    }
+
+    #[test]
+    fn dictionary_keys_must_be_strings() {
+        assert_eq!(kind_of(b"di1ei2ee"), ErrorKind::KeyNotString);
+        assert_eq!(kind_of(b"dlei1ee"), ErrorKind::KeyNotString);
+        assert_eq!(kind_of(b"ddei1ee"), ErrorKind::KeyNotString);
+    }
+
+    #[test]
+    fn dictionaries_cut_short_are_rejected() {
+        assert_eq!(kind_of(b"d"), ErrorKind::UnexpectedEnd);
+        assert_eq!(kind_of(b"d3:cow"), ErrorKind::UnexpectedEnd);
+        assert_eq!(kind_of(b"d3:cow3:moo"), ErrorKind::UnexpectedEnd);
+        // A key without a value.
+        assert_eq!(kind_of(b"d3:cowe"), ErrorKind::UnexpectedByte(b'e'));
+    }
+
+    /// `depth` containers around one integer.
+    fn nested(open: u8, depth: usize) -> Vec<u8> {
+        let mut input = Vec::new();
+        for _ in 0..depth {
+            input.push(open);
+            if open == b'd' {
+                input.extend_from_slice(b"1:k");
+            }
+        }
+        input.extend_from_slice(b"i1e");
+        input.resize(input.len() + depth, b'e');
+        input
+    }
+
+    #[test]
+    fn nesting_is_allowed_up_to_the_limit() {
+        for open in *b"ld" {
+            assert!(decode(&nested(open, MAX_DEPTH)).is_ok());
+            let error = decode(&nested(open, MAX_DEPTH + 1)).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::TooDeep);
+        }
+    }
+
+    #[test]
+    fn a_million_open_brackets_do_not_overflow_the_stack() {
+        for open in *b"ld" {
+            let error = decode(&vec![open; 1_000_000]).unwrap_err();
+            // A dictionary stops earlier: its second `d` is not a key.
+            assert!(matches!(
+                error.kind(),
+                ErrorKind::TooDeep | ErrorKind::KeyNotString
+            ));
+        }
+        let error = decode(&nested(b'l', 1_000_000)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::TooDeep);
+        assert_eq!(error.offset(), MAX_DEPTH);
+    }
+
+    #[test]
+    fn raw_of_a_nested_value_is_its_own_bytes() {
+        let input = b"d4:infod4:name1:x6:lengthi5ee3:zzzi0ee";
+        let value = decode(input).unwrap();
+        assert_eq!(value.raw(), input);
+        let info = value.get("info").unwrap();
+        assert_eq!(info.raw(), b"d4:name1:x6:lengthi5ee");
+        assert_eq!(info.get("length").unwrap().raw(), b"i5e");
     }
 
     #[test]

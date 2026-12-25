@@ -11,7 +11,18 @@
 //! - a string length is checked against the bytes that are left before
 //!   anything is done with it, and strings are borrowed, never copied;
 //! - integers are `i64` and anything larger is an error, not a wrap-around;
-//! - lists and dictionaries may be nested [`MAX_DEPTH`] deep, no further.
+//! - lists and dictionaries may be nested [`MAX_DEPTH`] deep, no further;
+//! - lists and dictionaries grow one item at a time as items are read, so
+//!   memory use is a fixed multiple of the input size at worst (a few dozen
+//!   bytes per input byte, reached only by input made of empty values) and
+//!   never follows a number read from the data.
+//!
+//! # What is accepted
+//!
+//! Integers and lengths must be written the one way BEP 3 allows: no leading
+//! zeros, no `-0`. Dictionary keys must be byte strings and each key may
+//! appear once. Keys out of order are accepted, because such files exist
+//! and their bytes are kept as they are; see [`Dict`].
 
 mod decode;
 mod error;
@@ -19,7 +30,7 @@ mod value;
 
 pub use decode::{decode, decode_prefix};
 pub use error::{Error, ErrorKind};
-pub use value::{Kind, Value};
+pub use value::{Dict, Kind, Value};
 
 /// How deep lists and dictionaries may be nested: a value may sit inside at
 /// most this many of them.
