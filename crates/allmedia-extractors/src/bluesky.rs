@@ -2,7 +2,7 @@
 
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url,
-    types::FileInfo,
+    types::{FileInfo, Playlist, PlaylistEntry},
     util::{link, text, title_from_text},
 };
 use serde_json::Value;
@@ -178,10 +178,14 @@ fn from_thread(
     if post.signed_in_only(label) {
         return Err(ExtractError::LoginRequired);
     }
-    from_post(&post, asked, patches).ok_or_else(|| ExtractError::NoMedia(asked.clone()))
+    from_post(&post, asked, patches)?.ok_or_else(|| ExtractError::NoMedia(asked.clone()))
 }
 
-fn from_post(post: &Post<'_>, asked: &Url, patches: &PatchSet) -> Option<Extraction> {
+fn from_post(
+    post: &Post<'_>,
+    asked: &Url,
+    patches: &PatchSet,
+) -> Result<Option<Extraction>, ExtractError> {
     let view = post.embed;
     let page = post.page().unwrap_or_else(|| asked.clone());
 
@@ -195,10 +199,29 @@ fn from_post(post: &Post<'_>, asked: &Url, patches: &PatchSet) -> Option<Extract
         let ext = picture_ext(picture, patches);
         let name = format!("{}.{ext}", post.title());
         let file = FileInfo::new(ID, name, picture.clone(), page);
-        return Some(Extraction::File(Box::new(file)));
+        return Ok(Some(Extraction::File(Box::new(file))));
+    }
+    if !pictures.is_empty() {
+        return Ok(Some(Extraction::Playlist(Playlist {
+            extractor: ID.into(),
+            id: post_id(post)?,
+            title: Some(post.title()),
+            webpage_url: page,
+            entries: pictures
+                .into_iter()
+                .map(|url| PlaylistEntry::Url { url })
+                .collect(),
+        })));
     }
 
-    link(&view["external"]["uri"]).map(Extraction::Redirect)
+    Ok(link(&view["external"]["uri"]).map(Extraction::Redirect))
+}
+
+fn post_id(post: &Post<'_>) -> Result<String, ExtractError> {
+    post.rkey()
+        .filter(|k| !k.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| ExtractError::parse(ID, "post has no uri"))
 }
 
 /// Picture links name no type, or name it after an `@`.
@@ -275,6 +298,17 @@ mod tests {
     #[test]
     fn pictures() {
         let mut thread = json(PICTURES);
+        let Ok(Extraction::Playlist(list)) = parse(&thread) else {
+            panic!("expected a playlist");
+        };
+        assert_eq!(list.title.as_deref(), Some("Sample Author on Bluesky"));
+        assert_eq!(list.entries.len(), 2);
+        assert!(matches!(
+            &list.entries[1],
+            PlaylistEntry::Url { url } if url.path().ends_with("/bafkreipictwo")
+        ));
+
+        // A single one is a file.
         if let Some(images) = thread["thread"]["post"]["embed"]["images"].as_array_mut() {
             images.truncate(1);
         }
