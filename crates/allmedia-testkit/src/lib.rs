@@ -18,7 +18,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -110,10 +110,17 @@ pub struct State {
     /// Delay before sending headers of any non-probe response: simulates a
     /// server that is slow to answer.
     pub header_delay_ms: AtomicU64,
-    /// If set, range requests beyond this many concurrent body transfers get
-    /// 429, like servers that cap connections per client.
+    /// If set, range requests beyond this many concurrent body transfers are
+    /// refused with `cap_status`, like servers that cap connections per
+    /// client. The 1-byte probe is always let in, but takes a place.
     pub max_conns: AtomicUsize,
-    /// Requests refused with 429 because of `max_conns`.
+    /// The status of a request refused because of `max_conns`: 429 (at
+    /// start), 503 and 403 are what servers use.
+    pub cap_status: AtomicU16,
+    /// Transfers `max_conns` counts. A request is counted from the moment it
+    /// is let in, so two that arrive together never both get the last place.
+    admitted: AtomicUsize,
+    /// Requests refused because of `max_conns`.
     pub rejected: AtomicUsize,
     /// Every request received, in order, with its headers: lets a test
     /// assert which headers reached this server (cookies after a redirect,
@@ -351,6 +358,7 @@ pub async fn serve(config: ServerConfig) -> Server {
         .chunk_delay_ms
         .store(config.chunk_delay.as_millis() as u64, Ordering::SeqCst);
     state.ranges.store(config.ranges, Ordering::SeqCst);
+    state.cap_status.store(429, Ordering::SeqCst);
     let disposition = Arc::new(config.content_disposition);
 
     let (s, b) = (state.clone(), body.clone());
@@ -488,12 +496,16 @@ async fn handle(
     let mut ranged = state.ranges.load(Ordering::SeqCst) && range.is_some() && !is_stream;
     let cap = state.max_conns.load(Ordering::SeqCst);
     let is_probe = range.as_deref() == Some("bytes=0-0");
-    if ranged && !is_probe && cap > 0 && state.active.load(Ordering::SeqCst) >= cap {
+    let limit = if ranged && !is_probe && cap > 0 {
+        cap
+    } else {
+        usize::MAX
+    };
+    // Held until the transfer is over, however it ends.
+    let Some(_place) = Place::take(&state.admitted, limit) else {
         state.rejected.fetch_add(1, Ordering::SeqCst);
-        let resp =
-            "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-        return socket.write_all(resp.as_bytes()).await;
-    }
+        return refuse(&mut socket, state.cap_status.load(Ordering::SeqCst)).await;
+    };
     if ranged {
         state.range_requests.fetch_add(1, Ordering::SeqCst);
         let range = range.clone().unwrap_or_default();
@@ -566,6 +578,38 @@ async fn handle(
     state.active.fetch_sub(1, Ordering::SeqCst);
     stats.active.fetch_sub(1, Ordering::SeqCst);
     result
+}
+
+/// Answers with a status and no body.
+async fn refuse(socket: &mut TcpStream, status: u16) -> std::io::Result<()> {
+    let resp = format!(
+        "HTTP/1.1 {status} {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        reason(status)
+    );
+    socket.write_all(resp.as_bytes()).await
+}
+
+/// One of the transfers a server with `max_conns` allows at once.
+struct Place<'a>(&'a AtomicUsize);
+
+impl<'a> Place<'a> {
+    /// `None` if `limit` places are taken.
+    fn take(taken: &'a AtomicUsize, limit: usize) -> Option<Self> {
+        let mut n = taken.load(Ordering::SeqCst);
+        while n < limit {
+            match taken.compare_exchange(n, n + 1, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return Some(Self(taken)),
+                Err(actual) => n = actual,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// What `stream_body` needs to know about the response it is sending.
