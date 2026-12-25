@@ -117,7 +117,7 @@ impl MediaOutput {
 /// thread or a process of the backend's choosing.
 ///
 /// Errors are told apart: a missing input is
-/// [`MediaError::InputMissing`], one that is damaged for certain
+/// [`MediaError::InputMissing`], one that this backend finds damaged
 /// [`MediaError::InputUnreadable`], one that is sound as far as the backend
 /// can tell and still can't be used [`MediaError::InputUnfit`], one that is
 /// under DRM [`MediaError::Protected`], a file system failure

@@ -135,9 +135,11 @@ pub enum MediaError {
     /// A file the operation reads is not there.
     InputMissing { path: PathBuf },
     /// A file the operation reads is there, and what is in it is no good: it
-    /// is cut short, it is damaged, or it is no media at all. No backend can
-    /// do anything with it, and only a new copy helps. When the system could
-    /// not open or read it, that is [`MediaError::Io`].
+    /// is cut short, it is damaged, or it is no media at all. That is what
+    /// this backend makes of it. Another one may be less strict, so only when
+    /// no backend that takes the operation is left does it mean that a new
+    /// copy is needed. When the system could not open or read it, that is
+    /// [`MediaError::Io`].
     InputUnreadable { path: PathBuf, reason: String },
     /// A file the operation reads is not one this backend can carry out the
     /// operation with, and nothing says that it is damaged: it holds

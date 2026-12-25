@@ -59,9 +59,9 @@ pub enum AssembleError {
         cause: Box<PartError>,
     },
     /// The parts are complete, and the media operation failed. They are
-    /// kept. When a part is damaged ([`MediaError::InputUnreadable`]),
-    /// starting again ends the same way: only [`discard`](crate::discard)
-    /// brings the part anew.
+    /// kept. When every backend that could be asked calls a part damaged
+    /// ([`MediaError::InputUnreadable`]), starting again ends the same
+    /// way: only [`discard`](crate::discard) brings the part anew.
     ///
     /// The message names the part. The cause names its file in the work
     /// folder, which is for a log and tells a user nothing.

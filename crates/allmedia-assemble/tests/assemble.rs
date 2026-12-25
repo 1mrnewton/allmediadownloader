@@ -2,7 +2,7 @@
 
 mod support;
 
-use std::{fs, sync::Arc, sync::atomic::Ordering, time::Duration};
+use std::{fs, path::PathBuf, sync::Arc, sync::atomic::Ordering, time::Duration};
 
 use allmedia_assemble::{
     AssembleError, Assembler, Assembly, Finish, Outcome, Part, Phase, StreamFetch, discard,
@@ -219,6 +219,72 @@ async fn a_part_that_is_something_else_goes_to_the_backend_that_takes_it() {
         assert_eq!(error.to_string(), "the video can't be used: stuck");
         assert_eq!(error.part().map(|part| part.index), Some(0));
         assert!(world.work().exists(), "the parts are kept");
+        discard(&world.work()).await.unwrap();
+    }
+    world.clean_up();
+}
+
+/// A backend that calls every input damaged, or fails in another way.
+struct Strict {
+    name: &'static str,
+    says: fn(PathBuf) -> MediaError,
+}
+
+impl MediaBackend for Strict {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn supports(&self, _: &OpSpec) -> Support {
+        Support::Yes
+    }
+
+    fn run<'a>(
+        &'a self,
+        op: MediaOp,
+        _: &'a dyn ProgressSink,
+        _: CancelToken,
+    ) -> Boxed<'a, Result<MediaOutput, MediaError>> {
+        let error = (self.says)(op.input_paths()[0].to_path_buf());
+        Box::pin(async { Err(error) })
+    }
+}
+
+#[tokio::test]
+async fn a_part_is_damaged_when_the_last_backend_says_so() {
+    let world = World::new("strict", 1000, Duration::ZERO).await;
+    let strict = |name, says| Arc::new(Strict { name, says }) as Arc<dyn MediaBackend>;
+    let damaged = |name| strict(name, |path| MediaError::unreadable(path, "damaged"));
+    let unfit = |name| strict(name, |path| MediaError::unfit(path, "unfit", vec![]));
+    let start = |router| {
+        let (engine, net) = (world.engine.clone(), world.net.clone());
+        let assembler = Assembler::new(engine, net, Arc::new(router));
+        let assembly = world.merge(vec![world.video(), world.sound()]);
+        assembler.start(assembly, None).wait()
+    };
+
+    // Another one is less strict.
+    let tape = Arc::clone(&world.tape) as Arc<dyn MediaBackend>;
+    let router = MediaRouter::new(vec![damaged("first"), tape.clone()]);
+    result(start(router).await.expect("finished"));
+    fs::remove_file(world.dest()).unwrap();
+
+    // What the last one says decides whether the part is worth keeping.
+    let cases = [
+        (vec![damaged("one"), damaged("two")], true),
+        (vec![unfit("one"), damaged("two")], true),
+        (vec![damaged("one"), unfit("two")], false),
+    ];
+    let limited = MediaRouter::new(vec![damaged("one"), tape]).with_override("one");
+    let routers = cases.map(|(backends, is_damaged)| (MediaRouter::new(backends), is_damaged));
+    for (router, is_damaged) in routers.into_iter().chain([(limited, true)]) {
+        let error = start(router).await.expect_err("nobody takes it");
+        assert_eq!(error.part().map(|part| part.index), Some(0));
+        let AssembleError::Finish { cause, .. } = error else {
+            panic!("{error:?}");
+        };
+        let says_so = matches!(*cause, MediaError::InputUnreadable { .. });
+        assert_eq!(says_so, is_damaged, "{cause}");
         discard(&world.work()).await.unwrap();
     }
     world.clean_up();

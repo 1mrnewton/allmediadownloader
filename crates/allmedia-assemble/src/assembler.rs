@@ -479,7 +479,9 @@ async fn finish(
 /// What the parts hold was said by a site, or guessed, before a byte of them
 /// was here. A backend that finds something else says what, and then the
 /// operations are planned again with that. A backend that can't work with a
-/// part as it is makes room for the others.
+/// part as it is makes room for the others. So does one that calls a part
+/// damaged, as some are stricter than others: the part is damaged when the
+/// last backend says so.
 async fn put_together(
     run: &Run,
     router: &MediaRouter,
@@ -504,12 +506,19 @@ async fn put_together(
         let Err((by, error)) = operate(run, &left, ops).await else {
             return Ok(());
         };
-        if !matches!(*error, MediaError::InputUnfit { .. }) {
-            return Err(failed(&parts, error));
-        }
+        let damaged = match *error {
+            MediaError::InputUnfit { .. } => false,
+            MediaError::InputUnreadable { .. } => true,
+            _ => return Err(failed(&parts, error)),
+        };
         let right = put_right(&parts, &error, guessed).filter(|right| !tried.contains(right));
-        // The first says most: it is about the parts as they were to be.
-        let why = first.take().unwrap_or(error);
+        // The first that is not about damage says most: it is about the parts
+        // as they were to be.
+        let why = if damaged {
+            error
+        } else {
+            first.take().unwrap_or(error)
+        };
 
         if let Some(right) = right {
             tried.push(right.clone());
@@ -526,7 +535,10 @@ async fn put_together(
         let Some((others, again)) = again else {
             return Err(failed(&parts, why));
         };
-        (left, ops, first) = (others, again, Some(why));
+        (left, ops) = (others, again);
+        if !damaged {
+            first = Some(why);
+        }
     }
 }
 

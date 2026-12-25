@@ -649,6 +649,42 @@ async fn a_part_that_is_damaged_is_downloaded_anew() {
     s.core.shutdown().await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_few_bytes_after_the_end_of_a_part_do_no_harm() {
+    let s = Setup::new("parts-scrap", |_| {}).await;
+    s.offer_pair(200 * KIB);
+    for (video, rest) in [
+        ("h264.mp4", &[0; 4][..]),
+        ("h264.mp4", b"\0\0\0\0served from the cache\n"),
+        ("h264.frag.mp4", &[0; 3]),
+    ] {
+        let body = [&fixture(video)[..], rest].concat();
+        let tag = format!("\"{video} {}\"", rest.len());
+        s.server.add_body(VIDEO, body, &tag);
+        let id = s.add().await;
+        s.is_all_there_is(id, &joined()).await;
+        s.core.remove(id, true).await.unwrap();
+    }
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_one_backend_calls_damaged_is_left_to_the_next() {
+    let tape = Tape::default();
+    let s = Setup::new("parts-strict", |cfg| {
+        cfg.media = Some(tape.behind_cutlass());
+    })
+    .await;
+    s.offer_pair(200 * KIB);
+    // It ends in the middle of a box, for all that Cutlass knows.
+    let body = [&fixture("h264.mp4")[..], b"\0\0\x01\0meta"].concat();
+    s.server.add_body(VIDEO, body, "\"cut\"");
+    let id = s.add().await;
+    s.completes(id).await;
+    assert_eq!(tape.done().len(), 1);
+    s.core.shutdown().await.unwrap();
+}
+
 /// Copies a folder with everything in it, over what is there.
 fn copy(from: &std::path::Path, to: &std::path::Path) {
     std::fs::create_dir_all(to).unwrap();
