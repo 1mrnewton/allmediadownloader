@@ -6,10 +6,23 @@ A multi-connection HTTP download engine ("download accelerator") for tokio apps.
   that finishes early takes half of the largest remaining range, so all of them
   stay busy to the end.
 - **Resume across restarts**: `ResumeState` is plain serde data. If the file
-  changed on the server (size, ETag, Last-Modified), it starts over instead of
-  producing a corrupt file.
+  changed on the server (size, ETag, Last-Modified), or the partial file is
+  gone or cut short, it starts over instead of producing a corrupt file.
 - **Link refresh**: implement `Source::refresh` and an expired signed URL
   (401/403/410) is replaced mid-download without losing progress.
+- **One file, start to end**: every range response is checked against the
+  size, ETag and date of the first one, and asked for with `If-Range` when the
+  probe returned a strong ETag. A file replaced in mid-download, or a fresh
+  link that leads to another file, ends with `EngineError::FileChanged` rather
+  than a mix of two files. A server that sends no ETag for the same file, on
+  resume or after a link refresh, is not mistaken for one.
+- **Retries count failures in a row**: a connection that keeps breaking but
+  keeps delivering is retried until the file is complete; `max_retries`
+  failures without a new byte end the download.
+- **Credentials stay with their host**: `Cookie` and `Authorization` headers
+  given for a link are not sent to another host it redirects to.
+- **Safe file names**: `sanitize_filename` gives a name that works on every
+  OS, at most 240 bytes, with its extension kept.
 - **Adapts to connection caps**: when a server answers extra connections with
   429/503, it carries on with fewer instead of failing.
 - **Speed limits**: per download and engine-wide, adjustable live.
