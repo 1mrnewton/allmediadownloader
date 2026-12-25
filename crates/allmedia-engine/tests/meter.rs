@@ -493,6 +493,20 @@ fn a_resumed_count_that_comes_one_reading_late_is_out_of_the_speed_at_the_next()
 }
 
 #[test]
+fn a_stall_at_500_kib_s_reads_0_within_8_s() {
+    // The window is 16 s here, but no two writes were 2.5 s apart.
+    let last = 60_000;
+    let connections = [(0, 4000), (500, 4000), (1700, 4000), (2900, 4000)];
+    let counter = |ms: u64| written(&connections, ms.min(last)) * 2;
+    for r in from(
+        &feed(every(100, 80_000), 1000 * EIGHT, counter),
+        last + 8000,
+    ) {
+        assert_eq!((r.speed, r.eta), (0, None), "{r:?}");
+    }
+}
+
+#[test]
 fn a_stall_after_writes_13_s_apart_reads_0_within_30_s() {
     let last = 65_000;
     let counter = |ms: u64| ms.min(last) / 13_000 * WRITE;
