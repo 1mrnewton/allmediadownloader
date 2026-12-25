@@ -262,12 +262,6 @@ const isPartial = (one) => isMaster(one) && (saysSize(one.name) || saysSize(one.
 /** Called like a quality itself, so nobody's master. */
 const isVariant = (one) => !isMaster(one) && !PLAIN.test(one.name.toLowerCase()) && saysVariant(one.name);
 
-/** Whether a playlist is one quality by its name or its folder, and so has no others that belong to it. */
-export function isQuality(url) {
-  const one = place(url);
-  return !!one && (saysVariant(one.name) || saysVariant(one.inside ?? ""));
-}
-
 /** Whether a playlist has a size or a bitrate in its name or its folder. */
 export function namesQuality(url) {
   const one = place(url);

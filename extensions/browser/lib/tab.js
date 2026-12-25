@@ -3,7 +3,7 @@
 // of it. Every function that changes something returns whether it did.
 
 import { isAd, isProtectedService, web } from "./hosts.js";
-import { MAX_URL, belongsTo, classify, describe, fileName, goesBefore, isBeside, isCalledPart, isLike, isQuality, keyOf, liesBy, namedAsPiece, namesQuality, placeKey, provesMaster } from "./media.js";
+import { MAX_URL, belongsTo, classify, describe, fileName, goesBefore, isBeside, isCalledPart, isLike, keyOf, liesBy, namedAsPiece, namesQuality, placeKey, provesMaster } from "./media.js";
 
 export const MAX_ENTRIES = 50;
 /** So many different files fetched by the script of one player are pieces. */
@@ -311,7 +311,7 @@ function newestManifest(entries) {
     const isPartOf = ({ entry, parts }) =>
       entry.kind === "hls" && one.kind === "hls" && (goesBefore(entry, one) || parts.some((part) => isLike(entry.url, part, one.url)));
     const head = one.variants.some((variant) => provesMaster(one.url, variant)) ? null : heads.find(isPartOf);
-    if (head && !isQuality(head.entry.url) && namesQuality(one.url)) head.parts.push(one.url);
+    if (head && !namesQuality(head.entry.url) && namesQuality(one.url)) head.parts.push(one.url);
     if (head) continue;
     heads.push({ entry: one, parts: [...one.variants] });
   }
