@@ -92,3 +92,12 @@ fn values_of_many_kinds_end_at_the_limit_wherever_it_falls() {
          }",
     );
 }
+
+#[test]
+fn closures_and_text_end_at_the_limit_wherever_it_falls() {
+    assert_always_the_memory_limit(
+        "var all = [];
+         function keep(n) { return function () { return 'kept ' + n; }; }
+         for (var i = 0; ; i++) { all.push(keep(i), keep(i)().split(' ')); }",
+    );
+}
