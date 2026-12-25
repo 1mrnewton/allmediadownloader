@@ -87,6 +87,12 @@ pub(crate) const STATES: &[(&str, Change)] = &[
     }),
     ("no-log", |sample| sample.change(|it| it.log.clear())),
     ("long-log", |sample| sample.change(|it| it.log = long_log())),
+    ("long-link", |sample| {
+        sample.change(|it| it.link = long_link(it.torrent.is_some()).into());
+    }),
+    ("many-ranges", |sample| {
+        sample.change(|it| it.ranges = many_ranges(it.total.unwrap_or(0)));
+    }),
     ("live", |sample| sample.live = true),
     ("completes", |sample| sample.completes = true),
 ];
@@ -556,6 +562,36 @@ fn long_log() -> Vec<LogLine> {
             }
         })
         .collect()
+}
+
+/// A magnet link that names every tracker there is, or the link of a file
+/// that is signed.
+fn long_link(is_torrent: bool) -> String {
+    if is_torrent {
+        let hash = "c9e15763f722f23e98a29decdfae341b98d53056";
+        let trackers =
+            (1..=25).map(|ix| format!("&tr=udp%3A%2F%2Ftracker{ix}.example.org%3A1337%2Fannounce"));
+        format!("magnet:?xt=urn:btih:{hash}{}", trackers.collect::<String>())
+    } else {
+        let signature = (0..270).map(|ix| format!("{:04x}", (noise(ix) * 65_536.) as u16));
+        format!(
+            "https://files.example.org/image.iso?Signature={}",
+            signature.collect::<String>()
+        )
+    }
+}
+
+/// Far more ranges than the bar has pixels.
+fn many_ranges(total: u64) -> Vec<DiskRange> {
+    const COUNT: u64 = 5000;
+    let part = total / COUNT;
+    let range = |ix| DiskRange {
+        start: part * ix,
+        end: part * ix + (part as f64 * noise(ix)) as u64,
+        until: part * (ix + 1),
+        ..DiskRange::default()
+    };
+    (0..COUNT).map(range).collect()
 }
 
 /// One more second of a download.
