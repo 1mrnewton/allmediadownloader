@@ -49,6 +49,7 @@ mod disk;
 mod error;
 mod estimate;
 mod fetch;
+mod folder;
 mod limits;
 mod pieces;
 mod plan;

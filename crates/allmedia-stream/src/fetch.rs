@@ -7,7 +7,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use allmedia_hls::Playlist;
@@ -26,7 +26,8 @@ use crate::{
     answer::{Failure, expect, is_web_page, refused, transport, with_retries},
     aside::aside,
     container::{self, Container},
-    disk::{Disk, DiskIdle, FolderLock, PartFile},
+    disk::{Disk, DiskIdle, PartFile},
+    folder::FolderLock,
     pieces::{self, Layout, Piece},
     playlist,
     request::Sender,
@@ -35,10 +36,6 @@ use crate::{
 
 /// How often progress is reported while bytes arrive and no piece ends.
 const PROGRESS_EVERY: Duration = Duration::from_millis(100);
-/// How long a fetch waits for another one to leave the folder.
-const LONGEST_LOCK_WAIT: Duration = Duration::from_secs(2);
-/// How often it looks.
-const LOCK_RETRY: Duration = Duration::from_millis(20);
 /// How much of two files is compared at a time.
 const COMPARE_BUFFER: usize = 64 * 1024;
 
@@ -56,6 +53,10 @@ pub struct FetchOptions {
     /// The wait before the first of those retries. It doubles each time, up
     /// to ten seconds. The default is 250 ms.
     pub retry_delay: Duration,
+    /// How long to wait for another fetch to leave the folder. The default
+    /// is ten seconds. One that was just dropped still has the disk work it
+    /// had begun to end, and on a busy disk that can take seconds.
+    pub folder_wait: Duration,
     /// What the server may make the fetch do.
     pub limits: Limits,
     /// Told how far the fetch is.
@@ -75,6 +76,7 @@ impl Default for FetchOptions {
             parallel: 6,
             piece_retries: 3,
             retry_delay: Duration::from_millis(250),
+            folder_wait: Duration::from_secs(10),
             limits: Limits::default(),
             progress: None,
             cancel: Cancel::new(),
@@ -121,7 +123,10 @@ pub struct Fetched {
 /// [`StreamRequest::identity`].
 ///
 /// Nothing partial comes back as success: either every piece is on disk, or
-/// the result is an error and the complete pieces wait in the folder.
+/// the result is an error and the complete pieces wait in the folder. A fetch
+/// that ends before its first piece is complete leaves nothing: it removes
+/// its own two files again, and the folder too if it was the one to create
+/// it.
 ///
 /// # Errors
 ///
@@ -134,8 +139,9 @@ pub struct Fetched {
 /// - [`StreamError::Piece`] when a piece is still missing after its
 ///   retries, with the piece's number.
 /// - [`StreamError::Busy`] when another fetch is writing into the folder and
-///   does not leave it within two seconds.
-/// - [`StreamError::Cancelled`] when [`FetchOptions::cancel`] was used.
+///   does not leave it within [`FetchOptions::folder_wait`].
+/// - [`StreamError::Cancelled`] when [`FetchOptions::cancel`] was used. By
+///   then all work in the folder has ended, and its lock is given back.
 /// - The errors of fetching and reading a playlist, and of the limits.
 pub async fn fetch(
     net: &Net,
@@ -212,6 +218,23 @@ pub(crate) async fn download(
     folder: &Path,
     options: &FetchOptions,
 ) -> Result<Fetched, StreamError> {
+    let lock = FolderLock::claim(folder, options.folder_wait, &options.cancel).await?;
+    let ended = bring(sender, layout, folder, options, lock.clone()).await;
+    // The last handle. With nothing complete in the folder, what this fetch
+    // made there goes with it.
+    lock.release().await;
+    ended
+}
+
+/// The part of [`download`] in which the folder is this fetch's own. No disk
+/// work is left when it returns.
+async fn bring(
+    sender: Sender,
+    layout: Layout,
+    folder: &Path,
+    options: &FetchOptions,
+    lock: FolderLock,
+) -> Result<Fetched, StreamError> {
     let Layout {
         pieces,
         inits,
@@ -220,11 +243,6 @@ pub(crate) async fn download(
         last_may_be_missing,
     } = layout;
 
-    let lock = tokio::select! {
-        biased;
-        () = options.cancel.cancelled() => return Err(StreamError::Cancelled),
-        lock = claim(folder) => lock?,
-    };
     // This function's own disk work. The workers get a handle of their own
     // below, so that this function can wait for theirs.
     let (own_disk, _) = Disk::new(lock.clone());
@@ -473,28 +491,6 @@ fn same_content(a: &Path, b: &Path) -> io::Result<bool> {
         }
         a.consume(length);
         b.consume(length);
-    }
-}
-
-/// Creates the folder and takes its lock.
-///
-/// A fetch whose future was dropped gives the folder back only when its last
-/// disk work has ended, a moment later. The next fetch waits that long
-/// before it takes the folder for busy.
-async fn claim(folder: &Path) -> Result<FolderLock, StreamError> {
-    let failed = |error| StreamError::io(folder, error);
-    fs::create_dir_all(folder).await.map_err(failed)?;
-    let give_up = Instant::now() + LONGEST_LOCK_WAIT;
-    loop {
-        if let Some(lock) = FolderLock::take(folder).await.map_err(failed)? {
-            return Ok(lock);
-        }
-        if Instant::now() >= give_up {
-            return Err(StreamError::Busy {
-                folder: folder.to_owned(),
-            });
-        }
-        tokio::time::sleep(LOCK_RETRY).await;
     }
 }
 

@@ -621,7 +621,7 @@ async fn every_fault_of_a_key_has_its_own_sentence_and_shows_no_secret() {
         assert_no_secrets(&text, &OTHER_KEY);
         // Nothing of the piece is left, neither encrypted nor as noise, and
         // a fault that stays is not asked about twice.
-        assert_eq!(names(&folder), ["stream.lock", "stream.state"], "{name}");
+        assert_eq!(names(&folder), [""; 0], "{name}");
         let hits = if name == "file-link" { 0 } else { 1 };
         assert_eq!(server.hits("/v/key.bin?token=SECRET"), hits, "{name}");
         std::fs::remove_dir_all(&folder).unwrap();

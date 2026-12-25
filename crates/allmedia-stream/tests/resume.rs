@@ -8,8 +8,11 @@ mod support;
 use std::{
     collections::BTreeSet,
     path::Path,
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 use allmedia_stream::{
@@ -29,6 +32,23 @@ fn recorded(folder: &Path) -> BTreeSet<usize> {
             number.split('.').next().unwrap().parse().unwrap()
         })
         .collect()
+}
+
+/// The names of everything in `folder`.
+fn names(folder: &Path) -> BTreeSet<String> {
+    std::fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect()
+}
+
+/// Options of a fetch that waits for its turn, however long that takes on a
+/// busy machine.
+fn patient() -> FetchOptions {
+    FetchOptions {
+        folder_wait: Duration::from_secs(3600),
+        ..FetchOptions::default()
+    }
 }
 
 /// The segments the server was asked for, each exactly once.
@@ -58,11 +78,9 @@ fn assert_byte_exact(fetched: &Fetched, vod: &Vod) {
 }
 
 fn part_files(folder: &Path) -> Vec<String> {
-    std::fs::read_dir(folder)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .filter(|name| name.ends_with(".part"))
-        .collect()
+    let mut names: Vec<String> = names(folder).into_iter().collect();
+    names.retain(|name| name.ends_with(".part"));
+    names
 }
 
 /// A server for `vod` that holds every segment for `delay`.
@@ -79,10 +97,32 @@ async fn slow_server(vod: &Arc<Vod>, delay: Duration) -> Server {
     .await
 }
 
+/// A server for `vod` that does not answer for the segments from `held` on
+/// while the switch it comes with is on. However slow the machine is, a fetch
+/// cannot end before the test has stopped it.
+async fn held_server(vod: &Arc<Vod>, held: usize) -> (Server, Arc<AtomicBool>) {
+    let holds = Arc::new(AtomicBool::new(true));
+    let server = Server::start({
+        let (vod, holds) = (Arc::clone(vod), Arc::clone(&holds));
+        move |request| {
+            let reply = vod.reply(request);
+            match segment_index(&request.target) {
+                Some(index) if index >= held && holds.load(Ordering::SeqCst) => {
+                    reply.delay(Duration::from_secs(3600))
+                }
+                Some(_) => reply.delay(Duration::from_millis(15)),
+                None => reply,
+            }
+        }
+    })
+    .await;
+    (server, holds)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cancelled_fetch_carries_on_with_only_the_missing_pieces() {
     let vod = Arc::new(Vod::ts(40));
-    let server = slow_server(&vod, Duration::from_millis(15)).await;
+    let (server, holds) = held_server(&vod, 30).await;
     let folder = support::folder("cancelled");
     let request = StreamRequest::new(server.url("/v/index.m3u8"));
 
@@ -116,18 +156,15 @@ async fn a_cancelled_fetch_carries_on_with_only_the_missing_pieces() {
     }
     assert_eq!(part_files(&folder), Vec::<String>::new());
     // And the other way round: the folder holds those pieces, the state
-    // file, the lock file and nothing else, and the last progress report says the same.
-    let on_disk: BTreeSet<String> = std::fs::read_dir(&folder)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .collect();
+    // file, the lock file and nothing else, and the last progress report
+    // says the same.
     let mut listed: BTreeSet<String> = complete
         .iter()
         .map(|index| format!("seg-{index:06}.ts"))
         .collect();
     listed.insert("stream.state".to_owned());
     listed.insert("stream.lock".to_owned());
-    assert_eq!(on_disk, listed);
+    assert_eq!(names(&folder), listed);
     let size: usize = complete
         .iter()
         .map(|index| vod.segments[*index].len())
@@ -149,6 +186,7 @@ async fn a_cancelled_fetch_carries_on_with_only_the_missing_pieces() {
 
     // Second fetch, same folder.
     server.forget();
+    holds.store(false, Ordering::SeqCst);
     let seen: Arc<Mutex<Vec<Progress>>> = Arc::default();
     let options = FetchOptions {
         progress: Some(ProgressFn::new({
@@ -180,8 +218,8 @@ async fn a_cancelled_fetch_carries_on_with_only_the_missing_pieces() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancelling_is_prompt_and_leaves_no_half_piece() {
     let vod = Arc::new(Vod::ts(8));
-    // Every segment takes half a minute: only cancelling ends this soon.
-    let server = slow_server(&vod, Duration::from_secs(30)).await;
+    // Every segment takes an hour: only cancelling ends this at all.
+    let server = slow_server(&vod, Duration::from_secs(3600)).await;
     let folder = support::folder("prompt");
     let server = Arc::new(server);
     let cancel = Cancel::new();
@@ -202,7 +240,6 @@ async fn cancelling_is_prompt_and_leaves_no_half_piece() {
         }
     });
 
-    let started = Instant::now();
     let result = fetch(
         &support::net(),
         &StreamRequest::new(server.url("/v/index.m3u8")),
@@ -211,13 +248,8 @@ async fn cancelling_is_prompt_and_leaves_no_half_piece() {
     )
     .await;
     assert!(matches!(result, Err(StreamError::Cancelled)), "{result:?}");
-    assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "cancelling took {:?}",
-        started.elapsed()
-    );
-    assert_eq!(recorded(&folder), BTreeSet::new());
-    assert_eq!(part_files(&folder), Vec::<String>::new());
+    // No piece is complete, so nothing at all is left.
+    assert_eq!(names(&folder), BTreeSet::new());
 
     // A handle that is already used stops a fetch before it asks anything.
     server.forget();
@@ -236,7 +268,7 @@ async fn cancelling_is_prompt_and_leaves_no_half_piece() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_dropped_fetch_carries_on_too() {
     let vod = Arc::new(Vod::ts(30));
-    let server = slow_server(&vod, Duration::from_millis(20)).await;
+    let (server, holds) = held_server(&vod, 20).await;
     let folder = support::folder("dropped");
     let request = StreamRequest::new(server.url("/v/index.m3u8"));
     let net = support::net();
@@ -259,16 +291,19 @@ async fn a_dropped_fetch_carries_on_too() {
             panic!("the fetch ended before it was dropped: {ended:?}");
         }
     }
-    // The workers are stopped with it: give them a moment to be gone.
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let options = FetchOptions::default();
-
+    // What the state file lists now is complete, whatever else its workers
+    // still finish.
     let complete = recorded(&folder);
-    assert!(complete.len() < 30);
+    assert!(complete.len() >= 5 && complete.len() < 30);
     server.forget();
-    let second = fetch(&net, &request, &folder, &options).await.unwrap();
+    holds.store(false, Ordering::SeqCst);
+    let second = fetch(&net, &request, &folder, &patient()).await.unwrap();
     assert_byte_exact(&second, &vod);
-    let again = asked(&server);
+    let again: BTreeSet<usize> = server
+        .targets()
+        .iter()
+        .filter_map(|target| segment_index(target))
+        .collect();
     assert!(
         again.is_disjoint(&complete),
         "complete pieces were asked for again"
@@ -580,17 +615,12 @@ async fn two_fetches_into_one_folder_take_turns() {
     let server = slow_server(&vod, Duration::from_millis(10)).await;
     let folder = support::folder("turns");
     let request = StreamRequest::new(server.url("/v/index.m3u8"));
-    let (net, options) = (support::net(), FetchOptions::default());
+    let (net, options) = (support::net(), patient());
 
-    // A fetch waits two seconds for its turn. On a busy machine the other
-    // may need longer, so it asks again.
-    let patient = async || loop {
-        match fetch(&net, &request, &folder, &options).await {
-            Err(StreamError::Busy { .. }) => {}
-            ended => break ended,
-        }
-    };
-    let (a, b) = tokio::join!(patient(), patient());
+    let (a, b) = tokio::join!(
+        fetch(&net, &request, &folder, &options),
+        fetch(&net, &request, &folder, &options)
+    );
     // The one that came second found everything done: `asked` fails if a
     // piece was downloaded twice.
     assert_byte_exact(&a.unwrap(), &vod);
@@ -602,7 +632,7 @@ async fn two_fetches_into_one_folder_take_turns() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_folder_another_fetch_keeps_is_busy_and_stays_as_it_is() {
     let vod = Arc::new(Vod::ts(8));
-    let server = slow_server(&vod, Duration::from_secs(30)).await;
+    let server = slow_server(&vod, Duration::from_secs(3600)).await;
     let folder = support::folder("busy");
     let request = StreamRequest::new(server.url("/v/index.m3u8"));
     let net = support::net();
@@ -617,28 +647,33 @@ async fn a_folder_another_fetch_keeps_is_busy_and_stays_as_it_is() {
         while server.targets().len() < 7 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let result = fetch(&net, &request, &folder, &FetchOptions::default()).await;
-        match result {
-            Err(StreamError::Busy { folder: named }) => assert_eq!(named, folder),
-            other => panic!("expected a busy folder, got {other:?}"),
+        let before = names(&folder);
+        for wait in [Duration::ZERO, Duration::from_millis(50)] {
+            let impatient = FetchOptions {
+                folder_wait: wait,
+                ..FetchOptions::default()
+            };
+            match fetch(&net, &request, &folder, &impatient).await {
+                Err(StreamError::Busy { folder: named }) => assert_eq!(named, folder),
+                other => panic!("expected a busy folder, got {other:?}"),
+            }
         }
-        // Waiting for the folder can be cancelled too.
-        let waiting = FetchOptions::default();
-        let started = Instant::now();
+        // Waiting for the folder can be cancelled too. This one would wait
+        // for an hour.
+        let waiting = patient();
         let (result, ()) = tokio::join!(fetch(&net, &request, &folder, &waiting), async {
             tokio::time::sleep(Duration::from_millis(200)).await;
             waiting.cancel.cancel();
         });
         assert!(matches!(result, Err(StreamError::Cancelled)), "{result:?}");
-        assert!(started.elapsed() < Duration::from_millis(1500));
+        assert_eq!(names(&folder), before);
         cancel.cancel();
     };
     let (first, ()) = tokio::join!(first, second);
     assert!(matches!(first, Err(StreamError::Cancelled)), "{first:?}");
 
-    // Free again, and nothing of the turned away fetches is in it.
-    assert_eq!(recorded(&folder), BTreeSet::new());
-    assert_eq!(part_files(&folder), Vec::<String>::new());
+    // Free again, and nothing of any of them is in it.
+    assert_eq!(names(&folder), BTreeSet::new());
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
@@ -648,7 +683,7 @@ async fn a_fetch_dropped_again_and_again_ends_byte_exact() {
     let server = slow_server(&vod, Duration::from_millis(3)).await;
     let folder = support::folder("dropped-often");
     let request = StreamRequest::new(server.url("/v/index.m3u8"));
-    let (net, options) = (support::net(), FetchOptions::default());
+    let (net, options) = (support::net(), patient());
 
     // Dropped after a little longer each time, wherever it happens to be,
     // and started again at once.

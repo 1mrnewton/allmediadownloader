@@ -226,12 +226,17 @@ ended: the folder then holds the recorded pieces, those two files and nothing
 else, and can be fetched into again or deleted. Dropping the future stops a
 fetch too, but nobody waits for the disk work then.
 
+A fetch that ends before its first piece is complete, whether it was
+cancelled, dropped or failed, leaves nothing. It removes its two files again,
+and every folder it created. A folder that was there before stays.
+
 One fetch at a time writes into a folder, across all processes: it holds a
 system lock on `stream.lock` until its last disk work has ended. Another
-fetch waits up to two seconds for it, which covers one that was just dropped,
-and then ends with `StreamError::Busy`. On a file system that cannot
-lock, such as a network mount without a lock service, this protection is
-missing.
+fetch waits for it, ten seconds unless `FetchOptions::folder_wait` says
+otherwise, and then ends with `StreamError::Busy`. One that was just dropped
+needs a moment of that, or seconds on a busy disk. On a file system that
+cannot lock, such as a network mount without a lock service, this protection
+is missing.
 
 ## When pieces fail
 
