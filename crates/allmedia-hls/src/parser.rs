@@ -5,11 +5,11 @@
 
 use url::Url;
 
-use crate::attributes::{AttributeList, Resolution, decimal_integer};
+use crate::attributes::{AttributeList, Resolution, decimal_float, decimal_integer};
 use crate::error::HlsError;
 use crate::key::{Key, Protection, read_key};
 use crate::master::{IFrameVariant, MasterPlaylist, MediaType, Rendition, Variant};
-use crate::media::MediaPlaylist;
+use crate::media::{ByteRange, MediaPlaylist, PlaylistType, Segment};
 use crate::{Limits, Playlist};
 
 /// The two kinds of playlist. The first tag that belongs to one of them
@@ -114,6 +114,52 @@ fn named(attributes: &AttributeList<'_>, name: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// The tags that describe the next segment, held until its link comes.
+#[derive(Default)]
+struct OpenSegment {
+    /// `EXTINF`: the line it is on, the duration and the title.
+    extinf: Option<(usize, f64, Option<String>)>,
+    /// `EXT-X-BYTERANGE`: the line it is on, the length, and the offset if
+    /// one is written.
+    byte_range: Option<(usize, u64, Option<u64>)>,
+    discontinuity: bool,
+    program_date_time: Option<String>,
+}
+
+/// Reads `length[@offset]`, the form of every byte range in a playlist.
+fn length_and_offset(text: &str) -> Option<(u64, Option<u64>)> {
+    match text.split_once('@') {
+        Some((length, offset)) => Some((
+            decimal_integer(length.trim())?,
+            Some(decimal_integer(offset.trim())?),
+        )),
+        None => Some((decimal_integer(text.trim())?, None)),
+    }
+}
+
+/// `EXT-X-TARGETDURATION`: whole seconds. A fraction, which the format does
+/// not allow, is rounded up.
+fn whole_seconds(text: &str) -> Option<u64> {
+    let text = text.trim_end();
+    decimal_integer(text).or_else(|| {
+        let seconds = decimal_float(text)
+            .filter(|seconds| *seconds >= 0.0)?
+            .ceil();
+        // The cast cannot wrap: a float too large for 64 bits is refused.
+        (seconds < 18_000_000_000_000_000_000.0).then_some(seconds as u64)
+    })
+}
+
+/// The number of a sequence tag. Segment numbers and default IVs are
+/// counted from it, so it has to be readable.
+fn sequence_number(line: usize, tag: &'static str, text: &str) -> Result<u64, HlsError> {
+    decimal_integer(text.trim_end()).ok_or(HlsError::InvalidTag {
+        line,
+        tag,
+        reason: "not a whole number that fits 64 bits",
+    })
+}
+
 struct Reader<'a> {
     base: &'a Url,
     limits: &'a Limits,
@@ -127,6 +173,17 @@ struct Reader<'a> {
     session_keys: Vec<Key>,
     /// An `EXT-X-STREAM-INF` that waits for its link, and the line it is on.
     open_variant: Option<(usize, StreamInf)>,
+
+    target_duration: Option<u64>,
+    /// `EXT-X-MEDIA-SEQUENCE` and the line it is on.
+    media_sequence: (usize, u64),
+    /// `EXT-X-DISCONTINUITY-SEQUENCE` and the line it is on.
+    discontinuity_sequence: (usize, u64),
+    playlist_type: Option<PlaylistType>,
+    ended: bool,
+    i_frames_only: bool,
+    segments: Vec<Segment>,
+    open_segment: OpenSegment,
 }
 
 impl<'a> Reader<'a> {
@@ -142,6 +199,14 @@ impl<'a> Reader<'a> {
             renditions: Vec::new(),
             session_keys: Vec::new(),
             open_variant: None,
+            target_duration: None,
+            media_sequence: (0, 0),
+            discontinuity_sequence: (0, 0),
+            playlist_type: None,
+            ended: false,
+            i_frames_only: false,
+            segments: Vec::new(),
+            open_segment: OpenSegment::default(),
         }
     }
 
@@ -180,6 +245,39 @@ impl<'a> Reader<'a> {
             "EXT-X-I-FRAME-STREAM-INF" => self.iframe_stream_inf(line, value)?,
             "EXT-X-MEDIA" => self.media(line, value)?,
             "EXT-X-SESSION-KEY" => self.session_key(line, value)?,
+            "EXTINF" => self.extinf(line, value)?,
+            "EXT-X-BYTERANGE" => {
+                let (length, offset) = length_and_offset(value).ok_or(HlsError::InvalidTag {
+                    line,
+                    tag: "EXT-X-BYTERANGE",
+                    reason: "expected length[@offset] in whole numbers",
+                })?;
+                self.open_segment.byte_range = Some((line, length, offset));
+            }
+            "EXT-X-DISCONTINUITY" => self.open_segment.discontinuity = true,
+            "EXT-X-PROGRAM-DATE-TIME" => {
+                let stamp = value.trim_end();
+                self.open_segment.program_date_time = (!stamp.is_empty()).then(|| stamp.to_owned());
+            }
+            "EXT-X-TARGETDURATION" => self.target_duration = whole_seconds(value),
+            "EXT-X-MEDIA-SEQUENCE" => {
+                self.media_sequence = (line, sequence_number(line, "EXT-X-MEDIA-SEQUENCE", value)?);
+            }
+            "EXT-X-DISCONTINUITY-SEQUENCE" => {
+                self.discontinuity_sequence = (
+                    line,
+                    sequence_number(line, "EXT-X-DISCONTINUITY-SEQUENCE", value)?,
+                );
+            }
+            "EXT-X-PLAYLIST-TYPE" => {
+                self.playlist_type = match value.trim_end() {
+                    "VOD" => Some(PlaylistType::Vod),
+                    "EVENT" => Some(PlaylistType::Event),
+                    _ => None,
+                };
+            }
+            "EXT-X-ENDLIST" => self.ended = true,
+            "EXT-X-I-FRAMES-ONLY" => self.i_frames_only = true,
             // Tags this crate does not know are skipped.
             _ => {}
         }
@@ -204,7 +302,105 @@ impl<'a> Reader<'a> {
             });
             return Ok(());
         }
-        Err(HlsError::UnexpectedUri { line })
+        if self.kind == Some(Kind::Master) {
+            return Err(HlsError::UnexpectedUri { line });
+        }
+        self.segment(line, link)
+    }
+
+    fn extinf(&mut self, line: usize, value: &str) -> Result<(), HlsError> {
+        // `duration,title`. The comma is required and often forgotten.
+        let (duration, title) = value.split_once(',').unwrap_or((value, ""));
+        let duration = decimal_float(duration.trim()).filter(|seconds| *seconds >= 0.0);
+        let duration = duration.ok_or(HlsError::InvalidTag {
+            line,
+            tag: "EXTINF",
+            reason: "the duration is not a number of seconds",
+        })?;
+        let title = title.trim();
+        self.open_segment.extinf = Some((
+            line,
+            duration,
+            (!title.is_empty()).then(|| title.to_owned()),
+        ));
+        Ok(())
+    }
+
+    /// A link in a media playlist: the segment its `EXTINF` announced.
+    fn segment(&mut self, line: usize, link: &str) -> Result<(), HlsError> {
+        let Some((_, duration, title)) = self.open_segment.extinf.take() else {
+            return Err(HlsError::UnexpectedUri { line });
+        };
+        if self.segments.len() >= self.limits.max_segments {
+            return Err(HlsError::TooManySegments {
+                limit: self.limits.max_segments,
+            });
+        }
+        let open = std::mem::take(&mut self.open_segment);
+        let uri = self.resolve(link, line)?;
+
+        let byte_range = match open.byte_range {
+            None => None,
+            Some((range_line, length, offset)) => {
+                // With no offset the range starts where the segment before
+                // ended, if that was a range of the same file. Otherwise it
+                // starts at the top of the file.
+                let offset = offset.unwrap_or_else(|| match self.segments.last() {
+                    Some(before) if before.uri == uri => {
+                        before.byte_range.map_or(0, |range| range.end())
+                    }
+                    _ => 0,
+                });
+                if offset.checked_add(length).is_none() {
+                    return Err(HlsError::InvalidTag {
+                        line: range_line,
+                        tag: "EXT-X-BYTERANGE",
+                        reason: "the range ends past what 64 bits can count",
+                    });
+                }
+                Some(ByteRange { length, offset })
+            }
+        };
+
+        self.segments.push(Segment {
+            // Numbered in `finish`, once the whole playlist has been read.
+            sequence: 0,
+            discontinuity_sequence: 0,
+            uri,
+            duration,
+            title,
+            byte_range,
+            discontinuity: open.discontinuity,
+            program_date_time: open.program_date_time,
+            map: None,
+            keys: Vec::new(),
+        });
+        Ok(())
+    }
+
+    /// Gives every segment its sequence numbers. Done last, because a
+    /// sloppy playlist may state where the numbers start after its first
+    /// segment.
+    fn number_segments(&mut self) -> Result<(), HlsError> {
+        let (sequence_line, first) = self.media_sequence;
+        let (discontinuity_line, mut discontinuities) = self.discontinuity_sequence;
+        for (index, segment) in self.segments.iter_mut().enumerate() {
+            let index = u64::try_from(index).unwrap_or(u64::MAX);
+            segment.sequence = first.checked_add(index).ok_or(HlsError::InvalidTag {
+                line: sequence_line,
+                tag: "EXT-X-MEDIA-SEQUENCE",
+                reason: "the sequence numbers run past what 64 bits can count",
+            })?;
+            if segment.discontinuity {
+                discontinuities = discontinuities.checked_add(1).ok_or(HlsError::InvalidTag {
+                    line: discontinuity_line,
+                    tag: "EXT-X-DISCONTINUITY-SEQUENCE",
+                    reason: "the sequence numbers run past what 64 bits can count",
+                })?;
+            }
+            segment.discontinuity_sequence = discontinuities;
+        }
+        Ok(())
     }
 
     /// Makes room for one more entry of a master playlist, or refuses.
@@ -309,13 +505,20 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    fn finish(self) -> Result<Playlist, HlsError> {
+    fn finish(mut self) -> Result<Playlist, HlsError> {
         if let Some((line, _)) = self.open_variant {
             return Err(HlsError::MissingUri {
                 line,
                 tag: "EXT-X-STREAM-INF",
             });
         }
+        if let Some((line, ..)) = self.open_segment.extinf {
+            return Err(HlsError::MissingUri {
+                line,
+                tag: "EXTINF",
+            });
+        }
+        self.number_segments()?;
         match self.kind {
             None => Err(HlsError::Empty),
             Some(Kind::Master) => Ok(Playlist::Master(MasterPlaylist {
@@ -328,14 +531,14 @@ impl<'a> Reader<'a> {
             })),
             Some(Kind::Media) => Ok(Playlist::Media(MediaPlaylist {
                 version: self.version,
-                target_duration: None,
-                media_sequence: 0,
-                discontinuity_sequence: 0,
-                playlist_type: None,
-                ended: false,
-                i_frames_only: false,
+                target_duration: self.target_duration,
+                media_sequence: self.media_sequence.1,
+                discontinuity_sequence: self.discontinuity_sequence.1,
+                playlist_type: self.playlist_type,
+                ended: self.ended,
+                i_frames_only: self.i_frames_only,
                 independent_segments: self.independent_segments,
-                segments: Vec::new(),
+                segments: self.segments,
                 protection: Protection::Clear,
             })),
         }
