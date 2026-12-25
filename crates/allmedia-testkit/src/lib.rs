@@ -45,7 +45,16 @@ impl ServerConfig {
 /// Live knobs and counters, shared with the test.
 #[derive(Default)]
 pub struct State {
+    /// The file's `ETag`, quotes included (`"v1"` at start). Empty: the
+    /// header is not sent.
     pub etag: Mutex<String>,
+    /// The file's `Last-Modified` date, e.g. `Wed, 21 Oct 2015 07:28:00 GMT`.
+    /// Empty (the default): the header is not sent.
+    pub last_modified: Mutex<String>,
+    /// A range request with an `If-Range` that matches neither the ETag nor
+    /// the `Last-Modified` date gets `200` and the whole file, as HTTP says.
+    /// Set this to answer `206` anyway, like servers that ignore `If-Range`.
+    pub ignore_if_range: AtomicBool,
     /// Only this path is served; anything else gets 403. Connections on an
     /// old path are cut at their next chunk.
     pub valid_path: Mutex<String>,
@@ -257,8 +266,9 @@ async fn handle(
     }
 
     let etag = state.etag.lock().unwrap().clone();
+    let last_modified = state.last_modified.lock().unwrap().clone();
     let len = body.len();
-    let ranged = state.ranges.load(Ordering::SeqCst) && range.is_some();
+    let mut ranged = state.ranges.load(Ordering::SeqCst) && range.is_some();
     let cap = state.max_conns.load(Ordering::SeqCst);
     let is_probe = range.as_deref() == Some("bytes=0-0");
     if ranged && !is_probe && cap > 0 && state.active.load(Ordering::SeqCst) >= cap {
@@ -267,11 +277,21 @@ async fn handle(
             "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         return socket.write_all(resp.as_bytes()).await;
     }
-    let (status, start, end) = if ranged {
+    if ranged {
         state.range_requests.fetch_add(1, Ordering::SeqCst);
-        let range = range.unwrap_or_default();
-        state.range_log.lock().unwrap().push(range.clone());
-        match parse_range(&range, len) {
+        let range = range.clone().unwrap_or_default();
+        state.range_log.lock().unwrap().push(range);
+        // `If-Range` names the version the client has pieces of. If ours is
+        // another one, the range is ignored and the whole file is sent.
+        let stale = req
+            .header("if-range")
+            .is_some_and(|v| v != etag && v != last_modified);
+        if stale && !state.ignore_if_range.load(Ordering::SeqCst) {
+            ranged = false;
+        }
+    }
+    let (status, start, end) = if ranged {
+        match parse_range(&range.unwrap_or_default(), len) {
             Some((s, e)) => ("206 Partial Content", s, e),
             None => {
                 let resp = format!(
@@ -290,9 +310,15 @@ async fn handle(
     }
 
     let mut head = format!(
-        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nETag: {etag}\r\nConnection: close\r\n",
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n",
         slice.len()
     );
+    if !etag.is_empty() {
+        head.push_str(&format!("ETag: {etag}\r\n"));
+    }
+    if !last_modified.is_empty() {
+        head.push_str(&format!("Last-Modified: {last_modified}\r\n"));
+    }
     if ranged {
         head.push_str(&format!(
             "Content-Range: bytes {start}-{end}/{len}\r\nAccept-Ranges: bytes\r\n"
