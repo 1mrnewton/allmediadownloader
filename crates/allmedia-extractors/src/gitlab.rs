@@ -331,8 +331,11 @@ fn asset(page: &Url, asset: &Value) -> Result<FileInfo, ExtractError> {
     let url = link(&asset["direct_asset_url"])
         .or_else(|| link(&asset["url"]))
         .ok_or_else(|| ExtractError::parse(ID, "release file without a link"))?;
-    let name = last_segment(&url)
-        .filter(|n| n.contains('.'))
+    let from_link = match classify(&url) {
+        Some(Link::File(name)) => Some(name),
+        _ => last_segment(&url).filter(|n| n.contains('.')),
+    };
+    let name = from_link
         .or_else(|| asset["name"].as_str().map(str::to_owned))
         .ok_or_else(|| ExtractError::parse(ID, "release file without a name"))?;
     Ok(FileInfo::new(ID, name, url, page.clone()))
@@ -523,6 +526,19 @@ mod tests {
         assert_eq!(file.name, "p-linux.tar.gz");
         assert_eq!(file.url.as_str(), "https://example.com/dl/p-linux.tar.gz");
         assert_eq!(file.size, None);
+
+        // GitLab's own links end in the file's name, with or without a dot.
+        let got = read(
+            r#"{"tag_name": "v1", "assets": {"sources": [], "links": [
+                {"name": "linux/amd64", "link_type": "other",
+                 "url": "https://example.com/x",
+                 "direct_asset_url":
+                    "https://gitlab.com/g/p/-/releases/v1/downloads/bin/app-linux-amd64"}]}}"#,
+        );
+        let Ok(Extraction::File(file)) = got else {
+            panic!("expected a file: {got:?}");
+        };
+        assert_eq!(file.name, "app-linux-amd64");
     }
 
     #[test]
