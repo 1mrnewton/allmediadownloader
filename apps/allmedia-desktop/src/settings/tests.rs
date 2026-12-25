@@ -699,6 +699,31 @@ fn a_time_is_added_set_and_removed_with_keys(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_menus_of_a_time_go_to_the_name_that_is_typed(cx: &mut TestAppContext) {
+    let monday = with_times(vec![slot(Days::of([0]), "8", "9", None)]);
+    let mut window = open_with(Row::Times, monday, Vec::new(), cx);
+    window.keys("tab tab enter t h enter");
+    let on = |window: &mut Harness| window.values().times[0].days;
+    assert_eq!(on(&mut window), Days::of([0, 3]), "Thursday, not Tuesday");
+    // Space ticks as well, right after the letters.
+    window.keys("escape enter s u space");
+    assert_eq!(on(&mut window), Days::of([0, 3, 6]), "Sunday, not Saturday");
+    // One letter goes on through the names, and a name can have a space.
+    window.keys("escape tab tab tab enter 5 enter");
+    let limit = |window: &mut Harness| window.values().times[0].limit;
+    assert_eq!(limit(&mut window), Some(512));
+    window.keys("enter 5 space m enter");
+    assert_eq!(limit(&mut window), Some(5 * 1024));
+    window.keys("enter 1 1 enter");
+    assert_eq!(
+        limit(&mut window),
+        Some(1024),
+        "after 10 MB/s, round the end"
+    );
+    assert_eq!(window.changes().len(), 5);
+}
+
+#[gpui::test]
 fn the_last_day_cannot_be_taken_away(cx: &mut TestAppContext) {
     let one = with_times(vec![slot(Days::of([2]), "8", "9", None)]);
     let mut window = open_with(Row::Times, one, Vec::new(), cx);
