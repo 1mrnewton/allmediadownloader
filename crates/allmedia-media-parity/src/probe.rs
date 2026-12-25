@@ -17,9 +17,24 @@ use std::{
 
 /// What is asked for. Everything that is compared is here, and nothing else.
 const ENTRIES: &str = "format=format_name,duration:format_tags\
-     :stream=index,codec_type,codec_name,codec_tag_string,time_base,extradata_hash\
+     :stream=index,codec_type,codec_name,codec_tag_string,time_base,extradata_hash,\
+     width,height,sample_aspect_ratio,color_range,color_space,color_transfer,color_primaries,\
+     sample_rate,channels\
      :stream_tags=language,handler_name:stream_disposition=attached_pic\
      :packet=stream_index,pts_time,duration_time,size,pos,flags,data_hash";
+
+/// Those of a stream that say what is to be shown, whatever the samples are.
+const LOOKS: [&str; 9] = [
+    "width",
+    "height",
+    "sample_aspect_ratio",
+    "color_range",
+    "color_space",
+    "color_transfer",
+    "color_primaries",
+    "sample_rate",
+    "channels",
+];
 
 /// The ffprobe of this machine.
 #[derive(Debug, Clone)]
@@ -93,11 +108,16 @@ pub struct Track {
     pub kind: Kind,
     pub codec: String,
     /// The four letters an MP4 has for the codec: `avc1`, `hvc1`, `mp4a`.
-    pub entry: String,
+    /// Other containers have none.
+    pub entry: Option<String>,
     /// The unit its times are counted in, as a fraction of a second.
     pub clock: String,
     /// A hash of what a decoder has to be told before the first sample.
     pub settings: Option<String>,
+    /// The size of the picture, the shape of its pixels, its colours, how
+    /// many channels the sound has. By ffprobe's names, and only what is
+    /// known.
+    pub looks: BTreeMap<String, String>,
     pub language: Option<String>,
     /// A label for tools, such as `VideoHandler`.
     pub handler: Option<String>,
@@ -119,7 +139,8 @@ pub struct Sample {
     pub lasts: Option<f64>,
     /// Whether playing can begin here.
     pub key: bool,
-    /// Whether the edit list leaves it out: it is decoded and not shown.
+    /// Whether it is decoded and not shown, because the edit list leaves it
+    /// out or because its time is over before zero.
     pub hidden: bool,
 }
 
@@ -130,9 +151,10 @@ impl Track {
         Self {
             kind,
             codec: codec.to_owned(),
-            entry: String::new(),
+            entry: None,
             clock: String::new(),
             settings: None,
+            looks: BTreeMap::new(),
             language: None,
             handler: None,
             samples: None,
@@ -240,9 +262,15 @@ impl Reading {
                 self.tracks.push(Track {
                     kind,
                     codec: owned("codec_name"),
-                    entry: owned("codec_tag_string"),
+                    entry: text("codec_tag_string")
+                        .filter(|entry| !entry.starts_with('['))
+                        .map(str::to_owned),
                     clock: owned("time_base"),
                     settings: text("extradata_hash").map(str::to_owned),
+                    looks: LOOKS
+                        .into_iter()
+                        .filter_map(|key| Some((key.to_owned(), text(key)?.to_owned())))
+                        .collect(),
                     language: text("TAG:language")
                         .filter(|language| *language != "und")
                         .map(str::to_owned),
@@ -253,16 +281,19 @@ impl Reading {
             "PACKET" => {
                 let track = whole("stream_index").ok_or("a sample of no stream")?;
                 let flags = owned("flags");
+                let (at, lasts) = (seconds("pts_time"), seconds("duration_time"));
+                // ffprobe marks these in a plain MP4, and not in fragments.
+                let over = at.is_some_and(|at| at < 0.0 && at + lasts.unwrap_or(0.0) <= 0.0);
                 samples.push((
                     track,
                     Sample {
                         hash: text("data_hash").ok_or("a sample with no hash")?.to_owned(),
                         size: whole("size").ok_or("a sample with no size")?,
                         place: whole("pos"),
-                        at: seconds("pts_time"),
-                        lasts: seconds("duration_time"),
+                        at,
+                        lasts,
                         key: flags.contains('K'),
-                        hidden: flags.contains('D'),
+                        hidden: over || flags.contains('D'),
                     },
                 ));
             }
@@ -376,6 +407,9 @@ codec_name=h264
 codec_type=video
 codec_tag_string=avc1
 time_base=1/12800
+width=64
+sample_aspect_ratio=4:3
+color_range=unknown
 extradata_hash=MD5:dd
 DISPOSITION:attached_pic=0
 TAG:language=und
@@ -385,7 +419,7 @@ TAG:handler_name=VideoHandler
 index=1
 codec_name=mjpeg
 codec_type=video
-codec_tag_string=mp4a
+codec_tag_string=[0][0][0][0]
 time_base=1/44100
 DISPOSITION:attached_pic=1
 TAG:language=fra
@@ -408,7 +442,11 @@ TAG:Title=a = b
             panic!("{reading:?}");
         };
         assert_eq!((video.kind, video.codec.as_str()), (Kind::Video, "h264"));
-        assert_eq!((video.entry.as_str(), &video.language), ("avc1", &None));
+        assert_eq!(video.entry.as_deref(), Some("avc1"));
+        assert_eq!((&cover.entry, &video.language), (&None, &None));
+        let looks = [("sample_aspect_ratio", "4:3"), ("width", "64")];
+        let looks = looks.map(|(key, value)| (key.to_owned(), value.to_owned()));
+        assert_eq!(video.looks, looks.into());
         assert_eq!(video.settings.as_deref(), Some("MD5:dd"));
         assert_eq!(cover.kind, Kind::Cover);
         assert_eq!(cover.language.as_deref(), Some("fra"));
@@ -422,6 +460,17 @@ TAG:Title=a = b
         assert_eq!((second.at, second.lasts, second.place), (None, None, None));
         assert!(!second.key);
         assert!(cover.samples.as_ref().expect("samples")[0].hidden);
+    }
+
+    #[test]
+    fn what_is_over_before_zero_is_hidden() {
+        let at = |at: &str| {
+            let packet = ANSWER.replace("pts_time=0.040000\n", &format!("pts_time={at}\n"));
+            let reading = Reading::parse(&packet).expect("read");
+            reading.tracks[0].samples.as_ref().expect("samples")[0].hidden
+        };
+        assert!(at("-0.040000") && at("-0.100000"));
+        assert!(!at("-0.039000") && !at("0.000000") && !at("N/A"));
     }
 
     #[test]

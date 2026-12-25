@@ -5,7 +5,7 @@
 //! reported too, with the reason, so that nobody has to guess whether it was
 //! seen.
 
-use std::{fmt, io};
+use std::{collections::BTreeSet, fmt, io};
 
 use crate::probe::{Kind, Reading, Track};
 
@@ -54,6 +54,9 @@ pub enum About {
     Entry,
     /// What a decoder is told before the first sample.
     Settings,
+    /// The size of the picture, the shape of its pixels, the colours, the
+    /// channels of the sound.
+    Looks,
     Language,
     /// The number of samples.
     Count,
@@ -71,6 +74,8 @@ pub enum About {
     Length,
     /// Title, artist and so on.
     Tags,
+    /// What the backend says it wrote.
+    Report,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,13 +255,10 @@ impl Pair<'_> {
             found.differ(About::Codec, both("it is", &kind(left), &kind(right)));
             return false;
         }
-        // Each container has its own names for codecs.
-        if self.a.reading.format == self.b.reading.format
-            && left.samples.is_some()
-            && right.samples.is_some()
-            && left.entry != right.entry
+        if let (Some(ours), Some(theirs)) = (&left.entry, &right.entry)
+            && ours != theirs
         {
-            found.differ(About::Entry, both("it is", &left.entry, &right.entry));
+            found.differ(About::Entry, both("it is", ours, theirs));
         }
         if let (Some(ours), Some(theirs)) = (&left.settings, &right.settings)
             && ours != theirs
@@ -266,8 +268,17 @@ impl Pair<'_> {
                 both("the decoder's settings are", ours, theirs),
             );
         }
+        let none = "none".to_owned();
+        let keys: BTreeSet<&String> = left.looks.keys().chain(right.looks.keys()).collect();
+        for key in keys {
+            let (ours, theirs) = (left.looks.get(key), right.looks.get(key));
+            if ours != theirs {
+                let (ours, theirs) = (ours.unwrap_or(&none), theirs.unwrap_or(&none));
+                found.differ(About::Looks, both(&key.replace('_', " "), ours, theirs));
+            }
+        }
         if left.language != right.language {
-            let language = |track: &Track| track.language.clone().unwrap_or("none".into());
+            let language = |track: &Track| track.language.clone().unwrap_or(none.clone());
             found.differ(
                 About::Language,
                 both("the language is", &language(left), &language(right)),
@@ -322,9 +333,9 @@ impl Pair<'_> {
         }
 
         // Numbered from one, as people count.
-        let numbers = |numbers: &[usize]| match numbers {
-            [one] => format!("sample {}", one + 1),
-            [first, ..] => format!("sample {} and {} more", first + 1, numbers.len() - 1),
+        let are = |numbers: &[usize]| match numbers {
+            [one] => format!("sample {} is", one + 1),
+            [first, ..] => format!("{} samples from number {} on are", numbers.len(), first + 1),
             [] => String::new(),
         };
         let filter = |pick: fn(&Step) -> Option<usize>| -> Vec<usize> {
@@ -333,9 +344,9 @@ impl Pair<'_> {
         let not_there = |missing: Vec<usize>, has: Side<'_>, has_not: Side<'_>| {
             (!missing.is_empty()).then(|| {
                 format!(
-                    "{}: {} of {} is not in {}",
+                    "{}: {} in {} and not in {}",
                     self.name,
-                    numbers(&missing),
+                    are(&missing),
                     has.name,
                     has_not.name
                 )
@@ -364,9 +375,9 @@ impl Pair<'_> {
         });
         if !changed.is_empty() {
             let text = format!(
-                "{}: {} has other bytes in {} than in {}",
+                "{}: {} not the same bytes in {} and in {}",
                 self.name,
-                numbers(&changed),
+                are(&changed),
                 self.a.name,
                 self.b.name
             );
@@ -383,7 +394,7 @@ impl Pair<'_> {
         for (about, what, is) in [
             (
                 About::Keys,
-                "a place to begin",
+                "where playing can begin",
                 (|sample| sample.key) as fn(&crate::probe::Sample) -> bool,
             ),
             (About::Hidden, "hidden", |sample| sample.hidden),
@@ -401,9 +412,9 @@ impl Pair<'_> {
                 };
                 let odd: Vec<usize> = odd.iter().map(|(n, _)| *n).collect();
                 let text = format!(
-                    "{}: {} is {what} in {} and not in {}",
+                    "{}: {} {what} in {} and not in {}",
                     self.name,
-                    numbers(&odd),
+                    are(&odd),
                     yes.name,
                     no.name
                 );
@@ -432,16 +443,16 @@ impl Pair<'_> {
         if let Some((_, by)) = off.first() {
             let odd: Vec<usize> = off.iter().map(|(n, _)| *n).collect();
             let text = format!(
-                "{}: {} is shown {} in {} than in {}",
+                "{}: {} shown {} in {} than in {}",
                 self.name,
-                numbers(&odd),
+                are(&odd),
                 later(*by),
                 self.a.name,
                 self.b.name
             );
             found.differ(About::Times, text);
         } else if let Some((n, by)) = drift.iter().find(|(_, by)| by.abs() > PRINTED) {
-            let text = format!("{}: {} is {}", self.name, numbers(&[*n]), later(*by));
+            let text = format!("{}: {} {}", self.name, are(&[*n]), later(*by));
             found.allow(Allowed::Rounding, text);
         }
         Ok(Some(start))
@@ -686,12 +697,12 @@ mod tests {
     fn movie() -> Reading {
         let mut picture = Track::made(Kind::Video, "h264");
         picture.samples = samples("v", 25, FRAME);
-        picture.entry = "avc1".into();
+        picture.entry = Some("avc1".into());
         picture.clock = "1/12800".into();
         picture.settings = Some("avcC".into());
         let mut sound = Track::made(Kind::Audio, "aac");
         sound.samples = samples("a", 50, PACKET);
-        sound.entry = "mp4a".into();
+        sound.entry = Some("mp4a".into());
         sound.clock = "1/48000".into();
         Reading {
             format: "mov,mp4,m4a,3gp,3g2,mj2".into(),
@@ -750,12 +761,12 @@ mod tests {
         one(
             |file| of(file, 0)[7].hash = "other".into(),
             About::Bytes,
-            "the picture: sample 8 has other bytes in one than in two",
+            "the picture: sample 8 is not the same bytes in one and in two",
         );
         one(
             |file| of(file, 1)[49].hash = "other".into(),
             About::Bytes,
-            "the sound: sample 50 has other bytes in one than in two",
+            "the sound: sample 50 is not the same bytes in one and in two",
         );
     }
 
@@ -767,7 +778,7 @@ mod tests {
                     of(file, track).remove(n);
                 },
                 About::Count,
-                &format!("the {name}: sample {} of one is not in two", n + 1),
+                &format!("the {name}: sample {} is in one and not in two", n + 1),
             );
         }
         // And one too many.
@@ -777,7 +788,7 @@ mod tests {
                 of(file, 0).insert(4, twice);
             },
             About::Count,
-            "the picture: sample 5 of two is not in one",
+            "the picture: sample 5 is in two and not in one",
         );
     }
 
@@ -828,7 +839,7 @@ mod tests {
                 }
             },
             About::Times,
-            "the sound: sample 31 and 19 more is shown 0.5000 s earlier in one than in two",
+            "the sound: 20 samples from number 31 on are shown 0.5000 s earlier in one than in two",
         );
         let_pass(|file| of(file, 0)[20].at = Some(0.801), Allowed::Rounding);
     }
@@ -848,7 +859,7 @@ mod tests {
             "the sound: it is audio aac in one, audio mp3 in two",
         );
         one(
-            |file| file.tracks[0].entry = "avc3".into(),
+            |file| file.tracks[0].entry = Some("avc3".into()),
             About::Entry,
             "the picture: it is avc1 in one, avc3 in two",
         );
@@ -858,6 +869,14 @@ mod tests {
             "the picture: the decoder's settings are avcC in one, other in two",
         );
         one(
+            |file| {
+                let shape = ("sample_aspect_ratio".into(), "4:3".into());
+                file.tracks[0].looks.extend([shape]);
+            },
+            About::Looks,
+            "the picture: sample aspect ratio none in one, 4:3 in two",
+        );
+        one(
             |file| file.tracks[1].language = Some("fra".into()),
             About::Language,
             "the sound: the language is none in one, fra in two",
@@ -865,7 +884,7 @@ mod tests {
         one(
             |file| of(file, 0)[12].key = false,
             About::Keys,
-            "the picture: sample 13 is a place to begin in one and not in two",
+            "the picture: sample 13 is where playing can begin in one and not in two",
         );
         one(
             |file| of(file, 1)[0].hidden = true,
