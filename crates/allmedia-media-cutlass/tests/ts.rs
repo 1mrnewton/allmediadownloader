@@ -5,7 +5,8 @@ mod support;
 use std::{fs, sync::Mutex};
 
 use allmedia_media::{
-    CancelToken, Container, Input, MediaBackend, MediaError, MediaOp, Output, Progress, VideoCodec,
+    CancelToken, Container, Input, MediaBackend, MediaError, MediaOp, Output, Progress, StreamDesc,
+    StreamKind, VideoCodec,
 };
 use allmedia_media_cutlass::CutlassBackend;
 use support::{
@@ -251,6 +252,105 @@ fn a_stream_may_move_to_other_packets() {
         pieces.0[piece].splice(0..0, table);
     }
     is_whole(&joined("ts-moved", &pieces), "h264");
+}
+
+/// Leaves a stream out of the first piece of a fixture, its packets and its
+/// line in the table.
+fn starting_late(name: &str, stream: u16) -> Pieces {
+    let mut pieces = Pieces::of(name);
+    pieces.keep(|number, packet| number > 0 || ![stream, ts::PMT].contains(&pid(packet)));
+    let picture = if name == "hevc" { ts::HEVC } else { ts::H264 };
+    let streams = [(picture, ts::PICTURE), (ts::AAC, ts::SOUND)];
+    let streams = Vec::from_iter(streams.into_iter().filter(|(_, pid)| *pid != stream));
+    // Behind the list of programs.
+    pieces.0[0].splice(0..0, ts::program(ts::PMT, 1, &streams));
+    pieces.begin_with(&ts::programs(&[(1, ts::PMT)]));
+    pieces
+}
+
+#[test]
+fn a_stream_that_starts_late_is_not_left_out() {
+    let ts = Container::Ts;
+    for (name, codec) in ALL {
+        let picture = StreamDesc::video(codec).in_container(ts);
+        let said = [
+            vec![picture.clone(), support::aac(ts)],
+            vec![picture],
+            vec![support::aac(ts)],
+        ];
+        let want = origin(name);
+        for (late, streams) in [ts::SOUND, ts::PICTURE]
+            .into_iter()
+            .flat_map(|late| said.clone().map(|streams| (late, streams)))
+        {
+            let label = format!("{name}, {late} late, {} said", streams.len());
+            let dir = support::scratch("ts-late");
+            let pieces = starting_late(name, late).write(&dir);
+            let op = MediaOp::JoinSegments {
+                init: None,
+                segments: pieces,
+                streams,
+                out: Output::new(dir.join("out.mp4"), Container::Mp4),
+            };
+            let output = support::run(op).unwrap_or_else(|error| panic!("{label}: {error}"));
+            let kinds = Vec::from_iter(output.streams.iter().map(StreamDesc::kind));
+            assert_eq!(kinds, [StreamKind::Video, StreamKind::Audio], "{label}");
+
+            // All that is there, and in step.
+            let got = read(&output.path).expect("read back");
+            let (last, all) = (got.video().samples.len(), want.video().samples.len());
+            let start = shifts(got.video(), want.video(), all - last..all)[0];
+            let pictures = missing(got.video(), want.video(), start, &label);
+            let sounds = missing(got.audio(), want.audio(), start, &label);
+            let (whole, part, few) = match late {
+                ts::SOUND => (pictures, sounds, 30..50),
+                _ => (sounds, pictures, 20..26),
+            };
+            assert_eq!(whole, [0; 0], "{label}");
+            assert!(few.contains(&part.len()), "{label}: {part:?}");
+            assert_eq!(part, Vec::from_iter(0..part.len()), "{label}");
+        }
+    }
+}
+
+#[test]
+fn sound_that_starts_late_goes_into_an_m4a() {
+    let dir = support::scratch("ts-late-m4a");
+    let pieces = starting_late("h264", ts::SOUND).write(&dir);
+    let output = support::run(ts::join(pieces, &dir, Container::M4a)).expect("joined");
+    let (got, want) = (read(&output.path).expect("read back"), origin("h264"));
+    assert_eq!(got.tracks.len(), 1);
+    let (last, all) = (got.audio().samples.len(), want.audio().samples.len());
+    assert!((40..50).contains(&(all - last)), "{last} of {all}");
+    ts::same_samples(got.audio(), want.audio(), all - last..all, "h264");
+}
+
+#[test]
+fn a_late_stream_that_cannot_be_copied_is_named() {
+    // Listed as AC-3 and there, and listed and empty.
+    let ac3 = [(ts::H264, ts::PICTURE), (0x81, ts::SOUND)];
+    let mut pieces = starting_late("h264", ts::SOUND);
+    for piece in [1, 2] {
+        pieces.keep(|number, packet| number != piece || pid(packet) != ts::PMT);
+        let table = ts::program(ts::PMT, 1, &ac3);
+        pieces.0[piece].splice(0..0, table);
+    }
+    let join = |name: &str, pieces: &Pieces| {
+        let dir = support::scratch(name);
+        support::run(MediaOp::JoinSegments {
+            init: None,
+            segments: pieces.write(&dir),
+            streams: vec![support::h264(Container::Ts)],
+            out: Output::new(dir.join("out.mp4"), Container::Mp4),
+        })
+    };
+    let error = join("ts-late-ac3", &pieces).expect_err("refused");
+    let error = error.to_string();
+    assert!(error.contains("its audio is AC-3"), "{error}");
+
+    pieces.keep(|_, packet| pid(packet) != ts::SOUND);
+    let output = join("ts-late-empty", &pieces).expect("joined");
+    assert_eq!(output.streams.len(), 1);
 }
 
 #[test]

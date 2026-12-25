@@ -35,7 +35,7 @@ use crate::{
     clock::{Clock, StartsAgain},
     fault,
     files::{Scratch, Sink, Watch, WriteFault},
-    input::{self, Found, Input, Opened, Samples, Step, Stop},
+    input::{self, Found, Input, Known, Opened, Samples, Step, Stop},
     job::Control,
     language,
     timing::{self, Cut, Span},
@@ -252,25 +252,30 @@ impl<'a> Reading<'a> {
 pub(crate) fn run(job: &Job, control: &Control) -> Result<MediaOutput, MediaError> {
     let watch = Watch::new(control);
     // Nearly always the parameter sets of the pictures stay as they are, and
-    // belong into the description of the track. That they do not shows only
-    // on the way, and then it is all done again, with the sets among the
-    // pictures. That can't stop for the same reason.
-    let stop = match attempt(job, Place::Description, &watch) {
-        Err(Stop::SetsChange) => match attempt(job, Place::Pictures, &watch) {
-            Ok(output) => return Ok(output),
-            Err(stop) => stop,
-        },
-        Ok(output) => return Ok(output),
-        Err(stop) => stop,
+    // belong into the description of the track, and all tracks are there from
+    // the start. That it is not so shows only on the way, and then it is all
+    // done again, knowing it. No attempt stops for a reason it knows.
+    let mut known = Known {
+        place: Place::Description,
+        late: false,
     };
-    Err(match stop {
-        Stop::Failed(error) => error,
-        Stop::SetsChange => MediaError::backend(NAME, "the parameter sets have no place"),
-    })
+    loop {
+        match attempt(job, known, &watch) {
+            Ok(output) => return Ok(output),
+            Err(Stop::Failed(error)) => return Err(error),
+            Err(Stop::SetsChange) if known.place == Place::Description => {
+                known.place = Place::Pictures;
+            }
+            Err(Stop::LateTrack) if !known.late => known.late = true,
+            Err(Stop::SetsChange | Stop::LateTrack) => {
+                return Err(MediaError::backend(NAME, "it stopped twice for one reason"));
+            }
+        }
+    }
 }
 
-/// Does the whole copy, with the parameter sets of pictures in this place.
-fn attempt(job: &Job, place: Place, watch: &Watch<'_>) -> Result<MediaOutput, Stop> {
+/// Does the whole copy, with what is known of the inputs.
+fn attempt(job: &Job, known: Known, watch: &Watch<'_>) -> Result<MediaOutput, Stop> {
     let control = watch.control;
     if control.stopped() {
         return Err(MediaError::Cancelled.into());
@@ -284,7 +289,7 @@ fn attempt(job: &Job, place: Place, watch: &Watch<'_>) -> Result<MediaOutput, St
         readings.push(Reading::new(input::open(
             input,
             job.out.container,
-            place,
+            known,
             watch,
         )?));
     }

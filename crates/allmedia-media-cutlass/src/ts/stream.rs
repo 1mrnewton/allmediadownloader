@@ -14,8 +14,11 @@
 
 use std::path::Path;
 
-use allmedia_media::MediaError;
-use cutlass_mpegts::packet::{self, Header};
+use allmedia_media::{MediaError, StreamKind};
+use cutlass_mpegts::{
+    packet::{self, Header},
+    psi::Elementary,
+};
 
 use super::{
     LARGEST,
@@ -48,6 +51,12 @@ pub(crate) struct Stream<'a> {
     counts: Vec<(u16, u8, bool)>,
     /// The number of the last packet.
     last: u16,
+    /// The kinds of stream that are wanted and that no table listed yet.
+    pub(crate) missing: Vec<StreamKind>,
+    /// Those of them that a table lists now, and their packets.
+    pub(crate) late: Vec<Elementary>,
+    /// Whether one of them has contents.
+    appeared: bool,
     /// The file whose frames go to the copy at present.
     entered: Option<usize>,
     /// Whether everything has been read.
@@ -65,6 +74,9 @@ impl<'a> Stream<'a> {
             common: Common::default(),
             counts: Vec::new(),
             last: packet::NULL_PID,
+            missing: Vec::new(),
+            late: Vec::new(),
+            appeared: false,
             entered: None,
             over: false,
         }
@@ -107,6 +119,7 @@ impl<'a> Stream<'a> {
             }
         };
         match done {
+            Ok(()) if self.appeared => Err(Stop::LateTrack),
             Ok(()) => Ok(!self.over),
             Err(refused) => Err(self.refused(refused)),
         }
@@ -150,6 +163,8 @@ impl<'a> Stream<'a> {
             return lane.packet(&parsed, bytes, self.packets.file(), &mut self.common);
         }
         if !self.tables.has(header.pid) {
+            // One that is listed and stays empty is left out.
+            self.appeared |= header.start && self.late.iter().any(|s| s.pid == header.pid);
             return Ok(());
         }
         self.count(header);
@@ -208,6 +223,10 @@ impl<'a> Stream<'a> {
             }
             lane.move_to(to, &mut self.common)?;
         }
+        let missing = self.missing.iter();
+        self.late = missing
+            .filter_map(|kind| tables::first(table, *kind).cloned())
+            .collect();
         Ok(())
     }
 
@@ -330,8 +349,8 @@ mod tests {
         let pieces = Pieces::open(paths, &watch).expect("open");
         let picture = Picture::new(Codec::H264, Place::Description);
         let lanes = vec![
-            Lane::new(Media::Picture(Box::new(picture)), Kind::H264, 0x100),
-            Lane::new(Media::Sound(Sound::new(None)), Kind::Adts, 0x101),
+            Lane::new(Media::Picture(Box::new(picture)), Kind::H264, Some(0x100)),
+            Lane::new(Media::Sound(Sound::new(None)), Kind::Adts, Some(0x101)),
         ];
         let mut stream = Stream::new(pieces, true, 1, lanes);
         let (mut most, mut files, mut samples) = (0, 0, [0, 0]);

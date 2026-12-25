@@ -114,7 +114,7 @@ pub(crate) struct Lane {
 }
 
 impl Lane {
-    pub(crate) fn new(media: Media, kind: Kind, pid: u16) -> Self {
+    pub(crate) fn new(media: Media, kind: Kind, pid: Option<u16>) -> Self {
         let which = match media {
             Media::Picture(_) => Which::Picture,
             Media::Sound(_) => Which::Sound,
@@ -122,7 +122,7 @@ impl Lane {
         Self {
             media,
             kind,
-            pid: Some(pid),
+            pid,
             assembler: Assembler::default(),
             times: Times::new(which),
             last: None,

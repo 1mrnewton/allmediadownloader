@@ -185,6 +185,12 @@ first H.264 or HEVC stream and the first AAC stream. Timed metadata (ID3) and
 everything else is left out. For an M4A only the sound is taken. A stream
 that is listed and never has anything in it is left out too.
 
+**A picture or sound that starts late**, in a table after the first, is taken as
+well and keeps its place in time. An MP4 needs to know its tracks from the
+start. So what the operation says is there is looked for in the later tables
+before anything is written, and when something turns up that it did not mention,
+the copy starts over and looks through the whole stream first.
+
 **Whether an input is one** is told by its first bytes, and by what the
 operation says when those say nothing.
 
@@ -310,7 +316,8 @@ cargo test -p allmedia-media-cutlass --test ffprobe -- --ignored   # needs ffpro
 - `tests/routing.rs`: what is taken, what is refused and why, and a router
   with only this backend planning the MP4 merge on it.
 - `tests/ts.rs`: transport streams. Pieces cut at every packet, tables that
-  change, several programs, holes, damage, protection, changed parameter
+  change, several programs, a picture or sound that starts late, holes, damage,
+  packets lost at every place, protection, changed parameter
   sets, and 300 streams damaged at random. The pieces were cut from an MP4
   with nothing re-encoded, and every sample is compared with that MP4's.
 - `tests/memory.rs`: 160 MB of pictures through a process that stays at its
@@ -326,7 +333,8 @@ cargo test -p allmedia-media-cutlass --test ffprobe -- --ignored   # needs ffpro
   its own. The distance between every picture and every sound of a piece is
   compared with the input's. Then several fragments in one file: exact with
   a steady clock, refused when it starts again. For transport streams: a
-  clock that breaks between pieces or turns over, and a missing piece.
+  clock that breaks between pieces or turns over, a missing piece, and single
+  bits changed in the times of pictures and sound.
 - `tests/edges.rs`: holes, pieces from the middle, bad and mislabelled
   inputs, protected and turned files, existing outputs, progress.
 - `tests/ffprobe.rs` (ignored by default) asks ffprobe about each output

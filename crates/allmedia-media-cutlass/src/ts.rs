@@ -62,7 +62,7 @@ use self::{
 };
 use crate::{
     files::Pieces,
-    input::{self, Found, Input, Opened, Stop, Take},
+    input::{self, Found, Input, Known, Opened, Stop, Take},
     job::Control,
     language,
 };
@@ -131,7 +131,7 @@ pub(crate) fn open<'a>(
     mut pieces: Pieces<'a>,
     input: &Input,
     take: Take,
-    place: Place,
+    known: Known,
     control: &Control,
 ) -> Result<Opened<'a>, Stop> {
     let path = pieces.first_path().map(ToOwned::to_owned);
@@ -141,29 +141,54 @@ pub(crate) fn open<'a>(
     let program = find_program(&mut pieces, control)?.ok_or_else(|| {
         unreadable("it has no table that says which picture and sound it holds".into())
     })?;
-    let chosen = choose(&program, take).map_err(unreadable)?;
+    let wanted: &[StreamKind] = match take {
+        Take::All => &[StreamKind::Video, StreamKind::Audio],
+        Take::FirstAudio => &[StreamKind::Audio],
+    };
+    if program.streams.iter().any(tables::is_encrypted) {
+        return Err(unreadable(ENCRYPTED.into()).into());
+    }
 
     // The settings of the tracks come with the pictures and the sound, so
-    // the start of the stream is read twice.
-    let lanes = chosen.iter().map(|stream| match codec(stream.kind) {
-        // The first settings are what is wanted here, whatever comes later.
-        Some(codec) => {
-            let picture = Picture::new(codec, Place::Pictures);
-            (Media::Picture(Box::new(picture)), stream)
-        }
-        None => (Media::Sound(Sound::new(None)), stream),
-    });
-    let lanes = lanes
-        .map(|(media, stream)| Lane::new(media, stream.kind, stream.pid))
+    // the start of the stream is read twice. A track that has to be there is
+    // looked for in later tables too, when the first does not have it.
+    let mut stream = Stream::new(pieces, false, program.program, Vec::new());
+    stream.missing = wanted.to_vec();
+    stream.late = wanted
+        .iter()
+        .filter_map(|kind| tables::first(&program, *kind).cloned())
         .collect();
-    let mut stream = Stream::new(pieces, false, program.program, lanes);
-    while !stream.lanes.iter().all(is_known) && stream.read(control)? {
+    let mut chosen: Vec<Elementary> = Vec::new();
+    let is_needed = |kind: &StreamKind| {
+        known.late
+            || (take == Take::FirstAudio)
+            || input.streams.iter().any(|desc| desc.kind() == *kind)
+    };
+    loop {
+        for from in std::mem::take(&mut stream.late) {
+            stream.missing.retain(|kind| *kind != kind_of(&from));
+            stream.lanes.push(first_lane(&from).map_err(unreadable)?);
+            chosen.push(from);
+        }
+        let is_done = stream.lanes.iter().all(is_known) && !stream.missing.iter().any(is_needed);
+        if is_done || !stream.read(control)? {
+            break;
+        }
         stream.lanes.iter_mut().for_each(Lane::clear);
     }
+    // Of what is still missing nobody has said that it is there. Should it
+    // turn up after all, the copy starts over.
+    let missing = match known.late {
+        true => Vec::new(),
+        false => stream.missing,
+    };
 
     let mut tracks = Vec::new();
     let mut lanes = Vec::new();
-    for (lane, from) in stream.lanes.iter().zip(&chosen) {
+    let mut found: Vec<_> = stream.lanes.iter().zip(&chosen).collect();
+    // The picture goes first.
+    found.sort_by_key(|(lane, _)| !tables::is_picture(lane.kind));
+    for (lane, from) in found {
         // A track that is listed and has nothing in it is left out.
         if !lane.heard {
             if let Some(reason) = lane.why_silent() {
@@ -194,7 +219,7 @@ pub(crate) fn open<'a>(
                 let mut params = StreamParams::video(id, Timescale(TIMESCALE), width, height);
                 params.sample_entry = codec.entry();
                 params.extradata = description.record;
-                let media = Media::Picture(Box::new(Picture::new(codec, place)));
+                let media = Media::Picture(Box::new(Picture::new(codec, known.place)));
                 (params, Named::from(named), media)
             }
             Media::Sound(sound) => {
@@ -209,15 +234,20 @@ pub(crate) fn open<'a>(
         let mut wrote = StreamDesc::new(wrote);
         wrote.language =
             input::said_language(input, wrote.kind(), 0).or_else(|| language::tag(params.language));
-        lanes.push(Lane::new(media, lane.kind, from.pid));
+        // The first table may not have it, and another stream in its packets.
+        let same = |stream: &&Elementary| (stream.kind, stream.pid) == (from.kind, from.pid);
+        let pid = program.streams.iter().find(same).map(|stream| stream.pid);
+        lanes.push(Lane::new(media, lane.kind, pid));
         tracks.push(Found {
             params,
             edits: Vec::new(),
             wrote,
         });
     }
+    let mut samples = Stream::new(stream.pieces, true, program.program, lanes);
+    samples.missing = missing;
     Ok(Opened {
-        samples: Box::new(Stream::new(stream.pieces, true, program.program, lanes)),
+        samples: Box::new(samples),
         movie_timescale: TIMESCALE,
         tracks,
     })
@@ -279,34 +309,29 @@ fn find_program(pieces: &mut Pieces<'_>, control: &Control) -> Result<Option<Pmt
     Ok(table.cloned())
 }
 
-/// The streams of a program that are copied: the first with a picture and
-/// the first with sound that can be. Or why it can't be done.
-fn choose(program: &Pmt, take: Take) -> Result<Vec<Elementary>, String> {
-    let streams = &program.streams;
-    if streams.iter().any(tables::is_encrypted) {
-        return Err(ENCRYPTED.into());
+/// A stream as it is read to learn its settings. Or why it can't be copied.
+fn first_lane(stream: &Elementary) -> Result<Lane, String> {
+    let media = match codec(stream.kind) {
+        // The first settings are what is wanted here, whatever comes later.
+        Some(codec) => Media::Picture(Box::new(Picture::new(codec, Place::Pictures))),
+        None if tables::is_copied(stream.kind) => Media::Sound(Sound::new(None)),
+        None => {
+            let what = match kind_of(stream) {
+                StreamKind::Video => "video",
+                _ => "audio",
+            };
+            return Err(format!(
+                "its {what} is {}, which can't be copied yet",
+                tables::name(stream.kind)
+            ));
+        }
+    };
+    Ok(Lane::new(media, stream.kind, Some(stream.pid)))
+}
+
+fn kind_of(stream: &Elementary) -> StreamKind {
+    match tables::is_picture(stream.kind) {
+        true => StreamKind::Video,
+        false => StreamKind::Audio,
     }
-    let mut chosen = Vec::new();
-    for kind in [StreamKind::Video, StreamKind::Audio] {
-        let (what, fits): (_, fn(Kind) -> bool) = match kind {
-            StreamKind::Video if take == Take::FirstAudio => continue,
-            StreamKind::Video => ("video", tables::is_picture),
-            _ => ("audio", tables::is_sound),
-        };
-        let mut all = streams.iter().filter(|stream| fits(stream.kind));
-        let copied = |kind| kind == Kind::Adts || codec(kind).is_some();
-        let Some(best) = all.clone().find(|stream| copied(stream.kind)) else {
-            match all.next() {
-                None => continue,
-                Some(other) => {
-                    return Err(format!(
-                        "its {what} is {}, which can't be copied yet",
-                        tables::name(other.kind)
-                    ));
-                }
-            }
-        };
-        chosen.push(best.clone());
-    }
-    Ok(chosen)
 }

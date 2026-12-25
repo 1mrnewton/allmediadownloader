@@ -6,6 +6,7 @@
 //! time, and every piece of an HLS stream starts with them. A later one may
 //! say something else than the one before, so all of them are read.
 
+use allmedia_media::StreamKind;
 use cutlass_mpegts::{
     packet::PAT_PID,
     psi::{self, Elementary, Kind, PatEntry, Pmt},
@@ -154,6 +155,23 @@ pub(crate) fn is_sound(kind: Kind) -> bool {
         kind,
         Kind::Adts | Kind::Latm | Kind::Ac3 | Kind::Eac3 | Kind::MpegAudio | Kind::Opus
     )
+}
+
+/// The first stream of a program that has pictures, or sound. One that can be
+/// copied goes before one that can't.
+pub(crate) fn first(program: &Pmt, kind: StreamKind) -> Option<&Elementary> {
+    let fits = match kind {
+        StreamKind::Video => is_picture,
+        _ => is_sound,
+    };
+    let mut all = program.streams.iter().filter(|stream| fits(stream.kind));
+    let copied = all.clone().find(|stream| is_copied(stream.kind));
+    copied.or_else(|| all.next())
+}
+
+/// Whether a stream of this kind can be copied into an MP4.
+pub(crate) fn is_copied(kind: Kind) -> bool {
+    matches!(kind, Kind::H264 | Kind::Hevc | Kind::Adts)
 }
 
 /// What a stream of this kind is called.

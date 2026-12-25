@@ -62,6 +62,17 @@ pub(crate) enum Step {
     },
 }
 
+/// What a run has learnt about its inputs that a copy has to know from the
+/// start. Nearly always that is nothing.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Known {
+    /// Where the parameter sets of pictures go.
+    pub(crate) place: Place,
+    /// Whether the picture or the sound of an input may turn up late, so
+    /// that all of it has to be looked through for them.
+    pub(crate) late: bool,
+}
+
 /// Why the copy can't go on.
 #[derive(Debug)]
 pub(crate) enum Stop {
@@ -69,6 +80,9 @@ pub(crate) enum Stop {
     /// can't hold. It can be done when they are put among the pictures from
     /// the start.
     SetsChange,
+    /// Picture or sound turns up that the start of the input had no word
+    /// of. An MP4 needs to know its tracks from the start.
+    LateTrack,
     Failed(MediaError),
 }
 
@@ -105,12 +119,11 @@ pub(crate) struct Opened<'a> {
 }
 
 /// Opens an input and picks the tracks to copy from it into a file of the
-/// kind `out`. `place` is where the parameter sets of its pictures go, when
-/// they come among them.
+/// kind `out`.
 pub(crate) fn open<'a>(
     input: &Input,
     out: Container,
-    place: Place,
+    known: Known,
     watch: &'a Watch<'a>,
 ) -> Result<Opened<'a>, Stop> {
     let mut pieces = Pieces::open(&input.paths, watch)?;
@@ -125,7 +138,7 @@ pub(crate) fn open<'a>(
             Container::M4a => Take::FirstAudio,
             _ => input.take,
         };
-        ts::open(pieces, input, take, place, watch.control)?
+        ts::open(pieces, input, take, known, watch.control)?
     } else {
         mp4::open(pieces, input, watch.control)?
     };
