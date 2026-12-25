@@ -46,12 +46,11 @@ pub(super) struct Part<'m> {
 }
 
 impl Part<'_> {
-    /// Its own protection, or that of the set around it.
-    fn protection(&self) -> Protection {
-        if self.representation.protection.is_drm() {
-            return self.representation.protection.clone();
-        }
-        self.set.protection()
+    /// Its own protection, which takes in all that is said around it: by the
+    /// set, the period and the manifest. A protected encoding beside it in
+    /// the set says nothing about this one.
+    fn protection(&self) -> &Protection {
+        &self.representation.protection
     }
 
     /// Why this cannot be a part of a track, or what kind it is a part of.
@@ -152,7 +151,7 @@ pub(super) fn select<'m>(manifest: &'m Manifest, id: &str) -> Result<Vec<Part<'m
     let named = || parts(manifest).filter(|(_, name, _)| *name == id);
     for (_, _, part) in named() {
         if let Protection::Drm(system) = part.protection() {
-            return Err(StreamError::drm(&system));
+            return Err(StreamError::drm(system));
         }
     }
     if manifest.is_live() {
@@ -200,7 +199,7 @@ pub(super) fn plan(
             continue;
         };
         let drm = parts.iter().find_map(|part| match part.protection() {
-            Protection::Drm(system) => Some(system_name(&system)),
+            Protection::Drm(system) => Some(system_name(system)),
             Protection::Clear => None,
         });
         if drm.is_some() {

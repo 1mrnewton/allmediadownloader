@@ -672,20 +672,25 @@ async fn a_track_under_drm_is_never_asked_for() {
 async fn a_clear_track_beside_a_protected_one_can_be_fetched() {
     let (init, segments) = media(15, 2);
     let locked = video("hd", &format!("{WIDEVINE}{BY_NUMBER}"));
-    let manifest = on_demand(
-        8,
-        &format!("<Period>{locked}{}</Period>", video("v", BY_NUMBER)),
-    );
-    let server = serve(&manifest, numbered("/v/", &init, &segments)).await;
-    let plan = plan(&server).await.unwrap();
-    assert_eq!(plan.tracks.len(), 1);
-    assert_eq!(plan.protected.as_deref(), Some("Widevine"));
+    let two_sets = format!("{locked}{}", video("v", BY_NUMBER));
+    let one_set = two_sets.replace("</AdaptationSet><AdaptationSet mimeType='video/mp4'>", "");
+    assert_eq!(one_set.matches("<AdaptationSet").count(), 1);
+    for sets in [two_sets, one_set] {
+        let manifest = on_demand(8, &format!("<Period>{sets}</Period>"));
+        let server = serve(&manifest, numbered("/v/", &init, &segments)).await;
+        let plan = plan(&server).await.unwrap();
+        let ids: Vec<&str> = plan.tracks.iter().map(|track| &*track.id).collect();
+        assert_eq!(ids, ["v"]);
+        assert_eq!(plan.protected.as_deref(), Some("Widevine"));
 
-    let folder = folder("dash-half-drm");
-    assert!(fetch(&server, "v", &folder).await.is_ok());
-    let locked = fetch(&server, "hd", &folder).await;
-    assert!(matches!(locked, Err(StreamError::Drm { .. })));
-    std::fs::remove_dir_all(folder).unwrap();
+        let folder = folder("dash-half-drm");
+        let locked = fetch(&server, "hd", &folder).await;
+        assert!(matches!(locked, Err(StreamError::Drm { .. })));
+        // The manifest for the plan and for the fetch, and nothing else.
+        assert_eq!(server.targets(), [MANIFEST, MANIFEST]);
+        assert!(fetch(&server, "v", &folder).await.is_ok());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
 }
 
 #[tokio::test]

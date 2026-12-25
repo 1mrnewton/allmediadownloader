@@ -157,8 +157,8 @@ fetched and they are compared: when they differ, the fetch ends in
 each.
 
 **Not fetched**: live manifests and those that do not say where the stream ends
-(`StreamError::Live`), and tracks under any `ContentProtection`
-(`StreamError::Drm`), which is looked at before anything else in the manifest
+(`StreamError::Live`), and tracks under any `ContentProtection`, of their own
+or of the set, period or manifest around them (`StreamError::Drm`), which is looked at before anything else in the manifest
 and before any segment is asked for.
 
 ## Stopping and carrying on
