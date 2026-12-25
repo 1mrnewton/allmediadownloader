@@ -1,4 +1,5 @@
-//! End-to-end engine tests against the local test server in `support/`.
+//! End-to-end engine tests against the local test server from
+//! `allmedia-testkit`.
 
 #![allow(clippy::unwrap_used)]
 
@@ -80,6 +81,22 @@ fn part_path(dest: &Path) -> PathBuf {
     p.into()
 }
 
+/// Compares a downloaded file with what the server holds. On a mismatch it
+/// names the first wrong offset instead of printing megabytes.
+#[track_caller]
+fn assert_file(path: &Path, expected: &[u8]) {
+    let got = std::fs::read(path).unwrap();
+    assert_eq!(got.len(), expected.len(), "file length");
+    if let Some(i) = got.iter().zip(expected).position(|(a, b)| a != b) {
+        panic!(
+            "byte {i} is {} but the server has {} ({} bytes differ)",
+            got[i],
+            expected[i],
+            got.iter().zip(expected).filter(|(a, b)| a != b).count()
+        );
+    }
+}
+
 async fn wait_for_bytes(handle: &allmedia_engine::DownloadHandle, bytes: u64) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while handle.progress().downloaded < bytes {
@@ -111,7 +128,7 @@ async fn multi_connection_download_is_byte_exact() {
             bytes: server.body.len() as u64
         }
     );
-    assert_eq!(std::fs::read(&dest).unwrap(), *server.body);
+    assert_file(&dest, &server.body);
     assert!(!part_path(&dest).exists(), "part file renamed away");
     // Probe + at least one request per connection.
     assert!(server.state.range_requests.load(Ordering::SeqCst) >= 5);
@@ -141,7 +158,7 @@ async fn idle_connections_steal_work_from_slow_ones() {
     engine().start(req).wait().await.unwrap();
     let elapsed = start.elapsed();
 
-    assert_eq!(std::fs::read(&dest).unwrap(), *server.body);
+    assert_file(&dest, &server.body);
     let log = server.state.range_log.lock().unwrap().clone();
     // probe + 4 initial ranges; anything more came from steals.
     assert!(log.len() > 5, "expected steals, got {log:?}");
@@ -172,7 +189,7 @@ async fn server_without_ranges_uses_one_connection() {
         .wait()
         .await
         .unwrap();
-    assert_eq!(std::fs::read(&dest).unwrap(), *server.body);
+    assert_file(&dest, &server.body);
     assert_eq!(server.state.max_active.load(Ordering::SeqCst), 1);
 }
 
@@ -208,7 +225,7 @@ async fn pause_then_resume_continues_where_it_stopped() {
     req.resume = Some(state);
     engine.start(req).wait().await.unwrap();
 
-    assert_eq!(std::fs::read(&dest).unwrap(), *server.body);
+    assert_file(&dest, &server.body);
     // No range asked for on resume may start inside bytes we already had.
     // (Bytes the server pushed into socket buffers for a connection later cut
     // short by a steal are normal in-flight waste, so we check requests, not
@@ -234,6 +251,82 @@ async fn pause_then_resume_continues_where_it_stopped() {
             );
         }
     }
+}
+
+/// Runs a download until `bytes` are on disk, pauses it and returns the
+/// state to resume from. The server must be slow enough not to finish first.
+async fn pause_after(
+    engine: &Engine,
+    server: &allmedia_testkit::Server,
+    dest: &Path,
+    bytes: u64,
+) -> ResumeState {
+    let handle = engine.start(request(server.url(), dest));
+    wait_for_bytes(&handle, bytes).await;
+    handle.pause();
+    let Outcome::Paused(Some(state)) = handle.wait().await.unwrap() else {
+        panic!("expected a resumable pause");
+    };
+    assert!(state.downloaded() >= bytes);
+    state
+}
+
+#[tokio::test]
+async fn resume_without_its_part_file_starts_over() {
+    let server = serve(ServerConfig {
+        chunk_delay: Duration::from_millis(5),
+        ..ServerConfig::new(4 * MIB)
+    })
+    .await;
+    let dir = TempDir::new("resume-deleted");
+    let dest = dir.path("out.bin");
+    let engine = engine();
+    let state = pause_after(&engine, &server, &dest, MIB as u64).await;
+
+    // Someone cleaned up the folder while the download was paused.
+    std::fs::remove_file(part_path(&dest)).unwrap();
+    server.state.chunk_delay_ms.store(0, Ordering::SeqCst);
+    let served_before = server.state.bytes_served.load(Ordering::SeqCst);
+    let mut req = request(server.url(), &dest);
+    req.resume = Some(state);
+    let outcome = engine.start(req).wait().await.unwrap();
+
+    assert!(matches!(outcome, Outcome::Completed { .. }), "{outcome:?}");
+    assert_file(&dest, &server.body);
+    let served = server.state.bytes_served.load(Ordering::SeqCst) - served_before;
+    assert!(
+        served >= 4 * MIB as u64,
+        "should download everything again, got {served}"
+    );
+}
+
+#[tokio::test]
+async fn resume_with_a_truncated_part_file_starts_over() {
+    let server = serve(ServerConfig {
+        chunk_delay: Duration::from_millis(5),
+        ..ServerConfig::new(4 * MIB)
+    })
+    .await;
+    let dir = TempDir::new("resume-truncated");
+    let dest = dir.path("out.bin");
+    let engine = engine();
+    let state = pause_after(&engine, &server, &dest, MIB as u64).await;
+
+    // The part file lost its second half (a copy that was cut short, a
+    // sync tool, a full disk): the saved state no longer describes it.
+    let part = std::fs::OpenOptions::new()
+        .write(true)
+        .open(part_path(&dest))
+        .unwrap();
+    part.set_len(2 * MIB as u64).unwrap();
+    drop(part);
+    server.state.chunk_delay_ms.store(0, Ordering::SeqCst);
+    let mut req = request(server.url(), &dest);
+    req.resume = Some(state);
+    let outcome = engine.start(req).wait().await.unwrap();
+
+    assert!(matches!(outcome, Outcome::Completed { .. }), "{outcome:?}");
+    assert_file(&dest, &server.body);
 }
 
 #[tokio::test]
@@ -278,7 +371,7 @@ async fn connection_cap_reduces_connections_instead_of_failing() {
     let start = Instant::now();
     engine().start(req).wait().await.unwrap();
 
-    assert_eq!(std::fs::read(&dest).unwrap(), *server.body);
+    assert_file(&dest, &server.body);
     assert!(
         server.state.rejected.load(Ordering::SeqCst) > 0,
         "cap was exercised"
@@ -316,7 +409,7 @@ async fn resume_restarts_when_the_file_changed() {
     req.resume = Some(state);
     engine.start(req).wait().await.unwrap();
 
-    assert_eq!(std::fs::read(&dest).unwrap(), *server.body);
+    assert_file(&dest, &server.body);
     let served = server.state.bytes_served.load(Ordering::SeqCst) - served_before;
     assert!(
         served >= 2 * MIB as u64,
@@ -338,7 +431,7 @@ async fn dropped_connections_are_retried() {
         .wait()
         .await
         .unwrap();
-    assert_eq!(std::fs::read(&dest).unwrap(), *server.body);
+    assert_file(&dest, &server.body);
 }
 
 /// A source whose link can expire: refresh hands out the server's new path.
@@ -387,7 +480,7 @@ async fn expired_link_is_refreshed_mid_download() {
     server.state.chunk_delay_ms.store(0, Ordering::SeqCst);
 
     handle.wait().await.unwrap();
-    assert_eq!(std::fs::read(&dest).unwrap(), *server.body);
+    assert_file(&dest, &server.body);
     assert_eq!(
         source.refreshes.load(Ordering::SeqCst),
         1,
@@ -427,7 +520,7 @@ async fn speed_limit_is_respected() {
     engine().start(req).wait().await.unwrap();
     let elapsed = start.elapsed();
 
-    assert_eq!(std::fs::read(&dest).unwrap(), *server.body);
+    assert_file(&dest, &server.body);
     // 600 KiB at 400 KiB/s, minus a 100 KiB burst allowance ≈ 1.25 s.
     assert!(
         elapsed >= Duration::from_millis(1100),
