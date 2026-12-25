@@ -111,8 +111,8 @@ struct State {
     log: Mutex<Vec<Asked>>,
     /// The file, by version.
     bodies: Mutex<HashMap<usize, Arc<Vec<u8>>>>,
-    /// The transfers that run now and the most there were, by path.
-    transfers: Mutex<HashMap<String, (usize, usize)>>,
+    /// The transfers that run now, by path.
+    transfers: Mutex<HashMap<String, usize>>,
     replies: AtomicUsize,
     /// Connections that count for the cap.
     counted: Arc<AtomicUsize>,
@@ -164,10 +164,11 @@ impl Odd {
         self.state.log.lock().unwrap().clone()
     }
 
-    /// The most transfers that ran at the same time on this path.
-    pub(crate) fn most_at_once(&self, path: &str) -> usize {
+    /// The transfers that run on this path. One the other side has closed
+    /// counts until its next chunk.
+    pub(crate) fn running(&self, path: &str) -> usize {
         let transfers = self.state.transfers.lock().unwrap();
-        transfers.get(path).map_or(0, |(_, most)| *most)
+        transfers.get(path).copied().unwrap_or_default()
     }
 
     /// The file as it is served now.
@@ -199,9 +200,7 @@ struct Transfer<'a>(&'a State, String);
 impl<'a> Transfer<'a> {
     fn start(state: &'a State, path: String) -> Self {
         let mut transfers = state.transfers.lock().unwrap();
-        let (now, most) = transfers.entry(path.clone()).or_default();
-        *now += 1;
-        *most = (*most).max(*now);
+        *transfers.entry(path.clone()).or_default() += 1;
         Self(state, path)
     }
 }
@@ -209,7 +208,7 @@ impl<'a> Transfer<'a> {
 impl Drop for Transfer<'_> {
     fn drop(&mut self) {
         let mut transfers = self.0.transfers.lock().unwrap();
-        transfers.get_mut(&self.1).unwrap().0 -= 1;
+        *transfers.get_mut(&self.1).unwrap() -= 1;
     }
 }
 

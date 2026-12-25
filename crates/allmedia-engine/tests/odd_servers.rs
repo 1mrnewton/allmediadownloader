@@ -463,7 +463,9 @@ async fn a_dead_link_is_given_up_after_a_few_requests() {
 /// others still receive, which is how a server with a cap looks.
 #[tokio::test]
 async fn all_connections_come_back_with_a_fresh_link() {
-    for status in [403, 410] {
+    // A 410 is no cap, so the link is replaced at once, and the three slow
+    // connections are still at work on the old one.
+    for (status, at_least) in [(403, 6), (410, 5)] {
         let manners = Manners {
             dead_status: status,
             chunk_delay: Duration::from_millis(5),
@@ -487,14 +489,32 @@ async fn all_connections_come_back_with_a_fresh_link() {
         })
         .await;
         server.change(|m| m.alive = "/fresh.bin");
+        until("a fresh link", || server.running("/fresh.bin") > 0).await;
+        // All connections that receive, and those on the fresh link: without
+        // the ones that the server still serves on the old one.
+        let (mut all, mut fresh) = (Vec::new(), Vec::new());
+        while handle.progress().downloaded < 16 * MIB as u64 {
+            let old = server.running("/file.bin");
+            let connections = usize::from(handle.progress().connections);
+            all.push(connections);
+            fresh.push(connections.saturating_sub(old));
+            assert!(all.len() < 10_000, "stalled");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
         assert_complete(handle.wait().await, &dest, &server.content());
 
         assert_eq!(source.refreshes.load(Ordering::SeqCst), 1);
         let log = server.log();
         let on_fresh: Vec<_> = log.iter().filter(|a| a.path == "/fresh.bin").collect();
-        let at_once = server.most_at_once("/fresh.bin");
-        println!("{status}: {} requests, {at_once} at once", on_fresh.len());
-        assert!(at_once >= 6, "{status}: only {at_once} came back");
+        // Not for a moment, but in twenty readings.
+        let most = |mut readings: Vec<usize>| {
+            readings.sort_unstable_by(|a, b| b.cmp(a));
+            readings.get(19).copied().unwrap_or_default()
+        };
+        let (all, fresh) = (most(all), most(fresh));
+        println!("{status}: {all} at work, {fresh} of them on the fresh link");
+        assert!(all >= 7, "{status}: only {all} at work");
+        assert!(fresh >= at_least, "{status}: only {fresh} came back");
         // One goes first, and the others follow when it receives.
         assert!(on_fresh[1].at > on_fresh[0].at);
     }
