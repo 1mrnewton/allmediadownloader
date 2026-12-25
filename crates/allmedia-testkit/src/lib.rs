@@ -71,6 +71,41 @@ pub struct State {
     /// 429, like servers that cap connections per client.
     pub max_conns: AtomicUsize,
     pub rejected: AtomicUsize,
+    /// Every request received, in order, with its headers: lets a test
+    /// assert which headers reached this server (cookies after a redirect,
+    /// `If-Range`, a user agent). See [`State::requests_to`].
+    pub request_log: Mutex<Vec<RequestRecord>>,
+}
+
+impl State {
+    /// The logged requests for one path (including its query string).
+    pub fn requests_to(&self, path: &str) -> Vec<RequestRecord> {
+        let log = self.request_log.lock().unwrap();
+        log.iter().filter(|r| r.path == path).cloned().collect()
+    }
+}
+
+/// One request as a test server received it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestRecord {
+    /// `GET`, `POST`, ...
+    pub method: String,
+    /// Path and query, exactly as sent.
+    pub path: String,
+    /// Headers in the order received, names as sent.
+    pub headers: Vec<(String, String)>,
+    /// The request body (read when the request has a `Content-Length`).
+    pub body: Vec<u8>,
+}
+
+impl RequestRecord {
+    /// The first header with this name, ignoring case.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
 }
 
 pub struct Server {
@@ -116,29 +151,49 @@ pub async fn serve(config: ServerConfig) -> Server {
     Server { base, state, body }
 }
 
-struct Request {
-    path: String,
-    range: Option<String>,
-}
-
-async fn read_request(socket: &mut TcpStream) -> Option<Request> {
+/// Reads one request: the head, then as many body bytes as `Content-Length`
+/// says.
+async fn read_request(socket: &mut TcpStream) -> Option<RequestRecord> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 2048];
-    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+    let head_end = loop {
+        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i;
+        }
         let n = socket.read(&mut chunk).await.ok()?;
         if n == 0 {
             return None;
         }
         buf.extend_from_slice(&chunk[..n]);
-    }
-    let text = String::from_utf8_lossy(&buf);
-    let mut lines = text.split("\r\n");
-    let path = lines.next()?.split(' ').nth(1)?.to_owned();
-    let range = lines
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+    let mut lines = head.split("\r\n");
+    let mut first = lines.next()?.split(' ');
+    let method = first.next()?.to_owned();
+    let path = first.next()?.to_owned();
+    let headers: Vec<(String, String)> = lines
         .filter_map(|l| l.split_once(':'))
-        .find(|(k, _)| k.eq_ignore_ascii_case("range"))
-        .map(|(_, v)| v.trim().to_owned());
-    Some(Request { path, range })
+        .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+        .collect();
+
+    let mut record = RequestRecord {
+        method,
+        path,
+        headers,
+        body: buf[head_end + 4..].to_vec(),
+    };
+    let want: usize = record
+        .header("content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    while record.body.len() < want {
+        let n = socket.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            break;
+        }
+        record.body.extend_from_slice(&chunk[..n]);
+    }
+    Some(record)
 }
 
 /// `bytes=a-b` or `bytes=a-` → inclusive (start, end), clamped to the body.
@@ -166,6 +221,8 @@ async fn handle(
         return Ok(());
     };
     state.requests.fetch_add(1, Ordering::SeqCst);
+    state.request_log.lock().unwrap().push(req.clone());
+    let range = req.header("range").map(str::to_owned);
 
     if req.path != *state.valid_path.lock().unwrap() {
         let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -174,9 +231,9 @@ async fn handle(
 
     let etag = state.etag.lock().unwrap().clone();
     let len = body.len();
-    let ranged = state.ranges.load(Ordering::SeqCst) && req.range.is_some();
+    let ranged = state.ranges.load(Ordering::SeqCst) && range.is_some();
     let cap = state.max_conns.load(Ordering::SeqCst);
-    let is_probe = req.range.as_deref() == Some("bytes=0-0");
+    let is_probe = range.as_deref() == Some("bytes=0-0");
     if ranged && !is_probe && cap > 0 && state.active.load(Ordering::SeqCst) >= cap {
         state.rejected.fetch_add(1, Ordering::SeqCst);
         let resp =
@@ -185,12 +242,9 @@ async fn handle(
     }
     let (status, start, end) = if ranged {
         state.range_requests.fetch_add(1, Ordering::SeqCst);
-        state
-            .range_log
-            .lock()
-            .unwrap()
-            .push(req.range.clone().unwrap());
-        match parse_range(req.range.as_deref().unwrap(), len) {
+        let range = range.unwrap_or_default();
+        state.range_log.lock().unwrap().push(range.clone());
+        match parse_range(&range, len) {
             Some((s, e)) => ("206 Partial Content", s, e),
             None => {
                 let resp = format!(
