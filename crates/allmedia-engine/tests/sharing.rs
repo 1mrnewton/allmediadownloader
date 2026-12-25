@@ -117,7 +117,6 @@ fn assert_all_authorized(server: &Server, requests: &[RequestRecord]) {
 }
 
 #[tokio::test]
-#[ignore = "reproduces the fault; the fix follows"]
 async fn credentials_in_a_link_go_with_every_request() {
     let server = serve(ServerConfig::new(4 * MIB + 17)).await;
     let plain = server.require_basic_auth("/file.bin", USER, PASSWORD);
@@ -140,7 +139,6 @@ async fn credentials_in_a_link_go_with_every_request() {
 }
 
 #[tokio::test]
-#[ignore = "reproduces the fault; the fix follows"]
 async fn credentials_in_a_link_go_with_a_single_connection_download() {
     let server = serve(ServerConfig {
         ranges: false,
@@ -164,7 +162,6 @@ async fn credentials_in_a_link_go_with_a_single_connection_download() {
 }
 
 #[tokio::test]
-#[ignore = "reproduces the fault; the fix follows"]
 async fn escaped_characters_in_credentials_are_sent_as_typed() {
     // `@` and `:` can only be written escaped inside a link. The server must
     // get the characters the user meant.
@@ -210,7 +207,6 @@ async fn credentials_in_a_link_are_not_sent_on_to_another_host() {
 }
 
 #[tokio::test]
-#[ignore = "reproduces the fault; the fix follows"]
 async fn credentials_in_a_link_stay_after_a_redirect_on_the_same_host() {
     let server = serve(ServerConfig::new(3 * MIB)).await;
     server.redirect("/download", "/file.bin");
@@ -260,7 +256,6 @@ impl Source for Relinking {
 }
 
 #[tokio::test]
-#[ignore = "reproduces the fault; the fix follows"]
 async fn credentials_in_a_link_go_with_requests_after_a_refresh() {
     let server = serve(ServerConfig {
         chunk_delay: Duration::from_millis(5),
@@ -313,7 +308,6 @@ fn all_text(e: &EngineError) -> String {
 }
 
 #[tokio::test]
-#[ignore = "reproduces the fault; the fix follows"]
 async fn a_password_in_a_link_appears_in_no_error_text() {
     // Refused by the server: the password is wrong.
     let server = serve(ServerConfig::new(MIB)).await;

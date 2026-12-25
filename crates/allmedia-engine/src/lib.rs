@@ -19,7 +19,8 @@
 //! - **Retries** count failures in a row: a connection that keeps breaking
 //!   but keeps delivering is retried until the file is complete.
 //! - **Credentials stay home**: cookies and `Authorization` given for a link
-//!   are not sent to another host it redirects to.
+//!   are not sent to another host it redirects to. A user name and password
+//!   inside a link go with every request for the file, under the same rule.
 //! - **Speed limits**: a [`RateLimiter`] per download and one engine-wide,
 //!   both adjustable live.
 //! - Falls back to one connection when the server doesn't support ranges.

@@ -408,7 +408,12 @@ async fn run(
     if let Some(total) = info.total {
         shared.total.store(total, Ordering::Relaxed);
     }
-    info!(url = %info.url, total = ?info.total, ranges = info.ranges, "download starting");
+    info!(
+        url = %probe::without_login(&info.url),
+        total = ?info.total,
+        ranges = info.ranges,
+        "download starting"
+    );
 
     if info.segmentable() {
         run_segmented(&engine, &request, req, &info, &shared).await

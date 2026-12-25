@@ -20,7 +20,10 @@ A multi-connection HTTP download engine ("download accelerator") for tokio apps.
   keeps delivering is retried until the file is complete; `max_retries`
   failures without a new byte end the download.
 - **Credentials stay with their host**: `Cookie` and `Authorization` headers
-  given for a link are not sent to another host it redirects to.
+  given for a link are not sent to another host it redirects to. A user name
+  and password inside a link (`https://user:password@host/file`) go with
+  every request for the file as `Authorization: Basic`, under the same rule,
+  and are kept out of addresses, errors and log lines.
 - **Safe file names**: `sanitize_filename` gives a name that works on every
   OS, at most 240 bytes, with its extension kept.
 - **Adapts to connection caps**: when a server answers extra connections with
