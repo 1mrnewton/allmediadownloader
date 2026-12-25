@@ -2,11 +2,13 @@
 
 #![warn(missing_docs)]
 
+mod browser;
 mod cookie;
 mod cookies_txt;
 mod domain;
 mod error;
 mod file;
+mod json;
 mod list;
 mod time;
 

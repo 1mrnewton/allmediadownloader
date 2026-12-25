@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use crate::{Cookie, Error, Place, Reason, Refused, cookies_txt, domain, file};
+use crate::{Cookie, Error, Place, Reason, Refused, browser, cookies_txt, domain, file};
 
 /// The cookies read from a `cookies.txt` or from what the browser extension
 /// sent.
@@ -49,6 +49,19 @@ impl CookieList {
     /// [`from_cookies_txt`](Self::from_cookies_txt).
     pub fn open_cookies_txt(path: &Path) -> Result<Self, Error> {
         Self::from_cookies_txt(&file::read(path, Self::MAX_BYTES)?)
+    }
+
+    /// Reads a JSON list of cookies with the fields the browsers' `cookies`
+    /// interface gives an extension.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TooLarge`], [`Error::TooManyCookies`], and
+    /// [`Error::NotAList`] if it is no list of objects or a field is of
+    /// another kind than the browsers give it.
+    pub fn from_browser_json(bytes: &[u8]) -> Result<Self, Error> {
+        Self::check_size(bytes)?;
+        browser::read(bytes)
     }
 
     fn check_size(bytes: &[u8]) -> Result<(), Error> {
