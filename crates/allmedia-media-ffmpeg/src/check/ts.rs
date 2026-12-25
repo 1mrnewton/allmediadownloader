@@ -5,9 +5,12 @@
 //! goes on after it without a word. So every packet's header is looked at,
 //! not only the first few.
 
-use std::io::{Read, Seek};
+use std::{
+    collections::BTreeMap,
+    io::{Read, Seek},
+};
 
-use super::{Bytes, Fault, SCRAP};
+use super::{Bytes, Fault, SCRAP, crc::crc};
 
 const PACKET: usize = 188;
 const SYNC: u8 = 0x47;
@@ -46,8 +49,22 @@ fn find(bytes: &[u8], within: usize) -> Option<(usize, usize)> {
 /// every piece says again which streams there are.
 #[derive(Debug, Default)]
 pub(super) struct Stream {
-    /// Where the programmes' own tables are.
-    tables: Vec<u16>,
+    /// The tables that say what is in the stream, by the number their
+    /// packets have: the list of programmes, and each programme's own.
+    tables: BTreeMap<u16, Table>,
+}
+
+/// A table as it arrives. One with many tracks, or with much to say about
+/// them, takes more than a packet.
+#[derive(Debug, Default)]
+struct Table {
+    /// What there is of it.
+    bytes: Vec<u8>,
+    /// The number of the last packet, which goes round from 0 to 15.
+    count: Option<u8>,
+    /// Whether some of it may be missing or wrong. Then its checksum says
+    /// whether it counts.
+    doubtful: bool,
 }
 
 /// Goes through a file, or a piece of a stream, packet by packet.
@@ -81,35 +98,112 @@ pub(super) fn look(
 }
 
 impl Stream {
-    /// How a packet says that it is encrypted, if it does.
+    /// How a packet says that the stream is encrypted, if it does.
     ///
     /// Broadcast scrambling is marked in every packet. HLS sample encryption
     /// leaves the packets alone and has stream types of its own.
     fn protection(&mut self, packet: &[u8; PACKET]) -> Option<&'static str> {
-        // Marked as damaged by whoever received it: nothing in it counts.
-        if packet[1] & 0x80 != 0 {
-            return None;
-        }
         let pid = u16::from_be_bytes([packet[1] & 0x1f, packet[2]]);
-        if pid != 0x1fff && packet[3] & 0xc0 != 0 {
+        // Unless whoever received it marked it as damaged.
+        if pid != 0x1fff && packet[3] & 0xc0 != 0 && !is_damaged(packet) {
             return Some("scrambled");
         }
-        let starts_here = packet[1] & 0x40 != 0;
-        if !starts_here || (pid != 0 && !self.tables.contains(&pid)) {
-            return None;
-        }
-        let section = section(packet)?;
-        if pid == 0 {
-            for table in programmes(section) {
-                if !self.tables.contains(&table) {
-                    self.tables.push(table);
-                }
+        let table = match pid {
+            0 => self.tables.entry(0).or_default(),
+            _ => self.tables.get_mut(&pid)?,
+        };
+        let mut encrypted = false;
+        let mut programmes = Vec::new();
+        table.push(packet, |section| match section.first() {
+            Some(&PROGRAMMES) if pid == 0 => programmes.extend(tables_of(section)),
+            Some(&PROGRAMME) if pid != 0 => {
+                encrypted |= stream_types(section).any(is_encrypted);
             }
-        } else if stream_types(section).any(is_encrypted) {
-            return Some("SAMPLE-AES");
+            _ => {}
+        });
+        for pid in programmes {
+            self.tables.entry(pid).or_default();
         }
-        None
+        encrypted.then_some("SAMPLE-AES")
     }
+}
+
+/// What the list of programmes and a programme's own table begin with.
+const PROGRAMMES: u8 = 0;
+const PROGRAMME: u8 = 2;
+
+/// Fills the rest of a packet behind a table.
+const FILLING: u8 = 0xff;
+
+impl Table {
+    /// Takes the next packet and hands over each table that is complete with
+    /// it. ffmpeg puts them together by the same rules, and one that it can
+    /// read has to be read here.
+    fn push(&mut self, packet: &[u8; PACKET], mut each: impl FnMut(&[u8])) {
+        let (has_extra, has_payload) = (packet[3] & 0x20 != 0, packet[3] & 0x10 != 0);
+        if !has_extra && !has_payload {
+            return;
+        }
+        let count = packet[3] & 0x0f;
+        let before = self.count.replace(count);
+        if !has_payload {
+            return;
+        }
+        let extra = has_extra.then_some(usize::from(packet[4]));
+        let starts_over = extra.is_some_and(|len| len > 0 && packet[5] & 0x80 != 0);
+        let follows = starts_over || before.is_none_or(|before| (before + 1) & 0x0f == count);
+        let payload = packet
+            .get(extra.map_or(4, |len| 5 + len)..)
+            .unwrap_or_default();
+
+        let (rest, start) = if packet[1] & 0x40 != 0 {
+            // The first byte says how much of the table before this one is
+            // still to come.
+            let Some((&rest, payload)) = payload.split_first() else {
+                return;
+            };
+            let Some((rest, start)) = payload.split_at_checked(rest.into()) else {
+                return;
+            };
+            (rest, Some(start))
+        } else {
+            (payload, None)
+        };
+        // A packet may be sent twice. One that is out of order for any other
+        // reason leaves a gap.
+        if follows && !self.bytes.is_empty() {
+            self.doubtful |= is_damaged(packet);
+            self.bytes.extend_from_slice(rest);
+            self.hand_over(&mut each);
+        } else if before != Some(count) {
+            self.doubtful = true;
+        }
+        if let Some(start) = start.filter(|start| !start.is_empty()) {
+            self.bytes.clear();
+            self.bytes.extend_from_slice(start);
+            self.doubtful = is_damaged(packet);
+            self.hand_over(&mut each);
+        }
+    }
+
+    fn hand_over(&mut self, each: &mut impl FnMut(&[u8])) {
+        while let Some(len) = section_length(&self.bytes) {
+            let Some(section) = self.bytes.get(..len) else {
+                return;
+            };
+            if !self.doubtful || crc(u32::MAX, section) == 0 {
+                each(section);
+            }
+            self.bytes.drain(..len);
+        }
+        if self.bytes.first() == Some(&FILLING) {
+            self.bytes.clear();
+        }
+    }
+}
+
+fn is_damaged(packet: &[u8; PACKET]) -> bool {
+    packet[1] & 0x80 != 0
 }
 
 fn is_encrypted(stream_type: u8) -> bool {
@@ -117,29 +211,23 @@ fn is_encrypted(stream_type: u8) -> bool {
     matches!(stream_type, 0xdb | 0xcf | 0xc1 | 0xc2)
 }
 
-/// The table a packet carries, without what comes before it.
-fn section(packet: &[u8; PACKET]) -> Option<&[u8]> {
-    let payload = match packet[3] & 0x30 {
-        0x10 => 4,
-        0x30 => 5 + usize::from(packet[4]),
-        _ => return None,
+/// How long the table is that starts here, when there is one and enough of
+/// it to tell.
+fn section_length(bytes: &[u8]) -> Option<usize> {
+    let [id, high, low, ..] = *bytes else {
+        return None;
     };
-    let pointer = usize::from(*packet.get(payload)?);
-    packet.get(payload + 1 + pointer..)
+    (id != FILLING).then(|| 3 + usize::from(u16::from_be_bytes([high & 0x0f, low])))
 }
 
-/// A table's bytes after its fixed header and before its checksum, as far as
-/// this packet has them.
+/// A table's bytes after its fixed header and before its checksum.
 fn body(section: &[u8], header: usize) -> &[u8] {
-    let len = section.get(1..3).map_or(0, |bytes| {
-        usize::from(u16::from_be_bytes([bytes[0] & 0x0f, bytes[1]]))
-    });
-    let end = (3 + len).saturating_sub(4).min(section.len());
+    let end = section.len().saturating_sub(4);
     section.get(header..end).unwrap_or(&[])
 }
 
 /// Where the list of programmes says each programme's own table is.
-fn programmes(section: &[u8]) -> impl Iterator<Item = u16> {
+fn tables_of(section: &[u8]) -> impl Iterator<Item = u16> {
     let (entries, _) = body(section, 8).as_chunks::<4>();
     entries
         .iter()
@@ -180,7 +268,7 @@ pub(super) mod tests {
         let mut out = vec![0, id, 0xb0 | high, low];
         out.extend_from_slice(header);
         out.extend_from_slice(entries);
-        out.extend([0; 4]);
+        out.extend(crc(u32::MAX, &out[1..]).to_be_bytes());
         out
     }
 
@@ -197,6 +285,113 @@ pub(super) mod tests {
             out.extend(packet(0x101, false, &[1; 184]));
         }
         out
+    }
+
+    /// A programme's table with this much said about the programme before
+    /// its streams are listed, in as many packets as that takes.
+    fn long_table(types: &[u8], about: usize) -> Vec<Vec<u8>> {
+        let entries: Vec<u8> = types.iter().flat_map(|t| [*t, 0xe1, 1, 0xf0, 0]).collect();
+        let [high, low] = u16::try_from(about).expect("small").to_be_bytes();
+        let mut header = vec![0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0 | high, low];
+        header.resize(header.len() + about, 7);
+        table(PROGRAMME, &header, &entries)
+            .chunks(PACKET - 4)
+            .enumerate()
+            .map(|(n, part)| {
+                let mut packet = packet(0x100, n == 0, part);
+                packet[3] |= u8::try_from(n % 16).expect("small");
+                packet
+            })
+            .collect()
+    }
+
+    /// The list of programmes, and then these packets.
+    fn with(packets: &[Vec<u8>]) -> Vec<u8> {
+        [&stream(&[])[..PACKET], &packets.concat()].concat()
+    }
+
+    #[test]
+    fn a_table_longer_than_a_packet() {
+        for about in (100..400).chain([1000]) {
+            assert!(look_at(&with(&long_table(&[0x1b, 0x0f], about))).is_ok());
+            for types in [[0xdb, 0xcf], [0x1b, 0xcf]] {
+                let packets = long_table(&types, about);
+                assert_eq!(packets.len(), (27 + about).div_ceil(184), "{about}");
+                protected(&with(&packets), "SAMPLE-AES");
+                // Each of them sent twice.
+                let twice: Vec<Vec<u8>> = packets
+                    .iter()
+                    .flat_map(|packet| [packet.clone(), packet.clone()])
+                    .collect();
+                protected(&with(&twice), "SAMPLE-AES");
+            }
+        }
+    }
+
+    #[test]
+    fn a_table_over_two_pieces() {
+        let packets = long_table(&[0xdb], 300);
+        let mut seen = Stream::default();
+        let first = with(&packets[..1]);
+        look(&mut bytes(&first), &mut seen).expect("nothing yet");
+        let found = look(&mut bytes(&packets[1]), &mut seen);
+        assert!(
+            matches!(found, Err(Fault::Damaged(0))),
+            "one packet proves nothing"
+        );
+        let rest = [&packets[1][..], &stream(&[])[..PACKET]].concat();
+        let found = look(&mut bytes(&rest), &mut seen);
+        assert!(matches!(found, Err(Fault::Protected(_))), "{found:?}");
+    }
+
+    #[test]
+    fn one_table_right_behind_another() {
+        // Something else first, and the programme's table in the middle of
+        // what is left of the second packet.
+        let other = table(0x40, &[9; 200], &[]);
+        let ours = table(
+            PROGRAMME,
+            &[0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0],
+            &[0xdb, 0xe1, 1, 0xf0, 0],
+        );
+        let both = [&other[..], &ours[1..]].concat();
+        let (first, second) = both.split_at(PACKET - 4);
+        let mut second = packet(0x100, false, second);
+        second[3] |= 1;
+        protected(
+            &with(&[packet(0x100, true, first), second.clone()]),
+            "SAMPLE-AES",
+        );
+        // The same, with the place where it starts given.
+        let left = other.len() - (PACKET - 4);
+        let rest = u8::try_from(left).expect("small");
+        let pointed = [&[rest][..], &both[PACKET - 4..]].concat();
+        let mut second = packet(0x100, true, &pointed);
+        second[3] |= 1;
+        protected(&with(&[packet(0x100, true, first), second]), "SAMPLE-AES");
+    }
+
+    #[test]
+    fn a_table_with_a_gap_says_nothing() {
+        // Behind the gap, what was said about the programme can look like
+        // the type of a stream.
+        let mut packets = long_table(&[0x1b; 80], 100);
+        assert_eq!(packets.len(), 3);
+        packets[2][4..].fill(0xdb);
+        packets.remove(1);
+        assert!(look_at(&with(&packets)).is_ok());
+
+        // Something that is not part of it between two parts is no gap, and
+        // neither is a packet that is marked as damaged and is not.
+        let mut packets = long_table(&[0xdb], 300);
+        let mut stray = packet(0x100, false, &[1; 184]);
+        stray[3] |= 9;
+        packets[1][3] = 0x10 | 10;
+        packets[1][1] |= 0x80;
+        packets.insert(1, stray);
+        protected(&with(&packets), "SAMPLE-AES");
+        packets[2][100] ^= 1;
+        assert!(look_at(&with(&packets)).is_ok());
     }
 
     #[test]

@@ -17,6 +17,7 @@
 
 mod asf;
 mod bytes;
+mod crc;
 mod frames;
 mod matroska;
 mod mp4;

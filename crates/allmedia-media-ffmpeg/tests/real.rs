@@ -1365,6 +1365,97 @@ fn protection_that_is_easily_missed() {
     assert_eq!(reason, "it is of a kind that is not known here");
 }
 
+/// Rewrites MPEG-TS of ffmpeg's: `about` bytes said of the programme before
+/// its streams are listed, and other types for them.
+fn with_long_tables(ts: &[u8], about: usize, types: [u8; 2]) -> Vec<u8> {
+    let checksum = |bytes: &[u8]| {
+        bytes.iter().fold(u32::MAX, |crc, byte| {
+            (0..8).fold(crc ^ u32::from(*byte) << 24, |crc, _| {
+                (crc << 1) ^ if crc >> 31 == 1 { 0x04c1_1db7 } else { 0 }
+            })
+        })
+    };
+    let mut count = 0;
+    let mut out = Vec::new();
+    for packet in ts.chunks(188) {
+        if packet[1..3] != [0x50, 0x00] {
+            out.extend(packet);
+            continue;
+        }
+        let old = &packet[5..];
+        let end = 3 + usize::from(old[1] & 0x0f) * 256 + usize::from(old[2]) - 4;
+        let streams = 12 + usize::from(old[11]);
+        let mut section = old[..10].to_vec();
+        section.extend((0xf000 | u16::try_from(about).expect("small")).to_be_bytes());
+        // Private descriptors, of which nobody but their maker knows more.
+        for part in vec![0xaa; about].chunks(200) {
+            section.extend([0xf0, u8::try_from(part.len() - 2).expect("small")]);
+            section.extend(&part[2..]);
+        }
+        let mut rest = &old[streams..end];
+        for kind in types {
+            let (one, more) = rest.split_at(5 + usize::from(rest[4]));
+            section.push(kind);
+            section.extend(&one[1..]);
+            rest = more;
+        }
+        let len = u16::try_from(section.len() + 4 - 3).expect("small");
+        section[1..3].copy_from_slice(&(0xb000 | len).to_be_bytes());
+        section.extend(checksum(&section).to_be_bytes());
+        for (n, part) in [&[0], &section[..]].concat().chunks(184).enumerate() {
+            let mut packet = vec![0x47, if n == 0 { 0x50 } else { 0x10 }, 0, 0x10 | count];
+            packet.extend(part);
+            packet.resize(188, 0xff);
+            out.extend(packet);
+            count = (count + 1) % 16;
+        }
+    }
+    out
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn protection_in_a_table_longer_than_a_packet() {
+    let folder = scratch("protected-long-table");
+    let file = mux(&folder, "h264+aac", "in.ts", "");
+    let ts = fs::read(&file).expect("read");
+    let out = Output::new(folder.join("out.mkv"), Container::Mkv);
+    let streams = vec![
+        stream(VideoCodec::H264, Container::Ts),
+        stream(AudioCodec::Aac, Container::Ts),
+    ];
+    let ops = || {
+        [
+            MediaOp::Remux {
+                input: Input::new(&file, streams.clone()),
+                out: out.clone(),
+            },
+            MediaOp::JoinSegments {
+                init: None,
+                segments: vec![file.clone()],
+                streams: streams.clone(),
+                out: out.clone(),
+            },
+        ]
+    };
+    for about in [100, 150, 160, 165, 170, 180, 300, 600] {
+        fs::write(&file, with_long_tables(&ts, about, [0x1b, 0x0f])).expect("write");
+        for op in ops() {
+            run(op).unwrap_or_else(|error| panic!("{about}: {error}"));
+            holds(&out.path, &["h264", "aac"], SECONDS);
+            fs::remove_file(&out.path).expect("removed");
+        }
+        for types in [[0xdb, 0xcf], [0x1b, 0xcf]] {
+            fs::write(&file, with_long_tables(&ts, about, types)).expect("write");
+            for op in ops() {
+                let (path, reason) = refused(op);
+                assert_eq!(path, file);
+                assert!(reason.contains("\"SAMPLE-AES\""), "{about}: {reason}");
+            }
+        }
+    }
+}
+
 /// The description of a file in fragments, and each fragment.
 fn fragments(file: &Path) -> (Vec<u8>, Vec<Vec<u8>>) {
     let bytes = fs::read(file).expect("read");
