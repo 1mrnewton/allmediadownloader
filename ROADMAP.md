@@ -13,6 +13,7 @@ Status legend: ✅ done · 🚧 in progress · ⏳ next · ○ planned
 | ✅ | [M1 Accelerator](#m1-accelerator-) | Multi-connection downloads with resume, and the `amd` CLI |
 | ✅ | [M2 Core + desktop window](#m2-core--desktop-window-) | Queue, persistence and crash recovery behind a gpui window |
 | 🚧 | [M3 Extractors I](#m3-extractors-i-) | Paste a TikTok/X/Reddit link, get the video |
+| ⏳ | [Design: the new look](#design-the-new-look-) | The window rebuilt to the design system: two themes, ruled rows, the segment bar |
 | ○ | [M4 Streams + YouTube](#m4-streams--youtube-) | HLS/DASH, merging on Cutlass, YouTube |
 | ○ | [M5 Browser](#m5-browser-) | Extension that catches videos on a page, native host, single instance, clipboard |
 | ○ | [M6 Torrents](#m6-torrents-) | BitTorrent engine written from scratch |
@@ -115,6 +116,28 @@ CLI, and the formats offered match what the site actually serves.
 
 **Not in M3:** anything that needs merging video + audio or HLS/DASH (that's M4).
 Sites that only serve those get "needs M4" until then.
+
+## Design: the new look ⏳
+
+The window's first look (dark, violet gradient, cards) is replaced by a planned
+design. Colours, type, spacing, components, motion and wording are set in the
+design system (`docs/DESIGN.md`, kept with the other design notes); the app
+reads every value from tokens in `apps/allmedia-desktop/src/theme.rs`. This
+runs alongside the milestones. The format sheet (M3), the torrent sheet (M6)
+and the details pane, settings and tray (M7) are built to the same design.
+
+- [ ] Tokens for a dark and a light theme that follow the system setting; the bundled typeface; a test that recomputes every contrast pair
+- [ ] The old look is gone everywhere: violet accent, gradients, glow, window blur, cards
+- [ ] Main window to the design: sidebar with filters and the speed meter, toolbar and link field, list header, two-line rows with the segment bar, status bar, empty states
+- [ ] Icons redrawn as one 16 px outline set, plus the 12 px state marks
+- [ ] Controls: buttons, inputs, menus, tooltips, toasts and banners, dialogs, one focus ring
+- [ ] Rows can be selected; row menu; removing asks first when it deletes data
+- [ ] Keyboard: every action reachable, the shortcuts, the macOS menu bar
+- [ ] Closing the window, quitting and a failed start behave as designed
+- [ ] The core supplies what the rows show: ranges on disk, source host, chosen format, queue position, times, error kinds, free disk space
+
+**Done when:** the reviewer's checklist at the end of the design system
+passes on the running app, in both themes.
 
 ## M4 Streams + YouTube ○
 
