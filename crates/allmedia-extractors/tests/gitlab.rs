@@ -233,7 +233,8 @@ async fn pages_are_named_without_a_request() {
             panic!("{link}: {got:?}");
         };
         assert_eq!(error.to_string(), words, "{link}");
-        // The longest message a row of the list has room for.
+        // The command line shows this as it is. The desktop app has words of
+        // its own for now; 100 characters is what one of its rows can hold.
         assert!(words.len() <= 100, "{words}");
     }
 }
