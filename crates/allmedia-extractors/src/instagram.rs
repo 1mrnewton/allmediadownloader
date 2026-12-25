@@ -15,6 +15,10 @@ const SITE: &str = "https://www.instagram.com";
 /// Defaults for values kept in the [`PatchSet`].
 const MEDIA_KEY: &str = "xdt_shortcode_media";
 const REFERER: &str = "https://www.instagram.com/";
+const APP_ID_HEADER: &str = "X-IG-App-ID";
+/// What stands right before each value in the post page.
+const TOKEN_MARKER: &str = r#""LSD",[],{"token":""#;
+const CSRF_MARKER: &str = r#""csrf_token":""#;
 /// Words in the site's refusals that tell one kind from another.
 const WAIT_PHRASE: &str = "wait a few minutes";
 const MISSING_PHRASE: &str = "not found";
@@ -115,6 +119,40 @@ impl Extractor for Instagram {
             }
         })
     }
+}
+
+/// What the post page hands out for the query that follows it.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct PageKeys {
+    /// The page's anti-forgery token. It goes back in a header and in the form.
+    token: Option<String>,
+    /// The value the site expects back in its CSRF header.
+    csrf: Option<String>,
+    /// The web app's id, where the page states it.
+    app_id: Option<String>,
+}
+
+fn page_keys(page: &str, patches: &PatchSet) -> PageKeys {
+    let app_id_marker = format!("\"{}\":\"", patches.str(ID, "app_id_header", APP_ID_HEADER));
+    PageKeys {
+        token: quoted_after(page, patches.str(ID, "token_marker", TOKEN_MARKER)),
+        csrf: quoted_after(page, patches.str(ID, "csrf_marker", CSRF_MARKER)),
+        app_id: quoted_after(page, &app_id_marker),
+    }
+}
+
+/// The text between `marker` and the next double quote, if it looks like a
+/// plain value (no spaces, no escapes).
+fn quoted_after(page: &str, marker: &str) -> Option<String> {
+    if marker.is_empty() {
+        return None;
+    }
+    let rest = &page[page.find(marker)? + marker.len()..];
+    let value = &rest[..rest.find('"')?];
+    let plain = !value.is_empty()
+        && value.len() <= 200
+        && value.bytes().all(|b| b.is_ascii_graphic() && b != b'\\');
+    plain.then(|| value.to_owned())
 }
 
 /// Reads the answer of the post query. No I/O. `asked` is the shortcode
@@ -388,6 +426,7 @@ mod tests {
     const CAROUSEL: &str = include_str!("../tests/fixtures/instagram-carousel.json");
     const HIDDEN: &str = include_str!("../tests/fixtures/instagram-hidden.json");
     const MISSING: &str = include_str!("../tests/fixtures/instagram-missing.json");
+    const PAGE: &str = include_str!("../tests/fixtures/instagram-post.html");
 
     fn parse(fixture: &str, asked: &str) -> Result<Extraction, ExtractError> {
         let reply: Value = serde_json::from_str(fixture).expect("fixture");
@@ -721,5 +760,32 @@ mod tests {
         patches.set(ID, "wait_phrase", "slow down".into());
         let err = from_json(&reply, "CxAmPlE0001", &patches).expect_err("refused");
         assert!(matches!(err, ExtractError::RateLimited), "{err}");
+    }
+
+    #[test]
+    fn the_post_page_hands_out_its_keys() {
+        let keys = page_keys(PAGE, &PatchSet::new());
+        assert_eq!(keys.token.as_deref(), Some("AdExampleTokenExample00001"));
+        assert_eq!(keys.csrf.as_deref(), Some("ExampleCsrfValue000001"));
+        assert_eq!(keys.app_id.as_deref(), Some("100000000000001"));
+
+        // A page without them is not an error here: the query is still
+        // sent, and its answer decides.
+        let bare = page_keys("<html><body>nothing</body></html>", &PatchSet::new());
+        assert_eq!(bare, PageKeys::default());
+        // Values that are cut off or not plain are not trusted.
+        assert_eq!(quoted_after(r#""csrf_token":"abc"#, CSRF_MARKER), None);
+        assert_eq!(quoted_after(r#""csrf_token":"a b""#, CSRF_MARKER), None);
+        assert_eq!(quoted_after(r#""csrf_token":"""#, CSRF_MARKER), None);
+
+        // Moved values are found again with a patch.
+        let moved = PAGE.replace(r#""LSD",[],{"token":""#, r#""NewToken",[],{"value":""#);
+        assert_eq!(page_keys(&moved, &PatchSet::new()).token, None);
+        let mut patches = PatchSet::new();
+        patches.set(ID, "token_marker", r#""NewToken",[],{"value":""#.into());
+        assert_eq!(
+            page_keys(&moved, &patches).token.as_deref(),
+            Some("AdExampleTokenExample00001")
+        );
     }
 }
