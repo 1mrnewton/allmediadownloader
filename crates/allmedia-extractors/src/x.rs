@@ -3,7 +3,10 @@
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, host_matches,
     types::{Author, FileInfo, Format, FormatKind, MediaInfo, Playlist, PlaylistEntry, Thumbnail},
-    util::{ext_from_mime, ext_from_url, new_format, new_media, title_from_text},
+    util::{
+        ext_from_mime, ext_from_url, link, new_format, new_media, number, title_from_text,
+        unix_time,
+    },
 };
 use serde_json::Value;
 
@@ -747,43 +750,18 @@ fn timestamp(created_at: &str) -> Option<i64> {
         return None;
     };
     let month = i64::try_from(MONTHS.iter().position(|m| m == month)?).ok()? + 1;
-    let day: i64 = day.parse().ok().filter(|d| (1..=31).contains(d))?;
-    let year: i64 = year.parse().ok().filter(|y| (1970..=9999).contains(y))?;
+    let day = day.parse().ok()?;
+    let year = year.parse().ok()?;
     let clock: Vec<i64> = clock.split(':').filter_map(|n| n.parse().ok()).collect();
-    let [hour @ 0..=23, minute @ 0..=59, second @ 0..=60] = clock.as_slice() else {
+    let [hour, minute, second] = *clock.as_slice() else {
         return None;
     };
-    // Days since 1970-01-01, counting years from March so that the leap day
-    // comes last.
-    let (y, m) = if month > 2 {
-        (year, month - 3)
-    } else {
-        (year - 1, month + 9)
-    };
-    let (era, year_of_era) = (y.div_euclid(400), y.rem_euclid(400));
-    let day_of_year = (153 * m + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    let days = era * 146_097 + day_of_era - 719_468;
-    Some(days * 86_400 + hour * 3_600 + minute * 60 + second)
+    unix_time((year, month, day), (hour, minute, second))
 }
 
 /// A string with something in it.
 fn text(v: &Value) -> Option<&str> {
     v.as_str().map(str::trim).filter(|s| !s.is_empty())
-}
-
-/// A whole number, or a string holding one (the site writes both).
-fn number(v: &Value) -> Option<u64> {
-    match v {
-        Value::Number(n) => n.as_u64(),
-        Value::String(s) => s.trim().parse().ok(),
-        _ => None,
-    }
-}
-
-fn link(v: &Value) -> Option<Url> {
-    let url = Url::parse(v.as_str()?).ok()?;
-    matches!(url.scheme(), "http" | "https").then_some(url)
 }
 
 #[cfg(test)]
