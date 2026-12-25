@@ -11,14 +11,16 @@ use gpui::{App, Menu, MenuItem, OsAction};
 use super::keys;
 use crate::{input, log::OpenLog};
 
-/// The words in the menus that follow what the window shows. The menu bar is
-/// set again only when one of them changes.
+/// What in the menus follows the window. The menu bar is set again only when
+/// a part of it changes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Labels {
     /// Space would resume the selection, not pause it.
     pub(super) resumes: bool,
     /// Nothing is left to pause: the item resumes all.
     pub(super) resumes_all: bool,
+    /// The list has the focus, so its single keys act.
+    pub(super) in_list: bool,
 }
 
 pub(super) fn set(labels: Labels, cx: &App) {
@@ -33,6 +35,22 @@ fn menus(labels: Labels) -> Vec<Menu> {
     let line = MenuItem::separator;
     let pick = |now: bool, then: &'static str, otherwise: &'static str| {
         if now { then } else { otherwise }
+    };
+    // An item with a single key only works where the key does, and the menu
+    // is for wherever the focus is. So it names the key while the list has
+    // the focus, and else runs an action that has none.
+    let pause = pick(labels.resumes, "Resume", "Pause");
+    let remove = "Remove from list";
+    let (pause, remove) = if labels.in_list {
+        (
+            MenuItem::action(pause, keys::ToggleSelected),
+            MenuItem::action(remove, keys::RemoveSelected),
+        )
+    } else {
+        (
+            MenuItem::action(pause, keys::ToggleFromMenu),
+            MenuItem::action(remove, keys::RemoveFromMenu),
+        )
     };
     vec![
         menu(
@@ -85,10 +103,7 @@ fn menus(labels: Labels) -> Vec<Menu> {
         menu(
             "Download",
             vec![
-                MenuItem::action(
-                    pick(labels.resumes, "Resume", "Pause"),
-                    keys::ToggleSelected,
-                ),
+                pause,
                 MenuItem::action("Retry", keys::RetrySelected),
                 MenuItem::action("Start now", keys::StartSelectedNow),
                 MenuItem::action("Choose quality…", keys::ChooseQuality),
@@ -102,7 +117,7 @@ fn menus(labels: Labels) -> Vec<Menu> {
                     keys::TogglePauseAll,
                 ),
                 line(),
-                MenuItem::action("Remove from list", keys::RemoveSelected),
+                remove,
                 MenuItem::action("Delete file…", keys::DeleteFiles),
             ],
         ),
@@ -140,6 +155,8 @@ fn menu(name: &'static str, items: Vec<MenuItem>) -> Menu {
 
 #[cfg(test)]
 mod tests {
+    use gpui::Keystroke;
+
     use super::*;
 
     fn names(menu: &Menu) -> Vec<String> {
@@ -210,9 +227,40 @@ mod tests {
         let paused = download(Labels {
             resumes: true,
             resumes_all: true,
+            in_list: true,
         });
         assert!(paused.contains(&"Resume".to_owned()));
         assert!(paused.contains(&"Resume all".to_owned()));
+    }
+
+    const EVERY_FOCUS: [Labels; 2] = [
+        Labels {
+            resumes: false,
+            resumes_all: false,
+            in_list: false,
+        },
+        Labels {
+            resumes: false,
+            resumes_all: false,
+            in_list: true,
+        },
+    ];
+
+    /// Each item of the menus with the key it shows.
+    fn keys_shown(labels: Labels) -> Vec<(String, Keystroke)> {
+        let bindings = keys::all_bindings();
+        let menus = menus(labels);
+        let items = menus.iter().flat_map(|menu| &menu.items);
+        let shown = items.filter_map(|item| {
+            let MenuItem::Action { name, action, .. } = item else {
+                return None;
+            };
+            let first = bindings
+                .iter()
+                .find(|binding| binding.action().partial_eq(action.as_ref()))?;
+            Some((name.to_string(), first.keystrokes()[0].inner().clone()))
+        });
+        shown.collect()
     }
 
     /// gpui knows some key names only. Of another it makes the first letter
@@ -220,22 +268,26 @@ mod tests {
     #[test]
     fn every_key_of_an_item_is_one_the_menu_can_show() {
         let known = ["space", "backspace", "delete", "escape", "up", "down"];
-        let bindings = keys::all_bindings();
-        for menu in menus(Labels::default()) {
-            for item in &menu.items {
-                let MenuItem::Action { name, action, .. } = item else {
-                    continue;
-                };
-                let first = bindings
-                    .iter()
-                    .find(|binding| binding.action().partial_eq(action.as_ref()));
-                let Some(first) = first else { continue };
-                let key = first.keystrokes()[0].key();
-                assert!(
-                    key.chars().count() == 1 || known.contains(&key),
-                    "{name} would show the first letter of {key:?}"
-                );
-            }
+        for (name, stroke) in EVERY_FOCUS.into_iter().flat_map(keys_shown) {
+            let key = stroke.key.as_str();
+            assert!(
+                key.chars().count() == 1 || known.contains(&key),
+                "{name} would show the first letter of {key:?}"
+            );
         }
+    }
+
+    /// The system gives a key to the menu before the window. In the link
+    /// field Space and Delete must type.
+    #[test]
+    fn a_single_key_is_in_the_menu_only_while_the_list_has_the_focus() {
+        let single = |labels| -> Vec<String> {
+            let shown = keys_shown(labels).into_iter();
+            let single = shown.filter(|(_, stroke)| !stroke.modifiers.modified());
+            single.map(|(name, _)| name).collect()
+        };
+        let [elsewhere, in_list] = EVERY_FOCUS;
+        assert!(single(elsewhere).is_empty(), "{:?}", single(elsewhere));
+        assert_eq!(single(in_list), ["Pause", "Remove from list"]);
     }
 }

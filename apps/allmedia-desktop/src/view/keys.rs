@@ -32,6 +32,11 @@ actions!(
         /// no character for that key.
         OpenFromMenu,
         RemoveSelected,
+        /// As Space and Delete, from the menu while the list does not have
+        /// the focus. Actions of their own because they have no key: there
+        /// Space is a space.
+        ToggleFromMenu,
+        RemoveFromMenu,
         RetrySelected,
         RevealSelected,
         CopyDetails,
@@ -170,6 +175,7 @@ impl MainView {
     /// What works anywhere in the window.
     pub(super) fn window_actions(&self, root: Div, cx: &mut Context<Self>) -> Div {
         let selected = self.selected();
+        let can_toggle = self.list.toggle(&selected).is_some();
         let any_failed = !self.list.failed(&selected).is_empty();
         let has_file = self.selected_file().is_some();
         let can_pause_all = self.list.any_can_pause() || self.list.any_can_resume();
@@ -216,6 +222,16 @@ impl MainView {
             .when(can_pause_all, |root| {
                 root.on_action(cx.listener(|this, _: &TogglePauseAll, _, cx| {
                     this.toggle_all(cx);
+                }))
+            })
+            .when(can_toggle, |root| {
+                root.on_action(cx.listener(|this, _: &ToggleFromMenu, _, cx| {
+                    this.toggle_selected(cx);
+                }))
+            })
+            .when(!selected.is_empty(), |root| {
+                root.on_action(cx.listener(|this, _: &RemoveFromMenu, _, cx| {
+                    this.remove_selected(cx);
                 }))
             })
             .when(any_failed, |root| {

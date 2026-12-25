@@ -58,7 +58,7 @@ pub(crate) struct MainView {
     /// Total speed, one sample per second, newest last.
     speeds: VecDeque<u64>,
     toasts: Toasts,
-    /// The words the menu bar was last set with.
+    /// What the menu bar was last set with.
     menus: Option<menus::Labels>,
     scroll: UniformListScrollHandle,
     /// While the list has it, the arrows and the single keys are the
@@ -400,11 +400,12 @@ impl MainView {
             .finished(&self.selected(), self.selection.cursor())
     }
 
-    /// Sets the menu bar when a word in it has changed.
-    fn update_menus(&mut self, cx: &mut Context<Self>) {
+    /// Sets the menu bar when something in it has changed.
+    fn update_menus(&mut self, window: &Window, cx: &mut Context<Self>) {
         let labels = menus::Labels {
             resumes: matches!(self.list.toggle(&self.selected()), Some(Toggle::Resume(_))),
             resumes_all: !self.list.any_can_pause() && self.list.any_can_resume(),
+            in_list: self.list_focus.is_focused(window),
         };
         if self.menus != Some(labels) {
             self.menus = Some(labels);
@@ -423,7 +424,7 @@ impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::of(cx);
         self.visible = self.list.visible(self.filter);
-        self.update_menus(cx);
+        self.update_menus(window, cx);
         let main_column = f32::from(window.viewport_size().width) - SIDEBAR_W;
         self.columns = Columns::for_width(main_column);
 
