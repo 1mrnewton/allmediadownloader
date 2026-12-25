@@ -1,0 +1,4 @@
+//! BitTorrent data formats, with no I/O.
+//!
+//! Everything here works on bytes the caller already holds: nothing opens a
+//! file, a socket or a clock, and nothing needs an async runtime.

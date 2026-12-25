@@ -166,6 +166,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "allmedia-torrent"
+version = "0.1.0"
+
+[[package]]
 name = "allmedia-types"
 version = "0.1.0"
 dependencies = [
