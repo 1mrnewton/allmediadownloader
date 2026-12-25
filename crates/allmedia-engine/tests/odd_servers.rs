@@ -15,9 +15,10 @@ use allmedia_engine::{
     DownloadHandle, DownloadOptions, DownloadRequest, Engine, EngineError, Outcome, UrlSource,
 };
 use allmedia_net::{Net, NetConfig, RetryPolicy, Url};
-use odd::{Manners, Odd, TempDir};
+use odd::{Asked, IfRange, Manners, Odd, TempDir};
 
 const KIB: usize = 1024;
+const MIB: usize = 1024 * KIB;
 
 fn engine() -> Engine {
     let config = NetConfig {
@@ -90,4 +91,70 @@ async fn a_pause_ends_the_wait_before_a_download_without_ranges_starts_again() {
         let left = std::fs::metadata(&part).map(|m| m.len()).ok();
         assert_eq!(left, reserved.then_some(0));
     }
+}
+
+#[track_caller]
+fn assert_complete(ended: Result<Outcome, EngineError>, dest: &Path, expected: &[u8]) {
+    let outcome = ended.unwrap();
+    assert!(matches!(outcome, Outcome::Completed { .. }), "{outcome:?}");
+    // Not `assert_eq!`, which would print megabytes.
+    assert!(std::fs::read(dest).unwrap() == expected, "other bytes");
+}
+
+/// The requests answered with a part of the file, without the probes.
+fn parts(log: &[Asked]) -> Vec<&Asked> {
+    log.iter()
+        .filter(|asked| asked.status == 206 && asked.range.as_deref() != Some("bytes=0-0"))
+        .collect()
+}
+
+/// Downloads the file with a pause in the middle and a new start, and checks
+/// that the bytes from before the pause were not fetched again. Returns the
+/// requests, and how many there were before the new start.
+async fn paused_and_resumed(server: &Odd, dir: &TempDir) -> (Vec<Asked>, usize) {
+    let dest = dir.path("out.bin");
+    let handle = engine().start(request(server.url("/file.bin"), &dest));
+    until("some progress", || {
+        handle.progress().downloaded > 512 * 1024
+    })
+    .await;
+    let Outcome::Paused(Some(state)) = pause(handle).await.unwrap() else {
+        panic!("expected a pause that can be resumed");
+    };
+    let before = server.log().len();
+    // As it is kept by the apps.
+    let state = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+
+    let mut again = request(server.url("/file.bin"), &dest);
+    again.resume = Some(state);
+    let handle = engine().start(again);
+    until("the new start", || handle.progress().downloaded > 0).await;
+    assert!(handle.progress().downloaded > 512 * 1024, "it went on");
+    assert_complete(handle.wait().await, &dest, &server.content());
+    (server.log(), before)
+}
+
+#[tokio::test]
+async fn a_server_that_answers_if_range_with_the_whole_file_is_asked_without_it() {
+    let manners = Manners {
+        if_range: IfRange::WholeFile,
+        chunk_delay: Duration::from_millis(5),
+        ..Manners::default()
+    };
+    let server = Odd::serve(4 * MIB + 77, manners).await;
+    let dir = TempDir::new("whole-file");
+
+    let dest = dir.path("at-once.bin");
+    let handle = engine().start(request(server.url("/file.bin"), &dest));
+    assert_complete(handle.wait().await, &dest, &server.content());
+
+    let log = server.log();
+    assert!(log.iter().any(|asked| asked.if_range.is_some()));
+    assert!(parts(&log).len() >= 8, "every connection got a part");
+    assert!(parts(&log).iter().all(|asked| asked.if_range.is_none()));
+    // Each connection learns it at most once.
+    let whole = log.iter().filter(|asked| asked.status == 200).count();
+    assert!((1..=8).contains(&whole), "{whole} answers for nothing");
+
+    paused_and_resumed(&server, &dir).await;
 }

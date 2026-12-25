@@ -598,10 +598,9 @@ enum FetchError {
     },
     /// The server answered 403: an expired link, or one connection too many.
     Refused(Refused),
-    /// The server answered `If-Range` with the whole file, but named no
-    /// ETag and nothing else that differs from our file: it has no ETag for
-    /// it, so it couldn't confirm ours. Not a changed file; ask again
-    /// without `If-Range`.
+    /// The server answered `If-Range` with the whole file, but nothing it
+    /// said about that file differs from ours: it has no ETag for it, or it
+    /// doesn't compare. Not a changed file; ask again without `If-Range`.
     Unconfirmed,
     Other(EngineError),
 }
@@ -901,7 +900,7 @@ async fn drive_segment(ctx: &Ctx, idx: SegmentIdx, slot: Slot) -> Result<Segment
             // Can't loop: the next request goes out without `If-Range`, and
             // only an answer to that header ends here.
             Err(FetchError::Unconfirmed) => {
-                info!("server has no ETag for the file; range requests go on without If-Range");
+                info!("server can't confirm the ETag; range requests go on without If-Range");
                 ctx.current.lock().await.if_range = None;
                 continue;
             }
@@ -1329,19 +1328,18 @@ fn check_partial(
 ) -> Result<(), FetchError> {
     if answer.status != StatusCode::PARTIAL_CONTENT {
         if sent_if_range && answer.status == StatusCode::OK {
-            // A 200 to a request with `If-Range` is the server saying "I
-            // can't confirm that version, here is the file I have". The
-            // whole file is in the body, so its length is the file's size.
+            // A 200 to a request with `If-Range` should be the server saying
+            // "I have another version, here it is". The whole file is in the
+            // body, so its length is the file's size.
             if let Some(what) = meta.difference(answer.seen(answer.content_length)) {
                 return Err(EngineError::file_changed(what).into());
             }
-            // Nothing it sent differs from our file. With no ETag in the
-            // answer, the server has none for this file and could not have
-            // matched ours whatever it holds. (With our ETag in the answer
-            // it simply ignored the range: the error below.)
-            if answer.etag.is_none() {
-                return Err(FetchError::Unconfirmed);
-            }
+            // Nothing it sent differs from our file, so the header is of no
+            // use here. With no ETag in the answer the server has none for
+            // this file, and could not have matched ours. With our own ETag
+            // in it, the server doesn't compare: some caches answer every
+            // `If-Range` with what they hold.
+            return Err(FetchError::Unconfirmed);
         }
         return Err(EngineError::protocol(format!(
             "expected 206 Partial Content for a range request, got {}",
@@ -1683,9 +1681,10 @@ mod tests {
     }
 
     #[test]
-    fn a_whole_file_without_an_etag_does_not_condemn_ours() {
-        // The server has no ETag for the file: it could not have matched
-        // ours. Asking again without If-Range is the way on.
+    fn a_whole_file_that_does_not_differ_does_not_condemn_ours() {
+        // The server has no ETag for the file, so it could not have matched
+        // ours, or it doesn't compare. Asking again without If-Range is the
+        // way on.
         let m = meta(Some("\"a\""), Some(OLD));
         let unconfirmed = |answer| {
             matches!(
@@ -1700,6 +1699,13 @@ mod tests {
             last_modified: Some(OLD),
             ..whole_file()
         }));
+        // Our own ETag, also as a weak one.
+        for etag in ["\"a\"", "W/\"a\""] {
+            assert!(unconfirmed(Answer {
+                etag: Some(etag),
+                ..whole_file()
+            }));
+        }
     }
 
     #[test]
@@ -1734,13 +1740,12 @@ mod tests {
                 Err(FetchError::Other(EngineError::Protocol(_)))
             )
         };
-        // Our ETag came back: the server just doesn't do ranges here.
+        // No If-Range was sent, so a 200 is no answer to it: the server just
+        // doesn't do ranges here.
         let ours = Answer {
             etag: Some("\"a\""),
             ..whole_file()
         };
-        assert!(refused(ours, true));
-        // No If-Range was sent, so a 200 is no answer to it.
         assert!(refused(whole_file(), false));
         assert!(refused(ours, false));
     }
