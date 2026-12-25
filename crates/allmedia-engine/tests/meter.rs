@@ -67,8 +67,12 @@ fn off_by(value: u64, wanted: u64) -> f64 {
 }
 
 #[test]
-fn smooth_rate_is_exact_from_the_second_reading() {
-    for r in &feed(every(100, 20_000), 100 * RATE, |ms| ms * RATE / 1000)[1..] {
+fn smooth_rate_is_exact_from_the_second_rise() {
+    // The first rise alone counts over a full second, so that a burst right
+    // after the start is not a spike.
+    let readings = feed(every(100, 20_000), 100 * RATE, |ms| ms * RATE / 1000);
+    assert!(off_by(readings[1].speed, RATE / 10) < 0.001);
+    for r in &readings[2..] {
         assert!(off_by(r.speed, RATE) < 0.001, "{r:?}");
     }
 }
@@ -200,6 +204,7 @@ fn restart_from_a_lower_count_resets_to_0_then_reads_the_new_rate() {
     for r in feed(every(100, 20_000), 1000 * MIB, counter) {
         match r.ms {
             0 | 10_000 => assert_eq!((r.speed, r.eta), (0, None), "{r:?}"),
+            100 | 10_100 => assert!(r.speed <= RATE / 10 && r.eta.is_none(), "{r:?}"),
             ms if ms < 10_000 => assert!(off_by(r.speed, RATE) < 0.001, "{r:?}"),
             _ => assert!(off_by(r.speed, RATE / 4) < 0.001, "{r:?}"),
         }
