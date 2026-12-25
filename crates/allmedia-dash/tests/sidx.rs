@@ -214,6 +214,12 @@ fn an_index_that_contradicts_itself() {
         invalid(&with(30, &[0, 5])),
         "it lists more than the box holds"
     );
+    for fewer in 1..4 {
+        assert_eq!(
+            invalid(&with(30, &[0, fewer])),
+            "it lists less than the box holds"
+        );
+    }
     assert_eq!(invalid(&with(32, &[0; 4])), "a piece of no bytes");
     // Bytes after the box do not make up for what it lacks.
     let mut long = with(30, &[0, 5]);

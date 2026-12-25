@@ -1,6 +1,8 @@
 //! The segment index of an MP4 file: the `sidx` box (ISO/IEC 14496-12,
 //! section 8.16.3), which says where in the file each piece is.
 
+use std::cmp::Ordering;
+
 use crate::addressing::ByteRange;
 use crate::error::IndexError;
 
@@ -139,10 +141,15 @@ fn read_box(inside: &[u8], after: u64) -> Result<SegmentIndex, IndexError> {
             reason: "it lists nothing",
         });
     }
-    if fields.0.len() < count * 12 {
-        return Err(IndexError::Invalid {
-            reason: "it lists more than the box holds",
-        });
+    // The size of the box fixes the count. Pieces that are left out would be
+    // missing from the end of the file.
+    let reason = match fields.0.len().cmp(&(count * 12)) {
+        Ordering::Less => Some("it lists more than the box holds"),
+        Ordering::Greater => Some("it lists less than the box holds"),
+        Ordering::Equal => None,
+    };
+    if let Some(reason) = reason {
+        return Err(IndexError::Invalid { reason });
     }
 
     let seconds = |ticks: u64| ticks as f64 / f64::from(timescale);
