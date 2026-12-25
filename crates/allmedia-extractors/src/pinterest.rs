@@ -102,7 +102,9 @@ impl Extractor for Pinterest {
             let id = match classify(url) {
                 Some(Link::Pin(id)) => id,
                 Some(Link::Short) => {
-                    return Err(ExtractError::NotSupported("Pinterest short links"));
+                    // Only where it leads matters, not the page.
+                    let response = cx.get(url, &[]).await.map_err(explain)?;
+                    behind_short_link(response.url())?
                 }
                 None => return Err(ExtractError::Unsupported(url.clone())),
             };
@@ -111,6 +113,18 @@ impl Extractor for Pinterest {
             let reply: Value = cx.get_json(ID, &request, &headers).await.map_err(explain)?;
             from_reply(&reply, &id)
         })
+    }
+}
+
+/// The pin a short link led to. A code that doesn't exist leads to the
+/// site's front page.
+fn behind_short_link(target: &Url) -> Result<String, ExtractError> {
+    match classify(target) {
+        Some(Link::Pin(id)) => Ok(id),
+        _ if target.path().len() > 1 => {
+            Err(ExtractError::NotSupported("Pinterest boards and profiles"))
+        }
+        _ => Err(ExtractError::NotFound),
     }
 }
 
@@ -515,6 +529,23 @@ mod tests {
 
     fn ids(info: &MediaInfo) -> Vec<&str> {
         info.formats.iter().map(|f| f.id.as_str()).collect()
+    }
+
+    #[test]
+    fn short_links_lead_to_pins() {
+        let behind = |s: &str| behind_short_link(&url(s));
+        assert_eq!(
+            behind("https://www.pinterest.com/pin/1000000000000001/sent/?sfo=1").ok(),
+            Some(PIN.to_owned())
+        );
+        assert!(matches!(
+            behind("https://www.pinterest.com/"),
+            Err(ExtractError::NotFound)
+        ));
+        assert!(matches!(
+            behind("https://www.pinterest.com/sample/a-board/"),
+            Err(ExtractError::NotSupported(_))
+        ));
     }
 
     #[test]
