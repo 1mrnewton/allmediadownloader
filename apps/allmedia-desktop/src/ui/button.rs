@@ -157,21 +157,20 @@ fn face(
             }
         }
         ButtonKind::Quiet => {
-            let (hover, pressed, primary) = (t.fill_hover, t.fill_pressed, t.text_primary);
+            let (hover, pressed) = (t.fill_hover, t.fill_pressed);
             match phase {
                 Phase::Disabled | Phase::Busy => button.text_color(t.text_disabled),
                 Phase::Ready => button
                     .text_color(t.text_secondary)
-                    .hover(move |s| s.bg(hover).text_color(primary))
-                    .active(move |s| s.bg(pressed).text_color(primary)),
+                    .hover(move |s| s.bg(hover))
+                    .active(move |s| s.bg(pressed)),
             }
         }
         ButtonKind::Link => match phase {
             Phase::Disabled | Phase::Busy => button.text_color(t.text_disabled),
             Phase::Ready => button
                 .text_color(t.accent_text)
-                .cursor(CursorStyle::PointingHand)
-                .hover(|s| s.underline()),
+                .cursor(CursorStyle::PointingHand),
         },
     }
 }
@@ -202,6 +201,28 @@ fn unfilled(button: Stateful<Div>, t: &Theme) -> Stateful<Div> {
     button
         .border_color(t.border_hairline)
         .text_color(t.text_disabled)
+}
+
+/// A text that looks different while the pointer is on the element of `group`.
+///
+/// gpui gives a text its colour and its underline before it knows where the
+/// pointer is: in a `hover` style they do nothing. So both looks are here, one
+/// over the other, and one of them is seen.
+pub(super) fn hover_label(
+    group: &'static str,
+    label: SharedString,
+    look: impl FnOnce(Div) -> Div,
+) -> Div {
+    let rest = div().group_hover(group, |s| s.invisible());
+    let over = div()
+        .absolute()
+        .inset_0()
+        .invisible()
+        .group_hover(group, |s| s.visible());
+    div()
+        .relative()
+        .child(rest.child(label.clone()))
+        .child(look(over).child(label))
 }
 
 /// A button with a word on it.
@@ -332,7 +353,15 @@ impl RenderOnce for Button {
                     icon.group_hover(BUTTON, move |s| s.text_color(hover))
                 })
             }))
-            .child(self.label.clone());
+            .child(match kind {
+                ButtonKind::Quiet if phase == Phase::Ready => {
+                    hover_label(BUTTON, self.label.clone(), |l| l.text_color(t.text_primary))
+                }
+                ButtonKind::Link if phase == Phase::Ready => {
+                    hover_label(BUTTON, self.label.clone(), |l| l.underline())
+                }
+                _ => div().child(self.label.clone()),
+            });
         let working = busy.then(|| {
             // Over the whole box: the spinner may take from the side padding.
             div()

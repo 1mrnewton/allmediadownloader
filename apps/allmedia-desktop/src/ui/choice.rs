@@ -11,6 +11,7 @@ use gpui::{
 };
 
 use super::{
+    button::hover_label,
     focus::{control_focus, is_space, on_press, ring},
     mark,
 };
@@ -22,6 +23,8 @@ use crate::theme::{
 /// The hover group of a checkbox or radio line: the pointer anywhere on the
 /// line marks the edge of its box.
 const LINE: &str = "choice-line";
+/// The same for one segment of a segmented control and its label.
+const SEGMENT: &str = "segment";
 
 type Change<T> = Box<dyn Fn(&T, &mut Window, &mut App)>;
 
@@ -423,11 +426,17 @@ fn segment(
     divider: Hsla,
     t: &Theme,
 ) -> Stateful<Div> {
-    let (hover, pressed, primary) = (t.fill_hover, t.fill_pressed, t.text_primary);
+    let (hover, pressed) = (t.fill_hover, t.fill_pressed);
+    let text = if enabled && !chosen {
+        hover_label(SEGMENT, label.clone(), |l| l.text_color(t.text_primary))
+    } else {
+        div().child(label.clone())
+    };
     // Inside the outline's own curve.
     let corner = px(R_MD - BORDER);
     div()
         .id(ix)
+        .group(SEGMENT)
         .relative()
         .flex()
         .flex_none()
@@ -444,13 +453,13 @@ fn segment(
             (true, true) => s.text_color(t.text_primary),
             (true, false) => s
                 .text_color(t.text_secondary)
-                .hover(move |s| s.bg(hover).text_color(primary))
-                .active(move |s| s.bg(pressed).text_color(primary)),
+                .hover(move |s| s.bg(hover))
+                .active(move |s| s.bg(pressed)),
         })
         .when(chosen, |s| s.bg(pressed))
         // The chosen label is heavier and so wider. Every segment keeps room
         // for that, so the control does not change its width with the choice.
-        .child(div().invisible().text(TEXT_MD_STRONG).child(label.clone()))
+        .child(div().invisible().text(TEXT_MD_STRONG).child(label))
         .child(
             div()
                 .absolute()
@@ -459,7 +468,7 @@ fn segment(
                 .items_center()
                 .justify_center()
                 .text(if chosen { TEXT_MD_STRONG } else { TEXT_MD })
-                .child(label),
+                .child(text),
         )
 }
 
