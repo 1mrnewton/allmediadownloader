@@ -3,6 +3,7 @@
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Url, host_matches,
 };
+use serde_json::Value;
 
 const ID: &str = "x";
 
@@ -91,9 +92,29 @@ impl Extractor for X {
     }
 }
 
+/// A string with something in it.
+fn text(v: &Value) -> Option<&str> {
+    v.as_str().map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// A whole number, or a string holding one (the site writes both).
+fn number(v: &Value) -> Option<u64> {
+    match v {
+        Value::Number(n) => n.as_u64(),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+fn link(v: &Value) -> Option<Url> {
+    let url = Url::parse(v.as_str()?).ok()?;
+    matches!(url.scheme(), "http" | "https").then_some(url)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn url(s: &str) -> Url {
         Url::parse(s).expect("url")
@@ -187,5 +208,18 @@ mod tests {
         ] {
             assert_eq!(classify(&url(link)), want, "{link}");
         }
+    }
+
+    #[test]
+    fn json_values() {
+        assert_eq!(text(&json!("  a  ")), Some("a"));
+        assert_eq!(text(&json!("  ")), None);
+        assert_eq!(text(&json!(5)), None);
+        assert_eq!(number(&json!(2176000)), Some(2_176_000));
+        assert_eq!(number(&json!("1280")), Some(1280));
+        assert_eq!(number(&json!(-1)), None);
+        assert!(link(&json!("https://video.twimg.com/a.mp4")).is_some());
+        assert!(link(&json!("card://1700000000000000900")).is_none());
+        assert!(link(&json!(null)).is_none());
     }
 }
