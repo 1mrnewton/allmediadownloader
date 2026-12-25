@@ -83,12 +83,20 @@ impl Limits {
     }
 }
 
-/// Room for the small scripts this crate is for, with a wide margin: 32 MiB
-/// of memory, 1 MiB of stack and two seconds per call.
+/// Room for a site's player code, a script of a few megabytes of minified
+/// source: 64 MiB of memory, 1 MiB of stack and two seconds per call.
+///
+/// Loading a script costs far more memory than its text, because the engine
+/// holds every function of it half-compiled until the whole script is read.
+/// Measured on aarch64 macOS: real minified bundles of 1 to 6 MB needed 3.5
+/// to 11.3 times their size, and the 2.6 MB script the tests generate, which
+/// is made of many more small functions than real code, needs 44.2 MiB (17.8
+/// times its size) and loads in about a third of a second in a debug build.
+/// The default leaves that script 40 % of headroom.
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            memory_bytes: 32 * 1024 * 1024,
+            memory_bytes: 64 * 1024 * 1024,
             stack_bytes: 1024 * 1024,
             time_per_call: Duration::from_secs(2),
         }
@@ -102,7 +110,7 @@ mod tests {
     #[test]
     fn defaults_are_bounded() {
         let limits = Limits::default();
-        assert_eq!(limits.memory_bytes, 32 * 1024 * 1024);
+        assert_eq!(limits.memory_bytes, 64 * 1024 * 1024);
         assert_eq!(limits.stack_bytes, 1024 * 1024);
         assert_eq!(limits.time_per_call, Duration::from_secs(2));
     }
