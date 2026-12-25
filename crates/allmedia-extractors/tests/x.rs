@@ -298,3 +298,46 @@ async fn what_the_api_is_sent() {
     // No cookie is ever sent: the extractor works signed out.
     assert!(!guest.contains("\r\ncookie:") && !query.contains("\r\ncookie:"));
 }
+
+#[tokio::test]
+async fn refusals_by_status() {
+    let registry = allmedia_extractors::registry();
+    let link = url("https://x.com/a/status/1700000000000000031");
+    for status in [
+        "429 Too Many Requests",
+        "403 Forbidden",
+        "401 Unauthorized",
+        "400 Bad Request",
+        "503 Service Unavailable",
+    ] {
+        let (base, asked) = answer_all(status, "{}");
+        let err = registry.extract(&cx(&base), &link).await.expect_err(status);
+        match status {
+            "429 Too Many Requests" => {
+                assert!(matches!(err, ExtractError::RateLimited), "{err}");
+            }
+            "403 Forbidden" | "401 Unauthorized" => {
+                assert!(
+                    matches!(err, ExtractError::LoginRequired),
+                    "{status}: {err}"
+                );
+            }
+            "400 Bad Request" => {
+                assert!(matches!(err, ExtractError::Parse { .. }), "{err}");
+                assert!(err.to_string().contains("HTTP 400"), "{err}");
+            }
+            // Anything else stays the network failure it is.
+            _ => assert_eq!(err.http_status(), Some(503), "{err}"),
+        }
+        // Turned away at the first request: the second is never made.
+        assert_eq!(asked.lock().expect("lock").len(), 1, "{status}");
+    }
+
+    // A guest token reply without a token is not understood.
+    let (base, _) = answer_all("200 OK", "{}");
+    let err = registry
+        .extract(&cx(&base), &link)
+        .await
+        .expect_err("no token");
+    assert!(matches!(err, ExtractError::Parse { .. }), "{err}");
+}
