@@ -21,6 +21,7 @@ use allmedia_media::{
 
 use crate::{
     check::Picture,
+    comment,
     encoders::{Encoders, encoder},
     kind::{Kind, OTHERS, muxer},
     language,
@@ -127,6 +128,9 @@ pub(crate) struct Wish<'a> {
 pub(crate) struct Cover<'a> {
     pub(crate) path: &'a Path,
     pub(crate) picture: Picture,
+    /// What is in the file, for Ogg, which takes a cover as text. Empty for
+    /// the others.
+    pub(crate) bytes: &'a [u8],
 }
 
 /// One stream of the output: where it comes from and what is done to it.
@@ -422,10 +426,7 @@ pub(crate) fn work(
     }
 
     let mut inputs = sources.len();
-    let text = wish
-        .tags
-        .filter(|tags| !tags.is_empty())
-        .map(|tags| (inputs, metadata(tags)));
+    let text = metadata(wish).map(|text| (inputs, text));
     if text.is_some() {
         inputs += 1;
         push(
@@ -440,7 +441,10 @@ pub(crate) fn work(
             ],
         );
     }
-    let cover = wish.cover.filter(|_| wish.out != Container::Mkv);
+    // Most containers hold a cover as a stream of one picture.
+    let cover = wish
+        .cover
+        .filter(|_| !matches!(wish.out, Container::Mkv | Container::Ogg));
     if let Some(cover) = cover {
         let demuxer = match cover.picture {
             Picture::Jpeg => "jpeg_pipe",
@@ -476,6 +480,15 @@ pub(crate) fn work(
     if let Some((input, _)) = text {
         let first = tracks.first().map_or(0, |track| track.index);
         tags_from(&mut args, wish.out, input, first);
+    } else if let ([source], [track, ..]) = (sources, tracks)
+        && source.kind == Reader::Media(Kind::Ogg)
+        && wish.out != Container::Ogg
+    {
+        // What Ogg says of the stream, others say of the file.
+        push(
+            &mut args,
+            ["-map_metadata", &format!("0:s:{}", track.index)],
+        );
     }
     if !matches!(wish.out, Container::Mp4 | Container::M4a) {
         // What an MP4 file says about its own format means nothing in
@@ -608,9 +621,11 @@ fn convert_args(args: &mut Vec<OsString>, n: usize, target: AudioTarget) {
 /// keeps the first value it gets.
 fn tags_from(args: &mut Vec<OsString>, out: Container, input: usize, stream: usize) {
     if out == Container::Ogg {
-        // Ogg has no tags of its own: they belong to the stream.
+        // Ogg has no tags of its own: they belong to the stream. A file of
+        // another kind has some, and they come last.
         push(args, ["-map_metadata:s:0", &format!("{input}:g")]);
         push(args, ["-map_metadata:s:0", &format!("0:s:{stream}")]);
+        push(args, ["-map_metadata", "0"]);
     } else {
         push(args, ["-map_metadata", &input.to_string()]);
         push(args, ["-map_metadata", "0"]);
@@ -619,31 +634,44 @@ fn tags_from(args: &mut Vec<OsString>, out: Container, input: usize, stream: usi
 
 /// Tags as ffmpeg's own metadata file. Through standard input they can be
 /// as long as they like, and other users of the machine do not see them in
-/// the list of processes.
-fn metadata(tags: &Tags) -> Vec<u8> {
-    let mut out = String::from(";FFMETADATA1\n");
-    for (key, value) in [
-        ("title", &tags.title),
-        ("artist", &tags.artist),
-        ("album", &tags.album),
-        ("date", &tags.date),
-        ("comment", &tags.comment),
-    ] {
-        let Some(value) = value else { continue };
-        out.push_str(key);
-        out.push('=');
-        let value = value.replace("\r\n", "\n").replace('\r', "\n");
-        for c in value.chars() {
-            match c {
-                '\0' => continue,
-                '\\' | '=' | ';' | '#' | '\n' => out.push('\\'),
-                _ => {}
+/// the list of processes. `None` when there is nothing to say.
+fn metadata(wish: &Wish<'_>) -> Option<Vec<u8>> {
+    const HEAD: &str = ";FFMETADATA1\n";
+    let mut out = String::from(HEAD);
+    if let Some(tags) = wish.tags {
+        for (key, value) in [
+            ("title", &tags.title),
+            ("artist", &tags.artist),
+            ("album", &tags.album),
+            ("date", &tags.date),
+            ("comment", &tags.comment),
+        ] {
+            if let Some(value) = value {
+                let value = value.replace("\r\n", "\n").replace('\r', "\n");
+                entry(&mut out, key, &value);
             }
-            out.push(c);
         }
-        out.push('\n');
     }
-    out.into_bytes()
+    if let (Some(cover), Container::Ogg) = (wish.cover, wish.out) {
+        let picture = comment::picture(cover.bytes, cover.picture);
+        entry(&mut out, comment::PICTURE, &picture);
+    }
+    (out.len() > HEAD.len()).then(|| out.into_bytes())
+}
+
+/// One tag, with a backslash before whatever means something in the file.
+fn entry(out: &mut String, key: &str, value: &str) {
+    out.push_str(key);
+    out.push('=');
+    for c in value.chars() {
+        match c {
+            '\0' => continue,
+            '\\' | '=' | ';' | '#' | '\n' => out.push('\\'),
+            _ => {}
+        }
+        out.push(c);
+    }
+    out.push('\n');
 }
 
 /// The cover in a file, with its number, when it is a picture that can be
@@ -1177,6 +1205,7 @@ mod tests {
                 cover: Some(Cover {
                     path: Path::new("/dl/c"),
                     picture,
+                    bytes: b"abc",
                 }),
                 ..wish(OpKind::Tag, out)
             };
@@ -1206,6 +1235,47 @@ mod tests {
             "{args}"
         );
         assert!(!args.contains("png_pipe"), "{args}");
+
+        // In Ogg it is one more tag.
+        let args = cover(Container::Ogg, Picture::Png, &[(SeenKind::Audio, "opus")]);
+        assert_eq!(
+            args,
+            "-protocol_whitelist file -f mp4 -i file:/dl/a \
+             -protocol_whitelist pipe -f ffmetadata -i pipe:0 -map 0:0 -c:0 copy \
+             -map_metadata:s:0 1:g -map_metadata:s:0 0:s:0 -map_metadata 0 \
+             -metadata major_brand= -metadata minor_version= -metadata compatible_brands= \
+             -f ogg file:/dl/out"
+        );
+        let wish = Wish {
+            cover: Some(Cover {
+                path: Path::new("/dl/c"),
+                picture: Picture::Png,
+                bytes: b"abc",
+            }),
+            ..wish(OpKind::Tag, Container::Ogg)
+        };
+        let text = metadata(&wish).expect("a tag");
+        let text = String::from_utf8(text).expect("text");
+        assert!(text.starts_with(";FFMETADATA1\nMETADATA_BLOCK_PICTURE=AAAAAwAA"));
+        assert_eq!(
+            metadata(&super::tests::wish(OpKind::Tag, Container::Ogg)),
+            None
+        );
+    }
+
+    #[test]
+    fn tags_of_an_ogg_file_become_those_of_the_new_file() {
+        let sources = [source("/dl/a", Kind::Ogg, vec![StreamDesc::audio(None)])];
+        let args = |out| {
+            planned(
+                &wish(OpKind::Remux, out),
+                &sources,
+                &[seen(&[(SeenKind::Audio, "opus")])],
+            )
+        };
+        let to_mkv = args(Container::Mkv);
+        assert!(to_mkv.contains("-map_metadata 0:s:0"), "{to_mkv}");
+        assert!(!args(Container::Ogg).contains("-map_metadata"));
     }
 
     #[test]

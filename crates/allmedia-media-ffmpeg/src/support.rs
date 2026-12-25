@@ -107,8 +107,8 @@ fn tag(spec: &OpSpec) -> Option<String> {
         Container::Ts | Container::Aac => {
             return Some(format!("{out} files can't hold tags"));
         }
-        Container::WebM | Container::Ogg if spec.cover => {
-            return Some(format!("Can't put a cover into {out} files yet"));
+        Container::WebM if spec.cover => {
+            return Some(format!("{out} files can't hold a cover"));
         }
         _ => {}
     }
@@ -674,22 +674,13 @@ mod tests {
         yes(&tag(vec![audio(AudioCodec::Mp3, Container::Mp3)], Container::Mp3).with_cover());
         yes(&tag(vec![h264().in_container(Container::Mkv)], Container::Mkv).with_cover());
         yes(&tag(vec![vp9(), opus()], Container::WebM));
-        yes(&tag(
-            vec![audio(AudioCodec::Opus, Container::Ogg)],
-            Container::Ogg,
-        ));
+        let opus_file = vec![audio(AudioCodec::Opus, Container::Ogg)];
+        yes(&tag(opus_file.clone(), Container::Ogg));
+        yes(&tag(opus_file, Container::Ogg).with_cover());
 
         no(
             &tag(vec![vp9(), opus()], Container::WebM).with_cover(),
-            "Can't put a cover into WebM files yet",
-        );
-        no(
-            &tag(
-                vec![audio(AudioCodec::Opus, Container::Ogg)],
-                Container::Ogg,
-            )
-            .with_cover(),
-            "Can't put a cover into Ogg files yet",
+            "WebM files can't hold a cover",
         );
         no(
             &tag(vec![h264().in_container(Container::Ts)], Container::Ts),

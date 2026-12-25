@@ -12,7 +12,7 @@ use allmedia_media::{
 };
 
 use crate::{
-    NAME, check,
+    NAME, check, comment,
     discovery::Tool,
     job::Control,
     log::Log,
@@ -51,7 +51,13 @@ pub(crate) fn perform(
         wish.cover = Some(Cover {
             path: file.path(),
             picture: *picture,
+            bytes: &[],
         });
+    }
+    let bytes;
+    if let (Some(cover), Container::Ogg) = (&mut wish.cover, wish.out) {
+        bytes = fs::read(cover.path).map_err(|error| MediaError::input(cover.path, &error))?;
+        cover.bytes = &bytes;
     }
 
     let (args, text) = plan::work(&wish, &job.sources, &seen, &tracks, scratch.path());
@@ -163,7 +169,17 @@ impl<'a> Job<'a> {
                 job.tags = Some(tags);
                 if let Some(path) = cover {
                     let picture = check::cover(path)?;
-                    job.cover = Some(Cover { path, picture });
+                    if op.out().container == Container::Ogg && !fits_ogg(path) {
+                        return Err(MediaError::unreadable(
+                            path,
+                            "it is too large for a cover in an Ogg file",
+                        ));
+                    }
+                    job.cover = Some(Cover {
+                        path,
+                        picture,
+                        bytes: &[],
+                    });
                 }
             }
         }
@@ -319,8 +335,10 @@ impl Run<'_> {
     }
 
     /// A cover that is in the file already, for the containers ffmpeg does
-    /// not carry it over in: Matroska holds it as an attached file, and
-    /// copied like the other streams it would turn into a second video.
+    /// not carry it over in. Matroska holds it as an attached file, and
+    /// copied like the other streams it would turn into a second video. Ogg
+    /// holds it as a tag, which ffmpeg takes out of the tags when it reads
+    /// one.
     fn kept_cover(
         &self,
         wish: &Wish<'_>,
@@ -328,7 +346,10 @@ impl Run<'_> {
         seen: &[Seen],
         out: &Path,
     ) -> Result<Option<(Scratch, check::Picture)>, MediaError> {
-        if wish.kind != OpKind::Tag || wish.out != Container::Mkv || wish.cover.is_some() {
+        if !matches!(wish.kind, OpKind::Tag | OpKind::Remux)
+            || !matches!(wish.out, Container::Mkv | Container::Ogg)
+            || wish.cover.is_some()
+        {
             return Ok(None);
         }
         let Some((stream, picture)) = seen.first().and_then(plan::picture) else {
@@ -337,6 +358,9 @@ impl Run<'_> {
         let scratch = Scratch::beside(out).map_err(|error| MediaError::io(out, error))?;
         let args = plan::picture_out(&job.sources[0], stream, scratch.path());
         self.work(&args, Feed::Nothing, Measure::Fed(0), out)?;
+        if wish.out == Container::Ogg && !fits_ogg(scratch.path()) {
+            return Ok(None);
+        }
         Ok(Some((scratch, picture)))
     }
 
@@ -357,6 +381,11 @@ impl Run<'_> {
             )),
         }
     }
+}
+
+/// Whether a picture is small enough for Ogg.
+fn fits_ogg(picture: &Path) -> bool {
+    fs::metadata(picture).is_ok_and(|about| about.len() <= comment::LARGEST_COVER)
 }
 
 /// ffmpeg's account of a failure, and how it ended when that adds anything.

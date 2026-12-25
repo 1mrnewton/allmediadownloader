@@ -17,7 +17,7 @@ allmedia-media = { path = "../allmedia-media", version = "0.1.0" }
 # Stands in for ffmpeg in the tests: it hangs, floods and fails on demand.
 [[bin]]
 name = "ffmpeg-stand-in"
-path = "tests/stand-in/main.rs"
+path = "tests/stand-in/program.rs"
 test = false
 doc = false
 bench = false

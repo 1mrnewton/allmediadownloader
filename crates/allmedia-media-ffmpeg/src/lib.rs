@@ -1,6 +1,7 @@
 //! A media backend that runs an installed ffmpeg as a separate process.
 
 mod check;
+mod comment;
 mod discovery;
 mod encoders;
 mod job;

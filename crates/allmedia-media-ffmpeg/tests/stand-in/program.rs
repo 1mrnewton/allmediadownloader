@@ -138,6 +138,7 @@ fn work(how: &str, program: &Path, folder: &Path, out: &Path) -> ExitCode {
         // Leaves a process behind that holds its pipes.
         "leave-a-child" => {
             write("all of it");
+            #[expect(clippy::zombie_processes, reason = "it is to be left behind")]
             Command::new(program)
                 .arg("hold-the-pipes")
                 .stdin(Stdio::null())

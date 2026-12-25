@@ -414,6 +414,21 @@ fn tags_and_a_cover() {
             "clip.mkv",
             vec![stream(VideoCodec::H264, Container::Mkv)],
         ),
+        (
+            "opus",
+            "song.opus",
+            vec![stream(AudioCodec::Opus, Container::Ogg)],
+        ),
+        (
+            "vorbis",
+            "song.ogg",
+            vec![stream(AudioCodec::Vorbis, Container::Ogg)],
+        ),
+        (
+            "flac",
+            "song.oga",
+            vec![stream(AudioCodec::Flac, Container::Ogg)],
+        ),
     ] {
         let input = mux(&folder, codecs, name, "-metadata composer=Someone");
         let n = codecs.split('+').count();
@@ -458,7 +473,75 @@ fn tags_and_a_cover() {
 
 #[test]
 #[ignore = "needs ffmpeg"]
-fn text_tags_where_covers_do_not_go() {
+fn a_cover_moves_to_another_container() {
+    let folder = scratch("cover-remux");
+    let picture = fs::read(masters().join("cover.png")).expect("read");
+    let bare = mux(&folder, "opus", "bare.mp4", "-metadata title=Kept");
+    let file = folder.join("covered.mp4");
+    let MediaOp::Tag { input, out, .. } = tag(
+        &bare,
+        vec![stream(AudioCodec::Opus, Container::Mp4)],
+        &file,
+        None,
+    ) else {
+        unreachable!()
+    };
+    run(MediaOp::Tag {
+        input,
+        out,
+        tags: Tags::default(),
+        cover: Some(masters().join("cover.png")),
+    })
+    .expect("a cover alone");
+    let mut from = (file, Container::Mp4);
+    // Each file is made from the one before.
+    for (name, to) in [
+        ("a.mkv", Container::Mkv),
+        ("a.ogg", Container::Ogg),
+        ("b.mkv", Container::Mkv),
+        ("b.mp4", Container::Mp4),
+        ("b.ogg", Container::Ogg),
+    ] {
+        let out = folder.join(name);
+        run(MediaOp::Remux {
+            input: Input::new(&from.0, vec![stream(AudioCodec::Opus, from.1)]),
+            out: Output::new(&out, to),
+        })
+        .unwrap_or_else(|error| panic!("{name}: {error}"));
+        holds(&out, &["opus", "cover:png"], SECONDS);
+        assert!(cover_of(&out, 1) == picture, "{name}");
+        assert_eq!(probe(&out).tag("title"), Some("Kept"), "{name}");
+        from = (out, to);
+    }
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn a_photograph_as_a_cover_in_ogg() {
+    let folder = scratch("cover-large");
+    let song = mux(&folder, "opus", "song.opus", "");
+    let mut picture = fs::read(masters().join("cover.jpg")).expect("read");
+    let small = picture.len();
+    picture.resize(6 << 20, 0x5a);
+    let cover = folder.join("large.jpg");
+    fs::write(&cover, &picture).expect("write");
+    let streams = vec![stream(AudioCodec::Opus, Container::Ogg)];
+    let out = folder.join("out.opus");
+    run(tag(&song, streams.clone(), &out, Some(cover.clone()))).expect("tagged");
+    assert_eq!(probe(&out).codecs(), ["opus", "cover:mjpeg"]);
+    assert!(cover_of(&out, 1).starts_with(&picture[..small]));
+    assert!(fs::metadata(&out).expect("there").len() > 6 << 20);
+
+    picture.resize(1 << 24, 0x5a);
+    fs::write(&cover, &picture).expect("write");
+    let (path, reason) = refused(tag(&song, streams, &out, Some(cover.clone())));
+    assert_eq!(path, cover);
+    assert_eq!(reason, "it is too large for a cover in an Ogg file");
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn text_tags_alone() {
     let folder = scratch("text-tags");
     for (codecs, name, stream) in [
         (
