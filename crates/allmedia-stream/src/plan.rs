@@ -105,9 +105,7 @@ pub async fn plan(
     let sender = Sender::new(net, request)?;
     let loaded = playlist::load(&sender, &request.url, limits).await?;
     if let Protection::Drm(system) = loaded.playlist.protection() {
-        return Err(StreamError::Drm {
-            system: system.to_string(),
-        });
+        return Err(StreamError::drm(&system));
     }
     Ok(match loaded.playlist {
         Playlist::Master(master) => Plan::Master(master_plan(master, loaded.url)),

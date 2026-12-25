@@ -67,9 +67,7 @@ pub(crate) fn layout(
 ) -> Result<Layout, StreamError> {
     let protection = media.protection();
     if let Protection::Drm(system) = &protection {
-        return Err(StreamError::Drm {
-            system: system.to_string(),
-        });
+        return Err(StreamError::drm(system));
     }
     if media.is_live() {
         return Err(StreamError::Live);
@@ -505,6 +503,22 @@ mod tests {
                 Err(StreamError::Drm { system }) => assert_eq!(system, "FairPlay"),
                 other => panic!("expected a DRM error, got {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn a_key_format_nobody_knows_is_named_short_and_plain() {
+        let text = format!(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:6\n\
+             #EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"k\",KEYFORMAT=\"\u{1b}[31m{}\"\n\
+             #EXTINF:6,\nseg-0.ts\n#EXT-X-ENDLIST\n",
+            "x".repeat(100_000)
+        );
+        match plain(&text) {
+            Err(StreamError::Drm { system }) => {
+                assert_eq!(system, format!("[31m{}", "x".repeat(60)));
+            }
+            other => panic!("expected a DRM error, got {other:?}"),
         }
     }
 

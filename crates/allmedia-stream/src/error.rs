@@ -101,7 +101,8 @@ pub enum StreamError {
     Encrypted,
     /// A DRM system holds the key. Nothing is downloaded.
     Drm {
-        /// The system's name, or the key format or method that gave it away.
+        /// The system's name, or the key format or method that gave it away:
+        /// at most 64 characters, and no control characters.
         system: String,
     },
     /// The playlist is well formed and asks for something this crate does
@@ -213,12 +214,35 @@ impl StreamError {
         }
     }
 
+    /// DRM, with what the playlist or manifest calls the system. That name is
+    /// text from a server and ends up in messages and logs.
+    pub(crate) fn drm(system: &impl fmt::Display) -> Self {
+        let name = plain(&system.to_string());
+        Self::Drm {
+            system: if name.trim().is_empty() {
+                "a system not named".to_owned()
+            } else {
+                name
+            },
+        }
+    }
+
     pub(crate) fn io(path: impl Into<PathBuf>, source: io::Error) -> Self {
         Self::Io {
             path: path.into(),
             source,
         }
     }
+}
+
+/// The longest a name from a server may be in a message, in characters.
+const MAX_NAME_CHARS: usize = 64;
+
+/// A name from a server, fit for a message: no control characters, and cut
+/// when it is long.
+fn plain(name: &str) -> String {
+    let signs = name.chars().filter(|sign| !sign.is_control());
+    signs.take(MAX_NAME_CHARS).collect()
 }
 
 impl fmt::Display for StreamError {
@@ -369,6 +393,20 @@ mod tests {
             drm.to_string(),
             "the stream is protected by DRM (FairPlay) and cannot be downloaded"
         );
+    }
+
+    #[test]
+    fn a_drm_systems_name_is_short_and_plain() {
+        let name = |text: &str| match StreamError::drm(&text) {
+            StreamError::Drm { system } => system,
+            other => panic!("expected a DRM error, got {other:?}"),
+        };
+        assert_eq!(name("com.example.drm"), "com.example.drm");
+        assert_eq!(name("a\u{1b}[31m\r\nb\u{0}c\u{85}"), "a[31mbc");
+        // Counted in characters, and never cut inside one.
+        assert_eq!(name(&"\u{fc}".repeat(1000)), "\u{fc}".repeat(64));
+        assert_eq!(name(&format!("{}x", "\u{7}".repeat(100))), "x");
+        assert_eq!(name("\u{7} \u{7}"), "a system not named");
     }
 
     #[test]
