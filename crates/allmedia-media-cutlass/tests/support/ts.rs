@@ -141,6 +141,46 @@ impl Pieces {
         });
     }
 
+    /// Puts every picture into PES packets of its own of at most `size`
+    /// bytes, the way some writers do with large ones. The first of them has
+    /// the times. `stated` has each say how long it is.
+    pub(crate) fn spread_pictures(&mut self, size: usize, stated: bool) {
+        let mut count = 0;
+        for piece in &mut self.0 {
+            let all = packets_of(piece);
+            let is_picture = |packet: &&[u8; PACKET]| pid(packet.as_slice()) == PICTURE;
+            let mut out = Vec::new();
+            for (number, packet) in all.iter().enumerate() {
+                if !is_picture(&packet) {
+                    out.extend(packet);
+                    continue;
+                }
+                if !starts(packet) {
+                    continue;
+                }
+                let more = all[number + 1..].iter().filter(is_picture);
+                let more = more.take_while(|packet| !starts(packet.as_slice()));
+                let whole = std::iter::once(packet).chain(more);
+                let whole: Vec<u8> = whole
+                    .flat_map(|packet| &packet[contents(packet)..])
+                    .copied()
+                    .collect();
+                let (header, picture) = whole.split_at(9 + usize::from(whole[8]));
+                for (part, bytes) in picture.chunks(size).enumerate() {
+                    let plain = [0, 0, 1, 0xE0, 0, 0, 0x80, 0, 0];
+                    let header = if part == 0 { header } else { &plain };
+                    let mut pes = [header, bytes].concat();
+                    if stated {
+                        let len = u16::try_from(pes.len() - 6).expect("small");
+                        pes[4..6].copy_from_slice(&len.to_be_bytes());
+                    }
+                    out.extend(packets(PICTURE, &pes, &mut count));
+                }
+            }
+            *piece = out;
+        }
+    }
+
     /// The whole stream as one piece.
     pub(crate) fn whole(&self) -> Vec<u8> {
         self.0.concat()

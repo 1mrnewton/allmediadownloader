@@ -74,6 +74,18 @@ enum Role {
     Other,
 }
 
+/// What a unit says about where a picture starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Opening {
+    /// It stands in front of a picture.
+    Leads,
+    /// It is the first part of a picture.
+    Starts,
+    /// It is a later part of one.
+    GoesOn,
+    Other,
+}
+
 struct Set {
     role: Role,
     number: u32,
@@ -329,6 +341,30 @@ impl Codec {
                 }
             }
             _ => Role::Other,
+        }
+    }
+
+    /// What a unit that may be cut short says about where a picture starts.
+    pub(crate) fn opening(self, unit: &[u8]) -> Opening {
+        // The first bit of a slice says that it is the first of its picture.
+        let slice = |bits: &u8| match bits & 0x80 {
+            0 => Opening::GoesOn,
+            _ => Opening::Starts,
+        };
+        match (self, unit) {
+            (Self::H264, [first, rest @ ..]) => match first & 0x1F {
+                1 | 2 | 5 => rest.first().map_or(Opening::Other, slice),
+                6..=9 | 13..=18 => Opening::Leads,
+                _ => Opening::Other,
+            },
+            (Self::Hevc, [first, second, rest @ ..]) if first & 1 == 0 && second >> 3 == 0 => {
+                match first >> 1 {
+                    0..=21 => rest.first().map_or(Opening::Other, slice),
+                    32..=35 | 39 | 41..=44 | 48..=55 => Opening::Leads,
+                    _ => Opening::Other,
+                }
+            }
+            _ => Opening::Other,
         }
     }
 

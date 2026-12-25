@@ -213,7 +213,7 @@ order than they are stored in, that can't be told, and the input is refused.
 | Input | What happens |
 |---|---|
 | A piece is missing | A hole of up to ten seconds stays, a longer one is closed up, for both tracks alike |
-| A piece is cut in the middle, or packets are missing | The picture that is not whole is left out. Frames of sound that are whole stay |
+| A piece is cut in the middle, or packets are missing | The picture that is not whole is left out, also when it lies in several PES packets, and one of which nothing says that it is whole. Frames of sound that are whole stay |
 | A piece is empty, or has tables only | Passed over |
 | A piece has filling behind its packets: one byte over and over, or a few bytes of any kind | Passed over. Nothing is left out |
 | A piece has other bytes in it that are no packets | They are passed over, and the picture they are in is left out |

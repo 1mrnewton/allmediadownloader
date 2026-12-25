@@ -16,16 +16,25 @@
 //! decoded and is left out. After that nothing is: a later file that does not
 //! start with a key picture is copied as it is, and players show what they
 //! can make of it, which is mostly all of it.
+//!
+//! # Where something is missing
+//!
+//! A picture may lie in one PES packet or in several, and only the start of
+//! the next one says that it is whole. So where the stream breaks off, what
+//! the finder of pictures still holds is given up, unless something shows that
+//! it is whole: the next picture has started, or no picture of this stream has
+//! ever gone on in a second PES packet. Then everything is passed over until a
+//! picture starts that has a time.
 
 use cutlass_isobmff::{Packet, Timescale};
 use cutlass_mpegts::{
     TIMESCALE,
-    es::{Framer, Pes, Unit},
+    es::{Framer, Pes, Unit, bits::find_start_code},
 };
 
 use super::{
     Frame, LARGEST,
-    sets::{Codec, Description, Place, Refused, Sets},
+    sets::{Codec, Description, Opening, Place, Refused, Sets},
 };
 
 /// The length of a picture when nothing says how long it is: a thirtieth
@@ -37,10 +46,15 @@ const USUAL: i64 = 3000;
 const LONGEST: i64 = 900_000;
 
 pub(crate) struct Picture {
+    codec: Codec,
     framer: Framer,
     sets: Sets,
     /// Room for what the framer gives.
     units: Vec<Unit>,
+    /// Whether nothing is of use until a picture starts.
+    adrift: bool,
+    /// Whether a picture has gone on in a PES packet after its first.
+    spread: bool,
     /// Whether the first key picture was there.
     started: bool,
     /// The last picture, kept back until the next says how long it lasts.
@@ -56,9 +70,12 @@ pub(crate) struct Picture {
 impl Picture {
     pub(crate) fn new(codec: Codec, place: Place) -> Self {
         Self {
+            codec,
             framer: Framer::new(codec.kind(), None, LARGEST),
             sets: Sets::new(codec, place),
             units: Vec::new(),
+            adrift: true,
+            spread: false,
             started: false,
             last: None,
             step: USUAL,
@@ -86,23 +103,59 @@ impl Picture {
     /// Takes the contents of the next PES packet, whose `position` is the
     /// number of its file, and adds the pictures that are complete to `out`.
     pub(crate) fn push(&mut self, pes: Pes, out: &mut Vec<Frame>) -> Result<(), Refused> {
-        // A picture that is larger than any is damaged, and is dropped.
-        let _ = self.framer.push(pes, &mut self.units);
+        if let Some((pes, _)) = self.fitting(pes) {
+            // A picture that is larger than any is damaged, and is dropped.
+            self.adrift = self.framer.push(pes, &mut self.units).is_err();
+        }
         self.collect(out)
     }
 
-    /// Something of the stream is missing here: the picture that was being
-    /// put together ends, and the next starts anew.
-    pub(crate) fn cut(&mut self, out: &mut Vec<Frame>) -> Result<(), Refused> {
-        self.framer.flush(&mut self.units);
+    /// The stream breaks off after what came so far, or inside `part`, a PES
+    /// packet of which that much is here. Pictures that are not whole are
+    /// given up.
+    pub(crate) fn break_off(
+        &mut self,
+        part: Option<Pes>,
+        out: &mut Vec<Frame>,
+    ) -> Result<(), Refused> {
+        let part = part.filter(|pes| !pes.payload.is_empty());
+        match part.and_then(|pes| self.fitting(pes)) {
+            // The next picture has started, with nothing in it yet.
+            Some((_, Some(Start { at: 0, seen: false }))) => self.framer.flush(&mut self.units),
+            Some((pes, _)) => {
+                let _ = self.framer.push(pes, &mut self.units);
+                self.framer.reset();
+            }
+            None if self.spread => self.framer.reset(),
+            None => self.framer.flush(&mut self.units),
+        }
+        self.adrift = true;
         self.collect(out)
     }
 
     /// The track ends, or stays away for a while.
     pub(crate) fn finish(&mut self, out: &mut Vec<Frame>) -> Result<(), Refused> {
-        self.cut(out)?;
+        self.framer.flush(&mut self.units);
+        self.adrift = true;
+        self.collect(out)?;
         out.extend(self.last.take());
         Ok(())
+    }
+
+    /// What of a PES packet goes on from what the framer has, and where a
+    /// picture starts in it.
+    fn fitting(&mut self, mut pes: Pes) -> Option<(Pes, Option<Start>)> {
+        let mut start = start(self.codec, &pes.payload);
+        if self.adrift {
+            // The time in it is that of the first picture that starts in it.
+            // Without one nothing says how much is missing before it.
+            pes.dts?;
+            let first = start.as_mut()?;
+            pes.payload.drain(..std::mem::take(&mut first.at));
+        } else {
+            self.spread |= start.is_none_or(|start| start.at > 0);
+        }
+        Some((pes, start))
     }
 
     fn collect(&mut self, out: &mut Vec<Frame>) -> Result<(), Refused> {
@@ -170,6 +223,43 @@ impl Picture {
         let delay = self.delay.unwrap_or(0);
         Ok(Some((decode, decode.saturating_add(delay))))
     }
+}
+
+/// Where the first picture that starts in a PES packet does so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Start {
+    at: usize,
+    /// Whether some of the picture itself is there, and not only what
+    /// stands in front of it.
+    seen: bool,
+}
+
+fn start(codec: Codec, payload: &[u8]) -> Option<Start> {
+    // Zeros in front of the mark of a unit belong to it.
+    let zeros = |at: usize| {
+        let before = payload[..at].iter().rev();
+        at - before.take_while(|byte| **byte == 0).count()
+    };
+    let mut leads = None;
+    let mut next = find_start_code(payload, 0);
+    while let Some(at) = next {
+        let unit = &payload[at + 3..];
+        match codec.opening(unit) {
+            Opening::Leads => leads = leads.or(Some(at)),
+            Opening::Starts => {
+                let at = zeros(leads.unwrap_or(at));
+                return Some(Start { at, seen: true });
+            }
+            // What stood in front of it was not in front of a picture.
+            Opening::GoesOn => leads = None,
+            Opening::Other => {}
+        }
+        next = find_start_code(payload, at + 3);
+    }
+    leads.map(|at| Start {
+        at: zeros(at),
+        seen: false,
+    })
 }
 
 #[cfg(test)]
@@ -260,6 +350,82 @@ mod tests {
     fn a_picture_is_not_shown_long_after_it_is_decoded() {
         let got = read(vec![picture(true, Some((5_000_000, 3600)))]);
         assert_eq!(got.expect("read"), [(3600, 3600, 3000)]);
+    }
+
+    /// The units of a payload, with the mark in front of each.
+    fn payload(units: &[&[u8]]) -> Vec<u8> {
+        let marked = units.iter().map(|unit| [&[0, 0, 0, 1], *unit].concat());
+        marked.collect::<Vec<_>>().concat()
+    }
+
+    #[test]
+    fn the_start_of_a_picture_is_found() {
+        let (mark, first, later): (&[u8], &[u8], &[u8]) =
+            (&[9, 0xF0], &[0x41, 0x9A, 0x80], &[0x41, 0x4A, 0x80]);
+        let at = |units: &[&[u8]]| start(Codec::H264, &payload(units)).map(|s| (s.at, s.seen));
+        assert_eq!(at(&[mark, first, later]), Some((0, true)));
+        assert_eq!(at(&[mark, &[7, 1]]), Some((0, false)));
+        assert_eq!(at(&[later, later]), None);
+        assert_eq!(at(&[later, mark, first]), Some((7, true)));
+        // A note between two parts of a picture starts none.
+        assert_eq!(at(&[&[6, 1], later, first]), Some((13, true)));
+        assert_eq!(start(Codec::H264, &[1, 2, 3, 4]), None);
+
+        let (mark, first, later): (&[u8], &[u8], &[u8]) =
+            (&[70, 1, 0x50], &[2, 1, 0xD0], &[2, 1, 0x50]);
+        let at = |units: &[&[u8]]| start(Codec::Hevc, &payload(units)).map(|s| (s.at, s.seen));
+        assert_eq!(at(&[mark, first, later]), Some((0, true)));
+        assert_eq!(at(&[later, mark, first]), Some((7, true)));
+        // A picture of another layer belongs to the one before.
+        assert_eq!(at(&[&[2, 9, 0xD0]]), None);
+    }
+
+    /// Reads pictures up to a break, and one more after it.
+    fn broken(before: Vec<Pes>, part: Option<Pes>, after: Vec<Pes>) -> Vec<i64> {
+        let mut out = Vec::new();
+        let mut track = Picture::new(Codec::H264, Place::Description);
+        for pes in before {
+            track.push(pes, &mut out).expect("read");
+        }
+        track.break_off(part, &mut out).expect("read");
+        for pes in after {
+            track.push(pes, &mut out).expect("read");
+        }
+        track.finish(&mut out).expect("read");
+        out.iter().map(|frame| frame.packet.dts).collect()
+    }
+
+    #[test]
+    fn a_picture_that_is_not_whole_is_given_up_and_the_one_before_is_not() {
+        let at = |number: i64| Some((number * 3600, number * 3600));
+        let whole = || vec![picture(true, at(0)), picture(false, at(1))];
+        let after = || vec![picture(false, at(3))];
+        // More of a picture, without a time of its own.
+        let more = |units: &[&[u8]]| Pes {
+            payload: payload(units),
+            ..Pes::default()
+        };
+        // Inside the next picture, however much of it is there.
+        let part = Some(picture(false, at(2)));
+        assert_eq!(broken(whole(), part, after()), [0, 3600, 10800]);
+        let mut part = more(&[&[9, 0xF0]]);
+        assert_eq!(
+            broken(whole(), Some(part.clone()), after()),
+            [0, 3600, 10800]
+        );
+        part.payload.clear();
+        assert_eq!(broken(whole(), Some(part), after()), [0, 3600, 10800]);
+        // Between two, when pictures have one PES packet each.
+        assert_eq!(broken(whole(), None, after()), [0, 3600, 10800]);
+
+        // Inside the second PES packet of a picture. The rest of it comes.
+        let later: &[u8] = &[0x41, 0x4A, 0x80];
+        let rest = || [vec![more(&[later])], after()].concat();
+        let part = more(&[later]);
+        assert_eq!(broken(whole(), Some(part), rest()), [0, 10800]);
+        // Between two of them, when that is how they come.
+        let spread = [whole(), vec![more(&[later]), picture(false, at(2))]].concat();
+        assert_eq!(broken(spread, None, rest()), [0, 3600, 10800]);
     }
 
     #[test]

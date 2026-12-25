@@ -289,6 +289,75 @@ fn a_lost_packet_loses_the_picture_it_was_of() {
     assert!(missing(got.audio(), want.audio(), start, "sound").is_empty());
 }
 
+/// Checks that everything in the output is whole and at its time, and says
+/// which pictures of a fixture are missing.
+fn lost_pictures(label: &str, name: &str, pieces: &Pieces) -> Vec<usize> {
+    let (got, want) = (joined(label, pieces), origin(name));
+    let start = shifts(got.audio(), want.audio(), 0..10)[0];
+    assert!(
+        missing(got.audio(), want.audio(), start, label).is_empty(),
+        "{label}"
+    );
+    missing(got.video(), want.video(), start, label)
+}
+
+#[test]
+fn pictures_in_several_pes_packets_are_put_together() {
+    for name in ["h264", "plain", "hevc"] {
+        for (size, stated) in [(150, false), (150, true), (1000, false)] {
+            let mut pieces = Pieces::of(name);
+            pieces.spread_pictures(size, stated);
+            is_whole(&joined("ts-spread", &pieces), name);
+        }
+    }
+}
+
+/// The place in a piece of the second packet with a picture, which is of the
+/// key picture as the first is.
+fn inside_a_picture(piece: &[u8]) -> usize {
+    let packets = ts::packets_of(piece).iter().enumerate();
+    let mut pictures = packets.filter(|(_, packet)| pid(packet.as_slice()) == ts::PICTURE);
+    pictures.nth(1).expect("a packet of a picture").0
+}
+
+#[test]
+fn a_packet_lost_from_a_picture_in_several_pes_packets_loses_that_picture() {
+    for name in ["h264", "plain", "hevc"] {
+        for stated in [false, true] {
+            let mut pieces = Pieces::of(name);
+            pieces.spread_pictures(150, stated);
+            let lost = inside_a_picture(&pieces.0[1]);
+            pieces.0[1].drain(lost * ts::PACKET..(lost + 1) * ts::PACKET);
+            let missing = lost_pictures("ts-lost-spread", name, &pieces);
+            // For HEVC the first PES packet has no more than what stands in
+            // front of the picture, so the one before may not be whole.
+            let key = if name == "hevc" { 22 } else { 25 };
+            let doubtful = usize::from(name == "hevc" && stated);
+            let want = Vec::from_iter(key - doubtful..=key);
+            assert_eq!(missing, want, "{name}, {stated}");
+        }
+    }
+}
+
+#[test]
+fn a_piece_that_ends_inside_a_stated_length_loses_that_picture() {
+    // Every picture in one PES packet that says how long it is, and the
+    // piece cut between two packets.
+    for name in ["h264", "plain", "hevc"] {
+        let mut pieces = Pieces::of(name);
+        pieces.spread_pictures(60_000, true);
+        pieces.recount(false);
+        let cut = inside_a_picture(&pieces.0[1]);
+        pieces.0[1].truncate(cut * ts::PACKET);
+        let got = joined("ts-short", &pieces);
+        let all = origin(name);
+        let start = shifts(got.audio(), all.audio(), 0..10)[0];
+        let missing = missing(got.video(), all.video(), start, name);
+        let second = if name == "hevc" { 22..47 } else { 25..50 };
+        assert_eq!(missing, Vec::from_iter(second), "{name}");
+    }
+}
+
 #[test]
 fn what_comes_before_the_first_key_picture_is_left_out() {
     // The stream from the middle of its first piece on.

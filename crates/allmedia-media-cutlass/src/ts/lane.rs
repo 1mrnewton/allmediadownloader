@@ -198,17 +198,18 @@ impl Lane {
 
     fn contents(&mut self, pes: RawPes, line: &mut Line) -> Result<(), Refused> {
         self.heard = true;
-        let pts = pes.pts.map(|raw| line.place(raw));
-        let dts = pes.dts.map(|raw| line.place(raw)).or(pts);
-        let pes = Pes {
-            payload: pes.payload,
-            pts,
-            dts,
-            position: pes.position,
-        };
+        let is_short = pes.short;
+        let pes = timed(pes, line);
         let done = match &mut self.media {
+            Media::Picture(picture) if is_short => picture.break_off(Some(pes), &mut self.out),
             Media::Picture(picture) => picture.push(pes, &mut self.out),
-            Media::Sound(sound) => sound.push(pes, &mut self.out).map_err(Refused::Because),
+            Media::Sound(sound) => {
+                let done = sound.push(pes, &mut self.out);
+                if is_short {
+                    sound.cut();
+                }
+                done.map_err(Refused::Because)
+            }
         };
         self.keep();
         done
@@ -226,15 +227,15 @@ impl Lane {
     /// is left out. A PES packet of sound has many frames, and those that
     /// came are whole.
     pub(crate) fn lose(&mut self, line: &mut Line) -> Result<(), Refused> {
-        match &mut self.media {
-            Media::Picture(picture) => {
-                self.assembler.reset();
-                picture.cut(&mut self.out)?;
-            }
-            Media::Sound(_) => self.flush(line)?,
+        let mut part = None;
+        self.assembler.flush(&mut |pes| part = pes.ok());
+        if let Some(pes) = &mut part {
+            pes.short = true;
         }
-        if let Media::Sound(sound) = &mut self.media {
-            sound.cut();
+        match (part, &mut self.media) {
+            (Some(pes), _) => return self.contents(pes, line),
+            (None, Media::Picture(picture)) => picture.break_off(None, &mut self.out)?,
+            (None, Media::Sound(sound)) => sound.cut(),
         }
         self.keep();
         Ok(())
@@ -280,6 +281,18 @@ impl Lane {
         } else {
             "audio"
         }
+    }
+}
+
+/// A PES packet with its times on the line.
+fn timed(pes: RawPes, line: &mut Line) -> Pes {
+    let pts = pes.pts.map(|raw| line.place(raw));
+    let dts = pes.dts.map(|raw| line.place(raw)).or(pts);
+    Pes {
+        payload: pes.payload,
+        pts,
+        dts,
+        position: pes.position,
     }
 }
 
