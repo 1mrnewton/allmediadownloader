@@ -256,8 +256,9 @@ impl Source for Relinking {
 
 #[tokio::test]
 async fn credentials_in_a_link_go_with_requests_after_a_refresh() {
+    // Slow enough that a busy machine is not done before the link expires.
     let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(5),
+        chunk_delay: Duration::from_millis(40),
         ..ServerConfig::new(3 * MIB)
     })
     .await;
