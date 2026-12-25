@@ -143,7 +143,8 @@ pub fn title(html: &str) -> Option<String> {
 
 /// What the relative links of a page start from: the `href` of its first
 /// `<base>` that has one, itself perhaps relative to the page. One in a
-/// comment, a script or a template is not on the page.
+/// comment, a script or a template is not on the page, nor is one in an
+/// attribute, such as the `srcdoc` of a frame.
 pub(crate) fn base(html: &str) -> Option<String> {
     let lower = html.to_ascii_lowercase();
     let mut at = 0;
@@ -153,17 +154,19 @@ pub(crate) fn base(html: &str) -> Option<String> {
         if rest.starts_with("!--") {
             // Looked for from the opening dashes on: `<!-->` is a comment.
             at += 1 + rest[1..].find("-->")? + "-->".len();
-        } else if let Some(name) = ["script", "style", "template"]
-            .into_iter()
-            .find(|name| is_named(rest, name))
-        {
-            at += rest.find(&format!("</{name}"))?;
-        } else if is_named(rest, "base") {
-            let (tag, end) = start_tag(html, at + "base".len());
-            if let Some(href) = tag.attr("href") {
-                return Some(href.trim().to_owned());
-            }
+        } else if rest.starts_with(|c: char| c.is_ascii_alphabetic()) {
+            let name = rest
+                .find(|c: char| c.is_ascii_whitespace() || matches!(c, '>' | '/'))
+                .map_or(rest, |end| &rest[..end]);
+            let (tag, end) = start_tag(html, at + name.len());
             at = end;
+            if name == "base" {
+                if let Some(href) = tag.attr("href") {
+                    return Some(href.trim().to_owned());
+                }
+            } else if matches!(name, "script" | "style" | "template") {
+                at += lower[at..].find(&format!("</{name}"))?;
+            }
         }
     }
 }
@@ -314,6 +317,20 @@ mod tests {
                 Some("/d/"),
             ),
             (r#"<!-- <base href="/a/">"#, None),
+            // In an attribute it is text.
+            (
+                r#"<iframe srcdoc="<base href='https://ads.example/'><p>x"></iframe>"#,
+                None,
+            ),
+            (
+                r#"<div data-html='<base href="https://ads.example/">'><base href="/d/">"#,
+                Some("/d/"),
+            ),
+            (
+                r#"<script data-x="</script><base href='/a/'>">"<base href='/b/'>"</script><base href=/d/>"#,
+                Some("/d/"),
+            ),
+            ("a < b <br/><base href=/d/>", Some("/d/")),
             ("<base", None),
             ("<base href", Some("")),
             ("<", None),
@@ -322,7 +339,9 @@ mod tests {
             assert_eq!(base(page).as_deref(), want, "{page}");
         }
         // Openings that never close.
-        for open in ["<", "<!--", "<script>", "<base>", "<style "] {
+        for open in [
+            "<", "<!--", "<script>", "<base>", "<style ", "<p", "<p a=\"", "<p>",
+        ] {
             let _ = base(&open.repeat(1024 * 1024));
         }
     }
