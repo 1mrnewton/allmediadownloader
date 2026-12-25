@@ -16,6 +16,7 @@ mod categories;
 mod category_table;
 mod dialog;
 mod field;
+mod fitted;
 mod licences;
 mod overlay;
 mod parts;

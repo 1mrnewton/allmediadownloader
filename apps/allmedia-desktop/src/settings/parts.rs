@@ -3,17 +3,13 @@
 
 use std::path::Path;
 
-use gpui::{
-    App, BoxShadow, Div, FocusHandle, Hsla, Keystroke, Stateful, Window, div, point, prelude::*, px,
-};
+use gpui::{App, BoxShadow, Div, FocusHandle, Hsla, Keystroke, Window, div, point, prelude::*, px};
 
-use crate::{
-    format, paths,
-    theme::{
-        BORDER, CONTROL_MD, FeaturesExt, KeyboardNav, OneLine, SHADOW_DIALOG, SHADOW_MENU, SP_4,
-        SP_8, SP_24, TEXT_MD, TEXT_SM, TextExt, Theme, features_data,
-    },
-    ui::{TooltipExt, cut_text},
+use super::fitted::path_line;
+use crate::theme::{
+    BORDER, CONTROL_MD, FeaturesExt, KeyboardNav, SETTINGS_CONTENT_W, SETTINGS_NAV_W,
+    SHADOW_DIALOG, SHADOW_MENU, SP_4, SP_8, SP_12, SP_24, TEXT_MD, TEXT_SM, TextExt, Theme,
+    features_data,
 };
 
 // ---- surfaces -------------------------------------------------------------------
@@ -122,10 +118,16 @@ pub(super) fn path_field(
     t: &Theme,
 ) -> Div {
     let text = match path {
-        Some(path) => shown_path("path", path)
+        Some(path) => div()
+            .min_w_0()
             .features(features_data())
-            .text_color(t.text_secondary),
-        None => div().id("path").text_color(t.text_tertiary).child(none),
+            .text_color(t.text_secondary)
+            .child(path_line("path", path)),
+        None => div()
+            .flex_none()
+            .whitespace_nowrap()
+            .text_color(t.text_tertiary)
+            .child(none),
     };
     div()
         .flex()
@@ -138,14 +140,13 @@ pub(super) fn path_field(
         .child(div().flex_none().child(choose))
 }
 
-/// A path in one line, with all of it in a tooltip when something was left
-/// out.
-pub(super) fn shown_path(id: &'static str, path: &Path) -> Stateful<Div> {
-    let whole = paths::shown(path);
-    let short = format::middle(&whole);
-    if short == whole {
-        cut_text(id, whole, 1)
-    } else {
-        div().id(id).min_w_0().one_line().child(short).tip(whole)
-    }
+/// Whether the content has less room than its column can take. That is so in
+/// the smallest windows, and there the wide rows move closer together.
+pub(super) fn is_narrow(window: &Window) -> bool {
+    window.viewport_size().width < px(SETTINGS_NAV_W + SP_24 + SETTINGS_CONTENT_W + SP_24)
+}
+
+/// Between the columns of a table.
+pub(super) fn column_gap(window: &Window) -> f32 {
+    if is_narrow(window) { SP_8 } else { SP_12 }
 }

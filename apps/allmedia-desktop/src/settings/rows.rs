@@ -6,7 +6,8 @@ use std::path::PathBuf;
 use gpui::{AnyElement, Context, Div, IntoElement, SharedString, Window, div, prelude::*, px};
 
 use super::{
-    parts::{note, path_field, shown_path},
+    fitted::path_line,
+    parts::{is_narrow, note, path_field},
     values::{Change, Limit, Row},
     view::{Ffmpeg, PathKind, SettingsEvent, SettingsView, Update},
     words::{Choices, System},
@@ -59,7 +60,14 @@ impl FormRow {
         self
     }
 
-    fn draw(self, t: &Theme) -> Div {
+    fn draw(self, narrow: bool, t: &Theme) -> Div {
+        // The widest control, a select that says "Keep downloading in the
+        // background", needs a little more than the smallest window leaves.
+        let label_width = if narrow {
+            SETTINGS_LABEL_W - SP_8
+        } else {
+            SETTINGS_LABEL_W
+        };
         let notes = div()
             .max_w(px(SETTINGS_HELP_W))
             .children(self.error.map(|error| note(error, t.state_failed)))
@@ -70,8 +78,8 @@ impl FormRow {
             .child(
                 div()
                     .flex_none()
-                    .w(px(SETTINGS_LABEL_W))
-                    .pr(px(SP_12))
+                    .w(px(label_width))
+                    .pr(px(SP_8))
                     // Level with the text of the control.
                     .py(px((self.line - TEXT_MD.line) / 2.))
                     .text(TEXT_MD)
@@ -117,7 +125,7 @@ impl SettingsView {
                     .child(control)
                     .children(self.refusal(row).map(|text| note(text, t.state_failed)))
             }
-            row => self.form_row(row, t, cx).draw(t),
+            row => self.form_row(row, t, cx).draw(is_narrow(window), t),
         };
         let drawn = self.reveal.part((row, 0), drawn, window, cx);
         // The tests know the rows by their names.
@@ -373,13 +381,15 @@ impl SettingsView {
             .text_color(t.text_primary)
             .child(mark(glyph, ink))
             .child(text);
-        let path = path.map(|path: &PathBuf| {
-            shown_path("ffmpeg path", path)
+        let chosen = self.values.ffmpeg.as_deref();
+        // One that was chosen is in the path field.
+        let path = path.filter(|_| chosen.is_none()).map(|path| {
+            div()
                 .text(TEXT_SM)
                 .text_color(t.text_secondary)
                 .features(features_data())
+                .child(path_line("ffmpeg path", path))
         });
-        let chosen = self.values.ffmpeg.as_deref();
         let is_automatic = chosen.is_none();
         let none = match &self.facts.ffmpeg {
             Ffmpeg::Found { .. } => "Found automatically",
@@ -407,7 +417,9 @@ impl SettingsView {
         div()
             .flex()
             .flex_col()
-            .max_w_full()
+            // Not only as wide as the texts: the path under the status is cut
+            // where the row ends.
+            .w_full()
             .child(status)
             .children(path)
             .child(path_field(chosen, none, buttons, t).mt(px(SP_4)))

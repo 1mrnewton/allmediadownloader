@@ -7,7 +7,7 @@ use gpui::{
 
 use super::{
     field::{Field, FieldEvent, Look},
-    parts::note,
+    parts::{column_gap, note},
     pick::{Line, Pick, Picked},
     times::{Days, Slot, Time, clash},
     values::{Change, Row},
@@ -16,9 +16,8 @@ use super::{
 };
 use crate::{
     theme::{
-        CONTROL_SM, PRESET_ROW_H, SCHED_COL_DAYS, SCHED_COL_LIMIT, SETTINGS_CONTENT_W,
-        SETTINGS_HELP_W, SETTINGS_NAV_W, SP_8, SP_12, SP_24, TABLE_HEADER_H, TEXT_MD, TEXT_SM,
-        TIME_FIELD_W, TextExt, Theme,
+        CONTROL_SM, PRESET_ROW_H, SCHED_COL_DAYS, SCHED_COL_LIMIT, SETTINGS_HELP_W, SP_8, SP_12,
+        TABLE_HEADER_H, TEXT_MD, TEXT_SM, TIME_FIELD_W, TextExt, Theme,
     },
     ui::{Button, IconButton},
 };
@@ -118,15 +117,6 @@ impl Schedule {
             add: cx.focus_handle(),
         }
     }
-}
-
-/// Whether the table has all the room of its columns. In the smallest window
-/// it has less: then the columns move closer together and the speed limit,
-/// which has room to spare, gives the rest.
-fn is_narrow(window: &Window) -> bool {
-    let room = window.viewport_size().width - px(SETTINGS_NAV_W + SP_24 + SP_24);
-    let columns = SCHED_COL_DAYS + 2. * TIME_FIELD_W + SCHED_COL_LIMIT + CONTROL_SM;
-    room.min(px(SETTINGS_CONTENT_W)) < px(columns + 4. * SP_12)
 }
 
 impl SettingsView {
@@ -304,7 +294,7 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> Div {
         let on = self.values.scheduled;
-        let gap = if is_narrow(window) { SP_8 } else { SP_12 };
+        let gap = column_gap(window);
         let mut lines = Vec::new();
         if !self.schedule.rows.is_empty() {
             lines.push(header(gap, on, t).into_any_element());
@@ -348,7 +338,7 @@ impl SettingsView {
             .children(lines)
             .children(refusal.map(|text| note(text, t.state_failed)))
             .children(
-                clash.map(|text| note(text, t.state_warning).debug_selector(|| "clash".into())),
+                clash.map(|text| note(text, t.text_secondary).debug_selector(|| "clash".into())),
             )
             .child(add.mt(px(SP_12)))
             .child(
@@ -404,7 +394,8 @@ impl SettingsView {
     }
 }
 
-/// The columns of the table, for its header and its rows.
+/// The columns of the table, for its header and its rows. Where there is less
+/// room than they take, the speed limit gives it: it has some to spare.
 fn columns(
     gap: f32,
     days: impl IntoElement,

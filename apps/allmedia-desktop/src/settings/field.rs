@@ -8,10 +8,10 @@
 use gpui::{
     AnyElement, App, Context, Element, ElementId, Entity, EntityInputHandler, EventEmitter,
     FocusHandle, Focusable, GlobalElementId, InspectorElementId, IntoElement, KeyDownEvent,
-    LayoutId, Pixels, Render, SharedString, Style, TextRun, Window, div, prelude::*, px, relative,
+    LayoutId, Pixels, Render, SharedString, Style, Window, div, prelude::*, px, relative,
 };
 
-use super::parts::is_keyboard_nav;
+use super::{fitted::text_width, parts::is_keyboard_nav};
 use crate::{
     input::{SelectAll, Submit, TextInput},
     theme::{
@@ -335,23 +335,4 @@ impl Element for Snug {
     ) {
         self.input.paint(window, cx);
     }
-}
-
-/// How wide a line of text is in the style that holds where this is called:
-/// only while elements are laid out or painted.
-pub(super) fn text_width(text: &SharedString, window: &Window) -> Pixels {
-    let style = window.text_style();
-    let run = TextRun {
-        len: text.len(),
-        font: style.font(),
-        color: style.color,
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    let size = style.font_size.to_pixels(window.rem_size());
-    window
-        .text_system()
-        .shape_line(text.clone(), size, &[run], None)
-        .width
 }

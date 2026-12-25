@@ -1,32 +1,30 @@
 //! The table of categories (§5.13, Categories): their order, by menu and by
 //! dragging, and the dialogs that change them.
 
-use std::{cell::RefCell, path::Path, rc::Rc};
+use std::path::Path;
 
 use gpui::{
-    App, Bounds, ClickEvent, Context, DismissEvent, Div, DragMoveEvent, Element, ElementId, Entity,
-    FocusHandle, GlobalElementId, InspectorElementId, IntoElement, KeyDownEvent, LayoutId, Pixels,
-    ShapedLine, SharedString, Stateful, Style, Subscription, TextRun, Window, div, prelude::*, px,
-    relative,
+    App, ClickEvent, Context, DismissEvent, Div, DragMoveEvent, Entity, FocusHandle, IntoElement,
+    KeyDownEvent, Pixels, Stateful, Subscription, Window, div, prelude::*, px,
 };
 
 use super::{
-    categories::{Category, OTHER, matches_line, moved, standard},
+    categories::{Category, OTHER, moved, standard},
     dialog::{CategoryDialog, Saved},
-    field::text_width,
-    parts::{note, shown_path, shows_ring},
+    fitted::{path_line, rules_line},
+    parts::{column_gap, note, shows_ring},
     values::{Change, Row},
     view::{Over, SettingsView},
 };
 use crate::{
     theme::{
         CAT_COL_FOLDER, CAT_COL_NAME, CONTROL_SM, FeaturesExt, FileKind, ICON, MARKER,
-        OPACITY_DRAGGED, PRESET_ROW_H, R_MD, Ring, SP_8, SP_12, TABLE_HEADER_H, TEXT_FIT_SLACK,
-        TEXT_MD, TEXT_SM, TextExt, Theme, features_data, focus_ring,
+        OPACITY_DRAGGED, PRESET_ROW_H, R_MD, Ring, SP_8, SP_12, TABLE_HEADER_H, TEXT_MD, TEXT_SM,
+        TextExt, Theme, features_data, focus_ring,
     },
     ui::{
         Button, ButtonKind, Dialog, DialogEvent, DialogText, IconButton, Menu, MenuEntry, MenuItem,
-        TooltipExt, cut_text, icon, menu_below,
+        cut_text, icon, menu_below,
     },
 };
 
@@ -362,13 +360,13 @@ impl SettingsView {
     }
 
     fn category_rows(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let count = self.values.categories.len();
+        let (count, gap) = (self.values.categories.len(), column_gap(window));
         let listed = self.categories.focus.is_focused(window);
         let ringed = shows_ring(&self.categories.focus, window, cx);
         let mut rows = Vec::new();
         for ix in 0..count {
             let here = self.categories.at == ix;
-            let row = self.category_row(ix, ringed && here, t, cx);
+            let row = self.category_row(ix, ringed && here, gap, t, cx);
             // The arrows or Tab have come to it.
             let row = self
                 .reveal
@@ -376,14 +374,14 @@ impl SettingsView {
             rows.push(self.reveal.show(listed && here, row));
         }
         let line = self.categories.drag.and_then(|drag| {
-            let gap = drag.gap.filter(|gap| landing(drag.from, *gap).is_some())?;
+            let at = drag.gap.filter(|at| landing(drag.from, *at).is_some())?;
             Some(
                 div()
                     .debug_selector(|| "landing".into())
                     .absolute()
                     .left_0()
                     .right_0()
-                    .top(px(PRESET_ROW_H * gap as f32 - MARKER / 2.))
+                    .top(px(PRESET_ROW_H * at as f32 - MARKER / 2.))
                     .h(px(MARKER))
                     .bg(t.accent),
             )
@@ -407,15 +405,16 @@ impl SettingsView {
             .flex()
             .flex_col()
             .mx(px(-SP_8))
-            .child(header(t))
+            .child(header(gap, t))
             .child(list)
-            .child(rest(&self.values.save_to, t))
+            .child(rest(&self.values.save_to, gap, t))
     }
 
     fn category_row(
         &self,
         ix: usize,
         ringed: bool,
+        gap: f32,
         t: &Theme,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -440,9 +439,10 @@ impl SettingsView {
         columns(
             icon(category.kind.icon(), category.kind.color(t)),
             cut_text("name", category.name.clone(), 1),
-            matches(category),
+            rules_line("matches", category),
             folder(category.folder(&self.values.save_to), t),
             more,
+            gap,
             t,
         )
         .id(("category", ix))
@@ -483,7 +483,7 @@ impl SettingsView {
 }
 
 /// "Other", which takes what is left and can't be changed.
-fn rest(downloads: &Path, t: &Theme) -> Div {
+fn rest(downloads: &Path, gap: f32, t: &Theme) -> Div {
     let kind = FileKind::Other;
     columns(
         icon(kind.icon(), kind.color(t)),
@@ -491,13 +491,14 @@ fn rest(downloads: &Path, t: &Theme) -> Div {
         div().child(REST),
         folder(downloads, t),
         div(),
+        gap,
         t,
     )
     .debug_selector(|| "other".into())
     .h(px(PRESET_ROW_H))
 }
 
-fn header(t: &Theme) -> Div {
+fn header(gap: f32, t: &Theme) -> Div {
     let name = |name: &'static str| div().text(TEXT_SM).text_color(t.text_tertiary).child(name);
     columns(
         div(),
@@ -505,6 +506,7 @@ fn header(t: &Theme) -> Div {
         name("Matches"),
         name("Folder"),
         div(),
+        gap,
         t,
     )
     .h(px(TABLE_HEADER_H))
@@ -517,6 +519,7 @@ fn columns(
     matches: impl IntoElement,
     folder: impl IntoElement,
     more: impl IntoElement,
+    gap: f32,
     t: &Theme,
 ) -> Div {
     let column = |width: f32| div().flex_none().w(px(width));
@@ -525,7 +528,7 @@ fn columns(
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(SP_12))
+        .gap(px(gap))
         .px(px(SP_8))
         .text(TEXT_MD)
         .text_color(t.text_primary)
@@ -543,110 +546,11 @@ fn columns(
         .child(column(CONTROL_SM).child(more))
 }
 
-fn folder(path: &Path, t: &Theme) -> Stateful<Div> {
-    shown_path("folder", path)
+fn folder(path: &Path, t: &Theme) -> Div {
+    div()
         .features(features_data())
         .text_color(t.text_secondary)
-}
-
-/// What a category matches, in one line, and all of it in a tooltip when
-/// there is more.
-fn matches(category: &Category) -> Stateful<Div> {
-    let rules: Rc<[String]> = category.rules().map(str::to_owned).collect();
-    let all = rules.join(" ");
-    div()
-        .id("matches")
-        .child(Matches {
-            rules,
-            line: RefCell::default(),
-        })
-        .tip(all)
-}
-
-/// As many of the rules as fit, then how many more there are. That is known
-/// only when the width is.
-struct Matches {
-    rules: Rc<[String]>,
-    line: RefCell<Option<ShapedLine>>,
-}
-
-impl IntoElement for Matches {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
-impl Element for Matches {
-    type RequestLayoutState = ();
-    type PrepaintState = ();
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, ()) {
-        let mut style = Style::default();
-        style.size.width = relative(1.).into();
-        style.size.height = window.line_height().into();
-        (window.request_layout(style, [], cx), ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        (): &mut (),
-        window: &mut Window,
-        _: &mut App,
-    ) {
-        let room = bounds.size.width * TEXT_FIT_SLACK;
-        let rules = self.rules.iter().map(String::as_str);
-        let text: SharedString = matches_line(rules, |line| {
-            text_width(&line.to_owned().into(), window) <= room
-        })
-        .into();
-        let style = window.text_style();
-        let run = TextRun {
-            len: text.len(),
-            font: style.font(),
-            color: style.color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        let size = style.font_size.to_pixels(window.rem_size());
-        let line = window.text_system().shape_line(text, size, &[run], None);
-        self.line.replace(Some(line));
-    }
-
-    fn paint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        (): &mut (),
-        (): &mut (),
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        if let Some(line) = self.line.take() {
-            // Failing to draw one glyph is no reason to stop.
-            let _ = line.paint(bounds.origin, window.line_height(), window, cx);
-        }
-    }
+        .child(path_line("folder", path))
 }
 
 #[cfg(test)]

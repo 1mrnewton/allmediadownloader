@@ -274,11 +274,11 @@ pub(super) const CONNECTIONS: Numbers = Numbers {
     most: 32,
     step: 1,
 };
-/// A speed in KB/s. The most is about 1 GB/s: faster than a disk writes, and
-/// as long a number as the field has room for.
+/// A speed in KB/s. The most is about 1 GB/s, and as long a number as its
+/// field has room for in the smallest window.
 pub(super) const SPEED: Numbers = Numbers {
     least: 1,
-    most: 1_000_000,
+    most: 999_999,
     step: 64,
 };
 
@@ -424,13 +424,21 @@ mod tests {
     fn a_long_number_can_be_typed_as_it_is_written() {
         let read = |text| SPEED.read(text).ok();
         assert_eq!(read("1,024"), Some(1024));
-        assert_eq!(read("1,000,000"), Some(1_000_000));
-        for text in ["1,02", "1,0240", ",024", "1024,000", "1,,024", "1,024,"] {
+        assert_eq!(read("999,999"), Some(999_999));
+        for text in [
+            "1,000,000",
+            "1,02",
+            "1,0240",
+            ",024",
+            "1024,000",
+            "1,,024",
+            "1,024,",
+        ] {
             assert_eq!(read(text), None, "{text}");
         }
         assert_eq!(
             SPEED.read("0").unwrap_err(),
-            "Enter a number from 1 to 1,000,000."
+            "Enter a number from 1 to 999,999."
         );
     }
 
@@ -444,7 +452,7 @@ mod tests {
         assert_eq!(CONNECTIONS.step(1, false, false), 1);
         assert_eq!(SPEED.step(1024, true, false), 1088);
         assert_eq!(SPEED.step(1024, false, true), 384);
-        assert_eq!(SPEED.step(1_000_000, true, false), 1_000_000);
+        assert_eq!(SPEED.step(999_999, true, false), 999_999);
     }
 
     #[test]
