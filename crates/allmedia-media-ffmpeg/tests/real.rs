@@ -640,6 +640,61 @@ fn raw_aac_pieces_with_tags_between() {
 
 #[test]
 #[ignore = "needs ffmpeg"]
+fn raw_audio_pieces_cut_inside_a_header() {
+    let folder = scratch("join-cut-header");
+    // At 128 kbit/s and 48 kHz each frame of MP3 has 384 bytes.
+    ffmpeg(
+        &folder,
+        "-f lavfi -i sine=440:r=48000:d=2 -c:a libmp3lame -b:a 128k -ar 48000 \
+         -write_xing 0 -id3v2_version 0 -f mp3 sound.mp3",
+    );
+    let mp3 = fs::read(folder.join("sound.mp3")).expect("read");
+    let aac = fs::read(mux(&folder, "aac", "sound.aac", "")).expect("read");
+    let adts = |at: usize| {
+        usize::from(aac[at + 3] & 3) << 11
+            | usize::from(aac[at + 4]) << 3
+            | usize::from(aac[at + 5]) >> 5
+    };
+    for (codec, container, bytes, header) in [
+        (AudioCodec::Aac, Container::Aac, &aac, 7),
+        (AudioCodec::Mp3, Container::Mp3, &mp3, 4),
+    ] {
+        let mut starts = vec![0];
+        while let Some(at) = starts.last().copied().filter(|at| at + 7 <= bytes.len()) {
+            starts.push(
+                at + if codec == AudioCodec::Aac {
+                    adts(at)
+                } else {
+                    384
+                },
+            );
+        }
+        let paths = ["0", "1", "2"].map(|name| folder.join(name));
+        let half = starts[starts.len() / 2];
+        let join = || MediaOp::JoinSegments {
+            init: None,
+            segments: paths.to_vec(),
+            streams: vec![stream(codec, container)],
+            out: Output::new(folder.join("clip.mkv"), Container::Mkv),
+        };
+        for cut in 0..=header {
+            // The frame at the end of the second piece is not all there.
+            let end = starts[starts.len() / 3 * 2];
+            fs::write(&paths[0], &bytes[..half]).expect("write");
+            fs::write(&paths[1], &bytes[half..end + cut]).expect("write");
+            fs::write(&paths[2], &bytes[end..]).expect("write");
+            if cut == 0 {
+                fs::remove_file(run(join()).expect("joined").path).expect("removed");
+            } else {
+                let expected = (paths[1].clone(), "it is cut short".to_owned());
+                assert_eq!(refused(join()), expected, "{container}, {cut}");
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
 fn aac_into_mp3() {
     let folder = scratch("to-mp3");
     let input = mux(&folder, "h264+aac", "clip.mp4", "-metadata title=Kept");
