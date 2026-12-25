@@ -727,6 +727,30 @@ async fn a_protected_stream_is_named_as_one() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_stream_that_is_still_running_is_passed_over() {
+    let s = Setup::new("parts-live", |_| {}).await;
+    // Its page does not say that it is live. Its playlist has no end.
+    let list = playlist("", "").replace("#EXT-X-PLAYLIST-TYPE:VOD\n", "");
+    let list = list.replace("#EXT-X-ENDLIST\n", "");
+    s.server
+        .add_body("/live/index.m3u8", list.into_bytes(), "\"l\"");
+    let stream = hls("hls", 720, s.server.url_for("/live/index.m3u8"));
+    s.offer(vec![stream.clone()]);
+    let id = s.add().await;
+    let reason = expect_failure(&s.core, id, FailureKind::Unsupported).await;
+    assert!(reason.contains("live stream"), "{reason}");
+    assert_eq!(s.files(), [""; 0]);
+
+    let body = s.server.add_file("/360.mp4", 10 * KIB, "\"f\"");
+    s.offer(vec![stream, mp4("360", 360, s.server.url_for("/360.mp4"))]);
+    let id = s.add().await;
+    let done = s.completes(id).await;
+    assert_eq!(std::fs::read(done.dest.unwrap()).unwrap(), *body);
+    assert_eq!(s.requests_to("/live/init.mp4"), 0);
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn protection_that_only_the_media_tells_of_is_named_too() {
     let s = Setup::new("parts-drm-inside", |_| {}).await;
     // The video of a pair.

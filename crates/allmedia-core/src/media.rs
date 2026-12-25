@@ -364,6 +364,8 @@ async fn read_playlist(
     use allmedia_stream::Plan;
     match allmedia_stream::plan(&kit.net, &request, &Limits::default()).await {
         Ok(Plan::Master(_)) => Ok(Pieces::No(unlisted_stream())),
+        // Not every page says that it is live.
+        Ok(Plan::Media(media)) if media.is_live => Ok(Pieces::No(StreamError::Live.into())),
         Ok(Plan::Media(media)) if media.has_init => Ok(Pieces::In(Some(Container::Mp4))),
         Ok(Plan::Media(_)) if has_video => Ok(Pieces::In(Some(Container::Ts))),
         // A transport stream, or bare AAC or MP3.

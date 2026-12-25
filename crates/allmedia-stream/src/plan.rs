@@ -38,6 +38,9 @@ pub struct MediaPlan {
     /// makes them fragmented MP4. Without one, a stream with a picture is a
     /// transport stream, and sound alone can also be bare AAC or MP3 frames.
     pub has_init: bool,
+    /// The playlist still grows: a stream that is being broadcast. A fetch
+    /// refuses it with [`StreamError::Live`].
+    pub is_live: bool,
 }
 
 /// One quality of a stream.
@@ -115,6 +118,7 @@ pub async fn plan(
         Playlist::Master(master) => Plan::Master(master_plan(master, loaded.url)),
         Playlist::Media(media) => Plan::Media(MediaPlan {
             url: loaded.url,
+            is_live: media.is_live(),
             has_init: media.segments.iter().any(|segment| segment.map.is_some()),
         }),
     })

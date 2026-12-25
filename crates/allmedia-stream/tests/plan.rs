@@ -118,6 +118,7 @@ async fn a_media_playlist_is_planned_as_one() {
         "/v/mp4.m3u8" => {
             playlist(&MEDIA.replacen("#EXTINF", "#EXT-X-MAP:URI=\"i.mp4\"\n#EXTINF", 1))
         }
+        "/v/live.m3u8" => playlist(&MEDIA.replace("#EXT-X-ENDLIST", "")),
         _ => Reply::status(404),
     })
     .await;
@@ -126,6 +127,7 @@ async fn a_media_playlist_is_planned_as_one() {
         ("/v/index.m3u8", "/v/index.m3u8", false),
         ("/old.m3u8", "/v/index.m3u8", false),
         ("/v/mp4.m3u8", "/v/mp4.m3u8", true),
+        ("/v/live.m3u8", "/v/live.m3u8", false),
     ] {
         let request = StreamRequest::new(server.url(asked));
         let planned = plan(&support::net(), &request, &Limits::default())
@@ -136,6 +138,7 @@ async fn a_media_playlist_is_planned_as_one() {
         };
         assert_eq!(media.url, server.url(found));
         assert_eq!(media.has_init, has_init, "{asked}");
+        assert_eq!(media.is_live, asked == "/v/live.m3u8", "{asked}");
     }
     // No segment was asked for.
     assert!(
