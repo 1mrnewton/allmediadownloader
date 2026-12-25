@@ -2,10 +2,10 @@
 
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, html,
-    types::{Author, FileInfo, Format, MediaInfo, Playlist, PlaylistEntry, Thumbnail},
+    types::{Author, FileInfo, Format, FormatKind, MediaInfo, Playlist, PlaylistEntry, Thumbnail},
     util::{
-        ext_from_url, link, new_format, new_media, number, parse_iso_duration, text,
-        title_from_text,
+        ext_from_mime, ext_from_url, link, new_format, new_media, number, parse_iso_duration,
+        scaled_side, text, title_from_text,
     },
 };
 use serde_json::Value;
@@ -41,6 +41,14 @@ const FETCH_MODE: &str = "navigate";
 /// Longest title made from a caption.
 const TITLE_CHARS: usize = 80;
 
+/// The most that is read of a post's DASH manifest. The ones seen are 3 to
+/// 15 kB with up to six encodings.
+const MANIFEST_BYTES: usize = 1 << 20;
+const MANIFEST_ENCODINGS: usize = 64;
+
+/// What [`ExtractError::NotSupported`] calls the page of an account.
+const PROFILES: &str = "Instagram profiles";
+
 /// Public Instagram posts and reels.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Instagram;
@@ -54,13 +62,35 @@ enum Link {
     Share,
     /// A story or a highlight. The site shows these to signed-in people only.
     Story,
+    /// The page of an account, or one of its tabs.
+    Profile,
 }
 
 /// The kinds of post page: `/p/<code>/`, `/reel/<code>/` and so on.
 const POST_KINDS: &[&str] = &["p", "reel", "reels", "tv"];
 
 /// First path segments that are never a user name.
-const NOT_USERS: &[&str] = &["share", "stories", "explore", "accounts", "api", "s"];
+const NOT_USERS: &[&str] = &[
+    "share",
+    "stories",
+    "explore",
+    "accounts",
+    "api",
+    "s",
+    "p",
+    "reel",
+    "reels",
+    "tv",
+    "about",
+    "challenge",
+    "developer",
+    "direct",
+    "directory",
+    "graphql",
+    "legal",
+    "oauth",
+    "web",
+];
 
 fn classify(url: &Url) -> Option<Link> {
     if !matches!(url.scheme(), "http" | "https") {
@@ -88,6 +118,7 @@ fn classify_path(url: &Url) -> Option<Link> {
         [user, kind, code, ..] if POST_KINDS.contains(kind) && is_user(user) => {
             shortcode(kind, code)
         }
+        [user] | [user, "reels" | "tagged" | "channel"] if is_user(user) => Some(Link::Profile),
         _ => None,
     }
 }
@@ -139,10 +170,12 @@ impl Extractor for Instagram {
                     match classify_path(&page.url) {
                         Some(Link::Post(code)) => (code, page),
                         Some(Link::Story) => return Err(ExtractError::LoginRequired),
+                        Some(Link::Profile) => return Err(ExtractError::NotSupported(PROFILES)),
                         _ => return Err(ExtractError::Unsupported(page.url)),
                     }
                 }
                 Some(Link::Story) => return Err(ExtractError::LoginRequired),
+                Some(Link::Profile) => return Err(ExtractError::NotSupported(PROFILES)),
                 None => return Err(ExtractError::Unsupported(url.clone())),
             };
             from_page(&page.body, &code, patches)
@@ -308,9 +341,10 @@ impl<'a> Post<'a> {
         Some(info)
     }
 
-    /// The progressive files of the video in `item`, worst to best. The
-    /// page also carries a DASH manifest (`video_dash_manifest`) with more
-    /// encodings; only the video's length is read from it.
+    /// The formats of the video in `item`, worst to best: its progressive
+    /// files, and the encodings of the DASH manifest the page carries with
+    /// it. Each of those is a whole file behind a link of its own, holding
+    /// the picture or the sound. The largest are often only there.
     fn formats(&self, item: &Value) -> Vec<Format> {
         // The site lists "versions" by a type number (101 to 103). Every
         // post seen on 2026-12-25 had one link under all three, so a link
@@ -347,8 +381,31 @@ impl<'a> Post<'a> {
                 }
             })
             .collect();
-        // Stable: files of one size stay in the site's order.
-        formats.sort_by_key(|f| u64::from(f.width.unwrap_or(0)) * u64::from(f.height.unwrap_or(0)));
+        let manifest = item["video_dash_manifest"].as_str().unwrap_or_default();
+        for encoding in manifest_encodings(manifest) {
+            // A video in one encoding has the same file in both places. The
+            // manifest knows more about it.
+            match formats
+                .iter_mut()
+                .find(|f| f.url.path() == encoding.url.path())
+            {
+                Some(same) => {
+                    same.width = encoding.width.or(same.width);
+                    same.height = encoding.height.or(same.height);
+                    same.fps = encoding.fps;
+                    same.tbr_kbps = encoding.tbr_kbps;
+                    same.filesize = encoding.filesize;
+                    same.vcodec = encoding.vcodec;
+                }
+                None => formats.push(encoding),
+            }
+        }
+        // By frame size (sound has none), then by bitrate. Stable: the rest
+        // stays in the site's order.
+        formats.sort_by_key(|f| {
+            let area = u64::from(f.width.unwrap_or(0)) * u64::from(f.height.unwrap_or(0));
+            (area, f.tbr_kbps)
+        });
         formats
     }
 
@@ -431,16 +488,11 @@ fn picture(item: &Value) -> Option<Url> {
 fn file_size(url: &Url, post: (u32, u32), patches: &PatchSet) -> (u32, u32) {
     let (width, height) = post;
     let short = width.min(height);
-    let side = |full: u32, to: u32| {
-        if full == short {
-            return to;
-        }
-        // Encoders keep both sides even.
-        let exact = f64::from(full) * f64::from(to) / f64::from(short);
-        ((exact / 2.0).round() * 2.0) as u32
-    };
     match encoded_short_side(url, patches) {
-        Some(to) if to > 0 && to < short => (side(width, to), side(height, to)),
+        Some(to) if to > 0 && to < short => (
+            scaled_side(width, short, to),
+            scaled_side(height, short, to),
+        ),
         _ => post,
     }
 }
@@ -519,6 +571,169 @@ fn manifest_duration(manifest: &Value) -> Option<u64> {
     parse_iso_duration(&rest[..rest.find('"')?])
 }
 
+/// The encodings a post's DASH manifest lists, in its order.
+///
+/// This reads the few attributes needed and no more XML than the site
+/// writes. What it cannot read, a cut-off encoding included, is left out.
+fn manifest_encodings(manifest: &str) -> Vec<Format> {
+    let mut found: Vec<Format> = Vec::new();
+    if manifest.len() > MANIFEST_BYTES {
+        return found;
+    }
+    for set in Elements::of(manifest, "AdaptationSet") {
+        // Encrypted media is never offered.
+        if set.body.contains("<ContentProtection") {
+            continue;
+        }
+        for encoding in Elements::of(set.body, "Representation") {
+            if found.len() == MANIFEST_ENCODINGS {
+                return found;
+            }
+            if let Some(format) = manifest_format(&set, &encoding)
+                && !found.iter().any(|f| f.id == format.id)
+            {
+                found.push(format);
+            }
+        }
+    }
+    found
+}
+
+/// One `<Representation>` as a format. Its id is the site's own for the
+/// file, so it stays the same between readings.
+fn manifest_format(set: &Element, encoding: &Element) -> Option<Format> {
+    // What all encodings of a set share may be written on the set.
+    let field = |name: &str| encoding.attr(name).or_else(|| set.attr(name));
+    let whole = |name: &str| field(name)?.parse::<u32>().ok().filter(|n| *n > 0);
+
+    let id = encoding.attr("id").filter(|id| !id.is_empty())?;
+    let base = Elements::of(encoding.body, "BaseURL").next()?;
+    let url = Url::parse(&html::unescape(base.body.trim())).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let mime = field("mimeType")?;
+    let kind = match mime.split_once('/')?.0 {
+        "video" => FormatKind::VideoOnly,
+        "audio" => FormatKind::AudioOnly,
+        // Captions and thumbnails.
+        _ => return None,
+    };
+    let is_video = kind == FormatKind::VideoOnly;
+    let codecs = field("codecs").filter(|c| !c.is_empty());
+    let (vcodec, acodec) = if is_video {
+        (codecs, None)
+    } else {
+        (None, codecs)
+    };
+    Some(Format {
+        kind,
+        vcodec,
+        acodec,
+        width: whole("width").filter(|_| is_video),
+        height: whole("height").filter(|_| is_video),
+        fps: field("frameRate").and_then(|rate| frame_rate(&rate)),
+        tbr_kbps: whole("bandwidth").map(|bits| bits / 1000),
+        // The site's own addition to the format: the exact size of the file.
+        filesize: encoding
+            .attr("FBContentLength")
+            .and_then(|bytes| bytes.parse().ok()),
+        note: is_video.then(|| "no sound".to_owned()),
+        ..new_format(
+            format!("dash-{id}"),
+            url,
+            ext_from_mime(&mime).unwrap_or("mp4"),
+        )
+    })
+}
+
+/// `30`, or a fraction such as `15360/512`.
+fn frame_rate(rate: &str) -> Option<f32> {
+    let (frames, seconds) = rate.split_once('/').unwrap_or((rate, "1"));
+    let fps = frames.parse::<f32>().ok()? / seconds.parse::<f32>().ok()?;
+    (fps.is_finite() && fps > 0.0).then_some(fps)
+}
+
+/// An XML element: the text of its attributes and what stands inside it.
+struct Element<'a> {
+    attrs: &'a str,
+    body: &'a str,
+}
+
+impl Element<'_> {
+    /// The value of an attribute, with entities decoded.
+    fn attr(&self, name: &str) -> Option<String> {
+        let mut rest = self.attrs;
+        loop {
+            let (key, after) = rest.split_once('=')?;
+            let after = after.trim_start();
+            let quote = after.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+            let (value, after) = after[1..].split_once(quote)?;
+            if key.trim() == name {
+                return Some(html::unescape(value).into_owned());
+            }
+            rest = after;
+        }
+    }
+}
+
+/// The elements of one name in a piece of XML, in order. Elements of one
+/// name do not nest in a manifest. One without its end stops the search.
+struct Elements<'a> {
+    rest: &'a str,
+    name: &'static str,
+}
+
+impl<'a> Elements<'a> {
+    fn of(xml: &'a str, name: &'static str) -> Self {
+        Self { rest: xml, name }
+    }
+}
+
+impl<'a> Iterator for Elements<'a> {
+    type Item = Element<'a>;
+
+    fn next(&mut self) -> Option<Element<'a>> {
+        loop {
+            let (_, tag) = self.rest.split_once('<')?;
+            self.rest = tag;
+            let Some(tag) = tag.strip_prefix(self.name) else {
+                continue;
+            };
+            // Another element whose name only starts the same.
+            if !tag.starts_with(|c: char| c.is_ascii_whitespace() || matches!(c, '>' | '/')) {
+                continue;
+            }
+            let (attrs, after) = tag.split_at(tag_end(tag)?);
+            let after = &after[1..];
+            if let Some(attrs) = attrs.strip_suffix('/') {
+                self.rest = after;
+                return Some(Element { attrs, body: "" });
+            }
+            let end = after.find(&format!("</{}>", self.name))?;
+            self.rest = &after[end..];
+            return Some(Element {
+                attrs,
+                body: &after[..end],
+            });
+        }
+    }
+}
+
+/// Where the `>` that closes a tag is. One inside quotes is text.
+fn tag_end(tag: &str) -> Option<usize> {
+    let mut quote = None;
+    tag.bytes().position(|b| {
+        match quote {
+            Some(open) if b == open => quote = None,
+            Some(_) => {}
+            None if matches!(b, b'"' | b'\'') => quote = Some(b),
+            None => return b == b'>',
+        }
+        false
+    })
+}
+
 /// Whether `item` is a video, with or without a link to fetch.
 fn is_video(item: &Value) -> bool {
     item["media_type"] == 2 || item["video_versions"].is_array()
@@ -585,6 +800,8 @@ mod tests {
 
     const VIDEO_PAGE: &str = include_str!("../tests/fixtures/instagram-video.html");
     const REEL_PAGE: &str = include_str!("../tests/fixtures/instagram-reel.html");
+    const ENCODINGS_PAGE: &str = include_str!("../tests/fixtures/instagram-encodings.html");
+    const SOUND_PAGE: &str = include_str!("../tests/fixtures/instagram-sound.html");
     const PICTURE_PAGE: &str = include_str!("../tests/fixtures/instagram-picture.html");
     const CAROUSEL_PAGE: &str = include_str!("../tests/fixtures/instagram-carousel.html");
     const GATED_PAGE: &str = include_str!("../tests/fixtures/instagram-gated.html");
@@ -652,9 +869,22 @@ mod tests {
                 "https://www.instagram.com/share/BAexampleToken",
                 Some(Link::Share),
             ),
-            // Profiles, tags, explore and the rest belong to nobody here.
-            ("https://www.instagram.com/some.user_1/", None),
-            ("https://www.instagram.com/some.user_1/reels/", None),
+            (
+                "https://www.instagram.com/some.user_1/",
+                Some(Link::Profile),
+            ),
+            (
+                "https://instagram.com/some.user_1?hl=en",
+                Some(Link::Profile),
+            ),
+            (
+                "https://www.instagram.com/some.user_1/reels/",
+                Some(Link::Profile),
+            ),
+            // Tags, explore and the rest belong to nobody here.
+            ("https://www.instagram.com/about/", None),
+            ("https://www.instagram.com/direct/", None),
+            ("https://www.instagram.com/some.user_1/saved/", None),
             ("https://www.instagram.com/explore/tags/sunset/", None),
             ("https://www.instagram.com/explore/", None),
             ("https://www.instagram.com/reels/", None),
@@ -746,9 +976,12 @@ mod tests {
         assert_eq!((cover.width, cover.height), (Some(1080), Some(1350)));
         assert!(cover.url.path().ends_with("/cover-0001.jpg"));
 
-        let [video] = info.formats.as_slice() else {
-            panic!("one format: {:?}", info.formats);
+        let [video, encoding] = info.formats.as_slice() else {
+            panic!("two formats: {:?}", info.formats);
         };
+        assert_eq!(encoding.id, "dash-1v");
+        assert_eq!(encoding.kind, FormatKind::VideoOnly);
+        assert_eq!((encoding.width, encoding.height), (Some(1080), Some(1350)));
         assert_eq!(video.id, "video");
         assert_eq!(video.kind, FormatKind::Muxed);
         assert_eq!(video.protocol, Protocol::Http);
@@ -827,6 +1060,7 @@ mod tests {
             let link = tagged(tag).as_str().replace("clip.mp4", name);
             serde_json::json!({ "type": kind, "url": link })
         };
+        media["if_not_gated_logged_out"]["video_dash_manifest"] = Value::Null;
         media["if_not_gated_logged_out"]["video_versions"] = serde_json::json!([
             version(101.into(), "xpv_progressive.INSTAGRAM.FEED.C3.1080.dash_baseline_1_v1", "a.mp4"),
             version(102.into(), "xpv_progressive.INSTAGRAM.FEED.C3.720.dash_baseline_2_v1", "b.mp4"),
@@ -944,6 +1178,198 @@ mod tests {
         assert!(matches!(best, Some(Selection::Single(f)) if f.id == "video"));
     }
 
+    fn formats_of(page: &str) -> (Vec<Format>, Option<u64>) {
+        match read(page, "").expect("post") {
+            Extraction::Media(info) => (info.formats, info.duration_ms),
+            other => panic!("expected media: {other:?}"),
+        }
+    }
+
+    /// The reel checked on 2026-12-25: one direct file of 480 by 854, and a
+    /// manifest with encodings up to 720 by 1280.
+    #[test]
+    fn a_reel_with_the_encodings_of_its_manifest() {
+        let (formats, length) = formats_of(ENCODINGS_PAGE);
+        let listed: Vec<_> = formats
+            .iter()
+            .map(|f| {
+                (
+                    f.id.as_str(),
+                    f.kind,
+                    f.width,
+                    f.height,
+                    f.tbr_kbps,
+                    f.filesize,
+                )
+            })
+            .collect();
+        let dash = |id: &'static str, w: u32, h: u32, kbps: u32, bytes: u64| {
+            let kind = FormatKind::VideoOnly;
+            (id, kind, Some(w), Some(h), Some(kbps), Some(bytes))
+        };
+        assert_eq!(
+            listed,
+            [
+                dash("dash-5000000000000006v", 472, 840, 102, 63_867),
+                ("video", FormatKind::Muxed, Some(480), Some(854), None, None),
+                dash("dash-5000000000000005v", 720, 1280, 239, 148_817),
+                dash("dash-5000000000000004v", 720, 1280, 510, 317_039),
+                dash("dash-5000000000000003v", 720, 1280, 1036, 643_559),
+                dash("dash-5000000000000002v", 720, 1280, 1966, 1_220_768),
+                dash("dash-5000000000000001v", 720, 1280, 3140, 1_949_801),
+            ]
+        );
+        // The same every time the page is read.
+        assert_eq!(formats, formats_of(ENCODINGS_PAGE).0);
+
+        let best = &formats[6];
+        assert_eq!(best.protocol, Protocol::Http);
+        assert_eq!(best.ext, "mp4");
+        assert_eq!(best.vcodec.as_deref(), Some("avc1.64001F"));
+        assert_eq!(best.acodec, None);
+        assert_eq!(best.fps, Some(30.0));
+        assert_eq!(best.note.as_deref(), Some("no sound"));
+        // The link is the manifest's, with its `&amp;` decoded.
+        assert_eq!(
+            best.url.as_str(),
+            "https://media.instagram.example/o1/v/t2/f2/m86/reel-1.mp4?_nc_cat=100&ccb=17-1&_nc_sid=example"
+        );
+        let picked = |s: &str| {
+            let selector = Selector::parse(s).expect("selector");
+            match selector.select(&formats, length) {
+                Some(Selection::Single(f)) => f.id.clone(),
+                other => panic!("{s}: {other:?}"),
+            }
+        };
+        assert_eq!(picked("bv"), "dash-5000000000000001v");
+        assert_eq!(picked("b"), "video");
+    }
+
+    #[test]
+    fn a_reel_with_sound_has_it_in_a_file_of_its_own() {
+        let (formats, length) = formats_of(SOUND_PAGE);
+        assert_eq!(formats.len(), 7);
+        let sound = &formats[0];
+        assert_eq!(sound.id, "dash-5000000000000006a");
+        assert_eq!(sound.kind, FormatKind::AudioOnly);
+        assert_eq!(sound.ext, "m4a");
+        assert_eq!(sound.acodec.as_deref(), Some("mp4a.40.2"));
+        assert_eq!((sound.vcodec.as_ref(), sound.note.as_ref()), (None, None));
+        assert_eq!((sound.tbr_kbps, sound.filesize), (Some(131), Some(221_135)));
+
+        let direct = formats.iter().find(|f| f.id == "video").expect("direct");
+        assert_eq!(direct.kind, FormatKind::Muxed);
+        assert_eq!(direct.note, None);
+        assert_eq!((direct.width, direct.height), (Some(720), Some(1280)));
+
+        let selector = Selector::parse("bv+ba").expect("selector");
+        assert!(matches!(
+            selector.select(&formats, length),
+            Some(Selection::Merge { video, audio })
+                if video.id == "dash-5000000000000001v" && audio.id == sound.id
+        ));
+    }
+
+    #[test]
+    fn a_file_in_both_places_is_listed_once() {
+        let page = ENCODINGS_PAGE.replace("reel-6.mp4", "direct-0007.mp4");
+        let (formats, _) = formats_of(&page);
+        assert_eq!(formats.len(), 6);
+        let direct = &formats[0];
+        assert_eq!(direct.id, "video");
+        assert_eq!((direct.width, direct.height), (Some(472), Some(840)));
+        assert_eq!(direct.filesize, Some(63_867));
+        assert_eq!(direct.vcodec.as_deref(), Some("avc1.64001F"));
+    }
+
+    #[test]
+    fn odd_manifests() {
+        let set = |attrs: &str, body: &str| {
+            manifest_encodings(&format!(
+                "<MPD><Period><AdaptationSet {attrs}>{body}</AdaptationSet></Period></MPD>"
+            ))
+        };
+        let base = "<BaseURL>https://media.example/a.mp4</BaseURL>";
+        let one = format!(r#"<Representation id="1">{base}</Representation>"#);
+
+        // Shared attributes on the set, single quotes, a `>` in a value.
+        let found = set(
+            r#"note="a > b" mimeType='video/mp4' width = "640" height="0" frameRate="1/0""#,
+            &one,
+        );
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].width, found[0].height), (Some(640), None));
+        assert_eq!((found[0].fps, found[0].filesize), (None, None));
+
+        // An id that comes twice counts once, whatever else differs.
+        assert_eq!(set(r#"mimeType="video/mp4""#, &one.repeat(3)).len(), 1);
+        // Neither picture nor sound, no type, encrypted.
+        assert!(set(r#"mimeType="text/vtt""#, &one).is_empty());
+        assert!(set("", &one).is_empty());
+        let locked = format!(r#"<ContentProtection schemeIdUri="x"/>{one}"#);
+        assert!(set(r#"mimeType="video/mp4""#, &locked).is_empty());
+        // No id, no link, a link that is none, an empty element.
+        for body in [
+            format!("<Representation>{base}</Representation>"),
+            r#"<Representation id="1"></Representation>"#.to_owned(),
+            r#"<Representation id="1"><BaseURL>a.mp4</BaseURL></Representation>"#.to_owned(),
+            r#"<Representation id="1"><BaseURL>file:///a.mp4</BaseURL></Representation>"#
+                .to_owned(),
+            r#"<Representation id="1"/>"#.to_owned(),
+        ] {
+            assert!(set(r#"mimeType="video/mp4""#, &body).is_empty(), "{body}");
+        }
+        // However many there are, a bounded number is read.
+        let many: String = (0..500)
+            .map(|n| format!(r#"<Representation id="{n}">{base}</Representation>"#))
+            .collect();
+        assert_eq!(
+            set(r#"mimeType="video/mp4""#, &many).len(),
+            MANIFEST_ENCODINGS
+        );
+        assert!(manifest_encodings(&format!("{}{many}", " ".repeat(MANIFEST_BYTES))).is_empty());
+    }
+
+    #[test]
+    fn broken_manifests_never_panic() {
+        for page in [ENCODINGS_PAGE, SOUND_PAGE] {
+            let media = page_media(page, &PatchSet::new()).expect("the post");
+            let manifest = media["if_not_gated_logged_out"]["video_dash_manifest"]
+                .as_str()
+                .expect("manifest");
+            let all = manifest_encodings(manifest).len();
+            assert_eq!(all, 6);
+            for cut in (0..manifest.len()).filter(|i| manifest.is_char_boundary(*i)) {
+                assert!(manifest_encodings(&manifest[..cut]).len() <= all);
+                manifest_encodings(&manifest[cut..]);
+                // Every fifth place is plenty for the slower part.
+                if cut % 5 != 0 {
+                    continue;
+                }
+                // One character swapped for something awkward.
+                let Some(after) = manifest[cut..].chars().next().map(char::len_utf8) else {
+                    continue;
+                };
+                for odd in ["", "<", ">", "\"", "'", "/", "&", "=", "é", "\0"] {
+                    let broken = format!("{}{odd}{}", &manifest[..cut], &manifest[cut + after..]);
+                    assert!(manifest_encodings(&broken).len() <= all, "{cut} {odd:?}");
+                }
+            }
+        }
+        for junk in [
+            "",
+            "<",
+            "<AdaptationSet",
+            "<AdaptationSet>",
+            "<AdaptationSet/>",
+            "</AdaptationSet>",
+            "<AdaptationSet é='1'>é<Representation é=é></Representation></AdaptationSet>",
+            "<AdaptationSet a=\"><Representation></AdaptationSet>",
+        ] {
+            assert!(manifest_encodings(junk).is_empty(), "{junk}");
+        }
+    }
+
     #[test]
     fn a_post_without_its_data_asks_for_an_update() {
         // The key the post sits under was renamed.
@@ -988,6 +1414,10 @@ mod tests {
     fn a_video_without_its_link_is_not_swapped_for_its_cover() {
         let mut media = page_media(VIDEO_PAGE, &PatchSet::new()).expect("the post");
         media["if_not_gated_logged_out"]["video_versions"] = Value::Null;
+        // The manifest's encodings are still the post's video.
+        let left = from_json(&media, "CxAmPlE0001", &PatchSet::new()).expect("the encodings");
+        assert!(matches!(left, Extraction::Media(info) if info.formats.len() == 1));
+        media["if_not_gated_logged_out"]["video_dash_manifest"] = Value::Null;
         let err = from_json(&media, "CxAmPlE0001", &PatchSet::new()).expect_err("no media");
         assert!(matches!(err, ExtractError::NoMedia(_)), "{err}");
     }
