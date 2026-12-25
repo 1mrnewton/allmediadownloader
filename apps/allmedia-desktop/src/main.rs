@@ -18,6 +18,7 @@ mod startup;
 #[cfg(test)]
 mod testing;
 mod theme;
+mod torrents;
 mod ui;
 mod view;
 
