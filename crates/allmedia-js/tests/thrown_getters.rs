@@ -36,3 +36,19 @@ fn a_getter_that_fills_the_memory_ends_the_call_at_the_memory_limit() {
          throw error;",
     );
 }
+
+#[test]
+fn a_getter_that_asks_for_too_much_at_once_ends_the_call_at_the_memory_limit() {
+    for key in ["name", "message", "stack"] {
+        assert_ends_at(
+            &JsError::MemoryLimit,
+            &format!(
+                "var error = new Error('x');
+                 Object.defineProperty(error, '{key}', {{
+                     get: function () {{ return new Uint8Array(1e9); }}
+                 }});
+                 throw error;"
+            ),
+        );
+    }
+}
