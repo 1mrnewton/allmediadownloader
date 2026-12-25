@@ -346,6 +346,48 @@ async fn resume_with_a_truncated_part_file_starts_over() {
 }
 
 #[tokio::test]
+async fn resume_continues_when_the_server_no_longer_sends_an_etag() {
+    let server = serve(ServerConfig {
+        chunk_delay: Duration::from_millis(20),
+        ..ServerConfig::new(4 * MIB)
+    })
+    .await;
+    let dir = TempDir::new("resume-no-etag");
+    let dest = dir.path("out.bin");
+    let engine = engine();
+    let state = pause_after(&engine, &server, &dest, 512 * KIB as u64).await;
+    assert_eq!(state.etag.as_deref(), Some("\"v1\""));
+
+    // The same file, now from a server that has no ETag for it (a fresh
+    // link often leads to another host of the same CDN). The tag from
+    // before the pause means nothing to it: sent as `If-Range`, it would
+    // get the whole file back instead of the ranges.
+    server.state.etag.lock().unwrap().clear();
+    server.state.chunk_delay_ms.store(0, Ordering::SeqCst);
+    let first_run = server.state.request_log.lock().unwrap().len();
+    let ranges_before = server.state.range_log.lock().unwrap().len();
+    let mut req = request(server.url(), &dest);
+    req.resume = Some(state.clone());
+    let handle = engine.start(req);
+    let control = handle.control();
+    let outcome = handle.wait().await.unwrap();
+
+    assert!(matches!(outcome, Outcome::Completed { .. }), "{outcome:?}");
+    assert_file(&dest, &server.body);
+    for r in &server.state.request_log.lock().unwrap()[first_run..] {
+        assert_eq!(r.header("if-range"), None, "{r:?}");
+    }
+    assert_continued(
+        &server.state.range_log.lock().unwrap()[ranges_before..],
+        &state.segments,
+    );
+    // The tag is not forgotten: it is saved again with the next pause, for
+    // a server that sends one to be compared with.
+    let saved_again = control.resume_state().unwrap();
+    assert_eq!(saved_again.etag.as_deref(), Some("\"v1\""));
+}
+
+#[tokio::test]
 async fn pause_interrupts_connections_waiting_for_headers() {
     let server = serve(ServerConfig::new(2 * MIB)).await;
     server.state.header_delay_ms.store(5_000, Ordering::SeqCst);
