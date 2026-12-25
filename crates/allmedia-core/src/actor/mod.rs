@@ -555,7 +555,11 @@ fn view(entry: &Entry, queue_position: Option<usize>) -> JobView {
             host: host_of(&rec.url),
             thumbnail: meta.thumbnail.clone(),
             duration_ms: meta.duration_ms,
-            format: meta.format.as_ref().map(|f| f.label.clone()),
+            format: meta
+                .format
+                .as_ref()
+                .map(|f| f.label.clone())
+                .filter(|label| !label.is_empty()),
             failure: meta.failure,
             queue_position,
             completed_at: rec.completed_at,
@@ -683,6 +687,29 @@ mod tests {
         // With nothing left that refuses, it is a plain success again.
         actor.jobs.get_mut(&ids[2]).unwrap().rec.state = JobState::Completed;
         assert!(pause_all(&mut actor).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_job_that_cannot_start_leaves_its_slot_to_the_next() {
+        let (mut actor, ids) = actor_with_paused_jobs(2).await;
+        actor.max_active = 1;
+        // A selector this version cannot read, as another version of the
+        // app might have saved it.
+        let first = actor.jobs.get_mut(&ids[0]).unwrap();
+        first.meta.selector = Some("b[height<=".into());
+        for id in &ids {
+            actor.jobs.get_mut(id).unwrap().rec.state = JobState::Queued;
+        }
+
+        actor.schedule().await;
+        let views = actor.views();
+        assert!(
+            matches!(&views[0].state, JobState::Failed { reason } if reason.contains("selector")),
+            "{:?}",
+            views[0].state
+        );
+        assert_eq!(views[0].details.failure, Some(FailureKind::Other));
+        assert_eq!(views[1].state, JobState::Probing);
     }
 
     #[tokio::test]

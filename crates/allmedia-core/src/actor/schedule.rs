@@ -41,7 +41,12 @@ impl Actor {
             });
             if ready {
                 self.start(id).await;
-                running += 1;
+                // A job that could not even be started has failed and
+                // holds no slot: the next one in line gets it now, not at
+                // whatever happens next.
+                if self.jobs.get(&id).is_some_and(|e| e.run.is_some()) {
+                    running += 1;
+                }
             }
         }
         self.announce_queue();
