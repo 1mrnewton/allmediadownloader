@@ -392,3 +392,125 @@ fn the_pipeline_follows_the_speed() {
     assert_eq!(picker.wanted_requests(A, now), 250);
     assert_eq!(picker.wanted_requests(A, now + s(60)), 4);
 }
+
+#[test]
+fn a_block_that_did_not_come_is_asked_elsewhere() {
+    let info = even(8, 1);
+    let mut picker = past_the_start(&info);
+    join(&mut picker, A, some(8, [2]));
+    let block = picker.next(A, 1, NOW)[0];
+    assert!(picker.timed_out(A, block, NOW));
+    assert!(!picker.timed_out(A, block, NOW));
+    // Not from the same peer at once,
+    assert_eq!(picker.next(A, 1, NOW + s(29)), []);
+    join(&mut picker, B, some(8, [2]));
+    assert_eq!(picker.next(B, 1, NOW), [block]);
+    picker.leave(B);
+    // but later, if nobody else has it.
+    assert_eq!(picker.next(A, 1, NOW + s(30)), [block]);
+    // A peer that refuses is treated alike.
+    picker.rejected(A, block, NOW + s(30));
+    assert_eq!(picker.next(A, 1, NOW + s(59)), []);
+    assert_eq!(picker.next(A, 1, NOW + s(60)), [block]);
+}
+
+#[test]
+fn a_late_block_is_taken_if_it_is_of_use() {
+    let info = even(8, 1);
+    let mut picker = past_the_start(&info);
+    join(&mut picker, A, some(8, [2]));
+    let block = picker.next(A, 1, NOW)[0];
+    picker.timed_out(A, block, NOW);
+    let new = Received::New {
+        complete: true,
+        cancel: vec![],
+    };
+    assert_eq!(picker.received(A, block, NOW), new);
+    assert_eq!(picker.received(A, block, NOW), Received::Unwanted);
+    picker.verified(2);
+    assert_eq!(picker.received(A, block, NOW), Received::Unwanted);
+    // Blocks the torrent does not have.
+    for (index, begin, length) in [(0, 1, BLOCK_SIZE), (0, 0, 5), (0, BLOCK_SIZE, 1), (8, 0, 1)] {
+        let wrong = Block {
+            index,
+            begin,
+            length,
+        };
+        assert_eq!(picker.received(A, wrong, NOW), Received::Unwanted);
+    }
+}
+
+#[test]
+fn the_last_block_is_asked_from_a_second_peer_and_the_first_is_cancelled() {
+    let info = even(8, 2);
+    let mut picker = past_the_start(&info);
+    let (slow, fast) = (A, B);
+    join(&mut picker, slow, Bitfield::all(8));
+    join(&mut picker, fast, Bitfield::all(8));
+    let last = picker.next(slow, 1, NOW)[0];
+    let others = picker.next(fast, 7, NOW);
+    assert_eq!(others.len(), 7);
+    assert!(!others.contains(&last));
+    for block in others {
+        assert!(picker.is_endgame());
+        if let Received::New { complete, cancel } = picker.received(fast, block, NOW) {
+            assert_eq!(cancel, []);
+            if complete {
+                picker.verified(block.index);
+            }
+        }
+    }
+    // The slow one holds the last block. The other is asked too, but nobody
+    // twice.
+    assert_eq!(picker.next(fast, 5, NOW), [last]);
+    assert_eq!(picker.next(fast, 5, NOW), []);
+    assert_eq!(picker.next(slow, 5, NOW), []);
+    let expected = Received::New {
+        complete: true,
+        cancel: vec![slow],
+    };
+    assert_eq!(picker.received(fast, last, NOW), expected);
+    assert_eq!(picker.requested(slow).len(), 0);
+    // It crossed our cancel.
+    assert_eq!(picker.received(slow, last, NOW), Received::Unwanted);
+    picker.verified(last.index);
+    assert!(picker.is_complete() && !picker.is_endgame());
+}
+
+#[test]
+fn a_block_is_asked_from_three_peers_at_most() {
+    let info = even(5, 1);
+    let mut picker = past_the_start(&info);
+    let peers: Vec<PeerKey> = (1..=5).map(PeerKey).collect();
+    for peer in &peers {
+        join(&mut picker, *peer, Bitfield::all(5));
+    }
+    let asked: Vec<usize> = peers
+        .iter()
+        .map(|p| picker.next(*p, 9, NOW).len())
+        .collect();
+    assert_eq!(asked, [1, 1, 1, 0, 0]);
+    // When one of the three leaves there is room for another.
+    picker.leave(peers[0]);
+    assert_eq!(picker.next(peers[4], 9, NOW).len(), 1);
+    // And no endgame begins while a block is free.
+    picker.leave(peers[1]);
+    picker.leave(peers[2]);
+    picker.leave(peers[4]);
+    assert!(!picker.is_endgame());
+}
+
+#[test]
+fn what_a_peer_leaves_behind_is_asked_from_the_next() {
+    let info = even(6, 3);
+    let mut picker = past_the_start(&info);
+    join(&mut picker, A, Bitfield::all(6));
+    let asked = picker.next(A, 6, NOW);
+    deliver(&mut picker, A, &asked[..2]);
+    picker.leave(A);
+    assert_eq!(picker.holders(0), 0);
+    join(&mut picker, B, Bitfield::all(6));
+    // The two that came are here for good.
+    let rest = picker.next(B, 9, NOW);
+    assert_eq!(rest, asked[2..]);
+}
