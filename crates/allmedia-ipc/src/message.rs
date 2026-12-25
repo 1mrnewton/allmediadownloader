@@ -1,0 +1,123 @@
+//! The other messages: the greeting of both sides, and the reply.
+
+use serde::{Deserialize, Serialize};
+
+use crate::{link, request::Problem};
+
+/// The version of the protocol. Raised only for a change that a partner can't
+/// skip: new fields are ignored and new requests refused by those who don't
+/// know them.
+pub const VERSION: u32 = 1;
+
+const NAME: &str = "allmedia-ipc";
+
+/// The longest text of a refusal, in characters.
+const MAX_REASON: usize = 500;
+
+/// The first message of both sides. Its form must never change, so that
+/// builds of any two versions can tell each other what they speak.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Hello {
+    protocol: String,
+    pub(crate) version: u32,
+}
+
+impl Hello {
+    pub(crate) fn ours() -> Self {
+        Self {
+            protocol: NAME.to_owned(),
+            version: VERSION,
+        }
+    }
+
+    pub(crate) fn is_ours(&self) -> bool {
+        self.protocol == NAME
+    }
+}
+
+/// The app's answer to a request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reply", rename_all = "snake_case")]
+pub enum Reply {
+    Accepted,
+    Refused(Refusal),
+}
+
+/// Why a request was not taken.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Refusal {
+    pub reason: Reason,
+    /// For people. Links in it are shortened to their host.
+    pub message: String,
+}
+
+impl Refusal {
+    pub(crate) fn new(reason: Reason, message: &str) -> Self {
+        Self {
+            reason,
+            message: link::shown_in(message).chars().take(MAX_REASON).collect(),
+        }
+    }
+
+    pub(crate) fn invalid(problem: Problem) -> Self {
+        Self::new(Reason::Invalid, &problem.to_string())
+    }
+}
+
+/// The kinds of refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Reason {
+    /// The app said no.
+    Declined,
+    /// The request breaks a limit or lacks something.
+    Invalid,
+    /// The app is of an older build that does not know this request.
+    Unknown,
+    /// The app let the request go without an answer, as it does when it is
+    /// about to quit. It was not taken.
+    Unanswered,
+    /// A reason of a newer build.
+    #[serde(other)]
+    Other,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_greeting_keeps_its_form() {
+        let json = serde_json::to_string(&Hello::ours()).unwrap();
+        assert_eq!(json, r#"{"protocol":"allmedia-ipc","version":1}"#);
+    }
+
+    #[test]
+    fn replies_survive_the_trip() {
+        for reply in [
+            Reply::Accepted,
+            Reply::Refused(Refusal::new(Reason::Declined, "the disk is full")),
+        ] {
+            let json = serde_json::to_string(&reply).unwrap();
+            assert_eq!(serde_json::from_str::<Reply>(&json).unwrap(), reply);
+        }
+    }
+
+    #[test]
+    fn a_newer_reason_is_still_a_refusal() {
+        let json = r#"{"reply":"refused","reason":"full_moon","message":"no","more":1}"#;
+        assert_eq!(
+            serde_json::from_str::<Reply>(json).unwrap(),
+            Reply::Refused(Refusal::new(Reason::Other, "no"))
+        );
+    }
+
+    #[test]
+    fn a_refusal_repeats_no_secrets_and_ends_somewhere() {
+        let refusal = Refusal::new(Reason::Declined, "no https://u:p@a.example/?token=1");
+        assert_eq!(refusal.message, "no https://a.example/…");
+        let long = Refusal::new(Reason::Declined, &"é".repeat(MAX_REASON + 1));
+        assert_eq!(long.message.chars().count(), MAX_REASON);
+    }
+}

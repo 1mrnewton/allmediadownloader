@@ -8,9 +8,15 @@
 //! The crate knows nothing about downloads or windows. See the README for the
 //! protocol, the limits and what is promised.
 
+mod error;
+mod frame;
 mod link;
+mod message;
 mod request;
 
+pub use error::{ClientError, Error, FolderProblem};
+pub use frame::MAX_FRAME;
+pub use message::{Reason, Refusal, Reply, VERSION};
 pub use request::{
     Header, Link, MAX_FILE_NAME, MAX_HEADER_NAME, MAX_HEADER_VALUE, MAX_HEADERS, MAX_LINKS,
     MAX_TITLE, MAX_URL, Problem, Request,

@@ -239,6 +239,8 @@ pub enum Problem {
         what: &'static str,
         max: usize,
     },
+    /// The request as a whole is larger than a message may be.
+    TooLarge,
     /// Empty, or with characters that have no place in it.
     Invalid {
         what: &'static str,
@@ -251,6 +253,7 @@ impl fmt::Display for Problem {
             Self::NoLinks => f.write_str("there is no link in the request"),
             Self::TooMany { what, max } => write!(f, "more than {max} {what}"),
             Self::TooLong { what, max } => write!(f, "{what} is longer than {max} bytes"),
+            Self::TooLarge => f.write_str("the request is too large"),
             Self::Invalid { what } => write!(f, "{what} is not valid"),
         }
     }
