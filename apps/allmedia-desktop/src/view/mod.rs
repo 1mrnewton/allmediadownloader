@@ -1,7 +1,11 @@
 //! The main window: a sidebar with filters and a live speed graph, a link
 //! field, and the download list.
 
-use std::{collections::VecDeque, path::PathBuf, time::Duration};
+use std::{
+    collections::VecDeque,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use allmedia_core::{AddRequest, CoreError, CoreEvent, CoreHandle, JobId, JobView, Settings};
 use gpui::{
@@ -185,15 +189,20 @@ impl MainView {
             CoreEvent::Removed(id) => Some(id),
             _ => None,
         };
-        // Only these can take a row off the screen.
-        let before =
-            matches!(event, CoreEvent::Changed(_) | CoreEvent::Removed(_)).then(|| self.order());
+        // Only these can put a row on the screen, or take one off it.
+        let before = matches!(
+            event,
+            CoreEvent::Added(_) | CoreEvent::Changed(_) | CoreEvent::Removed(_)
+        )
+        .then(|| self.order());
         let done = self.list.newly_done(&event);
         if self.list.apply(event) {
             cx.notify();
         }
         if let Some(before) = before {
-            self.selection.follow(&before, &self.order());
+            let after = self.order();
+            self.selection.follow(&before, &after);
+            self.list.note_moved(&before, &after, Instant::now());
         }
         if let Some(id) = removed {
             self.selection.forget(id);

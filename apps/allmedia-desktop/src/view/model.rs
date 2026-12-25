@@ -22,9 +22,9 @@ pub(super) struct Row {
     pub(super) completing: bool,
     /// When the state last changed, if the window saw that.
     pub(super) changed: Option<Instant>,
-    /// When the button that takes the row away last changed its place, if
-    /// the window saw that. Until a hand can have seen it too, a press there
-    /// was meant for what stood there before.
+    /// When the button that takes the row away last changed its place, in
+    /// the row or with it, if the window saw that. Until a hand can have
+    /// seen it too, a press there was meant for what stood there before.
     pub(super) remove_moved: Option<Instant>,
 }
 
@@ -904,6 +904,19 @@ impl Downloads {
         visible.into_iter().map(|i| self.rows[i].job.id).collect()
     }
 
+    /// The rows on screen were `before` and are `after` now. Notes the time
+    /// for each that has another place, or had none: it may have come under
+    /// a pointer that rests.
+    pub(super) fn note_moved(&mut self, before: &[JobId], after: &[JobId], now: Instant) {
+        for (at, &id) in after.iter().enumerate() {
+            if before.get(at) != Some(&id)
+                && let Some(i) = self.position(id)
+            {
+                self.rows[i].remove_moved = Some(now);
+            }
+        }
+    }
+
     /// What Space does to these downloads: while any of them can be paused
     /// it pauses, otherwise it resumes, and tries a failed one again. None
     /// when neither would do anything.
@@ -1753,6 +1766,30 @@ mod tests {
         // A failure brings Retry back.
         assert_eq!(change(failed()), (true, true));
         assert_eq!(change(failed()), (false, false));
+    }
+
+    #[test]
+    fn a_row_that_gets_another_place_knows_when() {
+        let start = Instant::now();
+        let mut list = Downloads::default();
+        let jobs = [(); 4].map(|()| job(JobState::Downloading));
+        // Listed newest first.
+        let [d, c, b, a] = jobs.each_ref().map(|job| job.id);
+        list.reset(jobs.to_vec());
+        let mut moved = |before: &[JobId], after: &[JobId]| {
+            for row in &mut list.rows {
+                row.remove_moved = None;
+            }
+            list.note_moved(before, after, start);
+            [a, b, c, d].map(|id| list.get(id).expect("the row").remove_moved == Some(start))
+        };
+        // The second leaves: those below it move up.
+        assert_eq!(moved(&[a, b, c, d], &[a, c, d]), [false, false, true, true]);
+        // A new one on top moves all, and is new under the pointer itself.
+        assert_eq!(moved(&[b, c, d], &[a, b, c, d]), [true; 4]);
+        // The last leaves, or nothing does.
+        assert_eq!(moved(&[a, b, c, d], &[a, b, c]), [false; 4]);
+        assert_eq!(moved(&[a, b, c, d], &[a, b, c, d]), [false; 4]);
     }
 
     #[test]

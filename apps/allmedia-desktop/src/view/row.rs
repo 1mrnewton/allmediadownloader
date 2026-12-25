@@ -577,10 +577,13 @@ fn tone_color(tone: Tone, t: &Theme) -> Hsla {
 
 #[cfg(test)]
 mod tests {
-    use allmedia_core::{JobDetails, JobState, JobView};
+    use allmedia_core::{CoreEvent, JobDetails, JobState, JobView};
     use gpui::point;
 
-    use super::*;
+    use super::{
+        super::model::{Downloads, Filter},
+        *,
+    };
 
     fn row(state: JobState, downloaded: u64) -> Row {
         Row::new(JobView {
@@ -769,6 +772,42 @@ mod tests {
         let mut failed = row(JobState::Failed { reason }, 0);
         failed.remove_moved = Some(start);
         assert!(after(&failed, 100));
+    }
+
+    #[test]
+    fn a_press_on_a_row_that_slid_under_the_pointer_is_ignored() {
+        // Under Active, and the first of three completes.
+        let [top, middle, last] = [250; 3].map(|done| row(JobState::Downloading, done).job);
+        let mut list = Downloads::default();
+        list.reset(vec![last.clone(), middle.clone(), top.clone()]);
+        let before = list.order(Filter::Active);
+        assert_eq!(before, [top.id, middle.id, last.id]);
+        list.apply(CoreEvent::Changed(JobView {
+            state: JobState::Completed,
+            ..top.clone()
+        }));
+        let after = list.order(Filter::Active);
+        assert_eq!(after, [middle.id, last.id]);
+        let start = Instant::now();
+        list.note_moved(&before, &after, start);
+
+        // The pointer rests where the first row was: on the second one now.
+        let slid = list.get(middle.id).expect("the row");
+        let removes = |mut presses: Presses, ms| {
+            presses.removes(slid, press(slid, start + Duration::from_millis(ms)))
+        };
+        for ms in [0, 300, 999] {
+            assert!(!removes(Presses::default(), ms), "{ms} ms");
+            // Also when the hand pressed a button of the first row long ago.
+            let mut presses = Presses::default();
+            let long_ago = start.checked_sub(Duration::from_secs(5)).expect("a time");
+            presses.note(Press {
+                row: top.id,
+                ..press(slid, long_ago)
+            });
+            assert!(!removes(presses, ms), "{ms} ms");
+        }
+        assert!(removes(Presses::default(), 1000));
     }
 
     #[test]
