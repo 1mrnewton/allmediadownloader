@@ -235,6 +235,73 @@ test("a manifest that a tag plays has its segments fetched by the tag", async ()
   expect(await facts(browser)).toEqual([STREAM]);
 });
 
+describe("a manifest that a tag plays, with files that are called like any other", () => {
+  const media = { type: "media", mime: "video/mp4", size: MB };
+  const played = async () => {
+    const browser = await on();
+    await browser.request(1, "https://cdn.test/v/master.m3u8", { type: "media", mime: HLS });
+    await browser.request(1, "https://cdn.test/v/720p/index.m3u8", { type: "media", mime: HLS });
+    return browser;
+  };
+
+  test("is one entry", async () => {
+    const browser = await played();
+    for (let i = 0; i < 100; i++) await browser.request(1, `https://cdn.test/v/720p/fileSequence${i}.mp4`, media);
+    for (let i = 0; i < 5; i++) {
+      const range = { "Content-Range": `bytes ${i}-9/${90 * MB}` };
+      await browser.request(1, "https://cdn.test/v/main.mp4", { ...media, status: 206, answer: range });
+    }
+    expect(await facts(browser)).toEqual([STREAM]);
+    expect(browser.badges.get(1)).toBe("1");
+  });
+
+  test("and the file of another player beside it is a second one, with size and headers", async () => {
+    const browser = await played();
+    const src = "https://cdn.test/v/trailer.mp4";
+    await browser.request(1, src, { ...media, send: { Cookie: "a=1" } });
+    await browser.request(1, "https://cdn.test/other/film.mp4", media);
+    expect(browser.badges.get(1)).toBe("2");
+    await browser.page(1, { type: "media", items: [{ src, media: "video" }] });
+    expect(browser.badges.get(1)).toBe("3");
+    const { id } = await browser.page(1, { type: "player", src });
+    expect((await browser.rows(1)).find((row) => row.id === id).facts).toEqual({ height: null, format: "MP4", size: MB });
+    await browser.page(1, { type: "download", id });
+    expect(browser.messages("add")[0].links[0].headers).toContainEqual({ name: "Cookie", value: "a=1" });
+  });
+});
+
+describe("a page that changes its address while the video plays on", () => {
+  const src = "https://cdn.test/film.mp4";
+  const report = { type: "media", items: [{ src, media: "video" }] };
+
+  test("keeps the file with its size and headers, once the player says so again", async () => {
+    const browser = await on("https://site.test/watch?v=1");
+    await browser.request(1, src, { type: "media", mime: "video/mp4", size: 9 * MB, send: { Cookie: "a=1" } });
+    for (const time of [10, 20]) await browser.move(1, `https://site.test/watch?v=1&t=${time}`);
+    expect(await facts(browser)).toEqual([]);
+    await browser.page(1, report);
+    expect(await browser.rows(1)).toMatchObject([{ id: 1, facts: { size: 9 * MB } }]);
+    await browser.page(1, { type: "download", id: 1 });
+    expect(browser.messages("add")[0].links[0].headers).toContainEqual({ name: "Cookie", value: "a=1" });
+    // A page that is loaded anew has nothing of it.
+    await browser.visit(1, "https://site.test/watch?v=1");
+    await browser.page(1, report);
+    expect(await browser.rows(1)).toMatchObject([{ facts: { size: null } }]);
+  });
+
+  test("keeps a master whose qualities are still asked for", async () => {
+    const browser = await on("https://site.test/live");
+    await browser.request(1, "https://cdn.test/v/master.m3u8", { mime: HLS });
+    await browser.request(1, "https://cdn.test/v/out_0.m3u8", { mime: HLS });
+    await browser.move(1, "https://site.test/live?chat");
+    expect(await facts(browser)).toEqual([]);
+    await browser.request(1, "https://cdn.test/v/out_0.m3u8", { mime: HLS });
+    expect(await facts(browser)).toEqual([STREAM]);
+    await browser.popup(1, { type: "download", id: 1 });
+    expect(browser.messages("add")[0].links[0].url).toBe("https://cdn.test/v/master.m3u8");
+  });
+});
+
 describe("a player fed by a script", () => {
   const stream = { type: "media", items: [{ stream: true, media: "video" }] };
 

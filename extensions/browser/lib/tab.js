@@ -3,7 +3,7 @@
 // of it. Every function that changes something returns whether it did.
 
 import { isAd, isProtectedService, web } from "./hosts.js";
-import { MAX_URL, belongsTo, classify, describe, fileName, goesBefore, isLike, keyOf, namedAsPiece, placeKey } from "./media.js";
+import { MAX_URL, belongsTo, classify, describe, fileName, goesBefore, isLike, keyOf, liesBy, namedAsPiece, placeKey } from "./media.js";
 
 export const MAX_ENTRIES = 50;
 /** So many different files fetched by the script of one player are pieces. */
@@ -24,6 +24,11 @@ export function newTab(url = null, since = 0) {
     since,
     nextId: 1,
     entries: [],
+    /**
+     * Entries that count only once a player says it plays them: what a page
+     * had before it changed its address, and files that look like pieces.
+     */
+    aside: [],
     /** Keys of files that must stay out: tiny ones and ads. */
     skipped: [],
     /** Frames with a player that is fed by a script, and the address of each. */
@@ -55,13 +60,15 @@ export function moved(tab, url, at) {
   if (strip(tab.url) === strip(url)) return false;
   const since = at - HEAD_START;
   const locked = isLocked(tab);
-  const entries = tab.entries
-    .filter((entry) => entry.kind !== "page" && entry.at >= since)
-    // Nobody can say any more which of the two videos these belong to.
-    .map((entry) => ({ ...entry, locked: entry.locked || locked }));
+  // Nobody can say any more which of the two videos these belong to.
+  const mark = (entry) => ({ ...entry, locked: entry.locked || locked });
+  const all = tab.entries.filter((entry) => entry.kind !== "page").map(mark);
+  const entries = all.filter((entry) => entry.at >= since);
+  // The page may play on what it had: see `restore`.
+  const aside = [...tab.aside.map(mark), ...all.filter((entry) => entry.at < since)].slice(-MAX_ENTRIES);
   const { nextId, protectedKeys, round } = tab;
   const unsure = [...new Set([...tab.protectedBy, ...tab.unsure])];
-  Object.assign(tab, newTab(url, since), { nextId, protectedKeys, entries, unsure, round: round + 1 });
+  Object.assign(tab, newTab(url, since), { nextId, protectedKeys, entries, aside, unsure, round: round + 1 });
   return true;
 }
 
@@ -82,6 +89,7 @@ export function frameNavigated(tab, frame, at) {
   const before = tab.entries.length + tab.unsure.length;
   tab.unsure = tab.unsure.filter((one) => one !== frame);
   tab.entries = tab.entries.filter((entry) => entry.frame !== frame || entry.at >= at);
+  tab.aside = tab.aside.filter((entry) => entry.frame !== frame);
   delete tab.players[frame];
   tab.pieces = tab.pieces.filter((one) => one !== frame);
   return tab.entries.length + tab.unsure.length !== before;
@@ -94,7 +102,7 @@ export const worthALook = (request) => classify(request) !== null;
  * A request was answered. `request` has `url`, `first` (the address before
  * redirects), `method`, `status`, `headers` of the answer, `script` (fetched
  * by a script and not by a tag), `frame` and `at`, the time it began.
- * Returns the id of the entry it belongs to, or `null`.
+ * Returns the id of the entry whose request it is, or `null`.
  */
 export function answered(tab, request) {
   if (request.at < tab.since) return null;
@@ -109,8 +117,15 @@ export function answered(tab, request) {
   }
   if (found.kind === "file" && request.script && isPieceOfStream(tab, request.frame)) return null;
 
-  const known =
-    tab.entries.find((entry) => entry.keys.includes(key) || entry.keys.includes(first)) ?? sameSize(tab, request, found);
+  const isIt = (entry) => entry.keys.includes(key) || entry.keys.includes(first);
+  let known = tab.entries.find(isIt) ?? sameSize(tab, request, found);
+  if (!known) {
+    if (found.kind === "hls" && joinsFamily(tab, request, key)) return null;
+    const before = tab.aside.find(isIt);
+    const piece = found.kind === "file" && isPieceOfTag(tab, request);
+    if (before && !piece) restore(tab, before);
+    known = before;
+  }
   if (known) {
     // The newest link is the one whose signature lasts longest.
     known.url = request.url;
@@ -119,10 +134,7 @@ export function answered(tab, request) {
     for (const one of [key, first]) if (!known.keys.includes(one) && known.keys.length < MAX_KEYS) known.keys.push(one);
     return known.id;
   }
-  if (found.kind === "hls" && joinsFamily(tab, request, key)) return null;
-  if (found.kind === "file" && !request.script && namedAsPiece(request.url) && tagPlaysManifest(tab, request.frame)) return null;
-
-  const entry = add(tab, {
+  const entry = make(tab, {
     ...found,
     url: request.url,
     keys: [...new Set([key, first])],
@@ -130,6 +142,11 @@ export function answered(tab, request) {
     at: request.at,
     script: !!request.script,
   });
+  if (found.kind === "file" && isPieceOfTag(tab, request)) {
+    tab.aside = [...tab.aside, entry].slice(-MAX_ENTRIES);
+    return entry.id;
+  }
+  add(tab, entry);
   settle(tab, request.frame);
   return tab.entries.includes(entry) ? entry.id : null;
 }
@@ -150,7 +167,14 @@ export function reported(tab, items, { frame, url, at }) {
     }
     const key = keyOf(item.src);
     if (!key || item.src.length > MAX_URL || isAd(item.src) || tab.skipped.includes(key)) continue;
-    const known = tab.entries.find((entry) => entry.keys.includes(key));
+    let known = tab.entries.find((entry) => entry.keys.includes(key));
+    if (!known) {
+      known = tab.aside.find((entry) => entry.keys.includes(key));
+      if (known) {
+        restore(tab, known);
+        changed = true;
+      }
+    }
     if (known) {
       if (item.height && known.height !== item.height) {
         known.height = item.height;
@@ -159,7 +183,7 @@ export function reported(tab, items, { frame, url, at }) {
       continue;
     }
     const found = describe(item.src, item.media);
-    add(tab, { ...found, url: item.src, keys: [key], frame, at, height: item.height ?? null });
+    add(tab, make(tab, { ...found, url: item.src, keys: [key], frame, at, height: item.height ?? null }));
     changed = true;
   }
   return changed;
@@ -221,17 +245,25 @@ export function rowsOf(tab, pageTitle) {
   }));
 }
 
+const make = (tab, entry) => ({ id: tab.nextId++, format: null, size: null, height: null, script: false, variants: [], ...entry });
+
 function add(tab, entry) {
-  const whole = { id: tab.nextId++, format: null, size: null, height: null, script: false, variants: [], ...entry };
-  tab.entries.push(whole);
+  tab.entries.push(entry);
   if (tab.entries.length > MAX_ENTRIES) tab.entries.shift();
-  return whole;
+}
+
+/** An entry that was set aside counts again, with its id and so with its headers. As it is old, it comes first. */
+function restore(tab, entry) {
+  tab.aside = tab.aside.filter((one) => one !== entry);
+  tab.entries = [entry, ...tab.entries.slice(1 - MAX_ENTRIES)];
+  settle(tab, entry.frame);
 }
 
 function skip(tab, key) {
   if (!tab.skipped.includes(key)) tab.skipped.push(key);
   if (tab.skipped.length > MAX_ENTRIES) tab.skipped.shift();
   tab.entries = tab.entries.filter((entry) => !entry.keys.includes(key));
+  tab.aside = tab.aside.filter((entry) => !entry.keys.includes(key));
 }
 
 /** The entry of the same place with the same whole size: its query was a signature after all. */
@@ -241,8 +273,8 @@ function sameSize(tab, request, { kind, size }) {
   return tab.entries.find((entry) => entry.kind === "file" && entry.size === size && placeKey(entry.url) === place);
 }
 
-const manifestsOf = (tab, frame) =>
-  tab.entries.filter((entry) => entry.frame === frame && (entry.kind === "hls" || entry.kind === "dash"));
+const manifestsOf = (tab, frame, entries = tab.entries) =>
+  entries.filter((entry) => entry.frame === frame && (entry.kind === "hls" || entry.kind === "dash"));
 
 /** The manifest asked for last, but not one that came as part of an earlier one. */
 function newestManifest(entries) {
@@ -262,17 +294,27 @@ const isPieceOfStream = (tab, frame) => tab.pieces.includes(frame) || manifestsO
  * there: a live stream asks for it again and again, long after its master.
  */
 function joinsFamily(tab, { url, frame, at }, key) {
-  const masters = manifestsOf(tab, frame).filter((entry) => entry.kind === "hls");
+  const masters = manifestsOf(tab, frame, [...tab.aside, ...tab.entries]).filter((entry) => entry.kind === "hls");
   const master =
     masters.find((entry) => entry.variants.includes(key)) ??
     masters.findLast((entry) => belongsTo(entry, url, at) || entry.variants.some((one) => isLike(one, url)));
   if (!master) return false;
+  // The page changed only its address, and the stream plays on.
+  if (tab.aside.includes(master)) restore(tab, master);
   if (!master.variants.includes(key)) master.variants = [...master.variants, key].slice(-MAX_VARIANTS);
   return true;
 }
 
-/** Some browsers play a manifest in a tag. Its segments are then the tag's own requests. */
-const tagPlaysManifest = (tab, frame) => manifestsOf(tab, frame).some((entry) => !entry.script);
+/**
+ * Some browsers play a manifest in a tag. Its segments are then the tag's own
+ * requests: files called like pieces, or in the folder of a playlist. One of
+ * them may still be the file of another player, which will say so.
+ */
+const isPieceOfTag = (tab, { url, script, frame, at }) =>
+  !script &&
+  manifestsOf(tab, frame).some(
+    (entry) => !entry.script && at >= entry.at && (namedAsPiece(url) || [entry.url, ...entry.variants].some((one) => liesBy(one, url))),
+  );
 
 /**
  * Decides, for a frame with a script's player, whether its own page has to
@@ -291,7 +333,7 @@ function settle(tab, frame) {
   if (page && !wanted) tab.entries = tab.entries.filter((entry) => entry !== page);
   if (!page && wanted) {
     const url = web(tab.players[frame])?.href;
-    if (url) add(tab, { kind: "page", media: "video", url, keys: [`page ${frame}`], frame, at: tab.since });
+    if (url) add(tab, make(tab, { kind: "page", media: "video", url, keys: [`page ${frame}`], frame, at: tab.since }));
   }
 }
 

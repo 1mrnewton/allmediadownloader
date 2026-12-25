@@ -36,7 +36,7 @@ export function start(api) {
   async function changed(tabId) {
     const tab = store.get(tabId);
     if (!tab) return;
-    book.forget(tabId, tab.entries.map((entry) => entry.id));
+    book.forget(tabId, [...tab.entries, ...tab.aside].map((entry) => entry.id));
     const count = tabs.countOf(tab);
     await Promise.all([
       store.save(tabId),
@@ -275,8 +275,8 @@ export function start(api) {
       await inOrder(async () => {
         await settings.set(name, on, (await opened(tabId))?.url);
         for (const [id, tab] of store.entries()) {
-          if (settings.catches(tab.url) || !tab.entries.length) continue;
-          Object.assign(tab, { entries: [], players: {}, pieces: [] });
+          if (settings.catches(tab.url) || !(tab.entries.length + tab.aside.length)) continue;
+          Object.assign(tab, { entries: [], aside: [], players: {}, pieces: [] });
           await changed(id);
         }
       });

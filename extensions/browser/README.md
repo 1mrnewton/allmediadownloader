@@ -177,6 +177,8 @@ Worth a closer look, because the documentation leaves it open:
   players ask for the same one with an ever new query. Files are told apart by
   the query; the parameters that sign a link don't count, and neither does any
   other difference between two addresses of one path and one size.
+- A page that changes only its address while a stream plays on, and asks for no
+  playlist again, stands for the stream itself: the app gets the page's link.
 - Nothing tells which player a stream was fetched for. Where a page has several
   players fed by scripts, they have no button once a stream was caught; the
   popup lists the streams.
