@@ -38,6 +38,9 @@ use crate::{html, util::protocol_from_ext};
 pub(super) struct Address {
     pub(super) url: Url,
     base: Url,
+    /// Files that are only a preview of what the page is about: no link of
+    /// the page leads to them.
+    previews: Vec<Url>,
 }
 
 impl Address {
@@ -48,7 +51,19 @@ impl Address {
             base: base
                 .filter(|base| matches!(base.scheme(), "http" | "https"))
                 .unwrap_or_else(|| url.clone()),
+            previews: Vec::new(),
         }
+    }
+
+    pub(super) fn leave_out(&mut self, previews: Vec<Url>) {
+        self.previews = previews;
+    }
+
+    fn is_preview(&self, url: &Url) -> bool {
+        // Sites mix up `http` and `https` for one file.
+        let file = Position::BeforeUsername..Position::AfterQuery;
+        let mut previews = self.previews.iter();
+        previews.any(|preview| preview[file.clone()] == url[file.clone()])
     }
 
     /// The address of a link on the page.
@@ -117,6 +132,9 @@ impl Link {
         if !matches!(url.scheme(), "http" | "https") {
             return None; // blob:, data:, javascript:
         }
+        if page.is_preview(&url) {
+            return None;
+        }
         let is_page = mime.is_some_and(|m| m.contains("html"));
         // A page about a file may be called like the file, and so may the
         // player that it has for other sites.
@@ -143,10 +161,6 @@ impl Link {
 
     pub(super) fn with_quality(self, quality: Quality) -> Self {
         Self { quality, ..self }
-    }
-
-    pub(super) fn is_same_file(&self, other: &Self) -> bool {
-        self.url == other.url
     }
 
     /// Adds what another place says of the same file. `later` is as near to

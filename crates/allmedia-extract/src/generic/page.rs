@@ -27,6 +27,8 @@ const MAX_JSON_DEPTH: usize = 8;
 const MAX_VIDEOS: usize = 500;
 /// The most links looked at on one page.
 const MAX_LINKS: usize = 2000;
+/// Where Open Graph links to sound.
+const SOUNDS: [&str; 3] = ["og:audio:secure_url", "og:audio:url", "og:audio"];
 
 /// Finds the media described by a page's markup. No I/O; `page_url` resolves
 /// relative links.
@@ -98,6 +100,8 @@ pub(super) fn read(url: &Url, html: &str) -> (Page, Vec<Video>) {
         title: html::title(html),
         unlinked: 0,
     };
+    let previews = page.previews();
+    page.address.leave_out(previews);
     let address = page.address.clone();
     let loose = manifest_links(html);
     let mut places = Vec::from_iter(page.main_video());
@@ -341,16 +345,10 @@ impl Page {
         let stream_type = self.get("twitter:player:stream:content_type");
         let stream = link(Source::Twitter, "twitter:player:stream", stream_type);
         let player = link(Source::Twitter, "twitter:player", Some("text/html"));
-        let sounds: Vec<Link> = ["og:audio:secure_url", "og:audio:url", "og:audio"]
+        let sounds = SOUNDS
             .into_iter()
-            .filter_map(|key| link(Source::OpenGraph, key, self.get("og:audio:type")))
-            .collect();
-        let mut links: Vec<Link> = videos.chain(stream).chain(player).collect();
-        if self.has_preview() {
-            links.retain(|link| !sounds.iter().any(|sound| sound.is_same_file(link)));
-        } else {
-            links.extend(sounds);
-        }
+            .filter_map(|key| link(Source::OpenGraph, key, self.get("og:audio:type")));
+        let links: Vec<Link> = videos.chain(stream).chain(player).chain(sounds).collect();
         (!links.is_empty()).then(|| Found {
             links,
             about: About {
@@ -360,16 +358,20 @@ impl Page {
         })
     }
 
-    /// Whether the sound that Open Graph links to is a preview: on the page of
-    /// a song, an album or a playlist it is a short clip, for other sites to
-    /// play beside their link to the page.
-    fn has_preview(&self) -> bool {
+    /// The sound that Open Graph links to where it is a preview: on the page
+    /// of a song, an album or a playlist it is a short clip, for other sites
+    /// to play beside their link to the page.
+    fn previews(&self) -> Vec<Url> {
         let is_music = |kind: &str| {
             ["music.song", "music.album", "music.playlist"]
                 .iter()
                 .any(|music| kind.trim().eq_ignore_ascii_case(music))
         };
-        self.get("og:type").is_some_and(is_music)
+        if !self.get("og:type").is_some_and(is_music) {
+            return Vec::new();
+        }
+        let links = SOUNDS.into_iter().filter_map(|key| self.get(key));
+        links.filter_map(|link| self.address.join(link)).collect()
     }
 
     /// The page's media: one video, or a playlist of several. A video without
@@ -1808,14 +1810,29 @@ mod tests {
         for og_type in ["music.song", "music.album", "music.playlist", "Music.Song "] {
             let got = from_page(&page_url(), &page(og_type, ""));
             assert!(matches!(got, Err(ExtractError::NoMedia(_))), "{got:?}");
-            // The same clip under another name.
-            let twitter =
-                r#"<meta name="twitter:player:stream" content="https://cdn.example/clip.mp3">"#;
-            let got = from_page(&page_url(), &page(og_type, twitter));
-            assert!(matches!(got, Err(ExtractError::NoMedia(_))), "{got:?}");
-            // What else the page has is offered.
-            let m = media_of(&page(og_type, r#"<audio src="/song.mp3"></audio>"#));
-            assert_eq!(paths(&m), "/song.mp3");
+            // The same clip in other places.
+            let object = json_ld(
+                r#"{"@type":"AudioObject","name":"T","contentUrl":"https://cdn.example/clip.mp3"}"#,
+            );
+            let places = [
+                r#"<meta name="twitter:player:stream" content="https://cdn.example/clip.mp3">"#,
+                r#"<meta name="twitter:player:stream" content="http://cdn.example/clip.mp3">"#,
+                r#"<audio src="https://cdn.example/clip.mp3#t=1"></audio>"#,
+                r#"<audio><source src="//cdn.example/clip.mp3" type="audio/mpeg"></audio>"#,
+                r#"<script>x = '<audio src="https://cdn.example/clip.mp3"></audio>'</script>"#,
+                &object,
+            ];
+            for place in places.into_iter().chain([places.concat().as_str()]) {
+                let got = from_page(&page_url(), &page(og_type, place));
+                assert!(
+                    matches!(got, Err(ExtractError::NoMedia(_))),
+                    "{place}: {got:?}"
+                );
+                // What else the page has is offered.
+                let song = format!(r#"{place}<audio src="/song.mp3"></audio>"#);
+                let m = media_of(&page(og_type, &song));
+                assert_eq!((m.title.as_str(), paths(&m)), ("T", "/song.mp3".to_owned()));
+            }
         }
         for og_type in ["music.radio_station", "website", "article", ""] {
             let m = media_of(&page(og_type, ""));
