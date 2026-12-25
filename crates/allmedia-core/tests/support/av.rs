@@ -162,6 +162,9 @@ pub(crate) fn files_in(folder: &Path) -> Vec<String> {
     names
 }
 
+/// How an operation fails, given the first file it reads.
+pub(crate) type Trouble = fn(&Path) -> MediaError;
+
 /// Cutlass, held up: while the gate is shut an operation begins, writes
 /// something beside the result and waits, until the gate opens or it is
 /// cancelled.
@@ -169,8 +172,8 @@ pub(crate) fn files_in(folder: &Path) -> Vec<String> {
 pub(crate) struct Gate {
     shut: Arc<AtomicBool>,
     waiting: Arc<AtomicUsize>,
-    /// How the next operation fails, given the first file it reads.
-    trouble: Arc<Mutex<Option<fn(&Path) -> MediaError>>>,
+    /// How the next operation fails, if it is to fail.
+    trouble: Arc<Mutex<Option<Trouble>>>,
 }
 
 impl Gate {
@@ -189,8 +192,8 @@ impl Gate {
         self.waiting.load(Ordering::SeqCst)
     }
 
-    /// The next operation fails like this, given the first file it reads.
-    pub(crate) fn fail_once(&self, how: fn(&Path) -> MediaError) {
+    /// The next operation fails like this.
+    pub(crate) fn fail_once(&self, how: Trouble) {
         *self.trouble.lock().unwrap() = Some(how);
     }
 
