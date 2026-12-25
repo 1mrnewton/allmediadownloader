@@ -23,8 +23,8 @@ use crate::{
         BORDER, BUTTON_MIN_W, BUTTON_PRIMARY_MIN_W, CHECKBOX, CONTROL_LG, CONTROL_SM,
         FMT_COL_BITRATE, FMT_COL_CONTAINS, FMT_COL_QUALITY, FMT_COL_SIZE, FeaturesExt,
         LIST_COL_DURATION, LIST_COL_NUMBER, MS_PANEL_IN, MS_PANEL_OUT, OneLine, PANEL_RISE,
-        PRESET_ROW_H, ReduceMotion, SHEET_LABEL_W, SHEET_TOP, SHEET_W, SHEET_WINDOW_MARGIN, SP_2,
-        SP_4, SP_8, SP_12, SP_16, TABLE_HEADER_H, TABLE_ROW_H, TEXT_MD, TEXT_MD_STRONG, TEXT_SM,
+        PRESET_ROW_H, ReduceMotion, SHEET_LABEL_W, SHEET_TOP, SHEET_W, SHEET_WINDOW_MARGIN, SP_4,
+        SP_8, SP_12, SP_16, TABLE_HEADER_H, TABLE_ROW_H, TEXT_MD, TEXT_MD_STRONG, TEXT_SM,
         TEXT_SM_STRONG, TextExt, Theme, features_data,
     },
     ui::{Button, ButtonKind, ButtonSize, Check, Checkbox, Select, TooltipExt, cut_text},
@@ -33,6 +33,8 @@ use crate::{
 /// What stands in a table cell that has no value.
 const NO_VALUE: &str = "–";
 const TITLE_LINES: usize = 2;
+/// The button over the formats table, with room for its focus ring.
+const TABLE_BUTTON_ROW_H: f32 = CONTROL_SM + 2. * SP_4;
 
 /// What the user did.
 #[derive(Clone, Debug, PartialEq)]
@@ -108,7 +110,10 @@ pub(crate) struct FormatSheet {
     scroll: ScrollHandle,
     scrollbar: Entity<Scrollbar>,
     presets_at: Place,
+    table_button_at: Place,
     formats_at: Place,
+    sound_at: Place,
+    subtitles_at: Place,
     list_at: Place,
 }
 
@@ -158,7 +163,10 @@ impl FormatSheet {
             scrollbar: cx.new(|_| Scrollbar::new(scroll.clone())),
             scroll,
             presets_at: Place::default(),
+            table_button_at: Place::default(),
             formats_at: Place::default(),
+            sound_at: Place::default(),
+            subtitles_at: Place::default(),
             list_at: Place::default(),
             offer,
         };
@@ -317,10 +325,15 @@ impl FormatSheet {
         }
     }
 
-    /// A format of the table belongs to this one video, so the box is off
-    /// and out of use while one is chosen. It comes back as it was.
+    /// Only a preset can become the default. A format of the table belongs to
+    /// this one video, so the box is off and out of use while one is chosen,
+    /// and comes back as it was.
+    fn can_remember(&self) -> bool {
+        matches!(self.chosen.row(), Some(Row::Preset(_)))
+    }
+
     fn remembers(&self) -> bool {
-        self.remember && !self.chosen.is_format()
+        self.remember && self.can_remember()
     }
 
     fn choose(&mut self, row: Row, window: &mut Window, cx: &mut Context<Self>) {
@@ -331,6 +344,12 @@ impl FormatSheet {
 
     fn toggle_table(&mut self, cx: &mut Context<Self>) {
         self.chosen.toggle_table(&self.offer, self.default);
+        if self.chosen.table_open() {
+            // In a small window the table opens below the edge of the body.
+            let rows = TABLE_ROW_H * self.offer.formats().len() as f32;
+            let table = TABLE_BUTTON_ROW_H + TABLE_HEADER_H + rows;
+            self.reveal_row(&self.table_button_at, 0, table, cx);
+        }
         cx.notify();
     }
 
@@ -435,6 +454,7 @@ impl FormatSheet {
         cx.stop_propagation();
         if let Some(back) = parts::tab_direction(&event.keystroke) {
             parts::cycle_focus(&self.panel, back, window, cx);
+            self.reveal_focused(window, cx);
             cx.notify();
             return;
         }
@@ -460,15 +480,7 @@ impl FormatSheet {
         }
         self.chosen.step(&self.offer, forward);
         window.focus(&self.quality);
-        match self.chosen.row() {
-            // The first row brings the label over it and a message back.
-            Some(Row::Preset(0)) => self.reveal(px(0.), px(0.), cx),
-            Some(Row::Preset(ix)) => {
-                self.reveal_row(&self.presets_at.clone(), ix, PRESET_ROW_H, cx)
-            }
-            Some(Row::Format(ix)) => self.reveal_row(&self.formats_at.clone(), ix, TABLE_ROW_H, cx),
-            None => {}
-        }
+        self.reveal_chosen(cx);
         cx.notify();
     }
 
@@ -482,8 +494,37 @@ impl FormatSheet {
         };
         if let Some(next) = next {
             self.cursor = next;
-            self.reveal_row(&self.list_at.clone(), next, TABLE_ROW_H, cx);
+            self.reveal_row(&self.list_at, next, TABLE_ROW_H, cx);
             cx.notify();
+        }
+    }
+
+    fn reveal_chosen(&self, cx: &mut Context<Self>) {
+        match self.chosen.row() {
+            // The first row brings the label over it and a message back.
+            Some(Row::Preset(0)) => self.reveal(px(0.), px(0.), cx),
+            Some(Row::Preset(ix)) => self.reveal_row(&self.presets_at, ix, PRESET_ROW_H, cx),
+            Some(Row::Format(ix)) => self.reveal_row(&self.formats_at, ix, TABLE_ROW_H, cx),
+            None => {}
+        }
+    }
+
+    /// Brings what Tab has reached into sight, when it is in the body.
+    fn reveal_focused(&self, window: &Window, cx: &mut Context<Self>) {
+        let holds = |select: &Option<Entity<Select>>| {
+            let focus = select.as_ref().map(|select| select.focus_handle(cx));
+            focus.is_some_and(|focus| focus.contains_focused(window, cx))
+        };
+        if self.quality.is_focused(window) {
+            self.reveal_chosen(cx);
+        } else if self.table.is_focused(window) {
+            self.reveal_row(&self.table_button_at, 0, TABLE_BUTTON_ROW_H, cx);
+        } else if holds(&self.sound) {
+            self.reveal_row(&self.sound_at, 0, PRESET_ROW_H, cx);
+        } else if holds(&self.subtitles) {
+            self.reveal_row(&self.subtitles_at, 0, PRESET_ROW_H, cx);
+        } else if self.list.is_focused(window) {
+            self.reveal_row(&self.list_at, self.cursor, TABLE_ROW_H, cx);
         }
     }
 
@@ -492,14 +533,15 @@ impl FormatSheet {
         self.reveal(top, top + px(height), cx);
     }
 
-    /// Scrolls the body as little as brings this part of it into sight.
+    /// Scrolls the body as little as brings this part of it into sight, or
+    /// the beginning of it when it is too long.
     fn reveal(&self, top: Pixels, bottom: Pixels, cx: &mut Context<Self>) {
         let (offset, view) = (self.scroll.offset(), self.scroll.bounds().size.height);
         let margin = px(SP_8);
         let y = if top + offset.y < margin {
             (margin - top).min(px(0.))
         } else if bottom + offset.y > view - margin {
-            view - margin - bottom
+            (view - margin - bottom).max(margin - top)
         } else {
             return;
         };
@@ -521,7 +563,7 @@ impl FormatSheet {
 
     fn header(&self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let picture = self.offer.picture.as_ref();
-        let picture = picture.and_then(|picture| parts::thumbnail(picture, window, cx));
+        let picture = picture.and_then(|picture| parts::thumbnail(picture, t, window, cx));
         let under = words::under_heading(&self.offer);
         div()
             .debug_selector(|| "header".into())
@@ -539,7 +581,6 @@ impl FormatSheet {
                     .flex_col()
                     .flex_1()
                     .min_w_0()
-                    .gap(px(SP_2))
                     .child(
                         cut_text("title", words::heading(&self.offer), TITLE_LINES)
                             .text(TEXT_MD_STRONG)
@@ -573,8 +614,14 @@ impl FormatSheet {
                     .when(self.chosen.table_open(), |body| {
                         body.child(self.table(formats, t, window, cx))
                     })
-                    .children(self.sound.as_ref().map(|sound| language("Sound", sound, t)))
-                    .children(self.subtitles.as_ref().map(|s| language("Subtitles", s, t)))
+                    .children(
+                        self.sound.as_ref().map(|sound| {
+                            language("Sound", sound, t).child(self.place(&self.sound_at))
+                        }),
+                    )
+                    .children(self.subtitles.as_ref().map(|subtitles| {
+                        language("Subtitles", subtitles, t).child(self.place(&self.subtitles_at))
+                    }))
                     .when(self.subtitles.is_some(), |body| {
                         body.child(
                             div()
@@ -716,7 +763,14 @@ impl FormatSheet {
     fn table_button(&self, formats: usize, window: &Window, cx: &mut Context<Self>) -> Div {
         let sheet = cx.weak_entity();
         let label = format!("All formats ({})", format::count(formats));
-        div().flex().flex_none().py(px(SP_4)).child(
+        let row = div()
+            .relative()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(TABLE_BUTTON_ROW_H))
+            .child(self.place(&self.table_button_at));
+        row.child(
             parts::disclosure(
                 "all-formats",
                 label.into(),
@@ -913,7 +967,7 @@ impl FormatSheet {
 
     fn footer(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
         let remember = Checkbox::new("remember", "Use this quality from now on", self.remembers())
-            .disabled(self.chosen.is_format())
+            .disabled(!self.can_remember())
             .on_change(cx.listener(|sheet, on: &bool, _, cx| {
                 sheet.remember = *on;
                 cx.notify();
@@ -1060,6 +1114,7 @@ fn cell(width: f32) -> Div {
 /// A row with a language to choose.
 fn language(name: &'static str, select: &Entity<Select>, t: &Theme) -> Div {
     div()
+        .relative()
         .flex()
         .flex_none()
         .items_center()

@@ -261,6 +261,7 @@ pub(super) fn message(danger: bool, text: String, t: &Theme) -> Div {
 /// can't be read, it takes no room.
 pub(super) fn thumbnail(
     picture: &Picture,
+    t: &Theme,
     window: &mut Window,
     cx: &mut App,
 ) -> Option<impl IntoElement + use<>> {
@@ -272,13 +273,28 @@ pub(super) fn thumbnail(
             window.use_asset::<ImgResourceLoader>(&file, cx)?.ok()?
         }
     };
+    // gpui rounds the picture before it is cut to its frame, which leaves the
+    // corners of a taller or wider one square. A frame in the colour of the
+    // sheet, just outside, covers them.
+    let corners = div()
+        .absolute()
+        .inset(px(-R_SM))
+        .border(px(R_SM))
+        .rounded(px(R_SM + R_SM))
+        .border_color(t.bg_raised);
     Some(
-        img(image)
+        div()
+            .relative()
             .flex_none()
             .w(px(width))
             .h(px(height))
-            .rounded(px(R_SM))
-            .object_fit(ObjectFit::Cover),
+            .child(
+                div()
+                    .size_full()
+                    .overflow_hidden()
+                    .child(img(image).size_full().object_fit(ObjectFit::Cover)),
+            )
+            .child(corners),
     )
 }
 

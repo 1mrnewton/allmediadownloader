@@ -323,6 +323,29 @@ fn the_choice_comes_into_sight(cx: &mut TestAppContext) {
     assert_eq!(sheet.scrolled(), px(0.));
 }
 
+#[gpui::test]
+fn what_opens_or_has_the_focus_is_in_sight(cx: &mut TestAppContext) {
+    let mut offer = one(&["0", "1", "2", "3", "4", "5", "6", "7"]);
+    if let Contents::One { subtitles, .. } = &mut offer.contents {
+        let lang = "en".to_owned();
+        *subtitles = vec![SubtitleOffer {
+            lang,
+            automatic: false,
+        }];
+    }
+    let mut sheet = open(offer, cx);
+    sheet.make_window_smallest();
+    sheet.keys("tab space");
+    let body = sheet.bounds("body");
+    let (button, row) = (sheet.bounds("all formats"), sheet.bounds("format 2"));
+    assert!(button.top() >= body.top() && row.bottom() <= body.bottom());
+    let before = sheet.scrolled();
+    sheet.keys("tab");
+    assert!(sheet.scrolled() > before, "on to the subtitles below");
+    sheet.keys("shift-tab shift-tab");
+    assert_eq!(sheet.scrolled(), px(0.));
+}
+
 // ---- choosing -------------------------------------------------------------------
 
 #[gpui::test]
@@ -603,7 +626,6 @@ fn the_smallest_window_shows_the_presets_and_the_buttons(cx: &mut TestAppContext
     let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
     let mut sheet = open(one(&ids), cx);
     sheet.make_window_smallest();
-    sheet.click("all formats");
     let whole = sheet.bounds("sheet");
     let (_, window) = WINDOW_MIN;
     assert_eq!(whole.size.height, px(window - SHEET_WINDOW_MARGIN));
@@ -620,8 +642,10 @@ fn the_smallest_window_shows_the_presets_and_the_buttons(cx: &mut TestAppContext
     assert_eq!(last.size.height, px(PRESET_ROW_H));
     assert!(last.bottom() <= body.bottom());
     // The body scrolls, and nothing else moves.
+    sheet.click("all formats");
+    let before = sheet.scrolled();
     sheet.scroll_down(px(100.));
-    assert_eq!(sheet.scrolled(), px(100.));
+    assert_eq!(sheet.scrolled(), before + px(100.));
     assert_eq!(sheet.bounds("header"), header);
     assert_eq!(sheet.bounds("footer"), footer);
 }

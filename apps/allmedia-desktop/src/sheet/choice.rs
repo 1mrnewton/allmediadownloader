@@ -94,12 +94,6 @@ impl Choosing {
         self.table_open
     }
 
-    /// Whether a row of the formats table is chosen. Those belong to this
-    /// one video, so the choice can't become a habit.
-    pub(super) fn is_format(&self) -> bool {
-        matches!(self.row, Some(Row::Format(_)))
-    }
-
     /// Takes a row, if it is there to be taken.
     pub(super) fn choose(&mut self, offer: &Offer, row: Row) {
         if !is_available(offer, row) {
@@ -141,7 +135,7 @@ impl Choosing {
     /// something the sheet shows.
     pub(super) fn toggle_table(&mut self, offer: &Offer, default: Preset) {
         self.table_open = !self.table_open;
-        if !self.table_open && self.is_format() {
+        if !self.table_open && matches!(self.row, Some(Row::Format(_))) {
             self.row = first_row(offer, default).filter(|row| matches!(row, Row::Preset(_)));
         }
     }
