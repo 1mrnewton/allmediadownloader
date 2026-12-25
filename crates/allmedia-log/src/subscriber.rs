@@ -82,38 +82,12 @@ impl Subscriber for FileLog {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        env, fs,
-        path::{Path, PathBuf},
-        process, thread,
-    };
+    use std::{fs, path::Path, thread};
 
     use tracing::{Dispatch, debug, dispatcher::with_default, error, info, info_span, trace, warn};
 
     use super::*;
-    use crate::file::older;
-
-    /// A folder of its own for one test, deleted at the end.
-    struct Folder(PathBuf);
-
-    impl Folder {
-        fn new(name: &str) -> Self {
-            let path = env::temp_dir().join(format!("allmedia-log-{}-{name}", process::id()));
-            let _ = fs::remove_dir_all(&path);
-            fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-
-        fn log(&self) -> PathBuf {
-            self.0.join("logs").join("test.log")
-        }
-    }
-
-    impl Drop for Folder {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::{file::older, testing::Folder};
 
     fn dispatch(config: &Config) -> Dispatch {
         Dispatch::new(FileLog::open(config).unwrap())
@@ -175,7 +149,7 @@ mod tests {
             warn!(target: "h2::client", "their warn");
         };
         let written = |level: Level| {
-            let file = folder.0.join(format!("{level}.log"));
+            let file = folder.path().join(format!("{level}.log"));
             let config = Config {
                 level,
                 ..Config::new(&file)

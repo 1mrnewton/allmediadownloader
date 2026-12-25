@@ -8,6 +8,8 @@
 mod file;
 mod line;
 mod subscriber;
+#[cfg(test)]
+mod testing;
 
 use std::{
     env,
