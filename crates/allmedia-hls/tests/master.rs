@@ -253,6 +253,22 @@ fn i_frame_variants_are_kept_apart() {
 }
 
 #[test]
+fn an_i_frame_variant_without_a_usable_link_is_left_out_and_the_rest_is_read() {
+    let text = "#EXTM3U\n\
+        #EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=86000\n\
+        #EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=86000,URI=\"\"\n\
+        #EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=86000,URI=\"https://[::1/iframes.m3u8\"\n\
+        #EXT-X-I-FRAME-STREAM-INF\n\
+        #EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=90000,URI=\"v/360-iframes.m3u8\"\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=800000\n\
+        v/360.m3u8\n";
+    let master = master(text);
+    assert_eq!(master.iframe_variants.len(), 1);
+    assert_eq!(master.iframe_variants[0].bandwidth, Some(90_000));
+    assert_eq!(master.variants.len(), 1, "the variant is still there");
+}
+
+#[test]
 fn links_resolve_against_the_playlists_own_url() {
     let text = "#EXTM3U\n\
         #EXT-X-STREAM-INF:BANDWIDTH=1\n\

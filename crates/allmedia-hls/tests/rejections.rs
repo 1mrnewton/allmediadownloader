@@ -348,18 +348,6 @@ fn sequence_numbers_that_run_past_64_bits() {
 }
 
 #[test]
-fn an_i_frame_variant_without_a_link() {
-    assert_eq!(
-        refused("#EXTM3U\n#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=86000\n"),
-        invalid(2, "EXT-X-I-FRAME-STREAM-INF", "URI is missing")
-    );
-    assert_eq!(
-        refused("#EXTM3U\n#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=86000,URI=\"\"\n"),
-        invalid(2, "EXT-X-I-FRAME-STREAM-INF", "URI is missing")
-    );
-}
-
-#[test]
 fn a_link_no_tag_introduces() {
     // Before anything says what kind of playlist this is.
     assert_eq!(
@@ -430,10 +418,6 @@ fn links_that_cannot_be_resolved() {
         ),
         (
             format!("#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",URI=\"{BAD_LINK}\"\n"),
-            2,
-        ),
-        (
-            format!("#EXTM3U\n#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=1,URI=\"{BAD_LINK}\"\n"),
             2,
         ),
         (format!("#EXTM3U\n#EXT-X-MAP:URI=\"{BAD_LINK}\"\n"), 2),

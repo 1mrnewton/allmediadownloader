@@ -258,7 +258,7 @@ impl<'a> Reader<'a> {
             }
             "EXT-X-INDEPENDENT-SEGMENTS" => self.independent_segments = true,
             "EXT-X-STREAM-INF" => self.stream_inf(line, value)?,
-            "EXT-X-I-FRAME-STREAM-INF" => self.iframe_stream_inf(line, value)?,
+            "EXT-X-I-FRAME-STREAM-INF" => self.iframe_stream_inf(value)?,
             "EXT-X-MEDIA" => self.media(line, value)?,
             "EXT-X-SESSION-KEY" => self.session_key(line, value)?,
             "EXTINF" => self.extinf(line, value)?,
@@ -547,18 +547,17 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    fn iframe_stream_inf(&mut self, line: usize, value: &str) -> Result<(), HlsError> {
-        const TAG: &str = "EXT-X-I-FRAME-STREAM-INF";
+    fn iframe_stream_inf(&mut self, value: &str) -> Result<(), HlsError> {
         self.count_entry()?;
         let attributes = AttributeList::parse(value);
+        // Key frames for scrubbing: no download depends on them. An entry
+        // with no link, or one that cannot be resolved, is left out.
         let link = attributes.text("URI").filter(|link| !link.is_empty());
-        let link = link.ok_or(HlsError::InvalidTag {
-            line,
-            tag: TAG,
-            reason: "URI is missing",
-        })?;
+        let Some(uri) = link.and_then(|link| self.base.join(link).ok()) else {
+            return Ok(());
+        };
         self.iframe_variants.push(IFrameVariant {
-            uri: self.resolve(link, line)?,
+            uri,
             bandwidth: attributes.integer("BANDWIDTH"),
             average_bandwidth: attributes.integer("AVERAGE-BANDWIDTH"),
             resolution: attributes.resolution("RESOLUTION"),
