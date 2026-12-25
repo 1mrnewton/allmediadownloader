@@ -12,7 +12,10 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -402,6 +405,7 @@ async fn rewrite(
         piece,
         path: path.to_owned(),
         plain_path: plain_path(path),
+        stopped: AtomicBool::new(false),
         files: Mutex::default(),
     });
     // Made before the work starts, and dropped with this future or at its
@@ -430,30 +434,32 @@ struct Rewrite {
     piece: PieceId,
     path: PathBuf,
     plain_path: PathBuf,
+    /// Set when the future is dropped: see [`Files`].
+    stopped: AtomicBool,
     files: Mutex<Files>,
 }
 
-/// The two files of a [`Rewrite`], and whether the work may go on.
+/// The two files of a [`Rewrite`].
 ///
 /// Every single thing the work does in the folder (opening, reading,
-/// writing, renaming) happens in [`Rewrite::step`]: under this lock, and
-/// after a look at `stopped`. [`StopOnDrop`] sets `stopped` under the same
-/// lock. So one of the two comes first:
+/// writing, renaming) is a [`Rewrite::step`]: it takes this lock, looks at
+/// `stopped`, and acts while it still has the lock. [`StopOnDrop`] sets
+/// `stopped` and then takes the lock too. So one of the two comes first:
 ///
-/// - The step has the lock. Then the drop waits until the step has ended,
+/// - A step has the lock. Then the drop waits until that step has ended,
 ///   which is one chunk read or written, the last bytes put on disk, or the
-///   rename. The rename is over before the drop returns, never after it.
-/// - The drop has the lock. Then no step runs any more, and neither does
+///   rename. No other step gets in between, because `stopped` is set
+///   already. A rename is over before the drop returns, never after it.
+/// - The drop has the lock. Then no step acts any more, and neither does
 ///   work that was still waiting for a free thread.
 ///
 /// Between looking at `stopped` and acting on it there is no moment without
 /// the lock, so there is no window for a late rename. The open files live
 /// here too: the drop closes them, so that on Windows, where an open file
-/// keeps its name occupied, the next fetch can create files of these names
-/// at once.
+/// can keep its name occupied, the next fetch can create files of these
+/// names at once.
 #[derive(Default)]
 struct Files {
-    stopped: bool,
     encrypted: Option<File>,
     plain: Option<File>,
     /// The second file is in the folder and has not taken the first one's
@@ -466,8 +472,10 @@ struct StopOnDrop(Arc<Rewrite>);
 
 impl Drop for StopOnDrop {
     fn drop(&mut self) {
+        // Before the lock: a lock is not handed out in the order it was
+        // asked for, and the work must not get ahead with another step.
+        self.0.stopped.store(true, Ordering::SeqCst);
         let mut files = self.0.files();
-        files.stopped = true;
         files.encrypted = None;
         files.plain = None;
         if files.plain_exists {
@@ -484,7 +492,7 @@ impl Rewrite {
     /// Does one thing in the folder, unless the work was stopped.
     fn step<T>(&self, act: impl FnOnce(&mut Files) -> io::Result<T>) -> Result<T, Aes128Error> {
         let mut files = self.files();
-        let done = if files.stopped {
+        let done = if self.stopped.load(Ordering::SeqCst) {
             // Nobody waits for this answer any more.
             Err(io::Error::other("the decryption was stopped"))
         } else {
@@ -689,6 +697,52 @@ mod tests {
             keep_head(&mut head, part);
         }
         assert_eq!(head, data[..HEAD_BYTES]);
+    }
+
+    #[test]
+    fn the_drop_waits_for_the_step_that_runs_and_lets_no_other_start() {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/allmedia-stream-tests")
+            .join(format!("aes-step-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).expect("a folder");
+        let path = folder.join("seg.ts.part");
+        let work = Arc::new(Rewrite {
+            piece: PieceId::Segment(0),
+            plain_path: plain_path(&path),
+            path,
+            stopped: AtomicBool::new(false),
+            files: Mutex::default(),
+        });
+        fs::write(&work.path, b"encrypted").expect("written");
+        fs::write(&work.plain_path, b"plain").expect("written");
+        work.files().plain_exists = true;
+
+        let stop = StopOnDrop(Arc::clone(&work));
+        let (started, running) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn({
+            let work = Arc::clone(&work);
+            move || {
+                // A rename that takes its time, with the drop in the middle.
+                let renamed = work.step(|files| {
+                    started.send(()).expect("the test waits");
+                    std::thread::sleep(Duration::from_millis(150));
+                    fs::rename(&work.plain_path, &work.path)?;
+                    files.plain_exists = false;
+                    Ok(())
+                });
+                renamed.expect("a step that runs is not cut off");
+                work.step(|_| -> io::Result<()> { panic!("a step after the drop") })
+            }
+        });
+        running.recv().expect("the step runs");
+        drop(stop);
+        // No wait here: the rename is over by the time the drop returns.
+        assert_eq!(fs::read(&work.path).expect("the piece"), b"plain");
+        assert!(!work.plain_path.exists());
+        let after = thread.join().expect("the second step never ran");
+        assert!(matches!(after, Err(Aes128Error::Io { .. })));
+        fs::remove_dir_all(&folder).expect("cleaned up");
     }
 
     #[test]
