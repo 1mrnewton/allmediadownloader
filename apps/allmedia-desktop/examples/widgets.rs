@@ -134,7 +134,7 @@ impl Gallery {
             select_tall: Some(select_tall),
             menu: None,
             dialog: None,
-            toasts: cx.new(|_| Toasts::new()),
+            toasts: cx.new(|cx| Toasts::new(window, cx)),
         }
     }
 

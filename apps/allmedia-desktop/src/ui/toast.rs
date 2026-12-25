@@ -199,6 +199,18 @@ impl ToastQueue {
         }
     }
 
+    /// The pointer is over none of the toasts. Says whether that is news.
+    fn pointer_gone(&mut self, now: Instant) -> bool {
+        let mut news = false;
+        for entry in &mut self.entries {
+            if let Stage::Shown(Some(timer)) = &mut entry.stage {
+                news |= timer.running.is_none();
+                timer.start(now);
+            }
+        }
+        news
+    }
+
     /// Starts to take a toast away. Says whether it did: one that is leaving
     /// already, or has left, is not closed again.
     fn close(&mut self, id: u64, now: Instant) -> bool {
@@ -256,7 +268,16 @@ pub(crate) struct Toasts {
 }
 
 impl Toasts {
-    pub(crate) fn new() -> Self {
+    /// The toasts of a window.
+    pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // A window that is not the active one may not hear where the pointer
+        // goes. A toast that was held then must not stay for good.
+        cx.observe_window_activation(window, |toasts, window, cx| {
+            if !window.is_window_active() && toasts.queue.pointer_gone(Instant::now()) {
+                toasts.changed(cx);
+            }
+        })
+        .detach();
         Self {
             queue: ToastQueue::default(),
             wake: None,
@@ -343,9 +364,14 @@ impl Toasts {
 }
 
 /// An unseen child of a toast that tells `toasts` whether the pointer is over
-/// it. gpui's `on_hover` is not used: it only listens to moves inside the
-/// window, and a toast stands so close to the window's edge that the pointer
-/// often leaves both at once.
+/// it. gpui's `on_hover` is not used: it only listens to moves, and a toast
+/// stands so close to the window's edge that the pointer often leaves both at
+/// once.
+///
+/// On macOS gpui 0.2.2 asks for [`MouseExitEvent`] in pop-up windows alone. It
+/// is not known whether a normal window hears of a pointer that goes straight
+/// out of it. If not, the toast stays until the pointer is back in the window
+/// or the window is no longer the active one: see [`Toasts::new`].
 fn watch_pointer(id: u64, toasts: WeakEntity<Toasts>) -> impl IntoElement {
     canvas(
         |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
@@ -504,6 +530,24 @@ mod tests {
         assert!(!leaving(&queue, id));
         queue.tick(start + ms(61_000));
         assert!(leaving(&queue, id));
+    }
+
+    #[test]
+    fn a_window_left_alone_holds_no_toast() {
+        let (mut queue, start) = (ToastQueue::default(), Instant::now());
+        let held = queue.push(plain(), start);
+        let error = queue.push(Toast::new(ToastKind::Error, "Can’t open the file."), start);
+        let undo = queue.push(plain().action("Undo", |_, _| {}), start);
+        queue.pointer(held, true, start + ms(3000));
+        assert!(queue.pointer_gone(start + ms(5000)));
+        // The one under the pointer has the second left that it had, and the
+        // other one was running all the time.
+        assert_eq!(queue.next_change(start + ms(5000)), Some(ms(1000)));
+        assert!(!queue.pointer_gone(start + ms(5500)));
+        queue.tick(start + ms(6000));
+        assert!(leaving(&queue, held) && !leaving(&queue, undo));
+        queue.tick(start + ms(8000));
+        assert!(leaving(&queue, undo) && !leaving(&queue, error));
     }
 
     #[test]
