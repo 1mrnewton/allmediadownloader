@@ -151,7 +151,9 @@ impl HostLimiter {
     /// It is `true` when another party waits for a slot it is entitled to
     /// and this one holds more than its share; or, where the host has fewer
     /// slots than parties, when another party holds nothing and this one's
-    /// turn is over.
+    /// turn is over. The second also applies when a party has waited a full
+    /// turn with nothing because one that holds more than its share does not
+    /// give anything up.
     pub fn should_yield(&self, url: &Url, party: u64) -> bool {
         let Ok(host) = self.host_for(url) else {
             return false;
@@ -504,7 +506,7 @@ impl State {
         }
 
         let over_share = keeping > share;
-        if over_share || self.turn_is_over(id, turn, now) {
+        if over_share || self.turn_is_over(id, share, turn, now) {
             if let Some(me) = self.groups.get_mut(&id) {
                 me.yielding += 1;
             }
@@ -516,7 +518,11 @@ impl State {
     /// With fewer slots than parties, nobody is over its share of one, and
     /// connections change hands by turns instead: a party that has held one
     /// for a full turn gives it to a party that has none.
-    fn turn_is_over(&self, id: u64, turn: Duration, now: Instant) -> bool {
+    ///
+    /// The same helps where somebody does hold more than its share but gives
+    /// nothing up: a party with nothing waits a turn for it, and then the
+    /// others answer.
+    fn turn_is_over(&self, id: u64, share: usize, turn: Duration, now: Instant) -> bool {
         let Some(me) = self.groups.get(&id) else {
             return false;
         };
@@ -527,11 +533,12 @@ impl State {
         // The party whose turn began first goes first. If it doesn't (it
         // may be unable to: a download that can't resume keeps its only
         // connection), the others stop waiting for it after one more turn.
+        // Likewise a party above its share goes before one that is not.
         let first_in_line = self
             .groups
             .iter()
             .filter(|(other, g)| **other != id && g.keeping() > 0)
-            .all(|(_, g)| g.turn_started >= me.turn_started);
+            .all(|(_, g)| g.keeping() <= share && g.turn_started >= me.turn_started);
         self.groups
             .iter()
             .filter(|(other, g)| **other != id && g.held == 0 && g.waiting > 0)
@@ -1000,6 +1007,36 @@ mod tests {
         // ...and then the newcomer doesn't wait a turn of its own.
         host.wait(MOMENT);
         assert!(host.should_yield(a));
+    }
+
+    #[test]
+    fn a_party_within_its_share_does_not_answer_for_one_above_it() {
+        // Room for everyone's share: 16 slots, three parties, five each.
+        // The first has been here longest and holds two; the second holds
+        // the other fourteen.
+        let mut host = Sim::new(16, TURN);
+        let (small, big) = (host.join(), host.join());
+        for _ in 0..2 {
+            host.ask(small);
+        }
+        host.wait(MOMENT);
+        for _ in 0..14 {
+            host.ask(big);
+        }
+        host.wait(TURN * 2);
+        let new = host.join();
+        host.ask(new);
+        assert!(!host.should_yield(small), "it is the big one's to give");
+        assert!(host.should_yield(big));
+        host.release(big);
+        assert_eq!(host.held(&[small, big, new]), [2, 13, 1]);
+
+        // If the big one can't give any (its connections hang), a party
+        // with nothing is not left waiting for it for ever.
+        let another = host.join();
+        host.ask(another);
+        host.wait(TURN);
+        assert!(host.should_yield(small));
     }
 
     #[tokio::test]
