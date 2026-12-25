@@ -1,6 +1,6 @@
 use std::{future::Future, pin::Pin};
 
-use allmedia_types::{MediaInfo, Playlist};
+use allmedia_types::{FileInfo, MediaInfo, Playlist};
 use url::Url;
 
 use crate::{ExtractCx, ExtractError};
@@ -14,6 +14,9 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub enum Extraction {
     /// One item and all the formats it's offered in.
     Media(Box<MediaInfo>),
+    /// An ordinary file (a shared cloud file, a release asset). Nothing to
+    /// choose: callers download it as it is, under its own name.
+    File(Box<FileInfo>),
     /// Several items (an album, a carousel, a folder).
     Playlist(Playlist),
     /// The link belongs to another site (an embedded player, a short link);

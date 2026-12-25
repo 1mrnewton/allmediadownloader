@@ -14,7 +14,7 @@ use allmedia_engine::{
 };
 use allmedia_extract::{
     ExtractCx, ExtractError, Extraction, Registry, Selection, Selector,
-    types::{Format, MediaInfo, Protocol},
+    types::{FileInfo, Format, MediaInfo, Protocol},
 };
 use allmedia_net::{Net, Url};
 use allmedia_store::{JobId, JobRecord, JobState, ProgressUpdate, Store};
@@ -851,6 +851,7 @@ impl Media {
     ) -> Result<(SourceRequest, Option<String>), String> {
         match self.registry.extract(&self.cx, &link.url).await {
             Ok(Extraction::Media(info)) => self.pick(&info),
+            Ok(Extraction::File(file)) => Ok(Self::file(*file)),
             Ok(Extraction::Playlist(_)) => {
                 Err("playlists and profiles aren't supported yet".into())
             }
@@ -859,6 +860,14 @@ impl Media {
             Err(ExtractError::PlainFile(_)) => Ok((link, None)),
             Err(e) => Err(e.to_string()),
         }
+    }
+
+    /// A plain file an extractor found: its own link, headers and name.
+    fn file(file: FileInfo) -> (SourceRequest, Option<String>) {
+        let mut source = SourceRequest::new(file.url);
+        source.headers = file.http_headers.into_iter().collect();
+        let name = file.name.trim();
+        (source, (!name.is_empty()).then(|| name.to_owned()))
     }
 
     fn pick(&self, info: &MediaInfo) -> Result<(SourceRequest, Option<String>), String> {

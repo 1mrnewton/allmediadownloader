@@ -93,6 +93,19 @@ async fn info(url: &str) -> Result<()> {
             print_media(&media);
             Ok(())
         }
+        Ok(Extraction::File(file)) => {
+            println!("name:        {}", file.name);
+            println!("site:        {}", file.extractor);
+            println!(
+                "size:        {}",
+                file.size.map_or("unknown".into(), |t| format!(
+                    "{} ({t} bytes)",
+                    ui::bytes(t)
+                ))
+            );
+            println!("link:        {}", file.url);
+            Ok(())
+        }
         Ok(Extraction::Playlist(list)) => {
             println!("playlist:    {}", list.title.as_deref().unwrap_or(&list.id));
             println!("entries:     {}", list.entries.len());
