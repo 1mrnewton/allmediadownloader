@@ -5,7 +5,7 @@
 // The allowance goes with the last of them.
 #![allow(dead_code)]
 
-use allmedia_core::{CoreEvent, JobId, JobProgress, JobState, JobView};
+use allmedia_core::{CoreEvent, JobId, JobProgress, JobState, JobView, Settings};
 
 use crate::format;
 
@@ -353,6 +353,8 @@ impl Counts {
 #[derive(Debug, Default)]
 pub(super) struct Downloads {
     rows: Vec<Row>,
+    /// Bytes per second over all downloads; 0 is no limit.
+    speed_limit: u64,
 }
 
 impl Downloads {
@@ -399,9 +401,21 @@ impl Downloads {
                     self.progress(&p);
                 }
             }
-            CoreEvent::Settings(_) => return false,
+            CoreEvent::Settings(settings) => return self.set_settings(settings),
         }
         true
+    }
+
+    /// Takes the core's settings. Returns whether anything shown changed.
+    pub(super) fn set_settings(&mut self, settings: Settings) -> bool {
+        let changed = self.speed_limit != settings.speed_limit;
+        self.speed_limit = settings.speed_limit;
+        changed
+    }
+
+    /// The speed limit over all downloads, if one is set.
+    pub(super) fn speed_limit(&self) -> Option<u64> {
+        (self.speed_limit > 0).then_some(self.speed_limit)
     }
 
     fn progress(&mut self, p: &JobProgress) {
@@ -425,6 +439,27 @@ impl Downloads {
     /// Bytes per second over all downloads.
     pub(super) fn total_speed(&self) -> u64 {
         self.rows.iter().map(|r| r.speed).sum()
+    }
+
+    /// Bytes still to come for the downloads that are under way or waiting
+    /// for a slot. A download of unknown size adds nothing.
+    pub(super) fn bytes_left(&self) -> u64 {
+        self.rows
+            .iter()
+            .filter(|r| Filter::Active.matches(&r.job.state))
+            .filter_map(|r| Some(r.job.total?.saturating_sub(r.job.downloaded)))
+            .sum()
+    }
+
+    /// Whether "pause all" would do anything.
+    pub(super) fn any_can_pause(&self) -> bool {
+        self.rows.iter().any(|r| r.job.state.can_pause())
+    }
+
+    /// Whether "resume all" would do anything. A failed download is not
+    /// resumed with the rest: it is retried on its own.
+    pub(super) fn any_can_resume(&self) -> bool {
+        self.rows.iter().any(|r| r.job.state == JobState::Paused)
     }
 
     pub(super) fn counts(&self) -> Counts {
@@ -870,5 +905,63 @@ mod tests {
         assert_eq!(action(JobState::Finalizing), None);
         assert_eq!(action(JobState::Completed), Some(Action::Reveal));
         assert_eq!(action(failed()), Some(Action::Retry));
+    }
+
+    #[test]
+    fn bytes_left_counts_what_is_under_way() {
+        let mut list = Downloads::default();
+        assert_eq!(list.bytes_left(), 0);
+        list.reset(vec![
+            // 750 to come.
+            job(JobState::Downloading),
+            // Waiting for a slot: 750 more.
+            job(JobState::Queued),
+            // Not coming until someone acts.
+            job(JobState::Paused),
+            job(failed()),
+            job(JobState::Completed),
+            // Size unknown.
+            JobView {
+                total: None,
+                ..job(JobState::Downloading)
+            },
+            // More arrived than was announced: nothing is left, not less.
+            JobView {
+                downloaded: 2000,
+                ..job(JobState::Downloading)
+            },
+        ]);
+        assert_eq!(list.bytes_left(), 1500);
+    }
+
+    #[test]
+    fn pause_all_and_resume_all_know_when_they_would_do_nothing() {
+        let mut list = Downloads::default();
+        assert!(!list.any_can_pause() && !list.any_can_resume());
+        list.reset(vec![job(JobState::Completed), job(failed())]);
+        assert!(!list.any_can_pause() && !list.any_can_resume());
+        list.reset(vec![job(JobState::Queued)]);
+        assert!(list.any_can_pause() && !list.any_can_resume());
+        list.reset(vec![job(JobState::Paused)]);
+        assert!(!list.any_can_pause() && list.any_can_resume());
+    }
+
+    #[test]
+    fn the_speed_limit_follows_the_settings() {
+        let mut list = Downloads::default();
+        assert_eq!(list.speed_limit(), None);
+        let limited = Settings {
+            speed_limit: 2 * MB,
+            max_active: 3,
+        };
+        assert!(list.apply(CoreEvent::Settings(limited)));
+        assert_eq!(list.speed_limit(), Some(2 * MB));
+        // The same settings again change nothing on screen.
+        assert!(!list.apply(CoreEvent::Settings(limited)));
+        assert!(list.set_settings(Settings {
+            speed_limit: 0,
+            max_active: 3,
+        }));
+        assert_eq!(list.speed_limit(), None);
     }
 }
