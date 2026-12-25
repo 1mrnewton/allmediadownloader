@@ -5,6 +5,7 @@
 mod encoders;
 mod kind;
 mod language;
+mod log;
 mod support;
 mod version;
 
