@@ -1,6 +1,7 @@
 //! Which block to ask which peer for next, and which peers to serve.
 
 mod begun;
+mod choker;
 mod order;
 mod pieces;
 mod random;
@@ -9,10 +10,11 @@ mod selection;
 
 use std::fmt;
 
+pub use choker::{Changes, Choker};
 pub use pieces::{Failed, Picker, PickerError, Received};
 pub use selection::Priority;
 
-/// Names one connection to a peer, for [`Picker`] and `Choker` alike.
+/// Names one connection to a peer, for [`Picker`] and [`Choker`] alike.
 ///
 /// The caller hands out the numbers. A number is never used for a second
 /// connection, not even after the first has ended: the picker remembers who
