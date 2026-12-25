@@ -161,7 +161,10 @@ fn run_job(name: &str, damage: Damage, known: Vec<Known>) -> Option<Row> {
     ];
     let parity = suite::check(&backends, &[&job], &sources, Some(&probe), &folder.0);
     let row = parity.rows()[0].clone();
-    assert_eq!(row.cells[0], Cell::Pass, "Cutlass itself: {row:?}");
+    assert!(
+        matches!(row.cells[0], Cell::Pass { .. }),
+        "Cutlass itself: {row:?}"
+    );
     assert_eq!(
         parity.problems().is_empty(),
         !matches!(row.cells[1], Cell::Fail { .. })
@@ -189,7 +192,7 @@ fn an_output_that_nobody_spoiled_is_the_same() {
     let Some(row) = run(Damage::None, vec![]) else {
         return;
     };
-    assert_eq!(row.cells[1], Cell::Pass);
+    assert_eq!(row.cells[0], row.cells[1]);
     let same = Some(Compared::Same { allowed: vec![] });
     assert_eq!(row.compared, same);
 }
@@ -262,7 +265,7 @@ fn what_is_known_to_be_wrong_is_marked_and_does_not_fail() {
         return;
     };
     assert!(
-        matches!(&row.cells[1], Cell::Known { reason, seen }
+        matches!(&row.cells[1], Cell::Known { reason, seen, .. }
             if *reason == "it is late" && seen.contains("against the picture")),
         "{row:?}"
     );
@@ -327,5 +330,5 @@ fn settings_repeated_in_the_samples_may_be_there_or_not() {
         .iter()
         .find(|(what, _)| *what == Allowed::Headers);
     let (_, example) = headers.expect("it is said");
-    assert_eq!(example, "the picture: with has them, without has none");
+    assert_eq!(example, "the picture: some in with, none in without");
 }

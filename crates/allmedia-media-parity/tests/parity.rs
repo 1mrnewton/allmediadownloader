@@ -7,7 +7,7 @@ use std::{fs, path::Path, time::Instant};
 use allmedia_media_ffmpeg::Status;
 use allmedia_media_parity::{
     jobs,
-    suite::{self, Cell, Compared, Parity},
+    suite::{self, Cell, Compared, Parity, Row},
 };
 
 use support::Folder;
@@ -42,6 +42,24 @@ fn both_backends_make_the_same_of_the_same_inputs() {
         .count();
     assert!(same >= 14, "{same} jobs with the same output from both");
 
+    // What was let pass is said, in the rows of one backend alone as well.
+    let text = parity.to_string();
+    let (_, said) = text
+        .split_once("\ndifferent, and allowed to be:\n")
+        .expect("something is allowed");
+    let mut kinds = 0;
+    for row in parity.rows() {
+        let cells = row.cells.iter().filter_map(|cell| match cell {
+            Cell::Pass { allowed } | Cell::Known { allowed, .. } => Some(allowed),
+            _ => None,
+        });
+        for (kind, _) in cells.flatten() {
+            assert!(said.contains(kind.what()), "{kind:?} of {}", row.job);
+            kinds += 1;
+        }
+    }
+    assert!(kinds > 0, "nothing was let pass against the inputs: {text}");
+
     // Not a failure: another change may have moved a job to another backend,
     // and it should not have to know about this file.
     if parity.skipped.is_empty() && !readme_shows(&parity) {
@@ -65,7 +83,8 @@ fn without_ffprobe_the_suite_says_that_nothing_was_compared() {
         .run();
     let parity = suite::run(ffmpeg, &jobs::all()[..1], &folder.0).expect("prepared");
     let text = parity.to_string();
-    assert_eq!(parity.rows()[0].cells, [Cell::Pass, Cell::Pass], "{text}");
+    let pass = Cell::Pass { allowed: vec![] };
+    assert_eq!(parity.rows()[0].cells, [pass.clone(), pass], "{text}");
     assert_eq!(parity.rows()[0].compared, None);
     let heads = text.lines().next().unwrap_or_default();
     assert!(heads.ends_with("  ffmpeg"), "no column for it: {text}");
@@ -93,8 +112,9 @@ fn without_ffmpeg_the_suite_passes_and_says_what_it_skipped() {
 
     // The other backend still does its part, held to the contract alone.
     assert_eq!(parity.backends(), ["cutlass"]);
-    let passed = parity.rows().iter().filter(|row| row.cells == [Cell::Pass]);
-    assert!(passed.count() >= 11, "{text}");
+    let passed = |row: &&Row| matches!(row.cells[..], [Cell::Pass { .. }]);
+    let passed = parity.rows().iter().filter(passed).count();
+    assert!(passed >= 11, "{text}");
     assert!(parity.rows().iter().all(|row| row.compared.is_none()));
 
     // And what was not done is said.

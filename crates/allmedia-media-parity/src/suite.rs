@@ -1,6 +1,7 @@
 //! Runs every job through every backend and compares what comes out.
 
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fmt,
     future::Future,
     io,
@@ -48,15 +49,21 @@ pub struct Row {
     pub compared: Option<Compared>,
 }
 
+/// The differences that were let pass, each kind once with an example.
+pub type LetPass = Vec<(Allowed, String)>;
+
 /// One backend on one job.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Cell {
     /// The output is what its inputs say it should be.
-    Pass,
+    Pass {
+        allowed: LetPass,
+    },
     /// It is not, and that is known: the reason, and what was seen.
     Known {
         reason: &'static str,
         seen: String,
+        allowed: LetPass,
     },
     /// It is not, or the run failed.
     Fail {
@@ -71,11 +78,12 @@ pub enum Cell {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Compared {
     Same {
-        allowed: Vec<(Allowed, String)>,
+        allowed: LetPass,
     },
     /// They differ where one of them is known to be wrong.
     Known {
         seen: String,
+        allowed: LetPass,
     },
     Differ {
         why: String,
@@ -131,7 +139,7 @@ impl fmt::Display for Parity {
                 .cells
                 .iter()
                 .map(|cell| match cell {
-                    Cell::Pass => "pass",
+                    Cell::Pass { .. } => "pass",
                     Cell::Known { .. } => "known",
                     Cell::Fail { .. } => "FAIL",
                     Cell::Unsupported { .. } => "-",
@@ -168,7 +176,7 @@ impl fmt::Display for Parity {
                 .collect()
         };
         let known = each(&|cell| match cell {
-            Cell::Known { reason, seen } => Some(format!("{reason} ({seen})")),
+            Cell::Known { reason, seen, .. } => Some(format!("{reason} ({seen})")),
             _ => None,
         });
         section(f, "known to be wrong", known)?;
@@ -189,36 +197,44 @@ impl fmt::Display for Parity {
 }
 
 impl Parity {
-    /// Each kind of difference that was let pass: in how many jobs, why, and
-    /// one example.
+    /// Each kind of difference that was let pass, between an output and its
+    /// inputs or between two outputs: in how many jobs, why, and one example.
     fn allowed(&self) -> Vec<String> {
-        let seen: Vec<(Allowed, &str, &str)> = self
-            .rows
-            .iter()
-            .filter_map(|row| match &row.compared {
-                Some(Compared::Same { allowed }) => Some((row.job, allowed)),
-                _ => None,
-            })
-            .flat_map(|(job, allowed)| {
-                allowed
-                    .iter()
-                    .map(move |(what, example)| (*what, job, example.as_str()))
-            })
-            .collect();
-        let mut kinds: Vec<Allowed> = seen.iter().map(|(what, ..)| *what).collect();
-        kinds.sort();
-        kinds.dedup();
-        kinds
-            .into_iter()
-            .filter_map(|kind| {
-                let mut of_kind = seen.iter().filter(|(what, ..)| *what == kind);
-                let count = of_kind.clone().count();
-                let (_, job, example) = of_kind.next()?;
-                Some(format!(
-                    "{}, in {count} jobs: {}. First seen in \"{job}\": {example}",
+        // By kind: the jobs it was seen in, and what was seen first.
+        let mut seen: BTreeMap<Allowed, (BTreeSet<&str>, String)> = BTreeMap::new();
+        for row in &self.rows {
+            let cells = self.backends.iter().zip(&row.cells);
+            let mut found: Vec<(String, &LetPass)> = cells
+                .filter_map(|(backend, cell)| match cell {
+                    Cell::Pass { allowed } | Cell::Known { allowed, .. } => {
+                        Some((format!("\"{}\" on {backend}", row.job), allowed))
+                    }
+                    Cell::Fail { .. } | Cell::Unsupported { .. } => None,
+                })
+                .collect();
+            if let Some(Compared::Same { allowed } | Compared::Known { allowed, .. }) =
+                &row.compared
+            {
+                found.push((format!("\"{}\", compared", row.job), allowed));
+            }
+            for (place, allowed) in found {
+                for (kind, example) in allowed {
+                    let first = || (BTreeSet::new(), format!("{place}: {example}"));
+                    seen.entry(*kind).or_insert_with(first).0.insert(row.job);
+                }
+            }
+        }
+        seen.into_iter()
+            .map(|(kind, (jobs, first))| {
+                let jobs = match jobs.len() {
+                    1 => "1 job".to_owned(),
+                    count => format!("{count} jobs"),
+                };
+                format!(
+                    "{}, in {jobs}: {}. First seen in {first}",
                     kind.what(),
                     kind.reason()
-                ))
+                )
             })
             .collect()
     }
@@ -316,7 +332,7 @@ fn row(job: &Job, report: &Report, sources: &Sources, probe: Option<&Ffprobe>) -
                 why: reason.clone(),
             },
             (Some(Outcome::Passed), Some(output)) => match probe {
-                None => Cell::Pass,
+                None => Cell::Pass { allowed: vec![] },
                 Some(probe) => match probe.read(&output.path) {
                     Err(why) => Cell::Fail { why },
                     Ok(reading) => {
@@ -386,8 +402,11 @@ fn against_inputs(
         Some(entry) => Cell::Known {
             reason: entry.reason,
             seen: found.to_string(),
+            allowed: found.allowed,
         },
-        None => Cell::Pass,
+        None => Cell::Pass {
+            allowed: found.allowed,
+        },
     }
 }
 
@@ -427,6 +446,7 @@ fn against_each_other(job: &Job, a: &Read<'_>, b: &Read<'_>) -> Compared {
     } else {
         Compared::Known {
             seen: found.to_string(),
+            allowed: found.allowed,
         }
     }
 }

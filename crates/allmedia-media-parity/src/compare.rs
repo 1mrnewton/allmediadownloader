@@ -363,14 +363,14 @@ impl Pair<'_> {
             let (theirs, two) = content(self.b.reading, other)?;
             steps = line_up(&ours, &theirs);
             if (one || two) && all_same(&steps) {
-                let has = |yes| if yes { "has them" } else { "has none" };
+                let some = |yes| if yes { "some" } else { "none" };
                 let example = format!(
-                    "{}: {} {}, {} {}",
+                    "{}: {} in {}, {} in {}",
                     self.name,
+                    some(one),
                     self.a.name,
-                    has(one),
-                    self.b.name,
-                    has(two)
+                    some(two),
+                    self.b.name
                 );
                 found.allow(Allowed::Headers, example);
             }
@@ -503,8 +503,9 @@ impl Pair<'_> {
     }
 }
 
-/// More than printing millionths of a second can make.
-const PRINTED: f64 = 0.000_01;
+/// More than printing millionths of a second can make, and the least that
+/// shows in a message.
+const PRINTED: f64 = 0.000_05;
 
 fn later(by: f64) -> String {
     let word = if by > 0.0 { "later" } else { "earlier" };

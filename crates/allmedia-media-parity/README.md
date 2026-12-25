@@ -88,7 +88,8 @@ does not show. One is known, and the job "merge CMAF H.264" goes around it.
 
 ## What may differ
 
-These change nothing for a player. They are printed under the table with the
+These change nothing for a player. Whether they were seen between an output and
+its inputs or between two outputs, they are printed under the table with the
 reason and the first job they were seen in, never passed over in silence:
 
 - the order of the boxes in an MP4, and free space between them
