@@ -204,6 +204,19 @@ fn on_day(day: Day, secs: i64, today: Day) -> String {
     }
 }
 
+/// The time of day of a moment, to the second: `14:02:31`. `at` is in Unix
+/// milliseconds. `None` as above.
+#[allow(dead_code)] // For the details pane.
+pub(crate) fn clock(at: i64) -> Option<String> {
+    let (_, secs) = local(at.div_euclid(1000))?;
+    Some(time_of_day(secs))
+}
+
+fn time_of_day(secs: i64) -> String {
+    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
 /// A container by its extension, in its own spelling: `MP4`, `WebM`.
 pub(crate) fn container(ext: &str) -> Option<String> {
     let ext = ext.trim().trim_start_matches('.');
@@ -345,6 +358,13 @@ mod tests {
     const MB: u64 = 1024 * KB;
     const GB: u64 = 1024 * MB;
     const TB: u64 = 1024 * GB;
+
+    #[test]
+    fn a_time_of_day_has_its_seconds() {
+        assert_eq!(super::time_of_day(0), "00:00:00");
+        assert_eq!(super::time_of_day(14 * 3600 + 2 * 60 + 31), "14:02:31");
+        assert_eq!(super::time_of_day(86_399), "23:59:59");
+    }
 
     #[test]
     fn sizes_under_one_kilobyte_are_whole_bytes() {
