@@ -299,6 +299,29 @@ async fn a_pause_does_not_wait_for_the_source() {
 }
 
 #[tokio::test]
+async fn a_pause_does_not_wait_until_a_file_without_ranges_is_tried_again() {
+    let world = World::new("wait", 10, Duration::ZERO).await;
+    let server = breaks_off(1);
+    let assembly = |wait| {
+        let mut assembly = world.merge(vec![server.video()]);
+        assembly.options.files.retry_delay = wait;
+        assembly
+    };
+    let hour = Duration::from_secs(3600);
+    let handle = world.assembler.start(assembly(hour), None);
+    server.until_waiting(&handle.control()).await;
+    let record = pauses_promptly(handle).await;
+    assert_eq!(record.downloaded(), 0, "it starts from zero");
+
+    let handle = world
+        .assembler
+        .start(assembly(Duration::ZERO), Some(record));
+    let made = result(handle.wait().await.expect("finished"));
+    assert!(made == Tape::of("remux", MP4, &[&server.body]));
+    world.clean_up();
+}
+
+#[tokio::test]
 async fn a_pause_does_not_wait_for_a_server_that_says_nothing() {
     let world = World::new("silent", 10, Duration::ZERO).await;
     // Takes the connection and never answers.

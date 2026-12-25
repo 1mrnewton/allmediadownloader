@@ -2,14 +2,20 @@
 
 mod support;
 
-use std::{error::Error, time::Duration};
+use std::{
+    error::Error,
+    path::Path,
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
 
-use allmedia_assemble::{AssembleError, PartError, PartRole};
+use allmedia_assemble::{AssembleError, Part, PartError, PartRole, StreamFetch};
 use allmedia_engine::EngineError;
 use allmedia_media::Container;
 use allmedia_net::StatusCode;
-use allmedia_stream::{PieceError, StreamError};
+use allmedia_stream::{BoxFuture, FetchOptions, Fetched, PieceError, StreamError};
 use support::*;
+use tokio::sync::Notify;
 
 #[tokio::test]
 async fn a_stream_that_fails_stops_the_file_and_keeps_its_progress() {
@@ -90,6 +96,73 @@ async fn a_file_that_fails_stops_the_stream() {
     assert_eq!(net.status(), Some(StatusCode::NOT_FOUND));
     assert!(error.source().is_some());
     assert!(!format!("{error} {error:?}").contains("s3cr3t"));
+
+    allmedia_assemble::discard(&world.work())
+        .await
+        .expect("removed");
+    world.clean_up();
+}
+
+#[tokio::test]
+async fn a_file_without_ranges_is_tried_again_from_zero() {
+    let world = World::new("no-ranges", 10, Duration::ZERO).await;
+    let assembly = |server: &BreaksOff| {
+        let mut assembly = world.merge(vec![server.video(), world.sound()]);
+        assembly.options.files.max_retries = 2;
+        assembly
+    };
+    let server = breaks_off(2);
+    let handle = world.assembler.start(assembly(&server), None);
+    let made = result(handle.wait().await.expect("finished"));
+    assert!(made == Tape::of("merge", Container::Mp4, &[&server.body, &world.sound]));
+    assert_eq!(server.downloads.load(Ordering::SeqCst), 3);
+
+    // Not more often than it was told to.
+    let server = breaks_off(usize::MAX);
+    std::fs::remove_file(world.dest()).expect("removed");
+    let ended = world.assembler.start(assembly(&server), None).wait().await;
+    let error = ended.expect_err("it never arrives");
+    assert_eq!(error.part().map(|part| part.role), Some(PartRole::Video));
+    assert_eq!(server.downloads.load(Ordering::SeqCst), 3);
+    assert!(!format!("{error} {error:?}").contains("s3cr3t"));
+
+    allmedia_assemble::discard(&world.work())
+        .await
+        .expect("removed");
+    world.clean_up();
+}
+
+/// A stream that fails when it is told to.
+#[derive(Debug, Default)]
+struct FailsLater(Notify);
+
+impl StreamFetch for FailsLater {
+    fn fetch<'a>(
+        &'a self,
+        _: &'a Path,
+        _: FetchOptions,
+    ) -> BoxFuture<'a, Result<Fetched, StreamError>> {
+        Box::pin(async {
+            self.0.notified().await;
+            Err(StreamError::Live)
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_failure_does_not_wait_until_another_part_is_tried_again() {
+    let world = World::new("fails-later", 10, Duration::ZERO).await;
+    let server = breaks_off(usize::MAX);
+    let sound = Arc::new(FailsLater::default());
+    let stream = Part::stream(sound.clone(), vec![aac()]);
+    let mut assembly = world.merge(vec![server.video(), stream]);
+    assembly.options.files.retry_delay = Duration::from_secs(3600);
+    let handle = world.assembler.start(assembly, None);
+    server.until_waiting(&handle.control()).await;
+    sound.0.notify_one();
+    let ended = tokio::time::timeout(Duration::from_secs(2), handle.wait()).await;
+    let error = ended.expect("promptly").expect_err("it failed");
+    assert_eq!(error.part().map(|part| part.role), Some(PartRole::Sound));
 
     allmedia_assemble::discard(&world.work())
         .await

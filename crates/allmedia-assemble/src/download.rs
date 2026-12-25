@@ -9,6 +9,7 @@ use std::{
 use allmedia_engine::{
     BoxFuture, DownloadRequest, Engine, EngineError, Outcome, Source, SourceRequest,
 };
+use allmedia_net::{NetError, RetryPolicy};
 use allmedia_stream::{Cancel, ProgressFn, StreamError, Throttle};
 use tokio::sync::watch;
 
@@ -69,25 +70,34 @@ impl Run {
         let mut request = DownloadRequest::new(source, dest);
         request.options = self.options.files.clone();
         request.options.part_path = None;
+        // Without ranges the engine downloads on one connection, and does not
+        // look at a pause while it waits to try again. So it tries once, and
+        // the wait is here. It starts from zero each time either way.
+        let retries = if probe.segmentable() {
+            0
+        } else {
+            std::mem::take(&mut request.options.max_retries)
+        };
         request.probe = Some(probe);
         request.resume = match saved {
             Saved::File(state) => Some(state),
             _ => None,
         };
 
-        let handle = self.engine.start(request);
-        let control = handle.control();
-        self.shared.moves(index, Live::File(control.clone()));
-        let ended = handle.wait();
-        tokio::pin!(ended);
-        let ended = tokio::select! {
-            ended = &mut ended => ended,
-            () = self.shared.halted() => {
-                control.pause();
-                // In this order: an engine that gets its request now must
-                // find itself paused.
-                paused.send_replace(true);
-                ended.await
+        let mut failures = 0;
+        let ended = loop {
+            match self.download(index, request.clone(), &paused).await {
+                Err(error) if failures < retries && is_transient(&error) => {
+                    failures += 1;
+                    self.shared.stand(index, Saved::Nothing);
+                    let wait = retry_wait(self.options.files.retry_delay, failures);
+                    tokio::select! {
+                        biased;
+                        () = self.shared.halted() => return Ok(()),
+                        () = tokio::time::sleep(wait) => {}
+                    }
+                }
+                ended => break ended,
             }
         };
         match ended {
@@ -103,6 +113,31 @@ impl Run {
             Err(error) => {
                 self.shared.stand_here(index);
                 Err(error.into())
+            }
+        }
+    }
+
+    /// Has the engine download a file part, until it ends or is stopped.
+    /// `paused` is raised once the engine is paused.
+    async fn download(
+        &self,
+        index: usize,
+        request: DownloadRequest,
+        paused: &watch::Sender<bool>,
+    ) -> Result<Outcome, EngineError> {
+        let handle = self.engine.start(request);
+        let control = handle.control();
+        self.shared.moves(index, Live::File(control.clone()));
+        let ended = handle.wait();
+        tokio::pin!(ended);
+        tokio::select! {
+            ended = &mut ended => ended,
+            () = self.shared.halted() => {
+                control.pause();
+                // In this order: an engine that gets its request now must
+                // find itself paused.
+                paused.send_replace(true);
+                ended.await
             }
         }
     }
@@ -226,6 +261,23 @@ impl Run {
     }
 }
 
+/// Whether the same request may go better in a moment, as the engine sees it.
+fn is_transient(error: &EngineError) -> bool {
+    match error {
+        EngineError::Net(NetError::Transport(_)) => true,
+        EngineError::Net(error) => error.status().is_some_and(RetryPolicy::is_retryable_status),
+        // Mostly a connection that broke in the middle of the file.
+        EngineError::Protocol(_) => true,
+        _ => false,
+    }
+}
+
+/// The wait before retry number `failures`, as in the engine: it doubles
+/// with every failure, up to 32 times `base`.
+fn retry_wait(base: Duration, failures: u32) -> Duration {
+    base.saturating_mul(1 << (failures.clamp(1, 6) - 1))
+}
+
 async fn remove(path: &Path) -> std::io::Result<()> {
     let path = path.to_owned();
     let removed = blocking(move || std::fs::remove_file(path)).await?;
@@ -271,5 +323,37 @@ impl Source for Stoppable {
     /// The engine stops waiting for this by itself.
     fn refresh(&self) -> BoxFuture<'_, Result<SourceRequest, EngineError>> {
         self.inner.refresh()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use allmedia_net::{StatusCode, Url};
+
+    use super::*;
+
+    #[test]
+    fn only_what_can_get_better_is_tried_again() {
+        let status = |code| {
+            EngineError::Net(NetError::Status {
+                status: StatusCode::from_u16(code).expect("a status"),
+                url: Url::parse("https://cdn.example/v.mp4").expect("a url"),
+            })
+        };
+        assert!(is_transient(&status(503)));
+        assert!(is_transient(&EngineError::Protocol("cut short".into())));
+        assert!(!is_transient(&status(404)));
+        assert!(!is_transient(&EngineError::LinkExpired));
+        assert!(!is_transient(&EngineError::Io(std::io::Error::other(
+            "full"
+        ))));
+    }
+
+    #[test]
+    fn the_wait_doubles_up_to_a_limit() {
+        let base = Duration::from_millis(500);
+        let waits = [1, 2, 3, 6, 7, 100].map(|failures| retry_wait(base, failures).as_millis());
+        assert_eq!(waits, [500, 1000, 2000, 16_000, 16_000, 16_000]);
+        assert_eq!(retry_wait(Duration::MAX, 9), Duration::MAX);
     }
 }

@@ -11,7 +11,8 @@
 
 use std::{
     fs,
-    io::Write,
+    io::{Read, Write},
+    net::TcpListener,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -343,6 +344,74 @@ pub fn h264() -> StreamDesc {
 
 pub fn aac() -> StreamDesc {
     StreamDesc::audio(AudioCodec::Aac).in_container(Container::M4a)
+}
+
+/// A server without ranges that breaks off: see [`breaks_off`].
+pub struct BreaksOff {
+    pub link: Url,
+    pub body: Vec<u8>,
+    /// How often the file was asked for, but for the question what it is.
+    pub downloads: Arc<AtomicUsize>,
+}
+
+/// Serves one file, whole each time it is asked for. The first `times`
+/// downloads end after half of it.
+pub fn breaks_off(times: usize) -> BreaksOff {
+    let body = allmedia_testkit::body(100_000);
+    let downloads = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let link = format!("http://{}/v.mp4?sig=s3cr3t", listener.local_addr().unwrap());
+    let (served, count) = (body.clone(), Arc::clone(&downloads));
+    // Ends with the test's process.
+    std::thread::spawn(move || {
+        for socket in listener.incoming() {
+            let mut socket = socket.unwrap();
+            let mut asked = Vec::new();
+            let mut some = [0; 4096];
+            while !asked.windows(4).any(|end| end == b"\r\n\r\n") {
+                match socket.read(&mut some) {
+                    Ok(length) if length > 0 => asked.extend_from_slice(&some[..length]),
+                    _ => break,
+                }
+            }
+            let asked = String::from_utf8_lossy(&asked).to_lowercase();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                served.len()
+            );
+            let _ = socket.write_all(head.as_bytes());
+            if asked.contains("\r\nrange:") {
+                continue;
+            }
+            let breaks = count.fetch_add(1, Ordering::SeqCst) < times;
+            let length = if breaks {
+                served.len() / 2
+            } else {
+                served.len()
+            };
+            let _ = socket.write_all(&served[..length]);
+        }
+    });
+    BreaksOff {
+        link: Url::parse(&link).unwrap(),
+        body,
+        downloads,
+    }
+}
+
+impl BreaksOff {
+    /// This file as the video.
+    pub fn video(&self) -> Part {
+        Part::file(Arc::new(UrlSource::new(self.link.clone())), vec![h264()])
+    }
+
+    /// Waits until a download has broken off, and the wait before the next
+    /// one has begun.
+    pub async fn until_waiting(&self, control: &AssemblyControl) {
+        until(control, |_| self.downloads.load(Ordering::SeqCst) > 0).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(control.progress().connections, 0);
+    }
 }
 
 /// The names in a folder, sorted. None for a folder that is not there.
