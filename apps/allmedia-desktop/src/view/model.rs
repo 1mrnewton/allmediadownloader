@@ -7,6 +7,8 @@
 
 use allmedia_core::{CoreEvent, JobId, JobProgress, JobState, JobView};
 
+use crate::format;
+
 /// One line in the list.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Row {
@@ -31,6 +33,150 @@ impl Row {
             Some(0) => Some(1.0),
             Some(t) => Some(self.job.downloaded as f32 / t as f32),
             None => None,
+        }
+    }
+
+    pub(super) fn state(&self) -> State {
+        State::of(&self.job.state)
+    }
+
+    /// What the bar shows. The core gives one figure per download, so what
+    /// is on disk is drawn as one range from the start.
+    pub(super) fn bar(&self) -> Bar {
+        let resting = |fraction: Option<f32>| match fraction {
+            Some(fraction) if self.job.downloaded > 0 => Bar::Range {
+                fraction,
+                moving: false,
+                head: false,
+            },
+            _ => Bar::Empty,
+        };
+        match self.state() {
+            State::FindingMedia => Bar::Indeterminate,
+            State::Downloading => match self.fraction() {
+                Some(fraction) => Bar::Range {
+                    fraction,
+                    moving: true,
+                    head: true,
+                },
+                None => Bar::Indeterminate,
+            },
+            State::Queued | State::Paused => resting(self.fraction()),
+            State::Finishing => Bar::Range {
+                fraction: 1.0,
+                moving: true,
+                head: false,
+            },
+            State::Done | State::Failed => Bar::None,
+        }
+    }
+
+    /// The facts after the state word, in order. The last one may be cut.
+    pub(super) fn facts(&self) -> Vec<String> {
+        match self.state() {
+            State::Downloading if self.connections > 1 => {
+                vec![format!("{} connections", self.connections)]
+            }
+            State::Failed => vec![FAILED_MESSAGE.to_owned()],
+            _ => Vec::new(),
+        }
+    }
+
+    /// The technical text of a failure, as the core gave it. It is for a
+    /// log, never for the row.
+    pub(super) fn failure_detail(&self) -> Option<&str> {
+        match &self.job.state {
+            JobState::Failed { reason } => Some(reason),
+            _ => None,
+        }
+    }
+
+    /// Under the bar: the percentage at the left and the bytes at the right.
+    pub(super) fn progress_text(&self) -> (Option<String>, Option<String>) {
+        let (done, total) = (self.job.downloaded, self.job.total);
+        match (self.state(), total) {
+            (State::FindingMedia | State::Failed, _) => (None, None),
+            (State::Done, Some(total)) => (None, Some(format::size(total))),
+            (State::Done, None) => (None, Some(format::size(done))),
+            (State::Finishing, Some(total)) => (Some("100%".to_owned()), Some(format::size(total))),
+            (State::Finishing, None) => (None, Some(format::size(done))),
+            (_, Some(total)) => (
+                Some(format::percent(done, total)),
+                Some(format::of_total(done, total)),
+            ),
+            // Size unknown: only what has arrived.
+            (_, None) if done > 0 => (None, Some(format::size(done))),
+            (_, None) => (None, None),
+        }
+    }
+
+    /// The speed, and the time left when it is known. Only a transfer has
+    /// them; every other state leaves the column empty.
+    pub(super) fn rate_text(&self) -> (Option<String>, Option<String>) {
+        if self.state() != State::Downloading {
+            return (None, None);
+        }
+        (
+            Some(format::speed(self.speed)),
+            self.eta.map(format::time_left),
+        )
+    }
+
+    /// The first thing to do with this row.
+    pub(super) fn action(&self) -> Option<Action> {
+        match self.state() {
+            State::Queued | State::Downloading => Some(Action::Pause),
+            State::FindingMedia => Some(Action::Cancel),
+            State::Paused => Some(Action::Resume),
+            State::Finishing => None,
+            State::Done => Some(Action::Reveal),
+            State::Failed => Some(Action::Retry),
+        }
+    }
+}
+
+/// What a failed row says until the core tells kinds of failure apart.
+pub(super) const FAILED_MESSAGE: &str = "Couldn’t finish this download. Open the log for details.";
+
+/// What a row's bar shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Bar {
+    /// No bar at all: the row is a record.
+    None,
+    /// The track alone: nothing is on disk yet.
+    Empty,
+    /// Work is going on and there is no number for it.
+    Indeterminate,
+    /// One range from the start of the file.
+    Range {
+        fraction: f32,
+        /// Drawn as live (transferring or finishing) or as at rest.
+        moving: bool,
+        /// A connection is writing at the end of the range.
+        head: bool,
+    },
+}
+
+/// The first action of a row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Action {
+    Pause,
+    Resume,
+    Retry,
+    /// Stop reading the page: there is nothing to keep.
+    Cancel,
+    /// Show the finished file in its folder.
+    Reveal,
+}
+
+impl Action {
+    pub(super) fn icon(self) -> &'static str {
+        match self {
+            Self::Pause => "pause",
+            Self::Resume => "play",
+            Self::Retry => "retry",
+            Self::Cancel => "close",
+            Self::Reveal => "folder",
         }
     }
 }
@@ -569,5 +715,160 @@ mod tests {
         for filter in Filter::EVERY {
             assert_eq!(counts.of(filter), list.visible(filter).len(), "{filter:?}");
         }
+    }
+
+    fn row(state: JobState, downloaded: u64, total: Option<u64>) -> Row {
+        Row::new(JobView {
+            downloaded,
+            total,
+            ..job(state)
+        })
+    }
+
+    const MB: u64 = 1024 * 1024;
+
+    #[test]
+    fn a_transfer_draws_one_range_with_one_head() {
+        let bar = row(JobState::Downloading, 250, Some(1000)).bar();
+        assert_eq!(
+            bar,
+            Bar::Range {
+                fraction: 0.25,
+                moving: true,
+                head: true
+            }
+        );
+    }
+
+    #[test]
+    fn work_without_a_number_is_indeterminate() {
+        assert_eq!(row(JobState::Probing, 0, None).bar(), Bar::Indeterminate);
+        assert_eq!(
+            row(JobState::Downloading, 4096, None).bar(),
+            Bar::Indeterminate
+        );
+    }
+
+    #[test]
+    fn a_resting_bar_has_no_head() {
+        for state in [JobState::Paused, JobState::Queued] {
+            assert_eq!(
+                row(state.clone(), 340, Some(1000)).bar(),
+                Bar::Range {
+                    fraction: 0.34,
+                    moving: false,
+                    head: false
+                },
+                "{state:?}"
+            );
+            // Nothing on disk yet: the track alone.
+            assert_eq!(row(state.clone(), 0, Some(1000)).bar(), Bar::Empty);
+            assert_eq!(row(state, 0, None).bar(), Bar::Empty);
+        }
+    }
+
+    #[test]
+    fn finishing_is_full_and_records_have_no_bar() {
+        assert_eq!(
+            row(JobState::Finalizing, 990, Some(1000)).bar(),
+            Bar::Range {
+                fraction: 1.0,
+                moving: true,
+                head: false
+            }
+        );
+        assert_eq!(row(JobState::Completed, 1000, Some(1000)).bar(), Bar::None);
+        assert_eq!(row(failed(), 10, Some(1000)).bar(), Bar::None);
+    }
+
+    #[test]
+    fn connections_are_a_fact_only_above_one() {
+        let mut r = row(JobState::Downloading, 250, Some(1000));
+        assert!(r.facts().is_empty());
+        r.connections = 1;
+        assert!(r.facts().is_empty());
+        r.connections = 8;
+        assert_eq!(r.facts(), ["8 connections"]);
+        // Only while transferring.
+        r.job.state = JobState::Paused;
+        assert!(r.facts().is_empty());
+    }
+
+    #[test]
+    fn a_failed_row_says_the_message_and_keeps_the_detail_apart() {
+        let r = row(failed(), 10, Some(1000));
+        assert_eq!(r.facts(), [FAILED_MESSAGE]);
+        assert_eq!(r.failure_detail(), Some("the server said no"));
+        assert!(!r.facts()[0].contains("the server said no"));
+        assert_eq!(row(JobState::Paused, 0, None).failure_detail(), None);
+        // The message fits a failed row and uses the curved apostrophe.
+        assert!(FAILED_MESSAGE.chars().count() <= 100);
+        assert!(FAILED_MESSAGE.contains('’') && !FAILED_MESSAGE.contains('\''));
+    }
+
+    #[test]
+    fn progress_text_follows_the_state() {
+        let text = |state, done, total| row(state, done, total).progress_text();
+        let some = |s: &str| Some(s.to_owned());
+        assert_eq!(
+            text(JobState::Downloading, 584 * MB, Some(1454 * MB)),
+            (some("40%"), some("584 MB of 1.42 GB"))
+        );
+        assert_eq!(
+            text(JobState::Paused, 412 * MB, Some(1239 * MB)),
+            (some("33%"), some("412 MB of 1.21 GB"))
+        );
+        assert_eq!(
+            text(JobState::Queued, 0, Some(10 * MB)),
+            (some("0%"), some("0 B of 10.0 MB"))
+        );
+        // Size unknown: the bytes so far, and nothing before any arrive.
+        assert_eq!(
+            text(JobState::Downloading, 3 * MB, None),
+            (None, some("3.00 MB"))
+        );
+        assert_eq!(text(JobState::Queued, 0, None), (None, None));
+        assert_eq!(
+            text(JobState::Finalizing, 86 * MB, Some(86 * MB)),
+            (some("100%"), some("86.0 MB"))
+        );
+        // A record shows its size and nothing else.
+        assert_eq!(
+            text(JobState::Completed, 212 * MB, Some(212 * MB)),
+            (None, some("212 MB"))
+        );
+        assert_eq!(text(JobState::Probing, 0, None), (None, None));
+        assert_eq!(text(failed(), 5 * MB, Some(9 * MB)), (None, None));
+    }
+
+    #[test]
+    fn only_a_transfer_has_a_rate() {
+        let mut r = row(JobState::Downloading, 250, Some(1000));
+        // The speed is always written, so the column does not blink.
+        assert_eq!(r.rate_text(), (Some("0 B/s".to_owned()), None));
+        r.speed = 3 * MB;
+        r.eta = Some(292);
+        assert_eq!(
+            r.rate_text(),
+            (Some("3.00 MB/s".to_owned()), Some("4m 52s left".to_owned()))
+        );
+        for state in every_state() {
+            if state != JobState::Downloading {
+                r.job.state = state;
+                assert_eq!(r.rate_text(), (None, None));
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_action_fits_the_state() {
+        let action = |state| row(state, 0, None).action();
+        assert_eq!(action(JobState::Queued), Some(Action::Pause));
+        assert_eq!(action(JobState::Probing), Some(Action::Cancel));
+        assert_eq!(action(JobState::Downloading), Some(Action::Pause));
+        assert_eq!(action(JobState::Paused), Some(Action::Resume));
+        assert_eq!(action(JobState::Finalizing), None);
+        assert_eq!(action(JobState::Completed), Some(Action::Reveal));
+        assert_eq!(action(failed()), Some(Action::Retry));
     }
 }
