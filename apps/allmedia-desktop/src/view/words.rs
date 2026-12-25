@@ -54,6 +54,11 @@ pub(super) fn error_text(error: &CoreError) -> String {
         CoreError::NotAllowed(_) => {
             "This download can’t be paused or resumed at the moment.".to_owned()
         }
+        CoreError::SomeRefused {
+            action,
+            refused,
+            of,
+        } => format!("{refused} of {of} downloads couldn’t be {action}."),
         CoreError::Shutdown => "The app is closing, so the list can’t be changed.".to_owned(),
         // The core may grow errors this window does not know yet.
         _ => "Couldn’t do that. Open the log for details.".to_owned(),
@@ -100,6 +105,11 @@ mod tests {
             CoreError::InvalidFormat("expected a filter at 3".to_owned()),
             CoreError::NoSuchJob(JobId::new()),
             CoreError::NotAllowed("this download isn't paused"),
+            CoreError::SomeRefused {
+                action: "paused",
+                refused: 1,
+                of: 3,
+            },
             CoreError::Shutdown,
         ]
     }
