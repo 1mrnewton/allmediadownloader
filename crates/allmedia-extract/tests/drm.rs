@@ -1,0 +1,229 @@
+//! Protected streams through the generic extractor, against a local server.
+
+use allmedia_extract::{
+    ExtractCx, ExtractError, Extraction, Extractor, Generic, Url,
+    types::{MediaInfo, Protocol},
+};
+use allmedia_net::{Net, NetConfig, RetryPolicy};
+use allmedia_testkit::{Page, PageServer, serve_pages_logged};
+
+const HLS: &str = "application/vnd.apple.mpegurl";
+const DASH: &str = "application/dash+xml";
+const FAIRPLAY: &str = r#"METHOD=SAMPLE-AES,URI="skd://keys.test/1",KEYFORMAT="com.apple.streamingkeydelivery",KEYFORMATVERSIONS="1""#;
+const WIDEVINE: &str = r#"METHOD=SAMPLE-AES-CTR,URI="data:text/plain;base64,AAAA",KEYFORMAT="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed""#;
+const PLAYREADY: &str =
+    r#"METHOD=SAMPLE-AES,URI="data:text/plain;base64,AAAA",KEYFORMAT="com.microsoft.playready""#;
+const AES: &str = r#"METHOD=AES-128,URI="/key.bin""#;
+
+const WIDEVINE_DASH: &str = r#"<ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" value="cenc"/><ContentProtection schemeIdUri="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"/>"#;
+
+fn cx() -> ExtractCx {
+    let config = NetConfig {
+        retry: RetryPolicy {
+            max_attempts: 1,
+            ..RetryPolicy::default()
+        },
+        ..NetConfig::default()
+    };
+    ExtractCx::new(Net::new(&config).expect("net"))
+}
+
+fn playlist(key: &str) -> String {
+    format!(
+        "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-KEY:{key}\n#EXTINF:6,\na.ts\n#EXT-X-ENDLIST\n"
+    )
+}
+
+fn master(session_key: &str) -> String {
+    format!(
+        "#EXTM3U\n{session_key}#EXT-X-STREAM-INF:BANDWIDTH=1\nlow/index.m3u8\n\
+         #EXT-X-STREAM-INF:BANDWIDTH=2\nhigh/index.m3u8\n"
+    )
+}
+
+fn mpd(protection: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\"?><MPD><Period><AdaptationSet>{protection}\
+         <Representation id=\"1\"/></AdaptationSet></Period></MPD>"
+    )
+}
+
+/// `/watch` holding `markup`, and the other pages.
+async fn site(markup: &str, others: Vec<Page>) -> PageServer {
+    let mut pages = vec![Page::new("/watch", "text/html", markup)];
+    pages.extend(others);
+    serve_pages_logged(pages).await
+}
+
+async fn extract(
+    cx: &ExtractCx,
+    server: &PageServer,
+    path: &str,
+) -> Result<MediaInfo, ExtractError> {
+    let url = Url::parse(&format!("{}{path}", server.base)).expect("url");
+    match Generic.extract(cx, &url).await? {
+        Extraction::Media(info) => Ok(*info),
+        other => panic!("expected media, got {other:?}"),
+    }
+}
+
+fn paths(server: &PageServer) -> Vec<String> {
+    let log = server.request_log.lock().expect("log");
+    log.iter().map(|r| r.path.clone()).collect()
+}
+
+#[tokio::test]
+async fn playlists_on_a_page() {
+    for key in [FAIRPLAY, WIDEVINE, PLAYREADY] {
+        let list = Page::new("/v/index.m3u8", HLS, playlist(key));
+        let server = site(r#"<video src="/v/index.m3u8">"#, vec![list]).await;
+        let got = extract(&cx(), &server, "/watch").await;
+        assert!(matches!(got, Err(ExtractError::Drm)), "{key}: {got:?}");
+        assert_eq!(paths(&server), ["/watch", "/v/index.m3u8"]);
+        // Asked for as the stream itself would be.
+        let asked = &server.requests_to("/v/index.m3u8")[0];
+        let page = format!("{}/watch", server.base);
+        assert_eq!(asked.header("referer"), Some(page.as_str()));
+    }
+
+    let list = Page::new("/v/index.m3u8", HLS, playlist(AES));
+    let server = site(r#"<video src="/v/index.m3u8">"#, vec![list]).await;
+    let info = extract(&cx(), &server, "/watch").await.expect("clear");
+    assert_eq!(info.formats.len(), 1);
+    assert_eq!(info.formats[0].protocol, Protocol::Hls);
+    assert_eq!(info.formats[0].id, "html-0");
+    // The key is the player's business, not ours.
+    assert_eq!(paths(&server), ["/watch", "/v/index.m3u8"]);
+}
+
+#[tokio::test]
+async fn master_playlists() {
+    let page = r#"<video src="/master.m3u8">"#;
+    let session = format!("#EXT-X-SESSION-KEY:{WIDEVINE}\n");
+    for (session, variant, protected, requests) in [
+        ("", FAIRPLAY, true, 2),
+        (session.as_str(), FAIRPLAY, true, 1),
+        ("", AES, false, 2),
+    ] {
+        let server = site(
+            page,
+            vec![
+                Page::new("/master.m3u8", HLS, master(session)),
+                Page::new("/low/index.m3u8", HLS, playlist(variant)),
+                Page::new("/high/index.m3u8", HLS, playlist(variant)),
+            ],
+        )
+        .await;
+        let got = extract(&cx(), &server, "/watch").await;
+        let is_drm = matches!(got, Err(ExtractError::Drm));
+        assert_eq!(is_drm, protected, "{got:?}");
+        assert_eq!(is_drm, got.is_err(), "{got:?}");
+        let want = ["/watch", "/master.m3u8", "/low/index.m3u8"];
+        assert_eq!(paths(&server), want[..=requests]);
+    }
+}
+
+#[tokio::test]
+async fn dash_manifests_on_a_page() {
+    let page = r#"<source src="/v.mpd" type="application/dash+xml">"#;
+    let server = site(page, vec![Page::new("/v.mpd", DASH, mpd(WIDEVINE_DASH))]).await;
+    let got = extract(&cx(), &server, "/watch").await;
+    assert!(matches!(got, Err(ExtractError::Drm)), "{got:?}");
+
+    let server = site(page, vec![Page::new("/v.mpd", DASH, mpd(""))]).await;
+    let info = extract(&cx(), &server, "/watch").await.expect("clear");
+    assert_eq!(info.formats.len(), 1);
+    assert_eq!(info.formats[0].protocol, Protocol::Dash);
+
+    // Clear media beside a protected stream.
+    let both = format!(r#"{page}<video src="/clip.mp4">"#);
+    let server = site(&both, vec![Page::new("/v.mpd", DASH, mpd(WIDEVINE_DASH))]).await;
+    let info = extract(&cx(), &server, "/watch").await.expect("mp4");
+    let urls: Vec<_> = info.formats.iter().map(|f| f.url.path()).collect();
+    assert_eq!(urls, ["/clip.mp4"]);
+}
+
+#[tokio::test]
+async fn links_straight_to_a_manifest() {
+    for (mime, body, protected) in [
+        (HLS, playlist(FAIRPLAY), true),
+        (HLS, playlist(AES), false),
+        // Types a careless server gives.
+        ("text/html", playlist(FAIRPLAY), true),
+        ("text/html", playlist(AES), false),
+        ("application/octet-stream", playlist(FAIRPLAY), true),
+    ] {
+        let server = site("", vec![Page::new("/v.m3u8", mime, body)]).await;
+        let got = extract(&cx(), &server, "/v.m3u8").await;
+        match got {
+            Err(ExtractError::Drm) => assert!(protected, "{mime}"),
+            Ok(info) => {
+                assert!(!protected, "{mime}");
+                assert_eq!(info.formats[0].protocol, Protocol::Hls);
+            }
+            other => panic!("{mime}: {other:?}"),
+        }
+        assert_eq!(paths(&server), ["/v.m3u8"], "read from the one reply");
+    }
+
+    let server = site(
+        "",
+        vec![
+            Page::new("/master", HLS, master("")),
+            Page::new("/low/index.m3u8", HLS, playlist(PLAYREADY)),
+            Page::new("/v.mpd", "application/xml", mpd(WIDEVINE_DASH)),
+            Page::new("/clear.mpd", DASH, mpd("")),
+        ],
+    )
+    .await;
+    for path in ["/master", "/v.mpd"] {
+        let got = extract(&cx(), &server, path).await;
+        assert!(matches!(got, Err(ExtractError::Drm)), "{path}: {got:?}");
+    }
+    let info = extract(&cx(), &server, "/clear.mpd").await.expect("clear");
+    assert_eq!(info.formats[0].protocol, Protocol::Dash);
+}
+
+#[tokio::test]
+async fn manifests_that_cannot_be_read_are_offered() {
+    let page = r#"<video src="/gone.m3u8"></video><video src="/junk.m3u8"></video>
+                  <video src="/junk.mpd"></video><video src="/master.m3u8"></video>"#;
+    let server = site(
+        page,
+        vec![
+            Page::new("/junk.m3u8", HLS, "sorry"),
+            Page::new("/junk.mpd", DASH, vec![0xff, 0xfe, b'<', b'M']),
+            Page::new("/master.m3u8", HLS, master("")), // its variants are gone
+        ],
+    )
+    .await;
+    let info = extract(&cx(), &server, "/watch").await.expect("offered");
+    assert_eq!(info.formats.len(), 4);
+}
+
+#[tokio::test]
+async fn reading_stops_at_the_page_limit() {
+    const LIMIT: usize = 4096;
+    let padded = |padding: usize| mpd(&format!("<!--{}-->{WIDEVINE_DASH}", "x".repeat(padding)));
+    let page = r#"<video src="/v.mpd">"#;
+    for (padding, protected) in [(LIMIT / 2, true), (LIMIT, false)] {
+        let server = site(page, vec![Page::new("/v.mpd", DASH, padded(padding))]).await;
+        let got = extract(&cx().with_page_limit(LIMIT), &server, "/watch").await;
+        assert_eq!(matches!(got, Err(ExtractError::Drm)), protected, "{got:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_page_cannot_ask_for_endless_requests() {
+    let page: String = (0..100)
+        .map(|n| format!(r#"<video src="/{n}.m3u8"></video>"#))
+        .collect();
+    let server = site(&page, vec![]).await;
+    let info = extract(&cx(), &server, "/watch").await.expect("offered");
+    assert_eq!(
+        info.formats.len(),
+        16,
+        "what was not checked is not offered"
+    );
+    assert_eq!(paths(&server).len(), 17);
+}
