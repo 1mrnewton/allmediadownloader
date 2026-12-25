@@ -365,9 +365,10 @@ impl Page {
             [_] => Standing::OnlyFound,
             _ => Standing::Among,
         };
-        for (mut video, title) in videos.into_iter().zip(titles) {
+        let main = main_one(&videos);
+        for (i, (mut video, title)) in videos.into_iter().zip(titles).enumerate() {
             if !video.formats.is_empty() {
-                let info = self.media(video, title, standing);
+                let info = self.media(video, title, standing, main == Some(i));
                 entries.push(PlaylistEntry::Media(Box::new(info)));
             } else if let Some(error) = video.refusal.take() {
                 keep_worse(&mut refusal, error);
@@ -448,13 +449,13 @@ impl Page {
     /// One video with all that is known of it. What the page says of itself
     /// is said of its only video, or of its main one. Where only one is found
     /// of several, it is said of that one if nothing tells them apart.
-    fn media(&self, video: Video, title: String, standing: Standing) -> MediaInfo {
+    fn media(&self, video: Video, title: String, standing: Standing, is_main: bool) -> MediaInfo {
         let Video { about, number, .. } = video;
         let is_only = standing == Standing::Only;
         let is_pages = match standing {
             Standing::Only => true,
-            Standing::OnlyFound => about.is_main || about.objects.is_empty(),
-            Standing::Among => about.is_main,
+            Standing::OnlyFound => is_main || about.objects.is_empty(),
+            Standing::Among => is_main,
         };
         let page = |key: &str| self.get(key).filter(|_| is_pages);
         let object = |key: &str| text(&about.objects, key);
@@ -503,6 +504,16 @@ impl Page {
             .collect();
         info
     }
+}
+
+/// The video that the page is about: the one its tags link to, or else the only
+/// one that has its title.
+fn main_one(videos: &[Video]) -> Option<usize> {
+    let linked = videos.iter().position(|video| video.about.is_main);
+    linked.or_else(|| {
+        let mut titled = (0..videos.len()).filter(|i| videos[*i].about.is_titled);
+        titled.next().filter(|_| titled.next().is_none())
+    })
 }
 
 /// Of two reasons why media is not offered, the one to tell: DRM, or else the
@@ -1201,6 +1212,47 @@ mod tests {
             assert_eq!(m.duration_ms, Some(60_000));
         }
 
+        // What the page says of itself it says of that video.
+        let page = [
+            r#"<meta property="og:title" content="Main">
+               <meta property="og:image" content="/main.jpg">
+               <meta property="og:description" content="Text">"#,
+            &object("Main", ""),
+            &related,
+            player,
+        ]
+        .concat();
+        let says = |m: &MediaInfo| {
+            let pictures: Vec<_> = m.thumbnails.iter().map(|t| t.url.path()).collect();
+            (
+                pictures.join(" "),
+                m.description.clone().unwrap_or_default(),
+            )
+        };
+        let own = ("/main.jpg".to_owned(), "Text".to_owned());
+        let m = media_of(&page);
+        assert_eq!((m.title.as_str(), m.duration_ms), ("Main", Some(60_000)));
+        assert_eq!(paths(&m), "/main-sd.mp4");
+        assert_eq!(says(&m), own);
+        // Also among others with a link, unless two have that title.
+        let nothing = || (String::new(), String::new());
+        for (first, second, want) in [
+            ("Main", "Other", [own.clone(), nothing()]),
+            ("Other", "Main", [nothing(), own.clone()]),
+            ("Main", "Main", [nothing(), nothing()]),
+        ] {
+            let objects = object(first, &link("a")) + &object(second, &link("b"));
+            let got = entries_of(&(page.replace(player, "") + &objects));
+            let got: Vec<_> = got
+                .iter()
+                .map(|entry| match entry {
+                    PlaylistEntry::Media(m) => says(m),
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            assert_eq!(got, want, "{first}, {second}");
+        }
+
         // The others with a link stay videos of their own.
         let other = object("Other", &link("other"));
         assert_eq!(
@@ -1215,6 +1267,32 @@ mod tests {
         assert_eq!(listed(&page), ["Two: /main.mp4", "Main: /main-hd.mp4"]);
         let players = r#"<video src="/main.mp4"></video><video src="/main-hd.mp4"></video>"#;
         assert_eq!(entries_of(&[og, &main, players].concat()).len(), 2);
+    }
+
+    #[test]
+    fn a_titled_object_with_a_link_does_not_take_the_player() {
+        let title = r#"<meta property="og:title" content="Main">"#;
+        let object = |name: &str, more: &str| {
+            json_ld(&format!(
+                r#"{{"@type":"VideoObject","name":"{name}"{more}}}"#
+            ))
+        };
+        let promo = r#"<video src="/promo.mp4" autoplay muted loop></video>"#;
+        let embed = r#","embedUrl":"https://p.example/e/1""#;
+        let related = object("Rel", "");
+        for (own, first) in [
+            (embed, "https://p.example/e/1"),
+            (r#","contentUrl":"/main.mp4""#, "Main: /main.mp4"),
+        ] {
+            let page = [title, &object("Main", own), &related, promo].concat();
+            assert_eq!(listed(&page), [first, "Main (2): /promo.mp4"]);
+        }
+        // The only object is about the only player.
+        let m = media_of(&[title, &object("Main", embed), promo].concat());
+        assert_eq!(
+            (m.title.as_str(), paths(&m).as_str()),
+            ("Main", "/promo.mp4")
+        );
     }
 
     #[test]
