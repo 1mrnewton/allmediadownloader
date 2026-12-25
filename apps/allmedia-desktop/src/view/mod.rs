@@ -5,8 +5,8 @@ use std::{collections::VecDeque, time::Duration};
 
 use allmedia_core::{AddRequest, CoreEvent, CoreHandle, JobId, JobView};
 use gpui::{
-    AnyElement, AsyncApp, Context, Entity, FocusHandle, Focusable, SharedString, Subscription,
-    Task, UniformListScrollHandle, WeakEntity, Window, div, prelude::*, px, uniform_list,
+    AsyncApp, Context, Entity, FocusHandle, Focusable, SharedString, Subscription, Task,
+    UniformListScrollHandle, WeakEntity, Window, div, prelude::*, px,
 };
 use tokio::sync::broadcast::error::RecvError;
 
@@ -16,6 +16,7 @@ use crate::{
 };
 
 mod empty;
+mod list;
 mod model;
 mod row;
 mod sidebar;
@@ -220,27 +221,6 @@ impl MainView {
         self.filter = filter;
         self.scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
         cx.notify();
-    }
-
-    fn render_list(&self, cx: &mut Context<Self>) -> AnyElement {
-        if self.visible.is_empty() {
-            return self.render_empty().into_any_element();
-        }
-        uniform_list(
-            "downloads",
-            self.visible.len(),
-            cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
-                range
-                    .filter_map(|ix| this.visible.get(ix).copied())
-                    .map(|row| this.render_row(row, cx))
-                    .collect::<Vec<_>>()
-            }),
-        )
-        .track_scroll(self.scroll.clone())
-        .flex_1()
-        .px_6()
-        .pb_4()
-        .into_any_element()
     }
 
     fn render_toast(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
