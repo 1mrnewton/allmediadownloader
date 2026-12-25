@@ -95,18 +95,33 @@ async fn missing_and_refused_posts() {
     ));
 }
 
+/// Reddit doesn't tell every network which post a video belongs to. The
+/// streams are there without it, and their note says where the files are.
 #[tokio::test]
 async fn video_link_without_its_post() {
     let link = "https://v.redd.it/vid0example1";
-    let manifest = Page::new(
-        "/video/vid0example1/HLSPlaylist.m3u8",
-        "application/x-mpegurl",
-        "#EXTM3U\n",
-    );
-    let info = media(from_pages(link, vec![manifest]).await);
+    let blocked = "<p>You've been blocked by network security.</p>";
+    let pages = vec![
+        Page::new("/web/video/vid0example1", "text/html", blocked).with_status(403),
+        Page::new(
+            "/video/vid0example1/HLSPlaylist.m3u8",
+            "application/x-mpegurl",
+            "#EXTM3U\n",
+        ),
+    ];
+    let info = media(from_pages(link, pages).await);
+    assert_eq!(info.id, "vid0example1");
     assert_eq!(info.title, "Reddit video vid0example1");
     assert_eq!(info.webpage_url.as_str(), link);
     assert_eq!(ids(&info), ["hls", "dash"]);
+    for format in &info.formats {
+        assert_eq!(
+            format.note.as_deref(),
+            Some("the post's own link offers files with sound"),
+            "{}",
+            format.id
+        );
+    }
 
     assert!(matches!(
         from_pages(link, Vec::new()).await,
@@ -130,6 +145,8 @@ async fn video_link_offers_the_files_of_its_post() {
         assert_eq!(info.id, "1abc23");
         assert_eq!(ids(&info), ids(&direct));
         assert!(ids(&info).contains(&"mp4-1280"));
+        // Nothing is missing, so there is nothing to say.
+        assert!(info.formats.iter().all(|f| f.note.is_none()));
         let files = |info: &MediaInfo| -> Vec<Url> {
             let files = info.formats.iter().filter(|f| f.id.starts_with("mp4-"));
             files.map(|f| f.url.clone()).collect()

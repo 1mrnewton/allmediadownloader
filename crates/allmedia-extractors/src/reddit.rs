@@ -20,6 +20,10 @@ const IMAGE_BASE: &str = "https://i.redd.it";
 /// On the page Reddit shows to networks it doesn't answer.
 const BLOCKED_TEXT: &str = "blocked by network security";
 
+/// The note on the formats of a video whose post is unknown. Only the post
+/// lists the plain files.
+const POST_HAS_FILES: &str = "the post's own link offers files with sound";
+
 /// Longest file name (without extension) made from a post title.
 const NAME_CHARS: usize = 80;
 
@@ -178,7 +182,8 @@ async fn post(
 
 /// Fetches a hosted video by its own id. Reddit redirects it to its post,
 /// which offers more: the files, the title, the author. If Reddit doesn't say
-/// which post it is, the video's manifests are still there.
+/// which post it is, the video's manifests are still there, with a note that
+/// says where the rest is.
 async fn video(cx: &ExtractCx, id: &str, link: &Url) -> Result<Extraction, ExtractError> {
     let base = cx.patches().str(ID, "web_base", WEB_BASE);
     match fetch(cx, &address(&format!("{base}/video/{id}"))?).await {
@@ -195,7 +200,10 @@ async fn video(cx: &ExtractCx, id: &str, link: &Url) -> Result<Extraction, Extra
         Err(_) => {}
     }
 
-    let formats = manifests(id, FormatKind::Muxed, cx.patches());
+    let mut formats = manifests(id, FormatKind::Muxed, cx.patches());
+    for format in &mut formats {
+        format.note = Some(POST_HAS_FILES.into());
+    }
     let hls = formats
         .first()
         .ok_or_else(|| ExtractError::parse(ID, "no link for the video"))?;
