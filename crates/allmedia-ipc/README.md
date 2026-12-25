@@ -168,7 +168,11 @@ header values line breaks.
   open one of that name while no app is running. It gets no request, but the
   app can't start with that data folder as long as that pipe is there:
   `claim` fails with `Error::Io`.
-- The Windows code is compiled and has never been run.
+- The crate has only been run on macOS. For Windows and Linux it is compiled
+  and has never been run. On Windows that is all of `src/sys/windows.rs`, the
+  lock, and replacing the note of an app that crashed. On Linux it is the
+  limit of 107 bytes, the wait when the queue of the socket is full, and what
+  the system says about a partner that has left already.
 
 ## Try it
 
