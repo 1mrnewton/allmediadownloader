@@ -17,17 +17,54 @@ use crate::probe::{Kind, Reading, Track};
 /// rest is what is lost by printing millionths.
 pub const NEAR: f64 = 0.002_01;
 
+/// How many frames an output may begin after zero, all tracks together.
+///
+/// A picture is held back by up to two frames while those it leans on are
+/// decoded, and an encoder of AAC begins with a packet or two of silence. One
+/// writer hides that with an edit list and another shows it. More than that is
+/// time in which a player shows nothing.
+const FRAMES: f64 = 2.0;
+
 /// One of the two files, with the name it has in a message.
 #[derive(Debug, Clone, Copy)]
 pub struct Side<'a> {
     pub name: &'a str,
     pub reading: &'a Reading,
+    /// Whether this is no file anyone wrote, but what one should be, put
+    /// together from its inputs.
+    pub wanted: bool,
 }
 
 impl<'a> Side<'a> {
+    /// A file that was written.
     pub fn new(name: &'a str, reading: &'a Reading) -> Self {
-        Self { name, reading }
+        Self {
+            name,
+            reading,
+            wanted: false,
+        }
     }
+
+    /// What a file should be. It may begin at any time: a piece out of the
+    /// middle of a broadcast has hours on its clock.
+    pub fn wanted(name: &'a str, reading: &'a Reading) -> Self {
+        Self {
+            wanted: true,
+            ..Self::new(name, reading)
+        }
+    }
+
+    /// How late it may begin.
+    fn slack(self) -> f64 {
+        FRAMES * frame(self.reading).unwrap_or(0.0) + NEAR
+    }
+}
+
+/// How long a frame lasts: one of the picture, or of the sound when there is
+/// no picture.
+fn frame(reading: &Reading) -> Option<f64> {
+    let picture = reading.first(Kind::Video);
+    picture.or(reading.first(Kind::Audio))?.frame()
 }
 
 /// What the samples of the two have in common when all is well.
@@ -72,6 +109,8 @@ pub enum About {
     Times,
     /// The distance between the tracks.
     Sync,
+    /// Where the file begins, all tracks together.
+    Start,
     /// How long the file plays.
     Length,
     /// Title, artist and so on.
@@ -95,7 +134,8 @@ pub enum Allowed {
     Turns,
     /// The unit a track's times are counted in.
     Clock,
-    /// All tracks start later by the same amount.
+    /// All tracks start later by the same amount, and no output begins later
+    /// than [`FRAMES`] after zero.
     Start,
     /// Times within [`NEAR`].
     Rounding,
@@ -130,8 +170,9 @@ impl Allowed {
             }
             Self::Clock => "each writer picks its own; what is compared is seconds",
             Self::Start => {
-                "one file may hide with an edit list what lies before zero where the other moves \
-                 all tracks up; the distance between the tracks is what is compared"
+                "an input may be from the middle of a stream, and one writer hides what lies \
+                 before zero where another moves all tracks up; an output has to begin within two \
+                 frames of zero, and the distance between the tracks is compared"
             }
             Self::Rounding => {
                 "an edit list counts in thousandths, and each writer rounds in its own way"
@@ -217,6 +258,7 @@ pub fn compare(a: Side<'_>, b: Side<'_>, samples: Samples) -> io::Result<Compari
         }
     }
     sync(&starts, a, b, &mut found);
+    start(starts.first().map_or(0.0, |(_, by)| *by), a, b, &mut found);
     length(a, b, samples, &mut found);
     tags(a, b, &mut found);
     layout(a, b, &mut found);
@@ -494,8 +536,34 @@ fn sync(starts: &[(Pair<'_>, f64)], a: Side<'_>, b: Side<'_>, found: &mut Compar
             found.allow(Allowed::Rounding, text);
         }
     }
-    if start.abs() > NEAR {
-        let text = format!("{} in {} than in {}", later(*start), a.name, b.name);
+}
+
+/// Where the two begin, when the first track is later on the left by this.
+///
+/// Against what it should be, an output is judged by itself: whatever its
+/// inputs have on their clocks, it has to begin at about zero. ffprobe's
+/// length does not tell, since it leaves out what comes before the first
+/// sample.
+fn start(by: f64, a: Side<'_>, b: Side<'_>, found: &mut Comparison) {
+    if a.wanted || b.wanted {
+        for side in [a, b].into_iter().filter(|side| !side.wanted) {
+            let begins = side.reading.begins().unwrap_or(0.0);
+            if begins > side.slack() {
+                let text = format!("{} begins with {begins:.3} s of nothing", side.name);
+                return found.differ(About::Start, text);
+            }
+        }
+    } else if by.abs() > a.slack().max(b.slack()) {
+        let text = format!(
+            "all of it is {} in {} than in {}",
+            later(by),
+            a.name,
+            b.name
+        );
+        return found.differ(About::Start, text);
+    }
+    if by.abs() > NEAR {
+        let text = format!("{} in {} than in {}", later(by), a.name, b.name);
         found.allow(Allowed::Start, text);
     }
 }
@@ -505,11 +573,9 @@ fn length(a: Side<'_>, b: Side<'_>, samples: Samples, found: &mut Comparison) {
     let (Some(left), Some(right)) = (a.reading.length, b.reading.length) else {
         return;
     };
-    let frame = [a, b].iter().find_map(|side| {
-        let track = side.reading.first(Kind::Video);
-        track.or(side.reading.first(Kind::Audio))?.frame()
-    });
-    let Some(frame) = frame else { return };
+    let Some(frame) = frame(a.reading).or_else(|| frame(b.reading)) else {
+        return;
+    };
     // An encoder begins with some silence and fills its last frame up. MP3
     // needs the most: 1105 samples before the sound, which is two frames.
     let frames = if samples == Samples::Encoded {
@@ -827,6 +893,70 @@ mod tests {
         let_pass(moved(0.001), Allowed::Rounding);
     }
 
+    /// All of it later.
+    fn moved(by: f64) -> Reading {
+        let mut file = movie();
+        let tracks = file.tracks.iter_mut().flat_map(|t| &mut t.samples);
+        for sample in tracks.flatten() {
+            sample.at = sample.at.map(|at| at + by);
+        }
+        file
+    }
+
+    #[test]
+    fn two_outputs_begin_within_two_frames_of_each_other() {
+        one(
+            |file| *file = moved(0.1),
+            About::Start,
+            "all of it is 0.1000 s earlier in one than in two",
+        );
+        one(
+            |file| *file = moved(3600.0),
+            About::Start,
+            "all of it is 3600.0000 s earlier in one than in two",
+        );
+    }
+
+    #[test]
+    fn an_output_begins_at_about_zero_whatever_its_inputs_do() {
+        let against = |output: &Reading, inputs: &Reading| {
+            let (output, inputs) = (Side::new("it", output), Side::wanted("the inputs", inputs));
+            compare(output, inputs, Samples::Same).expect("compared")
+        };
+        // The inputs are from the middle of something, and it begins at zero.
+        let found = against(&movie(), &moved(3600.0));
+        assert!(found.same(), "{found}");
+        assert_eq!(
+            found.allowed,
+            [(
+                Allowed::Start,
+                "3600.0000 s earlier in it than in the inputs".into()
+            )]
+        );
+        assert!(against(&moved(0.08), &movie()).same());
+
+        // It kept what they had on their clock, or added to it.
+        for inputs in [movie(), moved(10.0), moved(3600.0)] {
+            let found = against(&moved(10.0), &inputs);
+            assert_eq!(
+                found.differences,
+                [Difference {
+                    about: About::Start,
+                    text: "it begins with 10.000 s of nothing".into()
+                }]
+            );
+        }
+        assert!(!against(&moved(0.1), &movie()).same());
+
+        // Sound that was encoded again has no samples to compare, and begins
+        // somewhere all the same.
+        let mut inputs = movie();
+        inputs.tracks[1].samples = None;
+        let (output, inputs) = (moved(10.0), Side::wanted("the inputs", &inputs));
+        let found = compare(Side::new("it", &output), inputs, Samples::Encoded).expect("compared");
+        assert_eq!(found.differences.len(), 1, "{found}");
+    }
+
     #[test]
     fn a_sample_shown_at_another_time_is_found() {
         one(
@@ -927,19 +1057,7 @@ mod tests {
             |file| file.tracks[0].clock = "1/90000".into(),
             Allowed::Clock,
         );
-        let_pass(
-            |file| {
-                for sample in file
-                    .tracks
-                    .iter_mut()
-                    .flat_map(|t| &mut t.samples)
-                    .flatten()
-                {
-                    sample.at = sample.at.map(|at| at + 0.5);
-                }
-            },
-            Allowed::Start,
-        );
+        let_pass(|file| *file = moved(0.08), Allowed::Start);
         for allowed in [
             Allowed::Boxes,
             Allowed::Turns,

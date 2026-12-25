@@ -320,17 +320,25 @@ impl Reading {
         self.tracks.iter().find(|track| track.kind == kind)
     }
 
+    /// The first moment anything is seen or heard, and the last.
+    fn shown(&self) -> Option<(f64, f64)> {
+        self.tracks
+            .iter()
+            .filter(|track| matches!(track.kind, Kind::Video | Kind::Audio))
+            .filter_map(Track::shown)
+            .reduce(|(from, to), (start, end)| (from.min(start), to.max(end)))
+    }
+
+    /// When the first picture or sound comes. A player shows nothing before.
+    pub fn begins(&self) -> Option<f64> {
+        self.shown().map(|(from, _)| from)
+    }
+
     /// From the first moment anything is shown to the last. What is shown
     /// before zero counts: these are times of inputs, too, and one of them
     /// may start before the other.
     pub fn plays(&self) -> Option<f64> {
-        let (from, to) = self
-            .tracks
-            .iter()
-            .filter(|track| matches!(track.kind, Kind::Video | Kind::Audio))
-            .filter_map(Track::shown)
-            .reduce(|(from, to), (start, end)| (from.min(start), to.max(end)))?;
-        Some(to - from)
+        self.shown().map(|(from, to)| to - from)
     }
 
     /// The bytes of a track's samples, out of the file. This works where a

@@ -63,6 +63,8 @@ enum Damage {
     Dropped,
     /// The sound comes a tenth of a second late.
     Moved,
+    /// Everything comes ten seconds late.
+    Late,
 }
 
 /// Cutlass, and then the damage.
@@ -107,6 +109,7 @@ impl Spoiler {
                 "-c",
                 "copy",
             ]),
+            Damage::Late => ffmpeg(&["-itsoffset", "10", "-i", "IN", "-map", "0", "-c", "copy"]),
         }
     }
 }
@@ -134,13 +137,18 @@ impl MediaBackend for Spoiler {
     }
 }
 
-/// The first job of the list, a merge of H.264 and AAC, done by Cutlass and
-/// by one that spoils it.
+/// A merge of H.264 and AAC, done by Cutlass and by one that spoils it.
 fn run(damage: Damage, known: Vec<Known>) -> Option<Row> {
+    run_job("merge H.264 + AAC into MP4", damage, known)
+}
+
+/// The same with any job that Cutlass does and whose files are all fixtures.
+fn run_job(name: &str, damage: Damage, known: Vec<Known>) -> Option<Row> {
     let (program, probe) = tools()?;
     let folder = Folder::new(&format!("damage-{damage:?}-{}", known.len()));
     let sources = Arc::new(Sources::prepare(folder.0.join("sources"), None).expect("prepared"));
-    let mut job: Job = jobs::all().swap_remove(0);
+    let mut jobs = jobs::all().into_iter();
+    let mut job: Job = jobs.find(|job| job.name == name).expect("such a job");
     job.known = known;
     let backends: [Arc<dyn MediaBackend>; 2] = [
         Arc::new(CutlassBackend::new()),
@@ -214,6 +222,26 @@ fn sound_moved_by_a_tenth_of_a_second_is_found() {
         .and_then(|(by, _)| by.parse::<f64>().ok())
         .unwrap_or_else(|| panic!("by how much? {why}"));
     assert!((by - 0.1).abs() < 0.002, "{why}");
+}
+
+/// Nothing is wrong between the samples when all of them are late. Pieces of
+/// a live stream have hours on their clock, and an output that keeps them
+/// begins with hours of nothing.
+#[test]
+fn a_file_that_begins_with_nothing_is_found() {
+    let job = "join HLS pieces (fMP4) from the middle into MP4";
+    let Some(row) = run_job(job, Damage::Late, vec![]) else {
+        return;
+    };
+    let why = "it begins with 10.000 s of nothing".to_owned();
+    assert_eq!(row.cells[1], Cell::Fail { why });
+    let Some(Compared::Differ { why }) = &row.compared else {
+        panic!("not found: {row:?}");
+    };
+    assert!(
+        why.starts_with("all of it is ") && why.ends_with(" s earlier in cutlass than in spoiler"),
+        "{why}"
+    );
 }
 
 /// All that is wrong when the sound is late: its first packet is no longer

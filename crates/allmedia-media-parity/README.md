@@ -71,6 +71,7 @@ date, and passes.
   at
 - when each sample is shown, and which are decoded and not shown
 - the distance between picture and sound
+- where the file begins: within two frames of zero, wherever its inputs begin
 - how long the file plays, within one frame
 - tags and the cover
 
@@ -93,7 +94,8 @@ reason and the first job they were seen in, never passed over in silence:
 - the order of the boxes in an MP4, and free space between them
 - how picture and sound take turns in the file
 - the unit that times are counted in
-- where the whole file starts, when all tracks move together
+- where the whole file starts, when all tracks move together and by no more than
+  two frames; an input may start anywhere
 - the last thousandth of a second of an edit list
 - the label of a track
 - decoder settings repeated inside the samples

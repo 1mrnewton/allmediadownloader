@@ -356,7 +356,7 @@ fn against_inputs(
     probe: &Ffprobe,
 ) -> Cell {
     let found = expected(job, sources, probe).and_then(|expected| {
-        let (inputs, output) = (Side::new("the inputs", &expected), Side::new("it", got));
+        let (inputs, output) = (Side::wanted("the inputs", &expected), Side::new("it", got));
         compare(output, inputs, job.samples).map_err(|e| e.to_string())
     });
     let found = match found {
