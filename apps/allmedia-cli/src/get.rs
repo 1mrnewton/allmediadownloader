@@ -32,7 +32,6 @@ use crate::{
     Result,
     args::GetArgs,
     dest::{Dest, options_key},
-    headers::WithHeaders,
     parse_url, paths, ui,
 };
 
@@ -72,12 +71,6 @@ pub(crate) async fn get(args: GetArgs) -> Result<()> {
     // Saved work waits for `resume`, so the speed limit is set and the
     // saved progress read before anything runs.
     config.resume_on_start = false;
-    if !args.headers.is_empty() {
-        config.extractors.set_fallback(WithHeaders {
-            link: url.clone(),
-            headers: args.headers.clone(),
-        });
-    }
     if let Some(n) = args.connections {
         config.connections = n;
     }

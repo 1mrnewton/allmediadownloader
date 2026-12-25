@@ -6,7 +6,6 @@
 mod args;
 mod dest;
 mod get;
-mod headers;
 mod info;
 mod log;
 mod paths;

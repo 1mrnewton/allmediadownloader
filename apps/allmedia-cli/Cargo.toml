@@ -16,8 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 allmedia-core.workspace = true
-# Only for `-H` (src/headers.rs), until the core itself sends a job's headers
-# while it looks at the link, and to check `-f` before anything starts.
+# Only for its `Selector`: a bad `-f` is refused before anything is written.
 allmedia-extract.workspace = true
 # The log file. By path: only the apps use it.
 allmedia-log = { path = "../../crates/allmedia-log" }
