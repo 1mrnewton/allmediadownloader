@@ -114,10 +114,21 @@ has; a program that runs scripts from many sources can stop creating
 sandboxes while it is not zero. A lower `memory_bytes` shortens the worst
 case.
 
-**An uncaught `null` counts as the memory limit.** When memory is so full that
-the engine cannot build its own error object, it throws a bare `null`. A
-script that really executes `throw null` and does not catch it looks the same
-and is reported as `JsError::MemoryLimit`.
+**A script can sometimes catch running out of memory and carry on.** The
+engine's out-of-memory error passes `try`/`catch` untouched, but there are two
+ways around that. Thrown inside a promise's function, it becomes a rejection
+the script can handle. And when memory is so full that the engine cannot build
+its error object, it throws a bare `null`, which `catch` takes like any other
+value. A script that does this goes on inside the same memory bound, the call
+returns whatever the script makes of it, and the sandbox is not poisoned.
+`JsError::MemoryLimit` says that running out ended a call; it does not promise
+that a call which returned normally never ran out on the way.
+
+**An uncaught `null` counts as the memory limit**, and so does an uncaught
+`InternalError` without a message of its own. Those are what the engine throws
+when memory is nearly gone, so a script that really executes `throw null` or
+`throw new InternalError()` and does not catch it looks the same and is
+reported as `JsError::MemoryLimit`.
 
 **No event loop.** Promise callbacks a script queues are run before the call
 returns, under the same time limit. There are no timers, so nothing runs
