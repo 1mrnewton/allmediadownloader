@@ -436,6 +436,35 @@ mod tests {
     }
 
     #[test]
+    fn spec_of_a_tag_without_a_cover_says_so() {
+        let MediaOp::Tag {
+            input, out, tags, ..
+        } = tag()
+        else {
+            unreachable!("tag() is a Tag");
+        };
+        let words_only = MediaOp::Tag {
+            input,
+            out,
+            tags,
+            cover: None,
+        };
+        let spec = words_only.spec();
+        assert!(!spec.cover);
+        assert!(tag().spec().cover);
+        // The cover is the only difference, and it is one a backend can see.
+        assert_ne!(spec, tag().spec());
+        assert_eq!(spec.with_cover(), tag().spec());
+    }
+
+    #[test]
+    fn only_a_tag_has_a_cover() {
+        for op in [merge(), remux(), join(), extract(None)] {
+            assert!(!op.spec().cover, "{}", op.spec());
+        }
+    }
+
+    #[test]
     fn a_spec_holds_no_path() {
         // Two operations on different files have the same shape.
         let mut elsewhere = merge();
