@@ -53,6 +53,10 @@ icons!(
     "upload",
     "video",
     "warning",
+    "window-close",
+    "window-maximise",
+    "window-minimise",
+    "window-restore",
 );
 
 /// Serves [`ICONS`] to gpui's `svg()` element.
