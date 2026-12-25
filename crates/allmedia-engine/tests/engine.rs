@@ -453,8 +453,9 @@ async fn connection_cap_reduces_connections_instead_of_failing() {
 
 #[tokio::test]
 async fn resume_restarts_when_the_file_changed() {
+    // Slow enough that a busy machine is not done before the change below.
     let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(5),
+        chunk_delay: Duration::from_millis(40),
         ..ServerConfig::new(2 * MIB)
     })
     .await;
@@ -623,8 +624,9 @@ impl Source for RotatingSource {
 
 #[tokio::test]
 async fn expired_link_is_refreshed_mid_download() {
+    // Slow enough that a busy machine is not done before the change below.
     let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(3),
+        chunk_delay: Duration::from_millis(40),
         ..ServerConfig::new(3 * MIB)
     })
     .await;
@@ -843,8 +845,9 @@ async fn weak_etag_is_not_sent_as_if_range() {
 
 #[tokio::test]
 async fn expired_link_without_refresh_fails_cleanly() {
+    // Slow enough that a busy machine is not done before the change below.
     let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(3),
+        chunk_delay: Duration::from_millis(40),
         ..ServerConfig::new(2 * MIB)
     })
     .await;
