@@ -30,7 +30,8 @@ pub const DEFAULT_SELECTOR: &str = "bv*+ba/b";
 pub enum Preset {
     /// Highest quality available.
     Best,
-    /// Best at or below this height, e.g. 1080.
+    /// Best at or below this resolution, e.g. 1080 for "1080p". Compares the
+    /// frame's short side, so portrait video counts the same as landscape.
     MaxHeight(u32),
     /// Best that is MP4 video with M4A audio (plays everywhere).
     Compatible,
@@ -42,7 +43,7 @@ impl Preset {
     pub fn selector(self) -> String {
         match self {
             Self::Best => DEFAULT_SELECTOR.to_owned(),
-            Self::MaxHeight(h) => format!("bv*[height<=?{h}]+ba/b[height<=?{h}]/wv*+ba/w"),
+            Self::MaxHeight(h) => format!("bv*[res<=?{h}]+ba/b[res<=?{h}]/wv*+ba/w"),
             Self::Compatible => "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b".to_owned(),
             Self::Audio => "ba/b".to_owned(),
         }
@@ -698,6 +699,18 @@ mod tests {
                 Selection::Merge { video, audio } => format!("{}+{}", video.id, audio.id),
             };
             assert_eq!(got, want, "{preset:?}");
+        }
+    }
+
+    #[test]
+    fn max_height_counts_portrait_by_its_short_side() {
+        let fs = [(576, 1024), (1080, 1920), (720, 1280), (1440, 2560)].map(|(w, h)| Format {
+            width: Some(w),
+            ..f(&w.to_string(), FormatKind::Muxed, "mp4", Some(h), h)
+        });
+        for (cap, want) in [(1080, "1080"), (720, "720"), (480, "576")] {
+            let got = pick_from(&Preset::MaxHeight(cap).selector(), &fs);
+            assert_eq!(got.as_deref(), Some(want), "{cap}");
         }
     }
 

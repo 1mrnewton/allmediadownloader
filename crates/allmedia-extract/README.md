@@ -11,7 +11,7 @@ media files behind it.
 
   ```text
   bv*+ba/b                    best video + best audio, else best single file
-  bv*[height<=1080]+ba/b      the same, at most 1080p
+  bv*[res<=1080]+ba/b         the same, at most 1080p
   bv[ext=mp4]+ba[ext=m4a]     MP4 video with M4A audio
   ba[filesize<20M]            best audio under 20 MB
   ```
