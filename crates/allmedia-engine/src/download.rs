@@ -31,8 +31,14 @@ pub struct DownloadOptions {
     pub write_buffer: usize,
     /// Speed limit for this download alone (on top of the engine-wide one).
     pub limit: RateLimiter,
-    /// Consecutive failures a connection tolerates before the download fails.
+    /// Failures in a row a connection tolerates before the download fails.
+    /// A failure after new bytes arrived starts the count again, so a link
+    /// that keeps breaking but keeps delivering is retried for as long as it
+    /// takes.
     pub max_retries: u32,
+    /// Wait before the first retry. It doubles with every further failure in
+    /// a row, up to 32 times this.
+    pub retry_delay: Duration,
     /// Where partial data goes. Defaults to `<dest>.part`.
     pub part_path: Option<PathBuf>,
 }
@@ -45,6 +51,7 @@ impl Default for DownloadOptions {
             write_buffer: 256 * 1024,
             limit: RateLimiter::unlimited(),
             max_retries: 5,
+            retry_delay: Duration::from_millis(500),
             part_path: None,
         }
     }
@@ -598,7 +605,12 @@ async fn worker(ctx: Arc<Ctx>, id: usize) -> Result<(), EngineError> {
 /// Downloads one segment to the end, retrying transient failures and
 /// refreshing an expired link.
 async fn drive_segment(ctx: &Ctx, idx: SegmentIdx) -> Result<SegmentEnd, EngineError> {
+    let cursor = || ctx.shared.with_table(|t| t.segment(idx).cursor());
+    // Failures in a row. A failure after the segment moved forward is a
+    // first failure again: a link that breaks every few hundred kilobytes
+    // still gets the whole file, however long it is.
     let mut failures = 0;
+    let mut cursor_at_failure = cursor();
     loop {
         match fetch_segment(ctx, idx).await {
             Ok(end) => return Ok(end),
@@ -611,9 +623,17 @@ async fn drive_segment(ctx: &Ctx, idx: SegmentIdx) -> Result<SegmentEnd, EngineE
             {
                 return Ok(SegmentEnd::Yield);
             }
-            Err(FetchError::Other(e)) if e.is_transient() && failures < ctx.options.max_retries => {
+            Err(FetchError::Other(e)) if e.is_transient() => {
+                let now = cursor();
+                if now > cursor_at_failure {
+                    failures = 0;
+                }
+                cursor_at_failure = now;
+                if failures >= ctx.options.max_retries {
+                    return Err(e);
+                }
                 failures += 1;
-                let wait = Duration::from_millis(500) * 2u32.pow(failures.min(6) - 1);
+                let wait = retry_wait(ctx.options.retry_delay, failures);
                 warn!(segment = idx, error = %e, failures, "connection failed, retrying");
                 if wait_or_stop(ctx, wait).await {
                     return Ok(SegmentEnd::Stopped);
@@ -622,6 +642,12 @@ async fn drive_segment(ctx: &Ctx, idx: SegmentIdx) -> Result<SegmentEnd, EngineE
             Err(FetchError::Other(e)) => return Err(e),
         }
     }
+}
+
+/// How long to wait before retry number `failures` (1 = the first): the
+/// base delay, doubled for each further failure in a row, at most 32 times.
+fn retry_wait(base: Duration, failures: u32) -> Duration {
+    base * 2u32.pow(failures.clamp(1, 6) - 1)
 }
 
 /// Resolves once the download is paused or aborted. Drops the watch guard
@@ -806,6 +832,8 @@ async fn run_single(
 ) -> Result<Outcome, EngineError> {
     let opts = &request.options;
     let part_path = request.part_path();
+    // Every failure here counts, also one after many bytes: without ranges
+    // a retry starts from zero, so no attempt builds on the one before.
     let mut failures = 0;
     loop {
         match single_attempt(engine, request, &req, info, shared, &part_path).await {
@@ -815,8 +843,7 @@ async fn run_single(
                 failures += 1;
                 warn!(error = %e, failures, "download failed, restarting from zero");
                 shared.downloaded.store(0, Ordering::Relaxed);
-                tokio::time::sleep(Duration::from_millis(500) * 2u32.pow(failures.min(6) - 1))
-                    .await;
+                tokio::time::sleep(retry_wait(opts.retry_delay, failures)).await;
             }
             Err(e) => return Err(e),
         }
@@ -996,6 +1023,16 @@ mod tests {
             ..Seen::default()
         };
         assert_eq!(meta(None, Some(OLD)).difference(seen), None);
+    }
+
+    #[test]
+    fn retry_waits_double_up_to_a_cap() {
+        let base = Duration::from_millis(500);
+        let waits: Vec<u64> = (1..=8)
+            .map(|n| retry_wait(base, n).as_millis() as u64)
+            .collect();
+        assert_eq!(waits, [500, 1000, 2000, 4000, 8000, 16000, 16000, 16000]);
+        assert_eq!(retry_wait(Duration::from_millis(10), 3).as_millis(), 40);
     }
 
     #[test]
