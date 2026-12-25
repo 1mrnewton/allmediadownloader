@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use allmedia_core::CoreError;
 use gpui::{Context, Div, SharedString, Stateful, Task, div, prelude::*, px};
+use tracing::warn;
 
 use super::{MainView, words};
 use crate::{
@@ -119,7 +120,7 @@ impl MainView {
     /// An error of the core in the window's words. Its own text is for the
     /// log.
     pub(super) fn show_error(&mut self, error: &CoreError, cx: &mut Context<Self>) {
-        eprintln!("{error}");
+        warn!("{error}");
         self.complain(words::error_text(error), cx);
     }
 

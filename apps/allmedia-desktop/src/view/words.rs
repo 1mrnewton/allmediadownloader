@@ -4,6 +4,7 @@
 use allmedia_core::CoreError;
 
 use super::model::{NOT_A_LINK, looks_like_link};
+use crate::log;
 
 /// Said in the list's place when the core can't give the list, in two parts:
 /// what happened, and what to do.
@@ -62,6 +63,18 @@ pub(super) fn error_text(error: &CoreError) -> String {
         CoreError::Shutdown => "The app is closing, so the list can’t be changed.".to_owned(),
         // The core may grow errors this window does not know yet.
         _ => "Couldn’t do that. Open the log for details.".to_owned(),
+    }
+}
+
+/// What the log may hold of a text the core did not take for a link. Never
+/// the text as it is: a link can have a login in it, and a word pasted by
+/// mistake can be a password.
+pub(super) fn refused_text(text: &str, error: &CoreError) -> String {
+    if looks_like_link(text) {
+        let (link, why) = (allmedia_log::bare_link(text), log::refusal(text, error));
+        format!("{link}: {why}")
+    } else {
+        "a text that isn't a link".to_owned()
     }
 }
 
@@ -164,6 +177,26 @@ mod tests {
         // A heading has no full stop.
         assert!(!what.ends_with('.'));
         check(&format!("{what}. {then}"));
+    }
+
+    #[test]
+    fn a_refused_text_brings_no_secret_into_the_log() {
+        let error = CoreError::InvalidUrl("ftp links aren't supported yet".to_owned());
+        let refused = |text| refused_text(text, &error);
+        assert_eq!(
+            refused("ftp://name:SECRET@h.test/v.mp4?token=SECRET"),
+            "ftp://h.test/v.mp4: invalid link: ftp links aren't supported yet"
+        );
+        for text in [
+            "SECRET",
+            "name:SECRET@h.test/v",
+            "magnet:?xt=urn:btih:SECRET",
+            "https://name:SECRET@h.test:port/v",
+            "https://name:SEC/SECRET@h.test/v",
+        ] {
+            let line = refused(text);
+            assert!(!line.contains("SEC") && !line.contains("name"), "{line}");
+        }
     }
 
     #[test]

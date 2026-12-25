@@ -9,6 +9,7 @@ use gpui::{
     Task, UniformListScrollHandle, WeakEntity, Window, div, prelude::*,
 };
 use tokio::sync::broadcast::{Receiver, error::RecvError};
+use tracing::{error, info, warn};
 
 use crate::{
     input::{Submit, TextInput},
@@ -164,7 +165,7 @@ impl MainView {
             }
             // Said in the list's own place, for as long as it is so.
             Err(e) => {
-                eprintln!("can't read the download list: {e}");
+                error!("can't read the download list: {e}");
                 self.list.set_unreadable();
             }
         }
@@ -176,9 +177,9 @@ impl MainView {
 
     fn apply(&mut self, event: CoreEvent, cx: &mut Context<Self>) {
         // The row says a failure in plain words; the technical text goes
-        // to the log.
+        // to the log. The core's own line there has no name to look for.
         if let Some((name, reason)) = self.list.newly_failed(&event) {
-            eprintln!("{name}: failed: {reason}");
+            info!(name, "couldn't finish: {reason}");
         }
         let removed = match event {
             CoreEvent::Removed(id) => Some(id),
@@ -268,12 +269,17 @@ impl MainView {
                     }
                     cx.notify();
                 }
-                // What was typed is wrong: the field says so, under itself,
-                // in its own words. The core's text goes to the log.
-                (Err(CoreError::InvalidUrl(detail)), Some(typed)) => {
-                    eprintln!("not a link: {typed:?}: {detail}");
-                    this.not_a_link = Some(typed);
-                    cx.notify();
+                (Err(e @ CoreError::InvalidUrl(_)), typed) => {
+                    warn!("not added: {}", words::refused_text(&link, &e));
+                    match typed {
+                        // What was typed is wrong: the field says so, under
+                        // itself, in its own words.
+                        Some(typed) => {
+                            this.not_a_link = Some(typed);
+                            cx.notify();
+                        }
+                        None => this.complain(words::error_text(&e), cx),
+                    }
                 }
                 (Err(e), _) => this.show_error(&e, cx),
             });
@@ -470,7 +476,7 @@ async fn each(
             if first.is_ok() {
                 first = Err(e);
             } else {
-                eprintln!("{e}");
+                warn!("{e}");
             }
         }
     }
