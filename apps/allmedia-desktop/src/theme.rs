@@ -299,6 +299,194 @@ pub(crate) fn features_data() -> FontFeatures {
     FontFeatures(Arc::new(vec![("tnum".into(), 1), ("ss02".into(), 1)]))
 }
 
+// ---- space (§4.1) -----------------------------------------------------------
+pub(crate) const SP_2: f32 = 2.;
+pub(crate) const SP_4: f32 = 4.;
+pub(crate) const SP_6: f32 = 6.;
+pub(crate) const SP_8: f32 = 8.;
+pub(crate) const SP_12: f32 = 12.;
+pub(crate) const SP_16: f32 = 16.;
+pub(crate) const SP_20: f32 = 20.;
+pub(crate) const SP_24: f32 = 24.;
+pub(crate) const SP_32: f32 = 32.;
+pub(crate) const SP_48: f32 = 48.;
+
+// ---- shape (§4.2, §4.3) -----------------------------------------------------
+pub(crate) const R_BAR: f32 = 1.;
+pub(crate) const R_SM: f32 = 2.;
+pub(crate) const R_MD: f32 = 4.;
+pub(crate) const R_LG: f32 = 8.;
+pub(crate) const BORDER: f32 = 1.;
+/// Selected-row and nav markers, the tab underline, the drop target's edge.
+pub(crate) const MARKER: f32 = 2.;
+
+// ---- opacity ----------------------------------------------------------------
+pub(crate) const OPACITY_DRAGGED: f32 = 0.6; // a row being dragged
+pub(crate) const OPACITY_UNDER_DROP: f32 = 0.4; // rows under the drop target
+
+// ---- windows (§4.6, §5.19, §5.22) -------------------------------------------
+pub(crate) const WINDOW_DEFAULT: (f32, f32) = (1120., 720.);
+pub(crate) const WINDOW_MIN: (f32, f32) = (720., 480.);
+pub(crate) const SETTINGS_DEFAULT: (f32, f32) = (760., 560.);
+pub(crate) const SETTINGS_MIN: (f32, f32) = (680., 480.);
+pub(crate) const TRAFFIC_LIGHTS: (f32, f32) = (18., 20.); // macOS
+pub(crate) const CLIENT_TITLEBAR_H: f32 = 32.; // Linux without system decorations
+
+// ---- regions ----------------------------------------------------------------
+pub(crate) const SIDEBAR_W: f32 = 200.;
+pub(crate) const SIDEBAR_TOP_MAC: f32 = 52.;
+pub(crate) const SIDEBAR_TOP: f32 = 12.;
+pub(crate) const TOOLBAR_H: f32 = 52.;
+pub(crate) const LIST_HEADER_H: f32 = 28.;
+pub(crate) const STATUS_BAR_H: f32 = 28.;
+pub(crate) const BANNER_H: f32 = 36.;
+pub(crate) const METER_H: f32 = 132.;
+pub(crate) const METER_GRAPH_H: f32 = 48.;
+pub(crate) const DETAILS_H: f32 = 220.;
+pub(crate) const DETAILS_MIN_H: f32 = 160.;
+pub(crate) const DETAILS_TAB_BAR_H: f32 = 32.;
+pub(crate) const SPLITTER_HIT: f32 = 5.;
+/// Main-column width under which the facts grid has two columns, not four.
+pub(crate) const DETAILS_BREAK_FACTS: f32 = 648.;
+pub(crate) const FACT_VALUE_H: f32 = 24.;
+
+// ---- rows (§5.4) ------------------------------------------------------------
+pub(crate) const ROW_H: f32 = 52.;
+pub(crate) const ROW_H_COMPACT: f32 = 30.;
+pub(crate) const SLOT: (f32, f32) = (56., 32.); // picture slot
+pub(crate) const COL_PROGRESS_W: f32 = 200.;
+pub(crate) const COL_PROGRESS_NARROW_W: f32 = 120.;
+pub(crate) const COL_RATE_W: f32 = 96.;
+pub(crate) const COL_ACTIONS_W: f32 = 64.;
+pub(crate) const NAME_MIN_W: f32 = 160.;
+/// Main-column widths at which comfortable rows change layout (§5.4.4).
+pub(crate) const ROW_BREAK_ACTIONS: f32 = 728.;
+pub(crate) const ROW_BREAK_PROGRESS: f32 = 648.;
+pub(crate) const COMPACT_STATE_W: f32 = 112.;
+pub(crate) const COMPACT_PROGRESS_W: f32 = 120.;
+pub(crate) const COMPACT_BAR_W: f32 = 76.;
+pub(crate) const COMPACT_PERCENT_W: f32 = 36.;
+pub(crate) const COMPACT_SIZE_W: f32 = 76.;
+pub(crate) const COMPACT_SPEED_W: f32 = 84.;
+pub(crate) const COMPACT_TIME_W: f32 = 76.;
+/// The same for compact rows: Time left, Size, State label.
+pub(crate) const COMPACT_BREAK_TIME: f32 = 784.;
+pub(crate) const COMPACT_BREAK_SIZE: f32 = 696.;
+pub(crate) const COMPACT_BREAK_STATE: f32 = 608.;
+/// Longest hint in a Needs action row, in characters (§5.4.1).
+pub(crate) const ROW_HINT_MAX_CHARS: usize = 45;
+
+// ---- controls ---------------------------------------------------------------
+pub(crate) const CONTROL_SM: f32 = 24.;
+pub(crate) const CONTROL_MD: f32 = 28.;
+pub(crate) const CONTROL_LG: f32 = 32.;
+pub(crate) const BUTTON_MIN_W: f32 = 80.; // large buttons in dialogs
+pub(crate) const BUTTON_PRIMARY_MIN_W: f32 = 96.; // Download
+pub(crate) const SELECT_MIN_W: f32 = 160.;
+pub(crate) const NUMBER_FIELD_W: f32 = 120.;
+pub(crate) const TIME_FIELD_W: f32 = 72.;
+pub(crate) const CHECKBOX: f32 = 16.; // also the radio
+pub(crate) const CHECK_DASH: (f32, f32) = (8., 2.);
+pub(crate) const RADIO_DOT: f32 = 6.;
+pub(crate) const STATE_DOT: f32 = 6.;
+pub(crate) const ICON: f32 = 16.;
+pub(crate) const MARK: f32 = 12.; // state marks, chevrons, sort arrows, ticks
+pub(crate) const CARET_W: f32 = 1.5;
+pub(crate) const TAG_H: f32 = 18.;
+pub(crate) const GROUP_LABEL_H: f32 = 24.;
+pub(crate) const NAV_ITEM_H: f32 = 28.;
+pub(crate) const NAV_MARKER: (f32, f32) = (2., 16.);
+pub(crate) const MENU_ITEM_H: f32 = 28.;
+pub(crate) const MENU_GUTTER: f32 = 20.;
+pub(crate) const MENU_MIN_W: f32 = 180.;
+pub(crate) const MENU_MAX_W: f32 = 320.;
+pub(crate) const TOOLTIP_MAX_W: f32 = 280.;
+pub(crate) const SCROLLBAR_LANE: f32 = 10.;
+pub(crate) const SCROLLBAR_THUMB_W: f32 = 6.;
+pub(crate) const SCROLLBAR_THUMB_MIN: f32 = 24.;
+
+// ---- bars and charts (§5.5, §5.6) -------------------------------------------
+pub(crate) const BAR_H: f32 = 4.;
+pub(crate) const BAR_HEAD: (f32, f32) = (2., 8.);
+pub(crate) const DETAILS_BAR_H: f32 = 12.;
+pub(crate) const DETAILS_BAR_HEAD: (f32, f32) = (2., 18.);
+pub(crate) const BAR_TICK_H: f32 = 4.;
+pub(crate) const BAR_RETRY_H: f32 = 6.; // a retrying range, lower half of the details bar
+/// Width of the moving block of an indeterminate bar, as a share of the track.
+pub(crate) const BAR_INDETERMINATE: f32 = 0.28;
+pub(crate) const CHART_LINE: f32 = 1.5; // download line
+pub(crate) const CHART_LINE_THIN: f32 = 1.; // upload, limit, grid
+pub(crate) const CHART_DASH: (f32, f32) = (4., 4.);
+/// The empty state's mark: its two ranges as shares of the track (§6.5).
+pub(crate) const MARK_RANGES: [(f32, f32); 2] = [(0., 0.36), (0.60, 0.78)];
+
+// ---- sheets, dialogs, tables (§5.10 to §5.12, §5.20, §5.23) ------------------
+pub(crate) const SHEET_W: f32 = 560.;
+pub(crate) const SHEET_TOP: f32 = 48.; // below the window's top edge
+/// A sheet is at most the window's height minus this.
+pub(crate) const SHEET_WINDOW_MARGIN: f32 = 96.;
+pub(crate) const DIALOG_W: f32 = 420.; // also the failed-start window
+pub(crate) const TOAST_W: f32 = 360.;
+pub(crate) const THUMB: (f32, f32) = (96., 54.);
+pub(crate) const PRESET_ROW_H: f32 = 36.; // also Sound, Subtitles and editor table rows
+pub(crate) const TABLE_HEADER_H: f32 = 24.;
+pub(crate) const TABLE_ROW_H: f32 = 28.;
+pub(crate) const SHEET_LABEL_W: f32 = 88.; // "Sound", "Subtitles"
+pub(crate) const FMT_COL_QUALITY: f32 = 64.;
+pub(crate) const FMT_COL_CONTAINS: f32 = 88.;
+pub(crate) const FMT_COL_BITRATE: f32 = 64.;
+pub(crate) const FMT_COL_SIZE: f32 = 88.;
+pub(crate) const LIST_COL_NUMBER: f32 = 32.;
+pub(crate) const LIST_COL_DURATION: f32 = 56.;
+pub(crate) const TREE_INDENT: f32 = 16.;
+pub(crate) const FILE_COL_SIZE: f32 = 76.;
+pub(crate) const PEER_COL_CLIENT: f32 = 120.;
+pub(crate) const PEER_COL_PROGRESS: f32 = 48.;
+pub(crate) const PEER_COL_SPEED: f32 = 84.;
+pub(crate) const TRACKER_COL_STATUS: f32 = 120.;
+pub(crate) const TRACKER_COL_PEERS: f32 = 56.;
+pub(crate) const TRACKER_COL_NEXT: f32 = 84.;
+pub(crate) const LOG_COL_TIME: f32 = 64.;
+pub(crate) const REPORT_BOX_H: f32 = 160.;
+pub(crate) const EMPTY_TEXT_W: f32 = 360.;
+
+// ---- browser extension (§5.24); exported to its CSS with the rest ------------
+pub(crate) const EXT_POPUP_W: f32 = 320.;
+pub(crate) const EXT_ROW_H: f32 = 44.;
+pub(crate) const EXT_PLAYER_MIN: (f32, f32) = (200., 120.);
+
+// ---- settings (§5.13) -------------------------------------------------------
+pub(crate) const SETTINGS_NAV_W: f32 = 180.;
+pub(crate) const SETTINGS_LABEL_W: f32 = 180.;
+pub(crate) const SETTINGS_CONTENT_W: f32 = 520.;
+pub(crate) const SETTINGS_HELP_W: f32 = 340.;
+pub(crate) const SCHED_COL_DAYS: f32 = 140.;
+pub(crate) const SCHED_COL_LIMIT: f32 = 132.;
+pub(crate) const CAT_COL_NAME: f32 = 120.;
+pub(crate) const CAT_COL_FOLDER: f32 = 160.;
+
+// ---- elevation: (offset y, blur) in px; spread 0; colour from the theme ------
+pub(crate) const SHADOW_MENU: (f32, f32) = (4., 12.);
+pub(crate) const SHADOW_DIALOG: (f32, f32) = (12., 32.);
+
+// ---- motion, milliseconds (§7) ----------------------------------------------
+pub(crate) const MS_INDETERMINATE: u64 = 1400;
+pub(crate) const MS_SPINNER: u64 = 900;
+pub(crate) const MS_DONE_HOLD: u64 = 600;
+pub(crate) const MS_DONE_FADE: u64 = 200;
+pub(crate) const MS_PANEL_IN: u64 = 140;
+pub(crate) const MS_PANEL_OUT: u64 = 100;
+pub(crate) const MS_TOAST_IN: u64 = 160;
+pub(crate) const MS_TOAST_OUT: u64 = 120;
+pub(crate) const MS_TOOLTIP_DELAY: u64 = 500;
+pub(crate) const MS_SCROLLBAR_HIDE: u64 = 800;
+pub(crate) const MS_TOAST: u64 = 4000;
+pub(crate) const MS_TOAST_ACTION: u64 = 8000;
+/// How far a sheet, dialog or toast rises as it appears, in px.
+pub(crate) const PANEL_RISE: f32 = 8.;
+pub(crate) const SPEED_SAMPLES_METER: usize = 60;
+pub(crate) const SPEED_SAMPLES_GRAPH: usize = 300;
+
 // ---- the old look: goes once the views are restyled -------------------------
 
 /// The main content area.
