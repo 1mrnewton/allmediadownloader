@@ -103,20 +103,30 @@ impl Choosing {
         self.table_open |= matches!(row, Row::Format(_));
     }
 
-    /// Goes to the next row that can be chosen, or the one before. The rows
-    /// of the table count while it is open. It stops at the ends: going round
-    /// would throw the sheet from its last row to its first.
-    pub(super) fn step(&mut self, offer: &Offer, forward: bool) {
+    /// The rows in sight that can be chosen: those of the table count while
+    /// it is open.
+    fn rows(&self, offer: &Offer) -> impl Iterator<Item = Row> {
         let table = if self.table_open {
             offer.formats().len()
         } else {
             0
         };
-        let rows: Vec<Row> = (0..offer.presets.len())
+        (0..offer.presets.len())
             .map(Row::Preset)
             .chain((0..table).map(Row::Format))
             .filter(|row| is_available(offer, *row))
-            .collect();
+    }
+
+    /// Whether the keys have a row to go to.
+    pub(super) fn has_rows(&self, offer: &Offer) -> bool {
+        self.rows(offer).next().is_some()
+    }
+
+    /// Goes to the next row that can be chosen, or the one before. It stops
+    /// at the ends: going round would throw the sheet from its last row to
+    /// its first.
+    pub(super) fn step(&mut self, offer: &Offer, forward: bool) {
+        let rows: Vec<Row> = self.rows(offer).collect();
         let at = self.row.and_then(|row| rows.iter().position(|r| *r == row));
         let next = match (at, forward) {
             (None, true) => 0,
@@ -132,10 +142,13 @@ impl Choosing {
 
     /// Opens or closes the formats table. A choice that would go out of
     /// sight with it goes back to a preset: what is downloaded is always
-    /// something the sheet shows.
+    /// something the sheet shows. Without a preset to go back to nothing is
+    /// chosen, until the table opens again.
     pub(super) fn toggle_table(&mut self, offer: &Offer, default: Preset) {
         self.table_open = !self.table_open;
-        if !self.table_open && matches!(self.row, Some(Row::Format(_))) {
+        if self.table_open {
+            self.row = self.row.or_else(|| first_row(offer, default));
+        } else if matches!(self.row, Some(Row::Format(_))) {
             self.row = first_row(offer, default).filter(|row| matches!(row, Row::Preset(_)));
         }
     }

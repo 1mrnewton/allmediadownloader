@@ -376,7 +376,7 @@ impl FormatSheet {
     }
 
     fn has_quality(&self) -> bool {
-        self.chosen.row().is_some() || self.offer.presets.iter().any(|p| p.reason.is_none())
+        self.chosen.has_rows(&self.offer)
     }
 
     fn has_videos(&self) -> bool {

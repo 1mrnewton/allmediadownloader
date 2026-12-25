@@ -397,6 +397,31 @@ fn a_choice_does_not_go_out_of_sight_with_the_table(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_table_that_opens_again_is_there_for_the_keys(cx: &mut TestAppContext) {
+    let mut offer = one(&["a", "b", "c"]);
+    for preset in &mut offer.presets {
+        preset.reason = Some(Reason::NeedsFfmpeg);
+    }
+    formats(&mut offer)[0].reason = Some(Reason::Protected);
+    let mut sheet = open(offer, cx);
+    assert_eq!(sheet.chosen(), picked("b"));
+    sheet.keys("tab space");
+    assert_eq!(sheet.chosen(), None, "nothing in sight can be had");
+    sheet.keys("down");
+    assert_eq!(sheet.chosen(), None);
+    sheet.keys("space");
+    assert_eq!(sheet.chosen(), picked("b"));
+    sheet.keys("down");
+    assert_eq!(sheet.chosen(), picked("c"));
+    // The group is a stop for Tab again: the table's button, and back.
+    let quality = sheet.focused();
+    sheet.keys("tab");
+    assert_ne!(sheet.focused(), quality);
+    sheet.keys("shift-tab");
+    assert_eq!(sheet.focused(), quality);
+}
+
+#[gpui::test]
 fn with_nothing_available_there_is_no_download(cx: &mut TestAppContext) {
     let mut offer = one(&["a"]);
     for preset in &mut offer.presets {
