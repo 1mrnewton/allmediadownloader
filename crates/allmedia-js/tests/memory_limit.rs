@@ -140,6 +140,19 @@ fn one_string_listed_many_times_is_not_copied_out() {
 }
 
 #[test]
+fn a_string_the_engine_has_no_room_to_write_out_is_the_memory_limit() {
+    let mut js = sandbox();
+    // Three megabytes of text sit in the engine. To hand them over, the
+    // engine writes them out as UTF-8 in its own memory, two bytes for each
+    // of these letters: six megabytes more, which the limit of eight does
+    // not hold.
+    js.run("var text = '\u{e9}'.repeat(3 * 1024 * 1024);")
+        .expect("three megabytes fit");
+    assert_eq!(js.eval("text"), Err(JsError::MemoryLimit));
+    assert!(js.is_poisoned());
+}
+
+#[test]
 fn zero_memory_runs_nothing() {
     let mut js = Sandbox::new(Limits {
         memory_bytes: 0,
