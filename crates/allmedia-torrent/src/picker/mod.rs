@@ -31,8 +31,10 @@
 //!
 //! **Endgame.** When no wanted block is free any more, the ones that are
 //! still on their way are asked from further peers, each from three at most.
-//! The first one to arrive ends the other requests, and
-//! [`Received::New`] names the peers to send a cancel to. Pieces that are
+//! The third place is only for a peer that has sent something and was not
+//! [too late](Picker::timed_out) since, so that peers which never answer
+//! cannot take all three. The first one to arrive ends the other requests,
+//! and [`Received::New`] names the peers to send a cancel to. Pieces that are
 //! [reserved for one peer](#bad-peers) have no part in it, and do not keep it
 //! from the others.
 //!

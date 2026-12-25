@@ -148,9 +148,9 @@ impl Begun {
         Some(self.block(number))
     }
 
-    /// The block that is asked from the fewest peers, `peer` not being one
-    /// of them.
-    fn least_asked(&self, peer: PeerKey) -> Option<usize> {
+    /// The block that is asked from the fewest peers, and from fewer than
+    /// `most`, `peer` not being one of them.
+    fn least_asked(&self, peer: PeerKey, most: usize) -> Option<usize> {
         let candidates = self
             .blocks
             .iter()
@@ -160,19 +160,21 @@ impl Begun {
                     return None;
                 };
                 let count = asked.count();
-                (count < MOST_ASKED && !asked.has(peer)).then_some((count, number))
+                (count < most && !asked.has(peer)).then_some((count, number))
             });
         candidates.min().map(|(_, number)| number)
     }
 
-    /// True if `peer` can be asked for a block that others are asked for.
-    pub(super) fn can_ask_again(&self, peer: PeerKey) -> bool {
-        self.extendable > 0 && self.least_asked(peer).is_some()
+    /// True if `peer` can be asked for a block that others are asked for, but
+    /// fewer than `most`.
+    pub(super) fn can_ask_again(&self, peer: PeerKey, most: usize) -> bool {
+        self.extendable > 0 && self.least_asked(peer, most).is_some()
     }
 
-    /// Asks `peer` for a block that others are asked for already.
-    pub(super) fn ask_again(&mut self, peer: PeerKey) -> Option<Block> {
-        let number = self.least_asked(peer)?;
+    /// Asks `peer` for a block that others are asked for already, but fewer
+    /// than `most`, which is no more than [`MOST_ASKED`].
+    pub(super) fn ask_again(&mut self, peer: PeerKey, most: usize) -> Option<Block> {
+        let number = self.least_asked(peer, most)?;
         if let State::Asked(asked) = &mut self.blocks[number] {
             asked.add(peer);
             if asked.count() == MOST_ASKED {
@@ -301,25 +303,33 @@ mod tests {
         let mut piece = Begun::new(7, 2 * BLOCK_SIZE, Duration::ZERO);
         piece.ask_free(A);
         piece.ask_free(A);
-        assert!(!piece.can_ask_again(A) && piece.can_ask_again(B));
+        assert!(!piece.can_ask_again(A, MOST_ASKED) && piece.can_ask_again(B, MOST_ASKED));
         // The second time around it is the block with fewer peers.
-        assert_eq!(piece.ask_again(B), Some(block(0, BLOCK_SIZE)));
-        assert_eq!(piece.ask_again(C), Some(block(BLOCK_SIZE, BLOCK_SIZE)));
-        assert_eq!(piece.ask_again(C), Some(block(0, BLOCK_SIZE)));
-        assert_eq!(piece.ask_again(D), Some(block(BLOCK_SIZE, BLOCK_SIZE)));
+        assert_eq!(piece.ask_again(B, MOST_ASKED), Some(block(0, BLOCK_SIZE)));
+        assert_eq!(
+            piece.ask_again(C, MOST_ASKED),
+            Some(block(BLOCK_SIZE, BLOCK_SIZE))
+        );
+        // Both are asked from two peers now.
+        assert!(!piece.can_ask_again(D, 2));
+        assert_eq!(piece.ask_again(C, MOST_ASKED), Some(block(0, BLOCK_SIZE)));
+        assert_eq!(
+            piece.ask_again(D, MOST_ASKED),
+            Some(block(BLOCK_SIZE, BLOCK_SIZE))
+        );
         assert!(!piece.is_extendable());
-        assert_eq!(piece.ask_again(PeerKey(5)), None);
+        assert_eq!(piece.ask_again(PeerKey(5), MOST_ASKED), None);
 
         piece.release(0, A);
         assert!(piece.is_extendable() && !piece.has_free());
-        assert_eq!(piece.ask_again(D), Some(block(0, BLOCK_SIZE)));
+        assert_eq!(piece.ask_again(D, MOST_ASKED), Some(block(0, BLOCK_SIZE)));
     }
 
     #[test]
     fn an_arrival_says_who_else_was_asked() {
         let mut piece = Begun::new(7, 2 * BLOCK_SIZE, Duration::ZERO);
         piece.ask_free(A);
-        piece.ask_again(B);
+        piece.ask_again(B, MOST_ASKED);
         let asked = piece
             .arrive(0, B)
             .map(|asked| asked.iter().collect::<Vec<_>>());

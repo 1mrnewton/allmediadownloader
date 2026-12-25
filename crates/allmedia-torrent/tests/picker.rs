@@ -481,14 +481,24 @@ fn the_last_block_is_asked_from_a_second_peer_and_the_first_is_cancelled() {
     assert!(picker.is_complete() && !picker.is_endgame());
 }
 
+/// A picker with one piece of one block to go, and peers that have sent one
+/// each.
+fn before_the_last_block(peers: &[PeerKey]) -> Picker {
+    let count = peers.len() as u32 + 5;
+    let mut picker = past_the_start(&even(count, 1));
+    for peer in peers {
+        join(&mut picker, *peer, Bitfield::all(count));
+        let block = picker.next(*peer, 1, NOW);
+        deliver(&mut picker, *peer, &block);
+        picker.verified(block[0].index);
+    }
+    picker
+}
+
 #[test]
 fn a_block_is_asked_from_three_peers_at_most() {
-    let info = even(5, 1);
-    let mut picker = past_the_start(&info);
     let peers: Vec<PeerKey> = (1..=5).map(PeerKey).collect();
-    for peer in &peers {
-        join(&mut picker, *peer, Bitfield::all(5));
-    }
+    let mut picker = before_the_last_block(&peers);
     let asked: Vec<usize> = peers
         .iter()
         .map(|p| picker.next(*p, 9, NOW).len())
@@ -502,6 +512,23 @@ fn a_block_is_asked_from_three_peers_at_most() {
     picker.leave(peers[2]);
     picker.leave(peers[4]);
     assert!(!picker.is_endgame());
+}
+
+#[test]
+fn the_third_place_for_a_block_is_for_a_peer_that_answers() {
+    let mut picker = before_the_last_block(&[A, B]);
+    let silent = [10, 11, 12].map(PeerKey);
+    for peer in silent {
+        join(&mut picker, peer, Bitfield::all(7));
+    }
+    let asked = silent.map(|peer| picker.next(peer, 9, NOW).len());
+    assert_eq!(asked, [1, 1, 0]);
+    let block = picker.next(A, 9, NOW)[0];
+    assert_eq!(picker.next(B, 9, NOW), []);
+    // A let us wait for too long, so it is like those that never sent any.
+    assert!(picker.timed_out(A, block, NOW));
+    assert_eq!(picker.next(A, 9, NOW + s(30)), []);
+    assert_eq!(picker.next(B, 9, NOW + s(30)), [block]);
 }
 
 #[test]
