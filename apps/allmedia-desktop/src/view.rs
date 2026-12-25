@@ -14,7 +14,7 @@ use tokio::sync::broadcast::error::RecvError;
 use crate::{
     format,
     input::{Submit, TextInput},
-    theme::{self, FileKind, OneLine},
+    theme::{self, FeaturesExt, FileKind, OneLine},
 };
 
 /// Height of one list item, including the gap below it.
@@ -113,6 +113,9 @@ struct Toast {
 
 pub(crate) struct MainView {
     core: CoreHandle,
+    /// The interface font's family: the bundled one, or the system's if it
+    /// could not be registered.
+    font: SharedString,
     input: Entity<TextInput>,
     rows: Vec<Row>,
     filter: Filter,
@@ -130,7 +133,12 @@ pub(crate) struct MainView {
 }
 
 impl MainView {
-    pub(crate) fn new(core: CoreHandle, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(
+        core: CoreHandle,
+        font: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let input = cx.new(|cx| TextInput::new("Paste a link to a video, song or file", cx));
         let submit = cx.subscribe(&input, |this, _, _: &Submit, cx| this.add(cx));
         window.focus(&input.focus_handle(cx));
@@ -150,6 +158,7 @@ impl MainView {
 
         Self {
             core,
+            font: font.into(),
             input,
             rows: Vec::new(),
             filter: Filter::All,
@@ -1040,6 +1049,8 @@ impl Render for MainView {
             .relative()
             .size_full()
             .flex()
+            .font_family(self.font.clone())
+            .features(theme::features_ui())
             .when(!cfg!(target_os = "macos"), |d| d.bg(theme::sidebar()))
             .text_color(theme::text())
             .text_sm()

@@ -4,6 +4,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod assets;
+mod fonts;
 mod format;
 mod input;
 mod paths;
@@ -45,6 +46,7 @@ fn main() {
             input::bind_keys(cx);
             // Views read the theme from a global, so it exists before any
             // window does. Each window then sets it from its own appearance.
+            let font = fonts::register(cx);
             let choice = ThemeChoice::from_env();
             cx.set_global(choice.theme(cx.window_appearance()));
             cx.bind_keys([KeyBinding::new("secondary-q", Quit, None)]);
@@ -96,7 +98,7 @@ fn main() {
                         quit(on_close.clone(), cx);
                         false
                     });
-                    cx.new(|cx| MainView::new(core, window, cx))
+                    cx.new(|cx| MainView::new(core, font, window, cx))
                 }
             });
             if let Err(e) = opened {
