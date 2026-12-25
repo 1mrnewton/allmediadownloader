@@ -54,7 +54,7 @@ enum Link {
 }
 
 /// A file or a folder on a personal OneDrive.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, PartialEq, Eq)]
 struct Item {
     drive: String,
     id: String,
@@ -306,6 +306,11 @@ impl Folders for Visit<'_> {
     const ID: &'static str = ID;
     const OTHERS: &'static str = "notebooks and shortcuts";
     type Folder = Item;
+
+    /// The id starts with that of the drive.
+    fn key(folder: &Item) -> &str {
+        &folder.id
+    }
 
     fn list<'a>(
         &'a self,

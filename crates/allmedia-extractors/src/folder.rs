@@ -4,7 +4,7 @@
 //! An extractor says how to list one folder ([`Folders`]); opening the ones
 //! inside, the limits, and saying what was left out is done here.
 
-use std::{collections::HashSet, future::poll_fn, hash::Hash, task::Poll};
+use std::{collections::HashSet, future::poll_fn, task::Poll};
 
 use allmedia_extract::{
     BoxFuture, ExtractError, Extraction, Url,
@@ -28,8 +28,12 @@ pub(crate) trait Folders: Sync {
     /// What the service keeps in folders besides files and folders, in the
     /// plural, e.g. "Google documents".
     const OTHERS: &'static str;
-    /// All it takes to open a folder. Equal for the same folder only.
-    type Folder: Clone + Eq + Hash + Send + Sync;
+    /// All it takes to open a folder.
+    type Folder: Send + Sync;
+
+    /// What tells one folder from another. The same for the same folder,
+    /// however it was found.
+    fn key(folder: &Self::Folder) -> &str;
 
     /// Lists one folder, without opening those in it. After `room` files,
     /// listing may stop.
@@ -99,11 +103,11 @@ pub(crate) async fn playlist<S: Folders>(
     mut root: Root<'_, S::Folder>,
 ) -> Result<Extraction, ExtractError> {
     let mut found = Found::default();
-    let mut seen = HashSet::from([root.folder.clone()]);
+    let mut seen = HashSet::from([S::key(&root.folder).to_owned()]);
     // What the shared folder answers is the answer to the link.
     let mut first = service.list(&root.folder, MAX_FILES).await?;
     root.name = root.name.or_else(|| first.name.take());
-    let mut level = found.take(first, &mut seen);
+    let mut level = found.take::<S>(first, &mut seen);
     let mut opened = 0;
     for depth in 1.. {
         if level.is_empty() {
@@ -133,7 +137,7 @@ pub(crate) async fn playlist<S: Folders>(
             let lists = now.iter().map(|folder| service.list(folder, room));
             for list in side_by_side(lists.collect()).await {
                 match list {
-                    Ok(contents) => next.extend(found.take(contents, &mut seen)),
+                    Ok(contents) => next.extend(found.take::<S>(contents, &mut seen)),
                     // Asking again later would not open it either.
                     Err(
                         why @ (ExtractError::LoginRequired
@@ -161,17 +165,17 @@ pub(crate) async fn playlist<S: Folders>(
 impl Found {
     /// Adds what one folder holds. Returns the folders in it that were not
     /// seen before: a shortcut can lead back up.
-    fn take<F: Clone + Eq + Hash>(
+    fn take<S: Folders>(
         &mut self,
-        contents: Contents<F>,
-        seen: &mut HashSet<F>,
-    ) -> Vec<F> {
+        contents: Contents<S::Folder>,
+        seen: &mut HashSet<String>,
+    ) -> Vec<S::Folder> {
         self.others += contents.others;
         let room = MAX_FILES - self.files.len();
         self.full |= contents.cut || contents.files.len() > room;
         self.files.extend(contents.files.into_iter().take(room));
         let mut folders = contents.folders;
-        folders.retain(|folder| seen.insert(folder.clone()));
+        folders.retain(|folder| seen.insert(S::key(folder).to_owned()));
         folders
     }
 
@@ -331,6 +335,10 @@ mod tests {
         const ID: &'static str = "fake";
         const OTHERS: &'static str = "notebooks";
         type Folder = String;
+
+        fn key(folder: &String) -> &str {
+            folder
+        }
 
         fn list<'a>(
             &'a self,

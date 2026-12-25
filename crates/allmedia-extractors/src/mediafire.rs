@@ -120,7 +120,7 @@ impl Extractor for MediaFire {
 }
 
 /// A folder, and which kinds of things are in it.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug)]
 struct Folder {
     key: String,
     files: bool,
@@ -214,6 +214,10 @@ impl Folders for Api<'_> {
     const ID: &'static str = ID;
     const OTHERS: &'static str = "MediaFire items that aren't files";
     type Folder = Folder;
+
+    fn key(folder: &Folder) -> &str {
+        &folder.key
+    }
 
     fn list<'a>(
         &'a self,

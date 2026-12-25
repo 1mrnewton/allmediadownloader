@@ -39,7 +39,7 @@ enum Link {
 }
 
 /// How a file or a folder is asked for.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Shared {
     id: String,
     /// Links to what was shared before late 2021 may carry a second key, and
@@ -306,6 +306,11 @@ impl Folders for Pages<'_> {
     const ID: &'static str = ID;
     const OTHERS: &'static str = "Google documents";
     type Folder = Shared;
+
+    /// Not the resource key: some links to a folder have it and some don't.
+    fn key(folder: &Shared) -> &str {
+        &folder.id
+    }
 
     fn list<'a>(
         &'a self,

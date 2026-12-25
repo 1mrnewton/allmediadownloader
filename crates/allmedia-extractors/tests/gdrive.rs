@@ -157,7 +157,8 @@ fn folder_page(name: &str, entries: impl IntoIterator<Item = (String, String)>) 
 
 #[tokio::test]
 async fn a_folder_with_files_and_a_folder() {
-    // The folder inside leads back up as well, as a shortcut can.
+    // The folder inside leads back up as well, as a shortcut can: once as it
+    // was shared, once with a key the link that was given doesn't have.
     let inside = folder_page(
         "More",
         [
@@ -166,9 +167,17 @@ async fn a_folder_with_files_and_a_folder() {
                 "https://drive.google.com/file/d/1SampleSampleSampleSampleSample003/view".into(),
             ),
             ("Up".to_owned(), FOLDER_LINK.replace("?usp=sharing", "")),
+            (
+                "Up again".to_owned(),
+                FOLDER_LINK.replace("usp=sharing", "resourcekey=0-SampleKey"),
+            ),
         ],
     );
-    let pages = vec![Page::new(TOP, HTML, FOLDER), Page::new(SUB, HTML, inside)];
+    let pages = vec![
+        Page::new(TOP, HTML, FOLDER),
+        Page::new(&format!("{TOP}&resourcekey=0-SampleKey"), HTML, FOLDER),
+        Page::new(SUB, HTML, inside),
+    ];
     let found = list(pages, FOLDER_LINK).await.expect("list");
     assert_eq!(found.extractor, "gdrive");
     assert_eq!(found.id, "1SampleSampleSampleSampleSampleTop");
