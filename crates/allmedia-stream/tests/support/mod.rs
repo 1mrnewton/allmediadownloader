@@ -74,6 +74,9 @@ pub struct Reply {
     pub length: Length,
     /// Close the connection after this many body bytes.
     pub cut_at: Option<usize>,
+    /// Waited after the last byte of the answer, before the connection is
+    /// closed.
+    pub linger: Duration,
 }
 
 /// What `Content-Length` says.
@@ -96,6 +99,7 @@ impl Reply {
             delay: Duration::ZERO,
             length: Length::Auto,
             cut_at: None,
+            linger: Duration::ZERO,
         }
     }
 
@@ -145,6 +149,11 @@ impl Reply {
         self
     }
 
+    pub fn linger(mut self, linger: Duration) -> Self {
+        self.linger = linger;
+        self
+    }
+
     pub fn cut_at(mut self, bytes: usize) -> Self {
         self.cut_at = Some(bytes);
         self
@@ -156,6 +165,7 @@ struct Shared {
     log: Mutex<Vec<Request>>,
     active: AtomicUsize,
     max_active: AtomicUsize,
+    sent: AtomicUsize,
 }
 
 /// A running server. It stops when this is dropped.
@@ -219,6 +229,11 @@ impl Server {
             .iter()
             .filter(|request| request.target == target)
             .count()
+    }
+
+    /// How many answers have been sent to their last byte.
+    pub fn sent(&self) -> usize {
+        self.shared.sent.load(Ordering::SeqCst)
     }
 
     /// The most requests that were being answered at the same moment.
@@ -287,6 +302,7 @@ async fn answer(
     let written = write(&mut socket, &reply).await;
     shared.active.fetch_sub(1, Ordering::SeqCst);
     written?;
+    shared.sent.fetch_add(1, Ordering::SeqCst);
     socket.shutdown().await
 }
 
@@ -322,7 +338,9 @@ async fn write(socket: &mut TcpStream, reply: &Reply) -> std::io::Result<()> {
         None => &reply.body,
     };
     socket.write_all(body).await?;
-    socket.flush().await
+    socket.flush().await?;
+    tokio::time::sleep(reply.linger).await;
+    Ok(())
 }
 
 /// A client that gives up at once instead of retrying by itself, so a test

@@ -10,11 +10,12 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU16, Ordering},
+        atomic::{AtomicU16, Ordering},
     },
     time::{Duration, Instant},
 };
 
+use allmedia_net::Net;
 use allmedia_stream::{
     Cancel, Container, FetchOptions, Fetched, Limits, PieceError, PieceId, Progress, ProgressFn,
     Resolution, StreamError, StreamRequest,
@@ -1375,13 +1376,16 @@ async fn of_several_servers_the_first_is_used() {
 /// A manifest near the size limit, with as much to read as it may have.
 fn heavy_manifest() -> String {
     let entry = "<SegmentURL media='s' mediaRange='1-2'/>";
-    let filler = "<x a='1' b='2' c='3'/>".repeat(390_000);
+    let filler = "<x a='11111' b='22222'/>".repeat(390_000);
     let list = format!("<SegmentList>{}</SegmentList>", entry.repeat(99_000));
     one(8, &format!("{filler}{list}"))
 }
 
 fn heavy_playlist() -> String {
-    let segments = "#EXTINF:4,\n//\u{fc}\u{fc}\u{fc}.example/a\n".repeat(99_000);
+    // The first ones are on the test's own server. It never answers for them,
+    // so nobody looks the other names up.
+    let segments = "#EXTINF:4,\nheld\n".repeat(100)
+        + &"#EXTINF:4,\n//\u{fc}\u{fc}\u{fc}.example/a\n".repeat(99_000);
     let tail = "#EXT-X-ENDLIST\n";
     let head = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n";
     let filler = "#\n".repeat((16 * 1024 * 1024 - segments.len() - 100) / 2);
@@ -1390,6 +1394,10 @@ fn heavy_playlist() -> String {
 
 /// The word to stop comes while the text is being read, on a runtime with
 /// one thread: nothing else could run if that thread were busy with it.
+///
+/// How long is long is measured here: it is what this machine takes to read
+/// the text, now. A busy machine can keep any thread waiting for a while, but
+/// not every time; reading on the wrong thread does.
 #[test]
 fn a_cancel_is_heard_while_a_hostile_text_is_read() {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1399,64 +1407,104 @@ fn a_cancel_is_heard_while_a_hostile_text_is_read() {
     runtime.block_on(async {
         for (text, is_dash) in [(heavy_manifest(), true), (heavy_playlist(), false)] {
             assert!(text.len() > 12_000_000 && text.len() <= 16 * 1024 * 1024);
-            let served = Arc::new(AtomicBool::new(false));
-            let server = Server::start({
-                let served = Arc::clone(&served);
-                move |_| {
-                    served.store(true, Ordering::SeqCst);
-                    Reply::ok(text.as_str())
-                }
+            let server = Server::start(move |request| match request.path() {
+                "/v/x" => Reply::ok(text.as_str()),
+                // No piece comes: only the word to stop ends a fetch.
+                _ => Reply::status(404).delay(Duration::from_secs(3600)),
             })
             .await;
-            let folder = folder("dash-cancel");
-            let cancel = Cancel::new();
-            let options = FetchOptions {
-                cancel: cancel.clone(),
-                ..options()
-            };
             let request = StreamRequest::new(server.url("/v/x"));
-            let net = net();
-            let fetching = async {
-                let result = if is_dash {
-                    dash::fetch(&net, &request, "v", &folder, &options).await
+            let (net, limits) = (net(), Limits::default());
+
+            let planning = async {
+                if is_dash {
+                    dash::plan(&net, &request, &limits).await.unwrap();
                 } else {
-                    allmedia_stream::fetch(&net, &request, &folder, &options).await
-                };
-                (result, Instant::now())
-            };
-            let stopping = async {
-                // The text has arrived in a moment; then it is being read.
-                while !served.load(Ordering::SeqCst) {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    let plan = allmedia_stream::plan(&net, &request, &limits);
+                    plan.await.unwrap();
                 }
-                // The longest this thread was kept from looking at its clock.
-                let mut longest = Duration::ZERO;
-                let mut last = Instant::now();
-                for _ in 0..60 {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                    longest = longest.max(last.elapsed());
-                    last = Instant::now();
-                }
-                cancel.cancel();
-                (Instant::now(), longest)
+                Instant::now()
             };
-            let ((result, ended), (asked, longest)) = tokio::join!(fetching, stopping);
-            // Read on this thread, either text would keep it for longer.
-            assert!(
-                longest < Duration::from_millis(500),
-                "{is_dash}: {longest:?}"
-            );
-            assert!(
-                matches!(result, Err(StreamError::Cancelled)),
-                "{is_dash}: {result:?}"
-            );
-            let waited = ended.saturating_duration_since(asked);
-            assert!(waited < Duration::from_secs(2), "{waited:?}");
-            std::fs::remove_dir_all(folder).unwrap();
+            let (ended, arrived) = tokio::join!(planning, next_answer(&server));
+            let whole = ended.saturating_duration_since(arrived);
+
+            let mut tries = 0;
+            loop {
+                let (longest, waited) =
+                    cancel_while_reading(&net, &server, is_dash, whole / 4).await;
+                if longest < whole / 2 && waited < whole / 2 {
+                    break;
+                }
+                tries += 1;
+                assert!(
+                    tries < 10,
+                    "dash {is_dash}: {whole:?} to read it all, but the thread was away for \
+                     {longest:?} and the end came after {waited:?}"
+                );
+            }
         }
     });
     // Its blocking thread may still be at the manifest.
     runtime.shutdown_background();
+}
+
+/// Waits until `server` has sent the last byte of one more answer.
+async fn next_answer(server: &Server) -> Instant {
+    let before = server.sent();
+    while server.sent() == before {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    Instant::now()
+}
+
+/// Cancels a fetch this long `after` it got its text from `server`. Returns
+/// the longest time in which nothing else could run, and how long the fetch
+/// then took to end.
+async fn cancel_while_reading(
+    net: &Net,
+    server: &Server,
+    is_dash: bool,
+    after: Duration,
+) -> (Duration, Duration) {
+    let request = StreamRequest::new(server.url("/v/x"));
+    let folder = folder("dash-cancel");
+    let cancel = Cancel::new();
+    let options = FetchOptions {
+        cancel: cancel.clone(),
+        ..options()
+    };
+    let fetching = async {
+        let result = if is_dash {
+            dash::fetch(net, &request, "v", &folder, &options).await
+        } else {
+            allmedia_stream::fetch(net, &request, &folder, &options).await
+        };
+        (result, Instant::now())
+    };
+    let stopping = async {
+        let sent = server.sent();
+        let mut arrived = None;
+        // The longest this thread was kept from looking at its clock, from
+        // the start on: it may be away before it sees that the text is here.
+        let (mut last, mut longest) = (Instant::now(), Duration::ZERO);
+        while arrived.is_none_or(|arrived: Instant| arrived.elapsed() < after) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            longest = longest.max(last.elapsed());
+            last = Instant::now();
+            if arrived.is_none() && server.sent() > sent {
+                arrived = Some(last);
+            }
+        }
+        cancel.cancel();
+        (Instant::now(), longest)
+    };
+    let ((result, ended), (asked, longest)) = tokio::join!(fetching, stopping);
+    assert!(
+        matches!(result, Err(StreamError::Cancelled)),
+        "dash {is_dash}: {result:?}"
+    );
+    std::fs::remove_dir_all(folder).unwrap();
+    (longest, ended.saturating_duration_since(asked))
 }
 
 #[tokio::test]
