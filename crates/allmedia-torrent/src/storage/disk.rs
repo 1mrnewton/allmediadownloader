@@ -140,8 +140,8 @@ impl DiskStorage {
         self.files.create_empty_files(&self.files.selection())
     }
 
-    /// Flushes the content of every file written to so far from the memory of
-    /// the system to the disk itself.
+    /// Flushes the content of every file written to since the last call from
+    /// the memory of the system to the disk itself.
     pub fn sync(&self) -> Result<(), Error> {
         let mut keys: Vec<Key> = self
             .files
@@ -367,7 +367,7 @@ impl Disk {
             (Key::Parts, None) => return Ok(()),
         };
         let open = || self.folder.root.open_to_write(path);
-        let Some(handle) = self.folder.handles.get(key, true, open)? else {
+        let Some(handle) = self.folder.handles.get_to_sync(key, open)? else {
             return Err(Error::Missing(self.folder.root.full(path)));
         };
         handle

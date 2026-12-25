@@ -749,6 +749,32 @@ fn a_state_saved_after_a_file_was_cut_short_is_not_believed() {
 }
 
 #[test]
+fn a_file_is_flushed_only_if_it_was_written_to() {
+    let torrent = three();
+    let folder = Folder::new();
+    let storage = DiskStorage::open(folder.root(), &torrent.info, Selection::all()).unwrap();
+    torrent.fetch_wanted(&storage);
+    storage.sync().unwrap();
+    // Saving a state closes the files, so flushing one again would open it.
+    // Somebody moved one that is finished, and nobody needs to care.
+    storage.save_state().unwrap();
+    fs::remove_file(storage.path(0).unwrap()).unwrap();
+    storage.sync().unwrap();
+
+    // Written to again, it is flushed again.
+    assert!(!storage.verify(0).unwrap());
+    torrent.fetch(&storage, 0);
+    storage.save_state().unwrap();
+    let path = storage.path(0).unwrap();
+    fs::remove_file(&path).unwrap();
+    let result = storage.sync();
+    assert!(
+        matches!(&result, Err(Error::Missing(at)) if *at == path),
+        "{result:?}"
+    );
+}
+
+#[test]
 fn a_state_covers_the_side_file() {
     let torrent = three();
     let folder = Folder::new();

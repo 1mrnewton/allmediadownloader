@@ -52,6 +52,8 @@ struct Open {
 pub(super) struct Handle<'a> {
     file: Arc<File>,
     key: Key,
+    /// Whether it is there to be written to.
+    writes: bool,
     handles: &'a Handles,
 }
 
@@ -72,16 +74,39 @@ impl Handles {
     /// The file `key`, for reading or for reading and writing. `open` opens
     /// it if it is not open that way; it gives `None`, and so does this, if
     /// there is no such file.
+    ///
+    /// A file got for writing counts as written to once the handle is let go.
     pub(super) fn get(
         &self,
         key: Key,
         write: bool,
         open: impl FnOnce() -> Result<Option<File>, Error>,
     ) -> Result<Option<Handle<'_>>, Error> {
+        self.get_for(key, write, write, open)
+    }
+
+    /// The file `key`, to flush it. Windows only does that for a file that
+    /// is open for writing, but nothing is written here, so the file does not
+    /// count as written to.
+    pub(super) fn get_to_sync(
+        &self,
+        key: Key,
+        open: impl FnOnce() -> Result<Option<File>, Error>,
+    ) -> Result<Option<Handle<'_>>, Error> {
+        self.get_for(key, true, false, open)
+    }
+
+    fn get_for(
+        &self,
+        key: Key,
+        writable: bool,
+        writes: bool,
+        open: impl FnOnce() -> Result<Option<File>, Error>,
+    ) -> Result<Option<Handle<'_>>, Error> {
         let mut state = self.lock();
         loop {
             let in_the_way = match state.open.get(&key) {
-                Some(open) if open.writable || !write => break,
+                Some(open) if open.writable || !writable => break,
                 // Open for reading only: closed first, as soon as it can be.
                 Some(open) => (open.users == 0).then_some(key),
                 None if state.open.len() < self.limit => {
@@ -90,7 +115,7 @@ impl Handles {
                     };
                     let open = Open {
                         file: Arc::new(file),
-                        writable: write,
+                        writable,
                         users: 0,
                         last_used: 0,
                     };
@@ -118,15 +143,13 @@ impl Handles {
         }
         state.clock += 1;
         let now = state.clock;
-        if write {
-            state.written.insert(key);
-        }
         Ok(state.open.get_mut(&key).map(|open| {
             open.users += 1;
             open.last_used = now;
             Handle {
                 file: open.file.clone(),
                 key,
+                writes,
                 handles: self,
             }
         }))
@@ -167,6 +190,11 @@ impl Deref for Handle<'_> {
 impl Drop for Handle<'_> {
     fn drop(&mut self) {
         let mut state = self.handles.lock();
+        if self.writes {
+            // Now and not when it was got: a flush in between may have come
+            // before the bytes.
+            state.written.insert(self.key);
+        }
         if let Some(open) = state.open.get_mut(&self.key) {
             open.users -= 1;
         }
@@ -303,6 +331,21 @@ mod tests {
         let handle = handles.get(Key::Parts, false, || panic!("it is open"));
         drop(handle.unwrap());
         assert_eq!(handles.take_written(), HashSet::from([Key::Parts]));
+    }
+
+    #[test]
+    fn a_file_is_to_be_flushed_once_it_was_written_to() {
+        let handles = Handles::new(4);
+        let writing = handles.get(Key::Parts, true, some_file).unwrap();
+        // The bytes may still be on their way.
+        assert!(handles.take_written().is_empty());
+        drop(writing);
+        assert_eq!(handles.take_written(), HashSet::from([Key::Parts]));
+        // Flushing it is not writing to it, whether it is open or not.
+        drop(handles.get_to_sync(Key::Parts, some_file).unwrap());
+        handles.close_idle();
+        drop(handles.get_to_sync(Key::Parts, some_file).unwrap());
+        assert!(handles.take_written().is_empty());
     }
 
     #[test]
