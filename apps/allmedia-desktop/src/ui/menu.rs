@@ -268,6 +268,9 @@ impl Menu {
     ) -> Entity<Self> {
         let back = window.focused(cx);
         let focus = cx.focus_handle();
+        // When a mouse press opens it, the element under the pointer would
+        // take the focus back.
+        window.prevent_default();
         window.focus(&focus);
         cx.new(|_| Self {
             entries,

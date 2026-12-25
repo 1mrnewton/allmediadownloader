@@ -81,6 +81,9 @@ impl Dialog {
     ) -> Entity<Self> {
         let back = window.focused(cx);
         let (cancel, action) = (cx.focus_handle(), cx.focus_handle());
+        // When a mouse press opens it, the element under the pointer would
+        // take the focus back.
+        window.prevent_default();
         window.focus(if danger { &cancel } else { &action });
         cx.new(|cx| Self {
             text,
