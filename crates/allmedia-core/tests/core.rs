@@ -100,6 +100,18 @@ fn is(state: JobState) -> impl Fn(&JobView) -> bool {
     move |j| j.state == state
 }
 
+/// Polls until `f` holds, or panics after 10 s.
+async fn wait_until(what: &str, f: impl Fn() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !f() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 /// Makes the server cut every download connection after 300 KiB. A download
 /// over one connection then saves some progress and can't finish (the
 /// engine gives up long after a test's own time limit), so a test can catch
@@ -434,6 +446,47 @@ async fn removing_a_running_download_cleans_up() {
     }
     assert!(!dest.exists());
     core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_with_files_deletes_a_file_that_finishes_meanwhile() {
+    // The file arrives in one read. With a speed limit of its own size per
+    // second, the engine then waits most of a second before it writes those
+    // bytes, and a pause in that time can no longer stop it from finishing.
+    // That is the moment the removal is sent.
+    let server = serve(ServerConfig::new(2 * KIB)).await;
+    let dir = temp_dir("remove-finishing");
+    let mut cfg = config(&dir);
+    cfg.connections = 1;
+    let core = Core::spawn(cfg).await.unwrap();
+    core.set_speed_limit(2 * KIB as u64).await.unwrap();
+
+    let id = core
+        .add(AddRequest::new(server.url().as_str()))
+        .await
+        .unwrap();
+    let dest = wait_for(&core, id, "download start", is(JobState::Downloading))
+        .await
+        .dest
+        .unwrap();
+    let part = dest.with_file_name("file.bin.amdpart");
+    wait_until("the request for the file", || {
+        !ranges_since(&server, 0).is_empty()
+    })
+    .await;
+    // The server answers at once; give the bytes time to reach the engine.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    core.remove(id, true).await.unwrap();
+    assert!(core.list().await.unwrap().is_empty());
+
+    // Whether the download finished, as arranged, or was stopped in time
+    // after all: nothing of it may stay in the folder.
+    wait_until("the file and its partial data to be deleted", || {
+        !part.exists() && !dest.exists()
+    })
+    .await;
+    core.shutdown().await.unwrap();
+    assert!(!part.exists() && !dest.exists());
 }
 
 #[tokio::test(flavor = "multi_thread")]
