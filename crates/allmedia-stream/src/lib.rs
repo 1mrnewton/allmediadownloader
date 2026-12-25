@@ -7,6 +7,7 @@
 mod control;
 mod error;
 mod limits;
+mod pieces;
 mod plan;
 mod playlist;
 mod request;

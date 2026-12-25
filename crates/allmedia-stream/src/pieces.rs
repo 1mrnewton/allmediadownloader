@@ -1,0 +1,441 @@
+//! From a media playlist to the list of pieces to bring to disk. No I/O.
+
+use std::time::Duration;
+
+use allmedia_hls::{ByteRange, MediaPlaylist, Protection};
+use url::Url;
+
+use crate::{Limits, PieceId, StreamError, request::is_http};
+
+/// One file to bring to disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Piece {
+    pub(crate) id: PieceId,
+    pub(crate) url: Url,
+    /// The part of the file at `url` that is this piece, or `None` for the
+    /// whole file.
+    pub(crate) range: Option<ByteRange>,
+    /// The piece's file name in the folder.
+    pub(crate) name: String,
+    /// What makes this the same piece when the stream is planned again: see
+    /// [`identity`].
+    pub(crate) identity: u64,
+    /// What the piece is encrypted with, when it is.
+    pub(crate) key: Option<PieceKey>,
+}
+
+/// The key of a piece under ordinary AES-128 encryption.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PieceKey {
+    pub(crate) uri: Url,
+    pub(crate) iv: [u8; 16],
+    /// The media sequence number; `None` for the initialization section.
+    pub(crate) sequence: Option<u64>,
+}
+
+/// Everything a fetch needs to know about a playlist.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Layout {
+    /// The initialization section first, if there is one, then the segments
+    /// in playback order.
+    pub(crate) pieces: Vec<Piece>,
+    /// The first piece is the initialization section.
+    pub(crate) has_init: bool,
+    pub(crate) duration: Duration,
+    /// Indexes into the segments: each one is the first segment after an
+    /// `EXT-X-DISCONTINUITY`.
+    pub(crate) discontinuities: Vec<usize>,
+}
+
+/// Checks that a playlist can be fetched and lists its pieces.
+///
+/// Everything that can be refused from the playlist alone is refused here,
+/// before a single piece is asked for: DRM, a live stream, encryption
+/// nobody can undo, a link that is not http, a declared size past the
+/// limits.
+pub(crate) fn layout(
+    media: &MediaPlaylist,
+    limits: &Limits,
+    can_decrypt: bool,
+) -> Result<Layout, StreamError> {
+    let protection = media.protection();
+    if let Protection::Drm(system) = &protection {
+        return Err(StreamError::Drm {
+            system: system.to_string(),
+        });
+    }
+    if media.is_live() {
+        return Err(StreamError::Live);
+    }
+    if protection == Protection::Aes128 && !can_decrypt {
+        return Err(StreamError::Encrypted);
+    }
+    let Some(first) = media.segments.first() else {
+        return Err(StreamError::NoSegments);
+    };
+    if media.segments.len() > limits.max_segments {
+        return Err(StreamError::TooManySegments {
+            limit: limits.max_segments,
+        });
+    }
+
+    let mut pieces = Vec::with_capacity(media.segments.len() + 1);
+    if let Some(map) = first.map.as_deref() {
+        let key = match map.protection() {
+            Protection::Clear => None,
+            // The parser refuses an encrypted section without an IV, so the
+            // key is always there.
+            _ => Some(map.aes128().ok_or(StreamError::Encrypted)?),
+        };
+        pieces.push(Piece {
+            id: PieceId::Init,
+            url: map.uri.clone(),
+            range: map.byte_range,
+            name: format!("init.{}", extension(&map.uri)),
+            identity: identity(&map.uri, map.byte_range),
+            key: key.map(|key| PieceKey {
+                uri: key.key_uri.clone(),
+                iv: key.iv,
+                sequence: None,
+            }),
+        });
+    }
+    let has_init = !pieces.is_empty();
+
+    let mut discontinuities = Vec::new();
+    for (index, segment) in media.segments.iter().enumerate() {
+        if segment.map != first.map {
+            return Err(StreamError::Unsupported(
+                "a playlist whose initialization section changes part way through",
+            ));
+        }
+        if segment.discontinuity && index > 0 {
+            discontinuities.push(index);
+        }
+        let key = match segment.protection() {
+            Protection::Clear => None,
+            _ => Some(segment.aes128().ok_or(StreamError::Encrypted)?),
+        };
+        pieces.push(Piece {
+            id: PieceId::Segment(index),
+            url: segment.uri.clone(),
+            range: segment.byte_range,
+            name: format!("seg-{index:06}.{}", extension(&segment.uri)),
+            identity: identity(&segment.uri, segment.byte_range),
+            key: key.map(|key| PieceKey {
+                uri: key.key_uri.clone(),
+                iv: key.iv,
+                sequence: Some(segment.sequence),
+            }),
+        });
+    }
+
+    let mut declared: u64 = 0;
+    for piece in &pieces {
+        if !is_http(&piece.url) {
+            return Err(StreamError::BadLink {
+                piece: Some(piece.id),
+            });
+        }
+        let Some(range) = piece.range else { continue };
+        if range.length == 0 {
+            return Err(StreamError::Unsupported("a byte range of no bytes"));
+        }
+        if range.length > limits.max_piece_bytes {
+            return Err(StreamError::TooLarge {
+                piece: Some(piece.id),
+                limit: limits.max_piece_bytes,
+            });
+        }
+        declared = declared.saturating_add(range.length);
+    }
+    if let Some(limit) = limits.max_total_bytes
+        && declared > limit
+    {
+        return Err(StreamError::TooLarge { piece: None, limit });
+    }
+
+    let seconds = media.total_duration();
+    Ok(Layout {
+        pieces,
+        has_init,
+        duration: Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX),
+        discontinuities,
+    })
+}
+
+/// The last part of a link's path: `seg-12.ts` of `/show/720p/seg-12.ts`.
+fn file_name(url: &Url) -> &str {
+    url.path().rsplit('/').next().unwrap_or_default()
+}
+
+/// The extension a piece's file gets: the link's own when it is short and
+/// plain, otherwise `bin`. The name on disk never takes anything else from
+/// the link.
+fn extension(url: &Url) -> String {
+    let plain = |extension: &&str| {
+        (1..=5).contains(&extension.len()) && extension.bytes().all(|b| b.is_ascii_alphanumeric())
+    };
+    file_name(url)
+        .rsplit_once('.')
+        .map(|(_, extension)| extension)
+        .filter(plain)
+        .map_or_else(|| "bin".to_owned(), str::to_ascii_lowercase)
+}
+
+/// What makes a piece the same piece when the stream is planned again: the
+/// file name at the end of its link's path, and its byte range.
+///
+/// The host, the folders and the query string are left out on purpose.
+/// Signed links change them every time a stream is planned, and a fetch that
+/// carries on after an expired link must still know its pieces. The piece's
+/// place in the playlist is part of its name on disk, so that counts too.
+fn identity(url: &Url, range: Option<ByteRange>) -> u64 {
+    // FNV-1a, 64 bits: small, and the same on every system and in every
+    // version, which a hasher from the standard library does not promise.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |bytes: &[u8]| {
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    feed(file_name(url).as_bytes());
+    match range {
+        Some(range) => {
+            feed(&[1]);
+            feed(&range.offset.to_le_bytes());
+            feed(&range.length.to_le_bytes());
+        }
+        None => feed(&[0]),
+    }
+    hash
+}
+
+#[cfg(test)]
+mod tests {
+    use allmedia_hls::{Playlist, parse};
+
+    use super::*;
+
+    fn media(text: &str) -> MediaPlaylist {
+        let base = Url::parse("https://media.example/show/720p/index.m3u8").expect("a url");
+        match parse(text, &base).expect("a playlist") {
+            Playlist::Media(media) => media,
+            Playlist::Master(_) => panic!("expected a media playlist"),
+        }
+    }
+
+    fn plain(text: &str) -> Result<Layout, StreamError> {
+        layout(&media(text), &Limits::default(), false)
+    }
+
+    const TS: &str = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n\
+        #EXTINF:6.0,\nseg-0.ts?token=abc\n\
+        #EXTINF:5.5,\nhttps://cdn.example/x/seg-1.TS\n\
+        #EXT-X-DISCONTINUITY\n\
+        #EXTINF:2.25,\nsegment\n\
+        #EXT-X-ENDLIST\n";
+
+    #[test]
+    fn segments_are_listed_in_order_with_names_of_our_own() {
+        let layout = plain(TS).expect("a layout");
+        assert!(!layout.has_init);
+        let names: Vec<&str> = layout.pieces.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["seg-000000.ts", "seg-000001.ts", "seg-000002.bin"]);
+        assert_eq!(layout.pieces[1].id, PieceId::Segment(1));
+        assert_eq!(
+            layout.pieces[1].url.as_str(),
+            "https://cdn.example/x/seg-1.TS"
+        );
+        assert_eq!(layout.duration, Duration::from_millis(13_750));
+        assert_eq!(layout.discontinuities, [2]);
+        assert!(layout.pieces.iter().all(|piece| piece.key.is_none()));
+    }
+
+    #[test]
+    fn the_initialization_section_comes_first_and_ranges_are_kept() {
+        let layout = plain(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:4\n\
+             #EXT-X-MAP:URI=\"all.mp4\",BYTERANGE=\"800@0\"\n\
+             #EXTINF:4,\n#EXT-X-BYTERANGE:1000@800\nall.mp4\n\
+             #EXTINF:4,\n#EXT-X-BYTERANGE:500\nall.mp4\n\
+             #EXT-X-ENDLIST\n",
+        )
+        .expect("a layout");
+        assert!(layout.has_init);
+        assert_eq!(layout.pieces.len(), 3);
+        assert_eq!(layout.pieces[0].id, PieceId::Init);
+        assert_eq!(layout.pieces[0].name, "init.mp4");
+        let ranges: Vec<(u64, u64)> = layout
+            .pieces
+            .iter()
+            .map(|piece| {
+                let range = piece.range.expect("a range");
+                (range.offset, range.length)
+            })
+            .collect();
+        assert_eq!(ranges, [(0, 800), (800, 1000), (1800, 500)]);
+        // The same file three times, three different pieces.
+        assert_ne!(layout.pieces[0].identity, layout.pieces[1].identity);
+        assert_ne!(layout.pieces[1].identity, layout.pieces[2].identity);
+    }
+
+    #[test]
+    fn a_piece_keeps_its_identity_when_its_link_is_signed_again() {
+        let at = |link: &str| identity(&Url::parse(link).expect("a url"), None);
+        let first = at("https://a.cdn.example/t/111/seg-7.ts?sig=aaa&exp=1");
+        assert_eq!(
+            first,
+            at("https://b.cdn.example/t/222/seg-7.ts?sig=bbb&exp=2")
+        );
+        assert_ne!(
+            first,
+            at("https://a.cdn.example/t/111/seg-8.ts?sig=aaa&exp=1")
+        );
+
+        let url = Url::parse("https://a.cdn.example/all.ts").expect("a url");
+        let range = |offset, length| Some(ByteRange { length, offset });
+        assert_ne!(identity(&url, None), identity(&url, range(0, 10)));
+        assert_ne!(identity(&url, range(0, 10)), identity(&url, range(10, 10)));
+        assert_eq!(identity(&url, range(5, 10)), identity(&url, range(5, 10)));
+    }
+
+    #[test]
+    fn a_live_playlist_is_refused() {
+        let live = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nseg-0.ts\n";
+        assert!(matches!(plain(live), Err(StreamError::Live)));
+    }
+
+    #[test]
+    fn an_empty_playlist_is_refused() {
+        let empty = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-ENDLIST\n";
+        assert!(matches!(plain(empty), Err(StreamError::NoSegments)));
+    }
+
+    const AES: &str = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:7\n\
+        #EXT-X-KEY:METHOD=AES-128,URI=\"keys/a.bin\"\n\
+        #EXTINF:6,\nseg-7.ts\n\
+        #EXT-X-KEY:METHOD=AES-128,URI=\"keys/b.bin\",IV=0x000102030405060708090A0B0C0D0E0F\n\
+        #EXTINF:6,\nseg-8.ts\n\
+        #EXT-X-KEY:METHOD=NONE\n\
+        #EXTINF:6,\nseg-9.ts\n\
+        #EXT-X-ENDLIST\n";
+
+    #[test]
+    fn an_encrypted_playlist_is_refused_when_nothing_can_decrypt_it() {
+        assert!(matches!(plain(AES), Err(StreamError::Encrypted)));
+    }
+
+    #[test]
+    fn with_a_decryptor_every_encrypted_piece_carries_its_key() {
+        let layout = layout(&media(AES), &Limits::default(), true).expect("a layout");
+        let first = layout.pieces[0].key.as_ref().expect("a key");
+        assert_eq!(
+            first.uri.as_str(),
+            "https://media.example/show/720p/keys/a.bin"
+        );
+        // No IV in the tag: the media sequence number, big-endian.
+        let mut from_sequence = [0u8; 16];
+        from_sequence[15] = 7;
+        assert_eq!(first.iv, from_sequence);
+        assert_eq!(first.sequence, Some(7));
+
+        let second = layout.pieces[1].key.as_ref().expect("a key");
+        assert_eq!(
+            second.uri.as_str(),
+            "https://media.example/show/720p/keys/b.bin"
+        );
+        assert_eq!(
+            second.iv,
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        );
+        assert_eq!(second.sequence, Some(8));
+
+        assert!(layout.pieces[2].key.is_none());
+    }
+
+    #[test]
+    fn drm_is_refused_before_anything_else_and_never_reaches_a_decryptor() {
+        let fairplay = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n\
+            #EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://key\",KEYFORMAT=\"com.apple.streamingkeydelivery\"\n\
+            #EXTINF:6,\nseg-0.ts\n";
+        for can_decrypt in [false, true] {
+            match layout(&media(fairplay), &Limits::default(), can_decrypt) {
+                Err(StreamError::Drm { system }) => assert_eq!(system, "FairPlay"),
+                other => panic!("expected a DRM error, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_second_initialization_section_is_refused() {
+        let two = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n\
+            #EXT-X-MAP:URI=\"init-a.mp4\"\n#EXTINF:4,\na-0.m4s\n\
+            #EXT-X-DISCONTINUITY\n\
+            #EXT-X-MAP:URI=\"init-b.mp4\"\n#EXTINF:4,\nb-0.m4s\n\
+            #EXT-X-ENDLIST\n";
+        assert!(matches!(plain(two), Err(StreamError::Unsupported(_))));
+
+        let late = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n\
+            #EXTINF:4,\na-0.ts\n\
+            #EXT-X-MAP:URI=\"init-b.mp4\"\n#EXTINF:4,\nb-0.m4s\n\
+            #EXT-X-ENDLIST\n";
+        assert!(matches!(plain(late), Err(StreamError::Unsupported(_))));
+    }
+
+    #[test]
+    fn a_link_that_is_not_http_is_refused_with_its_piece() {
+        let odd = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n\
+            #EXTINF:4,\nseg-0.ts\n#EXTINF:4,\nfile:///etc/hosts\n#EXT-X-ENDLIST\n";
+        assert!(matches!(
+            plain(odd),
+            Err(StreamError::BadLink {
+                piece: Some(PieceId::Segment(1))
+            })
+        ));
+    }
+
+    #[test]
+    fn declared_sizes_past_the_limits_are_refused() {
+        let ranges = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n\
+            #EXTINF:4,\n#EXT-X-BYTERANGE:600@0\nall.ts\n\
+            #EXTINF:4,\n#EXT-X-BYTERANGE:5000@600\nall.ts\n\
+            #EXT-X-ENDLIST\n";
+        let piece = Limits {
+            max_piece_bytes: 1000,
+            ..Limits::default()
+        };
+        assert!(matches!(
+            layout(&media(ranges), &piece, false),
+            Err(StreamError::TooLarge {
+                piece: Some(PieceId::Segment(1)),
+                limit: 1000
+            })
+        ));
+        let total = Limits {
+            max_total_bytes: Some(5000),
+            ..Limits::default()
+        };
+        assert!(matches!(
+            layout(&media(ranges), &total, false),
+            Err(StreamError::TooLarge {
+                piece: None,
+                limit: 5000
+            })
+        ));
+        assert!(layout(&media(ranges), &Limits::default(), false).is_ok());
+    }
+
+    #[test]
+    fn more_segments_than_the_limit_are_refused() {
+        let limits = Limits {
+            max_segments: 2,
+            ..Limits::default()
+        };
+        assert!(matches!(
+            layout(&media(TS), &limits, false),
+            Err(StreamError::TooManySegments { limit: 2 })
+        ));
+    }
+}
