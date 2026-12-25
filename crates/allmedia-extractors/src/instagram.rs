@@ -2,8 +2,8 @@
 
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url,
-    types::{Author, Format, MediaInfo, Thumbnail},
-    util::{new_format, new_media, title_from_text},
+    types::{Author, FileInfo, Format, MediaInfo, Thumbnail},
+    util::{ext_from_url, new_format, new_media, title_from_text},
 };
 use serde_json::Value;
 
@@ -123,15 +123,14 @@ fn from_json(reply: &Value, asked: &str, patches: &PatchSet) -> Result<Extractio
         .ok_or_else(|| ExtractError::parse(ID, "no post in the answer of the post query"))?;
     let post = Post::new(node, asked, patches);
 
-    let info = post
-        .video(
-            node,
-            post.code.clone(),
-            post.title.clone(),
-            post.page.clone(),
-        )
-        .ok_or_else(|| ExtractError::NoMedia(post.page.clone()))?;
-    Ok(Extraction::Media(Box::new(info)))
+    let (code, title, page) = (post.code.clone(), post.title.clone(), post.page.clone());
+    if let Some(info) = post.video(node, code, title, page) {
+        return Ok(Extraction::Media(Box::new(info)));
+    }
+    if let Some(picture) = picture(node) {
+        return Ok(Extraction::File(Box::new(post.file(picture))));
+    }
+    Err(ExtractError::NoMedia(post.page))
 }
 
 /// What every item of a post shares: a carousel's slides carry no caption,
@@ -204,6 +203,15 @@ impl<'a> Post<'a> {
         Some(info)
     }
 
+    /// A post that is one picture: an ordinary file, named after the post.
+    fn file(&self, picture: Url) -> FileInfo {
+        let name = format!("{}.{}", self.title, picture_ext(&picture));
+        let mut file = FileInfo::new(ID, name, picture, self.page.clone());
+        file.http_headers
+            .insert("Referer".into(), self.referer.to_owned());
+        file
+    }
+
     fn owner(&self) -> Option<Author> {
         let owner = &self.node["owner"];
         let username = text(&owner["username"])?;
@@ -213,6 +221,23 @@ impl<'a> Post<'a> {
             id: Some(username),
         })
     }
+}
+
+/// The picture in `item` (the post itself or one slide). A video has a
+/// cover picture in the same place, which is not what was asked for.
+fn picture(item: &Value) -> Option<Url> {
+    if item["is_video"] == true {
+        return None;
+    }
+    link(&item["display_url"])
+}
+
+/// The picture's extension from its link. The site serves JPEG unless the
+/// link says otherwise.
+fn picture_ext(picture: &Url) -> String {
+    ext_from_url(picture)
+        .filter(|ext| matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp" | "heic"))
+        .unwrap_or_else(|| "jpg".to_owned())
 }
 
 /// The page of a post on the site: `kind` is `p` or `reel`.
@@ -270,6 +295,7 @@ mod tests {
 
     const VIDEO: &str = include_str!("../tests/fixtures/instagram-video.json");
     const REEL: &str = include_str!("../tests/fixtures/instagram-reel.json");
+    const PICTURE: &str = include_str!("../tests/fixtures/instagram-picture.json");
 
     fn parse(fixture: &str, asked: &str) -> Result<Extraction, ExtractError> {
         let reply: Value = serde_json::from_str(fixture).expect("fixture");
@@ -440,5 +466,28 @@ mod tests {
             .expect("selector")
             .select(&info.formats, info.duration_ms);
         assert!(matches!(best, Some(Selection::Single(f)) if f.id == "video"));
+    }
+
+    #[test]
+    fn a_picture_post_is_a_file() {
+        let Extraction::File(file) = parse(PICTURE, "CxAmPlE0003").expect("picture") else {
+            panic!("expected a file");
+        };
+        assert_eq!(file.extractor, "instagram");
+        assert_eq!(file.name, "Blue door, yellow wall.jpg");
+        assert!(file.url.path().ends_with("/picture-0003.jpg"));
+        assert_eq!(
+            file.webpage_url.as_str(),
+            "https://www.instagram.com/p/CxAmPlE0003/"
+        );
+        assert_eq!(file.http_headers["Referer"], "https://www.instagram.com/");
+    }
+
+    #[test]
+    fn a_video_without_its_link_is_not_swapped_for_its_cover() {
+        let mut reply: Value = serde_json::from_str(VIDEO).expect("fixture");
+        reply["data"]["xdt_shortcode_media"]["video_url"] = Value::Null;
+        let err = from_json(&reply, "CxAmPlE0001", &PatchSet::new()).expect_err("no media");
+        assert!(matches!(err, ExtractError::NoMedia(_)), "{err}");
     }
 }
