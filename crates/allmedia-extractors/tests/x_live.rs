@@ -1,10 +1,11 @@
 //! Against the real site. Run with
 //! `cargo test -p allmedia-extractors --test x_live -- --ignored`.
-//! The test makes five requests; don't run it in a loop, and stop at once
+//! The test makes seven requests; don't run it in a loop, and stop at once
 //! if it reports a rate limit.
 
 use allmedia_extract::{
-    ExtractCx, ExtractError, Extraction, Selection, Selector, Url, types::PlaylistEntry,
+    ExtractCx, ExtractError, Extraction, Selection, Selector, Url,
+    types::{Format, FormatKind, PlaylistEntry, Protocol},
 };
 use allmedia_net::{Net, NetConfig, RetryPolicy, StatusCode};
 
@@ -50,13 +51,18 @@ async fn public_video_its_file_and_a_picture_post() {
     assert!(info.timestamp.is_some_and(|t| t > 1_700_000_000));
     assert!(info.best_thumbnail().is_some());
 
-    let ids: Vec<&str> = info.formats.iter().map(|f| f.id.as_str()).collect();
-    assert_eq!(ids.first(), Some(&"hls"), "{ids:?}");
+    // The stream has the files' sizes and the sound apart.
+    let (files, streams): (Vec<&Format>, Vec<&Format>) = info
+        .formats
+        .iter()
+        .partition(|f| f.protocol == Protocol::Http);
+    assert!(files.len() > 1, "{files:?}");
+    assert!(!streams.is_empty());
     assert!(
-        ids.len() > 2 && ids[1..].iter().all(|id| id.starts_with("http-")),
-        "{ids:?}"
+        streams.iter().all(|f| f.kind == FormatKind::AudioOnly),
+        "{streams:?}"
     );
-    for file in &info.formats[1..] {
+    for file in &files {
         assert!(file.width.is_some() && file.height.is_some(), "{file:?}");
         assert!(file.tbr_kbps.is_some(), "{file:?}");
     }
@@ -67,7 +73,7 @@ async fn public_video_its_file_and_a_picture_post() {
     else {
         panic!("no single best format");
     };
-    assert_eq!(Some(best.id.as_str()), ids.last().copied());
+    assert_eq!(Some(&best), files.last());
     // The first 100 bytes, with the headers the extractor said are needed
     // (none: the file links are open).
     let headers: Vec<(&str, &str)> = info
