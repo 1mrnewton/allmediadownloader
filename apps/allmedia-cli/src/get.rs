@@ -25,9 +25,6 @@ use tokio::sync::{
 
 use crate::{Result, args::GetArgs, dest::Dest, headers::WithHeaders, parse_url, paths, ui};
 
-/// How often the core reports progress. More often than it is drawn, so that
-/// the first report after a resume comes before much new data has.
-const PROGRESS_INTERVAL: Duration = Duration::from_millis(20);
 /// How often the status line is drawn on a terminal, and in a log.
 const DRAW_TTY: Duration = Duration::from_millis(200);
 const DRAW_LOG: Duration = Duration::from_secs(5);
@@ -56,7 +53,6 @@ pub(crate) async fn get(args: GetArgs) -> Result<()> {
     config.database = Some(database.clone());
     config.format = format.to_owned();
     config.max_active = 1;
-    config.progress_interval = PROGRESS_INTERVAL;
     // Saved work waits for `resume`, so the speed limit is set and the
     // saved progress read before anything runs.
     config.resume_on_start = false;
