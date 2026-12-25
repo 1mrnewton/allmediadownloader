@@ -15,9 +15,11 @@
 //!   updated without a rebuild.
 //!
 //! Extractors never get around DRM: protected media is reported as
-//! [`ExtractError::Drm`].
+//! [`ExtractError::Drm`]. [`Generic`] reads every stream manifest it finds
+//! before offering it, and leaves out those that name a DRM system.
 
 mod cx;
+mod drm;
 mod error;
 mod extractor;
 mod generic;

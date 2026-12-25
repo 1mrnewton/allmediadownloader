@@ -113,6 +113,7 @@ dependencies = [
 name = "allmedia-extract"
 version = "0.1.0"
 dependencies = [
+ "allmedia-hls",
  "allmedia-net",
  "allmedia-testkit",
  "allmedia-types",
