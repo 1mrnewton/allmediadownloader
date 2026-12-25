@@ -28,8 +28,12 @@ export function newTab(url = null, since = 0) {
     players: {},
     /** Frames whose script fetches a file in pieces. */
     pieces: [],
-    /** The page plays protected streams. */
-    protected: false,
+    /** Frames that play protected streams. One is enough for the whole tab. */
+    protectedBy: [],
+    /** Of these, the ones that have not said yet whether they still do. */
+    unsure: [],
+    /** Counts the questions, so that a late answer to an earlier one is known. */
+    round: 0,
     /** Keys of single files that turned out to be protected. */
     protectedKeys: [],
   };
@@ -40,22 +44,45 @@ export function navigated(tab, url, at) {
   Object.assign(tab, newTab(url, at), { nextId: tab.nextId });
 }
 
-/** The same document under another address, as sites of one page do it. */
+/**
+ * The same document under another address, as sites of one page do it. The
+ * players may be the old ones, and the new video may have asked for its key
+ * already. So what was protected stays so until its frame was heard again.
+ */
 export function moved(tab, url, at) {
   if (strip(tab.url) === strip(url)) return false;
   const since = at - HEAD_START;
-  const entries = tab.entries.filter((entry) => entry.kind !== "page" && entry.at >= since);
-  Object.assign(tab, newTab(url, since), { nextId: tab.nextId, entries });
+  const locked = isLocked(tab);
+  const entries = tab.entries
+    .filter((entry) => entry.kind !== "page" && entry.at >= since)
+    // Nobody can say any more which of the two videos these belong to.
+    .map((entry) => ({ ...entry, locked: entry.locked || locked }));
+  const { nextId, protectedKeys, round } = tab;
+  const unsure = [...new Set([...tab.protectedBy, ...tab.unsure])];
+  Object.assign(tab, newTab(url, since), { nextId, protectedKeys, entries, unsure, round: round + 1 });
   return true;
 }
 
+/**
+ * A frame has looked at its players, as it was asked to in `round`, and has
+ * named the protected ones before. `there` are the frames the tab has now.
+ */
+export function looked(tab, frame, round, there) {
+  if (round !== tab.round || !tab.unsure.length) return false;
+  tab.unsure = tab.unsure.filter((one) => one !== frame && (!there || there.includes(one)));
+  return true;
+}
+
+const isLocked = (tab) => tab.protectedBy.length > 0 || tab.unsure.length > 0;
+
 /** A new document in one of the tab's frames. */
 export function frameNavigated(tab, frame, at) {
-  const before = tab.entries.length;
+  const before = tab.entries.length + tab.unsure.length;
+  tab.unsure = tab.unsure.filter((one) => one !== frame);
   tab.entries = tab.entries.filter((entry) => entry.frame !== frame || entry.at >= at);
   delete tab.players[frame];
   tab.pieces = tab.pieces.filter((one) => one !== frame);
-  return tab.entries.length !== before;
+  return tab.entries.length + tab.unsure.length !== before;
 }
 
 /** Whether an answered request can matter at all, before the tab is asked for. */
@@ -136,8 +163,8 @@ export function reported(tab, items, { frame, url, at }) {
   return changed;
 }
 
-/** The page asked for a key: for a script's player, or for the file `src`. */
-export function markProtected(tab, src) {
+/** The page asked for a key: for a script's player in `frame`, or for the file `src`. */
+export function markProtected(tab, src, frame) {
   // Without the query: rather one file too many than a protected one offered.
   const key = src && placeKey(src);
   if (key) {
@@ -145,14 +172,14 @@ export function markProtected(tab, src) {
     tab.protectedKeys.push(key);
     return true;
   }
-  if (tab.protected) return false;
-  tab.protected = true;
+  if (tab.protectedBy.includes(frame)) return false;
+  tab.protectedBy.push(frame);
   return true;
 }
 
 export function isProtected(tab, entry) {
   if (isProtectedService(tab.url) || isProtectedService(entry.url)) return true;
-  if (tab.protected && STREAM_KINDS.has(entry.kind)) return true;
+  if ((entry.locked || isLocked(tab)) && STREAM_KINDS.has(entry.kind)) return true;
   return entry.keys.some((key) => tab.protectedKeys.includes(placeKey(key)));
 }
 
@@ -164,7 +191,7 @@ export function isProtected(tab, entry) {
  * to the popup, where the user can choose.
  */
 export function playerOf(tab, { src, stream, alone }, frame) {
-  if (isProtectedService(tab.url) || (stream && tab.protected)) return { protected: true };
+  if (isProtectedService(tab.url) || (stream && isLocked(tab))) return { protected: true };
   const key = src && keyOf(src);
   if (key && tab.protectedKeys.includes(placeKey(src))) return { protected: true };
   const mine = tab.entries.filter((entry) => entry.frame === frame);

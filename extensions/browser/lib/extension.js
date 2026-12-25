@@ -60,6 +60,17 @@ export function start(api) {
     return made;
   }
 
+  /**
+   * The tab has a new list. Its scripts may have spoken before that: when the
+   * page's address was changed by script, or when the page was in the browser's
+   * cache all the time. So they are asked to report everything again.
+   */
+  async function begun(tabId) {
+    await changed(tabId);
+    const { round, unsure } = store.get(tabId);
+    api.tabs.sendMessage(tabId, { type: "again", ...(unsure.length && { round }) }).catch(() => {});
+  }
+
   // Requests
 
   const { OnSendHeadersOptions } = api.webRequest;
@@ -108,19 +119,19 @@ export function start(api) {
   api.webNavigation.onCommitted.addListener(({ tabId, frameId, url, timeStamp, documentLifecycle }) => {
     if (documentLifecycle === "prerender") return;
     inOrder(async () => {
-      if (frameId === 0) tabs.navigated(store.open(tabId), url, timeStamp);
-      else if (!store.get(tabId) || !tabs.frameNavigated(store.get(tabId), frameId, timeStamp)) return;
-      await changed(tabId);
+      if (frameId === 0) {
+        tabs.navigated(store.open(tabId), url, timeStamp);
+        await begun(tabId);
+      } else if (store.get(tabId) && tabs.frameNavigated(store.get(tabId), frameId, timeStamp)) {
+        await changed(tabId);
+      }
     });
   });
 
   api.webNavigation.onHistoryStateUpdated.addListener(({ tabId, frameId, url, timeStamp }) => {
     if (frameId !== 0) return;
     inOrder(async () => {
-      if (!tabs.moved(store.open(tabId), url, timeStamp)) return;
-      await changed(tabId);
-      // The players may have been reported before this event came.
-      api.tabs.sendMessage(tabId, { type: "again" }).catch(() => {});
+      if (tabs.moved(store.open(tabId), url, timeStamp)) await begun(tabId);
     });
   });
 
@@ -185,10 +196,19 @@ export function start(api) {
       });
     },
     // Remembered even where catching is off: it can be switched on again.
-    async protected({ src }, { tab }) {
+    async protected({ src }, { tab, frameId }) {
       return inOrder(async () => {
         const state = await opened(tab.id);
-        if (state && tabs.markProtected(state, web(src) ? src : null)) await changed(tab.id);
+        if (state && tabs.markProtected(state, web(src) ? src : null, frameId)) await changed(tab.id);
+        return {};
+      });
+    },
+    async looked({ round }, { tab, frameId }) {
+      return inOrder(async () => {
+        const state = await opened(tab.id);
+        // A frame that was taken out of the page will never answer.
+        const frames = await api.webNavigation.getAllFrames({ tabId: tab.id }).catch(() => null);
+        if (state && tabs.looked(state, frameId, round, frames?.map((frame) => frame.frameId))) await changed(tab.id);
         return {};
       });
     },

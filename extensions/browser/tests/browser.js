@@ -114,7 +114,13 @@ export class Browser {
         onResponseStarted: new Signal(),
         ...(this.chrome ? { OnSendHeadersOptions: { REQUEST_HEADERS: "requestHeaders", EXTRA_HEADERS: "extraHeaders" } } : {}),
       },
-      webNavigation: signals("onCommitted", "onHistoryStateUpdated"),
+      webNavigation: {
+        ...signals("onCommitted", "onHistoryStateUpdated"),
+        getAllFrames: async ({ tabId }) => [
+          { frameId: 0 },
+          ...browser.scripts.filter((script) => script.tabId === tabId && script.frameId).map(({ frameId }) => ({ frameId })),
+        ],
+      },
       downloads: { ...signals("onCreated"), cancel: async (id) => void browser.cancelled.push(id) },
       contextMenus: {
         ...signals("onClicked"),

@@ -159,6 +159,9 @@ Worth a closer look, because the documentation leaves it open:
   a taken-over download goes without cookies, because nobody clicked for the
   app. It stays in the browser's list as cancelled and can be retried there.
   Answers to a form and sign-ins by header are left to the browser.
+- After a protected video a page that only changes its address stays protected
+  while its player keeps the keys, even if the next video is free. Loading the
+  page anew clears that.
 - Playlists are not read, only watched. Which one belongs to which master goes
   by place and name, so a site that keeps the qualities of a video in another
   folder than its master shows one video more than once.

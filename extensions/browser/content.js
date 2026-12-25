@@ -37,6 +37,8 @@ globalThis.AllMedia.watch = (window, runtime) => {
   /** The last report about each player, so that nothing is said twice. */
   let told = new WeakMap();
   let looking = null;
+  /** The background script's question that the next look answers. */
+  let round = null;
 
   function sourceOf(player) {
     const src = player.currentSrc || player.src || player.querySelector("source")?.src || "";
@@ -61,10 +63,9 @@ globalThis.AllMedia.watch = (window, runtime) => {
     }
     const items = [];
     for (const player of document.querySelectorAll("video, audio")) {
-      const source = sourceOf(player);
+      if (isLocked(player)) tellProtected(player);
+      const source = on && sourceOf(player);
       if (!source) continue;
-      if (player.mediaKeys) tellProtected(player);
-      if (!on) continue;
       const media = player.localName === "audio" ? "audio" : "video";
       if (source.stream && (media === "audio" || !bigEnough(player.getBoundingClientRect()))) continue;
       const item = { ...source, media };
@@ -75,12 +76,27 @@ globalThis.AllMedia.watch = (window, runtime) => {
       items.push(item);
     }
     if (items.length) ask({ type: "media", items });
+    if (round !== null) ask({ type: "looked", round });
+    round = null;
   }
 
-  /** The background script's list was cleared, so everything is news again. */
-  function lookAgain() {
+  /**
+   * The background script's list was cleared, so everything is news again,
+   * also where catching is off. With `asked` the page has only changed its
+   * address: then its players get their time to change too, and the background
+   * script waits for the answer to this question.
+   */
+  function lookAgain(asked = null) {
     told = new WeakMap();
-    if (on) lookSoon();
+    toldLocked = new WeakMap();
+    round = asked;
+    if (round === null) {
+      for (const player of document.querySelectorAll("video, audio")) if (isLocked(player)) tellProtected(player);
+    }
+    // What the button offered belonged to the old list.
+    lastAsked = 0;
+    window.clearTimeout(looking);
+    looking = window.setTimeout(look, LOOK_EVERY);
   }
 
   function lookSoon() {
@@ -89,17 +105,23 @@ globalThis.AllMedia.watch = (window, runtime) => {
 
   /** Players the page has asked a key for, with what they played then. */
   const locked = new WeakMap();
+  /** The last report about each of them. */
+  let toldLocked = new WeakMap();
+
+  const playing = (player) => player.currentSrc || player.src || player.srcObject || "";
+
+  /** A player stays locked for as long as it plays the same, or has keys. */
+  const isLocked = (player) =>
+    (player.mediaKeys && playing(player) !== "") || (locked.has(player) && locked.get(player) === playing(player));
 
   function tellProtected(player) {
     const source = sourceOf(player) ?? { stream: true };
-    const name = `${address} ${source.src ?? "stream"}`;
-    if (locked.get(player) === name) return;
-    locked.set(player, name);
+    const report = source.src ?? "stream";
+    if (toldLocked.get(player) === report) return;
+    toldLocked.set(player, report);
     ask({ type: "protected", ...source });
     if (current === player && button.visible && !busy) show("protected", words.protected);
   }
-
-  const isLocked = (player) => locked.get(player) === `${address} ${sourceOf(player)?.src ?? "stream"}`;
 
   // The button
 
@@ -108,7 +130,7 @@ globalThis.AllMedia.watch = (window, runtime) => {
   /** While a hand-over runs or a message is read, the box stays. */
   let busy = false;
   let id = null;
-  let asked = 0;
+  let lastAsked = 0;
   let moved = 0;
   let hiding = null;
 
@@ -156,7 +178,7 @@ globalThis.AllMedia.watch = (window, runtime) => {
   function forget() {
     current = null;
     id = null;
-    asked = 0;
+    lastAsked = 0;
   }
 
   function place() {
@@ -191,8 +213,8 @@ globalThis.AllMedia.watch = (window, runtime) => {
     const source = sourceOf(player);
     if (!source) return;
     // Asked again now and then: the video can change under the same player.
-    if (!asked || event.timeStamp - asked >= ASK_AGAIN) {
-      asked = event.timeStamp;
+    if (!lastAsked || event.timeStamp - lastAsked >= ASK_AGAIN) {
+      lastAsked = event.timeStamp;
       const found = await ask({ type: "player", ...source, ...(source.stream && { alone: alone() }) });
       if (current !== player || busy || closed || !on) return;
       id = found?.state === "ready" ? found.id : null;
@@ -213,7 +235,10 @@ globalThis.AllMedia.watch = (window, runtime) => {
   const passive = { capture: true, passive: true };
   const changes = new window.MutationObserver(lookSoon);
   const onLocked = (event) => {
-    if (event.target?.localName === "video" || event.target?.localName === "audio") tellProtected(event.target);
+    const player = event.target;
+    if (player?.localName !== "video" && player?.localName !== "audio") return;
+    locked.set(player, playing(player));
+    tellProtected(player);
   };
   const onScroll = () => {
     if (button.visible) place();
@@ -233,7 +258,7 @@ globalThis.AllMedia.watch = (window, runtime) => {
     if (from.id !== runtime.id) return;
     if (message.type === "alone") reply(alone());
     if (message.type === "catch") setOn(message.on);
-    if (message.type === "again") lookAgain();
+    if (message.type === "again") lookAgain(message.round);
     if (message.type === "notice") {
       forget();
       say(outcome(message));

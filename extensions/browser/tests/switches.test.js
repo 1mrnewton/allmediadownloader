@@ -28,7 +28,7 @@ describe("off", () => {
       rows: [],
     });
     expect(browser.badges.get(1)).toBe("");
-    expect(browser.told).toEqual([
+    expect(browser.toldOf("catch")).toEqual([
       [1, { type: "catch", on: false }],
       [2, { type: "catch", on: true }],
     ]);
@@ -133,7 +133,7 @@ describe("the menu", () => {
       [{ url: "https://files.test/a.zip", ...page }],
       [{ url: "https://files.test/a.png", ...page }],
     ]);
-    expect(browser.told).toEqual(Array(2).fill([1, { type: "notice", state: "sent" }]));
+    expect(browser.toldOf("notice")).toEqual(Array(2).fill([1, { type: "notice", state: "sent" }]));
   });
 
   test("sends a caught video as the button does", async () => {
