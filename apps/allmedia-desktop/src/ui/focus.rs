@@ -67,37 +67,53 @@ fn set_keyboard_nav(on: bool, window: &mut Window, cx: &mut App) {
 /// Makes `root`, the outermost element of a window, move the focus with Tab
 /// and Shift-Tab and keep the [`KeyboardNav`] flag. A dialog and a menu take
 /// Tab before it gets here.
-pub(crate) fn keyboard_root<E: InteractiveElement + ParentElement>(root: E) -> E {
-    root.capture_key_down(|event, window, cx| {
-        if moves_focus(&event.keystroke) {
-            set_keyboard_nav(true, window, cx);
-        }
-    })
-    .on_key_down(|event, window, cx| {
-        if let Some(back) = tab_direction(&event.keystroke) {
-            if back {
-                window.focus_prev();
-            } else {
-                window.focus_next();
+///
+/// `focus` is the root's own handle, not a tab stop. It holds the focus while
+/// no control does: without a focused element gpui sends keys past every
+/// listener, so in a new window Tab would do nothing. The same goes for a
+/// focused control that is no longer drawn.
+pub(crate) fn keyboard_root<E>(root: E, focus: &FocusHandle) -> E
+where
+    E: InteractiveElement + ParentElement,
+{
+    let focus = focus.clone();
+    root.track_focus(&focus)
+        .capture_key_down(|event, window, cx| {
+            if moves_focus(&event.keystroke) {
+                set_keyboard_nav(true, window, cx);
             }
-            cx.stop_propagation();
-        }
-    })
-    // Listens to the window, not to an element: a press on a menu or a
-    // dialog, which cover this root, counts as well.
-    .child(
-        canvas(
-            |_, _, _| (),
-            |_, (), window, _| {
-                window.on_mouse_event(|_: &MouseDownEvent, phase, window, cx| {
-                    if phase == DispatchPhase::Capture {
-                        set_keyboard_nav(false, window, cx);
-                    }
-                });
-            },
+        })
+        .on_key_down(|event, window, cx| {
+            if let Some(back) = tab_direction(&event.keystroke) {
+                if back {
+                    window.focus_prev();
+                } else {
+                    window.focus_next();
+                }
+                cx.stop_propagation();
+            }
+        })
+        // Listens to the window, not to an element: a press on a menu or a
+        // dialog, which cover this root, counts as well.
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |_, (), window, _| {
+                    // After this frame, which may draw what was just focused.
+                    window.on_next_frame(move |window, cx| {
+                        if !focus.contains_focused(window, cx) {
+                            window.focus(&focus);
+                        }
+                    });
+                    window.on_mouse_event(|_: &MouseDownEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Capture {
+                            set_keyboard_nav(false, window, cx);
+                        }
+                    });
+                },
+            )
+            .absolute(),
         )
-        .absolute(),
-    )
 }
 
 /// Moves the focus one stop on, or back, and stays inside `panel`.

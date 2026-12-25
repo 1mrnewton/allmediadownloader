@@ -5,9 +5,9 @@
 //! and the same with `light`.
 
 use gpui::{
-    App, AppContext, Application, Bounds, Context, DismissEvent, Div, Entity, MouseButton, Pixels,
-    Point, Render, SharedString, Subscription, Window, WindowBounds, WindowOptions, div,
-    prelude::*, px, size,
+    App, AppContext, Application, Bounds, Context, DismissEvent, Div, Entity, FocusHandle,
+    MouseButton, Pixels, Point, Render, SharedString, Subscription, Window, WindowBounds,
+    WindowOptions, div, prelude::*, px, size,
 };
 
 #[path = "../src/assets.rs"]
@@ -42,6 +42,7 @@ const KINDS: [(&str, ButtonKind); 5] = [
 ];
 
 struct Gallery {
+    focus: FocusHandle,
     font: &'static str,
     /// The last thing that happened, at the bottom of the window.
     last: SharedString,
@@ -74,6 +75,7 @@ impl Gallery {
             select
         });
         Self {
+            focus: cx.focus_handle(),
             font,
             last: "Nothing pressed yet".into(),
             check: Check::Mixed,
@@ -461,7 +463,7 @@ impl Render for Gallery {
             .as_ref()
             .and_then(|(menu, at, _)| at.map(|at| menu_at(menu, at)));
 
-        keyboard_root(div().id("gallery"))
+        keyboard_root(div().id("gallery"), &self.focus)
             .relative()
             .flex()
             .flex_col()
