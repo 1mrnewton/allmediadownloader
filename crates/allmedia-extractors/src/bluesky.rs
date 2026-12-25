@@ -2,7 +2,7 @@
 
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url,
-    types::{Author, FileInfo, Format, MediaInfo, Playlist, PlaylistEntry, Thumbnail},
+    types::{Author, FileInfo, Format, MediaInfo, Playlist, PlaylistEntry, Subtitle, Thumbnail},
     util::{ext_from_mime, link, new_format, new_media, text, title_from_text},
 };
 use serde_json::Value;
@@ -125,7 +125,7 @@ enum Found {
     },
 }
 
-/// The file the author uploaded, as the post's record names it.
+/// The files the author uploaded, as the post's record names them.
 #[derive(Debug, Default)]
 struct Upload {
     did: String,
@@ -133,6 +133,8 @@ struct Upload {
     ext: &'static str,
     size: Option<u64>,
     pixels: Option<(u32, u32)>,
+    /// Language and blob id of each caption file.
+    captions: Vec<(String, String)>,
 }
 
 /// A post seen on its own or quoted in another; the API lays the two out
@@ -340,6 +342,12 @@ fn video(
             .unwrap_or("mp4"),
         size: blob["size"].as_u64(),
         pixels: side("width").zip(side("height")),
+        captions: record["captions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| Some((text(&c["lang"])?, text(&c["file"]["ref"]["$link"])?)))
+            .collect(),
     };
     Ok(Found::Video { info, upload })
 }
@@ -360,22 +368,35 @@ fn picture_ext(url: &Url, patches: &PatchSet) -> String {
     }
 }
 
-/// Adds the file as the author uploaded it.
+/// Adds the file as the author uploaded it, and its captions.
 fn add_upload(info: &mut MediaInfo, upload: &Upload, server: &Url) {
-    let Ok(mut url) = server.join("/xrpc/com.atproto.sync.getBlob") else {
-        return;
+    let blob = |cid: &str| {
+        let mut url = server.join("/xrpc/com.atproto.sync.getBlob").ok()?;
+        url.query_pairs_mut()
+            .append_pair("did", &upload.did)
+            .append_pair("cid", cid);
+        Some(url)
     };
-    url.query_pairs_mut()
-        .append_pair("did", &upload.did)
-        .append_pair("cid", &upload.cid);
     // Last: it is what the stream was made from, so never worse.
-    info.formats.push(Format {
-        width: upload.pixels.map(|p| p.0),
-        height: upload.pixels.map(|p| p.1),
-        filesize: upload.size,
-        note: Some("Original".into()),
-        ..new_format("source", url, upload.ext)
-    });
+    if let Some(url) = blob(&upload.cid) {
+        info.formats.push(Format {
+            width: upload.pixels.map(|p| p.0),
+            height: upload.pixels.map(|p| p.1),
+            filesize: upload.size,
+            note: Some("Original".into()),
+            ..new_format("source", url, upload.ext)
+        });
+    }
+    for (lang, cid) in &upload.captions {
+        if let Some(url) = blob(cid) {
+            info.subtitles.push(Subtitle {
+                lang: lang.clone(),
+                url,
+                ext: "vtt".into(),
+                auto_generated: false,
+            });
+        }
+    }
 }
 
 /// The server that keeps an account's files, from the account's DID document.
@@ -566,6 +587,8 @@ mod tests {
             "https://data.example/xrpc/com.atproto.sync.getBlob\
              ?did=did%3Aplc%3Asampleauthor000000000001&cid=bafkreisamplevideo"
         );
+        assert_eq!(info.subtitles.len(), 1);
+        assert_eq!(info.subtitles[0].lang, "en");
     }
 
     #[test]
