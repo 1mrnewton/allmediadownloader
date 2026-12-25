@@ -39,7 +39,7 @@ mod samples;
 #[path = "../src/settings/mod.rs"]
 mod settings;
 // The settings name the same qualities as the sheet.
-#[allow(unused_imports)]
+#[allow(dead_code, unused_imports)]
 #[path = "../src/sheet/mod.rs"]
 mod sheet;
 #[path = "../src/theme.rs"]

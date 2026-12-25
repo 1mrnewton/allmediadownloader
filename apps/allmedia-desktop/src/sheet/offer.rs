@@ -10,7 +10,10 @@ use std::{cmp::Reverse, path::PathBuf, sync::Arc, time::Duration};
 use allmedia_core::{Format, FormatKind, Inspection, MediaInfo, Playlist, PlaylistEntry};
 use gpui::{Image, SharedString};
 
-use super::words;
+use super::{
+    choice::{Choice, Row},
+    words,
+};
 use crate::format;
 
 /// The qualities a person can ask for without knowing about formats.
@@ -83,6 +86,7 @@ impl Reason {
 }
 
 /// The picture of a video. Loading it from the network is the caller's part.
+#[allow(dead_code)] // For the thumbnails the core is to keep as files.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Picture {
     File(PathBuf),
@@ -120,7 +124,7 @@ pub(crate) enum Contents {
 pub(crate) struct PresetOffer {
     pub(crate) preset: Preset,
     /// What it gives, without the size: "1080p · MP4". Empty for several
-    /// videos, of which each gets its own.
+    /// videos, of which each gets its own, and when it is not known.
     pub(crate) facts: SharedString,
     pub(crate) size: Size,
     /// `None` when it can be chosen.
@@ -180,6 +184,9 @@ pub(crate) enum Take {
         /// first one.
         container: Option<String>,
     },
+    /// It can be chosen, and nobody can say yet what it would take. The row
+    /// tells nothing then, rather than something that may be wrong.
+    Untold,
     Nothing(Reason),
 }
 
@@ -273,6 +280,7 @@ impl Offer {
     }
 
     /// The offer for the videos of several links that were added together.
+    #[allow(dead_code)] // For the shared sheet (§5.10.2).
     pub(crate) fn from_batch<'a>(
         infos: impl IntoIterator<Item = &'a MediaInfo>,
         answers: &Answers,
@@ -316,6 +324,28 @@ impl Offer {
         }
     }
 
+    /// Notes why `choice` can't be had after all, in its row. Returns the
+    /// row.
+    pub(super) fn bar(&mut self, choice: &Choice, reason: Reason) -> Option<Row> {
+        let (at, row) = match choice {
+            Choice::Preset(preset) => {
+                let ix = self.presets.iter().position(|p| p.preset == *preset)?;
+                (&mut self.presets[ix].reason, Row::Preset(ix))
+            }
+            Choice::Format(id) => {
+                let Contents::One { formats, .. } = &mut self.contents else {
+                    return None;
+                };
+                let ix = formats.iter().position(|format| format.id == *id)?;
+                (&mut formats[ix].reason, Row::Format(ix))
+            }
+            // It is of several videos, and any of them can be the reason.
+            Choice::Items { .. } => return None,
+        };
+        *at = Some(reason);
+        Some(row)
+    }
+
     pub(super) fn is_several(&self) -> bool {
         matches!(self.contents, Contents::Several(_))
     }
@@ -346,17 +376,19 @@ impl Offer {
 }
 
 fn preset_offer(info: &MediaInfo, preset: Preset, answers: &Answers) -> PresetOffer {
-    let none = |reason| PresetOffer {
+    let bare = |reason| PresetOffer {
         preset,
         facts: SharedString::default(),
         size: Size::Unknown,
-        reason: Some(reason),
+        reason,
     };
+    let none = |reason| bare(Some(reason));
     if info.drm {
         return none(Reason::Protected);
     }
     match (answers.takes)(info, preset) {
         Take::Nothing(reason) => none(reason),
+        Take::Untold => bare(None),
         Take::Formats { ids, container } => {
             let Some(formats) = by_id(info, &ids) else {
                 return none(Reason::not_offered());
@@ -423,7 +455,7 @@ fn video_offer(info: &MediaInfo, answers: &Answers) -> VideoOffer {
             Take::Formats { ids, .. } => by_id(info, &ids).map_or(Size::Unknown, |formats| {
                 size_of_all(&formats, info.duration_ms)
             }),
-            Take::Nothing(_) => Size::Unknown,
+            Take::Untold | Take::Nothing(_) => Size::Unknown,
         })
         .collect();
     VideoOffer {
@@ -791,6 +823,20 @@ mod tests {
         assert_eq!(compatible.reason, Some(Reason::NeedsFfmpeg));
         assert_eq!(audio.facts, "M4A · 128 kbps");
         assert_eq!(audio.reason, None);
+    }
+
+    #[test]
+    fn a_preset_nobody_can_tell_of_makes_nothing_up() {
+        let answers = Answers {
+            takes: &|_, _| Take::Untold,
+            ..first_format()
+        };
+        let info = media(vec![format("a", FormatKind::Muxed)]);
+        for preset in Offer::from_media(&info, &answers).presets {
+            assert!(preset.facts.is_empty());
+            assert_eq!(preset.size, Size::Unknown);
+            assert_eq!(preset.reason, None, "it can be chosen all the same");
+        }
     }
 
     #[test]
