@@ -135,6 +135,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "allmedia-media"
+version = "0.1.0"
+dependencies = [
+ "allmedia-types",
+]
+
+[[package]]
 name = "allmedia-net"
 version = "0.1.0"
 dependencies = [

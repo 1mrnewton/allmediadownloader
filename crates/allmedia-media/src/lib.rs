@@ -1,0 +1,5 @@
+//! Media operations as data, the backend trait that performs them, and a
+//! router that picks a backend.
+//!
+//! This crate holds no backend: it never muxes, decodes or starts a process.
+//! A backend lives in its own crate and implements the trait defined here.
