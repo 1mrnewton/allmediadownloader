@@ -146,6 +146,10 @@ pub struct EncryptedPiece<'a> {
 pub trait Decryptor: Send + Sync + fmt::Debug {
     /// Replaces the content of `piece.path` with the decrypted bytes.
     ///
+    /// The future is dropped when the fetch is stopped. Work it has handed
+    /// to another thread by then must not touch the file afterwards: the
+    /// folder may already belong to the next fetch.
+    ///
     /// # Errors
     ///
     /// Any error fails the fetch, naming the piece.
