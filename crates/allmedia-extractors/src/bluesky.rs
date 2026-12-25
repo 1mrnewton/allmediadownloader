@@ -2,7 +2,7 @@
 
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url,
-    types::{FileInfo, Format, Playlist, PlaylistEntry},
+    types::{Author, FileInfo, Format, Playlist, PlaylistEntry, Thumbnail},
     util::{link, new_format, new_media, text, title_from_text},
 };
 use serde_json::Value;
@@ -190,7 +190,7 @@ fn from_post(
     let page = post.page().unwrap_or_else(|| asked.clone());
 
     if let Some(stream) = link(&view["playlist"]) {
-        return video(post, stream, page).map(Some);
+        return video(post, view, stream, page).map(Some);
     }
 
     let pictures: Vec<Url> = view["images"]
@@ -221,14 +221,34 @@ fn from_post(
     Ok(link(&view["external"]["uri"]).map(Extraction::Redirect))
 }
 
-fn video(post: &Post<'_>, stream: Url, page: Url) -> Result<Extraction, ExtractError> {
+fn video(
+    post: &Post<'_>,
+    view: &Value,
+    stream: Url,
+    page: Url,
+) -> Result<Extraction, ExtractError> {
     // The ladder behind the playlist tops out at its own sizes, so the
     // post's aspect ratio says nothing about this format.
     let formats = vec![Format {
         ext: "mp4".into(),
         ..new_format("hls", stream, "m3u8")
     }];
-    let info = new_media(ID, post_id(post)?, post.title(), page, formats);
+    let mut info = new_media(ID, post_id(post)?, post.title(), page, formats);
+    info.description = text(&post.record["text"]);
+    info.uploader = post.author_name().map(|name| Author {
+        name,
+        id: post.handle(),
+        url: text(&post.author["did"])
+            .and_then(|did| Url::parse(&format!("https://bsky.app/profile/{did}")).ok()),
+    });
+    info.thumbnails = link(&view["thumbnail"])
+        .map(|url| Thumbnail {
+            url,
+            width: None,
+            height: None,
+        })
+        .into_iter()
+        .collect();
     Ok(Extraction::Media(Box::new(info)))
 }
 
@@ -323,6 +343,14 @@ mod tests {
             info.webpage_url.as_str(),
             "https://bsky.app/profile/sample.example/post/3kvideo000001"
         );
+        let uploader = info.uploader.as_ref().expect("uploader");
+        assert_eq!(uploader.name, "Sample Author");
+        assert_eq!(uploader.id.as_deref(), Some("sample.example"));
+        assert_eq!(
+            uploader.url.as_ref().map(Url::as_str),
+            Some("https://bsky.app/profile/did:plc:sampleauthor000000000001")
+        );
+        assert_eq!(info.thumbnails.len(), 1);
         let [hls] = info.formats.as_slice() else {
             panic!("{:?}", info.formats);
         };
