@@ -78,6 +78,7 @@
 //! `EXT-X-MAP` stands: [`Map::protection`] and [`Map::aes128`]. A key written
 //! after the map encrypts the segments and leaves the section clear.
 
+mod aes;
 mod attributes;
 mod error;
 mod key;
