@@ -15,7 +15,7 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::time::Duration;
 
 use allmedia_torrent::InfoHash;
-use allmedia_torrent::dht::{AddressRules, Dht, DhtConfig, Stopped};
+use allmedia_torrent::dht::{AddressRules, Dht, DhtConfig, Stopped, WELL_KNOWN_BOOTSTRAP};
 use tokio::net::UdpSocket;
 use tokio::time::{Instant, sleep, timeout};
 
@@ -204,4 +204,36 @@ async fn junk_does_not_disturb_a_node() {
         sleep(Duration::from_millis(5)).await;
     }
     settled(&nodes, 1).await;
+}
+
+/// Visits the public DHT: joins it, looks for the peers of one torrent until
+/// there are some, and leaves. It announces nothing and takes a few dozen
+/// queries.
+///
+/// ```text
+/// cargo test -p allmedia-torrent --test dht_net -- --ignored --nocapture
+/// ```
+#[tokio::test]
+#[ignore = "talks to the public DHT"]
+async fn live_the_peers_of_a_linux_iso_are_found() {
+    // ubuntu-26.04-desktop-amd64.iso, from the torrent file on
+    // https://releases.ubuntu.com/26.04/
+    let ubuntu: InfoHash = "dafc8c076ca2f3ed376eeae7c76a0d6be2415c45".parse().unwrap();
+    let mut config = DhtConfig::default();
+    config.bootstrap = WELL_KNOWN_BOOTSTRAP.map(String::from).to_vec();
+    let started = Instant::now();
+    let dht = Dht::start(config).await.unwrap();
+    let mut search = dht.peers(ubuntu).await.unwrap();
+    let mut found = 0;
+    while found < 10
+        && let Some(peer) = timeout(4 * LIMIT, search.next()).await.unwrap()
+    {
+        assert!(peer.is_ipv4());
+        found += 1;
+    }
+    let stats = dht.stats().await.unwrap();
+    dht.stop().await.unwrap();
+    println!("{found} peers after {:?}; {stats:?}", started.elapsed());
+    assert!(found > 0 && stats.good_nodes > 0);
+    assert!(stats.queries_sent < 100);
 }
