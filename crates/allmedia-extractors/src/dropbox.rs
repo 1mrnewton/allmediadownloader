@@ -1,10 +1,10 @@
 //! Shared Dropbox links. See `docs/extractors/dropbox.md`.
 
 use allmedia_extract::{
-    BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, html,
+    BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, html, types::FileInfo,
 };
 
-use crate::gdrive::percent_decode;
+use crate::gdrive::{name_from_disposition, percent_decode};
 
 const ID: &str = "dropbox";
 
@@ -161,10 +161,47 @@ impl Extractor for Dropbox {
 
     fn extract<'a>(
         &'a self,
-        _cx: &'a ExtractCx,
+        cx: &'a ExtractCx,
         url: &'a Url,
     ) -> BoxFuture<'a, Result<Extraction, ExtractError>> {
-        Box::pin(async move { Err(ExtractError::Unsupported(url.clone())) })
+        Box::pin(async move {
+            let link = classify(url).ok_or_else(|| ExtractError::Unsupported(url.clone()))?;
+            let download = download_link(&link, url, cx.patches())?;
+            // Error pages are told apart by their English title.
+            let response = cx
+                .get(&download, &[("Accept-Language", "en")])
+                .await
+                .map_err(refusal)?;
+            let header = |name: &str| {
+                let value = response.headers().get(name)?;
+                Some(String::from_utf8_lossy(value.as_bytes()).into_owned())
+            };
+            let disposition = header("content-disposition");
+            // A shared .html file is HTML as well, but arrives as an attachment.
+            if disposition.is_none()
+                && header("content-type").is_some_and(|t| t.starts_with("text/html"))
+            {
+                let (page_url, page) = cx.read_text(response).await?;
+                return Err(page_error(&page_url, &page, cx.patches()));
+            }
+            let name = disposition
+                .and_then(|d| name_from_disposition(&d))
+                .unwrap_or(link.name);
+            // Not the address the reply came from: that one soon expires.
+            let mut file = FileInfo::new(ID, name, download, url.clone());
+            file.size = response.content_length();
+            Ok(Extraction::File(Box::new(file)))
+        })
+    }
+}
+
+/// Gives a refused request its own kind of error where the status says why.
+fn refusal(error: ExtractError) -> ExtractError {
+    match error.http_status() {
+        Some(401) => ExtractError::LoginRequired,
+        Some(403 | 404 | 410) => ExtractError::NotFound,
+        Some(429) => ExtractError::RateLimited,
+        _ => error,
     }
 }
 
