@@ -31,7 +31,7 @@ impl MainView {
                 .border_1()
                 .border_color(theme::border_strong())
                 .shadow_lg()
-                .child(ui::icon("failed", 16., theme::danger()))
+                .child(ui::old::icon("failed", 16., theme::danger()))
                 .child(
                     div()
                         .flex_1()
@@ -40,7 +40,7 @@ impl MainView {
                         .child(toast.text.clone()),
                 )
                 .child(
-                    ui::icon_button("dismiss", "close", theme::text_tertiary()).on_click(
+                    ui::old::icon_button("dismiss", "close", theme::text_tertiary()).on_click(
                         cx.listener(|this, _, _, cx| {
                             this.toast = None;
                             cx.notify();

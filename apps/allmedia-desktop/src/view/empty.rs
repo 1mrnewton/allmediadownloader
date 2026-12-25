@@ -46,7 +46,7 @@ impl MainView {
                             .border_1()
                             .border_color(theme::border())
                     })
-                    .child(ui::icon(
+                    .child(ui::old::icon(
                         icon_name,
                         28.,
                         if first {

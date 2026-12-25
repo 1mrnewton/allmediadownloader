@@ -66,7 +66,7 @@ impl MainView {
                     .hover(|s| s.bg(theme::alpha(gpui::white().into(), 0.04)))
             })
             .on_click(cx.listener(move |this, _, _, cx| this.set_filter(filter, cx)))
-            .child(ui::icon(
+            .child(ui::old::icon(
                 filter.icon(),
                 16.,
                 if selected {
@@ -146,7 +146,7 @@ impl MainView {
                             .flex()
                             .items_center()
                             .gap_1p5()
-                            .when(active > 0, |d| d.child(ui::dot(theme::success())))
+                            .when(active > 0, |d| d.child(ui::old::dot(theme::success())))
                             .child(if active == 1 {
                                 "1 active".to_owned()
                             } else {
@@ -189,7 +189,7 @@ fn brand() -> Div {
                 .rounded_lg()
                 .bg(theme::accent_gradient())
                 .shadow(theme::glow(theme::accent(), 0.5))
-                .child(ui::icon("download", 16., gpui::white())),
+                .child(ui::old::icon("download", 16., gpui::white())),
         )
         .child(
             div()

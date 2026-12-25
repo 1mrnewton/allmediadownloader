@@ -50,18 +50,18 @@ impl MainView {
                     .flex()
                     .gap_2()
                     .child(
-                        ui::ghost_button("pause-all", "pause", "Pause all").on_click(cx.listener(
-                            |this, _, _, cx| {
+                        ui::old::ghost_button("pause-all", "pause", "Pause all").on_click(
+                            cx.listener(|this, _, _, cx| {
                                 this.run(cx, async |core| core.pause_all().await);
-                            },
-                        )),
+                            }),
+                        ),
                     )
                     .child(
-                        ui::ghost_button("resume-all", "play", "Resume all").on_click(cx.listener(
-                            |this, _, _, cx| {
+                        ui::old::ghost_button("resume-all", "play", "Resume all").on_click(
+                            cx.listener(|this, _, _, cx| {
                                 this.run(cx, async |core| core.resume_all().await);
-                            },
-                        )),
+                            }),
+                        ),
                     ),
             )
     }
@@ -104,7 +104,7 @@ impl MainView {
                             .hover(|s| s.border_color(theme::border_strong()))
                     })
                     .on_click(move |_, window, _| window.focus(&input_focus))
-                    .child(ui::icon(
+                    .child(ui::old::icon(
                         "link",
                         16.,
                         if focused {
@@ -116,7 +116,7 @@ impl MainView {
                     .child(self.input.clone()),
             )
             .child(
-                ui::primary_button("add", "download", "Download")
+                ui::old::primary_button("add", "download", "Download")
                     .on_click(cx.listener(|this, _, _, cx| this.add(cx))),
             )
     }
