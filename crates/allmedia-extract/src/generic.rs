@@ -2,15 +2,15 @@
 //! their media in standard markup (Open Graph, Twitter cards, JSON-LD,
 //! `<video>`/`<audio>` tags) or link an HLS/DASH manifest.
 
-use allmedia_types::{Format, MediaInfo, Thumbnail};
+use allmedia_types::{Format, FormatKind, MediaInfo, Thumbnail};
 use serde_json::{Map, Value};
 use url::Url;
 
 use crate::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, html,
     util::{
-        ext_from_mime, ext_from_url, is_media_ext, is_media_mime, name_from_url, new_format,
-        new_media, parse_iso_duration, protocol_from_ext,
+        ext_from_mime, ext_from_url, is_media_ext, is_media_mime, kind_from_mime, name_from_url,
+        new_format, new_media, parse_iso_duration, protocol_from_ext,
     },
 };
 
@@ -73,13 +73,21 @@ fn direct(url: &Url, mime: &str, size: Option<u64>) -> MediaInfo {
     let ext = ext_from_url(url)
         .filter(|e| is_media_ext(e))
         .or_else(|| ext_from_mime(mime).map(str::to_owned))
-        .unwrap_or_else(|| "mp4".to_owned());
+        .unwrap_or_else(|| fallback_ext(mime).to_owned());
     let protocol = protocol_from_ext(&ext);
     let format = Format {
         filesize: size.filter(|_| protocol == allmedia_types::Protocol::Http),
-        ..format("direct", url.clone(), &ext)
+        ..format("direct", url.clone(), &ext, mime)
     };
     media(url, name_from_url(url), vec![format])
+}
+
+/// The extension to use when neither the link nor a known MIME type gives one.
+fn fallback_ext(mime: &str) -> &'static str {
+    match kind_from_mime(mime, "") {
+        FormatKind::AudioOnly => "mp3",
+        _ => "mp4",
+    }
 }
 
 /// Finds media described by a page's markup. No I/O; `page_url` resolves
@@ -246,13 +254,20 @@ impl<'a> Found<'a> {
                 0
             }
         };
-        self.formats
-            .push(format(&format!("{source}-{n}"), url, &ext));
+        self.formats.push(format(
+            &format!("{source}-{n}"),
+            url,
+            &ext,
+            mime.unwrap_or(""),
+        ));
     }
 }
 
-fn format(id: &str, url: Url, ext: &str) -> Format {
-    new_format(id, url, ext)
+fn format(id: &str, url: Url, ext: &str, mime: &str) -> Format {
+    Format {
+        kind: kind_from_mime(mime, ext),
+        ..new_format(id, url, ext)
+    }
 }
 
 fn media(url: &Url, title: String, formats: Vec<Format>) -> MediaInfo {
@@ -332,7 +347,7 @@ fn manifest_links(page: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use allmedia_types::{FormatKind, Protocol};
+    use allmedia_types::Protocol;
 
     fn page_url() -> Url {
         Url::parse("https://site.example/watch/42").expect("url")
@@ -437,5 +452,27 @@ mod tests {
         let m = direct(&url, "application/vnd.apple.mpegurl", Some(99));
         assert_eq!(m.formats[0].protocol, Protocol::Hls);
         assert_eq!(m.formats[0].filesize, None);
+    }
+
+    #[test]
+    fn audio_types_are_audio_only() {
+        for (link, mime, ext) in [
+            ("https://cdn.example/a.webm", "audio/webm", "webm"),
+            (
+                "https://cdn.example/play",
+                "audio/webm; codecs=opus",
+                "webm",
+            ),
+            ("https://cdn.example/play", "audio/x-anything", "mp3"),
+        ] {
+            let f = &direct(&Url::parse(link).expect("url"), mime, None).formats[0];
+            assert_eq!((f.kind, f.ext.as_str()), (FormatKind::AudioOnly, ext));
+        }
+        let m = media_of(
+            r#"<audio><source src="/a.webm" type="audio/webm"></audio>
+               <video><source src="/v.webm" type="video/webm"></video>"#,
+        );
+        assert_eq!(m.formats[0].kind, FormatKind::AudioOnly);
+        assert_eq!(m.formats[1].kind, FormatKind::Muxed);
     }
 }
