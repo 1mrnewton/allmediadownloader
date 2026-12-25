@@ -32,6 +32,7 @@ pub(crate) async fn run(driver: Driver) {
         check.at.change(|_, _, cx| cx.set_global(set)).await;
         check.dialogs_hold_the_keyboard().await;
     }
+    check.windows_have_their_own_menus().await;
     check.owners_can_go().await;
     println!("{} passed, {} failed", check.passed, check.failed);
     process::exit(i32::from(check.failed > 0));
@@ -265,6 +266,23 @@ impl Check {
             self.at.key("escape").await;
             self.expect_back(name).await;
         }
+    }
+
+    async fn windows_have_their_own_menus(&mut self) {
+        self.tab_to("more").await;
+        self.at.key("space").await;
+        let elsewhere = self.at.menu_elsewhere();
+        self.expect("another window opens a menu", elsewhere.is_ok());
+        let open = self.open("Menu");
+        self.expect("  the one here stays", open);
+        self.at
+            .change(|gallery, window, cx| gallery.open_dialog("remove", window, cx))
+            .await;
+        let alone = self.open("Dialog") && !self.open("Menu");
+        let gone = self.at.read(|gallery, _, _| gallery.menu.is_none());
+        self.expect("  and a dialog here still closes it", alone && gone);
+        self.at.key("escape").await;
+        self.expect_back("more").await;
     }
 
     /// What was open is dropped with the view it belongs to.

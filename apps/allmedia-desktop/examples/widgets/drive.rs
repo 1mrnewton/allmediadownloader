@@ -6,10 +6,14 @@ use std::{cell::Cell, collections::BTreeMap, process, rc::Rc, time::Duration};
 
 use gpui::{
     AnyWindowHandle, App, AsyncApp, Context, Div, Entity, FocusHandle, Global, IntoElement,
-    Keystroke, Result, SharedString, Window, WindowHandle, div, prelude::*,
+    Keystroke, Result, SharedString, Window, WindowHandle, WindowOptions, div, prelude::*,
 };
 
-use crate::{Gallery, theme::MS_PANEL_OUT};
+use crate::{
+    Gallery,
+    theme::MS_PANEL_OUT,
+    ui::{Menu, MenuItem},
+};
 
 /// A control of the gallery, or a few that belong together.
 struct Place {
@@ -155,5 +159,22 @@ impl Driver {
         for source in sources {
             self.key(source).await;
         }
+    }
+
+    /// Opens a menu in another window, which never comes on screen, and
+    /// closes it again.
+    pub(crate) fn menu_elsewhere(&mut self) -> Result<()> {
+        let options = WindowOptions {
+            focus: false,
+            show: false,
+            ..WindowOptions::default()
+        };
+        let other = self
+            .cx
+            .open_window(options, |_, cx| cx.new(|_| gpui::Empty))?;
+        other.update(&mut self.cx, |_, window, cx| {
+            let menu = Menu::open(vec![MenuItem::new("Elsewhere").into()], window, cx);
+            menu.update(cx, |menu, cx| menu.close(window, cx));
+        })
     }
 }
