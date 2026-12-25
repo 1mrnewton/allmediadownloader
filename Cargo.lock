@@ -129,6 +129,7 @@ version = "0.1.0"
 dependencies = [
  "allmedia-extract",
  "allmedia-net",
+ "allmedia-testkit",
  "serde_json",
  "tokio",
 ]

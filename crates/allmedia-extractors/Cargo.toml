@@ -17,6 +17,7 @@ serde_json.workspace = true
 
 [dev-dependencies]
 allmedia-net.workspace = true
+allmedia-testkit.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]
