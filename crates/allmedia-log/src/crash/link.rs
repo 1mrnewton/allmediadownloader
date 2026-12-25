@@ -18,6 +18,11 @@ pub(super) const MAX_LINK: usize = if cfg!(windows) { 2000 } else { 3500 };
 /// The longest title, encoded.
 const MAX_TITLE: usize = 500;
 
+/// The longest row of backticks that is shown. The marks around the report have
+/// one more, and a backtick takes three characters in a link: without an end to
+/// it they could take all of the room.
+const MAX_ROW: usize = 8;
+
 /// A link of at most `max` characters. A report that does not fit is cut at
 /// its end; `file` is where the rest of it can be found.
 pub(super) fn new_issue(
@@ -35,30 +40,55 @@ pub(super) fn new_issue(
     encode(fitting(title, MAX_TITLE), &mut link);
     link.push_str("&body=");
 
-    // In a code block nothing of a report is taken for markup. A row of
-    // backticks inside it must not end the block.
-    let fence = "`".repeat(longest_row(report).max(2) + 1);
-    let report = report.trim_end();
-    let around = encoded_len(&format!("{fence}text\n\n{fence}\n"));
-    let room = max.saturating_sub(link.len() + around);
-    let (shown, note) = if encoded_len(report) <= room {
-        (report, String::new())
-    } else {
-        let note = format!(
+    let room = max.saturating_sub(link.len());
+    let report = with_short_rows(report.trim_end());
+    let mut shown = report.as_str();
+    let mut marks = marks_around(shown);
+    let mut note = String::new();
+    if encoded_len(&block(&marks, shown)) > room {
+        note = format!(
             "\nThe report was cut here to fit into a link. \
              Please paste the rest of it from the file {file}.\n"
         );
-        let shown = fitting(report, room.saturating_sub(encoded_len(&note)));
-        // Not in the middle of a line, unless that is a very long one.
-        let end = shown.rfind('\n').filter(|&end| end >= shown.len() / 2);
-        (&shown[..end.unwrap_or(shown.len())], note)
-    };
-    encode(&format!("{fence}text\n{shown}\n{fence}\n{note}"), &mut link);
+        let cut = |marks: &str| {
+            let around = encoded_len(&block(marks, "")) + encoded_len(&note);
+            let shown = fitting(&report, room.saturating_sub(around));
+            // Not in the middle of a line, unless that is a very long one.
+            let end = shown.rfind('\n').filter(|&end| end >= shown.len() / 2);
+            &shown[..end.unwrap_or(shown.len())]
+        };
+        // Only what is shown counts for the marks, and they take room from it.
+        marks = marks_around(cut(&marks_around("")));
+        shown = cut(&marks);
+    }
+    encode(&block(&marks, shown), &mut link);
+    encode(&note, &mut link);
     link
 }
 
-fn longest_row(text: &str) -> usize {
-    text.split(|c| c != '`').map(str::len).max().unwrap_or(0)
+/// In a code block nothing of a report is taken for markup.
+fn block(marks: &str, text: &str) -> String {
+    format!("{marks}text\n{text}\n{marks}\n")
+}
+
+/// The marks of a block with this text in it: a row of backticks inside must
+/// not end the block.
+fn marks_around(text: &str) -> String {
+    let rows = text.split(|c| c != '`').map(str::len);
+    "`".repeat(rows.max().unwrap_or(0).max(2) + 1)
+}
+
+/// The text with `…` for what a row of backticks has beyond [`MAX_ROW`].
+fn with_short_rows(text: &str) -> String {
+    let mut row = 0;
+    let shorter = text.chars().filter_map(|c| {
+        row = if c == '`' { row + 1 } else { 0 };
+        match row {
+            0..=MAX_ROW => Some(c),
+            _ => (row == MAX_ROW + 1).then_some('…'),
+        }
+    });
+    shorter.collect()
 }
 
 /// As much from the start of the text as takes at most `room` encoded.
@@ -177,5 +207,43 @@ mod tests {
         let report = "a\n```\n@everyone <img>\n````\nb";
         let (_, body) = read(&new_issue("ama/app", "x", report, "x.txt", MAX_LINK));
         assert_eq!(body, format!("`````text\n{report}\n`````\n"));
+    }
+
+    #[test]
+    fn no_report_makes_a_link_too_long() {
+        let row = "`".repeat(2000);
+        let trace = "1: +0x1f a::b\n".repeat(500);
+        for report in [
+            row.clone(),
+            format!("Message: {row}\n\nBacktrace:\n{trace}"),
+            format!("Message: x\n\nBacktrace:\n{trace}\nLog:\nname={row}\n"),
+            format!("{trace}{}", "`x".repeat(2000)),
+            "``````` ".repeat(500),
+            "🎬".repeat(1000),
+            "\n".repeat(3000) + "x",
+        ] {
+            for max in [1000, 2000, 3500] {
+                let link = new_issue("ama/app", &report, &report, "x.txt", max);
+                assert!(link.len() <= max, "{} of {max}: {report:.40}", link.len());
+                let (_, body) = read(&link);
+                let marks = body.split_once("text\n").unwrap().0;
+                assert!((3..=MAX_ROW + 1).contains(&marks.len()), "{marks}");
+                // The block ends where it should, and nowhere before.
+                let inside = &body[marks.len()..];
+                let (_, after) = inside.split_once(marks).unwrap();
+                let cut = after.starts_with("\n\nThe report was cut");
+                assert!(cut || after == "\n", "{after}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_what_is_shown_counts_for_the_marks() {
+        let report = format!("{}\n{}", "a frame\n".repeat(1000), "`".repeat(50));
+        let (_, body) = read(&new_issue("ama/app", "x", &report, "x.txt", 2000));
+        assert!(body.starts_with("```text\na frame\n"), "{body}");
+        // A row that is shown is cut, and says so.
+        let (_, body) = read(&new_issue("ama/app", "x", "a ``````````", "x.txt", 2000));
+        assert_eq!(body, "`````````text\na ````````…\n`````````\n");
     }
 }

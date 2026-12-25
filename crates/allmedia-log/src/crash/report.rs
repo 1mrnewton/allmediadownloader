@@ -430,5 +430,8 @@ mod tests {
         );
         let (title, _) = read(&"é".repeat(100));
         assert_eq!(title, format!("Crash: {}…", "é".repeat(TITLE)));
+        for row in [255, 600, 900, 1100] {
+            read(&"`".repeat(row));
+        }
     }
 }
