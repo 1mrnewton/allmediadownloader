@@ -202,7 +202,11 @@ impl MainView {
         if let Some(before) = before {
             let after = self.order();
             self.selection.follow(&before, &after);
-            self.list.note_moved(&before, &after, Instant::now());
+            // At the end of a long list the rows above the gap close it, and
+            // keep their place in the order.
+            let all_move = after.len() < before.len() && self.is_scrolled_past(after.len());
+            let before = if all_move { &[][..] } else { &before };
+            self.list.note_moved(before, &after, Instant::now());
         }
         if let Some(id) = removed {
             self.selection.forget(id);

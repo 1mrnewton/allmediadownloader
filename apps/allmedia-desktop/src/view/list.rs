@@ -1,9 +1,9 @@
 //! The list of downloads: virtualized, with rows of one height.
 
-use gpui::{Context, Div, Window, div, prelude::*, uniform_list};
+use gpui::{Context, Div, Pixels, Window, div, prelude::*, px, uniform_list};
 
 use super::{MainView, model::Area};
-use crate::theme::Theme;
+use crate::theme::{ROW_H, Theme};
 
 impl MainView {
     /// The list's place in the window. It is there with or without rows, so
@@ -30,5 +30,31 @@ impl MainView {
             .track_scroll(self.scroll.clone())
             .flex_1(),
         )
+    }
+
+    /// Whether the list is scrolled further than this many rows allow: the
+    /// next frame brings all of them down.
+    pub(super) fn is_scrolled_past(&self, rows: usize) -> bool {
+        let list = &self.scroll.0.borrow().base_handle;
+        is_past(-list.offset().y, list.bounds().size.height, rows)
+    }
+}
+
+fn is_past(scrolled: Pixels, height: Pixels, rows: usize) -> bool {
+    scrolled > px(0.) && scrolled > px(rows as f32 * ROW_H) - height
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_list_scrolled_to_its_end_comes_down_when_a_row_leaves() {
+        // Ten rows with room for four: the end is six rows down.
+        let is_past = |scrolled, rows| is_past(px(scrolled * ROW_H), px(4. * ROW_H), rows);
+        assert!(!is_past(6., 10));
+        assert!(is_past(6., 9) && is_past(5.5, 9));
+        // Away from the end, and in a list that does not scroll.
+        assert!(!is_past(5., 9) && !is_past(0., 9) && !is_past(0., 3));
     }
 }
