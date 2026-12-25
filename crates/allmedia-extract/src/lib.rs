@@ -5,8 +5,8 @@
 //!
 //! - [`Extractor`] is the contract every site implements, and [`Registry`]
 //!   routes a link to the right one (following hand-offs between sites).
-//! - [`Selector`] picks formats with a small yt-dlp-style language
-//!   (`bv*+ba/b`, `b[height<=720]`); [`Preset`] covers common choices. It is
+//! - [`Selector`] picks formats with a small selector language
+//!   (`bv*+ba/b`, `b[res<=720]`); [`Preset`] covers common choices. It is
 //!   pure logic, usable without any of the rest.
 //! - [`html`] and [`util`] are the small parsing helpers most sites need.
 //! - [`Generic`] handles direct media links and pages that use standard

@@ -1,5 +1,4 @@
-//! Picking formats with a small selector language, similar to yt-dlp's
-//! `-f` syntax. Pure functions, no I/O.
+//! Picking formats with a small selector language. Pure functions, no I/O.
 //!
 //! ```text
 //! selector  := alt ("/" alt)*            first alternative that matches wins
@@ -8,29 +7,36 @@
 //! base      := b | bv | bv* | ba | ba* | w | wv | wv* | wa | wa* | <format id>
 //!              (also the long forms best, bestvideo, bestaudio, worst, ...)
 //! filter    := "[" key op "?"? value "]"   "?" also accepts formats missing the key
-//! key       := height | width | fps | tbr | filesize          (numbers)
+//! key       := res | height | width | fps | tbr | filesize    (numbers)
 //!            | ext | vcodec | acodec | protocol | language | id | note  (text)
 //! op        := < <= > >= = !=   (numbers)
 //!            | = != ^= $= *=    (text: equals, not, starts, ends, contains)
 //! ```
 //!
+//! `+` merges only when it has to: if the video picked already has sound, it
+//! is taken as it is. The order of the two does not matter. Two picks that
+//! are not a video and an audio track are no match.
+//!
 //! `b` is the best format with both video and audio, `bv` the best
 //! video-only one, `bv*` the best with any video, `ba`/`ba*` the same for
-//! audio. Numbers accept `k`/`M`/`G` suffixes (`filesize<50M`).
+//! audio. `height` is the frame's height; `res` is its short side, which is
+//! what people mean by "1080p" whichever way up the video is. Numbers accept `k`/`M`/`G` suffixes (`filesize<50M`).
 
 use std::{cmp::Ordering, fmt};
 
 use allmedia_types::{Format, FormatKind, Protocol};
 
-/// The default: best video and audio merged, else the best single file.
-pub const DEFAULT_SELECTOR: &str = "bv*+ba/b";
+/// The default: best video and audio merged, else the best single file, else
+/// the best silent video (a clip that never had sound).
+pub const DEFAULT_SELECTOR: &str = "bv*+ba/b/bv";
 
 /// Choices offered in the UI, each backed by a selector string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Preset {
     /// Highest quality available.
     Best,
-    /// Best at or below this height, e.g. 1080.
+    /// Best at or below this resolution, e.g. 1080 for "1080p". Compares the
+    /// frame's short side, so portrait video counts the same as landscape.
     MaxHeight(u32),
     /// Best that is MP4 video with M4A audio (plays everywhere).
     Compatible,
@@ -42,8 +48,12 @@ impl Preset {
     pub fn selector(self) -> String {
         match self {
             Self::Best => DEFAULT_SELECTOR.to_owned(),
-            Self::MaxHeight(h) => format!("bv*[height<=?{h}]+ba/b[height<=?{h}]/wv*+ba/w"),
-            Self::Compatible => "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b".to_owned(),
+            Self::MaxHeight(h) => {
+                format!("bv*[res<=?{h}]+ba/b[res<=?{h}]/wv*+ba/w/bv[res<=?{h}]/wv")
+            }
+            Self::Compatible => {
+                "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b/bv[ext=mp4]/bv".to_owned()
+            }
             Self::Audio => "ba/b".to_owned(),
         }
     }
@@ -93,6 +103,13 @@ struct Spec {
     filters: Vec<Filter>,
 }
 
+impl Spec {
+    /// Asks for sound (`ba`, `wa*`, ...) rather than a picture or an id.
+    fn wants_audio(&self) -> bool {
+        matches!(self.base, Base::Rank { want, .. } if want.audio_first())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum Base {
     /// `b`/`w` and the video/audio variants.
@@ -140,6 +157,8 @@ struct Filter {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Key {
+    /// The short side of the frame.
+    Res,
     Height,
     Width,
     Fps,
@@ -157,6 +176,7 @@ enum Key {
 impl Key {
     fn parse(s: &str) -> Option<Self> {
         Some(match s {
+            "res" => Self::Res,
             "height" => Self::Height,
             "width" => Self::Width,
             "fps" => Self::Fps,
@@ -176,7 +196,7 @@ impl Key {
     fn numeric(self) -> bool {
         matches!(
             self,
-            Self::Height | Self::Width | Self::Fps | Self::Tbr | Self::Filesize
+            Self::Res | Self::Height | Self::Width | Self::Fps | Self::Tbr | Self::Filesize
         )
     }
 }
@@ -214,15 +234,21 @@ impl Selector {
     ) -> Option<Selection<'a>> {
         self.alts.iter().find_map(|alt| match alt.as_slice() {
             [one] => pick(one, formats, duration_ms).map(Selection::Single),
-            [video, audio] => {
-                let video = pick(video, formats, duration_ms)?;
-                let audio = pick(audio, formats, duration_ms)?;
-                // The same format twice (e.g. `b+b`) is just that format.
-                if std::ptr::eq(video, audio) {
-                    Some(Selection::Single(video))
+            [first, second] => {
+                // `ba+bv` means the same as `bv+ba`.
+                let (video, audio) = if first.wants_audio() && !second.wants_audio() {
+                    (second, first)
                 } else {
-                    Some(Selection::Merge { video, audio })
+                    (first, second)
+                };
+                let video = pick(video, formats, duration_ms)?;
+                // A file with its own sound needs no other track, and must
+                // not lose its sound to one (a post's music, a dub).
+                if video.kind == FormatKind::Muxed && audio.wants_audio() {
+                    return Some(Selection::Single(video));
                 }
+                let audio = pick(audio, formats, duration_ms)?;
+                combine(video, audio)
             }
             _ => None,
         })
@@ -234,6 +260,25 @@ impl std::str::FromStr for Selector {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Self::parse(s)
+    }
+}
+
+/// Puts two picks together by what they carry: one must be audio only, the
+/// other must have video. Anything else can't be merged and is no match.
+fn combine<'a>(a: &'a Format, b: &'a Format) -> Option<Selection<'a>> {
+    // The same format twice (e.g. `b+b`) is just that format.
+    if std::ptr::eq(a, b) {
+        return Some(Selection::Single(a));
+    }
+    let (video, audio) = match (a.kind, b.kind) {
+        (FormatKind::AudioOnly, _) => (b, a),
+        (_, FormatKind::AudioOnly) => (a, b),
+        _ => return None,
+    };
+    match video.kind {
+        FormatKind::Muxed => Some(Selection::Single(video)),
+        FormatKind::VideoOnly => Some(Selection::Merge { video, audio }),
+        FormatKind::AudioOnly => None,
     }
 }
 
@@ -290,11 +335,20 @@ fn quality(f: &Format, want: Want, duration_ms: Option<u64>) -> [f64; 5] {
     }
 }
 
+/// The short side of the frame, or the height when that is all we know.
+fn short_side(f: &Format) -> Option<u32> {
+    match (f.width, f.height) {
+        (Some(w), Some(h)) => Some(w.min(h)),
+        (_, h) => h,
+    }
+}
+
 impl Filter {
     fn passes(&self, f: &Format, duration_ms: Option<u64>) -> bool {
         match &self.value {
             Value::Num(want) => {
                 let have = match self.key {
+                    Key::Res => short_side(f).map(f64::from),
                     Key::Height => f.height.map(f64::from),
                     Key::Width => f.width.map(f64::from),
                     Key::Fps => f.fps.map(f64::from),
@@ -593,9 +647,13 @@ mod tests {
     }
 
     fn pick(sel: &str) -> Option<String> {
-        let fs = formats();
+        pick_from(sel, &formats())
+    }
+
+    /// The id picked, or `video+audio` for a merge.
+    fn pick_from(sel: &str, fs: &[Format]) -> Option<String> {
         let s = Selector::parse(sel).expect("parses");
-        s.select(&fs, Some(60_000)).map(|s| match s {
+        s.select(fs, Some(60_000)).map(|s| match s {
             Selection::Single(f) => f.id.clone(),
             Selection::Merge { video, audio } => format!("{}+{}", video.id, audio.id),
         })
@@ -639,12 +697,40 @@ mod tests {
     }
 
     #[test]
+    fn res_is_the_short_side() {
+        let portrait = |id: &str, w: u32, h: u32| Format {
+            width: Some(w),
+            ..f(id, FormatKind::Muxed, "mp4", Some(h), h)
+        };
+        let fs = [
+            portrait("576", 576, 1024),
+            portrait("720", 720, 1280),
+            portrait("1080", 1080, 1920),
+        ];
+        assert_eq!(pick_from("b[res<=1080]", &fs).as_deref(), Some("1080"));
+        assert_eq!(pick_from("b[res<1080]", &fs).as_deref(), Some("720"));
+        // `height` keeps meaning the frame's height.
+        assert_eq!(pick_from("b[height<=1080]", &fs).as_deref(), Some("576"));
+
+        // Landscape, and a format that only states its height.
+        assert_eq!(pick("bv[res<=1080]").as_deref(), Some("v1080"));
+        let height_only = [Format {
+            width: None,
+            ..f("h", FormatKind::Muxed, "mp4", Some(720), 1)
+        }];
+        assert_eq!(pick_from("b[res=720]", &height_only).as_deref(), Some("h"));
+        let unknown = [f("u", FormatKind::Muxed, "mp4", None, 1)];
+        assert_eq!(pick_from("b[res<=720]", &unknown), None);
+        assert_eq!(pick_from("b[res<=?720]", &unknown).as_deref(), Some("u"));
+    }
+
+    #[test]
     fn presets_parse_and_pick() {
         let fs = formats();
         for (preset, want) in [
             (Preset::Best, "v2160+a128"),
             (Preset::MaxHeight(1080), "v1080+a128"),
-            (Preset::MaxHeight(240), "360+a128"), // nothing that small: smallest
+            (Preset::MaxHeight(240), "360"), // nothing that small: smallest, with its own sound
             (Preset::Compatible, "v1080+a64"),
             (Preset::Audio, "a128"),
         ] {
@@ -655,6 +741,87 @@ mod tests {
             };
             assert_eq!(got, want, "{preset:?}");
         }
+    }
+
+    #[test]
+    fn max_height_counts_portrait_by_its_short_side() {
+        let fs = [(576, 1024), (1080, 1920), (720, 1280), (1440, 2560)].map(|(w, h)| Format {
+            width: Some(w),
+            ..f(&w.to_string(), FormatKind::Muxed, "mp4", Some(h), h)
+        });
+        for (cap, want) in [(1080, "1080"), (720, "720"), (480, "576")] {
+            let got = pick_from(&Preset::MaxHeight(cap).selector(), &fs);
+            assert_eq!(got.as_deref(), Some(want), "{cap}");
+        }
+    }
+
+    #[test]
+    fn a_video_with_sound_is_not_merged() {
+        use FormatKind::*;
+        // Like a short-video post: whole files, plus the music track alone.
+        let fs = [
+            f("540", Muxed, "mp4", Some(960), 900),
+            f("1080", Muxed, "mp4", Some(1920), 2700),
+            f("sound", AudioOnly, "mp3", None, 128),
+        ];
+        for sel in ["bv*+ba", "bv*+ba*", DEFAULT_SELECTOR] {
+            assert_eq!(pick_from(sel, &fs).as_deref(), Some("1080"), "{sel}");
+        }
+        // No separate audio needed either.
+        assert_eq!(pick_from("bv*+ba", &fs[..2]).as_deref(), Some("1080"));
+        // Silent video still gets its audio.
+        assert_eq!(pick("bv*+ba").as_deref(), Some("v2160+a128"));
+    }
+
+    #[test]
+    fn merges_are_a_video_and_an_audio_track() {
+        // Either order, by rank or by id.
+        assert_eq!(pick("ba+bv").as_deref(), Some("v2160+a128"));
+        assert_eq!(pick("a64+v480").as_deref(), Some("v480+a64"));
+        assert_eq!(pick("ba+v480").as_deref(), Some("v480+a128"));
+        // Two of a kind: the next alternative is tried.
+        for sel in ["bv+wv", "ba+wa", "b+w", "bv+b", "v480+v1080", "a64+a128"] {
+            assert_eq!(pick(sel), None, "{sel}");
+            assert_eq!(pick(&format!("{sel}/w")).as_deref(), Some("360"), "{sel}");
+        }
+        // "Any audio" may land on a whole file, which is not an audio track.
+        assert_eq!(pick("bv+ba*/bv+ba").as_deref(), Some("v2160+a128"));
+        // A whole file named by id keeps its sound.
+        assert_eq!(pick("720+a128").as_deref(), Some("720"));
+        assert_eq!(pick("a128+720").as_deref(), Some("720"));
+        // An id that is not there is still no match.
+        assert_eq!(pick("720+nope"), None);
+    }
+
+    #[test]
+    fn silent_video_is_the_last_resort() {
+        use FormatKind::*;
+        let silent = [
+            f("s480", VideoOnly, "mp4", Some(480), 500),
+            f("s720", VideoOnly, "mp4", Some(720), 900),
+            f("s1080", VideoOnly, "webm", Some(1080), 1500),
+        ];
+        for (preset, want) in [
+            (Preset::Best, Some("s1080")),
+            (Preset::MaxHeight(720), Some("s720")),
+            (Preset::MaxHeight(240), Some("s480")),
+            (Preset::Compatible, Some("s720")),
+            (Preset::Audio, None),
+        ] {
+            let got = pick_from(&preset.selector(), &silent);
+            assert_eq!(got.as_deref(), want, "{preset:?}");
+        }
+        let one = &silent[..1];
+        assert_eq!(pick_from(DEFAULT_SELECTOR, one).as_deref(), Some("s480"));
+        assert_eq!(
+            pick_from(&Preset::Compatible.selector(), &silent[2..]).as_deref(),
+            Some("s1080")
+        );
+
+        // A file with sound beats a sharper silent one.
+        let mut mixed = silent.to_vec();
+        mixed.push(f("360", Muxed, "mp4", Some(360), 600));
+        assert_eq!(pick_from(DEFAULT_SELECTOR, &mixed).as_deref(), Some("360"));
     }
 
     #[test]

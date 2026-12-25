@@ -2,15 +2,15 @@
 //! their media in standard markup (Open Graph, Twitter cards, JSON-LD,
 //! `<video>`/`<audio>` tags) or link an HLS/DASH manifest.
 
-use allmedia_types::{Format, MediaInfo, Thumbnail};
+use allmedia_types::{Format, FormatKind, MediaInfo, Thumbnail};
 use serde_json::{Map, Value};
 use url::Url;
 
 use crate::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, html,
     util::{
-        ext_from_mime, ext_from_url, is_media_ext, is_media_mime, name_from_url, new_format,
-        new_media, parse_iso_duration, protocol_from_ext,
+        ext_from_mime, ext_from_url, is_media_ext, is_media_mime, kind_from_mime, name_from_url,
+        new_format, new_media, parse_iso_duration, protocol_from_ext,
     },
 };
 
@@ -62,10 +62,25 @@ impl Extractor for Generic {
             if !html_page {
                 return Err(ExtractError::PlainFile(final_url));
             }
+            if !same_host(url, &final_url) {
+                // A short link to a page elsewhere: that site may have an
+                // extractor of its own. If not, the registry comes back here
+                // with the final link, which stays on its host.
+                return Ok(Extraction::Redirect(final_url));
+            }
             let (page_url, page) = cx.read_text(response).await?;
             from_page(&page_url, &page)
         })
     }
+}
+
+/// Whether both are on one host, not counting a leading `www.`: moving
+/// between `site.com` and `www.site.com` is not leaving the site.
+fn same_host(a: &Url, b: &Url) -> bool {
+    fn host(url: &Url) -> Option<&str> {
+        url.host_str().map(|h| h.strip_prefix("www.").unwrap_or(h))
+    }
+    host(a) == host(b)
 }
 
 /// A link straight to a media file or manifest.
@@ -73,13 +88,21 @@ fn direct(url: &Url, mime: &str, size: Option<u64>) -> MediaInfo {
     let ext = ext_from_url(url)
         .filter(|e| is_media_ext(e))
         .or_else(|| ext_from_mime(mime).map(str::to_owned))
-        .unwrap_or_else(|| "mp4".to_owned());
+        .unwrap_or_else(|| fallback_ext(mime).to_owned());
     let protocol = protocol_from_ext(&ext);
     let format = Format {
         filesize: size.filter(|_| protocol == allmedia_types::Protocol::Http),
-        ..format("direct", url.clone(), &ext)
+        ..format("direct", url.clone(), &ext, mime)
     };
     media(url, name_from_url(url), vec![format])
+}
+
+/// The extension to use when neither the link nor a known MIME type gives one.
+fn fallback_ext(mime: &str) -> &'static str {
+    match kind_from_mime(mime, "") {
+        FormatKind::AudioOnly => "mp3",
+        _ => "mp4",
+    }
 }
 
 /// Finds media described by a page's markup. No I/O; `page_url` resolves
@@ -167,6 +190,9 @@ pub fn from_page(page_url: &Url, page: &str) -> Result<Extraction, ExtractError>
         .unwrap_or_else(|| name_from_url(page_url));
 
     let mut info = media(page_url, title, found.formats);
+    // Many hosts serve a file only to visitors of the page it is on.
+    info.http_headers
+        .insert("Referer".into(), referer(page_url));
     info.description = get("og:description")
         .or_else(|| get("description"))
         .map(str::to_owned)
@@ -196,6 +222,16 @@ pub fn from_page(page_url: &Url, page: &str) -> Result<Extraction, ExtractError>
         }
     }
     Ok(Extraction::Media(Box::new(info)))
+}
+
+/// The page as a `Referer`: without the parts a browser never sends.
+fn referer(page: &Url) -> String {
+    let mut page = page.clone();
+    page.set_fragment(None);
+    // These fail only for URLs without a host, which have no login either.
+    let _ = page.set_username("");
+    let _ = page.set_password(None);
+    page.into()
 }
 
 /// Candidate links, de-duplicated, in the order found.
@@ -246,13 +282,20 @@ impl<'a> Found<'a> {
                 0
             }
         };
-        self.formats
-            .push(format(&format!("{source}-{n}"), url, &ext));
+        self.formats.push(format(
+            &format!("{source}-{n}"),
+            url,
+            &ext,
+            mime.unwrap_or(""),
+        ));
     }
 }
 
-fn format(id: &str, url: Url, ext: &str) -> Format {
-    new_format(id, url, ext)
+fn format(id: &str, url: Url, ext: &str, mime: &str) -> Format {
+    Format {
+        kind: kind_from_mime(mime, ext),
+        ..new_format(id, url, ext)
+    }
 }
 
 fn media(url: &Url, title: String, formats: Vec<Format>) -> MediaInfo {
@@ -332,7 +375,7 @@ fn manifest_links(page: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use allmedia_types::{FormatKind, Protocol};
+    use allmedia_types::Protocol;
 
     fn page_url() -> Url {
         Url::parse("https://site.example/watch/42").expect("url")
@@ -420,11 +463,37 @@ mod tests {
     }
 
     #[test]
+    fn page_media_carries_a_referer() {
+        let page = Url::parse("https://me:pw@site.example/watch?v=42#t=9").expect("url");
+        let Ok(Extraction::Media(m)) = from_page(&page, r#"<video src="/a.mp4">"#) else {
+            panic!("expected media");
+        };
+        assert_eq!(
+            m.http_headers.get("Referer").map(String::as_str),
+            Some("https://site.example/watch?v=42")
+        );
+        // A direct link was not found on a page.
+        let file = Url::parse("https://cdn.example/a.mp4").expect("url");
+        assert!(direct(&file, "video/mp4", None).http_headers.is_empty());
+    }
+
+    #[test]
     fn no_media() {
         assert!(matches!(
             from_page(&page_url(), "<html><title>Blog</title><p>text</p></html>"),
             Err(ExtractError::NoMedia(_))
         ));
+    }
+
+    #[test]
+    fn hosts_that_count_as_one() {
+        let same = |a: &str, b: &str| {
+            same_host(&Url::parse(a).expect("url"), &Url::parse(b).expect("url"))
+        };
+        assert!(same("http://site.example/a", "https://www.site.example/b"));
+        assert!(same("https://WWW.site.example/a", "https://site.example/a"));
+        assert!(!same("https://sho.rt/x", "https://site.example/a"));
+        assert!(!same("https://m.site.example/", "https://site.example/"));
     }
 
     #[test]
@@ -437,5 +506,27 @@ mod tests {
         let m = direct(&url, "application/vnd.apple.mpegurl", Some(99));
         assert_eq!(m.formats[0].protocol, Protocol::Hls);
         assert_eq!(m.formats[0].filesize, None);
+    }
+
+    #[test]
+    fn audio_types_are_audio_only() {
+        for (link, mime, ext) in [
+            ("https://cdn.example/a.webm", "audio/webm", "webm"),
+            (
+                "https://cdn.example/play",
+                "audio/webm; codecs=opus",
+                "webm",
+            ),
+            ("https://cdn.example/play", "audio/x-anything", "mp3"),
+        ] {
+            let f = &direct(&Url::parse(link).expect("url"), mime, None).formats[0];
+            assert_eq!((f.kind, f.ext.as_str()), (FormatKind::AudioOnly, ext));
+        }
+        let m = media_of(
+            r#"<audio><source src="/a.webm" type="audio/webm"></audio>
+               <video><source src="/v.webm" type="video/webm"></video>"#,
+        );
+        assert_eq!(m.formats[0].kind, FormatKind::AudioOnly);
+        assert_eq!(m.formats[1].kind, FormatKind::Muxed);
     }
 }

@@ -169,6 +169,9 @@ fn scripts_where(html: &str, wanted: impl Fn(&Tag) -> bool) -> Vec<String> {
     out
 }
 
+/// Longest character reference looked at, from `&` to `;`, in bytes.
+const MAX_REFERENCE: usize = 12;
+
 /// Decodes HTML character references (`&amp;`, `&#39;`, `&#x2F;`, ...).
 /// Unknown named references are left as they are.
 pub fn unescape(s: &str) -> Cow<'_, str> {
@@ -180,7 +183,9 @@ pub fn unescape(s: &str) -> Cow<'_, str> {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         rest = &rest[amp..];
-        let Some(semi) = rest[..rest.len().min(12)].find(';') else {
+        // Search bytes, not text: the window may end inside a character.
+        let window = &rest.as_bytes()[..rest.len().min(MAX_REFERENCE)];
+        let Some(semi) = window.iter().position(|b| *b == b';') else {
             out.push('&');
             rest = &rest[1..];
             continue;
@@ -257,6 +262,52 @@ mod tests {
         assert_eq!(unescape("a &lt;b&gt; &#39;c&#x27; &#47;"), "a <b> 'c' /");
         assert_eq!(unescape("AT&T &unknown; & ;"), "AT&T &unknown; & ;");
         assert!(matches!(unescape("plain"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn ampersand_near_multibyte_text() {
+        assert_eq!(unescape("Rock & roll 🌅"), "Rock & roll 🌅");
+        // The character starts at every distance from the '&', so it also
+        // straddles the end of the search window.
+        for offset in 1..=14 {
+            for c in ["é", "€", "🌅"] {
+                let s = format!("&{}{c}; tail", "x".repeat(offset - 1));
+                assert_eq!(unescape(&s), s, "offset {offset}");
+            }
+        }
+        assert_eq!(unescape("é&amp;🌅&#x1F305;"), "é&🌅🌅");
+    }
+
+    #[test]
+    fn unescape_never_panics() {
+        const PARTS: [&str; 14] = [
+            "&",
+            ";",
+            "#",
+            "x",
+            "amp",
+            "&#",
+            "&lt;",
+            "9999999999",
+            "D800",
+            " ",
+            "é",
+            "€",
+            "🌅",
+            "\u{301}",
+        ];
+        // A fixed xorshift sequence: the same strings on every run.
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        for _ in 0..5_000 {
+            let mut s = String::new();
+            for _ in 0..12 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                s.push_str(PARTS[(state >> 32) as usize % PARTS.len()]);
+            }
+            let _ = unescape(&s);
+        }
     }
 
     #[test]
