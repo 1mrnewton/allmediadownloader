@@ -11,6 +11,10 @@ use std::{
 use allmedia_core::{
     AddRequest, Core, CoreConfig, CoreEvent, CoreHandle, JobId, JobState, JobView,
 };
+use allmedia_extract::{
+    BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Generic, Registry, Url,
+    types::FileInfo,
+};
 use allmedia_net::{NetConfig, RetryPolicy};
 use allmedia_testkit::{Page, ServerConfig, serve, serve_pages};
 
@@ -414,6 +418,69 @@ async fn pages_download_their_media() {
         };
         assert!(reason.contains(want), "{path}: {reason}");
     }
+    core.shutdown().await.unwrap();
+}
+
+/// Stands in for a cloud site: a `/share/...` link is a page, and the file
+/// it shares lives at another link under its own name.
+struct Share {
+    file: Url,
+    size: u64,
+}
+
+impl Extractor for Share {
+    fn id(&self) -> &'static str {
+        "share"
+    }
+
+    fn matches(&self, url: &Url) -> bool {
+        url.path().starts_with("/share/")
+    }
+
+    fn extract<'a>(
+        &'a self,
+        _cx: &'a ExtractCx,
+        url: &'a Url,
+    ) -> BoxFuture<'a, Result<Extraction, ExtractError>> {
+        Box::pin(async move {
+            let mut file = FileInfo::new(
+                "share",
+                "Quarterly report.tar.gz",
+                self.file.clone(),
+                url.clone(),
+            );
+            file.size = Some(self.size);
+            Ok(Extraction::File(Box::new(file)))
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_found_by_an_extractor_download_under_their_own_name() {
+    let server = serve(ServerConfig::new(300 * KIB)).await;
+    let dir = temp_dir("shared-file");
+    let mut c = config(&dir);
+    let mut registry = Registry::new();
+    registry.add(Share {
+        file: server.url(),
+        size: server.body.len() as u64,
+    });
+    registry.set_fallback(Generic);
+    c.extractors = registry;
+    let core = Core::spawn(c).await.unwrap();
+
+    // The share link itself is never fetched: the bytes come from the link
+    // the extractor found, and the name is the file's own.
+    let before = server.state.requests.load(Ordering::SeqCst);
+    let id = core
+        .add(AddRequest::new(format!("{}/share/abc123", server.base)))
+        .await
+        .unwrap();
+    let done = wait_for(&core, id, "completion", is(JobState::Completed)).await;
+    assert_eq!(done.name, "Quarterly report.tar.gz");
+    assert_eq!(done.total, Some(server.body.len() as u64));
+    assert_eq!(std::fs::read(done.dest.unwrap()).unwrap(), *server.body);
+    assert!(server.state.requests.load(Ordering::SeqCst) > before);
     core.shutdown().await.unwrap();
 }
 
