@@ -88,7 +88,7 @@ pub use allmedia_extract::{
 };
 pub use allmedia_media::MediaRouter;
 use allmedia_net::NetConfig;
-pub use allmedia_store::{JobId, JobState};
+pub use allmedia_store::{JobId, JobState, local_offset};
 pub use error::CoreError;
 pub use failure::{Failure, FailureKind};
 pub use media::Inspection;

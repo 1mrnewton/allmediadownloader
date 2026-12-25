@@ -6,7 +6,7 @@ use std::borrow::Cow;
 
 use allmedia_core::CoreError;
 
-use super::model::{NOT_A_LINK, Question, looks_like_link};
+use super::model::{Question, looks_like_link};
 use crate::format;
 
 /// The file manager has a name of its own on each system.
@@ -38,9 +38,15 @@ pub(super) mod key {
     pub(in crate::view) const CLEAR: &str = on_mac("Escape", "Esc");
 }
 
+/// How long a download still waits: `2nd in queue`.
+pub(super) fn queue_place(place: usize) -> String {
+    format!("{} in queue", format::ordinal(place))
+}
+
 /// What is asked before `count` downloads leave the list, of which `losing`
 /// have not finished and take the `on_disk` bytes they have with them. `only`
-/// is the name of a single one. `files` of them are finished and keep their
+/// is the name of a single one. Those without a byte on disk take only their
+/// links with them. `files` of them are finished and keep their
 /// files unless the checkbox says otherwise.
 pub(super) fn remove_question(
     count: usize,
@@ -61,7 +67,12 @@ pub(super) fn remove_question(
         (None, false) => format!("{} of them aren’t", format::count(losing)),
     };
     let body = if on_disk == 0 {
-        format!("{who} finished and will stop.")
+        let (them, links) = if one {
+            ("it", "its link")
+        } else {
+            ("them", "their links")
+        };
+        format!("{who} finished. To get {them} later, add {links} again.")
     } else {
         let have = if one { "it has" } else { "they have" };
         let size = format::size(on_disk);
@@ -107,14 +118,78 @@ pub(super) fn folder_blocked(folder: &str) -> String {
     format!("Can’t write to {folder}.")
 }
 
-/// Said when the core did not take a link the app was opened with. The text
-/// itself is not repeated: there is no telling what it was.
-pub(super) fn opened_with(error: &CoreError) -> String {
-    match error {
-        CoreError::InvalidUrl(_) => {
-            "The app was opened with something that isn’t a web or magnet link.".to_owned()
+/// Said of a text that is no link at all. It ends as the links begin, and a
+/// full stop would look like part of them.
+const NOT_A_LINK: &str = "This isn’t a link. Links start with http:// or https://";
+const NO_MAGNETS: &str = "Magnet links can’t be downloaded yet.";
+const NO_FTP: &str = "FTP links can’t be downloaded yet.";
+const DAMAGED_LINK: &str = "This link has a mistake in it. Copy it again.";
+
+/// What a text is that the core did not take for a link, by the way it
+/// begins: the core has one error for all of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refusal {
+    Magnet,
+    Ftp,
+    /// It begins as a web link does and goes wrong after that.
+    Damaged,
+    NoLink,
+}
+
+impl Refusal {
+    fn of(text: &str) -> Self {
+        match known_scheme(text) {
+            "magnet" => Self::Magnet,
+            "ftp" | "ftps" => Self::Ftp,
+            "http" | "https" => Self::Damaged,
+            _ => Self::NoLink,
         }
-        _ => error_text(error),
+    }
+}
+
+/// Why the core did not take a text that was typed or pasted. The text
+/// itself is not repeated.
+pub(super) fn refused_link(text: &str) -> &'static str {
+    match Refusal::of(text) {
+        Refusal::Magnet => NO_MAGNETS,
+        Refusal::Ftp => NO_FTP,
+        Refusal::Damaged => DAMAGED_LINK,
+        Refusal::NoLink => NOT_A_LINK,
+    }
+}
+
+/// Said when the core did not take `texts`, which are some or all of the `of`
+/// links the app was given from outside: how many, and why. They are not
+/// repeated: there is no telling what they were.
+pub(super) fn opened_with(texts: &[String], of: usize, error: &CoreError) -> String {
+    let count = texts.len();
+    let verb = if count == 1 { "wasn’t" } else { "weren’t" };
+    let which = match count {
+        _ if count < of => {
+            let (count, of) = (format::count(count), format::count(of));
+            format!("{count} of {of} links")
+        }
+        1 => "The link".to_owned(),
+        _ => format!("{} links", format::count(count)),
+    };
+    let why = match error {
+        CoreError::InvalidUrl(_) => Cow::Borrowed(refused_links(texts)),
+        _ => Cow::Owned(error_text(error)),
+    };
+    format!("{which} {verb} added. {why}")
+}
+
+/// One reason for all of these texts.
+fn refused_links(texts: &[String]) -> &'static str {
+    let mut kinds: Vec<_> = texts.iter().map(|text| Refusal::of(text)).collect();
+    kinds.dedup();
+    match kinds[..] {
+        [Refusal::Magnet] => NO_MAGNETS,
+        [Refusal::Ftp] => NO_FTP,
+        [Refusal::Damaged] if texts.len() == 1 => "It has a mistake in it.",
+        [Refusal::Damaged] => "They have mistakes in them.",
+        _ if kinds.contains(&Refusal::Damaged) => "The app can’t download from them.",
+        _ => "Only http and https links can be downloaded.",
     }
 }
 
@@ -277,7 +352,7 @@ fn error_kind(error: &CoreError) -> &'static str {
 /// returned is the list's.
 fn known_scheme(text: &str) -> &'static str {
     let start = text.split_once(':').map_or("", |(start, _)| start.trim());
-    ["http", "https", "ftp", "magnet", "file"]
+    ["http", "https", "ftp", "ftps", "magnet", "file"]
         .into_iter()
         .find(|scheme| start.eq_ignore_ascii_case(scheme))
         .unwrap_or("other")
@@ -510,7 +585,10 @@ mod tests {
                 false
             )
         );
-        assert_eq!(one(0).1, "This download isn’t finished and will stop.");
+        assert_eq!(
+            one(0).1,
+            "This download isn’t finished. To get it later, add its link again."
+        );
         let several =
             |losing, on_disk, files| said(remove_question(3, None, losing, on_disk, files));
         assert_eq!(
@@ -532,7 +610,7 @@ mod tests {
         );
         assert_eq!(
             several(2, 0, 1).1,
-            "2 of them aren’t finished and will stop."
+            "2 of them aren’t finished. To get them later, add their links again."
         );
         assert_eq!(delete_question(1, Some("a.zip")).title, "Delete “a.zip”?");
         assert_eq!(delete_question(3, None).title, "Delete 3 files?");
@@ -597,13 +675,81 @@ mod tests {
         assert_eq!(shown_name(link, link), "h.test");
     }
 
+    const MAGNET: &str = "magnet:?xt=urn:btih:tok3n&tr=hunter2";
+    const FTP: &str = "ftp://bob:hunter2@h.test/v.mp4";
+    const DAMAGED: &str = "https://bob:hunter2@h.test:port/v";
+
     #[test]
-    fn a_link_the_app_was_opened_with_is_not_repeated() {
-        for error in every_error() {
-            check(&opened_with(&error));
+    fn a_refused_link_is_told_why_by_its_kind() {
+        for (text, said) in [
+            (MAGNET, "Magnet links can’t be downloaded yet."),
+            (
+                "MAGNET:?xt=urn:btih:abc",
+                "Magnet links can’t be downloaded yet.",
+            ),
+            (FTP, "FTP links can’t be downloaded yet."),
+            ("ftps://h.test/v.mp4", "FTP links can’t be downloaded yet."),
+            (DAMAGED, "This link has a mistake in it. Copy it again."),
+            ("https://", "This link has a mistake in it. Copy it again."),
+            ("hunter2", NOT_A_LINK),
+            ("", NOT_A_LINK),
+            ("hunter2:rest", NOT_A_LINK),
+            ("a video about magnets: part 2", NOT_A_LINK),
+            ("file:///home/bob/hunter2.txt", NOT_A_LINK),
+        ] {
+            assert_eq!(refused_link(text), said, "{text}");
+            check(refused_link(text));
         }
-        let error = CoreError::InvalidUrl("hunter2".to_owned());
-        assert!(!opened_with(&error).contains("hunter2"));
+        // Only what the app can download is given as an example.
+        assert_eq!(
+            NOT_A_LINK,
+            "This isn’t a link. Links start with http:// or https://"
+        );
+    }
+
+    #[test]
+    fn links_the_app_was_opened_with_are_counted_and_not_repeated() {
+        let none = CoreError::InvalidUrl("hunter2".to_owned());
+        let said = |texts: &[&str], of| {
+            let texts: Vec<_> = texts.iter().map(|&text| text.to_owned()).collect();
+            let said = opened_with(&texts, of, &none);
+            check(&said);
+            assert!(!said.contains("hunter2") && !said.contains("bob"), "{said}");
+            said
+        };
+        assert_eq!(
+            said(&["hunter2"], 1),
+            "The link wasn’t added. Only http and https links can be downloaded."
+        );
+        assert_eq!(
+            said(&["hunter2", FTP], 2),
+            "2 links weren’t added. Only http and https links can be downloaded."
+        );
+        assert_eq!(
+            said(&[MAGNET], 3),
+            "1 of 3 links wasn’t added. Magnet links can’t be downloaded yet."
+        );
+        assert_eq!(
+            said(&[FTP, FTP], 3),
+            "2 of 3 links weren’t added. FTP links can’t be downloaded yet."
+        );
+        assert_eq!(
+            said(&[DAMAGED], 1),
+            "The link wasn’t added. It has a mistake in it."
+        );
+        assert_eq!(
+            said(&[DAMAGED, DAMAGED], 2),
+            "2 links weren’t added. They have mistakes in them."
+        );
+        assert_eq!(
+            said(&[DAMAGED, MAGNET, DAMAGED], 3),
+            "3 links weren’t added. The app can’t download from them."
+        );
+        // The longest sentence there is, with a number nobody reaches.
+        let many = vec!["hunter2".to_owned(); 1204];
+        for error in every_error() {
+            check(&opened_with(&many, many.len(), &error));
+        }
         check(&folder_blocked("~/Downloads"));
         check(&removed(3));
     }

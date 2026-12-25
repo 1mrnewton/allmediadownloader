@@ -7,7 +7,7 @@ use super::{
     MainView,
     keys::{TabPlace, TabPlaceExt},
     model,
-    words::key,
+    words::{self, key},
 };
 use crate::{
     theme::{
@@ -72,7 +72,7 @@ impl MainView {
         let focused = focus.is_focused(window) && window.is_window_active();
         let text = self.input.read(cx).text();
         let (filled, is_link) = (!text.is_empty(), model::looks_like_link(text));
-        let refused = self.is_not_a_link(cx);
+        let refused = self.refused_text(cx).is_some();
         let strong = t.border_strong;
         self.link_field_actions(div().id("link-field"), cx)
             .debug_selector(|| "link field".to_owned())
@@ -142,21 +142,19 @@ impl MainView {
             })
     }
 
-    /// Whether the field still holds the text the core refused as a link.
-    fn is_not_a_link(&self, cx: &App) -> bool {
-        self.not_a_link
-            .as_deref()
-            .is_some_and(|was| was == self.input.read(cx).text())
+    /// The text the core refused as a link, while the field still holds it.
+    fn refused_text(&self, cx: &App) -> Option<&str> {
+        let refused = self.not_a_link.as_deref()?;
+        (refused == self.input.read(cx).text()).then_some(refused)
     }
 
-    /// The message under the link field while it holds text that is not a
-    /// link: 4 px under the field, left edges in line, over the list.
+    /// The message under the link field while it holds text that can't be
+    /// downloaded: 4 px under the field, left edges in line, over the list.
     pub(super) fn render_link_message(&self, t: &Theme, cx: &App) -> Option<Div> {
-        if !self.is_not_a_link(cx) {
-            return None;
-        }
+        let message = words::refused_link(self.refused_text(cx)?);
         Some(
             ui::floating(R_MD, t)
+                .debug_selector(|| "link message".to_owned())
                 .absolute()
                 .left(px(SIDEBAR_W + SP_16))
                 .top(px((TOOLBAR_H - CONTROL_LG) / 2. + CONTROL_LG + SP_4))
@@ -170,7 +168,7 @@ impl MainView {
                     div()
                         .text(TEXT_SM)
                         .text_color(t.text_primary)
-                        .child(model::NOT_A_LINK),
+                        .child(message),
                 ),
         )
     }

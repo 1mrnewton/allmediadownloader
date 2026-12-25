@@ -196,6 +196,15 @@ fn failure(why: NotTaken, links: usize, data: &Path) -> Failure {
     }
 }
 
+/// What the window is to do about another process.
+pub(crate) enum WindowTask {
+    /// Come forward, and answer.
+    Show(Answer),
+    /// Tell the user of these links. The other process hears only that the
+    /// rest of them were taken.
+    Tell(Refused),
+}
+
 /// This process is the app. What others ask of it waits until it is served.
 #[derive(Debug)]
 pub(crate) struct Claimed {
@@ -205,19 +214,23 @@ pub(crate) struct Claimed {
 
 impl Claimed {
     /// Serves other processes from now on, beginning with those that asked
-    /// while the app was starting. The receiver gets an [`Answer`] for each
-    /// one that wants to see the window. Dropping it refuses the request.
-    pub(crate) fn serve(self, core: CoreHandle) -> (Reception, mpsc::UnboundedReceiver<Answer>) {
-        let (show, shows) = mpsc::unbounded_channel();
+    /// while the app was starting. The receiver gets what is for the window
+    /// to do, in the order it was asked for. Dropping an [`Answer`] refuses
+    /// the request.
+    pub(crate) fn serve(
+        self,
+        core: CoreHandle,
+    ) -> (Reception, mpsc::UnboundedReceiver<WindowTask>) {
+        let (window, tasks) = mpsc::unbounded_channel();
         let (stop, stopped) = oneshot::channel();
         let task = self
             .runtime
-            .spawn(receive(self.listener, core, show, stopped));
+            .spawn(receive(self.listener, core, window, stopped));
         let reception = Reception {
             open: Mutex::new(Some((stop, task))),
             _runtime: self.runtime,
         };
-        (reception, shows)
+        (reception, tasks)
     }
 
     /// Leaves the place, because the app can't start. Whoever has asked
@@ -257,7 +270,7 @@ impl Reception {
 async fn receive(
     mut listener: Listener,
     core: CoreHandle,
-    show: mpsc::UnboundedSender<Answer>,
+    window: mpsc::UnboundedSender<WindowTask>,
     mut stopped: oneshot::Receiver<()>,
 ) {
     loop {
@@ -268,11 +281,15 @@ async fn receive(
         };
         match event {
             Some(Event::Request { request, answer }) => match request {
-                Request::Add { links } => add_for_another(&core, links, answer).await,
+                Request::Add { links } => {
+                    if let Some(refused) = add_for_another(&core, links, answer).await {
+                        let _ = window.send(WindowTask::Tell(refused));
+                    }
+                }
                 // Answered by the window's thread, so that a window that
                 // hangs is not taken for one that came forward.
                 Request::Show => {
-                    let _ = show.send(answer);
+                    let _ = window.send(WindowTask::Show(answer));
                 }
                 Request::Ping => {
                     answer.accept();
@@ -286,48 +303,49 @@ async fn receive(
     listener.close().await;
 }
 
-async fn add_for_another(core: &CoreHandle, links: Vec<Link>, answer: Answer) {
+/// Adds the links that the core takes, and answers. If it takes none of them,
+/// the answer says why, in a sentence for the user that repeats nothing of
+/// the links. If it takes some, there is no room for the others in the answer,
+/// and they are returned.
+async fn add_for_another(core: &CoreHandle, links: Vec<Link>, answer: Answer) -> Option<Refused> {
     info!(
         links = links.len(),
         hosts = hosts(&links),
         "links from another process"
     );
-    let waited = match add(core, links).await {
-        Ok(()) => answer.accept(),
-        Err(why) => answer.refuse(why),
+    let refused = add_each(core, links).await;
+    let (waited, untold) = match refused {
+        Some(all) if all.texts.len() == all.of => (answer.refuse(sentence(&all.why)), None),
+        some => (answer.accept(), some),
     };
     if !waited {
         warn!("the other process left before it had its answer");
     }
-}
-
-/// Adds the links that the core takes. If it takes none of them, says why, in
-/// a sentence for the user that repeats nothing of the links.
-async fn add(core: &CoreHandle, links: Vec<Link>) -> Result<(), &'static str> {
-    match add_each(core, links).await {
-        Some(refused) if refused.all => Err(sentence(&refused.why)),
-        _ => Ok(()),
-    }
+    untold
 }
 
 /// What the core did not take of several links.
 pub(crate) struct Refused {
     /// The error that matters most.
     pub(crate) why: CoreError,
-    /// It took none of them.
-    all: bool,
+    /// The links it did not take. They may be anything, a password too, so
+    /// they are neither shown nor logged.
+    pub(crate) texts: Vec<String>,
+    /// How many links there were.
+    pub(crate) of: usize,
 }
 
 /// Adds the links that the core takes, and tells of the others.
 pub(crate) async fn add_each(core: &CoreHandle, links: Vec<Link>) -> Option<Refused> {
     let of = links.len();
-    let mut errors = Vec::new();
+    let (mut errors, mut texts) = (Vec::new(), Vec::new());
     for link in links {
+        let text = link.url.clone();
         if let Err(e) = core.add(request_for(link)).await {
             errors.push(e);
+            texts.push(text);
         }
     }
-    let refused = errors.len();
     let is_about_the_link = |e: &CoreError| matches!(e, CoreError::InvalidUrl(_));
     // A list that can't be saved matters more than a link that is none.
     let worst = errors.iter().position(|e| !is_about_the_link(e));
@@ -339,11 +357,8 @@ pub(crate) async fn add_each(core: &CoreHandle, links: Vec<Link>) -> Option<Refu
     } else {
         why.to_string()
     };
-    warn!(links = refused, of, "links not added: {kind}");
-    Some(Refused {
-        why,
-        all: refused == of,
-    })
+    warn!(links = texts.len(), of, "links not added: {kind}");
+    Some(Refused { why, texts, of })
 }
 
 /// The title and the page of a link have no place in the core.
@@ -405,27 +420,40 @@ mod tests {
         last_save: LastSave,
     }
 
+    /// The window's side, looked at by the test.
+    type Tasks = mpsc::UnboundedReceiver<WindowTask>;
+
     impl App {
         fn start(folders: &Folders) -> Self {
-            let app = Self::serve(claimed(folders), folders);
-            let (app, mut shows) = app;
+            let (app, mut tasks) = Self::serve(claimed(folders), folders);
             thread::spawn(move || {
-                while let Some(answer) = shows.blocking_recv() {
-                    answer.accept();
+                while let Some(task) = tasks.blocking_recv() {
+                    if let WindowTask::Show(answer) = task {
+                        answer.accept();
+                    }
                 }
             });
             app
         }
 
-        fn serve(claimed: Claimed, folders: &Folders) -> (Self, mpsc::UnboundedReceiver<Answer>) {
+        fn serve(claimed: Claimed, folders: &Folders) -> (Self, Tasks) {
             let core = start_core(&folders.0).unwrap();
-            let (reception, shows) = claimed.serve(core.clone());
+            let (reception, tasks) = claimed.serve(core.clone());
             let last_save = LastSave::new(core.clone(), QUIT_WAIT).closing(Some(reception));
-            (Self { core, last_save }, shows)
+            (Self { core, last_save }, tasks)
         }
 
         fn jobs(&self) -> Vec<JobView> {
             wait_for(self.core.list(), PATIENCE).unwrap().unwrap()
+        }
+    }
+
+    /// Brings the window forward, which must be the next thing it is to do.
+    fn come_forward(tasks: &mut Tasks) {
+        match tasks.blocking_recv() {
+            Some(WindowTask::Show(answer)) => assert!(answer.accept()),
+            Some(WindowTask::Tell(_)) => panic!("links were refused"),
+            None => panic!("nobody has asked"),
         }
     }
 
@@ -563,9 +591,9 @@ mod tests {
             thread::sleep(Duration::from_millis(300));
             assert!(!second.is_finished());
 
-            let (app, mut shows) = App::serve(claimed, &folders);
+            let (app, mut tasks) = App::serve(claimed, &folders);
             // The user has started the app again and wants to see it.
-            assert!(shows.blocking_recv().unwrap().accept());
+            come_forward(&mut tasks);
             assert!(matches!(second.join().unwrap(), Place::HandedOver));
             assert_eq!(only_job(&app.core).url, server.url().as_str());
         });
@@ -574,11 +602,54 @@ mod tests {
     #[test]
     fn links_from_outside_leave_the_window_where_it_is() {
         let folders = Folders::new("quiet");
-        let (_app, mut shows) = App::serve(claimed(&folders), &folders);
+        let (_app, mut tasks) = App::serve(claimed(&folders), &folders);
         let (_runtime, server) = file_server();
         let link = Link::new(server.url());
         assert_eq!(send(&folders, vec![link]).unwrap(), Reply::Accepted);
-        assert!(shows.try_recv().is_err());
+        assert!(tasks.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_second_start_has_the_window_tell_of_the_links_that_were_refused() {
+        let folders = Folders::new("mixed");
+        let (app, mut tasks) = App::serve(claimed(&folders), &folders);
+        let (_runtime, server) = file_server();
+        let good = server.url().to_string();
+        thread::scope(|scope| {
+            let second = scope.spawn(|| {
+                let links = args(&["magnet:?xt=urn:btih:abc", "notalink", &good]);
+                take_place(&folders.0.data, &links)
+            });
+            // Before it comes forward, so that this is what the user sees.
+            match tasks.blocking_recv() {
+                Some(WindowTask::Tell(refused)) => {
+                    assert!(matches!(refused.why, CoreError::InvalidUrl(_)));
+                    assert_eq!(refused.texts, ["magnet:?xt=urn:btih:abc", "notalink"]);
+                    assert_eq!(refused.of, 3);
+                }
+                _ => panic!("the window is not told"),
+            }
+            come_forward(&mut tasks);
+            assert!(matches!(second.join().unwrap(), Place::HandedOver));
+        });
+        assert_eq!(only_job(&app.core).url, good);
+    }
+
+    #[test]
+    fn a_second_start_tells_by_itself_when_all_its_links_were_refused() {
+        let folders = Folders::new("all-bad");
+        let (app, mut tasks) = App::serve(claimed(&folders), &folders);
+        let links = args(&["magnet:?xt=urn:btih:abc", "notalink"]);
+        let Place::Failed(failure) = take_place(&folders.0.data, &links) else {
+            panic!("the links were taken");
+        };
+        assert_eq!(
+            failure.to_string(),
+            "The links weren’t added. The app can’t download links of this kind."
+        );
+        // Once is enough.
+        assert!(tasks.try_recv().is_err());
+        assert_eq!(app.jobs(), []);
     }
 
     #[test]
@@ -617,7 +688,7 @@ mod tests {
     fn a_start_during_quitting_waits_and_is_the_app() {
         let folders = Folders::new("next");
         let core = start_core(&folders.0).unwrap();
-        let (reception, _shows) = claimed(&folders).serve(core.clone());
+        let (reception, _tasks) = claimed(&folders).serve(core.clone());
         reception.close();
         // The place is free, and the download list is not yet.
         thread::scope(|scope| {
@@ -645,8 +716,8 @@ mod tests {
     #[test]
     fn without_a_window_nobody_is_told_that_it_came_forward() {
         let folders = Folders::new("no-window");
-        let (_app, shows) = App::serve(claimed(&folders), &folders);
-        drop(shows);
+        let (_app, tasks) = App::serve(claimed(&folders), &folders);
+        drop(tasks);
         // To a second start this means that the app is ending.
         assert!(matches!(
             request(&folders, &Request::Show),

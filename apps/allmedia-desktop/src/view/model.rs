@@ -11,7 +11,7 @@ use allmedia_core::{CoreEvent, JobId, JobProgress, JobState, JobView, Settings};
 
 use super::{failures, words};
 use crate::{
-    format,
+    format::{self, Day},
     theme::{COL_PROGRESS_NARROW_W, COL_PROGRESS_W, ROW_BREAK_ACTIONS, ROW_BREAK_PROGRESS},
 };
 
@@ -113,33 +113,46 @@ impl Row {
     }
 
     /// The facts after the state word, in order. The last one may be cut.
+    /// What the core does not know is left out.
     pub(super) fn facts(&self) -> Vec<String> {
-        let mut facts = Vec::new();
-        match self.state() {
-            // A sentence stands there instead: `failure_message`.
-            State::Failed => return facts,
+        let details = &self.job.details;
+        let host = || self.host();
+        let format = || details.format.as_deref().map(format::chosen_format);
+        let facts = match self.state() {
+            State::Queued => {
+                let place = details.queue_position;
+                [place.map(words::queue_place), host(), None]
+            }
+            State::FindingMedia | State::Paused => [host(), None, None],
+            // Without a size there is no split into connections to speak of,
+            // and the row names only its host.
+            State::Downloading if self.job.total.is_none() => [host(), None, None],
+            State::Downloading => {
+                let several = (self.connections > 1).then_some(self.connections);
+                let connections = several.map(|n| format!("{n} connections"));
+                [host(), format(), connections]
+            }
+            State::Done => [host(), format(), None],
             // The fact here is what it is doing, which the core does not
             // say yet.
-            State::Finishing => return facts,
-            State::Queued
-            | State::FindingMedia
-            | State::Downloading
-            | State::Paused
-            | State::Done => facts.extend(format::host(&self.job.url)),
-        }
-        // Without a size there is no split into connections to speak of.
-        if self.state() == State::Downloading && self.job.total.is_some() && self.connections > 1 {
-            facts.push(format!("{} connections", self.connections));
-        }
-        facts
+            State::Finishing => [None, None, None],
+            // A sentence stands there instead: `failure_message`.
+            State::Failed => [None, None, None],
+        };
+        facts.into_iter().flatten().collect()
+    }
+
+    /// The server the link names.
+    fn host(&self) -> Option<String> {
+        let known = self.job.details.host.clone();
+        known.or_else(|| format::host(&self.job.url))
     }
 
     /// What a failed row says after its state word. `folder` is where files
     /// are saved, as it is shown.
     pub(super) fn failure_message(&self, folder: &str) -> Option<String> {
         let reason = self.failure_detail()?;
-        let host = format::host(&self.job.url);
-        let kind = self.job.details.failure;
+        let (kind, host) = (self.job.details.failure, self.host());
         Some(failures::sentence(kind, reason, host.as_deref(), folder))
     }
 
@@ -178,34 +191,31 @@ impl Row {
         }
     }
 
-    /// The speed, and the time left when it is known. Only a transfer has
-    /// them; every other state leaves the column empty.
-    pub(super) fn rate_text(&self) -> (Option<String>, Option<String>) {
-        if self.state() != State::Downloading {
-            return (None, None);
-        }
-        (
-            Some(format::speed(self.speed)),
-            self.eta.map(format::time_left),
-        )
-    }
-
-    /// Whether taking this row off the list throws away work: what an
-    /// unfinished download has on disk goes with its row.
-    pub(super) fn loses_data_when_removed(&self) -> bool {
+    /// The two lines of the last column. A transfer has its speed and, when
+    /// it is known, the time left. A done row has only the second line: when
+    /// it finished. Every other state leaves the column empty.
+    pub(super) fn rate_text(&self, today: Option<Day>) -> (Option<String>, Option<String>) {
         match self.state() {
-            State::Done => false,
-            State::Downloading | State::Finishing => true,
-            State::Queued | State::FindingMedia | State::Paused | State::Failed => {
-                self.job.downloaded > 0
+            State::Downloading => (
+                Some(format::speed(self.speed)),
+                self.eta.map(format::time_left),
+            ),
+            State::Done => {
+                let finished = self.job.details.completed_at.zip(today);
+                (
+                    None,
+                    finished.and_then(|(at, today)| format::when(at, today)),
+                )
             }
+            _ => (None, None),
         }
     }
 
-    /// Whether the row only tells of something past: nothing is under way
-    /// or waiting, and taking the row away loses nothing.
-    pub(super) fn is_record(&self) -> bool {
-        matches!(self.state(), State::Done | State::Failed) && !self.loses_data_when_removed()
+    /// Whether the download has arrived. Only then nothing is lost with its
+    /// row: any other takes at least its link with it, and leaves the list
+    /// only after a question.
+    pub(super) fn is_done(&self) -> bool {
+        self.state() == State::Done
     }
 
     /// Whether the download has been asked for and nothing has come of it
@@ -221,7 +231,7 @@ impl Row {
             // Cancelling takes the row off the list. A download that is being
             // tried again has kept what it had on disk, and must not lose it
             // that way.
-            State::FindingMedia if self.loses_data_when_removed() => Some(Action::Pause),
+            State::FindingMedia if self.job.downloaded > 0 => Some(Action::Pause),
             State::FindingMedia => Some(Action::Cancel),
             State::Paused => Some(Action::Resume),
             State::Finishing => None,
@@ -312,10 +322,6 @@ pub(super) fn looks_like_link(text: &str) -> bool {
     let text = text.trim_start();
     text.contains("://") || text.starts_with("magnet:")
 }
-
-/// What the link field says under text the core does not take for a link.
-pub(super) const NOT_A_LINK: &str =
-    "This isn’t a link. Links start with http://, https:// or magnet:";
 
 /// What a row's bar shows.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1020,30 +1026,24 @@ impl Downloads {
     }
 
     /// What is asked before these downloads leave the list, or `None` when
-    /// nothing would be lost and nothing is asked.
+    /// all of them are done and nothing is asked.
     pub(super) fn remove_question(&self, ids: &[JobId]) -> Option<Question> {
-        let losing = self.those(ids, Row::loses_data_when_removed);
+        let unfinished = self.those(ids, |row| !row.is_done());
+        if unfinished.is_empty() {
+            return None;
+        }
         let only = match self.those(ids, |_| true)[..] {
             [row] => Some(row.name()),
             _ => None,
         };
-        let on_disk = losing.iter().map(|row| row.job.downloaded).sum();
-        // One that failed with nothing on disk isn't finished either. But it
-        // does not stop: it has.
-        let unfinished = if on_disk > 0 {
-            self.those(ids, |row| row.state() != State::Done).len()
-        } else {
-            losing.len()
-        };
-        (!losing.is_empty()).then(|| {
-            words::remove_question(
-                ids.len(),
-                only.as_deref(),
-                unfinished,
-                on_disk,
-                self.with_file(ids).len(),
-            )
-        })
+        let on_disk = unfinished.iter().map(|row| row.job.downloaded).sum();
+        Some(words::remove_question(
+            ids.len(),
+            only.as_deref(),
+            unfinished.len(),
+            on_disk,
+            self.with_file(ids).len(),
+        ))
     }
 
     /// What is asked before the files of these finished downloads are
@@ -1125,6 +1125,8 @@ impl Downloads {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
     use allmedia_core::{FailureKind, JobDetails};
 
     use super::*;
@@ -1664,6 +1666,54 @@ mod tests {
     }
 
     #[test]
+    fn a_queued_row_says_its_place_in_the_queue_first() {
+        let mut r = row(JobState::Queued, 0, None);
+        r.job.details.queue_position = Some(2);
+        // The format waits until there is a transfer it says something about.
+        r.job.details.format = Some("1080p mp4".to_owned());
+        assert_eq!(r.facts(), ["2nd in queue", "example.com"]);
+        r.job.details.queue_position = Some(1);
+        assert_eq!(r.facts(), ["1st in queue", "example.com"]);
+        // The place is only told while there is one.
+        for state in every_state() {
+            if state != JobState::Queued {
+                r.job.state = state;
+                assert!(!r.facts().iter().any(|fact| fact.contains("queue")));
+            }
+        }
+    }
+
+    #[test]
+    fn a_media_row_names_the_chosen_format() {
+        let mut r = row(JobState::Downloading, 250, Some(1000));
+        r.connections = 8;
+        r.job.details.format = Some("1080p mp4".to_owned());
+        assert_eq!(r.facts(), ["example.com", "1080p MP4", "8 connections"]);
+        r.job.total = None;
+        assert_eq!(r.facts(), ["example.com"]);
+        r.job.state = JobState::Paused;
+        assert_eq!(r.facts(), ["example.com"]);
+        r.job.state = JobState::Completed;
+        assert_eq!(r.facts(), ["example.com", "1080p MP4"]);
+        r.job.details.format = Some("audio m4a".to_owned());
+        assert_eq!(r.facts(), ["example.com", "audio M4A"]);
+        // A plain file has none.
+        r.job.details.format = None;
+        assert_eq!(r.facts(), ["example.com"]);
+    }
+
+    #[test]
+    fn the_host_is_the_one_the_core_names() {
+        let mut r = row(JobState::Paused, 0, None);
+        r.job.details.host = Some("media.example.org".to_owned());
+        assert_eq!(r.facts(), ["media.example.org"]);
+        r.job.state = failed();
+        r.job.details.failure = Some(FailureKind::RateLimited);
+        let message = r.failure_message("Downloads").unwrap();
+        assert!(message.contains("media.example.org"), "{message}");
+    }
+
+    #[test]
     fn the_source_host_is_a_fact_of_the_states_that_name_it() {
         for state in [
             JobState::Queued,
@@ -1728,16 +1778,6 @@ mod tests {
     }
 
     #[test]
-    fn the_link_field_says_what_a_link_is_in_plain_words() {
-        assert!(NOT_A_LINK.starts_with("This isn’t a link."));
-        // No blame and no straight apostrophe.
-        assert!(!NOT_A_LINK.to_lowercase().contains("invalid"));
-        assert!(!NOT_A_LINK.contains('\''));
-        // One line of small text under the field at the least window width.
-        assert!(NOT_A_LINK.chars().count() <= 100);
-    }
-
-    #[test]
     fn progress_text_follows_the_state() {
         let text = |state, done, total| row(state, done, total).progress_text();
         let some = |s: &str| Some(s.to_owned());
@@ -1781,19 +1821,50 @@ mod tests {
 
     #[test]
     fn only_a_transfer_has_a_rate() {
+        let today = Day::today();
         let mut r = row(JobState::Downloading, 250, Some(1000));
         // The speed is always written, so the column does not blink.
-        assert_eq!(r.rate_text(), (Some("0 B/s".to_owned()), None));
+        assert_eq!(r.rate_text(today), (Some("0 B/s".to_owned()), None));
         r.speed = 3 * MB;
         r.eta = Some(292);
         assert_eq!(
-            r.rate_text(),
+            r.rate_text(today),
             (Some("3.00 MB/s".to_owned()), Some("4m 52s left".to_owned()))
         );
         for state in every_state() {
             if state != JobState::Downloading {
                 r.job.state = state;
-                assert_eq!(r.rate_text(), (None, None));
+                assert_eq!(r.rate_text(today), (None, None));
+            }
+        }
+    }
+
+    #[test]
+    fn a_done_row_says_when_it_finished() {
+        let today = Day::today();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let now = i64::try_from(now.as_millis()).unwrap();
+        let mut r = row(JobState::Completed, 1000, Some(1000));
+        r.job.details.completed_at = Some(now);
+        let (speed, time) = r.rate_text(today);
+        assert_eq!(speed, None);
+        let time = time.unwrap();
+        assert_eq!(Some(&time), format::when(now, today.unwrap()).as_ref());
+        // Long ago it is a date.
+        r.job.details.completed_at = Some(1_765_540_800_000);
+        let time = r.rate_text(today).1.unwrap();
+        assert!(time.ends_with(" Dec 2025"), "{time}");
+
+        // Nothing is made up: no time, or no calendar to tell it by.
+        assert_eq!(r.rate_text(None), (None, None));
+        r.job.details.completed_at = None;
+        assert_eq!(r.rate_text(today), (None, None));
+        // A time left over from before says nothing of another state.
+        r.job.details.completed_at = Some(now);
+        for state in every_state() {
+            if state != JobState::Completed {
+                r.job.state = state;
+                assert_ne!(r.rate_text(today).1.as_deref(), Some(time.as_str()));
             }
         }
     }
@@ -1831,17 +1902,15 @@ mod tests {
             };
             list.apply(CoreEvent::Changed(job));
             let row = list.get(id).expect("the row");
-            (row.action(), row.is_record())
+            row.action()
         };
         // Pause has its place from the start and keeps it: a press meant for
         // it never lands on Cancel.
         for state in [JobState::Queued, JobState::Probing, JobState::Downloading] {
-            let seen = change(state.clone());
-            assert_eq!(seen, (Some(Action::Pause), false), "{state:?}");
+            assert_eq!(change(state.clone()), Some(Action::Pause), "{state:?}");
         }
         // It fails again: what is on disk is still there to go on from.
-        let again = change(failed.state.clone());
-        assert_eq!(again, (Some(Action::Retry), false));
+        assert_eq!(change(failed.state.clone()), Some(Action::Retry));
     }
 
     #[test]
@@ -1901,16 +1970,6 @@ mod tests {
         // The last leaves, or nothing does.
         assert_eq!(moved(&[a, b, c, d], &[a, b, c]), [false; 4]);
         assert_eq!(moved(&[a, b, c, d], &[a, b, c, d]), [false; 4]);
-    }
-
-    #[test]
-    fn a_record_is_at_rest_and_has_nothing_to_lose() {
-        let is_record = |state, done| row(state, done, None).is_record();
-        assert!(is_record(JobState::Completed, 1000));
-        assert!(is_record(failed(), 0));
-        assert!(!is_record(failed(), 1));
-        assert!(!is_record(JobState::Probing, 0));
-        assert!(!is_record(JobState::Paused, 0));
     }
 
     #[test]
@@ -2403,21 +2462,47 @@ mod tests {
     }
 
     #[test]
-    fn a_row_whose_removal_loses_data_is_kept() {
-        let loses = |state, done| row(state, done, None).loses_data_when_removed();
-        assert!(!loses(JobState::Completed, 1000));
-        assert!(!loses(JobState::Queued, 0) && !loses(JobState::Paused, 0));
-        assert!(!loses(JobState::Probing, 0) && !loses(failed(), 0));
-        assert!(loses(JobState::Paused, 1) && loses(JobState::Queued, 1));
-        assert!(loses(failed(), 1));
-        // Under way: bytes arrive before the window hears of them.
-        assert!(loses(JobState::Downloading, 0));
-
-        // Each of these has 250 bytes on disk.
-        let (list, ids) = list_of(&[JobState::Completed, JobState::Paused]);
-        assert!(list.remove_question(&ids[..1]).is_none());
-        assert!(list.remove_question(&ids).is_some());
+    fn no_unfinished_download_leaves_without_a_question() {
+        for state in every_state() {
+            for downloaded in [0, 250] {
+                let (mut list, ids) = list_of(&[state.clone(), JobState::Completed]);
+                list.rows[0].job.downloaded = downloaded;
+                let is_done = state == JobState::Completed;
+                for ids in [&ids[..1], &ids] {
+                    let question = list.remove_question(ids);
+                    assert_eq!(question.is_none(), is_done, "{state:?} with {downloaded}");
+                }
+            }
+        }
+        let (list, ids) = list_of(&[JobState::Completed]);
+        assert!(list.remove_question(&ids).is_none());
         assert!(list.remove_question(&[]).is_none());
+    }
+
+    #[test]
+    fn a_question_counts_every_download_that_is_not_done() {
+        let body = |states: &[JobState], on_disk: &[u64]| {
+            let (mut list, ids) = list_of(states);
+            for (row, &on_disk) in list.rows.iter_mut().zip(on_disk) {
+                row.job.downloaded = on_disk;
+            }
+            list.remove_question(&ids).unwrap().body
+        };
+        let [queued, done] = [JobState::Queued, JobState::Completed];
+        assert_eq!(
+            body(&[queued.clone(), failed(), failed()], &[0, 0, 0]),
+            "They aren’t finished. To get them later, add their links again."
+        );
+        let mixed = [queued, failed(), done];
+        assert_eq!(
+            body(&mixed, &[0, 0, 1000]),
+            "2 of them aren’t finished. To get them later, add their links again."
+        );
+        // What the finished one has on disk is not counted: it stays.
+        assert_eq!(
+            body(&mixed, &[0, 5 << 20, 1000]),
+            "2 of them aren’t finished. The 5.00 MB they have on disk will be deleted."
+        );
     }
 
     #[test]

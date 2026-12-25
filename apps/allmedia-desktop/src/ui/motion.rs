@@ -94,9 +94,11 @@ pub(crate) struct Motion {
 }
 
 /// The time from one drawing to the next. The screen may ask for 120 in a
-/// second, and each one costs a drawing of the window; what moves here is a
-/// few pixels wide and slow.
-const FRAME: Duration = Duration::from_millis(1000 / 60);
+/// second, and each one costs a drawing of the window. Thirty are enough for
+/// a few pixels that move slowly, and with them a download that waits costs
+/// little more than one that runs. The place on screen follows the clock, not
+/// the number of drawings, so the speed stays the same.
+const FRAME: Duration = Duration::from_millis(1000 / 30);
 
 impl Motion {
     pub(crate) fn new(stage: Stage) -> Self {

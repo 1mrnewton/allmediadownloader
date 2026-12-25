@@ -4,6 +4,10 @@
 //! A value and its unit are separated by one ordinary space. The cells that
 //! show them do not wrap, so the two never part.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use allmedia_core::local_offset;
+
 const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
 const STEP: f64 = 1024.0;
 
@@ -123,6 +127,117 @@ pub(crate) fn count(n: usize) -> String {
 pub(crate) fn items(n: usize) -> String {
     let noun = if n == 1 { "item" } else { "items" };
     format!("{} {noun}", count(n))
+}
+
+/// A place in a row of things: `1st`, `2nd`, `11th`, `1,204th`.
+pub(crate) fn ordinal(n: usize) -> String {
+    let ending = match (n % 100, n % 10) {
+        (11..=13, _) => "th",
+        (_, 1) => "st",
+        (_, 2) => "nd",
+        (_, 3) => "rd",
+        _ => "th",
+    };
+    format!("{}{ending}", count(n))
+}
+
+const DAY: i64 = 86_400;
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// A day on this computer's calendar, counted from 1 January 1970.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Day(i64);
+
+impl Day {
+    /// `None` if the system can't say what time it is here.
+    pub(crate) fn today() -> Option<Self> {
+        let since = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+        let (day, _) = local(i64::try_from(since.as_secs()).ok()?)?;
+        Some(day)
+    }
+
+    /// The Gregorian year, the month from 0 and the day of the month. Years
+    /// are counted from March, so that the leap day is the last of its year.
+    fn date(self) -> (i64, usize, i64) {
+        const DAYS_IN_400_YEARS: i64 = 146_097;
+        // From 1 March of the year 0.
+        let days = self.0 + 719_468;
+        let of_era = days.rem_euclid(DAYS_IN_400_YEARS);
+        let year = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
+        let of_year = of_era - (365 * year + year / 4 - year / 100);
+        let from_march = (5 * of_year + 2) / 153;
+        let day = of_year - (153 * from_march + 2) / 5 + 1;
+        let year = days.div_euclid(DAYS_IN_400_YEARS) * 400 + year + from_march / 10;
+        (year, (from_march as usize + 2) % 12, day)
+    }
+}
+
+/// The day of a moment in Unix seconds and the seconds since its midnight,
+/// as the clocks here show them.
+fn local(at: i64) -> Option<(Day, i64)> {
+    let shown = at.checked_add(i64::from(local_offset(at)?))?;
+    Some((Day(shown.div_euclid(DAY)), shown.rem_euclid(DAY)))
+}
+
+/// When something happened, in local time and as short as it can be told:
+/// `14:02` for today, `Yesterday`, `12 Dec`, `12 Dec 2025`. `at` is in Unix
+/// milliseconds. `None` if the system can't say what time it was here.
+pub(crate) fn when(at: i64, today: Day) -> Option<String> {
+    let (day, secs) = local(at.div_euclid(1000))?;
+    Some(on_day(day, secs, today))
+}
+
+fn on_day(day: Day, secs: i64, today: Day) -> String {
+    match today.0 - day.0 {
+        0 => return format!("{:02}:{:02}", secs / 3600, secs / 60 % 60),
+        1 => return "Yesterday".to_owned(),
+        _ => {}
+    }
+    let (year, month, date) = day.date();
+    let month = MONTHS[month];
+    if year == today.date().0 {
+        format!("{date} {month}")
+    } else {
+        format!("{date} {month} {year}")
+    }
+}
+
+/// A container by its extension, in its own spelling: `MP4`, `WebM`.
+pub(crate) fn container(ext: &str) -> Option<String> {
+    let ext = ext.trim().trim_start_matches('.');
+    match ext.to_ascii_lowercase().as_str() {
+        "" => None,
+        "webm" => Some("WebM".to_owned()),
+        "opus" => Some("Opus".to_owned()),
+        "ogg" => Some("Ogg".to_owned()),
+        other => Some(other.to_ascii_uppercase()),
+    }
+}
+
+/// The core's words for a chosen format, with the container spelled as the
+/// window spells it: `1080p mp4` is `1080p MP4`, `audio m4a` is `audio M4A`.
+pub(crate) fn chosen_format(label: &str) -> String {
+    // What follows a comma is a remark: "1080p mp4, no sound".
+    let (format, remark) = match label.split_once(',') {
+        Some((format, remark)) => (format, Some(remark)),
+        None => (label, None),
+    };
+    let words = format.split_whitespace().map(|word| {
+        let lines = word.strip_suffix('p').unwrap_or_default();
+        let is_lines = !lines.is_empty() && lines.bytes().all(|b| b.is_ascii_digit());
+        if is_lines || matches!(word, "audio" | "video") {
+            word.to_owned()
+        } else {
+            container(word).unwrap_or_default()
+        }
+    });
+    let format = words.collect::<Vec<_>>().join(" ");
+    match remark {
+        Some(remark) => format!("{format},{remark}"),
+        None => format,
+    }
 }
 
 /// What stands for the parts left out of a link or a path.
@@ -366,6 +481,96 @@ mod tests {
         assert_eq!(items(1), "1 item");
         assert_eq!(items(8), "8 items");
         assert_eq!(items(1204), "1,204 items");
+    }
+
+    #[test]
+    fn places_have_the_ending_they_are_said_with() {
+        let said = [1, 2, 3, 4, 10, 11, 12, 13, 21, 22, 101, 111, 1002, 1204].map(ordinal);
+        assert_eq!(
+            said,
+            [
+                "1st", "2nd", "3rd", "4th", "10th", "11th", "12th", "13th", "21st", "22nd",
+                "101st", "111th", "1,002nd", "1,204th"
+            ]
+        );
+    }
+
+    /// 25 December 2026, days from 1970.
+    const CHRISTMAS: Day = Day(20_812);
+
+    #[test]
+    fn a_day_has_its_date() {
+        let date = |day| Day(day).date();
+        assert_eq!(date(0), (1970, 0, 1));
+        assert_eq!(date(-1), (1969, 11, 31));
+        assert_eq!(date(11_016), (2000, 1, 29));
+        assert_eq!(date(11_017), (2000, 2, 1));
+        assert_eq!(CHRISTMAS.date(), (2026, 11, 25));
+        assert_eq!(date(20_818), (2026, 11, 31));
+        assert_eq!(date(20_819), (2027, 0, 1));
+        // 2100 is no leap year.
+        assert_eq!(date(47_540), (2100, 1, 28));
+        assert_eq!(date(47_541), (2100, 2, 1));
+        // No day is left out and none comes twice.
+        let mut last = Day(-800).date();
+        for day in -799..60_000 {
+            let now = date(day);
+            let follows = now == (last.0, last.1, last.2 + 1)
+                || now == (last.0, last.1 + 1, 1)
+                || now == (last.0 + 1, 0, 1);
+            assert!(follows, "{last:?} {now:?}");
+            last = now;
+        }
+    }
+
+    #[test]
+    fn a_time_is_told_as_short_as_it_can_be() {
+        let on = |day, h: i64, m: i64| on_day(Day(day), h * 3600 + m * 60 + 59, CHRISTMAS);
+        assert_eq!(on(20_812, 14, 2), "14:02");
+        assert_eq!(on(20_812, 0, 0), "00:00");
+        assert_eq!(on(20_811, 23, 59), "Yesterday");
+        assert_eq!(on(20_810, 14, 2), "23 Dec");
+        assert_eq!(on(20_799, 14, 2), "12 Dec");
+        assert_eq!(on(20_454, 14, 2), "1 Jan");
+        assert_eq!(on(20_453, 14, 2), "31 Dec 2025");
+        assert_eq!(on(20_434, 14, 2), "12 Dec 2025");
+        // The last day of a year is yesterday first of all.
+        assert_eq!(on_day(Day(20_818), 0, Day(20_819)), "Yesterday");
+        // A clock that was put back since.
+        assert_eq!(on(20_813, 14, 2), "26 Dec");
+    }
+
+    #[test]
+    fn local_time_is_the_offset_from_utc() {
+        let now = 1_798_212_720;
+        let offset = i64::from(local_offset(now).expect("an offset"));
+        let (day, secs) = local(now).expect("a time");
+        assert_eq!(day.0 * DAY + secs, now + offset);
+        assert!((0..DAY).contains(&secs));
+        assert_eq!(when(now * 1000 + 999, day), when(now * 1000, day));
+        assert!(when(now * 1000, day).is_some_and(|text| text.len() == 5));
+        assert_eq!(when(i64::MAX, day), None);
+        assert!(Day::today().is_some_and(|today| today.0 > 20_000));
+    }
+
+    #[test]
+    fn a_format_is_spelled_as_its_makers_spell_it() {
+        for (label, shown) in [
+            ("1080p mp4", "1080p MP4"),
+            ("720p webm", "720p WebM"),
+            ("audio m4a", "audio M4A"),
+            ("audio opus", "audio Opus"),
+            ("audio", "audio"),
+            ("1080p", "1080p"),
+            ("video", "video"),
+            ("mp4", "MP4"),
+            ("3gp", "3GP"),
+            ("1080p mp4, no sound", "1080p MP4, no sound"),
+            ("1080p, no sound", "1080p, no sound"),
+            ("", ""),
+        ] {
+            assert_eq!(chosen_format(label), shown);
+        }
     }
 
     #[test]

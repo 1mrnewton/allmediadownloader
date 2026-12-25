@@ -4,14 +4,18 @@
 
 use std::{path::PathBuf, thread, time::Instant};
 
-use allmedia_core::{Core, CoreConfig, FailureKind, JobDetails, JobState};
+use allmedia_core::{Core, CoreConfig, FailureKind, JobDetails, JobProgress, JobState};
+use allmedia_ipc::Link;
 use allmedia_testkit::{Server, ServerConfig, serve};
-use gpui::{Entity, Modifiers, MouseButton, Pixels, TestAppContext, VisualTestContext, px, size};
+use gpui::{
+    Entity, Modifiers, MouseButton, Pixels, TestAppContext, VisualTestContext, point, px, size,
+};
 use tokio::runtime::Runtime;
 
 use super::{commands::Command, model::Area, *};
 use crate::{
-    input,
+    do_for_others, input,
+    instance::{Place, add_each, take_place},
     quit::wait_for,
     testing::{Folders, PATIENCE},
     theme::{ReduceMotion, ThemeChoice},
@@ -90,6 +94,11 @@ impl Screen<'_> {
 
     /// Puts a download in the list that the core knows nothing about.
     fn show(&mut self, name: &str, state: JobState) -> JobId {
+        self.show_with(name, state, 250)
+    }
+
+    /// The same, with this many bytes on disk.
+    fn show_with(&mut self, name: &str, state: JobState, downloaded: u64) -> JobId {
         let job = JobView {
             id: JobId::new(),
             url: format!("https://bob:hunter2@files.test/{name}?token=tok3n"),
@@ -97,7 +106,7 @@ impl Screen<'_> {
             dest: (state == JobState::Completed).then(|| PathBuf::from("/nowhere").join(name)),
             state,
             total: Some(1000),
-            downloaded: 250,
+            downloaded,
             created_at: 0,
             details: JobDetails::default(),
         };
@@ -480,6 +489,42 @@ fn removing_a_running_download_asks_first(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_download_without_a_byte_is_not_dropped_without_a_question(cx: &mut TestAppContext) {
+    let mut screen = open("remove-empty", cx);
+    // Waiting its turn, stopped before it began, failed before it began,
+    // waiting for the server.
+    for (name, state) in [
+        ("a.zip", JobState::Queued),
+        ("b.zip", JobState::Paused),
+        ("c.zip", failed()),
+        ("d.zip", JobState::Probing),
+    ] {
+        let id = screen.show_with(name, state, 0);
+        screen.select(&[id]);
+        screen.focus_list();
+        screen.keys("delete");
+        let question = format!("Remove “{name}”?");
+        assert_eq!(screen.asks(), Some(question));
+        screen.keys("escape");
+        assert_eq!(screen.asks(), None);
+        assert!(screen.read(|view| view.list.get(id).is_some()));
+    }
+
+    // Cancel, the button before More, is the only one on a row that removes.
+    screen.point_at("row d.zip");
+    let more = screen.place("more d.zip");
+    let cancel = more.center() - point(more.size.width + px(4.), px(0.));
+    // A press on a button that has only just come there is ignored.
+    screen.until("the row to have stood for a second", |view| {
+        let moved = view.list.get(view.order()[0]).unwrap().remove_moved;
+        moved.is_none_or(|then| then.elapsed() > Duration::from_secs(1))
+    });
+    screen.cx.simulate_click(cancel, Modifiers::default());
+    screen.cx.run_until_parked();
+    assert_eq!(screen.asks().as_deref(), Some("Remove “d.zip”?"));
+}
+
+#[gpui::test]
 fn several_downloads_are_counted(cx: &mut TestAppContext) {
     let mut screen = open("remove-several", cx);
     let done = screen.download("/a.bin", 1000, JobState::Completed);
@@ -657,6 +702,123 @@ fn a_refused_text_stays_in_the_field_and_the_field_says_so(cx: &mut TestAppConte
     screen.cx.simulate_input("x");
     screen.cx.run_until_parked();
     assert!(screen.read(|view| view.not_a_link.is_none()));
+}
+
+#[gpui::test]
+fn the_field_tells_apart_what_it_can_and_cannot_take(cx: &mut TestAppContext) {
+    let mut screen = open("field-kinds", cx);
+    for (typed, said) in [
+        (
+            "magnet:?xt=urn:btih:abc",
+            "Magnet links can’t be downloaded yet.",
+        ),
+        (
+            "ftp://files.test/a.zip",
+            "FTP links can’t be downloaded yet.",
+        ),
+        ("https://", "This link has a mistake in it. Copy it again."),
+        (
+            "notalink",
+            "This isn’t a link. Links start with http:// or https://",
+        ),
+    ] {
+        screen.cx.simulate_input(typed);
+        screen.keys("enter");
+        screen.until("the refusal", |view| view.not_a_link.is_some());
+        let refused = screen.read(|view| view.not_a_link.clone()).unwrap();
+        assert_eq!(refused, typed);
+        assert_eq!(words::refused_link(&refused), said);
+        // The message is under the field, and nothing came into the list.
+        let (field, message) = (screen.place("link field"), screen.place("link message"));
+        assert!(message.top() > field.bottom() && message.left() == field.left());
+        assert_eq!(
+            screen.read(|view| view.list.area(Filter::All)),
+            Area::NoDownloads
+        );
+        screen.keys("secondary-a backspace");
+        assert!(screen.read(|view| view.not_a_link.is_none()));
+    }
+}
+
+#[gpui::test]
+fn links_refused_at_launch_are_told_in_a_toast(cx: &mut TestAppContext) {
+    let mut screen = open("launch-refused", cx);
+    let core = screen.read(|view| view.core.clone());
+    let links = ["notalink", "ftp://bob:hunter2@files.test/a.zip"].map(Link::new);
+    let refused = wait_for(add_each(&core, links.into()), PATIENCE).unwrap();
+    let refused = refused.expect("none of them is taken");
+    screen.view.update(screen.cx, |view, cx| {
+        view.opened_links_refused(&refused, cx)
+    });
+    screen.cx.run_until_parked();
+    let toasts = screen.read(|view| view.toasts.clone());
+    assert_eq!(
+        toasts.read_with(screen.cx, |toasts, _| toasts.texts()),
+        ["2 links weren’t added. Only http and https links can be downloaded."]
+    );
+}
+
+#[gpui::test]
+fn links_of_a_second_start_that_are_refused_are_told_in_a_toast(cx: &mut TestAppContext) {
+    let mut screen = open("second-refused", cx);
+    let data = screen.folders.0.data.clone();
+    let Place::App(Ok(claimed)) = take_place(&data, &[]) else {
+        panic!("not the app");
+    };
+    let (_reception, tasks) = claimed.serve(screen.read(|view| view.core.clone()));
+    let window = screen.cx.window_handle().downcast::<MainView>().unwrap();
+    screen.cx.update(|_, cx| do_for_others(window, tasks, cx));
+
+    let good = screen.server.url().to_string();
+    let links = ["magnet:?xt=urn:btih:abc", &good].map(Link::new);
+    let second = thread::spawn(move || take_place(&data, &links));
+    // It ends once the window has come forward.
+    while !second.is_finished() {
+        screen.a_while();
+    }
+    assert!(matches!(second.join().unwrap(), Place::HandedOver));
+    let toasts = screen.read(|view| view.toasts.clone());
+    assert_eq!(
+        toasts.read_with(screen.cx, |toasts, _| toasts.texts()),
+        ["1 of 2 links wasn’t added. Magnet links can’t be downloaded yet."]
+    );
+    screen.until("the good link", |view| {
+        view.list.order(Filter::All).len() == 1
+    });
+}
+
+// ---- the buttons of a row ---------------------------------------------------
+
+#[gpui::test]
+fn the_buttons_over_a_row_hide_all_of_the_time_behind_them(cx: &mut TestAppContext) {
+    let mut screen = open("row-patch", cx);
+    let id = screen.show("a.zip", JobState::Downloading);
+    // As long as a time gets.
+    for (eta_secs, time) in [(1128, "18m 48s left"), (36_000 + 3540, "10h 59m left")] {
+        screen.change(CoreEvent::Progress(vec![JobProgress {
+            id,
+            downloaded: 250,
+            total: Some(1000),
+            speed: 1023 << 20,
+            connections: 8,
+            eta_secs: Some(eta_secs),
+        }]));
+        let today = screen.read(|view| view.today);
+        let shown = screen.read(|view| view.list.get(id).unwrap().rate_text(today));
+        assert_eq!(shown.1.as_deref(), Some(time));
+        for width in [720., 880., 927.] {
+            screen.cx.simulate_resize(size(px(width), px(480.)));
+            screen.cx.run_until_parked();
+            screen.point_at("row a.zip");
+            let (row, patch) = (screen.place("row a.zip"), screen.place("patch a.zip"));
+            let (time, more) = (screen.place("time a.zip"), screen.place("more a.zip"));
+            assert!(patch.left() <= time.left(), "{width}: {patch:?} {time:?}");
+            assert!(patch.right() == row.right() && time.right() < patch.right());
+            assert!(patch.top() == row.top() && patch.bottom() >= time.bottom());
+            // The buttons are at its end, where the column would have them.
+            assert_eq!(more.right(), row.right() - px(16.), "{width}");
+        }
+    }
 }
 
 // ---- the order of Tab -------------------------------------------------------
