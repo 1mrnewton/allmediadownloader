@@ -82,11 +82,13 @@ pub(crate) struct TorrentSheet {
     cursor: Row,
     in_order: bool,
     folder: PathBuf,
+    /// What is known of the disk of that folder.
     space: Option<DiskSpace>,
+    /// What the window has said last.
+    message: Option<Message>,
     /// The ticked files were refused for want of space, whatever their size
     /// says: others may want the same space.
     refused: bool,
-    listed: bool,
     busy: bool,
     closing: bool,
 
@@ -146,8 +148,8 @@ impl TorrentSheet {
             in_order: false,
             folder: options.folder,
             space: options.space,
+            message: None,
             refused: false,
-            listed: false,
             busy: false,
             closing: false,
             panel: cx.focus_handle(),
@@ -168,20 +170,12 @@ impl TorrentSheet {
         sheet
     }
 
-    /// Says what is wrong, or that nothing is: then what was known of the
-    /// disk is over too. The user can act again.
+    /// Says what is wrong, or takes back what was said before. The user can act
+    /// again. What the sheet knows of the disk without a message stays.
     pub(crate) fn set_message(&mut self, message: Option<Message>, cx: &mut Context<Self>) {
         self.busy = false;
-        self.listed = message == Some(Message::AlreadyListed);
-        self.refused = false;
-        match message {
-            Some(Message::NoSpace(space)) => {
-                self.space = Some(space);
-                self.refused = true;
-            }
-            Some(Message::AlreadyListed) => {}
-            None => self.space = None,
-        }
+        self.refused = matches!(message, Some(Message::NoSpace(_)));
+        self.message = message;
         if self.message_text().is_some() {
             // It stands at the top of the body.
             self.scroll.set_offset(point(px(0.), px(0.)));
@@ -204,6 +198,10 @@ impl TorrentSheet {
     ) {
         self.folder = folder;
         self.space = space;
+        if matches!(self.message, Some(Message::NoSpace(_))) {
+            // That was about the disk before.
+            self.message = None;
+        }
         self.refused = false;
         cx.notify();
     }
@@ -231,29 +229,35 @@ impl TorrentSheet {
 
     // ---- state ------------------------------------------------------------------
 
-    /// How much space is missing for the ticked files, as far as is known.
-    fn missing(&self) -> Option<u64> {
-        let free = self.space.as_ref()?.free;
-        let missing = self.tree.ticked_size().checked_sub(free)?;
-        (missing > 0).then_some(missing)
+    fn is_listed(&self) -> bool {
+        self.message == Some(Message::AlreadyListed)
     }
 
-    fn lacks_space(&self) -> bool {
-        self.refused || self.missing().is_some()
+    /// The disk that has too little space for the ticked files, if it has, and
+    /// how much is missing as far as is known.
+    fn full_disk(&self) -> Option<(&DiskSpace, Option<u64>)> {
+        let space = match &self.message {
+            // An answer knows better than what was known before.
+            Some(Message::NoSpace(space)) => space,
+            _ => self.space.as_ref()?,
+        };
+        let missing = self.tree.ticked_size().checked_sub(space.free);
+        let missing = missing.filter(|missing| *missing > 0);
+        (self.refused || missing.is_some()).then_some((space, missing))
     }
 
     /// What the message at the top of the body says, if there is one.
     pub(super) fn message_text(&self) -> Option<String> {
-        if self.listed {
+        if self.is_listed() {
             return Some(words::LISTED.to_owned());
         }
-        let space = self.space.as_ref().filter(|_| self.lacks_space())?;
-        Some(words::no_space(&space.disk, self.missing()))
+        let (space, missing) = self.full_disk()?;
+        Some(words::no_space(&space.disk, missing))
     }
 
     /// Whether the primary button can be pressed.
     fn is_ready(&self) -> bool {
-        self.listed || (self.tree.ticked() > 0 && !self.lacks_space())
+        self.is_listed() || (self.tree.ticked() > 0 && self.full_disk().is_none())
     }
 
     /// Presses the primary button, whichever it is.
@@ -262,7 +266,7 @@ impl TorrentSheet {
             return;
         }
         self.busy = true;
-        cx.emit(if self.listed {
+        cx.emit(if self.is_listed() {
             TorrentEvent::ShowIt
         } else {
             TorrentEvent::Download {
@@ -569,7 +573,7 @@ impl TorrentSheet {
     /// The message with the room under it.
     fn message(&self, t: &Theme) -> Option<Div> {
         let text = self.message_text()?;
-        let message = parts::message(!self.listed, text, t);
+        let message = parts::message(!self.is_listed(), text, t);
         let message = message.debug_selector(|| "message".into());
         Some(div().flex_none().pb(px(SP_8)).child(message))
     }
@@ -733,7 +737,11 @@ impl TorrentSheet {
     }
 
     pub(super) fn primary_label(&self) -> &'static str {
-        if self.listed { "Show it" } else { "Download" }
+        if self.is_listed() {
+            "Show it"
+        } else {
+            "Download"
+        }
     }
 
     fn save_to(&self, t: &Theme, cx: &mut Context<Self>) -> Div {

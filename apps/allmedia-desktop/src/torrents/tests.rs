@@ -466,6 +466,25 @@ fn a_refusal_holds_until_the_ticks_change(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn what_is_known_of_the_disk_outlives_a_message(cx: &mut TestAppContext) {
+    let mut sheet = open_with(nested(), Some(disk(MB)), cx);
+    let known = sheet.message();
+    assert!(known.as_deref().unwrap().contains("Free up 14.0 MB or"));
+    for message in [Message::AlreadyListed, Message::NoSpace(disk(0))] {
+        sheet.update(|sheet, cx| sheet.set_message(Some(message), cx));
+        assert_ne!(sheet.message(), known);
+        sheet.update(|sheet, cx| sheet.set_message(None, cx));
+        assert_eq!(sheet.message(), known);
+        assert_eq!(sheet.files(), None);
+    }
+    // The same with what is known of another folder.
+    let folder = PathBuf::from("/elsewhere");
+    sheet.update(|sheet, cx| sheet.set_folder(folder, Some(disk(2 * MB)), cx));
+    sheet.update(|sheet, cx| sheet.set_message(None, cx));
+    assert!(sheet.message().unwrap().contains("Free up 13.0 MB or"));
+}
+
+#[gpui::test]
 fn a_torrent_in_the_list_is_shown_there(cx: &mut TestAppContext) {
     let mut sheet = open_with(nested(), Some(disk(0)), cx);
     let label = |sheet: &mut Harness| {
