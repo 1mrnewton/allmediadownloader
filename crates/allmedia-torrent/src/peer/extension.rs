@@ -315,12 +315,33 @@ fn value_len(input: &[u8]) -> Option<usize> {
 pub enum ExtensionError {
     /// It does not start with a complete bencoded dictionary.
     NotADictionary,
+    /// It is longer than any message of its extension.
+    TooLong {
+        /// Its length in bytes.
+        length: usize,
+        /// The most it may have.
+        limit: usize,
+    },
+    /// This key is missing, or its value cannot be used.
+    Key(&'static str),
+    /// A piece of metadata with this many bytes, which is not the length of
+    /// the piece it claims to be.
+    DataLength(usize),
 }
 
 impl fmt::Display for ExtensionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotADictionary => f.write_str("an extension message holds no dictionary"),
+            Self::TooLong { length, limit } => write!(
+                f,
+                "an extension message has {length} bytes, and it may have {limit}"
+            ),
+            Self::Key(key) => write!(f, "an extension message has no usable {key:?}"),
+            Self::DataLength(length) => write!(
+                f,
+                "a piece of metadata has {length} bytes, which does not fit its place"
+            ),
         }
     }
 }
