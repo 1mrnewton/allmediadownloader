@@ -22,7 +22,7 @@ in".
 | TikTok | `tiktok` | Videos, short links and embeds | Photo posts and profiles, not yet; private and age-restricted videos |
 | X | `x` | Posts: videos, GIFs, pictures, one item of a post, media in a quoted post | Profiles, broadcasts and Spaces, not yet; age-restricted posts |
 | YouTube | `youtube` | Every link is recognised, and a video that can't be watched is answered with the reason | **No downloads yet.** Playlists, channels, searches and live streams, not yet; protected videos |
-| Streaming services | `streaming` | Nothing, on purpose | Services whose films and series are DRM-protected (Netflix, Disney+, Prime Video and others): answered with "DRM-protected", without a request |
+| Streaming services | `streaming` | Nothing, on purpose | Services whose films, series and songs are DRM-protected (Netflix, Disney+, Prime Video, also on Amazon's shops, Spotify, Apple Music, TIDAL, Deezer, Amazon Music and others): answered with "DRM-protected", without a request. Podcasts and videos of the music services, not yet |
 
 A link that belongs to none of them goes to the generic extractor of
 `allmedia-extract`, which takes direct media links, manifests, and pages that
