@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use allmedia_js::{JsError, Limits, Sandbox};
 
-const LIMIT: Duration = Duration::from_millis(200);
+const LIMIT: Duration = Duration::from_millis(250);
 
 fn sandbox() -> Sandbox {
     Sandbox::new(Limits {
@@ -83,6 +83,24 @@ fn a_getter_that_never_returns_is_stopped_while_the_result_is_read() {
 }
 
 #[test]
+fn the_caller_is_released_even_when_the_engine_cannot_stop_the_script() {
+    // Searching a long string for a long piece of text that is almost there
+    // is one single built-in operation, and the engine does not look at the
+    // clock inside it. This one runs for most of a second. The caller must
+    // not wait for it.
+    let mut js = sandbox();
+    let started = Instant::now();
+    let error = js
+        .eval("var hay = 'a'.repeat(400000); hay.indexOf('a'.repeat(200000) + 'b')")
+        .expect_err("the caller must be released");
+    let took = started.elapsed();
+    assert_eq!(error, JsError::TimeLimit);
+    assert!(took >= LIMIT, "released early, after {took:?}");
+    assert!(took < LIMIT * 2, "released late, after {took:?}");
+    assert!(js.is_poisoned());
+}
+
+#[test]
 fn zero_time_stops_a_script_that_loops() {
     let mut js = Sandbox::new(Limits {
         time_per_call: Duration::ZERO,
@@ -109,7 +127,7 @@ fn each_call_gets_the_full_time() {
     let mut js = sandbox();
     // Three calls of roughly a third of the limit each: together they take
     // longer than the limit, yet none of them is stopped.
-    let busy = "var until = Date.now() + 70; while (Date.now() < until) {} true";
+    let busy = "var until = Date.now() + 90; while (Date.now() < until) {} true";
     for _ in 0..3 {
         assert_eq!(js.eval(busy).expect("eval").as_bool(), Some(true));
     }
