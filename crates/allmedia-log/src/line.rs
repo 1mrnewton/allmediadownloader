@@ -34,6 +34,7 @@ pub(crate) fn line(event: &Event<'_>, now: SystemTime) -> String {
     }
     text.push_str(&parts.fields);
 
+    let text = without_debug_links(&text, Keep::Path);
     // Links are cut before line breaks are escaped: a break ends a link.
     let mut line = one_line(&without_link_secrets(&text, Keep::Path));
     cut(&mut line, MAX_LINE);
@@ -139,6 +140,60 @@ impl Keep {
             Self::Host => "<link>",
         }
     }
+}
+
+/// The text without the links that are written as `{:?}` writes a [`Url`], with
+/// each part in a field of its own: `Url { scheme: "https", …, password:
+/// Some("…"), … }`. `unwrap`, `expect` and `assert_eq!` print a link like that.
+/// None of its parts stays: the log is to be given links as they are written.
+///
+/// [`Url`]: https://docs.rs/url/2/url/struct.Url.html
+pub(crate) fn without_debug_links(text: &str, keep: Keep) -> String {
+    const NAME: &str = "Url {";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(NAME) {
+        let (before, link) = rest.split_at(start);
+        let fields = &link[NAME.len()..];
+        // `{:#?}` has a line break here, which may be written out as `\n`.
+        let first = fields.trim_start_matches(|c: char| c.is_whitespace() || "\\n".contains(c));
+        out.push_str(before);
+        if first.starts_with("scheme") {
+            out.push_str(keep.unknown());
+            rest = debug_link_end(fields).map_or("", |end| &fields[end..]);
+        } else {
+            // Something else of that name, which may have a link inside.
+            out.push_str(NAME);
+            rest = fields;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Where such a link ends, given what follows its opening bracket. `None` if
+/// that cannot be told: the text was cut, or a value has a quote in it.
+fn debug_link_end(fields: &str) -> Option<usize> {
+    // A bracket in a value, as a query may have one, is not the end. Where the
+    // text was quoted again, each quote has backslashes before it: as many as
+    // the first one, unless it is part of a value.
+    let mut around_values = None;
+    let mut in_value = false;
+    let mut backslashes = 0;
+    for (at, c) in fields.char_indices() {
+        match c {
+            '\\' => {
+                backslashes += 1;
+                continue;
+            }
+            '"' if *around_values.get_or_insert(backslashes) != backslashes => return None,
+            '"' => in_value = !in_value,
+            '}' if !in_value => return Some(at + 1),
+            _ => {}
+        }
+        backslashes = 0;
+    }
+    None
 }
 
 /// The text with every link reduced to scheme, host and, if wanted, path. A
@@ -398,6 +453,44 @@ mod tests {
     }
 
     #[test]
+    fn a_link_in_its_debug_form_is_left_out() {
+        let url = url::Url::parse("https://u:SECRET@a.test:81/SECRET?t=}SECRET#}SECRET").unwrap();
+        let entry = Some(("n", &url));
+        for (given, kept) in [
+            (format!("{url:?} n=1"), "<link> n=1"),
+            (format!("{url:#?}\nn=1"), "<link>\nn=1"),
+            (format!("{entry:?}"), "Some((\"n\", <link>))"),
+            (
+                format!("{entry:#?}"),
+                "Some(\n    (\n        \"n\",\n        <link>,\n    ),\n)",
+            ),
+            (format!("{url:?} {url:?}."), "<link> <link>."),
+            // Quoted, once and twice, and with its line breaks written out.
+            (format!("{:?} n=1", format!("{url:?}")), "\"<link>\" n=1"),
+            (
+                format!("{:?} n=1", format!("{:?}", format!("{url:#?}"))),
+                r#""\"<link>\"" n=1"#,
+            ),
+            (one_line(&format!("{url:#?}\nn=1")), "<link>\\nn=1"),
+            // Cut, and with a quote in a value: nobody knows where it ends.
+            (format!("a {}", &format!("{url:?}")[..160]), "a <link>"),
+            (
+                format!("{:?} n=1", url::Url::parse("a:\"SECRET}").unwrap()),
+                "<link>",
+            ),
+            // Something else with the same name.
+            (
+                format!("Url {{ url: {url:?}, n: 1 }}"),
+                "Url { url: <link>, n: 1 }",
+            ),
+            ("Url { id: 1 } Url {".to_owned(), "Url { id: 1 } Url {"),
+        ] {
+            assert_eq!(without_debug_links(&given, Keep::Host), kept, "{given}");
+        }
+        assert_eq!(without_debug_links(&format!("{url:?}"), Keep::Path), "…");
+    }
+
+    #[test]
     fn a_link_alone_needs_no_scheme() {
         for (link, kept) in [
             ("https://u:p@a.test/v?t=1", "https://a.test/v"),
@@ -463,10 +556,18 @@ mod tests {
 
     #[test]
     fn many_links_in_one_text_take_no_time() {
-        for part in ["://", ":?", "https://u:p@a.test/", "https://a.test/?q "] {
+        for part in [
+            "://",
+            ":?",
+            "https://u:p@a.test/",
+            "https://a.test/?q ",
+            "Url {",
+            "Url {scheme}",
+        ] {
             let text = part.repeat(200_000);
             let start = std::time::Instant::now();
             without_link_secrets(&text, Keep::Path);
+            without_debug_links(&text, Keep::Path);
             assert!(start.elapsed() < Duration::from_secs(5), "{part}");
         }
     }

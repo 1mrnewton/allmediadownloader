@@ -68,13 +68,13 @@ the form `scheme://…` the user name, the password, the query and the fragment
 are left out, also of a link inside another one's path. If what stands for the
 host cannot be one (a password with a `/` in it does that), nothing of the
 link stays. Of a link that is only a query, like `magnet:?…`, the scheme stays.
-The net knows nothing about other secrets, nor about a link written without
-its scheme.
+In the `Debug` form of a `Url` each part of the link has a field of its own, and
+the password is one of them: `…` stands for all of it. The net knows nothing
+about other secrets, nor about a link written without its scheme.
 
 A space, `"`, `<` or `>` ends a link, so what follows one of them in a password
 or a query stays in the line. In a link that was parsed they are encoded: log
-the parsed one, with `Display`. The `Debug` form of a `Url` has the password in
-a field of its own, where the net does not see it.
+the parsed one, with `Display`.
 
 For a text that is meant to be one link and may be broken, there is
 `bare_link`. It keeps a host and a path where it can tell them from a login,
@@ -158,7 +158,8 @@ The last lines of the log:
 
 The user may post it in public, so it holds less than the log:
 
-- a link is cut to its scheme and host, or to `<link>`;
+- a link is cut to its scheme and host, or to `<link>`, which also stands for
+  the `Debug` form of a `Url`, as `unwrap` and `assert_eq!` print it;
 - the home folder is `~`;
 - what follows the name of a `Cookie` or `Authorization` header goes, mostly
   with the rest of its line, and so does the word after `Bearer` or `Basic`;

@@ -3,7 +3,7 @@
 
 use std::{cmp::Reverse, env, fs, path::PathBuf};
 
-use crate::line::{Keep, one_line, without_link_secrets};
+use crate::line::{Keep, one_line, without_debug_links, without_link_secrets};
 
 /// Stands for what was taken out.
 const GONE: &str = "…";
@@ -13,6 +13,8 @@ pub(super) fn clean(text: &str, home: &Home) -> String {
     // The home folder first, while it is whole: with a space in its name a
     // `file://` link would end inside it.
     let text = home.hide(text);
+    // Before anything that could take one of the quotes in it.
+    let text = without_debug_links(&text, Keep::Host);
     // What is known by the word before it comes before the links: the log
     // writes a line break as `\n`, which ends no link, and that word would go
     // with the link in front of it.
@@ -391,7 +393,18 @@ mod tests {
             "a\tb\n",
         ];
         let after = ["", " (os error 2)", "\nnext line", "\", \"b"];
-        for text in [
+        let url = url::Url::parse(
+            "https://SECRET:SECRET@h.test/SECRET/v?SECRET=cookie=}SECRET#basic}SECRET",
+        )
+        .unwrap();
+        let failed: Result<(), _> = Err(&url);
+        let debugged = [
+            format!("{url:?}"),
+            format!("{url:#?}"),
+            format!("{failed:?}"),
+            format!("[\n    {url:#?},\n    {url:?},\n]"),
+        ];
+        let written = [
             "https://u:SECRET@h.test/v",
             "https://SECRET@h.test/v",
             "https://h.test/SECRET?a=SECRET&b=SECRET#SECRET",
@@ -412,7 +425,11 @@ mod tests {
             "Cookie { name: \"SECRET\", value: \"SECRET\" }",
             "/Users/ama kofi/x.mp4",
             "file:///Users/ama kofi/x.mp4",
-        ] {
+        ];
+        for text in written
+            .into_iter()
+            .chain(debugged.iter().map(String::as_str))
+        {
             for before in before {
                 for after in after {
                     let raw = format!("{before}{text}{after}");

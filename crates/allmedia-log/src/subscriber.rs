@@ -114,6 +114,8 @@ mod tests {
             info!(target: "allmedia_x", jobs = 4, total = ?Some(9), "core {}", "loaded");
             warn!(target: "allmedia_x", name = "a b.mp4", path = ?"c\nd", empty = "", "two\nlines");
             error!(target: "allmedia_x", ok = true, url = %"https://u:p@h.test/f?token=1");
+            let url = url::Url::parse("https://u:p@h.test/f?token=1").unwrap();
+            error!(target: "allmedia_x", ?url, n = 1);
         });
         assert_eq!(
             lines(&folder.log()),
@@ -121,6 +123,7 @@ mod tests {
                 "INFO  allmedia_x core loaded jobs=4 total=Some(9)",
                 r#"WARN  allmedia_x two\nlines name="a b.mp4" path="c\nd" empty="""#,
                 "ERROR allmedia_x ok=true url=https://h.test/f",
+                "ERROR allmedia_x url=\"…\" n=1",
             ]
         );
     }

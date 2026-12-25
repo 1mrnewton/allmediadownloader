@@ -171,6 +171,7 @@ const PRIVATE: &str = "GET https://LOGIN:PASSWORD@media.test/PATH/v.mp4?token=TO
     Cookie: sid=COOKIE; other=COOKIE\n\
     authorization: Bearer AUTHORIZATION\n\
     headers [(\"Set-Cookie\", \"sid=COOKIE\")]";
+const LINK: &str = "https://LOGIN:PASSWORD@media.test/PATH/v.mp4?token=TOKEN#FRAGMENT";
 const SECRETS: [&str; 8] = [
     "PASSWORD",
     "PATH",
@@ -277,12 +278,17 @@ fn role(name: &str, folder: &Path) {
             for line in PRIVATE.lines() {
                 info!(target: "allmedia_test", line, "sent");
             }
+            let link = Url::parse(LINK).unwrap();
+            info!(target: "allmedia_test", ?link, "{link:#?}");
             let _installed = start();
             let thread = thread::Builder::new().name(PRIVATE.to_owned());
-            let text = format!("{PRIVATE}\ncan't open {}\n{file:?}", file.display());
-            let same = text.clone();
-            let _ = thread.spawn(move || panic!("{same}")).unwrap().join();
-            panic!("{text}");
+            let text = format!(
+                "{link:?}\n{link:#?}\n{PRIVATE}\ncan't open {}\n{file:?}",
+                file.display()
+            );
+            let _ = thread.spawn(move || panic!("{text}")).unwrap().join();
+            // As most of them are: a value in its debug form.
+            Err::<(), _>((link, PRIVATE, file)).unwrap();
         }
         "many" => {
             let _installed = start();
@@ -654,10 +660,13 @@ fn nothing_private_is_left() {
             }
             // What is left says what happened all the same.
             assert!(text.contains("https://media.test"), "{text}");
+            assert!(text.contains("<link>"), "{text}");
         }
-        assert!(report.text().contains("can't open ~"), "{}", report.text());
         assert!(report.text().contains("last lines of the log"));
     }
+    let [first, last] = [&reports[0], &reports[1]].map(Report::text);
+    assert!(first.contains("can't open ~"), "{first}");
+    assert!(last.contains("on an `Err` value: (<link>, "), "{last}");
 }
 
 fn many_panics_make_few_files() {
