@@ -49,7 +49,8 @@ the app's business: it gets the link of the page and the caught link.
 - `Referer`, `Origin` and `User-Agent` go along with a link. `Cookie` and
   `Authorization` go along only for a video the user has clicked, and only
   those of that very request.
-- The lists of the tabs are in `storage.session`, which is not written to disk.
+- The lists of the tabs, and the links that were sent without an answer, are in
+  `storage.session`, which is not written to disk.
   Only the switches are in `storage.local`.
 - Everything goes to the app on this computer and nowhere else.
 - In a private window the extension does nothing unless the user has allowed it
@@ -132,7 +133,8 @@ Reload pages that were open before.
 4. A YouTube video: one entry. The app gets the link of the page.
 5. An encrypted stream (the Shaka Player demo has some marked Widevine): the
    button says "DRM-protected, can’t be downloaded", the popup shows the tag,
-   and nothing reaches the app.
+   and nothing reaches the app. The same after going to another page and back,
+   and after a change to another encrypted video of the page.
 6. The menu on a link, an image and a video.
 7. "Take over downloads from the browser" on, then download a large file: it
    appears in the app and is cancelled in the browser. Quit the app, take its
