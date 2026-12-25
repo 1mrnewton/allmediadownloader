@@ -334,11 +334,14 @@ impl CoreHandle {
         self.ask(|r| Command::Add(request, r)).await?
     }
 
+    /// Pauses a job. Returns once the download has been told; its state
+    /// becomes [`JobState::Paused`] when it has written what it holds.
     pub async fn pause(&self, id: JobId) -> Result<(), CoreError> {
         self.ask(|r| Command::Pause(id, r)).await?
     }
 
-    /// Re-queues a paused or failed job.
+    /// Re-queues a paused or failed job. A pause that has not come through
+    /// yet is taken back: the job goes on, or stops and is queued again.
     pub async fn resume(&self, id: JobId) -> Result<(), CoreError> {
         self.ask(|r| Command::Resume(id, r)).await?
     }
@@ -366,7 +369,8 @@ impl CoreHandle {
     ///
     /// Nothing is added to the list and no event is sent. A link that
     /// can't be looked at fails with [`CoreError::Failed`], which carries
-    /// the same kind and words a download of it would fail with.
+    /// the same kind and words a download of it would fail with. A shutdown
+    /// ends the look with [`CoreError::Shutdown`].
     pub async fn inspect(&self, url: &str) -> Result<Inspection, CoreError> {
         let url = url.to_owned();
         self.ask(|r| Command::Inspect(url, r)).await?
