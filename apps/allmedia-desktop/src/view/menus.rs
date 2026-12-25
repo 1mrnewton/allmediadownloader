@@ -232,18 +232,13 @@ mod tests {
         assert!(paused.contains(&"Resume all".to_owned()));
     }
 
-    const EVERY_FOCUS: [Labels; 2] = [
-        Labels {
-            resumes: false,
-            resumes_all: false,
-            in_list: false,
-        },
-        Labels {
-            resumes: false,
-            resumes_all: false,
-            in_list: true,
-        },
-    ];
+    /// Away from the list, then in it.
+    fn every_focus() -> [Labels; 2] {
+        [false, true].map(|in_list| Labels {
+            in_list,
+            ..Labels::default()
+        })
+    }
 
     /// Each item of the menus with the key it shows.
     fn keys_shown(labels: Labels) -> Vec<(String, Keystroke)> {
@@ -267,7 +262,7 @@ mod tests {
     #[test]
     fn every_key_of_an_item_is_one_the_menu_can_show() {
         let known = ["space", "backspace", "delete", "escape", "up", "down"];
-        for (name, stroke) in EVERY_FOCUS.into_iter().flat_map(keys_shown) {
+        for (name, stroke) in every_focus().into_iter().flat_map(keys_shown) {
             let key = stroke.key.as_str();
             assert!(
                 key.chars().count() == 1 || known.contains(&key),
@@ -285,7 +280,7 @@ mod tests {
             let single = shown.filter(|(_, stroke)| !stroke.modifiers.modified());
             single.map(|(name, _)| name).collect()
         };
-        let [elsewhere, in_list] = EVERY_FOCUS;
+        let [elsewhere, in_list] = every_focus();
         assert!(single(elsewhere).is_empty(), "{:?}", single(elsewhere));
         assert_eq!(single(in_list), ["Pause", "Remove from list"]);
     }
