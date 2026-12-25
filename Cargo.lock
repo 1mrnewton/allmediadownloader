@@ -364,6 +364,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "allmedia-update"
+version = "0.1.0"
+
+[[package]]
 name = "allocator-api2"
 version = "0.2.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
