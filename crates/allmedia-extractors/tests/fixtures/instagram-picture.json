@@ -1,0 +1,29 @@
+{
+  "data": {
+    "xdt_shortcode_media": {
+      "__typename": "XDTGraphImage",
+      "id": "3000000000000000003",
+      "shortcode": "CxAmPlE0003",
+      "dimensions": { "height": 1080, "width": 1080 },
+      "display_url": "https://media.instagram.example/v/t51/picture-0003.jpg",
+      "display_resources": [
+        { "src": "https://media.instagram.example/v/t51/picture-0003-640.jpg", "config_width": 640, "config_height": 640 },
+        { "src": "https://media.instagram.example/v/t51/picture-0003.jpg", "config_width": 1080, "config_height": 1080 }
+      ],
+      "is_video": false,
+      "product_type": "feed",
+      "taken_at_timestamp": 1790000200,
+      "owner": {
+        "id": "4000000002",
+        "username": "sample.gallery",
+        "full_name": "Sample Gallery",
+        "is_private": false
+      },
+      "edge_media_to_caption": {
+        "edges": [ { "node": { "text": "Blue door, yellow wall #colour" } } ]
+      }
+    }
+  },
+  "extensions": { "is_final": true },
+  "status": "ok"
+}

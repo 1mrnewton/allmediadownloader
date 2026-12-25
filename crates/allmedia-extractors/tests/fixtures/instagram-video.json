@@ -1,0 +1,39 @@
+{
+  "data": {
+    "xdt_shortcode_media": {
+      "__typename": "XDTGraphVideo",
+      "id": "3000000000000000001",
+      "shortcode": "CxAmPlE0001",
+      "dimensions": { "height": 1350, "width": 1080 },
+      "display_url": "https://media.instagram.example/v/t51/cover-0001.jpg",
+      "is_video": true,
+      "has_audio": true,
+      "video_url": "https://media.instagram.example/v/t50/clip-0001.mp4",
+      "video_duration": 12.345,
+      "video_view_count": 1200,
+      "product_type": "feed",
+      "title": "",
+      "taken_at_timestamp": 1790000000,
+      "owner": {
+        "id": "4000000001",
+        "username": "sample.studio",
+        "full_name": "Sample Studio",
+        "is_private": false,
+        "is_verified": false
+      },
+      "edge_media_to_caption": {
+        "edges": [
+          { "node": { "text": "First light over the harbour ⛵\n\nShot on a cold morning.\n#morning #harbour" } }
+        ]
+      },
+      "dash_info": {
+        "is_dash_eligible": true,
+        "video_dash_manifest": "<MPD/>",
+        "number_of_qualities": 3
+      },
+      "edge_sidecar_to_children": null
+    }
+  },
+  "extensions": { "is_final": true },
+  "status": "ok"
+}

@@ -1,0 +1,75 @@
+{
+  "data": {
+    "xdt_shortcode_media": {
+      "__typename": "XDTGraphSidecar",
+      "id": "3000000000000000004",
+      "shortcode": "CxAmPlE0004",
+      "dimensions": { "height": 1350, "width": 1080 },
+      "display_url": "https://media.instagram.example/v/t51/slide-0004-1.jpg",
+      "is_video": false,
+      "product_type": "feed",
+      "taken_at_timestamp": 1790000300,
+      "owner": {
+        "id": "4000000002",
+        "username": "sample.gallery",
+        "full_name": "Sample Gallery",
+        "is_private": false
+      },
+      "edge_media_to_caption": {
+        "edges": [ { "node": { "text": "A weekend at the market" } } ]
+      },
+      "edge_sidecar_to_children": {
+        "edges": [
+          {
+            "node": {
+              "__typename": "XDTGraphImage",
+              "id": "3000000000000000041",
+              "shortcode": "CxAmPlE0041",
+              "dimensions": { "height": 1350, "width": 1080 },
+              "display_url": "https://media.instagram.example/v/t51/slide-0004-1.jpg",
+              "is_video": false
+            }
+          },
+          {
+            "node": {
+              "__typename": "XDTGraphVideo",
+              "id": "3000000000000000042",
+              "shortcode": "CxAmPlE0042",
+              "dimensions": { "height": 1350, "width": 1080 },
+              "display_url": "https://media.instagram.example/v/t51/slide-0004-2.jpg",
+              "is_video": true,
+              "has_audio": true,
+              "video_url": "https://media.instagram.example/v/t50/slide-0004-2.mp4",
+              "video_duration": 8.5
+            }
+          },
+          {
+            "node": {
+              "__typename": "XDTGraphImage",
+              "id": "3000000000000000043",
+              "shortcode": "CxAmPlE0043",
+              "dimensions": { "height": 1350, "width": 1080 },
+              "display_url": "https://media.instagram.example/v/t51/slide-0004-3.webp",
+              "is_video": false
+            }
+          },
+          {
+            "node": {
+              "__typename": "XDTGraphVideo",
+              "id": "3000000000000000044",
+              "shortcode": "CxAmPlE0044",
+              "dimensions": { "height": 720, "width": 1280 },
+              "display_url": "https://media.instagram.example/v/t51/slide-0004-4.jpg",
+              "is_video": true,
+              "has_audio": true,
+              "video_url": "https://media.instagram.example/v/t50/slide-0004-4.mp4",
+              "video_duration": 61.2
+            }
+          }
+        ]
+      }
+    }
+  },
+  "extensions": { "is_final": true },
+  "status": "ok"
+}

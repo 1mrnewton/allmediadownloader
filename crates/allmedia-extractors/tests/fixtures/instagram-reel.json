@@ -1,0 +1,27 @@
+{
+  "data": {
+    "xdt_shortcode_media": {
+      "__typename": "XDTGraphVideo",
+      "id": "3000000000000000002",
+      "shortcode": "CxAmPlE0002",
+      "dimensions": { "height": 1920, "width": 1080 },
+      "display_url": "https://media.instagram.example/v/t51/cover-0002.jpg",
+      "is_video": true,
+      "has_audio": false,
+      "video_url": "https://media.instagram.example/v/t16/reel-0002.mp4",
+      "video_duration": 30,
+      "video_play_count": 54000,
+      "product_type": "clips",
+      "taken_at_timestamp": "1790000100",
+      "owner": {
+        "id": "4000000001",
+        "username": "sample.studio",
+        "full_name": "",
+        "is_private": false
+      },
+      "edge_media_to_caption": { "edges": [] }
+    }
+  },
+  "extensions": { "is_final": true },
+  "status": "ok"
+}
