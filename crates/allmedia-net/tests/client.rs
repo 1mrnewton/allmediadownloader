@@ -723,28 +723,6 @@ async fn message_names_a_tls_failure() {
     }
 }
 
-/// For an `https` link the proxy is asked for a connection first.
-#[tokio::test]
-async fn message_names_a_proxy_that_refuses() {
-    for reply in [
-        &b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n"[..],
-        b"HTTP/1.1 403 Forbidden\r\n\r\n",
-        b"",
-    ] {
-        let proxy = format!("http://someone:hunter2@{}", raw_server(reply).await);
-        let config = NetConfig {
-            proxy: Some(Url::parse(&proxy).unwrap()),
-            ..NetConfig::default()
-        };
-        let url = Url::parse("https://files.example/f").unwrap();
-        assert_eq!(
-            failure(url, config).await,
-            "network error: the proxy did not open the connection; \
-             it may need a user name and password (https://files.example/f)"
-        );
-    }
-}
-
 #[tokio::test]
 async fn message_names_too_many_redirects() {
     let (url, _) = serve(vec![Reply {

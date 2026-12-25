@@ -1,19 +1,17 @@
 use std::{error::Error, fmt, io};
 
-use hyper_util::client::legacy::connect::{HttpConnector, proxy::Tunnel};
 use reqwest::{
     StatusCode,
     header::{InvalidHeaderName, InvalidHeaderValue},
 };
 use rustls::CertificateError;
-use tower_service::Service;
 use url::Url;
 
-use crate::link::{ShortUrl, shown};
-
-/// How a proxy failed to open a connection to an `https` server. The type is
-/// not exported, but it can be named as what [`Tunnel`] returns.
-type TunnelError = <Tunnel<HttpConnector> as Service<http::Uri>>::Error;
+use crate::{
+    ProxyFailure,
+    link::{ShortUrl, shown},
+    proxy::TunnelError,
+};
 
 /// Errors from the HTTP layer. Written by hand instead of with `thiserror` to
 /// keep the dependency tree small.
@@ -33,9 +31,49 @@ pub enum NetError {
     /// The engine reacts to some of these, e.g. 403/410 trigger a link refresh.
     /// `url` is the full link, so don't log it.
     Status { status: StatusCode, url: Url },
+    /// The proxy failed, not the site: that one was never reached.
+    Proxy {
+        failure: ProxyFailure,
+        /// The proxy's address, without its login.
+        proxy: Url,
+        /// What went wrong below, if there is more to say. Without a link.
+        source: Option<reqwest::Error>,
+    },
 }
 
 impl NetError {
+    /// How the proxy failed. `None` if this is not a failure of a proxy but,
+    /// for example, of the site.
+    ///
+    /// For a request that was sent through [`Net::client`](crate::Net::client)
+    /// directly, only a failure on the way to an `https` link is known to be
+    /// the proxy's, and its message doesn't say which proxy.
+    pub fn proxy_failure(&self) -> Option<ProxyFailure> {
+        match self {
+            Self::Proxy { failure, .. } => Some(*failure),
+            Self::Transport(e) => tunnel_failure(e),
+            _ => None,
+        }
+    }
+
+    /// The error of a request that went through `proxy`: the proxy's failure,
+    /// or the site's if the proxy did its part.
+    pub(crate) fn through_proxy(e: reqwest::Error, proxy: Url) -> Self {
+        let https = e.url().is_some_and(|url| url.scheme() == "https");
+        let failure = match tunnel_failure(&e) {
+            Some(failure) => failure,
+            // For an `http` link, the only connection is the one to the proxy.
+            None if e.is_connect() && !https => ProxyFailure::Unreachable,
+            None if e.is_connect() && e.is_timeout() => ProxyFailure::TimedOut,
+            None => return e.into(),
+        };
+        Self::Proxy {
+            failure,
+            proxy,
+            source: Some(e.without_url()),
+        }
+    }
+
     /// The status code, if the server answered at all.
     pub fn status(&self) -> Option<StatusCode> {
         match self {
@@ -75,11 +113,20 @@ impl fmt::Display for NetError {
                 match (cause(e), e.url()) {
                     (Some(cause), Some(url)) => write!(f, "{cause} ({})", ShortUrl(url)),
                     (Some(cause), None) => f.write_str(&cause),
-                    (None, _) => f.write_str(&link_shortened(e.to_string(), e)),
+                    (None, _) => write!(f, "{}", Shortened(e)),
                 }
             }
             Self::Status { status, url } => {
                 write!(f, "server returned {status} for {}", ShortUrl(url))
+            }
+            Self::Proxy {
+                failure,
+                proxy,
+                source,
+            } => {
+                let name = format!("the proxy {}", HostAndPort(proxy));
+                let what = proxy_cause(*failure, &name, source.as_ref());
+                write!(f, "network error: {what}")
             }
         }
     }
@@ -90,16 +137,21 @@ impl fmt::Debug for NetError {
         match self {
             Self::Config(msg) => f.debug_tuple("Config").field(msg).finish(),
             Self::NoHost(url) => f.debug_tuple("NoHost").field(&ShortUrl(url)).finish(),
-            Self::Transport(e) => {
-                let inner = link_shortened(format!("{e:?}"), e);
-                f.debug_tuple("Transport")
-                    .field(&format_args!("{inner}"))
-                    .finish()
-            }
+            Self::Transport(e) => f.debug_tuple("Transport").field(&Shortened(e)).finish(),
             Self::Status { status, url } => f
                 .debug_struct("Status")
                 .field("status", status)
                 .field("url", &ShortUrl(url))
+                .finish(),
+            Self::Proxy {
+                failure,
+                proxy,
+                source,
+            } => f
+                .debug_struct("Proxy")
+                .field("failure", failure)
+                .field("proxy", &ShortUrl(proxy))
+                .field("source", &source.as_ref().map(Shortened))
                 .finish(),
         }
     }
@@ -109,6 +161,7 @@ impl Error for NetError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Transport(e) => Some(e),
+            Self::Proxy { source, .. } => source.as_ref().map(|e| e as _),
             _ => None,
         }
     }
@@ -128,16 +181,30 @@ impl From<reqwest::Error> for NetError {
     }
 }
 
-/// `text`, which `reqwest` printed for `e`, with the link in it cut short.
-/// `From` cuts the link itself, but an error can also be put into
-/// [`NetError::Transport`] by hand.
-fn link_shortened(text: String, e: &reqwest::Error) -> String {
-    let Some(url) = e.url() else {
-        return text;
-    };
-    let quoted = format!("{:?}", url.as_str());
-    text.replace(&quoted, &format!("{:?}", shown(url)))
-        .replace(url.as_str(), &shown(url))
+/// Prints an error of `reqwest` with the link in it cut short. `From` cuts the
+/// link itself, but a [`NetError`] can also be put together by hand.
+struct Shortened<'a>(&'a reqwest::Error);
+
+impl fmt::Display for Shortened<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = self.0.to_string();
+        match self.0.url() {
+            Some(url) => f.write_str(&text.replace(url.as_str(), &shown(url))),
+            None => f.write_str(&text),
+        }
+    }
+}
+
+impl fmt::Debug for Shortened<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = format!("{:?}", self.0);
+        // There it stands in quotes, as a string of Rust.
+        let quoted = |link: &str| format!("{link:?}");
+        match self.0.url() {
+            Some(url) => f.write_str(&text.replace(&quoted(url.as_str()), &quoted(&shown(url)))),
+            None => f.write_str(&text),
+        }
+    }
 }
 
 /// What went wrong, in words for the user. `reqwest` itself only says which
@@ -147,21 +214,17 @@ fn cause(e: &reqwest::Error) -> Option<String> {
     if e.is_redirect() {
         return Some("too many redirects".into());
     }
+    if let Some(failure) = tunnel_failure(e) {
+        return Some(proxy_cause(failure, "the proxy", Some(e)));
+    }
+    if e.is_connect() {
+        return no_connection(e, "server");
+    }
     if e.is_timeout() {
-        return Some(if e.is_connect() {
-            "timed out while connecting".into()
-        } else {
-            "timed out waiting for the server".into()
-        });
+        return Some("timed out waiting for the server".into());
     }
-    if e.is_dns() {
-        return Some("host not found".into());
-    }
-    if let Some(tls) = chain(e).find_map(|e| e.downcast_ref::<rustls::Error>()) {
-        return Some(match tls {
-            rustls::Error::InvalidCertificate(e) => bad_certificate(e),
-            _ => format!("the secure connection (TLS) failed: {tls}"),
-        });
+    if let Some(tls) = tls_failure(e, "server") {
+        return Some(tls);
     }
     if e.is_builder() {
         let header = chain(e).find_map(|e| e.downcast_ref::<http::Error>());
@@ -173,30 +236,7 @@ fn cause(e: &reqwest::Error) -> Option<String> {
         });
     }
 
-    // The innermost one: the layers above wrap it as `ErrorKind::Other`.
-    let io = chain(e)
-        .filter_map(|e| e.downcast_ref::<io::Error>())
-        .last();
-    let kind = io.map(io::Error::kind);
-    let tunnel = chain(e).find(|e| e.is::<TunnelError>());
-    if tunnel.is_some_and(|e| e.source().is_none()) {
-        // It answered, but not with a connection. The usual reason is a 407;
-        // which one it was can't be told apart by type.
-        return Some(
-            "the proxy did not open the connection; it may need a user name and password".into(),
-        );
-    }
-    if e.is_connect() {
-        let https = e.url().is_some_and(|url| url.scheme() == "https");
-        return match (kind?, io?) {
-            (io::ErrorKind::ConnectionRefused, _) => Some("connection refused".into()),
-            // TCP connects without reading, so this is the TLS handshake.
-            (io::ErrorKind::UnexpectedEof, _) if https => {
-                Some("the secure connection (TLS) failed: the server closed the connection".into())
-            }
-            (_, io) => Some(format!("could not connect: {io}")),
-        };
-    }
+    let kind = innermost_io(e).map(io::Error::kind);
     let cut = matches!(
         kind,
         Some(
@@ -224,8 +264,69 @@ fn cause(e: &reqwest::Error) -> Option<String> {
     (e.is_decode() && garbled).then(|| "the server's reply could not be unpacked".into())
 }
 
-/// Why a server's certificate was turned down.
-fn bad_certificate(e: &CertificateError) -> String {
+/// How a proxy failed to open the connection to an `https` site, if that is
+/// what went wrong.
+fn tunnel_failure(e: &reqwest::Error) -> Option<ProxyFailure> {
+    let tunnel = chain(e).find_map(|e| e.downcast_ref::<TunnelError>())?;
+    Some(match tunnel {
+        TunnelError::ConnectFailed(_) => ProxyFailure::Unreachable,
+        TunnelError::ProxyAuthRequired => ProxyFailure::LoginRequired,
+        // It said no, hung up, or answered with something else than HTTP.
+        _ => ProxyFailure::Refused,
+    })
+}
+
+/// A proxy's failure in words. `name` stands for the proxy in the sentence.
+fn proxy_cause(failure: ProxyFailure, name: &str, e: Option<&reqwest::Error>) -> String {
+    match failure {
+        ProxyFailure::Unreachable => match e.and_then(|e| no_connection(e, "proxy")) {
+            Some(why) => format!("{name} could not be reached: {why}"),
+            None => format!("{name} could not be reached"),
+        },
+        ProxyFailure::LoginRequired => format!("{name} wants a valid user name and password"),
+        ProxyFailure::Refused => format!("{name} refused to open the connection"),
+        ProxyFailure::TimedOut => format!("timed out while connecting through {name}"),
+    }
+}
+
+/// Why the connection to `peer` ("server" or "proxy") could not be made.
+fn no_connection(e: &reqwest::Error, peer: &str) -> Option<String> {
+    if e.is_timeout() {
+        return Some("timed out while connecting".into());
+    }
+    if e.is_dns() {
+        return Some("host not found".into());
+    }
+    if let Some(tls) = tls_failure(e, peer) {
+        return Some(tls);
+    }
+    let io = innermost_io(e)?;
+    Some(match io.kind() {
+        io::ErrorKind::ConnectionRefused => "connection refused".into(),
+        // TCP connects without reading, so this is the TLS handshake.
+        io::ErrorKind::UnexpectedEof => {
+            format!("the secure connection (TLS) failed: the {peer} closed the connection")
+        }
+        _ => format!("could not connect: {io}"),
+    })
+}
+
+/// What was wrong with the secure connection to `peer`.
+fn tls_failure(e: &reqwest::Error, peer: &str) -> Option<String> {
+    let tls = chain(e).find_map(|e| e.downcast_ref::<rustls::Error>())?;
+    Some(match tls {
+        rustls::Error::InvalidCertificate(e) => bad_certificate(e, peer),
+        _ => format!("the secure connection (TLS) failed: {tls}"),
+    })
+}
+
+/// The layers above wrap it as `ErrorKind::Other`.
+fn innermost_io(e: &reqwest::Error) -> Option<&io::Error> {
+    chain(e).filter_map(|e| e.downcast_ref()).last()
+}
+
+/// Why the certificate of `peer` was turned down.
+fn bad_certificate(e: &CertificateError, peer: &str) -> String {
     use CertificateError as C;
     let what = match e {
         C::Expired | C::ExpiredContext { .. } => "has expired",
@@ -236,11 +337,11 @@ fn bad_certificate(e: &CertificateError) -> String {
         // Here the check is the system's, which gives its reason in words only:
         // "“localhost” certificate is not trusted".
         C::Other(reason) if cfg!(any(windows, target_vendor = "apple")) => {
-            return format!("the server's certificate was not accepted: {reason}");
+            return format!("the {peer}'s certificate was not accepted: {reason}");
         }
         _ => "is not valid",
     };
-    format!("the server's certificate {what}")
+    format!("the {peer}'s certificate {what}")
 }
 
 /// Every error below `e`, outermost first. Looks inside `io::Error` too, whose
@@ -253,6 +354,19 @@ fn chain<'a>(e: &'a reqwest::Error) -> impl Iterator<Item = &'a (dyn Error + 'st
         }
     }
     std::iter::successors(e.source(), |e| below(*e))
+}
+
+/// Prints the host of a proxy, and its port unless it is the usual one.
+struct HostAndPort<'a>(&'a Url);
+
+impl fmt::Display for HostAndPort<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0.host_str().unwrap_or_default())?;
+        match self.0.port() {
+            Some(port) => write!(f, ":{port}"),
+            None => Ok(()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -302,7 +416,7 @@ mod tests {
             (C::UnknownIssuer, "the server's certificate is not trusted"),
             (C::BadEncoding, "the server's certificate is not valid"),
         ] {
-            assert_eq!(bad_certificate(&fault), words);
+            assert_eq!(bad_certificate(&fault, "server"), words);
         }
 
         let reason = "“localhost” certificate is not trusted: -67843";
@@ -312,7 +426,7 @@ mod tests {
         } else {
             "the server's certificate is not valid".into()
         };
-        assert_eq!(bad_certificate(&other), words);
+        assert_eq!(bad_certificate(&other, "server"), words);
     }
 
     /// Every way a link gets into an error, each with a link full of secrets,
@@ -346,9 +460,14 @@ mod tests {
                 status: StatusCode::FORBIDDEN,
                 url: link.clone(),
             },
+            NetError::Proxy {
+                failure: ProxyFailure::Refused,
+                proxy: link.clone(),
+                source: None,
+            },
         ] {
             for text in [e.to_string(), format!("{e:?}"), format!("{e:#?}")] {
-                assert!(text.contains("files.example/v.mp4"), "{text}");
+                assert!(text.contains("files.example"), "{text}");
                 for secret in ["someone", "hunter2", "Signature", "s3cr3t", "fr4gment"] {
                     assert!(!text.contains(secret), "{secret} in {text}");
                 }

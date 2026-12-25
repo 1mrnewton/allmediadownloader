@@ -5,7 +5,7 @@ use reqwest::{
     header::{DATE, HeaderMap, RETRY_AFTER},
 };
 
-use crate::date::parse_http_date;
+use crate::{NetError, ProxyFailure, date::parse_http_date};
 
 /// When and how long to wait before retrying a request.
 ///
@@ -20,6 +20,9 @@ use crate::date::parse_http_date;
 ///   server cannot have acted on it: the connection could not be made, or the
 ///   reply was 429 or 503, which turn a request away. Once the server has
 ///   answered with a redirect it has acted, and nothing is repeated.
+///
+/// A proxy that wants another user name and password
+/// ([`ProxyFailure::LoginRequired`]) is not asked again, whatever the method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetryPolicy {
     /// Total tries including the first one. `1` disables retries.
@@ -78,7 +81,19 @@ impl RetryPolicy {
     }
 
     /// Whether a `method` request may be sent again after `err`.
-    pub(crate) fn repeats_after_error(method: &Method, err: &reqwest::Error) -> bool {
+    pub(crate) fn repeats_after_error(method: &Method, err: &NetError) -> bool {
+        let err = match err {
+            // The next try would bring the same user name and password.
+            NetError::Proxy {
+                failure: ProxyFailure::LoginRequired,
+                ..
+            } => return false,
+            NetError::Transport(e)
+            | NetError::Proxy {
+                source: Some(e), ..
+            } => e,
+            _ => return false,
+        };
         if changes_nothing(method) {
             return Self::is_retryable_error(err);
         }

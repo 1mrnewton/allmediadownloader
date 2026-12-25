@@ -6,7 +6,8 @@ use tracing::{debug, warn};
 use url::Url;
 
 use crate::{
-    HostLimiter, HostPermit, NetConfig, NetError, RetryPolicy, link::ShortUrl, retry::retry_after,
+    HostLimiter, HostPermit, NetConfig, NetError, ProxyFailure, RetryPolicy, link::ShortUrl,
+    proxy::Proxies, retry::retry_after,
 };
 
 tokio::task_local! {
@@ -19,6 +20,7 @@ tokio::task_local! {
 #[derive(Debug, Clone)]
 pub struct Net {
     client: reqwest::Client,
+    proxies: Proxies,
     limiter: HostLimiter,
     retry: RetryPolicy,
 }
@@ -56,6 +58,7 @@ impl Net {
             .map_err(|e| NetError::Config(e.to_string()))?;
         Ok(Self {
             client,
+            proxies: Proxies::new(config.proxy.as_ref()),
             limiter: HostLimiter::new(config.max_connections_per_host),
             retry: config.retry,
         })
@@ -106,8 +109,8 @@ impl Net {
     /// returns the last reply whatever its status, so the caller can read the
     /// headers and body of a refusal. Check [`NetResponse::status`] first.
     ///
-    /// An `Err` means no reply was reached: the connection failed, or there
-    /// were too many redirects.
+    /// An `Err` means the site gave no reply: the connection or the proxy
+    /// failed, or there were too many redirects.
     pub async fn send_any(&self, request: Request) -> Result<NetResponse, NetError> {
         let url = request.url().clone();
         let method = request.method().clone();
@@ -136,6 +139,9 @@ impl Net {
 
             let wait_headers: Option<HeaderMap> = match result {
                 Ok(response) => {
+                    if let Some(err) = self.proxy_login_error(&response) {
+                        return Err(err);
+                    }
                     let status = response.status();
                     if next.is_none() || !RetryPolicy::repeats_after_status(&method, status) {
                         return Ok(NetResponse {
@@ -153,11 +159,10 @@ impl Net {
                         Some(url) if !err.is_redirect() => err.with_url(url),
                         _ => err,
                     };
+                    let err = self.transport_error(err);
                     if next.is_none() || !RetryPolicy::repeats_after_error(&method, &err) {
-                        return Err(err.into());
+                        return Err(err);
                     }
-                    // As `NetError`, the message leaves out the link's query.
-                    let err = NetError::from(err);
                     warn!(url = %ShortUrl(&url), error = %err, attempt, "retryable transport error");
                     None
                 }
@@ -170,6 +175,30 @@ impl Net {
             current = next;
             attempt += 1;
         }
+    }
+
+    /// A request that got no reply: the proxy's failure or the site's.
+    fn transport_error(&self, e: reqwest::Error) -> NetError {
+        match e.url().and_then(|url| self.proxies.of(url)) {
+            Some(proxy) => NetError::through_proxy(e, proxy),
+            None => e.into(),
+        }
+    }
+
+    /// For an `http` link the proxy answers in place of the site when it wants
+    /// a login. (For `https` it is asked for a connection first, and a 407 to
+    /// that is a transport error.) Other refusals look the same as the site's.
+    fn proxy_login_error(&self, response: &Response) -> Option<NetError> {
+        if response.status() != StatusCode::PROXY_AUTHENTICATION_REQUIRED
+            || response.url().scheme() != "http"
+        {
+            return None;
+        }
+        Some(NetError::Proxy {
+            failure: ProxyFailure::LoginRequired,
+            proxy: self.proxies.of(response.url())?,
+            source: None,
+        })
     }
 }
 
