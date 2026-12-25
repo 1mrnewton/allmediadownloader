@@ -8,8 +8,8 @@ use std::{
 };
 
 use gpui::{
-    Bounds, Entity, FocusHandle, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton,
-    Pixels, Point, Task, TestAppContext, VisualTestContext, point, px, size,
+    Bounds, ClipboardItem, Entity, FocusHandle, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers,
+    MouseButton, Pixels, Point, Task, TestAppContext, VisualTestContext, point, px, size,
 };
 
 use super::{dialog::CategoryDialog, values::ChangeId, *};
@@ -1032,6 +1032,36 @@ fn the_press_that_opens_the_dialog_does_not_answer_it(cx: &mut TestAppContext) {
     window.cx.run_until_parked();
     window.cx.simulate_keystrokes("enter");
     assert_eq!(name_error(&mut window).as_deref(), Some("Enter a name."));
+}
+
+#[gpui::test]
+fn the_dialog_stays_in_the_window_whatever_is_wrong(cx: &mut TestAppContext) {
+    let mut long = values();
+    long.categories[1].name = "a".repeat(200);
+    let mut window = open_with(Row::Categories, long, Vec::new(), cx);
+    window.resize(SETTINGS_MIN);
+    window.click("nav Categories");
+    window.keys("shift-tab enter");
+    // A mistake in each field.
+    for text in [
+        "a".repeat(200),
+        format!("https://example.com/{}", "a".repeat(180)),
+        "b".repeat(186),
+    ] {
+        window
+            .cx
+            .write_to_clipboard(ClipboardItem::new_string(text));
+        window.keys("secondary-v tab");
+    }
+    let dialog = window.dialog().expect("the dialog is open");
+    let errors = dialog.read_with(window.cx, |dialog, cx| dialog.error_count(cx));
+    assert_eq!(errors, 3);
+    let panel = window.bounds("panel");
+    let height = px(SETTINGS_MIN.1);
+    assert!(
+        panel.top() >= px(0.) && panel.bottom() <= height,
+        "{panel:?} in {height}"
+    );
 }
 
 #[gpui::test]

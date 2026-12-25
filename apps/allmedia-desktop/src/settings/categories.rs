@@ -123,6 +123,18 @@ pub(super) fn moved(categories: &[Category], from: usize, to: usize) -> Vec<Cate
 
 // ---- what is typed ------------------------------------------------------------
 
+/// Of a longer word, a message says only the beginning.
+const QUOTED: usize = 24;
+
+/// What was typed, for a message about it. It may be a whole link, pasted by
+/// mistake.
+fn quoted(typed: &str) -> String {
+    match typed.char_indices().nth(QUOTED) {
+        Some((end, _)) => format!("{}…", typed[..end].trim_end()),
+        None => typed.to_owned(),
+    }
+}
+
 /// The name as it is kept. `others` are the names that are taken.
 pub(super) fn read_name<'a>(
     text: &str,
@@ -133,6 +145,7 @@ pub(super) fn read_name<'a>(
     if name.is_empty() {
         Err("Enter a name.".to_owned())
     } else if is_name(OTHER) || others.any(is_name) {
+        let name = quoted(&name);
         Err(format!("There is already a category called {name}."))
     } else {
         Ok(name)
@@ -166,6 +179,7 @@ pub(super) fn read_types(text: &str) -> Result<Vec<String>, String> {
         if is_one {
             Ok(add(list, ext))
         } else {
+            let word = quoted(word);
             Err(format!("“{word}” is not a file type. Write it like mp4."))
         }
     })
@@ -175,8 +189,10 @@ pub(super) fn read_types(text: &str) -> Result<Vec<String>, String> {
 pub(super) fn read_sites(text: &str) -> Result<Vec<String>, String> {
     words(text).try_fold(Vec::new(), |list, word| {
         let site = site(word);
-        site.map(|site| add(list, site))
-            .ok_or_else(|| format!("“{word}” is not a site. Write it like youtube.com."))
+        site.map(|site| add(list, site)).ok_or_else(|| {
+            let word = quoted(word);
+            format!("“{word}” is not a site. Write it like youtube.com.")
+        })
     })
 }
 
@@ -255,6 +271,26 @@ mod tests {
             assert!(wrong.ends_with("Write it like mp4."), "{wrong}");
         }
         assert!(read_types("mp4 a/b").unwrap_err().starts_with("“a/b”"));
+    }
+
+    #[test]
+    fn a_message_quotes_the_beginning_of_a_long_word() {
+        let link = format!("https://example.com/{}", "a".repeat(200));
+        assert_eq!(
+            read_types(&link).unwrap_err(),
+            "“https://example.com/aaaa…” is not a file type. Write it like mp4."
+        );
+        assert_eq!(
+            read_sites(&"é".repeat(30)).unwrap_err(),
+            format!(
+                "“{}…” is not a site. Write it like youtube.com.",
+                "é".repeat(24)
+            )
+        );
+        let name = "a".repeat(24);
+        let taken = |name: &str| read_name(name, [name].into_iter()).unwrap_err();
+        assert!(taken(&name).ends_with(&format!(" {name}.")));
+        assert!(taken(&format!("{name}b")).ends_with(&format!(" {name}….")));
     }
 
     #[test]

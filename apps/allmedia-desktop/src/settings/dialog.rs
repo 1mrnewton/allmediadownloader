@@ -123,6 +123,14 @@ impl CategoryDialog {
         self.name.read(cx).error().map(ToString::to_string)
     }
 
+    #[cfg(test)]
+    pub(super) fn error_count(&self, cx: &gpui::App) -> usize {
+        let fields = [&self.name, &self.types, &self.sites].into_iter();
+        fields
+            .filter(|field| field.read(cx).error().is_some())
+            .count()
+    }
+
     /// What is wrong with a field, if anything. A name that is not there yet
     /// is no mistake until Save is pressed.
     fn check(&self, field: &Entity<Field>, cx: &mut Context<Self>) {
