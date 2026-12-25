@@ -1361,7 +1361,8 @@ fn protection_that_is_easily_missed() {
     let hidden = folder.join("hidden");
     fs::write(&hidden, bytes).expect("write");
     let (path, reason) = refused(remux(&hidden, None));
-    assert_eq!(path, hidden, "{reason}");
+    assert_eq!(path, hidden);
+    assert_eq!(reason, "it is of a kind that is not known here");
 }
 
 #[test]

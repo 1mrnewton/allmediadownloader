@@ -326,10 +326,15 @@ impl Run<'_> {
             None => Ok(seen),
             Some(source) if log.blames_an_input() => Err(MediaError::unreadable(
                 &source.path,
-                // It says "End of file" of a file with nothing it knows.
-                log.reason()
-                    .filter(|reason| reason != "End of file")
-                    .unwrap_or_else(|| "ffmpeg can't read it".into()),
+                match log.reason() {
+                    // One of the kinds it was not to look for.
+                    Some(reason) if reason.starts_with("Format not on whitelist") => {
+                        "it is of a kind that is not known here".into()
+                    }
+                    // It says "End of file" of a file with nothing it knows.
+                    Some(reason) if reason != "End of file" => reason,
+                    _ => "ffmpeg can't read it".into(),
+                },
             )),
             Some(_) => Err(MediaError::backend(NAME, account(&log, status))),
         }
