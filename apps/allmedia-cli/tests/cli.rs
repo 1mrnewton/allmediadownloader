@@ -292,6 +292,33 @@ async fn headers_go_to_the_page_and_its_server_only() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_stream_link_with_headers_is_not_saved_as_the_video() {
+    let hls = "#EXTM3U\n#EXTINF:4,\na.ts\n#EXT-X-ENDLIST\n";
+    let site = serve_pages_logged(vec![
+        Page::new("/live.m3u8", "application/vnd.apple.mpegurl", hls),
+        Page::new("/text.m3u8", "text/plain", hls),
+        Page::new("/play", "application/x-mpegURL", hls),
+        Page::new("/dash.mpd", "application/dash+xml", "<MPD/>"),
+    ])
+    .await;
+    let sandbox = Sandbox::new("stream-headers");
+    let video = sandbox.path("out/video.mp4");
+    for path in ["/live.m3u8", "/text.m3u8", "/play", "/dash.mpd"] {
+        let link = format!("{}{path}", site.base);
+        let get = ["get", &link, "-H", "Referer: https://x.test/"];
+        sandbox.run(&get).fails_with("only offered as a stream");
+        sandbox
+            .run(&[&get[..], &["-o", video.to_str().unwrap()]].concat())
+            .fails_with("only offered as a stream");
+        // The same answer as without the header.
+        sandbox
+            .run(&["get", &link])
+            .fails_with("only offered as a stream");
+    }
+    assert!(sandbox.files("out").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_exact_name_is_kept_exactly() {
     let server = serve(ServerConfig::new(20 * KIB)).await;
     let sandbox = Sandbox::new("exact");
