@@ -224,6 +224,11 @@ impl Pieces {
         Self(pieces)
     }
 
+    /// How many PES packets this stream has.
+    pub(crate) fn count_of(&self, stream: u16) -> usize {
+        pes_of(&self.whole(), stream).len()
+    }
+
     /// How many frames of sound there are.
     pub(crate) fn sounds(&self) -> usize {
         let frames = pes_of(&self.whole(), SOUND);

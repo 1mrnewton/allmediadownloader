@@ -1276,6 +1276,46 @@ fn a_wrong_time_at_the_start_or_the_end_is_noticed() {
 }
 
 #[test]
+fn one_wrong_bit_in_the_last_time_refuses_nothing() {
+    let mut cases = Vec::new();
+    for fixture in ["h264", "plain", "hevc"] {
+        for stream in [ts::PICTURE, ts::SOUND] {
+            for shown in [true, false] {
+                cases.extend((12..33).map(|bit| (fixture, stream, shown, bit)));
+            }
+        }
+    }
+    each(&cases, |(fixture, stream, shown, bit)| {
+        let mut pieces = Pieces::of(fixture);
+        let last = pieces.count_of(*stream) - 1;
+        if !pieces.damage_time(*stream, last, *shown, *bit) {
+            return;
+        }
+        let name = format!("ts-last-{fixture}-{stream}-{shown}-{bit}");
+        let dir = support::scratch(&name);
+        let output = pieces.join(&dir).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let (got, want) = (read(&output.path).expect("read back"), ts::origin(fixture));
+        // The last picture, and the sound of the last PES packet.
+        let sounds = want.audio().samples.len();
+        for (got, want, rest) in [
+            (got.video(), want.video(), 75 - 1),
+            (got.audio(), want.audio(), sounds - 32),
+        ] {
+            let all = 0..want.samples.len();
+            ts::same_samples(got, want, all.clone(), &name);
+            let shifts = ts::shifts(got, want, all);
+            for (number, shift) in shifts.iter().enumerate() {
+                // One that is ahead by less than the other stream is not
+                // noticed.
+                let near = if number < rest { EXACT } else { 1.5 };
+                let off = (shift - shifts[0]).abs();
+                assert!(off < near, "{name}: {number} is off by {off}");
+            }
+        }
+    });
+}
+
+#[test]
 fn a_missing_piece_of_a_transport_stream_leaves_a_hole() {
     for fixture in ["h264", "plain", "hevc"] {
         let mut pieces = Pieces::of(fixture);
