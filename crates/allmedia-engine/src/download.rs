@@ -672,7 +672,37 @@ async fn run_segmented(
         meta,
     });
 
-    let workers: Vec<_> = (0..opts.connections.max(1))
+    let mut connections = opts.connections.max(1);
+    loop {
+        run_workers(&ctx, connections).await?;
+        if shared.with_table(|t| t.is_complete()) {
+            break;
+        }
+        if shared.signal() != Signal::Run {
+            return Ok(Outcome::Paused(shared.resume_state()));
+        }
+        // Nobody paused, no connection failed, and bytes are missing: the
+        // last connection found nothing to claim and left in the very
+        // moment in which another one stepped aside for it (the server
+        // wanted fewer) and had not let go of its range yet. One goes on.
+        // It has nobody to step aside for, so it finishes or fails.
+        debug!("no connection left before the last byte; going on with one");
+        connections = 1;
+    }
+    drop(ctx);
+
+    file.finish(request.dest.clone()).await?;
+    info!(path = %request.dest.display(), bytes = total, "download complete");
+    Ok(Outcome::Completed {
+        path: request.dest.clone(),
+        bytes: total,
+    })
+}
+
+/// Runs `connections` workers until all have stopped. The first error in
+/// their order is the download's.
+async fn run_workers(ctx: &Arc<Ctx>, connections: usize) -> Result<(), EngineError> {
+    let workers: Vec<_> = (0..connections)
         .map(|id| tokio::spawn(worker(ctx.clone(), id)))
         .collect();
     let mut first_error = None;
@@ -684,23 +714,7 @@ async fn run_segmented(
             first_error.get_or_insert(e);
         }
     }
-    drop(ctx);
-
-    if let Some(e) = first_error {
-        return Err(e);
-    }
-    let complete = shared.with_table(|t| t.is_complete());
-    if !complete {
-        // Every worker stopped without error but bytes are missing: paused.
-        return Ok(Outcome::Paused(shared.resume_state()));
-    }
-
-    file.finish(request.dest.clone()).await?;
-    info!(path = %request.dest.display(), bytes = total, "download complete");
-    Ok(Outcome::Completed {
-        path: request.dest.clone(),
-        bytes: total,
-    })
+    first_error.map_or(Ok(()), Err)
 }
 
 /// A resume may only trust its saved segments if the part file they were
