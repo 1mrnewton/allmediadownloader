@@ -19,8 +19,8 @@ const WEB_BASE: &str = "https://gitlab.com";
 /// where the files are.
 const PROJECTS: &str = "GitLab projects and groups; open a release and copy the link of a file";
 const RELEASE_LISTS: &str = "lists of GitLab releases; open a release and copy the link of a file";
-const FOLDERS: &str = "GitLab folders; open a file and copy the link of its Download button";
-const FILE_PAGES: &str = "GitLab file pages; copy the link of the Download button";
+const FOLDERS: &str = "GitLab folders; open a file and copy the link of its Open raw button";
+const FILE_PAGES: &str = "GitLab file pages; copy the link of the Open raw button";
 const ISSUES: &str = "GitLab issues and merge requests; copy the link of an attached file";
 
 /// First parts of an address that are no group, two or more parts deep. From

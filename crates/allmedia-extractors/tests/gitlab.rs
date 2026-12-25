@@ -214,11 +214,11 @@ async fn pages_are_named_without_a_request() {
         (
             "https://gitlab.com/gitlab-org/cli/-/tree/main/docs",
             "GitLab folders aren't supported yet; \
-             open a file and copy the link of its Download button",
+             open a file and copy the link of its Open raw button",
         ),
         (
             "https://gitlab.com/gitlab-org/cli/-/blob/main/README.md",
-            "GitLab file pages aren't supported yet; copy the link of the Download button",
+            "GitLab file pages aren't supported yet; copy the link of the Open raw button",
         ),
         (
             "https://gitlab.com/gitlab-org/cli/-/issues/1",
