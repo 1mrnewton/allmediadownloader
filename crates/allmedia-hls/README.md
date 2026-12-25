@@ -103,10 +103,10 @@ end in wrong bytes on disk.
   descriptive values that are missing or malformed (a `BANDWIDTH` that is not
   a number reads as absent).
 
-Two choices differ from the letter of the RFC, both on the side of what
-players do: an `EXT-X-BYTERANGE` with no offset and no range before it starts
-at byte 0 instead of failing the playlist, and an `IV` with fewer than 32
-digits is padded with zeros in front.
+Two choices are more forgiving than the letter of the RFC. An
+`EXT-X-BYTERANGE` with no offset, and no range of the same file before it,
+starts at byte 0 instead of failing the playlist. An `IV` with fewer than 32
+digits is read as the number it writes, with zeros in front.
 
 ## Protection
 
