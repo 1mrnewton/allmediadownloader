@@ -8,10 +8,12 @@ mod codec;
 mod container;
 mod op;
 mod operand;
+mod progress;
 mod stream;
 
 pub use codec::{AudioCodec, VideoCodec};
 pub use container::{Container, SubtitleFormat};
 pub use op::{MediaOp, OpKind, OpSpec};
 pub use operand::{AudioTarget, Input, Output, SubtitleInput, Tags};
+pub use progress::{NoProgress, Progress, ProgressSink};
 pub use stream::{Codec, StreamDesc, StreamKind};
