@@ -5,12 +5,15 @@
 //! place it takes and how many there are (`Member`). Then the row of the old
 //! job goes, and only now do the new jobs exist for anybody: until then none
 //! is in memory, starts, or can be changed or removed. So wherever the app is
-//! cut off, the rows tell what to do at the next start (`list::leftovers`):
+//! cut off, the rows tell what to do at the next start (`Actor::tidy`):
 //!
 //! - The old job is there and some of the new ones are missing: these rows
 //!   go, and the old job finds its list again.
 //! - The old job is there and so are all of the new ones: the old job goes.
 //! - The old job is gone: it was all done.
+//!
+//! Where a row can't be deleted then, the old job is kept in either case: it
+//! has everything the new ones were made of.
 //!
 //! That holds only while the rows of one attempt are all there is, so an
 //! attempt that fails takes its rows back, and the next one does not begin
@@ -21,16 +24,20 @@
 //! are told a few at a time, on the progress ticks. A job that has not been
 //! told yet sends no other event: its `Added` shows it as it is by then.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use allmedia_extract::types::Playlist;
-use allmedia_store::{JobId, JobRecord, StoreError};
+use allmedia_store::{JobId, JobRecord, Store, StoreError};
 use tracing::info;
 
-use super::{Actor, EVENTS_PER_TICK, Entry, save::Part, view};
+use super::{
+    Actor, EVENTS_PER_TICK, Entry,
+    save::{Part, Unsaved},
+    view,
+};
 use crate::{
     CoreError, CoreEvent, Failure, FailureKind,
-    list::{checked, children, choose_again, may_expand},
+    list::{checked, children, choose_again, cut_off, may_expand, order_key},
     meta::JobMeta,
 };
 
@@ -42,6 +49,31 @@ pub(super) enum News {
 }
 
 impl Actor {
+    /// Makes the rows of a database into the list as it was: without what
+    /// replacements left that were cut off, and with the items of a list in
+    /// the place of the job they replaced.
+    pub(super) async fn tidy(
+        store: &Store,
+        unsaved: &mut Unsaved,
+        rows: &mut Vec<(JobRecord, JobMeta)>,
+    ) {
+        let mut gone = HashSet::new();
+        for cut in cut_off(rows) {
+            info!(id = %cut.parent, "the app was cut off while this list became its items");
+            if cut.is_whole && store.delete_job(cut.parent).await.is_ok() {
+                gone.insert(cut.parent);
+                continue;
+            }
+            for id in cut.children {
+                let result = store.delete_job(id).await;
+                unsaved.note(id, Part::Removal, &result);
+                gone.insert(id);
+            }
+        }
+        rows.retain(|(rec, _)| !gone.contains(&rec.id));
+        rows.sort_by_cached_key(|(rec, meta)| order_key(rec, meta));
+    }
+
     /// The run of a job has ended with a list. The job is replaced, or fails
     /// where that is not possible.
     ///

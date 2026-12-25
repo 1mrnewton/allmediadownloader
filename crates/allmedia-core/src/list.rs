@@ -263,27 +263,185 @@ pub(crate) fn order_key(rec: &JobRecord, meta: &JobMeta) -> (i64, JobId, Vec<usi
     }
 }
 
-/// The rows a replacement left that was cut off: see `actor::expand` for the
-/// order in which it writes. Where all the items of a list are there, the
-/// job they replace is what is left over; where some are missing, they are,
-/// and the job finds its list again.
-pub(crate) fn leftovers(jobs: &[(JobRecord, JobMeta)]) -> HashSet<JobId> {
+/// A replacement that was cut off: the job is there still, and so are rows
+/// of the jobs that were to take its place. See `actor::expand` for the order
+/// in which it writes.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CutOff {
+    pub(crate) parent: JobId,
+    pub(crate) children: Vec<JobId>,
+    /// All of the new jobs are there, and only the old one was to go.
+    pub(crate) is_whole: bool,
+}
+
+pub(crate) fn cut_off(jobs: &[(JobRecord, JobMeta)]) -> Vec<CutOff> {
     let there: HashSet<JobId> = jobs.iter().map(|(rec, _)| rec.id).collect();
-    let mut unfinished: HashMap<JobId, (usize, Vec<JobId>)> = HashMap::new();
+    let mut found: HashMap<JobId, CutOff> = HashMap::new();
     for (rec, meta) in jobs {
         if let Some(m) = meta.member.as_ref().filter(|m| there.contains(&m.parent)) {
-            let (siblings, ids) = unfinished.entry(m.parent).or_default();
-            *siblings = m.siblings;
-            ids.push(rec.id);
+            let cut = found.entry(m.parent).or_insert_with(|| CutOff {
+                parent: m.parent,
+                children: Vec::new(),
+                is_whole: false,
+            });
+            cut.children.push(rec.id);
+            cut.is_whole = cut.children.len() == m.siblings;
         }
     }
-    let mut left = HashSet::new();
-    for (parent, (siblings, ids)) in unfinished {
-        if ids.len() < siblings {
-            left.extend(ids);
-        } else {
-            left.insert(parent);
+    found.into_values().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use allmedia_extract::types::Headers;
+
+    use super::*;
+
+    fn url(text: &str) -> Url {
+        Url::parse(text).unwrap()
+    }
+
+    fn info(id: &str, title: &str) -> PlaylistEntry {
+        PlaylistEntry::Media(Box::new(MediaInfo {
+            extractor: "site".into(),
+            id: id.into(),
+            title: title.into(),
+            webpage_url: url("https://site.example/p"),
+            uploader: None,
+            description: None,
+            timestamp: None,
+            duration_ms: Some(7),
+            thumbnails: vec![],
+            formats: vec![],
+            subtitles: vec![],
+            http_headers: Headers::new(),
+            drm: false,
+            is_live: false,
+        }))
+    }
+
+    fn link(text: &str) -> PlaylistEntry {
+        PlaylistEntry::Url { url: url(text) }
+    }
+
+    fn list(entries: Vec<PlaylistEntry>) -> Playlist {
+        Playlist {
+            extractor: "site".into(),
+            id: "p".into(),
+            title: Some("  ".into()),
+            webpage_url: url("https://site.example/p"),
+            entries,
         }
     }
-    left
+
+    #[test]
+    fn an_item_is_found_by_its_id_and_then_by_its_place() {
+        let find = |id: &str, index, entries: &[PlaylistEntry]| {
+            let item = Item {
+                id: id.into(),
+                index,
+            };
+            item.take_from(list(entries.to_vec())).map(|i| i.title)
+        };
+        let moved = [
+            link("https://site.example/1"),
+            info("b", "B"),
+            info("a", "A"),
+        ];
+        assert_eq!(find("a", 0, &moved).as_deref(), Some("A"));
+        assert_eq!(find("c", 1, &moved), None);
+        // The same id twice, as where a site gives all videos the post's.
+        let twins = [info("p", "one"), info("p", "two"), info("q", "three")];
+        assert_eq!(find("p", 0, &twins).as_deref(), Some("one"));
+        assert_eq!(find("p", 1, &twins).as_deref(), Some("two"));
+        assert_eq!(find("p", 2, &twins), None, "no telling which it is");
+        // No ids at all.
+        let nameless = [info("", "one"), info("", "two")];
+        assert_eq!(find("", 1, &nameless).as_deref(), Some("two"));
+        assert_eq!(find("", 2, &nameless), None);
+        assert_eq!(find("", 1, &nameless[..1]), None);
+    }
+
+    #[test]
+    fn a_choice_is_put_in_order_and_checked() {
+        assert_eq!(checked(vec![2, 0, 2], 3).unwrap(), [0, 2]);
+        for (bad, words) in [
+            (vec![], "choose at least one item"),
+            (vec![0, 3], "there is no item 4: the list has 3 items"),
+            (vec![usize::MAX], "the list has 3 items"),
+        ] {
+            let Err(CoreError::InvalidItems(why)) = checked(bad, 3) else {
+                panic!("{words}");
+            };
+            assert!(why.contains(words), "{why}");
+        }
+        assert!(checked((0..=MAX_JOBS).collect(), MAX_JOBS + 1).is_err());
+        assert!(checked((0..MAX_JOBS).collect(), MAX_JOBS + 1).is_ok());
+    }
+
+    #[test]
+    fn one_link_becomes_no_more_than_so_many_jobs() {
+        let page = "https://site.example/p";
+        assert_eq!(may_expand(page, None, MAX_JOBS, 0), Ok(()));
+        let refused = may_expand(page, None, MAX_JOBS + 1, 0).unwrap_err();
+        assert_eq!(refused.kind, FailureKind::Unsupported);
+        assert_eq!(
+            refused.message,
+            "this list has 10001 items, and one link can't become more than 10000 downloads"
+        );
+        assert!(may_expand(page, None, 10, MAX_JOBS - 10).is_ok());
+        assert!(may_expand(page, None, 10, MAX_JOBS - 9).is_err());
+    }
+
+    #[test]
+    fn the_new_jobs_keep_what_the_old_one_was_added_with() {
+        let mut rec = JobRecord::new("https://site.example/p", "/d");
+        rec.headers = vec![("Cookie".into(), "a=1".into())];
+        rec.connections = 3;
+        rec.created_at = 5;
+        rec.filename = Some("mine.mp4".into());
+        let meta = JobMeta {
+            selector: Some("b".into()),
+            list_len: Some(5),
+            title: Some("the list's own".into()),
+            ..JobMeta::default()
+        };
+        let list = list(vec![
+            link("https://site.example/1"),
+            link("https://cdn.example/2"),
+            link("http://site.example/3"),
+            link("https://site.example:8443/4"),
+            info("x", " Clip "),
+        ]);
+        let new = children(&rec, &meta, &list, None);
+        let has_headers: Vec<_> = new.iter().map(|(r, _)| !r.headers.is_empty()).collect();
+        assert_eq!(has_headers, [true, false, false, false, true]);
+        for (index, (child, meta)) in new.iter().enumerate() {
+            assert_eq!((child.connections, child.created_at), (3, 5));
+            assert_eq!(child.dir, rec.dir);
+            assert_eq!(child.filename, None);
+            assert_eq!(meta.selector.as_deref(), Some("b"));
+            assert_eq!(meta.list_len, None);
+            assert_eq!(JobMeta::read(child.id, child.meta.as_deref()), *meta);
+            let member = meta.member.as_ref().unwrap();
+            assert_eq!((member.parent, member.root), (rec.id, rec.id));
+            assert_eq!((member.siblings, member.count), (5, 5));
+            assert_eq!((&member.path, &member.title), (&vec![index], &None));
+        }
+        let (video, about) = &new[4];
+        assert_eq!(video.url, rec.url);
+        assert_eq!(about.title.as_deref(), Some("Clip"));
+        assert_eq!(about.duration_ms, Some(7));
+
+        // One item is one file, and that can have the user's name.
+        let one = children(&rec, &meta, &list, Some(&[1]));
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].0.url, "https://cdn.example/2");
+        assert_eq!(one[0].0.filename.as_deref(), Some("mine.mp4"));
+        let member = one[0].1.member.as_ref().unwrap();
+        assert_eq!((member.siblings, member.count), (1, 5));
+        assert_eq!(member.path, [1]);
+    }
 }

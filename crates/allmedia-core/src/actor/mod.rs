@@ -75,7 +75,6 @@ use crate::{
     Command, CoreConfig, CoreError, CoreEvent, Failure, FailureKind, Inspection, JobDetails,
     JobView, PlaylistPlace, Settings,
     choice::Offer,
-    list::{leftovers, order_key},
     media::{Media, link_request},
     meta::JobMeta,
     naming::name_from_url,
@@ -233,14 +232,8 @@ impl Actor {
                 (rec, meta)
             })
             .collect();
-        // The app was cut off while a list became its items.
-        let left = leftovers(&rows);
-        for id in &left {
-            info!(%id, "removing what is left of a list that was being expanded");
-            store.delete_job(*id).await?;
-        }
-        rows.retain(|(rec, _)| !left.contains(&rec.id));
-        rows.sort_by_cached_key(|(rec, meta)| order_key(rec, meta));
+        let mut unsaved = Unsaved::default();
+        Self::tidy(&store, &mut unsaved, &mut rows).await;
         for (mut rec, meta) in rows {
             // Anything that was in flight when the app stopped goes back in
             // the queue (or is paused, if the user turned that off). A job
@@ -282,7 +275,7 @@ impl Actor {
             irx,
             shutdown: None,
             grace: SHUTDOWN_GRACE,
-            unsaved: Unsaved::default(),
+            unsaved,
             closing: watch::Sender::new(false),
             done: false,
         };
