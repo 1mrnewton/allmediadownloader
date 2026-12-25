@@ -3,7 +3,7 @@
 // of it. Every function that changes something returns whether it did.
 
 import { isAd, isProtectedService, web } from "./hosts.js";
-import { MAX_URL, belongsTo, classify, describe, fileName, goesBefore, isLike, keyOf, liesBy, namedAsPiece, placeKey } from "./media.js";
+import { MAX_URL, belongsTo, classify, describe, fileName, goesBefore, isLike, isQuality, keyOf, liesBy, namedAsPiece, placeKey } from "./media.js";
 
 export const MAX_ENTRIES = 50;
 /** So many different files fetched by the script of one player are pieces. */
@@ -285,15 +285,23 @@ function sameSize(tab, request, { kind, size }) {
 const manifestsOf = (tab, frame, entries = tab.entries) =>
   entries.filter((entry) => entry.frame === frame && (entry.kind === "hls" || entry.kind === "dash"));
 
-/** The manifest asked for last, but not one that came as part of an earlier one. */
+/**
+ * The manifest asked for last, but not one that came as part of an earlier
+ * one, nor one more of the kind of such a part.
+ */
 function newestManifest(entries) {
   const heads = [];
   for (const one of entries) {
     if (one.kind !== "hls" && one.kind !== "dash") continue;
-    if (one.kind === "hls" && heads.some((before) => before.kind === "hls" && goesBefore(before, one))) continue;
-    heads.push(one);
+    const head = heads.find(
+      ({ entry, parts }) =>
+        entry.kind === "hls" && one.kind === "hls" && (goesBefore(entry, one) || parts.some((part) => isLike(entry.url, part, one.url))),
+    );
+    if (head && !isQuality(head.entry.url)) head.parts.push(one.url);
+    if (head) continue;
+    heads.push({ entry: one, parts: [...one.variants] });
   }
-  return heads.at(-1);
+  return heads.at(-1)?.entry;
 }
 
 const isPieceOfStream = (tab, frame) => tab.pieces.includes(frame) || manifestsOf(tab, frame).length > 0;
@@ -306,7 +314,7 @@ function joinsFamily(tab, { url, frame, at }, key) {
   const masters = manifestsOf(tab, frame, [...tab.aside, ...tab.entries]).filter((entry) => entry.kind === "hls");
   const master =
     masters.find((entry) => entry.variants.includes(key)) ??
-    masters.findLast((entry) => belongsTo(entry, url, at) || entry.variants.some((one) => isLike(one, url)));
+    masters.findLast((entry) => belongsTo(entry, url, at) || entry.variants.some((one) => isLike(entry.url, one, url)));
   if (!master) return false;
   // The page changed only its address, and the stream plays on.
   if (tab.aside.includes(master)) restore(tab, master);

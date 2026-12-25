@@ -192,15 +192,39 @@ const TRACK = /^(?:audio|video|subs?|subtitles|captions|chunklist|media)$/;
 /** Words that name no video. */
 const PLAIN = /^(?:index|playlist|main|stream|video|variant|level|out|output|live|hls|prog)$/;
 const COUNT = /^[af]?\d{1,2}$/;
-/** A name of this length is a token: a new one for every playlist. */
-const TOKEN = 24;
+/** Words that only count or number something: "1", "b2", "a", "5678". */
+const NUMBER = /^(?:[a-z]?\d+|[a-z])$/;
+/** Such as "a81f": a short id. */
+const HEX = /^(?=.*\d)[0-9a-f]{4,}$/;
+const LANGUAGE = /^[a-z]{2,3}(?:-[a-z]{2,4})?$/i;
 
 const wordsOf = (text) => text.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
 const saysQuality = (text) => wordsOf(text).some((word) => QUALITY.test(word));
 const saysVariant = (text) => wordsOf(text).some((word) => QUALITY.test(word) || TRACK.test(word));
+/** The same without "v2", which is as often the version of a server's interface. */
+const saysSize = (text) => wordsOf(text).some((word) => QUALITY.test(word) && !/^v\d/.test(word));
 /** What is left of a name without the words for a master, a quality or nothing: the video's own part. */
 const ownPart = (text) =>
   wordsOf(text).filter((word) => ![MASTER, QUALITY, TRACK, PLAIN, COUNT].some((one) => one.test(word))).join(" ");
+
+/** How often small letters turn into big ones, letters into digits, or digits into letters. */
+const turnsOf = (text) => text.match(/[a-z](?=[A-Z\d])|[A-Z](?=\d)|\d(?=[A-Za-z])/g)?.length ?? 0;
+
+/** Whether a name was made by a machine and is new for every playlist, as "aB3x9Kd2" is, and not "the-film-of-the-year". */
+function isToken(text) {
+  if (/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(text)) return true;
+  const turns = turnsOf(text);
+  if (/^[a-z\d]+$/i.test(text)) return text.length >= 24 || turns >= 3;
+  return text.length >= 24 && turns >= 4;
+}
+
+/** A part of a path without its quality, and with "#" for each number or token: what all qualities of a video share. */
+function pattern(part) {
+  if (isToken(part)) return "#";
+  const words = wordsOf(part).filter((word) => !QUALITY.test(word) && !TRACK.test(word));
+  const numbered = (word) => NUMBER.test(word) || HEX.test(word) || turnsOf(word) > 1;
+  return words.map((word) => (numbered(word) ? "#" : word.replace(/\d+/g, "#"))).join(" ");
+}
 
 /** A playlist's server, its folder, its name, and the name of the folder. */
 function place(url) {
@@ -219,8 +243,16 @@ function place(url) {
 
 /** Called "master" or "manifest", or named by nothing but its folder. */
 const isMaster = ({ name }) => !name || wordsOf(name).some((word) => MASTER.test(word));
+/** A master of one quality only, by its name or its folder: "master_720" or "720p/master". */
+const isPartial = (one) => isMaster(one) && (saysSize(one.name) || saysSize(one.inside ?? ""));
 /** Called like a quality itself, so nobody's master. */
 const isVariant = (one) => !isMaster(one) && !PLAIN.test(one.name.toLowerCase()) && saysVariant(one.name);
+
+/** Whether a playlist is one quality by its name or its folder, and so has no others that belong to it. */
+export function isQuality(url) {
+  const one = place(url);
+  return !!one && (saysVariant(one.name) || saysVariant(one.inside ?? ""));
+}
 
 const soonAfter = (entry, at) => at >= entry.at && at - entry.at <= FAMILY_TIME;
 
@@ -235,17 +267,21 @@ export function belongsTo(entry, url, at) {
   if (!first || !other) return false;
   const soon = soonAfter(entry, at);
   if (first.origin !== other.origin) {
-    if (!soon || isMaster(other) || isVariant(first) || saysQuality(first.inside ?? "")) return false;
+    if (!soon || isVariant(first) || saysQuality(first.inside ?? "")) return false;
+    // A master for each quality, and one above them.
+    if (isMaster(other)) return isPartial(other) && !isPartial(first);
     return other.name !== first.name || saysVariant(other.inside ?? "");
   }
-  if (!other.folder.startsWith(first.folder)) return false;
+  if (!other.folder.startsWith(first.folder)) {
+    return soon && !isMaster(other) && !isVariant(first) && other.name !== first.name && insertedAt(first, other) > 0;
+  }
 
   const below = other.folder.slice(first.folder.length);
   // One server has all of a video's playlists called "manifest", in folders named by the bitrate.
   if (isMaster(other)) return !!below && isMaster(first) && saysQuality(below);
   const rest = below + other.name;
   // "film.m3u8" with "film_720.m3u8" or "film/0/index.m3u8". But "film-2" may be the next film.
-  if (first.name && rest.startsWith(first.name) && /^[^\p{L}\p{N}]/u.test(rest.slice(first.name.length))) {
+  if (startsWithName(first, rest)) {
     const tail = rest.slice(first.name.length);
     return soon || tail[0] === "/" || saysVariant(tail) || wordsOf(tail).some((word) => /^\d{3,}$/.test(word) && !/^(?:19|20)\d\d$/.test(word));
   }
@@ -257,21 +293,67 @@ export function belongsTo(entry, url, at) {
   if (/^(?:index|playlist)$/i.test(first.name) && !!below && !root) return true;
   const [mine, theirs] = [ownPart(first.name), ownPart(rest)];
   if (saysVariant(rest) && (!theirs || theirs === mine)) return !root || soon;
+  // Neither of the two names a video: "/master.m3u8" and "/stream_0/playlist.m3u8".
+  if (root && !theirs && !mine && (isMaster(first) || PLAIN.test(first.name.toLowerCase()))) return soon;
   if (!soon || root) return false;
   return !!below || saysVariant(rest) || isMaster(first) || !mine;
 }
 
 /**
- * Whether the playlist `url` is one more of the kind of `variant`, a playlist
- * known to be a master's: the same but for its quality, its number or its token.
+ * Whether the playlist `url` stands to the master `master` as `variant` does,
+ * a playlist known to be the master's: then it is one more of its qualities,
+ * whenever it is asked for.
  */
-export function isLike(variant, url) {
-  const [one, other] = [place(variant), place(url)];
-  if (!one || !other || one.origin !== other.origin || isMaster(other)) return false;
-  const without = (text) => wordsOf(text).filter((word) => !QUALITY.test(word) && !TRACK.test(word)).join(" ");
-  const folder = ({ folder }) => folder.split("/").map(without).join("/");
-  const name = ({ name }) => (name.length >= TOKEN ? "*" : without(name).split(" ").filter((word) => !COUNT.test(word)).join(" "));
-  return folder(one) === folder(other) && name(one) === name(other);
+export function isLike(master, variant, url) {
+  const [first, known, other] = [place(master), place(variant), place(url)];
+  if (!first || !known || !other) return false;
+  // Another master is another video, unless it is one of a single quality.
+  if (isMaster(other) && !isPartial(other)) return false;
+  const below = (one) => (one.origin === first.origin && one.folder.startsWith(first.folder) ? one.folder.slice(first.folder.length) : null);
+  const [mine, theirs] = [below(known), below(other)];
+  if ((mine === null) !== (theirs === null)) return false;
+  // The master's folder is the video's own, for a quality lies below it. The root is nobody's.
+  if (mine && theirs && first.folder !== "/") {
+    if (startsWithName(first, mine + known.name)) return startsWithName(first, theirs + other.name);
+    return isKindOf(mine.split("/"), theirs.split("/"));
+  }
+  if (mine === null && known.origin === first.origin) {
+    const [at, there] = [insertedAt(first, known), insertedAt(first, other)];
+    if (at > 0 && at === there && nameOf(known) === nameOf(other)) return true;
+  }
+  return isAlike(known, other);
+}
+
+/** Whether `rest`, a path from the master's folder on, begins with the master's name and goes on behind it. */
+const startsWithName = ({ name }, rest) => !!name && rest.startsWith(name) && /^[^\p{L}\p{N}]/u.test(rest.slice(name.length));
+
+/** Whether folders below a master name what the `known` ones name: a quality, a number, or something else. */
+function isKindOf(known, folders) {
+  if (known.length !== folders.length) return folders.some(saysVariant);
+  const isNumber = (part) => wordsOf(part).some((word) => NUMBER.test(word));
+  return known.every((part, i) => {
+    if (part === folders[i] || saysVariant(folders[i])) return true;
+    return !saysVariant(part) && (!isNumber(part) || isNumber(folders[i]));
+  });
+}
+
+/** Where `other`'s folder has one part more than that of `first`, being the same otherwise; 0 if it does not. */
+function insertedAt(first, other) {
+  const [short, long] = [first.folder.split("/").slice(1, -1), other.folder.split("/").slice(1, -1)];
+  if (long.length !== short.length + 1) return 0;
+  const at = short.findIndex((part, i) => part !== long[i]);
+  return at > 0 && short.slice(at).every((part, i) => part === long[at + 1 + i]) ? at : 0;
+}
+
+const nameOf = ({ name }) => (LANGUAGE.test(name) && !saysVariant(name) ? "language" : pattern(name));
+
+/** The same place on the same server, or on one with another number, but for the quality and one number or token among the folders. */
+function isAlike(known, other) {
+  const server = ({ origin }) => origin.replace(/\d+/g, "0");
+  const [mine, theirs] = [known.folder.split("/"), other.folder.split("/")];
+  if (server(known) !== server(other) || mine.length !== theirs.length || nameOf(known) !== nameOf(other)) return false;
+  const others = mine.flatMap((part, i) => (part === theirs[i] ? [] : [[pattern(part), pattern(theirs[i])]]));
+  return others.every(([one, two]) => one === two) && others.filter(([one]) => one.includes("#")).length <= 1;
 }
 
 /**
