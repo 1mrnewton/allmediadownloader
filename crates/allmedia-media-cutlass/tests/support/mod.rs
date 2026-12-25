@@ -26,7 +26,8 @@ use allmedia_media::{
 };
 use allmedia_media_cutlass::CutlassBackend;
 use cutlass_isobmff::{
-    CodecId, Demux, Edit, IsoBmff, IsoBmffMux, MediaKind, Mux, MuxOptions, SliceSource,
+    CodecId, Demux, Edit, IsoBmff, IsoBmffMux, MediaKind, Mux, MuxOptions, Packet, SliceSource,
+    StreamParams,
 };
 
 /// How long a test may wait for anything before it is counted as hung.
@@ -356,6 +357,181 @@ pub(crate) fn grow(name: &str, times: u32, to: &Path) {
     mux.set_edits(id, edits).expect("set the edits");
     let mut file = mux.finish_into().expect("finish the larger file");
     io::Write::flush(&mut file).expect("flush the larger file");
+}
+
+/// The tracks of [`stream`], by their number in the file.
+pub(crate) const PICTURE: u32 = 1;
+pub(crate) const SOUND: u32 = 2;
+
+/// Ticks per second of the two tracks of [`stream`].
+pub(crate) const PICTURE_SCALE: i64 = 12_800;
+pub(crate) const SOUND_SCALE: i64 = 44_100;
+
+/// One piece of [`stream`] lasts 12 pictures.
+pub(crate) const PIECE_SECONDS: f64 = 0.48;
+
+/// A stream cut into pieces: the piece that describes it, then the others.
+pub(crate) struct Stream {
+    pub(crate) init: Vec<u8>,
+    pub(crate) pieces: Vec<Vec<u8>>,
+}
+
+impl Stream {
+    /// Changes the decode time each track has at the start of each piece.
+    /// `to` is given the piece's number, the track and its time in ticks.
+    pub(crate) fn retime(&mut self, to: impl Fn(usize, u32, i64) -> i64) {
+        for (number, piece) in self.pieces.iter_mut().enumerate() {
+            retime(piece, |track, time| to(number, track, time));
+        }
+    }
+
+    /// Writes the pieces into `dir` and returns their paths, the piece that
+    /// describes the stream first.
+    pub(crate) fn write(&self, dir: &Path) -> Vec<PathBuf> {
+        let mut paths = vec![dir.join("init.mp4")];
+        fs::write(&paths[0], &self.init).expect("write the init piece");
+        for (number, piece) in self.pieces.iter().enumerate() {
+            let path = dir.join(format!("piece-{number:04}.m4s"));
+            fs::write(&path, piece).expect("write a piece");
+            paths.push(path);
+        }
+        paths
+    }
+}
+
+/// Makes a stream of `pieces` pieces out of the fixtures' samples: in each,
+/// 12 pictures and the sound that goes with them, the picture first. `heard`
+/// says which pieces have sound. Written with Cutlass's writer, and cut up
+/// where a fragment starts.
+pub(crate) fn stream(pieces: usize, heard: impl Fn(usize) -> bool) -> Stream {
+    let load = |name: &str| {
+        let bytes = fs::read(fixture(name)).expect("read the fixture");
+        let mut source = SliceSource::new(&bytes);
+        let mut demux = IsoBmff::open(&mut source).expect("open the fixture");
+        let params = demux.streams().first().expect("one track").params.clone();
+        let mut packets = Vec::new();
+        while let Some(packet) = demux.read_packet(&mut source).expect("read a sample") {
+            packets.push(packet);
+        }
+        (params, packets)
+    };
+    let (picture, pictures) = load("h264.frag.mp4");
+    let (sound, sounds) = load("aac.frag.m4a");
+    assert_eq!(i64::from(picture.timescale.get()), PICTURE_SCALE);
+    assert_eq!(i64::from(sound.timescale.get()), SOUND_SCALE);
+
+    let mut mux = IsoBmffMux::new(
+        io::Cursor::new(Vec::new()),
+        MuxOptions {
+            fragmented: true,
+            // One piece's worth, so that every key frame starts a piece.
+            fragment_millis: 480,
+            ..MuxOptions::default()
+        },
+    );
+    for (params, id) in [(picture, PICTURE), (sound, SOUND)] {
+        let params = StreamParams {
+            track_id: id,
+            ..params
+        };
+        assert_eq!(mux.add_stream(&params).expect("add a track"), id);
+    }
+    let mut clocks = [0i64; 2];
+    let mut write = |packet: &Packet, id: u32, clock: &mut i64| {
+        let mut packet = packet.clone();
+        let offset = packet.pts - packet.dts;
+        packet.track_id = id;
+        packet.dts = *clock;
+        packet.pts = *clock + offset;
+        *clock += i64::from(packet.duration);
+        mux.write_packet(&packet).expect("write a sample");
+    };
+    // The last of the fixture's packets is a short one.
+    let mut sounds = sounds[..44].iter().cycle();
+    for number in 0..pieces {
+        for packet in &pictures[..12] {
+            write(packet, PICTURE, &mut clocks[0]);
+        }
+        // As much sound as the pieces with sound have of picture.
+        if heard(number) {
+            let behind = (0..number).filter(|piece| !heard(*piece)).count() as i64;
+            let until = clocks[0] - behind * 12 * 512;
+            while clocks[1] * PICTURE_SCALE < until * SOUND_SCALE {
+                write(sounds.next().expect("a packet"), SOUND, &mut clocks[1]);
+            }
+        }
+    }
+    let bytes = mux.finish_into().expect("finish the stream").into_inner();
+
+    let mut init = Vec::new();
+    let mut cut: Vec<Vec<u8>> = Vec::new();
+    for (kind, range) in children(&bytes) {
+        match &kind {
+            b"moof" => cut.push(bytes[range].to_vec()),
+            b"mdat" => cut
+                .last_mut()
+                .expect("a fragment")
+                .extend_from_slice(&bytes[range]),
+            // Indexes of times that a test is about to change.
+            b"sidx" | b"mfra" => {}
+            _ if cut.is_empty() => init.extend_from_slice(&bytes[range]),
+            other => panic!("a box {other:?} among the fragments"),
+        }
+    }
+    assert_eq!(cut.len(), pieces, "one fragment in each piece");
+    Stream { init, pieces: cut }
+}
+
+/// The boxes in `bytes`, each with its kind and where it lies.
+fn children(bytes: &[u8]) -> Vec<([u8; 4], std::ops::Range<usize>)> {
+    let mut found = Vec::new();
+    let mut at = 0usize;
+    while at < bytes.len() {
+        let kind = bytes[at + 4..at + 8].try_into().expect("four bytes");
+        let size = match u32::from_be_bytes(bytes[at..at + 4].try_into().expect("four bytes")) {
+            1 => usize::try_from(u64::from_be_bytes(
+                bytes[at + 8..at + 16].try_into().expect("eight bytes"),
+            ))
+            .expect("a size that fits"),
+            size => size as usize,
+        };
+        assert!(size >= 8 && at + size <= bytes.len(), "a box of {size}");
+        found.push((kind, at..at + size));
+        at += size;
+    }
+    found
+}
+
+/// Rewrites the decode times (`tfdt`) of a piece in place.
+fn retime(piece: &mut [u8], to: impl Fn(u32, i64) -> i64) {
+    for (_, moof) in children(piece)
+        .into_iter()
+        .filter(|(kind, _)| kind == b"moof")
+    {
+        let inside = moof.start + 8;
+        let trafs = children(&piece[inside..moof.end]);
+        for (_, traf) in trafs.into_iter().filter(|(kind, _)| kind == b"traf") {
+            let inside = inside + traf.start + 8;
+            let parts = children(&piece[inside..inside + traf.len() - 8]);
+            let of = |wanted: &[u8; 4]| {
+                let (_, range) = parts
+                    .iter()
+                    .find(|(kind, _)| kind == wanted)
+                    .expect("a box of the fragment");
+                inside + range.start + 8
+            };
+            // Both boxes start with a version and flags of four bytes.
+            let header = of(b"tfhd") + 4;
+            let track = u32::from_be_bytes(piece[header..header + 4].try_into().expect("four"));
+            let time = of(b"tfdt");
+            assert_eq!(piece[time], 1, "a time of eight bytes");
+            let time = &mut piece[time + 4..time + 12];
+            let was = u64::from_be_bytes((&*time).try_into().expect("eight bytes"));
+            let new = to(track, i64::try_from(was).expect("a time that fits"));
+            let new = u64::try_from(new).expect("a time from zero on");
+            time.copy_from_slice(&new.to_be_bytes());
+        }
+    }
 }
 
 /// The top-level boxes of a file, in order, by their four letters.

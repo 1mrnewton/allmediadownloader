@@ -1,0 +1,297 @@
+//! Picture and sound stay in step, whatever the times in a stream do.
+//!
+//! Each test makes a stream out of the fixtures' samples, moves the decode
+//! times of its pieces, joins it, and compares when the output shows every
+//! sample with when the input's clock said it is shown. The difference
+//! between the two, the sample's *shift*, has to be the same for picture and
+//! sound.
+
+mod support;
+
+use allmedia_media::{Container, MediaOp, Output};
+
+use support::{
+    Movie, ONE_FRAME, PICTURE, PICTURE_SCALE, PIECE_SECONDS, SOUND_SCALE, Stream, aac, h264,
+    listing, read, read_pieces, stream,
+};
+
+/// One packet of the fixtures' sound: 1024 samples at 44.1 kHz.
+const ONE_PACKET: f64 = 1024.0 / 44_100.0;
+
+/// The rounding of a tick or two, in seconds.
+const EXACT: f64 = 0.0005;
+
+/// Milliseconds as ticks of a track.
+fn ticks(track: u32, milliseconds: i64) -> i64 {
+    let scale = if track == PICTURE {
+        PICTURE_SCALE
+    } else {
+        SOUND_SCALE
+    };
+    milliseconds * scale / 1000
+}
+
+/// What a join gave, next to what went in.
+struct Joined {
+    input: Movie,
+    output: Movie,
+}
+
+/// Joins a stream and checks what must hold in every case: the same samples
+/// byte for byte in the same order, decode times that follow on from zero,
+/// no sample without a length, and no file but the output added.
+fn join(name: &str, stream: &Stream) -> Joined {
+    let dir = support::scratch(name);
+    let paths = stream.write(&dir);
+    let mp4 = Container::Mp4;
+    let op = MediaOp::JoinSegments {
+        init: Some(paths[0].clone()),
+        segments: paths[1..].to_vec(),
+        streams: vec![h264(mp4), aac(mp4)],
+        out: Output::new(dir.join("out.mp4"), mp4),
+    };
+    let result = support::run(op).expect("joined");
+    support::plain_layout(&result.path, b"isom").expect("a plain file");
+    assert_eq!(listing(&dir).len(), paths.len() + 1);
+
+    let input = read_pieces(&paths).expect("read the pieces");
+    let output = read(&result.path).expect("read back");
+    assert_eq!(output.tracks.len(), 2);
+    for (got, want) in output.tracks.iter().zip(&input.tracks) {
+        assert_eq!(got.samples.len(), want.samples.len());
+        let mut clock = 0;
+        for (number, (got, want)) in got.samples.iter().zip(&want.samples).enumerate() {
+            assert_eq!(got.payload, want.payload, "sample {number}");
+            assert_eq!(got.keyframe, want.keyframe, "sample {number}");
+            assert_eq!(got.pts - got.dts, want.pts - want.dts, "sample {number}");
+            assert_eq!(got.dts, clock, "sample {number}");
+            assert!(got.duration > 0, "sample {number}");
+            clock += i64::from(got.duration);
+        }
+    }
+    Joined { input, output }
+}
+
+impl Joined {
+    /// Every sample's shift, picture then sound: how much later the output
+    /// shows it than the input's clock said, in seconds.
+    fn shifts(&self) -> [Vec<f64>; 2] {
+        let of = |got: &support::Track, want: &support::Track| {
+            got.shown()
+                .into_iter()
+                .zip(want.shown())
+                .map(|(got, want)| got - want)
+                .collect()
+        };
+        [
+            of(self.output.video(), self.input.video()),
+            of(self.output.audio(), self.input.audio()),
+        ]
+    }
+
+    /// Checks that every sample of both tracks is shown by the input's own
+    /// clock, less one start for the whole file.
+    fn keeps_the_clock(&self, name: &str) {
+        let [picture, sound] = self.shifts();
+        let start = picture[0];
+        // A track's step can only be taken up by the sample before it,
+        // which is never shorter than one tick: off by a packet at most.
+        for (shift, slack) in picture
+            .iter()
+            .map(|shift| (shift, ONE_FRAME))
+            .chain(sound.iter().map(|shift| (shift, ONE_PACKET)))
+        {
+            assert!(
+                (shift - start).abs() < slack,
+                "{name}: {shift}, not {start}"
+            );
+        }
+        for last in [picture.last(), sound.last()] {
+            let last = last.expect("a sample");
+            assert!((last - start).abs() < EXACT, "{name}: {last}, not {start}");
+        }
+        let (got, want) = (self.output.ends(), self.input.ends() + start);
+        assert!(
+            (got - want).abs() < ONE_FRAME,
+            "{name}: ends at {got}, not {want}"
+        );
+    }
+}
+
+/// The number of the first sample of piece `piece`, of each track.
+fn first_of(stream: &Stream, piece: usize) -> [usize; 2] {
+    let dir = support::scratch("first-of");
+    let paths = stream.write(&dir);
+    let movie = read_pieces(&paths[..=piece]).expect("read the pieces");
+    [movie.video().samples.len(), movie.audio().samples.len()]
+}
+
+fn everywhere(_: usize) -> bool {
+    true
+}
+
+#[test]
+fn a_hole_on_both_sides_of_the_limit_keeps_picture_and_sound_in_step() {
+    // The picture jumps by 9.9 s and the sound by 10.1 s, and the other way
+    // round. No track has a sample for less than ten seconds in the first
+    // case, so the hole is held.
+    let mut held = stream(6, everywhere);
+    held.retime(|piece, track, time| {
+        let hole = if track == PICTURE { 9900 } else { 10_100 };
+        time + if piece >= 3 { ticks(track, hole) } else { 0 }
+    });
+    let joined = join("hole-held", &held);
+    joined.keeps_the_clock("held");
+    assert!(joined.output.ends() > 12.0);
+
+    // The picture comes first in a piece, and it jumps past the limit here:
+    // the break is closed up for both, although the sound's own jump is
+    // short of the limit.
+    let mut closed = stream(6, everywhere);
+    closed.retime(|piece, track, time| {
+        let hole = if track == PICTURE { 10_100 } else { 9900 };
+        time + if piece >= 3 { ticks(track, hole) } else { 0 }
+    });
+    let after = first_of(&closed, 3);
+    let joined = join("hole-closed", &closed);
+    let [picture, sound] = joined.shifts();
+    let start = picture[0];
+    assert!(
+        picture[..after[0]]
+            .iter()
+            .all(|s| (s - start).abs() < EXACT)
+    );
+    assert!(sound[..after[1]].iter().all(|s| (s - start).abs() < EXACT));
+    let shift = picture[after[0]];
+    assert!(shift < start - 9.0, "closed up: {shift}");
+    assert!(
+        picture[after[0]..]
+            .iter()
+            .all(|s| (s - shift).abs() < EXACT)
+    );
+    assert!(sound[after[1]..].iter().all(|s| (s - shift).abs() < EXACT));
+    // Nothing is added but the 0.2 s between the two tracks' jumps.
+    let length = 6.0 * PIECE_SECONDS;
+    let got = joined.output.ends();
+    assert!((length..length + 0.3).contains(&got), "{got}");
+}
+
+/// How far the start of each piece is from the stated end of the one before
+/// it, in milliseconds: one to five, by turns.
+fn step(piece: usize) -> i64 {
+    [0, 3, 1, 5, 2, 4][if piece == 0 { 0 } else { 1 + piece % 5 }]
+}
+
+/// The steps of every piece up to and including `piece`, added up.
+fn steps(piece: usize) -> i64 {
+    (0..=piece).map(step).sum()
+}
+
+#[test]
+fn hundreds_of_small_overlaps_do_not_add_up() {
+    let mut overlaps = stream(320, everywhere);
+    overlaps.retime(|piece, track, time| time - ticks(track, steps(piece)));
+    let joined = join("overlaps", &overlaps);
+    joined.keeps_the_clock("overlaps");
+    // The input is that much shorter than its samples' lengths added up.
+    let short = 320.0 * PIECE_SECONDS - joined.output.ends();
+    assert!((0.8..1.1).contains(&short), "{short}");
+}
+
+#[test]
+fn hundreds_of_small_gaps_do_not_add_up() {
+    let mut gaps = stream(320, everywhere);
+    gaps.retime(|piece, track, time| time + ticks(track, steps(piece)));
+    join("gaps", &gaps).keeps_the_clock("gaps");
+}
+
+#[test]
+fn small_steps_in_one_track_only_do_not_move_the_other() {
+    for (name, stepping, sign) in [
+        ("overlaps-picture", PICTURE, -1),
+        ("overlaps-sound", support::SOUND, -1),
+        ("gaps-picture", PICTURE, 1),
+        ("gaps-sound", support::SOUND, 1),
+    ] {
+        let mut stream = stream(320, everywhere);
+        stream.retime(|piece, track, time| {
+            time + if track == stepping {
+                sign * ticks(track, steps(piece))
+            } else {
+                0
+            }
+        });
+        join(name, &stream).keeps_the_clock(name);
+    }
+}
+
+#[test]
+fn a_clock_that_starts_again_is_closed_up_for_both_tracks() {
+    // Eight pieces; the clock is back at zero at the fourth, and the whole
+    // stream starts an hour in.
+    for (name, start) in [("restart", 0), ("restart-late", 3_600_000)] {
+        let mut stream = stream(8, everywhere);
+        // Where the picture of the fourth piece starts, in milliseconds.
+        let back = 4 * 480;
+        stream.retime(|piece, track, time| {
+            if piece < 4 {
+                time + ticks(track, start)
+            } else {
+                time - ticks(track, back)
+            }
+        });
+        let after = first_of(&stream, 4);
+        let joined = join(name, &stream);
+        let [picture, sound] = joined.shifts();
+        let before = picture[0];
+        assert!(
+            picture[..after[0]]
+                .iter()
+                .all(|s| (s - before).abs() < EXACT)
+        );
+        assert!(sound[..after[1]].iter().all(|s| (s - before).abs() < EXACT));
+        let shift = picture[after[0]];
+        let wanted = 4.0 * PIECE_SECONDS;
+        assert!((shift - wanted).abs() < ONE_FRAME, "{name}: {shift}");
+        assert!(
+            picture[after[0]..]
+                .iter()
+                .all(|s| (s - shift).abs() < EXACT)
+        );
+        assert!(sound[after[1]..].iter().all(|s| (s - shift).abs() < EXACT));
+        let length = 8.0 * PIECE_SECONDS;
+        let got = joined.output.ends();
+        assert!((got - length).abs() < 3.0 * ONE_FRAME, "{name}: {got}");
+    }
+}
+
+#[test]
+fn a_track_that_is_away_for_a_while_is_not_a_break() {
+    // Twenty-four pieces without sound, eleven and a half seconds, in the
+    // middle and at the end.
+    for (name, silent) in [("middle", 4..28), ("end", 8..32)] {
+        let mut stream = stream(32, |piece| !silent.contains(&piece));
+        // The writer put the sound end to end: it goes back to its place.
+        stream.retime(|piece, track, time| {
+            let missing = silent.clone().filter(|silent| *silent < piece).count();
+            time + if track == PICTURE {
+                0
+            } else {
+                ticks(track, 480 * missing as i64)
+            }
+        });
+        join(&format!("away-{name}"), &stream).keeps_the_clock(name);
+    }
+
+    // The sound starts twelve seconds after the picture, and ends as long
+    // after it.
+    let mut late = stream(32, everywhere);
+    late.retime(|_, track, time| {
+        time + if track == PICTURE {
+            0
+        } else {
+            ticks(track, 12_000)
+        }
+    });
+    join("away-start", &late).keeps_the_clock("start");
+}
