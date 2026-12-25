@@ -1,143 +1,372 @@
-//! What the markup of a page says about its media. No I/O.
+//! What the markup of a page says about its videos. No I/O.
 
-use allmedia_types::{Format, Thumbnail};
+use std::collections::{HashMap, HashSet};
+
+use allmedia_types::{Format, MediaInfo, Playlist, PlaylistEntry};
 use serde_json::{Map, Value};
+use tracing::debug;
 use url::Url;
 
 use super::{
-    format, media,
+    ID, media,
     players::{self, Player},
+    videos::{self, About, Found, Link, Source},
 };
 use crate::{
     ExtractError, Extraction, html, manifest,
-    util::{ext_from_mime, ext_from_url, is_media_ext, name_from_url, parse_iso_duration},
+    util::{name_from_url, new_thumbnail, parse_iso_duration},
 };
 
 /// Deepest JSON-LD nesting we look into.
 const MAX_JSON_DEPTH: usize = 8;
+/// The most videos taken from one page. An archive with a player for every
+/// episode has some hundreds.
+const MAX_VIDEOS: usize = 500;
+/// The most links looked at on one page.
+const MAX_LINKS: usize = 2000;
 
-/// Finds media described by a page's markup. No I/O; `page_url` resolves
-/// relative links. A stream is listed as found, as one format: only
-/// [`Generic`] reads its manifest, lists what is in it and leaves out what is
-/// under DRM.
+/// Finds the media described by a page's markup. No I/O; `page_url` resolves
+/// relative links.
+///
+/// Different videos on one page are a playlist with an entry for each.
+/// Several links are formats of one video only when the page says that they
+/// are: the sources of one player, the links of one JSON-LD object.
+///
+/// A stream is listed as found, as one format: only [`Generic`] reads its
+/// manifest, lists what is in it and leaves out what is under DRM.
+///
+/// [`Generic`]: crate::Generic
 pub fn from_page(page_url: &Url, page: &str) -> Result<Extraction, ExtractError> {
-    let meta = html::meta(page);
-    let get = |key: &str| html::meta_value(&meta, key);
-    let ld = json_ld_media(page);
+    let (page, videos) = read(page_url, page);
+    page.describe(videos)
+}
 
-    let mut found = Found::new(page_url);
+/// One video of a page.
+#[derive(Debug)]
+pub(super) struct Video {
+    /// Which one it is on the page, from 1. Stays the same when others are
+    /// left out.
+    number: usize,
+    about: About,
+    /// A page that shows it, for when there are no formats.
+    embed: Option<Url>,
+    pub(super) formats: Vec<Format>,
+    /// What its streams say.
+    pub(super) duration_ms: Option<u64>,
+    pub(super) is_live: bool,
+    /// Why there are no formats, if they were left out.
+    pub(super) refusal: Option<ExtractError>,
+}
 
-    // Open Graph and Twitter cards.
-    let og_type = get("og:video:type");
-    for key in ["og:video:secure_url", "og:video:url", "og:video"] {
-        if let Some(link) = get(key) {
-            found.add("og", link, og_type);
-        }
+impl Video {
+    /// Adds what the page says about a video that turned out to be this one.
+    pub(super) fn join(&mut self, other: Self) {
+        self.about.join(other.about);
+        self.embed = self.embed.take().or(other.embed);
     }
-    if let Some(link) = get("twitter:player:stream") {
-        found.add("twitter", link, get("twitter:player:stream:content_type"));
-    }
-    if let Some(link) = get("twitter:player") {
-        found.add("twitter", link, Some("text/html"));
-    }
-    for key in ["og:audio:secure_url", "og:audio:url", "og:audio"] {
-        if let Some(link) = get(key) {
-            found.add("og", link, get("og:audio:type"));
-        }
-    }
-    // JSON-LD VideoObject / AudioObject.
-    for object in &ld {
-        if let Some(link) = object.get("contentUrl").and_then(Value::as_str) {
-            found.add(
-                "ld",
-                link,
-                object.get("encodingFormat").and_then(Value::as_str),
-            );
-        }
-        if let Some(link) = object.get("embedUrl").and_then(Value::as_str) {
-            found.add("ld", link, Some("text/html"));
-        }
-    }
-    // Plain HTML5 players.
-    found.add_players(&players::on_page(page));
-    // Manifests mentioned anywhere (inline player configs).
-    for link in manifest_links(page) {
-        found.add("manifest", &link, None);
-    }
-    if found.formats.is_empty() {
-        // Perhaps a script writes the player into the page.
-        found.add_players(&players::with_scripts(page));
-    }
+}
 
-    if found.formats.is_empty() {
-        // Only an embedded player: let whichever extractor knows that site
-        // take it.
-        return match found.embed {
-            Some(embed) if embed != *page_url => Ok(Extraction::Redirect(embed)),
-            _ => Err(ExtractError::NoMedia(page_url.clone())),
-        };
-    }
+/// What a page says apart from links.
+#[derive(Debug)]
+pub(super) struct Page {
+    url: Url,
+    meta: Vec<(String, String)>,
+    title: Option<String>,
+    /// JSON-LD objects that name no media.
+    objects: Vec<Map<String, Value>>,
+}
 
-    // Size hints from Open Graph apply to the Open Graph video.
-    let og_w = get("og:video:width").and_then(|v| v.parse().ok());
-    let og_h = get("og:video:height").and_then(|v| v.parse().ok());
-    for f in found.formats.iter_mut().filter(|f| f.id.starts_with("og-")) {
-        if f.kind.has_video() {
-            f.width = f.width.or(og_w);
-            f.height = f.height.or(og_h);
-        }
-    }
-
-    let ld_str = |key: &str| {
-        ld.iter()
-            .find_map(|o| o.get(key).and_then(Value::as_str))
-            .map(|s| html::unescape(s).into_owned())
+/// Reads the markup of the page at `url`.
+pub(super) fn read(url: &Url, html: &str) -> (Page, Vec<Video>) {
+    let mut page = Page {
+        url: url.clone(),
+        meta: html::meta(html),
+        title: html::title(html),
+        objects: Vec::new(),
     };
-    let title = get("og:title")
-        .or_else(|| get("twitter:title"))
-        .map(str::to_owned)
-        .or_else(|| ld_str("name"))
-        .or_else(|| html::title(page))
-        .unwrap_or_else(|| name_from_url(page_url));
+    let loose = manifest_links(html);
+    let mut places = vec![page.main_video()];
+    for object in json_ld_media(html) {
+        let links = object_links(url, &object);
+        if links.is_empty() {
+            page.objects.push(object);
+            continue;
+        }
+        places.push(Found {
+            links,
+            about: About {
+                objects: vec![object],
+                ..About::default()
+            },
+        });
+    }
+    let mut players = players::on_page(html);
+    let has_media = |player: &Player| played(url, player).has_media();
+    if loose.is_empty() && !places.iter().any(Found::has_media) && !players.iter().any(has_media) {
+        // Perhaps a script writes the player into the page.
+        players = players::with_scripts(html);
+    }
+    places.extend(players.iter().map(|player| played(url, player)));
 
-    let mut info = media(page_url, title, found.formats);
-    // Many hosts serve a file only to visitors of the page it is on.
-    info.http_headers
-        .insert("Referer".into(), referer(page_url));
-    info.description = get("og:description")
-        .or_else(|| get("description"))
-        .map(str::to_owned)
-        .or_else(|| ld_str("description"));
-    info.duration_ms = ld_str("duration")
-        .and_then(|d| parse_iso_duration(&d))
-        .or_else(|| {
-            get("og:video:duration")
-                .or_else(|| get("video:duration"))
-                .and_then(|s| s.parse::<u64>().ok())
-                .and_then(|secs| secs.checked_mul(1000))
+    let mut room = MAX_LINKS;
+    for place in &mut places {
+        place.links.truncate(room);
+        room -= place.links.len();
+    }
+    let empty_players = places
+        .iter()
+        .filter(|place| place.about.is_played && place.links.is_empty())
+        .count();
+    places.retain(|place| !place.links.is_empty());
+    let loose = loose
+        .iter()
+        .filter_map(|link| Link::new(url, Source::Loose, link, None))
+        .take(room)
+        .collect();
+
+    let mut found = videos::sort_out(places, empty_players, loose);
+    if found.len() > MAX_VIDEOS {
+        debug!(%url, videos = found.len(), "too many videos on one page");
+        found.truncate(MAX_VIDEOS);
+    }
+    let videos = (1..)
+        .zip(found)
+        .map(|(number, found)| {
+            let (mut formats, embed, about) = found.into_formats();
+            page.add_size(&mut formats);
+            Video {
+                number,
+                about,
+                embed,
+                formats,
+                duration_ms: None,
+                is_live: false,
+                refusal: None,
+            }
         })
-        .and_then(manifest::real_duration);
-    let thumbs = get("og:image")
-        .or_else(|| get("twitter:image"))
-        .map(str::to_owned)
-        .into_iter()
-        .chain(ld.iter().flat_map(|o| strings(o.get("thumbnailUrl"))));
-    for thumb in thumbs {
-        if let Ok(url) = page_url.join(&thumb)
-            && !info.thumbnails.iter().any(|t| t.url == url)
-        {
-            info.thumbnails.push(Thumbnail {
-                url,
-                width: None,
-                height: None,
-            });
+        .collect();
+    (page, videos)
+}
+
+/// A player, with what it says of itself.
+fn played(page: &Url, player: &Player) -> Found {
+    let links = player.tags().filter_map(|tag| {
+        let link = tag.attr("src")?;
+        Link::new(page, Source::Player, link, tag.attr("type"))
+    });
+    let attr = |name: &str| player.tag.as_ref()?.attr(name);
+    Found {
+        links: links.collect(),
+        about: About {
+            is_played: true,
+            label: ["title", "aria-label"]
+                .into_iter()
+                .find_map(|name| one_line(attr(name)?)),
+            poster: attr("poster")
+                .filter(|link| !link.trim().is_empty())
+                .and_then(|link| page.join(link.trim()).ok()),
+            ..About::default()
+        },
+    }
+}
+
+/// Text on one line. `None` if there is none.
+fn one_line(text: &str) -> Option<String> {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    (!words.is_empty()).then(|| words.join(" "))
+}
+
+impl Page {
+    fn get(&self, key: &str) -> Option<&str> {
+        html::meta_value(&self.meta, key)
+    }
+
+    /// What Open Graph and Twitter cards describe, perhaps without a link.
+    fn main_video(&self) -> Found {
+        let mut links = Vec::new();
+        let mut add = |source, key: &str, mime: Option<&str>| {
+            let link = self.get(key);
+            links.extend(link.and_then(|link| Link::new(&self.url, source, link, mime)));
+        };
+        let og_type = self.get("og:video:type");
+        for key in ["og:video:secure_url", "og:video:url", "og:video"] {
+            add(Source::OpenGraph, key, og_type);
+        }
+        let stream_type = self.get("twitter:player:stream:content_type");
+        add(Source::Twitter, "twitter:player:stream", stream_type);
+        add(Source::Twitter, "twitter:player", Some("text/html"));
+        for key in ["og:audio:secure_url", "og:audio:url", "og:audio"] {
+            add(Source::OpenGraph, key, self.get("og:audio:type"));
+        }
+        Found {
+            links,
+            about: About {
+                is_main: true,
+                ..About::default()
+            },
         }
     }
-    Ok(Extraction::Media(Box::new(info)))
+
+    /// The size Open Graph states, for its own video.
+    fn add_size(&self, formats: &mut [Format]) {
+        let number = |key: &str| self.get(key).and_then(|v| v.parse().ok());
+        let (width, height) = (number("og:video:width"), number("og:video:height"));
+        for f in formats {
+            if f.id.starts_with("og-") && f.kind.has_video() {
+                f.width = f.width.or(width);
+                f.height = f.height.or(height);
+            }
+        }
+    }
+
+    /// The page's media: one video, or a playlist of several. A video without
+    /// formats is left out, or stands for the page that shows it.
+    pub(super) fn describe(&self, videos: Vec<Video>) -> Result<Extraction, ExtractError> {
+        let mut entries = Vec::new();
+        let mut refusal = None;
+        let titles = self.titles(&videos);
+        let is_only = videos.len() == 1;
+        for (mut video, title) in videos.into_iter().zip(titles) {
+            if !video.formats.is_empty() {
+                let info = self.media(video, title, is_only);
+                entries.push(PlaylistEntry::Media(Box::new(info)));
+            } else if let Some(error) = video.refusal.take() {
+                keep_worse(&mut refusal, error);
+            } else if let Some(url) = video.embed {
+                // Whichever extractor knows that site takes it.
+                entries.push(PlaylistEntry::Url { url });
+            }
+        }
+        if entries.len() > 1 {
+            return Ok(Extraction::Playlist(Playlist {
+                extractor: ID.to_owned(),
+                id: name_from_url(&self.url),
+                title: Some(self.title()),
+                webpage_url: self.url.clone(),
+                entries,
+            }));
+        }
+        match entries.pop() {
+            Some(PlaylistEntry::Media(info)) => Ok(Extraction::Media(info)),
+            Some(PlaylistEntry::Url { url }) => Ok(Extraction::Redirect(url)),
+            None => Err(match refusal {
+                None | Some(ExtractError::NoMedia(_)) => ExtractError::NoMedia(self.url.clone()),
+                Some(error) => error,
+            }),
+        }
+    }
+
+    fn og_title(&self) -> Option<String> {
+        self.get("og:title")
+            .or_else(|| self.get("twitter:title"))
+            .map(str::to_owned)
+    }
+
+    /// The title of the page itself.
+    fn title(&self) -> String {
+        self.og_title()
+            .or_else(|| self.title.clone())
+            .unwrap_or_else(|| name_from_url(&self.url))
+    }
+
+    /// A title for each video. The page's is that of its only video. Of
+    /// several, each has its own, or the page's with a number: a title that
+    /// two of them share ("Video player") says nothing.
+    fn titles(&self, videos: &[Video]) -> Vec<String> {
+        if let [only] = videos {
+            let objects = only.about.objects.iter().chain(&self.objects);
+            let title = self
+                .og_title()
+                .or_else(|| text(objects, "name"))
+                .unwrap_or_else(|| self.title());
+            return vec![title];
+        }
+        let own: Vec<Option<String>> = videos
+            .iter()
+            .map(|Video { about, .. }| {
+                text(&about.objects, "name")
+                    .or_else(|| about.label.clone())
+                    .or_else(|| self.og_title().filter(|_| about.is_main))
+            })
+            .collect();
+        let mut uses: HashMap<&str, usize> = HashMap::new();
+        for title in own.iter().flatten() {
+            *uses.entry(title).or_default() += 1;
+        }
+        let page = self.title();
+        videos
+            .iter()
+            .zip(&own)
+            .map(|(video, own)| match own {
+                Some(title) if uses.get(title.as_str()) == Some(&1) => title.clone(),
+                _ => format!("{page} ({})", video.number),
+            })
+            .collect()
+    }
+
+    /// One video with all that is known of it. What the page says of itself
+    /// is said of its only video, or of its main one.
+    fn media(&self, video: Video, title: String, is_only: bool) -> MediaInfo {
+        let Video { about, number, .. } = video;
+        let page = |key: &str| self.get(key).filter(|_| is_only || about.is_main);
+        let others = self.objects.iter().filter(|_| is_only);
+        let objects: Vec<&Map<String, Value>> = about.objects.iter().chain(others).collect();
+        let object = |key: &str| text(objects.iter().copied(), key);
+
+        let mut info = media(&self.url, title, video.formats);
+        if !is_only {
+            info.id = format!("{}-{number}", info.id);
+        }
+        // Many hosts serve a file only to visitors of the page it is on.
+        info.http_headers
+            .insert("Referer".into(), referer(&self.url));
+        info.is_live = video.is_live;
+
+        let page_text = page("og:description")
+            .or_else(|| page("description"))
+            .map(str::to_owned);
+        info.description = if is_only {
+            page_text.or_else(|| object("description"))
+        } else {
+            object("description").or(page_text)
+        };
+        info.duration_ms = object("duration")
+            .and_then(|d| parse_iso_duration(&d))
+            .or_else(|| {
+                page("og:video:duration")
+                    .or_else(|| page("video:duration"))
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .and_then(|secs| secs.checked_mul(1000))
+            })
+            .and_then(manifest::real_duration)
+            .or(video.duration_ms);
+
+        let pictures = page("og:image")
+            .or_else(|| page("twitter:image"))
+            .map(str::to_owned)
+            .into_iter()
+            .chain(objects.iter().flat_map(|o| strings(o.get("thumbnailUrl"))))
+            .filter_map(|link| self.url.join(&link).ok())
+            .chain(about.poster);
+        let mut seen = HashSet::new();
+        info.thumbnails = pictures
+            .filter(|url| seen.insert(url.clone()))
+            .map(new_thumbnail)
+            .collect();
+        info
+    }
+}
+
+/// Of two reasons why media is not offered, the one to tell: DRM, or else the
+/// first.
+pub(super) fn keep_worse(kept: &mut Option<ExtractError>, error: ExtractError) {
+    if kept.is_none() || matches!(error, ExtractError::Drm) {
+        *kept = Some(error);
+    }
 }
 
 /// The page as a `Referer`: without the parts a browser never sends.
-fn referer(page: &Url) -> String {
+pub(super) fn referer(page: &Url) -> String {
     let mut page = page.clone();
     page.set_fragment(None);
     // These fail only for URLs without a host, which have no login either.
@@ -146,73 +375,58 @@ fn referer(page: &Url) -> String {
     page.into()
 }
 
-/// Candidate links, de-duplicated, in the order found.
-struct Found<'a> {
-    page: &'a Url,
-    formats: Vec<Format>,
-    counts: Vec<(&'static str, usize)>,
-    embed: Option<Url>,
+/// The first text the objects have under `key`.
+fn text<'a>(
+    objects: impl IntoIterator<Item = &'a Map<String, Value>>,
+    key: &str,
+) -> Option<String> {
+    objects
+        .into_iter()
+        .filter_map(|object| object.get(key)?.as_str())
+        .map(|text| html::unescape(text).trim().to_owned())
+        .find(|text| !text.is_empty())
 }
 
-impl<'a> Found<'a> {
-    fn new(page: &'a Url) -> Self {
-        Self {
-            page,
-            formats: Vec::new(),
-            counts: Vec::new(),
-            embed: None,
-        }
-    }
+/// The links of a JSON-LD media object: its own, and those of the files that
+/// it lists as encodings of itself.
+fn object_links(page: &Url, object: &Map<String, Value>) -> Vec<Link> {
+    let encodings = object
+        .iter()
+        .filter(|(key, _)| ENCODINGS.contains(&key.as_str()))
+        .flat_map(|(_, value)| match value {
+            Value::Array(items) => items.as_slice(),
+            one => std::slice::from_ref(one),
+        })
+        .filter_map(Value::as_object)
+        .filter(|object| is_media_object(object));
+    std::iter::once(object)
+        .chain(encodings)
+        .flat_map(|object| {
+            let mime = object.get("encodingFormat").and_then(Value::as_str);
+            let files = strings(object.get("contentUrl"));
+            let pages = strings(object.get("embedUrl"));
+            files
+                .into_iter()
+                .filter_map(move |link| Link::new(page, Source::JsonLd, &link, mime))
+                .chain(pages.into_iter().filter_map(move |link| {
+                    Link::new(page, Source::JsonLd, &link, Some("text/html"))
+                }))
+        })
+        .collect()
+}
 
-    fn add_players(&mut self, players: &[Player]) {
-        for tag in players.iter().flat_map(Player::tags) {
-            if let Some(link) = tag.attr("src") {
-                self.add("html", link, tag.attr("type"));
-            }
-        }
-    }
+/// Properties of a media object that hold the same media in other files.
+const ENCODINGS: [&str; 3] = ["encoding", "encodings", "associatedMedia"];
 
-    fn add(&mut self, source: &'static str, link: &str, mime: Option<&str>) {
-        let Ok(url) = self.page.join(link.trim()) else {
-            return;
-        };
-        if !matches!(url.scheme(), "http" | "https") {
-            return; // blob:, data:, javascript:
-        }
-        if self.formats.iter().any(|f| f.url == url) {
-            return;
-        }
-        let ext = ext_from_url(&url)
-            .filter(|e| is_media_ext(e))
-            .or_else(|| mime.and_then(ext_from_mime).map(str::to_owned));
-        let Some(ext) = ext else {
-            // Not a media file: an HTML player page, or unknown.
-            if mime.is_some_and(|m| m.contains("html")) || source != "html" {
-                self.embed.get_or_insert(url);
-            }
-            return;
-        };
-        let n = match self.counts.iter_mut().find(|(s, _)| *s == source) {
-            Some((_, n)) => {
-                *n += 1;
-                *n
-            }
-            None => {
-                self.counts.push((source, 0));
-                0
-            }
-        };
-        self.formats.push(format(
-            &format!("{source}-{n}"),
-            url,
-            &ext,
-            mime.unwrap_or(""),
-        ));
-    }
+fn is_media_object(object: &Map<String, Value>) -> bool {
+    strings(object.get("@type"))
+        .iter()
+        .any(|t| matches!(t.as_str(), "VideoObject" | "AudioObject" | "MediaObject"))
 }
 
 /// Every `VideoObject`, `AudioObject` or `MediaObject` in the page's JSON-LD,
-/// however deeply nested (`@graph`, `video`, `mainEntity`, ...).
+/// however deeply nested (`@graph`, `video`, `mainEntity`, ...), without
+/// those that are encodings of another.
 fn json_ld_media(page: &str) -> Vec<Map<String, Value>> {
     fn walk(value: &Value, depth: usize, out: &mut Vec<Map<String, Value>>) {
         if depth > MAX_JSON_DEPTH {
@@ -220,14 +434,14 @@ fn json_ld_media(page: &str) -> Vec<Map<String, Value>> {
         }
         match value {
             Value::Object(object) => {
-                let is_media = strings(object.get("@type"))
-                    .iter()
-                    .any(|t| matches!(t.as_str(), "VideoObject" | "AudioObject" | "MediaObject"));
+                let is_media = is_media_object(object);
                 if is_media {
                     out.push(object.clone());
                 }
-                for v in object.values() {
-                    walk(v, depth + 1, out);
+                for (key, value) in object {
+                    if !(is_media && ENCODINGS.contains(&key.as_str())) {
+                        walk(value, depth + 1, out);
+                    }
                 }
             }
             Value::Array(items) => items.iter().for_each(|v| walk(v, depth + 1, out)),
@@ -260,6 +474,7 @@ fn strings(value: Option<&Value>) -> Vec<String> {
 fn manifest_links(page: &str) -> Vec<String> {
     let text = unescape_script(page);
     let mut out: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
     let mut from = 0;
     while let Some(i) = text[from..].find("http") {
         let start = from + i;
@@ -274,7 +489,7 @@ fn manifest_links(page: &str) -> Vec<String> {
         let path = candidate.split(['?', '#']).next().unwrap_or("");
         let is_manifest = path.ends_with(".m3u8") || path.ends_with(".mpd");
         let candidate = html::unescape(candidate).into_owned();
-        if is_manifest && !out.contains(&candidate) {
+        if is_manifest && seen.insert(candidate.clone()) {
             out.push(candidate);
         }
     }
@@ -326,6 +541,40 @@ mod tests {
         }
     }
 
+    /// The entries of a page with several videos.
+    fn entries_of(page: &str) -> Vec<PlaylistEntry> {
+        match from_page(&page_url(), page) {
+            Ok(Extraction::Playlist(list)) => {
+                assert_eq!(
+                    (list.extractor.as_str(), list.id.as_str()),
+                    ("generic", "42")
+                );
+                assert_eq!(list.webpage_url, page_url());
+                list.entries
+            }
+            other => panic!("expected a playlist, got {other:?}"),
+        }
+    }
+
+    /// Each entry in words: its title and the paths of its formats, or the
+    /// link it stands for.
+    fn listed(page: &str) -> Vec<String> {
+        let words = |entry: &PlaylistEntry| match entry {
+            PlaylistEntry::Media(info) => format!("{}: {}", info.title, paths(info)),
+            PlaylistEntry::Url { url } => url.to_string(),
+        };
+        entries_of(page).iter().map(words).collect()
+    }
+
+    fn paths(info: &MediaInfo) -> String {
+        let paths: Vec<_> = info.formats.iter().map(|f| f.url.path()).collect();
+        paths.join(" ")
+    }
+
+    fn json_ld(json: &str) -> String {
+        format!(r#"<script type="application/ld+json">{json}</script>"#)
+    }
+
     #[test]
     fn open_graph_video() {
         let m = media_of(
@@ -371,8 +620,7 @@ mod tests {
     fn html5_tags_and_manifests() {
         let m = media_of(
             r#"<title>Radio</title>
-               <audio src="/stream/show.mp3"></audio>
-               <video><source src="clip.mp4" type="video/mp4"><source src="blob:x"></video>
+               <audio src="/stream/show.mp3"><source src="show.ogg" type="audio/ogg"><source src="blob:x"></audio>
                <script>player.setup({"hls":"https:\/\/cdn.example\/live\/master.m3u8?token=a&amp;b=1"})</script>"#,
         );
         assert_eq!(m.title, "Radio");
@@ -381,13 +629,343 @@ mod tests {
         assert_eq!(m.formats[0].kind, FormatKind::AudioOnly);
         assert_eq!(
             m.formats[1].url.as_str(),
-            "https://site.example/watch/clip.mp4"
+            "https://site.example/watch/show.ogg"
         );
         assert_eq!(m.formats[2].protocol, Protocol::Hls);
         assert_eq!(
             m.formats[2].url.as_str(),
             "https://cdn.example/live/master.m3u8?token=a&b=1"
         );
+    }
+
+    #[test]
+    fn several_json_ld_objects_are_several_videos() {
+        let video = |name: &str, file: &str, seconds: u32| {
+            format!(
+                r#"{{"@type":"VideoObject","name":"{name}","contentUrl":"/v/{file}.mp4",
+                    "description":"About {file}","duration":"PT{seconds}S",
+                    "thumbnailUrl":"/t/{file}.jpg"}}"#
+            )
+        };
+        let all = [
+            video("First clip", "one", 10),
+            video("Second &amp; best", "two", 20),
+            video("Third clip", "three", 30),
+        ];
+        let page = r#"<title>Clips</title><meta property="og:image" content="/page.jpg">
+            <meta property="og:description" content="Three clips">"#
+            .to_owned()
+            + &json_ld(&format!(r#"{{"@graph":[{}]}}"#, all.join(",")));
+        let entries = entries_of(&page);
+        assert_eq!(entries.len(), 3);
+        for (n, (entry, (title, file))) in (1..).zip(entries.iter().zip([
+            ("First clip", "one"),
+            ("Second & best", "two"),
+            ("Third clip", "three"),
+        ])) {
+            let PlaylistEntry::Media(m) = entry else {
+                panic!("{entry:?}");
+            };
+            assert_eq!((m.title.as_str(), m.id.clone()), (title, format!("42-{n}")));
+            assert_eq!(paths(m), format!("/v/{file}.mp4"));
+            assert_eq!(m.formats[0].id, "ld-0");
+            assert_eq!(m.duration_ms, Some(n * 10_000));
+            assert_eq!(m.description, Some(format!("About {file}")));
+            // The page's own picture is not that of any one of them.
+            let pictures: Vec<_> = m.thumbnails.iter().map(|t| t.url.path()).collect();
+            assert_eq!(pictures, [format!("/t/{file}.jpg")]);
+            let referer = m.http_headers.get("Referer").map(String::as_str);
+            assert_eq!(referer, Some("https://site.example/watch/42"));
+        }
+
+        // The same three, one object in a script each, one of them twice.
+        let scripts = [0, 1, 0, 2].map(|n: usize| json_ld(&all[n])).concat();
+        assert_eq!(listed(&scripts).len(), 3);
+    }
+
+    #[test]
+    fn one_video_described_in_three_ways() {
+        let og = r#"<meta property="og:title" content="Sunset">
+            <meta property="og:video" content="https://cdn.example/og.mp4">
+            <meta name="twitter:player:stream" content="https://cdn.example/tw.mp4">"#;
+        let ld = json_ld(
+            r#"{"@type":"VideoObject","name":"Sunset over the bay","duration":"PT9S",
+                "contentUrl":"https://cdn.example/ld.mp4","embedUrl":"https://site.example/embed/42"}"#,
+        );
+        let player = r#"<video title="Player" poster="/p.jpg" src="/a.mp4">
+            <source src="/b.webm" type="video/webm"><source src="/c.m3u8"></video>"#;
+        let script = r#"<script>hls = "https://cdn.example/d.m3u8"</script>"#;
+        for (page, title, files) in [
+            (
+                [og, &ld, player, script].concat(),
+                "Sunset",
+                "/og.mp4 /tw.mp4 /ld.mp4 /a.mp4 /b.webm /c.m3u8 /d.m3u8",
+            ),
+            ([og, &ld].concat(), "Sunset", "/og.mp4 /tw.mp4 /ld.mp4"),
+            (
+                [og, player].concat(),
+                "Sunset",
+                "/og.mp4 /tw.mp4 /a.mp4 /b.webm /c.m3u8",
+            ),
+            (
+                [player, &ld].concat(),
+                "Sunset over the bay",
+                "/ld.mp4 /a.mp4 /b.webm /c.m3u8",
+            ),
+            (player.to_owned(), "42", "/a.mp4 /b.webm /c.m3u8"),
+        ] {
+            let m = media_of(&page);
+            assert_eq!((m.title.as_str(), paths(&m).as_str()), (title, files));
+            assert_eq!(m.id, "42");
+        }
+        let m = media_of(&[og, &ld, player, script].concat());
+        let ids: Vec<_> = m.formats.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "og-0",
+                "twitter-0",
+                "ld-0",
+                "html-0",
+                "html-1",
+                "html-2",
+                "manifest-0"
+            ]
+        );
+        assert_eq!(m.duration_ms, Some(9_000));
+        assert_eq!(m.thumbnails[0].url.path(), "/p.jpg");
+    }
+
+    #[test]
+    fn several_players_are_several_videos() {
+        let page = r#"<title>Garden</title>
+            <video src="/a.mp4" title=" Rose
+                bed "></video>
+            <video aria-label="Pond"><source src="/b.mp4"><source src="/b.webm"></video>
+            <audio src="/c.mp3" title=""></audio>"#;
+        let want = [
+            "Rose bed: /a.mp4",
+            "Pond: /b.mp4 /b.webm",
+            "Garden (3): /c.mp3",
+        ];
+        assert_eq!(listed(page), want);
+
+        // A name that all of them have is none.
+        let page = r#"<title>Garden</title>
+            <video src="/a.mp4" aria-label="Video player"></video>
+            <video src="/b.mp4" aria-label="Video player"></video>"#;
+        assert_eq!(listed(page), ["Garden (1): /a.mp4", "Garden (2): /b.mp4"]);
+
+        // The copy for small screens is no other video.
+        let player = r#"<video src="/a.mp4"></video>"#;
+        assert_eq!(media_of(&player.repeat(2)).title, "42");
+        let copies = r#"<video><source src="/a.webm"><source src="/a.mp4"></video>"#;
+        let m = media_of(&[player, copies, player].concat());
+        assert_eq!(paths(&m), "/a.mp4 /a.webm");
+    }
+
+    #[test]
+    fn places_that_share_a_link_describe_one_video() {
+        let og = r#"<meta property="og:title" content="Best of">
+            <meta property="og:description" content="Page text">
+            <meta property="og:video" content="/two.mp4">"#;
+        let ld = json_ld(
+            r#"[{"@type":"VideoObject","name":"One","contentUrl":"/one.mp4"},
+                {"@type":"VideoObject","name":"Two","contentUrl":"/two.mp4"}]"#,
+        );
+        let player = r#"<video src="/one.webm" title="Uno"><source src="/one.mp4"></video>"#;
+        // The main video is the second object's, the player the first's.
+        let page = [og, &ld, player].concat();
+        assert_eq!(listed(&page), ["Two: /two.mp4", "One: /one.mp4 /one.webm"]);
+        let entries = entries_of(&page);
+        let PlaylistEntry::Media(two) = &entries[0] else {
+            panic!("{entries:?}");
+        };
+        assert_eq!(two.description.as_deref(), Some("Page text"));
+
+        // Through a link they both have, two others are one.
+        let page = r#"<video src="/a.mp4"></video><video src="/b.mp4"></video>
+            <video src="/x.mp4"></video><video src="/b.mp4"><source src="/a.mp4"></video>"#;
+        assert_eq!(listed(page), ["42 (1): /a.mp4 /b.mp4", "42 (2): /x.mp4"]);
+    }
+
+    #[test]
+    fn one_object_or_player_among_several_of_the_other_kind() {
+        let og = r#"<meta property="og:title" content="Main"><meta property="og:video" content="/og.mp4">"#;
+        let ld = |name: &str| {
+            json_ld(&format!(
+                r#"{{"@type":"VideoObject","name":"{name}","contentUrl":"/{name}.mp4"}}"#
+            ))
+        };
+        let player = |name: &str| format!(r#"<video src="/{name}.webm"></video>"#);
+        // Whose player it is nobody says, but the main video has it.
+        let page = [og, &ld("a"), &ld("b"), &player("c")].concat();
+        assert_eq!(
+            listed(&page),
+            ["Main: /og.mp4 /c.webm", "a: /a.mp4", "b: /b.mp4"]
+        );
+        let page = [ld("a"), ld("b"), player("c")].concat();
+        assert_eq!(listed(&page), ["a: /a.mp4", "b: /b.mp4", "42 (3): /c.webm"]);
+        // The other way round.
+        let page = [og, &ld("a"), &player("b"), &player("c")].concat();
+        assert_eq!(
+            listed(&page),
+            [
+                "a: /og.mp4 /a.mp4",
+                "Main (2): /b.webm",
+                "Main (3): /c.webm"
+            ]
+        );
+        // The main video has one player and the object the other.
+        let players = r#"<video src="/og.mp4"></video><video src="/a.mp4"></video>"#;
+        let page = [og, &ld("a"), players].concat();
+        assert_eq!(listed(&page), ["Main: /og.mp4", "a: /a.mp4"]);
+    }
+
+    #[test]
+    fn encodings_of_one_object() {
+        let page = json_ld(
+            r#"{"@type":"NewsArticle","name":"News","associatedMedia":[
+                {"@type":"VideoObject","name":"Flood","contentUrl":"/flood.mp4","encoding":[
+                    {"@type":"MediaObject","contentUrl":"/flood.webm"},
+                    {"@type":"MediaObject","contentUrl":"/play?f=3","encodingFormat":"video/mp4"},
+                    {"@type":"ImageObject","contentUrl":"/flood.jpg"}]},
+                {"@type":"VideoObject","name":"Rescue","contentUrl":["/r.mp4","/r.webm"]}]}"#,
+        );
+        assert_eq!(
+            listed(&page),
+            [
+                "Flood: /flood.mp4 /flood.webm /play",
+                "Rescue: /r.mp4 /r.webm"
+            ]
+        );
+    }
+
+    #[test]
+    fn manifests_in_scripts_beside_several_videos() {
+        let players =
+            r#"<title>T</title><video src="/v/a.mp4"></video><video src="/v/b.mp4"></video>"#;
+        let script = |links: &[&str]| -> String {
+            let links = links.iter();
+            links
+                .map(|link| format!(r#"<script>x = "https://site.example{link}"</script>"#))
+                .collect()
+        };
+        // Never the first one's by default.
+        let page = players.to_owned() + &script(&["/live/index.m3u8"]);
+        let want = [
+            "T (1): /v/a.mp4",
+            "T (2): /v/b.mp4",
+            "T (3): /live/index.m3u8",
+        ];
+        assert_eq!(listed(&page), want);
+        // The address tells whose it is, or that two are one.
+        let page = players.to_owned()
+            + &script(&[
+                "/v/b.m3u8",
+                "/v/c.m3u8",
+                "/v/c.mpd",
+                "/v/c.mpd?id=2",
+                "/v/b.mpd",
+            ]);
+        let want = [
+            "T (1): /v/a.mp4",
+            "T (2): /v/b.mp4 /v/b.m3u8 /v/b.mpd",
+            "T (3): /v/c.m3u8 /v/c.mpd",
+            "T (4): /v/c.mpd",
+        ];
+        assert_eq!(listed(&page), want);
+
+        // Two players that a script fills are two videos as well; one is not.
+        let streams = script(&["/one.m3u8", "/two.m3u8"]);
+        let empty = r#"<video id="p"></video>"#;
+        assert_eq!(listed(&(empty.repeat(2) + &streams)).len(), 2);
+        for page in [empty.to_owned() + &streams, streams.clone()] {
+            assert_eq!(paths(&media_of(&page)), "/one.m3u8 /two.m3u8");
+        }
+        // One stream is one video, however many players there are.
+        let page = empty.repeat(2) + &script(&["/one.m3u8"]);
+        assert_eq!(media_of(&page).title, "42");
+    }
+
+    #[test]
+    fn videos_that_other_pages_show() {
+        let ld = |name: &str, links: &str| {
+            json_ld(&format!(
+                r#"{{"@type":"VideoObject","name":"{name}",{links}}}"#
+            ))
+        };
+        let og = r#"<meta property="og:title" content="Main">
+            <meta property="og:video" content="https://p.example/e/1">
+            <meta property="og:video:type" content="text/html">"#;
+        // Each is a link for whoever knows that site.
+        let page = [
+            og,
+            &ld("One", r#""embedUrl":"https://p.example/e/1""#),
+            &ld("Two", r#""embedUrl":"https://p.example/e/2""#),
+            &ld(
+                "Three",
+                r#""embedUrl":"https://p.example/e/3","contentUrl":"/3.mp4""#,
+            ),
+            &ld("Four", r#""embedUrl":"https://site.example/watch/42#four""#),
+        ]
+        .concat();
+        let want = [
+            "https://p.example/e/1",
+            "https://p.example/e/2",
+            "Three: /3.mp4",
+        ];
+        assert_eq!(listed(&page), want);
+
+        // One player page for all of them does not make them one.
+        let page = [
+            og,
+            &ld(
+                "One",
+                r#""embedUrl":"https://p.example/e/1","contentUrl":"/1.mp4""#,
+            ),
+            &ld(
+                "Two",
+                r#""embedUrl":"https://p.example/e/1","contentUrl":"/2.mp4""#,
+            ),
+        ]
+        .concat();
+        assert_eq!(listed(&page), ["One: /1.mp4", "Two: /2.mp4"]);
+
+        // A page that shows itself has nothing to offer.
+        let page = ld("Self", r##""embedUrl":"#player","contentUrl":"/watch/42""##);
+        let got = from_page(&page_url(), &page);
+        assert!(matches!(got, Err(ExtractError::NoMedia(_))), "{got:?}");
+    }
+
+    #[test]
+    fn links_that_are_no_videos() {
+        // An object for a document is no video beside one, nor is the Flash
+        // player that old pages name.
+        let video = r#"<video src="/a.mp4"></video>"#;
+        let pdf = json_ld(r#"{"@type":"MediaObject","contentUrl":"/handout.pdf"}"#);
+        let flash = r#"<meta property="og:video" content="/player.swf">"#;
+        for other in [&pdf.repeat(2), flash] {
+            assert_eq!(paths(&media_of(&format!("{other}{video}"))), "/a.mp4");
+        }
+        // Alone it is what the page has.
+        let got = from_page(&page_url(), &pdf);
+        assert!(matches!(&got, Ok(Extraction::Redirect(url)) if url.path() == "/handout.pdf"));
+        // Sources that a script has yet to fill in.
+        let page = r##"<video src=""><source src="#" type="video/mp4"></video>"##;
+        let got = from_page(&page_url(), page);
+        assert!(matches!(got, Err(ExtractError::NoMedia(_))), "{got:?}");
+    }
+
+    #[test]
+    fn a_page_has_limits() {
+        let players: String = (0..3000)
+            .map(|n| format!(r#"<video src="/{n}.mp4"></video>"#))
+            .collect();
+        assert_eq!(entries_of(&players).len(), MAX_VIDEOS);
+        let sources = players.replace("video", "source").replace("</source>", "");
+        let m = media_of(&format!("<video>{sources}</video>"));
+        assert_eq!(m.formats.len(), MAX_LINKS);
     }
 
     #[test]
@@ -432,8 +1010,8 @@ mod tests {
     #[test]
     fn audio_types_are_audio_only() {
         let m = media_of(
-            r#"<audio><source src="/a.webm" type="audio/webm"></audio>
-               <video><source src="/v.webm" type="video/webm"></video>"#,
+            r#"<video><source src="/a.webm" type="audio/webm">
+               <source src="/v.webm" type="video/webm"></video>"#,
         );
         assert_eq!(m.formats[0].kind, FormatKind::AudioOnly);
         assert_eq!(m.formats[1].kind, FormatKind::Muxed);

@@ -4,6 +4,7 @@
 
 mod page;
 mod players;
+mod videos;
 
 use allmedia_types::{Format, FormatKind, MediaInfo, Protocol};
 use tracing::debug;
@@ -18,6 +19,7 @@ use crate::{
     },
 };
 
+use page::Video;
 pub use page::from_page;
 
 const ID: &str = "generic";
@@ -101,52 +103,71 @@ impl Extractor for Generic {
                 let info = direct_stream(cx, info, Ok((page_url, page))).await?;
                 return Ok(Extraction::Media(Box::new(info)));
             }
-            match from_page(&page_url, &page) {
-                Ok(Extraction::Media(info)) => {
-                    let info = read_streams(cx, *info).await?;
-                    Ok(Extraction::Media(Box::new(info)))
-                }
+            let (page, videos) = page::read(&page_url, &page);
+            if videos.is_empty() && names_a_file(&page_url) {
                 // Some servers call every file a web page.
-                Err(ExtractError::NoMedia(link)) if names_a_file(&link) => {
-                    Err(ExtractError::PlainFile(link))
-                }
-                other => other,
+                return Err(ExtractError::PlainFile(page_url));
             }
+            let videos = read_streams(cx, &page_url, videos).await;
+            page.describe(videos)
         })
     }
 }
 
-/// Puts what the manifests of `info` offer in the place of the streams that
-/// stand for them. [`ExtractError::Drm`] if nothing but protected streams
-/// was found.
-async fn read_streams(cx: &ExtractCx, mut info: MediaInfo) -> Result<MediaInfo, ExtractError> {
-    let mut list = Listing::default();
+/// Puts what the manifests of the videos offer in the place of the streams
+/// that stand for them. A video left without formats says why.
+///
+/// Manifests can show that two videos are one: when the player of one has a
+/// quality that the manifest of the other lists.
+async fn read_streams(cx: &ExtractCx, page: &Url, videos: Vec<Video>) -> Vec<Video> {
+    // The headers the streams themselves would be fetched with.
+    let headers = [("Referer".to_owned(), page::referer(page))];
     let mut seen = Seen::default();
     let mut manifests = 0;
-    // The headers the streams themselves would be fetched with.
-    let headers: Vec<(String, String)> = info
-        .http_headers
-        .iter()
-        .map(|(name, value)| (name.clone(), value.clone()))
-        .collect();
-    for found in std::mem::take(&mut info.formats) {
-        if found.protocol == Protocol::Http {
-            list.add_file(found);
-            continue;
+    let mut read: Vec<(Video, Listing)> = Vec::new();
+    for mut video in videos {
+        let mut list = Listing::default();
+        let mut same = None;
+        for found in std::mem::take(&mut video.formats) {
+            if found.protocol == Protocol::Http {
+                list.add_file(found);
+                continue;
+            }
+            if list.has(&found.url) {
+                // One quality of a stream that is listed already.
+                continue;
+            }
+            if let Some(i) = read.iter().position(|(_, other)| other.has(&found.url)) {
+                same.get_or_insert(i);
+                continue;
+            }
+            manifests += 1;
+            if manifests > MAX_MANIFESTS {
+                debug!(url = %found.url, "not checked, so not offered");
+                continue;
+            }
+            let offer = manifest::read_once(cx, &found.url, &headers, &mut seen).await;
+            list.add_stream(found, offer);
         }
-        if list.has(&found.url) {
-            // One quality of a stream that is listed already.
-            continue;
+        let same = same.or_else(|| {
+            read.iter()
+                .position(|(_, other)| other.shares_a_stream(&list))
+        });
+        match same {
+            Some(i) => {
+                let (first, listed) = &mut read[i];
+                first.join(video);
+                listed.join(list);
+            }
+            None => read.push((video, list)),
         }
-        manifests += 1;
-        if manifests > MAX_MANIFESTS {
-            // Not checked, so not offered.
-            continue;
-        }
-        let offer = manifest::read_once(cx, &found.url, &headers, &mut seen).await;
-        list.add_stream(found, offer);
     }
-    list.into_media(info)
+    read.into_iter()
+        .map(|(mut video, list)| {
+            list.put_into(&mut video);
+            video
+        })
+        .collect()
 }
 
 /// [`read_streams`] for a link straight to a manifest, whose reply is here.
@@ -208,10 +229,7 @@ impl Listing {
             }
             Err(error) => {
                 debug!(url = %found.url, %error, "stream not offered");
-                if self.refusal.is_none() || matches!(error, ExtractError::Drm) {
-                    self.refusal = Some(error);
-                }
-                return;
+                return page::keep_worse(&mut self.refusal, error);
             }
         };
         self.any_recorded |= !offer.is_live;
@@ -231,6 +249,32 @@ impl Listing {
         }
     }
 
+    /// Whether a stream that `other` lists is listed here.
+    fn shares_a_stream(&self, other: &Self) -> bool {
+        let mut streams = other.formats.iter();
+        streams.any(|f| f.protocol != Protocol::Http && f.kind.has_video() && self.has(&f.url))
+    }
+
+    /// Adds what another link to the same video offers.
+    fn join(&mut self, other: Self) {
+        self.formats.retain(|f| !other.has(&f.url));
+        self.formats.extend(other.formats);
+        self.duration_ms = self.duration_ms.or(other.duration_ms);
+        self.any_recorded |= other.any_recorded;
+        if let Some(error) = other.refusal {
+            page::keep_worse(&mut self.refusal, error);
+        }
+    }
+
+    fn put_into(self, video: &mut Video) {
+        video.formats = self.formats;
+        // Two manifests of a video may use the same ids.
+        manifest::unique_ids(&mut video.formats);
+        video.duration_ms = self.duration_ms;
+        video.is_live = !self.any_recorded;
+        video.refusal = self.refusal;
+    }
+
     fn into_media(self, mut info: MediaInfo) -> Result<MediaInfo, ExtractError> {
         if self.formats.is_empty() {
             return Err(match self.refusal {
@@ -239,8 +283,6 @@ impl Listing {
             });
         }
         info.formats = self.formats;
-        // Two manifests on a page may use the same ids.
-        manifest::unique_ids(&mut info.formats);
         info.duration_ms = info.duration_ms.or(self.duration_ms);
         info.is_live = !self.any_recorded;
         Ok(info)

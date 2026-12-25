@@ -1,0 +1,340 @@
+//! Which links of a page are of the same video.
+//!
+//! Two videos listed as qualities of one would save one of them under the
+//! name of the other, so links belong together only when the page says so:
+//!
+//! - One place names them all: the sources of a player, the links of a
+//!   JSON-LD object, or the Open Graph and Twitter tags of the page, which
+//!   describe its main video.
+//! - Two places share a link.
+//! - The page has one of each: its main video, its only JSON-LD object and
+//!   its only player are one video described in different ways.
+//!
+//! In doubt they stay apart. A video that is listed twice does less harm than
+//! the wrong file.
+
+use std::collections::{HashMap, HashSet, hash_map::Entry};
+
+use allmedia_types::Format;
+use serde_json::{Map, Value};
+use url::Url;
+
+use super::{format, names_a_file};
+use crate::util::{ext_from_mime, ext_from_url, is_media_ext};
+
+/// Where a link was found, in the order in which formats are listed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(super) enum Source {
+    OpenGraph,
+    Twitter,
+    JsonLd,
+    Player,
+    /// Anywhere on the page, such as in the settings of a player in a script.
+    Loose,
+}
+
+impl Source {
+    /// How the ids of its formats start.
+    fn id(self) -> &'static str {
+        match self {
+            Self::OpenGraph => "og",
+            Self::Twitter => "twitter",
+            Self::JsonLd => "ld",
+            Self::Player => "html",
+            Self::Loose => "manifest",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Link {
+    source: Source,
+    url: Url,
+    mime: String,
+    /// The extension of the media file. `None` for a page that shows the
+    /// video, or a link that says nothing of itself.
+    ext: Option<String>,
+}
+
+impl Link {
+    /// A link as `page` has it. `None` if it can't lead to media.
+    pub(super) fn new(page: &Url, source: Source, link: &str, mime: Option<&str>) -> Option<Self> {
+        let url = page.join(link.trim()).ok()?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return None; // blob:, data:, javascript:
+        }
+        let own_ext = ext_from_url(&url).filter(|e| is_media_ext(e));
+        if own_ext.is_none() && is_same_page(&url, page) {
+            return None; // Empty until a script fills it in, or `#video`.
+        }
+        let ext = own_ext.or_else(|| mime.and_then(ext_from_mime).map(str::to_owned));
+        let is_page = mime.is_some_and(|m| m.contains("html"));
+        if ext.is_none() && source == Source::Player && !is_page {
+            return None;
+        }
+        Some(Self {
+            source,
+            url,
+            mime: mime.unwrap_or_default().to_owned(),
+            ext,
+        })
+    }
+}
+
+fn is_same_page(a: &Url, b: &Url) -> bool {
+    let without_fragment = |url: &Url| {
+        let mut url = url.clone();
+        url.set_fragment(None);
+        url
+    };
+    without_fragment(a) == without_fragment(b)
+}
+
+/// What a page says about one video, beside its links.
+#[derive(Debug, Default)]
+pub(super) struct About {
+    /// The page's main video, which its Open Graph and Twitter tags describe.
+    pub(super) is_main: bool,
+    /// The page has a player for it.
+    pub(super) is_played: bool,
+    /// Its JSON-LD objects.
+    pub(super) objects: Vec<Map<String, Value>>,
+    /// What its player is called.
+    pub(super) label: Option<String>,
+    /// The picture its player shows before it starts.
+    pub(super) poster: Option<Url>,
+}
+
+impl About {
+    pub(super) fn join(&mut self, other: Self) {
+        self.is_main |= other.is_main;
+        self.is_played |= other.is_played;
+        self.objects.extend(other.objects);
+        self.label = self.label.take().or(other.label);
+        self.poster = self.poster.take().or(other.poster);
+    }
+}
+
+/// One video, or one place that names it, with its links.
+#[derive(Debug, Default)]
+pub(super) struct Found {
+    pub(super) links: Vec<Link>,
+    pub(super) about: About,
+}
+
+impl Found {
+    pub(super) fn has_media(&self) -> bool {
+        self.links.iter().any(|link| link.ext.is_some())
+    }
+
+    /// Nothing but links to files that are no media: a document, a picture,
+    /// a Flash player.
+    fn is_other_file(&self) -> bool {
+        !self.has_media() && self.links.iter().all(|link| names_a_file(&link.url))
+    }
+
+    fn join(&mut self, other: Self) {
+        self.links.extend(other.links);
+        self.about.join(other.about);
+    }
+
+    /// The media files as formats, each once, and the first page that shows
+    /// the video.
+    pub(super) fn into_formats(mut self) -> (Vec<Format>, Option<Url>, About) {
+        self.links.sort_by_key(|link| link.source);
+        let mut formats = Vec::new();
+        let mut page = None;
+        let mut listed = HashSet::new();
+        let mut counts: HashMap<Source, usize> = HashMap::new();
+        for link in self.links {
+            let Some(ext) = &link.ext else {
+                page.get_or_insert(link.url);
+                continue;
+            };
+            if !listed.insert(link.url.clone()) {
+                continue;
+            }
+            let n = counts.entry(link.source).or_default();
+            let id = format!("{}-{n}", link.source.id());
+            *n += 1;
+            formats.push(format(&id, link.url, ext, &link.mime));
+        }
+        (formats, page, self.about)
+    }
+}
+
+/// The videos of a page, from the places that name them, in the same order.
+///
+/// `empty_players` is how many players on the page name no media, because a
+/// script fills them in. `loose` are links from no place in particular.
+pub(super) fn sort_out(places: Vec<Found>, empty_players: usize, loose: Vec<Link>) -> Vec<Found> {
+    let mut videos = join_by_link(places);
+    join_descriptions(&mut videos);
+    if !videos.iter().all(Found::is_other_file) {
+        videos.retain(|video| !video.is_other_file());
+    }
+    add_loose(&mut videos, empty_players, loose);
+    videos
+}
+
+/// Joins the places that share a link to a media file. A page that shows the
+/// video joins them too, unless both have media of their own: some sites give
+/// all their videos the link of one player page.
+fn join_by_link(places: Vec<Found>) -> Vec<Found> {
+    let mut groups = Groups {
+        parent: (0..places.len()).collect(),
+        has_media: places.iter().map(Found::has_media).collect(),
+    };
+    let links = |of_media: bool| {
+        places.iter().enumerate().flat_map(move |(i, place)| {
+            let links = place.links.iter();
+            links
+                .filter(move |link| link.ext.is_some() == of_media)
+                .map(move |link| (i, &link.url))
+        })
+    };
+    let mut media: HashMap<&Url, usize> = HashMap::new();
+    for (i, url) in links(true) {
+        let first = *media.entry(url).or_insert(i);
+        groups.join(first, i);
+    }
+    let mut pages: HashMap<&Url, usize> = HashMap::new();
+    for (i, url) in links(false) {
+        if let Some(first) = media.get(url) {
+            groups.join(*first, i);
+            continue;
+        }
+        let first = *pages.entry(url).or_insert(i);
+        if !(groups.has_media(first) && groups.has_media(i)) {
+            groups.join(first, i);
+        }
+    }
+
+    let mut videos: Vec<Option<Found>> = Vec::new();
+    videos.resize_with(places.len(), || None);
+    for (i, place) in places.into_iter().enumerate() {
+        match &mut videos[groups.first(i)] {
+            Some(video) => video.join(place),
+            empty => *empty = Some(place),
+        }
+    }
+    videos.into_iter().flatten().collect()
+}
+
+/// Places joined so far. Each group is known by its first place.
+struct Groups {
+    parent: Vec<usize>,
+    /// Holds for the first place of a group.
+    has_media: Vec<bool>,
+}
+
+impl Groups {
+    fn first(&mut self, mut i: usize) -> usize {
+        while self.parent[i] != i {
+            self.parent[i] = self.parent[self.parent[i]];
+            i = self.parent[i];
+        }
+        i
+    }
+
+    fn has_media(&mut self, i: usize) -> bool {
+        let first = self.first(i);
+        self.has_media[first]
+    }
+
+    fn join(&mut self, a: usize, b: usize) {
+        let (a, b) = (self.first(a), self.first(b));
+        let (first, second) = (a.min(b), a.max(b));
+        self.parent[second] = first;
+        self.has_media[first] |= self.has_media[second];
+    }
+}
+
+/// Whether something holds for a video.
+type Is = fn(&About) -> bool;
+
+/// Joins the main video, the only JSON-LD object and the only player, unless
+/// they are known to be of different ones.
+fn join_descriptions(videos: &mut Vec<Found>) {
+    let is_main: Is = |about| about.is_main;
+    let is_played: Is = |about| about.is_played;
+    let is_described: Is = |about| !about.objects.is_empty();
+    for (one, other) in [
+        (is_main, is_described),
+        (is_main, is_played),
+        (is_described, is_played),
+    ] {
+        let (Some(a), Some(b)) = (only(videos, one), only(videos, other)) else {
+            continue;
+        };
+        let both = |is: Is| is(&videos[a].about) && is(&videos[b].about);
+        if a == b || both(is_described) || both(is_played) {
+            continue;
+        }
+        let second = videos.remove(a.max(b));
+        videos[a.min(b)].join(second);
+    }
+}
+
+/// The only video of which this holds.
+fn only(videos: &[Found], is: Is) -> Option<usize> {
+    let mut found = (0..videos.len()).filter(|i| is(&videos[*i].about));
+    found.next().filter(|_| found.next().is_none())
+}
+
+/// Finds the videos of the links that stand in no place of their own.
+///
+/// On a page with one video they are that video's. On a page with several
+/// nothing says whose they are, except an address that differs in the
+/// extension alone, as the HLS and the DASH manifest of a video often do. The
+/// others are listed as videos of their own.
+fn add_loose(videos: &mut Vec<Found>, empty_players: usize, loose: Vec<Link>) {
+    let mut known: HashSet<Url> = videos
+        .iter()
+        .flat_map(|video| video.links.iter().map(|link| link.url.clone()))
+        .collect();
+    let loose = loose
+        .into_iter()
+        .filter(|link| known.insert(link.url.clone()));
+
+    let players = videos.iter().filter(|video| video.about.is_played).count() + empty_players;
+    if videos.len().max(players) <= 1 {
+        let mut loose = loose.peekable();
+        if videos.is_empty() && loose.peek().is_some() {
+            videos.push(Found::default());
+        }
+        if let Some(only) = videos.first_mut() {
+            only.links.extend(loose);
+        }
+        return;
+    }
+    let mut by_address: HashMap<String, usize> = HashMap::new();
+    for (i, video) in videos.iter().enumerate() {
+        for link in &video.links {
+            by_address.entry(address(&link.url)).or_insert(i);
+        }
+    }
+    for link in loose {
+        match by_address.entry(address(&link.url)) {
+            Entry::Occupied(video) => videos[*video.get()].links.push(link),
+            Entry::Vacant(new) => {
+                new.insert(videos.len());
+                videos.push(Found {
+                    links: vec![link],
+                    ..Found::default()
+                });
+            }
+        }
+    }
+}
+
+/// A link without the extension of its file.
+fn address(url: &Url) -> String {
+    let path = url.path();
+    let stem = match path.rsplit_once('.') {
+        Some((stem, ext)) if !ext.contains('/') => stem,
+        _ => path,
+    };
+    let query = url.query().unwrap_or_default();
+    format!("{}{stem}?{query}", url.authority())
+}

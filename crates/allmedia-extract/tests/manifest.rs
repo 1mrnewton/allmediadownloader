@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use allmedia_extract::{
     ExtractCx, ExtractError, Extraction, Extractor, Generic, Selection, Selector, Url,
     manifest::{MAX_FORMATS, dash_formats, hls_formats, read},
-    types::{Format, FormatKind, MediaInfo, Protocol},
+    types::{Format, FormatKind, MediaInfo, PlaylistEntry, Protocol},
 };
 use allmedia_net::{Net, NetConfig, RetryPolicy};
 use allmedia_testkit::{Page, PageServer, serve_pages_logged};
@@ -518,10 +518,10 @@ async fn reading_a_manifest() {
 #[tokio::test]
 async fn a_page_with_streams() {
     let markup = r#"<title>Show</title>
-        <video src="/720/index.m3u8?s=1"></video>
-        <video src="/master.m3u8"></video><video src="/master.m3u8"></video>
-        <video src="/five.mpd"></video><video src="/clip.mp4"></video>
-        <video src="/copy.m3u8"></video><video src="/360/index.m3u8?s=1"></video>"#;
+        <video src="/720/index.m3u8?s=1">
+        <source src="/master.m3u8"><source src="/master.m3u8">
+        <source src="/five.mpd"><source src="/clip.mp4">
+        <source src="/copy.m3u8"><source src="/360/index.m3u8?s=1"></video>"#;
     let recorded = || quality("") + "#EXT-X-ENDLIST\n";
     let pages = vec![
         Page::new("/watch", "text/html", markup),
@@ -676,7 +676,7 @@ async fn live_is_said_only_when_everything_is() {
     for (markup, live) in [
         (r#"<video src="/live.m3u8"></video>"#, true),
         (
-            r#"<video src="/live.m3u8"></video><video src="/a.mp4"></video>"#,
+            r#"<video src="/live.m3u8"><source src="/a.mp4"></video>"#,
             false,
         ),
     ] {
@@ -693,4 +693,75 @@ async fn live_is_said_only_when_everything_is() {
             ("html-0", "mp4")
         );
     }
+}
+
+#[tokio::test]
+async fn players_that_turn_out_to_show_one_video() {
+    let recorded = || quality("") + "#EXT-X-ENDLIST\n";
+    let signed = |s: &str| {
+        vec![
+            Page::new(&format!("/360/index.m3u8?s={s}"), HLS, recorded()),
+            Page::new(&format!("/720/index.m3u8?s={s}"), HLS, recorded()),
+        ]
+    };
+    // One quality, then the master that lists it, then another of them; and
+    // beside them another video.
+    let markup = r#"<title>Show</title>
+        <video title="First part" src="/720/index.m3u8?s=1"></video>
+        <video title="The same" src="/master.m3u8"></video>
+        <video src="/360/index.m3u8?s=1"><source src="/first.mp4"></video>
+        <video src="/five.mpd"></video>"#;
+    let mut pages = signed("1");
+    pages.extend([
+        Page::new("/watch", "text/html", markup),
+        Page::new("/master.m3u8", HLS, master("s=1")),
+        Page::new("/five.mpd", DASH, five("")),
+    ]);
+    let server = serve_pages_logged(pages).await;
+    let got = Generic.extract(&cx(), &url(&server, "/watch")).await;
+    let Ok(Extraction::Playlist(list)) = got else {
+        panic!("expected a playlist, got {got:?}");
+    };
+    let entries: Vec<_> = list
+        .entries
+        .iter()
+        .map(|entry| match entry {
+            PlaylistEntry::Media(info) => (info.title.as_str(), ids(&info.formats)),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    let mut first = ids(&hls(&master("")))
+        .iter()
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>();
+    first.push("html-1".to_owned());
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].0, "First part");
+    assert_eq!(entries[0].1, first);
+    assert_eq!(entries[1], ("Show (4)", ids(&dash(&five("")))));
+    // Nothing is asked for twice.
+    assert_eq!(
+        paths(&server),
+        [
+            "/watch",
+            "/720/index.m3u8?s=1",
+            "/master.m3u8",
+            "/360/index.m3u8?s=1",
+            "/five.mpd",
+        ]
+    );
+
+    // With nothing beside them the page has one video, and its name.
+    let markup = r#"<title>Show</title><video src="/720/index.m3u8?s=1"></video>
+        <video src="/master.m3u8"></video>"#;
+    let mut pages = signed("1");
+    pages.extend([
+        Page::new("/watch", "text/html", markup),
+        Page::new("/master.m3u8", HLS, master("s=1")),
+    ]);
+    let server = serve_pages_logged(pages).await;
+    let info = page(&server).await.expect("media");
+    assert_eq!((info.id.as_str(), info.title.as_str()), ("watch", "Show"));
+    assert_eq!(info.formats.len(), 6);
+    assert_eq!(info.duration_ms, Some(10_500));
 }
