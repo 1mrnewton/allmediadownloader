@@ -1,0 +1,10 @@
+{
+  "playabilityStatus": {
+    "status": "LOGIN_REQUIRED",
+    "reason": "Sign in to confirm your age",
+    "desktopLegacyAgeGateReason": 1,
+    "errorScreen": {
+      "playerInterstitialRenderer": {"content": {"interstitialViewModel": {"description": {"content": "This video may be inappropriate for some users."}}}}
+    }
+  }
+}

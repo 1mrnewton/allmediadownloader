@@ -1,0 +1,9 @@
+{
+  "playabilityStatus": {
+    "status": "UNPLAYABLE",
+    "reason": "This live stream recording is not available.",
+    "errorScreen": {
+      "playerInterstitialRenderer": {"content": {"interstitialViewModel": {"description": {"content": "This live stream recording is not available."}}}}
+    }
+  }
+}
