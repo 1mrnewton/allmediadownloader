@@ -46,6 +46,10 @@ const PATIENCE: Duration = Duration::from_secs(10);
 /// gets the piece done, however many others come.
 const OVERTAKEN_LIMIT: u8 = 2;
 
+/// If nothing has come for so long of a piece that several peers share, they
+/// count as slow, however much of it is here.
+const STALLED: Duration = Duration::from_secs(60);
+
 /// The bytes per second expected of a peer that has not sent anything yet.
 /// Low, because a piece that is on its way may be thrown away on the strength
 /// of it.
@@ -741,9 +745,11 @@ impl Picker {
                 let patience = doubt.patience();
                 let needed = known.time_for(self.piece_size(*index));
                 self.begun.get(index).is_some_and(|begun| {
+                    let is_stalled = begun.owner.is_none() && begun.quiet(now) >= STALLED;
                     begun.owner != Some(peer)
                         && begun.age(now) >= patience
-                        && begun.time_left(now) >= patience.max(needed.saturating_mul(2))
+                        && (is_stalled
+                            || begun.time_left(now) >= patience.max(needed.saturating_mul(2)))
                 })
             };
             found = self
@@ -910,7 +916,7 @@ impl Picker {
             None => was_open || !on_probation,
         };
         let place = begun.place(block).filter(|_| may_add);
-        let Some(asked) = place.and_then(|number| begun.arrive(number, peer)) else {
+        let Some(asked) = place.and_then(|number| begun.arrive(number, peer, now)) else {
             return Received::Unwanted;
         };
         let complete = begun.is_complete();

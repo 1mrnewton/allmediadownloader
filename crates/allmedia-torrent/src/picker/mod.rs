@@ -76,7 +76,8 @@
 //!   need ten more and twice as long for the rest as the other for all of it.
 //!   So one slow peer does not hold up the end of a download, and the piece
 //!   still comes from one peer. A peer on probation does the same with pieces
-//!   that others share, because it may not add to those.
+//!   that others share, because it may not add to those. It also does so if
+//!   nothing has come of one for a minute.
 //!
 //! How fast the other one will be is only a guess, and new peers may join for
 //! ever. Two things keep a piece from being started over again and again:

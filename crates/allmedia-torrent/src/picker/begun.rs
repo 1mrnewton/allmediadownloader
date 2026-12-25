@@ -54,6 +54,8 @@ pub(super) struct Begun {
     index: u32,
     size: u32,
     since: Duration,
+    /// When the last block arrived, or `since`.
+    latest: Duration,
     blocks: Vec<State>,
     /// How many blocks are free.
     free: u32,
@@ -76,6 +78,7 @@ impl Begun {
             index,
             size,
             since: now,
+            latest: now,
             blocks: vec![State::Free; blocks as usize],
             free: blocks,
             missing: blocks,
@@ -126,6 +129,11 @@ impl Begun {
     /// How long the piece has been on its way.
     pub(super) fn age(&self, now: Duration) -> Duration {
         now.saturating_sub(self.since)
+    }
+
+    /// For how long nothing of it has arrived.
+    pub(super) fn quiet(&self, now: Duration) -> Duration {
+        now.saturating_sub(self.latest)
     }
 
     /// How much longer it will take at least, going by what has arrived so
@@ -206,7 +214,7 @@ impl Begun {
 
     /// Takes block `number` from `peer`. `None` if it was here already,
     /// otherwise the peers it was asked from.
-    pub(super) fn arrive(&mut self, number: usize, peer: PeerKey) -> Option<Asked> {
+    pub(super) fn arrive(&mut self, number: usize, peer: PeerKey, now: Duration) -> Option<Asked> {
         let state = self.blocks.get_mut(number)?;
         let asked = match *state {
             State::Arrived(_) => return None,
@@ -220,6 +228,7 @@ impl Begun {
             }
         };
         *state = State::Arrived(peer);
+        self.latest = self.latest.max(now);
         self.missing -= 1;
         Some(asked)
     }
@@ -331,14 +340,16 @@ mod tests {
         piece.ask_free(A);
         piece.ask_again(B, MOST_ASKED);
         let asked = piece
-            .arrive(0, B)
+            .arrive(0, B, Duration::ZERO)
             .map(|asked| asked.iter().collect::<Vec<_>>());
         assert_eq!(asked, Some(vec![A, B]));
-        assert!(piece.arrive(0, A).is_none());
+        assert!(piece.arrive(0, A, Duration::ZERO).is_none());
         assert!(!piece.is_extendable() && !piece.is_waiting() && !piece.is_complete());
         // Nobody was asked for this one any more.
         assert_eq!(
-            piece.arrive(1, A).map(|asked| asked.iter().count()),
+            piece
+                .arrive(1, A, Duration::ZERO)
+                .map(|asked| asked.iter().count()),
             Some(0)
         );
         assert!(piece.is_complete() && !piece.has_free());
@@ -352,17 +363,18 @@ mod tests {
         for _ in 0..4 {
             piece.ask_free(A);
         }
-        assert_eq!(piece.age(s(110)), s(10));
+        assert_eq!((piece.age(s(110)), piece.quiet(s(110))), (s(10), s(10)));
         // At least one block every ten seconds would have been seen.
         assert_eq!(piece.time_left(s(110)), s(40));
-        piece.arrive(0, A);
-        piece.arrive(1, A);
+        piece.arrive(0, A, s(110));
+        piece.arrive(1, A, s(112));
         assert_eq!(piece.time_left(s(112)), s(12));
-        piece.arrive(2, A);
+        piece.arrive(2, A, s(112));
         assert_eq!(piece.time_left(s(112)), s(4));
         // The last one does not come.
+        assert_eq!(piece.quiet(s(130)), s(18));
         assert_eq!(piece.time_left(s(130)), s(10));
-        piece.arrive(3, A);
+        piece.arrive(3, A, s(130));
         assert_eq!(piece.time_left(s(130)), s(0));
         assert_eq!(piece.age(s(0)), s(0));
     }

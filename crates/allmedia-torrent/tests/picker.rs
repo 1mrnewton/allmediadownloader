@@ -853,6 +853,29 @@ fn a_steady_peer_keeps_a_piece_however_many_others_come() {
 }
 
 #[test]
+fn a_peer_on_probation_starts_over_what_silent_peers_keep_among_them() {
+    let info = even(6, 40);
+    let mut picker = past_the_start(&info);
+    join(&mut picker, A, some(6, [0]));
+    join(&mut picker, B, some(6, [0]));
+    for peer in [A, B] {
+        let half = picker.next(peer, 20, NOW);
+        deliver(&mut picker, peer, &half);
+    }
+    picker.failed(0);
+    picker.verified(0);
+    // C sends all of piece 1 but the last block.
+    join(&mut picker, C, some(6, [1]));
+    let blocks = picker.next(C, 40, NOW);
+    deliver(&mut picker, C, &blocks[..39]);
+    picker.have(A, 1);
+    // By what has come so far, the last one should be here any moment.
+    assert_eq!(picker.next(A, 40, NOW + s(59)), []);
+    assert_eq!(picker.next(A, 40, NOW + s(60)), blocks);
+    assert_eq!(picker.to_cancel(), [(C, blocks[39])]);
+}
+
+#[test]
 fn a_piece_is_not_taken_by_a_peer_that_is_hardly_faster() {
     let info = even(6, 40);
     for (blocks_per_second, takes) in [(2, false), (3, false), (6, true)] {
@@ -1279,6 +1302,27 @@ fn a_spoiled_last_piece_is_done_though_new_peers_keep_joining() {
                 assert!(time <= s(alone * tries), "{time:?}");
                 assert!(fetched <= mib * tries, "{fetched} MiB");
             }
+        }
+    }
+}
+
+#[test]
+fn silent_peers_do_not_keep_a_piece_from_those_on_probation() {
+    // A peer that never sends anything joins every 30 seconds, and all others
+    // had a part in a failed piece.
+    for (pieces, mib) in [(10, 16), (40, 4)] {
+        let info = info(mib << 20, &[pieces * (mib << 20)]);
+        for seed in 0..30 {
+            let mut random = Random::new(seed);
+            let mut speeds = vec![20];
+            speeds.extend((0..8).map(|_| 50 + random.below(151) as u64));
+            let joiners = Joiners {
+                every: s(30),
+                speed: 0,
+            };
+            let race = Race::run_with(&info, seed, &speeds, true, Some(joiners));
+            // One good peer after another could do all of it in this time.
+            assert!(race.now < s(600), "seed {seed}: {:?}", race.now);
         }
     }
 }
