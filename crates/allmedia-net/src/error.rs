@@ -1,4 +1,4 @@
-use std::{error::Error, fmt};
+use std::{error::Error, fmt, io};
 
 use reqwest::StatusCode;
 use url::Url;
@@ -58,7 +58,14 @@ impl fmt::Display for NetError {
         match self {
             Self::Config(msg) => write!(f, "invalid network config: {msg}"),
             Self::NoHost(url) => write!(f, "URL has no host: {}", ShortUrl(url)),
-            Self::Transport(e) => write!(f, "network error: {e}"),
+            Self::Transport(e) => {
+                write!(f, "network error: ")?;
+                match (cause(e), e.url()) {
+                    (Some(cause), Some(url)) => write!(f, "{cause} ({})", ShortUrl(url)),
+                    (Some(cause), None) => f.write_str(&cause),
+                    (None, _) => e.fmt(f),
+                }
+            }
             Self::Status { status, url } => {
                 write!(f, "server returned {status} for {}", ShortUrl(url))
             }
@@ -105,6 +112,80 @@ impl From<reqwest::Error> for NetError {
         }
         Self::Transport(e)
     }
+}
+
+/// What went wrong, in words for the user. `reqwest` itself only says which
+/// step failed ("error sending request"); the reason is further down the chain
+/// of sources. `None` when no reason is recognised.
+fn cause(e: &reqwest::Error) -> Option<String> {
+    if e.is_redirect() {
+        return Some("too many redirects".into());
+    }
+    if e.is_timeout() {
+        return Some(if e.is_connect() {
+            "timed out while connecting".into()
+        } else {
+            "timed out waiting for the server".into()
+        });
+    }
+    if e.is_dns() {
+        return Some("host not found".into());
+    }
+    if let Some(tls) = chain(e).find_map(|e| e.downcast_ref::<rustls::Error>()) {
+        return Some(format!("the secure connection (TLS) failed: {tls}"));
+    }
+    if e.is_builder() {
+        // The header types of the `http` crate are wrapped out of reach, so
+        // their wording is all there is to go by.
+        return chain(e).find_map(|e| match e.to_string().as_str() {
+            "invalid HTTP header name" => Some("invalid header name in the request".into()),
+            "failed to parse header value" => Some("invalid header value in the request".into()),
+            _ => None,
+        });
+    }
+
+    // The innermost one: the layers above wrap it as `ErrorKind::Other`.
+    let io = chain(e)
+        .filter_map(|e| e.downcast_ref::<io::Error>())
+        .last();
+    let kind = io.map(io::Error::kind);
+    if e.is_connect() {
+        let https = e.url().is_some_and(|url| url.scheme() == "https");
+        return match (kind?, io?) {
+            (io::ErrorKind::ConnectionRefused, _) => Some("connection refused".into()),
+            // TCP connects without reading, so this is the TLS handshake.
+            (io::ErrorKind::UnexpectedEof, _) if https => {
+                Some("the secure connection (TLS) failed: the server closed the connection".into())
+            }
+            (_, io) => Some(format!("could not connect: {io}")),
+        };
+    }
+    let cut = matches!(
+        kind,
+        Some(
+            io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::BrokenPipe
+        )
+    );
+    // A connection closed before the first byte of a reply has no `io::Error`
+    // behind it, only hyper's own error, whose type is not at hand here.
+    let no_reply =
+        || chain(e).any(|e| e.to_string() == "connection closed before message completed");
+    (cut || no_reply()).then(|| "the connection closed before the reply was complete".into())
+}
+
+/// Every error below `e`, outermost first. Looks inside `io::Error` too, whose
+/// `source` skips the error it wraps.
+fn chain<'a>(e: &'a reqwest::Error) -> impl Iterator<Item = &'a (dyn Error + 'static)> {
+    fn below<'a>(e: &'a (dyn Error + 'static)) -> Option<&'a (dyn Error + 'static)> {
+        match e.downcast_ref::<io::Error>().and_then(io::Error::get_ref) {
+            Some(inner) => Some(inner),
+            None => e.source(),
+        }
+    }
+    std::iter::successors(e.source(), |e| below(*e))
 }
 
 /// Prints a link as scheme, host and path: enough to recognise it, without

@@ -609,6 +609,178 @@ async fn connection_refused_is_a_transport_error() {
     assert!(matches!(err, NetError::Transport(_)), "got {err:?}");
 }
 
+/// The message of a failed GET of `url` (with a secret in its query), tried once.
+async fn failure(mut url: Url, config: NetConfig) -> String {
+    url.set_query(Some("sig=s3cr3t"));
+    let net = Net::new(&NetConfig {
+        retry: RetryPolicy::NONE,
+        ..config
+    })
+    .unwrap();
+    let err = match net.send_builder(net.get(url)).await {
+        Ok(res) => res.bytes().await.unwrap_err(),
+        Err(err) => err,
+    };
+    let text = err.to_string();
+    assert!(!text.contains("sig") && !text.contains("s3cr3t"), "{text}");
+    text
+}
+
+/// Accepts connections and writes `reply` after the request, then closes.
+async fn raw_server(reply: &'static [u8]) -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let _ = socket.write_all(reply).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn message_names_an_unknown_host() {
+    let url = Url::parse("http://no-such-host.invalid/file.bin").unwrap();
+    assert_eq!(
+        failure(url, NetConfig::default()).await,
+        "network error: host not found (http://no-such-host.invalid/file.bin)"
+    );
+}
+
+#[tokio::test]
+async fn message_names_a_refused_connection() {
+    // Port 1 is reserved and unused.
+    let url = Url::parse("http://127.0.0.1:1/f").unwrap();
+    assert_eq!(
+        failure(url.clone(), NetConfig::default()).await,
+        format!("network error: connection refused ({url})")
+    );
+}
+
+#[tokio::test]
+async fn message_names_a_timeout() {
+    let config = NetConfig {
+        read_timeout: Duration::from_millis(100),
+        ..NetConfig::default()
+    };
+    // No reply at all.
+    let (url, _) = serve(vec![Reply {
+        delay: Duration::from_secs(5),
+        ..Reply::ok("late")
+    }])
+    .await;
+    let text = failure(url, config.clone()).await;
+    assert!(
+        text.starts_with("network error: timed out waiting for the server ("),
+        "{text}"
+    );
+
+    // A reply that stops half way.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = Url::parse(&format!("http://{}/f", listener.local_addr().unwrap())).unwrap();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_request(&mut socket).await;
+        let head = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhalf";
+        socket.write_all(head).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+    let text = failure(url, config).await;
+    assert!(
+        text.starts_with("network error: timed out waiting for the server ("),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn message_names_a_tls_failure() {
+    // A plain HTTP server, and one that hangs up on the handshake.
+    for reply in [&b"HTTP/1.1 400 Bad Request\r\n\r\n"[..], b""] {
+        let addr = raw_server(reply).await;
+        let url = Url::parse(&format!("https://{addr}/f")).unwrap();
+        let text = failure(url, NetConfig::default()).await;
+        assert!(
+            text.starts_with("network error: the secure connection (TLS) failed: "),
+            "{text}"
+        );
+        assert!(text.ends_with(&format!("(https://{addr}/f)")), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn message_names_too_many_redirects() {
+    let (url, _) = serve(vec![Reply {
+        headers: "Location: /file?sig=s3cr3t\r\n",
+        ..Reply::status("302 Found")
+    }])
+    .await;
+    assert_eq!(
+        failure(url.clone(), NetConfig::default()).await,
+        format!("network error: too many redirects ({url})")
+    );
+}
+
+#[tokio::test]
+async fn message_names_a_connection_that_closed_early() {
+    for reply in [
+        // No reply, half a head, half a body, half of a chunked body.
+        &b""[..],
+        b"HTTP/1.1 200 OK\r\nContent-",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhalf",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\na\r\nhalf",
+    ] {
+        let url = Url::parse(&format!("http://{}/f", raw_server(reply).await)).unwrap();
+        assert_eq!(
+            failure(url.clone(), NetConfig::default()).await,
+            format!("network error: the connection closed before the reply was complete ({url})"),
+            "after {:?}",
+            String::from_utf8_lossy(reply)
+        );
+    }
+}
+
+#[tokio::test]
+async fn chunk_errors_name_the_link() {
+    let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhalf";
+    let url = Url::parse(&format!("http://{}/f", raw_server(reply).await)).unwrap();
+    let net = Net::new(&fast_retry_config()).unwrap();
+    let mut res = net.send_builder(net.get(url.clone())).await.unwrap();
+    let err = loop {
+        match res.chunk().await {
+            Ok(chunk) => assert!(chunk.is_some(), "a cut body must not end cleanly"),
+            Err(err) => break err,
+        }
+    };
+    assert_eq!(
+        err.to_string(),
+        format!("network error: the connection closed before the reply was complete ({url})")
+    );
+}
+
+#[tokio::test]
+async fn message_names_an_invalid_header() {
+    let net = Net::new(&fast_retry_config()).unwrap();
+    let url = Url::parse("http://127.0.0.1:1/f?sig=s3cr3t").unwrap();
+    for (name, value, what) in [
+        ("X-Bad Name", "v", "name"),
+        ("X-Name", "line\nbreak", "value"),
+    ] {
+        let request = net.get(url.clone()).header(name, value);
+        let text = net.send_builder(request).await.unwrap_err().to_string();
+        assert!(
+            text.starts_with(&format!(
+                "network error: invalid header {what} in the request"
+            )),
+            "{text}"
+        );
+        assert!(!text.contains("s3cr3t"), "{text}");
+    }
+}
+
 /// Real HTTPS through rustls + ring. Needs the internet, so it only runs with
 /// `cargo test -- --ignored`.
 #[tokio::test]

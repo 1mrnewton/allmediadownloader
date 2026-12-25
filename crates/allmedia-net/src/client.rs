@@ -185,6 +185,15 @@ fn install_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
+/// A failure while reading a body. `reqwest` doesn't always say of which link.
+fn body_error(e: reqwest::Error, url: &Url) -> NetError {
+    let e = match e.url() {
+        Some(_) => e,
+        None => e.with_url(url.clone()),
+    };
+    e.into()
+}
+
 /// A server's reply: always 2xx from [`Net::send`], any status from
 /// [`Net::send_any`]. Holds its host slot until dropped.
 #[derive(Debug)]
@@ -222,17 +231,22 @@ impl NetResponse {
     /// Next piece of the body, or `None` at the end. This is how the engine
     /// streams large files without holding them in memory.
     pub async fn chunk(&mut self) -> Result<Option<Bytes>, NetError> {
-        Ok(self.response.chunk().await?)
+        match self.response.chunk().await {
+            Ok(chunk) => Ok(chunk),
+            Err(e) => Err(body_error(e, self.url())),
+        }
     }
 
     /// Whole body. Only for small responses (pages, API JSON).
     pub async fn bytes(self) -> Result<Bytes, NetError> {
-        Ok(self.response.bytes().await?)
+        let url = self.url().clone();
+        self.response.bytes().await.map_err(|e| body_error(e, &url))
     }
 
     /// Whole body as text, read as UTF-8 whatever charset the server names.
     /// Bytes that aren't valid UTF-8 become `U+FFFD`.
     pub async fn text(self) -> Result<String, NetError> {
-        Ok(self.response.text().await?)
+        let url = self.url().clone();
+        self.response.text().await.map_err(|e| body_error(e, &url))
     }
 }
