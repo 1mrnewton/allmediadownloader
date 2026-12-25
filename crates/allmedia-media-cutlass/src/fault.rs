@@ -68,8 +68,13 @@ fn why_unreadable(error: &Error, len: u64) -> String {
             format!("it is cut short: it ends after {len} bytes and should have at least {needed}")
         }
         Error::Truncated { at, .. } => format!("it is damaged near byte {at}"),
+        // A part that would end after the file does: the usual sign of a
+        // download that stopped early.
+        Error::HostileSize { at, claimed } if at.saturating_add(*claimed) > len => format!(
+            "it is cut short: it ends after {len} bytes, inside a part of {claimed} bytes that starts at byte {at}"
+        ),
         Error::HostileSize { at, claimed } => {
-            format!("it is damaged: a size of {claimed} bytes at byte {at} runs past its end")
+            format!("it is damaged: a size of {claimed} bytes at byte {at} does not fit")
         }
         Error::SampleExtendsPastMedia { offset, size } => format!(
             "it is cut short or damaged: {size} bytes of media are expected at byte {offset}"
@@ -120,7 +125,11 @@ mod tests {
                 at: 8,
                 claimed: 4_000_000
             }),
-            "it is damaged: a size of 4000000 bytes at byte 8 runs past its end"
+            "it is cut short: it ends after 1000 bytes, inside a part of 4000000 bytes that starts at byte 8"
+        );
+        assert_eq!(
+            why(Error::HostileSize { at: 8, claimed: 4 }),
+            "it is damaged: a size of 4 bytes at byte 8 does not fit"
         );
         assert_eq!(
             why(Error::SampleExtendsPastMedia {

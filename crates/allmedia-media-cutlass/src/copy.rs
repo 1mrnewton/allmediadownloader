@@ -513,7 +513,21 @@ fn protected(stream: &Stream) -> bool {
 fn copyable(stream: &Stream) -> Result<allmedia_media::Codec, String> {
     let entry = stream.params.sample_entry;
     let code = String::from_utf8_lossy(&entry).into_owned();
+    let what = match stream.params.kind {
+        MediaKind::Video(_) => "video",
+        _ => "audio",
+    };
     match (stream.params.codec, &entry) {
+        // Without the decoder's settings the copy could not be played. A
+        // sound track with none is also not known to be AAC at all: the
+        // settings are where an "mp4a" track says what it is.
+        (CodecId::H264 | CodecId::Hevc | CodecId::Av1 | CodecId::Aac, _)
+            if stream.params.extradata.is_empty() =>
+        {
+            Err(format!(
+                "its {what} (\"{code}\") comes without the settings a player needs to decode it"
+            ))
+        }
         (CodecId::H264, b"avc1" | b"avc3") => Ok(VideoCodec::H264.into()),
         (CodecId::Hevc, b"hvc1" | b"hev1") => Ok(VideoCodec::Hevc.into()),
         (CodecId::Hevc, b"dvh1" | b"dvhe") => Err(format!(
@@ -522,17 +536,36 @@ fn copyable(stream: &Stream) -> Result<allmedia_media::Codec, String> {
         (CodecId::Av1, b"av01") => Ok(VideoCodec::Av1.into()),
         (CodecId::Aac, b"mp4a") => Ok(AudioCodec::Aac.into()),
         (codec, _) => {
-            let what = match stream.params.kind {
-                MediaKind::Video(_) => "video",
-                _ => "audio",
-            };
-            let name = match codec {
-                CodecId::Unknown(_) => format!("\"{code}\""),
-                named => format!("{named:?} (\"{code}\")"),
+            let name = match name(codec) {
+                Some(name) => format!("{name} (\"{code}\")"),
+                None => format!("\"{code}\""),
             };
             Err(format!("its {what} is {name}, which can't be copied yet"))
         }
     }
+}
+
+/// A codec's name as people write it, for the ones a site may serve.
+fn name(codec: CodecId) -> Option<&'static str> {
+    Some(match codec {
+        CodecId::H264 => "H.264",
+        CodecId::Hevc => "HEVC",
+        CodecId::Av1 => "AV1",
+        CodecId::Vp8 => "VP8",
+        CodecId::Vp9 => "VP9",
+        CodecId::Mpeg4 => "MPEG-4 video",
+        CodecId::Mpeg2 => "MPEG-2 video",
+        CodecId::Aac => "AAC",
+        CodecId::Opus => "Opus",
+        CodecId::Mp3 => "MP3",
+        CodecId::Flac => "FLAC",
+        CodecId::Vorbis => "Vorbis",
+        CodecId::Alac => "Apple Lossless",
+        CodecId::Ac3 => "AC-3",
+        CodecId::Eac3 => "E-AC-3",
+        CodecId::Pcm => "uncompressed sound",
+        _ => return None,
+    })
 }
 
 /// A track as the output is told about it: everything the input said,
@@ -544,4 +577,127 @@ fn outgoing(stream: &Stream, track: &Track) -> StreamParams {
         params.language = code;
     }
     params
+}
+
+#[cfg(test)]
+mod tests {
+    use cutlass_isobmff::Timescale;
+
+    use super::*;
+
+    fn track() -> Track {
+        Track {
+            from: 7,
+            to: 1,
+            timescale: 1000,
+            kind: StreamKind::Video,
+            edits: vec![],
+            wrote: StreamDesc::video(VideoCodec::H264),
+            first_decode: None,
+            expected: 0,
+            clock: 0,
+            held: None,
+            first_shown: 0,
+            last_shown_end: 0,
+            samples: 0,
+        }
+    }
+
+    /// A 40 ms sample decoded at `dts` and shown `offset` later.
+    fn packet(dts: i64, offset: i64) -> Packet {
+        Packet {
+            track_id: 7,
+            payload: vec![0; 4],
+            dts,
+            pts: dts + offset,
+            duration: 40,
+            timescale: Timescale(1000),
+            keyframe: offset == 0,
+        }
+    }
+
+    /// Feeds samples through a track and returns what is written, as
+    /// (decode time, show time, length).
+    fn written(track: &mut Track, packets: Vec<Packet>) -> Vec<(i64, i64, u32)> {
+        let mut out: Vec<Packet> = packets
+            .into_iter()
+            .filter_map(|packet| track.take(packet))
+            .collect();
+        out.extend(track.last());
+        out.iter()
+            .inspect(|packet| assert_eq!(packet.track_id, 1))
+            .map(|packet| (packet.dts, packet.pts, packet.duration))
+            .collect()
+    }
+
+    #[test]
+    fn decode_times_start_at_zero_wherever_the_input_starts() {
+        let mut track = track();
+        let out = written(
+            &mut track,
+            vec![packet(90_000, 80), packet(90_040, 0), packet(90_080, 40)],
+        );
+        assert_eq!(out, [(0, 80, 40), (40, 40, 40), (80, 120, 40)]);
+        assert_eq!(
+            track.span(),
+            Some(Span {
+                first_decode: 90_000,
+                first_shown: 40,
+                last_shown_end: 160,
+            })
+        );
+    }
+
+    #[test]
+    fn a_hole_is_bridged_by_the_sample_before_it() {
+        let mut track = track();
+        // Two samples, a piece of 400 ms missing, two more.
+        let out = written(
+            &mut track,
+            vec![packet(0, 0), packet(40, 0), packet(480, 0), packet(520, 0)],
+        );
+        assert_eq!(
+            out,
+            [(0, 0, 40), (40, 40, 440), (480, 480, 40), (520, 520, 40)],
+            "everything after the hole keeps its time"
+        );
+    }
+
+    #[test]
+    fn a_break_in_the_clock_is_closed_up() {
+        // A jump of an hour is no hole: the samples follow on.
+        let mut far = track();
+        let out = written(&mut far, vec![packet(0, 0), packet(3_600_000, 0)]);
+        assert_eq!(out, [(0, 0, 40), (40, 40, 40)]);
+
+        // So does a clock that starts again from zero.
+        let mut back = track();
+        let out = written(
+            &mut back,
+            vec![
+                packet(5000, 0),
+                packet(5040, 0),
+                packet(0, 0),
+                packet(40, 0),
+            ],
+        );
+        assert_eq!(
+            out,
+            [(0, 0, 40), (40, 40, 40), (80, 80, 40), (120, 120, 40)]
+        );
+    }
+
+    #[test]
+    fn a_track_without_samples_has_no_span() {
+        let mut track = track();
+        assert_eq!(track.last(), None);
+        assert_eq!(track.span(), None);
+    }
+
+    #[test]
+    fn codecs_are_named_as_people_write_them() {
+        assert_eq!(name(CodecId::Mp3), Some("MP3"));
+        assert_eq!(name(CodecId::Vp9), Some("VP9"));
+        assert_eq!(name(CodecId::Unknown(*b"xxxx")), None);
+    }
 }
