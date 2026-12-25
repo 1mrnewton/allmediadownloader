@@ -1,2 +1,8 @@
-//! The distributed hash table (BEP 5): finding peers without a tracker. Not
-//! written yet.
+//! The distributed hash table (BEP 5): finding peers without a tracker. In
+//! work: the parts are here, the node that joins them is not.
+
+#![allow(dead_code, unused_imports, reason = "used by the parts still to come")]
+
+mod id;
+
+pub use id::{Contact, NodeId};
