@@ -169,6 +169,37 @@ fn an_error_whose_message_cannot_be_read_still_arrives() {
 }
 
 #[test]
+fn error_text_of_any_length_is_cut_to_a_few_kilobytes() {
+    let mut js = sandbox();
+    let error = js
+        .eval(
+            "var error = new Error('m'.repeat(5000000));
+             error.name = 'N'.repeat(5000000);
+             error.stack = 's'.repeat(5000000);
+             throw error;",
+        )
+        .expect_err("throws");
+    let JsError::Exception {
+        name,
+        message,
+        stack,
+    } = error
+    else {
+        panic!("expected an exception")
+    };
+    assert_eq!(name.len(), 256);
+    assert_eq!(message.len(), 8 * 1024);
+    assert_eq!(stack.len(), 8 * 1024);
+    assert!(message.starts_with("mmmm") && message.ends_with("m..."));
+
+    let error = js.eval("throw 't'.repeat(5000000)").expect_err("throws");
+    assert!(
+        matches!(&error, JsError::Exception { message, .. } if message.len() == 8 * 1024),
+        "a thrown string is cut too"
+    );
+}
+
+#[test]
 fn a_syntax_error_is_reported_as_one() {
     let mut js = sandbox();
     for source in [
