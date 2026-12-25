@@ -125,7 +125,7 @@ impl Row {
             }
             State::FindingMedia | State::Paused => [host(), None, None],
             // Without a size there is no split into connections to speak of,
-            // and what is there of the row says less.
+            // and the row names only its host.
             State::Downloading if self.job.total.is_none() => [host(), None, None],
             State::Downloading => {
                 let several = (self.connections > 1).then_some(self.connections);
@@ -191,9 +191,9 @@ impl Row {
         }
     }
 
-    /// The two lines of the last column: the speed of a transfer over the
-    /// time left, when that is known, and under nothing when a finished one
-    /// finished. Every other state leaves the column empty.
+    /// The two lines of the last column. A transfer has its speed and, when
+    /// it is known, the time left. A done row has only the second line: when
+    /// it finished. Every other state leaves the column empty.
     pub(super) fn rate_text(&self, today: Option<Day>) -> (Option<String>, Option<String>) {
         match self.state() {
             State::Downloading => (
