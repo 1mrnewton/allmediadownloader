@@ -116,6 +116,7 @@ version = "0.1.0"
 dependencies = [
  "allmedia-net",
  "allmedia-testkit",
+ "percent-encoding",
  "serde",
  "serde_json",
  "tokio",

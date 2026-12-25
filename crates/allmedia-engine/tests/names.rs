@@ -1,0 +1,67 @@
+//! The name a file gets from what its server sent and from its link. Every
+//! name here goes through a real probe of a local server that answers with the
+//! exact bytes of the test: header values are bytes, and some of these are not
+//! UTF-8, so a `String` can't hold them.
+
+#![allow(clippy::unwrap_used)]
+
+use allmedia_engine::{Engine, UrlSource};
+use allmedia_net::{Net, NetConfig, Url};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
+
+/// Probes `path` on a server that answers with this `Content-Disposition`, and
+/// returns the name the file gets.
+async fn name(path: &str, disposition: Option<&[u8]>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}{path}", listener.local_addr().unwrap());
+
+    let mut answer = b"HTTP/1.1 206 Partial Content\r\n\
+        Content-Range: bytes 0-0/10\r\n\
+        Content-Length: 1\r\n\
+        Connection: close\r\n"
+        .to_vec();
+    if let Some(value) = disposition {
+        answer.extend_from_slice(b"Content-Disposition: ");
+        answer.extend_from_slice(value);
+        answer.extend_from_slice(b"\r\n");
+    }
+    answer.extend_from_slice(b"\r\nx");
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            assert_ne!(socket.read_buf(&mut request).await.unwrap(), 0);
+        }
+        socket.write_all(&answer).await.unwrap();
+        String::from_utf8(request).unwrap()
+    });
+
+    let engine = Engine::new(Net::new(&NetConfig::default()).unwrap());
+    let source = UrlSource::new(Url::parse(&url).unwrap());
+    let info = engine.probe(&source).await.unwrap();
+    // The answer was understood, not only its name.
+    assert_eq!(info.total, Some(10));
+    let request = server.await.unwrap();
+    assert!(
+        request.starts_with(&format!("GET {path} ")),
+        "the link changed on its way: {request}"
+    );
+    info.filename
+}
+
+/// The name in the link of a file whose server sends none.
+async fn from_link(path: &str) -> String {
+    name(path, None).await
+}
+
+#[tokio::test]
+async fn percent_signs_that_escape_nothing_stay() {
+    assert_eq!(from_link("/100%+5off.zip").await, "100%+5off.zip");
+    assert_eq!(from_link("/100%-5off.zip").await, "100%-5off.zip");
+    assert_eq!(from_link("/50%zz.zip").await, "50%zz.zip");
+    assert_eq!(from_link("/all%20of%20100%").await, "all of 100%");
+    assert_eq!(from_link("/%E6%97%A5%e6%9c%ac.zip").await, "日本.zip");
+}

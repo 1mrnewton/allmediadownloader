@@ -2,6 +2,7 @@
 //! ranges, what is it called, and has it changed since last time.
 
 use allmedia_net::{Net, NetError, NetResponse, StatusCode, Url, header};
+use percent_encoding::percent_decode_str;
 
 use crate::{EngineError, SourceRequest, source::is_credential};
 
@@ -264,24 +265,11 @@ fn filename_from_url(url: &Url) -> Option<String> {
     percent_decode(last)
 }
 
-/// Decodes `%XX` escapes as UTF-8. `None` if the result isn't valid UTF-8.
-pub(crate) fn percent_decode(input: &str) -> Option<String> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
-            if let Some(b) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
-                out.push(b);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).ok()
+/// Decodes `%XX` escapes as UTF-8. A `%` that starts no escape stays. `None`
+/// if the result isn't valid UTF-8.
+fn percent_decode(input: &str) -> Option<String> {
+    let text = percent_decode_str(input).decode_utf8().ok()?;
+    Some(text.into_owned())
 }
 
 /// The longest name [`sanitize_filename`] returns, in bytes. Filesystems
@@ -419,6 +407,7 @@ mod tests {
         assert_eq!(percent_decode("a%20b").as_deref(), Some("a b"));
         assert_eq!(percent_decode("100%").as_deref(), Some("100%"));
         assert_eq!(percent_decode("%zz").as_deref(), Some("%zz"));
+        assert_eq!(percent_decode("%+5%-5").as_deref(), Some("%+5%-5"));
         assert_eq!(percent_decode("%ff"), None, "invalid UTF-8");
     }
 
@@ -534,6 +523,19 @@ mod tests {
         let (url, sent) = login_sent(source(from), from);
         assert_eq!(url, "https://site.example/get");
         assert_eq!(sent, ["Basic dXNlcjo="]);
+    }
+
+    #[test]
+    fn a_login_that_does_not_decode_goes_out_as_it_is_written() {
+        for (login, basic) in [
+            // Not UTF-8. base64("us%FFer:p%ss")
+            ("us%FFer:p%ss", "Basic dXMlRkZlcjpwJXNz"),
+            // A sign is not a hex digit. base64("user:5%+5")
+            ("user:5%+5", "Basic dXNlcjo1JSs1"),
+        ] {
+            let from = format!("https://{login}@site.example/get");
+            assert_eq!(login_sent(source(&from), &from).1, [basic], "{login}");
+        }
     }
 
     #[test]
