@@ -1,6 +1,5 @@
 use std::{
     collections::VecDeque,
-    f64::consts::TAU,
     time::{Duration, Instant},
 };
 
@@ -25,22 +24,11 @@ impl Progress {
     }
 }
 
-/// The displayed speed looks back at least this far: over several writes of a
-/// usual transfer, and a stall still shows quickly.
+/// The displayed speed looks back this far. A silence as long is a stall.
 const SPEED_WINDOW: Duration = Duration::from_secs(5);
 
-/// A slow transfer needs a longer look back, up to this. Beyond it a transfer
-/// that has stopped would look alive for too long.
-const LONGEST_WINDOW: Duration = Duration::from_secs(30);
-
-/// In between, the window is the time the last 8 MiB took. That is four write
-/// buffers of 256 KiB from each of eight connections (the engine's defaults).
-/// With that many it hardly matters how the writes of different connections
-/// fall. Two of each leave the speed up to 30% off.
-const WINDOW_BYTES: u64 = 8 * 1024 * 1024;
-
-/// The time left looks back six times as far as the speed, up to this.
-const LONGEST_ETA_WINDOW: Duration = Duration::from_secs(60);
+/// The time left looks back further: it should be calm.
+const ETA_WINDOW: Duration = Duration::from_secs(30);
 
 /// The time left follows the counter this gently. A few writes that land
 /// together near the end would otherwise take seconds off it at once.
@@ -50,12 +38,14 @@ const ETA_EASE: Duration = Duration::from_secs(2);
 /// close together would be a spike.
 const SETTLED: Duration = Duration::from_secs(1);
 
+/// The share of a window, at either end, over which the weight rises or falls.
+const EDGE: f64 = 0.2;
+
 /// Points kept are at least this far apart, however often the meter is fed.
 const POINT_SPACING: Duration = Duration::from_millis(250);
 
-/// Enough points for [`LONGEST_ETA_WINDOW`] at [`POINT_SPACING`], and a few
-/// more.
-const MAX_POINTS: usize = 256;
+/// Enough points for [`ETA_WINDOW`] at [`POINT_SPACING`], and a few more.
+const MAX_POINTS: usize = 128;
 
 /// What the counter had risen to, and when.
 #[derive(Debug, Clone, Copy, Default)]
@@ -85,31 +75,22 @@ impl Rise {
 }
 
 /// Turns repeated `downloaded` readings into a speed and a time left. Call
-/// [`SpeedMeter::sample`] on a timer, best every 100 ms. Readings further apart
-/// see a write later than it came: a transfer that writes every 2 s and is read
-/// once a second can show up to 20% off.
+/// [`SpeedMeter::sample`] on a timer, best every 100 ms.
 ///
-/// The speed is an average over the last few seconds, or over the time since
-/// the start while that is shorter.
+/// The speed is an average over the last 5 s, or over the time since bytes began
+/// to flow while that is shorter. Two things keep a steady transfer steady,
+/// though connections add to the counter one write at a time:
 ///
-/// Connections add to the counter one write at a time, each at its own pace.
-/// The meter expects no more than writes of up to 256 KiB. With those, the
-/// counter of a slow transfer can stand still for ten seconds, or rise twice in
-/// a tenth of one. Two things keep a steady transfer steady:
+/// - The bytes of a write count as arriving evenly since the write before, and
+///   those of the next as already on their way.
+/// - The first and last second of the 5 count less, so that a write enters and
+///   leaves the average gradually.
 ///
-/// - The average is weighted: the middle of the window counts most and its ends
-///   hardly at all. A write then enters and leaves it gradually. In a plain
-///   average each write would step in at one end and out at the other.
-/// - While the window spans only a few writes, the bytes of each count as
-///   arriving evenly since the one before, and those of the next as already on
-///   their way.
-///
-/// The window is 5 s from 1.6 MiB/s up, and grows to 30 s for slower transfers.
-/// The speed falls during a silence, and one as long as the window is a stall,
-/// with a speed of 0. After a stall the averages start afresh.
-///
-/// When connections finish they write what is left in their buffers. If those
-/// are large for the speed, the last seconds can read up to 20% too fast.
+/// The speed falls during a silence. Once nothing has been written for 5 s it is
+/// a stall, with a speed of 0. A connection can write what it holds up to half a
+/// second after the last byte came in, and the 5 s start there. After a stall
+/// the averages start afresh. A transfer so slow that its writes are further
+/// apart than that (16 KiB at under 3 KB/s) reads 0 between them.
 #[derive(Debug, Clone)]
 pub struct SpeedMeter {
     /// When the first reading was taken.
@@ -179,27 +160,23 @@ impl SpeedMeter {
             return 0;
         };
 
-        let window = self.window();
-        self.speed = if now - self.latest.at >= window {
+        self.speed = if now - self.latest.at >= SPEED_WINDOW {
             0
         } else {
-            self.average(now, window, self.since(SPEED_WINDOW))
-                .0
-                .round() as u64
+            self.average(now, SPEED_WINDOW, self.since()).0.round() as u64
         };
 
         let flowing = now - first.at.max(self.resumed);
         let before = self.eta.take();
         if flowing >= SETTLED {
-            let window = (window * 6).min(LONGEST_ETA_WINDOW);
             // The wait for the first write says little about the rest: the
             // server may have been slow to answer. It is left out as soon as
             // there is enough without it.
-            let mut since = self.since(SETTLED);
+            let mut since = self.since();
             if self.latest.at - first.at >= first.at * 2 {
                 since = since.max(first.at);
             }
-            let (speed, pending) = self.average(now, window, since);
+            let (speed, pending) = self.average(now, ETA_WINDOW, since);
             let counted = self.latest.bytes as f64 + pending;
             let arrived = before.map_or(counted, |before| {
                 let expected = before.arrived + speed * step.as_secs_f64();
@@ -244,7 +221,7 @@ impl SpeedMeter {
         let rise = Point { at: now, bytes };
         if self.first.is_none() {
             self.first = Some(rise);
-        } else if now - self.latest.at >= self.window() {
+        } else if now - self.latest.at >= SPEED_WINDOW {
             self.resumed = now;
         }
         // Keeps the first rise, and one that a silence follows.
@@ -261,29 +238,13 @@ impl SpeedMeter {
     }
 
     /// How far back an average may look: to the start, or to the end of the last
-    /// stall once bytes have flowed for `enough` since.
-    fn since(&self, enough: Duration) -> Duration {
-        if self.latest.at >= self.resumed + enough {
+    /// stall once bytes have flowed for a moment since.
+    fn since(&self) -> Duration {
+        if self.latest.at >= self.resumed + SETTLED {
             self.resumed
         } else {
             Duration::ZERO
         }
-    }
-
-    /// How far the displayed speed looks back: the time [`WINDOW_BYTES`] took
-    /// to arrive, within bounds. A silence does not make it longer.
-    fn window(&self) -> Duration {
-        let since = self.since(SPEED_WINDOW);
-        let mut taken = Duration::ZERO;
-        let mut arrived = 0;
-        for p in self.points.iter().rev().take_while(|p| p.at >= since) {
-            (taken, arrived) = (self.latest.at - p.at, self.latest.bytes - p.bytes);
-            if arrived >= WINDOW_BYTES {
-                break;
-            }
-        }
-        let secs = taken.as_secs_f64() * WINDOW_BYTES as f64 / arrived.max(1) as f64;
-        Duration::from_secs_f64(secs.min(LONGEST_WINDOW.as_secs_f64())).max(SPEED_WINDOW)
     }
 
     /// The weighted average speed over the last `window`, but not from before
@@ -302,22 +263,15 @@ impl SpeedMeter {
             to: self.latest.at + waited,
             bytes: longest.speed() * waited.as_secs_f64(),
         };
-
-        // Where a time lies in the window, from 0 to 1.
-        let place = |at: Duration| at.saturating_sub(start).as_secs_f64() / length;
-        let speed = if start > since && longest.wait().as_secs_f64() * 4.0 < length {
-            // Enough writes that each can count when it was seen.
-            rises()
-                .map(|rise| rise.bytes * (1.0 - (TAU * place(rise.to)).cos()) / length)
-                .sum()
-        } else {
-            // The share of the weight that lies before a time.
-            let share = |at: Duration| place(at) - (TAU * place(at)).sin() / TAU;
-            rises()
-                .chain((!waited.is_zero()).then_some(next))
-                .map(|rise| rise.speed() * (share(rise.to) - share(rise.from)))
-                .sum()
+        // The share of the weight that lies before a time.
+        let share = |at: Duration| {
+            let place = at.saturating_sub(start).as_secs_f64() / length;
+            weight_before(place)
         };
+        let speed = rises()
+            .chain((!waited.is_zero()).then_some(next))
+            .map(|rise| rise.speed() * (share(rise.to) - share(rise.from)))
+            .sum();
         (speed, next.bytes)
     }
 
@@ -354,6 +308,20 @@ impl SpeedMeter {
                 rise
             })
     }
+}
+
+/// The share of a window's weight that lies before `place`, which runs from 0 to
+/// 1. The weight is even but for the first and last [`EDGE`].
+fn weight_before(place: f64) -> f64 {
+    let ramp = |edge: f64| edge * edge / (2.0 * EDGE);
+    let sum = if place < EDGE {
+        ramp(place)
+    } else if place <= 1.0 - EDGE {
+        place - EDGE / 2.0
+    } else {
+        1.0 - EDGE - ramp(1.0 - place)
+    };
+    sum / (1.0 - EDGE)
 }
 
 impl Default for SpeedMeter {
@@ -399,7 +367,7 @@ mod tests {
         // The lower of 3000 bytes in 2 s and, from the first rise on, 2000 in 1.
         assert_eq!(m.sample(at(2), 3000), 1500);
         // The middle of the 3 s counts most.
-        assert_eq!(m.sample(at(3), 5000), 1804);
+        assert_eq!(m.sample(at(3), 5000), 1708);
 
         let p = Progress {
             downloaded: 5000,
@@ -422,6 +390,6 @@ mod tests {
         assert_eq!(m.points.capacity(), room);
         assert!(m.speed.abs_diff(1_000_000) < 10);
         // The points still reach back over the longer window.
-        assert!(m.latest.at - m.points[0].at >= LONGEST_ETA_WINDOW);
+        assert!(m.latest.at - m.points[0].at >= ETA_WINDOW);
     }
 }

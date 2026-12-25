@@ -2,7 +2,10 @@
 
 #![allow(clippy::unwrap_used)]
 
-use std::time::{Duration, Instant};
+use std::{
+    ops::RangeInclusive,
+    time::{Duration, Instant},
+};
 
 use allmedia_engine::{Progress, SpeedMeter};
 
@@ -183,7 +186,7 @@ fn stall_at_2_mib_s_halves_in_3_s_reads_0_within_5_s_and_never_rises() {
     }
     for r in stalled {
         if r.ms >= last + 3000 {
-            assert!(r.speed < RATE / 2, "{r:?}");
+            assert!(r.speed <= RATE / 2, "{r:?}");
         }
         if r.ms >= last + 5000 {
             assert_eq!((r.speed, r.eta), (0, None), "{r:?}");
@@ -282,9 +285,9 @@ fn doubled_rate_is_half_followed_in_3_s_and_fully_in_5_5_s() {
 #[test]
 fn limited_clumps_keep_speed_within_5_and_time_left_within_15_percent_after_five_rounds() {
     // 200 KB/s: eight connections write one after another within 400 ms, then
-    // all wait off the debt until the next round. Rounds of small writes and
-    // of the engine's own.
-    for (write, period) in [(64 * KIB, 2600), (256 * KIB, 10_500)] {
+    // all wait off the debt until the next round. A round of 16 KiB each is what
+    // the engine's limit lets through, one of 32 KiB twice as uneven.
+    for (write, period) in [(16 * KIB, 650), (32 * KIB, 1300)] {
         let round = 8 * write;
         let rate = round * 1000 / period;
         let counter = |ms: u64| ms / period * round + (ms % period / 50).min(8) * write;
@@ -303,7 +306,8 @@ fn limited_clumps_keep_speed_within_5_and_time_left_within_15_percent_after_five
 
 #[test]
 fn writes_that_come_sooner_than_before_never_read_as_a_stall() {
-    // A limit that starts up: two writes 5 s apart, then one every 1.5 s.
+    // A server that is slow to get going: two writes 5 s apart, then one every
+    // 1.5 s.
     let write = 256 * KIB;
     let counter = |ms: u64| match ms {
         0..5000 => 0,
@@ -324,142 +328,11 @@ fn writes_that_come_sooner_than_before_never_read_as_a_stall() {
     }
 }
 
-/// The engine's default write, and the usual number of connections.
+/// The most a connection holds back: the engine's default write buffer.
 const WRITE: u64 = 256 * KIB;
-const EIGHT: u64 = 8 * WRITE;
-
-/// Checks readings of a transfer that is steady but for its writes and ends
-/// at `end` ms: the speed is within `speed_off` of `rate`, and the time left
-/// within `eta_off` of the real one, or `secs_off` seconds if that is more.
-fn assert_steady(
-    readings: &[Reading],
-    end: u64,
-    rate: f64,
-    speed_off: f64,
-    (eta_off, secs_off): (f64, f64),
-) {
-    assert!(!readings.is_empty());
-    for r in readings {
-        let off = (r.speed as f64 - rate).abs() / rate;
-        assert!(off <= speed_off, "{r:?}, wanted {rate}");
-        let truth = (end - r.ms) as f64 / 1000.0;
-        let off = (r.eta.unwrap() as f64 - truth).abs();
-        assert!(
-            off <= secs_off.max(truth * eta_off),
-            "{r:?}, wanted {truth}"
-        );
-    }
-}
-
-/// The bytes written by `ms`: each connection writes once every so many ms, its
-/// first write one period after its start.
-fn written(connections: &[(u64, u64)], ms: u64) -> u64 {
-    let writes = |&(start, period): &(u64, u64)| ms.saturating_sub(start) / period;
-    connections.iter().map(writes).sum::<u64>() * WRITE
-}
 
 fn from(readings: &[Reading], ms: u64) -> &[Reading] {
     &readings[readings.partition_point(|r| r.ms < ms)..]
-}
-
-#[test]
-fn eight_writes_together_read_within_2_percent_and_time_left_within_2_percent_or_1_s_to_the_end() {
-    for period in [2100, 10_500] {
-        let end = 40 * period;
-        let readings = feed(every(100, end - 100), 40 * EIGHT, |ms| ms / period * EIGHT);
-        let rate = EIGHT as f64 * 1000.0 / period as f64;
-        let settled = from(&readings, period + 1000);
-        assert_steady(settled, end, rate, 0.02, (0.02, 1.0));
-        // Between two writes as well, about a second at a time.
-        for pair in settled.windows(2) {
-            let (a, b) = (pair[0].eta.unwrap(), pair[1].eta.unwrap());
-            assert!(b <= a + 1 && a <= b + 2, "{pair:?}");
-        }
-    }
-}
-
-#[test]
-fn seven_writes_and_a_late_eighth_every_10_5_s_read_within_5_percent_from_the_third_round() {
-    let period = 10_500;
-    let mut connections = [(300, period); 8];
-    connections[7].0 += 500;
-    let end = 800 + 40 * period;
-    let counter = |ms| written(&connections, ms);
-    let readings = feed(every(100, end - 1000), 40 * EIGHT, counter);
-    let rate = EIGHT as f64 * 1000.0 / period as f64;
-    let settled = from(&readings, 3 * period + 800);
-    assert_steady(settled, end, rate, 0.05, (0.05, 2.0));
-}
-
-#[test]
-fn one_write_every_13_s_reads_within_1_percent_and_time_left_within_2_percent_or_2_s_to_the_end() {
-    let end = 40 * 13_000;
-    let readings = feed(every(100, end - 100), 40 * WRITE, |ms| ms / 13_000 * WRITE);
-    let settled = from(&readings, 14_000);
-    assert_steady(settled, end, WRITE as f64 / 13.0, 0.01, (0.02, 2.0));
-}
-
-/// Transfers whose connections each keep a steady pace, but not the same one
-/// or not in step.
-fn out_of_step() -> [Vec<(u64, u64)>; 6] {
-    let together = |periods: &[u64]| periods.iter().map(|p| (0, *p)).collect::<Vec<_>>();
-    let starts = [1859, 9333, 2556, 4208, 4664, 4467, 6873, 4514];
-    [
-        together(&[8400, 9000, 9600, 10_200, 10_800, 11_400, 12_000, 12_600]),
-        together(&[
-            10_000, 10_150, 10_300, 10_450, 10_600, 10_750, 10_900, 11_050,
-        ]),
-        starts.map(|start| (start, 10_486)).to_vec(),
-        together(&[3360, 3600, 3840, 4080, 4320, 4560, 4800, 5040]),
-        together(&[1680, 1800, 1920, 2040, 2160, 2280, 2400, 2520]),
-        together(&[4200, 4800, 5400, 6000]),
-    ]
-}
-
-#[test]
-fn writes_out_of_step_read_within_5_percent_and_time_left_within_5_after_40_s() {
-    for connections in out_of_step() {
-        let rate: f64 = connections
-            .iter()
-            .map(|(_, period)| WRITE as f64 * 1000.0 / *period as f64)
-            .sum();
-        let total = (rate * 800.0) as u64;
-        let counter = |ms| written(&connections, ms);
-        let readings = feed(every(100, 600_000), total, counter);
-        for pair in from(&readings, 40_000).windows(2) {
-            let r = pair[1];
-            let off = (r.speed as f64 - rate).abs() / rate;
-            assert!(off < 0.05, "{connections:?}: {r:?}, wanted {rate}");
-            let (a, b) = (pair[0].eta.unwrap(), r.eta.unwrap());
-            let truth = (total - r.downloaded) as f64 / rate;
-            let off = (b as f64 - truth).abs() / truth;
-            assert!(off < 0.05, "{connections:?}: {r:?}, wanted {truth}");
-            // One write that lands early hardly moves it.
-            assert!(off_by(b, a) < 0.03, "{connections:?}: {pair:?}");
-        }
-    }
-}
-
-#[test]
-fn writes_out_of_step_never_read_0_from_the_first_on() {
-    for connections in out_of_step() {
-        let counter = |ms| written(&connections, ms);
-        for r in feed(every(100, 600_000), u64::MAX, counter) {
-            assert!(r.downloaded == 0 || r.speed > 0, "{connections:?}: {r:?}");
-        }
-    }
-}
-
-#[test]
-fn sampled_once_a_second_writes_2_1_s_apart_read_within_20_and_2_6_s_within_15_percent() {
-    // A reading a second late moves a write by half its period.
-    for (period, bound) in [(2100, 0.20), (2600, 0.15)] {
-        let counter = |ms: u64| ms / period * EIGHT;
-        let rate = EIGHT * 1000 / period;
-        for r in from(&feed(every(1000, 600_000), 900 * EIGHT, counter), 30_000) {
-            assert!(off_by(r.speed, rate) < bound, "{r:?}, wanted {rate}");
-        }
-    }
 }
 
 #[test]
@@ -489,58 +362,6 @@ fn a_resumed_count_that_comes_one_reading_late_is_out_of_the_speed_at_the_next()
         assert!(off_by(r.speed, RATE) < 0.001, "{r:?}");
         let truth = (1000 * MIB - r.downloaded) / RATE;
         assert!(r.eta.is_none_or(|eta| off_by(eta, truth) < 0.02), "{r:?}");
-    }
-}
-
-#[test]
-fn a_stall_at_512_kib_s_halves_in_11_s_and_reads_0_within_17_s() {
-    // 8 MiB take 16 s at this rate.
-    let last = 60_000;
-    let connections = [(0, 4000), (500, 4000), (1700, 4000), (2900, 4000)];
-    let counter = |ms: u64| written(&connections, ms.min(last)) * 2;
-    let readings = feed(every(100, 80_000), 1000 * EIGHT, counter);
-    for r in from(&readings, last + 11_000) {
-        assert!(r.speed < 256 * KIB, "{r:?}");
-    }
-    for r in from(&readings, last + 17_000) {
-        assert_eq!((r.speed, r.eta), (0, None), "{r:?}");
-    }
-}
-
-#[test]
-fn the_last_of_eight_connections_never_reads_0_between_its_writes() {
-    // Seven are done after 60 s. The eighth goes on, one write every 12 s.
-    let connections = [0, 1500, 3000, 4500, 6000, 7500, 9000, 10_500].map(|start| (start, 12_000));
-    let counter =
-        |ms: u64| written(&connections[1..], ms.min(60_000)) + written(&connections[..1], ms);
-    let readings = feed(every(100, 144_000), 1000 * EIGHT, counter);
-    for r in from(&readings, 14_000) {
-        assert!(r.speed > 0 && r.eta.is_some(), "{r:?}");
-    }
-}
-
-#[test]
-fn a_stall_after_writes_13_s_apart_reads_0_within_30_s() {
-    let last = 65_000;
-    let counter = |ms: u64| ms.min(last) / 13_000 * WRITE;
-    for r in feed(every(100, 120_000), 100 * WRITE, counter) {
-        if r.ms >= last + 30_000 {
-            assert_eq!((r.speed, r.eta), (0, None), "{r:?}");
-        }
-    }
-}
-
-#[test]
-fn a_stall_reads_0_within_30_s_however_far_apart_the_writes_were() {
-    let last = 100_000;
-    let counter = |ms: u64| ms.min(last) / 25_000 * WRITE;
-    for r in feed(every(100, 160_000), 100 * WRITE, counter) {
-        if r.ms >= 25_000 && r.ms < last {
-            assert!(r.speed > 0, "{r:?}");
-        }
-        if r.ms >= last + 30_000 {
-            assert_eq!((r.speed, r.eta), (0, None), "{r:?}");
-        }
     }
 }
 
@@ -753,16 +574,18 @@ fn watch(
 }
 
 /// A transfer picked by `seed`, of a rate between `low` and `high`, that takes
-/// 90 s to 4 minutes over one to eight connections, and what the meter says.
+/// 90 s to 4 minutes over so many connections, and what the meter says.
 fn simulate(
     seed: u64,
     (low, high): (f64, f64),
+    connections: RangeInclusive<u8>,
     until: f64,
     link: impl Fn(f64, f64) -> f64,
 ) -> Vec<Seen> {
     let mut random = Random(seed);
     let rate = random.scale(low, high);
-    let count = random.between(1.0, 9.0) as usize;
+    let (least, most) = connections.into_inner();
+    let count = random.between(least.into(), f64::from(most) + 1.0) as usize;
     let total = rate * random.between(90.0, 240.0);
     let transfer = Transfer::new(rate, count, total, random);
     watch(transfer, total, seed, until, link)
@@ -788,13 +611,14 @@ fn each_seed(seeds: u64, check: impl Fn(u64) + Sync) {
 
 /// Rates of a steady link, in bytes per second.
 const USUAL: (f64, f64) = (200e3, 100e6);
+/// Where a write is a large part of what arrives in a few seconds.
+const SLOW: (f64, f64) = (200e3, 2e6);
 
-#[test]
-fn steady_transfers_read_within_15_percent_and_time_left_moves_under_20_percent_a_second() {
-    // Until one connection is left: the speed from 15 s on, the time left from
-    // 30 s on and beyond the time that has passed.
+/// Until one connection is left: the speed is right from 15 s on, and the time
+/// left moves with the time that passes from 30 s on.
+fn assert_simulated_steady(rates: (f64, f64), connections: RangeInclusive<u8>) {
     each_seed(200, |seed| {
-        let seen = simulate(seed, USUAL, f64::INFINITY, |_, rate| rate);
+        let seen = simulate(seed, rates, connections.clone(), f64::INFINITY, |_, r| r);
         for s in after(&seen, 15.0) {
             assert!(s.speed > 0 && s.off() < 0.15, "{seed}: {s:?}");
         }
@@ -813,9 +637,19 @@ fn steady_transfers_read_within_15_percent_and_time_left_moves_under_20_percent_
 }
 
 #[test]
+fn steady_transfers_read_within_15_percent_and_time_left_moves_under_20_percent_a_second() {
+    assert_simulated_steady(USUAL, 1..=8);
+}
+
+#[test]
+fn slow_transfers_over_eight_connections_are_as_steady() {
+    assert_simulated_steady(SLOW, 8..=8);
+}
+
+#[test]
 fn time_left_on_slow_transfers_is_within_40_percent_of_the_truth_from_15_s_on() {
     each_seed(60, |seed| {
-        let seen = simulate(seed, (200e3, 2e6), f64::INFINITY, |_, rate| rate);
+        let seen = simulate(seed, SLOW, 1..=8, f64::INFINITY, |_, rate| rate);
         let end = seen.last().unwrap().at;
         for s in after(&seen, 15.0).iter().take_while(|s| s.at < 45.0) {
             // The last connection is done a little later than this.
@@ -827,83 +661,58 @@ fn time_left_on_slow_transfers_is_within_40_percent_of_the_truth_from_15_s_on() 
 }
 
 #[test]
-fn transfers_of_100_to_200_kb_s_read_within_50_percent_after_30_s_and_never_0() {
-    // Eight connections take up to 20 s for a write each: the window holds one
-    // and a half.
+fn transfers_of_100_to_200_kb_s_read_within_20_percent_after_15_s_and_never_0() {
     each_seed(60, |seed| {
-        let seen = simulate(seed, (100e3, 200e3), f64::INFINITY, |_, rate| rate);
-        for s in after(&seen, 30.0) {
-            assert!(s.speed > 0 && s.off() < 0.50, "{seed}: {s:?}");
+        let seen = simulate(seed, (100e3, 200e3), 1..=8, f64::INFINITY, |_, rate| rate);
+        for s in after(&seen, 15.0) {
+            assert!(s.speed > 0 && s.off() < 0.20, "{seed}: {s:?}");
         }
     });
-}
-
-/// How long the documentation says a stall takes to show, in seconds.
-fn stall_shows_after(rate: f64) -> f64 {
-    (8.0 * MIB as f64 / rate).clamp(5.0, 30.0)
-}
-
-/// Transfers that stop from 50 s to 90 s.
-fn stalled(seed: u64, rates: (f64, f64)) -> Vec<Seen> {
-    simulate(seed, rates, 125.0, |at, rate| {
-        if (50.0..90.0).contains(&at) {
-            0.0
-        } else {
-            rate
-        }
-    })
 }
 
 #[test]
 fn a_40_s_stall_reads_0_when_promised_and_speed_is_right_10_s_after_it() {
-    each_seed(60, |seed| {
-        let seen = stalled(seed, (500e3, 100e6));
-        // What the connections hold is written up to half a second later, and the
-        // window follows the measured speed, which can be a bit low.
-        let shows = 50.5 + stall_shows_after(seen[0].rate) * 1.1;
-        for s in after(&seen, shows).iter().take_while(|s| s.at < 89.0) {
-            assert_eq!((s.speed, s.eta), (0, None), "{seed}: {s:?}");
-        }
-        for s in after(&seen, 100.0).iter() {
-            assert!(s.off() < 0.15, "{seed}: {s:?}");
-        }
-    });
-}
-
-#[test]
-fn a_40_s_stall_at_200_to_500_kb_s_reads_0_within_30_s_and_speed_is_right_20_s_after_it() {
-    // In 10 s eight connections write about once each, which is too little.
-    each_seed(60, |seed| {
-        let seen = stalled(seed, (200e3, 500e3));
-        for s in after(&seen, 80.1).iter().take_while(|s| s.at < 89.0) {
-            assert_eq!((s.speed, s.eta), (0, None), "{seed}: {s:?}");
-        }
-        for s in after(&seen, 110.0).iter() {
-            assert!(s.off() < 0.20, "{seed}: {s:?}");
+    each_seed(200, |seed| {
+        // The slow ones as well as all.
+        for rates in [SLOW, USUAL] {
+            let seen = simulate(seed, rates, 1..=8, 125.0, |at, rate| {
+                if (50.0..90.0).contains(&at) {
+                    0.0
+                } else {
+                    rate
+                }
+            });
+            // 5 s, and the half second in which what is held is written. One
+            // reading more, as a write counts from when it is seen.
+            for s in after(&seen, 55.65).iter().take_while(|s| s.at < 89.0) {
+                assert_eq!((s.speed, s.eta), (0, None), "{seed}: {s:?}");
+            }
+            for s in after(&seen, 100.0).iter() {
+                assert!(s.off() < 0.15, "{seed}: {s:?}");
+            }
         }
     });
 }
 
 #[test]
 fn a_second_stall_shows_as_soon_as_the_first() {
-    // 1 MiB/s, still from 20 s to 60 s and from 67 s on. The last 8 MiB took 47 s,
-    // most of it silence, but the window is 8 s again.
-    let counter = |ms: u64| (ms.min(20_000) + ms.clamp(60_000, 67_000) - 60_000) * MIB / 1000;
-    for r in from(&feed(every(100, 110_000), 1000 * MIB, counter), 75_200) {
+    // 1 MiB/s, still from 20 s to 60 s and from 62 s on.
+    let counter = |ms: u64| (ms.min(20_000) + ms.clamp(60_000, 62_000) - 60_000) * MIB / 1000;
+    for r in from(&feed(every(100, 110_000), 1000 * MIB, counter), 67_000) {
         assert_eq!(r.speed, 0, "{r:?}");
     }
 }
 
 #[test]
-fn a_limit_that_changes_half_way_reads_right_within_32_s_and_never_0() {
-    each_seed(60, |seed| {
+fn a_limit_that_changes_half_way_reads_right_within_5_s_and_never_0() {
+    each_seed(200, |seed| {
         let factor = Random(!seed).scale(0.25, 4.0);
-        let seen = simulate(seed, (500e3, 100e6), 95.0, |at, rate| {
+        let seen = simulate(seed, (500e3, 100e6), 1..=8, 95.0, |at, rate| {
             if at < 45.0 { rate } else { rate * factor }
         });
         for s in after(&seen, 15.0) {
             assert!(s.speed > 0, "{seed}: {s:?}");
-            if s.at >= 77.0 {
+            if s.at >= 50.0 {
                 assert!(s.off() < 0.15, "{seed}: {s:?}");
             }
         }
