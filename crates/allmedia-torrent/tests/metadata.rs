@@ -847,6 +847,47 @@ fn liars_that_stop_short_do_not_shut_a_slow_peer_out() {
     }
 }
 
+/// How many bytes a second it takes to send a piece in this many seconds.
+fn piece_every(seconds: u32) -> u32 {
+    (PIECE as u32).div_ceil(seconds)
+}
+
+/// The liars lie once and then send a piece just often enough to keep a turn,
+/// or nearly, and never stop short. The honest one is so slow that it is silent
+/// before each piece, and there is no memory for all the copies.
+#[test]
+fn liars_as_slow_as_an_honest_peer_do_not_shut_it_out() {
+    let check = |raw: &[u8], every: u32| {
+        let count = raw.len().div_ceil(PIECE);
+        // Two or four copies fit.
+        let numbers = if count > 500 { [3, 8] } else { [4, 8] };
+        for speed in [240, 300, 500] {
+            for number in numbers {
+                let liars = vec![liar(piece_every(every)); number];
+                let time = found_after(raw, &liars, &[line(speed)]);
+                // The bound in the documentation of the module.
+                let most = (3 * number + 2) * 90 * (count + 9);
+                assert!(time < most as f64, "{speed}, {number}: {time} s");
+                // Every liar has a turn and sends all of it, at worst.
+                let alone = raw.len() as f64 / f64::from(speed);
+                let turns = (number * count) as f64 * f64::from(every.max(70));
+                assert!(
+                    time < 3.0 * alone + turns,
+                    "{speed}, {number}, {every}: {time} s"
+                );
+            }
+        }
+    };
+    let raws = [info(400_000, 17), info(818_000, 17)];
+    std::thread::scope(|scope| {
+        for raw in &raws {
+            for every in [30, 69, 85] {
+                scope.spawn(move || check(raw, every));
+            }
+        }
+    });
+}
+
 /// Without an honest peer all of them are asked as often as they may be, and
 /// then the search says that it needs others.
 #[test]
