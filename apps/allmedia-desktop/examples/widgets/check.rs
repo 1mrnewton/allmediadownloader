@@ -240,9 +240,10 @@ impl Check {
             self.expect_back(name).await;
 
             // The button that has the focus from the start.
+            let before = self.acts();
             self.at.keys(&["enter", "space"]).await;
-            let last = self.last();
-            let right = last.starts_with(&format!("Dialog: {answer}"));
+            let (acts, last) = (self.acts(), self.last());
+            let right = acts > before && last.starts_with(&format!("Dialog: {answer}"));
             self.expect(&format!("  Space gives {answer}"), right);
             self.expect_back(name).await;
         }
