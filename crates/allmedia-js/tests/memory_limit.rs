@@ -87,6 +87,31 @@ fn a_script_that_catches_everything_and_keeps_allocating_still_ends_at_the_limit
 }
 
 #[test]
+fn a_script_can_catch_running_out_through_a_promise_and_the_bound_still_holds() {
+    let mut js = sandbox();
+    // Thrown inside a promise's function, the engine's out-of-memory error
+    // becomes a rejection, and the script handles it. This is the documented
+    // exception: the call returns normally and the sandbox stays usable.
+    let value = js
+        .eval(
+            "var caught = 'nothing';
+             new Promise(function () { new Uint8Array(1e9); })
+                 .catch(function (error) { caught = error.message; });
+             'went on'",
+        )
+        .expect("the script caught it");
+    assert_eq!(value, Value::from("went on"));
+    assert_eq!(js.eval("caught"), Ok(Value::from("out of memory")));
+    assert!(!js.is_poisoned());
+    // The same script is still held to the same memory.
+    assert_eq!(
+        js.eval("var all = []; for (;;) { all.push('item ' + all.length); }"),
+        Err(JsError::MemoryLimit)
+    );
+    assert!(js.is_poisoned());
+}
+
+#[test]
 fn the_host_process_is_still_alive_and_well_afterwards() {
     for _ in 0..5 {
         assert_out_of_memory("var all = []; for (;;) { all.push('item ' + all.length); }");
