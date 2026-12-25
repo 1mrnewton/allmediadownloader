@@ -878,10 +878,11 @@ fn a_40_s_stall_at_200_to_500_kb_s_reads_0_within_30_s_and_speed_is_right_20_s_a
 
 #[test]
 fn a_second_stall_shows_as_soon_as_the_first() {
-    // 1 MiB/s, still from 20 s to 60 s and from 75 s on.
-    let counter = |ms: u64| (ms.min(20_000) + ms.clamp(60_000, 75_000) - 60_000) * MIB / 1000;
-    for r in from(&feed(every(100, 110_000), 1000 * MIB, counter), 60_000) {
-        assert!(r.ms < 75_000 + 8200 || r.speed == 0, "{r:?}");
+    // 1 MiB/s, still from 20 s to 60 s and from 67 s on. The last 8 MiB took 47 s,
+    // most of it silence, but the window is 8 s again.
+    let counter = |ms: u64| (ms.min(20_000) + ms.clamp(60_000, 67_000) - 60_000) * MIB / 1000;
+    for r in from(&feed(every(100, 110_000), 1000 * MIB, counter), 75_200) {
+        assert_eq!(r.speed, 0, "{r:?}");
     }
 }
 
