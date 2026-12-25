@@ -1,7 +1,12 @@
 //! The X extractor end to end through the registry, against a local server
 //! standing in for the site's API. Nothing here leaves this machine.
 
-use std::sync::Arc;
+use std::{
+    io::{Read, Write},
+    net::TcpListener,
+    sync::{Arc, Mutex},
+    thread,
+};
 
 use allmedia_extract::{ExtractCx, ExtractError, Extraction, PatchSet, Url, types::PlaylistEntry};
 use allmedia_net::{Net, NetConfig, RetryPolicy};
@@ -60,6 +65,40 @@ async fn api(replies: &[(&str, &str)]) -> String {
         pages.push(Page::new(&query_path(id), "application/json", *reply));
     }
     serve_pages(pages).await
+}
+
+/// A server that answers every request the same way and keeps what it was
+/// asked (the request heads). For what `serve_pages` cannot do: statuses
+/// other than 200 and 404, and a look at the headers sent.
+fn answer_all(status: &'static str, body: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let base = format!("http://{}", listener.local_addr().expect("addr"));
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let seen = asked.clone();
+    thread::spawn(move || {
+        for socket in listener.incoming() {
+            let Ok(mut socket) = socket else {
+                return;
+            };
+            let mut head = Vec::new();
+            let mut chunk = [0u8; 2048];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match socket.read(&mut chunk) {
+                    Ok(n) if n > 0 => head.extend_from_slice(&chunk[..n]),
+                    _ => break,
+                }
+            }
+            seen.lock()
+                .expect("lock")
+                .push(String::from_utf8_lossy(&head).into_owned());
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(reply.as_bytes());
+        }
+    });
+    (base, asked)
 }
 
 fn url(s: &str) -> Url {
@@ -218,4 +257,44 @@ async fn a_player_card_is_handed_to_the_site_it_plays() {
         info.formats[0].url.as_str(),
         format!("{other_site}/files/551.mp4")
     );
+}
+
+#[tokio::test]
+async fn what_the_api_is_sent() {
+    // One reply serves as both: it holds a guest token and (no) post.
+    let (base, asked) = answer_all(
+        "200 OK",
+        r#"{"guest_token":"1700000000000000999","data":{"tweetResult":{}}}"#,
+    );
+    let (cx, registry) = (cx(&base), allmedia_extractors::registry());
+    let link = url("https://x.com/a/status/1700000000000000030");
+    let err = registry.extract(&cx, &link).await.expect_err("no post");
+    assert!(matches!(err, ExtractError::NotFound), "{err}");
+
+    let asked = asked.lock().expect("lock").clone();
+    let [guest, query] = asked.as_slice() else {
+        panic!("expected two requests, got {asked:?}");
+    };
+    // Header names are compared in lowercase: HTTP does not care.
+    let (guest, query) = (guest.to_lowercase(), query.to_lowercase());
+    assert!(
+        guest.starts_with("post /1.1/guest/activate.json http/1.1\r\n"),
+        "{guest}"
+    );
+    assert!(guest.contains("\r\nauthorization: bearer aaaa"), "{guest}");
+    assert!(!guest.contains("x-guest-token"), "{guest}");
+    assert!(
+        query.starts_with(&format!(
+            "get {} http/1.1\r\n",
+            query_path("1700000000000000030").to_lowercase()
+        )),
+        "{query}"
+    );
+    assert!(query.contains("\r\nauthorization: bearer aaaa"), "{query}");
+    assert!(
+        query.contains("\r\nx-guest-token: 1700000000000000999\r\n"),
+        "{query}"
+    );
+    // No cookie is ever sent: the extractor works signed out.
+    assert!(!guest.contains("\r\ncookie:") && !query.contains("\r\ncookie:"));
 }
