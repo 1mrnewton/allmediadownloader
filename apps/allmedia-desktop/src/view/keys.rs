@@ -4,6 +4,8 @@
 //! An action's handler is on the window only while the action would do
 //! something. That is what makes its menu item enabled or not.
 
+use std::{cell::Cell, rc::Rc};
+
 use gpui::{
     AnyWindowHandle, App, Context, Div, Focusable, KeyBinding, PromptLevel, Window, actions,
     prelude::*,
@@ -92,11 +94,23 @@ pub(super) fn init(main: AnyWindowHandle, cx: &mut App) {
     cx.on_action(move |_: &ShowWindow, cx| {
         on_window(main, cx, |window, _| window.activate_window())
     });
+    // The system would queue a second box behind the first.
+    let is_about_open = Rc::new(Cell::new(false));
     cx.on_action(move |_: &ShowAbout, cx| {
-        on_window(main, cx, |window, cx| {
+        let is_open = is_about_open.clone();
+        on_window(main, cx, move |window, cx| {
             window.activate_window();
-            // There is one button and nothing to decide.
-            drop(window.prompt(PromptLevel::Info, menus::APP, Some(VERSION), &["Close"], cx));
+            if is_open.replace(true) {
+                return;
+            }
+            let closed =
+                window.prompt(PromptLevel::Info, menus::APP, Some(VERSION), &["Close"], cx);
+            cx.spawn(async move |_| {
+                // There is one button and nothing to decide.
+                let _ = closed.await;
+                is_open.set(false);
+            })
+            .detach();
         });
     });
     cx.on_action(|_: &BringAllToFront, cx| cx.activate(true));
