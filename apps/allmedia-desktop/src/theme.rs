@@ -14,7 +14,7 @@
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, BoxShadow, Div, ElementId, FontFeatures, FontWeight, Global, Hsla, Rgba,
+    AnyElement, App, BoxShadow, Div, ElementId, FontFeatures, FontWeight, Global, Hsla, Rgba,
     SharedString, Stateful, Svg, WindowAppearance, div, linear_color_stop, linear_gradient, point,
     prelude::*, px, relative, rgb, rgba, svg,
 };
@@ -319,6 +319,46 @@ pub(crate) const R_LG: f32 = 8.;
 pub(crate) const BORDER: f32 = 1.;
 /// Selected-row and nav markers, the tab underline, the drop target's edge.
 pub(crate) const MARKER: f32 = 2.;
+
+// ---- focus ring (§5.0) ------------------------------------------------------
+pub(crate) const FOCUS_RING: f32 = 2.;
+pub(crate) const FOCUS_GAP: f32 = 2.;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Ring {
+    /// Around the control with a gap: buttons, selects, checkbox and radio boxes, tabs.
+    Outside,
+    /// Touching the control: text fields.
+    Flush,
+    /// Inside the control's bounds: rows, menu items, nav items.
+    Inside,
+}
+
+/// The one focus ring. The control is `relative()` and adds this child only
+/// while it has keyboard focus. No fill, no mouse handling. Never a box shadow:
+/// gpui paints shadows as filled shapes.
+pub(crate) fn focus_ring(placement: Ring, control_radius: f32, cx: &App) -> Div {
+    let out = match placement {
+        Ring::Outside => FOCUS_GAP + FOCUS_RING,
+        Ring::Flush => FOCUS_RING,
+        Ring::Inside => 0.,
+    };
+    div()
+        .absolute()
+        .top(px(-out))
+        .right(px(-out))
+        .bottom(px(-out))
+        .left(px(-out))
+        .rounded(px(control_radius + out))
+        .border(px(FOCUS_RING))
+        .border_color(cx.global::<Theme>().focus_ring)
+}
+
+/// True while the user is moving with the keyboard (set on Tab, Shift-Tab and
+/// arrow keys, cleared on any mouse press). The ring is drawn only while true.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct KeyboardNav(pub(crate) bool);
+impl Global for KeyboardNav {}
 
 // ---- opacity ----------------------------------------------------------------
 pub(crate) const OPACITY_DRAGGED: f32 = 0.6; // a row being dragged
