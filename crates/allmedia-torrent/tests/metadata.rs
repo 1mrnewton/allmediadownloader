@@ -610,8 +610,9 @@ fn slow_peers_that_answer_in_order_are_as_fast_as_their_lines() {
             let (time, requests) = on_lines(&raw, &[line(speed)]);
             let best = raw.len() as f64 / f64::from(speed);
             assert!(time < best + 1.0, "{speed}: {time} s, not {best} s");
-            // While it is silent it gets one more now and then.
-            let most = if speed > 1_700 { pieces } else { 3 * pieces };
+            // While it is silent it gets one more now and then, but it never
+            // owes more than eight.
+            let most = if speed > 1_700 { pieces } else { pieces + 16 };
             assert!(requests <= most, "{speed}: {requests} for {pieces} pieces");
         }
         for speeds in [
@@ -1011,6 +1012,44 @@ fn the_time_limit_grows_and_the_third_silence_is_the_last() {
     assert_eq!(fetch.memory(), PIECE);
     assert_eq!(asked(&mut fetch, at(71), &mut faults), [(1, 6), (1, 0)]);
     assert_eq!(faults, []);
+}
+
+/// It answers one request every 31 seconds, so it is silent twice before each
+/// answer. Then it says nothing more, with as much in its queue as it may owe.
+#[test]
+fn a_slow_peer_owes_a_few_requests_at_most_and_is_given_up_all_the_same() {
+    let mut fetch = Fetch::new(InfoHash::of(b""));
+    let mut faults = Vec::new();
+    let mut now = Duration::ZERO;
+    let mut queue = VecDeque::new();
+    fetch.arrived(1, 100 * PIECE as u32);
+    // Until `end`, or until there is nothing to wait for.
+    let mut wait = |fetch: &mut Fetch<Peer>, queue: &mut VecDeque<u32>, end: Duration| {
+        loop {
+            queue.extend(
+                asked(fetch, now, &mut faults)
+                    .iter()
+                    .map(|(_, piece)| piece),
+            );
+            assert!(queue.len() <= 8, "{queue:?} at {now:?}");
+            match fetch.deadline().filter(|time| *time < end) {
+                Some(time) => now = time,
+                None => break now,
+            }
+        }
+    };
+    for round in 1..=60 {
+        let answer = Duration::from_secs(31 * round);
+        wait(&mut fetch, &mut queue, answer);
+        let piece = queue.pop_front().expect("it is asked again and again");
+        fetch.piece(1, piece, None, &[1; PIECE], answer);
+    }
+    // Nothing was asked for twice.
+    assert_eq!(fetch.memory(), 60 * PIECE);
+    let given_up = wait(&mut fetch, &mut queue, Duration::MAX);
+    assert_eq!(queue.len(), 8);
+    assert_eq!(given_up, Duration::from_secs(31 * 60 + 70));
+    assert!(fetch.needs_peers());
 }
 
 #[test]

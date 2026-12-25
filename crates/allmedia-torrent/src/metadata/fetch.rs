@@ -11,6 +11,12 @@ use crate::{Info, InfoHash, metainfo};
 /// Requests open at one peer.
 const MAX_OPEN: usize = 4;
 
+/// Requests that a peer may owe in all, with those that it was asked for
+/// because it was silent. A slow one is silent before every piece, so without
+/// a limit its queue would only grow. After an answer there is always room for
+/// one more, so one that forgot the others still gets it.
+const MAX_OWED: usize = 2 * MAX_OPEN;
+
 /// Peers that may be asked for the same piece at a time, when no other piece
 /// is left to ask for.
 const MAX_ASKED: usize = 2;
@@ -285,21 +291,38 @@ impl<K: Copy + Eq> Peer<K> {
         self.owed.iter().filter(|owed| !owed.late).count()
     }
 
+    /// True if it owes so much that not even silence gets it more.
+    fn is_full(&self) -> bool {
+        self.owed.len() >= MAX_OWED
+    }
+
+    /// When it has been silent once more, if anything is expected of it. That
+    /// goes on when it is full, or it would never be given up.
+    fn silent_at(&self) -> Option<Duration> {
+        let waits = self.open() > 0 || (self.state == State::Useful && self.is_full());
+        waits.then_some(self.until)
+    }
+
+    /// How long it may say nothing from now on.
+    fn patience(&self) -> Duration {
+        TIMEOUT * (1 << self.silent.min(MAX_SILENT))
+    }
+
     /// What it owes counts, also when it is late: a slow peer sends that
     /// first, and more requests would only make its queue longer. One that has
-    /// gone silent may have forgotten all, so it gets one more.
+    /// gone silent may have forgotten all, so it gets one more, up to a limit.
     fn may_be_asked(&self, in_turn: bool, now: Duration) -> bool {
         let room = if self.silent == 0 {
             self.owed.len() < MAX_OPEN
         } else {
-            self.open() == 0
+            self.open() == 0 && !self.is_full()
         };
         room && self.state == State::Useful && self.rest_until <= now && self.has_requests(in_turn)
     }
 
     fn ask(&mut self, piece: u32, in_turn: bool, now: Duration) {
         if self.open() == 0 {
-            self.until = now + TIMEOUT * (1 << self.silent.min(MAX_SILENT));
+            self.until = now + self.patience();
         }
         self.owed.push(Owed {
             piece,
@@ -547,7 +570,7 @@ impl<K: Copy + Ord> Fetch<K> {
         peers
             .flat_map(|peer| {
                 let rest = (peer.state == State::Useful).then_some(peer.rest_until);
-                let until = (peer.open() > 0).then_some(peer.until);
+                let until = peer.silent_at();
                 // From then on others may be asked for the same.
                 let owed = peer.owed.iter().filter(|_| peer.silent == 0);
                 let stale = owed.map(|owed| owed.since + TIMEOUT);
@@ -714,7 +737,7 @@ impl<K: Copy + Ord> Fetch<K> {
     /// Ends the wait for peers that have said nothing for too long.
     fn expire(&mut self) {
         for peer in self.peers.values_mut() {
-            let silent = peer.open() > 0 && peer.until <= self.now;
+            let silent = peer.silent_at().is_some_and(|at| at <= self.now);
             if silent {
                 for owed in &mut peer.owed {
                     owed.late = true;
@@ -726,6 +749,9 @@ impl<K: Copy + Ord> Fetch<K> {
             peer.silent += u32::from(silent);
             if peer.silent >= MAX_SILENT {
                 peer.state = State::GivenUp;
+            } else if silent && peer.is_full() {
+                // Otherwise the next request starts the time again.
+                peer.until = self.now.max(peer.rest_until) + peer.patience();
             }
         }
     }
