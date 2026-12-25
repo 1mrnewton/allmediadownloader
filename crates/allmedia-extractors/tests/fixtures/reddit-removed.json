@@ -1,0 +1,31 @@
+[
+ {
+  "kind": "Listing",
+  "data": {
+   "children": [
+    {
+     "kind": "t3",
+     "data": {
+      "approved_by": null,
+      "subreddit": "aww",
+      "removed_by_category": "moderator",
+      "over_18": false,
+      "is_self": false,
+      "created_utc": 1700000000.0,
+      "id": "1gone01",
+      "title": "[ Removed by moderator ]",
+      "author": "[deleted]",
+      "permalink": "/r/aww/comments/1gone01/removed/",
+      "url": "https://v.redd.it/vid0example3"
+     }
+    }
+   ]
+  }
+ },
+ {
+  "kind": "Listing",
+  "data": {
+   "children": []
+  }
+ }
+]

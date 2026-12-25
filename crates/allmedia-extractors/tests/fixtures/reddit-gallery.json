@@ -1,0 +1,105 @@
+[
+ {
+  "kind": "Listing",
+  "data": {
+   "children": [
+    {
+     "kind": "t3",
+     "data": {
+      "approved_by": null,
+      "subreddit": "aww",
+      "removed_by_category": null,
+      "over_18": false,
+      "is_self": false,
+      "created_utc": 1700000000.0,
+      "id": "1gall01",
+      "title": "Three pictures and a clip",
+      "author": "sample_user",
+      "permalink": "/r/aww/comments/1gall01/three_pictures/",
+      "is_gallery": true,
+      "url": "https://www.reddit.com/gallery/1gall01",
+      "gallery_data": {
+       "items": [
+        {
+         "media_id": "zpicture1",
+         "id": 0
+        },
+        {
+         "media_id": "apicture2",
+         "id": 1
+        },
+        {
+         "media_id": "cbroken",
+         "id": 2
+        },
+        {
+         "media_id": "mpicture3",
+         "id": 3
+        },
+        {
+         "media_id": "bclip4",
+         "id": 4
+        }
+       ]
+      },
+      "media_metadata": {
+       "apicture2": {
+        "status": "valid",
+        "e": "Image",
+        "m": "image/png",
+        "s": {
+         "y": 800,
+         "x": 600,
+         "u": "https://preview.redd.it/apicture2.x?width=600&s=1"
+        },
+        "id": "apicture2"
+       },
+       "bclip4": {
+        "status": "valid",
+        "e": "RedditVideo",
+        "dashUrl": "https://v.redd.it/link/1gall01/asset/bclip4/DASHPlaylist.mpd",
+        "hlsUrl": "https://v.redd.it/link/1gall01/asset/bclip4/HLSPlaylist.m3u8",
+        "x": 1080,
+        "y": 1080,
+        "isGif": false,
+        "id": "bclip4"
+       },
+       "cbroken": {
+        "status": "failed"
+       },
+       "mpicture3": {
+        "status": "valid",
+        "e": "AnimatedImage",
+        "m": "image/gif",
+        "s": {
+         "y": 200,
+         "x": 200,
+         "gif": "https://i.redd.it/mpicture3.gif",
+         "mp4": "https://preview.redd.it/mpicture3.gif?format=mp4"
+        },
+        "id": "mpicture3"
+       },
+       "zpicture1": {
+        "status": "valid",
+        "e": "Image",
+        "m": "image/jpg",
+        "s": {
+         "y": 800,
+         "x": 600,
+         "u": "https://preview.redd.it/zpicture1.x?width=600&s=1"
+        },
+        "id": "zpicture1"
+       }
+      }
+     }
+    }
+   ]
+  }
+ },
+ {
+  "kind": "Listing",
+  "data": {
+   "children": []
+  }
+ }
+]
