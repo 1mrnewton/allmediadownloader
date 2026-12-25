@@ -5,8 +5,10 @@
 
 mod id;
 pub mod krpc;
+mod lookup;
 mod routing;
 mod rules;
 
 pub use id::{Contact, NodeId};
+pub use lookup::{MAX_PEERS, MAX_QUERIES};
 pub use rules::AddressRules;
