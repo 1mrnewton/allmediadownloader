@@ -736,6 +736,62 @@ async fn message_names_too_many_redirects() {
     );
 }
 
+/// The link that failed is the one to name. The first one did answer.
+#[tokio::test]
+async fn message_names_the_link_a_redirect_led_to() {
+    for (location, message) in [
+        (
+            "Location: http://no-such-host.invalid/x?sig=s3cr3t\r\n",
+            "host not found (http://no-such-host.invalid/x)",
+        ),
+        // Port 1 is reserved and unused.
+        (
+            "Location: http://someone:hunter2@127.0.0.1:1/y\r\n",
+            "connection refused (http://127.0.0.1:1/y)",
+        ),
+    ] {
+        let (url, _) = serve(vec![
+            Reply {
+                headers: "Location: /file\r\n",
+                ..Reply::status("302 Found")
+            },
+            Reply {
+                headers: location,
+                ..Reply::status("302 Found")
+            },
+        ])
+        .await;
+        assert_eq!(
+            failure(url, NetConfig::default()).await,
+            format!("network error: {message}")
+        );
+    }
+
+    // The last redirect allowed leads to /b, which sends another.
+    let (url, _) = serve(vec![
+        Reply {
+            headers: "Location: /b\r\n",
+            ..Reply::status("302 Found")
+        },
+        Reply {
+            headers: "Location: /c\r\n",
+            ..Reply::status("302 Found")
+        },
+    ])
+    .await;
+    let config = NetConfig {
+        max_redirects: 1,
+        ..NetConfig::default()
+    };
+    assert_eq!(
+        failure(url.clone(), config).await,
+        format!(
+            "network error: too many redirects ({})",
+            url.join("/b").unwrap()
+        )
+    );
+}
+
 #[tokio::test]
 async fn message_names_a_connection_that_closed_early() {
     for reply in [

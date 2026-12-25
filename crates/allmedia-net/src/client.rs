@@ -1,4 +1,4 @@
-use std::{cell::Cell, time::Duration};
+use std::{cell::RefCell, time::Duration};
 
 use bytes::Bytes;
 use reqwest::{Method, Request, RequestBuilder, Response, StatusCode, header::HeaderMap, redirect};
@@ -10,9 +10,9 @@ use crate::{
 };
 
 tokio::task_local! {
-    /// Set when the request being sent in this task follows a redirect.
-    /// Neither a reply nor an error of `reqwest` says so.
-    static REDIRECTED: Cell<bool>;
+    /// The link the last redirect led to, if the request being sent in this
+    /// task was redirected. An error of `reqwest` names the first link only.
+    static REDIRECTED_TO: RefCell<Option<Url>>;
 }
 
 /// The shared HTTP client. Cheap to clone; clones share connections and limits.
@@ -124,13 +124,15 @@ impl Net {
                 None
             };
 
-            let (result, redirected) = REDIRECTED
-                .scope(Cell::new(false), async {
+            let (result, redirected_to) = REDIRECTED_TO
+                .scope(RefCell::new(None), async {
                     let result = self.client.execute(current).await;
-                    (result, REDIRECTED.with(Cell::get))
+                    (result, REDIRECTED_TO.with(RefCell::take))
                 })
                 .await;
-            let next = next.filter(|_| RetryPolicy::repeats_after_redirect(&method) || !redirected);
+            let next = next.filter(|_| {
+                RetryPolicy::repeats_after_redirect(&method) || redirected_to.is_none()
+            });
 
             let wait_headers: Option<HeaderMap> = match result {
                 Ok(response) => {
@@ -145,6 +147,12 @@ impl Net {
                     Some(response.headers().clone())
                 }
                 Err(err) => {
+                    let err = match redirected_to {
+                        // Not the first link: that one did answer. One redirect
+                        // too many already names the link that sent it.
+                        Some(url) if !err.is_redirect() => err.with_url(url),
+                        _ => err,
+                    };
                     if next.is_none() || !RetryPolicy::repeats_after_error(&method, &err) {
                         return Err(err.into());
                     }
@@ -165,12 +173,12 @@ impl Net {
     }
 }
 
-/// Follows up to `max` redirects and notes in [`REDIRECTED`] that it did.
+/// Follows up to `max` redirects and notes the last one in [`REDIRECTED_TO`].
 fn redirect_policy(max: usize) -> redirect::Policy {
     let limited = redirect::Policy::limited(max);
     redirect::Policy::custom(move |attempt| {
         // Not set for requests sent through `Net::client` directly.
-        let _ = REDIRECTED.try_with(|redirected| redirected.set(true));
+        let _ = REDIRECTED_TO.try_with(|to| to.replace(Some(attempt.url().clone())));
         limited.redirect(attempt)
     })
 }
