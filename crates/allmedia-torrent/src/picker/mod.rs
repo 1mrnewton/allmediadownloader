@@ -4,6 +4,7 @@ mod begun;
 mod order;
 mod random;
 mod rate;
+mod selection;
 
 use std::fmt;
 
