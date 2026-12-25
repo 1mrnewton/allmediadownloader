@@ -1,6 +1,17 @@
 //! `.torrent` files (BEP 3, with the tracker tiers of BEP 12 and the web
 //! seeds of BEP 19).
 //!
+//! # Text
+//!
+//! BEP 3 says text is UTF-8. Older torrents hold names in other encodings,
+//! and some carry a second key with the UTF-8 form: `name.utf-8` beside
+//! `name`, `path.utf-8` beside `path`. That form is used when it is there
+//! and is valid UTF-8. Otherwise the plain key is read, and any bytes that
+//! are not UTF-8 become U+FFFD, the replacement character: such a name is
+//! only good for showing, but nothing else depends on it. The info-hash and
+//! the piece hashes are taken from the bytes, so the torrent stays the same
+//! torrent and downloads.
+//!
 //! # Paths
 //!
 //! The name of a torrent and the paths of its files come from whoever made

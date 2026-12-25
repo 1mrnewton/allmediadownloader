@@ -75,7 +75,7 @@ impl Info {
         let raw = value.raw();
         let dict = value.as_dict().ok_or(Error::WrongType("info"))?;
 
-        let name = text(dict, "name")?;
+        let name = text(dict, "name", "name.utf-8")?;
         check_part(&name, true, true).map_err(Error::UnsafeName)?;
 
         let piece_length = integer(dict, "piece length")?;
@@ -287,27 +287,55 @@ fn files(list: &Value<'_>) -> Result<Vec<File>, Error> {
 
 /// The path of file number `file`, each part checked.
 fn file_path(dict: &Dict<'_>, file: usize) -> Result<Vec<String>, Error> {
-    let parts = dict
-        .get("path")
-        .ok_or(Error::Missing("path"))?
-        .as_list()
-        .ok_or(Error::WrongType("path"))?;
+    let path = match utf8_path(dict) {
+        Some(path) => path,
+        None => {
+            let parts = dict
+                .get("path")
+                .ok_or(Error::Missing("path"))?
+                .as_list()
+                .ok_or(Error::WrongType("path"))?;
+            let mut path = Vec::new();
+            for part in parts {
+                let bytes = part.as_bytes().ok_or(Error::WrongType("path"))?;
+                path.push(String::from_utf8_lossy(bytes).into_owned());
+            }
+            path
+        }
+    };
     let unsafe_path = |problem| Error::UnsafePath { file, problem };
-    let Some(last) = parts.len().checked_sub(1) else {
+    let Some(last) = path.len().checked_sub(1) else {
         return Err(unsafe_path(PathProblem::Empty));
     };
-    let mut path = Vec::new();
-    for (index, part) in parts.iter().enumerate() {
-        let bytes = part.as_bytes().ok_or(Error::WrongType("path"))?;
-        let part = String::from_utf8_lossy(bytes).into_owned();
-        check_part(&part, index == 0, index == last).map_err(unsafe_path)?;
-        path.push(part);
+    for (index, part) in path.iter().enumerate() {
+        check_part(part, index == 0, index == last).map_err(unsafe_path)?;
     }
     Ok(path)
 }
 
-/// The text under `key`.
-fn text(dict: &Dict<'_>, key: &'static str) -> Result<String, Error> {
+/// The path under `path.utf-8`, if that key holds a usable one: a list with
+/// at least one part, every part UTF-8. It gets the same checks as `path`.
+fn utf8_path(dict: &Dict<'_>) -> Option<Vec<String>> {
+    let parts = dict.get("path.utf-8")?.as_list()?;
+    if parts.is_empty() {
+        return None;
+    }
+    parts
+        .iter()
+        .map(|part| part.as_str().map(str::to_owned))
+        .collect()
+}
+
+/// The text under `key`, or under `utf8_key` if that is there and is UTF-8.
+///
+/// Torrents made before UTF-8 was the rule hold names in whatever encoding
+/// their maker used, and some add a second key with the UTF-8 form. Without
+/// one, bytes that are not UTF-8 become U+FFFD: the name is then only good
+/// for showing, but the hashes do not depend on it and the download works.
+fn text(dict: &Dict<'_>, key: &'static str, utf8_key: &str) -> Result<String, Error> {
+    if let Some(text) = dict.get(utf8_key).and_then(Value::as_str) {
+        return Ok(text.to_owned());
+    }
     let bytes = dict
         .get(key)
         .ok_or(Error::Missing(key))?
@@ -578,6 +606,102 @@ mod tests {
             Err(Error::UnsafePath {
                 file: 1,
                 problem: PathProblem::Nul
+            })
+        );
+    }
+
+    #[test]
+    fn the_utf8_name_is_preferred() {
+        let entries = with(single(), "name", Some(Item::from(&b"caf\xe9.txt"[..])));
+        let entries = with(entries, "name.utf-8", Some(Item::from("café.txt")));
+        let info = parse(entries).unwrap();
+        assert_eq!(info.name(), "café.txt");
+        assert_eq!(info.files()[0].path(), ["café.txt"]);
+        // It is enough on its own.
+        let entries = with(single(), "name", None);
+        let entries = with(entries, "name.utf-8", Some(Item::from("solo")));
+        assert_eq!(parse(entries).unwrap().name(), "solo");
+    }
+
+    #[test]
+    fn a_utf8_name_that_is_unusable_falls_back_to_the_name() {
+        for bad in [Item::from(&b"\xff\xfe"[..]), Item::from(7), Item::list([])] {
+            let entries = with(single(), "name.utf-8", Some(bad));
+            assert_eq!(parse(entries).unwrap().name(), "file.bin");
+        }
+    }
+
+    #[test]
+    fn a_name_that_is_not_utf8_is_read_with_replacement_characters() {
+        // Latin-1 bytes, with no UTF-8 variant beside them.
+        let entries = with(single(), "name", Some(Item::from(&b"caf\xe9.txt"[..])));
+        let bytes = Item::dict(entries).encode();
+        let info = Info::from_bytes(&bytes).unwrap();
+        assert_eq!(info.name(), "caf\u{fffd}.txt");
+        assert_eq!(info.safe_path(0), Some(PathBuf::from("caf\u{fffd}.txt")));
+        // The identity of the torrent is still that of the original bytes.
+        assert_eq!(info.info_hash(), InfoHash::of(&bytes));
+        assert_eq!(info.as_bytes(), bytes);
+    }
+
+    #[test]
+    fn the_utf8_name_gets_the_same_checks() {
+        let entries = with(single(), "name.utf-8", Some(Item::from("../up")));
+        assert_eq!(
+            parse(entries),
+            Err(Error::UnsafeName(PathProblem::Separator))
+        );
+    }
+
+    /// A file entry with a `path` in Latin-1 and the given `path.utf-8`.
+    fn file_with_utf8_path(utf8: Item) -> Item {
+        Item::dict([
+            ("length", Item::from(5)),
+            (
+                "path",
+                Item::list([Item::from("d"), Item::from(&b"caf\xe9"[..])]),
+            ),
+            ("path.utf-8", utf8),
+        ])
+    }
+
+    #[test]
+    fn the_utf8_path_is_preferred() {
+        let utf8 = Item::list([Item::from("d"), Item::from("café")]);
+        let info = parse(multi(vec![file_with_utf8_path(utf8)])).unwrap();
+        assert_eq!(info.files()[0].path(), ["d", "café"]);
+        // It is enough on its own.
+        let only = Item::dict([
+            ("length", Item::from(5)),
+            ("path.utf-8", Item::list([Item::from("solo")])),
+        ]);
+        assert_eq!(
+            parse(multi(vec![only])).unwrap().files()[0].path(),
+            ["solo"]
+        );
+    }
+
+    #[test]
+    fn a_utf8_path_that_is_unusable_falls_back_to_the_path() {
+        for bad in [
+            Item::list([]),
+            Item::from("d/x"),
+            Item::list([Item::from(1)]),
+            Item::list([Item::from("d"), Item::from(&b"\xff"[..])]),
+        ] {
+            let info = parse(multi(vec![file_with_utf8_path(bad)])).unwrap();
+            assert_eq!(info.files()[0].path(), ["d", "caf\u{fffd}"]);
+        }
+    }
+
+    #[test]
+    fn the_utf8_path_gets_the_same_checks() {
+        let utf8 = Item::list([Item::from(".."), Item::from("up")]);
+        assert_eq!(
+            parse(multi(vec![file_with_utf8_path(utf8)])),
+            Err(Error::UnsafePath {
+                file: 0,
+                problem: PathProblem::ParentDir
             })
         );
     }
