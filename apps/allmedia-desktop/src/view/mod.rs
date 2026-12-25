@@ -62,7 +62,7 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input = cx.new(|cx| TextInput::new("Paste a link to a video, song or file", cx));
+        let input = cx.new(|cx| TextInput::new("Paste a link", cx));
         let subscriptions = [
             cx.subscribe(&input, |this, _, _: &Submit, cx| this.add(cx)),
             // The Download button follows whether the field holds anything.

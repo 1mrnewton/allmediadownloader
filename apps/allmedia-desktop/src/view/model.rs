@@ -135,6 +135,14 @@ impl Row {
     }
 }
 
+/// Whether the link field holds something that reads as a link, so it is
+/// set as a machine string. Nothing is checked: the core decides what a
+/// link is when it is added.
+pub(super) fn looks_like_link(text: &str) -> bool {
+    let text = text.trim_start();
+    text.contains("://") || text.starts_with("magnet:")
+}
+
 /// What a failed row says until the core tells kinds of failure apart.
 pub(super) const FAILED_MESSAGE: &str = "Couldn’t finish this download. Open the log for details.";
 
@@ -951,6 +959,16 @@ mod tests {
         assert!(list.any_can_pause() && !list.any_can_resume());
         list.reset(vec![job(JobState::Paused)]);
         assert!(!list.any_can_pause() && list.any_can_resume());
+    }
+
+    #[test]
+    fn links_are_told_from_words() {
+        assert!(looks_like_link("https://example.org/a.zip"));
+        assert!(looks_like_link("  ftp://example.org/a.zip"));
+        assert!(looks_like_link("magnet:?xt=urn:btih:abc"));
+        assert!(!looks_like_link(""));
+        assert!(!looks_like_link("example"));
+        assert!(!looks_like_link("a video about magnets"));
     }
 
     #[test]
