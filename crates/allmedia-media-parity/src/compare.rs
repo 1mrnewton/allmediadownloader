@@ -1,0 +1,993 @@
+//! Two files that should hold the same media, and whether they do.
+//!
+//! What a player would do differently with the two is a [`Difference`]. What
+//! differs and changes nothing for a player is [`Allowed`], and it is
+//! reported too, with the reason, so that nobody has to guess whether it was
+//! seen.
+
+use std::{fmt, io};
+
+use crate::probe::{Kind, Reading, Track};
+
+/// How far apart, in seconds, two times of the same sample may be.
+///
+/// An edit list counts in the clock of the whole file, which is a thousandth
+/// of a second in the MP4 files of both backends, and so does every time in
+/// Matroska. Each file may be off by one such step, in its own direction. The
+/// rest is what is lost by printing millionths.
+pub const NEAR: f64 = 0.002_01;
+
+/// One of the two files, with the name it has in a message.
+#[derive(Debug, Clone, Copy)]
+pub struct Side<'a> {
+    pub name: &'a str,
+    pub reading: &'a Reading,
+}
+
+impl<'a> Side<'a> {
+    pub fn new(name: &'a str, reading: &'a Reading) -> Self {
+        Self { name, reading }
+    }
+}
+
+/// What the samples of the two have in common when all is well.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Samples {
+    /// Every byte: they were copied.
+    #[default]
+    Same,
+    /// Every byte of the media, in a wrapping that depends on the container.
+    /// See [`content`].
+    Wrapped,
+    /// Nothing but what they sound like: two encoders wrote them.
+    Encoded,
+}
+
+/// What a difference is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum About {
+    /// The number of tracks.
+    Tracks,
+    /// The kind of a track, or its codec.
+    Codec,
+    /// The four letters an MP4 has for the codec. Some players go by them.
+    Entry,
+    /// What a decoder is told before the first sample.
+    Settings,
+    Language,
+    /// The number of samples.
+    Count,
+    /// The bytes of a sample.
+    Bytes,
+    /// Where playing can begin.
+    Keys,
+    /// Which samples are decoded and not shown.
+    Hidden,
+    /// When samples are shown, measured from the first of their track.
+    Times,
+    /// The distance between the tracks.
+    Sync,
+    /// How long the file plays.
+    Length,
+    /// Title, artist and so on.
+    Tags,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Difference {
+    pub about: About,
+    pub text: String,
+}
+
+/// What may differ between two files that play alike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Allowed {
+    /// The outermost boxes of an MP4.
+    Boxes,
+    /// How the samples of the tracks take turns in the file.
+    Turns,
+    /// The unit a track's times are counted in.
+    Clock,
+    /// All tracks start later by the same amount.
+    Start,
+    /// Times within [`NEAR`].
+    Rounding,
+    /// The label of a track.
+    Handler,
+    /// Parameter sets and access unit delimiters inside the samples.
+    Headers,
+}
+
+impl Allowed {
+    pub fn what(self) -> &'static str {
+        match self {
+            Self::Boxes => "the boxes of the file",
+            Self::Turns => "how picture and sound take turns in the file",
+            Self::Clock => "the unit times are counted in",
+            Self::Start => "where the file starts",
+            Self::Rounding => "the last thousandth of a second",
+            Self::Handler => "the label of a track",
+            Self::Headers => "decoder settings repeated in the samples",
+        }
+    }
+
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Boxes => {
+                "a player finds them by name, in whatever order they lie and with free space \
+                 between them"
+            }
+            Self::Turns => {
+                "the index says where each sample is and when it is shown; its neighbours in the \
+                 file do not matter"
+            }
+            Self::Clock => "each writer picks its own; what is compared is seconds",
+            Self::Start => {
+                "one file may hide with an edit list what lies before zero where the other moves \
+                 all tracks up; the distance between the tracks is what is compared"
+            }
+            Self::Rounding => {
+                "an edit list counts in thousandths, and each writer rounds in its own way"
+            }
+            Self::Handler => "no player shows it or goes by it",
+            Self::Headers => {
+                "a broadcast repeats them before pictures; an MP4 has them in its header, and \
+                 leaving them in the samples as well does no harm"
+            }
+        }
+    }
+}
+
+/// What came of a comparison.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Comparison {
+    pub differences: Vec<Difference>,
+    /// Each once, with an example.
+    pub allowed: Vec<(Allowed, String)>,
+}
+
+impl Comparison {
+    pub fn same(&self) -> bool {
+        self.differences.is_empty()
+    }
+
+    fn differ(&mut self, about: About, text: String) {
+        self.differences.push(Difference { about, text });
+    }
+
+    fn allow(&mut self, what: Allowed, example: String) {
+        if !self.allowed.iter().any(|(seen, _)| *seen == what) {
+            self.allowed.push((what, example));
+        }
+    }
+}
+
+impl fmt::Display for Comparison {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let texts: Vec<&str> = self.differences.iter().map(|d| d.text.as_str()).collect();
+        f.write_str(&texts.join("; "))
+    }
+}
+
+/// Lays two files side by side.
+///
+/// A side can also be what an output should be, put together from the inputs.
+/// What such a side does not know, the samples of a track that is made new,
+/// is not compared.
+pub fn compare(a: Side<'_>, b: Side<'_>, samples: Samples) -> io::Result<Comparison> {
+    let mut found = Comparison::default();
+    let (left, right) = (&a.reading.tracks, &b.reading.tracks);
+    if left.len() != right.len() {
+        let codecs = |tracks: &[Track]| {
+            let codecs: Vec<&str> = tracks.iter().map(|track| track.codec.as_str()).collect();
+            format!("{} ({})", tracks.len(), codecs.join(", "))
+        };
+        found.differ(
+            About::Tracks,
+            format!(
+                "tracks: {} in {}, {} in {}",
+                codecs(left),
+                a.name,
+                codecs(right),
+                b.name
+            ),
+        );
+    }
+
+    let mut starts = Vec::new();
+    for (index, pair) in left.iter().zip(right).enumerate() {
+        let track = Pair {
+            name: name(pair.0, index),
+            a,
+            b,
+            tracks: pair,
+        };
+        if !track.describe(&mut found) {
+            continue;
+        }
+        if let Some(start) = track.samples(samples, &mut found)? {
+            starts.push((track, start));
+        }
+    }
+    sync(&starts, a, b, &mut found);
+    length(a, b, samples, &mut found);
+    tags(a, b, &mut found);
+    layout(a, b, &mut found);
+    Ok(found)
+}
+
+fn name(track: &Track, index: usize) -> String {
+    match track.kind {
+        Kind::Video => "the picture".into(),
+        Kind::Audio => "the sound".into(),
+        Kind::Subtitle => "the subtitles".into(),
+        Kind::Cover => "the cover".into(),
+        Kind::Other => format!("track {index}"),
+    }
+}
+
+/// The same track of both files.
+struct Pair<'a> {
+    name: String,
+    a: Side<'a>,
+    b: Side<'a>,
+    tracks: (&'a Track, &'a Track),
+}
+
+impl Pair<'_> {
+    /// Everything but the samples. False when these are not two of a kind, so
+    /// that there is nothing more to compare.
+    fn describe(&self, found: &mut Comparison) -> bool {
+        let (left, right) = self.tracks;
+        let both = |what: &str, left: &str, right: &str| {
+            format!(
+                "{}: {what} {left} in {}, {right} in {}",
+                self.name, self.a.name, self.b.name
+            )
+        };
+        if (left.kind, &left.codec) != (right.kind, &right.codec) {
+            let kind = |track: &Track| format!("{:?} {}", track.kind, track.codec).to_lowercase();
+            found.differ(About::Codec, both("it is", &kind(left), &kind(right)));
+            return false;
+        }
+        // Each container has its own names for codecs.
+        if self.a.reading.format == self.b.reading.format
+            && left.samples.is_some()
+            && right.samples.is_some()
+            && left.entry != right.entry
+        {
+            found.differ(About::Entry, both("it is", &left.entry, &right.entry));
+        }
+        if let (Some(ours), Some(theirs)) = (&left.settings, &right.settings)
+            && ours != theirs
+        {
+            found.differ(
+                About::Settings,
+                both("the decoder's settings are", ours, theirs),
+            );
+        }
+        if left.language != right.language {
+            let language = |track: &Track| track.language.clone().unwrap_or("none".into());
+            found.differ(
+                About::Language,
+                both("the language is", &language(left), &language(right)),
+            );
+        }
+        if left.samples.is_some() && right.samples.is_some() {
+            if left.clock != right.clock {
+                found.allow(Allowed::Clock, both("in", &left.clock, &right.clock));
+            }
+            if let (Some(ours), Some(theirs)) = (&left.handler, &right.handler)
+                && ours != theirs
+            {
+                found.allow(Allowed::Handler, both("called", ours, theirs));
+            }
+        }
+        true
+    }
+
+    /// Every sample. Returns how much later the track starts on the left.
+    fn samples(&self, rule: Samples, found: &mut Comparison) -> io::Result<Option<f64>> {
+        let (track, other) = self.tracks;
+        let (Some(left), Some(right)) = (&track.samples, &other.samples) else {
+            return Ok(None);
+        };
+        // A cover is copied whatever is done to the sound.
+        if rule == Samples::Encoded && track.kind != Kind::Cover {
+            return Ok(None);
+        }
+
+        let mut steps = {
+            let ours: Vec<&str> = left.iter().map(|sample| sample.hash.as_str()).collect();
+            let theirs: Vec<&str> = right.iter().map(|sample| sample.hash.as_str()).collect();
+            line_up(&ours, &theirs)
+        };
+        let all_same = |steps: &[Step]| steps.iter().all(|step| matches!(step, Step::Same(..)));
+        if rule == Samples::Wrapped && !all_same(&steps) {
+            let (ours, one) = content(self.a.reading, track)?;
+            let (theirs, two) = content(self.b.reading, other)?;
+            steps = line_up(&ours, &theirs);
+            if (one || two) && all_same(&steps) {
+                let has = |yes| if yes { "has them" } else { "has none" };
+                let example = format!(
+                    "{}: {} {}, {} {}",
+                    self.name,
+                    self.a.name,
+                    has(one),
+                    self.b.name,
+                    has(two)
+                );
+                found.allow(Allowed::Headers, example);
+            }
+        }
+
+        // Numbered from one, as people count.
+        let numbers = |numbers: &[usize]| match numbers {
+            [one] => format!("sample {}", one + 1),
+            [first, ..] => format!("sample {} and {} more", first + 1, numbers.len() - 1),
+            [] => String::new(),
+        };
+        let filter = |pick: fn(&Step) -> Option<usize>| -> Vec<usize> {
+            steps.iter().filter_map(pick).collect()
+        };
+        let not_there = |missing: Vec<usize>, has: Side<'_>, has_not: Side<'_>| {
+            (!missing.is_empty()).then(|| {
+                format!(
+                    "{}: {} of {} is not in {}",
+                    self.name,
+                    numbers(&missing),
+                    has.name,
+                    has_not.name
+                )
+            })
+        };
+        let only_a = filter(|step| match step {
+            Step::OnlyA(n) => Some(*n),
+            _ => None,
+        });
+        let only_b = filter(|step| match step {
+            Step::OnlyB(n) => Some(*n),
+            _ => None,
+        });
+        for text in [
+            not_there(only_a, self.a, self.b),
+            not_there(only_b, self.b, self.a),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            found.differ(About::Count, text);
+        }
+        let changed = filter(|step| match step {
+            Step::Changed(n, _) => Some(*n),
+            _ => None,
+        });
+        if !changed.is_empty() {
+            let text = format!(
+                "{}: {} has other bytes in {} than in {}",
+                self.name,
+                numbers(&changed),
+                self.a.name,
+                self.b.name
+            );
+            found.differ(About::Bytes, text);
+        }
+
+        let pairs: Vec<(usize, usize)> = steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::Same(n, m) | Step::Changed(n, m) => Some((*n, *m)),
+                _ => None,
+            })
+            .collect();
+        for (about, what, is) in [
+            (
+                About::Keys,
+                "a place to begin",
+                (|sample| sample.key) as fn(&crate::probe::Sample) -> bool,
+            ),
+            (About::Hidden, "hidden", |sample| sample.hidden),
+        ] {
+            let odd: Vec<(usize, bool)> = pairs
+                .iter()
+                .filter(|(n, m)| is(&left[*n]) != is(&right[*m]))
+                .map(|(n, _)| (*n, is(&left[*n])))
+                .collect();
+            if let Some((_, in_a)) = odd.first() {
+                let (yes, no) = if *in_a {
+                    (self.a, self.b)
+                } else {
+                    (self.b, self.a)
+                };
+                let odd: Vec<usize> = odd.iter().map(|(n, _)| *n).collect();
+                let text = format!(
+                    "{}: {} is {what} in {} and not in {}",
+                    self.name,
+                    numbers(&odd),
+                    yes.name,
+                    no.name
+                );
+                found.differ(about, text);
+            }
+        }
+
+        // The track is lined up by the first sample both have, and every
+        // other one has to keep its distance from that.
+        let apart: Vec<(usize, f64)> = pairs
+            .iter()
+            .filter_map(|(n, m)| Some((*n, left[*n].at? - right[*m].at?)))
+            .collect();
+        let Some((_, start)) = apart.first().copied() else {
+            return Ok(None);
+        };
+        let drift: Vec<(usize, f64)> = apart
+            .into_iter()
+            .map(|(n, apart)| (n, apart - start))
+            .collect();
+        let off: Vec<(usize, f64)> = drift
+            .iter()
+            .copied()
+            .filter(|(_, by)| by.abs() > NEAR)
+            .collect();
+        if let Some((_, by)) = off.first() {
+            let odd: Vec<usize> = off.iter().map(|(n, _)| *n).collect();
+            let text = format!(
+                "{}: {} is shown {} in {} than in {}",
+                self.name,
+                numbers(&odd),
+                later(*by),
+                self.a.name,
+                self.b.name
+            );
+            found.differ(About::Times, text);
+        } else if let Some((n, by)) = drift.iter().find(|(_, by)| by.abs() > PRINTED) {
+            let text = format!("{}: {} is {}", self.name, numbers(&[*n]), later(*by));
+            found.allow(Allowed::Rounding, text);
+        }
+        Ok(Some(start))
+    }
+}
+
+/// More than printing millionths of a second can make.
+const PRINTED: f64 = 0.000_01;
+
+fn later(by: f64) -> String {
+    let word = if by > 0.0 { "later" } else { "earlier" };
+    format!("{:.4} s {word}", by.abs())
+}
+
+/// Whether the tracks keep their distance from each other.
+fn sync(starts: &[(Pair<'_>, f64)], a: Side<'_>, b: Side<'_>, found: &mut Comparison) {
+    let mut starts = starts
+        .iter()
+        .filter(|(track, _)| track.tracks.0.kind != Kind::Cover);
+    let Some((first, start)) = starts.next() else {
+        return;
+    };
+    for (track, other) in starts {
+        let by = other - start;
+        if by.abs() > NEAR {
+            let text = format!(
+                "{} is {} against {} in {} than in {}",
+                track.name,
+                later(by),
+                first.name,
+                a.name,
+                b.name
+            );
+            found.differ(About::Sync, text);
+        } else if by.abs() > PRINTED {
+            let text = format!("{} is {} against {}", track.name, later(by), first.name);
+            found.allow(Allowed::Rounding, text);
+        }
+    }
+    if start.abs() > NEAR {
+        let text = format!("{} in {} than in {}", later(*start), a.name, b.name);
+        found.allow(Allowed::Start, text);
+    }
+}
+
+/// Whether both play for as long, within one frame.
+fn length(a: Side<'_>, b: Side<'_>, samples: Samples, found: &mut Comparison) {
+    let (Some(left), Some(right)) = (a.reading.length, b.reading.length) else {
+        return;
+    };
+    let frame = [a, b].iter().find_map(|side| {
+        let track = side.reading.first(Kind::Video);
+        track.or(side.reading.first(Kind::Audio))?.frame()
+    });
+    let Some(frame) = frame else { return };
+    // An encoder begins with some silence and fills its last frame up. MP3
+    // needs the most: 1105 samples before the sound, which is two frames.
+    let frames = if samples == Samples::Encoded {
+        3.0
+    } else {
+        1.0
+    };
+    if (left - right).abs() > frame * frames + PRINTED {
+        let text = format!(
+            "it plays for {left:.3} s in {}, {right:.3} s in {}",
+            a.name, b.name
+        );
+        found.differ(About::Length, text);
+    }
+}
+
+/// The tags an operation can set, when either side has them.
+const TAGS: [&str; 5] = ["title", "artist", "album", "date", "comment"];
+
+fn tags(a: Side<'_>, b: Side<'_>, found: &mut Comparison) {
+    for tag in TAGS {
+        let (left, right) = (a.reading.tags.get(tag), b.reading.tags.get(tag));
+        if left != right {
+            let text = |value: Option<&String>| value.map_or("none".into(), |v| format!("{v:?}"));
+            let text = format!(
+                "the {tag} is {} in {}, {} in {}",
+                text(left),
+                a.name,
+                text(right),
+                b.name
+            );
+            found.differ(About::Tags, text);
+        }
+    }
+}
+
+/// How the files are put together, which changes nothing for a player.
+fn layout(a: Side<'_>, b: Side<'_>, found: &mut Comparison) {
+    let (left, right) = (a.reading, b.reading);
+    if !left.boxes.is_empty() && !right.boxes.is_empty() && left.boxes != right.boxes {
+        let text = format!(
+            "{} in {}, {} in {}",
+            left.boxes.join(" "),
+            a.name,
+            right.boxes.join(" "),
+            b.name
+        );
+        found.allow(Allowed::Boxes, text);
+    }
+    if left.order.len() == right.order.len() && left.order != right.order {
+        let turns = |order: &[usize]| 1 + order.windows(2).filter(|w| w[0] != w[1]).count();
+        let text = format!(
+            "{} runs in {}, {} in {}",
+            turns(&left.order),
+            a.name,
+            turns(&right.order),
+            b.name
+        );
+        found.allow(Allowed::Turns, text);
+    }
+}
+
+/// One step through two lists of samples.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Same(usize, usize),
+    /// In the same place, and not the same.
+    Changed(usize, usize),
+    OnlyA(usize),
+    OnlyB(usize),
+}
+
+/// Finds which samples belong together, so that one that is missing does not
+/// make all that follow look changed.
+fn line_up<T: PartialEq>(a: &[T], b: &[T]) -> Vec<Step> {
+    let mut steps = Vec::with_capacity(a.len().max(b.len()));
+    let (mut n, mut m) = (0, 0);
+    while n < a.len() && m < b.len() {
+        if a[n] == b[m] {
+            steps.push(Step::Same(n, m));
+            (n, m) = (n + 1, m + 1);
+            continue;
+        }
+        // How many have to be passed over until the lists meet again.
+        let in_a = a[n..].iter().position(|sample| *sample == b[m]);
+        let in_b = b[m..].iter().position(|sample| *sample == a[n]);
+        match (in_a, in_b) {
+            (Some(skip), other) if other.is_none_or(|other| skip <= other) => {
+                steps.extend((n..n + skip).map(Step::OnlyA));
+                n += skip;
+            }
+            (_, Some(skip)) => {
+                steps.extend((m..m + skip).map(Step::OnlyB));
+                m += skip;
+            }
+            _ => {
+                steps.push(Step::Changed(n, m));
+                (n, m) = (n + 1, m + 1);
+            }
+        }
+    }
+    steps.extend((n..a.len()).map(Step::OnlyA));
+    steps.extend((m..b.len()).map(Step::OnlyB));
+    steps
+}
+
+/// The media in each sample, without what the container adds to it, and
+/// whether decoder settings were among it.
+///
+/// - Raw AAC has a header before every frame, where MP4 has none.
+/// - H.264 and HEVC come out of a broadcast with parameter sets and access
+///   unit delimiters among the pictures. MP4 keeps the first in its header
+///   and has no use for the second, so a writer may take them out or not.
+fn content(reading: &Reading, track: &Track) -> io::Result<(Vec<Vec<u8>>, bool)> {
+    let mut samples = reading.bytes(track)?;
+    let mut settings = false;
+    for sample in &mut samples {
+        match track.codec.as_str() {
+            // The header says itself whether a checksum follows it.
+            "aac" if reading.format == "aac" && sample.len() > 9 => {
+                let header = if sample[1] & 1 == 1 { 7 } else { 9 };
+                sample.drain(..header);
+            }
+            "h264" | "hevc" => {
+                let (units, some) = pictures(sample, track.codec == "hevc")?;
+                settings |= some;
+                *sample = units;
+            }
+            _ => {}
+        }
+    }
+    Ok((samples, settings))
+}
+
+/// The units of a sample in an MP4 that are not settings, each behind its
+/// length as before, and whether there were any that are.
+fn pictures(sample: &[u8], hevc: bool) -> io::Result<(Vec<u8>, bool)> {
+    let mut kept = Vec::with_capacity(sample.len());
+    let mut settings = false;
+    let mut rest = sample;
+    while let Some((length, units)) = rest.split_first_chunk::<4>() {
+        let size = u32::from_be_bytes(*length) as usize;
+        let unit = units
+            .get(..size)
+            .ok_or_else(|| io::Error::other("a unit that is longer than its sample"))?;
+        let is_setting = match unit.first() {
+            // Video, sequence and picture parameter sets; the delimiter.
+            Some(head) if hevc => matches!((head >> 1) & 0x3f, 32..=35),
+            // Sequence and picture parameter sets; the delimiter.
+            Some(head) => matches!(head & 0x1f, 7..=9),
+            None => false,
+        };
+        if is_setting {
+            settings = true;
+        } else {
+            kept.extend(length);
+            kept.extend(unit);
+        }
+        rest = &units[size..];
+    }
+    Ok((kept, settings))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::probe::Sample;
+
+    const FRAME: f64 = 0.04;
+    const PACKET: f64 = 0.02;
+
+    /// Samples one after the other, each with bytes of its own.
+    fn samples(name: &str, count: usize, lasts: f64) -> Option<Vec<Sample>> {
+        let sample = |n: usize| Sample {
+            hash: format!("{name}{n}"),
+            size: 100,
+            place: None,
+            at: Some(n as f64 * lasts),
+            lasts: Some(lasts),
+            key: n.is_multiple_of(12),
+            hidden: false,
+        };
+        Some((0..count).map(sample).collect())
+    }
+
+    /// One second of picture and sound.
+    fn movie() -> Reading {
+        let mut picture = Track::made(Kind::Video, "h264");
+        picture.samples = samples("v", 25, FRAME);
+        picture.entry = "avc1".into();
+        picture.clock = "1/12800".into();
+        picture.settings = Some("avcC".into());
+        let mut sound = Track::made(Kind::Audio, "aac");
+        sound.samples = samples("a", 50, PACKET);
+        sound.entry = "mp4a".into();
+        sound.clock = "1/48000".into();
+        Reading {
+            format: "mov,mp4,m4a,3gp,3g2,mj2".into(),
+            length: Some(1.0),
+            tracks: vec![picture, sound],
+            boxes: ["ftyp", "mdat", "moov"].map(String::from).into(),
+            order: (0..75).map(|n| usize::from(n >= 25)).collect(),
+            ..Reading::default()
+        }
+    }
+
+    fn of(reading: &mut Reading, track: usize) -> &mut Vec<Sample> {
+        reading.tracks[track].samples.as_mut().expect("samples")
+    }
+
+    fn against(changed: &Reading, rule: Samples) -> Comparison {
+        let whole = movie();
+        compare(Side::new("one", &whole), Side::new("two", changed), rule).expect("compared")
+    }
+
+    /// What is found when one of two equal files is changed.
+    fn found(change: impl Fn(&mut Reading)) -> Vec<(About, String)> {
+        let mut changed = movie();
+        change(&mut changed);
+        against(&changed, Samples::Same)
+            .differences
+            .into_iter()
+            .map(|difference| (difference.about, difference.text))
+            .collect()
+    }
+
+    #[track_caller]
+    fn one(change: impl Fn(&mut Reading), about: About, text: &str) {
+        assert_eq!(found(change), [(about, text.to_owned())]);
+    }
+
+    /// What is seen and let pass.
+    #[track_caller]
+    fn let_pass(change: impl Fn(&mut Reading), what: Allowed) {
+        let mut changed = movie();
+        change(&mut changed);
+        let comparison = against(&changed, Samples::Same);
+        assert!(comparison.same(), "{comparison}");
+        let allowed: Vec<Allowed> = comparison.allowed.iter().map(|(what, _)| *what).collect();
+        assert_eq!(allowed, [what], "{comparison:?}");
+    }
+
+    #[test]
+    fn a_file_is_the_same_as_itself() {
+        let comparison = against(&movie(), Samples::Same);
+        assert_eq!(comparison, Comparison::default());
+    }
+
+    #[test]
+    fn one_changed_sample_is_found() {
+        one(
+            |file| of(file, 0)[7].hash = "other".into(),
+            About::Bytes,
+            "the picture: sample 8 has other bytes in one than in two",
+        );
+        one(
+            |file| of(file, 1)[49].hash = "other".into(),
+            About::Bytes,
+            "the sound: sample 50 has other bytes in one than in two",
+        );
+    }
+
+    #[test]
+    fn one_dropped_sample_is_found_wherever_it_was() {
+        for (n, track, name) in [(0, 1, "sound"), (9, 0, "picture"), (24, 0, "picture")] {
+            one(
+                |file| {
+                    of(file, track).remove(n);
+                },
+                About::Count,
+                &format!("the {name}: sample {} of one is not in two", n + 1),
+            );
+        }
+        // And one too many.
+        one(
+            |file| {
+                let twice = of(file, 0)[3].clone();
+                of(file, 0).insert(4, twice);
+            },
+            About::Count,
+            "the picture: sample 5 of two is not in one",
+        );
+    }
+
+    #[test]
+    fn a_dropped_sample_does_not_hide_a_changed_one() {
+        let found = found(|file| {
+            of(file, 0).remove(3);
+            of(file, 0)[10].hash = "other".into();
+        });
+        let about: Vec<About> = found.iter().map(|(about, _)| *about).collect();
+        assert_eq!(about, [About::Count, About::Bytes]);
+        assert!(found[1].1.contains("sample 12 "), "{found:?}");
+    }
+
+    #[test]
+    fn sound_moved_against_the_picture_is_found() {
+        let moved = |by: f64| {
+            move |file: &mut Reading| {
+                for sample in of(file, 1) {
+                    sample.at = sample.at.map(|at| at + by);
+                }
+            }
+        };
+        one(
+            moved(0.1),
+            About::Sync,
+            "the sound is 0.1000 s earlier against the picture in one than in two",
+        );
+        one(
+            moved(-0.01),
+            About::Sync,
+            "the sound is 0.0100 s later against the picture in one than in two",
+        );
+        let_pass(moved(0.001), Allowed::Rounding);
+    }
+
+    #[test]
+    fn a_sample_shown_at_another_time_is_found() {
+        one(
+            |file| of(file, 0)[20].at = Some(0.75),
+            About::Times,
+            "the picture: sample 21 is shown 0.0500 s later in one than in two",
+        );
+        one(
+            |file| {
+                for sample in &mut of(file, 1)[30..] {
+                    sample.at = sample.at.map(|at| at + 0.5);
+                }
+            },
+            About::Times,
+            "the sound: sample 31 and 19 more is shown 0.5000 s earlier in one than in two",
+        );
+        let_pass(|file| of(file, 0)[20].at = Some(0.801), Allowed::Rounding);
+    }
+
+    #[test]
+    fn what_describes_the_tracks_is_compared() {
+        one(
+            |file| {
+                file.tracks.pop();
+            },
+            About::Tracks,
+            "tracks: 2 (h264, aac) in one, 1 (h264) in two",
+        );
+        one(
+            |file| file.tracks[1].codec = "mp3".into(),
+            About::Codec,
+            "the sound: it is audio aac in one, audio mp3 in two",
+        );
+        one(
+            |file| file.tracks[0].entry = "avc3".into(),
+            About::Entry,
+            "the picture: it is avc1 in one, avc3 in two",
+        );
+        one(
+            |file| file.tracks[0].settings = Some("other".into()),
+            About::Settings,
+            "the picture: the decoder's settings are avcC in one, other in two",
+        );
+        one(
+            |file| file.tracks[1].language = Some("fra".into()),
+            About::Language,
+            "the sound: the language is none in one, fra in two",
+        );
+        one(
+            |file| of(file, 0)[12].key = false,
+            About::Keys,
+            "the picture: sample 13 is a place to begin in one and not in two",
+        );
+        one(
+            |file| of(file, 1)[0].hidden = true,
+            About::Hidden,
+            "the sound: sample 1 is hidden in two and not in one",
+        );
+        one(
+            |file| {
+                file.tags.insert("title".into(), "Words".into());
+            },
+            About::Tags,
+            "the title is none in one, \"Words\" in two",
+        );
+    }
+
+    #[test]
+    fn the_length_is_the_same_within_a_frame() {
+        one(
+            |file| file.length = Some(1.05),
+            About::Length,
+            "it plays for 1.000 s in one, 1.050 s in two",
+        );
+        assert_eq!(found(|file| file.length = Some(1.04)), []);
+        assert_eq!(found(|file| file.length = Some(0.97)), []);
+        // An encoder may need more than that.
+        let mut longer = movie();
+        longer.length = Some(1.1);
+        assert!(against(&longer, Samples::Encoded).same());
+        longer.length = Some(1.2);
+        assert!(!against(&longer, Samples::Encoded).same());
+    }
+
+    #[test]
+    fn what_no_player_minds_passes_and_is_named() {
+        let_pass(|file| file.boxes.insert(1, "free".into()), Allowed::Boxes);
+        let_pass(|file| file.order.reverse(), Allowed::Turns);
+        let_pass(
+            |file| file.tracks[0].clock = "1/90000".into(),
+            Allowed::Clock,
+        );
+        let_pass(
+            |file| {
+                for sample in file
+                    .tracks
+                    .iter_mut()
+                    .flat_map(|t| &mut t.samples)
+                    .flatten()
+                {
+                    sample.at = sample.at.map(|at| at + 0.5);
+                }
+            },
+            Allowed::Start,
+        );
+        for allowed in [
+            Allowed::Boxes,
+            Allowed::Turns,
+            Allowed::Clock,
+            Allowed::Start,
+            Allowed::Rounding,
+            Allowed::Handler,
+            Allowed::Headers,
+        ] {
+            assert!(!allowed.what().is_empty() && !allowed.reason().is_empty());
+        }
+    }
+
+    #[test]
+    fn encoded_sound_is_compared_by_its_length_and_codec_alone() {
+        let mut encoded = movie();
+        for sample in of(&mut encoded, 1) {
+            sample.hash.insert(0, 'x');
+        }
+        assert!(against(&encoded, Samples::Encoded).same());
+        assert!(!against(&encoded, Samples::Same).same());
+    }
+
+    #[test]
+    fn a_track_that_is_made_has_no_samples_to_compare() {
+        let mut made = movie();
+        made.tracks[1] = Track::made(Kind::Audio, "aac");
+        assert_eq!(found(|file| *file = made.clone()), []);
+        made.tracks[1] = Track::made(Kind::Audio, "mp3");
+        assert_eq!(against(&made, Samples::Same).differences.len(), 1);
+    }
+
+    #[test]
+    fn lists_are_lined_up_again_after_a_gap() {
+        use Step::{Changed, OnlyA, OnlyB, Same};
+        let steps = |a: &str, b: &str| line_up(a.as_bytes(), b.as_bytes());
+        assert_eq!(steps("abc", "abc"), [Same(0, 0), Same(1, 1), Same(2, 2)]);
+        assert_eq!(steps("abc", "ac"), [Same(0, 0), OnlyA(1), Same(2, 1)]);
+        assert_eq!(steps("bc", "abc"), [OnlyB(0), Same(0, 1), Same(1, 2)]);
+        assert_eq!(steps("abc", "axc"), [Same(0, 0), Changed(1, 1), Same(2, 2)]);
+        assert_eq!(steps("ab", "a"), [Same(0, 0), OnlyA(1)]);
+        assert_eq!(steps("", "a"), [OnlyB(0)]);
+    }
+
+    /// Units behind their lengths, as an MP4 has them.
+    fn units(list: &[&[u8]]) -> Vec<u8> {
+        let mut sample = Vec::new();
+        for unit in list {
+            sample.extend((unit.len() as u32).to_be_bytes());
+            sample.extend(*unit);
+        }
+        sample
+    }
+
+    #[test]
+    fn settings_are_told_from_pictures() {
+        let (delimiter, sps, pps) = (&[0x09, 0xf0][..], &[0x67, 1][..], &[0x68, 2][..]);
+        let (words, slice) = (&[0x06, 5][..], &[0x65, 9, 9][..]);
+        let bare = units(&[words, slice]);
+        let full = units(&[delimiter, sps, pps, words, slice]);
+        assert_eq!(pictures(&full, false).expect("units"), (bare.clone(), true));
+        assert_eq!(pictures(&bare, false).expect("units"), (bare, false));
+
+        // HEVC has its kinds of units one bit further up.
+        let (vps, slice) = (&[32 << 1, 1, 7][..], &[19 << 1, 1, 9][..]);
+        assert_eq!(
+            pictures(&units(&[vps, slice]), true).expect("units"),
+            (units(&[slice]), true)
+        );
+        assert!(pictures(&[0, 0, 0, 9, 0x65], false).is_err());
+    }
+}
