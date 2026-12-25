@@ -16,6 +16,9 @@ use crate::{
 
 impl MainView {
     pub(super) fn render_meter(&self, t: &Theme) -> Div {
+        // The limit comes with the list. Before that neither it nor the speed
+        // is known, and both places stay empty.
+        let known = self.list.is_known();
         let limit = self.list.speed_limit();
         let (limit_text, limit_color) = match limit {
             Some(limit) => (format!("Limit {}", format::speed(limit)), t.text_secondary),
@@ -41,12 +44,14 @@ impl MainView {
                         .child(unit),
                 )
         } else {
-            reading.child(
-                div()
-                    .text(TEXT_LG)
-                    .text_color(t.text_secondary)
-                    .child("Idle"),
-            )
+            reading.when(known, |reading| {
+                reading.child(
+                    div()
+                        .text(TEXT_LG)
+                        .text_color(t.text_secondary)
+                        .child("Idle"),
+                )
+            })
         };
         div()
             .flex_none()
@@ -65,7 +70,9 @@ impl MainView {
                     .text(TEXT_SM)
                     .text_color(t.text_tertiary)
                     .child("Download")
-                    .child(div().text_color(limit_color).child(limit_text)),
+                    .when(known, |line| {
+                        line.child(div().text_color(limit_color).child(limit_text))
+                    }),
             )
             .child(reading)
             // The graph stands 8 px under the reading; under the graph there
