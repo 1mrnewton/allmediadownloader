@@ -111,8 +111,9 @@ pub(super) fn read(url: &Url, html: &str) -> (Page, Vec<Video>) {
     let mut players = players::on_page(html);
     let has_media = |player: &Player| played(url, player).has_media();
     if loose.is_empty() && !places.iter().any(Found::has_media) && !players.iter().any(has_media) {
-        // Perhaps a script writes the player into the page.
-        players = players::with_scripts(html);
+        // Perhaps a script writes the player into the page. Without media it
+        // is a pattern for players, and none of its own.
+        players.extend(players::with_scripts(html).into_iter().filter(has_media));
     }
     // An element without media is a player that a script fills. A `<source>`
     // on its own is one only by what it plays.
@@ -1395,6 +1396,12 @@ mod tests {
         let player = r#"<!-- <video src="/old.mp4"> --><video src="/a.mp4"></video>"#;
         assert_eq!(paths(&format!("{player}{script}")), ["/a.mp4"]);
         assert_eq!(paths(script), ["/b.mp4"]);
+        // A pattern is no second player beside the one with a link.
+        let embed = r#"<meta property="og:video" content="https://p.example/e/1">
+            <meta property="og:video:type" content="text/html">"#;
+        let pattern = r#"<script>x = '<video src="' + link + '"></video>'</script>"#;
+        assert_eq!(paths(&[embed, pattern, script].concat()), ["/b.mp4"]);
+
         let template = |link: &str| format!(r#"<template><video src="{link}"></video></template>"#);
         let page = template("{{ url }}.mp4") + player;
         assert_eq!(paths(&page), ["/a.mp4"]);
