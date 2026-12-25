@@ -8,7 +8,7 @@ use allmedia_engine::{
     DownloadControl, DownloadRequest, Engine, EngineError, Progress, Source, SourceRequest,
     UrlSource,
 };
-use allmedia_extract::types::MediaInfo;
+use allmedia_extract::types::Playlist;
 use allmedia_media::{Container, MediaError, StreamDesc, StreamKind};
 use allmedia_store::JobId;
 use allmedia_stream::{BoxFuture, StreamError, StreamRequest, aes::Aes128};
@@ -20,6 +20,8 @@ use tracing::{error, info, warn};
 
 use crate::{
     Failure, FailureKind,
+    choice::Offer,
+    list::{became_list, choose_again, empty},
     media::{Download, Facts, Looked, Media, Part, Plan, stream_request},
     naming::{part_path, work_path},
     pick::choice_gone,
@@ -43,12 +45,21 @@ pub(crate) enum Internal {
         generation: u64,
         facts: Facts,
     },
-    /// The page has been read and its media is the user's to choose from
+    /// The page has been read and what it has is the user's to choose from
     /// ([`JobTask::ask`]). The run is over: no `Finished` follows.
     Offered {
         id: JobId,
         generation: u64,
-        info: Box<MediaInfo>,
+        offer: Offer,
+        /// How many items there are, if it is a list.
+        list_len: Option<usize>,
+    },
+    /// The link leads to several items, each of which is to be a job. The
+    /// run is over: no `Finished` follows.
+    List {
+        id: JobId,
+        generation: u64,
+        list: Box<Playlist>,
     },
     /// What the user chose is not on the page ([`JobTask::chosen`]). The run
     /// is over: no `Finished` follows.
@@ -176,14 +187,29 @@ pub(crate) struct JobTask {
     pub(crate) link: SourceRequest,
     /// How the job chooses its format.
     pub(crate) plan: Plan,
-    /// Stop once a media has been found, so that the user can choose its
-    /// format.
+    /// Stop once a media or a list has been found, so that the user can
+    /// choose its format or its items.
     pub(crate) ask: bool,
     /// The user chose what `plan` says, and no run has begun a file with it.
     /// The choice may have been made without knowing what the page offers.
     pub(crate) chosen: bool,
+    /// The user chose items of a list, not a format.
+    pub(crate) chose_items: bool,
+    /// What a list behind the link is to the job.
+    pub(crate) lists: Lists,
     pub(crate) connections: usize,
     pub(crate) resume: Option<Saved>,
+}
+
+/// What a job does whose link turns out to lead to several items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lists {
+    /// It makes way for one job for each.
+    Expand,
+    /// It fails: whoever added it wants one download or none.
+    Refuse,
+    /// It fails: it has begun a file, and that is not on a list.
+    HasFile,
 }
 
 impl JobTask {
@@ -222,6 +248,7 @@ impl JobTask {
         let Looked {
             mut facts,
             media,
+            list,
             download,
             ..
         } = self.media.resolve(&self.link, &self.plan, !self.ask).await;
@@ -245,6 +272,7 @@ impl JobTask {
         let again = facts.as_ref().map(|facts| Plan {
             selector: self.plan.selector.clone(),
             remembered: facts.format.clone(),
+            item: self.plan.item.clone(),
         });
         if let Some(facts) = facts {
             let _ = self.itx.send(Internal::Learned {
@@ -253,25 +281,27 @@ impl JobTask {
                 facts,
             });
         }
+        if let Some(list) = list {
+            return self.found_list(list, download.err());
+        }
         if let Some(info) = offered {
             let _ = self.itx.send(Internal::Offered {
                 id,
                 generation,
-                info,
+                offer: Offer::media(*info),
+                list_len: None,
             });
             return;
+        }
+        if self.chose_items && download.is_ok() {
+            return self.choice_gone(choose_again("the link is not a list any more"));
         }
         let download = match download {
             Ok(download) => download,
             // Another choice may work where this one does not. A page that
             // offers nothing, or could not be read, says so itself.
             Err(e) if self.chosen && (has_others || e.kind == FailureKind::FormatGone) => {
-                let _ = self.itx.send(Internal::ChoiceGone {
-                    id,
-                    generation,
-                    failure: choice_gone(e),
-                });
-                return;
+                return self.choice_gone(choice_gone(e));
             }
             Err(e) => return finish(Err(e)),
         };
@@ -286,6 +316,50 @@ impl JobTask {
         if let Some(result) = ended.transpose() {
             finish(result);
         }
+    }
+
+    fn choice_gone(&self, failure: Failure) {
+        let _ = self.itx.send(Internal::ChoiceGone {
+            id: self.id,
+            generation: self.generation,
+            failure,
+        });
+    }
+
+    /// The link leads to several items. `refusal` is the failure of a job
+    /// that can't do anything with that.
+    fn found_list(&self, list: Box<Playlist>, refusal: Option<Failure>) {
+        let (id, generation) = (self.id, self.generation);
+        let failure = match (self.lists, refusal) {
+            (Lists::HasFile, _) => Some(became_list(&list)),
+            _ if list.entries.is_empty() => Some(empty()),
+            (Lists::Refuse, refusal) => refusal,
+            (Lists::Expand, _) => None,
+        };
+        let message = if let Some(failure) = failure {
+            Internal::Finished {
+                id,
+                generation,
+                result: Err(failure),
+            }
+        } else if self.ask {
+            Internal::Offered {
+                id,
+                generation,
+                list_len: Some(list.entries.len()),
+                offer: Offer::list(*list),
+            }
+        } else if self.chosen && !self.chose_items {
+            // They took a format of one media, not of all of these.
+            return self.choice_gone(choose_again("the link is a list of items now"));
+        } else {
+            Internal::List {
+                id,
+                generation,
+                list,
+            }
+        };
+        let _ = self.itx.send(message);
     }
 
     /// Asks the actor where the file goes. `None`: the actor has already

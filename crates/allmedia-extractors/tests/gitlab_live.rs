@@ -1,11 +1,13 @@
 //! Against the real site. Run with
 //! `cargo test -p allmedia-extractors --test gitlab_live -- --ignored`.
-//! Four requests.
+//! Six requests.
 
-use allmedia_extract::{ExtractCx, Extraction, Url, types::PlaylistEntry};
+use allmedia_extract::{ExtractCx, ExtractError, Extraction, Url, types::PlaylistEntry};
 use allmedia_net::{Net, NetConfig, StatusCode};
 
 const RELEASE: &str = "https://gitlab.com/gitlab-org/cli/-/releases/v1.80.0";
+const MISSING_FILE: &str =
+    "https://gitlab.com/gitlab-org/cli/-/releases/v1.80.0/downloads/nofile.zip";
 const PACKAGE_FILE: &str = "https://gitlab.com/gitlab-org/cli/-/package_files/423144801/download";
 
 #[tokio::test]
@@ -29,11 +31,16 @@ async fn public_release_and_its_files() {
         panic!("expected a file: {got:?}");
     };
     assert!(file.name.starts_with("glab_"), "{}", file.name);
+    assert!(file.size.is_some_and(|size| size > 0), "{:?}", file.size);
     let response = cx
         .get(&file.url, &[("Range", "bytes=0-99")])
         .await
         .expect("file");
     assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+
+    let missing = Url::parse(MISSING_FILE).expect("url");
+    let got = registry.extract(&cx, &missing).await;
+    assert!(matches!(got, Err(ExtractError::NotFound)), "{got:?}");
 
     // The only kind of link whose name has to be asked for.
     let link = Url::parse(PACKAGE_FILE).expect("url");

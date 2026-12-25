@@ -103,30 +103,130 @@ fn offline() -> ExtractCx {
     ExtractCx::new(Net::new(&config).expect("net"))
 }
 
+/// Extracts `link` with the site itself at `web_base`.
+async fn ask(link: &str, web_base: &str) -> Result<Extraction, ExtractError> {
+    let mut patches = PatchSet::new();
+    patches.set("github", "web_base", json!(web_base));
+    let cx = ExtractCx::new(Net::new(&NetConfig::default()).expect("net"))
+        .with_patches(Arc::new(patches));
+    allmedia_extractors::registry()
+        .extract(&cx, &url(link))
+        .await
+}
+
 #[tokio::test]
-async fn a_direct_link_needs_no_request() {
+async fn a_file_is_asked_for_and_not_loaded() {
+    const LINK: &str = "https://github.com/o/r/releases/download/v1/r-1.0.tar.gz";
+    let server = serve(ServerConfig::new(5000)).await;
+    *server.state.valid_path.lock().expect("lock") = "/storage/1".into();
+    server.redirect("/o/r/releases/download/v1/r-1.0.tar.gz", "/storage/1");
+    let got = ask(LINK, &server.base).await;
+    let Ok(Extraction::File(file)) = got else {
+        panic!("expected a file: {got:?}");
+    };
+    // The link stays the one that was given: the one behind it expires.
+    assert_eq!(
+        (file.name.as_str(), file.url.as_str(), file.size),
+        ("r-1.0.tar.gz", LINK, Some(5000))
+    );
+    let asked = server.state.requests_to("/storage/1");
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].header("range"), Some("bytes=0-0"));
+}
+
+#[tokio::test]
+async fn an_archive_is_not_made_to_learn_that_it_is_there() {
+    let link = "https://github.com/o/r/archive/refs/tags/v1.zip";
+    let server = serve(ServerConfig::new(1)).await;
+    server.redirect("/o/r/archive/refs/tags/v1.zip", "/o/r/zip/refs/tags/v1");
+    server.add_stream("/o/r/zip/refs/tags/v1", 5000);
+    let got = ask(link, &server.base).await;
+    let Ok(Extraction::File(file)) = got else {
+        panic!("expected a file: {got:?}");
+    };
+    assert_eq!(
+        (file.name.as_str(), file.url.as_str(), file.size),
+        ("r-v1.zip", link, None)
+    );
+    let asked = server.state.requests_to("/o/r/zip/refs/tags/v1");
+    let methods: Vec<&str> = asked.iter().map(|r| r.method.as_str()).collect();
+    assert_eq!(methods, ["HEAD"]);
+
+    let got = ask(link, &serve_pages(vec![]).await).await;
+    assert!(matches!(got, Err(ExtractError::NotFound)), "{got:?}");
+}
+
+#[tokio::test]
+async fn a_file_that_cannot_be_had() {
+    let path = "/o/r/releases/download/v1/a.zip";
+    let link = format!("https://github.com{path}");
+    let answer = async |status| {
+        let page = Page::new(path, "text/plain", "words").with_status(status);
+        ask(&link, &serve_pages(vec![page]).await).await
+    };
+    let got = answer(404).await;
+    assert!(matches!(got, Err(ExtractError::NotFound)), "{got:?}");
+    let got = answer(451).await;
+    assert!(matches!(got, Err(ExtractError::Refused(_))), "{got:?}");
+    // Not the hourly limit of the API.
+    let got = answer(403).await;
+    let status = got.as_ref().err().and_then(ExtractError::http_status);
+    assert_eq!(status, Some(403), "{got:?}");
+    // A file with nothing in it has no first byte to ask for.
+    let got = answer(416).await;
+    let Ok(Extraction::File(file)) = got else {
+        panic!("expected a file: {got:?}");
+    };
+    assert_eq!(file.size, Some(0));
+}
+
+#[tokio::test]
+async fn pages_are_named_without_a_request() {
     let registry = allmedia_extractors::registry();
     let cx = offline();
-    for (link, name) in [
+    for (link, words) in [
         (
-            "https://github.com/o/r/releases/download/v1/r-1.0.tar.gz",
-            "r-1.0.tar.gz",
+            "https://github.com/BurntSushi/ripgrep",
+            "GitHub repositories aren't supported yet; \
+             open a release and copy the link of a file",
         ),
         (
-            "https://github.com/o/r/archive/refs/tags/v1.zip",
-            "r-v1.zip",
+            "https://github.com/BurntSushi/ripgrep/releases",
+            "lists of GitHub releases aren't supported yet; \
+             open a release and copy the link of a file",
+        ),
+        (
+            "https://github.com/BurntSushi/ripgrep/tree/master/crates",
+            "GitHub folders aren't supported yet; \
+             open a file and copy the link of its Raw button",
+        ),
+        (
+            "https://github.com/BurntSushi/ripgrep/blob/master/README.md",
+            "GitHub file pages aren't supported yet; copy the link of the Raw button",
+        ),
+        (
+            "https://github.com/BurntSushi/ripgrep/issues/1",
+            "GitHub issues and pull requests aren't supported yet; \
+             copy the link of an attached file",
         ),
     ] {
         let got = registry.extract(&cx, &url(link)).await;
-        let Ok(Extraction::File(file)) = got else {
-            panic!("expected a file: {got:?}");
+        let Err(error @ ExtractError::NotSupported(_)) = got else {
+            panic!("{link}: {got:?}");
         };
-        assert_eq!((file.name.as_str(), file.url.as_str()), (name, link));
+        assert_eq!(error.to_string(), words, "{link}");
+        // The command line shows this as it is. The desktop app has words of
+        // its own for now; 100 characters is what one of its rows can hold.
+        assert!(words.len() <= 100, "{words}");
     }
     // The same client does fail as soon as something asks the network.
-    let page = url("https://github.com/o/r/releases/latest");
-    let got = registry.extract(&cx, &page).await;
-    assert!(matches!(got, Err(ExtractError::Net(_))), "{got:?}");
+    for link in [
+        "https://github.com/o/r/releases/latest",
+        "https://github.com/o/r/releases/download/v1/a.zip",
+    ] {
+        let got = registry.extract(&cx, &url(link)).await;
+        assert!(matches!(got, Err(ExtractError::Net(_))), "{got:?}");
+    }
 }
 
 #[tokio::test]

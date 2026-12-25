@@ -435,3 +435,198 @@ async fn a_choice_outlives_a_page_that_cannot_be_read() {
     completes(&s.core, id, &s.small).await;
     s.core.shutdown().await.unwrap();
 }
+
+/// Makes every page of the site a list of links to these paths, but for the
+/// pages whose path ends in a digit: they stay as they are.
+fn list_of(s: &Setup, paths: &[&str]) {
+    let links: Vec<_> = paths.iter().map(|path| s.server.url_for(path)).collect();
+    let (low, high) = (s.server.url_for("/360.mp4"), s.server.url());
+    s.site.set(move |url| {
+        if url.path().ends_with(|c: char| c.is_ascii_digit()) {
+            let both = vec![mp4("360", 360, low.clone()), mp4("720", 720, high.clone())];
+            return page(url, "Two sizes", both);
+        }
+        list(url, Some("Many"), links.iter().map(link).collect())
+    });
+}
+
+impl Setup {
+    /// A job for a list that has been read and waits.
+    async fn waiting_list(&self) -> JobId {
+        let link = format!("{}/watch/list", self.server.base);
+        let id = self.core.add(ask(link)).await.unwrap();
+        let j = wait_for(&self.core, id, "the question", waits).await;
+        assert_eq!(j.details.title.as_deref(), Some("Many"));
+        id
+    }
+}
+
+fn items(items: &[usize]) -> Choice {
+    Choice::Items {
+        items: items.to_vec(),
+        selector: None,
+    }
+}
+
+async fn refuses(core: &CoreHandle, id: JobId, bad: &[usize]) {
+    let refused = core.choose(id, items(bad)).await;
+    assert!(
+        matches!(refused, Err(CoreError::InvalidItems(_))),
+        "{bad:?}: {refused:?}"
+    );
+    assert!(waits(&job(core, id).await), "{bad:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_chosen_items_of_a_list_are_downloaded() {
+    let s = setup("choice-items").await;
+    list_of(&s, &["/watch/1", "/360.mp4", "/watch/2"]);
+    let id = s.waiting_list().await;
+    let Inspection::Playlist(offered) = s.core.choices(id).await.unwrap() else {
+        panic!("not a list");
+    };
+    assert_eq!(offered.entries.len(), 3);
+    assert_eq!(s.site.extractions(), 1, "from memory");
+
+    for bad in [&[][..], &[3], &[0, 1, 2, 3]] {
+        refuses(&s.core, id, bad).await;
+    }
+    // A format says nothing about items, and a job that waits is not
+    // started by anything else.
+    for bad in [formats(&["720"]), selector("b")] {
+        let refused = s.core.choose(id, bad).await;
+        assert!(
+            matches!(refused, Err(CoreError::NotAllowed(_))),
+            "{refused:?}"
+        );
+    }
+    let bad = Choice::Items {
+        items: vec![0],
+        selector: Some("b[height<=".into()),
+    };
+    let refused = s.core.choose(id, bad).await;
+    assert!(
+        matches!(refused, Err(CoreError::InvalidFormat(_))),
+        "{refused:?}"
+    );
+    let Err(CoreError::NotAllowed(why)) = s.core.resume(id).await else {
+        panic!("resumed without a choice");
+    };
+    assert_eq!(why, "choose which items to download first");
+    assert!(waits(&job(&s.core, id).await));
+
+    let choice = Choice::Items {
+        items: vec![2, 0, 2],
+        selector: Some(" b[height<=360] ".into()),
+    };
+    s.core.choose(id, choice).await.unwrap();
+    // They are there at once, and none of them asks.
+    let jobs = s.core.list().await.unwrap();
+    let links: Vec<_> = jobs.iter().map(|j| j.url.clone()).collect();
+    assert_eq!(
+        links,
+        [s.server.url_for("/watch/1"), s.server.url_for("/watch/2")].map(String::from)
+    );
+    let places = jobs.iter().map(|j| {
+        let place = j.details.playlist.as_ref().unwrap();
+        (place.index, place.count)
+    });
+    assert_eq!(places.collect::<Vec<_>>(), [(0, 3), (2, 3)]);
+    let first = completes(&s.core, jobs[0].id, &s.small).await;
+    assert_eq!(first.details.format.as_deref(), Some("360p mp4"));
+    completes(&s.core, jobs[1].id, &s.small).await;
+    assert_eq!(s.core.list().await.unwrap().len(), 2);
+
+    // The other way round: a media has no items.
+    let id = s.waiting().await;
+    let refused = s.core.choose(id, items(&[0])).await;
+    assert!(
+        matches!(refused, Err(CoreError::NotAllowed(_))),
+        "{refused:?}"
+    );
+    assert!(waits(&job(&s.core, id).await));
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn items_can_be_chosen_after_a_restart() {
+    let s = setup("choice-items-restart").await;
+    let paths = ["/watch/1", "/watch/2", "/360.mp4"];
+    list_of(&s, &paths);
+    let unseen = s.waiting_list().await;
+    let changed = s.waiting_list().await;
+    let single = s.waiting_list().await;
+    s.core.shutdown().await.unwrap();
+    drop(s.core);
+
+    let core = Core::spawn(s.cfg.clone()).await.unwrap();
+    // The length is known still, though the list isn't.
+    for bad in [&[][..], &[3]] {
+        refuses(&core, unseen, bad).await;
+    }
+    let refused = core.choose(unseen, selector("b")).await;
+    assert!(
+        matches!(refused, Err(CoreError::NotAllowed(_))),
+        "{refused:?}"
+    );
+    core.choose(unseen, items(&[0, 2])).await.unwrap();
+    let jobs = wait_for_list(&core, "the items", |jobs| jobs.len() == 4).await;
+    completes(&core, jobs[0].id, &s.server.body).await;
+    completes(&core, jobs[1].id, &s.small).await;
+    assert_eq!((jobs[2].id, jobs[3].id), (changed, single));
+
+    // An item was put in front meanwhile: place 0 is another one now.
+    let site = Setup { core, ..s };
+    list_of(&site, &["/new.mp4", "/watch/1", "/watch/2", "/360.mp4"]);
+    let (s, core) = (&site, &site.core);
+    core.choose(changed, items(&[0])).await.unwrap();
+    let why = expect_failure(core, changed, FailureKind::NotFound).await;
+    assert!(why.contains("has changed"), "{why}");
+    core.resume(changed).await.unwrap();
+    wait_for(core, changed, "the question", waits).await;
+    core.choose(changed, items(&[3])).await.unwrap();
+    let done = wait_for_list(core, "the item", |jobs| {
+        jobs.len() == 4 && jobs[2].state == JobState::Completed
+    });
+    completes(core, done.await[2].id, &s.small).await;
+
+    // The link leads to a single media by now.
+    let file = s.server.url();
+    s.site
+        .set(move |url| page(url, "Single", vec![mp4("720", 720, file.clone())]));
+    core.choose(single, items(&[0])).await.unwrap();
+    let why = expect_failure(core, single, FailureKind::NotFound).await;
+    assert!(why.contains("not a list any more"), "{why}");
+    core.resume(single).await.unwrap();
+    wait_for(core, single, "the question", waits).await;
+    core.choose(single, formats(&["720"])).await.unwrap();
+    completes(core, single, &s.server.body).await;
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_format_chosen_for_a_link_that_became_a_list_asks_again() {
+    let s = setup("choice-became-list").await;
+    let id = s.waiting().await;
+    let other = s.waiting().await;
+    let one = s.server.url_for("/360.mp4");
+    s.site.set(move |url| list(url, None, vec![link(&one)]));
+    s.core.choose(id, selector("b")).await.unwrap();
+    let why = expect_failure(&s.core, id, FailureKind::NotFound).await;
+    assert!(why.contains("is a list of items now"), "{why}");
+    s.core.choose(other, formats(&["720"])).await.unwrap();
+    expect_failure(&s.core, other, FailureKind::FormatGone).await;
+
+    for id in [id, other] {
+        s.core.resume(id).await.unwrap();
+        wait_for(&s.core, id, "the question", waits).await;
+        s.core.choose(id, items(&[0])).await.unwrap();
+    }
+    let done = wait_for_list(&s.core, "both", |jobs| {
+        jobs.iter().all(|j| j.state == JobState::Completed)
+    });
+    for j in done.await {
+        completes(&s.core, j.id, &s.small).await;
+    }
+    s.core.shutdown().await.unwrap();
+}
