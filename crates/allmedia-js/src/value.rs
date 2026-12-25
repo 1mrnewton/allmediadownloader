@@ -6,8 +6,9 @@
 /// kept, cloned and sent to other threads after the sandbox is gone.
 ///
 /// What has no place here cannot cross the boundary: functions, symbols,
-/// big integers and promises are refused with
-/// [`JsError::Conversion`](crate::JsError::Conversion).
+/// big integers, promises and proxies are refused with
+/// [`JsError::Conversion`](crate::JsError::Conversion), and so is anything
+/// nested more than 128 levels deep.
 ///
 /// # Numbers
 ///
@@ -37,8 +38,15 @@ pub enum Value {
     /// An array. A hole in a JavaScript array arrives as [`Value::Undefined`].
     Array(Vec<Value>),
     /// An object, as its own enumerable string-keyed properties in the order
-    /// the engine lists them. Going in, a key that appears twice keeps its
-    /// last value.
+    /// the engine lists them (whole-number keys first, then the rest in the
+    /// order they were added). Getters are read. Inherited properties are
+    /// not copied, so an instance of a class arrives as its fields, and an
+    /// object that keeps its content out of sight (a `Date`, a `Map`, a
+    /// regular expression) arrives empty: a script should turn those into
+    /// strings or arrays itself.
+    ///
+    /// Going in, each pair becomes an ordinary property, also one named
+    /// `__proto__`, and a key that appears twice keeps its last value.
     Object(Vec<(String, Value)>),
 }
 
