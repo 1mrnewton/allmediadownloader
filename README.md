@@ -28,12 +28,17 @@ From the creator of the All Media Downloader iOS Shortcut (1MrNewton on RoutineH
 | `crates/allmedia-engine` | The download accelerator: segments, resume, link refresh, speed limits |
 | `crates/allmedia-extract` | Extractor framework: registry, format selector, generic page extractor |
 | `crates/allmedia-extractors` | Site extractors, one file per site |
-| `crates/allmedia-hls` | HLS playlist parser (master and media playlists), no I/O |
+| `crates/allmedia-hls` | HLS playlist parser and AES-128 for openly keyed streams, no I/O |
+| `crates/allmedia-dash` | DASH manifest parser, no I/O |
+| `crates/allmedia-stream` | Fetches a stream's segments in parallel, with resume |
 | `crates/allmedia-js` | Small JavaScript sandbox for a site's own player code |
 | `crates/allmedia-media` | Media operations as data, the backend trait and the router |
-| `crates/allmedia-torrent` | BitTorrent data formats: bencode, `.torrent` files, magnet links |
+| `crates/allmedia-media-cutlass` | Media backend in pure Rust: MP4 merge, join and audio extraction |
+| `crates/allmedia-torrent` | BitTorrent: `.torrent` files, magnet links, trackers, the peer protocol |
 | `crates/allmedia-store` | SQLite storage for jobs and settings |
 | `crates/allmedia-core` | The download queue: one actor, events, persistence, crash recovery |
+| `crates/allmedia-ipc` | One running app: a lock and a local socket that hands links to it |
+| `crates/allmedia-log` | The log file of the apps |
 | `crates/allmedia-testkit` | Local test server used by the tests |
 | `apps/allmedia-desktop` | The gpui desktop app (`allmedia`) |
 | `apps/allmedia-cli` | The `amd` command-line tool |
@@ -57,11 +62,14 @@ Options: `-o FILE`, `-d DIR`, `-f FORMAT` (which quality of a page's media, such
 ## Develop
 
 ```bash
-cargo test --workspace                 # offline tests
-cargo test --workspace -- --ignored    # tests that need the internet
+cargo test --workspace                                # offline tests
+cargo test --workspace --no-fail-fast -- --ignored    # tests that need the internet
 cargo clippy --workspace --all-targets
 cargo fmt --all
 ```
+
+The ignored tests talk to real sites, which can refuse or change on any day. A
+few of them need `ffmpeg` and `ffprobe` installed instead of the internet.
 
 ## Ground rules
 

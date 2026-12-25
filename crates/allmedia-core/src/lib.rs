@@ -30,6 +30,12 @@
 //! answers with are re-exported here, so an app needs no other crate to
 //! read them.
 //!
+//! ## Letting the user choose
+//!
+//! A job added with [`AddRequest::ask`] is read first and then waits, out of
+//! the queue, until [`CoreHandle::choose`] says which format to take. The
+//! wait outlives a restart.
+//!
 //! ## Threading
 //!
 //! The core runs on its own tokio runtime ([`Core::start`]) or inside an
@@ -41,10 +47,13 @@
 //!
 //! [`CoreHandle::subscribe`] returns a broadcast receiver. Job changes arrive
 //! as they happen; progress for all running jobs arrives as one batched
-//! [`CoreEvent::Progress`] about 10 times a second. If a receiver falls behind
+//! [`CoreEvent::Progress`] about 10 times a second. When the queue moves,
+//! the jobs in it hear of their new places in the same rhythm, the front of
+//! the queue first. If a receiver falls behind
 //! it gets `RecvError::Lagged`; call [`CoreHandle::list`] to resync.
 
 mod actor;
+mod choice;
 mod error;
 mod failure;
 mod media;
@@ -134,6 +143,12 @@ impl CoreConfig {
 #[derive(Debug, Clone, Default)]
 pub struct AddRequest {
     pub url: String,
+    /// Request headers that came with the link, such as the `Cookie` and
+    /// `Referer` a browser had for it. They are sent with every request for
+    /// the link and, while its page is read and its media downloaded, to
+    /// the link's own origin (scheme, host and port), never to another.
+    /// Headers that belong to a single request (`Host`, `Range`,
+    /// `Accept-Encoding`, `Connection`) are left out.
     pub headers: Vec<(String, String)>,
     /// Folder; defaults to [`CoreConfig::download_dir`].
     pub dir: Option<PathBuf>,
@@ -146,6 +161,29 @@ pub struct AddRequest {
     /// [`CoreConfig::format`]. The format chosen at the first look at the
     /// page stays the job's format for good.
     pub format: Option<String>,
+    /// Read the link and let the user choose before anything is downloaded.
+    ///
+    /// Once the page has been read, the job waits as [`JobState::Paused`]
+    /// with [`JobDetails::awaiting_choice`] set and leaves its queue slot to
+    /// the next one. [`CoreHandle::choices`] tells what it offers and
+    /// [`CoreHandle::choose`] starts it. A selector in
+    /// [`AddRequest::format`] is then only what `choices` suggests. A link to
+    /// an ordinary file has nothing to choose and downloads at once, and a
+    /// media no format of which can be downloaded fails.
+    pub ask: bool,
+}
+
+/// What the user picked for a job that waits for it
+/// ([`CoreHandle::choose`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Choice {
+    /// Whatever this selector takes, in the language of
+    /// [`allmedia_extract::Selector`].
+    Selector(String),
+    /// These formats, by [`Format::id`]. Only one for now: a video and its
+    /// sound cannot be merged yet.
+    Formats(Vec<String>),
 }
 
 impl AddRequest {
@@ -202,6 +240,9 @@ pub struct JobDetails {
     /// The job's place among the queued jobs, 1 for the next to start.
     /// `None` for a job that is not waiting in the queue.
     pub queue_position: Option<usize>,
+    /// The job's page has been read and the job, which is
+    /// [`JobState::Paused`], waits for [`CoreHandle::choose`].
+    pub awaiting_choice: bool,
     /// When the download completed, in Unix milliseconds.
     pub completed_at: Option<i64>,
 }
@@ -247,13 +288,19 @@ pub(crate) enum Command {
         reply: oneshot::Sender<Result<(), CoreError>>,
     },
     List(oneshot::Sender<Vec<JobView>>),
-    Inspect(String, oneshot::Sender<Result<Inspection, CoreError>>),
+    Inspect {
+        url: String,
+        headers: Vec<(String, String)>,
+        reply: oneshot::Sender<Result<Inspection, CoreError>>,
+    },
+    Choices(JobId, oneshot::Sender<Result<Inspection, CoreError>>),
+    Choose(JobId, Choice, oneshot::Sender<Result<(), CoreError>>),
     Settings(oneshot::Sender<Settings>),
     SetSpeedLimit(u64, oneshot::Sender<Result<(), CoreError>>),
     SetMaxActive(usize, oneshot::Sender<Result<(), CoreError>>),
     PauseAll(oneshot::Sender<Result<(), CoreError>>),
     ResumeAll(oneshot::Sender<Result<(), CoreError>>),
-    Shutdown(oneshot::Sender<()>),
+    Shutdown(oneshot::Sender<Result<(), CoreError>>),
 }
 
 /// Starts the core.
@@ -342,6 +389,9 @@ impl CoreHandle {
 
     /// Re-queues a paused or failed job. A pause that has not come through
     /// yet is taken back: the job goes on, or stops and is queued again.
+    ///
+    /// A job that waits for a choice is not started by this
+    /// ([`CoreError::NotAllowed`]): it needs [`CoreHandle::choose`].
     pub async fn resume(&self, id: JobId) -> Result<(), CoreError> {
         self.ask(|r| Command::Resume(id, r)).await?
     }
@@ -372,8 +422,57 @@ impl CoreHandle {
     /// the same kind and words a download of it would fail with. A shutdown
     /// ends the look with [`CoreError::Shutdown`].
     pub async fn inspect(&self, url: &str) -> Result<Inspection, CoreError> {
+        self.inspect_with(url, Vec::new()).await
+    }
+
+    /// Like [`CoreHandle::inspect`], for a link that came with headers of
+    /// its own. They are used as [`AddRequest::headers`] are.
+    pub async fn inspect_with(
+        &self,
+        url: &str,
+        headers: Vec<(String, String)>,
+    ) -> Result<Inspection, CoreError> {
         let url = url.to_owned();
-        self.ask(|r| Command::Inspect(url, r)).await?
+        self.ask(|reply| Command::Inspect {
+            url,
+            headers,
+            reply,
+        })
+        .await?
+    }
+
+    /// What a job that waits for a choice ([`JobDetails::awaiting_choice`])
+    /// offers. [`CoreError::NotAllowed`] for any other job.
+    ///
+    /// This is what the job's page told when it was read. After a restart,
+    /// or when that is more than 5 minutes ago, the page is read again,
+    /// which can take as long and fail as [`CoreHandle::inspect`] does; the
+    /// job goes on waiting then.
+    pub async fn choices(&self, id: JobId) -> Result<Inspection, CoreError> {
+        self.ask(|r| Command::Choices(id, r)).await?
+    }
+
+    /// Takes the user's choice for a job that waits for one and puts the job
+    /// in the queue. Once the download has begun, the choice stays with the
+    /// job for good.
+    ///
+    /// The job goes on waiting when the choice is refused:
+    ///
+    /// - [`CoreError::InvalidFormat`]: the selector doesn't parse, or the
+    ///   job has no format with that id.
+    /// - [`CoreError::Failed`]: nothing the page offered fits the selector,
+    ///   or the format can't be downloaded yet (more than one id, a stream).
+    ///
+    /// That is checked against what the page told last. When that isn't in
+    /// memory (after a restart, until [`CoreHandle::choices`] has answered,
+    /// or while it is reading the page again), any format and any selector
+    /// that parses is taken. If the page then doesn't have it, the job fails
+    /// and says so, and a [`CoreHandle::resume`] reads the page and waits
+    /// for a new choice.
+    ///
+    /// A job that doesn't wait is [`CoreError::NotAllowed`].
+    pub async fn choose(&self, id: JobId, choice: Choice) -> Result<(), CoreError> {
+        self.ask(|r| Command::Choose(id, choice, r)).await?
     }
 
     pub async fn settings(&self) -> Result<Settings, CoreError> {
@@ -398,7 +497,8 @@ impl CoreHandle {
         self.ask(Command::PauseAll).await?
     }
 
-    /// Puts every paused download back in the queue. Like
+    /// Puts every paused download back in the queue, but for those that wait
+    /// for a choice ([`JobDetails::awaiting_choice`]). Like
     /// [`CoreHandle::pause_all`], it fails with [`CoreError::SomeRefused`]
     /// when some of them could not be resumed.
     pub async fn resume_all(&self) -> Result<(), CoreError> {
@@ -407,7 +507,14 @@ impl CoreHandle {
 
     /// Pauses running downloads, saves their progress and stops the core.
     /// Call before the app quits so nothing is lost.
+    ///
+    /// Downloads get 5 seconds to stop. What could not be saved earlier, on
+    /// a full disk for example, is tried once more. If a download takes
+    /// longer or something can't be saved even now, the core stops all the
+    /// same and this answers [`CoreError::NotSaved`]: at the next start some
+    /// downloads may be as they were before their last change.
+    /// [`CoreError::Shutdown`]: the core had stopped before.
     pub async fn shutdown(&self) -> Result<(), CoreError> {
-        self.ask(Command::Shutdown).await
+        self.ask(Command::Shutdown).await?
     }
 }

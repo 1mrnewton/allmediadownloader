@@ -154,6 +154,29 @@ async fn a_page_without_media() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_reason_shows_no_more_of_a_link_than_its_path() {
+    let page = Page::new("/blog?key=t0psecret", "text/html", "<p>just words</p>");
+    let pages = serve_pages(vec![page]).await;
+    let dir = temp_dir("fail-secret");
+    let core = Core::spawn(config(&dir)).await.unwrap();
+    let with_login = pages.replace("http://", "http://me:hunter2@");
+    for (path, kind) in [
+        ("/blog", FailureKind::NoMedia),
+        ("/gone.zip", FailureKind::Server),
+    ] {
+        let id = core
+            .add(AddRequest::new(format!("{with_login}{path}?key=t0psecret")))
+            .await
+            .unwrap();
+        let reason = expect_failure(&core, id, kind).await;
+        assert!(reason.contains(&format!("{pages}{path}")), "{reason}");
+        assert!(!reason.contains("t0psecret"), "{reason}");
+        assert!(!reason.contains("hunter2"), "{reason}");
+    }
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_plain_file_the_server_does_not_have() {
     let pages = serve_pages(Vec::new()).await;
     let dir = temp_dir("fail-404");

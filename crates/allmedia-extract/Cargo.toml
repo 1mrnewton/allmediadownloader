@@ -12,7 +12,8 @@ keywords = ["media", "extractor", "downloader", "video"]
 categories = ["multimedia", "parsing"]
 
 [dependencies]
-# Reads playlists to tell DRM keys from openly served ones.
+# Read stream manifests: to list their formats, and to tell protected ones.
+allmedia-dash = { path = "../allmedia-dash", version = "0.1.0" }
 allmedia-hls = { path = "../allmedia-hls", version = "0.1.0" }
 allmedia-net.workspace = true
 allmedia-types.workspace = true
