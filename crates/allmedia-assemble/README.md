@@ -73,7 +73,8 @@ async fn run(router: Arc<MediaRouter>) -> Result<(), Box<dyn std::error::Error>>
   end, and the folder goes with success. `discard` removes it for a download
   that is given up. With `options.keep_note` the folder stays after success,
   empty but for a note about the result: an app that is cut off before it has
-  stored the success starts again and gets the same file. It calls `discard`
+  stored the success starts again and gets the same file, and `placed` finds
+  that file without a start. It calls `discard`
   once the success is stored.
 - **Result.** It is written beside the destination under a temporary name and
   renamed. A file that is already there is left alone, unless

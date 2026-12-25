@@ -379,13 +379,17 @@ impl Note {
     }
 
     /// The result's path and its size, if an earlier run gave it its final
-    /// name and was cut off before it had removed the work folder. `asked` is
-    /// the name the assembly was to give it. Blocks.
-    pub(crate) fn placed(&self, asked: &Path) -> Option<(PathBuf, u64)> {
+    /// name and was cut off before it had removed the work folder. `dest` is
+    /// the name the assembly was to give it, or the one it has. Blocks.
+    pub(crate) fn placed(&self, dest: &Path) -> Option<(PathBuf, u64)> {
         let bytes = self.bytes?;
-        let there = self.asked.as_ref().unwrap_or(&self.dest) == &absolute(asked)
-            && !self.temporary.exists()
-            && size_of(&self.dest) == Some(bytes);
+        let dest = absolute(dest);
+        // The note is a file somebody can have changed. The other name differs
+        // in its extension and in nothing else.
+        let is_it = self.dest == dest
+            || self.asked.as_ref() == Some(&dest)
+                && self.dest.with_extension("") == dest.with_extension("");
+        let there = is_it && !self.temporary.exists() && size_of(&self.dest) == Some(bytes);
         there.then(|| (self.dest.clone(), bytes))
     }
 
@@ -473,6 +477,19 @@ pub(crate) fn place(from: &Path, dest: &Path, overwrite: bool) -> Result<(), Ass
 /// Blocks.
 pub(crate) fn exists(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
+}
+
+/// The finished file of an assembly that was cut off after its last step,
+/// before anybody had stored that it is complete, and its size. `dest` is the
+/// destination the assembly had. `None` when it did not get that far, or when
+/// the file is not there any more.
+///
+/// Starting the assembly again ends with the same file. This tells without
+/// one, when there is nothing to make it from any more.
+pub async fn placed(work: &Path, dest: &Path) -> Option<(PathBuf, u64)> {
+    let (work, dest) = (work.to_owned(), dest.to_owned());
+    let found = blocking(move || Note::read(&work)?.placed(&dest));
+    found.await.ok().flatten()
 }
 
 /// Removes the work folder of an assembly that is given up, with every part
@@ -681,6 +698,7 @@ mod tests {
         note.finished(5, &dest);
         assert_eq!(note.placed(&dest), Some((absolute(&dest), 5)));
         assert_eq!(note.placed(&home.join("other.mp4")), None);
+        assert_eq!(note.placed(&home.join("clip.mkv")), None);
         fs::write(note.temporary(), "12").expect("write");
         assert_eq!(note.placed(&dest), None);
 
@@ -719,6 +737,30 @@ mod tests {
         fs::create_dir_all(work.join("output.json.new")).expect("a folder in the way");
         note.withdraw(&work).expect("withdrawn");
         assert_eq!(Note::read(&work), None);
+        fs::remove_dir_all(home).expect("clean up");
+    }
+
+    #[tokio::test]
+    async fn a_result_with_another_extension_is_found_by_either_name() {
+        let home = folder("renamed");
+        let (asked, dest) = (home.join("clip.m4a"), home.join("clip.mp3"));
+        fs::write(&dest, "sound").expect("write");
+        let mut note = Note::new(&home, &asked, Vec::new());
+        note.finished(5, &dest);
+        note.write(&home).expect("written");
+        let found = Some((absolute(&dest), 5));
+        assert_eq!(placed(&home, &asked).await, found);
+        assert_eq!(placed(&home, &dest).await, found);
+        assert_eq!(placed(&home, &home.join("clip.mkv")).await, None);
+
+        // Somebody has written another file into the note.
+        let other = home.join("other.mp3");
+        fs::write(&other, "music").expect("write");
+        note.finished(5, &other);
+        note.asked = Some(absolute(&asked));
+        note.write(&home).expect("written");
+        assert_eq!(placed(&home, &asked).await, None);
+        assert_eq!(placed(&home.join("none"), &asked).await, None);
         fs::remove_dir_all(home).expect("clean up");
     }
 
