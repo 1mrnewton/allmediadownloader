@@ -150,11 +150,13 @@ fn close_to_others(file: &File) {
     }
 }
 
-/// The lines in the last `max` bytes of the log at `path`, and of the older
-/// file beside it. Reads the files as they are and waits for no lock: a
-/// panic may come from a thread that is writing a line.
+/// The lines in the last `max` bytes of the log at `path`. If that is all of
+/// it, those in the last `max` bytes of the older file beside it come first.
+/// Reads the files as they are and waits for no lock: a panic may come from a
+/// thread that is writing a line.
 pub(crate) fn newest_lines(path: &Path, max: u64) -> String {
-    let tail = |path: &Path| -> io::Result<Vec<u8>> {
+    // The lines, and whether they are all of the file.
+    let tail = |path: &Path| -> io::Result<(Vec<u8>, bool)> {
         let mut file = File::open(path)?;
         let from = file.metadata()?.len().saturating_sub(max);
         file.seek(SeekFrom::Start(from))?;
@@ -167,11 +169,16 @@ pub(crate) fn newest_lines(path: &Path, max: u64) -> String {
             let cut = text.iter().position(|&b| b == b'\n');
             text.drain(..cut.map_or(text.len(), |end| end + 1));
         }
-        Ok(text)
+        Ok((text, from == 0))
     };
-    // A log that has just started over is nearly empty.
-    let mut text = tail(&older(path)).unwrap_or_default();
-    text.extend(tail(path).unwrap_or_default());
+    let (newest, all) = tail(path).unwrap_or((Vec::new(), true));
+    // A log that has just started over is nearly empty. The older lines are
+    // only of use if none is missing between them and the others.
+    let mut text = Vec::new();
+    if all && let Ok((before, _)) = tail(&older(path)) {
+        text = before;
+    }
+    text.extend(newest);
     String::from_utf8_lossy(&text).into_owned()
 }
 
@@ -289,6 +296,24 @@ mod tests {
         fs::write(&path, [0xff, b'a', b'\n']).unwrap();
         fs::remove_file(older(&path)).unwrap();
         assert_eq!(newest_lines(&path, 100), "\u{fffd}a\n");
+    }
+
+    #[test]
+    fn no_lines_are_missing_between_the_newest_ones() {
+        let folder = Folder::new("no-gap");
+        let path = folder.path().join("test.log");
+        let lines = |range: std::ops::Range<usize>| -> String {
+            range.map(|n| format!("line {n:04}\n")).collect()
+        };
+        fs::write(older(&path), lines(0..100)).unwrap();
+        fs::write(&path, lines(100..200)).unwrap();
+        // Of ten bytes each, and the first one is always cut.
+        for (max, first) in [(50, 196), (990, 102), (999, 101), (1000, 0)] {
+            assert_eq!(newest_lines(&path, max), lines(first..200), "{max}");
+        }
+        // It was moved aside a moment ago.
+        fs::remove_file(&path).unwrap();
+        assert_eq!(newest_lines(&path, 50), lines(96..100));
     }
 
     #[cfg(unix)]
