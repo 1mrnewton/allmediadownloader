@@ -61,6 +61,8 @@ async fn run(router: Arc<MediaRouter>) -> Result<(), Box<dyn std::error::Error>>
   global speed limit with every other download.
 - **Finish.** A stream's pieces are joined first, then the parts are merged. A
   single part is joined or remuxed straight into the result.
+  When nobody could say what a single part holds, `options.guessed` lets the
+  finish take the pictures alone, or the sound alone, if that is all there is.
 - **Work folder.** Everything lies in the assembly's own work folder until the
   end, and the folder goes with success. `discard` removes it for a download
   that is given up.

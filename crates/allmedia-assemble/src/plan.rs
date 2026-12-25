@@ -89,6 +89,17 @@ pub(crate) fn afterwards(
     operations(router, &seen, out, container).or_else(|_| operations(router, parts, out, container))
 }
 
+/// The part with only its pictures, or only its sound. `None` if that leaves
+/// nothing, or everything.
+pub(crate) fn only(part: &Ready, kind: StreamKind) -> Option<Ready> {
+    let mut part = part.clone();
+    let (Ready::File { input, .. } | Ready::Stream { input, .. }) = &mut part;
+    let before = input.len();
+    input.retain(|stream| stream.kind() == kind);
+    let some = !input.is_empty() && input.len() < before;
+    some.then_some(part)
+}
+
 /// The part with the container its pieces were found to be in.
 fn as_found(part: &Ready) -> Ready {
     let mut part = part.clone();

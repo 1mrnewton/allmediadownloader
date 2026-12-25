@@ -191,6 +191,33 @@ async fn the_playlist_of_a_plain_link_becomes_one_file() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_linked_stream_of_only_pictures_or_only_sound_is_taken_as_it_is() {
+    let s = Setup::new("parts-link-alone", |_| {}).await;
+    for (name, video, sound) in [("h264.frag.mp4", 1, 0), ("aac.frag.m4a", 0, 1)] {
+        let file = fixture(name);
+        // The first fragment starts where the length of its box is.
+        let split = file.windows(4).position(|w| w == b"moof").unwrap() - 4;
+        let folder = format!("/{name}");
+        let (init, media) = file.split_at(split);
+        for (piece, body) in [("init.mp4", init), ("seg.m4s", media)] {
+            let path = format!("{folder}/{piece}");
+            s.server.add_body(&path, body.to_vec(), "\"p\"");
+        }
+        let list = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:9\n\
+                    #EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:9,\nseg.m4s\n#EXT-X-ENDLIST\n";
+        let path = format!("{folder}/index.m3u8");
+        s.server.add_body(&path, list.into(), "\"l\"");
+        let link = s.server.url_for(&path);
+        let id = s.core.add(AddRequest::new(link)).await.unwrap();
+        let done = s.completes(id).await;
+        let made = movie(&std::fs::read(done.dest.unwrap()).unwrap());
+        assert_eq!((made.video.len(), made.sound.len()), (video, sound));
+    }
+    assert_eq!(s.files().len(), 2, "{:?}", s.files());
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_paused_pair_goes_on_after_a_restart() {
     let mut s = Setup::new("parts-resume", |_| {}).await;
     let id = s.half_way().await;

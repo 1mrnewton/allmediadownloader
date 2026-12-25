@@ -374,6 +374,7 @@ impl JobTask {
 
         let merging = parts.len() > 1;
         let how = finish_as(parts.len(), container);
+        let guessed = parts.iter().any(|part| part.shape.is_guess);
         let mut inputs = Vec::with_capacity(parts.len());
         for (index, part) in parts.into_iter().enumerate() {
             inputs.push(self.input(kit, &links, index, part)?);
@@ -381,6 +382,7 @@ impl JobTask {
         let work = work_path(&dest, self.id);
         let mut assembly = Assembly::new(inputs, how, dest, work.clone());
         assembly.options.files.connections = self.connections;
+        assembly.options.guessed = guessed;
         let resume = match &self.resume {
             Some(Saved::Parts(record)) => Some(record.clone()),
             Some(Saved::File(_)) | None => None,

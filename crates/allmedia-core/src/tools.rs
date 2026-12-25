@@ -120,6 +120,8 @@ pub(crate) struct PartShape {
     /// It comes in pieces, as a stream.
     pub(crate) is_stream: bool,
     pub(crate) streams: Vec<StreamDesc>,
+    /// Which streams it has is a guess.
+    pub(crate) is_guess: bool,
 }
 
 impl PartShape {
@@ -131,6 +133,7 @@ impl PartShape {
     /// before the download, and looks into the file itself when it is there.
     pub(crate) fn of(format: &Format, container: Option<Container>) -> Self {
         let is_stream = format.protocol != Protocol::Http;
+        let mut is_guess = false;
         let mut streams = StreamDesc::from_format(format);
         for stream in &mut streams {
             if is_stream {
@@ -144,14 +147,20 @@ impl PartShape {
             match &mut stream.codec {
                 Codec::Video(codec @ None) if ordinary && unsaid(&format.vcodec) => {
                     *codec = Some(VideoCodec::H264);
+                    is_guess = true;
                 }
                 Codec::Audio(codec @ None) if ordinary && unsaid(&format.acodec) => {
                     *codec = Some(AudioCodec::Aac);
+                    is_guess = true;
                 }
                 _ => {}
             }
         }
-        Self { is_stream, streams }
+        Self {
+            is_stream,
+            streams,
+            is_guess,
+        }
     }
 
     /// A part of this shape that brings nothing.
@@ -333,6 +342,7 @@ mod tests {
         PartShape {
             is_stream: false,
             streams: streams.to_vec(),
+            is_guess: false,
         }
     }
 

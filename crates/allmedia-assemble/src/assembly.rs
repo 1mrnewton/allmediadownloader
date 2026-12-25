@@ -169,6 +169,12 @@ pub struct AssemblyOptions {
     /// [`AssembleError::DestinationExists`](crate::AssembleError::DestinationExists)
     /// and the file stays as it is.
     pub overwrite: bool,
+    /// Nobody said what the only part holds, and that it has a picture and
+    /// sound is a guess: a link to a playlist tells neither. When the
+    /// complete part turns out to have no such streams, the picture alone
+    /// is taken, or else the sound alone. Without this, and with several
+    /// parts, a part that lacks a stream it was said to have is an error.
+    pub guessed: bool,
 }
 
 /// One download made of several parts.

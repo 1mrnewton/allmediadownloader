@@ -3,7 +3,9 @@
 use std::{collections::HashMap, fmt, future::Future, path::PathBuf, sync::Arc};
 
 use allmedia_engine::Engine;
-use allmedia_media::{Container, MediaError, MediaOp, MediaRouter, Progress as Done, Unsupported};
+use allmedia_media::{
+    Container, MediaError, MediaOp, MediaRouter, Progress as Done, StreamKind, Unsupported,
+};
 use allmedia_net::Net;
 use allmedia_stream::StreamRequest;
 use tokio::task::{JoinHandle, JoinSet};
@@ -410,7 +412,28 @@ async fn finish(
 
     let container: Container = assembly.finish.container();
     let ops = plan::afterwards(router, &ready, note.temporary(), container)?;
-    let ended = operate(run, router, ops).await;
+    let mut ended = operate(run, router, ops).await;
+    if assembly.options.guessed
+        && let [part] = ready.as_slice()
+    {
+        for kind in [StreamKind::Video, StreamKind::Audio] {
+            // The error to report is the one about the whole part.
+            if !matches!(
+                ended,
+                Err(AssembleError::Finish(MediaError::InputUnreadable { .. }))
+            ) {
+                break;
+            }
+            let less = plan::only(part, kind).and_then(|part| {
+                plan::afterwards(router, &[part], note.temporary(), container).ok()
+            });
+            let Some(ops) = less else { continue };
+            match operate(run, router, ops).await {
+                Err(AssembleError::Finish(MediaError::InputUnreadable { .. })) => {}
+                other => ended = other,
+            }
+        }
+    }
 
     let written = files(&work, {
         let (run, work) = (Arc::clone(run), work.clone());

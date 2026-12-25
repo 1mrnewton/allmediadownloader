@@ -80,6 +80,50 @@ async fn a_single_stream_is_joined_straight_into_the_result() {
 }
 
 #[tokio::test]
+async fn a_guess_about_what_a_part_holds_is_put_right() {
+    let world = World::new("guess", 10, Duration::ZERO).await;
+    world.tape.silent.store(true, Ordering::SeqCst);
+    let assembly = |guessed| {
+        let mut part = world.stream(h264());
+        let Part::Stream { input, .. } = &mut part else {
+            unreachable!()
+        };
+        input.push(aac());
+        let finish = Finish::Remux { container: MP4 };
+        let mut assembly = world.tune(Assembly::new(
+            vec![part],
+            finish,
+            world.dest(),
+            world.work(),
+        ));
+        assembly.options.guessed = guessed;
+        assembly
+    };
+
+    // Said for certain, the sound that is not there is an error.
+    let handle = world.assembler.start(assembly(false), None);
+    let saved = handle.control();
+    let error = handle.wait().await.expect_err("there is no sound");
+    assert!(error.to_string().contains("no audio track"), "{error}");
+    assert!(world.results().is_empty());
+
+    // As a guess, the picture is taken alone, and nothing is asked for again.
+    world.forget();
+    let handle = world
+        .assembler
+        .start(assembly(true), Some(saved.resume_record()));
+    let made = result(handle.wait().await.expect("finished"));
+    assert!(made == world.joined(MP4));
+    let done = world.tape.done();
+    assert_eq!(
+        done.last().unwrap(),
+        "join segments of H.264 (MP4) into MP4"
+    );
+    assert!(!world.requests().iter().any(|path| path.ends_with(".m4s")));
+    world.clean_up();
+}
+
+#[tokio::test]
 async fn an_operation_nobody_can_do_is_refused_before_any_request() {
     let world = World::new("refused", 1000, Duration::ZERO).await;
     let mut assembly = world.merge(vec![world.video(), world.stream(aac())]);
