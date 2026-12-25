@@ -1,9 +1,15 @@
-//! A sandboxed JavaScript runtime for running small untrusted scripts.
+//! An in-process JavaScript sandbox for running a site's own scripts.
 //!
 //! Some sites hand out a piece of JavaScript that has to be run to work out
-//! a value, and that script cannot be trusted. A [`Sandbox`] runs it with
-//! the JavaScript language and nothing else: no file system, no network, no
-//! process, no modules, and bounds on memory, stack and time ([`Limits`]).
+//! a value. A [`Sandbox`] runs it with the JavaScript language and nothing
+//! else: no file system, no network, no process, no environment, no modules,
+//! and bounds on memory, stack and time ([`Limits`]).
+//!
+//! The engine runs inside the caller's process, and that decides what the
+//! crate can promise. It is built for scripts whose source the caller has a
+//! reason to rely on, such as a site's player code fetched from that site
+//! over TLS. It is not a place to run a script from somebody who wants to
+//! harm the program around it: see "What it does not promise" below.
 //!
 //! ```
 //! use allmedia_js::{Limits, Sandbox, Value};
@@ -42,18 +48,59 @@
 //! which is part of the language and which scripts commonly need; the crate
 //! adds nothing to what the language itself shows.
 //!
-//! Three limits bound what a script can use. Memory and stack are enforced
-//! by the engine. Time is enforced for the caller without exception, and
-//! for the script itself as far as the engine can interrupt it; the docs of
-//! [`Limits::time_per_call`] say exactly where that ends.
+//! # What it promises
+//!
+//! - **No way out.** A script cannot open a file, reach the network, start a
+//!   process, read the environment or load a module. None of that is in the
+//!   engine as this crate builds it.
+//! - **The caller's time bound, always.** A call returns no later than half
+//!   as long again as [`Limits::time_per_call`] (at most one second) after
+//!   the limit, whatever the script does.
+//! - **The stack bound.** Runaway recursion ends in the language's own
+//!   `RangeError`.
+//! - **A memory bound for a script that is not written to break it.** A
+//!   script that simply needs more than [`Limits::memory_bytes`], because it
+//!   is larger than expected or loops where it should not, ends in
+//!   [`JsError::MemoryLimit`] and the process carries on.
+//! - **Two sandboxes share nothing.**
 //!
 //! After [`JsError::TimeLimit`] or [`JsError::MemoryLimit`] a sandbox is
 //! poisoned and answers every call with [`JsError::Poisoned`]; create a new
 //! one. Other errors leave it usable.
 //!
-//! This is a barrier made of an interpreter's own rules. It is not a
-//! defence against a bug in the engine itself: a script that can corrupt the
-//! engine's memory is outside what this crate can promise.
+//! # What it does not promise
+//!
+//! Both limits come from running a C engine inside the caller's process.
+//! Running it in a child process that is killed at the deadline would lift
+//! both; this crate does not do that.
+//!
+//! - **A script written to exhaust memory can end the whole process.** The
+//!   engine does not recover from running out of memory in every place. One
+//!   line is enough, with the default limits:
+//!
+//!   ```js
+//!   function z(){}
+//!   var bound=new Function('z','return z.bind(z,'+'0,'.repeat(4000)+'0)');
+//!   for(var keep=null;;)keep=[bound(z),keep]
+//!   ```
+//!
+//!   The engine runs out halfway through making a bound function and then
+//!   reads a null pointer: the process dies with a segmentation fault, not
+//!   with [`JsError::MemoryLimit`].
+//! - **Some built-ins cannot be interrupted.** The engine looks at the clock
+//!   between loop turns and function calls, not inside every built-in.
+//!
+//!   ```js
+//!   var hay = 'a'.repeat(1600000); hay.indexOf('a'.repeat(800000) + 'b')
+//!   ```
+//!
+//!   The caller gets [`JsError::TimeLimit`] on time, but the sandbox's
+//!   thread stays in that one search for about eleven seconds, with a
+//!   processor core and the script's memory, and nothing can stop it from
+//!   outside. [`Sandbox::runaway_threads`] counts such threads.
+//!
+//! Nor is the crate a defence against a memory-safety bug in the engine
+//! itself: the barrier is made of the interpreter's own rules.
 //!
 //! # Values
 //!
