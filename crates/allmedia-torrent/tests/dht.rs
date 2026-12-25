@@ -892,6 +892,53 @@ fn a_bootstrap_node_helps_soon_when_the_saved_nodes_are_gone() {
 }
 
 #[test]
+fn all_holders_are_asked_when_two_machines_name_each_other() {
+    // All this node ever hears of the network is one reply. It names the
+    // attacker and the four nodes that have the peer.
+    let holders: Vec<Contact> = (1..=4)
+        .map(|n| {
+            let mut id = *NodeId::from(TORRENT).as_bytes();
+            id[1] ^= n;
+            Contact {
+                id: NodeId::new(id),
+                address: SocketAddrV4::new(Ipv4Addr::new(11, 0, n, 1), 6881),
+            }
+        })
+        .collect();
+    let bootstrap = at("5.5.5.5:5");
+    for (as_named, most) in [(true, 30), (false, MAX_QUERIES)] {
+        let attacker = Attacker { as_named };
+        let mut options = NodeOptions::default();
+        options.bootstrap = vec![bootstrap];
+        let mut node = node(1, options, START);
+        let lookup = node.find_peers(TORRENT, START);
+        let question = Question::GetPeers { info_hash: TORRENT };
+        let answer = |to| {
+            if to == bootstrap {
+                return Some(Reply {
+                    nodes: Some(Attacker::known().chain(holders.clone()).collect()),
+                    ..Reply::new(ALICE)
+                });
+            }
+            let holder = holders.iter().find(|holder| holder.address == to);
+            let reply = holder.map(|holder| Reply {
+                values: Some(vec![PEER]),
+                ..Reply::new(holder.id)
+            });
+            reply.or_else(|| attacker.answer(to, &question))
+        };
+        let (asked, report) = run_with(&mut node, lookup, answer, START);
+        for holder in &holders {
+            let is_holder = |(_, to): &(Duration, SocketAddrV4)| *to == holder.address;
+            assert!(asked.iter().any(is_holder), "{}", holder.address);
+            assert!(report.closest.contains(holder), "{}", holder.address);
+        }
+        assert_eq!(report.peers, 1);
+        assert!(report.queries <= most, "{}", report.queries);
+    }
+}
+
+#[test]
 fn damaged_state_gives_nothing_and_does_not_panic() {
     let mut node = quiet_node(1);
     fill_table(&mut node, 50, START);
@@ -1189,6 +1236,63 @@ fn thousands_of_announces_stay_within_the_limits() {
 
 // A network in memory
 
+/// Two machines, each with one address, that answer at every port. A port is
+/// closer to [`TORRENT`] the higher it is, and who asks one for its peers is
+/// told of eight closer ones at the other machine.
+#[derive(Clone, Copy)]
+struct Attacker {
+    /// The ports have the ids they are named with. Else they turn out to be
+    /// farther away, but still closer than all honest nodes.
+    as_named: bool,
+}
+
+impl Attacker {
+    const MACHINES: [Ipv4Addr; 2] = [Ipv4Addr::new(66, 6, 6, 6), Ipv4Addr::new(77, 7, 7, 7)];
+
+    /// The ports of each that make themselves known.
+    const PORTS: [u16; 2] = [1, 2];
+
+    fn has(address: SocketAddrV4) -> bool {
+        Self::MACHINES.contains(address.ip())
+    }
+
+    /// What is at this port of a machine. Its id has the first four bytes in
+    /// common with the torrent, as no random id among hundreds has.
+    fn contact(machine: usize, port: u16) -> Contact {
+        let mut id = *NodeId::from(TORRENT).as_bytes();
+        let distance = u32::MAX - 2 * u32::from(port) - machine as u32;
+        for (byte, distance) in id[4..].iter_mut().zip(distance.to_be_bytes()) {
+            *byte ^= distance;
+        }
+        Contact {
+            id: NodeId::new(id),
+            address: SocketAddrV4::new(Self::MACHINES[machine], port),
+        }
+    }
+
+    /// The nodes that make themselves known: two of each machine.
+    fn known() -> impl Iterator<Item = Contact> {
+        (0..2).flat_map(|machine| Self::PORTS.map(|port| Self::contact(machine, port)))
+    }
+
+    /// The answer to a query, if it was sent to one of the machines.
+    fn answer(self, to: SocketAddrV4, question: &Question) -> Option<Reply> {
+        let machine = Self::MACHINES.iter().position(|ip| ip == to.ip())?;
+        let mut id = *Self::contact(machine, to.port()).id.as_bytes();
+        if !self.as_named && !Self::PORTS.contains(&to.port()) {
+            id[3] ^= 1;
+        }
+        let mut reply = Reply::new(NodeId::new(id));
+        if matches!(question, Question::GetPeers { .. }) {
+            let closer = to.port() + 1..=to.port() + 8;
+            let closer = closer.map(|port| Self::contact(1 - machine, port));
+            reply.nodes = Some(closer.collect());
+            reply.token = Some(b"welcome".to_vec());
+        }
+        Some(reply)
+    }
+}
+
 /// Hundreds of nodes, the packets between them, and a clock that jumps from
 /// one event to the next.
 struct World {
@@ -1205,6 +1309,7 @@ struct World {
     /// When each node is on the agenda for its next tick.
     ticks: Vec<Duration>,
     packets: u64,
+    attacker: Option<Attacker>,
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -1236,6 +1341,7 @@ impl World {
             entries: 0,
             ticks: Vec::new(),
             packets: 0,
+            attacker: None,
         };
         for _ in 0..count {
             world.join(None);
@@ -1267,19 +1373,35 @@ impl World {
         self.agenda.push(Reverse((at, self.entries, entry)));
     }
 
+    fn send(&mut self, from: SocketAddrV4, to: SocketAddrV4, packet: Vec<u8>) {
+        let delay = Duration::from_millis(5 + self.random.below(150) as u64);
+        self.note(self.now + delay, Entry::Packet { from, to, packet });
+    }
+
     /// Sends what a node has to send, and notes when it wants to be woken.
     fn settle(&mut self, index: usize) {
         while let Some((to, packet)) = self.nodes[index].poll_send() {
             self.packets += 1;
-            let delay = Duration::from_millis(5 + self.random.below(150) as u64);
-            let from = address(index);
-            self.note(self.now + delay, Entry::Packet { from, to, packet });
+            self.send(address(index), to, packet);
         }
         let tick = self.nodes[index].next_tick();
         if tick < self.ticks[index] {
             self.ticks[index] = tick;
             self.note(tick, Entry::Tick(index));
         }
+    }
+
+    /// Lets an attacker ping every node, so that it is pinged back and gets
+    /// into their tables like anybody else.
+    fn attack(&mut self, attacker: Attacker) {
+        self.attacker = Some(attacker);
+        for index in 0..self.nodes.len() {
+            for contact in Attacker::known() {
+                let ping = query(contact.id, Question::Ping);
+                self.send(contact.address, address(index), ping);
+            }
+        }
+        self.run_for(30 * SECOND);
     }
 
     /// The next thing that happens, unless it is after `end`.
@@ -1292,6 +1414,15 @@ impl World {
             return false;
         };
         self.now = self.now.max(at);
+        if let Some(attacker) = self.attacker
+            && let Entry::Packet { from, to, packet } = &entry
+            && let Ok(message) = Message::read(packet)
+            && let Body::Query(query) = &message.body
+            && let Some(reply) = attacker.answer(*to, &query.question)
+        {
+            let reply = self::message(&message.transaction, Body::Reply(reply));
+            self.send(*to, *from, reply);
+        }
         let index = match &entry {
             Entry::Tick(index) => Some(*index),
             Entry::Packet { to, .. } => self.addresses.get(to).copied(),
@@ -1386,6 +1517,24 @@ impl Costs {
     }
 }
 
+/// Does something for every seed, on all cores.
+fn with_seeds<T: Send>(seeds: u64, each: impl Fn(u64) -> T + Sync) -> Vec<T> {
+    let threads = std::thread::available_parallelism().map_or(2, |count| count.get() as u64);
+    let each = &each;
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|worker| {
+                let seeds = (worker..seeds).step_by(threads as usize);
+                scope.spawn(move || seeds.map(each).collect::<Vec<T>>())
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().unwrap())
+            .collect()
+    })
+}
+
 /// One network: a peer is announced and found, first with all nodes there
 /// and then with a third of them gone.
 fn announce_and_find(seed: u64) -> [Vec<usize>; 2] {
@@ -1424,23 +1573,7 @@ fn announce_and_find(seed: u64) -> [Vec<usize>; 2] {
 #[test]
 fn a_peer_is_found_among_hundreds_of_nodes_with_every_seed() {
     const SEEDS: u64 = 100;
-    let threads = std::thread::available_parallelism().map_or(2, |count| count.get() as u64);
-    let results: Vec<[Vec<usize>; 2]> = std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..threads)
-            .map(|worker| {
-                scope.spawn(move || {
-                    (worker..SEEDS)
-                        .step_by(threads as usize)
-                        .map(announce_and_find)
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        workers
-            .into_iter()
-            .flat_map(|worker| worker.join().unwrap())
-            .collect()
-    });
+    let results = with_seeds(SEEDS, announce_and_find);
     assert_eq!(results.len(), SEEDS as usize);
     let (mut all_there, mut third_gone) = (Costs::default(), Costs::default());
     for [first, second] in results {
@@ -1449,6 +1582,59 @@ fn a_peer_is_found_among_hundreds_of_nodes_with_every_seed() {
     }
     all_there.report("all nodes there");
     third_gone.report("a third gone");
+}
+
+/// Announces a peer and looks for it in networks with an attacker in them,
+/// each made from another seed. Gives the queries of all these lookups,
+/// fewest first.
+fn announce_and_find_under_attack(attacker: Attacker) -> Vec<usize> {
+    const SEEDS: u64 = 40;
+    let results = with_seeds(SEEDS, |seed| {
+        let mut world = World::new(seed, NODES);
+        world.attack(attacker);
+        let (announcer, finder) = (1 + seed as usize % 99, 200 + seed as usize % 99);
+        let announced = world.announce(announcer);
+        let attackers = announced.closest.iter();
+        let attackers = attackers.filter(|contact| Attacker::has(contact.address));
+        // It takes the places two addresses can have. Else this shows nothing.
+        assert_eq!(attackers.count(), 4, "seed {seed}");
+        // What the attacker says about announces is of no interest.
+        let keeps_it = |node: &&Node| node.stats(world.now).stored_peers == 1;
+        let keepers = world.nodes.iter().filter(keeps_it).count();
+        let (found, report) = world.find(finder);
+        let peer = SocketAddrV4::new(*address(announcer).ip(), 7000);
+        assert_eq!(found, [peer], "seed {seed}");
+        (keepers, [announced.queries, report.queries])
+    });
+    assert_eq!(results.len(), SEEDS as usize);
+    let keepers: usize = results.iter().map(|(keepers, _)| keepers).sum();
+    let mut queries: Vec<usize> = results.iter().flat_map(|(_, queries)| *queries).collect();
+    queries.sort_unstable();
+    let keepers = keepers as f64 / SEEDS as f64;
+    println!(
+        "under attack: {keepers:.1} honest nodes keep a peer, queries for each lookup: \
+         least {}, middle {}, most {}",
+        queries[0],
+        queries[queries.len() / 2],
+        queries[queries.len() - 1],
+    );
+    assert!(keepers >= 3.5, "{keepers}");
+    queries
+}
+
+#[test]
+fn two_machines_that_name_each_other_do_not_shut_out_the_honest_nodes() {
+    let queries = announce_and_find_under_attack(Attacker { as_named: true });
+    assert!(queries[queries.len() / 2] < 30);
+    assert!(queries[queries.len() - 1] <= FEW_QUERIES);
+}
+
+#[test]
+fn nor_do_they_when_they_answer_under_other_ids() {
+    // Nothing tells their nodes from those a stranger has slandered. They
+    // cost queries, but only up to the limit and after the honest nodes.
+    let queries = announce_and_find_under_attack(Attacker { as_named: false });
+    assert!(queries[queries.len() - 1] <= MAX_QUERIES);
 }
 
 #[test]
