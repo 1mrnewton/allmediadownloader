@@ -246,7 +246,8 @@ impl SpeedMeter {
             self.side = shown;
             self.side_since = now;
         }
-        if shown.is_eq() || now - self.side_since < SPEED_WINDOW {
+        // A reading may come from before the one that set `side_since`.
+        if shown.is_eq() || now.saturating_sub(self.side_since) < SPEED_WINDOW {
             return;
         }
         // A pause or burst of 4 s is in the displayed speed for over 5 s, but

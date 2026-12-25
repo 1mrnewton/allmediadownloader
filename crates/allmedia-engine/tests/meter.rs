@@ -837,3 +837,21 @@ fn time_left_on_an_uneven_link_moves_under_25_percent_a_reading() {
         }
     });
 }
+
+#[test]
+fn a_reading_from_a_little_earlier_than_the_one_before_is_taken_too() {
+    // Nothing new for 3 s, which is when the speed starts to count as another
+    // one, and then each reading is 100 ms before the last.
+    let last = 20_000;
+    let back = (last + 100..=last + 3000).rev().step_by(100);
+    let counter = |ms: u64| ms.min(last) * RATE / 1000;
+    let readings = feed(every(100, last).chain(back), 100 * RATE, counter);
+    let back = from(&readings, last + 1);
+    assert_eq!(back.len(), 30);
+    for r in back {
+        assert!(r.speed > 0 && r.eta.is_some(), "{r:?}");
+    }
+    for pair in back.windows(2) {
+        assert!(pair[1].speed >= pair[0].speed, "{pair:?}");
+    }
+}
