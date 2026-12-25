@@ -79,12 +79,22 @@ impl Drop for FinishOnDrop {
     }
 }
 
-/// An isolated JavaScript engine for running untrusted scripts.
+/// An isolated JavaScript engine for running a site's own scripts.
 ///
 /// Each sandbox has its own engine, its own globals and its own thread;
 /// two sandboxes share nothing. A script gets the JavaScript language and
 /// nothing else: there is no way from inside to open a file, reach the
-/// network, start a process or load a module.
+/// network, start a process, read the environment or load a module.
+///
+/// # In the caller's process
+///
+/// The engine is C code running in the same process as the caller. Two
+/// things follow, and neither is promised away: a script written to exhaust
+/// memory can end the whole process ([`Limits::memory_bytes`] has the
+/// example), and a few built-in operations cannot be interrupted, so the
+/// sandbox's thread may run on after its caller was released
+/// ([`runaway_threads`](Self::runaway_threads)). Run scripts whose source
+/// you have a reason to rely on.
 ///
 /// # Calls block
 ///
@@ -177,8 +187,8 @@ impl Sandbox {
     /// thread, which nothing can stop from outside, goes on until that
     /// operation ends, then frees its engine and finishes. Until then it
     /// keeps a processor core busy and up to [`Limits::memory_bytes`] of
-    /// memory. A program that runs scripts from many untrusted sources can
-    /// read this number and hold back new sandboxes while it is high.
+    /// memory. A program that runs many scripts can read this number and
+    /// hold back new sandboxes while it is not zero.
     #[must_use]
     pub fn runaway_threads() -> usize {
         RUNAWAY_THREADS.load(Ordering::SeqCst)
