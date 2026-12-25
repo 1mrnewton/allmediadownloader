@@ -253,7 +253,7 @@ impl OpSpec {
 
 /// The operation in words, for messages: `merge VP9 (WebM) + Opus (WebM)
 /// into WebM`, `extract audio from H.264 (MP4) + AAC (MP4) into MP3,
-/// converted to MP3 at 192 kbit/s`.
+/// converted to MP3 at 192 kbit/s`, `tag AAC (M4A) in M4A, with cover art`.
 impl fmt::Display for OpSpec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.kind.fmt(f)?;
@@ -274,10 +274,13 @@ impl fmt::Display for OpSpec {
             OpKind::Tag => write!(f, " in {}", self.out)?,
             _ => write!(f, " into {}", self.out)?,
         }
-        match self.convert {
-            Some(target) => write!(f, ", converted to {target}"),
-            None => Ok(()),
+        if let Some(target) = self.convert {
+            write!(f, ", converted to {target}")?;
         }
+        if self.cover {
+            f.write_str(", with cover art")?;
+        }
+        Ok(())
     }
 }
 
@@ -555,7 +558,11 @@ mod tests {
             ))),
             "extract audio from H.264 (MP4) + AAC (MP4) into MP3, converted to MP3 at 192 kbit/s"
         );
-        assert_eq!(words(tag()), "tag AAC (M4A) in M4A");
+        assert_eq!(words(tag()), "tag AAC (M4A) in M4A, with cover art");
+        assert_eq!(
+            OpSpec::new(OpKind::Tag, vec![aac()], Container::Mp4).to_string(),
+            "tag AAC (MP4) in MP4"
+        );
         assert_eq!(
             OpSpec::new(OpKind::JoinSegments, vec![], Container::Mp4).to_string(),
             "join segments into MP4"
