@@ -823,4 +823,108 @@ mod tests {
             );
         }
     }
+
+    const EMBED_VIDEO: &str = include_str!("../tests/fixtures/reddit-embed-video.html");
+
+    fn embed(page: &str) -> Result<Extraction, ExtractError> {
+        from_embed(page, &PatchSet::new())
+    }
+
+    #[test]
+    fn embedded_video_has_files_with_sound() {
+        let info = media(embed(EMBED_VIDEO).expect("post"));
+        assert_eq!(info.id, "1abc23");
+        assert_eq!(info.title, "Otter & friends learn to swim");
+        assert_eq!(
+            info.uploader.as_ref().expect("author").name,
+            "u/sample_user"
+        );
+        assert_eq!(info.timestamp, Some(1_700_000_000));
+        assert_eq!(info.duration_ms, Some(21_000));
+        assert_eq!(
+            info.webpage_url.path(),
+            "/r/aww/comments/1abc23/otter_friends_learn_to_swim/"
+        );
+        assert_eq!(info.thumbnails.len(), 1);
+        // Sorted by height, whatever the page's order.
+        assert_eq!(
+            ids(&info),
+            ["hls", "dash", "mp4-480", "mp4-854", "mp4-1280"]
+        );
+        assert!(info.formats.iter().all(|f| f.kind == FormatKind::Muxed));
+        let best = &info.formats[4];
+        assert_eq!((best.width, best.height), (Some(720), Some(1280)));
+        assert_eq!(best.tbr_kbps, Some(4_300));
+        assert_eq!(best.url.host_str(), Some("packaged-media.redd.it"));
+        assert_eq!(info.formats[0].url.query(), Some("f=sd&v=1&a=1"));
+        assert_eq!(
+            info.formats[1].url.as_str(),
+            "https://v.redd.it/vid0example1/DASHPlaylist.mpd"
+        );
+    }
+
+    #[test]
+    fn embedded_gif_has_no_sound() {
+        let page = EMBED_VIDEO.replace(" autoplay ", " autoplay gif ");
+        let info = media(embed(&page).expect("post"));
+        assert!(info.formats.iter().all(|f| f.kind == FormatKind::VideoOnly));
+    }
+
+    #[test]
+    fn embedded_gallery() {
+        let list = match embed(include_str!("../tests/fixtures/reddit-embed-gallery.html")) {
+            Ok(Extraction::Playlist(list)) => list,
+            other => panic!("expected a playlist: {other:?}"),
+        };
+        let originals = [
+            "https://i.redd.it/zpicture1.jpg",
+            "https://i.redd.it/apicture2.png",
+        ];
+        assert_eq!(
+            list.entries,
+            originals.map(|s| PlaylistEntry::Url { url: url(s) })
+        );
+    }
+
+    /// The embed page of a post without a player that links to `target`.
+    fn embed_link(target: &str) -> String {
+        let end = EMBED_VIDEO.find("<shreddit-player").expect("player");
+        EMBED_VIDEO[..end].replace("https://v.redd.it/vid0example1", target)
+    }
+
+    #[test]
+    fn embedded_links() {
+        // A crosspost shows no player, only the video's link.
+        let info = media(embed(&embed_link("https://v.redd.it/vid0example2")).expect("post"));
+        assert_eq!(ids(&info), ["hls", "dash"]);
+        assert_eq!(info.formats[0].url.path(), "/vid0example2/HLSPlaylist.m3u8");
+
+        let Ok(Extraction::File(file)) = embed(&embed_link("https://i.redd.it/pic0.png")) else {
+            panic!("expected a file");
+        };
+        assert_eq!(file.name, "Otter & friends learn to swim.png");
+
+        assert!(matches!(
+            embed(&embed_link("https://videos.example/1")),
+            Ok(Extraction::Redirect(to)) if to.as_str() == "https://videos.example/1"
+        ));
+        assert!(matches!(
+            embed(&embed_link(
+                "https://www.reddit.com/r/aww/comments/1abc23/x/"
+            )),
+            Err(ExtractError::NoMedia(_))
+        ));
+    }
+
+    #[test]
+    fn embed_failures() {
+        assert!(matches!(
+            embed(include_str!("../tests/fixtures/reddit-embed-gone.html")),
+            Err(ExtractError::NotFound)
+        ));
+        assert!(matches!(
+            embed("<html><h1>Page not found</h1></html>"),
+            Err(ExtractError::Parse { .. })
+        ));
+    }
 }
