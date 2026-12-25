@@ -2,11 +2,15 @@
 
 mod begun;
 mod order;
+mod pieces;
 mod random;
 mod rate;
 mod selection;
 
 use std::fmt;
+
+pub use pieces::{Failed, Picker, PickerError, Received};
+pub use selection::Priority;
 
 /// Names one connection to a peer, for [`Picker`] and `Choker` alike.
 ///
