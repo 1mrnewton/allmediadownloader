@@ -111,7 +111,7 @@ impl Engine {
         // that code is the engine's own, and it does not expect to run out.
         let context = Context::custom::<Globals>(&runtime).map_err(|_| JsError::MemoryLimit)?;
         context
-            .with(|ctx| remove_stack_trace_hook(&ctx))
+            .with(|ctx| remove_stack_trace_settings(&ctx))
             .map_err(|_| JsError::MemoryLimit)?;
         runtime.set_memory_limit(limits.engine_memory_bytes());
         runtime.set_max_stack_size(limits.engine_stack_bytes());
@@ -227,16 +227,33 @@ impl Engine {
     }
 }
 
-/// Takes `Error.prepareStackTrace` away before any script runs.
+/// Takes `Error.prepareStackTrace` and `Error.stackTraceLimit` away before
+/// any script runs.
 ///
-/// It is not part of the language. The engine calls the function a script
-/// stores there with every error it builds a stack for, its own
-/// out-of-memory error included, before that error reaches anyone. A script
-/// could use it to give that error another message and have it reported as
-/// an ordinary exception.
-fn remove_stack_trace_hook(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+/// Neither is part of the language. Both are accessors that store what a
+/// script assigns inside the engine, where the engine reads it back with
+/// every error it builds a stack for, its own out-of-memory error included.
+///
+/// A function stored in `prepareStackTrace` is called with each such error
+/// before the error reaches anyone. A script could use it to give the
+/// out-of-memory error another message and have it reported as an ordinary
+/// exception.
+///
+/// `stackTraceLimit` is worse. Its setter overwrites the value stored before
+/// without letting go of it. An object or function left behind that way is
+/// still alive when the engine is freed, the engine checks that nothing is,
+/// and the check failing aborts the whole process; a string left behind is
+/// never given back. And the engine turns the stored value into a number
+/// each time, which runs the `valueOf` of an object stored there in the
+/// middle of building the error.
+///
+/// With the accessors gone the engine keeps its own values, no hook and ten
+/// stack lines, and an assignment to either name only makes an ordinary
+/// property the engine never reads.
+fn remove_stack_trace_settings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
     let error: rquickjs::Object<'_> = ctx.globals().get(PredefinedAtom::Error)?;
-    error.remove("prepareStackTrace")
+    error.remove("prepareStackTrace")?;
+    error.remove("stackTraceLimit")
 }
 
 /// Runs the promise callbacks and microtasks waiting in the queue, and the
