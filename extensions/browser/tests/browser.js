@@ -1,0 +1,248 @@
+// A stand-in for the browser: the part of its interface that the extension
+// uses, with the browser's own rules where they matter: storage holds copies
+// of plain data, a background script that is stopped loses its memory and its
+// ports, and a native host answers over a port.
+
+import { start } from "../lib/extension.js";
+
+const ID = "abcdefghijklmnopabcdefghijklmnop";
+const OWN = `chrome-extension://${ID}/`;
+
+class Signal {
+  listeners = [];
+  addListener(listener) {
+    this.listeners.push(listener);
+  }
+  fire(...values) {
+    return this.listeners.map((listener) => listener(...values));
+  }
+}
+
+function area(changes) {
+  const data = new Map();
+  return {
+    data,
+    onChanged: changes,
+    async get(key) {
+      const all = key === null ? [...data] : [...data].filter(([name]) => name === key);
+      return Object.fromEntries(all.map(([name, text]) => [name, JSON.parse(text)]));
+    },
+    async set(values) {
+      for (const [name, value] of Object.entries(values)) data.set(name, JSON.stringify(value));
+      changes.fire(Object.fromEntries(Object.keys(values).map((name) => [name, {}])));
+    },
+    async remove(name) {
+      data.delete(name);
+    },
+  };
+}
+
+export class Browser {
+  local = area(new Signal());
+  session = area(new Signal());
+  tabs = new Map();
+  /** All that was sent to the native host. */
+  sent = [];
+  cancelled = [];
+  badges = new Map();
+  menu = null;
+  /** What was sent to the pages' scripts. */
+  told = [];
+  incognitoAllowed = false;
+  /** Whether the browser is one that knows "extraHeaders". */
+  chrome = true;
+  #requests = 0;
+  #clock = Date.now();
+
+  /** The app: gets a message, returns the answer, or a string: how the host ended. */
+  app = (message) => ({ id: message.id, ok: true, ...(message.type === "ping" ? { running: true, version: "0.1.0" } : {}) });
+
+  constructor({ takeOver } = {}) {
+    if (takeOver) this.local.data.set("settings", JSON.stringify({ takeOver: true }));
+    this.start();
+    this.api.runtime.onInstalled.fire({ reason: "install" });
+  }
+
+  /** Starts the background script; everything it had in memory is gone. */
+  start() {
+    this.api = this.#makeApi();
+    start(this.api);
+  }
+
+  #makeApi() {
+    const browser = this;
+    const signals = (...names) => Object.fromEntries(names.map((name) => [name, new Signal()]));
+    return {
+      runtime: {
+        id: ID,
+        ...signals("onMessage", "onInstalled"),
+        getURL: (path) => OWN + path,
+        lastError: undefined,
+        connectNative(name) {
+          return browser.#connect(this, name);
+        },
+      },
+      storage: { local: this.local, session: this.session },
+      tabs: {
+        ...signals("onRemoved"),
+        get: async (id) => {
+          if (!browser.tabs.has(id)) throw new Error("No tab with id");
+          return { id, ...browser.tabs.get(id) };
+        },
+        query: async () => [...browser.tabs].map(([id, tab]) => ({ id, ...tab })),
+        sendMessage: async (id, message) => void browser.told.push([id, message]),
+      },
+      webRequest: {
+        ...signals("onErrorOccurred"),
+        onSendHeaders: Object.assign(new Signal(), {
+          addListener(listener, filter, extra) {
+            if (!browser.chrome && extra.includes("extraHeaders")) throw new Error("Error processing extraInfoSpec");
+            this.listeners.push(listener);
+            browser.extra = extra;
+          },
+        }),
+        onResponseStarted: new Signal(),
+        ...(this.chrome ? { OnSendHeadersOptions: { REQUEST_HEADERS: "requestHeaders", EXTRA_HEADERS: "extraHeaders" } } : {}),
+      },
+      webNavigation: signals("onCommitted", "onHistoryStateUpdated"),
+      downloads: { ...signals("onCreated"), cancel: async (id) => void browser.cancelled.push(id) },
+      contextMenus: {
+        ...signals("onClicked"),
+        removeAll: async () => {},
+        create: (menu) => {
+          browser.menu = menu;
+        },
+      },
+      action: {
+        setBadgeText: async ({ tabId, text }) => void browser.badges.set(tabId, text),
+        setBadgeBackgroundColor: ({ color }) => {
+          browser.badgeColour = color;
+        },
+        setBadgeTextColor: () => {},
+      },
+      extension: { isAllowedIncognitoAccess: async () => browser.incognitoAllowed },
+    };
+  }
+
+  #connect(runtime, name) {
+    const port = { onMessage: new Signal(), onDisconnect: new Signal(), open: true };
+    const gone = (message) => {
+      if (!port.open) return;
+      port.open = false;
+      runtime.lastError = { message };
+      port.onDisconnect.fire(port);
+      runtime.lastError = undefined;
+    };
+    port.disconnect = () => {
+      port.open = false;
+    };
+    port.postMessage = async (message) => {
+      this.sent.push(JSON.parse(JSON.stringify({ host: name, message })));
+      const answer = await this.app(message);
+      if (typeof answer === "string") gone(answer);
+      else if (port.open) port.onMessage.fire(answer);
+    };
+    return port;
+  }
+
+  /** The messages of one type. */
+  messages(type) {
+    return this.sent.map(({ message }) => message).filter((message) => message.type === type);
+  }
+
+  /** Lets everything that is under way come to an end. */
+  async settle() {
+    for (let i = 0; i < 5; i++) await new Promise((done) => setTimeout(done, 0));
+  }
+
+  now(later = 0) {
+    this.#clock += later || 1;
+    return this.#clock;
+  }
+
+  async visit(tabId, url, title = "A page", { later = 0 } = {}) {
+    this.tabs.set(tabId, { url, title });
+    this.api.webNavigation.onCommitted.fire({ tabId, frameId: 0, url, timeStamp: this.now(later) });
+    await this.settle();
+  }
+
+  async move(tabId, url, title = "A page") {
+    this.tabs.set(tabId, { url, title });
+    this.api.webNavigation.onHistoryStateUpdated.fire({ tabId, frameId: 0, url, timeStamp: this.now(5000) });
+    await this.settle();
+  }
+
+  /** One request of a page and its answer. */
+  async request(tabId, url, options = {}) {
+    const { type = "xmlhttprequest", mime = "", size, status = 200, send = {}, answer = {}, frameId = 0, method = "GET", from, later } = options;
+    const requestId = String(++this.#requests);
+    const common = { requestId, tabId, frameId, type, method };
+    const list = (headers) => Object.entries(headers).map(([name, value]) => ({ name, value }));
+    const requestHeaders = list({ Referer: "https://site.test/", "User-Agent": "Test/1.0", Accept: "*/*", ...send });
+    if (from) this.api.webRequest.onSendHeaders.fire({ ...common, url: from, timeStamp: this.now(later), requestHeaders });
+    this.api.webRequest.onSendHeaders.fire({ ...common, url, timeStamp: this.now(later), requestHeaders });
+    this.api.webRequest.onResponseStarted.fire({
+      ...common,
+      url,
+      statusCode: status,
+      timeStamp: this.now(),
+      responseHeaders: list({ "Content-Type": mime, ...(size === undefined ? {} : { "Content-Length": String(size) }), ...answer }),
+    });
+    await this.settle();
+  }
+
+  async download(item) {
+    const whole = {
+      id: 1,
+      url: "https://files.test/big.iso",
+      finalUrl: item.url ?? "https://files.test/big.iso",
+      referrer: "https://files.test/list",
+      filename: "",
+      state: "in_progress",
+      incognito: false,
+      startTime: new Date().toISOString(),
+      ...item,
+    };
+    this.api.downloads.onCreated.fire(whole);
+    await this.settle();
+  }
+
+  #message(message, from) {
+    return new Promise((resolve) => {
+      const heard = this.api.runtime.onMessage.fire(message, { id: ID, ...from }, resolve);
+      if (!heard.includes(true)) resolve(undefined);
+    });
+  }
+
+  /** A message of the script in a page. */
+  page(tabId, message, { frameId = 0, url = this.tabs.get(tabId).url } = {}) {
+    return this.#message(message, { url, frameId, tab: { id: tabId, ...this.tabs.get(tabId) } });
+  }
+
+  popup(tabId, message) {
+    return this.#message({ ...message, tabId }, { url: `${OWN}popup.html` });
+  }
+
+  rows = async (tabId) => (await this.popup(tabId, { type: "view" })).rows;
+
+  async choose(tabId, info) {
+    this.api.contextMenus.onClicked.fire({ menuItemId: this.menu.id, ...info }, { id: tabId });
+    await this.settle();
+  }
+}
+
+/** The ways in which a hand-over fails, by the error of the contract. */
+export const FAILURES = {
+  "a missing host": ["Specified native messaging host not found.", "not_running"],
+  "a missing host in Firefox": ["No such native application app.allmedia.host", "not_running"],
+  "a host that ended": ["Native host has exited.", "unknown_outcome"],
+  refused: [{ ok: false, error: "refused", message: "The disk is full." }, "refused"],
+  not_running: [{ ok: false, error: "not_running", message: "" }, "not_running"],
+  bad_request: [{ ok: false, error: "bad_request", message: "" }, "bad_request"],
+  version: [{ ok: false, error: "version", message: "" }, "version"],
+  unknown_outcome: [{ ok: false, error: "unknown_outcome", message: "" }, "unknown_outcome"],
+  "an error nobody knows": [{ ok: false, error: "tired" }, "unknown_outcome"],
+  "a yes that is none": [{ ok: "true" }, "unknown_outcome"],
+};
+
+export const failing = (answer) => (message) => (typeof answer === "string" ? answer : { id: message.id, ...answer });
