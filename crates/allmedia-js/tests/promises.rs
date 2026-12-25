@@ -150,3 +150,14 @@ fn a_chain_of_callbacks_that_fills_the_memory_ends_the_call_at_the_memory_limit(
          'returned'",
     );
 }
+
+#[test]
+fn a_callback_that_awaits_and_fills_the_memory_ends_the_call_at_the_memory_limit() {
+    assert_out_of_memory(
+        "var all = [];
+         (async function () {
+             for (;;) { all.push(await ('item ' + all.length)); }
+         })();
+         'returned'",
+    );
+}
