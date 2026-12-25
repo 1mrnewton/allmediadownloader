@@ -22,7 +22,9 @@ documentation, and has to be checked by hand.
   toolbar icon counts them, the popup lists them, and a button appears on the
   player.
 - **Leaves DRM alone.** Where a page uses encrypted media, or on a few known
-  services, the button says so and nothing is sent. Keys and licence requests
+  services, the button says so and nothing is sent. Links to such a video are
+  refused as well, and before anything is sent the page's players are looked
+  at once more. Keys and licence requests
   are never looked at.
 - **Off** per site or everywhere, in the popup.
 
@@ -134,7 +136,9 @@ Reload pages that were open before.
 5. An encrypted stream (the Shaka Player demo has some marked Widevine): the
    button says "DRM-protected, can’t be downloaded", the popup shows the tag,
    and nothing reaches the app. The same after going to another page and back,
-   and after a change to another encrypted video of the page.
+   and after a change to another encrypted video of the page. If you know a
+   site whose player is an element of its own (`<some-player>` with a shadow
+   root), try an encrypted video there, too.
 6. The menu on a link, an image and a video.
 7. "Take over downloads from the browser" on, then download a large file: it
    appears in the app and is cancelled in the browser. Quit the app, take its
@@ -184,9 +188,14 @@ Worth a closer look, because the documentation leaves it open:
   popup lists the streams.
 - A script that feeds a player without a manifest stands for its page: the app
   gets the page's link and has to find the video there.
-- Players inside a page's own shadow roots are not found, and there is no
-  button over a video that fills the screen. The popup lists both when their
-  requests are seen.
+- **DRM can go unnoticed** where the page's script can't see the player: one
+  that was never put into the document, and in Chrome and Edge one in a
+  *closed* shadow root of an ordinary element such as a `<div>` (those of the
+  page's own elements, `<my-player>`, are opened). Such a player has no
+  button, but its stream is listed in the popup and can be sent, unless the
+  site is one of the known services. The app then checks
+  the manifest for protection itself.
+- There is no button over a video that fills the screen. The popup lists it.
 - The button on a player comes only with the pointer. The popup has the same
   videos for the keyboard.
 
@@ -202,12 +211,15 @@ Read on 2026-12-25.
   [native messaging](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging),
   [the life of a service worker](https://developer.chrome.com/docs/extensions/develop/concepts/service-workers/lifecycle),
   [content scripts](https://developer.chrome.com/docs/extensions/reference/manifest/content-scripts),
+  [dom](https://developer.chrome.com/docs/extensions/reference/api/dom),
   [pages loaded ahead or kept in the cache](https://developer.chrome.com/blog/extension-instantnav),
   [prerendering](https://developer.chrome.com/docs/web-platform/prerender-pages)
 - MDN: [webRequest](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/webRequest),
   [onSendHeaders](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/webRequest/onSendHeaders),
   [DownloadItem](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/downloads/DownloadItem),
   [getAllFrames](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/webNavigation/getAllFrames),
+  [openOrClosedShadowRoot](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/dom/openOrClosedShadowRoot),
+  [attachShadow](https://developer.mozilla.org/en-US/docs/Web/API/Element/attachShadow),
   [background scripts](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Background_scripts),
   the manifest keys [background](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/background),
   [action](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/action),
