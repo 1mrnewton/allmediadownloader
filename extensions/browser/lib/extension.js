@@ -1,0 +1,263 @@
+// Joins the browser's events to the modules beside this one. Everything the
+// browser can wake the background script for is registered here at once,
+// before anything is waited for; otherwise the event would be lost.
+
+import { siteOf, web } from "./hosts.js";
+import { HeaderBook } from "./headers.js";
+import { Host } from "./host.js";
+import { Sender } from "./send.js";
+import { Settings } from "./settings.js";
+import { Store } from "./store.js";
+import * as tabs from "./tab.js";
+
+const MENU = "download";
+const BADGE = "#0B7285"; // the light theme's accent, tested against theme.css
+const WEB = { urls: ["http://*/*", "https://*/*"] };
+const REQUESTS = { ...WEB, types: ["media", "xmlhttprequest", "object", "main_frame", "sub_frame", "other"] };
+const CAUGHT_TYPES = new Set(["media", "xmlhttprequest", "object"]);
+
+export function start(api) {
+  const book = new HeaderBook();
+  const host = new Host(api);
+  const settings = new Settings(api);
+  const store = new Store(api);
+  const sender = new Sender({ api, host, store, settings, book });
+
+  // Events change the tabs one after the other, in the order they came in.
+  let last = Promise.all([settings.ready, store.ready]);
+  const inOrder = (work) => {
+    const done = last.then(work);
+    last = done.catch(() => {});
+    return done;
+  };
+
+  async function changed(tabId) {
+    const tab = store.get(tabId);
+    if (!tab) return;
+    book.forget(tabId, tab.entries.map((entry) => entry.id));
+    const count = tabs.countOf(tab);
+    await Promise.all([
+      store.save(tabId),
+      api.action.setBadgeText({ tabId, text: count ? String(count) : "" }).catch(() => {}),
+    ]);
+  }
+
+  /** The state of a tab whose page may be watched, or `null`. */
+  async function watched(tabId) {
+    const tab = await opened(tabId);
+    return tab && settings.catches(tab.url) ? tab : null;
+  }
+
+  async function opened(tabId) {
+    if (!(tabId >= 0)) return null;
+    const tab = store.get(tabId);
+    if (tab?.url) return tab;
+    // The page was there before the extension was.
+    const shown = await api.tabs.get(tabId).catch(() => null);
+    if (!shown) return null;
+    const made = store.open(tabId, shown.url);
+    made.url = shown.url ?? null;
+    return made;
+  }
+
+  // Requests
+
+  const { OnSendHeadersOptions } = api.webRequest;
+  api.webRequest.onSendHeaders.addListener(
+    (details) => {
+      if (details.tabId >= 0) book.sent(details);
+    },
+    REQUESTS,
+    // Chrome shows Referer, Origin and Cookie only with this. Firefox always
+    // shows them, does not know the option, and refuses what it does not know.
+    ["requestHeaders", ...(OnSendHeadersOptions?.EXTRA_HEADERS ? [OnSendHeadersOptions.EXTRA_HEADERS] : [])],
+  );
+
+  api.webRequest.onResponseStarted.addListener(
+    (details) => {
+      const request = book.take(details.requestId);
+      if (!CAUGHT_TYPES.has(details.type) || details.documentLifecycle === "prerender") return;
+      // Nearly all requests end here, without a look at the tab.
+      const caught = {
+        url: details.url,
+        first: request?.first,
+        method: details.method,
+        status: details.statusCode,
+        headers: details.responseHeaders,
+        script: details.type === "xmlhttprequest",
+        frame: details.frameId,
+        at: request?.at ?? details.timeStamp,
+      };
+      if (!tabs.worthALook(caught)) return;
+      inOrder(async () => {
+        const tab = await watched(details.tabId);
+        if (!tab) return;
+        const id = tabs.answered(tab, caught);
+        if (id !== null && request) book.keep(details.tabId, id, request.headers);
+        await changed(details.tabId);
+      });
+    },
+    REQUESTS,
+    ["responseHeaders"],
+  );
+
+  api.webRequest.onErrorOccurred.addListener((details) => void book.take(details.requestId), REQUESTS);
+
+  // Pages
+
+  api.webNavigation.onCommitted.addListener(({ tabId, frameId, url, timeStamp, documentLifecycle }) => {
+    if (documentLifecycle === "prerender") return;
+    inOrder(async () => {
+      if (frameId === 0) tabs.navigated(store.open(tabId), url, timeStamp);
+      else if (!store.get(tabId) || !tabs.frameNavigated(store.get(tabId), frameId, timeStamp)) return;
+      await changed(tabId);
+    });
+  });
+
+  api.webNavigation.onHistoryStateUpdated.addListener(({ tabId, frameId, url, timeStamp }) => {
+    if (frameId !== 0) return;
+    inOrder(async () => {
+      if (tabs.moved(store.open(tabId), url, timeStamp)) await changed(tabId);
+    });
+  });
+
+  api.tabs.onRemoved.addListener((tabId) => {
+    inOrder(async () => {
+      book.forget(tabId);
+      await store.remove(tabId);
+    });
+  });
+
+  // Downloads
+
+  api.downloads.onCreated.addListener((item) => {
+    // Not in line with the tabs: the app may take its time to start.
+    settings.ready.then(() => sender.download(item));
+  });
+
+  // The menu
+
+  api.runtime.onInstalled.addListener(async () => {
+    await api.contextMenus.removeAll();
+    api.contextMenus.create({
+      id: MENU,
+      title: "Download with All Media Downloader",
+      contexts: ["link", "image", "video", "audio"],
+      documentUrlPatterns: WEB.urls,
+    });
+  });
+
+  api.contextMenus.onClicked.addListener(async (info, shown) => {
+    if (info.menuItemId !== MENU || !(shown?.id >= 0)) return;
+    await inOrder(() => opened(shown.id));
+    const result = await sender.menu(info, shown.id);
+    api.tabs.sendMessage(shown.id, { type: "notice", ...result }, { frameId: 0 }).catch(() => {});
+  });
+
+  api.action.setBadgeBackgroundColor({ color: BADGE });
+  api.action.setBadgeTextColor?.({ color: "#FFFFFF" });
+
+  // Messages of the pages' scripts and of the popup
+
+  api.runtime.onMessage.addListener((message, from, reply) => {
+    if (from.id !== api.runtime.id) return false;
+    // Only the extension's own pages have its address; a page's script never does.
+    const own = from.url?.startsWith(api.runtime.getURL(""));
+    const answers = own ? popup : from.tab ? page : {};
+    if (!Object.hasOwn(answers, message?.type)) return false;
+    answers[message.type](message, from).then(reply, () => reply(null));
+    return true;
+  });
+
+  const page = {
+    async hello(_, { tab }) {
+      return { on: !!(await inOrder(() => watched(tab.id))) };
+    },
+    async media({ items }, { tab, frameId, url }) {
+      return inOrder(async () => {
+        const state = await watched(tab.id);
+        if (!state) return { on: false };
+        if (tabs.reported(state, readItems(items), { frame: frameId, url, at: Date.now() })) await changed(tab.id);
+        return { on: true };
+      });
+    },
+    // Remembered even where catching is off: it can be switched on again.
+    async protected({ src }, { tab }) {
+      return inOrder(async () => {
+        const state = await opened(tab.id);
+        if (state && tabs.markProtected(state, web(src) ? src : null)) await changed(tab.id);
+        return {};
+      });
+    },
+    async player({ src, stream }, { tab, frameId }) {
+      return inOrder(async () => {
+        const state = await watched(tab.id);
+        if (!state) return { state: "off" };
+        const found = tabs.playerOf(state, { src: web(src) ? src : null, stream: stream === true }, frameId);
+        if (!found) return { state: "none" };
+        return found.protected ? { state: "protected" } : { state: "ready", id: found.entry.id };
+      });
+    },
+    async download({ id }, { tab }) {
+      await last;
+      return sender.entry(tab.id, id);
+    },
+  };
+
+  const popup = {
+    async view({ tabId }) {
+      const tab = await inOrder(() => opened(tabId));
+      const shown = await api.tabs.get(tabId).catch(() => null);
+      const on = settings.catches(tab?.url);
+      return {
+        site: siteOf(tab?.url),
+        siteOn: settings.siteOn(tab?.url),
+        ...settings.all,
+        rows: on ? tabs.rowsOf(tab, shown?.title) : [],
+      };
+    },
+    async ping() {
+      const answer = await host.ping();
+      return { running: answer.ok && answer.running === true };
+    },
+    async show() {
+      const answer = await host.show();
+      return answer.ok ? { state: "sent" } : { state: answer.error, message: answer.message };
+    },
+    async download({ tabId, id }) {
+      await last;
+      return sender.entry(tabId, id);
+    },
+    async set({ name, on, tabId }) {
+      await inOrder(async () => {
+        await settings.set(name, on, (await opened(tabId))?.url);
+        for (const [id, tab] of store.entries()) {
+          if (settings.catches(tab.url) || !tab.entries.length) continue;
+          Object.assign(tab, { entries: [], players: {}, pieces: [] });
+          await changed(id);
+        }
+      });
+      if (name !== "takeOver") await tell();
+      return {};
+    },
+  };
+
+  /** Tells the scripts in all pages whether they have anything to do. */
+  async function tell() {
+    for (const { id, url } of await api.tabs.query({})) {
+      api.tabs.sendMessage(id, { type: "catch", on: settings.catches(url) }).catch(() => {});
+    }
+  }
+}
+
+/** What a page's script says is taken apart and never trusted. */
+function readItems(items) {
+  if (!Array.isArray(items)) return [];
+  return items.slice(0, tabs.MAX_ENTRIES).flatMap((item) => {
+    const media = item?.media === "audio" ? "audio" : "video";
+    if (item?.stream === true) return [{ stream: true, media }];
+    if (!web(item?.src)) return [];
+    const height = Number.isInteger(item.height) && item.height > 0 && item.height < 20_000 ? item.height : null;
+    return [{ src: item.src, media, height }];
+  });
+}
