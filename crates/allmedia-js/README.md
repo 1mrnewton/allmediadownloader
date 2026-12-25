@@ -57,9 +57,15 @@ or module loader; `import(...)` is refused and `import` statements do not
 parse. The functions for files, processes and the operating system that the
 engine's own command-line tool has are not compiled into this crate at all. A
 test compares the global object against an exact list of names, so an engine
-update cannot add one unnoticed. One extension of the engine is taken away:
-`Error.prepareStackTrace`, through which a script would be shown every error
-as it is built, the engine's own included.
+update cannot add one unnoticed. Two extensions of the engine are taken away,
+both settings on `Error` that the engine reads back with every error it
+builds, its own included. Through `Error.prepareStackTrace` a script would be
+shown each of those errors first. `Error.stackTraceLimit` is removed because
+the engine never lets go of a value stored there: replacing an object in it
+and then freeing the engine aborted the whole process. Stacks keep the
+engine's ten lines; a script that assigns to either name gets an ordinary
+property that changes nothing. The names on `Error` are checked against an
+exact list as well.
 
 **The clock and the time zone are what a script can read of the machine.**
 `Date` is part of the language and scripts commonly need it, so it is there,
