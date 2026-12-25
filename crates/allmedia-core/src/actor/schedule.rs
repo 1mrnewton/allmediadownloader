@@ -17,13 +17,11 @@ use tracing::{info, warn};
 use super::{Actor, Phase, Run, progress::resume_update};
 use crate::{
     Failure, FailureKind,
+    failure::CRASHED,
     media::{Facts, Plan},
     naming::unique_dest,
     task::{Internal, JobTask},
 };
-
-/// What the user reads when a job's task panicked. The details are in the log.
-const CRASHED: &str = "the app hit an internal error with this download; try again";
 
 impl Actor {
     /// Starts queued jobs, oldest first, while there are free slots.

@@ -6,6 +6,10 @@ use allmedia_engine::EngineError;
 use allmedia_extract::ExtractError;
 use allmedia_net::{NetError, StatusCode};
 use serde::{Deserialize, Serialize};
+use tracing::error;
+
+/// What the user reads when a download crashed. The details are in the log.
+pub(crate) const CRASHED: &str = "the app hit an internal error with this download; try again";
 
 /// What went wrong, in the terms a UI needs to choose what to offer: sign
 /// in, try again later, pick another format, or nothing at all.
@@ -144,12 +148,13 @@ impl From<EngineError> for Failure {
         let kind = match &e {
             EngineError::Net(e) => net_kind(e),
             // The engine reports a crash of its own task as an I/O error
-            // that wraps the task's end.
+            // that wraps the task's end. Its words are for the log.
             EngineError::Io(e)
                 if e.get_ref()
                     .is_some_and(|inner| inner.is::<tokio::task::JoinError>()) =>
             {
-                FailureKind::Internal
+                error!("the download engine crashed: {e}");
+                return Self::new(FailureKind::Internal, CRASHED);
             }
             EngineError::Io(_) => FailureKind::Disk,
             EngineError::Protocol(_) => FailureKind::Server,
@@ -245,7 +250,9 @@ mod tests {
             .await
             .unwrap_err();
         let error = EngineError::Io(std::io::Error::other(crashed));
-        assert_eq!(Failure::from(error).kind, FailureKind::Internal);
+        let failure = Failure::from(error);
+        assert_eq!(failure.kind, FailureKind::Internal);
+        assert_eq!(failure.message, CRASHED);
     }
 
     #[test]
