@@ -14,7 +14,8 @@
 //! ```
 //!
 //! `+` merges only when it has to: if the video picked already has sound, it
-//! is taken as it is.
+//! is taken as it is. The order of the two does not matter. Two picks that
+//! are not a video and an audio track are no match.
 //!
 //! `b` is the best format with both video and audio, `bv` the best
 //! video-only one, `bv*` the best with any video, `ba`/`ba*` the same for
@@ -228,7 +229,13 @@ impl Selector {
     ) -> Option<Selection<'a>> {
         self.alts.iter().find_map(|alt| match alt.as_slice() {
             [one] => pick(one, formats, duration_ms).map(Selection::Single),
-            [video, audio] => {
+            [first, second] => {
+                // `ba+bv` means the same as `bv+ba`.
+                let (video, audio) = if first.wants_audio() && !second.wants_audio() {
+                    (second, first)
+                } else {
+                    (first, second)
+                };
                 let video = pick(video, formats, duration_ms)?;
                 // A file with its own sound needs no other track, and must
                 // not lose its sound to one (a post's music, a dub).
@@ -236,12 +243,7 @@ impl Selector {
                     return Some(Selection::Single(video));
                 }
                 let audio = pick(audio, formats, duration_ms)?;
-                // The same format twice (e.g. `b+b`) is just that format.
-                if std::ptr::eq(video, audio) {
-                    Some(Selection::Single(video))
-                } else {
-                    Some(Selection::Merge { video, audio })
-                }
+                combine(video, audio)
             }
             _ => None,
         })
@@ -253,6 +255,25 @@ impl std::str::FromStr for Selector {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Self::parse(s)
+    }
+}
+
+/// Puts two picks together by what they carry: one must be audio only, the
+/// other must have video. Anything else can't be merged and is no match.
+fn combine<'a>(a: &'a Format, b: &'a Format) -> Option<Selection<'a>> {
+    // The same format twice (e.g. `b+b`) is just that format.
+    if std::ptr::eq(a, b) {
+        return Some(Selection::Single(a));
+    }
+    let (video, audio) = match (a.kind, b.kind) {
+        (FormatKind::AudioOnly, _) => (b, a),
+        (_, FormatKind::AudioOnly) => (a, b),
+        _ => return None,
+    };
+    match video.kind {
+        FormatKind::Muxed => Some(Selection::Single(video)),
+        FormatKind::VideoOnly => Some(Selection::Merge { video, audio }),
+        FormatKind::AudioOnly => None,
     }
 }
 
@@ -745,6 +766,26 @@ mod tests {
         assert_eq!(pick_from("bv*+ba", &fs[..2]).as_deref(), Some("1080"));
         // Silent video still gets its audio.
         assert_eq!(pick("bv*+ba").as_deref(), Some("v2160+a128"));
+    }
+
+    #[test]
+    fn merges_are_a_video_and_an_audio_track() {
+        // Either order, by rank or by id.
+        assert_eq!(pick("ba+bv").as_deref(), Some("v2160+a128"));
+        assert_eq!(pick("a64+v480").as_deref(), Some("v480+a64"));
+        assert_eq!(pick("ba+v480").as_deref(), Some("v480+a128"));
+        // Two of a kind: the next alternative is tried.
+        for sel in ["bv+wv", "ba+wa", "b+w", "bv+b", "v480+v1080", "a64+a128"] {
+            assert_eq!(pick(sel), None, "{sel}");
+            assert_eq!(pick(&format!("{sel}/w")).as_deref(), Some("360"), "{sel}");
+        }
+        // "Any audio" may land on a whole file, which is not an audio track.
+        assert_eq!(pick("bv+ba*/bv+ba").as_deref(), Some("v2160+a128"));
+        // A whole file named by id keeps its sound.
+        assert_eq!(pick("720+a128").as_deref(), Some("720"));
+        assert_eq!(pick("a128+720").as_deref(), Some("720"));
+        // An id that is not there is still no match.
+        assert_eq!(pick("720+nope"), None);
     }
 
     #[test]
