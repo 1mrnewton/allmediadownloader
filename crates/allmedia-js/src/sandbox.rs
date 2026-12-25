@@ -63,4 +63,25 @@ impl Sandbox {
     pub fn run(&mut self, source: &str) -> Result<(), JsError> {
         self.engine.run(source)
     }
+
+    /// Calls a function an earlier [`eval`](Self::eval) or
+    /// [`run`](Self::run) defined at the top level of a script, and returns
+    /// what it returns.
+    ///
+    /// `function_name` is a plain name such as `decode`: ASCII letters,
+    /// digits, `_` and `$`, not starting with a digit. It may have been
+    /// declared with `function`, `var`, `let`, `const` or `class`. To reach a
+    /// method of an object, define a small function that calls it.
+    ///
+    /// Inside the function `this` is `undefined` in strict code and the
+    /// global object otherwise, as for any plain call.
+    ///
+    /// # Errors
+    ///
+    /// [`JsError::NotAFunction`] when the name is not such a name or does
+    /// not refer to a function, and otherwise any [`JsError`] except
+    /// [`JsError::Syntax`].
+    pub fn call(&mut self, function_name: &str, arguments: &[Value]) -> Result<Value, JsError> {
+        self.engine.call(function_name, arguments)
+    }
 }

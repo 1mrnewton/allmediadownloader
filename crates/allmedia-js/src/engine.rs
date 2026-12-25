@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use rquickjs::context::EvalOptions;
 use rquickjs::context::intrinsic;
+use rquickjs::function::Args;
 use rquickjs::{Context, Ctx, Runtime, Type};
 
 use crate::convert::{self, Budget, Failure};
@@ -91,6 +92,7 @@ pub(crate) struct Engine {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Step {
     Load,
+    Call,
 }
 
 impl Engine {
@@ -130,6 +132,30 @@ impl Engine {
     /// Runs `source` as a global script and throws its last value away.
     pub(crate) fn run(&self, source: &str) -> Result<(), JsError> {
         self.enter(Step::Load, |ctx, _| evaluate(ctx, source).map(drop))
+    }
+
+    /// Calls the function `name` refers to in the script's global scope
+    /// with `arguments` and copies out what it returns.
+    pub(crate) fn call(&self, name: &str, arguments: &[Value]) -> Result<Value, JsError> {
+        // The name is looked up by evaluating it, so it must be nothing but
+        // a name.
+        if !is_plain_identifier(name) {
+            return Err(JsError::NotAFunction(name.to_owned()));
+        }
+        let size_limit = self.limits.memory_bytes;
+        self.enter(Step::Call, |ctx, watch| {
+            let function = find_function(ctx, name)?;
+            let mut list = Args::new(ctx.clone(), arguments.len());
+            for argument in arguments {
+                list.push_arg(convert::to_js(ctx, argument)?)?;
+            }
+            let returned: rquickjs::Value<'_> = list.apply(&function)?;
+            convert::from_js(&returned, &mut Budget::new(size_limit, watch))
+        })
+        .map_err(|error| match error {
+            JsError::NotAFunction(_) => JsError::NotAFunction(name.to_owned()),
+            other => other,
+        })
     }
 
     /// Runs `body` inside the engine and turns what went wrong, if anything,
@@ -185,6 +211,34 @@ fn run_queued_callbacks(ctx: &Ctx<'_>, watch: &Watch) -> bool {
     false
 }
 
+/// The longest function name `call` accepts.
+const LONGEST_NAME: usize = 256;
+
+/// True for an ASCII identifier: a letter, `_` or `$`, then letters, digits,
+/// `_` or `$`.
+fn is_plain_identifier(name: &str) -> bool {
+    let mut characters = name.chars();
+    let starts_well = characters
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_' || first == '$');
+    starts_well
+        && name.len() <= LONGEST_NAME
+        && characters.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+/// Finds the function a name refers to at the top level of the script.
+///
+/// The name is evaluated rather than read off the global object, because
+/// `let`, `const` and `class` at the top level of a script make names that
+/// are not properties of the global object.
+fn find_function<'js>(ctx: &Ctx<'js>, name: &str) -> Result<rquickjs::Function<'js>, Failure> {
+    let found = evaluate(ctx, name).map_err(|_| {
+        convert::clear_pending_exception(ctx);
+        Failure::NotAFunction
+    })?;
+    found.into_function().ok_or(Failure::NotAFunction)
+}
+
 /// Evaluates `source` as a global script.
 fn evaluate<'js>(ctx: &Ctx<'js>, source: &str) -> Result<rquickjs::Value<'js>, Failure> {
     let mut options = EvalOptions::default();
@@ -199,6 +253,7 @@ fn explain(ctx: &Ctx<'_>, failure: Failure, step: Step) -> JsError {
         Failure::Conversion(reason) => JsError::Conversion(reason),
         Failure::TooLarge => JsError::MemoryLimit,
         Failure::OutOfTime => JsError::TimeLimit,
+        Failure::NotAFunction => JsError::NotAFunction(String::new()),
         Failure::Engine(rquickjs::Error::Exception) => explain_thrown(ctx, step),
         Failure::Engine(rquickjs::Error::Allocation) => JsError::MemoryLimit,
         Failure::Engine(other) => {
