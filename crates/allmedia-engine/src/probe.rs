@@ -235,6 +235,8 @@ fn names_from_disposition(value: &str) -> [Option<String>; 2] {
 /// percent-encoded name, with a `'` between them (RFC 8187). `None` if it is
 /// anything else, or in a charset other than the two the standards name.
 fn extended_name(value: &str) -> Option<String> {
+    // Quotes don't belong here, but some servers put them.
+    let value = unquote(value);
     let mut parts = value.splitn(3, '\'');
     let (charset, _language, name) = (parts.next()?, parts.next()?, parts.next()?);
     if charset.eq_ignore_ascii_case("utf-8") {
@@ -271,19 +273,19 @@ fn split_params(value: &str) -> Vec<&str> {
     parts
 }
 
+/// A value without the quotes around it, if it has them. The closing one may be
+/// missing.
 fn unquote(val: &str) -> String {
-    let Some(inner) = val.strip_prefix('"').and_then(|v| v.strip_suffix('"')) else {
+    let Some(inner) = val.strip_prefix('"') else {
         return val.to_owned();
     };
     let mut out = String::with_capacity(inner.len());
     let mut chars = inner.chars();
     while let Some(c) = chars.next() {
-        if c == '\\' {
-            if let Some(next) = chars.next() {
-                out.push(next);
-            }
-        } else {
-            out.push(c);
+        match c {
+            '"' => break,
+            '\\' => out.extend(chars.next()),
+            _ => out.push(c),
         }
     }
     out

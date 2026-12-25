@@ -122,6 +122,14 @@ async fn extended_name_that_cannot_be_read_leaves_the_plain_one() {
 }
 
 #[tokio::test]
+async fn quotes_in_the_wrong_places() {
+    let header = "attachment; filename*=\"UTF-8''na%C3%AFve.zip\"";
+    assert_eq!(from_header(header).await, "naïve.zip");
+    let header = "attachment; filename=\"no end.zip";
+    assert_eq!(from_header(header).await, "no end.zip");
+}
+
+#[tokio::test]
 async fn header_without_a_usable_name_leaves_the_one_in_the_link() {
     for header in [
         "attachment; filename=\"\"",
