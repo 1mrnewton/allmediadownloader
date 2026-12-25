@@ -241,6 +241,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "allmedia-media-parity"
+version = "0.1.0"
+dependencies = [
+ "allmedia-media",
+ "allmedia-media-cutlass",
+ "allmedia-media-ffmpeg",
+]
+
+[[package]]
 name = "allmedia-native-host"
 version = "0.1.0"
 dependencies = [

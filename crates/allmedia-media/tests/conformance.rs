@@ -365,7 +365,22 @@ fn the_outputs_are_left_to_look_at() {
     let report = block_on(run);
     assert!(report.all_passed(), "{report}");
     let output = work.join("01-join-pieces-into-mp4/toy/clip.mp4");
-    assert_eq!(fs::read(output).expect("the output"), b"init;one;two;");
+    assert_eq!(fs::read(&output).expect("the output"), b"init;one;two;");
+    // The report says where, with all the run gave back.
+    assert_eq!(
+        report.output("join pieces into MP4", "toy"),
+        Some(&MediaOutput::new(output, Container::Mp4, streams()))
+    );
+}
+
+#[test]
+fn only_an_output_that_passed_is_handed_out() {
+    let (good, leaky) = (Toy::good("good"), Toy::new("leaky", Fault::LeavesTemp));
+    let report = run(&[&good, &leaky], &[join_case(), webm_case()], "handed-out");
+    let has = |case, backend| report.output(case, backend).is_some();
+    assert!(has("join pieces into MP4", "good"), "{report}");
+    assert!(!has("join pieces into MP4", "leaky"), "{report}");
+    assert!(!has("remux to WebM", "good"), "{report}");
 }
 
 #[test]
