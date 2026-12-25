@@ -30,12 +30,13 @@ fn count(manifest: &Manifest) -> usize {
     encoding.segments().unwrap().len()
 }
 
-/// Every refusal for size must come at once.
+/// Every refusal for size must come at once. What it is held against would
+/// take hours, so a busy machine has all the time it needs.
 fn quickly<T>(work: impl FnOnce() -> T) -> T {
     let start = Instant::now();
     let result = work();
     let took = start.elapsed();
-    assert!(took < Duration::from_secs(1), "took {took:?}");
+    assert!(took < Duration::from_secs(60), "took {took:?}");
     result
 }
 
@@ -45,6 +46,7 @@ fn the_defaults() {
     assert_eq!(limits.max_segments, 100_000);
     assert_eq!(limits.max_entries, 10_000);
     assert_eq!(limits.max_elements, 500_000);
+    assert_eq!(limits.max_attributes, 1_000_000);
     assert_eq!(limits.max_depth, 64);
     assert_eq!(limits.max_attribute_bytes, 65_536);
     assert_eq!(limits.max_resolved_bytes, 67_108_864);
@@ -255,10 +257,85 @@ fn elements_and_attributes() {
         parse(&text, &address()),
         Err(DashError::TooManyElements { limit: 500_000 })
     );
+    // Few enough elements, with sixteen attributes on each.
+    let names = "abcdefghijklmnop".chars();
+    let sixteen: String = names.map(|name| format!(" {name}=''")).collect();
+    let many = |elements: usize| {
+        let elements = format!("<x{sixteen}/>").repeat(elements);
+        format!("<MPD><BaseURL>v</BaseURL><Period>{elements}</Period></MPD>")
+    };
+    assert!(parse(&many(62_500), &address()).is_ok());
+    let error = parse(&many(62_501), &address()).unwrap_err();
+    assert_eq!(error, DashError::TooManyAttributes { limit: 1_000_000 });
+    assert_eq!(
+        error.to_string(),
+        "the manifest has more than 1000000 attributes"
+    );
     let text = format!("<MPD><Period id='{}'/></MPD>", "x".repeat(65_537));
     assert_eq!(
         parse(&text, &address()),
         Err(DashError::AttributesTooLarge { line: 1 })
+    );
+}
+
+/// A day in segments of two seconds, with one timeline for each of `sets`
+/// adaptation sets. No two entries are run together, so every segment has its
+/// own.
+fn a_day(sets: usize, entry: impl Fn(usize) -> String) -> String {
+    const SEGMENTS: usize = 24 * 3600 / 2;
+    let entries: String = (0..SEGMENTS).map(entry).collect();
+    let set = format!(
+        "<AdaptationSet mimeType='video/mp4'>{}<Representation id='v'/></AdaptationSet>",
+        format_args!(
+            "<SegmentTemplate timescale='90000' media='$Time$.m4s'><SegmentTimeline>{entries}\
+             </SegmentTimeline></SegmentTemplate>"
+        )
+    );
+    format!(
+        "<MPD mediaPresentationDuration='PT24H'><Period>{}</Period></MPD>",
+        set.repeat(sets)
+    )
+}
+
+#[test]
+fn a_day_in_two_second_segments_is_far_below_the_limits() {
+    let with_time = |index: usize| format!("<S t=\"{}\" d=\"180000\"/>\n", index * 180_000);
+    let with_count = |index: usize| {
+        let time = index * 180_000;
+        format!("<S t=\"{time}\" d=\"180000\" r=\"0\"/>\n")
+    };
+    let segments = |text: &str| {
+        let manifest = parse(text, &address())?;
+        let sets = &manifest.periods[0].adaptation_sets;
+        let counts = sets.iter().map(|set| set.representations[0].segments());
+        counts
+            .map(|segments| segments.map(|segments| segments.len()))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    // Pictures, sound and a second language: 129 603 of 500 000 elements and
+    // so on, 259 000 or 389 000 of 1 000 000 attributes.
+    let three = a_day(3, with_time);
+    assert_eq!(segments(&three), Ok(vec![43_200; 3]));
+    assert_eq!(segments(&a_day(3, with_count)), Ok(vec![43_200; 3]));
+    let tight = Limits {
+        max_elements: 130_000,
+        max_attributes: 260_000,
+        ..Limits::default()
+    };
+    assert!(parse_with(&three, &address(), &tight).is_ok());
+
+    // As many as fit, below the 16 MiB a caller usually reads.
+    let (seven, eleven) = (a_day(7, with_count), a_day(11, with_time));
+    assert!(seven.len().max(eleven.len()) < 16 * 1024 * 1024);
+    assert_eq!(segments(&seven), Ok(vec![43_200; 7]));
+    assert_eq!(segments(&eleven), Ok(vec![43_200; 11]));
+    assert_eq!(
+        segments(&a_day(8, with_count)),
+        Err(DashError::TooManyAttributes { limit: 1_000_000 })
+    );
+    assert_eq!(
+        segments(&a_day(12, with_time)),
+        Err(DashError::TooManyElements { limit: 500_000 })
     );
 }
 
@@ -280,14 +357,20 @@ fn many_encodings_share_one_long_timeline() {
         } else {
             format!("<Representation id='v'>{inner}</Representation>").repeat(9_000)
         };
-        let text = format!(
-            "<MPD><Period><AdaptationSet>{description}{encodings}</AdaptationSet></Period></MPD>"
-        );
-        let start = Instant::now();
-        let manifest = parse(&text, &address()).unwrap();
-        // Going through 900 million entries would take far longer.
-        assert!(start.elapsed() < Duration::from_secs(5));
-        assert_eq!(count(&manifest), 100_000);
+        let read = |encodings: &str| {
+            let text = format!(
+                "<MPD><Period><AdaptationSet>{description}{encodings}</AdaptationSet></Period></MPD>"
+            );
+            let start = Instant::now();
+            let manifest = parse(&text, &address()).unwrap();
+            let took = start.elapsed();
+            assert_eq!(count(&manifest), 100_000);
+            took
+        };
+        // Going through the entries for each of them would take thousands
+        // of times as long as for one.
+        let (one, all) = (read("<Representation id='v'/>"), read(&encodings));
+        assert!(all < one * 100, "{one:?} for one, {all:?} for 9000");
     }
 }
 

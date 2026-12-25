@@ -5,42 +5,101 @@
 //! calls itself, so depth costs no stack, neither while reading nor when
 //! the document is dropped. Names and values borrow from the text unless an
 //! entity had to be replaced.
+//!
+//! A text can consist of little but the shortest elements there are, so what
+//! is kept for each is kept small.
 
 use std::borrow::Cow;
+use std::num::NonZeroU32;
 
 use crate::Limits;
 use crate::error::DashError;
 
 /// The elements of a text, in the order their start tags appear. The first
 /// is the root.
-#[derive(Debug)]
+///
+/// Every element and every attribute is kept until the manifest is made from
+/// them, so [`Limits::max_elements`] and [`Limits::max_attributes`] bound how
+/// much memory that takes.
+#[derive(Debug, Default)]
 pub(crate) struct Document<'a> {
     elements: Vec<Element<'a>>,
     attributes: Vec<Attribute<'a>>,
+    /// The texts of the elements that have one.
+    texts: Vec<Cow<'a, str>>,
+    /// The values of the attributes that are not what they are written like.
+    replaced: Values,
 }
 
 #[derive(Debug)]
 struct Element<'a> {
     /// The name without its namespace prefix.
     name: &'a str,
-    line: usize,
+    line: u32,
     /// Where the element's attributes are in the document's list.
-    first_attribute: usize,
-    attribute_count: usize,
+    first_attribute: u32,
+    attribute_count: u32,
     /// The text directly inside the element, without its children's.
-    text: Cow<'a, str>,
+    text: Place,
     /// Indexes into the document's list. The root is nobody's child, so 0
     /// says "none".
-    first_child: usize,
-    next_sibling: usize,
+    first_child: u32,
+    next_sibling: u32,
 }
 
 #[derive(Debug)]
 struct Attribute<'a> {
-    /// The name without its namespace prefix.
-    name: &'a str,
-    prefixed: bool,
-    value: Cow<'a, str>,
+    /// From the first letter of its name to the quote that ends its value.
+    written: &'a str,
+    /// How long the name is, its namespace prefix included.
+    name_length: u32,
+    /// Where its value is, if entities were replaced in it.
+    replaced: Place,
+}
+
+impl<'a> Attribute<'a> {
+    fn name(&self) -> (Option<&'a str>, &'a str) {
+        split_name(&self.written[..self.name_length as usize])
+    }
+
+    /// The value between its quotes, before entities are replaced.
+    fn raw(&self) -> &'a str {
+        // `name = "value"`: the space around the `=` holds no quote.
+        let rest = &self.written[self.name_length as usize..];
+        let open = rest.find(['"', '\'']).map_or(rest.len(), |at| at + 1);
+        rest.get(open..rest.len() - 1).unwrap_or("")
+    }
+}
+
+/// A place in one of the document's lists, or none.
+#[derive(Debug, Clone, Copy, Default)]
+struct Place(Option<NonZeroU32>);
+
+impl Place {
+    /// The place of the last entry of a list with `length` entries.
+    fn last_of(length: usize) -> Option<Self> {
+        let place = NonZeroU32::new(u32::try_from(length).ok()?)?;
+        Some(Self(Some(place)))
+    }
+
+    fn index(self) -> Option<usize> {
+        self.0.map(|place| place.get() as usize - 1)
+    }
+}
+
+/// Many short texts in one piece of memory.
+#[derive(Debug, Default)]
+struct Values {
+    text: String,
+    /// Where each ends, and the next one begins.
+    ends: Vec<usize>,
+}
+
+impl Values {
+    fn get(&self, index: usize) -> &str {
+        let start = index.checked_sub(1).map_or(0, |before| self.ends[before]);
+        &self.text[start..self.ends[index]]
+    }
 }
 
 impl<'a> Document<'a> {
@@ -78,12 +137,13 @@ impl<'d, 'a> Node<'d, 'a> {
 
     /// The line the start tag begins on.
     pub(crate) fn line(self) -> usize {
-        self.element().line
+        self.element().line as usize
     }
 
     fn attributes(self) -> &'d [Attribute<'a>] {
         let element = self.element();
-        &self.document.attributes[element.first_attribute..][..element.attribute_count]
+        let first = element.first_attribute as usize;
+        &self.document.attributes[first..][..element.attribute_count as usize]
     }
 
     /// An attribute of the manifest's own vocabulary, which is written
@@ -100,23 +160,28 @@ impl<'d, 'a> Node<'d, 'a> {
     }
 
     fn find(self, name: &str, prefixed: bool) -> Option<&'d str> {
-        self.attributes()
-            .iter()
-            .find(|attribute| attribute.name == name && attribute.prefixed == prefixed)
-            .map(|attribute| attribute.value.trim())
-            .filter(|value| !value.is_empty())
+        let attribute = self.attributes().iter().find(|attribute| {
+            let (prefix, local) = attribute.name();
+            local == name && prefix.is_some() == prefixed
+        })?;
+        let value = match attribute.replaced.index() {
+            Some(index) => self.document.replaced.get(index),
+            None => attribute.raw(),
+        };
+        Some(value.trim()).filter(|value| !value.is_empty())
     }
 
     /// The text directly inside the element, without spaces around it.
     pub(crate) fn text(self) -> &'d str {
-        self.element().text.trim()
+        let index = self.element().text.index();
+        index.map_or("", |index| self.document.texts[index].trim())
     }
 
     pub(crate) fn children(self) -> impl Iterator<Item = Node<'d, 'a>> {
         let document = self.document;
         let mut next = self.element().first_child;
         std::iter::from_fn(move || {
-            let index = next;
+            let index = next as usize;
             if index == 0 {
                 return None;
             }
@@ -149,10 +214,7 @@ pub(crate) fn read<'a>(
         line: 1,
         counted_to: 0,
         limits,
-        document: Document {
-            elements: Vec::new(),
-            attributes: Vec::new(),
-        },
+        document: Document::default(),
         open: Vec::new(),
     }
     .read(root)
@@ -272,21 +334,27 @@ impl<'a> Reader<'a, '_> {
             };
         };
         let index = open.index;
+        let text = self.document.elements[index].text.index();
         // The space between child elements is not worth keeping.
-        if raw.is_empty() || (blank && self.document.elements[index].text.is_empty()) {
+        if raw.is_empty() || (blank && text.is_none()) {
             return Ok(());
         }
-        let added = if entities {
-            self.replace_entities(raw)?
+        let added = if entities && raw.contains('&') {
+            let mut replaced = String::with_capacity(raw.len());
+            if !replace_entities(raw, &mut replaced) {
+                return Err(self.invalid(UNDEFINED));
+            }
+            Cow::Owned(replaced)
         } else {
             Cow::Borrowed(raw)
         };
-        let text = &mut self.document.elements[index].text;
-        if text.is_empty() {
-            *text = added;
-        } else {
-            text.to_mut().push_str(&added);
+        if let Some(text) = text {
+            self.document.texts[text].to_mut().push_str(&added);
+            return Ok(());
         }
+        self.document.texts.push(added);
+        let place = Place::last_of(self.document.texts.len());
+        self.document.elements[index].text = place.ok_or(TOO_MANY_ELEMENTS)?;
         Ok(())
     }
 
@@ -312,7 +380,10 @@ impl<'a> Reader<'a, '_> {
             });
         }
 
+        let index = self.document.elements.len();
+        let index_kept = u32::try_from(index).map_err(|_| TOO_MANY_ELEMENTS)?;
         let first_attribute = self.document.attributes.len();
+        let first_kept = u32::try_from(first_attribute).map_err(|_| TOO_MANY_ATTRIBUTES)?;
         let ended = loop {
             self.skip_space();
             match self.text.as_bytes().get(self.position) {
@@ -332,21 +403,22 @@ impl<'a> Reader<'a, '_> {
             }
         };
 
-        let index = self.document.elements.len();
         self.document.elements.push(Element {
             name: local,
-            line,
-            first_attribute,
-            attribute_count: self.document.attributes.len() - first_attribute,
-            text: Cow::Borrowed(""),
+            // Only ever shown to somebody.
+            line: u32::try_from(line).unwrap_or(u32::MAX),
+            first_attribute: first_kept,
+            // No more than `Limits::MAX_ATTRIBUTES`.
+            attribute_count: (self.document.attributes.len() - first_attribute) as u32,
+            text: Place::default(),
             first_child: 0,
             next_sibling: 0,
         });
         if let Some(parent) = self.open.last_mut() {
             if parent.last_child == 0 {
-                self.document.elements[parent.index].first_child = index;
+                self.document.elements[parent.index].first_child = index_kept;
             } else {
-                self.document.elements[parent.last_child].next_sibling = index;
+                self.document.elements[parent.last_child].next_sibling = index_kept;
             }
             parent.last_child = index;
         }
@@ -363,6 +435,7 @@ impl<'a> Reader<'a, '_> {
     /// Reads one `name="value"`. `first` is where the attributes of this
     /// element begin, `line` where its tag does.
     fn attribute(&mut self, first: usize, line: usize) -> Result<(), DashError> {
+        let from = self.position;
         let name = self.name();
         self.skip_space();
         if name.is_empty() || !self.text[self.position..].starts_with('=') {
@@ -389,16 +462,30 @@ impl<'a> Reader<'a, '_> {
         if prefix == Some("xmlns") || name == "xmlns" {
             return Ok(());
         }
-        let prefixed = prefix.is_some();
-        let twice = |other: &Attribute<'_>| other.name == local && other.prefixed == prefixed;
-        if !prefixed && self.document.attributes[first..].iter().any(twice) {
+        if self.document.attributes.len() >= self.limits.max_attributes {
+            return Err(DashError::TooManyAttributes {
+                limit: self.limits.max_attributes,
+            });
+        }
+        let twice = |other: &Attribute<'_>| other.name() == (None, local);
+        if prefix.is_none() && self.document.attributes[first..].iter().any(twice) {
             return Err(self.invalid("an attribute is written twice"));
         }
-        let value = self.replace_entities(raw)?;
+        let name_length =
+            u32::try_from(name.len()).map_err(|_| DashError::AttributesTooLarge { line })?;
+        let mut replaced = Place::default();
+        if raw.contains('&') {
+            let values = &mut self.document.replaced;
+            if !replace_entities(raw, &mut values.text) {
+                return Err(self.invalid(UNDEFINED));
+            }
+            values.ends.push(values.text.len());
+            replaced = Place::last_of(values.ends.len()).ok_or(TOO_MANY_ATTRIBUTES)?;
+        }
         self.document.attributes.push(Attribute {
-            name: local,
-            prefixed,
-            value,
+            written: &self.text[from..self.position],
+            name_length,
+            replaced,
         });
         Ok(())
     }
@@ -416,37 +503,44 @@ impl<'a> Reader<'a, '_> {
         let rest = &self.text[self.position..];
         self.position += rest.len() - rest.trim_ascii_start().len();
     }
+}
 
-    /// Replaces the five named entities and numeric references, once: what
-    /// comes out is not looked at again, and is never longer than what went
-    /// in.
-    ///
-    /// An `&` that begins no entity stands for itself. Links are often
-    /// written with a bare `&`, and there is only one thing it can mean.
-    fn replace_entities(&mut self, raw: &'a str) -> Result<Cow<'a, str>, DashError> {
-        if !raw.contains('&') {
-            return Ok(Cow::Borrowed(raw));
+const UNDEFINED: &str = "an entity that is not defined";
+
+/// More of something than the document's lists can count, which only a caller
+/// who raised the [`Limits`] and has gigabytes of text can reach.
+const TOO_MANY_ELEMENTS: DashError = DashError::TooManyElements {
+    limit: u32::MAX as usize,
+};
+const TOO_MANY_ATTRIBUTES: DashError = DashError::TooManyAttributes {
+    limit: u32::MAX as usize,
+};
+
+/// Adds `raw` to `text` with the five named entities and numeric references
+/// replaced, once: what comes out is not looked at again, and is never longer
+/// than what went in. False when there is an entity that is not defined.
+///
+/// An `&` that begins no entity stands for itself. Links are often written
+/// with a bare `&`, and there is only one thing it can mean.
+fn replace_entities(raw: &str, text: &mut String) -> bool {
+    let mut rest = raw;
+    while let Some(at) = rest.find('&') {
+        text.push_str(&rest[..at]);
+        rest = &rest[at + 1..];
+        let ends = |c: char| !(c.is_ascii_alphanumeric() || c == '#');
+        let name = &rest[..rest.find(ends).unwrap_or(rest.len())];
+        if name.is_empty() || !rest[name.len()..].starts_with(';') {
+            text.push('&');
+            continue;
         }
-        let mut replaced = String::with_capacity(raw.len());
-        let mut rest = raw;
-        while let Some(at) = rest.find('&') {
-            replaced.push_str(&rest[..at]);
-            rest = &rest[at + 1..];
-            let ends = |c: char| !(c.is_ascii_alphanumeric() || c == '#');
-            let name = &rest[..rest.find(ends).unwrap_or(rest.len())];
-            if name.is_empty() || !rest[name.len()..].starts_with(';') {
-                replaced.push('&');
-                continue;
-            }
-            let Some(character) = entity(name) else {
-                return Err(self.invalid("an entity that is not defined"));
-            };
-            replaced.push(character);
-            rest = &rest[name.len() + 1..];
-        }
-        replaced.push_str(rest);
-        Ok(Cow::Owned(replaced))
+        let Some(character) = entity(name) else {
+            return false;
+        };
+        text.push(character);
+        rest = &rest[name.len() + 1..];
     }
+    text.push_str(rest);
+    true
 }
 
 /// `prefix:local`, or a name without a prefix.
@@ -679,5 +773,64 @@ mod tests {
             read("<MPD><a/><b/><c/></MPD>"),
             Err(DashError::TooManyElements { limit: 3 })
         );
+    }
+    #[test]
+    fn attributes_are_limited_in_number_over_all_elements() {
+        let limits = Limits {
+            max_attributes: 4,
+            ..Limits::default()
+        };
+        let read = |text: &str| super::read(text, "MPD", &limits).map(|_| ());
+        // A namespace is not kept, and so not counted.
+        assert_eq!(
+            read("<MPD xmlns='x' xmlns:y='z' a='1'><a a='1' b='2'/><b c='3'/></MPD>"),
+            Ok(())
+        );
+        assert_eq!(
+            read("<MPD a='1'><a a='1' b='2'/><b c='3'/><c d='4'/></MPD>"),
+            Err(DashError::TooManyAttributes { limit: 4 })
+        );
+    }
+
+    /// What the README says the tree takes.
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn what_is_kept_is_as_small_as_the_readme_says() {
+        let element = size_of::<Element<'_>>();
+        let with_text = element + size_of::<Cow<'_, str>>();
+        let attribute = size_of::<Attribute<'_>>();
+        let replaced = attribute + size_of::<usize>();
+        assert_eq!((element, with_text), (40, 64));
+        assert_eq!((attribute, replaced), (24, 32));
+        let limits = Limits::default();
+        let most = limits.max_elements * with_text + limits.max_attributes * replaced;
+        assert_eq!(most, 64_000_000);
+    }
+
+    #[test]
+    fn values_are_found_however_they_are_written() {
+        let document = read(
+            "<MPD a='1' b = \"2\" c\n=\n'3' d='&lt;' e='' f='\"' g=\"it's\" h='&#x3a;&amp;' i=' x '\
+             x:a='4' é='5'>1<B/>&amp;<B/><![CDATA[2]]></MPD>",
+        )
+        .unwrap();
+        let root = document.root();
+        for (name, value) in [
+            ("a", "1"),
+            ("b", "2"),
+            ("c", "3"),
+            ("d", "<"),
+            ("f", "\""),
+            ("g", "it's"),
+            ("h", ":&"),
+            ("i", "x"),
+            ("\u{e9}", "5"),
+        ] {
+            assert_eq!(root.attribute(name), Some(value), "{name}");
+        }
+        assert_eq!(root.attribute("e"), None);
+        assert_eq!(root.foreign_attribute("a"), Some("4"));
+        assert_eq!(root.text(), "1&2");
+        assert_eq!(root.children().count(), 2);
     }
 }

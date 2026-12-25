@@ -96,6 +96,14 @@ pub enum DashError {
         /// The limit that was passed.
         limit: usize,
     },
+    /// The elements of the text have more attributes, all together, than
+    /// [`Limits::max_attributes`].
+    ///
+    /// [`Limits::max_attributes`]: crate::Limits::max_attributes
+    TooManyAttributes {
+        /// The limit that was passed.
+        limit: usize,
+    },
     /// Elements are nested deeper than [`Limits::max_depth`].
     ///
     /// [`Limits::max_depth`]: crate::Limits::max_depth
@@ -150,6 +158,9 @@ impl fmt::Display for DashError {
             ),
             Self::TooManyElements { limit } => {
                 write!(f, "the manifest has more than {limit} elements")
+            }
+            Self::TooManyAttributes { limit } => {
+                write!(f, "the manifest has more than {limit} attributes")
             }
             Self::TooDeep { limit } => {
                 write!(f, "the manifest nests elements more than {limit} deep")

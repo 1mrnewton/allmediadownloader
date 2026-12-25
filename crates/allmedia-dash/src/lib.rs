@@ -81,8 +81,8 @@
 //! - **Size**: more than [`Limits::max_segments`] segments in one
 //!   representation; more than [`Limits::max_entries`] periods, adaptation
 //!   sets and representations together; links that come to more than
-//!   [`Limits::max_resolved_bytes`]; more elements, deeper nesting or longer
-//!   attributes than [`Limits`] allows.
+//!   [`Limits::max_resolved_bytes`]; more elements, more attributes, deeper
+//!   nesting or longer attributes than [`Limits`] allows.
 //!
 //! [`Representation::segments`] adds one: a list that goes on to the end of a
 //! period with no known end. An item of the list is an error when its link
@@ -97,8 +97,8 @@
 //!   not know; anything after the end of the `MPD` element.
 //! - **Read as absent**: descriptive values that are missing or malformed (a
 //!   `bandwidth` that is not a number) or far too long to mean anything
-//!   (more than 1024 bytes, more than 16 codecs); an empty `BaseURL`; an `indexRange`
-//!   that cannot be read: the file is then fetched whole.
+//!   (more than 1024 bytes, more than 16 codecs); an empty `BaseURL`; an
+//!   `indexRange` that cannot be read: the file is then fetched whole.
 //! - **The first of several**: `BaseURL`s side by side, which are the same
 //!   files on other servers. A `SegmentTimeline` beside a `duration` is the
 //!   one that counts.
@@ -155,6 +155,19 @@ pub struct Limits {
     /// The most XML elements. The default is 500 000: a `SegmentTimeline`
     /// may have one for each segment, in every adaptation set.
     pub max_elements: usize,
+    /// The most attributes of all elements together, namespaces not
+    /// counted. The default is 1 000 000.
+    ///
+    /// Elements and attributes are kept until the whole text is read. On a
+    /// 64-bit machine an element takes 40 bytes, or 64 with text in it, and
+    /// an attribute 24, or 32 with an `&` in its value. So both limits
+    /// together come to 64 MB beside the text.
+    ///
+    /// A day in two-second segments is 43 200 `S` elements. With `t`, `d` and
+    /// `r` on each, that is 129 600 attributes, and seven such timelines fit
+    /// in one manifest. With `t` and `d` eleven fit, as many as
+    /// [`max_elements`](Self::max_elements) allows.
+    pub max_attributes: usize,
     /// How deep elements may be nested. The default is 64. A manifest goes
     /// about 7 deep.
     pub max_depth: usize,
@@ -184,6 +197,7 @@ impl Default for Limits {
             max_segments: 100_000,
             max_entries: 10_000,
             max_elements: 500_000,
+            max_attributes: 1_000_000,
             max_depth: 64,
             max_attribute_bytes: 64 * 1024,
             max_resolved_bytes: 64 * 1024 * 1024,
