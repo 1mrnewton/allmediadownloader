@@ -125,7 +125,7 @@ impl Limits {
 /// release builds). The 2.6 MB script that `tests/large_script.rs` generates
 /// loads under 44.2 MiB and no less, 17.8 times its size, so the default
 /// leaves it 45 % of headroom; real minified bundles of 1 to 6 MB needed 3.5
-/// to 11.3 times their size, which for 2.5 MB is 9 to 28 MiB. Loading the
+/// to 11.3 times their size, which for 2.5 MB is 8 to 27 MiB. Loading the
 /// generated script takes 0.1 s in a release build and 0.35 s in a debug
 /// build, well inside the two seconds.
 ///

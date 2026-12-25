@@ -1,11 +1,29 @@
 # allmedia-js
 
-A sandboxed JavaScript runtime for running small untrusted scripts from Rust.
+An in-process JavaScript sandbox for running a site's own scripts from Rust.
 
 Some sites hand out a piece of JavaScript that has to be run to work out a
-value. That script cannot be trusted. This crate runs it with the JavaScript
-language and nothing else, inside bounds on memory, stack and time, and gives
-back plain data.
+value. This crate runs it with the JavaScript language and nothing else,
+inside bounds on memory, stack and time, and gives back plain data.
+
+The engine runs inside the caller's process, and what the crate promises is
+what such an engine can keep:
+
+- A script has no file, network, process, environment or module access.
+- The caller's time bound holds always, and so does the stack bound.
+- The memory bound holds for a script that is not written to break it.
+- Two sandboxes share nothing.
+
+It has two limits, stated in full under "Where the guarantees end":
+
+- **A script written to exhaust memory can end the whole process.**
+- **Some built-ins cannot be interrupted**: the caller is released on time,
+  but the sandbox's thread runs on.
+
+So it is for scripts whose source the caller has a reason to rely on. All
+Media Downloader runs a site's own player code in it, fetched from that site
+over TLS. It is not the place for a script from somebody who wants to harm
+the program around it.
 
 ```rust
 use allmedia_js::{Limits, Sandbox, Value};
@@ -49,7 +67,7 @@ async code, call it on a blocking thread (`spawn_blocking` or the like).
 
 ## What the sandbox guarantees
 
-**A script has no way out.** Its global object holds the language's standard
+**A script reaches nothing outside the engine.** Its global object holds the language's standard
 built-ins (`Object`, `Array`, `String`, `Math`, `JSON`, `RegExp`, `Map`,
 `Promise`, typed arrays and the rest) and nothing a host would add. There is
 no `require`, `import`, `fetch`, `XMLHttpRequest`, `process`, `console`, timer
@@ -74,12 +92,15 @@ and the text of a date shows it. The crate hands a script nothing else: no
 environment, no paths, no user or host name. What the language itself gives
 away remains, such as the processor's byte order, which typed arrays show.
 
-**Memory is bounded** (`Limits::memory_bytes`, 32 MiB by default) by the
-engine's allocator: a script never holds more than that, and the host process
-carries on whatever the script tries. A script that asks for more is stopped
-with `JsError::MemoryLimit`, unless it manages to catch the failure itself
-(see "Where the guarantees end"). A result copied back to Rust may not be
-larger than the same limit.
+**Memory is bounded for a script that is not written to break the bound**
+(`Limits::memory_bytes`, 64 MiB by default), by the engine's allocator. A
+script that needs more, because it is larger than expected or because an
+array, an object or a string in it grows without end, is stopped with
+`JsError::MemoryLimit`, and the process carries on. The tests run such
+scripts under a thousand limits a few hundred bytes apart, and a generated
+script of 2.6 MB under limits too small for it. A result copied back to Rust
+may not be larger than the same limit. What this does not cover is the first
+thing under "Where the guarantees end".
 
 **Stack is bounded** (`Limits::stack_bytes`, 1 MiB by default). Runaway
 recursion ends in the language's own `RangeError`, which the script may catch;
@@ -88,9 +109,11 @@ caller is on, because the engine runs on a thread created for it.
 
 **Time is bounded for the caller, always** (`Limits::time_per_call`, 2 s by
 default). A call returns `JsError::TimeLimit` no later than half as long again
-as the limit (at most one second) after the limit. Endless loops, endless
-recursion, runaway regular expressions and promise chains that never end are
-stopped by the engine at the limit.
+as the limit (at least 50 ms, at most one second) after the limit. Endless
+loops, endless recursion, runaway regular expressions and promise chains that
+never end are stopped by the engine at the limit. This is the design as
+decided: the caller's bound is the promise, and what the engine cannot stop
+is the second thing under "Where the guarantees end".
 
 **Two sandboxes share nothing**: not globals, not changes to built-in objects,
 not memory allowances.
@@ -103,27 +126,64 @@ overflow, leaves the sandbox usable.
 
 ## Where the guarantees end
 
+The first two are the crate's limits. Both come from running a C engine
+inside the caller's process, and both would go away if the engine ran in a
+child process that is killed at the deadline. This crate does not do that;
+it is the hardening to add before running scripts from any other kind of
+source.
+
+**A script written to exhaust memory can end the whole process.** The engine
+is told how much it may allocate, and in most places it handles a refused
+request properly. Not in all of them. This one line, with the default limits
+and nothing but the public API, ends the process with a segmentation fault:
+
+```js
+function z(){}var bound=new Function('z','return z.bind(z,'+'0,'.repeat(4000)+'0)');for(var keep=null;;)keep=[bound(z),keep]
+```
+
+Each turn makes a bound function with four thousand arguments and keeps it.
+When memory is full, the engine has made the function object but gets no
+room for the arguments; it frees the object again, and the code that frees
+it reads a pointer that was never set. No `JsError` comes back, because
+nothing comes back. The script is kept as an ignored test
+(`tests/known_abort.rs`) so that an update of the engine can be checked
+against it. It is one case of a kind, not the only one, and the crate does
+not try to close them one at a time.
+
+**Some built-ins cannot be interrupted.** The engine looks at the clock once
+in every 10,000 loop turns and function calls and inside most long-running
+built-ins, but a few do all their work without looking: searching a large
+string for a large piece of text (`indexOf`, `includes`, `split`, `replace`),
+sorting a large typed array, turning a large big integer into text. For
+example:
+
+```js
+var hay = 'a'.repeat(1600000); hay.indexOf('a'.repeat(800000) + 'b')
+```
+
+That one search takes eleven seconds (0.7 s at a quarter of the size: the
+time grows with the square of the data). The caller still gets
+`JsError::TimeLimit` on time, but a thread cannot be stopped from outside, so
+the sandbox's thread keeps one processor core busy, and up to `memory_bytes`
+of memory, until the script ends by itself. A script built for it can go on
+for hours within the default memory (worked out from those two measurements,
+not run to the end). `Sandbox::runaway_threads()` says how many such threads
+the process has; a program can stop creating sandboxes while it is not zero.
+A lower `memory_bytes` shortens the worst case.
+
 **It is not a defence against a bug in the engine.** The engine is QuickJS
 (the quickjs-ng line), an interpreter written in C. The sandbox is made of
 that interpreter's own rules. A script that exploits a memory-safety bug in it
-is outside what this crate can promise; only running the engine in a separate,
-restricted process would cover that, and this crate does not do it.
+is outside what this crate can promise.
 
-**The engine cannot interrupt every built-in operation.** It looks at the
-clock once in every 10,000 loop turns and function calls and inside most
-long-running built-ins, but a few do all their work without looking: searching
-a large string for a large piece of text (`indexOf`, `includes`, `split`,
-`replace`), sorting a large typed array, turning a large big integer into
-text. A script built around those cannot be stopped from outside, because a
-thread cannot be. The caller still gets `JsError::TimeLimit` on time, but the
-sandbox's thread keeps one processor core busy, and up to `memory_bytes` of
-memory, until the script ends by itself. For the string search the time grows
-with the square of the data (measured: 0.7 s at 400,000 characters, 11 s at
-1.6 million), so within the default 32 MiB a hostile script can go on for
-hours. `Sandbox::runaway_threads()` says how many such threads the process
-has; a program that runs scripts from many sources can stop creating
-sandboxes while it is not zero. A lower `memory_bytes` shortens the worst
-case.
+**Running out of memory while a large script is read can look like a syntax
+error.** When the request the engine cannot meet is the one for more room for
+compiled code, its parser goes on for a moment with what it has and may
+report `JsError::Syntax` for source that is valid. Measured with the
+generated 2.6 MB script: one memory limit in 330 between 96 KiB and 44 MiB;
+the other 329 gave `JsError::MemoryLimit`. Nothing of the script has run
+then, and the sandbox stays usable. A syntax error from a large script under
+a limit close to what it needs is worth one more try with more memory.
 
 **A script can sometimes catch running out of memory and carry on.** The
 engine's out-of-memory error passes `try`/`catch` untouched, but there are two
@@ -151,6 +211,38 @@ between calls, and a promise cannot be returned as a value. An error a
 callback throws, and a rejection nobody handles, are dropped as nobody's
 error, except when it is the engine running out of memory: that ends the call
 with `JsError::MemoryLimit`.
+
+## Choosing limits
+
+`Limits::default()` is the preset for a site's player code, a script of a few
+megabytes of minified source: 64 MiB of memory, 1 MiB of stack, 2 s per call.
+
+Loading a script costs far more memory than its text, because the engine
+holds every function of it half-compiled until the whole script is read.
+Measured on aarch64 macOS, as the smallest limit under which the script
+loads:
+
+| Script | Source | Memory to load it | Times the source |
+|---|---|---|---|
+| Generated, many small functions (`tests/large_script.rs`) | 2.6 MB | 44.2 MiB | 17.8 |
+| Six real minified bundles from desktop applications | 1.1 to 5.7 MB | 4.0 to 62.1 MiB | 3.5 to 11.3 |
+
+For the real bundles the figure is what compiling them takes; most of them
+stop at their first line for want of a browser or Node around them. The
+generated script is the harder case on purpose, and the default leaves it
+45 % of headroom. Real code at the measured rates needs 8 to 27 MiB for
+2.5 MB of source. Loading the generated script takes 0.1 s in a release build
+and 0.35 s in a debug build; a call into every one of its 3,062 modules takes
+1 ms and 4 ms. The measurement is an ignored test:
+
+```text
+cargo test -p allmedia-js --test large_script -- --ignored --nocapture measure
+```
+
+Under a limit too small for it, such a script ends in `JsError::MemoryLimit`
+(or, rarely, in the syntax error described above) and the process carries
+on. For small scripts, set `memory_bytes` lower: it bounds what a mistake can
+cost, and how long a runaway thread can last.
 
 ## Values in detail
 
