@@ -69,7 +69,9 @@ impl Part<'_> {
             || encoding.frame_rate.is_some();
         let has_sound =
             names_one_of(&encoding.codecs, &SOUND) || encoding.audio_sampling_rate.is_some();
-        match &encoding.content_type {
+        // Without a type of its own it is what the set is said to hold.
+        let stated = encoding.content_type.as_ref();
+        match stated.or(self.set.content_type.as_ref()) {
             Some(ContentType::Audio) => Ok(TrackKind::Audio),
             Some(ContentType::Text | ContentType::Image) => Err(NO_MEDIA),
             // Sound alone in a file of the type `video/mp4` is still sound.

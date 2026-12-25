@@ -1019,6 +1019,33 @@ async fn pictures_and_sound_are_told_apart_by_what_the_manifest_does_say() {
 }
 
 #[tokio::test]
+async fn an_encoding_that_says_nothing_of_itself_is_what_its_set_holds() {
+    for (mime_type, kind) in [
+        ("video/mp4", Some(TrackKind::Video)),
+        ("audio/mp4", Some(TrackKind::Audio)),
+        ("text/vtt", None),
+    ] {
+        let manifest = on_demand(
+            8,
+            &format!(
+                "<Period><AdaptationSet><Representation id='a' mimeType='{mime_type}'>\
+                 <BaseURL>a</BaseURL></Representation><Representation id='b'>\
+                 <BaseURL>b</BaseURL></Representation></AdaptationSet></Period>"
+            ),
+        );
+        let server = serve(&manifest, Files::new()).await;
+        let plan = plan(&server).await.unwrap();
+        let kinds: Vec<_> = plan.tracks.iter().map(|track| Some(track.kind)).collect();
+        let want = if kind.is_some() {
+            vec![kind; 2]
+        } else {
+            vec![]
+        };
+        assert_eq!(kinds, want, "{mime_type}");
+    }
+}
+
+#[tokio::test]
 async fn what_is_no_manifest_is_told_as_such() {
     let server = serve("<html><body>Not here</body></html>", Files::new()).await;
     let error = plan(&server).await.unwrap_err();
