@@ -26,8 +26,16 @@ pub enum JsError {
     /// `RangeError`.
     ///
     /// The script chooses all three texts. They are cut to 256 bytes for the
-    /// name and 8 KiB each for message and stack, and are read without
-    /// running any of the script's code.
+    /// name and 8 KiB each for message and stack.
+    ///
+    /// Reading them converts nothing, so no `toString` or `valueOf` of the
+    /// script's is called: a text that is not a string is left empty. A
+    /// getter the script defined for `name`, `message` or `stack` does run,
+    /// though, on an error, on any other thrown object and behind a thrown
+    /// proxy. It runs inside the same call and under the same limits: one
+    /// that runs out of time or memory ends the call with
+    /// [`TimeLimit`](Self::TimeLimit) or [`MemoryLimit`](Self::MemoryLimit),
+    /// and one that throws leaves its text empty.
     Exception {
         /// The error's `name`, such as `TypeError`. Empty when the thrown
         /// value was not an `Error` object.
