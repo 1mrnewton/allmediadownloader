@@ -663,6 +663,79 @@ async fn expired_link_without_refresh_fails_cleanly() {
     assert!(!dest.exists());
 }
 
+/// A link that needs credentials, as a logged-in site would hand out.
+fn request_with_credentials(url: Url, dest: &Path) -> DownloadRequest {
+    let source = SourceRequest::new(url)
+        .header("Cookie", "session=secret")
+        .header("Authorization", "Bearer secret")
+        .header("Proxy-Authorization", "Basic c2VjcmV0")
+        .header("X-Client", "amd-test");
+    let mut r = DownloadRequest::new(Arc::new(UrlSource(source)), dest);
+    r.options = options();
+    r
+}
+
+const CREDENTIALS: [&str; 3] = ["cookie", "authorization", "proxy-authorization"];
+
+#[tokio::test]
+async fn credentials_are_not_sent_on_to_another_host() {
+    // The link is on `site`; it redirects to `cdn`, a different host (same
+    // address, another port). The site's cookie is not the CDN's business.
+    let site = serve(ServerConfig::new(16)).await;
+    let cdn = serve(ServerConfig::new(3 * MIB)).await;
+    let link = site.redirect("/download?id=7", cdn.url().as_str());
+    let dir = TempDir::new("cross-host");
+    let dest = dir.path("out.bin");
+
+    engine()
+        .start(request_with_credentials(link, &dest))
+        .wait()
+        .await
+        .unwrap();
+    assert_file(&dest, &cdn.body);
+
+    // The site got what it was given.
+    let asked = site.state.requests_to("/download?id=7");
+    assert_eq!(asked.len(), 1, "only the probe goes through the redirect");
+    for name in CREDENTIALS {
+        assert!(asked[0].header(name).is_some(), "{name} missing: {asked:?}");
+    }
+
+    // The CDN never saw a credential: not on the probe, not on any range.
+    let seen = cdn.state.request_log.lock().unwrap().clone();
+    assert!(seen.len() >= 5, "probe and ranges: {}", seen.len());
+    for r in &seen {
+        for name in CREDENTIALS {
+            assert_eq!(r.header(name), None, "{name} reached the other host: {r:?}");
+        }
+        // Headers that aren't credentials still go along.
+        assert_eq!(r.header("x-client"), Some("amd-test"), "{r:?}");
+    }
+}
+
+#[tokio::test]
+async fn credentials_stay_after_a_redirect_on_the_same_host() {
+    let server = serve(ServerConfig::new(3 * MIB)).await;
+    let link = server.redirect("/download?id=7", "/file.bin");
+    let dir = TempDir::new("same-host");
+    let dest = dir.path("out.bin");
+
+    engine()
+        .start(request_with_credentials(link, &dest))
+        .wait()
+        .await
+        .unwrap();
+    assert_file(&dest, &server.body);
+
+    let seen = server.state.requests_to("/file.bin");
+    assert!(seen.len() >= 5, "probe and ranges: {}", seen.len());
+    for r in &seen {
+        for name in CREDENTIALS {
+            assert!(r.header(name).is_some(), "{name} missing: {r:?}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn speed_limit_is_respected() {
     let server = serve(ServerConfig::new(600 * KIB)).await;
