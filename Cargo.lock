@@ -149,6 +149,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "allmedia-ipc"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "allmedia-js"
 version = "0.1.0"
 dependencies = [
