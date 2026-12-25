@@ -153,8 +153,8 @@ The last lines of the log:
   file, from `crash-…-new.txt` to `crash-….txt`.
 - `issue_url` makes a link of at most 3500 characters (2000 on Windows) and
   opens nothing. Of a long report it holds the start, and then a line that
-  asks for the rest from the file. Where these numbers come from is in
-  `src/crash/link.rs`.
+  asks for the rest from the file. A row of more than 8 backticks is shown
+  shortened. Where these numbers come from is in `src/crash/link.rs`.
 
 ### What can be in a report
 
