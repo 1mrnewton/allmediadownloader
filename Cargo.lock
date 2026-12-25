@@ -135,6 +135,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "allmedia-hls"
+version = "0.1.0"
+dependencies = [
+ "url",
+]
+
+[[package]]
 name = "allmedia-net"
 version = "0.1.0"
 dependencies = [
