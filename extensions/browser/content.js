@@ -74,6 +74,12 @@ globalThis.AllMedia.watch = (window, runtime) => {
     if (items.length) ask({ type: "media", items });
   }
 
+  /** The background script's list was cleared, so everything is news again. */
+  function lookAgain() {
+    told = new WeakMap();
+    if (on) lookSoon();
+  }
+
   function lookSoon() {
     looking ??= window.setTimeout(look, LOOK_EVERY);
   }
@@ -214,11 +220,16 @@ globalThis.AllMedia.watch = (window, runtime) => {
   // that the answer is right when it is switched on again.
   document.addEventListener("encrypted", onLocked, passive);
   document.addEventListener("waitingforkey", onLocked, passive);
+  // Going back can bring a page out of the browser's cache with this script in it.
+  window.addEventListener("pageshow", (event) => {
+    if (event.persisted) lookAgain();
+  });
   runtime.onMessage.addListener(onMessage);
 
   function onMessage(message, from) {
     if (from.id !== runtime.id) return;
     if (message.type === "catch") setOn(message.on);
+    if (message.type === "again") lookAgain();
     if (message.type === "notice") {
       forget();
       say(outcome(message));

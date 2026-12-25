@@ -178,6 +178,20 @@ test("players are reported once, and looked at no more than twice a second", asy
   expect(looks).toBeLessThanOrEqual(2);
 });
 
+test("players are reported again when the list was cleared", async () => {
+  const page = await open();
+  page.player("video", FILM);
+  await page.later(600);
+  page.show({ persisted: false });
+  await page.later(600);
+  expect(page.of("media")).toHaveLength(1);
+  page.show({ persisted: true });
+  await page.later(600);
+  page.tell({ type: "again" });
+  await page.later(600);
+  expect(page.of("media")).toHaveLength(3);
+});
+
 test("switched off it only listens for encrypted media", async () => {
   const page = await open({ hello: { on: false } });
   const player = page.player("video", FILM);

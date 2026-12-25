@@ -119,6 +119,9 @@ export class Page {
     return this.#next++;
   };
   clearTimeout = (id) => void this.#timers.delete(id);
+  #shows = [];
+  addEventListener = (name, listener) => void this.#shows.push([name, listener]);
+  show = (event) => this.#shows.forEach(([, listener]) => listener(event));
   close = () => {
     this.closed = true;
   };

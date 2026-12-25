@@ -117,7 +117,10 @@ export function start(api) {
   api.webNavigation.onHistoryStateUpdated.addListener(({ tabId, frameId, url, timeStamp }) => {
     if (frameId !== 0) return;
     inOrder(async () => {
-      if (tabs.moved(store.open(tabId), url, timeStamp)) await changed(tabId);
+      if (!tabs.moved(store.open(tabId), url, timeStamp)) return;
+      await changed(tabId);
+      // The players may have been reported before this event came.
+      api.tabs.sendMessage(tabId, { type: "again" }).catch(() => {});
     });
   });
 
