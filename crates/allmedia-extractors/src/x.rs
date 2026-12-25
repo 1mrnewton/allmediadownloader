@@ -2,8 +2,8 @@
 
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Url, host_matches,
-    types::{Author, Format, FormatKind},
-    util::{ext_from_mime, ext_from_url, new_format, title_from_text},
+    types::{Author, Format, FormatKind, MediaInfo, Thumbnail},
+    util::{ext_from_mime, ext_from_url, new_format, new_media, title_from_text},
 };
 use serde_json::Value;
 
@@ -98,6 +98,84 @@ impl Extractor for X {
             }
         })
     }
+}
+
+/// Reads the reply to the post query. No I/O. `pick` is the attachment a
+/// `/video/<n>` or `/photo/<n>` link asks for.
+fn from_json(reply: &Value, pick: Option<usize>) -> Result<Extraction, ExtractError> {
+    let result = &reply["data"]["tweetResult"]["result"];
+    if !result.is_object() {
+        return Err(ExtractError::parse(ID, "no post in the reply"));
+    }
+    hand_back(read_post(result)?, pick)
+}
+
+/// What the post's attachments come to.
+fn hand_back(post: Post, pick: Option<usize>) -> Result<Extraction, ExtractError> {
+    // A number past the end picks nothing: the whole post is handed back.
+    let pick = pick.filter(|n| *n <= post.attachments.len());
+    let mut found: Vec<Attachment> = (1..)
+        .zip(&post.attachments)
+        .filter(|(n, _)| pick.is_none_or(|picked| picked == *n))
+        .filter_map(|(n, item)| attachment(&post, item, n))
+        .collect();
+    match found.pop() {
+        Some(Attachment::Video(info)) => Ok(Extraction::Media(info)),
+        None => Err(ExtractError::NoMedia(post.page)),
+    }
+}
+
+/// One attachment, ready to hand back.
+enum Attachment {
+    Video(Box<MediaInfo>),
+}
+
+/// The post's `n`-th attachment (counted from 1) as something to download.
+/// `None` for a kind we do not know, or one with nothing to fetch.
+fn attachment(post: &Post, item: &Value, n: usize) -> Option<Attachment> {
+    // In a post with several attachments each gets the site's own number,
+    // which is also how its link picks it.
+    let several = post.attachments.len() > 1;
+    let numbered = |kind: &str| {
+        if !several {
+            return (post.id.clone(), post.title.clone(), post.page.clone());
+        }
+        let page = Url::parse(&format!("{}/{kind}/{n}", post.page)).unwrap_or(post.page.clone());
+        (
+            format!("{}-{n}", post.id),
+            format!("{} ({n})", post.title),
+            page,
+        )
+    };
+    match item["type"].as_str()? {
+        kind @ ("video" | "animated_gif") => {
+            let formats = formats(item);
+            if formats.is_empty() {
+                return None;
+            }
+            // The site numbers a GIF as a photo.
+            let (id, title, page) = numbered(if kind == "video" { "video" } else { "photo" });
+            let mut info = new_media(ID, id, title, page, formats);
+            info.description = post.description.clone();
+            info.timestamp = post.timestamp;
+            info.uploader = post.uploader.clone();
+            info.duration_ms = number(&item["video_info"]["duration_millis"]);
+            info.thumbnails = thumbnail(item).into_iter().collect();
+            Some(Attachment::Video(Box::new(info)))
+        }
+        _ => None,
+    }
+}
+
+/// The attachment's still picture. Asked for without a size the site sends
+/// its "medium" one.
+fn thumbnail(item: &Value) -> Option<Thumbnail> {
+    let medium = &item["sizes"]["medium"];
+    Some(Thumbnail {
+        url: link(&item["media_url_https"])?,
+        width: number(&medium["w"]).and_then(|n| u32::try_from(n).ok()),
+        height: number(&medium["h"]).and_then(|n| u32::try_from(n).ok()),
+    })
 }
 
 /// What a post says about itself, shared by everything attached to it.
@@ -650,5 +728,70 @@ mod tests {
 
         let err = read_post(&json!({"legacy": {}})).expect_err("no id");
         assert!(matches!(err, ExtractError::Parse { .. }), "{err}");
+    }
+
+    fn parse(reply: &str, pick: Option<usize>) -> Result<Extraction, ExtractError> {
+        from_json(&serde_json::from_str(reply).expect("json"), pick)
+    }
+
+    #[test]
+    fn one_video() {
+        let Extraction::Media(info) = parse(VIDEO, None).expect("extraction") else {
+            panic!("expected media");
+        };
+        assert_eq!(info.extractor, "x");
+        assert_eq!(info.id, "1700000000000000001");
+        assert_eq!(info.title, "Morning walk by the lagoon & back 🌅🌅");
+        assert_eq!(
+            info.webpage_url.as_str(),
+            "https://x.com/sample_creator/status/1700000000000000001"
+        );
+        assert_eq!(info.duration_ms, Some(15_488));
+        assert_eq!(info.timestamp, Some(1_715_756_000));
+        assert_eq!(
+            info.uploader.as_ref().map(|u| u.name.as_str()),
+            Some("Sample Creator")
+        );
+        let thumbnail = info.best_thumbnail().expect("thumbnail");
+        assert!(thumbnail.url.path().ends_with(".jpg"));
+        assert_eq!((thumbnail.width, thumbnail.height), (Some(728), Some(720)));
+        // The file links need no cookie and no Referer.
+        assert!(info.http_headers.is_empty());
+        assert!(!info.drm && !info.is_live);
+
+        let ids: Vec<&str> = info.formats.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, ["hls", "http-288", "http-832", "http-2176"]);
+
+        // The only attachment is number 1; a number past the end changes nothing.
+        assert_eq!(
+            parse(VIDEO, Some(1)).expect("picked"),
+            Extraction::Media(info.clone())
+        );
+        assert_eq!(
+            parse(VIDEO, Some(7)).expect("past the end"),
+            Extraction::Media(info)
+        );
+    }
+
+    #[test]
+    fn format_ids_do_not_change_between_readings() {
+        // The site lists the files in no fixed order; the ids and the order
+        // we hand back must not depend on it.
+        let mut shuffled: Value = serde_json::from_str(VIDEO).expect("json");
+        let variants = &mut shuffled["data"]["tweetResult"]["result"]["legacy"]["extended_entities"]
+            ["media"][0]["video_info"]["variants"];
+        variants.as_array_mut().expect("variants").reverse();
+
+        let ids = |extraction: Extraction| match extraction {
+            Extraction::Media(info) => info
+                .formats
+                .iter()
+                .map(|f| (f.id.clone(), f.url.clone()))
+                .collect::<Vec<_>>(),
+            other => panic!("expected media, got {other:?}"),
+        };
+        let first = ids(parse(VIDEO, None).expect("first"));
+        assert_eq!(first, ids(parse(VIDEO, None).expect("again")));
+        assert_eq!(first, ids(from_json(&shuffled, None).expect("shuffled")));
     }
 }
