@@ -3,7 +3,7 @@
 use gpui::{Context, SharedString, div, prelude::*, px};
 
 use super::MainView;
-use crate::theme;
+use crate::{theme, ui};
 
 /// An error from the last action, shown in the corner for a few seconds.
 pub(super) struct Toast {
@@ -31,7 +31,7 @@ impl MainView {
                 .border_1()
                 .border_color(theme::border_strong())
                 .shadow_lg()
-                .child(theme::icon("failed", 16., theme::danger()))
+                .child(ui::icon("failed", 16., theme::danger()))
                 .child(
                     div()
                         .flex_1()
@@ -40,7 +40,7 @@ impl MainView {
                         .child(toast.text.clone()),
                 )
                 .child(
-                    theme::icon_button("dismiss", "close", theme::text_tertiary()).on_click(
+                    ui::icon_button("dismiss", "close", theme::text_tertiary()).on_click(
                         cx.listener(|this, _, _, cx| {
                             this.toast = None;
                             cx.notify();

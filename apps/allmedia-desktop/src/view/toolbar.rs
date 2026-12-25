@@ -3,7 +3,7 @@
 use gpui::{Context, Focusable, FontWeight, Window, div, prelude::*, px};
 
 use super::{MainView, model::Filter};
-use crate::theme;
+use crate::{theme, ui};
 
 impl MainView {
     pub(super) fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -54,18 +54,18 @@ impl MainView {
                     .flex()
                     .gap_2()
                     .child(
-                        theme::ghost_button("pause-all", "pause", "Pause all").on_click(
-                            cx.listener(|this, _, _, cx| {
+                        ui::ghost_button("pause-all", "pause", "Pause all").on_click(cx.listener(
+                            |this, _, _, cx| {
                                 this.run(cx, async |core| core.pause_all().await);
-                            }),
-                        ),
+                            },
+                        )),
                     )
                     .child(
-                        theme::ghost_button("resume-all", "play", "Resume all").on_click(
-                            cx.listener(|this, _, _, cx| {
+                        ui::ghost_button("resume-all", "play", "Resume all").on_click(cx.listener(
+                            |this, _, _, cx| {
                                 this.run(cx, async |core| core.resume_all().await);
-                            }),
-                        ),
+                            },
+                        )),
                     ),
             )
     }
@@ -108,7 +108,7 @@ impl MainView {
                             .hover(|s| s.border_color(theme::border_strong()))
                     })
                     .on_click(move |_, window, _| window.focus(&input_focus))
-                    .child(theme::icon(
+                    .child(ui::icon(
                         "link",
                         16.,
                         if focused {
@@ -120,7 +120,7 @@ impl MainView {
                     .child(self.input.clone()),
             )
             .child(
-                theme::primary_button("add", "download", "Download")
+                ui::primary_button("add", "download", "Download")
                     .on_click(cx.listener(|this, _, _, cx| this.add(cx))),
             )
     }

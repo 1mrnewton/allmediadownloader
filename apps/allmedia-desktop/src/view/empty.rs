@@ -3,7 +3,7 @@
 use gpui::{FontWeight, div, prelude::*, px};
 
 use super::MainView;
-use crate::theme;
+use crate::{theme, ui};
 
 impl MainView {
     pub(super) fn render_empty(&self) -> impl IntoElement {
@@ -46,7 +46,7 @@ impl MainView {
                             .border_1()
                             .border_color(theme::border())
                     })
-                    .child(theme::icon(
+                    .child(ui::icon(
                         icon_name,
                         28.,
                         if first {

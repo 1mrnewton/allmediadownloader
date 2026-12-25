@@ -7,6 +7,7 @@ use super::{MainView, ROW_HEIGHT, model::Row};
 use crate::{
     format,
     theme::{self, FileKind, OneLine},
+    ui,
 };
 
 impl MainView {
@@ -65,7 +66,7 @@ impl MainView {
                     .border_1()
                     .border_color(gpui::transparent_black())
                     .hover(|s| s.bg(theme::surface()).border_color(theme::border()))
-                    .child(theme::file_tile(FileKind::from_name(&job.name)))
+                    .child(ui::file_tile(FileKind::from_name(&job.name)))
                     .child(
                         div()
                             .flex_1()
@@ -84,7 +85,7 @@ impl MainView {
                                     .child(job.name.clone()),
                             )
                             .when(show_bar, |d| {
-                                d.child(theme::progress_bar(fraction, status.bar))
+                                d.child(ui::progress_bar(fraction, status.bar))
                             })
                             .child(
                                 div()
@@ -100,7 +101,7 @@ impl MainView {
                                             .items_center()
                                             .gap_1p5()
                                             .text_color(status.color)
-                                            .child(theme::dot(status.color))
+                                            .child(ui::dot(status.color))
                                             .child(status.label),
                                     )
                                     .children({
@@ -149,7 +150,7 @@ impl MainView {
                             .group_hover("row", |s| s.opacity(1.))
                             .when_some(toggle, |d, icon_name| {
                                 d.child(
-                                    theme::icon_button(
+                                    ui::icon_button(
                                         ("toggle", ix),
                                         icon_name,
                                         theme::text_secondary(),
@@ -161,7 +162,7 @@ impl MainView {
                             })
                             .when(done, |d| {
                                 d.child(
-                                    theme::icon_button(
+                                    ui::icon_button(
                                         ("reveal", ix),
                                         "folder",
                                         theme::text_secondary(),
@@ -172,14 +173,10 @@ impl MainView {
                                 )
                             })
                             .child(
-                                theme::icon_button(
-                                    ("remove", ix),
-                                    "close",
-                                    theme::text_secondary(),
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _: &ClickEvent, _, cx| this.remove(id, cx),
-                                )),
+                                ui::icon_button(("remove", ix), "close", theme::text_secondary())
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.remove(id, cx)
+                                    })),
                             ),
                     ),
             )

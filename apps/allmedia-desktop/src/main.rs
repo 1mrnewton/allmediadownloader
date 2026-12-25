@@ -9,6 +9,7 @@ mod format;
 mod input;
 mod paths;
 mod theme;
+mod ui;
 mod view;
 
 use allmedia_core::{AddRequest, Core, CoreConfig, CoreHandle};
