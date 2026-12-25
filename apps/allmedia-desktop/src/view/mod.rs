@@ -12,7 +12,7 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crate::{
     input::{Submit, TextInput},
-    theme::{self, FeaturesExt, SIDEBAR_W, SPEED_SAMPLES_METER, TEXT_MD, TextExt, Theme},
+    theme::{self, FeaturesExt, MS_TOAST, SIDEBAR_W, SPEED_SAMPLES_METER, TEXT_MD, TextExt, Theme},
 };
 
 mod empty;
@@ -28,9 +28,6 @@ mod toolbar;
 
 use model::{Columns, Downloads, Filter};
 use toast::Toast;
-
-/// How long an error message stays up.
-const TOAST_SECS: u64 = 6;
 
 pub(crate) struct MainView {
     core: CoreHandle,
@@ -214,7 +211,7 @@ impl MainView {
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(Duration::from_secs(TOAST_SECS))
+                .timer(Duration::from_millis(MS_TOAST))
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.toast.as_ref().is_some_and(|t| t.id == id) {
@@ -269,7 +266,7 @@ impl Render for MainView {
             .text_color(t.text_primary)
             .child(self.render_sidebar(window, cx))
             .child(main)
-            .children(self.render_toast(cx))
+            .children(self.render_toast(&t, cx))
     }
 }
 
