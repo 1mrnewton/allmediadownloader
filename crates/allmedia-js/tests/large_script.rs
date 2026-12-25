@@ -189,6 +189,42 @@ fn the_same_script_under_a_limit_too_small_ends_in_the_memory_limit() {
     }
 }
 
+#[test]
+fn a_script_too_large_for_its_limit_never_loads_by_halves() {
+    let (source, _) = large_script(SCRIPT_BYTES);
+    // Limits at odd distances, so that the request the engine cannot meet is
+    // a different one each time. Almost always the outcome is the memory
+    // limit. When the failing request is the one for more room for compiled
+    // code, the engine's parser goes on for a moment with what it has and
+    // can report a syntax error for this valid script instead: on aarch64
+    // macOS the limit of 14,379,222 bytes is such a case, one of 330 tried.
+    // Either way nothing of the script has run.
+    let limits = (0..12)
+        .map(|index| 300_000 + index * 3_777_777)
+        .chain([14_379_222]);
+    for memory_bytes in limits {
+        let mut js = Sandbox::new(Limits {
+            memory_bytes,
+            ..Limits::default()
+        })
+        .expect("a sandbox");
+        match js.run(&source) {
+            Err(JsError::MemoryLimit) => assert!(js.is_poisoned(), "{memory_bytes}"),
+            Err(JsError::Syntax { .. }) => {
+                assert!(!js.is_poisoned(), "{memory_bytes}");
+                assert_eq!(
+                    js.eval("typeof player + ' ' + typeof total"),
+                    Ok(Value::from("undefined undefined")),
+                    "{memory_bytes}"
+                );
+            }
+            other => panic!("{memory_bytes} bytes: {other:?}"),
+        }
+    }
+    let mut fresh = Sandbox::new(Limits::default()).expect("a sandbox");
+    assert_eq!(fresh.eval("6 * 7"), Ok(Value::from(42)));
+}
+
 /// Prints what the generated script costs: the smallest memory limit it
 /// loads under, and how long loading takes. The numbers in the README and in
 /// the docs of `Limits` come from here.
