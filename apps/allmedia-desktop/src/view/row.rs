@@ -129,7 +129,10 @@ impl MainView {
                 .items_center()
                 .gap(px(SP_4))
         };
-        let ring = has_ring.then(|| theme::focus_ring(Ring::Inside, 0., cx));
+        let ring = has_ring.then(|| {
+            theme::focus_ring(Ring::Inside, 0., cx)
+                .debug_selector(|| format!("ring {}", row.job.name))
+        });
 
         // A failed download has nothing to show under Progress and Speed,
         // so its text takes that room and its button is always there.

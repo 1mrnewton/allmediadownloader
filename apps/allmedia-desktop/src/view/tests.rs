@@ -161,6 +161,12 @@ impl Screen<'_> {
             .unwrap_or_else(|| panic!("{name} is not on the screen"))
     }
 
+    /// Whether it has been drawn. gpui does not forget what was drawn once,
+    /// so this can't tell that something is gone.
+    fn has_drawn(&mut self, name: &'static str) -> bool {
+        self.cx.debug_bounds(name).is_some()
+    }
+
     fn press(&mut self, name: &'static str, button: MouseButton) {
         let at = self.place(name).center();
         self.cx.simulate_mouse_move(at, None, Modifiers::default());
@@ -647,6 +653,49 @@ fn tab_goes_through_the_window_in_the_order_it_is_read(cx: &mut TestAppContext) 
     assert!(screen.list_has_focus());
     screen.keys("shift-tab");
     assert!(nav(&mut screen));
+}
+
+/// Nothing downloads, so nothing but the keyboard itself has the window drawn
+/// again.
+#[gpui::test]
+fn tab_lands_on_the_first_row_of_a_list_at_rest(cx: &mut TestAppContext) {
+    let mut screen = open("tab-idle", cx);
+    screen.show("b.zip", JobState::Completed);
+    let first = screen.show("a.zip", failed());
+    // Neither Download nor Pause all has anything to do: the filters, and
+    // then the list.
+    screen.keys("tab");
+    assert!(screen.has_drawn("ring All") && !screen.has_drawn("ring a.zip"));
+    screen.keys("tab");
+    assert!(screen.list_has_focus());
+    assert_eq!(screen.selected(), [first]);
+    assert!(screen.has_drawn("ring a.zip"));
+
+    screen.keys("alt-enter");
+    assert!(screen.has_menu());
+    screen.keys("escape");
+    assert!(screen.list_has_focus());
+
+    // More and Retry of that row, and only then out of the list.
+    for _ in 0..2 {
+        screen.keys("tab");
+        assert!(!screen.list_has_focus() && !screen.field_has_focus());
+    }
+    screen.keys("tab");
+    assert!(screen.field_has_focus());
+}
+
+/// The filters are left while the keyboard is on another one than the chosen.
+#[gpui::test]
+fn tab_comes_back_to_the_chosen_filter(cx: &mut TestAppContext) {
+    let mut screen = open("tab-filters", cx);
+    screen.show("a.zip", JobState::Completed);
+    screen.keys("tab down down");
+    assert_eq!(screen.read(|view| view.nav_at), Filter::Paused);
+    // Before it comes back: what changes on the way in is not drawn.
+    screen.keys("tab");
+    assert!(screen.list_has_focus());
+    assert_eq!(screen.read(|view| view.nav_at), Filter::All);
 }
 
 // ---- toasts and the banner ---------------------------------------------------

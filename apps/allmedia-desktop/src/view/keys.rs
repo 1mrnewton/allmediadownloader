@@ -366,7 +366,11 @@ impl MainView {
     }
 
     /// The list has the focus now, by Tab or because a menu gave it back.
-    pub(super) fn list_focused(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn list_focused(&mut self, window: &Window, cx: &mut Context<Self>) {
+        // It may have gone on since.
+        if !self.list_focus.is_focused(window) {
+            return;
+        }
         let order = self.order();
         let on = self.selection.cursor();
         let is_on_row = on.is_some_and(|id| self.selection.shown(&order).contains(&id));

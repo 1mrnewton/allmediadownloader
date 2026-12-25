@@ -101,8 +101,8 @@ pub(crate) struct MainView {
     _events: Task<()>,
     _sampler: Task<()>,
     /// Enter in the link field, the field's edits, the window coming to the
-    /// front or leaving it, and the keyboard arriving at the filters and at
-    /// the list; and any change of this view.
+    /// front or leaving it, and the keyboard leaving the filters and arriving
+    /// at the list; and any change of this view.
     _subscriptions: [Subscription; 6],
 }
 
@@ -132,11 +132,14 @@ impl MainView {
             }),
             // The selection marker is neutral while another window is in front.
             cx.observe_window_activation(window, |_, _, cx| cx.notify()),
-            cx.on_focus(&nav_focus, window, |this, _, cx| {
-                this.nav_at = this.filter;
-                cx.notify();
+            // gpui tells of the focus while it draws, and does not draw what
+            // changes then. So the filters are made ready for the next time
+            // when they are left, and the list waits for the end of the
+            // drawing.
+            cx.on_blur(&nav_focus, window, |this, _, _| this.nav_at = this.filter),
+            cx.on_focus(&list_focus, window, |_, window, cx| {
+                cx.defer_in(window, |this, window, cx| this.list_focused(window, cx));
             }),
-            cx.on_focus(&list_focus, window, |this, _, cx| this.list_focused(cx)),
             cx.observe_self(|this, _| this.offers = None),
         ];
         window.focus(&input.focus_handle(cx));

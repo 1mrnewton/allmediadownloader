@@ -73,10 +73,10 @@ impl MainView {
             .on_key_down(cx.listener(Self::on_nav_key))
             .children(Filter::EVERY.map(|filter| {
                 self.render_nav_item(filter, counts, in_front, t, cx)
-                    .children(
-                        (has_ring && self.nav_at == filter)
-                            .then(|| theme::focus_ring(Ring::Inside, R_MD, cx)),
-                    )
+                    .children((has_ring && self.nav_at == filter).then(|| {
+                        theme::focus_ring(Ring::Inside, R_MD, cx)
+                            .debug_selector(|| format!("ring {}", filter.label()))
+                    }))
             }))
     }
 
