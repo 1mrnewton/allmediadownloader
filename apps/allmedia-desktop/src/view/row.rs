@@ -229,8 +229,7 @@ fn progress_column(row: &Row, ix: usize, columns: Columns, t: &Theme) -> Div {
         Bar::None => None,
         Bar::Empty => Some(BarFill::Empty),
         Bar::Indeterminate => Some(BarFill::Indeterminate),
-        // Drawn by the bar once it has the completion step.
-        Bar::Completed => None,
+        Bar::Completed => Some(BarFill::Completed),
         Bar::Range {
             fraction,
             moving,
@@ -253,7 +252,15 @@ fn progress_column(row: &Row, ix: usize, columns: Columns, t: &Theme) -> Div {
                 .flex()
                 .items_center()
                 .h(px(TEXT_MD.line))
-                .children(fill.map(|fill| ui::segment_bar(("bar", ix), fill, t))),
+                .children(fill.map(|fill| {
+                    // The completion step never takes up the clock of the
+                    // bar that crossed the track before it.
+                    let id = match fill {
+                        BarFill::Completed => ("bar-done", ix),
+                        _ => ("bar", ix),
+                    };
+                    ui::segment_bar(id, fill, t)
+                })),
         )
         .child(
             div()
