@@ -185,16 +185,28 @@ Worth a closer look, because the documentation leaves it open:
   - A quality with an unusual name shows as a second video, and the button
     sends it, when it comes more than ten seconds after the master: in
     `/v/720p/index.m3u8` and `/v/trailer/index.m3u8` nothing tells whether the
-    second is a quality or another video. Known are sizes, bitrates, numbers
-    and the usual words, such as "source", "original", "auto" and "ultra"
-    (`QUALITY` and `LEVEL` in `lib/media.js`).
+    second is a quality or another video. The same goes for a language or a
+    bare number that comes so late after a size, as `en.m3u8` or `1.m3u8` after
+    `720p.m3u8`. Known are sizes, bitrates and the usual words, such as
+    "source", "original", "auto" and "ultra" (`QUALITY` and `LEVEL` in
+    `lib/media.js`), and numbers where the known quality has one, too.
+  - A sound track or subtitles beside the master, such as `en.m3u8`, can show
+    as an entry of their own. The button still sends the master. Not where the
+    track has an unusual name, as `english.m3u8` has, and the qualities lie in
+    folders below it: then the button sends the track.
   - Two videos can count as one where their playlists lie beside a playlist
     called "master", where they come from two servers within ten seconds, or
     where the second one loads no master and its playlist lies where another
     quality of the first would: below the same folder, or beside a known one
     with only another number or token. Not where the qualities are called like
     their master, as `film1_720p.m3u8` is beside `film1.m3u8`: then
-    `film2_720p.m3u8` is another video.
+    `film2_720p.m3u8` is another video, and so is `film-2_720p.m3u8` beside
+    `film-1.m3u8`.
+  - `film-2.m3u8` may be the next video after `film.m3u8`, or its second
+    quality. Within ten seconds it counts as a quality, unless a playlist with
+    a size, such as `film_720p.m3u8`, was seen before: then it is a video.
+    `film-2_720p.m3u8` without such a playlist and without a master of its own
+    counts as a quality at any time.
   - When a player goes to a second video within ten seconds, and names don't
     tell that it is one, the button sends the first until a quality of the
     second was seen. If these videos have no masters, it sends the first until
