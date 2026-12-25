@@ -101,7 +101,7 @@ impl Extractor for Pinterest {
             };
             let request = pin_request(&id, cx.patches())?;
             let headers = [(HANDLER_HEADER, cx.patches().str(ID, "handler", HANDLER))];
-            let reply: Value = cx.get_json(ID, &request, &headers).await?;
+            let reply: Value = cx.get_json(ID, &request, &headers).await.map_err(explain)?;
             from_reply(&reply, &id)
         })
     }
@@ -117,9 +117,33 @@ fn pin_request(id: &str, patches: &PatchSet) -> Result<Url, ExtractError> {
     Ok(url)
 }
 
+fn explain(e: ExtractError) -> ExtractError {
+    e.http_status().and_then(refusal).unwrap_or(e)
+}
+
+/// What a status means, whether it is the reply's own or stated inside it.
+fn refusal(status: u16) -> Option<ExtractError> {
+    Some(match status {
+        401 => ExtractError::LoginRequired,
+        // Also the answer when the site no longer likes how we ask.
+        403 => ExtractError::Refused(
+            "Pinterest turned the request down, the pin may need signing in".into(),
+        ),
+        404 => ExtractError::NotFound,
+        429 => ExtractError::RateLimited,
+        _ => return None,
+    })
+}
+
 /// Reads the pin from the reply to a pin request. No I/O.
 fn from_reply(reply: &Value, id: &str) -> Result<Extraction, ExtractError> {
     let response = &reply["resource_response"];
+    if let Some(status) = response["error"]["http_status"].as_u64() {
+        return Err(u16::try_from(status)
+            .ok()
+            .and_then(refusal)
+            .unwrap_or_else(|| ExtractError::parse(ID, format!("error {status}"))));
+    }
     let pin = &response["data"];
     if pin["id"].is_null() {
         return Err(ExtractError::parse(ID, "no pin in the reply"));
@@ -197,6 +221,7 @@ mod tests {
         }
     }
 
+    const GONE: &str = include_str!("../tests/fixtures/pinterest-not-found.json");
     const PIN: &str = "1000000000000001";
 
     fn reply(s: &str) -> Value {
@@ -205,6 +230,20 @@ mod tests {
 
     #[test]
     fn failures() {
+        assert!(matches!(
+            from_reply(&reply(GONE), PIN),
+            Err(ExtractError::NotFound)
+        ));
+        let mut refused = reply(GONE);
+        let mut with = |status: u16| {
+            refused["resource_response"]["error"]["http_status"] = status.into();
+            from_reply(&refused, PIN).expect_err("refused")
+        };
+        assert!(matches!(with(401), ExtractError::LoginRequired));
+        assert!(matches!(with(403), ExtractError::Refused(_)));
+        assert!(matches!(with(429), ExtractError::RateLimited));
+        assert!(matches!(with(500), ExtractError::Parse { .. }));
+
         let err = from_reply(&reply("{}"), PIN).expect_err("unknown shape");
         assert!(err.to_string().contains("may need an update"), "{err}");
     }
