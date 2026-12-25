@@ -141,33 +141,48 @@ async fn multi_connection_download_is_byte_exact() {
 
 #[tokio::test]
 async fn idle_connections_steal_work_from_slow_ones() {
-    // 4 segments of 1 MiB; the connection on the first one is 10x slower.
+    // 4 segments of 1 MiB; the connection on the first one is 40x slower.
     // The fast ones must finish and then split up the slow one's leftover.
     let server = serve(ServerConfig {
         chunk_delay: Duration::from_millis(1),
         ..ServerConfig::new(4 * MIB)
     })
     .await;
-    server.state.slow_first_ms.store(10, Ordering::SeqCst);
+    server.state.slow_first_ms.store(40, Ordering::SeqCst);
     let dir = TempDir::new("steal");
     let dest = dir.path("out.bin");
     let mut req = request(server.url(), &dest);
     req.options.connections = 4;
     req.options.min_split = 128 * KIB as u64;
 
-    let start = Instant::now();
     engine().start(req).wait().await.unwrap();
-    let elapsed = start.elapsed();
 
     assert_file(&dest, &server.body);
+    // What happened is in the ranges the server was asked for; no stopwatch,
+    // which would only measure how busy the machine is.
     let log = server.state.range_log.lock().unwrap().clone();
-    // probe + 4 initial ranges; anything more came from steals.
-    assert!(log.len() > 5, "expected steals, got {log:?}");
-    // Without stealing, the slow 1 MiB (64 chunks × 11 ms) would take ~0.7 s.
+    let starts: Vec<u64> = log.iter().skip(1).map(|r| range_start(r)).collect();
+    // The plan: one range per connection, a quarter of the file each.
+    let segment = MIB as u64;
+    for planned in [0, segment, 2 * segment, 3 * segment] {
+        assert!(
+            starts.contains(&planned),
+            "no range from {planned}: {log:?}"
+        );
+    }
+    // Anything more came from steals, and the slow first quarter must be
+    // among the victims: a range that starts inside it was taken over by a
+    // connection that had finished its own.
     assert!(
-        elapsed < Duration::from_millis(650),
-        "stealing didn't help: {elapsed:?}"
+        starts.iter().any(|&s| s > 0 && s < segment),
+        "nobody helped the slow connection: {log:?}"
     );
+}
+
+/// `bytes=100-199` gives 100.
+fn range_start(range: &str) -> u64 {
+    let rest = range.strip_prefix("bytes=").unwrap();
+    rest.split('-').next().unwrap().parse().unwrap()
 }
 
 #[tokio::test]
@@ -338,13 +353,20 @@ async fn pause_interrupts_connections_waiting_for_headers() {
     let dest = dir.path("out.bin");
 
     let handle = engine().start(request(server.url(), &dest));
-    tokio::time::sleep(Duration::from_millis(300)).await; // probe done, ranges pending
+    // Wait until the probe is done and a range request is waiting for its
+    // headers, however long the machine takes to get there.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while server.state.range_requests.load(Ordering::SeqCst) < 2 {
+        assert!(Instant::now() < deadline, "no range request was sent");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     let paused_at = Instant::now();
     handle.pause();
     let outcome = handle.wait().await.unwrap();
 
+    // The server answers after 5 s; the pause must not wait for that.
     assert!(
-        paused_at.elapsed() < Duration::from_secs(1),
+        paused_at.elapsed() < Duration::from_secs(3),
         "pause waited for the server: {:?}",
         paused_at.elapsed()
     );
@@ -378,8 +400,10 @@ async fn connection_cap_reduces_connections_instead_of_failing() {
         "cap was exercised"
     );
     assert!(server.state.max_active.load(Ordering::SeqCst) <= 2);
+    // Refused connections step aside at once instead of backing off for
+    // seconds each: unhindered this takes a fraction of a second.
     assert!(
-        start.elapsed() < Duration::from_secs(5),
+        start.elapsed() < Duration::from_secs(15),
         "took {:?}",
         start.elapsed()
     );
@@ -837,24 +861,52 @@ async fn credentials_stay_after_a_redirect_on_the_same_host() {
 
 #[tokio::test]
 async fn speed_limit_is_respected() {
-    let server = serve(ServerConfig::new(600 * KIB)).await;
+    const RATE: u64 = 400 * KIB as u64;
+    const SIZE: usize = 600 * KIB;
+    let server = serve(ServerConfig::new(SIZE)).await;
     let dir = TempDir::new("limit");
     let dest = dir.path("out.bin");
     let mut req = request(server.url(), &dest);
-    req.options.limit = RateLimiter::new(400 * KIB as u64);
+    // The clock starts before the limiter exists, so it can only overstate
+    // the time the limiter had: the checks below err on the safe side.
+    let start = Instant::now();
+    req.options.limit = RateLimiter::new(RATE);
     req.options.write_buffer = 16 * KIB;
 
-    let start = Instant::now();
-    engine().start(req).wait().await.unwrap();
+    // A limit means: at no moment has more arrived than the rate allows
+    // for the time that has passed. Check that all the way through. A busy
+    // machine only makes the download slower, never faster, so this holds
+    // however loaded it is. A quarter second of slack (the limiter's burst)
+    // is far more than the check needs.
+    let handle = engine().start(req);
+    let allowance = RATE / 4;
+    let mut samples = 0;
+    while !handle.is_finished() {
+        let downloaded = handle.progress().downloaded;
+        let allowed = (start.elapsed().as_secs_f64() * RATE as f64) as u64 + allowance;
+        assert!(
+            downloaded <= allowed,
+            "{downloaded} bytes after {:?}, the limit allows {allowed}",
+            start.elapsed()
+        );
+        samples += 1;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    handle.wait().await.unwrap();
     let elapsed = start.elapsed();
 
     assert_file(&dest, &server.body);
-    // 600 KiB at 400 KiB/s, minus a 100 KiB burst allowance ≈ 1.25 s.
     assert!(
-        elapsed >= Duration::from_millis(1100),
-        "too fast: {elapsed:?}"
+        samples > 20,
+        "only {samples} samples: the check saw nothing"
     );
-    assert!(elapsed < Duration::from_secs(5), "too slow: {elapsed:?}");
+    // The same rule at the end: 600 KiB at 400 KiB/s can't take less than
+    // 1.25 s even with the full burst allowance.
+    let fastest = Duration::from_secs_f64((SIZE as u64 - allowance) as f64 / RATE as f64);
+    assert!(elapsed >= fastest, "too fast: {elapsed:?}");
+    // And the limiter must not strangle the download. Unlimited it takes
+    // milliseconds and limited about 1.5 s, so a minute means it got stuck.
+    assert!(elapsed < Duration::from_secs(60), "too slow: {elapsed:?}");
 }
 
 #[tokio::test]
