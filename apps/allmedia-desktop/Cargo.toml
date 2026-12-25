@@ -36,6 +36,8 @@ tracing.workspace = true
 allmedia-extract.workspace = true
 # A server to download from while the app quits.
 allmedia-testkit.workspace = true
+# A window without a screen, for the tests of keys, focus and presses.
+gpui = { version = "0.2.2", features = ["test-support"] }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 # Not used in code: this only caps libc. gpui pulls in xattr 0.2.3 (through
