@@ -66,8 +66,30 @@ impl Net {
     /// Sends a request through the host limiter, retrying transient failures.
     ///
     /// Returns only 2xx responses; anything else becomes [`NetError::Status`].
+    /// Use [`Net::send_any`] to read what the server says when it refuses.
     /// Requests with a streaming body can't be cloned and are sent once.
     pub async fn send(&self, request: Request) -> Result<NetResponse, NetError> {
+        let response = self.send_any(request).await?;
+        if response.status().is_success() {
+            return Ok(response);
+        }
+        Err(NetError::Status {
+            status: response.status(),
+            url: response.url().clone(),
+        })
+    }
+
+    /// Builds and sends a request. See [`Net::send_any`].
+    pub async fn send_builder_any(&self, builder: RequestBuilder) -> Result<NetResponse, NetError> {
+        self.send_any(builder.build()?).await
+    }
+
+    /// Like [`Net::send`], with the same host slot and the same retries, but
+    /// returns the last reply whatever its status, so the caller can read the
+    /// headers and body of a refusal. Check [`NetResponse::status`] first.
+    ///
+    /// An `Err` means there was no reply at all.
+    pub async fn send_any(&self, request: Request) -> Result<NetResponse, NetError> {
         let url = request.url().clone();
         let permit = self.limiter.acquire(&url).await?;
 
@@ -83,18 +105,12 @@ impl Net {
             };
 
             let wait_headers: Option<HeaderMap> = match self.client.execute(current).await {
-                Ok(response) if response.status().is_success() => {
-                    return Ok(NetResponse {
-                        response,
-                        _permit: permit,
-                    });
-                }
                 Ok(response) => {
                     let status = response.status();
                     if next.is_none() || !RetryPolicy::is_retryable_status(status) {
-                        return Err(NetError::Status {
-                            status,
-                            url: response.url().clone(),
+                        return Ok(NetResponse {
+                            response,
+                            _permit: permit,
                         });
                     }
                     debug!(%url, %status, attempt, "retryable status");
@@ -126,7 +142,8 @@ fn install_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
-/// A successful response. Holds its host slot until dropped.
+/// A server's reply: always 2xx from [`Net::send`], any status from
+/// [`Net::send_any`]. Holds its host slot until dropped.
 #[derive(Debug)]
 pub struct NetResponse {
     response: Response,

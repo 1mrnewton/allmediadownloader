@@ -209,6 +209,72 @@ async fn does_not_retry_client_errors() {
     assert_eq!(stats.requests.load(Ordering::SeqCst), 1);
 }
 
+/// `send_any` hands over a refusal in full; `send` reports the same reply as
+/// an error.
+#[tokio::test]
+async fn send_any_returns_refusals_with_headers_and_body() {
+    for (line, status) in [
+        ("404 Not Found", StatusCode::NOT_FOUND),
+        ("403 Forbidden", StatusCode::FORBIDDEN),
+    ] {
+        let (url, stats) = serve(vec![Reply {
+            status: line,
+            headers: "Content-Type: application/json\r\nX-Reason: gone\r\n",
+            body: r#"{"error":"removed by its owner"}"#,
+            delay: Duration::ZERO,
+        }])
+        .await;
+        let net = Net::new(&fast_retry_config()).unwrap();
+
+        let res = net.send_builder_any(net.get(url.clone())).await.unwrap();
+        assert_eq!(res.status(), status);
+        assert_eq!(res.url(), &url);
+        assert_eq!(res.headers()["x-reason"], "gone");
+        assert_eq!(
+            res.text().await.unwrap(),
+            r#"{"error":"removed by its owner"}"#
+        );
+        assert_eq!(stats.requests.load(Ordering::SeqCst), 1, "not retried");
+
+        let err = net.send_builder(net.get(url.clone())).await.unwrap_err();
+        match err {
+            NetError::Status { status: s, url: u } => assert_eq!((s, u), (status, url)),
+            other => panic!("got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn send_any_retries_then_returns_the_last_reply() {
+    let (url, stats) = serve(vec![
+        Reply::status("503 Service Unavailable"),
+        Reply::status("503 Service Unavailable"),
+        Reply {
+            body: "still down",
+            ..Reply::status("503 Service Unavailable")
+        },
+    ])
+    .await;
+    let net = Net::new(&fast_retry_config()).unwrap();
+
+    let res = net.send_builder_any(net.get(url)).await.unwrap();
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(res.text().await.unwrap(), "still down");
+    assert_eq!(stats.requests.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn send_any_holds_the_host_slot_until_the_reply_is_dropped() {
+    let (url, _) = serve(vec![Reply::status("404 Not Found")]).await;
+    let net = Net::new(&fast_retry_config()).unwrap();
+    let all = net.limiter().max_per_host();
+
+    let res = net.send_builder_any(net.get(url.clone())).await.unwrap();
+    assert_eq!(net.limiter().available(&url).unwrap(), all - 1);
+    drop(res);
+    assert_eq!(net.limiter().available(&url).unwrap(), all);
+}
+
 #[tokio::test]
 async fn host_limit_caps_concurrent_requests() {
     let (url, stats) = serve(vec![Reply {
