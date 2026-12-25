@@ -15,6 +15,8 @@ use std::{
 use allmedia_core::CoreHandle;
 use tracing::{error, info};
 
+use crate::instance::Reception;
+
 /// The longest a way out waits for the core. The core gives its downloads 5
 /// seconds to stop, then saves what it has.
 pub(crate) const QUIT_WAIT: Duration = Duration::from_secs(7);
@@ -23,6 +25,8 @@ pub(crate) const QUIT_WAIT: Duration = Duration::from_secs(7);
 #[derive(Debug)]
 pub(crate) struct LastSave {
     core: CoreHandle,
+    /// Where other processes hand links to the core.
+    reception: Option<Reception>,
     wait: Duration,
     /// Whether the core stopped. Set once it has, or was given up on.
     stopped: OnceLock<bool>,
@@ -33,9 +37,16 @@ impl LastSave {
     pub(crate) fn new(core: CoreHandle, wait: Duration) -> Self {
         Self {
             core,
+            reception: None,
             wait,
             stopped: OnceLock::new(),
         }
+    }
+
+    /// Closes `reception` before the core stops: a link that comes too late
+    /// is refused, and never taken and then lost.
+    pub(crate) fn closing(self, reception: Option<Reception>) -> Self {
+        Self { reception, ..self }
     }
 
     /// Has the core pause every download, save and stop, and waits for that,
@@ -52,6 +63,9 @@ impl LastSave {
     pub(crate) fn run(&self) -> bool {
         *self.stopped.get_or_init(|| {
             info!("quitting");
+            if let Some(reception) = &self.reception {
+                reception.close();
+            }
             match wait_for(self.core.shutdown(), self.wait) {
                 Some(Ok(())) => {
                     info!("the core has stopped");
