@@ -78,6 +78,9 @@ pub(crate) struct Download {
     pub(crate) files: Vec<File>,
     /// What only a torrent has.
     pub(crate) torrent: Option<Torrent>,
+    /// The oldest line first. Lines have different heights, so all of them are
+    /// laid out in each frame while the tab is open: the owner keeps some
+    /// hundreds at most.
     pub(crate) log: Vec<LogLine>,
 }
 

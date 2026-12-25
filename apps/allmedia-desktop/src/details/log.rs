@@ -9,7 +9,7 @@ use crate::{
         CONTROL_SM, FeaturesExt, LOG_COL_TIME, SP_8, SP_12, SP_16, TEXT_SM, TextExt, Theme,
         features_data,
     },
-    ui::{Button, ButtonKind, ButtonSize, cut_text},
+    ui::{Button, ButtonKind, ButtonSize},
 };
 
 /// The room at the right of the lines that the Copy button takes. (The
@@ -25,10 +25,7 @@ impl DetailsPane {
             .kind(ButtonKind::Quiet)
             .size(ButtonSize::Small)
             .on_press(cx.listener(|_, _, _, cx| cx.emit(DetailsEvent::CopyLog)));
-        let lines = log
-            .iter()
-            .enumerate()
-            .map(|(ix, line)| log_line(ix, line, t));
+        let lines = log.iter().map(|line| log_line(line, t));
         div()
             .relative()
             .size_full()
@@ -54,7 +51,7 @@ impl DetailsPane {
     }
 }
 
-fn log_line(ix: usize, line: &LogLine, t: &Theme) -> Div {
+fn log_line(line: &LogLine, t: &Theme) -> Div {
     let time = format::clock(line.at).unwrap_or_default();
     let ink = if line.is_error {
         t.state_failed
@@ -72,9 +69,13 @@ fn log_line(ix: usize, line: &LogLine, t: &Theme) -> Div {
                 .text_color(t.text_tertiary)
                 .child(time),
         )
+        // The text as gpui wraps it, not `cut_text`: there may be hundreds of
+        // lines, and each frame lays out all of them.
         .child(
-            cut_text(("log line", ix), line.text.clone(), usize::MAX)
+            div()
                 .flex_1()
+                .min_w_0()
+                .child(line.text.clone())
                 .text_color(ink),
         )
 }
