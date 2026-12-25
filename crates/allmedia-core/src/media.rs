@@ -449,6 +449,7 @@ mod tests {
             kind,
             protocol,
             url: Url::parse(&format!("https://cdn.example/{id}")).unwrap(),
+            track: None,
             ext: if audio { "m4a" } else { "mp4" }.into(),
             vcodec: None,
             acodec: None,
