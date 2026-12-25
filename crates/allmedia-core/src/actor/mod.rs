@@ -27,28 +27,40 @@
 //!    may take it.
 //! 7. A job with `removing` set is gone as far as the user knows: use
 //!    `visible_mut` for anything a user asks for.
+//! 8. What the core learns about a job lives in `entry.meta`; whoever
+//!    changes it calls `save_meta`. Views are sent with `announce`, which
+//!    remembers the queue position it told, so `announce_queue` can tell
+//!    the UIs about the jobs whose place moved.
 
 mod jobs;
 mod progress;
 mod schedule;
 mod shutdown;
 
-use std::{collections::HashMap, time::Instant};
+use std::{
+    collections::HashMap,
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
 
-use allmedia_engine::{DownloadControl, Engine, SpeedMeter};
+use allmedia_engine::{Engine, SpeedMeter};
 use allmedia_extract::ExtractCx;
-use allmedia_net::Net;
+use allmedia_net::{Net, Url};
 use allmedia_store::{JobId, JobRecord, JobState, Store};
 use tokio::{
-    sync::{broadcast, mpsc, oneshot},
+    sync::{broadcast, mpsc, oneshot, watch},
     task::AbortHandle,
     time::{MissedTickBehavior, interval},
 };
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::{
-    Command, CoreConfig, CoreError, CoreEvent, JobDetails, JobView, Settings, media::Media,
-    naming::name_from_url, task::Internal,
+    Command, CoreConfig, CoreError, CoreEvent, Failure, FailureKind, Inspection, JobDetails,
+    JobView, Settings,
+    media::Media,
+    meta::JobMeta,
+    naming::name_from_url,
+    source::raised,
+    task::{Internal, RunControl},
 };
 
 const SETTING_SPEED_LIMIT: &str = "speed_limit";
@@ -56,12 +68,40 @@ const SETTING_MAX_ACTIVE: &str = "max_active";
 
 struct Entry {
     rec: JobRecord,
+    /// What the core has learned about the job. `rec.meta` is its saved
+    /// form.
+    meta: JobMeta,
     run: Option<Run>,
     meter: SpeedMeter,
     /// The user removed this job while it was downloading; the removal
     /// completes once the download has stopped. `true` = delete files too.
     /// Such jobs are already gone as far as UIs know.
     removing: Option<bool>,
+    /// The queue position in the last view of this job the UIs were given.
+    told_position: Option<usize>,
+}
+
+impl Entry {
+    fn new(rec: JobRecord, meta: JobMeta) -> Self {
+        Self {
+            rec,
+            meta,
+            run: None,
+            meter: SpeedMeter::new(),
+            removing: None,
+            told_position: None,
+        }
+    }
+
+    /// Waiting in the queue for a free slot.
+    fn is_waiting(&self) -> bool {
+        self.removing.is_none() && self.rec.state == JobState::Queued
+    }
+
+    /// Told to pause, and its download has not stopped yet.
+    fn is_stopping(&self) -> bool {
+        self.run.as_ref().is_some_and(|r| r.pause_requested)
+    }
 }
 
 /// A job that currently has a task.
@@ -82,7 +122,7 @@ enum Phase {
     Probing,
     /// Destination handed out; the engine is about to start.
     Starting,
-    Downloading(DownloadControl),
+    Downloading(RunControl),
 }
 
 pub(crate) struct Actor {
@@ -99,6 +139,9 @@ pub(crate) struct Actor {
     irx: mpsc::UnboundedReceiver<Internal>,
     /// Waiting shutdown callers and the time we stop waiting for downloads.
     shutdown: Option<(Vec<oneshot::Sender<()>>, Instant)>,
+    /// Raised when a shutdown begins, for the looks at links that belong to
+    /// no job ([`Actor::inspect`]).
+    closing: watch::Sender<bool>,
     done: bool,
 }
 
@@ -147,15 +190,18 @@ impl Actor {
                 }
             }
             order.push(rec.id);
-            jobs.insert(
-                rec.id,
-                Entry {
-                    rec,
-                    run: None,
-                    meter: SpeedMeter::new(),
-                    removing: None,
-                },
-            );
+            let meta = JobMeta::read(rec.id, rec.meta.as_deref());
+            jobs.insert(rec.id, Entry::new(rec, meta));
+        }
+        // The first `list` tells these places; only later moves are news.
+        let mut place = 0;
+        for id in &order {
+            if let Some(entry) = jobs.get_mut(id) {
+                entry.told_position = entry.is_waiting().then(|| {
+                    place += 1;
+                    place
+                });
+            }
         }
         info!(jobs = order.len(), "core loaded");
 
@@ -173,6 +219,7 @@ impl Actor {
             itx,
             irx,
             shutdown: None,
+            closing: watch::Sender::new(false),
             done: false,
         })
     }
@@ -202,6 +249,7 @@ impl Actor {
                 () = sleep_until(deadline), if deadline.is_some() => {
                     warn!("shutdown: downloads didn't stop in time; saving what we have");
                     self.save_progress().await;
+                    self.settle_unstopped().await;
                     self.finish_shutdown();
                 }
             }
@@ -249,6 +297,7 @@ impl Actor {
             Command::List(reply) => {
                 let _ = reply.send(self.views());
             }
+            Command::Inspect(url, reply) => self.inspect(&url, reply),
             Command::Settings(reply) => {
                 let _ = reply.send(self.settings());
             }
@@ -274,31 +323,74 @@ impl Actor {
                 let _ = reply.send(r);
             }
             Command::PauseAll(reply) => {
-                for id in self.order.clone() {
-                    if self.jobs.get(&id).is_some_and(|e| e.rec.state.can_pause()) {
-                        let _ = self.pause(id).await;
+                // Everything that is waiting or under way, whether or not
+                // it can be paused at this moment: one that can't is told
+                // to the caller, not skipped.
+                let ids = self.visible_where(|e| {
+                    !e.rec.state.is_terminal() && e.rec.state != JobState::Paused
+                });
+                let mut refused = 0;
+                for id in &ids {
+                    if let Err(e) = self.pause(*id).await {
+                        warn!(%id, "pause all: not paused: {e}");
+                        refused += 1;
                     }
                 }
                 // Only now: every queued job has been paused, so freeing a
                 // slot above starts nothing.
                 self.schedule().await;
-                let _ = reply.send(());
+                let _ = reply.send(all_or_some("paused", refused, ids.len()));
             }
             Command::ResumeAll(reply) => {
-                for id in self.order.clone() {
-                    if self
-                        .jobs
-                        .get(&id)
-                        .is_some_and(|e| e.rec.state == JobState::Paused)
-                    {
-                        let _ = self.resume(id).await;
+                // One that is still on its way to paused counts too.
+                let ids =
+                    self.visible_where(|e| e.rec.state == JobState::Paused || e.is_stopping());
+                let mut refused = 0;
+                for id in &ids {
+                    if let Err(e) = self.resume(*id).await {
+                        warn!(%id, "resume all: not resumed: {e}");
+                        refused += 1;
                     }
                 }
                 self.schedule().await;
-                let _ = reply.send(());
+                let _ = reply.send(all_or_some("resumed", refused, ids.len()));
             }
             Command::Shutdown(reply) => self.begin_shutdown(Some(reply)).await,
         }
+    }
+
+    /// Looks at a link in a task of its own: the site may take seconds to
+    /// answer, and the actor has jobs to mind. Nothing here touches a job.
+    fn inspect(&self, url: &str, mut reply: oneshot::Sender<Result<Inspection, CoreError>>) {
+        let url = match jobs::parse_link(url) {
+            Ok(url) => url,
+            Err(e) => {
+                let _ = reply.send(Err(e));
+                return;
+            }
+        };
+        let (media, engine) = (self.media.clone(), self.engine.clone());
+        let mut closing = self.closing.subscribe();
+        tokio::spawn(async move {
+            // A second task, so that an extractor's crash is an answer too.
+            let look = tokio::spawn(async move { media.inspect(&engine, url).await });
+            let stop = look.abort_handle();
+            let looked = tokio::select! {
+                looked = look => looked,
+                // Nobody is waiting for the answer any more.
+                () = reply.closed() => return stop.abort(),
+                // Dropping `reply` tells the caller that the core stopped.
+                () = raised(&mut closing) => return stop.abort(),
+            };
+            let result = looked.unwrap_or_else(|e| {
+                error!("looking at a link crashed: {e}");
+                Err(Failure::new(
+                    FailureKind::Internal,
+                    "the app hit an internal error with this link; try again",
+                ))
+            });
+            let _ = reply.send(result.map_err(CoreError::Failed));
+        });
     }
 
     // ---- helpers ------------------------------------------------------------
@@ -316,11 +408,112 @@ impl Actor {
     }
 
     fn views(&self) -> Vec<JobView> {
+        let mut place = 0;
         self.order
             .iter()
             .filter_map(|id| self.jobs.get(id))
             .filter(|e| e.removing.is_none())
-            .map(|e| view(&e.rec))
+            .map(|e| {
+                let position = e.is_waiting().then(|| {
+                    place += 1;
+                    place
+                });
+                view(e, position)
+            })
+            .collect()
+    }
+
+    /// The job's place among the waiting jobs, 1 for the next to start.
+    fn queue_position(&self, id: JobId) -> Option<usize> {
+        if !self.jobs.get(&id)?.is_waiting() {
+            return None;
+        }
+        let ahead = self
+            .order
+            .iter()
+            .take_while(|j| **j != id)
+            .filter(|j| self.jobs.get(j).is_some_and(Entry::is_waiting))
+            .count();
+        Some(ahead + 1)
+    }
+
+    /// The job as the UIs see it now, and a note of the queue position they
+    /// are about to be told. `None` for a job they no longer know.
+    fn view_to_send(&mut self, id: JobId) -> Option<JobView> {
+        let position = self.queue_position(id);
+        let entry = self.jobs.get_mut(&id).filter(|e| e.removing.is_none())?;
+        entry.told_position = position;
+        Some(view(entry, position))
+    }
+
+    /// Tells the UIs how a job looks now.
+    fn announce(&mut self, id: JobId) {
+        if let Some(v) = self.view_to_send(id) {
+            self.emit(CoreEvent::Changed(v));
+        }
+    }
+
+    /// Tells the UIs about every job whose place in the queue is no longer
+    /// the one they were told. A job that starts, pauses or goes away moves
+    /// all the jobs behind it, and none of those changed state.
+    fn announce_queue(&mut self) {
+        let mut place = 0;
+        let mut moved = Vec::new();
+        for id in &self.order {
+            let Some(entry) = self.jobs.get_mut(id).filter(|e| e.removing.is_none()) else {
+                continue;
+            };
+            let position = entry.is_waiting().then(|| {
+                place += 1;
+                place
+            });
+            if entry.told_position != position {
+                entry.told_position = position;
+                moved.push(view(entry, position));
+            }
+        }
+        for v in moved {
+            self.emit(CoreEvent::Changed(v));
+        }
+    }
+
+    /// Saves `entry.meta` if it differs from what the database has.
+    async fn save_meta(&mut self, id: JobId) {
+        let Some(entry) = self.jobs.get_mut(&id) else {
+            return;
+        };
+        let text = entry.meta.to_json();
+        if entry.rec.meta == text {
+            return;
+        }
+        match self.store.set_meta(id, text.clone()).await {
+            Ok(()) => entry.rec.meta = text,
+            // Left as it was, so the next change tries again.
+            Err(e) => warn!(%id, "couldn't save what is known about the download: {e}"),
+        }
+    }
+
+    /// Ends a job as failed: the kind goes into its details, the words into
+    /// its state.
+    async fn fail(&mut self, id: JobId, failure: Failure) {
+        if let Some(entry) = self.jobs.get_mut(&id) {
+            entry.meta.failure = Some(failure.kind);
+        }
+        self.save_meta(id).await;
+        let reason = failure.message;
+        self.set_state(id, JobState::Failed { reason }).await;
+    }
+
+    /// The jobs the user can see that fit, in list order.
+    fn visible_where(&self, fits: impl Fn(&Entry) -> bool) -> Vec<JobId> {
+        self.order
+            .iter()
+            .filter(|id| {
+                self.jobs
+                    .get(id)
+                    .is_some_and(|e| e.removing.is_none() && fits(e))
+            })
+            .copied()
             .collect()
     }
 
@@ -348,18 +541,25 @@ impl Actor {
             return;
         }
         entry.rec.state = state.clone();
-        let hidden = entry.removing.is_some();
-        let v = view(&entry.rec);
+        let completed = state == JobState::Completed;
         if let Err(e) = self.store.set_state(id, state).await {
             warn!(%id, "couldn't save state: {e}");
         }
-        if !hidden {
-            self.emit(CoreEvent::Changed(v));
+        if completed {
+            // The store stamps the time; read it back so the view shows
+            // the same moment now as after a restart.
+            let saved = match self.store.get_job(id).await {
+                Ok(job) => job.and_then(|j| j.completed_at),
+                Err(_) => None,
+            };
+            entry.rec.completed_at = saved.or_else(|| Some(now_ms()));
         }
+        self.announce(id);
     }
 }
 
-fn view(rec: &JobRecord) -> JobView {
+fn view(entry: &Entry, queue_position: Option<usize>) -> JobView {
+    let (rec, meta) = (&entry.rec, &entry.meta);
     JobView {
         id: rec.id,
         url: rec.url.clone(),
@@ -372,12 +572,53 @@ fn view(rec: &JobRecord) -> JobView {
         total: rec.total,
         downloaded: rec.downloaded,
         created_at: rec.created_at,
-        details: JobDetails::default(),
+        details: JobDetails {
+            title: meta.title.clone(),
+            site: meta.site.clone(),
+            host: host_of(&rec.url),
+            thumbnail: meta.thumbnail.clone(),
+            duration_ms: meta.duration_ms,
+            format: meta
+                .format
+                .as_ref()
+                .map(|f| f.label.clone())
+                .filter(|label| !label.is_empty()),
+            // A job that was under way when the app was killed can have the
+            // kind of an earlier failure saved with it.
+            failure: meta
+                .failure
+                .filter(|_| matches!(rec.state, JobState::Failed { .. })),
+            queue_position,
+            completed_at: rec.completed_at,
+        },
     }
 }
 
-fn failed(reason: String) -> JobState {
-    JobState::Failed { reason }
+/// The answer of an action on many downloads, `refused` of which did not
+/// take it.
+fn all_or_some(action: &'static str, refused: usize, of: usize) -> Result<(), CoreError> {
+    if refused == 0 {
+        Ok(())
+    } else {
+        Err(CoreError::SomeRefused {
+            action,
+            refused,
+            of,
+        })
+    }
+}
+
+/// The host of a link as a person names the site: no `www.` in front.
+fn host_of(url: &str) -> Option<String> {
+    let url = Url::parse(url).ok()?;
+    let host = url.host_str()?;
+    Some(host.strip_prefix("www.").unwrap_or(host).to_owned())
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
 async fn sleep_until(deadline: Option<Instant>) {
@@ -389,4 +630,175 @@ async fn sleep_until(deadline: Option<Instant>) {
 
 fn parse_setting(v: Option<String>) -> Option<u64> {
     v?.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use allmedia_extract::Registry;
+
+    use super::*;
+    use crate::AddRequest;
+
+    /// An actor nobody runs: the test hands it commands one at a time. It
+    /// knows no site and no link is fetched, so its jobs go nowhere.
+    async fn actor_with_paused_jobs(n: usize) -> (Actor, Vec<JobId>) {
+        let mut config = CoreConfig::new(std::env::temp_dir().join("amd-never-written"));
+        config.extractors = Registry::new();
+        let (events, _) = broadcast::channel(64);
+        let mut actor = Actor::load(config, events).await.unwrap();
+        let mut ids = Vec::new();
+        for i in 0..n {
+            let request = AddRequest {
+                paused: true,
+                ..AddRequest::new(format!("http://127.0.0.1:9/{i}.bin"))
+            };
+            ids.push(actor.add(request).await.unwrap());
+        }
+        (actor, ids)
+    }
+
+    async fn pause_all(actor: &mut Actor) -> Result<(), CoreError> {
+        let (tx, rx) = oneshot::channel();
+        actor.command(Command::PauseAll(tx)).await;
+        rx.await.unwrap()
+    }
+
+    async fn resume_all(actor: &mut Actor) -> Result<(), CoreError> {
+        let (tx, rx) = oneshot::channel();
+        actor.command(Command::ResumeAll(tx)).await;
+        rx.await.unwrap()
+    }
+
+    fn states(actor: &Actor) -> Vec<JobState> {
+        actor.views().into_iter().map(|j| j.state).collect()
+    }
+
+    #[tokio::test]
+    async fn pause_all_pauses_the_others_and_names_how_many_refused() {
+        let (mut actor, ids) = actor_with_paused_jobs(4).await;
+        // Two wait in the queue, one is being put together after its
+        // download (which cannot be interrupted), one is paused already.
+        for id in &ids[..2] {
+            actor.jobs.get_mut(id).unwrap().rec.state = JobState::Queued;
+        }
+        actor.jobs.get_mut(&ids[2]).unwrap().rec.state = JobState::Finalizing;
+
+        let answer = pause_all(&mut actor).await;
+        assert!(
+            matches!(
+                answer,
+                Err(CoreError::SomeRefused {
+                    action: "paused",
+                    refused: 1,
+                    of: 3
+                })
+            ),
+            "{answer:?}"
+        );
+        assert_eq!(
+            answer.unwrap_err().to_string(),
+            "1 of 3 downloads couldn't be paused"
+        );
+        assert_eq!(
+            states(&actor),
+            [
+                JobState::Paused,
+                JobState::Paused,
+                JobState::Finalizing,
+                JobState::Paused
+            ]
+        );
+
+        // With nothing left that refuses, it is a plain success again.
+        actor.jobs.get_mut(&ids[2]).unwrap().rec.state = JobState::Completed;
+        assert!(pause_all(&mut actor).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_job_that_cannot_start_leaves_its_slot_to_the_next() {
+        let (mut actor, ids) = actor_with_paused_jobs(2).await;
+        actor.max_active = 1;
+        // A selector this version cannot read, as another version of the
+        // app might have saved it.
+        let first = actor.jobs.get_mut(&ids[0]).unwrap();
+        first.meta.selector = Some("b[height<=".into());
+        for id in &ids {
+            actor.jobs.get_mut(id).unwrap().rec.state = JobState::Queued;
+        }
+
+        actor.schedule().await;
+        let views = actor.views();
+        assert!(
+            matches!(&views[0].state, JobState::Failed { reason } if reason.contains("selector")),
+            "{:?}",
+            views[0].state
+        );
+        assert_eq!(views[0].details.failure, Some(FailureKind::Other));
+        assert_eq!(views[1].state, JobState::Probing);
+    }
+
+    #[tokio::test]
+    async fn resume_all_resumes_the_others_and_names_how_many_refused() {
+        let (mut actor, ids) = actor_with_paused_jobs(3).await;
+        // One job's last run has not let go of it yet.
+        let lingering = tokio::spawn(std::future::pending::<()>());
+        actor.jobs.get_mut(&ids[1]).unwrap().run = Some(Run {
+            generation: u64::MAX,
+            task: lingering.abort_handle(),
+            phase: Phase::Starting,
+            pause_requested: false,
+        });
+        actor.max_active = 1;
+
+        let answer = resume_all(&mut actor).await;
+        assert!(
+            matches!(
+                answer,
+                Err(CoreError::SomeRefused {
+                    action: "resumed",
+                    refused: 1,
+                    of: 3
+                })
+            ),
+            "{answer:?}"
+        );
+        // The slot is held by the lingering run, so the two that were
+        // resumed wait in the queue.
+        assert_eq!(
+            states(&actor),
+            [JobState::Queued, JobState::Paused, JobState::Queued]
+        );
+        lingering.abort();
+    }
+
+    #[tokio::test]
+    async fn what_was_asked_of_a_download_holds_when_shutdown_runs_out_of_time() {
+        let (mut actor, ids) = actor_with_paused_jobs(3).await;
+        let stuck = tokio::spawn(std::future::pending::<()>());
+        // Running, told to pause, removed: none of them has stopped.
+        for (id, pause_requested) in ids.iter().zip([false, true, true]) {
+            actor.set_state(*id, JobState::Downloading).await;
+            actor.jobs.get_mut(id).unwrap().run = Some(Run {
+                generation: u64::MAX,
+                task: stuck.abort_handle(),
+                phase: Phase::Starting,
+                pause_requested,
+            });
+        }
+        actor.jobs.get_mut(&ids[2]).unwrap().removing = Some(false);
+
+        actor.settle_unstopped().await;
+        let saved: Vec<_> = actor.store.list_jobs().await.unwrap();
+        let saved: Vec<_> = saved.into_iter().map(|j| (j.id, j.state)).collect();
+        assert_eq!(
+            saved,
+            [
+                // Loads as queued next time.
+                (ids[0], JobState::Downloading),
+                (ids[1], JobState::Paused),
+            ]
+        );
+    }
 }

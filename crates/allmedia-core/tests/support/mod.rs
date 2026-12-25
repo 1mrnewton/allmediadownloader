@@ -1,0 +1,299 @@
+//! Shared by the core's end-to-end tests: a folder per test, a config for
+//! fast tests, and waiting for a job to get somewhere.
+
+#![allow(dead_code, clippy::unwrap_used)]
+
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use allmedia_core::{CoreConfig, CoreHandle, FailureKind, JobId, JobState, JobView};
+use allmedia_extract::{
+    BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Generic, Registry, Url,
+    types::{Format, FormatKind, Headers, MediaInfo, Protocol},
+};
+use allmedia_net::{NetConfig, RetryPolicy};
+use allmedia_testkit::Server;
+
+pub(crate) const KIB: usize = 1024;
+
+/// A folder for one test, inside the build's `target/` folder so nothing is
+/// written elsewhere on the machine. It is deleted when the test passes and
+/// kept for a look when it fails.
+pub(crate) struct TestDir(PathBuf);
+
+impl std::ops::Deref for TestDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+pub(crate) fn temp_dir(name: &str) -> TestDir {
+    let dir =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("core-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    TestDir(dir)
+}
+
+pub(crate) fn config(dir: &Path) -> CoreConfig {
+    let mut c = CoreConfig::new(dir.join("downloads"));
+    c.connections = 4;
+    c.progress_interval = Duration::from_millis(20);
+    c.save_interval = Duration::from_millis(50);
+    c.net = NetConfig {
+        retry: RetryPolicy {
+            max_attempts: 2,
+            base_delay: Duration::from_millis(10),
+            max_delay: Duration::from_millis(50),
+        },
+        ..NetConfig::default()
+    };
+    c
+}
+
+pub(crate) async fn job(core: &CoreHandle, id: JobId) -> JobView {
+    core.list()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|j| j.id == id)
+        .unwrap()
+}
+
+/// Polls until `f` holds for the job, or panics after 10 s.
+pub(crate) async fn wait_for(
+    core: &CoreHandle,
+    id: JobId,
+    what: &str,
+    f: impl Fn(&JobView) -> bool,
+) -> JobView {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let j = job(core, id).await;
+        if f(&j) {
+            return j;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {what}: {j:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+pub(crate) fn is(state: JobState) -> impl Fn(&JobView) -> bool {
+    move |j| j.state == state
+}
+
+/// Polls until `f` holds, or panics after 10 s.
+pub(crate) async fn wait_until(what: &str, f: impl Fn() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !f() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Makes the server cut every download connection after 300 KiB. The engine
+/// tries a cut connection again five times, so a connection whose piece of
+/// the file is 2048 KiB or more saves some progress and never reaches the
+/// end; the download would fail after about 15 s, past a test's own time
+/// limit. A test can so catch a download part-way without depending on
+/// timing. The cut is above the engine's write buffer (256 KiB), so every
+/// try gets bytes to disk.
+pub(crate) fn hold_back(server: &Server) {
+    server.state.drop_after.store(300 * KIB, Ordering::SeqCst);
+    server.state.drops_left.store(usize::MAX, Ordering::SeqCst);
+}
+
+/// Ends [`hold_back`]: connections run to the end again.
+pub(crate) fn let_through(server: &Server) {
+    server.state.drops_left.store(0, Ordering::SeqCst);
+}
+
+/// The first byte of a `Range` header value such as `bytes=100-199`.
+pub(crate) fn range_start(range: &str) -> usize {
+    let (start, _) = range
+        .strip_prefix("bytes=")
+        .unwrap()
+        .split_once('-')
+        .unwrap();
+    start.parse().unwrap()
+}
+
+/// The ranges asked for since `from` (an earlier length of the server's
+/// range log), without the one-byte probes.
+pub(crate) fn ranges_since(server: &Server, from: usize) -> Vec<String> {
+    server.state.range_log.lock().unwrap()[from..]
+        .iter()
+        .filter(|r| *r != "bytes=0-0")
+        .cloned()
+        .collect()
+}
+
+/// Waits for the job to fail and returns it with the words of its failure.
+pub(crate) async fn wait_for_failure(core: &CoreHandle, id: JobId) -> (JobView, String) {
+    let failed = wait_for(core, id, "failure", |j| {
+        matches!(j.state, JobState::Failed { .. })
+    })
+    .await;
+    let JobState::Failed { reason } = failed.state.clone() else {
+        unreachable!()
+    };
+    (failed, reason)
+}
+
+/// Waits for the job to fail and checks the kind; the words must be there
+/// too. Returns the words.
+pub(crate) async fn expect_failure(core: &CoreHandle, id: JobId, kind: FailureKind) -> String {
+    let (failed, reason) = wait_for_failure(core, id).await;
+    assert_eq!(failed.details.failure, Some(kind), "{reason}");
+    assert!(reason.contains(' '), "words for a person: {reason:?}");
+    reason
+}
+
+type Answer = Box<dyn Fn(&Url) -> Result<Extraction, ExtractError> + Send + Sync>;
+
+/// Stands in for a site: every link whose path starts with `/watch/` is one
+/// of its pages. The test says what a page answers, and can change that
+/// while the core runs. Clones share the answer.
+#[derive(Clone)]
+pub(crate) struct Site {
+    answer: Arc<Mutex<Answer>>,
+    extractions: Arc<AtomicUsize>,
+    silent: Arc<AtomicBool>,
+}
+
+impl Site {
+    pub(crate) const ID: &'static str = "testsite";
+
+    pub(crate) fn new(
+        answer: impl Fn(&Url) -> Result<Extraction, ExtractError> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            answer: Arc::new(Mutex::new(Box::new(answer))),
+            extractions: Arc::default(),
+            silent: Arc::default(),
+        }
+    }
+
+    /// What the site's pages answer from now on.
+    pub(crate) fn set(
+        &self,
+        answer: impl Fn(&Url) -> Result<Extraction, ExtractError> + Send + Sync + 'static,
+    ) {
+        *self.answer.lock().unwrap() = Box::new(answer);
+    }
+
+    /// While `on`, a look at a page never gets an answer, like a site that
+    /// has stopped responding. Looks that began meanwhile stay unanswered.
+    pub(crate) fn go_silent(&self, on: bool) {
+        self.silent.store(on, Ordering::SeqCst);
+    }
+
+    /// How often a page of the site was looked at.
+    pub(crate) fn extractions(&self) -> usize {
+        self.extractions.load(Ordering::SeqCst)
+    }
+
+    /// This site, with the generic extractor for every other link.
+    pub(crate) fn registry(&self) -> Registry {
+        let mut registry = Registry::new();
+        registry.add(self.clone());
+        registry.set_fallback(Generic);
+        registry
+    }
+}
+
+impl Extractor for Site {
+    fn id(&self) -> &'static str {
+        Self::ID
+    }
+
+    fn matches(&self, url: &Url) -> bool {
+        url.path().starts_with("/watch/")
+    }
+
+    fn extract<'a>(
+        &'a self,
+        _cx: &'a ExtractCx,
+        url: &'a Url,
+    ) -> BoxFuture<'a, Result<Extraction, ExtractError>> {
+        Box::pin(async move {
+            self.extractions.fetch_add(1, Ordering::SeqCst);
+            if self.silent.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            (self.answer.lock().unwrap())(url)
+        })
+    }
+}
+
+/// A page of [`Site`] with these formats.
+pub(crate) fn media(page: &Url, title: &str, formats: Vec<Format>) -> MediaInfo {
+    MediaInfo {
+        extractor: Site::ID.into(),
+        id: "1".into(),
+        title: title.into(),
+        webpage_url: page.clone(),
+        uploader: None,
+        description: None,
+        timestamp: None,
+        duration_ms: None,
+        thumbnails: Vec::new(),
+        formats,
+        subtitles: Vec::new(),
+        http_headers: Headers::new(),
+        drm: false,
+        is_live: false,
+    }
+}
+
+/// [`media`] as an extractor's answer.
+pub(crate) fn page(
+    page: &Url,
+    title: &str,
+    formats: Vec<Format>,
+) -> Result<Extraction, ExtractError> {
+    Ok(Extraction::Media(Box::new(media(page, title, formats))))
+}
+
+/// An MP4 file with video and sound, `height` pixels high, at `url`.
+pub(crate) fn mp4(id: &str, height: u32, url: Url) -> Format {
+    Format {
+        id: id.into(),
+        kind: FormatKind::Muxed,
+        protocol: Protocol::Http,
+        url,
+        ext: "mp4".into(),
+        vcodec: None,
+        acodec: None,
+        width: Some(height * 16 / 9),
+        height: Some(height),
+        fps: None,
+        tbr_kbps: None,
+        filesize: None,
+        language: None,
+        note: None,
+        http_headers: Headers::new(),
+    }
+}
