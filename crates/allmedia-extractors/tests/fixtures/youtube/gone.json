@@ -1,20 +1,7 @@
 {
- "playabilityStatus": {
-  "status": "ERROR",
-  "reason": "This video is unavailable",
-  "errorScreen": {
-   "playerInterstitialRenderer": {
-    "content": {
-     "interstitialViewModel": {
-      "title": {
-       "content": "Video unavailable"
-      },
-      "description": {
-       "content": "This video is unavailable"
-      }
-     }
-    }
-   }
+  "playabilityStatus": {
+    "status": "ERROR",
+    "reason": "This video is unavailable",
+    "errorScreen": {"playerInterstitialRenderer": {"content": {"interstitialViewModel": {"description": {"content": "This video is unavailable"}}}}}
   }
- }
 }
