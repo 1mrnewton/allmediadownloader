@@ -280,6 +280,34 @@ async fn a_post_is_repeated_when_the_proxy_did_not_pass_it_on() {
     assert_eq!(heads.lock().unwrap().len(), 3);
 }
 
+/// The proxy sees every request, so it needs its login each time. The site a
+/// redirect leads to needs nothing.
+#[tokio::test]
+async fn the_proxy_gets_its_login_again_after_a_redirect() {
+    let (addr, heads) = proxy_saying(
+        b"HTTP/1.1 302 Found\r\nLocation: http://cdn.example/f\r\n\
+          Content-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let config = NetConfig {
+        max_redirects: 1,
+        ..through(&format!("http://{addr}"))
+    };
+    let err = failure(&config, LINKS[0]).await;
+    assert_eq!(err.proxy_failure(), None);
+    let heads = heads.lock().unwrap();
+    for (head, link) in heads
+        .iter()
+        .zip(["http://files.example/", "http://cdn.example/"])
+    {
+        assert!(head.starts_with(&format!("GET {link}")), "{head}");
+        // Basic, someone:hunter2
+        let login = "proxy-authorization: Basic c29tZW9uZTpodW50ZXIy\r\n";
+        assert!(head.contains(login), "{head}");
+    }
+    assert_eq!(heads.len(), 2);
+}
+
 /// Sent around `Net`, which knows the proxy. The kind is still there.
 #[tokio::test]
 async fn errors_of_the_bare_client_tell_the_proxy_too() {

@@ -20,6 +20,7 @@ mod error;
 mod limiter;
 mod link;
 mod proxy;
+mod redirect;
 mod retry;
 
 pub use client::{Net, NetResponse};

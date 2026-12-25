@@ -1,20 +1,17 @@
-use std::{cell::RefCell, fmt, time::Duration};
+use std::{fmt, time::Duration};
 
 use bytes::Bytes;
-use reqwest::{Method, Request, RequestBuilder, Response, StatusCode, header::HeaderMap, redirect};
+use reqwest::{Method, Request, RequestBuilder, Response, StatusCode, header::HeaderMap};
 use tracing::{debug, warn};
 use url::Url;
 
 use crate::{
-    HostLimiter, HostPermit, NetConfig, NetError, ProxyFailure, RetryPolicy, link::ShortUrl,
-    proxy::Proxies, retry::retry_after,
+    HostLimiter, HostPermit, NetConfig, NetError, ProxyFailure, RetryPolicy,
+    link::ShortUrl,
+    proxy::Proxies,
+    redirect::{self, Kept},
+    retry::retry_after,
 };
-
-tokio::task_local! {
-    /// The link the last redirect led to, if the request being sent in this
-    /// task was redirected. An error of `reqwest` names the first link only.
-    static REDIRECTED_TO: RefCell<Option<Url>>;
-}
 
 /// The shared HTTP client. Cheap to clone; clones share connections and limits.
 #[derive(Debug, Clone)]
@@ -32,7 +29,10 @@ impl Net {
             .user_agent(&config.user_agent)
             .connect_timeout(config.connect_timeout)
             .read_timeout(config.read_timeout)
-            .redirect(redirect_policy(config.max_redirects))
+            .redirect(redirect::policy(config.max_redirects))
+            // It would be the previous link with its query, which can hold a
+            // key, and in place of the one the caller set.
+            .referer(false)
             // Per-host limits are enforced by `HostLimiter`; keep enough idle
             // connections around to reuse them all.
             .pool_max_idle_per_host(config.max_connections_per_host);
@@ -65,6 +65,10 @@ impl Net {
     }
 
     /// The underlying client, for building requests.
+    ///
+    /// One that is also sent with it, and not with [`Net::send`], goes out
+    /// without a host slot and is not retried. A `Referer` it carries then
+    /// also goes to other sites it is redirected to.
     pub fn client(&self) -> &reqwest::Client {
         &self.client
     }
@@ -92,6 +96,12 @@ impl Net {
     /// Use [`Net::send_any`] to read what the server says when it refuses.
     /// Requests with a streaming body can't be cloned and are sent once.
     /// [`RetryPolicy`] says which failures are retried for which method.
+    ///
+    /// Redirects are followed, up to [`NetConfig::max_redirects`]. A redirect
+    /// to another origin (scheme, host or port) leaves behind what the first
+    /// one was given: `Cookie`, `Authorization`, a login in the link and
+    /// `Referer`. All other headers go along. Within the same origin nothing
+    /// is left behind, and no `Referer` is added in either case.
     pub async fn send(&self, request: Request) -> Result<NetResponse, NetError> {
         let response = self.send_any(request).await?;
         match response.status_error() {
@@ -109,8 +119,9 @@ impl Net {
     /// returns the last reply whatever its status, so the caller can read the
     /// headers and body of a refusal. Check [`NetResponse::status`] first.
     ///
-    /// An `Err` means the site gave no reply: the connection or the proxy
-    /// failed, or there were too many redirects.
+    /// An `Err` means there is no such reply: the connection or the proxy
+    /// failed, or the redirects were too many or led to a link that can't be
+    /// fetched ([`NetError::BadRedirect`]).
     pub async fn send_any(&self, request: Request) -> Result<NetResponse, NetError> {
         let url = request.url().clone();
         let method = request.method().clone();
@@ -127,21 +138,13 @@ impl Net {
                 None
             };
 
-            let (result, redirected_to) = REDIRECTED_TO
-                .scope(RefCell::new(None), async {
-                    let result = self.client.execute(current).await;
-                    (result, REDIRECTED_TO.with(RefCell::take))
-                })
-                .await;
-            let next = next.filter(|_| {
-                RetryPolicy::repeats_after_redirect(&method) || redirected_to.is_none()
-            });
+            let mut followed = 0;
+            let result = self.follow(current, &mut followed).await;
+            let next =
+                next.filter(|_| RetryPolicy::repeats_after_redirect(&method) || followed == 0);
 
             let wait_headers: Option<HeaderMap> = match result {
                 Ok(response) => {
-                    if let Some(err) = self.proxy_login_error(&response) {
-                        return Err(err);
-                    }
                     let status = response.status();
                     if next.is_none() || !RetryPolicy::repeats_after_status(&method, status) {
                         return Ok(NetResponse {
@@ -153,13 +156,6 @@ impl Net {
                     Some(response.headers().clone())
                 }
                 Err(err) => {
-                    let err = match redirected_to {
-                        // Not the first link: that one did answer. One redirect
-                        // too many already names the link that sent it.
-                        Some(url) if !err.is_redirect() => err.with_url(url),
-                        _ => err,
-                    };
-                    let err = self.transport_error(err);
                     if next.is_none() || !RetryPolicy::repeats_after_error(&method, &err) {
                         return Err(err);
                     }
@@ -174,6 +170,35 @@ impl Net {
             tokio::time::sleep(self.retry.delay(attempt, wait_headers.as_ref())).await;
             current = next;
             attempt += 1;
+        }
+    }
+
+    /// Sends `request` once, and on to wherever redirects lead. `followed`
+    /// counts them, also when the result is an error.
+    async fn follow(
+        &self,
+        mut request: Request,
+        followed: &mut usize,
+    ) -> Result<Response, NetError> {
+        loop {
+            let kept = Kept::of(&request);
+            let response = redirect::execute(&self.client, request, *followed)
+                .await
+                .map_err(|e| self.transport_error(e))?;
+            if let Some(err) = self.proxy_login_error(&response) {
+                return Err(err);
+            }
+            let Some(to) = redirect::target(&response) else {
+                return Ok(response);
+            };
+            if !matches!(to.scheme(), "http" | "https") {
+                return Err(NetError::BadRedirect { to });
+            }
+            let Some(next) = kept.redirected(response.status(), to) else {
+                return Ok(response);
+            };
+            request = next;
+            *followed += 1;
         }
     }
 
@@ -200,16 +225,6 @@ impl Net {
             source: None,
         })
     }
-}
-
-/// Follows up to `max` redirects and notes the last one in [`REDIRECTED_TO`].
-fn redirect_policy(max: usize) -> redirect::Policy {
-    let limited = redirect::Policy::limited(max);
-    redirect::Policy::custom(move |attempt| {
-        // Not set for requests sent through `Net::client` directly.
-        let _ = REDIRECTED_TO.try_with(|to| to.replace(Some(attempt.url().clone())));
-        limited.redirect(attempt)
-    })
 }
 
 /// Makes `ring` the process-wide rustls crypto provider. Safe to call many

@@ -39,6 +39,9 @@ pub enum NetError {
         /// What went wrong below, if there is more to say. Without a link.
         source: Option<reqwest::Error>,
     },
+    /// The server redirected to a link that is neither `http` nor `https`
+    /// (`ftp://`, `magnet:`...). `to` is the full link, so don't log it.
+    BadRedirect { to: Url },
 }
 
 impl NetError {
@@ -128,6 +131,11 @@ impl fmt::Display for NetError {
                 let what = proxy_cause(*failure, &name, source.as_ref());
                 write!(f, "network error: {what}")
             }
+            Self::BadRedirect { to } => write!(
+                f,
+                "network error: the server redirected to a link that can't be fetched ({})",
+                ShortUrl(to)
+            ),
         }
     }
 }
@@ -152,6 +160,10 @@ impl fmt::Debug for NetError {
                 .field("failure", failure)
                 .field("proxy", &ShortUrl(proxy))
                 .field("source", &source.as_ref().map(Shortened))
+                .finish(),
+            Self::BadRedirect { to } => f
+                .debug_struct("BadRedirect")
+                .field("to", &ShortUrl(to))
                 .finish(),
         }
     }
@@ -451,7 +463,7 @@ mod tests {
             .with_url(link.clone());
 
         for e in [
-            NetError::NoHost(headless),
+            NetError::NoHost(headless.clone()),
             NetError::NoHost(link.clone()),
             NetError::Transport(ours()),
             NetError::Transport(theirs),
@@ -463,8 +475,10 @@ mod tests {
             NetError::Proxy {
                 failure: ProxyFailure::Refused,
                 proxy: link.clone(),
-                source: None,
+                source: Some(ours()),
             },
+            NetError::BadRedirect { to: headless },
+            NetError::BadRedirect { to: link.clone() },
         ] {
             for text in [e.to_string(), format!("{e:?}"), format!("{e:#?}")] {
                 assert!(text.contains("files.example"), "{text}");
