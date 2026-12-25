@@ -437,6 +437,51 @@ fn audio_copied_into_m4a() {
 
 #[test]
 #[ignore = "needs ffmpeg"]
+fn mp3_of_a_low_rate_in_mp4() {
+    let folder = scratch("low-rate");
+    for rate in [8000, 11025, 44100] {
+        let sound = format!("-f lavfi -i sine=440:r={rate}:d=2");
+        ffmpeg(&folder, &format!("{sound} -c:a libmp3lame {rate}.mp3"));
+        ffmpeg(&folder, &format!("{sound} -c:a aac {rate}.m4a"));
+        let mp3 = || {
+            Input::new(
+                folder.join(format!("{rate}.mp3")),
+                vec![stream(AudioCodec::Mp3, Container::Mp3)],
+            )
+        };
+        let out = Output::new(folder.join("out.mp4"), Container::Mp4);
+        for op in [
+            MediaOp::Remux {
+                input: mp3(),
+                out: out.clone(),
+            },
+            MediaOp::ExtractAudio {
+                input: mp3(),
+                out: out.clone(),
+                convert: None,
+            },
+            MediaOp::ExtractAudio {
+                input: Input::new(folder.join(format!("{rate}.m4a")), vec![aac()]),
+                out: out.clone(),
+                convert: Some(AudioTarget::new(AudioCodec::Mp3)),
+            },
+        ] {
+            let what = op.spec().to_string();
+            run(op).unwrap_or_else(|error| panic!("{rate} Hz, {what}: {error}"));
+            holds(&out.path, &["mp3"], SECONDS);
+            let rate = rate.to_string();
+            let found = probe(&out.path);
+            assert_eq!(
+                found.stream(0, "sample_rate"),
+                Some(rate.as_str()),
+                "{what}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
 fn film_sound_can_be_made_opus() {
     // The usual layout of six channels is one the encoder does not take,
     // and 256 kbit/s is the most it takes for one.

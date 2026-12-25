@@ -536,9 +536,15 @@ fn output_format(args: &mut Vec<OsString>, out: Container, tracks: &[Track]) {
         let mut copied = tracks.iter().filter(|track| track.work == Work::Copy);
         copied.any(|track| track.codec == codec)
     };
+    let to_mp3 =
+        |track: &Track| matches!(track.work, Work::Convert(to) if to.codec == AudioCodec::Mp3);
     if is_mp4 && has("flac") {
         // Versions before 5 want to hear that this is meant.
         push(args, ["-strict", "experimental"]);
+    } else if is_mp4 && (has("mp3") || tracks.iter().any(to_mp3)) {
+        // Below 16 kHz the standard has no MP3 in MP4. Players play it, and
+        // ffmpeg writes it when it is told to.
+        push(args, ["-strict", "unofficial"]);
     }
     if out == Container::M4a && ["opus", "flac", "mp3"].iter().any(|codec| has(codec)) {
         // The muxer for M4A turns these away, though there are such files,
@@ -969,6 +975,7 @@ mod tests {
         assert!(args("alac").ends_with("-c:0 copy -f ipod file:/dl/out"));
         assert!(args("opus").ends_with("-c:0 copy -f mp4 -brand M4A  file:/dl/out"));
         assert!(args("flac").ends_with("-strict experimental -f mp4 -brand M4A  file:/dl/out"));
+        assert!(args("mp3").ends_with("-strict unofficial -f mp4 -brand M4A  file:/dl/out"));
     }
 
     #[test]
