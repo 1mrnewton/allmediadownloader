@@ -773,6 +773,46 @@ async fn chunk_errors_name_the_link() {
     );
 }
 
+/// The body of a refusal is extra: whatever is wrong with it, what came of it
+/// is returned, and soon.
+#[tokio::test]
+async fn text_within_takes_what_arrives() {
+    let net = Net::new(&fast_retry_config()).unwrap();
+    let read = async |url: Url, limit| {
+        let res = net.send_builder_any(net.get(url)).await.unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        let start = Instant::now();
+        let text = res.text_within(Duration::from_millis(200), limit).await;
+        assert!(start.elapsed() < Duration::from_secs(5));
+        text
+    };
+
+    // Whole, and longer than wanted.
+    let whole = Reply {
+        body: "removed",
+        ..Reply::status("404 Not Found")
+    };
+    let (url, _) = serve(vec![whole]).await;
+    assert_eq!(read(url.clone(), 100).await, "removed");
+    assert_eq!(read(url, 3).await, "rem");
+
+    // Broken off.
+    let cut = b"HTTP/1.1 404 Not Found\r\nContent-Length: 10\r\n\r\nhalf";
+    let url = Url::parse(&format!("http://{}/f", raw_server(cut).await)).unwrap();
+    assert_eq!(read(url, 100).await, "half");
+
+    // Stalled.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = Url::parse(&format!("http://{}/f", listener.local_addr().unwrap())).unwrap();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_request(&mut socket).await;
+        socket.write_all(cut).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    });
+    assert_eq!(read(url, 100).await, "half");
+}
+
 #[tokio::test]
 async fn message_names_an_invalid_header() {
     let net = Net::new(&fast_retry_config()).unwrap();

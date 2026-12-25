@@ -256,4 +256,25 @@ impl NetResponse {
         let url = self.url().clone();
         self.response.text().await.map_err(|e| body_error(e, &url))
     }
+
+    /// What arrives of the body within `wait`, as text, up to `limit` bytes.
+    ///
+    /// For the body of a refusal. It only explains a status that is known
+    /// already, so when it breaks off or stalls, that must not hide the status
+    /// behind an error of its own or keep the caller waiting.
+    pub async fn text_within(mut self, wait: Duration, limit: usize) -> String {
+        let mut body = Vec::new();
+        let read = async {
+            while let Ok(Some(chunk)) = self.chunk().await {
+                let room = limit - body.len();
+                body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+                if body.len() == limit {
+                    break;
+                }
+            }
+        };
+        // Out of time: what came until then has to do.
+        let _ = tokio::time::timeout(wait, read).await;
+        String::from_utf8_lossy(&body).into_owned()
+    }
 }

@@ -33,14 +33,18 @@ full.
 
 `send_any` returns the last reply whatever its status, so you can read its
 headers and body. Use it for APIs that explain a refusal in the reply.
+`text_within` reads such a body: if it breaks off or stalls you get what came,
+and still have the status.
 
 ```rust
 # use allmedia_net::{Net, NetError, Url};
+# use std::time::Duration;
 # async fn run(net: Net, url: Url) -> Result<(), NetError> {
 let res = net.send_builder_any(net.get(url)).await?;
 if !res.status().is_success() {
     let wait = res.retry_after(); // how long the server asks us to wait
-    let why = res.text().await?;  // e.g. {"error":"removed by its owner"}
+    // e.g. {"error":"removed by its owner"}
+    let why = res.text_within(Duration::from_secs(5), 64 * 1024).await;
     # let _ = (wait, why);
 }
 # Ok(()) }
