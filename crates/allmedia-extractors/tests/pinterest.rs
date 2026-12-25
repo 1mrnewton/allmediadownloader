@@ -293,28 +293,38 @@ async fn a_stream_that_cannot_be_read() {
 #[tokio::test]
 async fn a_stream_among_several_items() {
     let link = "https://www.pinterest.com/pin/1/";
-    let entries = async |page: Page| {
+    let read = async |page: Page| {
         let (cx, _, _) = site(&[("1", CAROUSEL)], vec![page]).await;
         extract(&cx, link).await.map(|found| match found {
-            Extraction::Playlist(list) => list.entries,
+            Extraction::Playlist(list) => (list.title.expect("title"), list.entries),
             other => panic!("expected a playlist, got {other:?}"),
         })
     };
-    let all = entries(playlist(CAROUSEL_PLAYLIST, master("one"))).await;
-    let all = all.expect("both");
+    let all = read(playlist(CAROUSEL_PLAYLIST, master("one"))).await;
+    let (title, all) = all.expect("both");
+    assert_eq!(title, "Paper boat");
     assert_eq!(all.len(), 2);
     let PlaylistEntry::Media(video) = &all[0] else {
         panic!("expected a video, got {:?}", all[0]);
     };
     assert_eq!(default_choice(video), "hls-720p-1553+hls-audio-eng");
 
-    // Without its only stream there is no video, but still the picture.
-    let refused = playlist(CAROUSEL_PLAYLIST, "").with_status(403);
-    let rest = entries(refused).await.expect("the picture");
-    assert!(matches!(rest.as_slice(), [PlaylistEntry::Url { .. }]));
+    // Without its only stream there is no video, but still the picture. The
+    // title says what is missing.
+    for (name, want) in [
+        ("protected", "Paper boat (without 1 protected video)"),
+        ("refused", "Paper boat (without 1 video that doesn't open)"),
+    ] {
+        let case = UNREADABLE.iter().find(|case| case.name == name);
+        let case = case.expect("case");
+        let page = playlist(CAROUSEL_PLAYLIST, case.body).with_status(case.status);
+        let (title, rest) = read(page).await.expect("the picture");
+        assert_eq!(title, want);
+        assert!(matches!(rest.as_slice(), [PlaylistEntry::Url { .. }]));
+    }
     // It may be there later.
     let busy = playlist(CAROUSEL_PLAYLIST, "").with_status(503);
-    let error = entries(busy).await.expect_err("busy");
+    let error = read(busy).await.expect_err("busy");
     assert_eq!(error.http_status(), Some(503));
 }
 

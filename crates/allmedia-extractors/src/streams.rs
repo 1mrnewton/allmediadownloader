@@ -33,7 +33,8 @@ use crate::frame;
 /// Opens the streams of every video in `found`.
 ///
 /// A video in a playlist that turns out to have nothing to download is left
-/// out, unless it is the last one or asking again later may help.
+/// out, and the title says so. If nothing else is in it, or asking again later
+/// may help, that is the error.
 pub(crate) async fn open(
     cx: &ExtractCx,
     mut found: Extraction,
@@ -42,6 +43,7 @@ pub(crate) async fn open(
         Extraction::Media(info) => open_video(cx, info).await?,
         Extraction::Playlist(list) => {
             let mut refusal = None;
+            let (mut protected, mut closed) = (0, 0);
             let mut entries = Vec::with_capacity(list.entries.len());
             for mut entry in std::mem::take(&mut list.entries) {
                 if let PlaylistEntry::Media(info) = &mut entry
@@ -51,6 +53,10 @@ pub(crate) async fn open(
                         return Err(error);
                     }
                     warn!(extractor = %info.extractor, id = %info.id, %error, "video left out");
+                    match error {
+                        ExtractError::Drm => protected += 1,
+                        _ => closed += 1,
+                    }
                     keep_worse(&mut refusal, error);
                     continue;
                 }
@@ -60,10 +66,29 @@ pub(crate) async fn open(
                 return Err(error);
             }
             list.entries = entries;
+            if let Some(left_out) = left_out(protected, closed) {
+                let title = list.title.as_deref().unwrap_or(&list.id);
+                list.title = Some(format!("{title} ({left_out})"));
+            }
         }
         _ => {}
     }
     Ok(found)
+}
+
+/// Says in words for the title which videos are missing: those under DRM, and
+/// those the site didn't give for another reason.
+fn left_out(protected: usize, closed: usize) -> Option<String> {
+    let videos = |n: usize| if n == 1 { "video" } else { "videos" };
+    let mut parts = Vec::new();
+    if protected > 0 {
+        parts.push(format!("{protected} protected {}", videos(protected)));
+    }
+    if closed > 0 {
+        let doesnt = if closed == 1 { "doesn't" } else { "don't" };
+        parts.push(format!("{closed} {} that {doesnt} open", videos(closed)));
+    }
+    (!parts.is_empty()).then(|| format!("without {}", parts.join(" and ")))
 }
 
 /// Puts the qualities inside the streams of `info` in the place of the
@@ -217,6 +242,22 @@ mod tests {
             width: size.map(|s| s.0),
             height: size.map(|s| s.1),
             ..new_format("a", url, "mp4")
+        }
+    }
+
+    #[test]
+    fn what_a_title_says_is_missing() {
+        for (protected, closed, want) in [
+            (0, 0, None),
+            (1, 0, Some("without 1 protected video")),
+            (0, 1, Some("without 1 video that doesn't open")),
+            (
+                3,
+                2,
+                Some("without 3 protected videos and 2 videos that don't open"),
+            ),
+        ] {
+            assert_eq!(left_out(protected, closed).as_deref(), want);
         }
     }
 
