@@ -433,6 +433,42 @@ fn several_downloads_are_counted(cx: &mut TestAppContext) {
     assert!(file.exists());
 }
 
+#[gpui::test]
+fn unfinished_downloads_are_counted_in_the_question(cx: &mut TestAppContext) {
+    let mut screen = open("remove-counts", cx);
+    let ids = [
+        screen.show("a.zip", JobState::Paused),
+        screen.show("b.zip", JobState::Completed),
+        screen.show("c.zip", failed()),
+    ];
+    let question = screen.read(|view| view.list.remove_question(&ids)).unwrap();
+    assert!(
+        question.body.starts_with("2 of them aren’t finished."),
+        "{}",
+        question.body
+    );
+    // Finished ones alone lose nothing.
+    assert!(screen.read(|view| view.list.remove_question(&ids[1..2]).is_none()));
+}
+
+#[gpui::test]
+fn a_change_that_some_refuse_is_told_with_the_numbers(cx: &mut TestAppContext) {
+    let mut screen = open("some-refused", cx);
+    let known = screen.download("/a.bin", 4 << 20, JobState::Downloading);
+    // The core knows nothing of this one and refuses.
+    let unknown = screen.show("b.zip", JobState::Downloading);
+    screen.select(&[known, unknown]);
+    screen.focus_list();
+    screen.keys("space");
+    screen.until("the first to be paused", |view| {
+        view.list.get(known).unwrap().job.state == JobState::Paused
+    });
+    screen.a_while();
+    let toasts = screen.read(|view| view.toasts.clone());
+    let said = toasts.read_with(screen.cx, |toasts, _| toasts.texts());
+    assert_eq!(said, ["1 of 2 downloads couldn’t be paused."]);
+}
+
 // ---- keys while something is open -------------------------------------------
 
 #[gpui::test]

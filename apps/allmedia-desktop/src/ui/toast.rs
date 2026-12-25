@@ -291,6 +291,12 @@ impl Toasts {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn texts(&self) -> Vec<SharedString> {
+        let entries = self.queue.entries.iter();
+        entries.map(|entry| entry.toast.text.clone()).collect()
+    }
+
     pub(crate) fn show(&mut self, toast: Toast, cx: &mut Context<Self>) {
         self.queue.push(toast, Instant::now());
         self.changed(cx);

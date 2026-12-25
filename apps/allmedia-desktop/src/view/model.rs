@@ -1017,11 +1017,18 @@ impl Downloads {
             _ => None,
         };
         let on_disk = losing.iter().map(|row| row.job.downloaded).sum();
+        // One that failed with nothing on disk isn't finished either. But it
+        // does not stop: it has.
+        let unfinished = if on_disk > 0 {
+            self.those(ids, |row| row.state() != State::Done).len()
+        } else {
+            losing.len()
+        };
         (!losing.is_empty()).then(|| {
             words::remove_question(
                 ids.len(),
                 only,
-                losing.len(),
+                unfinished,
                 on_disk,
                 self.with_file(ids).len(),
             )
