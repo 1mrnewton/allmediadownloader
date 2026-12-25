@@ -37,10 +37,14 @@ pub mod bencode;
 mod info_hash;
 pub mod magnet;
 pub mod metainfo;
+pub mod peer;
+mod peer_id;
+pub mod tracker;
 
 pub use info_hash::{InfoHash, ParseInfoHashError};
 pub use magnet::Magnet;
 pub use metainfo::{Info, Metainfo};
+pub use peer_id::PeerId;
 
 /// Runs the examples of the README as tests, so they cannot go stale.
 #[cfg(doctest)]
