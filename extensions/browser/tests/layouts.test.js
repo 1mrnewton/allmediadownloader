@@ -17,11 +17,30 @@ const GAPS = [SOON, 45_000, 10 * 60_000];
 
 const token = (seed) => seed.repeat(15);
 
+/** What servers call the first and the second video, where all playlists of both lie in one folder. */
+const IDS = {
+  film: ["film1", "film2"],
+  number: ["1001", "2002"],
+  "short id": ["a81f22c", "b72e11d"],
+  "random name": ["aB3x9Kd2", "cD4y8Le3"],
+  "word and number": ["video-1001", "video-2002"],
+  uuid: ["0b9a1c5e-7d3f-4a2b-8c6d-1e2f3a4b5c6d", "f1e2d3c4-b5a6-4978-8695-a4b3c2d1e0f9"],
+  "long id": [token("9f8e"), token("7d6c")],
+};
+/** With a size behind the name in each of the usual ways. */
+const SIZES = [["_720p", "_1080p"], ["_720", "_1080"], ["-720p", "-1080p"]];
+const FLAT = Object.fromEntries(
+  Object.entries(IDS).flatMap(([name, ids]) =>
+    SIZES.map((sizes) => [`${name} and ${sizes[0]} in one folder`, (n) => ["", ...sizes].map((size) => `/v/${ids[n - 1]}${size}.m3u8`)]),
+  ),
+);
+
 /**
  * Each makes the video number `n` (1 or 2): its master, then two qualities.
  * A video of the first list is known by names and places at any time.
  */
 const NAMED = {
+  ...FLAT,
   "out_0": (n) => [`/${n}/live/master.m3u8`, `/${n}/live/out_0.m3u8`, `/${n}/live/out_1.m3u8`],
   "stream_0": (n) => [`/${n}/live/master.m3u8`, `/${n}/live/stream_0.m3u8`, `/${n}/live/stream_1.m3u8`],
   "bare counts": (n) => [`/${n}/live/master.m3u8`, `/${n}/live/0.m3u8`, `/${n}/live/1.m3u8`],
@@ -91,6 +110,13 @@ async function open(browser, frameId = 0) {
   };
 }
 
+/** The links of all entries, as the popup sends them. */
+async function listed(browser) {
+  const before = browser.messages("add").length;
+  for (const { id } of await browser.rows(1)) await browser.popup(1, { type: "download", id });
+  return browser.messages("add").slice(before).map(({ links }) => links[0].url).sort();
+}
+
 async function tab() {
   const browser = new Browser();
   await browser.visit(1, "https://site.test/watch");
@@ -114,6 +140,19 @@ describe("one video", () => {
 });
 
 describe("two videos on one page", () => {
+  test.concurrent.each(TABLE)("%s, played by two scripts in one frame, after %d ms and %d", async (_, first, second, make) => {
+    const browser = await tab();
+    const { page } = await open(browser);
+    for (const top of [0, 400]) page.player("video", `blob:https://site.test/${top}`, { top });
+    const videos = [whole(make(1)), whole(make(2))];
+    for (const [step, later] of [0, first, second].entries()) {
+      await browser.request(1, videos[0][step], { ...HLS, later });
+      await browser.request(1, videos[1][step], HLS);
+    }
+    expect(browser.badges.get(1)).toBe("2");
+    expect(await listed(browser)).toEqual(videos.map(([master]) => master).sort());
+  });
+
   test.concurrent.each(TABLE)("%s, played by two tags, after %d ms and %d", async (_, first, second, make) => {
     const browser = await tab();
     const { page, press } = await open(browser);
@@ -155,8 +194,7 @@ describe("two videos on one page", () => {
     expect(browser.badges.get(1)).toBe("2");
     // The player has the one that came last.
     expect(await press()).toBe(videos[1][0]);
-    for (const { id } of await browser.rows(1)) await browser.popup(1, { type: "download", id });
-    expect(browser.messages("add").slice(1).map(({ links }) => links[0].url).sort()).toEqual(videos.map(([master]) => master).sort());
+    expect(await listed(browser)).toEqual(videos.map(([master]) => master).sort());
   });
 });
 
@@ -178,6 +216,13 @@ async function play(urls, ...gaps) {
 describe("a second video beside a master with a known quality is one of its own", () => {
   test.each([
     ["a folder of another name", "/videos/intro.m3u8", "/videos/intro/720p.m3u8", "/videos/film/index.m3u8"],
+    ["the next number, without a size", "/v/film1.m3u8", "/v/film1_720p.m3u8", "/v/film2.m3u8"],
+    ["the next number, with a size", "/v/film1.m3u8", "/v/film1_720p.m3u8", "/v/film2_720p.m3u8"],
+    ["the next number, beside a master", "/v/film1-master.m3u8", "/v/film1-720p.m3u8", "/v/film2.m3u8"],
+    ["the next number, with the qualities below", "/v/film1.m3u8", "/v/720p/film1.m3u8", "/v/film2.m3u8"],
+    ["the next number, in folders of sizes", "/v/film1.m3u8", "/v/720p/film1.m3u8", "/v/720p/film2.m3u8"],
+    ["the next number on the other host", "/m/film1.m3u8", `${EDGE}/v/film1/720p.m3u8`, `${EDGE}/v/film2/720p.m3u8`],
+    ["a name without the known one's size", "/m/7.m3u8", `${EDGE}/v/film1_720p.m3u8`, `${EDGE}/v/film2.m3u8`],
     ["another name", "/videos/intro.m3u8", "/videos/intro_720p.m3u8", "/videos/film_720p.m3u8"],
     ["another number", "/videos/film.m3u8", "/videos/film_720.m3u8", "/videos/film-2.m3u8"],
     ["a name where the known one has a size", "/v/film.m3u8", "/v/720p/index.m3u8", "/v/trailer/index.m3u8"],
