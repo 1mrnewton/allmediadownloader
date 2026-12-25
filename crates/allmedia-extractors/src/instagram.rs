@@ -1,7 +1,7 @@
 //! Public Instagram posts and reels. See `docs/extractors/instagram.md`.
 
 use allmedia_extract::{
-    BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url,
+    BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, html,
     types::{Author, FileInfo, Format, MediaInfo, Playlist, PlaylistEntry, Thumbnail},
     util::{
         cookies_set_by, ext_from_url, link, new_format, new_media, number, text, title_from_text,
@@ -15,6 +15,10 @@ const ID: &str = "instagram";
 const SITE: &str = "https://www.instagram.com";
 
 /// Defaults for values kept in the [`PatchSet`].
+/// The post in the page's data, and inside it what a visitor who is not
+/// signed in may see.
+const MEDIA_KEY: &str = "xig_polaris_media";
+const SHOWN_KEY: &str = "if_not_gated_logged_out";
 const QUERY_MEDIA_KEY: &str = "xdt_shortcode_media";
 const REFERER: &str = "https://www.instagram.com/";
 const API_BASE: &str = "https://www.instagram.com";
@@ -151,6 +155,11 @@ impl Extractor for Instagram {
                 Some(Link::Story) => return Err(ExtractError::LoginRequired),
                 None => return Err(ExtractError::Unsupported(url.clone())),
             };
+            // The page carries the post. The query is asked only when it
+            // does not.
+            if let Some(media) = page_media(&page.body, patches) {
+                return from_json(&media, &code, patches);
+            }
             let reply = ask(cx, &code, &page).await?;
             from_reply(&reply, &code, patches)
         })
@@ -188,6 +197,118 @@ async fn fetch_page(cx: &ExtractCx, url: &Url) -> Result<Page, ExtractError> {
         return Err(ExtractError::LoginRequired);
     }
     Ok(Page { url, body, cookies })
+}
+
+/// The post as the post page carries it: the value under the media key, in
+/// whichever of the page's JSON blocks holds it.
+fn page_media(page: &str, patches: &PatchSet) -> Option<Value> {
+    let key = patches.str(ID, "media_key", MEDIA_KEY);
+    html::scripts(page, "application/json")
+        .iter()
+        // The page has dozens of these blocks; one names the post.
+        .filter(|block| block.contains(key))
+        .filter_map(|block| serde_json::from_str::<Value>(block).ok())
+        .find_map(|json| find_key(json, key))
+}
+
+/// The first value kept under `key`, however deep it sits. The blocks wrap
+/// their data in layers that are the web app's business and change freely.
+fn find_key(json: Value, key: &str) -> Option<Value> {
+    match json {
+        Value::Object(mut map) => match map.remove(key) {
+            Some(found) => Some(found),
+            None => map.into_iter().find_map(|(_, inner)| find_key(inner, key)),
+        },
+        Value::Array(items) => items.into_iter().find_map(|inner| find_key(inner, key)),
+        _ => None,
+    }
+}
+
+/// Reads the post the page carries (see [`page_media`]). No I/O. `asked` is
+/// the shortcode of the link.
+fn from_json(media: &Value, asked: &str, patches: &PatchSet) -> Result<Extraction, ExtractError> {
+    let node = &media[patches.str(ID, "shown_key", SHOWN_KEY)];
+    if !node.is_object() {
+        return Err(ExtractError::parse(ID, "no post in the page's data"));
+    }
+    let post = Post::new(node, asked, patches);
+    let (code, title, page) = (post.code.clone(), post.title.clone(), post.page.clone());
+    if let Some(info) = post.video(node, code, title, page) {
+        return Ok(Extraction::Media(Box::new(info)));
+    }
+    Err(ExtractError::NoMedia(post.page))
+}
+
+/// What every item of a post shares.
+struct Post<'a> {
+    node: &'a Value,
+    code: String,
+    title: String,
+    caption: Option<String>,
+    /// The post's page on the site.
+    page: Url,
+    referer: &'a str,
+}
+
+impl<'a> Post<'a> {
+    fn new(node: &'a Value, asked: &str, patches: &'a PatchSet) -> Self {
+        let code = text(&node["code"]).unwrap_or_else(|| asked.to_owned());
+        let caption = text(&node["caption"]["text"]);
+        let title = caption
+            .as_deref()
+            .and_then(|c| title_from_text(c, TITLE_CHARS))
+            .or_else(|| text(&node["user"]["username"]).map(|u| format!("{u} on Instagram")))
+            .unwrap_or_else(|| format!("Instagram post {code}"));
+        // Reels have their own address; everything else is a plain post.
+        let kind = match node["product_type"].as_str() {
+            Some("clips") => "reel",
+            _ => "p",
+        };
+        let page = page_url(kind, &code);
+        Self {
+            node,
+            code,
+            title,
+            caption,
+            page,
+            referer: patches.str(ID, "referer", REFERER),
+        }
+    }
+
+    /// The video in `item`, if it is one.
+    fn video(&self, item: &Value, id: String, title: String, page: Url) -> Option<MediaInfo> {
+        let url = item["video_versions"]
+            .as_array()?
+            .iter()
+            .find_map(|version| link(&version["url"]))?;
+        let size = |name: &str| number(&item[name]).and_then(|n| u32::try_from(n).ok());
+        // The page also carries a DASH manifest (`video_dash_manifest`)
+        // with more encodings, which is not read yet.
+        let format = Format {
+            width: size("original_width"),
+            height: size("original_height"),
+            note: (item["has_audio"] == false).then(|| "no sound".to_owned()),
+            ..new_format("video", url, "mp4")
+        };
+
+        let mut info = new_media(ID, id, title, page, vec![format]);
+        info.description = self.caption.clone();
+        info.timestamp = number(&self.node["taken_at"]).and_then(|t| i64::try_from(t).ok());
+        info.uploader = self.owner();
+        info.http_headers
+            .insert("Referer".into(), self.referer.to_owned());
+        Some(info)
+    }
+
+    fn owner(&self) -> Option<Author> {
+        let user = &self.node["user"];
+        let username = text(&user["username"])?;
+        Some(Author {
+            name: text(&user["full_name"]).unwrap_or_else(|| username.clone()),
+            url: Url::parse(&format!("{SITE}/{username}/")).ok(),
+            id: Some(username),
+        })
+    }
 }
 
 /// Sends the post query for `code` with the keys of `page`. One request:
@@ -593,6 +714,8 @@ mod tests {
         Some(Link::Post(code.to_owned()))
     }
 
+    const VIDEO_PAGE: &str = include_str!("../tests/fixtures/instagram-video.html");
+    const REEL_PAGE: &str = include_str!("../tests/fixtures/instagram-reel.html");
     const VIDEO: &str = include_str!("../tests/fixtures/instagram-video.json");
     const REEL: &str = include_str!("../tests/fixtures/instagram-reel.json");
     const PICTURE: &str = include_str!("../tests/fixtures/instagram-picture.json");
@@ -604,6 +727,13 @@ mod tests {
     fn parse(fixture: &str, asked: &str) -> Result<Extraction, ExtractError> {
         let reply: Value = serde_json::from_str(fixture).expect("fixture");
         from_reply(&reply, asked, &PatchSet::new())
+    }
+
+    /// Reads a page fixture the way `extract` reads a fetched page.
+    fn read(page: &str, asked: &str) -> Result<Extraction, ExtractError> {
+        let patches = PatchSet::new();
+        let media = page_media(page, &patches).expect("the post in the page");
+        from_json(&media, asked, &patches)
     }
 
     #[test]
@@ -698,7 +828,116 @@ mod tests {
     }
 
     #[test]
+    fn the_page_holds_the_post() {
+        let none = PatchSet::new();
+        let media = page_media(VIDEO_PAGE, &none).expect("the post");
+        assert_eq!(media["code"], "CxAmPlE0001");
+        assert_eq!(media["if_not_gated_logged_out"]["media_type"], 2);
+
+        // No block names a post: a page of something else.
+        assert_eq!(page_media(PAGE, &none), None);
+        assert_eq!(page_media("<html><body>nothing</body></html>", &none), None);
+        // The key in running text is not the post.
+        let prose = r#"<script type="application/json">{"note":"xig_polaris_media"}</script>"#;
+        assert_eq!(page_media(prose, &none), None);
+        // A block that is cut off is skipped, not fatal.
+        let cut = r#"<script type="application/json">{"xig_polaris_media":{"code":</script>"#;
+        assert_eq!(page_media(cut, &none), None);
+
+        // A renamed key is a patch away.
+        let renamed = VIDEO_PAGE.replace(MEDIA_KEY, "some_new_media");
+        assert_eq!(page_media(&renamed, &none), None);
+        let mut patches = PatchSet::new();
+        patches.set(ID, "media_key", "some_new_media".into());
+        let media = page_media(&renamed, &patches).expect("the post");
+        assert_eq!(media["code"], "CxAmPlE0001");
+    }
+
+    #[test]
     fn a_video_post() {
+        let Extraction::Media(info) = read(VIDEO_PAGE, "CxAmPlE0001").expect("video") else {
+            panic!("expected media");
+        };
+        assert_eq!(info.extractor, "instagram");
+        assert_eq!(info.id, "CxAmPlE0001");
+        assert_eq!(info.title, "First light over the harbour ⛵");
+        assert_eq!(
+            info.webpage_url.as_str(),
+            "https://www.instagram.com/p/CxAmPlE0001/"
+        );
+        assert!(
+            info.description
+                .as_deref()
+                .is_some_and(|d| d.ends_with("#morning #harbour"))
+        );
+        assert_eq!(info.timestamp, Some(1_790_000_000));
+        let uploader = info.uploader.as_ref().expect("uploader");
+        assert_eq!(uploader.name, "Sample Studio");
+        assert_eq!(uploader.id.as_deref(), Some("sample.studio"));
+        assert_eq!(
+            uploader.url.as_ref().map(Url::as_str),
+            Some("https://www.instagram.com/sample.studio/")
+        );
+        assert_eq!(info.http_headers["Referer"], "https://www.instagram.com/");
+
+        let [video] = info.formats.as_slice() else {
+            panic!("one format: {:?}", info.formats);
+        };
+        assert_eq!(video.id, "video");
+        assert_eq!(video.kind, FormatKind::Muxed);
+        assert_eq!(video.protocol, Protocol::Http);
+        assert_eq!(video.ext, "mp4");
+        assert!(video.url.path().ends_with("/clip-0001.mp4"));
+        assert_eq!(video.note, None);
+    }
+
+    #[test]
+    fn a_reel() {
+        let Extraction::Media(info) = read(REEL_PAGE, "CxAmPlE0002").expect("reel") else {
+            panic!("expected media");
+        };
+        assert_eq!(info.id, "CxAmPlE0002");
+        // No caption, so the title names the account.
+        assert_eq!(info.title, "sample.studio on Instagram");
+        assert_eq!(info.description, None);
+        assert_eq!(
+            info.webpage_url.as_str(),
+            "https://www.instagram.com/reel/CxAmPlE0002/"
+        );
+        // The date arrives as text here.
+        assert_eq!(info.timestamp, Some(1_790_000_100));
+        // An empty full name falls back to the user name.
+        assert_eq!(
+            info.uploader.as_ref().expect("uploader").name,
+            "sample.studio"
+        );
+
+        let video = &info.formats[0];
+        assert_eq!((video.width, video.height), (Some(1080), Some(1920)));
+        assert_eq!(video.kind, FormatKind::Muxed);
+        assert_eq!(video.note.as_deref(), Some("no sound"));
+
+        let best = Selector::parse("b")
+            .expect("selector")
+            .select(&info.formats, info.duration_ms);
+        assert!(matches!(best, Some(Selection::Single(f)) if f.id == "video"));
+    }
+
+    #[test]
+    fn a_post_without_its_data_asks_for_an_update() {
+        // The key the post sits under was renamed.
+        let media = serde_json::json!({ "code": "CxAmPlE0001", "some_new_key": {} });
+        let err = from_json(&media, "CxAmPlE0001", &PatchSet::new()).expect_err("unknown");
+        assert!(err.to_string().contains("may need an update"), "{err}");
+        let mut patches = PatchSet::new();
+        patches.set(ID, "shown_key", "some_new_key".into());
+        // Found again with a patch: a post with nothing to fetch in it.
+        let err = from_json(&media, "CxAmPlE0001", &patches).expect_err("empty");
+        assert!(matches!(err, ExtractError::NoMedia(_)), "{err}");
+    }
+
+    #[test]
+    fn a_video_post_from_the_query() {
         let Extraction::Media(info) = parse(VIDEO, "CxAmPlE0001").expect("video") else {
             panic!("expected media");
         };
@@ -740,7 +979,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reel() {
+    fn a_reel_from_the_query() {
         let Extraction::Media(info) = parse(REEL, "CxAmPlE0002").expect("reel") else {
             panic!("expected media");
         };

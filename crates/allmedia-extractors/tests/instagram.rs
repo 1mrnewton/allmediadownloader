@@ -8,6 +8,7 @@ use allmedia_net::{Net, NetConfig, RetryPolicy};
 use allmedia_testkit::{Page, serve_pages};
 
 const PAGE: &str = include_str!("fixtures/instagram-post.html");
+const VIDEO_PAGE: &str = include_str!("fixtures/instagram-video.html");
 const VIDEO: &str = include_str!("fixtures/instagram-video.json");
 const PICTURE: &str = include_str!("fixtures/instagram-picture.json");
 const CAROUSEL: &str = include_str!("fixtures/instagram-carousel.json");
@@ -71,6 +72,29 @@ async fn a_reel_link_gives_the_video() {
         assert_eq!((video.width, video.height), (Some(1080), Some(1350)));
         assert_eq!(info.http_headers["Referer"], "https://www.instagram.com/");
     }
+}
+
+#[tokio::test]
+async fn a_page_that_carries_the_post_is_all_it_takes() {
+    // One request: the script has no second answer to give.
+    let (base, requests) = serve_script(vec![Answer {
+        status: "200 OK",
+        headers: "",
+        content_type: HTML,
+        body: VIDEO_PAGE,
+    }]);
+    let link = "https://www.instagram.com/reel/CxAmPlE0001/?igsh=example";
+    let Extraction::Media(info) = extract(&cx(&base), link).await.expect("video") else {
+        panic!("expected media");
+    };
+    assert_eq!(info.id, "CxAmPlE0001");
+    assert_eq!(info.title, "First light over the harbour ⛵");
+    assert!(info.formats[0].url.path().ends_with("/clip-0001.mp4"));
+    assert_eq!(info.http_headers["Referer"], "https://www.instagram.com/");
+
+    let page = requests.recv().expect("page request");
+    assert!(page.starts_with("GET /p/CxAmPlE0001/ "), "{page}");
+    assert_eq!(requests.iter().count(), 0);
 }
 
 #[tokio::test]
