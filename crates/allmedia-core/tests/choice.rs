@@ -330,6 +330,15 @@ async fn a_file_has_nothing_to_choose() {
     let plain = s.core.add(ask(s.server.url())).await.unwrap();
     completes(&s.core, plain, &s.server.body).await;
 
+    // A video opened by its own address is a file as well.
+    let body = s.server.add_file("/clip.mp4", 40 * KIB, "\"v1\"");
+    let clip = s
+        .core
+        .add(ask(s.server.url_for("/clip.mp4")))
+        .await
+        .unwrap();
+    completes(&s.core, clip, &body).await;
+
     let file = s.server.url();
     s.site.set(move |url| {
         let shared = FileInfo::new(Site::ID, "notes.pdf", file.clone(), url.clone());
