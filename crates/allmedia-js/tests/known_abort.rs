@@ -38,8 +38,11 @@ const SCRIPT: &str = "function z(){}\
 /// the engine, run it by itself.
 ///
 /// ```text
-/// cargo test -p allmedia-js --test known_abort -- --ignored
+/// ALLMEDIA_KNOWN_ABORT=1 cargo test -p allmedia-js --test known_abort -- --ignored
 /// ```
+///
+/// Without the variable it does nothing, so that running every ignored test
+/// of the workspace (those that need the internet) does not end here.
 ///
 /// If the process still dies, nothing has changed. If the test passes, this
 /// script has been dealt with upstream: find out whether the whole kind has,
@@ -47,6 +50,10 @@ const SCRIPT: &str = "function z(){}\
 #[test]
 #[ignore = "ends the test process with a segmentation fault; kept as the record of a stated limit"]
 fn a_script_written_to_exhaust_memory_ends_the_process() {
+    if std::env::var_os("ALLMEDIA_KNOWN_ABORT").is_none() {
+        eprintln!("skipped: set ALLMEDIA_KNOWN_ABORT=1 to run it, by itself");
+        return;
+    }
     let mut js = Sandbox::new(Limits::default()).expect("a sandbox");
     let outcome = js.eval(SCRIPT);
     // Not reached with the engine as it is today.
