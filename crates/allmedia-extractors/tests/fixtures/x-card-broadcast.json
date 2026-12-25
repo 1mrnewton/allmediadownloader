@@ -1,0 +1,90 @@
+{
+  "data": {
+    "tweetResult": {
+      "result": {
+        "__typename": "Tweet",
+        "rest_id": "1700000000000000010",
+        "core": {
+          "user_results": {
+            "result": {
+              "__typename": "User",
+              "rest_id": "1000001",
+              "legacy": {
+                "name": "Sample Creator",
+                "screen_name": "sample_creator"
+              }
+            }
+          }
+        },
+        "is_translatable": false,
+        "legacy": {
+          "created_at": "Wed May 15 06:53:20 +0000 2024",
+          "conversation_id_str": "1700000000000000010",
+          "full_text": "Watch the launch https://t.co/AbCdEfGh10",
+          "id_str": "1700000000000000010",
+          "is_quote_status": false,
+          "lang": "en",
+          "possibly_sensitive": false,
+          "user_id_str": "1000001",
+          "entities": {
+            "hashtags": [],
+            "symbols": [],
+            "urls": [
+              {
+                "display_url": "x.com/i/broadcasts/1…",
+                "expanded_url": "https://x.com/i/broadcasts/1AbCdEfGhIjKl",
+                "indices": [
+                  17,
+                  40
+                ],
+                "url": "https://t.co/AbCdEfGh10"
+              }
+            ],
+            "user_mentions": []
+          }
+        },
+        "views": {
+          "count": "1234",
+          "state": "EnabledWithCount"
+        },
+        "card": {
+          "rest_id": "https://t.co/AbCdEfGh10",
+          "legacy": {
+            "binding_values": [
+              {
+                "key": "broadcast_url",
+                "value": {
+                  "string_value": "https://x.com/i/broadcasts/1AbCdEfGhIjKl",
+                  "type": "STRING"
+                }
+              },
+              {
+                "key": "broadcast_state",
+                "value": {
+                  "string_value": "ENDED",
+                  "type": "STRING"
+                }
+              },
+              {
+                "key": "broadcast_id",
+                "value": {
+                  "string_value": "1AbCdEfGhIjKl",
+                  "type": "STRING"
+                }
+              },
+              {
+                "key": "broadcast_is_high_latency",
+                "value": {
+                  "boolean_value": true,
+                  "type": "BOOLEAN"
+                }
+              }
+            ],
+            "name": "745291183405076480:broadcast",
+            "url": "https://t.co/AbCdEfGh10"
+          }
+        }
+      }
+    }
+  }
+}

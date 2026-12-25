@@ -1,0 +1,108 @@
+{
+  "data": {
+    "tweetResult": {
+      "result": {
+        "__typename": "Tweet",
+        "rest_id": "1700000000000000001",
+        "core": {
+          "user_results": {
+            "result": {
+              "__typename": "User",
+              "rest_id": "1000001",
+              "legacy": {
+                "name": "Sample Creator",
+                "screen_name": "sample_creator"
+              }
+            }
+          }
+        },
+        "is_translatable": false,
+        "legacy": {
+          "created_at": "Wed May 15 06:53:20 +0000 2024",
+          "conversation_id_str": "1700000000000000001",
+          "full_text": "Morning walk by the lagoon &amp; back 🌅🌅 #walk #lagoon https://t.co/AbCdEfGh01",
+          "id_str": "1700000000000000001",
+          "is_quote_status": false,
+          "lang": "en",
+          "possibly_sensitive": false,
+          "user_id_str": "1000001",
+          "entities": {
+            "hashtags": [],
+            "symbols": [],
+            "urls": [],
+            "user_mentions": []
+          },
+          "extended_entities": {
+            "media": [
+              {
+                "display_url": "pic.x.com/AbCdEfGh01",
+                "expanded_url": "https://x.com/sample_creator/status/1700000000000000001/video/1",
+                "ext_media_availability": {
+                  "status": "Available"
+                },
+                "id_str": "1700000000000000101",
+                "media_key": "7_1700000000000000101",
+                "media_url_https": "https://pbs.twimg.com/amplify_video_thumb/1700000000000000101/pu/img/Th0101eeeeFFFF.jpg",
+                "original_info": {
+                  "height": 720,
+                  "width": 728
+                },
+                "sizes": {
+                  "large": {
+                    "h": 720,
+                    "resize": "fit",
+                    "w": 728
+                  },
+                  "medium": {
+                    "h": 720,
+                    "resize": "fit",
+                    "w": 728
+                  },
+                  "small": {
+                    "h": 360,
+                    "resize": "fit",
+                    "w": 364
+                  }
+                },
+                "type": "video",
+                "url": "https://t.co/AbCdEfGh01",
+                "video_info": {
+                  "aspect_ratio": [
+                    728,
+                    720
+                  ],
+                  "duration_millis": 15488,
+                  "variants": [
+                    {
+                      "content_type": "application/x-mpegURL",
+                      "url": "https://video.twimg.com/amplify_video/1700000000000000101/pl/Pl0101aaaaBBBB.m3u8?tag=14&v=cfc"
+                    },
+                    {
+                      "bitrate": 2176000,
+                      "content_type": "video/mp4",
+                      "url": "https://video.twimg.com/amplify_video/1700000000000000101/vid/avc1/728x720/Vd01010cccDDDD.mp4?tag=14"
+                    },
+                    {
+                      "bitrate": 288000,
+                      "content_type": "video/mp4",
+                      "url": "https://video.twimg.com/amplify_video/1700000000000000101/vid/avc1/272x270/Vd01011cccDDDD.mp4?tag=14"
+                    },
+                    {
+                      "bitrate": 832000,
+                      "content_type": "video/mp4",
+                      "url": "https://video.twimg.com/amplify_video/1700000000000000101/vid/avc1/364x360/Vd01012cccDDDD.mp4?tag=14"
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        },
+        "views": {
+          "count": "1234",
+          "state": "EnabledWithCount"
+        }
+      }
+    }
+  }
+}
