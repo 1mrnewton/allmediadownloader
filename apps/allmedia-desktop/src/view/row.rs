@@ -232,7 +232,7 @@ impl MainView {
     }
 
     /// Retry, or "Choose…" while the download waits for its quality.
-    fn last_button(&self, row: &Row, has_keys: bool, cx: &mut Context<Self>) -> Button {
+    fn last_button(&self, row: &Row, has_keys: bool, cx: &mut Context<Self>) -> Div {
         let id = row.job.id;
         let is_choice = row.waits();
         let button = if is_choice {
@@ -240,7 +240,7 @@ impl MainView {
         } else {
             Button::new("retry", "Retry")
         };
-        button
+        let button = button
             .size(ButtonSize::Small)
             .tab_stop(has_keys)
             .on_press(cx.listener(move |this, click: &ClickEvent, window, cx| {
@@ -256,7 +256,11 @@ impl MainView {
                     this.presses.note_retry(Press::now(id, click));
                 }
                 this.toggle(id, cx);
-            }))
+            }));
+        let name = &row.job.name;
+        div()
+            .debug_selector(|| format!("{} {name}", if is_choice { "choose" } else { "retry" }))
+            .child(button)
     }
 
     /// Opens the row menu. Tab stops at it on the row the keyboard is on.

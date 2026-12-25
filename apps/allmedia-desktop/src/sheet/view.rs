@@ -146,6 +146,24 @@ impl Focusable for FormatSheet {
     }
 }
 
+/// What the tests of the window look at.
+#[cfg(test)]
+impl FormatSheet {
+    pub(crate) fn title(&self) -> Option<String> {
+        self.offer.title.as_ref().map(ToString::to_string)
+    }
+
+    pub(crate) fn chosen(&self) -> Option<Choice> {
+        self.chosen.choice(&self.offer)
+    }
+
+    /// What each preset says it gives.
+    pub(crate) fn facts(&self) -> Vec<String> {
+        let presets = self.offer.presets.iter();
+        presets.map(|preset| preset.facts.to_string()).collect()
+    }
+}
+
 impl FormatSheet {
     /// A sheet that takes the focus. The window draws it as the last child of
     /// its root, which it covers, and drops it on [`DismissEvent`].
@@ -745,7 +763,7 @@ impl FormatSheet {
     }
 
     /// What the message says now, if it still applies.
-    pub(super) fn message_text(&self) -> Option<String> {
+    pub(crate) fn message_text(&self) -> Option<String> {
         Some(match self.message.as_ref()? {
             Message::NeedsFfmpeg => {
                 "Every format of this video needs ffmpeg, and it isn’t installed.".to_owned()

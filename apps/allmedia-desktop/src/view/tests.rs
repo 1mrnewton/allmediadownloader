@@ -13,6 +13,8 @@ use gpui::{
 use tokio::runtime::Runtime;
 
 use super::{commands::Command, model::Area, *};
+mod choosing;
+
 use crate::{
     do_for_others, input,
     instance::{Place, add_each, take_place},
@@ -31,15 +33,47 @@ struct Screen<'a> {
     cx: &'a mut VisualTestContext,
     folders: Folders,
     server: Server,
-    _runtime: Runtime,
+    runtime: Runtime,
+}
+
+/// What a window works with, and what is left when it is closed.
+struct Ground {
+    folders: Folders,
+    server: Server,
+    runtime: Runtime,
+}
+
+impl Ground {
+    fn new(name: &str) -> Self {
+        let runtime = Runtime::new().unwrap();
+        let server = runtime.block_on(serve(ServerConfig::new(64 * 1024)));
+        Self {
+            folders: Folders::new(name),
+            server,
+            runtime,
+        }
+    }
 }
 
 /// Opens the window with an empty list.
 fn open<'a>(name: &str, cx: &'a mut TestAppContext) -> Screen<'a> {
-    let runtime = Runtime::new().unwrap();
-    let server = runtime.block_on(serve(ServerConfig::new(64 * 1024)));
-    let folders = Folders::new(name);
-    let core = Core::start(CoreConfig::new(&folders.0.downloads)).unwrap();
+    let ground = Ground::new(name);
+    let config = CoreConfig::new(&ground.folders.0.downloads);
+    let mut screen = open_on(ground, config, cx);
+    screen.until("the empty list", |view| {
+        view.list.area(Filter::All) == Area::NoDownloads
+    });
+    screen
+}
+
+/// Opens the window over a core that is set up like this.
+fn open_on(ground: Ground, config: CoreConfig, cx: &mut TestAppContext) -> Screen<'_> {
+    let Ground {
+        folders,
+        server,
+        runtime,
+    } = ground;
+    let core = Core::start(config).unwrap();
     // The core answers from threads of its own.
     cx.executor().allow_parking();
     cx.update(|cx| {
@@ -53,17 +87,13 @@ fn open<'a>(name: &str, cx: &'a mut TestAppContext) -> Screen<'a> {
     });
     cx.simulate_resize(size(px(1120.), px(720.)));
     cx.update(|window, _| window.activate_window());
-    let mut screen = Screen {
+    Screen {
         view,
         cx,
         folders,
         server,
-        _runtime: runtime,
-    };
-    screen.until("the empty list", |view| {
-        view.list.area(Filter::All) == Area::NoDownloads
-    });
-    screen
+        runtime,
+    }
 }
 
 impl Screen<'_> {
@@ -194,6 +224,14 @@ impl Screen<'_> {
 
     fn click(&mut self, name: &'static str) {
         self.press(name, MouseButton::Left);
+    }
+
+    /// The toasts that are open.
+    fn told(&mut self) -> Vec<String> {
+        let toasts = self.read(|view| view.toasts.clone());
+        toasts.read_with(self.cx, |toasts, _| {
+            toasts.texts().iter().map(|text| text.to_string()).collect()
+        })
     }
 
     fn list_has_focus(&mut self) -> bool {

@@ -66,6 +66,9 @@ pub(crate) struct MainView {
     /// The text the core refused as a link. The field is marked for as long
     /// as it still holds exactly this.
     not_a_link: Option<String>,
+    /// The text of the field that the core is taking as a link. The field is
+    /// as good as empty while it holds this.
+    adding: Option<String>,
     list: Downloads,
     filter: Filter,
     /// The filter the keyboard is on, while the filters have it.
@@ -194,6 +197,7 @@ impl MainView {
             folder,
             input,
             not_a_link: None,
+            adding: None,
             list: Downloads::default(),
             filter: Filter::All,
             nav_at: Filter::All,
@@ -371,6 +375,9 @@ impl MainView {
     /// `typed` is the text of the link field, if the link came from there.
     fn add_link(&mut self, link: String, typed: Option<String>, cx: &mut Context<Self>) {
         let core = self.core.clone();
+        if typed.is_some() {
+            self.adding.clone_from(&typed);
+        }
         cx.spawn(async move |this, cx| {
             // One that leads to media waits for the user to pick the quality.
             let request = AddRequest {
@@ -378,32 +385,37 @@ impl MainView {
                 ..AddRequest::new(&link)
             };
             let result = core.add(request).await;
-            let _ = this.update(cx, |this, cx| match (result, typed) {
-                (Ok(_), typed) => {
-                    // What was typed since then is the next link.
-                    if typed.is_some_and(|typed| this.input.read(cx).text() == typed) {
-                        this.input.update(cx, |input, cx| input.reset(cx));
-                        this.not_a_link = None;
-                    }
-                    // Show the new download even if a filter hides it.
-                    if this.filter != Filter::All && this.filter != Filter::Active {
-                        this.filter = Filter::All;
-                    }
-                    cx.notify();
+            let _ = this.update(cx, |this, cx| {
+                if this.adding == typed {
+                    this.adding = None;
                 }
-                (Err(e @ CoreError::InvalidUrl(_)), typed) => {
-                    warn!("{}", words::refused_line(&link, &e));
-                    match typed {
-                        // What was typed is wrong: the field says so, under
-                        // itself, in its own words.
-                        Some(typed) => {
-                            this.not_a_link = Some(typed);
-                            cx.notify();
+                match (result, typed) {
+                    (Ok(_), typed) => {
+                        // What was typed since then is the next link.
+                        if typed.is_some_and(|typed| this.input.read(cx).text() == typed) {
+                            this.input.update(cx, |input, cx| input.reset(cx));
+                            this.not_a_link = None;
                         }
-                        None => this.complain(words::refused_link(&link), cx),
+                        // Show the new download even if a filter hides it.
+                        if this.filter != Filter::All && this.filter != Filter::Active {
+                            this.filter = Filter::All;
+                        }
+                        cx.notify();
                     }
+                    (Err(e @ CoreError::InvalidUrl(_)), typed) => {
+                        warn!("{}", words::refused_line(&link, &e));
+                        match typed {
+                            // What was typed is wrong: the field says so, under
+                            // itself, in its own words.
+                            Some(typed) => {
+                                this.not_a_link = Some(typed);
+                                cx.notify();
+                            }
+                            None => this.complain(words::refused_link(&link), cx),
+                        }
+                    }
+                    (Err(e), _) => this.show_error(&e, cx),
                 }
-                (Err(e), _) => this.show_error(&e, cx),
             });
         })
         .detach();
