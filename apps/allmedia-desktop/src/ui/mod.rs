@@ -5,7 +5,9 @@
 // allowance goes with the last of them.
 #![allow(dead_code, unused_imports)]
 
+mod bar;
 mod icon;
 pub(crate) mod old;
 
+pub(crate) use bar::{BarFill, mark_bar, segment_bar};
 pub(crate) use icon::{icon, mark, spinner};
