@@ -1,0 +1,21 @@
+[package]
+name = "allmedia-media"
+description = "Media operations as data (merge, remux, join segments, extract audio, tag), the backend trait that performs them and a router that picks a backend. No backend code."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["media", "mux", "remux", "video", "audio"]
+categories = ["multimedia", "multimedia::video", "multimedia::audio"]
+
+[dependencies]
+allmedia-types.workspace = true
+
+[dev-dependencies]
+url.workspace = true # tests build an allmedia_types::Format, which holds a Url
+
+[lints]
+workspace = true

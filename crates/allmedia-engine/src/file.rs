@@ -35,8 +35,10 @@ impl PartFile {
         })
     }
 
-    /// Reserves the full size up front, so the disk can't run out halfway and
-    /// the file isn't fragmented by out-of-order writes.
+    /// Gives the file its full size up front, so every connection can write
+    /// at its own offset. On most filesystems this makes a sparse file: it
+    /// reserves no space, and a full disk still shows up later, as a write
+    /// error.
     pub(crate) fn set_len(&self, len: u64) -> io::Result<()> {
         self.file.set_len(len)
     }

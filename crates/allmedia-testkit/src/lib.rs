@@ -1,6 +1,14 @@
-//! A small HTTP/1.1 file server for AMD tests. Supports `Range`, and can be
-//! told to throttle, drop connections, change its ETag, or expire links.
-//! Written by hand to avoid a mock-server dependency.
+//! Local HTTP/1.1 servers for AMD tests, written by hand to avoid a
+//! mock-server dependency.
+//!
+//! - [`serve`]: a file server with `Range` support that can be told, while a
+//!   download runs, to throttle, drop connections, change or replace its
+//!   file, expire its link, redirect, and cap connections. It records every
+//!   request it receives.
+//! - [`serve_pages`] and [`serve_pages_logged`]: fixed responses by path, for
+//!   code that reads pages and APIs.
+//!
+//! The README lists every knob.
 
 #![allow(clippy::unwrap_used, missing_debug_implementations)]
 
@@ -20,14 +28,28 @@ use tokio::{
 
 /// Deterministic test content: byte `i` is `(i * 31 + 7) % 251`.
 pub fn body(len: usize) -> Vec<u8> {
-    (0..len).map(|i| ((i * 31 + 7) % 251) as u8).collect()
+    body_salted(len, 0)
 }
 
+/// Like [`body`], shifted by `salt`: byte `i` is `(i * 31 + 7 + salt) % 251`.
+/// With a salt between 1 and 250 every byte differs from [`body`] at the
+/// same offset, so a test notices bytes that came from the wrong file.
+pub fn body_salted(len: usize, salt: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| ((i * 31 + 7 + salt) % 251) as u8)
+        .collect()
+}
+
+/// How a file server starts. Build it with [`ServerConfig::new`] and struct
+/// update syntax; everything that can change later is in [`State`].
 pub struct ServerConfig {
+    /// Size of the file in bytes.
     pub len: usize,
+    /// Honour `Range` requests (on by default).
     pub ranges: bool,
     /// Delay after each 16 KiB written.
     pub chunk_delay: Duration,
+    /// A `Content-Disposition` header for the main file.
     pub content_disposition: Option<String>,
 }
 
@@ -45,19 +67,37 @@ impl ServerConfig {
 /// Live knobs and counters, shared with the test.
 #[derive(Default)]
 pub struct State {
+    /// The file's `ETag`, quotes included (`"v1"` at start). Empty: the
+    /// header is not sent.
     pub etag: Mutex<String>,
+    /// The file's `Last-Modified` date, e.g. `Wed, 21 Oct 2015 07:28:00 GMT`.
+    /// Empty (the default): the header is not sent.
+    pub last_modified: Mutex<String>,
+    /// A range request with an `If-Range` that matches neither the ETag nor
+    /// the `Last-Modified` date gets `200` and the whole file, as HTTP says.
+    /// Set this to answer `206` anyway, like servers that ignore `If-Range`.
+    pub ignore_if_range: AtomicBool,
     /// Only this path is served; anything else gets 403. Connections on an
     /// old path are cut at their next chunk.
     pub valid_path: Mutex<String>,
-    /// The next N range responses are cut after `drop_after` bytes.
+    /// The next N range responses are cut after `drop_after` bytes
+    /// (`usize::MAX`: every one). The 1-byte probe counts as one.
     pub drops_left: AtomicUsize,
+    /// Body bytes a cut response still delivers. 0: headers, then nothing.
     pub drop_after: AtomicUsize,
+    /// Delay after each 16 KiB written.
     pub chunk_delay_ms: AtomicU64,
+    /// Requests received.
     pub requests: AtomicUsize,
+    /// Requests with a `Range` header, while ranges are on.
     pub range_requests: AtomicUsize,
+    /// Body bytes written to sockets.
     pub bytes_served: AtomicU64,
+    /// Body transfers in flight.
     pub active: AtomicUsize,
+    /// The most body transfers in flight at once.
     pub max_active: AtomicUsize,
+    /// Off: `Range` is ignored and every answer is a `200`.
     pub ranges: AtomicBool,
     /// Every `Range` header received, in order.
     pub range_log: Mutex<Vec<String>>,
@@ -70,26 +110,137 @@ pub struct State {
     /// If set, range requests beyond this many concurrent body transfers get
     /// 429, like servers that cap connections per client.
     pub max_conns: AtomicUsize,
+    /// Requests refused with 429 because of `max_conns`.
     pub rejected: AtomicUsize,
+    /// Every request received, in order, with its headers: lets a test
+    /// assert which headers reached this server (cookies after a redirect,
+    /// `If-Range`, a user agent). See [`State::requests_to`].
+    pub request_log: Mutex<Vec<RequestRecord>>,
+    /// Paths that answer `302 Found`, as `(path, Location)`. A redirect is
+    /// answered whatever `valid_path` says. Add one with
+    /// [`Server::redirect`].
+    pub redirects: Mutex<Vec<(String, String)>>,
+    /// Files besides the main one, each on its own path
+    /// ([`Server::add_file`]).
+    files: Mutex<Vec<Arc<ExtraFile>>>,
+    /// The main file's content after [`Server::replace_file`].
+    replacement: Mutex<Option<Arc<Vec<u8>>>>,
+    /// Goes up on [`Server::cut_connections`]; a transfer that started in an
+    /// earlier epoch is cut.
+    epoch: AtomicU64,
 }
 
+/// A file served besides the main one.
+struct ExtraFile {
+    path: String,
+    body: Arc<Vec<u8>>,
+    etag: String,
+}
+
+impl State {
+    /// The logged requests for one path (including its query string).
+    pub fn requests_to(&self, path: &str) -> Vec<RequestRecord> {
+        let log = self.request_log.lock().unwrap();
+        log.iter().filter(|r| r.path == path).cloned().collect()
+    }
+}
+
+/// One request as a test server received it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestRecord {
+    /// `GET`, `POST`, ...
+    pub method: String,
+    /// Path and query, exactly as sent.
+    pub path: String,
+    /// Headers in the order received, names as sent.
+    pub headers: Vec<(String, String)>,
+    /// The request body (read when the request has a `Content-Length`).
+    pub body: Vec<u8>,
+}
+
+impl RequestRecord {
+    /// The first header with this name, ignoring case.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// A running file server: see [`serve`].
 pub struct Server {
+    /// The base URL, e.g. `http://127.0.0.1:1234`.
     pub base: String,
     pub state: Arc<State>,
+    /// The main file's content (as served at start).
     pub body: Arc<Vec<u8>>,
 }
 
 impl Server {
+    /// The main file's URL (its current `valid_path`).
     pub fn url(&self) -> Url {
         let path = self.state.valid_path.lock().unwrap().clone();
         Url::parse(&format!("{}{}", self.base, path)).unwrap()
     }
 
+    /// Any path on this server.
     pub fn url_for(&self, path: &str) -> Url {
         Url::parse(&format!("{}{}", self.base, path)).unwrap()
     }
+
+    /// Makes `path` answer `302 Found` with `Location: <to>` and returns the
+    /// full URL of `path`. `to` may be a path on this server (`/file.bin`) or
+    /// an absolute URL, such as another test server's [`Server::url`].
+    pub fn redirect(&self, path: &str, to: &str) -> Url {
+        let mut redirects = self.state.redirects.lock().unwrap();
+        redirects.retain(|(from, _)| from != path);
+        redirects.push((path.to_owned(), to.to_owned()));
+        self.url_for(path)
+    }
+
+    /// Serves a second file on `path`, with its own length and ETag, and
+    /// returns its content. Its bytes differ from the main file's at every
+    /// offset ([`body_salted`] with salt 101). It is served whatever
+    /// `valid_path` says and sends no `Last-Modified`; the other knobs
+    /// (delays, drops, `max_conns`, `ranges`, `If-Range`) apply to it too.
+    /// Adding the same path again replaces that file.
+    pub fn add_file(&self, path: &str, len: usize, etag: &str) -> Arc<Vec<u8>> {
+        let body = Arc::new(body_salted(len, 101));
+        let mut files = self.state.files.lock().unwrap();
+        files.retain(|f| f.path != path);
+        files.push(Arc::new(ExtraFile {
+            path: path.to_owned(),
+            body: body.clone(),
+            etag: etag.to_owned(),
+        }));
+        body
+    }
+
+    /// Replaces the main file, as when a site publishes a new version on the
+    /// same link: from now on its path serves `len` other bytes
+    /// ([`body_salted`] with salt 53) under the new ETag. Transfers in flight
+    /// are cut, so the client has to ask again and meets the new file.
+    /// Returns the new content; [`Server::body`] stays the original.
+    pub fn replace_file(&self, len: usize, etag: &str) -> Arc<Vec<u8>> {
+        let body = Arc::new(body_salted(len, 53));
+        *self.state.replacement.lock().unwrap() = Some(body.clone());
+        *self.state.etag.lock().unwrap() = etag.to_owned();
+        self.cut_connections();
+        body
+    }
+
+    /// Cuts every transfer in flight at its next 16 KiB chunk. Later requests
+    /// are served normally. Use it after changing a knob such as `etag` or
+    /// `last_modified`, to make the client reconnect and see the change.
+    pub fn cut_connections(&self) {
+        self.state.epoch.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
+/// Starts a file server on a free local port. It serves one file at
+/// `/file.bin` (content from [`body`], ETag `"v1"`), honours `Range` and
+/// `If-Range`, and answers other paths with 403.
 pub async fn serve(config: ServerConfig) -> Server {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -116,29 +267,49 @@ pub async fn serve(config: ServerConfig) -> Server {
     Server { base, state, body }
 }
 
-struct Request {
-    path: String,
-    range: Option<String>,
-}
-
-async fn read_request(socket: &mut TcpStream) -> Option<Request> {
+/// Reads one request: the head, then as many body bytes as `Content-Length`
+/// says.
+async fn read_request(socket: &mut TcpStream) -> Option<RequestRecord> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 2048];
-    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+    let head_end = loop {
+        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i;
+        }
         let n = socket.read(&mut chunk).await.ok()?;
         if n == 0 {
             return None;
         }
         buf.extend_from_slice(&chunk[..n]);
-    }
-    let text = String::from_utf8_lossy(&buf);
-    let mut lines = text.split("\r\n");
-    let path = lines.next()?.split(' ').nth(1)?.to_owned();
-    let range = lines
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+    let mut lines = head.split("\r\n");
+    let mut first = lines.next()?.split(' ');
+    let method = first.next()?.to_owned();
+    let path = first.next()?.to_owned();
+    let headers: Vec<(String, String)> = lines
         .filter_map(|l| l.split_once(':'))
-        .find(|(k, _)| k.eq_ignore_ascii_case("range"))
-        .map(|(_, v)| v.trim().to_owned());
-    Some(Request { path, range })
+        .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+        .collect();
+
+    let mut record = RequestRecord {
+        method,
+        path,
+        headers,
+        body: buf[head_end + 4..].to_vec(),
+    };
+    let want: usize = record
+        .header("content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    while record.body.len() < want {
+        let n = socket.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            break;
+        }
+        record.body.extend_from_slice(&chunk[..n]);
+    }
+    Some(record)
 }
 
 /// `bytes=a-b` or `bytes=a-` → inclusive (start, end), clamped to the body.
@@ -166,31 +337,66 @@ async fn handle(
         return Ok(());
     };
     state.requests.fetch_add(1, Ordering::SeqCst);
+    state.request_log.lock().unwrap().push(req.clone());
+    let range = req.header("range").map(str::to_owned);
 
-    if req.path != *state.valid_path.lock().unwrap() {
+    let redirect = {
+        let redirects = state.redirects.lock().unwrap();
+        redirects
+            .iter()
+            .find(|(from, _)| *from == req.path)
+            .map(|(_, to)| to.clone())
+    };
+    if let Some(to) = redirect {
+        let resp = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        return socket.write_all(resp.as_bytes()).await;
+    }
+    let extra = {
+        let files = state.files.lock().unwrap();
+        files.iter().find(|f| f.path == req.path).cloned()
+    };
+    let is_main = extra.is_none();
+    if is_main && req.path != *state.valid_path.lock().unwrap() {
         let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         return socket.write_all(resp.as_bytes()).await;
     }
 
-    let etag = state.etag.lock().unwrap().clone();
+    let (body, etag, last_modified) = match extra {
+        Some(file) => (file.body.clone(), file.etag.clone(), String::new()),
+        None => (
+            state.replacement.lock().unwrap().clone().unwrap_or(body),
+            state.etag.lock().unwrap().clone(),
+            state.last_modified.lock().unwrap().clone(),
+        ),
+    };
+    let epoch = state.epoch.load(Ordering::SeqCst);
     let len = body.len();
-    let ranged = state.ranges.load(Ordering::SeqCst) && req.range.is_some();
+    let mut ranged = state.ranges.load(Ordering::SeqCst) && range.is_some();
     let cap = state.max_conns.load(Ordering::SeqCst);
-    let is_probe = req.range.as_deref() == Some("bytes=0-0");
+    let is_probe = range.as_deref() == Some("bytes=0-0");
     if ranged && !is_probe && cap > 0 && state.active.load(Ordering::SeqCst) >= cap {
         state.rejected.fetch_add(1, Ordering::SeqCst);
         let resp =
             "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         return socket.write_all(resp.as_bytes()).await;
     }
-    let (status, start, end) = if ranged {
+    if ranged {
         state.range_requests.fetch_add(1, Ordering::SeqCst);
-        state
-            .range_log
-            .lock()
-            .unwrap()
-            .push(req.range.clone().unwrap());
-        match parse_range(req.range.as_deref().unwrap(), len) {
+        let range = range.clone().unwrap_or_default();
+        state.range_log.lock().unwrap().push(range);
+        // `If-Range` names the version the client has pieces of. If ours is
+        // another one, the range is ignored and the whole file is sent.
+        let stale = req
+            .header("if-range")
+            .is_some_and(|v| v != etag && v != last_modified);
+        if stale && !state.ignore_if_range.load(Ordering::SeqCst) {
+            ranged = false;
+        }
+    }
+    let (status, start, end) = if ranged {
+        match parse_range(&range.unwrap_or_default(), len) {
             Some((s, e)) => ("206 Partial Content", s, e),
             None => {
                 let resp = format!(
@@ -209,15 +415,21 @@ async fn handle(
     }
 
     let mut head = format!(
-        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nETag: {etag}\r\nConnection: close\r\n",
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n",
         slice.len()
     );
+    if !etag.is_empty() {
+        head.push_str(&format!("ETag: {etag}\r\n"));
+    }
+    if !last_modified.is_empty() {
+        head.push_str(&format!("Last-Modified: {last_modified}\r\n"));
+    }
     if ranged {
         head.push_str(&format!(
             "Content-Range: bytes {start}-{end}/{len}\r\nAccept-Ranges: bytes\r\n"
         ));
     }
-    if let Some(d) = disposition.as_ref() {
+    if let Some(d) = disposition.as_ref().as_ref().filter(|_| is_main) {
         head.push_str(&format!("Content-Disposition: {d}\r\n"));
     }
     head.push_str("\r\n");
@@ -226,19 +438,40 @@ async fn handle(
     let now = state.active.fetch_add(1, Ordering::SeqCst) + 1;
     state.max_active.fetch_max(now, Ordering::SeqCst);
     let slow = ranged && start == 0 && slice.len() > 1;
-    let result = stream_body(&mut socket, &state, &req.path, slice, ranged, slow).await;
+    let transfer = Transfer {
+        // Only the main file's link can expire.
+        expires_with: is_main.then_some(req.path.as_str()),
+        epoch,
+        ranged,
+        slow,
+    };
+    let result = stream_body(&mut socket, &state, slice, transfer).await;
     state.active.fetch_sub(1, Ordering::SeqCst);
     result
+}
+
+/// What `stream_body` needs to know about the response it is sending.
+struct Transfer<'a> {
+    /// The path this transfer dies with, once it is no longer `valid_path`.
+    expires_with: Option<&'a str>,
+    /// The server's epoch when the transfer started.
+    epoch: u64,
+    ranged: bool,
+    slow: bool,
 }
 
 async fn stream_body(
     socket: &mut TcpStream,
     state: &State,
-    path: &str,
     slice: &[u8],
-    ranged: bool,
-    slow: bool,
+    transfer: Transfer<'_>,
 ) -> std::io::Result<()> {
+    let Transfer {
+        expires_with,
+        epoch,
+        ranged,
+        slow,
+    } = transfer;
     let cut_at = if ranged && take_one(&state.drops_left) {
         Some(state.drop_after.load(Ordering::SeqCst))
     } else {
@@ -247,8 +480,11 @@ async fn stream_body(
 
     let mut sent = 0;
     for piece in slice.chunks(16 * 1024) {
-        if *state.valid_path.lock().unwrap() != path {
+        if expires_with.is_some_and(|path| *state.valid_path.lock().unwrap() != path) {
             return Ok(()); // link "expired": cut the connection
+        }
+        if state.epoch.load(Ordering::SeqCst) != epoch {
+            return Ok(()); // the test asked for open transfers to be cut
         }
         let piece = match cut_at {
             Some(cut) if sent + piece.len() > cut => {
@@ -292,51 +528,136 @@ pub struct Page {
     pub path: String,
     pub content_type: String,
     pub body: Vec<u8>,
+    /// The status code; 200 unless changed with [`Page::with_status`].
+    pub status: u16,
+    /// Extra response headers, sent as given ([`Page::with_header`]).
+    pub headers: Vec<(String, String)>,
 }
 
 impl Page {
+    /// A `200` page with this body.
     pub fn new(path: &str, content_type: &str, body: impl Into<Vec<u8>>) -> Self {
         Self {
             path: path.into(),
             content_type: content_type.into(),
             body: body.into(),
+            status: 200,
+            headers: Vec::new(),
         }
+    }
+
+    /// Answers with another status, e.g. 404 with a JSON error body, or 429.
+    pub fn with_status(mut self, status: u16) -> Self {
+        self.status = status;
+        self
+    }
+
+    /// Adds a response header, e.g. `Set-Cookie` or `Retry-After`. May be
+    /// called several times, also with the same name.
+    pub fn with_header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+    }
+
+    /// A `302` from `path` to `location` (a path on the same server or an
+    /// absolute URL).
+    pub fn redirect(path: &str, location: &str) -> Self {
+        Self::new(path, "text/plain", "")
+            .with_status(302)
+            .with_header("Location", location)
+    }
+}
+
+/// The reason phrase for a status line. Clients ignore it; it is here so the
+/// responses read well in a packet dump.
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        206 => "Partial Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        410 => "Gone",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "Status",
+    }
+}
+
+/// A running pages server: see [`serve_pages_logged`].
+pub struct PageServer {
+    /// The base URL, e.g. `http://127.0.0.1:1234`.
+    pub base: String,
+    /// Every request received, in order, found or not.
+    pub request_log: Arc<Mutex<Vec<RequestRecord>>>,
+}
+
+impl PageServer {
+    /// The logged requests for one path (including its query string).
+    pub fn requests_to(&self, path: &str) -> Vec<RequestRecord> {
+        let log = self.request_log.lock().unwrap();
+        log.iter().filter(|r| r.path == path).cloned().collect()
     }
 }
 
 /// Serves fixed pages by path (no ranges); anything else is 404. For tests
 /// of code that reads pages and APIs, such as extractors. Returns the base
 /// URL, e.g. `http://127.0.0.1:1234`.
+///
+/// The path is matched exactly, query string included, whatever the method.
+/// A page answers 200 unless it was given another status
+/// ([`Page::with_status`]), and may carry extra headers
+/// ([`Page::with_header`]).
 pub async fn serve_pages(pages: Vec<Page>) -> String {
+    serve_pages_logged(pages).await.base
+}
+
+/// [`serve_pages`], also recording every request (method, path, headers and
+/// body), for tests that assert what a client sent.
+pub async fn serve_pages_logged(pages: Vec<Page>) -> PageServer {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let pages = Arc::new(pages);
+    let request_log = Arc::new(Mutex::new(Vec::new()));
+    let log = request_log.clone();
     tokio::spawn(async move {
         loop {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let pages = pages.clone();
+            let (pages, log) = (pages.clone(), log.clone());
             tokio::spawn(async move {
                 let Some(req) = read_request(&mut socket).await else {
                     return;
                 };
-                let head = match pages.iter().find(|p| p.path == req.path) {
-                    Some(p) => {
-                        let head = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            p.content_type,
-                            p.body.len()
-                        );
-                        let _ = socket.write_all(head.as_bytes()).await;
-                        let _ = socket.write_all(&p.body).await;
-                        return;
-                    }
-                    None => {
-                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    }
+                let found = pages.iter().find(|p| p.path == req.path);
+                log.lock().unwrap().push(req);
+                let Some(page) = found else {
+                    let head =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    return;
                 };
+                let mut head = format!(
+                    "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    page.status,
+                    reason(page.status),
+                    page.content_type,
+                    page.body.len()
+                );
+                for (name, value) in &page.headers {
+                    head.push_str(&format!("{name}: {value}\r\n"));
+                }
+                head.push_str("\r\n");
                 let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(&page.body).await;
             });
         }
     });
-    base
+    PageServer { base, request_log }
 }

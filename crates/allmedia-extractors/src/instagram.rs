@@ -1,27 +1,1173 @@
-//! Public Instagram posts and reels.
-//!
-//! Not built yet: this placeholder claims no link, so nothing reaches it.
+//! Public Instagram posts and reels. See `docs/extractors/instagram.md`.
 
-use allmedia_extract::{BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Url};
+use allmedia_extract::{
+    BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, html,
+    types::{Author, FileInfo, Format, MediaInfo, Playlist, PlaylistEntry, Thumbnail},
+    util::{
+        ext_from_url, link, new_format, new_media, number, parse_iso_duration, text,
+        title_from_text,
+    },
+};
+use serde_json::Value;
+
+const ID: &str = "instagram";
+
+/// Where posts live for people, whatever address the requests go to.
+const SITE: &str = "https://www.instagram.com";
+
+// Defaults for the values kept in the [`PatchSet`].
+
+/// The post in the page's data, and inside it what a visitor who is not
+/// signed in may see.
+const MEDIA_KEY: &str = "xig_polaris_media";
+const SHOWN_KEY: &str = "if_not_gated_logged_out";
+/// Where a video link says which encoding its file is: a query parameter
+/// holding base64 JSON, and the key of the encoding's tag in it.
+const ENCODING_PARAM: &str = "efg";
+const ENCODING_KEY: &str = "vencode_tag";
+/// How the page names the view it shows when there is no such post.
+const MISSING_MARKER: &str = r#""tracePolicy":"polaris.httpErrorPage""#;
+const REFERER: &str = "https://www.instagram.com/";
+const API_BASE: &str = "https://www.instagram.com";
+const POST_PATH: &str = "/p/{shortcode}/";
+/// The site serves the post to browsers, so the request looks like one's.
+const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 \
+    (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+/// The page request says it is a person opening a link. Without this the
+/// site answers with its "not available" view and no post in the page.
+const FETCH_MODE_HEADER: &str = "Sec-Fetch-Mode";
+const FETCH_MODE: &str = "navigate";
+
+/// Longest title made from a caption.
+const TITLE_CHARS: usize = 80;
 
 /// Public Instagram posts and reels.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Instagram;
 
+/// What an Instagram link points at.
+#[derive(Debug, PartialEq, Eq)]
+enum Link {
+    /// A post, reel or video, by its shortcode.
+    Post(String),
+    /// A share link. The site redirects it to the post.
+    Share,
+    /// A story or a highlight. The site shows these to signed-in people only.
+    Story,
+}
+
+/// The kinds of post page: `/p/<code>/`, `/reel/<code>/` and so on.
+const POST_KINDS: &[&str] = &["p", "reel", "reels", "tv"];
+
+/// First path segments that are never a user name.
+const NOT_USERS: &[&str] = &["share", "stories", "explore", "accounts", "api", "s"];
+
+fn classify(url: &Url) -> Option<Link> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    let sub = host
+        .strip_suffix("instagram.com")
+        .or_else(|| host.strip_suffix("instagr.am"))?;
+    // Other subdomains (help, about, business) are different sites.
+    if !matches!(sub, "" | "www." | "m.") {
+        return None;
+    }
+    classify_path(url)
+}
+
+/// [`classify`] without the look at the host. Also used on the address a
+/// share link leads to.
+fn classify_path(url: &Url) -> Option<Link> {
+    let parts: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
+    match parts.as_slice() {
+        ["stories", _, ..] | ["s", _, ..] => Some(Link::Story),
+        ["share", _] | ["share", _, _] => Some(Link::Share),
+        [kind, code, ..] if POST_KINDS.contains(kind) => shortcode(kind, code),
+        [user, kind, code, ..] if POST_KINDS.contains(kind) && is_user(user) => {
+            shortcode(kind, code)
+        }
+        _ => None,
+    }
+}
+
+fn shortcode(kind: &str, code: &str) -> Option<Link> {
+    // `/reels/audio/<id>/` is the page of a sound, not a post.
+    let sound_page = kind == "reels" && code == "audio";
+    let valid = code
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+    (valid && !sound_page).then(|| Link::Post(code.to_owned()))
+}
+
+fn is_user(name: &str) -> bool {
+    !NOT_USERS.contains(&name)
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_'))
+}
+
 impl Extractor for Instagram {
     fn id(&self) -> &'static str {
-        "instagram"
+        ID
     }
 
-    fn matches(&self, _url: &Url) -> bool {
-        false
+    fn matches(&self, url: &Url) -> bool {
+        classify(url).is_some()
     }
 
     fn extract<'a>(
         &'a self,
-        _cx: &'a ExtractCx,
+        cx: &'a ExtractCx,
         url: &'a Url,
     ) -> BoxFuture<'a, Result<Extraction, ExtractError>> {
-        Box::pin(async move { Err(ExtractError::Unsupported(url.clone())) })
+        Box::pin(async move {
+            let patches = cx.patches();
+            let (code, page) = match classify(url) {
+                Some(Link::Post(code)) => {
+                    let path = patches
+                        .str(ID, "post_path", POST_PATH)
+                        .replace("{shortcode}", &code);
+                    let page = fetch_page(cx, &api_url(patches, &path)?).await?;
+                    (code, page)
+                }
+                Some(Link::Share) => {
+                    // The site answers a share link with a redirect to the
+                    // post, so the page that arrives is the post's own.
+                    let page = fetch_page(cx, &api_url(patches, url.path())?).await?;
+                    match classify_path(&page.url) {
+                        Some(Link::Post(code)) => (code, page),
+                        Some(Link::Story) => return Err(ExtractError::LoginRequired),
+                        _ => return Err(ExtractError::Unsupported(page.url)),
+                    }
+                }
+                Some(Link::Story) => return Err(ExtractError::LoginRequired),
+                None => return Err(ExtractError::Unsupported(url.clone())),
+            };
+            from_page(&page.body, &code, patches)
+        })
+    }
+}
+
+/// A fetched page.
+struct Page {
+    /// Where the request ended up after redirects.
+    url: Url,
+    body: String,
+}
+
+async fn fetch_page(cx: &ExtractCx, url: &Url) -> Result<Page, ExtractError> {
+    let patches = cx.patches();
+    let headers = [
+        ("User-Agent", patches.str(ID, "user_agent", USER_AGENT)),
+        ("Accept", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8"),
+        ("Accept-Language", "en-US,en;q=0.9"),
+        (
+            patches.str(ID, "fetch_mode_header", FETCH_MODE_HEADER),
+            patches.str(ID, "fetch_mode", FETCH_MODE),
+        ),
+    ];
+    let response = cx.get(url, &headers).await.map_err(by_status)?;
+    let (url, body) = cx.read_text(response).await?;
+    // Whatever was asked for, a visitor the site wants signed in ends up
+    // on the sign-in page. Nothing on it belongs to the post.
+    if is_login_page(&url) {
+        return Err(ExtractError::LoginRequired);
+    }
+    Ok(Page { url, body })
+}
+
+/// Reads a fetched post page. No I/O. The page is the only request: what
+/// it says is final, and nothing else is asked after it.
+fn from_page(page: &str, asked: &str, patches: &PatchSet) -> Result<Extraction, ExtractError> {
+    if let Some(media) = page_media(page, patches) {
+        return from_json(&media, asked, patches);
+    }
+    if is_missing_view(page, patches) {
+        return Err(ExtractError::NotFound);
+    }
+    Err(ExtractError::parse(ID, "no post in the post page"))
+}
+
+/// The post as the post page carries it: the value under the media key, in
+/// whichever of the page's JSON blocks holds it.
+fn page_media(page: &str, patches: &PatchSet) -> Option<Value> {
+    let key = patches.str(ID, "media_key", MEDIA_KEY);
+    html::scripts(page, "application/json")
+        .iter()
+        // The page has dozens of these blocks; one names the post.
+        .filter(|block| block.contains(key))
+        .filter_map(|block| serde_json::from_str::<Value>(block).ok())
+        .find_map(|json| find_key(json, key))
+}
+
+/// The first value kept under `key`, however deep it sits. The blocks wrap
+/// their data in layers that are the web app's business and change freely.
+fn find_key(json: Value, key: &str) -> Option<Value> {
+    match json {
+        Value::Object(mut map) => match map.remove(key) {
+            Some(found) => Some(found),
+            None => map.into_iter().find_map(|(_, inner)| find_key(inner, key)),
+        },
+        Value::Array(items) => items.into_iter().find_map(|inner| find_key(inner, key)),
+        _ => None,
+    }
+}
+
+/// Whether the page is the site's "Sorry, this page isn't available" view.
+/// It comes with HTTP 200 for a post that does not exist, and names no
+/// post at all.
+fn is_missing_view(page: &str, patches: &PatchSet) -> bool {
+    let marker = patches.str(ID, "missing_marker", MISSING_MARKER);
+    !marker.is_empty() && page.contains(marker)
+}
+
+/// Reads the post the page carries (see [`page_media`]). No I/O. `asked` is
+/// the shortcode of the link.
+fn from_json(media: &Value, asked: &str, patches: &PatchSet) -> Result<Extraction, ExtractError> {
+    let node = match media.get(patches.str(ID, "shown_key", SHOWN_KEY)) {
+        Some(node) if node.is_object() => node,
+        // The site knows the post and holds it back from a visitor who is
+        // not signed in: it names the post and leaves out what it shows.
+        Some(Value::Null) => return Err(ExtractError::LoginRequired),
+        None if media.is_null() => return Err(ExtractError::LoginRequired),
+        _ => return Err(ExtractError::parse(ID, "no post in the page's data")),
+    };
+    let post = Post::new(node, asked, patches);
+
+    if let Some(slides) = node["carousel_media"].as_array().filter(|s| !s.is_empty()) {
+        return post.carousel(slides).map(Extraction::Playlist);
+    }
+
+    let (code, title, page) = (post.code.clone(), post.title.clone(), post.page.clone());
+    if let Some(info) = post.video(node, code, title, page) {
+        return Ok(Extraction::Media(Box::new(info)));
+    }
+    if let Some(picture) = picture(node) {
+        return Ok(Extraction::File(Box::new(post.file(picture))));
+    }
+    Err(ExtractError::NoMedia(post.page))
+}
+
+/// What every item of a post shares: the caption and the date of a
+/// carousel's slides are empty, and the account is the post's.
+struct Post<'a> {
+    node: &'a Value,
+    code: String,
+    title: String,
+    caption: Option<String>,
+    /// The post's page on the site.
+    page: Url,
+    patches: &'a PatchSet,
+}
+
+impl<'a> Post<'a> {
+    fn new(node: &'a Value, asked: &str, patches: &'a PatchSet) -> Self {
+        let code = text(&node["code"]).unwrap_or_else(|| asked.to_owned());
+        let caption = text(&node["caption"]["text"]);
+        let title = caption
+            .as_deref()
+            .and_then(|c| title_from_text(c, TITLE_CHARS))
+            .or_else(|| text(&node["user"]["username"]).map(|u| format!("{u} on Instagram")))
+            .unwrap_or_else(|| format!("Instagram post {code}"));
+        // Reels have their own address; everything else is a plain post.
+        let kind = match node["product_type"].as_str() {
+            Some("clips") => "reel",
+            _ => "p",
+        };
+        let page = page_url(kind, &code);
+        Self {
+            node,
+            code,
+            title,
+            caption,
+            page,
+            patches,
+        }
+    }
+
+    /// What a request for one of the post's files says it comes from.
+    fn referer(&self) -> String {
+        self.patches.str(ID, "referer", REFERER).to_owned()
+    }
+
+    /// The video in `item` (the post itself or one slide), if it is one.
+    fn video(&self, item: &Value, id: String, title: String, page: Url) -> Option<MediaInfo> {
+        let formats = self.formats(item);
+        if formats.is_empty() {
+            return None;
+        }
+        let mut info = new_media(ID, id, title, page, formats);
+        info.description = self.caption.clone();
+        info.timestamp = number(&self.node["taken_at"]).and_then(|t| i64::try_from(t).ok());
+        info.duration_ms = manifest_duration(&item["video_dash_manifest"]);
+        info.uploader = self.owner();
+        info.thumbnails = covers(item);
+        info.http_headers.insert("Referer".into(), self.referer());
+        Some(info)
+    }
+
+    /// The progressive files of the video in `item`, worst to best. The
+    /// page also carries a DASH manifest (`video_dash_manifest`) with more
+    /// encodings; only the video's length is read from it.
+    fn formats(&self, item: &Value) -> Vec<Format> {
+        // The site lists "versions" by a type number (101 to 103). Every
+        // post seen on 2026-12-25 had one link under all three, so a link
+        // is kept once, under the first type that names it.
+        let mut files: Vec<(Option<u64>, Url)> = Vec::new();
+        for version in item["video_versions"].as_array().into_iter().flatten() {
+            let kind = number(&version["type"]);
+            let Some(url) = link(&version["url"]) else {
+                continue;
+            };
+            // A type is a format's id below, so it is kept once as well.
+            if !files.iter().any(|(k, u)| *k == kind || *u == url) {
+                files.push((kind, url));
+            }
+        }
+
+        let alone = files.len() == 1;
+        let size = |name: &str| number(&item[name]).and_then(|n| u32::try_from(n).ok());
+        let post = size("original_width").zip(size("original_height"));
+        let mut formats: Vec<Format> = files
+            .into_iter()
+            .map(|(kind, url)| {
+                let id = match kind {
+                    _ if alone => "video".to_owned(),
+                    Some(kind) => format!("video-{kind}"),
+                    None => "video-0".to_owned(),
+                };
+                let (width, height) = post.map(|post| file_size(&url, post, self.patches)).unzip();
+                Format {
+                    width,
+                    height,
+                    note: (item["has_audio"] == false).then(|| "no sound".to_owned()),
+                    ..new_format(id, url, "mp4")
+                }
+            })
+            .collect();
+        // Stable: files of one size stay in the site's order.
+        formats.sort_by_key(|f| u64::from(f.width.unwrap_or(0)) * u64::from(f.height.unwrap_or(0)));
+        formats
+    }
+
+    /// A post with several slides, in the post's order. Videos come with
+    /// everything known about them; pictures are plain links to fetch.
+    fn carousel(&self, slides: &[Value]) -> Result<Playlist, ExtractError> {
+        let mut entries = Vec::new();
+        for (slide, n) in slides.iter().zip(1..) {
+            // The slide's number is its place in the post, so it stays the
+            // same however many pictures stand before a video.
+            let id = format!("{}-{n}", self.code);
+            let title = format!("{} ({n})", self.title);
+            if let Some(info) = self.video(slide, id, title, self.slide_page(n)) {
+                entries.push(PlaylistEntry::Media(Box::new(info)));
+            } else if let Some(url) = picture(slide) {
+                entries.push(PlaylistEntry::Url { url });
+            }
+        }
+        if entries.is_empty() {
+            return Err(ExtractError::NoMedia(self.page.clone()));
+        }
+        Ok(Playlist {
+            extractor: ID.into(),
+            id: self.code.clone(),
+            title: Some(self.title.clone()),
+            webpage_url: self.page.clone(),
+            entries,
+        })
+    }
+
+    /// The site's own link to one slide of a post.
+    fn slide_page(&self, n: usize) -> Url {
+        let mut page = self.page.clone();
+        page.query_pairs_mut()
+            .append_pair("img_index", &n.to_string());
+        page
+    }
+
+    /// A post that is one picture: an ordinary file, named after the post.
+    fn file(&self, picture: Url) -> FileInfo {
+        let name = format!("{}.{}", self.title, picture_ext(&picture));
+        let mut file = FileInfo::new(ID, name, picture, self.page.clone());
+        file.http_headers.insert("Referer".into(), self.referer());
+        file
+    }
+
+    fn owner(&self) -> Option<Author> {
+        let user = &self.node["user"];
+        let username = text(&user["username"])?;
+        Some(Author {
+            name: text(&user["full_name"]).unwrap_or_else(|| username.clone()),
+            url: Url::parse(&format!("{SITE}/{username}/")).ok(),
+            id: Some(username),
+        })
+    }
+}
+
+/// The picture in `item`. A video has a cover picture in the same places,
+/// which is not what was asked for.
+fn picture(item: &Value) -> Option<Url> {
+    if is_video(item) {
+        return None;
+    }
+    // A picture's candidates come without sizes. The first is the whole
+    // picture; the rest, and `display_uri`, are scaled down.
+    item["image_versions2"]["candidates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|candidate| link(&candidate["url"]))
+        .or_else(|| link(&item["display_uri"]))
+}
+
+/// The pixel size of the file behind a video link. `post` is the size the
+/// post states, which is the size of what was uploaded. The file is often
+/// a smaller encoding, and its link says which one: a tag such as
+/// `xpv_progressive.INSTAGRAM.CLIPS.C3.480.dash_baseline_2_v1`, where the
+/// number is the shorter side in pixels. Without a readable tag the post's
+/// size stands.
+fn file_size(url: &Url, post: (u32, u32), patches: &PatchSet) -> (u32, u32) {
+    let (width, height) = post;
+    let short = width.min(height);
+    let side = |full: u32, to: u32| {
+        if full == short {
+            return to;
+        }
+        // Encoders keep both sides even.
+        let exact = f64::from(full) * f64::from(to) / f64::from(short);
+        ((exact / 2.0).round() * 2.0) as u32
+    };
+    match encoded_short_side(url, patches) {
+        Some(to) if to > 0 && to < short => (side(width, to), side(height, to)),
+        _ => post,
+    }
+}
+
+/// The number in the encoding tag of a video link.
+fn encoded_short_side(url: &Url, patches: &PatchSet) -> Option<u32> {
+    let param = patches.str(ID, "encoding_param", ENCODING_PARAM);
+    let (_, packed) = url.query_pairs().find(|(name, _)| name == param)?;
+    let about: Value = serde_json::from_slice(&base64(&packed)?).ok()?;
+    about[patches.str(ID, "encoding_key", ENCODING_KEY)]
+        .as_str()?
+        .split('.')
+        .find_map(|part| part.parse().ok())
+}
+
+/// Decodes base64 in either alphabet, padded or not.
+fn base64(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let (mut bits, mut held) = (0u32, 0u8);
+    for byte in text.bytes() {
+        let six = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            // A plus sign in a query string reads back as a space.
+            b'+' | b'-' | b' ' => 62,
+            b'/' | b'_' => 63,
+            b'=' => break,
+            _ => return None,
+        };
+        bits = (bits << 6) | u32::from(six);
+        held += 6;
+        if held >= 8 {
+            held -= 8;
+            out.push((bits >> held) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// The cover pictures of a video. Unlike a picture's, their candidates
+/// carry sizes; whole frames and square cuts are listed together.
+fn covers(item: &Value) -> Vec<Thumbnail> {
+    let size = |v: &Value| number(v).and_then(|n| u32::try_from(n).ok());
+    let listed: Vec<Thumbnail> = item["image_versions2"]["candidates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|candidate| {
+            Some(Thumbnail {
+                url: link(&candidate["url"])?,
+                width: size(&candidate["width"]),
+                height: size(&candidate["height"]),
+            })
+        })
+        .collect();
+    if !listed.is_empty() {
+        return listed;
+    }
+    link(&item["display_uri"])
+        .map(|url| Thumbnail {
+            url,
+            width: None,
+            height: None,
+        })
+        .into_iter()
+        .collect()
+}
+
+/// The length of a video in milliseconds. The post does not state it. The
+/// DASH manifest it carries does, as an ISO 8601 duration.
+fn manifest_duration(manifest: &Value) -> Option<u64> {
+    const ATTRIBUTE: &str = "mediaPresentationDuration=\"";
+    let manifest = manifest.as_str()?;
+    let rest = &manifest[manifest.find(ATTRIBUTE)? + ATTRIBUTE.len()..];
+    parse_iso_duration(&rest[..rest.find('"')?])
+}
+
+/// Whether `item` is a video, with or without a link to fetch.
+fn is_video(item: &Value) -> bool {
+    item["media_type"] == 2 || item["video_versions"].is_array()
+}
+
+/// An address under the base the requests go to.
+fn api_url(patches: &PatchSet, path: &str) -> Result<Url, ExtractError> {
+    let base = patches.str(ID, "api_base", API_BASE).trim_end_matches('/');
+    Url::parse(&format!("{base}{path}"))
+        .map_err(|e| ExtractError::parse(ID, format!("address {base}{path}: {e}")))
+}
+
+/// The sign-in page, where the site sends visitors it wants to sign in.
+fn is_login_page(url: &Url) -> bool {
+    url.path().starts_with("/accounts/login")
+}
+
+/// Sorts a failed page request by its HTTP status. The body of such an
+/// answer cannot be read, so the status is all there is.
+fn by_status(err: ExtractError) -> ExtractError {
+    match err.http_status() {
+        Some(404 | 410) => ExtractError::NotFound,
+        // The page is asked for without signing in, so "not authorised"
+        // means the site wants a signed-in visitor. Waiting does not help.
+        Some(401) => ExtractError::LoginRequired,
+        Some(429) => ExtractError::RateLimited,
+        Some(403) => {
+            ExtractError::Refused("Instagram turned away a request made without signing in".into())
+        }
+        _ => err,
+    }
+}
+
+/// The picture's extension from its link. The site serves JPEG unless the
+/// link says otherwise.
+fn picture_ext(picture: &Url) -> String {
+    ext_from_url(picture)
+        .filter(|ext| matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp" | "heic"))
+        .unwrap_or_else(|| "jpg".to_owned())
+}
+
+/// The page of a post on the site: `kind` is `p` or `reel`.
+fn page_url(kind: &str, code: &str) -> Url {
+    Url::parse(&format!("{SITE}/{kind}/{code}/"))
+        .or_else(|_| Url::parse(SITE))
+        .unwrap_or_else(|_| unreachable!("the site address is a valid link"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use allmedia_extract::{
+        Selection, Selector,
+        types::{FormatKind, Protocol},
+    };
+
+    fn url(s: &str) -> Url {
+        Url::parse(s).expect("url")
+    }
+
+    fn post(code: &str) -> Option<Link> {
+        Some(Link::Post(code.to_owned()))
+    }
+
+    const VIDEO_PAGE: &str = include_str!("../tests/fixtures/instagram-video.html");
+    const REEL_PAGE: &str = include_str!("../tests/fixtures/instagram-reel.html");
+    const PICTURE_PAGE: &str = include_str!("../tests/fixtures/instagram-picture.html");
+    const CAROUSEL_PAGE: &str = include_str!("../tests/fixtures/instagram-carousel.html");
+    const GATED_PAGE: &str = include_str!("../tests/fixtures/instagram-gated.html");
+    const MISSING_PAGE: &str = include_str!("../tests/fixtures/instagram-missing.html");
+
+    /// Reads a page fixture the way `extract` reads a fetched page.
+    fn read(page: &str, asked: &str) -> Result<Extraction, ExtractError> {
+        from_page(page, asked, &PatchSet::new())
+    }
+
+    #[test]
+    fn links() {
+        for (link, want) in [
+            (
+                "https://www.instagram.com/p/CxAmPlE0001/",
+                post("CxAmPlE0001"),
+            ),
+            ("https://instagram.com/p/CxAmPlE0001", post("CxAmPlE0001")),
+            (
+                "http://instagram.com/p/CxAmPlE0001/?utm_source=ig_web_copy_link&img_index=2",
+                post("CxAmPlE0001"),
+            ),
+            (
+                "https://www.instagram.com/reel/CxAmPlE0002/",
+                post("CxAmPlE0002"),
+            ),
+            (
+                "https://www.instagram.com/reels/CxAmPlE0002/",
+                post("CxAmPlE0002"),
+            ),
+            (
+                "https://www.instagram.com/tv/CxAmPlE0003/",
+                post("CxAmPlE0003"),
+            ),
+            (
+                "https://m.instagram.com/reel/Cx-_mPlE002",
+                post("Cx-_mPlE002"),
+            ),
+            (
+                "https://www.instagram.com/some.user_1/p/CxAmPlE0001/",
+                post("CxAmPlE0001"),
+            ),
+            (
+                "https://www.instagram.com/some.user_1/reel/CxAmPlE0002/",
+                post("CxAmPlE0002"),
+            ),
+            (
+                "https://www.instagram.com/p/CxAmPlE0001/embed/captioned/",
+                post("CxAmPlE0001"),
+            ),
+            ("https://instagr.am/p/CxAmPlE0001/", post("CxAmPlE0001")),
+            (
+                "https://www.instagr.am/reel/CxAmPlE0002",
+                post("CxAmPlE0002"),
+            ),
+            (
+                "https://www.instagram.com/share/reel/BAexampleToken",
+                Some(Link::Share),
+            ),
+            (
+                "https://www.instagram.com/share/p/BAexampleToken/",
+                Some(Link::Share),
+            ),
+            (
+                "https://www.instagram.com/share/BAexampleToken",
+                Some(Link::Share),
+            ),
+            // Profiles, tags, explore and the rest belong to nobody here.
+            ("https://www.instagram.com/some.user_1/", None),
+            ("https://www.instagram.com/some.user_1/reels/", None),
+            ("https://www.instagram.com/explore/tags/sunset/", None),
+            ("https://www.instagram.com/explore/", None),
+            ("https://www.instagram.com/reels/", None),
+            ("https://www.instagram.com/reels/audio/123456789/", None),
+            ("https://www.instagram.com/share/", None),
+            ("https://www.instagram.com/p/", None),
+            ("https://www.instagram.com/p/bad%20code/", None),
+            ("https://www.instagram.com/accounts/p/CxAmPlE0001/", None),
+            ("https://www.instagram.com/", None),
+            ("https://help.instagram.com/p/CxAmPlE0001/", None),
+            ("https://instagram.com.example/p/CxAmPlE0001/", None),
+            ("https://notinstagram.com/p/CxAmPlE0001/", None),
+            ("ftp://instagram.com/p/CxAmPlE0001/", None),
+        ] {
+            assert_eq!(classify(&url(link)), want, "{link}");
+        }
+    }
+
+    #[test]
+    fn stories_and_highlights_are_recognised() {
+        for link in [
+            "https://www.instagram.com/stories/some.user_1/",
+            "https://www.instagram.com/stories/some.user_1/3000000000000000001/",
+            "https://www.instagram.com/stories/highlights/18000000000000001/",
+            "https://www.instagram.com/s/aGlnaGxpZ2h0OjE4MDAwMDAwMDAwMDAwMDAx",
+        ] {
+            assert_eq!(classify(&url(link)), Some(Link::Story), "{link}");
+        }
+        assert_eq!(classify(&url("https://www.instagram.com/stories/")), None);
+    }
+
+    #[test]
+    fn the_page_holds_the_post() {
+        let none = PatchSet::new();
+        let media = page_media(VIDEO_PAGE, &none).expect("the post");
+        assert_eq!(media["code"], "CxAmPlE0001");
+        assert_eq!(media["if_not_gated_logged_out"]["media_type"], 2);
+
+        // No block names a post: a page of something else.
+        assert_eq!(page_media(MISSING_PAGE, &none), None);
+        assert_eq!(page_media("<html><body>nothing</body></html>", &none), None);
+        // The key in running text is not the post.
+        let prose = r#"<script type="application/json">{"note":"xig_polaris_media"}</script>"#;
+        assert_eq!(page_media(prose, &none), None);
+        // A block that is cut off is skipped, not fatal.
+        let cut = r#"<script type="application/json">{"xig_polaris_media":{"code":</script>"#;
+        assert_eq!(page_media(cut, &none), None);
+
+        // A renamed key is a patch away.
+        let renamed = VIDEO_PAGE.replace(MEDIA_KEY, "some_new_media");
+        assert_eq!(page_media(&renamed, &none), None);
+        let mut patches = PatchSet::new();
+        patches.set(ID, "media_key", "some_new_media".into());
+        let media = page_media(&renamed, &patches).expect("the post");
+        assert_eq!(media["code"], "CxAmPlE0001");
+    }
+
+    #[test]
+    fn a_video_post() {
+        let Extraction::Media(info) = read(VIDEO_PAGE, "CxAmPlE0001").expect("video") else {
+            panic!("expected media");
+        };
+        assert_eq!(info.extractor, "instagram");
+        assert_eq!(info.id, "CxAmPlE0001");
+        assert_eq!(info.title, "First light over the harbour ⛵");
+        assert_eq!(
+            info.webpage_url.as_str(),
+            "https://www.instagram.com/p/CxAmPlE0001/"
+        );
+        assert!(
+            info.description
+                .as_deref()
+                .is_some_and(|d| d.ends_with("#morning #harbour"))
+        );
+        assert_eq!(info.timestamp, Some(1_790_000_000));
+        assert_eq!(info.duration_ms, Some(12_345));
+        let uploader = info.uploader.as_ref().expect("uploader");
+        assert_eq!(uploader.name, "Sample Studio");
+        assert_eq!(uploader.id.as_deref(), Some("sample.studio"));
+        assert_eq!(
+            uploader.url.as_ref().map(Url::as_str),
+            Some("https://www.instagram.com/sample.studio/")
+        );
+        assert_eq!(info.http_headers["Referer"], "https://www.instagram.com/");
+
+        // Every listed cover, and the whole frame is the best of them.
+        assert_eq!(info.thumbnails.len(), 3);
+        let cover = info.best_thumbnail().expect("cover");
+        assert_eq!((cover.width, cover.height), (Some(1080), Some(1350)));
+        assert!(cover.url.path().ends_with("/cover-0001.jpg"));
+
+        let [video] = info.formats.as_slice() else {
+            panic!("one format: {:?}", info.formats);
+        };
+        assert_eq!(video.id, "video");
+        assert_eq!(video.kind, FormatKind::Muxed);
+        assert_eq!(video.protocol, Protocol::Http);
+        assert_eq!(video.ext, "mp4");
+        assert!(video.url.path().ends_with("/clip-0001.mp4"));
+        // The post is 1080 by 1350. The file is its 720 encoding.
+        assert_eq!((video.width, video.height), (Some(720), Some(900)));
+        assert_eq!(video.note, None);
+    }
+
+    /// A video link whose encoding tag is `tag`, packed as the site packs it.
+    fn tagged(tag: &str) -> Url {
+        const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let about = serde_json::json!({ "vencode_tag": tag, "duration_s": 4 }).to_string();
+        let mut packed = String::new();
+        for chunk in about.as_bytes().chunks(3) {
+            let n = chunk
+                .iter()
+                .fold(0u32, |n, byte| (n << 8) | u32::from(*byte))
+                << (8 * (3 - chunk.len()));
+            for i in 0..4 {
+                if i <= chunk.len() {
+                    packed.push(ABC[(n >> (18 - 6 * i)) as usize & 63] as char);
+                } else {
+                    packed.push('=');
+                }
+            }
+        }
+        let mut link = url("https://media.instagram.example/o1/v/clip.mp4?_nc_cat=1");
+        link.query_pairs_mut()
+            .append_pair("efg", &packed)
+            .append_pair("ccb", "17-1");
+        link
+    }
+
+    #[test]
+    fn the_size_of_a_file_comes_from_its_link() {
+        let none = PatchSet::new();
+        // The reel checked on 2026-12-25: a post of 720 by 1280 whose file
+        // says 480 by 854 in its own header.
+        let reel = tagged("xpv_progressive.INSTAGRAM.CLIPS.C3.480.dash_baseline_2_v1");
+        assert_eq!(encoded_short_side(&reel, &none), Some(480));
+        assert_eq!(file_size(&reel, (720, 1280), &none), (480, 854));
+        // A square carousel video in full size.
+        let square = tagged("xpv_progressive.INSTAGRAM.CAROUSEL_ITEM.C3.640.dash_baseline_1_v1");
+        assert_eq!(file_size(&square, (640, 640), &none), (640, 640));
+        // A wide video: the number is taken as the shorter side there too.
+        let wide = tagged("xpv_progressive.INSTAGRAM.FEED.C3.720.dash_baseline_1_v1");
+        assert_eq!(file_size(&wide, (1920, 1080), &none), (1280, 720));
+        // Never larger than the post.
+        assert_eq!(file_size(&wide, (640, 360), &none), (640, 360));
+
+        // No tag, or one that says nothing: the post's size stands.
+        let bare = url("https://media.instagram.example/o1/v/clip.mp4?ccb=17-1");
+        assert_eq!(file_size(&bare, (720, 1280), &none), (720, 1280));
+        let wordy = tagged("xpv_progressive.INSTAGRAM.CLIPS.C3.dash_baseline_2_v1");
+        assert_eq!(file_size(&wordy, (720, 1280), &none), (720, 1280));
+        let broken = url("https://media.instagram.example/o1/v/clip.mp4?efg=%7Bnot-base64%7D");
+        assert_eq!(file_size(&broken, (720, 1280), &none), (720, 1280));
+
+        // Renamed, both are a patch away.
+        let renamed = url(&reel.as_str().replace("efg=", "tag="));
+        assert_eq!(file_size(&renamed, (720, 1280), &none), (720, 1280));
+        let mut patches = PatchSet::new();
+        patches.set(ID, "encoding_param", "tag".into());
+        assert_eq!(file_size(&renamed, (720, 1280), &patches), (480, 854));
+        patches.set(ID, "encoding_key", "other_tag".into());
+        assert_eq!(file_size(&renamed, (720, 1280), &patches), (720, 1280));
+    }
+
+    #[test]
+    fn versions_with_files_of_their_own_are_formats_worst_to_best() {
+        let none = PatchSet::new();
+        let mut media = page_media(VIDEO_PAGE, &none).expect("the post");
+        let version = |kind: Value, tag: &str, name: &str| {
+            let link = tagged(tag).as_str().replace("clip.mp4", name);
+            serde_json::json!({ "type": kind, "url": link })
+        };
+        media["if_not_gated_logged_out"]["video_versions"] = serde_json::json!([
+            version(101.into(), "xpv_progressive.INSTAGRAM.FEED.C3.1080.dash_baseline_1_v1", "a.mp4"),
+            version(102.into(), "xpv_progressive.INSTAGRAM.FEED.C3.720.dash_baseline_2_v1", "b.mp4"),
+            // The same file listed again, as the site does today.
+            version(103.into(), "xpv_progressive.INSTAGRAM.FEED.C3.720.dash_baseline_2_v1", "b.mp4"),
+            version(103.into(), "xpv_progressive.INSTAGRAM.FEED.C3.480.dash_baseline_3_v1", "c.mp4"),
+            // A type named twice keeps its first file, so ids stay unique.
+            version(103.into(), "xpv_progressive.INSTAGRAM.FEED.C3.360.dash_baseline_4_v1", "d.mp4"),
+            version(Value::Null, "xpv_progressive.INSTAGRAM.FEED.C3.240.dash_baseline_5_v1", "e.mp4"),
+            { "type": 104, "url": "not a link" },
+        ]);
+        let Extraction::Media(info) = from_json(&media, "CxAmPlE0001", &none).expect("video")
+        else {
+            panic!("expected media");
+        };
+        let listed: Vec<_> = info
+            .formats
+            .iter()
+            .map(|f| (f.id.as_str(), f.width, f.height))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("video-0", Some(240), Some(300)),
+                ("video-103", Some(480), Some(600)),
+                ("video-102", Some(720), Some(900)),
+                ("video-101", Some(1080), Some(1350)),
+            ]
+        );
+        assert!(info.formats[1].url.path().ends_with("/c.mp4"));
+        let best = Selector::parse("b")
+            .expect("selector")
+            .select(&info.formats, info.duration_ms);
+        assert!(matches!(best, Some(Selection::Single(f)) if f.id == "video-101"));
+    }
+
+    #[test]
+    fn base64_in_both_alphabets() {
+        assert_eq!(base64("eyJhIjoxfQ==").as_deref(), Some(&b"{\"a\":1}"[..]));
+        assert_eq!(base64("eyJhIjoxfQ").as_deref(), Some(&b"{\"a\":1}"[..]));
+        assert_eq!(base64("+/8=").as_deref(), Some(&[0xfb, 0xff][..]));
+        assert_eq!(base64("-_8").as_deref(), Some(&[0xfb, 0xff][..]));
+        // A plus sign that went through a query string.
+        assert_eq!(base64(" /8=").as_deref(), Some(&[0xfb, 0xff][..]));
+        assert_eq!(base64("").as_deref(), Some(&[][..]));
+        assert_eq!(base64("{}"), None);
+    }
+
+    #[test]
+    fn a_video_without_listed_covers_shows_its_display_picture() {
+        let mut media = page_media(VIDEO_PAGE, &PatchSet::new()).expect("the post");
+        media["if_not_gated_logged_out"]["image_versions2"] = Value::Null;
+        let Extraction::Media(info) =
+            from_json(&media, "CxAmPlE0001", &PatchSet::new()).expect("video")
+        else {
+            panic!("expected media");
+        };
+        let [cover] = info.thumbnails.as_slice() else {
+            panic!("one cover: {:?}", info.thumbnails);
+        };
+        assert!(cover.url.as_str().contains("s640x640"));
+        assert_eq!((cover.width, cover.height), (None, None));
+    }
+
+    #[test]
+    fn the_length_comes_from_the_manifest() {
+        let length = |manifest: &str| manifest_duration(&Value::from(manifest));
+        // Both ways of writing it were seen on 2026-12-25.
+        assert_eq!(
+            length(
+                r#"<MPD type="static" mediaPresentationDuration="PT0H0M4.967S" maxSegmentDuration="PT0H0M2.967S">"#
+            ),
+            Some(4_967)
+        );
+        assert_eq!(
+            length(r#"<MPD mediaPresentationDuration="PT31.6983642578125S">"#),
+            Some(31_698)
+        );
+        assert_eq!(length("<MPD>"), None);
+        assert_eq!(length(r#"<MPD mediaPresentationDuration="soon">"#), None);
+        assert_eq!(length(r#"<MPD mediaPresentationDuration="PT5S"#), None);
+        assert_eq!(manifest_duration(&Value::Null), None);
+    }
+
+    #[test]
+    fn a_reel() {
+        let Extraction::Media(info) = read(REEL_PAGE, "CxAmPlE0002").expect("reel") else {
+            panic!("expected media");
+        };
+        assert_eq!(info.id, "CxAmPlE0002");
+        // No caption, so the title names the account.
+        assert_eq!(info.title, "sample.studio on Instagram");
+        assert_eq!(info.description, None);
+        assert_eq!(
+            info.webpage_url.as_str(),
+            "https://www.instagram.com/reel/CxAmPlE0002/"
+        );
+        // The date arrives as text here.
+        assert_eq!(info.timestamp, Some(1_790_000_100));
+        assert_eq!(info.duration_ms, Some(30_000));
+        // An empty full name falls back to the user name.
+        assert_eq!(
+            info.uploader.as_ref().expect("uploader").name,
+            "sample.studio"
+        );
+
+        let video = &info.formats[0];
+        assert_eq!((video.width, video.height), (Some(1080), Some(1920)));
+        assert_eq!(video.kind, FormatKind::Muxed);
+        assert_eq!(video.note.as_deref(), Some("no sound"));
+
+        let best = Selector::parse("b")
+            .expect("selector")
+            .select(&info.formats, info.duration_ms);
+        assert!(matches!(best, Some(Selection::Single(f)) if f.id == "video"));
+    }
+
+    #[test]
+    fn a_post_without_its_data_asks_for_an_update() {
+        // The key the post sits under was renamed.
+        let media = serde_json::json!({ "code": "CxAmPlE0001", "some_new_key": {} });
+        let err = from_json(&media, "CxAmPlE0001", &PatchSet::new()).expect_err("unknown");
+        assert!(err.to_string().contains("may need an update"), "{err}");
+        let mut patches = PatchSet::new();
+        patches.set(ID, "shown_key", "some_new_key".into());
+        // Found again with a patch: a post with nothing to fetch in it.
+        let err = from_json(&media, "CxAmPlE0001", &patches).expect_err("empty");
+        assert!(matches!(err, ExtractError::NoMedia(_)), "{err}");
+    }
+
+    #[test]
+    fn a_picture_post_is_a_file() {
+        let Extraction::File(file) = read(PICTURE_PAGE, "CxAmPlE0003").expect("picture") else {
+            panic!("expected a file");
+        };
+        assert_eq!(file.extractor, "instagram");
+        assert_eq!(file.name, "Blue door, yellow wall.jpg");
+        // The whole picture, not one of the scaled ones.
+        assert!(file.url.path().ends_with("/picture-0003.jpg"));
+        assert!(file.url.as_str().contains("stp=dst-jpg_e35_tt6&"));
+        assert_eq!(
+            file.webpage_url.as_str(),
+            "https://www.instagram.com/p/CxAmPlE0003/"
+        );
+        assert_eq!(file.http_headers["Referer"], "https://www.instagram.com/");
+
+        // Without candidates the display picture is what there is.
+        let mut media = page_media(PICTURE_PAGE, &PatchSet::new()).expect("the post");
+        media["if_not_gated_logged_out"]["image_versions2"] = Value::Null;
+        let Extraction::File(file) =
+            from_json(&media, "CxAmPlE0003", &PatchSet::new()).expect("picture")
+        else {
+            panic!("expected a file");
+        };
+        assert!(file.url.as_str().contains("s640x640"));
+    }
+
+    #[test]
+    fn a_video_without_its_link_is_not_swapped_for_its_cover() {
+        let mut media = page_media(VIDEO_PAGE, &PatchSet::new()).expect("the post");
+        media["if_not_gated_logged_out"]["video_versions"] = Value::Null;
+        let err = from_json(&media, "CxAmPlE0001", &PatchSet::new()).expect_err("no media");
+        assert!(matches!(err, ExtractError::NoMedia(_)), "{err}");
+    }
+
+    #[test]
+    fn a_carousel_keeps_the_order_of_the_post() {
+        let Extraction::Playlist(list) = read(CAROUSEL_PAGE, "CxAmPlE0004").expect("carousel")
+        else {
+            panic!("expected a playlist");
+        };
+        assert_eq!(list.extractor, "instagram");
+        assert_eq!(list.id, "CxAmPlE0004");
+        assert_eq!(list.title.as_deref(), Some("A weekend at the market"));
+        assert_eq!(
+            list.webpage_url.as_str(),
+            "https://www.instagram.com/p/CxAmPlE0004/"
+        );
+
+        // Picture, video, picture, video.
+        let [
+            PlaylistEntry::Url { url: first },
+            PlaylistEntry::Media(second),
+            PlaylistEntry::Url { url: third },
+            PlaylistEntry::Media(fourth),
+        ] = list.entries.as_slice()
+        else {
+            panic!("entries: {:?}", list.entries);
+        };
+        assert!(first.path().ends_with("/slide-0004-1.jpg"));
+        assert!(first.as_str().contains("stp=dst-jpg_e35_tt6&"));
+        assert!(third.path().ends_with("/slide-0004-3.webp"));
+
+        // A video is numbered by its place in the post, not by the
+        // shortcode the site gives the slide.
+        assert_eq!(second.id, "CxAmPlE0004-2");
+        assert_eq!(second.title, "A weekend at the market (2)");
+        assert_eq!(
+            second.webpage_url.as_str(),
+            "https://www.instagram.com/p/CxAmPlE0004/?img_index=2"
+        );
+        assert!(second.formats[0].url.path().ends_with("/slide-0004-2.mp4"));
+        assert_eq!(second.duration_ms, Some(8_500));
+        assert!(
+            second.thumbnails[0]
+                .url
+                .path()
+                .ends_with("/slide-0004-2.jpg")
+        );
+        // What a slide lacks comes from the post.
+        assert_eq!(second.timestamp, Some(1_790_000_300));
+        assert_eq!(
+            second.uploader.as_ref().and_then(|u| u.id.as_deref()),
+            Some("sample.gallery")
+        );
+        assert!(
+            second
+                .description
+                .as_deref()
+                .is_some_and(|d| d.ends_with("#market"))
+        );
+        assert_eq!(second.http_headers["Referer"], "https://www.instagram.com/");
+
+        assert_eq!(fourth.id, "CxAmPlE0004-4");
+        let wide = &fourth.formats[0];
+        assert_eq!(wide.id, "video");
+        assert!(wide.url.path().ends_with("/slide-0004-4.mp4"));
+        // A post of 1920 by 1080 whose file is the 720 encoding.
+        assert_eq!((wide.width, wide.height), (Some(1280), Some(720)));
+        assert_eq!(
+            (second.formats[0].width, second.formats[0].height),
+            (Some(640), Some(640))
+        );
+        assert_eq!(fourth.duration_ms, Some(61_200));
+    }
+
+    #[test]
+    fn a_carousel_with_nothing_to_fetch_has_no_media() {
+        let mut media = page_media(CAROUSEL_PAGE, &PatchSet::new()).expect("the post");
+        // One video whose link is gone.
+        media["if_not_gated_logged_out"]["carousel_media"] =
+            serde_json::json!([{ "media_type": 2, "display_uri": "https://media.example/a.jpg" }]);
+        let err = from_json(&media, "CxAmPlE0004", &PatchSet::new()).expect_err("no media");
+        assert!(matches!(err, ExtractError::NoMedia(_)), "{err}");
+    }
+
+    #[test]
+    fn a_post_held_back_from_anonymous_visitors_needs_signing_in() {
+        let err = read(GATED_PAGE, "CxAmPlE0005").expect_err("held back");
+        assert!(matches!(err, ExtractError::LoginRequired), "{err}");
+        // The same when the page names no post object at all.
+        let err = from_json(&Value::Null, "CxAmPlE0005", &PatchSet::new()).expect_err("null");
+        assert!(matches!(err, ExtractError::LoginRequired), "{err}");
+    }
+
+    #[test]
+    fn a_missing_post_is_not_found() {
+        let err = read(MISSING_PAGE, "CxAmPlE0006").expect_err("missing");
+        assert!(matches!(err, ExtractError::NotFound), "{err}");
+    }
+
+    #[test]
+    fn a_page_of_something_else_asks_for_an_update() {
+        let err = read("<html><body>nothing</body></html>", "CxAmPlE0001").expect_err("unknown");
+        assert!(matches!(err, ExtractError::Parse { .. }), "{err}");
+        assert!(err.to_string().contains("may need an update"), "{err}");
+    }
+
+    #[test]
+    fn the_not_available_view_is_recognised() {
+        let none = PatchSet::new();
+        assert_eq!(page_media(MISSING_PAGE, &none), None);
+        assert!(is_missing_view(MISSING_PAGE, &none));
+        // The pages of posts name that view too, in a table of the web
+        // app's pages. That is not the view.
+        for page in [VIDEO_PAGE, GATED_PAGE] {
+            assert!(!is_missing_view(page, &none));
+        }
+        let listed = r#"{"553648129.polaris.httpErrorPage":20.5,"tracePolicy":"polaris.postPage"}"#;
+        assert!(!is_missing_view(listed, &none));
+
+        // A renamed view is a patch away; an empty marker matches nothing.
+        let mut patches = PatchSet::new();
+        patches.set(
+            ID,
+            "missing_marker",
+            r#""tracePolicy":"polaris.postPage""#.into(),
+        );
+        assert!(is_missing_view(VIDEO_PAGE, &patches));
+        patches.set(ID, "missing_marker", "".into());
+        assert!(!is_missing_view(MISSING_PAGE, &patches));
+    }
+
+    #[test]
+    fn failed_requests_by_status() {
+        use allmedia_net::{NetError, StatusCode};
+        let failed = |status: u16| {
+            let net = NetError::Status {
+                status: StatusCode::from_u16(status).expect("status"),
+                url: url("https://www.instagram.com/p/CxAmPlE0001/"),
+            };
+            by_status(ExtractError::Net(net))
+        };
+        assert!(matches!(failed(404), ExtractError::NotFound));
+        assert!(matches!(failed(410), ExtractError::NotFound));
+        // Waiting does not turn an anonymous visitor into a signed-in one.
+        assert!(matches!(failed(401), ExtractError::LoginRequired));
+        assert!(matches!(failed(429), ExtractError::RateLimited));
+        assert!(matches!(failed(403), ExtractError::Refused(_)));
+        // Anything else stays what it was.
+        assert_eq!(failed(500).http_status(), Some(500));
+        assert!(matches!(by_status(ExtractError::Drm), ExtractError::Drm));
+    }
+
+    #[test]
+    fn the_sign_in_page_is_recognised() {
+        assert!(is_login_page(&url(
+            "https://www.instagram.com/accounts/login/?next=%2Fp%2FCxAmPlE0001%2F"
+        )));
+        assert!(!is_login_page(&url(
+            "https://www.instagram.com/p/CxAmPlE0001/"
+        )));
+    }
+
+    #[test]
+    fn requests_go_to_the_patched_base() {
+        let none = PatchSet::new();
+        assert_eq!(
+            api_url(&none, "/p/CxAmPlE0001/").expect("url").as_str(),
+            "https://www.instagram.com/p/CxAmPlE0001/"
+        );
+        let mut patches = PatchSet::new();
+        patches.set(ID, "api_base", "http://127.0.0.1:8080/".into());
+        assert_eq!(
+            api_url(&patches, "/p/CxAmPlE0001/").expect("url").as_str(),
+            "http://127.0.0.1:8080/p/CxAmPlE0001/"
+        );
+        patches.set(ID, "api_base", "not a link".into());
+        assert!(matches!(
+            api_url(&patches, "/p/CxAmPlE0001/"),
+            Err(ExtractError::Parse { .. })
+        ));
     }
 }

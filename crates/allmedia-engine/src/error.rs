@@ -14,11 +14,20 @@ pub enum EngineError {
     /// The link stopped working (401/403/410) and the source couldn't give a
     /// fresh one.
     LinkExpired,
+    /// The server now has another file behind the link than the one this
+    /// download started with (another size, ETag or date). Carrying on would
+    /// mix two files, so the download stops; the text says what differed.
+    /// Starting again from zero gets the new file.
+    FileChanged(String),
 }
 
 impl EngineError {
     pub(crate) fn protocol(msg: impl Into<String>) -> Self {
         Self::Protocol(msg.into())
+    }
+
+    pub(crate) fn file_changed(what: impl Into<String>) -> Self {
+        Self::FileChanged(what.into())
     }
 
     /// The server is refusing more work from us right now (429 Too Many
@@ -41,7 +50,8 @@ impl EngineError {
                 .status()
                 .is_some_and(allmedia_net::RetryPolicy::is_retryable_status),
             Self::Protocol(_) => true, // usually a dropped connection mid-body
-            Self::Io(_) | Self::LinkExpired => false,
+            // Asking again can't bring the old file back.
+            Self::Io(_) | Self::LinkExpired | Self::FileChanged(_) => false,
         }
     }
 }
@@ -53,6 +63,12 @@ impl fmt::Display for EngineError {
             Self::Io(e) => write!(f, "disk error: {e}"),
             Self::Protocol(msg) => write!(f, "server error: {msg}"),
             Self::LinkExpired => f.write_str("the download link expired and couldn't be refreshed"),
+            Self::FileChanged(what) => {
+                write!(
+                    f,
+                    "the file changed on the server during the download: {what}"
+                )
+            }
         }
     }
 }
@@ -76,5 +92,21 @@ impl From<NetError> for EngineError {
 impl From<io::Error> for EngineError {
     fn from(e: io::Error) -> Self {
         Self::Io(e)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_changed_file_is_not_retried_and_says_so() {
+        let e = EngineError::file_changed("size was 10 bytes, is now 12");
+        assert!(!e.is_transient());
+        assert!(!e.is_overloaded());
+        assert_eq!(
+            e.to_string(),
+            "the file changed on the server during the download: size was 10 bytes, is now 12"
+        );
     }
 }
