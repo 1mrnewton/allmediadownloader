@@ -350,6 +350,35 @@ async fn post_is_repeated_when_the_connection_was_refused() {
     assert_eq!(server.await.unwrap().1.methods(), ["POST"]);
 }
 
+/// A server that answers a POST with a redirect has acted on it. Trouble on
+/// the page it points to is no reason to POST again.
+#[tokio::test]
+async fn post_is_not_repeated_after_a_redirect() {
+    let see_other = |location: &'static str| Reply {
+        headers: location,
+        ..Reply::status("303 See Other")
+    };
+    let net = Net::new(&fast_retry_config()).unwrap();
+
+    // Back to the same link, which then fails.
+    let (url, stats) = serve(vec![
+        see_other("Location: /file\r\n"),
+        Reply::status("503 Service Unavailable"),
+    ])
+    .await;
+    let request = net.request(Method::POST, url).body("a=1");
+    let res = net.send_builder_any(request).await.unwrap();
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(stats.methods(), ["POST", "GET"]);
+
+    // To a server that can't be reached (port 1 is reserved and unused).
+    let (url, stats) = serve(vec![see_other("Location: http://127.0.0.1:1/\r\n")]).await;
+    let request = net.request(Method::POST, url).body("a=1");
+    let err = net.send_builder(request).await.unwrap_err();
+    assert!(matches!(err, NetError::Transport(_)), "got {err:?}");
+    assert_eq!(stats.methods(), ["POST"]);
+}
+
 #[tokio::test]
 async fn get_is_repeated_after_server_errors_and_lost_connections() {
     let (url, stats) = serve(vec![

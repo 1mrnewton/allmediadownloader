@@ -1,9 +1,17 @@
+use std::cell::Cell;
+
 use bytes::Bytes;
 use reqwest::{Method, Request, RequestBuilder, Response, StatusCode, header::HeaderMap, redirect};
 use tracing::{debug, warn};
 use url::Url;
 
 use crate::{HostLimiter, HostPermit, NetConfig, NetError, RetryPolicy};
+
+tokio::task_local! {
+    /// Set when the request being sent in this task follows a redirect.
+    /// Neither a reply nor an error of `reqwest` says so.
+    static REDIRECTED: Cell<bool>;
+}
 
 /// The shared HTTP client. Cheap to clone; clones share connections and limits.
 #[derive(Debug, Clone)]
@@ -20,7 +28,7 @@ impl Net {
             .user_agent(&config.user_agent)
             .connect_timeout(config.connect_timeout)
             .read_timeout(config.read_timeout)
-            .redirect(redirect::Policy::limited(config.max_redirects))
+            .redirect(redirect_policy(config.max_redirects))
             // Per-host limits are enforced by `HostLimiter`; keep enough idle
             // connections around to reuse them all.
             .pool_max_idle_per_host(config.max_connections_per_host);
@@ -106,7 +114,15 @@ impl Net {
                 None
             };
 
-            let wait_headers: Option<HeaderMap> = match self.client.execute(current).await {
+            let (result, redirected) = REDIRECTED
+                .scope(Cell::new(false), async {
+                    let result = self.client.execute(current).await;
+                    (result, REDIRECTED.with(Cell::get))
+                })
+                .await;
+            let next = next.filter(|_| RetryPolicy::repeats_after_redirect(&method) || !redirected);
+
+            let wait_headers: Option<HeaderMap> = match result {
                 Ok(response) => {
                     let status = response.status();
                     if next.is_none() || !RetryPolicy::repeats_after_status(&method, status) {
@@ -135,6 +151,16 @@ impl Net {
             attempt += 1;
         }
     }
+}
+
+/// Follows up to `max` redirects and notes in [`REDIRECTED`] that it did.
+fn redirect_policy(max: usize) -> redirect::Policy {
+    let limited = redirect::Policy::limited(max);
+    redirect::Policy::custom(move |attempt| {
+        // Not set for requests sent through `Net::client` directly.
+        let _ = REDIRECTED.try_with(|redirected| redirected.set(true));
+        limited.redirect(attempt)
+    })
 }
 
 /// Makes `ring` the process-wide rustls crypto provider. Safe to call many

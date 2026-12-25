@@ -13,7 +13,8 @@ use reqwest::{Method, StatusCode, header::HeaderMap};
 ///   [`RetryPolicy::is_retryable_error`].
 /// - Any other method (`POST`, `PUT`, `DELETE`...) is retried only when the
 ///   server cannot have acted on it: the connection could not be made, or the
-///   reply was 429 or 503, which turn a request away.
+///   reply was 429 or 503, which turn a request away. Once the server has
+///   answered with a redirect it has acted, and nothing is repeated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetryPolicy {
     /// Total tries including the first one. `1` disables retries.
@@ -77,6 +78,11 @@ impl RetryPolicy {
             return Self::is_retryable_error(err);
         }
         err.is_connect()
+    }
+
+    /// Whether a `method` request may be sent again once a redirect was followed.
+    pub(crate) fn repeats_after_redirect(method: &Method) -> bool {
+        changes_nothing(method)
     }
 
     /// Wait before retry number `retry` (1 = first retry). Uses the server's
