@@ -15,7 +15,7 @@ const ID: &str = "instagram";
 const SITE: &str = "https://www.instagram.com";
 
 /// Defaults for values kept in the [`PatchSet`].
-const MEDIA_KEY: &str = "xdt_shortcode_media";
+const QUERY_MEDIA_KEY: &str = "xdt_shortcode_media";
 const REFERER: &str = "https://www.instagram.com/";
 const API_BASE: &str = "https://www.instagram.com";
 const POST_PATH: &str = "/p/{shortcode}/";
@@ -152,7 +152,7 @@ impl Extractor for Instagram {
                 None => return Err(ExtractError::Unsupported(url.clone())),
             };
             let reply = ask(cx, &code, &page).await?;
-            from_json(&reply, &code, patches)
+            from_reply(&reply, &code, patches)
         })
     }
 }
@@ -350,11 +350,11 @@ fn read_reply(body: &str) -> Result<Value, ExtractError> {
 
 /// Reads the answer of the post query. No I/O. `asked` is the shortcode
 /// the query was sent for.
-fn from_json(reply: &Value, asked: &str, patches: &PatchSet) -> Result<Extraction, ExtractError> {
+fn from_reply(reply: &Value, asked: &str, patches: &PatchSet) -> Result<Extraction, ExtractError> {
     if let Some(refusal) = refusal(reply, patches) {
         return Err(refusal);
     }
-    let key = patches.str(ID, "media_key", MEDIA_KEY);
+    let key = patches.str(ID, "query_media_key", QUERY_MEDIA_KEY);
     let node = match reply.get("data").and_then(|data| data.get(key)) {
         Some(node) if node.is_object() => node,
         // The query ran and found a post it will not show: a private
@@ -368,7 +368,7 @@ fn from_json(reply: &Value, asked: &str, patches: &PatchSet) -> Result<Extractio
             return Err(ExtractError::parse(ID, what));
         }
     };
-    let post = Post::new(node, asked, patches);
+    let post = QueryPost::new(node, asked, patches);
 
     let slides: Vec<&Value> = node["edge_sidecar_to_children"]["edges"]
         .as_array()
@@ -384,7 +384,7 @@ fn from_json(reply: &Value, asked: &str, patches: &PatchSet) -> Result<Extractio
     if let Some(info) = post.video(node, code, title, page) {
         return Ok(Extraction::Media(Box::new(info)));
     }
-    if let Some(picture) = picture(node) {
+    if let Some(picture) = query_picture(node) {
         return Ok(Extraction::File(Box::new(post.file(picture))));
     }
     Err(ExtractError::NoMedia(post.page))
@@ -420,7 +420,7 @@ fn refusal(reply: &Value, patches: &PatchSet) -> Option<ExtractError> {
 
 /// What every item of a post shares: a carousel's slides carry no caption,
 /// owner or date of their own.
-struct Post<'a> {
+struct QueryPost<'a> {
     node: &'a Value,
     code: String,
     title: String,
@@ -430,7 +430,7 @@ struct Post<'a> {
     referer: &'a str,
 }
 
-impl<'a> Post<'a> {
+impl<'a> QueryPost<'a> {
     fn new(node: &'a Value, asked: &str, patches: &'a PatchSet) -> Self {
         let code = text(&node["shortcode"]).unwrap_or_else(|| asked.to_owned());
         let caption = text(&node["edge_media_to_caption"]["edges"][0]["node"]["text"]);
@@ -499,7 +499,7 @@ impl<'a> Post<'a> {
             let title = format!("{} ({n})", self.title);
             if let Some(info) = self.video(slide, id, title, self.slide_page(n)) {
                 entries.push(PlaylistEntry::Media(Box::new(info)));
-            } else if let Some(url) = picture(slide) {
+            } else if let Some(url) = query_picture(slide) {
                 entries.push(PlaylistEntry::Url { url });
             }
         }
@@ -545,7 +545,7 @@ impl<'a> Post<'a> {
 
 /// The picture in `item` (the post itself or one slide). A video has a
 /// cover picture in the same place, which is not what was asked for.
-fn picture(item: &Value) -> Option<Url> {
+fn query_picture(item: &Value) -> Option<Url> {
     if item["is_video"] == true {
         return None;
     }
@@ -603,7 +603,7 @@ mod tests {
 
     fn parse(fixture: &str, asked: &str) -> Result<Extraction, ExtractError> {
         let reply: Value = serde_json::from_str(fixture).expect("fixture");
-        from_json(&reply, asked, &PatchSet::new())
+        from_reply(&reply, asked, &PatchSet::new())
     }
 
     #[test]
@@ -791,7 +791,7 @@ mod tests {
     fn a_video_without_its_link_is_not_swapped_for_its_cover() {
         let mut reply: Value = serde_json::from_str(VIDEO).expect("fixture");
         reply["data"]["xdt_shortcode_media"]["video_url"] = Value::Null;
-        let err = from_json(&reply, "CxAmPlE0001", &PatchSet::new()).expect_err("no media");
+        let err = from_reply(&reply, "CxAmPlE0001", &PatchSet::new()).expect_err("no media");
         assert!(matches!(err, ExtractError::NoMedia(_)), "{err}");
     }
 
@@ -856,7 +856,7 @@ mod tests {
         let mut reply: Value = serde_json::from_str(CAROUSEL).expect("fixture");
         let slides = &mut reply["data"]["xdt_shortcode_media"]["edge_sidecar_to_children"];
         *slides = serde_json::json!({ "edges": [{ "node": { "is_video": true } }] });
-        let err = from_json(&reply, "CxAmPlE0004", &PatchSet::new()).expect_err("no media");
+        let err = from_reply(&reply, "CxAmPlE0004", &PatchSet::new()).expect_err("no media");
         assert!(matches!(err, ExtractError::NoMedia(_)), "{err}");
     }
 
@@ -876,7 +876,7 @@ mod tests {
     fn refusals_by_kind() {
         let kind = |json: &str| {
             let reply: Value = serde_json::from_str(json).expect("json");
-            from_json(&reply, "CxAmPlE0001", &PatchSet::new()).expect_err("refused")
+            from_reply(&reply, "CxAmPlE0001", &PatchSet::new()).expect_err("refused")
         };
         // The answer seen on 2026-12-25. Waiting wins over "require_login".
         let wait = kind(
@@ -906,7 +906,7 @@ mod tests {
     fn an_unknown_answer_asks_for_an_update() {
         let kind = |json: &str| {
             let reply: Value = serde_json::from_str(json).expect("json");
-            from_json(&reply, "CxAmPlE0001", &PatchSet::new()).expect_err("unknown")
+            from_reply(&reply, "CxAmPlE0001", &PatchSet::new()).expect_err("unknown")
         };
         // The query itself was turned down, for instance a retired document.
         let failed = kind(r#"{"data":null,"errors":[{"message":"Unknown document"}]}"#);
@@ -922,16 +922,16 @@ mod tests {
 
     #[test]
     fn a_renamed_key_or_phrase_is_fixed_with_a_patch() {
-        let renamed = VIDEO.replace(MEDIA_KEY, "some_new_key");
+        let renamed = VIDEO.replace(QUERY_MEDIA_KEY, "some_new_key");
         let reply: Value = serde_json::from_str(&renamed).expect("json");
-        assert!(from_json(&reply, "CxAmPlE0001", &PatchSet::new()).is_err());
+        assert!(from_reply(&reply, "CxAmPlE0001", &PatchSet::new()).is_err());
         let mut patches = PatchSet::new();
-        patches.set(ID, "media_key", "some_new_key".into());
-        assert!(from_json(&reply, "CxAmPlE0001", &patches).is_ok());
+        patches.set(ID, "query_media_key", "some_new_key".into());
+        assert!(from_reply(&reply, "CxAmPlE0001", &patches).is_ok());
 
         let reply = serde_json::json!({ "message": "Slow down for now", "status": "fail" });
         patches.set(ID, "wait_phrase", "slow down".into());
-        let err = from_json(&reply, "CxAmPlE0001", &patches).expect_err("refused");
+        let err = from_reply(&reply, "CxAmPlE0001", &patches).expect_err("refused");
         assert!(matches!(err, ExtractError::RateLimited), "{err}");
     }
 
