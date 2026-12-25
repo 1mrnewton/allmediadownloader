@@ -2,9 +2,12 @@
 
 mod support;
 
-use std::fs;
+use std::{fs, sync::Mutex};
 
-use allmedia_media::{Container, Input, MediaError, MediaOp, Output, VideoCodec};
+use allmedia_media::{
+    CancelToken, Container, Input, MediaBackend, MediaError, MediaOp, Output, Progress, VideoCodec,
+};
+use allmedia_media_cutlass::CutlassBackend;
 use support::{
     Movie, fixture, listing, read,
     ts::{self, Pieces, both, is_whole, missing, origin, pid, same_samples, shifts},
@@ -431,6 +434,33 @@ fn parameter_sets_that_change_go_among_the_pictures() {
             assert!(known.any(|part| part == set), "{number}");
         }
     }
+}
+
+#[test]
+fn progress_does_not_go_back_when_the_copy_starts_over() {
+    // The sets change near the end, so nearly all is done twice.
+    let dir = support::scratch("ts-sets-progress");
+    let one = Pieces::of("plain").write(&dir);
+    let last = dir.join("last.ts");
+    fs::write(&last, &Pieces::of("h264").0[0]).expect("write");
+    let mut segments: Vec<_> = (0..700).flat_map(|_| one.clone()).collect();
+    segments.push(last);
+    let op = ts::join(segments, &dir, Container::Mp4);
+    let reports = Mutex::new(Vec::new());
+    let sink = |progress: Progress| match progress {
+        Progress::Fraction(done) => reports.lock().expect("lock").push(done),
+        Progress::Bytes(_) => panic!("the backend knows the size of its work"),
+    };
+    let backend = CutlassBackend::new();
+    let run = backend.run(op, &sink, CancelToken::new());
+    let output = support::block_on(run).expect("joined");
+    let reports = reports.into_inner().expect("lock");
+    assert!(reports.is_sorted(), "{reports:?}");
+    assert_eq!(reports.last(), Some(&1.0));
+    let got = read(&output.path).expect("read back");
+    assert_eq!(got.video().samples.len(), 700 * 75 + 25);
+    // Nothing is left of the first try.
+    assert_eq!(listing(&dir).len(), 5);
 }
 
 #[test]

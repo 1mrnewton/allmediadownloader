@@ -2,17 +2,20 @@
 
 A media backend for [`allmedia-media`](../allmedia-media) written on
 [Cutlass](https://github.com/1mrnewton/cutlass)'s container crates. It does
-the MP4 work of a download in pure Rust, with no external program:
+the MP4 work of a download, and turns HLS streams in MPEG-TS pieces into an
+MP4, in pure Rust with no external program:
 
 | Operation | What it takes | What it writes |
 |---|---|---|
 | `Merge` | one video file (H.264, HEVC or AV1) and one AAC audio file, each a plain or fragmented MP4 | one plain MP4 |
 | `JoinSegments` | the init piece and the fragmented MP4 pieces of an HLS or DASH stream | one plain MP4 (M4A for audio alone) |
-| `Remux` | an MP4 or M4A file, fragmented or plain | a plain MP4 or M4A |
+| `JoinSegments` | the MPEG-TS pieces of an HLS stream: H.264 or HEVC video, AAC audio, or one of them | one plain MP4 (M4A for the sound alone) |
+| `Remux` | an MP4 or M4A file, fragmented or plain, or one MPEG-TS file as above | a plain MP4 or M4A |
 | `ExtractAudio` | an MP4 with an AAC track | that track alone, unconverted, as M4A |
 
 Nothing is decoded or encoded. Every sample goes into the output byte for
-byte.
+byte. The pictures of a transport stream get the form an MP4 stores them in,
+which changes the marks between their units and nothing in them.
 
 ```rust
 use std::sync::Arc;
@@ -30,7 +33,9 @@ answered from the operation's shape alone, with no file opened:
 |---|---|
 | VP9 + Opus into WebM | `Can't write WebM yet` |
 | Audio converted to MP3 | `Can't convert audio to MP3 yet` |
-| MPEG-TS segments into MP4 | `Can't read MPEG-TS yet` |
+| AV1 in MPEG-TS | `Can't copy AV1 video out of MPEG-TS yet` |
+| A merge of MPEG-TS files, which are joined first instead | `Can't merge MPEG-TS files yet` |
+| The audio track taken out of an MPEG-TS file with a picture | `Can't take the audio out of MPEG-TS yet` |
 | Opus audio in an MP4 | `Can't copy Opus audio yet` |
 | Title, artist, cover art | `Can't write tags yet` |
 | Subtitles | `Can't put subtitles into a file yet` |
@@ -57,7 +62,7 @@ but whether it handles real files from sites is not known.
 | Convert audio → MP3 | `cutlass-aac` (decoder), `cutlass-mp3` (`Mp3Encoder`), `cutlass-mp3-container` (`Mp3Mux`) | **Partly: in Cutlass, not used here** | Read. All three are in the `development` branch now. The AAC decoder is AAC-LC only: by its own notes it does not do HE-AAC (SBR, PS) or xHE-AAC. No ID3 tag writer was found; the MP3 container crate only measures tags to skip them. |
 | Opus audio | `cutlass-opus` (decoder, encoder), `cutlass-ogg` (`OggMux`), `cutlass-isobmff` (`Opus` entry with `dOps`), `cutlass-matroska` (`A_OPUS`) | **Partly: in Cutlass, not used here** | Read. Merged into `development`. Copying Opus needs no codec, only a container: the MP4 reader and writer have the entry, and the writer adds the pre-skip edit. Not run. |
 | VP9/AV1 + Opus → WebM/MKV | `cutlass-matroska` (`MatroskaDemux`, `MatroskaMux`) | **Partly: in Cutlass, not used here** | Read. No longer a stub: about 7,000 lines, reads and writes Matroska and WebM, with `V_VP9`, `V_AV1`, `V_MPEG4/ISO/AVC`, `V_MPEGH/ISO/HEVC`, `A_OPUS`, `A_VORBIS`, `A_AAC`. Subtitle tracks are listed as not supported. Not run. |
-| HLS with MPEG-TS segments → MP4 | `cutlass-mpegts` (`TsDemux`, `TsMux`) | **Partly: in Cutlass, not used here** | Read. No longer a stub: about 9,500 lines. The reader gives AAC as raw frames with their configuration, which is what an MP4 takes, and H.264 and HEVC as Annex B access units, which is not: an MP4 needs length-prefixed units and an `avcC`/`hvcC` record. `cutlass-codec` has the conversions (`annex_b_to_length`, `write_avc_config`, `write_hevc_config`). Joining the two is work for this crate. Not run. |
+| HLS with MPEG-TS segments → MP4 | `cutlass-mpegts` (packets, tables, PES, access units), `cutlass-codec` (`avcC`, `hvcC`) | **Ready, done here** | Run. H.264 and HEVC with AAC, with and without B-frames, from ffmpeg's packager with libx264, libx265 and Apple's hardware encoders. Every sample compared with the MP4 the pieces were cut from, and an ffmpeg decode of both. `TsDemux` itself is not used, see [Transport streams](#transport-streams). |
 | Embed title/artist/cover art in MP4/M4A | `cutlass-isobmff` | **Partly: cover only** | Read. The writer embeds a JPEG cover (`set_cover_art`, `ilst`/`covr`) and reads and writes the `iTunSMPB` gapless note. It writes no text tags: no title, artist, album or date. PNG covers are refused. |
 | Embed subtitles | none | **Missing** | Read. `cutlass-isobmff` has no text sample entry (`tx3g`, `wvtt`, `stpp`), and `cutlass-matroska` lists subtitle tracks as not supported. |
 
@@ -74,8 +79,10 @@ By git, pinned to one commit, in this crate's own manifest:
 cutlass-isobmff = { git = "https://github.com/1mrnewton/cutlass", rev = "2be38c521417c8ac7b59197fe3bfc467929f6f02" }
 ```
 
-It brings in three Cutlass crates (`cutlass-isobmff`, `cutlass-codec`,
-`cutlass-container`) and nothing from crates.io. The repository can be
+`cutlass-mpegts` and `cutlass-codec` come from the same commit in the same
+way. Together they bring in five Cutlass crates (`cutlass-isobmff`,
+`cutlass-mpegts`, `cutlass-adts`, `cutlass-codec`, `cutlass-container`) and
+nothing from crates.io. The repository can be
 fetched without signing in. The first build downloads the whole repository,
 about 100 MB, into cargo's own cache; later builds do not.
 
@@ -83,7 +90,7 @@ Because of the git dependency this crate cannot be published to crates.io
 (`publish = false`). That changes when the Cutlass crates it needs are
 published.
 
-Moving to a newer Cutlass is one line: change `rev`, run the tests, run the
+Moving to a newer Cutlass is one commit id: change `rev` in all three, run the tests, run the
 ignored ffprobe test.
 
 ## How a run goes
@@ -91,15 +98,18 @@ ignored ffprobe test.
 - The copy runs on a thread of its own. The future `run` returns never
   blocks the thread that polls it, and the crate needs no async runtime.
 - All inputs are opened and understood before anything is written. An
-  input that is missing, cut short, not MP4, or not what the operation says
-  leaves the output's folder as it was.
+  input that is missing, of another kind, or not what the operation says
+  leaves the output's folder as it was. So does an MP4 that is cut short.
 - The output is written to `.<name>.<process>-<n>.part` beside its final
   place and renamed when it is whole. The output may be one of the inputs.
 - A cancel is seen between two samples and inside every read. The run
   removes its temporary file and returns `MediaError::Cancelled`. Dropping
   the future does the same.
 - Progress is the share of the input bytes read, reported at most ten
-  times a second. It never goes back.
+  times a second. It never goes back. When a copy has to start over (see
+  [Transport streams](#transport-streams)), it runs ahead and waits at 99 %.
+- The media is not held in memory, however long a stream is. Only the index
+  is, which has an entry for every sample.
 - Errors are `MediaError`. Nothing of Cutlass's types leaves the crate.
 
 ### What the output keeps
@@ -165,10 +175,79 @@ The limits of this:
 
 The two files of a merge have a clock each, and neither is corrected.
 
+### Transport streams
+
+A `.ts` file is read as packets of 188 bytes (also with the 4 bytes in front
+or the 16 behind that some have). `src/ts.rs` lists the parts.
+
+**What is taken.** The first program with a picture or sound, and of it the
+first H.264 or HEVC stream and the first AAC stream. Timed metadata (ID3) and
+everything else is left out. For an M4A only the sound is taken. A stream
+that is listed and never has anything in it is left out too.
+
+**Whether an input is one** is told by its first bytes, and by what the
+operation says when those say nothing.
+
+**Where the parameter sets go.** The track is `avc1` or `hvc1`, always.
+
+| The sets (SPS, PPS, VPS) | What is written |
+|---|---|
+| Stay the same, however often they are repeated | Once, in the track's description |
+| One with a number that was not there before | Added to the description |
+| One comes again under its number with other contents | The copy starts over. Every key picture then carries the sets it needs, and the description has the first ones |
+| Another picture size, colour format or bit depth | Refused, with both sizes in the message: one track can't hold it |
+
+The standard's names for tracks with sets among the pictures are `avc3` and
+`hev1`. Apple's players refuse files that have them. With the usual names
+AVFoundation (macOS 27) played the same files and showed every picture as
+ffmpeg does, so those are written.
+
+**Times.** They have 33 bits and start again from zero after 26.5 hours; a
+turn is no break. Between pieces the rule above holds. A frame that starts in
+one piece and ends in the next belongs to the first. A picture without a time
+follows the one before it by the same step; when pictures are shown in another
+order than they are stored in, that can't be told, and the input is refused.
+
+**What is damaged or missing** is left out, and what follows keeps its time:
+
+| Input | What happens |
+|---|---|
+| A piece is missing | A hole of up to ten seconds stays, a longer one is closed up, for both tracks alike |
+| A piece is cut in the middle, or packets are missing | The picture that is not whole is left out. Frames of sound that are whole stay |
+| A piece is empty, or has tables only | Passed over |
+| A piece has bytes in it that are no packets | They are passed over, and the picture they are in is left out |
+| A piece has no packet at all | Refused: it is something else, such as an error page |
+| The first pieces do not start with a key picture | Pictures before the first key picture are left out, sound is not |
+| A later piece does not | Copied as it is |
+
+**Sound.** AAC frames are taken out of their ADTS headers, which make the
+description of the track. HE-AAC (v1 and v2) that is signalled only inside the
+stream is copied with it and described as the AAC it is built on; players find
+it as they do in the stream (tried with ffmpeg and AVFoundation). A change of
+sample rate, channels or profile that lasts is refused. So are channel layouts
+that only the stream itself describes, and several blocks in one frame.
+
+**Refused by name:** scrambled packets, SAMPLE-AES, sound that is MP3, MP2,
+AC-3, E-AC-3, Opus or AAC in LATM frames, video that is MPEG-2 or MPEG-4 part 2,
+and a stream that changes from one codec to another part-way.
+
+**What a transport stream can't say** is lost before it gets here: the silence
+an encoder puts in front of the first sound (one packet, 23 ms at 44.1 kHz) is
+heard, and the last packet is not shortened.
+
+**Why not `TsDemux`.** It reads one file, not pieces. It takes a packet counter
+that starts again in the next piece for a loss and drops the picture before it,
+keeps to the first table of a program, and does not report a change of the
+sound's settings or scrambled packets as such. What it is built of is used:
+packet headers, tables, the PES assembler and the finder of picture borders.
+`write_avc_config` leaves out the four bytes that High profiles add, and
+`write_hevc_config` always says 4:2:0 and goes by the profile for the depth;
+both are set right here.
+
 ### What it does not carry over, and says so
 
 - **Protected media.** A track with an encrypted sample entry (`encv`,
-  `enca`) is recognised and the input refused by name. Nothing here
+  `enca`), or a transport stream that is scrambled or encrypted, is recognised and the input refused by name. Nothing here
   decrypts.
 - **A picture stored turned.** A phone writes an upright video as a
   sideways picture and a note to turn it. Cutlass's writer does not write
@@ -202,13 +281,20 @@ cargo test -p allmedia-media-cutlass --test ffprobe -- --ignored   # needs ffpro
 ```
 
 - `tests/conformance.rs` runs the shared harness of `allmedia-media` over
-  ten operations and reads every output back with Cutlass's reader: stream
+  fifteen operations and reads every output back with Cutlass's reader: stream
   count, codecs, sample count, every sample's bytes and times, and length
   within a frame.
 - `tests/routing.rs`: what is taken, what is refused and why, and a router
   with only this backend planning the MP4 merge on it.
+- `tests/ts.rs`: transport streams. Pieces cut at every packet, tables that
+  change, several programs, holes, damage, protection, changed parameter
+  sets, and 300 streams damaged at random. The pieces were cut from an MP4
+  with nothing re-encoded, and every sample is compared with that MP4's.
+- `tests/memory.rs`: 160 MB of pictures through a process that stays at its
+  size.
 - `tests/cancel.rs`: a cancel, and a dropped future, in the middle of a
-  merge of an input made large at test time.
+  merge of an input made large at test time, and a cancel in the middle of a
+  long transport stream.
 - `tests/timing.rs`: streams made from the fixtures by rewriting the decode
   times of their pieces, one file per piece: holes, steps of any size,
   restarts, pieces without one of the tracks, sound that is a constant bit
@@ -216,14 +302,18 @@ cargo test -p allmedia-media-cutlass --test ffprobe -- --ignored   # needs ffpro
   with the picture first, the sound first, and each track in a fragment of
   its own. The distance between every picture and every sound of a piece is
   compared with the input's. Then several fragments in one file: exact with
-  a steady clock, refused when it starts again.
+  a steady clock, refused when it starts again. For transport streams: a
+  clock that breaks between pieces or turns over, and a missing piece.
 - `tests/edges.rs`: holes, pieces from the middle, bad and mislabelled
   inputs, protected and turned files, existing outputs, progress.
 - `tests/ffprobe.rs` (ignored by default) asks ffprobe about each output
   and compares an ffmpeg decode of it with a decode of its inputs. It also
-  checks a stream whose times had to be mended.
+  checks a stream whose times had to be mended, transport streams made on the
+  spot whose parameter sets change, and the description of eight colour
+  formats and depths against ffmpeg's.
 
 The fixtures in `tests/fixtures` are one second of a test pattern and a
-tone, under 100 kB together. `tests/fixtures/make.sh` says how each was
+tone, under 100 kB together, and in `ts` three seconds as an MP4 and as the
+transport stream cut from it, under 180 kB. `tests/fixtures/make.sh` says how each was
 made. ffmpeg made them; neither the crate nor the tests that run by default
 use it.

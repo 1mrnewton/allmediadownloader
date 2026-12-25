@@ -49,8 +49,8 @@ impl<'a> Watch<'a> {
     /// Counts bytes read and, now and then, says how far the run is: the
     /// share of the inputs that has been read. Every byte of the inputs is
     /// read once for the copy, so that is the share of the work done. The
-    /// index is read as well, so the share is kept just short of the whole
-    /// until the run is over.
+    /// index is read as well, and a copy may have to start over, so the
+    /// share is kept just short of the whole until the run is over.
     fn count(&self, bytes: u64) {
         let read = self.read.get().saturating_add(bytes);
         self.read.set(read);
