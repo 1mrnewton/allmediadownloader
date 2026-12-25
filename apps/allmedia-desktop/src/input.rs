@@ -922,3 +922,174 @@ impl Focusable for TextInput {
         self.focus_handle.clone()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use gpui::{TestAppContext, VisualTestContext};
+
+    use super::*;
+
+    const LINK: &str = "https://files.test/a-b.zip";
+
+    /// A field alone in a window, with the focus.
+    fn field(cx: &mut TestAppContext) -> (Entity<TextInput>, &mut VisualTestContext) {
+        cx.update(|cx| {
+            cx.set_global(Theme::dark());
+            bind_keys(cx);
+        });
+        let (input, cx) = cx.add_window_view(|window, cx| {
+            let input = TextInput::new("Paste a link", cx);
+            window.focus(&input.focus_handle);
+            input
+        });
+        cx.run_until_parked();
+        (input, cx)
+    }
+
+    fn press(keys: [&str; 2], cx: &mut VisualTestContext) {
+        cx.simulate_keystrokes(keys[usize::from(!cfg!(target_os = "macos"))]);
+    }
+
+    /// The text, with the selection between brackets or the caret as a bar.
+    fn seen(input: &Entity<TextInput>, cx: &mut VisualTestContext) -> String {
+        input.read_with(cx, |input, _| {
+            let (text, range) = (&input.content, input.selected_range.clone());
+            let (before, after) = (&text[..range.start], &text[range.end..]);
+            match &text[range] {
+                "" => format!("{before}|{after}"),
+                selected => format!("{before}[{selected}]{after}"),
+            }
+        })
+    }
+
+    #[gpui::test]
+    fn home_and_end_go_to_the_ends(cx: &mut TestAppContext) {
+        let (input, cx) = field(cx);
+        cx.simulate_input("one two");
+        cx.simulate_keystrokes("home");
+        assert_eq!(seen(&input, cx), "|one two");
+        cx.simulate_keystrokes("end");
+        assert_eq!(seen(&input, cx), "one two|");
+        cx.simulate_keystrokes("left shift-home");
+        assert_eq!(seen(&input, cx), "[one tw]o");
+        // The other end of the selection stays where it was.
+        cx.simulate_keystrokes("shift-end");
+        assert_eq!(seen(&input, cx), "one tw[o]");
+        cx.simulate_keystrokes("left");
+        assert_eq!(seen(&input, cx), "one tw|o");
+        if cfg!(target_os = "macos") {
+            cx.simulate_keystrokes("cmd-left");
+            assert_eq!(seen(&input, cx), "|one two");
+            cx.simulate_keystrokes("cmd-shift-right");
+            assert_eq!(seen(&input, cx), "[one two]");
+        }
+    }
+
+    #[gpui::test]
+    fn a_word_is_a_part_of_a_link(cx: &mut TestAppContext) {
+        const LEFT: [&str; 2] = ["alt-left", "ctrl-left"];
+        const RIGHT: [&str; 2] = ["alt-right", "ctrl-right"];
+        const SELECT_LEFT: [&str; 2] = ["alt-shift-left", "ctrl-shift-left"];
+        const SELECT_RIGHT: [&str; 2] = ["alt-shift-right", "ctrl-shift-right"];
+        const DELETE_LEFT: [&str; 2] = ["alt-backspace", "ctrl-backspace"];
+        const DELETE_RIGHT: [&str; 2] = ["alt-delete", "ctrl-delete"];
+        let (input, cx) = field(cx);
+        cx.simulate_input(LINK);
+        press(LEFT, cx);
+        assert_eq!(seen(&input, cx), "https://files.test/a-b.|zip");
+        press(LEFT, cx);
+        assert_eq!(seen(&input, cx), "https://files.test/a-|b.zip");
+        press(SELECT_LEFT, cx);
+        press(SELECT_LEFT, cx);
+        assert_eq!(seen(&input, cx), "https://files.[test/a-]b.zip");
+        press(SELECT_RIGHT, cx);
+        assert_eq!(seen(&input, cx), "https://files.test[/a-]b.zip");
+        cx.simulate_keystrokes("home");
+        press(LEFT, cx);
+        assert_eq!(seen(&input, cx), format!("|{LINK}"));
+        press(RIGHT, cx);
+        assert_eq!(seen(&input, cx), "https|://files.test/a-b.zip");
+        press(DELETE_RIGHT, cx);
+        assert_eq!(seen(&input, cx), "https|.test/a-b.zip");
+        press(DELETE_LEFT, cx);
+        assert_eq!(seen(&input, cx), "|.test/a-b.zip");
+    }
+
+    #[gpui::test]
+    fn undo_goes_back_by_whole_edits_and_redo_forward(cx: &mut TestAppContext) {
+        let (input, cx) = field(cx);
+        cx.simulate_input("abc");
+        cx.write_to_clipboard(ClipboardItem::new_string(" d ".to_owned()));
+        cx.simulate_keystrokes("secondary-v backspace backspace");
+        assert_eq!(seen(&input, cx), "ab|");
+        cx.simulate_keystrokes("secondary-z");
+        assert_eq!(seen(&input, cx), "abcd|");
+        cx.simulate_keystrokes("secondary-z");
+        assert_eq!(seen(&input, cx), "abc|");
+        cx.simulate_keystrokes("secondary-shift-z secondary-shift-z");
+        assert_eq!(seen(&input, cx), "ab|");
+        cx.simulate_keystrokes("secondary-z secondary-z secondary-z");
+        assert_eq!(seen(&input, cx), "|");
+        // There is nothing before the first edit.
+        cx.simulate_keystrokes("secondary-z secondary-shift-z");
+        assert_eq!(seen(&input, cx), "abc|");
+        // A new edit ends the way forward.
+        cx.simulate_input("x");
+        cx.simulate_keystrokes("secondary-shift-z");
+        assert_eq!(seen(&input, cx), "abcx|");
+    }
+
+    #[gpui::test]
+    fn what_is_replaced_comes_back_selected(cx: &mut TestAppContext) {
+        let (input, cx) = field(cx);
+        cx.simulate_input("one two");
+        cx.simulate_keystrokes("secondary-a");
+        cx.simulate_input("xy");
+        assert_eq!(seen(&input, cx), "xy|");
+        cx.simulate_keystrokes("secondary-z");
+        assert_eq!(seen(&input, cx), "[one two]");
+        // What was typed in another place is a step of its own.
+        cx.simulate_keystrokes("end");
+        cx.simulate_input("!");
+        cx.simulate_keystrokes("home");
+        cx.simulate_input("?");
+        cx.simulate_keystrokes("secondary-z");
+        assert_eq!(seen(&input, cx), "|one two!");
+    }
+
+    #[gpui::test]
+    fn a_link_that_was_added_does_not_come_back(cx: &mut TestAppContext) {
+        let (input, cx) = field(cx);
+        cx.simulate_input(LINK);
+        input.update(cx, |input, cx| input.reset(cx));
+        cx.simulate_keystrokes("secondary-z");
+        assert_eq!(seen(&input, cx), "|");
+    }
+
+    #[test]
+    fn words_are_found_beside_letters_of_any_length() {
+        let text = "é über-日本 x";
+        let ends: Vec<_> = [0, 3, 8].map(|at| word_after(text, at)).into();
+        assert_eq!(ends, [2, 8, 15]);
+        assert_eq!(word_before(text, 15), 9);
+        assert_eq!(word_before(text, 2), 0);
+        assert_eq!(word_after("a--", 1), 3);
+        assert_eq!(word_before("--a", 2), 0);
+    }
+
+    #[test]
+    fn a_long_text_moves_only_as_far_as_its_caret_needs() {
+        let scrolled = |was: f32, caret: f32, text: f32| {
+            f32::from(scrolled(px(was), px(caret), px(text), px(100.))) as i32
+        };
+        let caret_w = CARET_W as i32;
+        // It fits.
+        assert_eq!(scrolled(0., 50., 50.), 0);
+        // Typed past the end, then Home, then a step back from there.
+        assert_eq!(scrolled(0., 300., 300.), 200 + caret_w);
+        assert_eq!(scrolled(202., 0., 300.), 0);
+        assert_eq!(scrolled(0., 60., 300.), 0);
+        // Deleted down to what fits.
+        assert_eq!(scrolled(202., 90., 90.), 0);
+    }
+}

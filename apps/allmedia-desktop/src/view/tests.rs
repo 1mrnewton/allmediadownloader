@@ -1,0 +1,664 @@
+//! The window as a whole, used with the keyboard and the mouse as a person
+//! would. It is drawn without a screen, over a core that downloads from a
+//! server on this machine.
+
+use std::{path::PathBuf, thread, time::Instant};
+
+use allmedia_core::{Core, CoreConfig, FailureKind, JobDetails, JobState};
+use allmedia_testkit::{Server, ServerConfig, serve};
+use gpui::{Entity, Modifiers, MouseButton, Pixels, TestAppContext, VisualTestContext, px, size};
+use tokio::runtime::Runtime;
+
+use super::{model::Area, *};
+use crate::{
+    input,
+    quit::wait_for,
+    testing::{Folders, PATIENCE},
+    theme::{ReduceMotion, ThemeChoice},
+    ui::{Dialog, DialogText},
+};
+
+/// How long the server takes for each 16 KiB of a download that has to be
+/// running for as long as a test looks at it.
+const SLOW: Duration = Duration::from_millis(100);
+
+struct Screen<'a> {
+    view: Entity<MainView>,
+    cx: &'a mut VisualTestContext,
+    folders: Folders,
+    server: Server,
+    _runtime: Runtime,
+}
+
+/// Opens the window with an empty list.
+fn open<'a>(name: &str, cx: &'a mut TestAppContext) -> Screen<'a> {
+    let runtime = Runtime::new().unwrap();
+    let server = runtime.block_on(serve(ServerConfig::new(64 * 1024)));
+    let folders = Folders::new(name);
+    let core = Core::start(CoreConfig::new(&folders.0.downloads)).unwrap();
+    // The core answers from threads of its own.
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        cx.set_global(ThemeChoice::Dark.theme(cx.window_appearance()));
+        cx.set_global(ReduceMotion(true));
+        input::bind_keys(cx);
+    });
+    let folder = folders.0.downloads.clone();
+    let (view, cx) = cx.add_window_view(move |window, cx| {
+        MainView::new(core, ".SystemUIFont", folder, window, cx)
+    });
+    cx.simulate_resize(size(px(1120.), px(720.)));
+    cx.update(|window, _| window.activate_window());
+    let mut screen = Screen {
+        view,
+        cx,
+        folders,
+        server,
+        _runtime: runtime,
+    };
+    screen.until("the empty list", |view| {
+        view.list.area(Filter::All) == Area::NoDownloads
+    });
+    screen
+}
+
+impl Screen<'_> {
+    fn read<T>(&mut self, read: impl FnOnce(&MainView) -> T) -> T {
+        self.view.read_with(self.cx, |view, _| read(view))
+    }
+
+    /// Lets the window work until `holds`.
+    fn until(&mut self, what: &str, holds: impl Fn(&MainView) -> bool) {
+        let end = Instant::now() + PATIENCE;
+        loop {
+            self.cx.run_until_parked();
+            if self.read(&holds) {
+                return;
+            }
+            assert!(Instant::now() < end, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Lets the window work for long enough to see that nothing comes.
+    fn a_while(&mut self) {
+        for _ in 0..20 {
+            self.cx.run_until_parked();
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Puts a download in the list that the core knows nothing about.
+    fn show(&mut self, name: &str, state: JobState) -> JobId {
+        let job = JobView {
+            id: JobId::new(),
+            url: format!("https://bob:hunter2@files.test/{name}?token=tok3n"),
+            name: name.to_owned(),
+            dest: (state == JobState::Completed).then(|| PathBuf::from("/nowhere").join(name)),
+            state,
+            total: Some(1000),
+            downloaded: 250,
+            created_at: 0,
+            details: JobDetails::default(),
+        };
+        let id = job.id;
+        self.change(CoreEvent::Added(job));
+        id
+    }
+
+    fn change(&mut self, event: CoreEvent) {
+        self.view.update(self.cx, |view, cx| view.apply(event, cx));
+        self.cx.run_until_parked();
+    }
+
+    /// Downloads a file from the server until it is in `state`.
+    fn download(&mut self, path: &str, len: usize, state: JobState) -> JobId {
+        self.server.add_file(path, len, "\"v1\"");
+        if state != JobState::Completed {
+            self.server.set_chunk_delay(path, SLOW);
+        }
+        let core = self.read(|view| view.core.clone());
+        let link = self.server.url_for(path);
+        let id = wait_for(core.add(AddRequest::new(link)), PATIENCE)
+            .unwrap()
+            .unwrap();
+        self.until("the download", |view| {
+            view.list
+                .get(id)
+                .is_some_and(|row| row.job.state == state && row.job.downloaded > 0)
+        });
+        id
+    }
+
+    fn select(&mut self, ids: &[JobId]) {
+        let ids = ids.to_vec();
+        self.view.update(self.cx, |view, cx| {
+            let order = view.order();
+            for (at, id) in ids.into_iter().enumerate() {
+                if at == 0 {
+                    view.selection.select(id);
+                } else {
+                    view.selection.toggle(id, &order);
+                }
+            }
+            cx.notify();
+        });
+        self.cx.run_until_parked();
+    }
+
+    fn selected(&mut self) -> Vec<JobId> {
+        self.read(MainView::selected)
+    }
+
+    fn keys(&mut self, keys: &str) {
+        self.cx.simulate_keystrokes(keys);
+        self.cx.run_until_parked();
+    }
+
+    fn place(&mut self, name: &'static str) -> gpui::Bounds<Pixels> {
+        self.cx
+            .debug_bounds(name)
+            .unwrap_or_else(|| panic!("{name} is not on the screen"))
+    }
+
+    fn press(&mut self, name: &'static str, button: MouseButton) {
+        let at = self.place(name).center();
+        self.cx.simulate_mouse_move(at, None, Modifiers::default());
+        self.cx
+            .simulate_mouse_down(at, button, Modifiers::default());
+        self.cx.simulate_mouse_up(at, button, Modifiers::default());
+        self.cx.run_until_parked();
+    }
+
+    /// A row shows its buttons under the pointer.
+    fn point_at(&mut self, name: &'static str) {
+        let at = self.place(name).center();
+        self.cx.simulate_mouse_move(at, None, Modifiers::default());
+        self.cx.run_until_parked();
+    }
+
+    fn click(&mut self, name: &'static str) {
+        self.press(name, MouseButton::Left);
+    }
+
+    fn list_has_focus(&mut self) -> bool {
+        let view = self.view.clone();
+        self.cx
+            .update(|window, cx| view.read(cx).list_focus.is_focused(window))
+    }
+
+    fn field_has_focus(&mut self) -> bool {
+        let view = self.view.clone();
+        self.cx
+            .update(|window, cx| view.read(cx).input.focus_handle(cx).is_focused(window))
+    }
+
+    fn focus_list(&mut self) {
+        let view = self.view.clone();
+        self.cx
+            .update(|window, cx| window.focus(&view.read(cx).list_focus));
+        self.cx.run_until_parked();
+    }
+
+    fn has_menu(&mut self) -> bool {
+        self.read(|view| view.row_menu.is_some())
+    }
+
+    /// The question that is open, as it is shown.
+    fn asks(&mut self) -> Option<String> {
+        let asking = self.read(|view| view.asking.as_ref().map(|open| open.dialog.clone()))?;
+        Some(asking.read_with(self.cx, |dialog, _| dialog.title().to_string()))
+    }
+
+    fn typed(&mut self) -> String {
+        let view = self.view.clone();
+        self.cx
+            .update(|_, cx| view.read(cx).input.read(cx).text().to_owned())
+    }
+}
+
+fn failed() -> JobState {
+    JobState::Failed {
+        reason: "GET https://bob:hunter2@files.test/b.zip?token=tok3n: 403".to_owned(),
+    }
+}
+
+// ---- the row menu -----------------------------------------------------------
+
+#[gpui::test]
+fn the_row_menu_opens_by_more_a_right_click_and_the_keyboard(cx: &mut TestAppContext) {
+    let mut screen = open("menu-opens", cx);
+    let first = screen.show("a.zip", JobState::Paused);
+    let second = screen.show("b.zip", JobState::Paused);
+
+    screen.point_at("row a.zip");
+    screen.click("more a.zip");
+    assert!(screen.has_menu());
+    // It is about the row it stands beside.
+    assert_eq!(screen.selected(), [first]);
+    screen.keys("escape");
+    assert!(!screen.has_menu());
+    assert!(screen.list_has_focus());
+
+    screen.press("row b.zip", MouseButton::Right);
+    assert!(screen.has_menu());
+    assert_eq!(screen.selected(), [second]);
+    screen.keys("escape");
+    assert!(!screen.has_menu() && screen.list_has_focus());
+
+    screen.keys("alt-enter");
+    assert!(screen.has_menu());
+    assert_eq!(screen.selected(), [second]);
+    // The first item is ready to be chosen, below the button.
+    let (item, more) = (screen.place("item Resume"), screen.place("more b.zip"));
+    assert!(item.top() > more.bottom(), "{item:?} {more:?}");
+    screen.keys("escape");
+    assert!(!screen.has_menu() && screen.list_has_focus());
+    // The list goes on from where it was.
+    screen.keys("down");
+    assert_eq!(screen.selected(), [first]);
+}
+
+#[gpui::test]
+fn the_row_menu_acts_on_the_whole_selection(cx: &mut TestAppContext) {
+    let mut screen = open("menu-acts", cx);
+    let first = screen.download("/a.bin", 4 << 20, JobState::Downloading);
+    let second = screen.download("/b.bin", 4 << 20, JobState::Downloading);
+    let other = screen.download("/c.bin", 4 << 20, JobState::Downloading);
+    screen.select(&[first, second]);
+
+    // A row of the selection leaves it as it is.
+    screen.press("row a.bin", MouseButton::Right);
+    let mut selected = screen.selected();
+    selected.sort_by_key(|id| *id != first);
+    assert_eq!(selected, [first, second]);
+    screen.click("item Pause");
+    assert!(!screen.has_menu());
+    screen.until("both to be paused", |view| {
+        [first, second]
+            .iter()
+            .all(|&id| view.list.get(id).unwrap().job.state == JobState::Paused)
+    });
+    let left = screen.read(|view| view.list.get(other).unwrap().job.state.clone());
+    assert_eq!(left, JobState::Downloading);
+
+    // A row outside of it is selected first.
+    screen.press("row c.bin", MouseButton::Right);
+    assert_eq!(screen.selected(), [other]);
+}
+
+#[gpui::test]
+fn a_disabled_item_does_nothing(cx: &mut TestAppContext) {
+    let mut screen = open("menu-disabled", cx);
+    let id = screen.show("a.zip", JobState::Paused);
+    for item in [
+        "item Retry",
+        "item Start now",
+        "item Choose quality…",
+        "item Open",
+        "item Copy details",
+        "item Delete file…",
+    ] {
+        screen.press("row a.zip", MouseButton::Right);
+        screen.click(item);
+        // It is still open and nothing has happened.
+        assert!(screen.has_menu(), "{item}");
+        assert_eq!(screen.asks(), None, "{item}");
+        screen.keys("escape");
+    }
+    // The keyboard passes them by.
+    screen.keys("alt-enter down");
+    let marked = screen.read(|view| view.list.allows(Command::CopyLink, &[id]));
+    assert!(marked);
+    screen.keys("enter");
+    let copied = screen.cx.read_from_clipboard().and_then(|item| item.text());
+    assert!(copied.is_some_and(|link| link.contains("files.test/a.zip")));
+}
+
+#[gpui::test]
+fn both_menus_have_the_same_items(cx: &mut TestAppContext) {
+    let mut screen = open("menu-same", cx);
+    for state in [JobState::Paused, JobState::Completed, failed()] {
+        let id = screen.show("a.zip", state.clone());
+        screen.select(&[id]);
+        let offers = screen.view.update(screen.cx, |view, _| view.offers());
+        let every = commands::groups(offers.toggle).into_iter().flatten();
+        for command in every {
+            let allowed = screen.read(|view| view.list.allows(command, &[id]));
+            assert_eq!(offers.allow(command), allowed);
+            let Some(action) = command.action(false) else {
+                continue;
+            };
+            let on_offer = screen
+                .cx
+                .update(|window, cx| window.is_action_available(action.as_ref(), cx));
+            assert_eq!(on_offer, allowed, "{command:?} for {state:?}");
+        }
+        screen.change(CoreEvent::Removed(id));
+    }
+}
+
+#[gpui::test]
+fn a_details_report_holds_no_secret(cx: &mut TestAppContext) {
+    let mut screen = open("menu-report", cx);
+    screen.show("b.zip", failed());
+    screen.press("row b.zip", MouseButton::Right);
+    screen.click("item Copy details");
+    let copied = screen.cx.read_from_clipboard().and_then(|item| item.text());
+    let copied = copied.unwrap();
+    assert!(copied.contains("https://files.test/b.zip"), "{copied}");
+    for secret in ["bob", "hunter2", "token", "tok3n"] {
+        assert!(!copied.contains(secret), "{copied}");
+    }
+}
+
+// ---- removing ---------------------------------------------------------------
+
+#[gpui::test]
+fn removing_a_finished_download_asks_nothing(cx: &mut TestAppContext) {
+    let mut screen = open("remove-done", cx);
+    let id = screen.download("/a.bin", 1000, JobState::Completed);
+    let file = screen.folders.0.downloads.join("a.bin");
+    assert!(file.exists());
+    screen.select(&[id]);
+    screen.focus_list();
+    screen.keys("delete");
+    assert_eq!(screen.asks(), None);
+    screen.until("the row to go", |view| view.list.get(id).is_none());
+    assert!(file.exists());
+}
+
+#[gpui::test]
+fn deleting_a_file_asks_first(cx: &mut TestAppContext) {
+    let mut screen = open("delete-file", cx);
+    let id = screen.download("/a.bin", 1000, JobState::Completed);
+    let file = screen.folders.0.downloads.join("a.bin");
+    let ask = |screen: &mut Screen| {
+        screen.press("row a.bin", MouseButton::Right);
+        screen.click("item Delete file…");
+        assert_eq!(screen.asks().as_deref(), Some("Delete “a.bin”?"));
+    };
+
+    // Return does nothing: Cancel has the focus, and Space presses it.
+    ask(&mut screen);
+    screen.keys("enter");
+    assert!(screen.asks().is_some());
+    screen.keys("space");
+    assert_eq!(screen.asks(), None);
+    ask(&mut screen);
+    screen.keys("escape");
+    assert_eq!(screen.asks(), None);
+    screen.a_while();
+    assert!(file.exists() && screen.read(|view| view.list.get(id).is_some()));
+    assert!(screen.list_has_focus());
+
+    // On the button that deletes, it does.
+    ask(&mut screen);
+    screen.keys("tab enter");
+    screen.until("the row to go", |view| view.list.get(id).is_none());
+    assert!(!file.exists());
+}
+
+#[gpui::test]
+fn removing_a_running_download_asks_first(cx: &mut TestAppContext) {
+    let mut screen = open("remove-running", cx);
+    let id = screen.download("/a.bin", 4 << 20, JobState::Downloading);
+    screen.select(&[id]);
+    screen.focus_list();
+    screen.keys("backspace");
+    assert_eq!(screen.asks().as_deref(), Some("Remove “a.bin”?"));
+    // Not with the key that opened it, nor with any other.
+    screen.keys("backspace delete enter");
+    assert!(screen.asks().is_some());
+    screen.a_while();
+    assert!(screen.read(|view| view.list.get(id).is_some()));
+    screen.keys("tab enter");
+    assert_eq!(screen.asks(), None);
+    screen.until("the row to go", |view| view.list.get(id).is_none());
+}
+
+#[gpui::test]
+fn several_downloads_are_counted(cx: &mut TestAppContext) {
+    let mut screen = open("remove-several", cx);
+    let done = screen.download("/a.bin", 1000, JobState::Completed);
+    let running = screen.download("/b.bin", 4 << 20, JobState::Downloading);
+    let file = screen.folders.0.downloads.join("a.bin");
+    screen.select(&[done, running]);
+    screen.focus_list();
+    screen.keys("delete");
+    assert_eq!(screen.asks().as_deref(), Some("Remove 2 downloads?"));
+    screen.keys("tab enter");
+    screen.until("both to go", |view| view.list.order(Filter::All).is_empty());
+    // Nobody ticked the box that deletes finished files.
+    assert!(file.exists());
+}
+
+// ---- keys while something is open -------------------------------------------
+
+#[gpui::test]
+fn the_lists_keys_do_nothing_while_a_menu_or_a_dialog_is_open(cx: &mut TestAppContext) {
+    const KEYS: [&str; 7] = [
+        "delete",
+        "backspace",
+        "space",
+        "secondary-a",
+        "secondary-2",
+        "secondary-l",
+        "alt-enter",
+    ];
+    let mut screen = open("keys-closed", cx);
+    let first = screen.download("/a.bin", 4 << 20, JobState::Downloading);
+    screen.show("b.zip", JobState::Paused);
+    let check = |screen: &mut Screen, open: &str| {
+        for key in KEYS {
+            screen.keys(key);
+            assert_eq!(screen.selected(), [first], "{key} in a {open}");
+            let (filter, state) = screen.read(|view| {
+                let state = view.list.get(first).unwrap().job.state.clone();
+                (view.filter, state)
+            });
+            assert_eq!(filter, Filter::All, "{key} in a {open}");
+            assert_eq!(state, JobState::Downloading, "{key} in a {open}");
+        }
+    };
+
+    screen.press("row a.bin", MouseButton::Right);
+    check(&mut screen, "menu");
+    assert!(screen.has_menu());
+    assert_eq!(screen.asks(), None);
+    screen.keys("escape");
+
+    // Here Space would press Cancel, which has the focus. So from the panel.
+    screen.keys("delete tab");
+    let title = screen.asks();
+    assert!(title.is_some());
+    for key in KEYS.into_iter().filter(|key| *key != "space") {
+        screen.keys(key);
+        assert_eq!(screen.asks(), title, "{key}");
+        assert_eq!(screen.selected(), [first], "{key}");
+    }
+    screen.keys("shift-tab space");
+    assert_eq!(screen.asks(), None);
+    screen.a_while();
+    let state = screen.read(|view| view.list.get(first).unwrap().job.state.clone());
+    assert_eq!(state, JobState::Downloading);
+}
+
+#[gpui::test]
+fn a_second_dialog_gives_the_focus_back_to_where_it_was_before_the_first(cx: &mut TestAppContext) {
+    let mut screen = open("two-dialogs", cx);
+    screen.show("a.zip", JobState::Paused);
+    let second = screen.show("b.zip", JobState::Paused);
+    screen.select(&[second]);
+    screen.focus_list();
+    screen.keys("delete");
+    assert_eq!(screen.asks().as_deref(), Some("Remove “b.zip”?"));
+    // Something else asks while that is open.
+    let view = screen.view.clone();
+    let text = DialogText {
+        title: "Quit now?".into(),
+        body: "Two downloads are running.".into(),
+        action: "Quit".into(),
+    };
+    let other = screen
+        .cx
+        .update(|window, cx| Dialog::open(text, true, window, cx));
+    screen.cx.run_until_parked();
+    assert_eq!(screen.asks(), None);
+    let has_it = screen
+        .cx
+        .update(|window, cx| view.read(cx).list_focus.is_focused(window));
+    assert!(!has_it);
+    drop(other);
+    screen.cx.run_until_parked();
+    screen.cx.update(|_, _| ());
+    screen.cx.run_until_parked();
+    assert!(screen.list_has_focus());
+
+    // The same through the window: a question in the place of a question.
+    for answer in ["escape", "tab enter"] {
+        screen.keys("delete");
+        let ids = [second];
+        screen.view.update_in(screen.cx, |view, window, cx| {
+            view.ask_to_remove(&ids, window, cx);
+        });
+        screen.cx.run_until_parked();
+        assert_eq!(screen.asks().as_deref(), Some("Remove “b.zip”?"));
+        screen.keys(answer);
+        assert_eq!(screen.asks(), None);
+        assert!(screen.list_has_focus(), "{answer}");
+    }
+}
+
+// ---- the link field ---------------------------------------------------------
+
+#[gpui::test]
+fn escape_clears_the_link_field_and_then_leaves_it(cx: &mut TestAppContext) {
+    let mut screen = open("field-escape", cx);
+    let id = screen.show("a.zip", JobState::Paused);
+    assert!(screen.field_has_focus());
+    screen.cx.simulate_input("https://files.test/a");
+    screen.keys("escape");
+    assert_eq!(screen.typed(), "");
+    assert!(screen.field_has_focus());
+    // Undo brings it back.
+    screen.keys("secondary-z");
+    assert_eq!(screen.typed(), "https://files.test/a");
+    screen.keys("escape escape");
+    assert!(screen.list_has_focus());
+    assert_eq!(screen.selected(), [id]);
+}
+
+#[gpui::test]
+fn a_refused_text_stays_in_the_field_and_the_field_says_so(cx: &mut TestAppContext) {
+    let mut screen = open("field-refused", cx);
+    screen.cx.simulate_input("not a link");
+    screen.keys("enter");
+    screen.until("the refusal", |view| view.not_a_link.is_some());
+    assert_eq!(screen.typed(), "not a link");
+    screen.cx.simulate_input("x");
+    screen.cx.run_until_parked();
+    assert!(screen.read(|view| view.not_a_link.is_none()));
+}
+
+// ---- the order of Tab -------------------------------------------------------
+
+#[gpui::test]
+fn tab_goes_through_the_window_in_the_order_it_is_read(cx: &mut TestAppContext) {
+    let mut screen = open("tab-order", cx);
+    let first = screen.show("a.zip", failed());
+    screen.show("b.zip", JobState::Paused);
+    let nav = |screen: &mut Screen| {
+        let view = screen.view.clone();
+        screen
+            .cx
+            .update(|window, cx| view.read(cx).nav_focus.is_focused(window))
+    };
+    assert!(screen.field_has_focus());
+    screen.cx.simulate_input("x");
+    // Download, Pause all.
+    screen.keys("tab");
+    assert!(!screen.field_has_focus() && !nav(&mut screen));
+    screen.keys("tab tab");
+    assert!(nav(&mut screen));
+    // The arrows move the ring, and Return chooses.
+    screen.keys("down down");
+    assert_eq!(screen.read(|view| view.filter), Filter::All);
+    screen.keys("enter");
+    assert_eq!(screen.read(|view| view.filter), Filter::Paused);
+    screen.keys("up up enter");
+    assert_eq!(screen.read(|view| view.filter), Filter::All);
+
+    screen.keys("tab");
+    assert!(screen.list_has_focus());
+    // It is on a row, and a row that failed has two buttons.
+    assert_eq!(screen.selected().len(), 1);
+    screen.select(&[first]);
+    screen.keys("tab");
+    assert!(!screen.list_has_focus());
+    screen.keys("enter");
+    assert!(screen.has_menu());
+    screen.keys("escape");
+    assert!(screen.list_has_focus());
+    screen.keys("tab tab");
+    assert!(!screen.list_has_focus());
+    screen.keys("shift-tab shift-tab");
+    assert!(screen.list_has_focus());
+    screen.keys("tab tab tab");
+    assert!(screen.field_has_focus());
+    // Back in the list it is on the row, whose buttons come after it.
+    screen.keys("shift-tab");
+    assert!(screen.list_has_focus());
+    screen.keys("shift-tab");
+    assert!(nav(&mut screen));
+}
+
+// ---- toasts and the banner ---------------------------------------------------
+
+#[gpui::test]
+fn a_folder_that_cannot_be_written_to_has_a_banner_until_it_can(cx: &mut TestAppContext) {
+    let mut screen = open("banner", cx);
+    let folder = screen.folders.0.downloads.clone();
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::write(&folder, "in the way").unwrap();
+    let id = screen.show("a.zip", JobState::Downloading);
+    let mut job = screen.read(|view| view.list.get(id).unwrap().job.clone());
+    job.state = JobState::Failed {
+        reason: "Permission denied (os error 13)".to_owned(),
+    };
+    job.details.failure = Some(FailureKind::Disk);
+    screen.change(CoreEvent::Changed(job));
+    screen.until("the banner", |view| view.folder_blocked);
+    screen.place("banner");
+
+    std::fs::remove_file(&folder).unwrap();
+    screen.cx.executor().advance_clock(Duration::from_secs(6));
+    screen.until("the end of the banner", |view| !view.folder_blocked);
+    assert!(screen.cx.debug_bounds("banner").is_none());
+}
+
+// ---- the list from the core ---------------------------------------------------
+
+fn wait<T>(future: impl Future<Output = T>) -> T {
+    wait_for(future, PATIENCE).expect("an answer in time")
+}
+
+/// The core without a database: nothing is written.
+fn core() -> CoreHandle {
+    Core::start(CoreConfig::new(std::env::temp_dir())).expect("the core starts")
+}
+
+#[test]
+fn a_new_list_is_read_as_empty() {
+    let (jobs, _) = wait(read_list(core())).expect("the list");
+    let mut list = Downloads::default();
+    list.reset(jobs);
+    assert_eq!(list.area(Filter::All), Area::NoDownloads);
+}
+
+#[test]
+fn a_core_that_is_gone_gives_an_error_and_not_an_empty_list() {
+    let core = core();
+    wait(core.shutdown()).expect("it stops");
+    assert!(wait(read_list(core)).is_err());
+}

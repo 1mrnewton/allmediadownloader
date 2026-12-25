@@ -1,7 +1,10 @@
 //! What the window shows, as plain data: no gpui types, so it can be tested
 //! without a window.
 
-use std::{collections::HashSet, time::Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Instant,
+};
 
 use allmedia_core::{CoreEvent, JobId, JobProgress, JobState, JobView, Settings};
 
@@ -1060,7 +1063,10 @@ impl Downloads {
     }
 
     fn those(&self, ids: &[JobId], keep: impl Fn(&Row) -> bool) -> Vec<&Row> {
-        let rows = ids.iter().filter_map(|&id| self.get(id));
+        // Looked up one by one, a long list that is all selected would take
+        // long.
+        let places: HashMap<JobId, &Row> = self.rows.iter().map(|row| (row.job.id, row)).collect();
+        let rows = ids.iter().filter_map(|id| places.get(id).copied());
         rows.filter(|row| keep(row)).collect()
     }
 

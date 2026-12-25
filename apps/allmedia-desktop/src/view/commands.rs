@@ -3,6 +3,8 @@
 //! same items in the same order, and an item that would do nothing now is
 //! disabled in both.
 
+use std::rc::Rc;
+
 use allmedia_core::JobId;
 use gpui::{Action, Context, Window};
 
@@ -124,7 +126,47 @@ impl Downloads {
     }
 }
 
+/// What can be done with the selected downloads, and with all of them.
+///
+/// It is worked out when something has changed and not in each drawing: while
+/// something moves there are many of them in a second.
+pub(super) struct Offers {
+    /// What the first place of the menus does.
+    pub(super) toggle: Command,
+    allowed: Vec<Command>,
+    pub(super) can_pause_all: bool,
+    pub(super) can_resume_all: bool,
+}
+
+impl Offers {
+    fn new(list: &Downloads, selected: &[JobId]) -> Self {
+        let toggle = list.toggle_command(selected);
+        let every = groups(toggle).into_iter().flatten();
+        Self {
+            toggle,
+            allowed: every
+                .filter(|&command| list.allows(command, selected))
+                .collect(),
+            can_pause_all: list.any_can_pause(),
+            can_resume_all: list.any_can_resume(),
+        }
+    }
+
+    pub(super) fn allow(&self, command: Command) -> bool {
+        self.allowed.contains(&command)
+    }
+}
+
 impl MainView {
+    pub(super) fn offers(&mut self) -> Rc<Offers> {
+        if let Some(offers) = &self.offers {
+            return offers.clone();
+        }
+        let offers = Rc::new(Offers::new(&self.list, &self.selected()));
+        self.offers = Some(offers.clone());
+        offers
+    }
+
     /// The items of the row menu for these downloads. They act on the ones
     /// it was opened for, whatever is selected when one is chosen.
     pub(super) fn row_menu_entries(&self, ids: &[JobId], cx: &mut Context<Self>) -> Vec<MenuEntry> {

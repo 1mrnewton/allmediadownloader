@@ -12,7 +12,7 @@ use crate::theme::{ROW_H, Theme};
 impl MainView {
     /// The list's place in the window. It is there with or without rows, so
     /// the keyboard focus never sits on something that is gone.
-    pub(super) fn render_list(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_list(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
         // A stop of Tab while there is a row to be on.
         let focus = self.list_focus.clone();
         let focus = focus.tab_stop(!self.visible.is_empty());

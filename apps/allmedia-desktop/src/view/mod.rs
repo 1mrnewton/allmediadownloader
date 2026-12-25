@@ -4,6 +4,7 @@
 use std::{
     collections::VecDeque,
     path::PathBuf,
+    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -40,9 +41,12 @@ mod model;
 mod row;
 mod sidebar;
 mod status;
+#[cfg(test)]
+mod tests;
 mod toolbar;
 mod words;
 
+use commands::Command;
 use keys::TabPlace;
 use model::{Columns, Downloads, Filter, Selection, Toggle};
 
@@ -71,6 +75,7 @@ pub(crate) struct MainView {
     /// Total speed, one sample per second, newest last.
     speeds: VecDeque<u64>,
     toasts: Entity<Toasts>,
+    offers: Option<Rc<commands::Offers>>,
     /// The row menu and the dialog, while there is one.
     row_menu: Option<menu::RowMenu>,
     asking: Option<messages::Asking>,
@@ -97,8 +102,8 @@ pub(crate) struct MainView {
     _sampler: Task<()>,
     /// Enter in the link field, the field's edits, the window coming to the
     /// front or leaving it, and the keyboard arriving at the filters and at
-    /// the list.
-    _subscriptions: [Subscription; 5],
+    /// the list; and any change of this view.
+    _subscriptions: [Subscription; 6],
 }
 
 impl MainView {
@@ -132,6 +137,7 @@ impl MainView {
                 cx.notify();
             }),
             cx.on_focus(&list_focus, window, |this, _, cx| this.list_focused(cx)),
+            cx.observe_self(|this, _| this.offers = None),
         ];
         window.focus(&input.focus_handle(cx));
 
@@ -181,6 +187,7 @@ impl MainView {
             columns: Columns::default(),
             speeds: VecDeque::from(vec![0; SPEED_SAMPLES_METER]),
             toasts: cx.new(|cx| Toasts::new(window, cx)),
+            offers: None,
             row_menu: None,
             asking: None,
             more_places: menu::MorePlaces::default(),
@@ -444,9 +451,10 @@ impl MainView {
 
     /// Sets the menu bar when something in it has changed.
     fn update_menus(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let offers = self.offers();
         let labels = menus::Labels {
-            resumes: matches!(self.list.toggle(&self.selected()), Some(Toggle::Resume(_))),
-            resumes_all: !self.list.any_can_pause() && self.list.any_can_resume(),
+            resumes: offers.toggle == Command::Resume,
+            resumes_all: !offers.can_pause_all && offers.can_resume_all,
             in_list: self.list_focus.is_focused(window),
         };
         if self.menus != Some(labels) {
@@ -614,37 +622,5 @@ async fn pump_events(
             Err(RecvError::Lagged(_)) => {}
             Err(RecvError::Closed) => return,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use allmedia_core::{Core, CoreConfig};
-
-    use super::{model::Area, *};
-    use crate::{quit::wait_for, testing::PATIENCE};
-
-    fn wait<T>(future: impl Future<Output = T>) -> T {
-        wait_for(future, PATIENCE).expect("an answer in time")
-    }
-
-    /// The core without a database: nothing is written.
-    fn core() -> CoreHandle {
-        Core::start(CoreConfig::new(std::env::temp_dir())).expect("the core starts")
-    }
-
-    #[test]
-    fn a_new_list_is_read_as_empty() {
-        let (jobs, _) = wait(read_list(core())).expect("the list");
-        let mut list = Downloads::default();
-        list.reset(jobs);
-        assert_eq!(list.area(Filter::All), Area::NoDownloads);
-    }
-
-    #[test]
-    fn a_core_that_is_gone_gives_an_error_and_not_an_empty_list() {
-        let core = core();
-        wait(core.shutdown()).expect("it stops");
-        assert!(wait(read_list(core)).is_err());
     }
 }

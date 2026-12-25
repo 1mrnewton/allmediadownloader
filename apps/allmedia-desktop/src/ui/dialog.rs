@@ -141,6 +141,11 @@ impl Dialog {
         self.back.pass_on(to, window)
     }
 
+    #[cfg(test)]
+    pub(crate) fn title(&self) -> &str {
+        &self.text.title
+    }
+
     fn give_back(&mut self, window: &mut Window, cx: &mut App) {
         // The buttons are inside the panel, but it may not have been drawn yet.
         if self.panel.contains_focused(window, cx)

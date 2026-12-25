@@ -638,6 +638,7 @@ impl Menu {
         let (path, clicked) = (path.clone(), path.clone());
         div()
             .id(ix)
+            .debug_selector(|| format!("item {}", item.label))
             .flex()
             .flex_none()
             .items_center()

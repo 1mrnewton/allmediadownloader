@@ -17,7 +17,7 @@ use super::{
 use crate::{
     theme::{
         self, BORDER, COL_ACTIONS_W, COL_RATE_W, CONTROL_MD, FileKind, KeyboardNav, MARKER,
-        NAME_MIN_W, ROW_H, Ring, SLOT, SP_2, SP_4, SP_6, SP_8, SP_12, SP_16, TEXT_MD,
+        NAME_MIN_W, OneLine, ROW_H, Ring, SLOT, SP_2, SP_4, SP_6, SP_8, SP_12, SP_16, TEXT_MD,
         TEXT_MD_STRONG, TEXT_SM, TEXT_SM_STRONG, TextExt, Theme,
     },
     ui::{self, BarFill, Button, ButtonSize, IconButton, Stage, TooltipExt},
@@ -90,11 +90,12 @@ impl MainView {
                     this.open_menu_at(id, press.position, window, cx);
                 }),
             )
-            .on_mouse_down(
-                MouseButton::Left,
+            // The other way to ask for a menu on a Mac. Nothing under the
+            // pointer is pressed by it.
+            .capture_any_mouse_down(
                 cx.listener(move |this, press: &MouseDownEvent, window, cx| {
-                    // The other way to ask for a menu on a Mac.
-                    if asks_for_menu(press.modifiers) {
+                    if press.button == MouseButton::Left && asks_for_menu(press.modifiers) {
+                        cx.stop_propagation();
                         this.open_menu_at(id, press.position, window, cx);
                     }
                 }),
@@ -207,9 +208,6 @@ impl MainView {
     /// out, Shift selects up to it. A second click opens a finished file.
     fn click_row(&mut self, id: JobId, click: &ClickEvent, cx: &mut Context<Self>) {
         let modifiers = click.modifiers();
-        if asks_for_menu(modifiers) {
-            return;
-        }
         if modifiers.shift {
             let order = self.order();
             self.selection.select_to(id, &order);
@@ -304,14 +302,23 @@ impl MainView {
             ui::mark(state.mark(), color).into_any_element()
         };
         let failure = row.failure_message(&self.folder_name);
-        let facts = failure
-            .clone()
-            .unwrap_or_else(|| row.facts().join(SEPARATOR));
-        let facts = (!facts.is_empty()).then(|| {
-            // What it says is worth reading whole: a failure always has its
-            // tooltip, on all of the line, and the facts when they are cut.
-            ui::cut_text("facts", format!("{SEPARATOR}{facts}"), 1)
+        // The facts have a tooltip when they are cut. A failure always has
+        // one, on all of the line.
+        let facts = match &failure {
+            Some(failure) => Some(
+                div()
+                    .id("failure")
+                    .one_line()
+                    .child(format!("{SEPARATOR}{failure}")),
+            ),
+            None => Some(row.facts().join(SEPARATOR))
+                .filter(|facts| !facts.is_empty())
+                .map(|facts| ui::cut_text("facts", format!("{SEPARATOR}{facts}"), 1)),
+        };
+        let facts = facts.map(|facts| {
+            facts
                 .flex_1()
+                .min_w_0()
                 .text(TEXT_SM)
                 .text_color(t.text_secondary)
         });

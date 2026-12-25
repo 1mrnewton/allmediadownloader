@@ -230,7 +230,7 @@ impl MainView {
     /// What works anywhere in the window. While a menu or a dialog has the
     /// keyboard, only what is about the window itself is left: the menu bar
     /// of the system can still be reached with the mouse.
-    pub(super) fn window_actions(&self, root: Div, cx: &mut Context<Self>) -> Div {
+    pub(super) fn window_actions(&mut self, root: Div, cx: &mut Context<Self>) -> Div {
         // Closing the window quits, after saving, until there is a tray to
         // stay in.
         let root = root
@@ -243,10 +243,10 @@ impl MainView {
         if self.row_menu.is_some() || self.asking.is_some() {
             return root;
         }
-        let selected = self.selected();
-        let allows = |command| self.list.allows(command, &selected);
-        let can_toggle = allows(self.list.toggle_command(&selected));
-        let can_pause_all = self.list.any_can_pause() || self.list.any_can_resume();
+        let offers = self.offers();
+        let allows = |command| offers.allow(command);
+        let can_toggle = allows(offers.toggle);
+        let can_pause_all = offers.can_pause_all || offers.can_resume_all;
         root.on_action(cx.listener(|this, _: &FocusLink, window, cx| {
             this.focus_link(window, cx);
         }))
@@ -317,10 +317,10 @@ impl MainView {
     /// What works while the list has the focus. The single keys are here
     /// and nowhere above: a menu item answers to its key wherever its
     /// action is on offer, and in the link field Space is a space.
-    pub(super) fn list_actions(&self, list: Div, cx: &mut Context<Self>) -> Div {
-        let selected = self.selected();
-        let allows = |command| self.list.allows(command, &selected);
-        let can_toggle = allows(self.list.toggle_command(&selected));
+    pub(super) fn list_actions(&mut self, list: Div, cx: &mut Context<Self>) -> Div {
+        let offers = self.offers();
+        let allows = |command| offers.allow(command);
+        let can_toggle = allows(offers.toggle);
         list.key_context(LIST)
             .on_action(cx.listener(|this, _: &SelectPrevious, window, cx| {
                 this.step(Step::Up, window, cx);
@@ -343,7 +343,7 @@ impl MainView {
             .when(allows(Command::Open), |list| {
                 list.on_action(runs::<OpenSelected>(Command::Open, cx))
             })
-            .when(!selected.is_empty(), |list| {
+            .when(allows(Command::Remove), |list| {
                 list.on_action(runs::<RemoveSelected>(Command::Remove, cx))
                     .on_action(runs::<input::Copy>(Command::CopyLink, cx))
                     .on_action(cx.listener(|this, _: &OpenRowMenu, window, cx| {
