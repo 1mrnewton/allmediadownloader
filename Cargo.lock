@@ -257,6 +257,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "allmedia-signed"
+version = "0.1.0"
+dependencies = [
+ "ring",
+]
+
+[[package]]
 name = "allmedia-store"
 version = "0.1.0"
 dependencies = [
