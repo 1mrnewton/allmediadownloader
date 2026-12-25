@@ -93,7 +93,8 @@ fn check_info(info: &Info) {
         offset = offset
             .checked_add(file.length())
             .expect("lengths were checked");
-        assert!(!file.path().is_empty());
+        // Only padding may come without a path.
+        assert!(file.is_padding() || !file.path().is_empty());
     }
     assert_eq!(offset, info.total_length());
     if let Some(last) = info.piece_count().checked_sub(1) {
@@ -241,8 +242,11 @@ fn torrent(random: &mut Random) -> Vec<u8> {
         for _ in 0..random.below(5) {
             let length = *random.pick(LENGTHS);
             total += u128::try_from(length).unwrap_or(0);
-            let path = (0..random.below(4)).map(|_| Item::from(*random.pick(PARTS)));
-            let mut file = vec![("length", Item::from(length)), ("path", Item::list(path))];
+            let mut file = vec![("length", Item::from(length))];
+            if !random.one_in(12) {
+                let path = (0..random.below(4)).map(|_| Item::from(*random.pick(PARTS)));
+                file.push(("path", Item::list(path)));
+            }
             if random.one_in(8) {
                 file.push(("path.utf-8", item(random, 2)));
             }
