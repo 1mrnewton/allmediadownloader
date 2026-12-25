@@ -330,6 +330,50 @@ pub fn unix_time(date: (i64, i64, i64), clock: (i64, i64, i64)) -> Option<i64> {
     Some(days * 86_400 + hour * 3_600 + minute * 60 + second)
 }
 
+/// Unix seconds of an RFC 3339 time such as `2024-10-21T15:06:12.244+02:00`.
+/// Fractions of a second are dropped. `None` for anything else, also for a
+/// time that doesn't say which zone it is in.
+pub fn rfc3339(s: &str) -> Option<i64> {
+    let (date, time) = s.trim().split_once(['T', 't', ' '])?;
+    let (clock, zone) = time.split_at(time.find(['Z', 'z', '+', '-'])?);
+    let clock = match clock.split_once('.') {
+        Some((clock, fraction)) if is_digits(fraction) => clock,
+        Some(_) => return None,
+        None => clock,
+    };
+    let offset = match zone.split_at(1) {
+        ("Z" | "z", "") => 0,
+        (sign @ ("+" | "-"), zone) => {
+            let [hours, minutes] = numbers(zone, ':', [2, 2])?;
+            if hours > 23 || minutes > 59 {
+                return None;
+            }
+            let seconds = hours * 3_600 + minutes * 60;
+            if sign == "-" { -seconds } else { seconds }
+        }
+        _ => return None,
+    };
+    let [year, month, day] = numbers(date, '-', [4, 2, 2])?;
+    let [hour, minute, second] = numbers(clock, ':', [2, 2, 2])?;
+    Some(unix_time((year, month, day), (hour, minute, second))? - offset)
+}
+
+/// Exactly the numbers in `s`, with `by` between them, each written with as
+/// many digits as `widths` says.
+fn numbers<const N: usize>(s: &str, by: char, widths: [usize; N]) -> Option<[i64; N]> {
+    let mut parts = s.split(by);
+    let mut found = [0; N];
+    for (number, width) in found.iter_mut().zip(widths) {
+        let part = parts.next().filter(|p| p.len() == width && is_digits(p))?;
+        *number = part.parse().ok()?;
+    }
+    parts.next().is_none().then_some(found)
+}
+
+fn is_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// One side of a frame that is scaled so that its side of `from` pixels
 /// becomes `to` pixels. Rounded to an even number, as encoders need it.
 pub fn scaled_side(side: u32, from: u32, to: u32) -> u32 {
@@ -480,6 +524,92 @@ mod tests {
             ((2024, 1, 1), (0, i64::MAX, 0)),
         ] {
             assert_eq!(unix_time(date, clock), None, "{date:?} {clock:?}");
+        }
+    }
+
+    #[test]
+    fn written_times() {
+        for (written, want) in [
+            ("1970-01-01T00:00:00Z", 0),
+            ("  1970-01-01T00:00:01Z\n", 1),
+            ("1969-12-31T23:59:59.9Z", -1),
+            // The same moment in different zones.
+            ("2024-02-29T12:00:00Z", 1_709_208_000),
+            ("2024-02-29t12:00:00z", 1_709_208_000),
+            ("2024-02-29 12:00:00+00:00", 1_709_208_000),
+            ("2024-02-29T12:00:00-00:00", 1_709_208_000),
+            ("2024-02-29T14:00:00+02:00", 1_709_208_000),
+            ("2024-02-29T06:30:00-05:30", 1_709_208_000),
+            // An offset that leads into another day, month or year.
+            ("2024-03-01T05:30:00+05:30", 1_709_251_200),
+            ("2024-12-31T23:00:00-01:00", 1_735_689_600),
+            ("2025-01-01T00:30:00+00:30", 1_735_689_600),
+            ("2005-04-23T20:31:52-07:00", 1_114_313_512),
+            // Fractions are dropped, however long they are.
+            ("2024-02-29T12:00:00.5Z", 1_709_208_000),
+            ("2024-02-29T12:00:00.999999999999999999999Z", 1_709_208_000),
+            ("2024-02-29T14:00:00.244+02:00", 1_709_208_000),
+            ("2000-12-31T23:59:59.75Z", 978_307_199),
+            // Leap days, also in a year that ends a century.
+            ("2000-02-29T00:00:00Z", 951_782_400),
+            // A leap second is the next day's first.
+            ("2016-12-31T23:59:60Z", 1_483_228_800),
+        ] {
+            assert_eq!(rfc3339(written), Some(want), "{written}");
+        }
+        for bad in [
+            "",
+            " ",
+            "T",
+            "TZ",
+            "soon",
+            "yesterday at 12:00:00Z",
+            // Not every part is there.
+            "2024-02-29",
+            "2024-02-29T12:00:00",
+            "2024-02-29T12:00Z",
+            "2024-02T12:00:00Z",
+            "2024-02-29T12:00:00.Z",
+            "2024-02-29T12:00:00+07",
+            "2024-02-29T12:00:00+",
+            // More than there should be.
+            "2024-02-29-01T12:00:00Z",
+            "2024-02-29T12:00:00:00Z",
+            "2024-02-29T12:00:00Z+",
+            "2024-02-29T12:00:00Z07:00",
+            "2024-02-29T12:00:00+07:00:00",
+            "2024-02-29T12:00:00+07:00Z",
+            // Not in the calendar or on the clock.
+            "2023-02-29T00:00:00Z",
+            "1900-02-29T00:00:00Z",
+            "2024-02-30T00:00:00Z",
+            "2024-04-31T00:00:00Z",
+            "2024-13-01T00:00:00Z",
+            "2024-00-01T00:00:00Z",
+            "2024-01-00T00:00:00Z",
+            "2024-01-01T24:00:00Z",
+            "2024-01-01T00:60:00Z",
+            "2024-01-01T00:00:61Z",
+            "2024-01-01T00:00:00+24:00",
+            "2024-01-01T00:00:00+00:60",
+            // Not the digits they should be.
+            "2024-1-01T00:00:00Z",
+            "24-01-01T00:00:00Z",
+            "-2024-01-01T00:00:00Z",
+            "+024-01-01T00:00:00Z",
+            "2024-01-01T+1:00:00Z",
+            "2024-01-01T00:00:00+-1:00",
+            "2024-01-01T00:00:00.5sZ",
+            "2024-01-01T00:00:00,5Z",
+            "2024-01-01T00:00:00é",
+            "2024-01-01T00:00:0é+01:00",
+            "2024-01-01T00:00:00+é:00",
+            "٢٠٢٤-01-01T00:00:00Z",
+            "9999999999999999999-01-01T00:00:00Z",
+            "2024-01-01T9000000000000000000:00:00Z",
+            "2024-01-01T00:00:00+9000000000000000000:00",
+        ] {
+            assert_eq!(rfc3339(bad), None, "{bad}");
         }
     }
 

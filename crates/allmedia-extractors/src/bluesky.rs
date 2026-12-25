@@ -3,7 +3,7 @@
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url,
     types::{Author, FileInfo, Format, MediaInfo, Playlist, PlaylistEntry, Subtitle, Thumbnail},
-    util::{ext_from_mime, link, new_format, new_media, text, title_from_text, unix_time},
+    util::{ext_from_mime, link, new_format, new_media, rfc3339, text, title_from_text},
 };
 use serde_json::Value;
 
@@ -456,33 +456,6 @@ fn is_public_name(url: &Url) -> bool {
         })
 }
 
-fn two_digits(n: &i64) -> bool {
-    (0..100).contains(n)
-}
-
-/// Unix seconds from an RFC 3339 time such as `2024-10-21T15:06:12.244Z`.
-fn rfc3339(s: &str) -> Option<i64> {
-    let (date, time) = s.trim().split_once(['T', 't', ' '])?;
-    let mut date = date.splitn(3, '-').map(|n| n.parse::<i64>().ok());
-    let (year, month, day) = (date.next()??, date.next()??, date.next()??);
-    let zone_at = time.find(['Z', 'z', '+', '-'])?;
-    let (clock, zone) = time.split_at(zone_at);
-    let mut clock = clock.split('.').next()?.splitn(3, ':');
-    let mut part = || clock.next()?.parse::<i64>().ok().filter(two_digits);
-    let (hour, minute, second) = (part()?, part()?, part()?);
-    let offset = match zone.split_at_checked(1)? {
-        ("Z" | "z", "") => 0,
-        (sign, rest) => {
-            let (h, m) = rest.split_once(':')?;
-            let h = h.parse::<i64>().ok().filter(two_digits)?;
-            let m = m.parse::<i64>().ok().filter(two_digits)?;
-            let seconds = h * 3600 + m * 60;
-            if sign == "-" { -seconds } else { seconds }
-        }
-    };
-    unix_time((year, month, day), (hour, minute, second)).map(|t| t - offset)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -763,22 +736,5 @@ mod tests {
             Some(ExtractError::Net(_))
         ));
         assert!(lookup_failed(silent(), WEB).is_none());
-    }
-
-    #[test]
-    fn times() {
-        for (s, want) in [
-            ("1970-01-01T00:00:00Z", Some(0)),
-            ("2024-02-29T12:00:00.5Z", Some(1_709_208_000)),
-            ("2024-02-29T14:00:00+02:00", Some(1_709_208_000)),
-            ("2024-02-29T06:30:00-05:30", Some(1_709_208_000)),
-            ("2024-13-01T00:00:00Z", None),
-            ("2024-02-29T9000000000000000000:00:00Z", None),
-            ("2024-02-29T00:00:00+9000000000000000000:00", None),
-            ("2024-02-29", None),
-            ("soon", None),
-        ] {
-            assert_eq!(rfc3339(s), want, "{s}");
-        }
     }
 }

@@ -3,7 +3,7 @@
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url,
     types::{Author, Format, FormatKind, MediaInfo, Protocol, Thumbnail},
-    util::{ext_from_mime, link, new_format, new_media, number, text, unix_time},
+    util::{ext_from_mime, link, new_format, new_media, number, rfc3339, text},
 };
 use serde_json::Value;
 
@@ -243,7 +243,7 @@ fn read(reply: &Value, id: &str) -> Result<Reading, ExtractError> {
     media.description = text(&details["shortDescription"]);
     media.timestamp = [&micro["uploadDate"], &micro["publishDate"]]
         .into_iter()
-        .find_map(|time| written_time(time.as_str()?));
+        .find_map(|time| rfc3339(time.as_str()?));
     // A running live stream says 0.
     media.duration_ms =
         positive(&details["lengthSeconds"]).and_then(|seconds| seconds.checked_mul(1000));
@@ -500,37 +500,6 @@ fn thumbnails(lists: &[&Value]) -> Vec<Thumbnail> {
         }
     }
     found
-}
-
-/// Unix seconds from a time such as `2005-04-23T20:31:52-07:00`.
-fn written_time(s: &str) -> Option<i64> {
-    let (date, clock) = s.trim().split_once('T')?;
-    let (clock, zone) = clock.split_at(clock.find(['Z', '+', '-'])?);
-    // Fractions of a second are dropped.
-    let clock = clock.split('.').next()?;
-    let offset = match zone.split_at(1) {
-        ("Z", "") => 0,
-        (sign, zone) => {
-            let [hours, minutes] = whole_numbers(zone, ':')?;
-            let seconds = hours * 3600 + minutes * 60;
-            if sign == "-" { -seconds } else { seconds }
-        }
-    };
-    let [year, month, day] = whole_numbers(date, '-')?;
-    let [hour, minute, second] = whole_numbers(clock, ':')?;
-    Some(unix_time((year, month, day), (hour, minute, second))? - offset)
-}
-
-/// Exactly `N` numbers of one to four digits with `by` between them.
-fn whole_numbers<const N: usize>(s: &str, by: char) -> Option<[i64; N]> {
-    let numbers: Option<Vec<i64>> = s
-        .split(by)
-        .map(|n| {
-            let digits = (1..=4).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit());
-            digits.then(|| n.parse().ok()).flatten()
-        })
-        .collect();
-    numbers?.try_into().ok()
 }
 
 /// Whether the site lets the video play, and if not, why not.
@@ -920,36 +889,6 @@ mod tests {
             uploader.url.as_ref().map(Url::as_str),
             Some("https://www.youtube.com/channel/UC123")
         );
-    }
-
-    #[test]
-    fn times() {
-        for (written, want) in [
-            ("1970-01-01T00:00:00Z", 0),
-            ("2005-04-23T20:31:52-07:00", 1_114_313_512),
-            ("2026-11-03T01:54:25-08:00", 1_793_699_665),
-            ("2024-03-01T05:30:00+05:30", 1_709_251_200),
-            ("2000-12-31T23:59:59.75Z", 978_307_199),
-        ] {
-            assert_eq!(written_time(written), Some(want), "{written}");
-        }
-        for bad in [
-            "",
-            "yesterday",
-            "2005-04-23",
-            "2005-04-23T20:31:52",
-            "2005-13-23T20:31:52Z",
-            "2005-02-29T20:31:52Z",
-            "2005-04-23T25:31:52Z",
-            "2005-04-23T20:31Z",
-            "2005-04-23T20:31:52+07",
-            "2005-04-23T20:31:52Z+",
-            "2005-04-23T20:31:52+9999999999999999:00",
-            "9999999999999999999-04-23T20:31:52Z",
-            "2005-04-23T20:31:52é",
-        ] {
-            assert_eq!(written_time(bad), None, "{bad}");
-        }
     }
 
     #[test]
