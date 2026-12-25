@@ -1,0 +1,436 @@
+//! Between the format sheet and the core: what the core found becomes what
+//! the sheet offers, the choice becomes the core's, and a refusal becomes
+//! what the sheet does next. Plain data, no drawing.
+//!
+//! The core alone decides what can be downloaded. It says beforehand what
+//! the best quality takes; about any other choice it speaks when it gets it.
+//! So a preset says what it gives only where that is sure, and else nothing.
+
+use allmedia_core::{
+    Choice as CoreChoice, CoreError, DEFAULT_FORMAT, FailureKind, Format, FormatKind, FormatPick,
+    Inspection, MediaInfo, Preset as CorePreset, Protocol, Selection, Selector,
+};
+
+use super::words;
+use crate::sheet::{Answers, Choice, Contents, Offer, Preset, Reason, Take};
+
+/// The presets, in the order of their rows.
+const PRESETS: [Preset; 4] = [
+    Preset::Best,
+    Preset::UpTo(720),
+    Preset::Compatible,
+    Preset::Audio,
+];
+
+/// What the sheet offers for a download that waits. `None` when that is not
+/// one video or sound: there is no sheet for it yet.
+pub(super) fn offer(found: &Inspection) -> Option<Offer> {
+    let Inspection::Media { info, pick, .. } = found else {
+        return None;
+    };
+    let answers = Answers {
+        presets: &PRESETS,
+        takes: &|info, preset| match (preset, pick) {
+            (Preset::Best, Ok(pick)) => Picked::of(pick).take(),
+            (Preset::Best, Err(why)) => Take::Nothing(reason(why.kind)),
+            (_, pick) => foretold(info, preset, pick.as_ref().ok().map(Picked::of)),
+        },
+        // It does not say that of a single format before it is chosen.
+        reason: &|_| None,
+    };
+    let mut offer = Offer::from_inspection(found, &answers)?;
+    // A choice of the core has no place for a language yet.
+    if let Contents::One {
+        sounds, subtitles, ..
+    } = &mut offer.contents
+        && !info.drm
+    {
+        sounds.clear();
+        subtitles.clear();
+    }
+    Some(offer)
+}
+
+/// The choice in the core's terms. `None` for a choice among several videos,
+/// which the core does not take from one download.
+pub(super) fn for_core(choice: &Choice) -> Option<CoreChoice> {
+    match choice {
+        Choice::Preset(preset) => Some(CoreChoice::Selector(selector(*preset))),
+        Choice::Format(id) => Some(CoreChoice::Formats(vec![id.clone()])),
+        Choice::Items { .. } => None,
+    }
+}
+
+fn selector(preset: Preset) -> String {
+    match preset {
+        // The one the core's own pick is made with.
+        Preset::Best => DEFAULT_FORMAT.to_owned(),
+        Preset::UpTo(lines) => CorePreset::MaxHeight(lines).selector(),
+        Preset::Compatible => CorePreset::Compatible.selector(),
+        Preset::Audio => CorePreset::Audio.selector(),
+    }
+}
+
+/// What the core takes when nobody chooses: the ids of the formats, and its
+/// words for them.
+#[derive(Clone, Copy)]
+struct Picked<'a> {
+    ids: &'a [String],
+    label: &'a str,
+}
+
+impl<'a> Picked<'a> {
+    fn of(pick: &'a FormatPick) -> Self {
+        Self {
+            ids: &pick.ids,
+            label: &pick.label,
+        }
+    }
+
+    fn take(self) -> Take {
+        Take::Formats {
+            ids: self.ids.to_vec(),
+            container: self.container(),
+        }
+    }
+
+    /// The file's extension, which the core writes at the end of its label:
+    /// "1080p mp4", "audio m4a", "720p mp4, no sound".
+    fn container(self) -> Option<String> {
+        let label = self.label.split(',').next()?;
+        let last = label.split_whitespace().last()?;
+        let is_quality = last.ends_with('p') && last.starts_with(|c: char| c.is_ascii_digit());
+        let names_none = is_quality || matches!(last, "video" | "audio");
+        (!names_none).then(|| last.to_owned())
+    }
+
+    /// Whether these formats are to the tools what this pick is.
+    fn is_like(self, info: &MediaInfo, ids: &[String]) -> bool {
+        fn family(codec: &Option<String>) -> Option<String> {
+            let name = codec.as_deref()?.split('.').next()?;
+            Some(name.to_ascii_lowercase())
+        }
+        let kind = |id: &String| {
+            let format = info.formats.iter().find(|format| format.id == *id)?;
+            let codecs = (family(&format.vcodec), family(&format.acodec));
+            Some((format.kind, format.protocol, &format.ext, codecs))
+        };
+        self.ids.len() == ids.len()
+            && self.ids.iter().zip(ids).all(|(a, b)| {
+                let (a, b) = (kind(a), kind(b));
+                a.is_some() && a == b
+            })
+    }
+}
+
+/// What a preset takes, as far as that is sure before it is chosen.
+///
+/// The core asks the preset's selector about everything but DASH, and takes
+/// what it says if that can be had. A single file always can; a stream, or a
+/// picture with its sound, only as the tools here allow. It has said so for
+/// what it picked itself, and the same goes for formats of the same kind.
+fn foretold(info: &MediaInfo, preset: Preset, picked: Option<Picked>) -> Take {
+    let has = |has: fn(&FormatKind) -> bool| info.formats.iter().any(|f| has(&f.kind));
+    let has_sound = has(|kind| kind.has_audio());
+    if preset == Preset::Audio && !has_sound {
+        return Take::Nothing(Reason::not_offered());
+    }
+    let mut formats: Vec<Format> = info
+        .formats
+        .iter()
+        .filter(|f| f.protocol != Protocol::Dash && f.track.is_none())
+        .cloned()
+        .collect();
+    if !has_sound {
+        // The whole of a video that has none.
+        for format in &mut formats {
+            format.kind = FormatKind::Muxed;
+        }
+    }
+    let Ok(selector) = Selector::parse(&selector(preset)) else {
+        return Take::Untold;
+    };
+    let taken = match selector.select(&formats, info.duration_ms) {
+        Some(Selection::Single(format)) => vec![format],
+        Some(Selection::Merge { video, audio }) => vec![video, audio],
+        None => return Take::Untold,
+    };
+    let ids: Vec<String> = taken.iter().map(|format| format.id.clone()).collect();
+    let container = match taken.as_slice() {
+        [one] if one.kind == FormatKind::VideoOnly => return Take::Untold,
+        // Sound in place of a video is a refusal, or something else.
+        [one] if one.kind == FormatKind::AudioOnly && preset != Preset::Audio => {
+            return Take::Untold;
+        }
+        [one] if one.protocol == Protocol::Http => None,
+        _ => match picked.filter(|pick| pick.is_like(info, &ids)) {
+            Some(pick) => pick.container(),
+            None => return Take::Untold,
+        },
+    };
+    Take::Formats { ids, container }
+}
+
+/// What a row says about why it can't be chosen.
+fn reason(kind: FailureKind) -> Reason {
+    match kind {
+        FailureKind::NeedsFfmpeg => Reason::NeedsFfmpeg,
+        FailureKind::Drm => Reason::Protected,
+        FailureKind::NeedsStreams => Reason::Other("Not supported yet".into()),
+        FailureKind::Other => Reason::not_offered(),
+        _ => Reason::Other("Can’t be downloaded".into()),
+    }
+}
+
+/// What becomes of the sheet when the core does not take its choice.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Refusal {
+    /// The choice can't be had, and another may be. The first is for its
+    /// row, the second for the top of the sheet.
+    PickAnother(Reason, &'static str),
+    /// What the sheet shows is not what the page offers by now.
+    ReadAgain,
+    /// There is nothing left to choose for, for this reason.
+    Over(String),
+}
+
+pub(super) fn refusal(error: &CoreError) -> Refusal {
+    match error {
+        CoreError::Failed(why) => match why.kind {
+            FailureKind::LinkExpired | FailureKind::FormatGone => Refusal::ReadAgain,
+            kind => Refusal::PickAnother(reason(kind), pick_another(kind)),
+        },
+        CoreError::InvalidFormat(_) => Refusal::ReadAgain,
+        CoreError::NotAllowed(_) => {
+            Refusal::Over("This download doesn’t wait for a quality any more.".to_owned())
+        }
+        other => Refusal::Over(words::error_text(other)),
+    }
+}
+
+fn pick_another(kind: FailureKind) -> &'static str {
+    match kind {
+        FailureKind::NeedsFfmpeg => {
+            "This quality needs ffmpeg, and it isn’t installed. Pick another one."
+        }
+        FailureKind::NeedsStreams => "The app can’t download this quality yet. Pick another one.",
+        FailureKind::Drm => {
+            "This quality is DRM-protected and can’t be downloaded. Pick another one."
+        }
+        FailureKind::Other => "This quality isn’t offered for this video. Pick another one.",
+        _ => "The app can’t download this quality. Pick another one.",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use allmedia_core::{Headers, JobId, Url};
+
+    use super::*;
+
+    fn link(path: &str) -> Url {
+        Url::parse("https://videos.example/")
+            .unwrap()
+            .join(path)
+            .unwrap()
+    }
+
+    fn format(id: &str, kind: FormatKind, height: Option<u32>) -> Format {
+        Format {
+            id: id.into(),
+            kind,
+            protocol: Protocol::Http,
+            url: link(id),
+            track: None,
+            ext: match kind {
+                FormatKind::AudioOnly => "m4a",
+                _ => "mp4",
+            }
+            .into(),
+            vcodec: kind.has_video().then(|| "avc1.640028".into()),
+            acodec: kind.has_audio().then(|| "mp4a.40.2".into()),
+            width: None,
+            height,
+            fps: None,
+            tbr_kbps: None,
+            filesize: Some(1000),
+            language: None,
+            note: None,
+            http_headers: Headers::default(),
+        }
+    }
+
+    fn muxed(id: &str, height: u32) -> Format {
+        format(id, FormatKind::Muxed, Some(height))
+    }
+
+    fn media(formats: Vec<Format>) -> MediaInfo {
+        MediaInfo {
+            extractor: "test".into(),
+            id: "1".into(),
+            title: "A talk".into(),
+            webpage_url: link("watch/1"),
+            uploader: None,
+            description: None,
+            timestamp: None,
+            duration_ms: None,
+            thumbnails: Vec::new(),
+            formats,
+            subtitles: Vec::new(),
+            http_headers: Headers::default(),
+            drm: false,
+            is_live: false,
+        }
+    }
+
+    /// The ids a preset is sure to take.
+    fn told(info: &MediaInfo, preset: Preset, pick: Option<Picked>) -> Option<Vec<String>> {
+        match foretold(info, preset, pick) {
+            Take::Formats { ids, .. } => Some(ids),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn whole_files_are_told_for_every_preset() {
+        let info = media(vec![
+            muxed("low", 360),
+            muxed("mid", 720),
+            muxed("high", 1080),
+        ]);
+        assert_eq!(told(&info, Preset::UpTo(720), None).unwrap(), ["mid"]);
+        assert_eq!(told(&info, Preset::Compatible, None).unwrap(), ["high"]);
+        // Without sound on its own it is what comes with a picture.
+        assert!(told(&info, Preset::Audio, None).is_some());
+    }
+
+    #[test]
+    fn what_has_to_be_joined_is_told_only_as_the_core_joins_it() {
+        let video = |id, height| format(id, FormatKind::VideoOnly, Some(height));
+        let sound = format("sound", FormatKind::AudioOnly, None);
+        let info = media(vec![video("low", 720), video("high", 1080), sound]);
+        // Nobody has said that anything can join them.
+        assert_eq!(
+            foretold(&info, Preset::UpTo(720), None),
+            Take::Untold,
+            "no ffmpeg, no word"
+        );
+        let pick = ["high".to_owned(), "sound".to_owned()];
+        let pick = Picked {
+            ids: &pick,
+            label: "1080p mp4",
+        };
+        assert_eq!(
+            foretold(&info, Preset::UpTo(720), Some(pick)),
+            Take::Formats {
+                ids: vec!["low".into(), "sound".into()],
+                container: Some("mp4".into())
+            }
+        );
+        // Sound alone is a file and needs nobody.
+        assert_eq!(told(&info, Preset::Audio, None).unwrap(), ["sound"]);
+
+        // Another codec is another matter.
+        let mut info = info;
+        info.formats[0].vcodec = Some("vp09.00".into());
+        assert_eq!(foretold(&info, Preset::UpTo(720), Some(pick)), Take::Untold);
+    }
+
+    #[test]
+    fn a_stream_is_told_only_when_the_core_took_one_like_it() {
+        let mut formats = vec![muxed("low", 720), muxed("high", 1080)];
+        for format in &mut formats {
+            format.protocol = Protocol::Hls;
+        }
+        let info = media(formats);
+        assert_eq!(told(&info, Preset::UpTo(720), None), None);
+        let pick = Picked {
+            ids: &["high".to_owned()],
+            label: "1080p mp4",
+        };
+        assert_eq!(told(&info, Preset::UpTo(720), Some(pick)).unwrap(), ["low"]);
+    }
+
+    #[test]
+    fn what_the_core_leaves_out_is_not_told() {
+        let mut dash = muxed("dash", 720);
+        dash.protocol = Protocol::Dash;
+        let info = media(vec![dash, muxed("file", 360)]);
+        assert_eq!(told(&info, Preset::UpTo(720), None).unwrap(), ["file"]);
+        // A silent picture where there is sound is a refusal of the core.
+        let mut stream = format("sound", FormatKind::AudioOnly, None);
+        stream.protocol = Protocol::Dash;
+        let silent = format("silent", FormatKind::VideoOnly, Some(720));
+        let info = media(vec![silent.clone(), stream]);
+        assert_eq!(foretold(&info, Preset::UpTo(720), None), Take::Untold);
+        // Where there is none it is the whole video.
+        let info = media(vec![silent]);
+        assert_eq!(told(&info, Preset::UpTo(720), None).unwrap(), ["silent"]);
+        assert_eq!(
+            foretold(&info, Preset::Audio, None),
+            Take::Nothing(Reason::not_offered())
+        );
+    }
+
+    #[test]
+    fn the_file_type_is_read_from_the_label() {
+        for (label, ext) in [
+            ("1080p mp4", Some("mp4")),
+            ("audio m4a", Some("m4a")),
+            ("720p mp4, no sound", Some("mp4")),
+            ("webm", Some("webm")),
+            ("1080p", None),
+            ("video", None),
+            ("audio", None),
+            ("", None),
+        ] {
+            let pick = Picked { ids: &[], label };
+            assert_eq!(pick.container().as_deref(), ext, "{label}");
+        }
+    }
+
+    #[test]
+    fn every_preset_is_a_selector_the_core_reads() {
+        for preset in PRESETS {
+            let Some(CoreChoice::Selector(text)) = for_core(&Choice::Preset(preset)) else {
+                panic!("{preset:?}");
+            };
+            assert!(Selector::parse(&text).is_ok(), "{text}");
+        }
+        assert_eq!(
+            for_core(&Choice::Format("18".into())),
+            Some(CoreChoice::Formats(vec!["18".into()]))
+        );
+        let several = Choice::Items {
+            items: vec![0],
+            preset: Preset::Best,
+        };
+        assert_eq!(for_core(&several), None);
+    }
+
+    #[test]
+    fn a_refusal_says_what_to_do_next() {
+        let not_waiting = refusal(&CoreError::NotAllowed("it isn't waiting"));
+        assert!(matches!(not_waiting, Refusal::Over(_)));
+        let gone = refusal(&CoreError::NoSuchJob(JobId::new()));
+        assert!(matches!(gone, Refusal::Over(_)));
+        let unknown = refusal(&CoreError::InvalidFormat("no format \"22\"".into()));
+        assert_eq!(unknown, Refusal::ReadAgain);
+        for kind in [
+            FailureKind::NeedsFfmpeg,
+            FailureKind::NeedsStreams,
+            FailureKind::Drm,
+            FailureKind::Other,
+            FailureKind::NoMedia,
+        ] {
+            let text = pick_another(kind);
+            assert!(text.ends_with("Pick another one."), "{text}");
+            assert!(
+                !text.contains('\'') && text.chars().count() <= 100,
+                "{text}"
+            );
+        }
+        assert_eq!(reason(FailureKind::NeedsFfmpeg), Reason::NeedsFfmpeg);
+        assert_eq!(reason(FailureKind::Drm), Reason::Protected);
+    }
+}
