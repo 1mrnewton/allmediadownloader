@@ -245,10 +245,10 @@ impl MainView {
     /// Adds the link on the clipboard. The field and what is being typed in
     /// it stay as they are.
     fn add_from_clipboard(&mut self, cx: &mut Context<Self>) {
-        let text = cx.read_from_clipboard().and_then(|item| item.text());
-        match text.as_deref().map(str::trim) {
-            Some(link) if !link.is_empty() => self.add_link(link.to_owned(), None, cx),
-            _ => self.complain("There’s no link on the clipboard.", cx),
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        match words::copied_link(&copied.unwrap_or_default()) {
+            Ok(link) => self.add_link(link.to_owned(), None, cx),
+            Err(why) => self.complain(why, cx),
         }
     }
 

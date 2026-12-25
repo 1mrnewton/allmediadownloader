@@ -3,7 +3,7 @@
 
 use allmedia_core::CoreError;
 
-use super::model::NOT_A_LINK;
+use super::model::{NOT_A_LINK, looks_like_link};
 
 /// Said in the list's place when the core can't give the list, in two parts:
 /// what happened, and what to do.
@@ -11,6 +11,28 @@ pub(super) const LIST_UNREADABLE: (&str, &str) = (
     "The download list can’t be read",
     "Close the app and open it again. The log has the details.",
 );
+
+const NO_COPIED_LINK: &str = "There’s no link on the clipboard.";
+const SEVERAL_COPIED_LINKS: &str =
+    "There’s more than one link on the clipboard. Copy one link at a time.";
+const MORE_THAN_A_COPIED_LINK: &str =
+    "There’s more than a link on the clipboard. Copy the link alone.";
+
+/// The link in a copied text, or what to say when the text is not one link
+/// and nothing else. The core would take two links on two lines for one:
+/// line breaks mean nothing inside a link.
+pub(super) fn copied_link(text: &str) -> Result<&str, &'static str> {
+    let text = text.trim();
+    let words = text.split_whitespace();
+    let is_one_word = words.clone().count() == 1;
+    match words.filter(|word| looks_like_link(word)).count() {
+        // Whether a single word is a link is for the core to say.
+        _ if is_one_word => Ok(text),
+        0 => Err(NO_COPIED_LINK),
+        1 => Err(MORE_THAN_A_COPIED_LINK),
+        _ => Err(SEVERAL_COPIED_LINKS),
+    }
+}
 
 /// The plain sentence for an error that has no row to stand in.
 pub(super) fn error_text(error: &CoreError) -> String {
@@ -132,6 +154,31 @@ mod tests {
         // A heading has no full stop.
         assert!(!what.ends_with('.'));
         check(&format!("{what}. {then}"));
+    }
+
+    #[test]
+    fn a_copied_text_is_one_link_or_is_refused() {
+        let one = "https://example.com/1.zip";
+        assert_eq!(copied_link(one), Ok(one));
+        assert_eq!(copied_link("  https://example.com/1.zip\n"), Ok(one));
+        // One word goes to the core, which knows what a link is.
+        assert_eq!(copied_link("example"), Ok("example"));
+        for two in ["\n", "\r\n", " ", "\t", "\n\n"] {
+            let text = format!("{one}{two}magnet:?xt=urn:btih:abc");
+            assert_eq!(copied_link(&text), Err(SEVERAL_COPIED_LINKS));
+        }
+        let sentence = format!("See {one} for the file");
+        assert_eq!(copied_link(&sentence), Err(MORE_THAN_A_COPIED_LINK));
+        for none in ["", " \n", "two words"] {
+            assert_eq!(copied_link(none), Err(NO_COPIED_LINK));
+        }
+        for text in [
+            NO_COPIED_LINK,
+            SEVERAL_COPIED_LINKS,
+            MORE_THAN_A_COPIED_LINK,
+        ] {
+            check(text);
+        }
     }
 
     #[test]
