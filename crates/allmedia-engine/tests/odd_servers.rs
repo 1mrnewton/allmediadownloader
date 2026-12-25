@@ -263,8 +263,12 @@ async fn a_file_that_changed_is_refused_however_the_server_treats_if_range() {
                 let what = format!("{if_range:?}, {under_way}, {connections}");
                 let manners = Manners {
                     if_range,
-                    chunk_delay: Duration::from_millis(5),
-                    slow_delay: Duration::from_millis(20),
+                    // Every range is longer, also those of eight connections
+                    // (256 KiB). So after the change each connection has to
+                    // ask again, and until then the old file takes more than
+                    // a second.
+                    cut_after: 64 * KIB,
+                    chunk_delay: Duration::from_millis(80),
                     ..Manners::default()
                 };
                 let server = Odd::serve(2 * MIB, manners).await;
@@ -273,8 +277,7 @@ async fn a_file_that_changed_is_refused_however_the_server_treats_if_range() {
                     server.change(|m| {
                         m.version = 100;
                         m.etag = Etag::Fixed("\"v2\"");
-                        // The connections have to ask again.
-                        m.cut_after = 64 * KIB;
+                        m.chunk_delay = Duration::ZERO;
                     });
                 };
                 let dest = dir.path("out.bin");
@@ -282,9 +285,7 @@ async fn a_file_that_changed_is_refused_however_the_server_treats_if_range() {
                 let mut request = request(url.clone(), &dest);
                 request.options.connections = connections;
                 request.probe = Some(engine.probe(&UrlSource::new(url)).await.unwrap());
-                if under_way {
-                    server.change(|m| m.cut_after = 256 * KIB);
-                } else {
+                if !under_way {
                     publish();
                 }
 
