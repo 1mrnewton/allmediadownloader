@@ -220,6 +220,15 @@ async fn refusals_by_kind() {
             "X broadcasts and Spaces aren't supported yet"
         );
     }
+    // So are the pages of accounts.
+    let err = registry
+        .extract(&nowhere, &url("https://x.com/sample_creator"))
+        .await
+        .expect_err("profile");
+    assert!(
+        matches!(err, ExtractError::NotSupported("X profiles")),
+        "{err}"
+    );
 }
 
 #[tokio::test]

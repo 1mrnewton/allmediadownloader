@@ -1,10 +1,13 @@
 //! Against the real site. Run with `cargo test -p allmedia-extractors -- --ignored`.
 //! Each test makes a handful of requests; don't run them in a loop.
 
-use allmedia_extract::{ExtractCx, Extraction, Selection, Selector, Url};
+use allmedia_extract::{ExtractCx, ExtractError, Extraction, Selection, Selector, Url};
 use allmedia_net::{Net, NetConfig, StatusCode};
 
 const VIDEO: &str = "https://www.tiktok.com/@scout2015/video/6718335390845095173";
+
+/// A short link that leads nowhere: the site redirects it to its home page.
+const DEAD_SHORT_LINK: &str = "https://www.tiktok.com/t/ZTRC5xgJp";
 
 #[tokio::test]
 #[ignore = "talks to tiktok.com"]
@@ -38,4 +41,16 @@ async fn public_video_and_its_file() {
         .collect();
     let response = cx.get(&best.url, &headers).await.expect("file");
     assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+}
+
+#[tokio::test]
+#[ignore = "talks to tiktok.com"]
+async fn dead_short_link() {
+    let cx = ExtractCx::new(Net::new(&NetConfig::default()).expect("net"));
+    let url = Url::parse(DEAD_SHORT_LINK).expect("url");
+    let err = allmedia_extractors::registry()
+        .extract(&cx, &url)
+        .await
+        .expect_err("dead link");
+    assert!(matches!(err, ExtractError::NotFound), "{err}");
 }

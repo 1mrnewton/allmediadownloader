@@ -3,7 +3,7 @@
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url,
     types::{Author, FileInfo, Format, MediaInfo, Playlist, PlaylistEntry, Subtitle, Thumbnail},
-    util::{ext_from_mime, link, new_format, new_media, text, title_from_text},
+    util::{ext_from_mime, link, new_format, new_media, text, title_from_text, unix_time},
 };
 use serde_json::Value;
 
@@ -303,7 +303,7 @@ fn video(
     }];
     let mut info = new_media(ID, post_id(post)?, post.title(), page, formats);
     info.description = text(&post.record["text"]);
-    info.timestamp = post.record["createdAt"].as_str().and_then(unix_time);
+    info.timestamp = post.record["createdAt"].as_str().and_then(rfc3339);
     info.uploader = post.author_name().map(|name| Author {
         name,
         id: post.handle(),
@@ -461,7 +461,7 @@ fn two_digits(n: &i64) -> bool {
 }
 
 /// Unix seconds from an RFC 3339 time such as `2024-10-21T15:06:12.244Z`.
-fn unix_time(s: &str) -> Option<i64> {
+fn rfc3339(s: &str) -> Option<i64> {
     let (date, time) = s.trim().split_once(['T', 't', ' '])?;
     let mut date = date.splitn(3, '-').map(|n| n.parse::<i64>().ok());
     let (year, month, day) = (date.next()??, date.next()??, date.next()??);
@@ -480,21 +480,7 @@ fn unix_time(s: &str) -> Option<i64> {
             if sign == "-" { -seconds } else { seconds }
         }
     };
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || !(0..=9999).contains(&year) {
-        return None;
-    }
-    // Days since 1970-01-01, counting years from March so that a leap day
-    // comes last.
-    let (y, m) = if month > 2 {
-        (year, month - 3)
-    } else {
-        (year - 1, month + 9)
-    };
-    let days =
-        365 * y + y.div_euclid(4) - y.div_euclid(100) + y.div_euclid(400) + (153 * m + 2) / 5 + day
-            - 1
-            - 719_468;
-    Some(days * 86_400 + hour * 3600 + minute * 60 + second - offset)
+    unix_time((year, month, day), (hour, minute, second)).map(|t| t - offset)
 }
 
 #[cfg(test)]
@@ -792,7 +778,7 @@ mod tests {
             ("2024-02-29", None),
             ("soon", None),
         ] {
-            assert_eq!(unix_time(s), want, "{s}");
+            assert_eq!(rfc3339(s), want, "{s}");
         }
     }
 }
