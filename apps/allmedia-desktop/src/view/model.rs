@@ -633,6 +633,8 @@ impl Downloads {
 
 #[cfg(test)]
 mod tests {
+    use allmedia_core::JobDetails;
+
     use super::*;
 
     fn job(state: JobState) -> JobView {
@@ -645,6 +647,7 @@ mod tests {
             total: Some(1000),
             downloaded: 250,
             created_at: 0,
+            details: JobDetails::default(),
         }
     }
 

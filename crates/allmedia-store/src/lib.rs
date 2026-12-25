@@ -2,6 +2,8 @@
 //!
 //! The store doesn't know about the engine. Resume data is kept as an opaque
 //! JSON string, so the engine's format can change without a schema change.
+//! In the same way [`JobRecord::meta`] is the core's own JSON: what it knows
+//! about a job beyond the columns here (the media's title, the chosen format).
 
 mod db;
 mod error;
@@ -35,6 +37,9 @@ pub struct JobRecord {
     pub downloaded: u64,
     /// Engine resume state as JSON.
     pub resume: Option<String>,
+    /// Whatever else the caller keeps about the job, as JSON. The store
+    /// never reads it.
+    pub meta: Option<String>,
     pub connections: u16,
     /// Unix milliseconds.
     pub created_at: i64,
@@ -58,6 +63,7 @@ impl JobRecord {
             total: None,
             downloaded: 0,
             resume: None,
+            meta: None,
             connections: 8,
             created_at: now,
             updated_at: now,
@@ -101,8 +107,10 @@ impl Store {
             .call(move |c| {
                 c.execute(
                     "INSERT INTO jobs (id, kind, url, headers, dir, filename, dest, state, total,
-                        downloaded, resume, connections, created_at, updated_at, completed_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                        downloaded, resume, connections, created_at, updated_at, completed_at,
+                        meta)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+                        ?16)",
                     params![
                         job.id.to_string(),
                         to_json(&job.kind)?,
@@ -119,6 +127,7 @@ impl Store {
                         job.created_at,
                         job.updated_at,
                         job.completed_at,
+                        job.meta,
                     ],
                 )?;
                 Ok(())
@@ -224,6 +233,19 @@ impl Store {
             .await
     }
 
+    /// Replaces what the caller keeps about a job ([`JobRecord::meta`]).
+    pub async fn set_meta(&self, id: JobId, meta: Option<String>) -> Result<(), StoreError> {
+        self.db
+            .call(move |c| {
+                c.execute(
+                    "UPDATE jobs SET meta = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![id.to_string(), meta, now_ms()],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
     pub async fn delete_job(&self, id: JobId) -> Result<(), StoreError> {
         self.db
             .call(move |c| {
@@ -263,7 +285,7 @@ impl Store {
 }
 
 const COLUMNS: &str = "id, kind, url, headers, dir, filename, dest, state, total, downloaded, \
-                       resume, connections, created_at, updated_at, completed_at";
+                       resume, connections, created_at, updated_at, completed_at, meta";
 
 /// Maps one row. The outer `Result` is SQLite's, the inner one ours (bad JSON
 /// or ids), so a single corrupt row surfaces as an error instead of a panic.
@@ -284,9 +306,10 @@ fn read_job(r: &Row<'_>) -> rusqlite::Result<Result<JobRecord, StoreError>> {
         r.get::<_, i64>(12)?,
         r.get::<_, i64>(13)?,
         r.get::<_, Option<i64>>(14)?,
+        r.get::<_, Option<String>>(15)?,
     );
     Ok((|| {
-        let (url, filename, resume, connections, created_at, updated_at, completed_at) = raw;
+        let (url, filename, resume, connections, created_at, updated_at, completed_at, meta) = raw;
         Ok(JobRecord {
             id: id
                 .parse()
@@ -301,6 +324,7 @@ fn read_job(r: &Row<'_>) -> rusqlite::Result<Result<JobRecord, StoreError>> {
             total: total.map(to_u64),
             downloaded: to_u64(downloaded),
             resume,
+            meta,
             connections,
             created_at,
             updated_at,

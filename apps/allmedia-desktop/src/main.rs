@@ -7,6 +7,7 @@ mod assets;
 mod fonts;
 mod format;
 mod input;
+mod log;
 mod paths;
 mod theme;
 mod ui;
@@ -46,6 +47,7 @@ fn main() {
         .with_assets(assets::Assets)
         .run(move |cx: &mut App| {
             input::bind_keys(cx);
+            log::init(cx);
             // Views read the theme from a global, so it exists before any
             // window does. Each window then sets it from its own appearance.
             let font = fonts::register(cx);
