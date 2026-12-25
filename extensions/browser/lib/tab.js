@@ -3,7 +3,7 @@
 // of it. Every function that changes something returns whether it did.
 
 import { isAd, isProtectedService, web } from "./hosts.js";
-import { MAX_URL, belongsTo, classify, describe, fileName, goesBefore, isBeside, isCalledPart, isLike, keyOf, liesBy, namedAsPiece, namesQuality, placeKey, provesMaster } from "./media.js";
+import { MAX_URL, belongsTo, classify, describe, fileName, goesBefore, isBeside, isCalledPart, isLike, keyOf, liesBy, namedAsPiece, namesQuality, placeKey, provesMaster, sharedName } from "./media.js";
 
 export const MAX_ENTRIES = 50;
 /** So many different files fetched by the script of one player are pieces. */
@@ -321,16 +321,27 @@ function newestManifest(entries) {
 const isPieceOfStream = (tab, frame) => tab.pieces.includes(frame) || manifestsOf(tab, frame).length > 0;
 
 /**
+ * The master a new playlist belongs to: the one it is named after, else the
+ * last one. But an entry that is itself only a sound track or a quality of an
+ * earlier master leaves the playlist to that one.
+ */
+function nearest(masters, url, at) {
+  const fitting = masters.filter((entry) => belongsTo(entry, url, at) || entry.variants.some((one) => isLike(entry.url, one, url)));
+  const shared = Math.max(0, ...fitting.map((entry) => sharedName(entry.url, url)));
+  if (shared) return fitting.findLast((entry) => sharedName(entry.url, url) === shared);
+  const isPart = (entry) =>
+    (isCalledPart(entry.url) || !provesMaster(entry.url, url)) &&
+    fitting.some((one) => one !== entry && one.at <= entry.at && !isCalledPart(one.url) && goesBefore(one, entry));
+  return fitting.findLast((entry) => !isPart(entry)) ?? fitting.at(-1);
+}
+
+/**
  * Whether a playlist belongs to a master of the same frame. It is remembered
  * there: a live stream asks for it again and again, long after its master.
  */
 function joinsFamily(tab, { url, frame, at }, key) {
   const masters = manifestsOf(tab, frame, [...tab.aside, ...tab.entries]).filter((entry) => entry.kind === "hls");
-  const fitting = masters.filter((entry) => belongsTo(entry, url, at) || entry.variants.some((one) => isLike(entry.url, one, url)));
-  // An entry that is itself only a sound track or a quality of an earlier master leaves the playlist to that one.
-  const isPart = (entry) =>
-    (isCalledPart(entry.url) || !provesMaster(entry.url, url)) && fitting.some((one) => one !== entry && one.at <= entry.at && goesBefore(one, entry));
-  const master = masters.find((entry) => entry.variants.includes(key)) ?? fitting.findLast((entry) => !isPart(entry)) ?? fitting.at(-1);
+  const master = masters.find((entry) => entry.variants.includes(key)) ?? nearest(masters, url, at);
   if (!master) return false;
   // The page changed only its address, and the stream plays on.
   if (tab.aside.includes(master)) restore(tab, master);
