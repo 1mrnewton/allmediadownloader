@@ -7,7 +7,7 @@
 //! base      := b | bv | bv* | ba | ba* | w | wv | wv* | wa | wa* | <format id>
 //!              (also the long forms best, bestvideo, bestaudio, worst, ...)
 //! filter    := "[" key op "?"? value "]"   "?" also accepts formats missing the key
-//! key       := height | width | fps | tbr | filesize          (numbers)
+//! key       := res | height | width | fps | tbr | filesize    (numbers)
 //!            | ext | vcodec | acodec | protocol | language | id | note  (text)
 //! op        := < <= > >= = !=   (numbers)
 //!            | = != ^= $= *=    (text: equals, not, starts, ends, contains)
@@ -15,7 +15,8 @@
 //!
 //! `b` is the best format with both video and audio, `bv` the best
 //! video-only one, `bv*` the best with any video, `ba`/`ba*` the same for
-//! audio. Numbers accept `k`/`M`/`G` suffixes (`filesize<50M`).
+//! audio. `height` is the frame's height; `res` is its short side, which is
+//! what people mean by "1080p" whichever way up the video is. Numbers accept `k`/`M`/`G` suffixes (`filesize<50M`).
 
 use std::{cmp::Ordering, fmt};
 
@@ -139,6 +140,8 @@ struct Filter {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Key {
+    /// The short side of the frame.
+    Res,
     Height,
     Width,
     Fps,
@@ -156,6 +159,7 @@ enum Key {
 impl Key {
     fn parse(s: &str) -> Option<Self> {
         Some(match s {
+            "res" => Self::Res,
             "height" => Self::Height,
             "width" => Self::Width,
             "fps" => Self::Fps,
@@ -175,7 +179,7 @@ impl Key {
     fn numeric(self) -> bool {
         matches!(
             self,
-            Self::Height | Self::Width | Self::Fps | Self::Tbr | Self::Filesize
+            Self::Res | Self::Height | Self::Width | Self::Fps | Self::Tbr | Self::Filesize
         )
     }
 }
@@ -289,11 +293,20 @@ fn quality(f: &Format, want: Want, duration_ms: Option<u64>) -> [f64; 5] {
     }
 }
 
+/// The short side of the frame, or the height when that is all we know.
+fn short_side(f: &Format) -> Option<u32> {
+    match (f.width, f.height) {
+        (Some(w), Some(h)) => Some(w.min(h)),
+        (_, h) => h,
+    }
+}
+
 impl Filter {
     fn passes(&self, f: &Format, duration_ms: Option<u64>) -> bool {
         match &self.value {
             Value::Num(want) => {
                 let have = match self.key {
+                    Key::Res => short_side(f).map(f64::from),
                     Key::Height => f.height.map(f64::from),
                     Key::Width => f.width.map(f64::from),
                     Key::Fps => f.fps.map(f64::from),
@@ -592,9 +605,13 @@ mod tests {
     }
 
     fn pick(sel: &str) -> Option<String> {
-        let fs = formats();
+        pick_from(sel, &formats())
+    }
+
+    /// The id picked, or `video+audio` for a merge.
+    fn pick_from(sel: &str, fs: &[Format]) -> Option<String> {
         let s = Selector::parse(sel).expect("parses");
-        s.select(&fs, Some(60_000)).map(|s| match s {
+        s.select(fs, Some(60_000)).map(|s| match s {
             Selection::Single(f) => f.id.clone(),
             Selection::Merge { video, audio } => format!("{}+{}", video.id, audio.id),
         })
@@ -635,6 +652,34 @@ mod tests {
         assert_eq!(pick("ba*[height<=480]").as_deref(), Some("360"));
         assert_eq!(pick("ba[height<=?480]").as_deref(), Some("a128"));
         assert_eq!(pick("nope/720").as_deref(), Some("720"));
+    }
+
+    #[test]
+    fn res_is_the_short_side() {
+        let portrait = |id: &str, w: u32, h: u32| Format {
+            width: Some(w),
+            ..f(id, FormatKind::Muxed, "mp4", Some(h), h)
+        };
+        let fs = [
+            portrait("576", 576, 1024),
+            portrait("720", 720, 1280),
+            portrait("1080", 1080, 1920),
+        ];
+        assert_eq!(pick_from("b[res<=1080]", &fs).as_deref(), Some("1080"));
+        assert_eq!(pick_from("b[res<1080]", &fs).as_deref(), Some("720"));
+        // `height` keeps meaning the frame's height.
+        assert_eq!(pick_from("b[height<=1080]", &fs).as_deref(), Some("576"));
+
+        // Landscape, and a format that only states its height.
+        assert_eq!(pick("bv[res<=1080]").as_deref(), Some("v1080"));
+        let height_only = [Format {
+            width: None,
+            ..f("h", FormatKind::Muxed, "mp4", Some(720), 1)
+        }];
+        assert_eq!(pick_from("b[res=720]", &height_only).as_deref(), Some("h"));
+        let unknown = [f("u", FormatKind::Muxed, "mp4", None, 1)];
+        assert_eq!(pick_from("b[res<=720]", &unknown), None);
+        assert_eq!(pick_from("b[res<=?720]", &unknown).as_deref(), Some("u"));
     }
 
     #[test]
