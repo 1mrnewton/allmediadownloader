@@ -120,7 +120,17 @@ fn from_json(
     if let Ok(original) = visible(&post["legacy"]["retweeted_status_result"]["result"]) {
         post = original;
     }
-    hand_back(read_post(post)?, pick, patches)
+    let mut found = read_post(post)?;
+    if found.attachments.is_empty() {
+        // Nothing of its own: a quoted post's media is what the reader sees.
+        if let Ok(quoted) = visible(&post["quoted_status_result"]["result"])
+            && let Ok(quoted) = read_post(quoted)
+            && !quoted.attachments.is_empty()
+        {
+            found = quoted;
+        }
+    }
+    hand_back(found, pick, patches)
 }
 
 /// The post inside a result, or why there is none to read.
@@ -589,6 +599,7 @@ mod tests {
     const PICTURE: &str = include_str!("../tests/fixtures/x-picture.json");
     const PICTURES: &str = include_str!("../tests/fixtures/x-pictures.json");
     const GONE: &str = include_str!("../tests/fixtures/x-gone.json");
+    const QUOTED: &str = include_str!("../tests/fixtures/x-quoted.json");
     const REPOST: &str = include_str!("../tests/fixtures/x-repost.json");
     const SIGN_IN: &str = include_str!("../tests/fixtures/x-sign-in.json");
     const SUSPENDED: &str = include_str!("../tests/fixtures/x-suspended.json");
@@ -1269,5 +1280,49 @@ mod tests {
         };
         assert_eq!(info.id, "1700000000000000011");
         assert_eq!(info.title, "RT @other_creator: Whoopsie-daisy");
+    }
+
+    #[test]
+    fn media_of_a_quoted_post() {
+        // The post has only words; the video belongs to the post it quotes,
+        // and is handed back as that post's.
+        let Extraction::Media(info) = parse(QUOTED, None).expect("extraction") else {
+            panic!("expected media");
+        };
+        assert_eq!(info.id, "1690000000000000007");
+        assert_eq!(info.title, "Some test animation");
+        assert_eq!(
+            info.webpage_url.as_str(),
+            "https://x.com/other_creator/status/1690000000000000007"
+        );
+        assert_eq!(
+            info.uploader.as_ref().map(|u| u.name.as_str()),
+            Some("Other Creator")
+        );
+        assert_eq!(info.duration_ms, Some(35_219));
+        assert_eq!(info.timestamp, Some(1_595_002_200));
+        let ids: Vec<&str> = info.formats.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, ["hls", "http-256", "http-832", "http-2176"]);
+
+        // A post with media of its own keeps it, whatever it quotes.
+        let mut reply: Value = serde_json::from_str(VIDEO).expect("json");
+        reply["data"]["tweetResult"]["result"]["quoted_status_result"] =
+            post_in(QUOTED)["quoted_status_result"].clone();
+        let Extraction::Media(own) = from_json(&reply, None, &PatchSet::new()).expect("own") else {
+            panic!("expected media");
+        };
+        assert_eq!(own.id, "1700000000000000001");
+
+        // Words only, quoting a post that is gone: nothing to download.
+        let mut reply: Value = serde_json::from_str(QUOTED).expect("json");
+        reply["data"]["tweetResult"]["result"]["quoted_status_result"] =
+            json!({"result": {"__typename": "TweetTombstone"}});
+        match from_json(&reply, None, &PatchSet::new()) {
+            Err(ExtractError::NoMedia(page)) => assert_eq!(
+                page.as_str(),
+                "https://x.com/sample_creator/status/1700000000000000007"
+            ),
+            other => panic!("expected no media, got {other:?}"),
+        }
     }
 }
