@@ -145,7 +145,6 @@ impl Extractor for Instagram {
                     match classify_path(&page.url) {
                         Some(Link::Post(code)) => (code, page),
                         Some(Link::Story) => return Err(ExtractError::LoginRequired),
-                        _ if is_login_page(&page.url) => return Err(ExtractError::LoginRequired),
                         _ => return Err(ExtractError::Unsupported(page.url)),
                     }
                 }
@@ -183,6 +182,11 @@ async fn fetch_page(cx: &ExtractCx, url: &Url) -> Result<Page, ExtractError> {
         .map_err(|e| by_status(e, Step::Page))?;
     let cookies = cookies_set_by(response.headers());
     let (url, body) = cx.read_text(response).await?;
+    // Whatever was asked for, a visitor the site wants signed in ends up
+    // on the sign-in page. Nothing on it belongs to the post.
+    if is_login_page(&url) {
+        return Err(ExtractError::LoginRequired);
+    }
     Ok(Page { url, body, cookies })
 }
 

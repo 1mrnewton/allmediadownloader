@@ -362,6 +362,29 @@ async fn a_share_link_that_ends_elsewhere() {
 }
 
 #[tokio::test]
+async fn a_post_link_sent_to_the_sign_in_page() {
+    let (base, requests) = serve_script(vec![
+        Answer {
+            status: "302 Found",
+            headers: "Location: /accounts/login/?next=%2Fp%2FCxAmPlE0001%2F\r\n",
+            content_type: HTML,
+            body: "",
+        },
+        Answer {
+            status: "200 OK",
+            headers: "",
+            content_type: HTML,
+            body: PAGE,
+        },
+    ]);
+    let link = "https://www.instagram.com/p/CxAmPlE0001/";
+    let err = extract(&cx(&base), link).await.expect_err("sign-in page");
+    assert!(matches!(err, ExtractError::LoginRequired), "{err}");
+    // The post page and the page it was sent on to, and nothing after them.
+    assert_eq!(requests.iter().count(), 2);
+}
+
+#[tokio::test]
 async fn a_refused_query_is_final() {
     // The answer seen on 2026-12-25: 401 with "Please wait a few minutes".
     // Its body cannot be read, so the status alone decides.
