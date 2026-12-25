@@ -128,15 +128,63 @@ impl Extractor for X {
 
     fn extract<'a>(
         &'a self,
-        _cx: &'a ExtractCx,
+        cx: &'a ExtractCx,
         url: &'a Url,
     ) -> BoxFuture<'a, Result<Extraction, ExtractError>> {
         Box::pin(async move {
             match classify(url) {
+                Some(Link::Post { id, item }) => {
+                    let reply = fetch(cx, &id).await?;
+                    from_json(&reply, item, cx.patches())
+                }
                 Some(Link::Live) => Err(ExtractError::NotSupported(LIVE_KINDS)),
-                _ => Err(ExtractError::Unsupported(url.clone())),
+                None => Err(ExtractError::Unsupported(url.clone())),
             }
         })
+    }
+}
+
+/// Asks the site for a post the way its web app does for a signed-out
+/// visitor: one request for a guest token, one for the post.
+async fn fetch(cx: &ExtractCx, id: &str) -> Result<Value, ExtractError> {
+    let patches = cx.patches();
+    let authorization = format!("Bearer {}", patches.str(ID, "bearer", BEARER));
+    let response = cx
+        .post(
+            &guest_url(patches)?,
+            &[("Authorization", &authorization)],
+            "",
+        )
+        .await
+        .map_err(turned_away)?;
+    let (_, body) = cx.read_text(response).await?;
+    let guest: Value = serde_json::from_str(&body)
+        .map_err(|e| ExtractError::parse(ID, format!("guest token reply: {e}")))?;
+    let guest = text(&guest["guest_token"])
+        .map(str::to_owned)
+        .or_else(|| number(&guest["guest_token"]).map(|n| n.to_string()))
+        .ok_or_else(|| ExtractError::parse(ID, "no guest token in the reply"))?;
+    cx.get_json(
+        ID,
+        &query_url(patches, id)?,
+        &[("Authorization", &authorization), ("x-guest-token", &guest)],
+    )
+    .await
+    .map_err(turned_away)
+}
+
+/// What a refusal by the API means. Its replies to refused requests cannot
+/// be read, so the status has to do.
+fn turned_away(error: ExtractError) -> ExtractError {
+    match error.http_status() {
+        Some(429) => ExtractError::RateLimited,
+        // Guests are not let in.
+        Some(401 | 403) => ExtractError::LoginRequired,
+        // The server no longer knows the query, or wants it written otherwise.
+        Some(status @ (400 | 404 | 422)) => {
+            ExtractError::parse(ID, format!("the API answered HTTP {status}"))
+        }
+        _ => error,
     }
 }
 
