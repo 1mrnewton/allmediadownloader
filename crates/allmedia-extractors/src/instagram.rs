@@ -15,6 +15,11 @@ const SITE: &str = "https://www.instagram.com";
 /// Defaults for values kept in the [`PatchSet`].
 const MEDIA_KEY: &str = "xdt_shortcode_media";
 const REFERER: &str = "https://www.instagram.com/";
+/// Words in the site's refusals that tell one kind from another.
+const WAIT_PHRASE: &str = "wait a few minutes";
+const MISSING_PHRASE: &str = "not found";
+const COUNTRY_PHRASE: &str = "your country";
+const LOGIN_PHRASE: &str = "log in";
 
 /// Longest title made from a caption.
 const TITLE_CHARS: usize = 80;
@@ -115,12 +120,23 @@ impl Extractor for Instagram {
 /// Reads the answer of the post query. No I/O. `asked` is the shortcode
 /// the query was sent for.
 fn from_json(reply: &Value, asked: &str, patches: &PatchSet) -> Result<Extraction, ExtractError> {
+    if let Some(refusal) = refusal(reply, patches) {
+        return Err(refusal);
+    }
     let key = patches.str(ID, "media_key", MEDIA_KEY);
-    let node = reply
-        .get("data")
-        .and_then(|data| data.get(key))
-        .filter(|node| node.is_object())
-        .ok_or_else(|| ExtractError::parse(ID, "no post in the answer of the post query"))?;
+    let node = match reply.get("data").and_then(|data| data.get(key)) {
+        Some(node) if node.is_object() => node,
+        // The query ran and found a post it will not show: a private
+        // account, an age limit, or anonymous visitors turned away.
+        Some(Value::Null) => return Err(ExtractError::LoginRequired),
+        _ => {
+            let what = match text(&reply["errors"][0]["message"]) {
+                Some(message) => format!("the post query failed: {message}"),
+                None => "no post in the answer of the post query".to_owned(),
+            };
+            return Err(ExtractError::parse(ID, what));
+        }
+    };
     let post = Post::new(node, asked, patches);
 
     let slides: Vec<&Value> = node["edge_sidecar_to_children"]["edges"]
@@ -141,6 +157,34 @@ fn from_json(reply: &Value, asked: &str, patches: &PatchSet) -> Result<Extractio
         return Ok(Extraction::File(Box::new(post.file(picture))));
     }
     Err(ExtractError::NoMedia(post.page))
+}
+
+/// The site's own way of saying no: `{"message": "...", "status": "fail"}`.
+/// It comes with several HTTP statuses, so the words decide the kind.
+fn refusal(reply: &Value, patches: &PatchSet) -> Option<ExtractError> {
+    if reply["status"].as_str() != Some("fail") {
+        return None;
+    }
+    let message = text(&reply["message"]).unwrap_or_default();
+    let said = message.to_lowercase();
+    let says = |name: &str, default: &str| {
+        let phrase = patches.str(ID, name, default).to_lowercase();
+        !phrase.is_empty() && said.contains(&phrase)
+    };
+    Some(if says("wait_phrase", WAIT_PHRASE) {
+        // Sent with "require_login" as well, but waiting is what helps.
+        ExtractError::RateLimited
+    } else if says("missing_phrase", MISSING_PHRASE) {
+        ExtractError::NotFound
+    } else if says("country_phrase", COUNTRY_PHRASE) {
+        ExtractError::GeoBlocked
+    } else if reply["require_login"] == true || says("login_phrase", LOGIN_PHRASE) {
+        ExtractError::LoginRequired
+    } else if message.is_empty() {
+        ExtractError::Refused("Instagram gave no reason".to_owned())
+    } else {
+        ExtractError::Refused(message.trim_end_matches('.').to_owned())
+    })
 }
 
 /// What every item of a post shares: a carousel's slides carry no caption,
@@ -342,6 +386,8 @@ mod tests {
     const REEL: &str = include_str!("../tests/fixtures/instagram-reel.json");
     const PICTURE: &str = include_str!("../tests/fixtures/instagram-picture.json");
     const CAROUSEL: &str = include_str!("../tests/fixtures/instagram-carousel.json");
+    const HIDDEN: &str = include_str!("../tests/fixtures/instagram-hidden.json");
+    const MISSING: &str = include_str!("../tests/fixtures/instagram-missing.json");
 
     fn parse(fixture: &str, asked: &str) -> Result<Extraction, ExtractError> {
         let reply: Value = serde_json::from_str(fixture).expect("fixture");
@@ -600,5 +646,80 @@ mod tests {
         *slides = serde_json::json!({ "edges": [{ "node": { "is_video": true } }] });
         let err = from_json(&reply, "CxAmPlE0004", &PatchSet::new()).expect_err("no media");
         assert!(matches!(err, ExtractError::NoMedia(_)), "{err}");
+    }
+
+    #[test]
+    fn a_post_hidden_from_anonymous_visitors_needs_signing_in() {
+        let err = parse(HIDDEN, "CxAmPlE0005").expect_err("hidden");
+        assert!(matches!(err, ExtractError::LoginRequired), "{err}");
+    }
+
+    #[test]
+    fn a_missing_post_is_not_found() {
+        let err = parse(MISSING, "CxAmPlE0006").expect_err("missing");
+        assert!(matches!(err, ExtractError::NotFound), "{err}");
+    }
+
+    #[test]
+    fn refusals_by_kind() {
+        let kind = |json: &str| {
+            let reply: Value = serde_json::from_str(json).expect("json");
+            from_json(&reply, "CxAmPlE0001", &PatchSet::new()).expect_err("refused")
+        };
+        // The answer seen on 2026-12-25. Waiting wins over "require_login".
+        let wait = kind(
+            r#"{"message":"Please wait a few minutes before you try again.",
+                "require_login":true,"igweb_rollout":true,"status":"fail"}"#,
+        );
+        assert!(matches!(wait, ExtractError::RateLimited), "{wait}");
+
+        let login = kind(r#"{"message":"","require_login":true,"status":"fail"}"#);
+        assert!(matches!(login, ExtractError::LoginRequired), "{login}");
+        let login = kind(r#"{"message":"Please log in to continue.","status":"fail"}"#);
+        assert!(matches!(login, ExtractError::LoginRequired), "{login}");
+
+        let country = kind(r#"{"message":"Not available in your country.","status":"fail"}"#);
+        assert!(matches!(country, ExtractError::GeoBlocked), "{country}");
+
+        let other = kind(r#"{"message":"Something else happened.","status":"fail"}"#);
+        assert_eq!(
+            other.to_string(),
+            "the site refused: Something else happened"
+        );
+        let silent = kind(r#"{"status":"fail"}"#);
+        assert!(matches!(silent, ExtractError::Refused(_)), "{silent}");
+    }
+
+    #[test]
+    fn an_unknown_answer_asks_for_an_update() {
+        let kind = |json: &str| {
+            let reply: Value = serde_json::from_str(json).expect("json");
+            from_json(&reply, "CxAmPlE0001", &PatchSet::new()).expect_err("unknown")
+        };
+        // The query itself was turned down, for instance a retired document.
+        let failed = kind(r#"{"data":null,"errors":[{"message":"Unknown document"}]}"#);
+        assert!(matches!(failed, ExtractError::Parse { .. }), "{failed}");
+        assert!(failed.to_string().contains("Unknown document"), "{failed}");
+
+        let renamed = kind(r#"{"data":{"some_new_key":{}},"status":"ok"}"#);
+        assert!(
+            renamed.to_string().contains("may need an update"),
+            "{renamed}"
+        );
+    }
+
+    #[test]
+    fn a_renamed_key_or_phrase_is_fixed_with_a_patch() {
+        let renamed = VIDEO.replace(MEDIA_KEY, "some_new_key");
+        let reply: Value = serde_json::from_str(&renamed).expect("json");
+        assert!(from_json(&reply, "CxAmPlE0001", &PatchSet::new()).is_err());
+        let mut patches = PatchSet::new();
+        patches.set(ID, "media_key", "some_new_key".into());
+        assert!(from_json(&reply, "CxAmPlE0001", &patches).is_ok());
+
+        let reply = serde_json::json!({ "message": "Slow down for now", "status": "fail" });
+        patches.set(ID, "wait_phrase", "slow down".into());
+        let err = from_json(&reply, "CxAmPlE0001", &patches).expect_err("refused");
+        assert!(matches!(err, ExtractError::RateLimited), "{err}");
     }
 }
