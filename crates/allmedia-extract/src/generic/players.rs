@@ -68,7 +68,12 @@ fn scan(page: &str, scripts: bool) -> Vec<Player> {
             at = end;
         } else if is_named(rest, "source") {
             let (source, end) = html::start_tag(page, at + "source".len());
+            at = end;
             if !is_open {
+                if source.attr("src").is_none() {
+                    // A picture's: those have a `srcset`.
+                    continue;
+                }
                 let is_neighbour = stray_end.is_some_and(|e| page[e..start].trim().is_empty());
                 if !is_neighbour {
                     players.push(Player::default());
@@ -78,7 +83,6 @@ fn scan(page: &str, scripts: bool) -> Vec<Player> {
             if let Some(player) = players.last_mut() {
                 player.sources.push(source);
             }
-            at = end;
         }
     }
     players
@@ -133,6 +137,13 @@ mod tests {
             <video src="d"></video><source src="e"><source src="f"><video src="g"></video>"#;
         assert_eq!(links(&on_page(page)), ["a b", "c", "d", "e f", "g"]);
         assert_eq!(on_page(page)[0].tag, None);
+
+        // Pictures have sources as well.
+        let picture = r#"<picture><source srcset="a.webp"><source srcset="a.avif">
+            <img src="a.jpg"></picture>"#;
+        assert!(on_page(&picture.repeat(2)).is_empty());
+        let page = format!(r#"{picture}<video src="a"></video>{picture}"#);
+        assert_eq!(links(&on_page(&page)), ["a"]);
     }
 
     #[test]

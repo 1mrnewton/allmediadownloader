@@ -106,6 +106,9 @@ pub(super) fn read(url: &Url, html: &str) -> (Page, Vec<Video>) {
         // Perhaps a script writes the player into the page.
         players = players::with_scripts(html);
     }
+    // An element without media is a player that a script fills. A `<source>`
+    // on its own is one only by what it plays.
+    players.retain(|player| player.tag.is_some() || has_media(player));
     places.extend(players.iter().map(|player| played(url, player)));
 
     let mut room = MAX_LINKS;
@@ -896,6 +899,27 @@ mod tests {
         // One stream is one video, however many players there are.
         let page = empty.repeat(2) + &script(&["/one.m3u8"]);
         assert_eq!(media_of(&page).title, "42");
+    }
+
+    #[test]
+    fn pictures_are_no_players() {
+        let picture = r#"<picture><source srcset="/a.webp" type="image/webp">
+            <source srcset="/a.avif"><img src="/a.jpg"></picture>"#;
+        let pictures = picture.repeat(3);
+        let script = r#"<script>x = ["https://site.example/v/master.m3u8",
+            "https://site.example/dash/v.mpd"]</script>"#;
+        let og = r#"<meta property="og:video" content="/main.mp4">"#;
+        let m = media_of(&[og, &pictures, script].concat());
+        assert_eq!(paths(&m), "/main.mp4 /v/master.m3u8 /dash/v.mpd");
+        // The same with a player that the script fills, or that has a file.
+        let m = media_of(&[&pictures, r#"<video id="p"></video>"#, script].concat());
+        assert_eq!(paths(&m), "/v/master.m3u8 /dash/v.mpd");
+        let m = media_of(&[&pictures, r#"<video src="/a.mp4"></video>"#, script].concat());
+        assert_eq!(paths(&m), "/a.mp4 /v/master.m3u8 /dash/v.mpd");
+        // A `<source>` that has yet to get its link is no player either.
+        let lazy = r#"<my-player><source src="" data-src="/a.mp4"></my-player>"#;
+        let m = media_of(&[og, &lazy.repeat(2), script].concat());
+        assert_eq!(paths(&m), "/main.mp4 /v/master.m3u8 /dash/v.mpd");
     }
 
     #[test]
