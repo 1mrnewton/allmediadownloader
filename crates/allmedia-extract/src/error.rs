@@ -23,7 +23,8 @@ pub enum ExtractError {
         what: String,
     },
     /// A kind of post the extractor recognises but can't download yet,
-    /// e.g. "TikTok photo posts".
+    /// e.g. "TikTok photo posts". What to do instead can follow after "; ":
+    /// "GitHub issues; copy the link of an attached file".
     NotSupported(&'static str),
     /// The media exists but needs the user to be signed in.
     LoginRequired,
@@ -125,7 +126,10 @@ impl fmt::Display for ExtractError {
                 f,
                 "{extractor}: unexpected response from the site ({what}); the extractor may need an update"
             ),
-            Self::NotSupported(what) => write!(f, "{what} aren't supported yet"),
+            Self::NotSupported(what) => match what.split_once("; ") {
+                Some((what, instead)) => write!(f, "{what} aren't supported yet; {instead}"),
+                None => write!(f, "{what} aren't supported yet"),
+            },
             Self::LoginRequired => f.write_str("this media requires signing in"),
             Self::NotFound => f.write_str("this media is private, deleted or doesn't exist"),
             Self::GeoBlocked => f.write_str("this media isn't available in your country"),

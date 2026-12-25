@@ -92,6 +92,19 @@ async fn post_sends_a_form_as_written() {
 }
 
 #[tokio::test]
+async fn head_asks_for_the_headers_only() {
+    let (url, request) = serve_once("200 OK", "").await;
+    let cx = cx().with_link_headers(&url, &[("Cookie".into(), "sid=1".into())]);
+    let response = cx.head(&url, &[("X-Client", "web")]).await.expect("head");
+    assert_eq!(response.status().as_u16(), 200);
+
+    let request = request.await.expect("request").to_ascii_lowercase();
+    assert!(request.starts_with("head /api "), "{request}");
+    assert!(request.contains("x-client: web"), "{request}");
+    assert!(request.contains("cookie: sid=1"), "{request}");
+}
+
+#[tokio::test]
 async fn a_refusal_keeps_its_status() {
     let (url, _request) = serve_once("404 Not Found", "{}").await;
     let err = cx().get(&url, &[]).await.expect_err("404");
