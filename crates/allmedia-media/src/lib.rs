@@ -5,5 +5,7 @@
 //! A backend lives in its own crate and implements the trait defined here.
 
 mod codec;
+mod container;
 
 pub use codec::{AudioCodec, VideoCodec};
+pub use container::Container;
