@@ -91,13 +91,10 @@ impl Net {
     /// [`RetryPolicy`] says which failures are retried for which method.
     pub async fn send(&self, request: Request) -> Result<NetResponse, NetError> {
         let response = self.send_any(request).await?;
-        if response.status().is_success() {
-            return Ok(response);
+        match response.status_error() {
+            None => Ok(response),
+            Some(refused) => Err(refused),
         }
-        Err(NetError::Status {
-            status: response.status(),
-            url: response.url().clone(),
-        })
     }
 
     /// Builds and sends a request. See [`Net::send_any`].
@@ -214,6 +211,16 @@ impl NetResponse {
     /// Final URL after redirects.
     pub fn url(&self) -> &Url {
         self.response.url()
+    }
+
+    /// The error [`Net::send`] gives for this reply, or `None` if it is a 2xx.
+    /// For callers of [`Net::send_any`] that found nothing better to report.
+    pub fn status_error(&self) -> Option<NetError> {
+        let status = self.status();
+        (!status.is_success()).then(|| NetError::Status {
+            status,
+            url: self.url().clone(),
+        })
     }
 
     /// How long the server asks to wait before the next request

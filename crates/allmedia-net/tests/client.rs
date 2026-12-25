@@ -167,6 +167,7 @@ async fn returns_body_on_success() {
 
     let res = net.send_builder(net.get(url)).await.unwrap();
     assert_eq!(res.status(), StatusCode::OK);
+    assert!(res.status_error().is_none());
     assert_eq!(res.content_length(), Some(5));
     assert_eq!(res.text().await.unwrap(), "hello");
     assert_eq!(stats.requests.load(Ordering::SeqCst), 1);
@@ -243,6 +244,11 @@ async fn send_any_returns_refusals_with_headers_and_body() {
         assert_eq!(res.status(), status);
         assert_eq!(res.url(), &url);
         assert_eq!(res.headers()["x-reason"], "gone");
+        let refused = res.status_error().unwrap();
+        assert_eq!(
+            (refused.status(), refused.url()),
+            (Some(status), Some(&url))
+        );
         assert_eq!(
             res.text().await.unwrap(),
             r#"{"error":"removed by its owner"}"#
