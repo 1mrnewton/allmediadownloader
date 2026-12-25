@@ -19,7 +19,7 @@ use super::{
     focus::{DIALOG, FocusBack, cycle_focus, focus_keeper, tab_direction},
     menu::close_open_menu,
     surface::panel,
-    tooltip::cut_text,
+    tooltip::{cut_text, whole_text},
 };
 use crate::theme::{
     BUTTON_MIN_W, DIALOG_TITLE_MAX_LINES, DIALOG_W, MS_PANEL_IN, MS_PANEL_OUT, PANEL_RISE, R_LG,
@@ -299,7 +299,7 @@ impl Render for Dialog {
                     .mt(px(SP_8))
                     .text(TEXT_MD)
                     .text_color(t.text_secondary)
-                    .child(self.text.body.clone()),
+                    .child(whole_text(self.text.body.clone())),
             )
             .children(option)
             .child(buttons)
