@@ -1,20 +1,80 @@
-//! Posts on X (x.com, twitter.com).
-//!
-//! Not built yet: this placeholder claims no link, so nothing reaches it.
+//! Posts on X (x.com, twitter.com). See `docs/extractors/x.md`.
 
-use allmedia_extract::{BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Url};
+use allmedia_extract::{
+    BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Url, host_matches,
+};
+
+const ID: &str = "x";
+
+/// What `NotSupported` says for the live kinds.
+const LIVE_KINDS: &str = "X broadcasts and Spaces";
 
 /// Posts on X (x.com, twitter.com).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct X;
 
+/// What an X link points at.
+#[derive(Debug, PartialEq, Eq)]
+enum Link {
+    /// One post. `item` is the number after `/video/` or `/photo/`: the
+    /// post's n-th attachment, counted from 1 over pictures and videos alike
+    /// (the site numbers a GIF as `/photo/1` and a video that follows a
+    /// picture as `/video/2`).
+    Post { id: String, item: Option<usize> },
+    /// A broadcast or a Space: recognised, not downloadable yet.
+    Live,
+}
+
+fn classify(url: &Url) -> Option<Link> {
+    if !(host_matches(url, "x.com") || host_matches(url, "twitter.com")) {
+        return None;
+    }
+    // Only the site itself: api.x.com, help.x.com and the like are not posts.
+    let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    let sub = host
+        .strip_suffix("twitter.com")
+        .or_else(|| host.strip_suffix("x.com"))?;
+    if !matches!(sub, "" | "www." | "mobile." | "m.") {
+        return None;
+    }
+    let parts: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
+    match parts.as_slice() {
+        ["i", "broadcasts" | "spaces", id] if is_word(id) => Some(Link::Live),
+        ["i", "status", id, rest @ ..] | ["i", "web", "status", id, rest @ ..] => post(id, rest),
+        [user, "status" | "statuses", id, rest @ ..] if is_word(user) => post(id, rest),
+        _ => None,
+    }
+}
+
+/// A post id, and what may follow it: nothing, `/video/<n>` or `/photo/<n>`.
+fn post(id: &str, rest: &[&str]) -> Option<Link> {
+    let digits = |s: &str| !s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(id) {
+        return None;
+    }
+    let item = match rest {
+        [] => None,
+        ["video" | "photo", n] if digits(n) => Some(n.parse().ok().filter(|n| *n > 0)?),
+        _ => return None,
+    };
+    Some(Link::Post {
+        id: id.to_owned(),
+        item,
+    })
+}
+
+/// A handle or an id as the site writes them: letters, digits, underscores.
+fn is_word(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 32 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 impl Extractor for X {
     fn id(&self) -> &'static str {
-        "x"
+        ID
     }
 
-    fn matches(&self, _url: &Url) -> bool {
-        false
+    fn matches(&self, url: &Url) -> bool {
+        classify(url).is_some()
     }
 
     fn extract<'a>(
@@ -22,6 +82,110 @@ impl Extractor for X {
         _cx: &'a ExtractCx,
         url: &'a Url,
     ) -> BoxFuture<'a, Result<Extraction, ExtractError>> {
-        Box::pin(async move { Err(ExtractError::Unsupported(url.clone())) })
+        Box::pin(async move {
+            match classify(url) {
+                Some(Link::Live) => Err(ExtractError::NotSupported(LIVE_KINDS)),
+                _ => Err(ExtractError::Unsupported(url.clone())),
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn url(s: &str) -> Url {
+        Url::parse(s).expect("url")
+    }
+
+    fn post_link(id: &str, item: Option<usize>) -> Option<Link> {
+        Some(Link::Post {
+            id: id.to_owned(),
+            item,
+        })
+    }
+
+    #[test]
+    fn links() {
+        let id = "1700000000000000001";
+        for (link, want) in [
+            (
+                "https://x.com/sample_user/status/1700000000000000001",
+                post_link(id, None),
+            ),
+            (
+                "https://twitter.com/sample_user/status/1700000000000000001?s=20&t=abc",
+                post_link(id, None),
+            ),
+            (
+                "https://www.x.com/sample_user/status/1700000000000000001/",
+                post_link(id, None),
+            ),
+            (
+                "http://mobile.twitter.com/sample_user/status/1700000000000000001",
+                post_link(id, None),
+            ),
+            (
+                "https://mobile.x.com/sample_user/status/1700000000000000001",
+                post_link(id, None),
+            ),
+            (
+                "https://x.com/sample_user/status/1700000000000000001/video/2",
+                post_link(id, Some(2)),
+            ),
+            (
+                "https://x.com/sample_user/status/1700000000000000001/photo/1",
+                post_link(id, Some(1)),
+            ),
+            (
+                "https://x.com/i/status/1700000000000000001",
+                post_link(id, None),
+            ),
+            (
+                "https://twitter.com/i/web/status/1700000000000000001",
+                post_link(id, None),
+            ),
+            (
+                "https://twitter.com/sample_user/statuses/1700000000000000001",
+                post_link(id, None),
+            ),
+            ("https://x.com/i/broadcasts/1AbCdEfGhIjKl", Some(Link::Live)),
+            (
+                "https://twitter.com/i/spaces/1AbCdEfGhIjKl",
+                Some(Link::Live),
+            ),
+            // Profiles, lists of posts and pages about a post are not posts.
+            ("https://x.com/sample_user", None),
+            ("https://x.com/sample_user/media", None),
+            (
+                "https://x.com/sample_user/status/1700000000000000001/likes",
+                None,
+            ),
+            (
+                "https://x.com/sample_user/status/1700000000000000001/video/0",
+                None,
+            ),
+            (
+                "https://x.com/sample_user/status/1700000000000000001/video/x",
+                None,
+            ),
+            ("https://x.com/sample_user/status/notanid", None),
+            ("https://x.com/i/events/1700000000000000001", None),
+            ("https://x.com/home", None),
+            ("https://x.com/", None),
+            // Other hosts, however alike.
+            ("https://t.co/AbCdEf", None),
+            (
+                "https://api.x.com/sample_user/status/1700000000000000001",
+                None,
+            ),
+            ("https://pbs.twimg.com/media/AbCdEf.jpg", None),
+            ("https://netflix.com/a/status/1700000000000000001", None),
+            ("https://x.com.example/a/status/1700000000000000001", None),
+            ("ftp://x.com/a/status/1700000000000000001", None),
+        ] {
+            assert_eq!(classify(&url(link)), want, "{link}");
+        }
     }
 }
