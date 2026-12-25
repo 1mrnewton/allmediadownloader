@@ -1,0 +1,268 @@
+//! Dialogs (§5.12): a decision that has to be made before anything else.
+//!
+//! A [`Dialog`] is a view of its own. [`Dialog::open`] moves the focus into
+//! it. It emits a [`DialogEvent`] with the answer at once and [`DismissEvent`]
+//! when it has faded out and is to be dropped. The window draws it as the last
+//! child of its root, which it covers.
+
+use std::time::Duration;
+
+use gpui::{
+    Animation, AnimationExt, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle,
+    Focusable, IntoElement, KeyDownEvent, Render, SharedString, Window, div, ease_out_quint,
+    prelude::*, px, quadratic,
+};
+
+use super::{
+    button::{Button, ButtonKind, ButtonSize},
+    choice::Checkbox,
+    focus::{cycle_focus, tab_direction},
+    surface::panel,
+    tooltip::cut_text,
+};
+use crate::theme::{
+    BUTTON_MIN_W, DIALOG_TITLE_MAX_LINES, DIALOG_W, MS_PANEL_IN, MS_PANEL_OUT, PANEL_RISE, R_LG,
+    SP_8, SP_16, SP_20, TEXT_LG, TEXT_MD, TextExt, Theme,
+};
+
+/// The answer to a dialog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DialogEvent {
+    /// The action was chosen. `option` is the state of the checkbox, `false`
+    /// when there is none.
+    Confirmed {
+        option: bool,
+    },
+    Cancelled,
+}
+
+/// What a dialog says.
+pub(crate) struct DialogText {
+    /// Names the action: "Remove 3 downloads?"
+    pub(crate) title: SharedString,
+    /// One or two sentences on what will happen.
+    pub(crate) body: SharedString,
+    /// The verb from the title: "Remove".
+    pub(crate) action: SharedString,
+}
+
+pub(crate) struct Dialog {
+    text: DialogText,
+    /// The action deletes files or loses an unfinished download: its button
+    /// is red, and Return does not press it.
+    danger: bool,
+    option: Option<(SharedString, bool)>,
+    /// The panel, which holds the focus of everything in it.
+    panel: FocusHandle,
+    cancel: FocusHandle,
+    action: FocusHandle,
+    /// What had the focus before, and gets it back.
+    back: Option<FocusHandle>,
+    answered: bool,
+}
+
+impl EventEmitter<DialogEvent> for Dialog {}
+impl EventEmitter<DismissEvent> for Dialog {}
+
+impl Focusable for Dialog {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.panel.clone()
+    }
+}
+
+impl Dialog {
+    /// Opens a dialog. The focus goes to the action, or to Cancel when the
+    /// action is a dangerous one.
+    pub(crate) fn open(
+        text: DialogText,
+        danger: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<Self> {
+        let back = window.focused(cx);
+        let (cancel, action) = (cx.focus_handle(), cx.focus_handle());
+        // When a mouse press opens it, the element under the pointer would
+        // take the focus back.
+        window.prevent_default();
+        window.focus(if danger { &cancel } else { &action });
+        cx.new(|cx| Self {
+            text,
+            danger,
+            option: None,
+            panel: cx.focus_handle(),
+            cancel,
+            action,
+            back,
+            answered: false,
+        })
+    }
+
+    /// Adds the one checkbox a dialog can have.
+    pub(crate) fn set_option(
+        &mut self,
+        label: impl Into<SharedString>,
+        on: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.option = Some((label.into(), on));
+        cx.notify();
+    }
+
+    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let option = self.option.as_ref().is_some_and(|(_, on)| *on);
+        self.answer(DialogEvent::Confirmed { option }, window, cx);
+    }
+
+    fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.answer(DialogEvent::Cancelled, window, cx);
+    }
+
+    fn answer(&mut self, answer: DialogEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.answered {
+            return;
+        }
+        self.answered = true;
+        if let Some(back) = self.back.take() {
+            window.focus(&back);
+        } else {
+            window.blur();
+        }
+        cx.emit(answer);
+        cx.spawn(async move |dialog, cx| {
+            let fade = Duration::from_millis(MS_PANEL_OUT);
+            cx.background_executor().timer(fade).await;
+            // The window may be gone by now.
+            let _ = dialog.update(cx, |_, cx| cx.emit(DismissEvent));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Return and Escape belong to the dialog, wherever the focus is in it.
+    /// Space presses the control that has the focus.
+    fn on_key_first(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.modifiers.modified() {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "enter" => {
+                cx.stop_propagation();
+                // Held down since before the dialog opened, it is no answer.
+                if !self.danger && !event.is_held {
+                    self.confirm(window, cx);
+                }
+            }
+            "escape" => {
+                cx.stop_propagation();
+                self.cancel(window, cx);
+            }
+            _ => {}
+        }
+    }
+
+    /// Tab goes round inside, and no other key gets out.
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        if let Some(back) = tab_direction(&event.keystroke) {
+            cycle_focus(&self.panel, back, window, cx);
+        }
+    }
+}
+
+impl Render for Dialog {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = Theme::of(cx);
+        let kind = if self.danger {
+            ButtonKind::Danger
+        } else {
+            ButtonKind::Primary
+        };
+        let buttons = div()
+            .flex()
+            .justify_end()
+            .gap(px(SP_8))
+            .mt(px(SP_20))
+            .child(
+                Button::new("cancel", "Cancel")
+                    .size(ButtonSize::Large)
+                    .min_width(BUTTON_MIN_W)
+                    .focus_handle(&self.cancel)
+                    .on_press(cx.listener(|dialog, _, window, cx| dialog.cancel(window, cx))),
+            )
+            .child(
+                Button::new("action", self.text.action.clone())
+                    .kind(kind)
+                    .size(ButtonSize::Large)
+                    .min_width(BUTTON_MIN_W)
+                    .focus_handle(&self.action)
+                    .on_press(cx.listener(|dialog, _, window, cx| dialog.confirm(window, cx))),
+            );
+        let option =
+            self.option.as_ref().map(|(label, on)| {
+                div().flex().mt(px(SP_16)).child(
+                    Checkbox::new("option", label.clone(), *on).on_change(cx.listener(
+                        |dialog, on: &bool, _, cx| {
+                            if let Some((_, option)) = &mut dialog.option {
+                                *option = *on;
+                                cx.notify();
+                            }
+                        },
+                    )),
+                )
+            });
+        let panel = panel(R_LG, &t)
+            .id("panel")
+            .track_focus(&self.panel)
+            .key_context("Dialog")
+            .capture_key_down(cx.listener(Self::on_key_first))
+            .on_key_down(cx.listener(Self::on_key))
+            .relative()
+            .flex()
+            .flex_col()
+            .w(px(DIALOG_W))
+            .p(px(SP_20))
+            .child(
+                cut_text("title", self.text.title.clone(), DIALOG_TITLE_MAX_LINES)
+                    .text(TEXT_LG)
+                    .text_color(t.text_primary),
+            )
+            .child(
+                div()
+                    .mt(px(SP_8))
+                    .text(TEXT_MD)
+                    .text_color(t.text_secondary)
+                    .child(self.text.body.clone()),
+            )
+            .children(option)
+            .child(buttons);
+
+        // The scrim takes every press, and a press on it does nothing.
+        let scrim = div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(t.scrim);
+        if self.answered {
+            scrim
+                .child(panel)
+                .with_animation(
+                    "out",
+                    Animation::new(Duration::from_millis(MS_PANEL_OUT)).with_easing(quadratic),
+                    |all, gone| all.opacity(1. - gone),
+                )
+                .into_any_element()
+        } else {
+            let rise =
+                Animation::new(Duration::from_millis(MS_PANEL_IN)).with_easing(ease_out_quint());
+            scrim
+                .child(panel.with_animation("rise", rise.clone(), |panel, shown| {
+                    panel.top(px(PANEL_RISE * (1. - shown)))
+                }))
+                .with_animation("in", rise, |all, shown| all.opacity(shown))
+                .into_any_element()
+        }
+    }
+}
