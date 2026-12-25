@@ -146,6 +146,57 @@ impl Pieces {
         });
     }
 
+    /// The pictures of a fixture at other times, one for each of these
+    /// seconds, with its sound over and over until `end`. The sound comes
+    /// `ahead` seconds before the pictures that belong to it. A new piece
+    /// starts at the first picture after `long` seconds.
+    pub(crate) fn paced(name: &str, pictures: &[f64], end: f64, ahead: f64, long: f64) -> Self {
+        const START: f64 = 2.0;
+        let whole = Self::of(name).whole();
+        let tables: Vec<u8> = packets_of(&whole)
+            .iter()
+            .take_while(|packet| !matches!(pid(packet.as_slice()), PICTURE | SOUND))
+            .flatten()
+            .copied()
+            .collect();
+        let all = [PICTURE, SOUND].map(|stream| pes_of(&whole, stream));
+        let ticks = |seconds: f64| (seconds * SECOND as f64).round() as i64;
+        let stamped = |pes: &[u8], seconds: f64| {
+            let mut pes = pes.to_vec();
+            set_timestamp(&mut pes[9..14], ticks(START + seconds));
+            pes
+        };
+        let mut counts = [0, 0];
+        let mut pieces = vec![tables.clone()];
+        let (mut began, mut frames, mut number) = (0.0, 0, 0);
+        let mut sound_until = |until: f64, piece: &mut Vec<u8>, count: &mut u8| {
+            loop {
+                let at = f64::from(frames) * 1024.0 / 44_100.0;
+                if at >= until.min(end) {
+                    break;
+                }
+                let pes = &all[1][number % all[1].len()];
+                piece.extend(packets(SOUND, &stamped(pes, at), count));
+                frames += frames_in(pes);
+                number += 1;
+            }
+        };
+        for (picture, at) in pictures.iter().enumerate() {
+            let mut piece = pieces.pop().expect("a piece");
+            sound_until(at + ahead, &mut piece, &mut counts[1]);
+            pieces.push(piece);
+            if at - began >= long {
+                pieces.push(tables.clone());
+                began = *at;
+            }
+            let piece = pieces.last_mut().expect("a piece");
+            let pes = stamped(&all[0][picture], *at);
+            piece.extend(packets(PICTURE, &pes, &mut counts[0]));
+        }
+        sound_until(end, pieces.last_mut().expect("a piece"), &mut counts[1]);
+        Self(pieces)
+    }
+
     /// Counts the packets of each stream on through all pieces, or from
     /// zero in every piece.
     pub(crate) fn recount(&mut self, through: bool) {
@@ -241,6 +292,35 @@ impl Pieces {
     pub(crate) fn join(&self, dir: &Path) -> Result<MediaOutput, MediaError> {
         run(join(self.write(dir), dir, Container::Mp4))
     }
+}
+
+/// The PES packets of a stream.
+fn pes_of(bytes: &[u8], stream: u16) -> Vec<Vec<u8>> {
+    let mut all: Vec<Vec<u8>> = Vec::new();
+    for packet in packets_of(bytes) {
+        if pid(packet) != stream {
+            continue;
+        }
+        if starts(packet) {
+            all.push(Vec::new());
+        }
+        let pes = all.last_mut().expect("the start of a PES packet");
+        pes.extend(&packet[contents(packet)..]);
+    }
+    all
+}
+
+/// How many frames of AAC are in a PES packet.
+fn frames_in(pes: &[u8]) -> u32 {
+    let mut left = &pes[9 + usize::from(pes[8])..];
+    let mut frames = 0;
+    while let [0xFF, _, _, a, b, c, ..] = left {
+        let len = usize::from(a & 3) << 11 | usize::from(*b) << 3 | usize::from(c >> 5);
+        left = &left[len..];
+        frames += 1;
+    }
+    assert!(left.is_empty());
+    frames
 }
 
 /// Packets with these contents, a PES packet or a table that starts in the

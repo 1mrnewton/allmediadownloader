@@ -959,6 +959,87 @@ fn a_transport_stream_whose_clock_breaks_between_pieces_stays_in_step() {
     }
 }
 
+/// Pictures at a steady pace of 25 a second from `from` to `to` seconds.
+fn moving(from: f64, to: f64) -> Vec<f64> {
+    let count = ((to - from) * 25.0).round() as u32;
+    (0..count).map(|at| from + f64::from(at) / 25.0).collect()
+}
+
+/// Pictures that stand for long, one every so many seconds.
+fn standing(count: u32, seconds: f64) -> Vec<f64> {
+    (0..count).map(|at| f64::from(at) * seconds).collect()
+}
+
+#[test]
+fn pictures_of_a_transport_stream_may_stand_for_long() {
+    let cases = [
+        // One in the middle, and two.
+        [moving(0.0, 1.0), vec![16.02], moving(28.06, 29.0)].concat(),
+        [moving(0.0, 1.0), vec![16.02, 28.02], moving(40.06, 41.0)].concat(),
+        // One at the start, one at the end, and one that stands for minutes.
+        [vec![0.0], moving(12.0, 13.0)].concat(),
+        [moving(0.0, 1.0), vec![14.0]].concat(),
+        [moving(0.0, 1.0), vec![200.0], moving(420.0, 421.0)].concat(),
+        // Nothing else.
+        standing(2, 12.0),
+        standing(6, 12.0),
+        standing(6, 10.4),
+        standing(6, 9.0),
+        standing(12, 10.0),
+        standing(4, 75.0),
+        vec![0.0, 11.0, 40.0, 52.5, 130.0, 141.0],
+    ];
+    for (number, pictures) in cases.iter().enumerate() {
+        let end = pictures.last().expect("a picture") + 12.0;
+        for ahead in [-0.7, 0.0, 0.7] {
+            // Cut at every picture, in pieces as they usually are, and whole.
+            for long in [0.01, 10.0, f64::MAX] {
+                let name = format!("ts-still-{number}, {ahead}, {long}");
+                let pieces = Pieces::paced("plain", pictures, end, ahead, long);
+                let dir = support::scratch("ts-still");
+                let output = pieces.join(&dir).unwrap_or_else(|e| panic!("{name}: {e}"));
+                let got = read(&output.path).expect("read back");
+                let sound = got.audio().shown();
+                for (number, at) in sound.iter().enumerate() {
+                    let due = number as f64 * ONE_PACKET;
+                    assert!((at - due).abs() < EXACT, "{name}: sound {number} at {at}");
+                }
+                let shown = got.video().shown();
+                assert_eq!(shown.len(), pictures.len(), "{name}");
+                for (got, want) in shown.iter().zip(pictures) {
+                    assert!((got - want).abs() < EXACT, "{name}: {got}, not {want}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_clock_that_breaks_between_pictures_that_stand_for_long_is_closed_up() {
+    let pictures = standing(6, 12.0);
+    for ahead in [-0.7, 0.0, 0.7] {
+        for by in [-1.0, 3600.0, -4000.0] {
+            let mut pieces = Pieces::paced("plain", &pictures, 72.0, ahead, 10.0);
+            pieces.retime(|piece, time| {
+                let hours = 5000 * ts::SECOND;
+                time + hours
+                    + if piece >= 3 {
+                        (by * ts::SECOND as f64) as i64
+                    } else {
+                        0
+                    }
+            });
+            let dir = support::scratch("ts-still-break");
+            let output = pieces.join(&dir).expect("joined");
+            let shown = read(&output.path).expect("read back").video().shown();
+            for (got, want) in shown.iter().zip(&pictures) {
+                // What the sound is ahead is all that may be left out or in.
+                assert!((got - want).abs() < 1.5, "{ahead}, {by}: {shown:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_wrong_time_moves_nothing_but_what_it_is_of() {
     // Pictures in the middle of a piece, and the last, first and second of

@@ -7,7 +7,7 @@ use cutlass_mpegts::{
     TS_PACKET_BYTES,
     es::Pes,
     packet::Parsed,
-    pes::{Assembler, RawPes},
+    pes::{Assembler, RawPes, pes_times},
     psi::Kind,
 };
 
@@ -214,6 +214,12 @@ impl Lane {
         self.quiet = false;
 
         let payload = bytes.get(parsed.payload_at..).unwrap_or_default();
+        if header.start {
+            let (shown, decoded) = pes_times(payload);
+            if let Some(time) = decoded.or(shown) {
+                self.times.starts(time, file as u64, &mut common.line);
+            }
+        }
         let mut whole = Vec::new();
         self.assembler
             .push(payload, header.start, file as u64, LARGEST, &mut |pes| {

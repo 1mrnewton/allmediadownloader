@@ -221,10 +221,20 @@ wrong. In the second case it is put between its neighbours. Only the first
 sound of a stream is left out then, because nothing says when it was. Less than
 50 ms is not noticed. A wrong time to show a picture at is noticed when it is
 more than a second away from what is usual. When the times of the pictures go
-back and forth all the time, the input is refused. One case is left: where a
-clock starts anew between two pieces, a time right beside that place that is
-wrong by less than ten seconds can't be told from the new clock. The rest of the
-file may then be off by about as much, or the input is refused.
+back and forth all the time, the input is refused.
+
+**Pictures may stand for as long as they like.** Times that come in order are
+right, however far apart they are. Where they don't, the other stream is asked
+where it was when the picture started. So damage goes unnoticed, or an unusual
+stream is taken for a damaged one, in these cases:
+
+| Case | What happens |
+|---|---|
+| A clock starts anew between two pieces, and a time right beside that place is wrong by less than ten seconds, or lies between the old clock and the new | It is taken as it is. The rest of the file may be off by about as much, or the input is refused |
+| Among pictures that stand long, a wrong time still lies between its neighbours | It is taken as it is |
+| There is no sound, and the last picture's time is wrong by up to a minute | It is taken as it is, and the file is longer by as much |
+| The first picture stands for more than a minute, and neither the sound nor the pictures after it say so | It is shown just before the second |
+| The sound ends together with a moving picture, and one more picture comes more than a second after that | It is shown right after the others |
 
 **What is damaged or missing** is left out, and what follows keeps its time:
 
@@ -333,14 +343,15 @@ cargo test -p allmedia-media-cutlass --test ffprobe -- --ignored   # needs ffpro
   its own. The distance between every picture and every sound of a piece is
   compared with the input's. Then several fragments in one file: exact with
   a steady clock, refused when it starts again. For transport streams: a
-  clock that breaks between pieces or turns over, a missing piece, and single
-  bits changed in the times of pictures and sound.
+  clock that breaks between pieces or turns over, a missing piece, pictures
+  that stand for up to minutes while the sound goes on, and single bits
+  changed in the times of pictures and sound.
 - `tests/edges.rs`: holes, pieces from the middle, bad and mislabelled
   inputs, protected and turned files, existing outputs, progress.
 - `tests/ffprobe.rs` (ignored by default) asks ffprobe about each output
   and compares an ffmpeg decode of it with a decode of its inputs. It also
   checks a stream whose times had to be mended, transport streams made on the
-  spot whose parameter sets change, and the description of eight colour
+  spot whose parameter sets change or whose pictures stand for long, and the description of eight colour
   formats and depths against ffmpeg's.
 
 The fixtures in `tests/fixtures` are one second of a test pattern and a

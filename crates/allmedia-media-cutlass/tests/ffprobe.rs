@@ -616,3 +616,58 @@ fn colour_formats_and_depths_are_described_as_ffmpeg_does() {
         assert_eq!(pictures(&out), pictures(&origin), "{name}");
     }
 }
+
+#[test]
+#[ignore = "needs ffprobe and ffmpeg"]
+fn pictures_that_stand_for_long_are_shown_when_the_stream_says() {
+    // The frames of a test source at these moments, and pieces of so many
+    // seconds.
+    let cases = [
+        ("one", "25", "lt(t,4)+eq(n,400)+gte(t,28.05)", 32, 4),
+        (
+            "two",
+            "25",
+            "lt(t,4)+eq(n,400)+eq(n,700)+gte(t,40.05)",
+            44,
+            4,
+        ),
+        ("every-12", "1/12", "1", 96, 12),
+        ("every-10.4", "5/52", "1", 104, 10),
+    ];
+    for (name, rate, which, seconds, piece) in cases {
+        for between in [0] {
+            let name = format!("{name}-{between}");
+            let dir = support::scratch(&format!("ffprobe-still-{name}"));
+            let list = dir.join("list.m3u8");
+            made(
+                &format!(
+                    "-f lavfi -i testsrc=size=64x48:rate={rate},select='{which}' \
+                     -f lavfi -i sine=frequency=440:sample_rate=44100 -t {seconds} \
+                     -fps_mode passthrough -c:v libx264 -bf {between} -pix_fmt yuv420p \
+                     -force_key_frames expr:gte(t,n_forced*{piece}) -c:a aac \
+                     -f hls -hls_time {piece} -hls_playlist_type vod"
+                ),
+                &list,
+            );
+            let pieces: Vec<PathBuf> = (0..)
+                .map(|number| dir.join(format!("list{number}.ts")))
+                .take_while(|piece| piece.exists())
+                .collect();
+            assert!(pieces.len() > 2, "{name}");
+            let out = joined(&name, pieces, VideoCodec::H264);
+
+            // As far from the start of the sound as they were.
+            let [got, want] = [&out, &list].map(|file| {
+                let start = packets(file, "a")[0].0;
+                let shown = packets(file, "v");
+                shown.iter().map(|(at, _)| at - start).collect::<Vec<_>>()
+            });
+            assert_eq!(got.len(), want.len(), "{name}");
+            for (got, want) in got.iter().zip(&want) {
+                assert!((got - want).abs() < 0.001, "{name}: {got}, not {want}");
+            }
+            decoded(&out, "v");
+            decoded(&out, "a");
+        }
+    }
+}
