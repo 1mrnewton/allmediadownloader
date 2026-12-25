@@ -6,6 +6,7 @@
 
 mod container;
 mod control;
+mod disk;
 mod error;
 mod fetch;
 mod limits;
