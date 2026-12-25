@@ -12,6 +12,7 @@ mod log;
 mod paths;
 mod stop;
 mod ui;
+mod wait;
 
 use std::{io::Write, process::ExitCode};
 
@@ -38,7 +39,7 @@ fn main() -> ExitCode {
         Command::Info(i) => {
             let url = link::parse(&i.url, "info");
             log::start("info", url.as_ref().ok(), i.verbose);
-            url.and_then(|url| run(async { print(&info::info(url, i.headers).await?) }))
+            url.and_then(|url| run(async { print(&info::info(url, i).await?) }))
         }
         Command::Get(g) => {
             let url = link::parse(&g.url, "get");

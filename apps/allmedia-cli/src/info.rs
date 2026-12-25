@@ -9,17 +9,26 @@ use allmedia_core::{
     Playlist, PlaylistEntry, Protocol, Url,
 };
 
-use crate::{Result, stop::Stop, ui};
+use crate::{
+    Result,
+    args::InfoArgs,
+    stop::Stop,
+    ui::{self, Screen},
+    wait::Look,
+};
 
 /// How many entries of a playlist are printed.
 const MAX_ENTRIES: usize = 20;
 
 /// Looks at the link and returns the text to print.
-pub(crate) async fn info(url: Url, headers: Vec<(String, String)>) -> Result<String> {
+pub(crate) async fn info(url: Url, args: InfoArgs) -> Result<String> {
+    let mut screen = Screen::new(args.verbose);
+    let mut look = Look::start(&mut screen);
     // Everything stays in memory, and the download folder is never used:
     // this core only looks.
     let core = Core::spawn(CoreConfig::new(PathBuf::new())).await?;
-    let found = core.inspect_with(url.as_str(), headers).await;
+    let answer = core.inspect_with(url.as_str(), args.headers);
+    let found = look.wait_for(&mut screen, answer).await;
     // An error means it has stopped already.
     let _ = core.shutdown().await;
     Ok(match found? {

@@ -103,6 +103,9 @@ impl Sandbox {
     }
 }
 
+/// The first words of a command that asks a server, as a line.
+const LOOKING: &str = "Looking at the link…\n";
+
 /// Waits for the process, at most a minute.
 fn finish(mut child: Child) -> Ran {
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -813,7 +816,7 @@ async fn verbose_shows_the_log_while_it_is_written() {
     );
     assert!(!ran.out.lines().any(is_log_line), "{}", ran.out);
     let ran = sandbox.run(&["info", link.as_str()]).ok();
-    assert!(ran.err.is_empty(), "{}", ran.err);
+    assert_eq!(ran.err, LOOKING);
 
     // The level can be set from outside.
     let before = sandbox.log().len();
@@ -904,7 +907,7 @@ async fn info_works_without_a_log() {
         let ran = sandbox.run(&["info", server.url().as_str()]).ok();
         assert!(ran.out.contains("1.5 KiB (1536 bytes)"), "{}", ran.out);
         let lines: Vec<&str> = ran.err.lines().collect();
-        assert_eq!(lines.len(), 1, "{}", ran.err);
+        assert_eq!(lines.len(), 2, "{}", ran.err);
         assert!(lines[0].starts_with("warning: "), "{}", ran.err);
         assert!(lines[0].contains("amd.log"), "{}", ran.err);
     };

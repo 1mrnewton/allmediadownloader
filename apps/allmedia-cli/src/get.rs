@@ -13,7 +13,7 @@
 
 use std::{
     ffi::OsStr,
-    io::{ErrorKind, IsTerminal},
+    io::ErrorKind,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -33,7 +33,8 @@ use crate::{
     dest::{Dest, options_key},
     paths,
     stop::Stop,
-    ui,
+    ui::{self, Screen},
+    wait::{Flow, Look},
 };
 
 /// How often the status is drawn: in place on a terminal, and as a line of
@@ -80,9 +81,13 @@ pub(crate) async fn get(url: Url, args: GetArgs) -> Result<()> {
         *per_host = n.max(*per_host);
     }
 
+    // Whoever reads the first words can press Ctrl-C.
     let interrupts = interrupts()?;
+    let mut screen = Screen::new(args.verbose);
+    let look = Look::start(&mut screen);
     let core = Core::spawn(config).await?;
     let events = core.subscribe();
+    let limit = args.limit.unwrap_or(0);
     let mut run = Run {
         core,
         stopped: false,
@@ -90,10 +95,9 @@ pub(crate) async fn get(url: Url, args: GetArgs) -> Result<()> {
         interrupts,
         dest,
         options,
-        // Lines of the log would land in the middle of a status line that
-        // redraws in place.
-        live: std::io::stderr().is_terminal() && !args.verbose,
-        line_open: false,
+        screen,
+        look,
+        flow: Flow::new(limit),
         last_draw: None,
     };
     let mut request = AddRequest::new(url);
@@ -102,7 +106,7 @@ pub(crate) async fn get(url: Url, args: GetArgs) -> Result<()> {
     request.filename = run.dest.filename();
     // This follows one job. A list fails and says how many items it has.
     request.expand = false;
-    let end = run.drive(request, args.limit.unwrap_or(0)).await;
+    let end = run.drive(request, limit).await;
     run.close().await;
     let (keep, result) = match end {
         Ok(End::Nothing(result)) => (false, result),
@@ -179,11 +183,9 @@ struct Run {
     interrupts: mpsc::UnboundedReceiver<()>,
     dest: Dest,
     options: Options,
-    /// The status line redraws in place. If not, it is a new line now and
-    /// then.
-    live: bool,
-    /// The cursor is at the end of a status line.
-    line_open: bool,
+    screen: Screen,
+    look: Look,
+    flow: Flow,
     last_draw: Option<Instant>,
 }
 
@@ -215,11 +217,11 @@ impl Run {
                 }
                 if let Some(job) = old {
                     if !same && job.downloaded > 0 && !is_finished(&job) {
-                        eprintln!(
+                        self.screen.say(format_args!(
                             "The last run used other headers or another format; \
                              its partial download ({}) is replaced.",
                             of_total(&job)
-                        );
+                        ));
                     }
                     // Takes the partial file along, so its name is free.
                     self.core.remove(job.id, false).await?;
@@ -233,12 +235,17 @@ impl Run {
             }
         };
         let resuming = saved.is_some();
+        // What is behind the link is known, and has been said.
         let mut announced = false;
 
         loop {
             let event = tokio::select! {
                 Some(()) = self.interrupts.recv() => return Ok(self.stop(job).await),
                 event = self.events.recv() => event,
+                () = self.look.goes_on(), if !announced => {
+                    self.look.tell(&mut self.screen);
+                    continue;
+                }
             };
             match event {
                 Ok(CoreEvent::Added(v) | CoreEvent::Changed(v)) if v.id == job.id => job = v,
@@ -250,10 +257,11 @@ impl Run {
                         && let Some(lost) = started_over(before, p)
                     {
                         saved = None;
+                        announced = true;
                         self.say_continuing(&job, before, lost);
                     }
                     if saved.is_none() {
-                        self.draw(p);
+                        self.draw(p, &job.state);
                     }
                 }
                 // Too slow for the events: the list has what they said.
@@ -286,12 +294,14 @@ impl Run {
     /// Ctrl-C: the core pauses the download and saves it. A second Ctrl-C
     /// doesn't wait for that.
     async fn stop(&mut self, mut job: JobView) -> End {
-        self.end_line();
-        eprintln!("Pausing… (press Ctrl-C again to stop immediately)");
+        self.screen
+            .say("Pausing… (press Ctrl-C again to stop immediately)");
         tokio::select! {
             _ = self.core.shutdown() => self.stopped = true,
             Some(()) = self.interrupts.recv() => {
-                eprintln!("Stopped immediately. Run the same command again to resume from the last save.");
+                self.screen.say(
+                    "Stopped immediately. Run the same command again to resume from the last save.",
+                );
                 std::process::exit(130);
             }
         }
@@ -312,32 +322,35 @@ impl Run {
             _ => {}
         }
         if job.downloaded > 0 {
-            eprintln!(
+            self.screen.say(format_args!(
                 "Paused at {}. Run the same command again to resume.",
                 of_total(&job)
-            );
+            ));
         } else if job.dest.is_none() {
-            eprintln!("Cancelled before the download started.");
+            self.screen.say("Cancelled before the download started.");
             return End::Nothing(Err(Stop::Interrupted));
         } else if job.state == JobState::Downloading {
             // It didn't stop in time; the core saved what it had.
-            eprintln!("Paused. Run the same command again to resume.");
+            self.screen
+                .say("Paused. Run the same command again to resume.");
         } else {
-            eprintln!("Stopped. Nothing could be kept, so the next run starts over.");
+            self.screen
+                .say("Stopped. Nothing could be kept, so the next run starts over.");
         }
         End::Kept(Err(Stop::Interrupted))
     }
 
     /// The file is complete: put it in its place and forget the job.
     async fn finish(&mut self, job: &JobView) -> End {
-        self.end_line();
         let Some(saved) = &job.dest else {
             let why = "the core didn't say where it saved the file";
             return End::Nothing(Err(Stop::failed(why)));
         };
         match self.dest.place(saved) {
             Ok(path) => {
-                eprintln!("Saved {} ({})", path.display(), ui::bytes(job.downloaded));
+                let size = ui::bytes(job.downloaded);
+                self.screen
+                    .say(format_args!("Saved {} ({size})", path.display()));
                 // The database is deleted next; this is for when it can't be.
                 self.forget(job.id).await;
                 End::Nothing(Ok(()))
@@ -349,12 +362,11 @@ impl Run {
     }
 
     async fn failed(&mut self, job: &JobView, reason: String) -> End {
-        self.end_line();
         let keep = if job.downloaded > 0 {
-            eprintln!(
+            self.screen.say(format_args!(
                 "Progress kept ({}). Run the same command to retry.",
                 of_total(job)
-            );
+            ));
             true
         } else {
             // Nothing to continue, so nothing to keep. After Ctrl-C the core
@@ -388,51 +400,57 @@ impl Run {
     }
 
     fn say_downloading(&mut self, job: &JobView) {
-        eprintln!(
-            "Downloading {} ({})",
-            self.shown(job).display(),
-            job.total.map_or("size unknown".into(), ui::bytes)
-        );
+        let path = self.dest.shown(core_path(job)).display();
+        let total = job.total.map_or("size unknown".into(), ui::bytes);
+        self.screen
+            .say(format_args!("Downloading {path} ({total})"));
     }
 
     /// The core doesn't say whether the engine used the saved part, so
     /// unless it is known to be lost, this says only what is known.
     fn say_continuing(&mut self, job: &JobView, saved: u64, lost: bool) {
         let saved = ui::bytes(saved);
-        let path = self.shown(job).display();
+        let path = self.dest.shown(core_path(job)).display();
         if lost {
-            eprintln!("The saved part of {path} ({saved}) can't be used any more; starting over.");
+            self.screen.say(format_args!(
+                "The saved part of {path} ({saved}) can't be used any more; starting over."
+            ));
         } else {
             let total = job.total.map_or("size unknown".into(), ui::bytes);
-            eprintln!("Downloading {path} ({total}; {saved} saved by the last run)");
+            self.screen.say(format_args!(
+                "Downloading {path} ({total}; {saved} saved by the last run)"
+            ));
         }
     }
 
-    fn shown<'a>(&'a self, job: &'a JobView) -> &'a Path {
-        let core = job.dest.as_deref().unwrap_or(Path::new(&job.name));
-        self.dest.shown(core)
-    }
-
-    fn draw(&mut self, p: &JobProgress) {
-        let every = if self.live { DRAW_LIVE } else { DRAW_LINES };
+    fn draw(&mut self, p: &JobProgress, state: &JobState) {
         let now = Instant::now();
+        let silence = self.flow.silence(p, now);
+        let live = self.screen.is_live();
+        let every = if live { DRAW_LIVE } else { DRAW_LINES };
         if self
             .last_draw
             .is_some_and(|last| now.duration_since(last) < every)
         {
             return;
         }
-        ui::draw(p, self.live);
         self.last_draw = Some(now);
-        self.line_open = self.live;
-    }
-
-    /// Moves off the status line, so a message doesn't land on it.
-    fn end_line(&mut self) {
-        if std::mem::take(&mut self.line_open) {
-            eprintln!();
+        let amount = ui::amount(p);
+        if *state == JobState::Finalizing {
+            // Everything is there, so nothing arrives any more.
+            self.screen
+                .passing(format_args!("{amount}  putting the file together…"));
+        } else if let Some(silence) = silence {
+            self.screen.passing(format_args!("{amount}  {silence}"));
+        } else {
+            self.screen.lasting(ui::status(p));
         }
     }
+}
+
+/// Where the core puts the file, or as much of that as is known.
+fn core_path(job: &JobView) -> &Path {
+    job.dest.as_deref().unwrap_or(Path::new(&job.name))
 }
 
 /// Whether the engine started over instead of going on from the `saved`

@@ -1,6 +1,10 @@
-//! Terminal progress output.
+//! What the user reads while a command runs.
 
-use std::io::Write;
+use std::{
+    fmt::Display,
+    io::{IsTerminal, Write},
+    time::Duration,
+};
 
 use allmedia_core::JobProgress;
 
@@ -50,34 +54,119 @@ pub(crate) fn sentence(words: &str) -> String {
     }
 }
 
-/// One status line. A live one redraws in place on a terminal; otherwise it
-/// prints a new line each time (for files, CI and `-v`).
-pub(crate) fn draw(p: &JobProgress, live: bool) {
+/// How long something has taken, without more digits than anybody needs.
+pub(crate) fn waited(time: Duration) -> String {
+    match time.as_secs() {
+        secs @ ..120 => format!("{secs} s"),
+        secs => format!("{} min", secs / 60),
+    }
+}
+
+/// How far a download is, on one line.
+pub(crate) fn status(p: &JobProgress) -> String {
+    let eta = p
+        .eta_secs
+        .map_or(String::new(), |s| format!("  ETA {}", duration(s)));
+    format!(
+        "{}  {}/s  {} conn{eta}",
+        amount(p),
+        bytes(p.speed),
+        p.connections
+    )
+}
+
+/// The part of [`status`] that is true also when nothing moves.
+pub(crate) fn amount(p: &JobProgress) -> String {
     let percent = match p.total {
         None => "   ?  ".to_owned(),
         Some(0) => "100.0%".to_owned(),
         Some(t) => format!("{:5.1}%", (p.downloaded as f64 / t as f64).min(1.0) * 100.0),
     };
-    let size = match p.total {
-        Some(t) => format!("{} / {}", bytes(p.downloaded), bytes(t)),
-        None => bytes(p.downloaded),
-    };
-    let eta = p
-        .eta_secs
-        .map_or(String::new(), |s| format!("  ETA {}", duration(s)));
-    let line = format!(
-        "{percent}  {size}  {}/s  {} conn{eta}",
-        bytes(p.speed),
-        p.connections
-    );
-    let mut err = std::io::stderr().lock();
-    if live {
-        // \r + clear-to-end-of-line, so a shorter line leaves no leftovers.
-        let _ = write!(err, "\r{line}\x1b[K");
-    } else {
-        let _ = writeln!(err, "{line}");
+    match p.total {
+        Some(t) => format!("{percent}  {} / {}", bytes(p.downloaded), bytes(t)),
+        None => format!("{percent}  {}", bytes(p.downloaded)),
     }
-    let _ = err.flush();
+}
+
+/// Standard error as the user sees it: messages, and below them at most one
+/// line that changes.
+///
+/// On a terminal that line is redrawn in place. Elsewhere, and between the
+/// lines of the log (`-v`), each state of it is a line of its own.
+#[derive(Debug)]
+pub(crate) struct Screen {
+    live: bool,
+    line: Line,
+}
+
+/// What stands on the line that changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Line {
+    Empty,
+    /// Something that is only true for now. The next message takes its place.
+    Passing,
+    /// Something to look back at. The next message goes below it.
+    Lasting,
+}
+
+/// Clears from the cursor to the end of the line.
+const CLEAR: &str = "\x1b[K";
+
+impl Screen {
+    pub(crate) fn new(verbose: bool) -> Self {
+        Self {
+            live: std::io::stderr().is_terminal() && !verbose,
+            line: Line::Empty,
+        }
+    }
+
+    pub(crate) fn is_live(&self) -> bool {
+        self.live
+    }
+
+    /// A message, which stays.
+    pub(crate) fn say(&mut self, text: impl Display) {
+        self.free();
+        eprintln!("{text}");
+    }
+
+    /// Shows what is going on at the moment.
+    pub(crate) fn passing(&mut self, text: impl Display) {
+        self.draw(text, Line::Passing);
+    }
+
+    /// Shows how far the download is.
+    pub(crate) fn lasting(&mut self, text: impl Display) {
+        self.draw(text, Line::Lasting);
+    }
+
+    fn draw(&mut self, text: impl Display, line: Line) {
+        let mut err = std::io::stderr().lock();
+        // Nobody to tell is no reason to stop a download.
+        let _ = if self.live {
+            self.line = line;
+            // The end is cleared, so a shorter line leaves no leftovers.
+            write!(err, "\r{text}{CLEAR}")
+        } else {
+            writeln!(err, "{text}")
+        };
+        let _ = err.flush();
+    }
+
+    /// Leaves the cursor at the start of an empty line.
+    fn free(&mut self) {
+        match std::mem::replace(&mut self.line, Line::Empty) {
+            Line::Empty => {}
+            Line::Passing => eprint!("\r{CLEAR}"),
+            Line::Lasting => eprintln!(),
+        }
+    }
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        self.free();
+    }
 }
 
 #[cfg(test)]
@@ -92,6 +181,9 @@ mod tests {
         assert_eq!(bytes(5 * 1024 * 1024 * 1024), "5.0 GiB");
         assert_eq!(duration(75), "1:15");
         assert_eq!(duration(3725), "1:02:05");
+        assert_eq!(waited(Duration::from_millis(11_900)), "11 s");
+        assert_eq!(waited(Duration::from_secs(119)), "119 s");
+        assert_eq!(waited(Duration::from_secs(120)), "2 min");
         assert_eq!(one_line(" a\n b\u{1b}[2J\t"), "a b [2J");
         assert_eq!(sentence("it is a\nstream"), "It is a stream.");
     }
