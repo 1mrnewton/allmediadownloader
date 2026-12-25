@@ -70,8 +70,10 @@ mod copy;
 mod fault;
 mod files;
 mod heads;
+mod input;
 mod job;
 mod language;
+mod mp4;
 mod support;
 mod timing;
 
@@ -80,7 +82,10 @@ use allmedia_media::{
     Support, Unsupported,
 };
 
-use crate::copy::{Input, Job, Take};
+use crate::{
+    copy::Job,
+    input::{Input, Take},
+};
 
 /// The backend's name, as a router and the settings know it.
 const NAME: &str = "cutlass";

@@ -21,51 +21,25 @@
 //! What one sample is too short to take up is therefore still owed when the
 //! next one comes, and is taken from that one.
 
-use std::{
-    path::{Path, PathBuf},
-    rc::Rc,
-};
+use std::rc::Rc;
 
 use allmedia_media::{
-    AudioCodec, Container, MediaError, MediaOutput, Output, Progress, StreamDesc, StreamKind,
-    VideoCodec,
+    Container, MediaError, MediaOutput, Output, Progress, StreamDesc, StreamKind,
 };
 use cutlass_isobmff::{
-    CodecId, Demux as _, Edit, Error, FileBrand, IsoBmff, IsoBmffMux, MediaKind, Mux as _,
-    MuxOptions, Packet, Stream, StreamParams,
+    Edit, Error, FileBrand, IsoBmffMux, Mux as _, MuxOptions, Packet, StreamParams,
 };
 
 use crate::{
     NAME,
     clock::{Clock, StartsAgain},
     fault,
-    files::{Pieces, Scratch, Sink, Watch, WriteFault},
-    heads::{self, Head},
+    files::{Scratch, Sink, Watch, WriteFault},
+    input::{self, Found, Input, Opened, Samples, Step},
     job::Control,
     language,
     timing::{self, Cut, Span},
 };
-
-/// Which tracks of an input go into the output.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Take {
-    /// Every video and audio track.
-    All,
-    /// The first audio track and nothing else.
-    FirstAudio,
-}
-
-/// One input: a file, or the pieces of a stream in playing order.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Input {
-    pub(crate) paths: Vec<PathBuf>,
-    /// What the operation says the input holds.
-    pub(crate) streams: Vec<StreamDesc>,
-    pub(crate) take: Take,
-    /// Whether the pieces of a stream came without the piece that describes
-    /// them, which changes what is said when they cannot be read.
-    pub(crate) bare_pieces: bool,
-}
 
 /// A whole copy: what is read and where it goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,12 +58,11 @@ const SHORTEST_SAMPLE: i64 = 1;
 
 /// One track on its way from an input to the output.
 struct Track {
-    /// The track's id in its input.
-    from: u32,
     /// The track's id in the output.
     to: u32,
     timescale: u32,
-    kind: StreamKind,
+    /// The track as the input describes it.
+    params: StreamParams,
     edits: Vec<Cut>,
     /// What the output is told about the track.
     wrote: StreamDesc,
@@ -107,6 +80,33 @@ struct Track {
 }
 
 impl Track {
+    fn new(found: Found) -> Self {
+        Self {
+            to: 0,
+            timescale: found.params.timescale.get(),
+            params: found.params,
+            edits: found.edits,
+            wrote: found.wrote,
+            first_decode: None,
+            clock: 0,
+            held: None,
+            first_shown: 0,
+            last_shown_end: 0,
+            samples: 0,
+        }
+    }
+
+    /// A track as the output is told about it: everything the input said,
+    /// with a new number and, where the operation names one, a language.
+    fn outgoing(&self) -> StreamParams {
+        let mut params = self.params.clone();
+        params.track_id = self.to;
+        if let Some(code) = self.wrote.language.as_deref().and_then(language::code) {
+            params.language = code;
+        }
+        params
+    }
+
     /// Takes the next sample of the track and returns the one before it,
     /// ready to write. `correction` is what the input's clock takes off the
     /// sample's decode time.
@@ -174,20 +174,26 @@ struct Next {
 
 /// One input while it is read.
 struct Reading<'a> {
-    pieces: Pieces<'a>,
-    demux: IsoBmff,
+    samples: Box<dyn Samples + 'a>,
     movie_timescale: u32,
     tracks: Vec<Track>,
     clock: Clock,
-    /// The number of the file the samples come from at present.
-    file: usize,
-    /// How many files have been looked at for the times they start with.
-    looked_at: usize,
     /// The sample read ahead, to tell whose turn it is.
     next: Option<Next>,
 }
 
-impl Reading<'_> {
+impl<'a> Reading<'a> {
+    fn new(opened: Opened<'a>) -> Self {
+        let tracks: Vec<Track> = opened.tracks.into_iter().map(Track::new).collect();
+        Self {
+            samples: opened.samples,
+            movie_timescale: opened.movie_timescale,
+            clock: Clock::new(tracks.iter().map(|track| track.timescale)),
+            tracks,
+            next: None,
+        }
+    }
+
     /// Reads ahead until the next sample to copy is there or the input has
     /// ended.
     fn advance(&mut self, control: &Control) -> Result<(), MediaError> {
@@ -195,33 +201,20 @@ impl Reading<'_> {
             if control.stopped() {
                 return Err(MediaError::Cancelled);
             }
-            let packet = match self.demux.read_packet(&mut self.pieces) {
-                Ok(Some(packet)) => packet,
-                Ok(None) => {
-                    // It may have stopped before the end.
-                    self.look(self.pieces.files(), control)?;
-                    break;
+            let (track, packet) = match self.samples.next(control)? {
+                None => break,
+                Some(Step::File(heads)) => {
+                    self.clock.enter(&heads);
+                    continue;
                 }
-                Err(error) => {
-                    return Err(misread(&mut self.pieces, control, self.looked_at, &error));
-                }
+                Some(Step::Sample { track, packet }) => (track, packet),
             };
-            if let Some(file) = self.pieces.passed_fragment()
-                && file != self.file
-            {
-                self.reach(file, control)?;
-            }
-            let track = self
-                .tracks
-                .iter()
-                .position(|track| track.from == packet.track_id);
-            let Some(track) = track else { continue };
             let correction = self
                 .clock
                 .sample(track, packet.dts, packet.duration)
                 .map_err(|StartsAgain| {
                     MediaError::unreadable(
-                        self.pieces.path(self.file).unwrap_or(Path::new("")),
+                        self.samples.path(),
                         "the times inside it start again part-way, so its picture and sound can't be kept together",
                     )
                 })?;
@@ -232,28 +225,6 @@ impl Reading<'_> {
             });
         }
         Ok(())
-    }
-
-    /// Goes on to a later file of the input: reads when each track starts in
-    /// it, and has the clock decide what happened between the two. The files
-    /// in between hold no fragments, but have to end where they should.
-    fn reach(&mut self, file: usize, control: &Control) -> Result<(), MediaError> {
-        let heads = self.look(file + 1, control)?;
-        self.clock.enter(&heads);
-        self.file = file;
-        Ok(())
-    }
-
-    /// Looks at the files before number `end` that have not been looked at.
-    /// Returns when each track starts in the last of them.
-    fn look(&mut self, end: usize, control: &Control) -> Result<Vec<Option<Head>>, MediaError> {
-        let ids: Vec<u32> = self.tracks.iter().map(|track| track.from).collect();
-        let mut heads = Vec::new();
-        while self.looked_at < end {
-            heads = heads::read(&mut self.pieces, control, self.looked_at, &ids)?;
-            self.looked_at += 1;
-        }
-        Ok(heads)
     }
 
     /// Hands the next sample to its track, and returns the one of that
@@ -288,14 +259,14 @@ pub(crate) fn run(job: &Job, control: &Control) -> Result<MediaOutput, MediaErro
     // output's folder as it was.
     let mut readings = Vec::with_capacity(job.inputs.len());
     for input in &job.inputs {
-        readings.push(open(input, &watch)?);
+        readings.push(Reading::new(input::open(input, &watch)?));
     }
     number(&mut readings);
-    let total: u64 = readings.iter().map(|reading| reading.pieces.len()).sum();
+    let total: u64 = readings.iter().map(|reading| reading.samples.len()).sum();
     watch.expect(total);
 
     let scales: Vec<(u32, bool)> = tracks(&readings)
-        .map(|track| (track.timescale, track.kind == StreamKind::Video))
+        .map(|track| (track.timescale, track.wrote.kind() == StreamKind::Video))
         .collect();
     let movie_timescale = timing::movie_timescale(&scales);
 
@@ -319,14 +290,9 @@ pub(crate) fn run(job: &Job, control: &Control) -> Result<MediaOutput, MediaErro
     );
     for reading in &readings {
         for track in &reading.tracks {
-            let params = reading
-                .demux
-                .streams()
-                .iter()
-                .find(|stream| stream.params.track_id == track.from)
-                .map(|stream| outgoing(stream, track))
-                .ok_or_else(|| MediaError::backend(NAME, "a track went missing"))?;
-            let id = mux.add_stream(&params).map_err(|e| write_failed(&e))?;
+            let id = mux
+                .add_stream(&track.outgoing())
+                .map_err(|e| write_failed(&e))?;
             if id != track.to {
                 return Err(MediaError::backend(NAME, "the tracks were numbered apart"));
             }
@@ -437,257 +403,22 @@ fn number(readings: &mut [Reading<'_>]) {
     }
 }
 
-/// The error for a failure to read an input, naming the file that is at
-/// fault. A file that does not end where its last box does fails only when
-/// the demuxer is in a later one, so those from number `from` on are looked
-/// at first.
-fn misread(pieces: &mut Pieces<'_>, control: &Control, from: usize, error: &Error) -> MediaError {
-    let reading = pieces.reading().unwrap_or(0);
-    if !control.stopped() && !pieces.failed() {
-        for file in from..reading {
-            if let Err(error) = heads::read(pieces, control, file, &[]) {
-                return error;
-            }
-        }
-    }
-    fault::read_failed(pieces, control, reading, error)
-}
-
-/// Opens one input and picks the tracks to copy from it.
-fn open<'a>(input: &Input, watch: &'a Watch<'a>) -> Result<Reading<'a>, MediaError> {
-    let mut pieces = Pieces::open(&input.paths, watch)?;
-    let demux = match IsoBmff::open(&mut pieces) {
-        Ok(demux) => demux,
-        Err(error) => {
-            let bare = input.bare_pieces
-                && !watch.control.stopped()
-                && matches!(
-                    error,
-                    Error::NotThisFamily
-                        | Error::Missing {
-                            what: "moov" | "ftyp"
-                        }
-                );
-            if bare && let Some(path) = pieces.first_path() {
-                return Err(MediaError::unreadable(
-                    path,
-                    "it is a piece of a stream, and the piece that describes the stream is missing",
-                ));
-            }
-            return Err(misread(&mut pieces, watch.control, 0, &error));
-        }
-    };
-    let path = pieces
-        .first_path()
-        .map(Path::to_path_buf)
-        .unwrap_or_default();
-    let unreadable = |reason: String| MediaError::unreadable(&path, reason);
-
-    if let Some(stream) = demux.streams().iter().find(|stream| protected(stream)) {
-        return Err(unreadable(format!(
-            "it is protected (DRM, \"{}\"), and protected media can't be copied",
-            String::from_utf8_lossy(&stream.params.sample_entry)
-        )));
-    }
-
-    let mut tracks = Vec::new();
-    let mut seen = [0usize; 2];
-    for stream in demux.streams() {
-        let kind = match stream.params.kind {
-            MediaKind::Video(_) => StreamKind::Video,
-            MediaKind::Audio(_) => StreamKind::Audio,
-            // Chapter, timecode and metadata tracks are left behind.
-            MediaKind::Data => continue,
-        };
-        let nth = &mut seen[usize::from(kind == StreamKind::Audio)];
-        let ordinal = *nth;
-        *nth += 1;
-        match input.take {
-            Take::All => {}
-            Take::FirstAudio if kind == StreamKind::Audio && ordinal == 0 => {}
-            Take::FirstAudio => continue,
-        }
-        let codec = copyable(stream).map_err(&unreadable)?;
-        if stream.display != Default::default() {
-            return Err(MediaError::backend(
-                NAME,
-                format!(
-                    "the video in {} is stored turned on its side, and the turn can't be carried over yet",
-                    path.display()
-                ),
-            ));
-        }
-        // The operation's own word on the track's language comes first,
-        // then the file's.
-        let said = input
-            .streams
-            .iter()
-            .filter(|desc| desc.kind() == kind)
-            .nth(ordinal)
-            .and_then(|desc| desc.language.clone());
-        let language = said.or_else(|| language::tag(stream.params.language));
-        let mut wrote = StreamDesc::new(codec);
-        wrote.language = language;
-        tracks.push(Track {
-            from: stream.params.track_id,
-            to: 0,
-            timescale: stream.params.timescale.get(),
-            kind,
-            edits: stream
-                .edits
-                .iter()
-                .map(|edit| Cut {
-                    duration: edit.segment_duration,
-                    media_time: edit.media_time,
-                    rate: edit.media_rate,
-                })
-                .collect(),
-            wrote,
-            first_decode: None,
-            clock: 0,
-            held: None,
-            first_shown: 0,
-            last_shown_end: 0,
-            samples: 0,
-        });
-    }
-
-    // What the operation says the input holds has to be there.
-    let wanted: &[StreamKind] = match input.take {
-        Take::All => &[StreamKind::Video, StreamKind::Audio],
-        Take::FirstAudio => &[StreamKind::Audio],
-    };
-    for kind in wanted {
-        let promised =
-            input.take == Take::FirstAudio || input.streams.iter().any(|desc| desc.kind() == *kind);
-        if promised && !tracks.iter().any(|track| track.kind == *kind) {
-            return Err(unreadable(match kind {
-                StreamKind::Video => "it has no video track".into(),
-                _ => "it has no audio track".into(),
-            }));
-        }
-    }
-    if tracks.is_empty() {
-        return Err(unreadable("it has no video or audio track".into()));
-    }
-
-    let movie_timescale = demux.movie_timescale().get();
-    // Opening the input went as far as its first fragment, and reading
-    // samples starts there again.
-    pieces.passed_fragment();
-    let clock = Clock::new(tracks.iter().map(|track| track.timescale));
-    Ok(Reading {
-        pieces,
-        demux,
-        movie_timescale,
-        tracks,
-        clock,
-        file: 0,
-        looked_at: 0,
-        next: None,
-    })
-}
-
-/// Whether a track's samples are encrypted: its sample entry is one of the
-/// `enc*` codes ISO/IEC 23001-7 wraps a protected track in.
-fn protected(stream: &Stream) -> bool {
-    matches!(
-        &stream.params.sample_entry,
-        b"encv" | b"enca" | b"encs" | b"enct" | b"encm" | b"encu"
-    ) || matches!(stream.params.codec, CodecId::Unknown([b'e', b'n', b'c', _]))
-}
-
-/// The codec of a track that can be copied, or why it cannot.
-fn copyable(stream: &Stream) -> Result<allmedia_media::Codec, String> {
-    let entry = stream.params.sample_entry;
-    let code = String::from_utf8_lossy(&entry).into_owned();
-    let what = match stream.params.kind {
-        MediaKind::Video(_) => "video",
-        _ => "audio",
-    };
-    match (stream.params.codec, &entry) {
-        // Without the decoder's settings the copy could not be played. A
-        // sound track with none is also not known to be AAC at all: the
-        // settings are where an "mp4a" track says what it is.
-        (CodecId::H264 | CodecId::Hevc | CodecId::Av1 | CodecId::Aac, _)
-            if stream.params.extradata.is_empty() =>
-        {
-            Err(format!(
-                "its {what} (\"{code}\") comes without the settings a player needs to decode it"
-            ))
-        }
-        (CodecId::H264, b"avc1" | b"avc3") => Ok(VideoCodec::H264.into()),
-        (CodecId::Hevc, b"hvc1" | b"hev1") => Ok(VideoCodec::Hevc.into()),
-        (CodecId::Hevc, b"dvh1" | b"dvhe") => Err(format!(
-            "its video is Dolby Vision (\"{code}\"), which can't be copied yet"
-        )),
-        (CodecId::Av1, b"av01") => Ok(VideoCodec::Av1.into()),
-        (CodecId::Aac, b"mp4a") => Ok(AudioCodec::Aac.into()),
-        (codec, _) => {
-            let name = match name(codec) {
-                Some(name) => format!("{name} (\"{code}\")"),
-                None => format!("\"{code}\""),
-            };
-            Err(format!("its {what} is {name}, which can't be copied yet"))
-        }
-    }
-}
-
-/// A codec's name as people write it, for the ones a site may serve.
-fn name(codec: CodecId) -> Option<&'static str> {
-    Some(match codec {
-        CodecId::H264 => "H.264",
-        CodecId::Hevc => "HEVC",
-        CodecId::Av1 => "AV1",
-        CodecId::Vp8 => "VP8",
-        CodecId::Vp9 => "VP9",
-        CodecId::Mpeg4 => "MPEG-4 video",
-        CodecId::Mpeg2 => "MPEG-2 video",
-        CodecId::Aac => "AAC",
-        CodecId::Opus => "Opus",
-        CodecId::Mp3 => "MP3",
-        CodecId::Flac => "FLAC",
-        CodecId::Vorbis => "Vorbis",
-        CodecId::Alac => "Apple Lossless",
-        CodecId::Ac3 => "AC-3",
-        CodecId::Eac3 => "E-AC-3",
-        CodecId::Pcm => "uncompressed sound",
-        _ => return None,
-    })
-}
-
-/// A track as the output is told about it: everything the input said,
-/// with a new number and, where the operation names one, a language.
-fn outgoing(stream: &Stream, track: &Track) -> StreamParams {
-    let mut params = stream.params.clone();
-    params.track_id = track.to;
-    if let Some(code) = track.wrote.language.as_deref().and_then(language::code) {
-        params.language = code;
-    }
-    params
-}
-
 #[cfg(test)]
 mod tests {
-    use cutlass_isobmff::Timescale;
+    use allmedia_media::VideoCodec;
+    use cutlass_isobmff::{CodecId, Timescale};
 
     use super::*;
+    use crate::heads::Head;
 
     fn track() -> Track {
-        Track {
-            from: 7,
-            to: 1,
-            timescale: 1000,
-            kind: StreamKind::Video,
+        let mut track = Track::new(Found {
+            params: StreamParams::video(CodecId::H264, Timescale(1000), 64, 48),
             edits: vec![],
             wrote: StreamDesc::video(VideoCodec::H264),
-            first_decode: None,
-            clock: 0,
-            held: None,
-            first_shown: 0,
-            last_shown_end: 0,
-            samples: 0,
-        }
+        });
+        track.to = 1;
+        track
     }
 
     /// A 40 ms sample decoded at `dts` and shown `offset` later.
@@ -822,12 +553,5 @@ mod tests {
         let mut track = track();
         assert_eq!(track.last(), None);
         assert_eq!(track.span(), None);
-    }
-
-    #[test]
-    fn codecs_are_named_as_people_write_them() {
-        assert_eq!(name(CodecId::Mp3), Some("MP3"));
-        assert_eq!(name(CodecId::Vp9), Some("VP9"));
-        assert_eq!(name(CodecId::Unknown(*b"xxxx")), None);
     }
 }
