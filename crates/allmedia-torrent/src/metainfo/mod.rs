@@ -2,6 +2,8 @@
 //! seeds of BEP 19).
 
 mod error;
+mod info;
 mod path;
 
 pub use error::{Error, PathProblem, Unsupported};
+pub use info::{File, Info};
