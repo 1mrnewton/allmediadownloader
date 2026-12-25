@@ -51,9 +51,10 @@ use marker::Marker;
 use privacy::{Home, clean};
 use report::Facts;
 
-/// One run writes at most this many reports of panics that end the app, and
-/// as many of others. The first ones say most, and a crash is not to go
-/// unreported because downloads failed before it.
+/// One run keeps at most this many reports of panics that end the app, and as
+/// many of others: the first ones, which say most, and the newest. Whether a
+/// panic is caught is known only after its report was written, so a crash
+/// would go unreported if downloads that failed before it had used them up.
 const PER_RUN: u32 = 3;
 
 /// How much a report has of each, in bytes and lines.
@@ -110,7 +111,7 @@ impl Installed {
             return;
         }
         let run = &self.run;
-        if run.fatal.load(Ordering::Relaxed) > 0 {
+        if run.fatal.count.load(Ordering::Relaxed) > 0 {
             for report in report::of_run(&run.folder, &run.name) {
                 let _ = report::set_ended(report.path(), false);
             }
@@ -134,16 +135,71 @@ struct Run {
     home: Home,
     /// `None` if it could not be made.
     marker: Option<Marker>,
-    /// The number of the last report.
+    /// The number of the next report.
     number: AtomicU32,
-    /// How many there are of each kind.
-    fatal: AtomicU32,
-    caught: AtomicU32,
+    fatal: Kind,
+    caught: Kind,
+}
+
+/// The reports of one kind that this run wrote.
+#[derive(Debug, Default)]
+struct Kind {
+    count: AtomicU32,
+    /// The number of the report that the next one replaces, or 0.
+    newest: AtomicU32,
+}
+
+/// The report on a panic.
+#[derive(Debug, Clone, Copy)]
+struct Written {
+    number: u32,
+    /// Whether the panic ends the app, as far as can be told at once.
+    fatal: bool,
+    /// Whether the next report of its kind replaces it.
+    replaceable: bool,
 }
 
 thread_local! {
-    /// The number of the report on this thread's last panic, or 0.
-    static LAST: Cell<u32> = const { Cell::new(0) };
+    /// The report on this thread's last panic.
+    static LAST: Cell<Option<Written>> = const { Cell::new(None) };
+}
+
+impl Run {
+    fn path(&self, report: Written) -> PathBuf {
+        report::path(&self.folder, &self.name, report.number)
+    }
+
+    fn kind(&self, fatal: bool) -> &Kind {
+        if fatal { &self.fatal } else { &self.caught }
+    }
+
+    /// Every hook is done with the panic of this report. Not before that is
+    /// it known that the app goes on: a panic in a hook ends the process.
+    fn settle(&self, report: Written) {
+        if !report.fatal {
+            let _ = report::set_ended(&self.path(report), false);
+        }
+        if report.replaceable {
+            let newest = &self.kind(report.fatal).newest;
+            let number = newest.swap(report.number, Ordering::Relaxed);
+            if number > 0 {
+                let _ = fs::remove_file(self.path(Written { number, ..report }));
+            }
+        }
+    }
+
+    /// The app ends with the panic of this report after all. `false` if the
+    /// report is gone.
+    fn ends_with(&self, report: Written) -> bool {
+        // Another thread may panic right now. It must not replace this one.
+        let newest = &self.kind(report.fatal).newest;
+        let relaxed = Ordering::Relaxed;
+        let kept = !report.replaceable
+            || newest
+                .compare_exchange(report.number, 0, relaxed, relaxed)
+                .is_ok();
+        kept && report::set_ended(&self.path(report), true).is_ok()
+    }
 }
 
 /// Writes a report into `folder` whenever something panics from now on, and
@@ -169,9 +225,9 @@ pub fn install(folder: impl Into<PathBuf>, about: About) -> Installed {
         marker: Marker::make(&folder, &name),
         name,
         folder,
-        number: AtomicU32::new(0),
-        fatal: AtomicU32::new(0),
-        caught: AtomicU32::new(0),
+        number: AtomicU32::new(1),
+        fatal: Kind::default(),
+        caught: Kind::default(),
     });
     let before = panic::take_hook();
     // The hook keeps the marker, too, for as long as the process runs.
@@ -179,9 +235,8 @@ pub fn install(folder: impl Into<PathBuf>, about: About) -> Installed {
     panic::set_hook(Box::new(move |info| {
         let report = on_panic(&ours, info);
         before(info);
-        // Only now is it known: a panic in that hook ends the process.
-        if let Some(Written { path, fatal: false }) = report {
-            let _ = report::set_ended(&path, false);
+        if let Some(report) = report {
+            ours.settle(report);
         }
     }));
     Installed { run, last_run }
@@ -200,12 +255,6 @@ fn last_run(folder: &Path) -> LastRun {
     runs.iter().map(how).max().unwrap_or(LastRun::Clean)
 }
 
-struct Written {
-    path: PathBuf,
-    /// Whether the panic ends the app, once every hook is done with it.
-    fatal: bool,
-}
-
 /// Writes the report of a panic. It must not panic itself: that would end the
 /// process, and with it the app that would have gone on.
 ///
@@ -214,30 +263,28 @@ struct Written {
 #[inline(never)]
 fn on_panic(run: &Run, info: &PanicHookInfo<'_>) -> Option<Written> {
     let message = message(info);
-    let last = LAST.try_with(Cell::take).unwrap_or(0);
-    if last > 0 && is_aftermath(message) {
+    let last = LAST.try_with(Cell::take).unwrap_or(None);
+    if let Some(last) = last
+        && is_aftermath(message)
+        && run.ends_with(last)
+    {
         // The panic of a moment ago reached a place it cannot pass. Its own
         // report has the reason.
-        let path = report::path(&run.folder, &run.name, last);
-        let _ = report::set_ended(&path, true);
         return None;
     }
     let fatal = cfg!(panic = "abort")
         || thread::current().id() == run.main
         || is_aftermath(message)
         || message.starts_with(UNSAFE);
-    let written = if fatal { &run.fatal } else { &run.caught };
-    // Asked first, so that endless panics do not count it round to 0.
-    if written.load(Ordering::Relaxed) >= PER_RUN
-        || written.fetch_add(1, Ordering::Relaxed) >= PER_RUN
-    {
-        return None;
-    }
-    let number = run.number.fetch_add(1, Ordering::Relaxed) + 1;
-    let path = report::path(&run.folder, &run.name, number);
-    write_report(run, &path, info, message).ok()?;
-    let _ = LAST.try_with(|last| last.set(number));
-    Some(Written { path, fatal })
+    let count = run.kind(fatal).count.fetch_add(1, Ordering::Relaxed);
+    let report = Written {
+        number: run.number.fetch_add(1, Ordering::Relaxed),
+        fatal,
+        replaceable: count >= PER_RUN - 1,
+    };
+    write_report(run, &run.path(report), info, message).ok()?;
+    let _ = LAST.try_with(|last| last.set(Some(report)));
+    Some(report)
 }
 
 fn message<'a>(info: &'a PanicHookInfo<'_>) -> &'a str {

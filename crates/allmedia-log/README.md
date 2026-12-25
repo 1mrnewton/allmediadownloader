@@ -145,8 +145,9 @@ The last lines of the log:
   if there is a report that says so, and a kill if not. The run keeps a lock on
   its file, so a second copy that is still going is neither. On a file system
   without locks every run counts as one that ended well.
-- One run writes at most 3 reports of panics that ended the app and 3 of
-  others, and `install` keeps the newest 10.
+- One run keeps at most 3 reports of panics that ended the app and 3 of
+  others: the first two, and the newest in place of the one before it.
+  `install` keeps the newest 10 of all runs.
 - A report is about 50 KiB at most. On Unix only the owner can read it.
 - `unseen` passes over what is damaged or not ours. `mark_seen` renames the
   file, from `crash-…-new.txt` to `crash-….txt`.

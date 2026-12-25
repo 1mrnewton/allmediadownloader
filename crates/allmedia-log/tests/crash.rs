@@ -23,6 +23,7 @@ use std::{
     fmt::{self, Display},
     fs,
     io::{self, BufRead, BufReader, Read, Write},
+    ops::Range,
     panic::{self, catch_unwind},
     path::{Path, PathBuf},
     process::{self, Command, Output, Stdio},
@@ -48,7 +49,7 @@ const NO_ABORT: i32 = 134;
 /// The name of the user, whose home folder has a space in it.
 const USER: &str = "ama owusu";
 
-const CHECKS: [(&str, fn()); 14] = [
+const CHECKS: [(&str, fn()); 15] = [
     ("the_arguments_choose_checks", the_arguments_choose_checks),
     ("a_panic_on_the_main_thread", a_panic_on_the_main_thread),
     ("a_panic_on_another_thread", a_panic_on_another_thread),
@@ -64,6 +65,7 @@ const CHECKS: [(&str, fn()); 14] = [
     ("two_processes_at_once", two_processes_at_once),
     ("nothing_private_is_left", nothing_private_is_left),
     ("many_panics_make_few_files", many_panics_make_few_files),
+    ("a_crash_after_many_panics", a_crash_after_many_panics),
     ("a_folder_that_was_deleted", a_folder_that_was_deleted),
     ("a_folder_that_cannot_be_made", a_folder_that_cannot_be_made),
 ];
@@ -293,10 +295,38 @@ fn role(name: &str, folder: &Path) {
         }
         "many" => {
             let _installed = start();
-            for n in 0..20 {
-                let _ = thread::spawn(move || panic!("download {n} failed")).join();
+            fail_downloads(0..20);
+            // And at once.
+            let failing = |n| thread::spawn(move || panic!("download {n} failed"));
+            let threads: Vec<thread::JoinHandle<()>> = (20..40).map(failing).collect();
+            for thread in threads {
+                assert!(thread.join().is_err());
             }
             panic!("and then the app");
+        }
+        "late" => {
+            extern "C" fn callback() {
+                panic!("the reason");
+            }
+            exit_before_abort();
+            let _installed = start();
+            fail_downloads(0..5);
+            let _ = thread::spawn(|| callback()).join();
+            println!("goes on");
+        }
+        "late in hook" => {
+            panic::set_hook(Box::new(|info| {
+                if info.to_string().contains("the reason") {
+                    if !aborts() {
+                        process::exit(NO_ABORT);
+                    }
+                    panic!("the hook before panics, too");
+                }
+            }));
+            let _installed = start();
+            fail_downloads(0..5);
+            let _ = thread::spawn(|| panic!("the reason")).join();
+            println!("goes on");
         }
         "deleted" => {
             let installed = start();
@@ -311,6 +341,14 @@ fn role(name: &str, folder: &Path) {
             installed.ended();
         }
         other => unreachable!("{other}"),
+    }
+}
+
+/// One after the other, each on a thread that is caught.
+fn fail_downloads(numbers: Range<u32>) {
+    for n in numbers {
+        let run = move || panic!("download {n} failed");
+        assert!(thread::spawn(run).join().is_err());
     }
 }
 
@@ -680,12 +718,37 @@ fn many_panics_make_few_files() {
     let last = reports.last().unwrap();
     assert!(last.ended_the_app() && last.text().contains("and then the app"));
     assert!(!reports[..3].iter().any(Report::ended_the_app));
+    for (n, report) in reports[..2].iter().enumerate() {
+        let message = format!("\nMessage: download {n} failed\n");
+        assert!(report.text().contains(&message), "{}", report.text());
+    }
 
     for _ in 0..5 {
         app.run("many");
     }
     assert_eq!(app.last_run(), "Panicked");
     assert_eq!(app.reports().len(), 10);
+}
+
+fn a_crash_after_many_panics() {
+    // Neither is on the main thread: each looks like the ones before it until
+    // the process ends.
+    for role in ["late", "late in hook"] {
+        let app = App::new("late");
+        let run = app.run(role);
+        assert!(run.aborted() && !run.went_on(), "{run}");
+        let mut reports = app.reports();
+        let last = reports.pop().unwrap();
+        assert!(last.ended_the_app(), "{role}: {}", last.text());
+        assert!(
+            last.text().contains("\nMessage: the reason\n"),
+            "{role}: {}",
+            last.text()
+        );
+        assert!((2..=3).contains(&reports.len()), "{role}: {reports:?}");
+        assert!(!reports.iter().any(Report::ended_the_app));
+        assert_eq!(app.last_run(), "Panicked", "{role}");
+    }
 }
 
 fn a_folder_that_was_deleted() {
