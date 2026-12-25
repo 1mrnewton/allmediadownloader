@@ -3,11 +3,13 @@
 // of it. Every function that changes something returns whether it did.
 
 import { isAd, isProtectedService, web } from "./hosts.js";
-import { MAX_URL, belongsTo, classify, describe, fileName, followsAsVariant, keyOf, namedAsPiece } from "./media.js";
+import { MAX_URL, belongsTo, classify, describe, fileName, followsAsVariant, keyOf, namedAsPiece, placeKey } from "./media.js";
 
 export const MAX_ENTRIES = 50;
 /** So many different files fetched by the script of one player are pieces. */
 const PIECES = 3;
+/** So many addresses are remembered for one entry. */
+const MAX_KEYS = 20;
 /** A page that changes its address by script may fetch the video first. */
 const HEAD_START = 3000;
 
@@ -80,13 +82,14 @@ export function answered(tab, request) {
   }
   if (found.kind === "file" && request.script && isPieceOfStream(tab, request.frame)) return null;
 
-  const known = tab.entries.find((entry) => entry.keys.includes(key) || entry.keys.includes(first));
+  const known =
+    tab.entries.find((entry) => entry.keys.includes(key) || entry.keys.includes(first)) ?? sameSize(tab, request, found);
   if (known) {
     // The newest link is the one whose signature lasts longest.
     known.url = request.url;
     known.size = found.size ?? known.size;
     known.format = found.format ?? known.format;
-    for (const one of [key, first]) if (!known.keys.includes(one)) known.keys.push(one);
+    for (const one of [key, first]) if (!known.keys.includes(one) && known.keys.length < MAX_KEYS) known.keys.push(one);
     return known.id;
   }
   if (found.kind === "hls" && familyOf(tab, request)) return null;
@@ -137,7 +140,8 @@ export function reported(tab, items, { frame, url, at }) {
 
 /** The page asked for a key: for a script's player, or for the file `src`. */
 export function markProtected(tab, src) {
-  const key = src && keyOf(src);
+  // Without the query: rather one file too many than a protected one offered.
+  const key = src && placeKey(src);
   if (key) {
     if (tab.protectedKeys.includes(key)) return false;
     tab.protectedKeys.push(key);
@@ -151,7 +155,7 @@ export function markProtected(tab, src) {
 export function isProtected(tab, entry) {
   if (isProtectedService(tab.url) || isProtectedService(entry.url)) return true;
   if (tab.protected && STREAM_KINDS.has(entry.kind)) return true;
-  return entry.keys.some((key) => tab.protectedKeys.includes(key));
+  return entry.keys.some((key) => tab.protectedKeys.includes(placeKey(key)));
 }
 
 /**
@@ -164,7 +168,7 @@ export function isProtected(tab, entry) {
 export function playerOf(tab, { src, stream, alone }, frame) {
   if (isProtectedService(tab.url) || (stream && tab.protected)) return { protected: true };
   const key = src && keyOf(src);
-  if (key && tab.protectedKeys.includes(key)) return { protected: true };
+  if (key && tab.protectedKeys.includes(placeKey(src))) return { protected: true };
   const mine = tab.entries.filter((entry) => entry.frame === frame);
   const entry = stream
     ? ((alone && (newestManifest(mine) ?? mine.findLast((one) => one.kind === "file" && one.script))) ||
@@ -201,6 +205,13 @@ function skip(tab, key) {
   if (!tab.skipped.includes(key)) tab.skipped.push(key);
   if (tab.skipped.length > MAX_ENTRIES) tab.skipped.shift();
   tab.entries = tab.entries.filter((entry) => !entry.keys.includes(key));
+}
+
+/** The entry of the same place with the same whole size: its query was a signature after all. */
+function sameSize(tab, request, { kind, size }) {
+  if (kind !== "file" || size === null) return undefined;
+  const place = placeKey(request.url);
+  return tab.entries.find((entry) => entry.kind === "file" && entry.size === size && placeKey(entry.url) === place);
 }
 
 const manifestsOf = (tab, frame) =>

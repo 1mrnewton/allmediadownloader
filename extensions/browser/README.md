@@ -161,6 +161,10 @@ Worth a closer look, because the documentation leaves it open:
 - Playlists are not read, only watched. Which one belongs to which master goes
   by place and name, so a site that keeps the qualities of a video in another
   folder than its master shows one video more than once.
+- Playlists of one path that differ only in the query count as one, because
+  players ask for the same one with an ever new query. Files are told apart by
+  the query; the parameters that sign a link don't count, and neither does any
+  other difference between two addresses of one path and one size.
 - Nothing tells which player a stream was fetched for. Where a page has several
   players fed by scripts, they have no button once a stream was caught; the
   popup lists the streams.

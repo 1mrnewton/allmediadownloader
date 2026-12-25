@@ -172,6 +172,28 @@ test("a tag with a direct address is an entry, and its request the same one", as
   expect(await browser.page(1, { type: "player", src })).toEqual({ state: "ready", id: 1 });
 });
 
+test("two files under one path are two entries, and each player has its own", async () => {
+  const browser = await on();
+  const [one, two] = [1, 2].map((id) => `https://cdn.test/get.mp4?id=${id}`);
+  await browser.request(1, one, { type: "media", mime: "video/mp4", size: 90 * MB });
+  await browser.request(1, two, { type: "media", mime: "video/mp4", size: 80 * MB });
+  expect((await facts(browser)).map(({ size }) => size)).toEqual([90 * MB, 80 * MB]);
+  for (const src of [one, two]) {
+    const { id } = await browser.page(1, { type: "player", src });
+    await browser.page(1, { type: "download", id });
+  }
+  expect(browser.messages("add").map((message) => message.links[0].url)).toEqual([one, two]);
+});
+
+test("a signature that nobody knows is seen by the size of the file", async () => {
+  const browser = await on();
+  for (let i = 0; i < 30; i++) {
+    const range = { "Content-Range": `bytes ${i}-9/${9 * MB}` };
+    await browser.request(1, `https://cdn.test/film.mp4?zz=${i}`, { type: "media", mime: "video/mp4", status: 206, answer: range });
+  }
+  expect(await facts(browser)).toEqual([{ height: null, format: "MP4", size: 9 * MB }]);
+});
+
 test("a file whose name counts parts goes with its size and its headers", async () => {
   const browser = await on();
   const src = "https://cdn.test/course-part-2.mp4";
@@ -315,7 +337,12 @@ describe("what a request is", () => {
 
   test("keys and names", () => {
     expect(keyOf("https://a.test/x.mp4?sig=1#t")).toBe("https://a.test/x.mp4");
+    expect(keyOf("https://a.test/x.mp4?id=1&X-Amz-Signature=2&hdnts=3&e=1790000000&t=1790000000")).toBe("https://a.test/x.mp4?id=1");
+    expect(keyOf("https://a.test/x.mp4?e=12&t=3")).toBe("https://a.test/x.mp4?e=12&t=3");
+    expect(keyOf("https://a.test/live.m3u8?_HLS_msn=5")).toBe("https://a.test/live.m3u8");
     expect(keyOf("https://a.test/get?id=1&range=0-5")).toBe("https://a.test/get?id=1");
+    // Without a file's name the token may be all that tells two files apart.
+    expect(keyOf("https://a.test/get?token=1")).not.toBe(keyOf("https://a.test/get?token=2"));
     expect(keyOf("blob:https://a.test/1")).toBeNull();
     expect(extension("https://a.test/%E0%A4%A.mp4")).toBe("mp4");
   });

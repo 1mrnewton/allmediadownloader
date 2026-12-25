@@ -82,18 +82,37 @@ export function extension(url) {
   return /\.([a-z0-9]{1,5})$/i.exec(fileName(url))?.[1].toLowerCase() ?? "";
 }
 
+/** Query parameters by which servers sign a link, or let it run out. */
+const SIGNATURE =
+  /^(?:x-(?:amz|goog|oss|cos)-.+|(?:aws|google|oss)accesskeyid|key-pair-id|policy|(?:.*[-_])?(?:token|sign|sig|signature)|auth|auth_key|hdnts|hdntl|hdnea|hash|hmac|md5|expires?|expiry|exp|nonce|(?:ws|tx)(?:secret|time)|valid(?:from|to)|timestamp|ex|is|hm)$/i;
+/** These are signatures only with a time in them: "e" may also be an episode. */
+const CLOCK = /^(?:e|t|ts|_)$/i;
+
+const isMedia = (named) => named in FORMATS || named === "m3u8" || named === "mpd";
+
+/** The address without its query, where the path names a media file. */
+export function placeKey(url) {
+  const parsed = web(url);
+  return parsed && isMedia(extension(url)) ? parsed.origin + parsed.pathname : keyOf(url);
+}
+
 /**
  * One key for all requests of one file. A server that signs its links gives
- * the same file a new query every time, so the query counts only where the
- * path does not name a media file.
+ * the same file a new query every time, so where the path names a media file
+ * its signature does not count. A player that waits for news asks for its
+ * playlist with an ever new query, so there no query counts at all.
  */
 export function keyOf(url) {
   const parsed = web(url);
   if (!parsed) return null;
   const named = extension(url);
-  if (FORMATS[named] || named === "m3u8" || named === "mpd") return parsed.origin + parsed.pathname;
-  for (const name of PART_PARAMETERS) parsed.searchParams.delete(name);
-  return parsed.origin + parsed.pathname + parsed.search;
+  const bare = parsed.origin + parsed.pathname;
+  if (named === "m3u8" || named === "mpd") return bare;
+  const counts = ([name, value]) =>
+    !PART_PARAMETERS.includes(name) &&
+    !(named in FORMATS && (SIGNATURE.test(name) || (CLOCK.test(name) && /^\d{10,}$/.test(value))));
+  const query = new URLSearchParams([...parsed.searchParams].filter(counts)).toString();
+  return query ? `${bare}?${query}` : bare;
 }
 
 /** The value of a header, whatever the case of its name. */
