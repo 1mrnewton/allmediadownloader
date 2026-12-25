@@ -152,6 +152,13 @@ link ends the fetch with the segment's number.
 - When a manifest names several servers (more than one `BaseURL`), only the
   first is used.
 
+**In which encoding.** That of a byte order mark, else the `charset` in the
+answer's `Content-Type`, else the one in the manifest's own XML declaration
+(`<?xml version="1.0" encoding="ISO-8859-1"?>`), else UTF-8. All encodings that
+browsers know are read. A declaration that names one they do not know (EBCDIC,
+say, or UTF-7) counts as none, and what is not UTF-8 then becomes `U+FFFD`. HLS
+playlists are always UTF-8, as their standard says.
+
 **Periods.** Their pieces come one after the other, and the first piece of each
 later period is in `discontinuities`. `init` holds one initialization section
 for all of them. If the periods name it at different addresses, each is
@@ -167,8 +174,8 @@ with the first of them. One of which two periods play the same, all of it or up
 to where both periods end, comes twice, because it is shown twice: an advert,
 say. Anything else that would bring the same part of a file twice ends in
 `StreamError::Unsupported` before the first segment is asked for, such as an
-advert that ends earlier in the same segment the second time. A file that only one period uses
-comes with all its index lists.
+advert that ends earlier in the same segment the second time. A file that only
+one period uses comes with all its index lists.
 
 **Not fetched**: live manifests and those that do not say where the stream ends
 (`StreamError::Live`), and tracks under any `ContentProtection`, of their own
@@ -190,10 +197,10 @@ seg-000002.ts 940 0c11d6a09e3b2f84
 
 The fields are the piece's file name, its size and its identity. A line is
 added only after the piece has its final name. A fetch trusts a line only if
-it is whole, the identity is the one the piece has now, and
-the file is there with exactly that size; any other piece is downloaded
-again. So a file that was deleted, cut short or grown by hand comes again,
-and a folder without its state file proves nothing.
+it is whole, the identity is the one the piece has now, and the file is there
+with exactly that size; any other piece is downloaded again. So a file that
+was deleted, cut short or grown by hand comes again, and a folder without its
+state file proves nothing.
 
 **What makes a piece the same piece.** Two qualities of one video often name
 their segments alike, `720p/seg-0.ts` and `360p/seg-0.ts`, so a piece is
@@ -313,14 +320,15 @@ on macOS on 2026-12-25, in debug and release builds, the whole process
 stayed below 125 MB for a plan and below 150 MB for a fetch up to its first
 piece. The test fails at 200 MB.
 
-For DASH it does the same with nine manifests, on the same day: the whole
-process stayed below 100 MB for a plan and below 160 MB for a fetch, with the
-same 200 MB for the test. The most is taken by a manifest with as many elements
-and attributes as the parser reads, which come to 64 MB by themselves. 16 MiB
-of nothing but attributes are refused part way through, at about 60 MB. A day
-in two-second segments has 43 200 entries in a timeline, with two or three
-attributes on each: pictures, sound and a second language use a quarter of
-the elements and at most two fifths of the attributes.
+For DASH it does the same with ten manifests, on the same day: the whole
+process stayed below 100 MB for a plan and below 180 MB for a fetch, with the
+same 200 MB for the test. The most is taken by one in another encoding than
+UTF-8, whose text becomes three times as long. One with as many elements and
+attributes as the parser reads, which come to 64 MB by themselves, stayed below
+160 MB. 16 MiB of nothing but attributes are refused part way through, at about
+60 MB. A day in two-second segments has 43 200 entries in a timeline, with two
+or three attributes on each: pictures, sound and a second language use a
+quarter of the elements and at most two fifths of the attributes.
 
 A whole-file piece must be answered with status 200 and at least one byte.
 Another status that is no error (204, say) and an empty body are failed

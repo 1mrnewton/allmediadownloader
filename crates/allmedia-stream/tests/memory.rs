@@ -386,13 +386,28 @@ fn manifests() -> Vec<(&'static str, usize, String)> {
     ]
 }
 
+/// A manifest of euro signs. Each is one byte in the encoding it declares,
+/// and three in the text made from it.
+fn euros() -> Vec<u8> {
+    let head = "<?xml version='1.0' encoding='windows-1252'?>\
+        <MPD mediaPresentationDuration='PT100000S'><Period>\
+        <AdaptationSet mimeType='video/mp4'><Representation id='v'><x>";
+    let tail = "</x><SegmentTemplate media='$Number%09d$' duration='1'/>\
+        </Representation></AdaptationSet></Period></MPD>";
+    [head.as_bytes(), &[0x80; 16_700_000], tail.as_bytes()].concat()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_dash_manifest_at_the_default_limits_stays_in_bounds() {
-    for (name, address, text) in manifests() {
+    let manifests = manifests()
+        .into_iter()
+        .map(|(name, address, text)| (name, address, text.into_bytes()))
+        .chain([("another encoding", 300, euros())]);
+    for (name, address, text) in manifests {
         assert!(text.len() <= 16 * 1024 * 1024, "{name}: {}", text.len());
         let server = Server::start(move |request| {
             if request.path().ends_with(".mpd") {
-                Reply::ok(text.as_str())
+                Reply::ok(text.as_slice())
             } else {
                 Reply::status(403)
             }

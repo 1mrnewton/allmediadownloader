@@ -163,6 +163,37 @@ async fn a_template_with_numbers() {
 }
 
 #[tokio::test]
+async fn a_manifest_in_the_encoding_that_only_it_names() {
+    let (init, segments) = media(1, 2);
+    let template = "<SegmentTemplate initialization='init.mp4' \
+                    media='\u{e9}t\u{e9}-$Number$.m4s' duration='4'/>";
+    let written = format!(
+        "<?xml version='1.0' encoding='ISO-8859-1'?>\n{}",
+        one(8, template)
+    );
+    // In this encoding a character is the byte of the same number.
+    let latin: Vec<u8> = written.chars().map(|c| u8::try_from(c).unwrap()).collect();
+    assert!(std::str::from_utf8(&latin).is_err());
+
+    let files: Files = [
+        ("/v/init.mp4", &init),
+        ("/v/%C3%A9t%C3%A9-1.m4s", &segments[0]),
+        ("/v/%C3%A9t%C3%A9-2.m4s", &segments[1]),
+    ]
+    .map(|(path, file)| (path.to_owned(), file.clone()))
+    .into();
+    let server = Server::start(move |request| match request.path() {
+        MANIFEST => Reply::ok(latin.as_slice()).header("Content-Type", "application/dash+xml"),
+        _ => reply(request, "", &files),
+    })
+    .await;
+    let folder = folder("dash-latin");
+    let fetched = fetch(&server, "v", &folder).await.unwrap();
+    assert_eq!(joined(&fetched), [init, segments.concat()].concat());
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[tokio::test]
 async fn a_template_with_a_timeline() {
     let (init, segments) = media(2, 4);
     let mut files: Files = [0, 4000, 8000, 10_000]
