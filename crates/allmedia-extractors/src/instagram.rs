@@ -1141,10 +1141,12 @@ mod tests {
         assert_eq!(video.kind, FormatKind::VideoOnly);
         assert_eq!(video.note.as_deref(), Some("no sound"));
 
-        let best = Selector::parse("bv")
+        // An encoding of the same size is as good: neither has sound, and that
+        // one says how many bits it has.
+        let best = Selector::parse(DEFAULT_SELECTOR)
             .expect("selector")
             .select(&info.formats, info.duration_ms);
-        assert!(matches!(best, Some(Selection::Single(f)) if f.id == "video"));
+        assert!(matches!(best, Some(Selection::Single(f)) if f.id == "dash-1v"));
     }
 
     fn formats_of(page: &str) -> (Vec<Format>, Option<u64>) {
