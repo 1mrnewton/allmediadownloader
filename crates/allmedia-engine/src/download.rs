@@ -728,7 +728,19 @@ async fn fetch_segment(ctx: &Ctx, idx: SegmentIdx) -> Result<SegmentEnd, FetchEr
                 flush(ctx, idx, &mut buf).await?;
                 return Ok(SegmentEnd::Stopped);
             }
-            chunk = res.chunk() => chunk.map_err(EngineError::Net)?,
+            chunk = res.chunk() => chunk,
+        };
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(e) => {
+                // The connection broke. What it delivered so far is good
+                // data from a checked response: keep it, so the retry starts
+                // after it and counts as progress.
+                if flush(ctx, idx, &mut buf).await? {
+                    return Ok(SegmentEnd::Done);
+                }
+                return Err(EngineError::Net(e).into());
+            }
         };
         let Some(chunk) = chunk else {
             let reached_end = flush(ctx, idx, &mut buf).await?;
