@@ -1,0 +1,454 @@
+//! Everything the parser refuses, each with the line it points at.
+
+#![allow(clippy::unwrap_used)]
+
+use allmedia_dash::{DashError, Limits, Url, parse};
+
+fn refused(text: &str) -> DashError {
+    match parse(text, &Url::parse("https://media.example/a/m.mpd").unwrap()) {
+        Err(error) => {
+            assert!(!error.to_string().is_empty());
+            error
+        }
+        Ok(manifest) => panic!("expected a refusal of {text}, got {manifest:?}"),
+    }
+}
+
+fn accepted(text: &str) {
+    parse(text, &Url::parse("https://media.example/a/m.mpd").unwrap()).unwrap();
+}
+
+/// Puts a segment description on line 2, in an encoding with an id and a
+/// bandwidth.
+fn described(description: &str) -> String {
+    format!(
+        "<MPD mediaPresentationDuration='PT10S'><Period><AdaptationSet><Representation id='v' bandwidth='1'>\n\
+         {description}</Representation></AdaptationSet></Period></MPD>"
+    )
+}
+
+/// The reason why a description is refused; the element and the line must be
+/// these.
+fn reason(element: &str, line: usize, description: &str) -> &'static str {
+    match refused(&described(description)) {
+        DashError::InvalidElement {
+            line: at,
+            element: name,
+            reason,
+        } => {
+            assert_eq!((name, at), (element, line), "{description}: {reason}");
+            reason
+        }
+        other => panic!("{description}: {other:?}"),
+    }
+}
+
+#[test]
+fn texts_that_are_no_manifest() {
+    for text in [
+        "",
+        "#EXTM3U\n",
+        "{\"error\":\"gone\"}",
+        "<html><body>403</body></html>",
+        "<SmoothStreamingMedia/>",
+        "<mpd><Period/></mpd>",
+    ] {
+        assert_eq!(refused(text), DashError::NotAManifest, "{text:?}");
+    }
+    assert_eq!(
+        refused("<!doctype html><html>"),
+        DashError::Doctype { line: 1 }
+    );
+    assert_eq!(refused("<MPD/>"), DashError::Empty);
+    assert_eq!(refused("<MPD><AdaptationSet/></MPD>"), DashError::Empty);
+}
+
+#[test]
+fn broken_xml() {
+    assert!(matches!(
+        refused("<MPD>\n<Period>\n"),
+        DashError::InvalidXml { line: 3, .. }
+    ));
+}
+
+#[test]
+fn elements_in_other_documents() {
+    let link = "xlink:href='https://ads.example/1' xlink:actuate='onLoad'";
+    let linked = |line, element| DashError::XlinkNotSupported { line, element };
+    assert_eq!(
+        refused(&format!("<MPD><Period/>\n<Period {link}/></MPD>")),
+        linked(2, "Period")
+    );
+    assert_eq!(
+        refused(&format!(
+            "<MPD><Period>\n<AdaptationSet {link}/></Period></MPD>"
+        )),
+        linked(2, "AdaptationSet")
+    );
+    assert_eq!(
+        refused(&described(&format!("<SegmentList {link}/>"))),
+        linked(2, "SegmentList")
+    );
+    assert_eq!(
+        refused(&described(&format!(
+            "<SegmentTemplate media='$Number$'>\n<SegmentTimeline {link}/></SegmentTemplate>"
+        ))),
+        linked(3, "SegmentTimeline")
+    );
+    // Whatever the prefix is called.
+    assert_eq!(
+        refused("<MPD><Period x:href='https://ads.example/1'/></MPD>"),
+        linked(1, "Period")
+    );
+    // An event stream is not part of the media.
+    accepted(&format!(
+        "<MPD><Period><EventStream {link}/></Period></MPD>"
+    ));
+}
+
+#[test]
+fn times_the_segment_count_depends_on() {
+    for text in [
+        "<MPD mediaPresentationDuration='10'><Period/></MPD>",
+        "<MPD mediaPresentationDuration='P1Y'><Period/></MPD>",
+        "<MPD><Period start='soon'/></MPD>",
+        "<MPD><Period duration='-PT1S'/></MPD>",
+    ] {
+        assert!(
+            matches!(refused(text), DashError::InvalidElement { line: 1, .. }),
+            "{text}"
+        );
+    }
+    // Nothing is counted from these.
+    accepted("<MPD minimumUpdatePeriod='x' timeShiftBufferDepth='y'><Period/></MPD>");
+}
+
+#[test]
+fn an_encoding_that_is_nowhere() {
+    let nowhere = "no BaseURL and no segments say where the media is";
+    let text =
+        "<MPD><Period><AdaptationSet>\n<Representation id='v'/></AdaptationSet></Period></MPD>";
+    assert_eq!(
+        refused(text),
+        DashError::InvalidElement {
+            line: 2,
+            element: "Representation",
+            reason: nowhere
+        }
+    );
+    assert_eq!(
+        reason("Representation", 1, "<SegmentBase indexRange='0-9'/>"),
+        nowhere
+    );
+    assert_eq!(
+        reason(
+            "SegmentURL",
+            2,
+            "<SegmentList><SegmentURL mediaRange='0-9'/></SegmentList>"
+        ),
+        nowhere
+    );
+    assert_eq!(
+        reason(
+            "Initialization",
+            2,
+            "<SegmentList><Initialization range='0-9'/><SegmentURL media='a'/></SegmentList>"
+        ),
+        nowhere
+    );
+}
+
+#[test]
+fn numbers_of_a_segment_description() {
+    for (attribute, expected) in [
+        ("timescale='0'", "timescale is 0"),
+        ("timescale='1.5'", "timescale is not a whole number"),
+        ("timescale='-1'", "timescale is not a whole number"),
+        (
+            "timescale='18446744073709551616'",
+            "timescale is not a whole number",
+        ),
+        ("duration='0'", "duration is 0"),
+        ("duration='x'", "duration is not a whole number"),
+        ("startNumber='-1'", "startNumber is not a whole number"),
+        ("endNumber='+1'", "endNumber is not a whole number"),
+        (
+            "presentationTimeOffset='1e3'",
+            "presentationTimeOffset is not a whole number",
+        ),
+    ] {
+        for element in ["SegmentBase", "SegmentList", "SegmentTemplate"] {
+            assert_eq!(
+                reason(element, 2, &format!("<{element} media='a' {attribute}/>")),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn two_descriptions_in_one_place() {
+    let expected = "a second description of the segments in one place";
+    assert_eq!(
+        reason(
+            "SegmentList",
+            3,
+            "<SegmentTemplate media='a'/>\n<SegmentList/>"
+        ),
+        expected
+    );
+    assert_eq!(
+        reason(
+            "SegmentTemplate",
+            2,
+            "<SegmentTemplate media='a'/><SegmentTemplate media='b'/>"
+        ),
+        expected
+    );
+}
+
+#[test]
+fn byte_ranges() {
+    let expected = "the byte range is not first-last";
+    for range in ["9-0", "5-", "-5", "x", "0-18446744073709551615"] {
+        assert_eq!(
+            reason(
+                "SegmentURL",
+                3,
+                &format!(
+                    "<SegmentList>\n<SegmentURL media='a' mediaRange='{range}'/></SegmentList>"
+                )
+            ),
+            expected
+        );
+        assert_eq!(
+            reason(
+                "Initialization",
+                3,
+                &format!(
+                    "<BaseURL>a</BaseURL><SegmentBase>\n<Initialization range='{range}'/></SegmentBase>"
+                )
+            ),
+            expected
+        );
+    }
+}
+
+#[test]
+fn a_list_entry_that_says_nothing() {
+    let text =
+        "<BaseURL>a</BaseURL><SegmentList><SegmentURL media='a'/>\n<SegmentURL/></SegmentList>";
+    assert_eq!(
+        reason("SegmentURL", 3, text),
+        "neither media nor mediaRange says which segment it is"
+    );
+    // Alone it can only be the whole file.
+    accepted(&described(
+        "<BaseURL>a</BaseURL><SegmentList><SegmentURL/></SegmentList>",
+    ));
+}
+
+#[test]
+fn templates() {
+    let of = |attributes: &str| {
+        reason(
+            "SegmentTemplate",
+            2,
+            &format!("<SegmentTemplate {attributes}/>"),
+        )
+    };
+    assert_eq!(of("duration='4'"), "media is missing");
+    assert_eq!(of("media='$Nummer$'"), "a placeholder that is not known");
+    assert_eq!(of("media='a$b'"), "a $ without its partner");
+    assert_eq!(
+        of("media='$Number%5d$'"),
+        "a number format that is not %0Nd"
+    );
+    for name in ["Number", "Time"] {
+        assert_eq!(
+            of(&format!("media='a' initialization='${name}$'")),
+            "initialization depends on a segment"
+        );
+    }
+    assert_eq!(
+        of("media='same.m4s' duration='4'"),
+        "media gives every segment the same link"
+    );
+    assert_eq!(
+        of("media='$Time$'"),
+        "$Time$ without a duration or a SegmentTimeline"
+    );
+    assert_eq!(
+        of("media='$Time$' duration='4' presentationTimeOffset='4'"),
+        "$Time$ with a presentationTimeOffset needs a SegmentTimeline"
+    );
+    // One segment may well have a fixed link.
+    accepted(&described("<SegmentTemplate media='a' duration='10'/>"));
+}
+
+#[test]
+fn placeholders_the_encoding_has_no_value_for() {
+    let text = |attributes: &str, media: &str| {
+        format!(
+            "<MPD><Period><AdaptationSet><SegmentTemplate media='{media}'/>\
+             <Representation {attributes}/></AdaptationSet></Period></MPD>"
+        )
+    };
+    for (attributes, media, expected) in [
+        (
+            "bandwidth='1'",
+            "$RepresentationID$",
+            "$RepresentationID$ without an id",
+        ),
+        ("id='v'", "$Bandwidth$", "$Bandwidth$ without a bandwidth"),
+        (
+            "id='v' bandwidth='x'",
+            "$Bandwidth$",
+            "$Bandwidth$ without a bandwidth",
+        ),
+    ] {
+        assert_eq!(
+            refused(&text(attributes, media)),
+            DashError::InvalidElement {
+                line: 1,
+                element: "SegmentTemplate",
+                reason: expected
+            }
+        );
+    }
+}
+
+#[test]
+fn timelines() {
+    let of = |entries: &str| {
+        reason(
+            "S",
+            3,
+            &format!(
+                "<SegmentTemplate media='$Time$'><SegmentTimeline>\n{entries}</SegmentTimeline></SegmentTemplate>"
+            ),
+        )
+    };
+    assert_eq!(of("<S t='0'/>"), "d is missing");
+    assert_eq!(of("<S d='4.5'/>"), "d is not a whole number");
+    assert_eq!(of("<S t='-4' d='4'/>"), "t is not a whole number");
+    assert_eq!(of("<S d='4' r='x'/>"), "r is not a whole number");
+    assert_eq!(of("<S d='4' r='-'/>"), "r is not a whole number");
+    assert_eq!(of("<S d='4' n='x'/>"), "n is not a whole number");
+    assert_eq!(of("<S d='0' r='1'/>"), "d is 0 and the segment repeats");
+    assert_eq!(of("<S d='0' r='-1'/>"), "d is 0 and the segment repeats");
+    assert_eq!(
+        of("<S d='4' r='-1'/><S d='4'/>"),
+        "r is negative and the next S has no t"
+    );
+    assert_eq!(
+        of("<S t='8' d='4' r='-1'/><S t='8' d='4'/>"),
+        "r is negative and the next S does not start later"
+    );
+}
+
+#[test]
+fn what_runs_past_64_bits() {
+    let max = u64::MAX;
+    let times = "the times run past 64 bits";
+    let timeline = |entries: &str| {
+        format!(
+            "<SegmentTemplate media='$Time$'><SegmentTimeline>{entries}</SegmentTimeline></SegmentTemplate>"
+        )
+    };
+    let entry = |entries: &str| reason("S", 2, &timeline(entries));
+    assert_eq!(entry(&format!("<S t='{max}' d='1'/>")), times);
+    assert_eq!(entry(&format!("<S d='{max}' r='1'/>")), times);
+    assert_eq!(
+        reason(
+            "SegmentTemplate",
+            2,
+            &format!(
+                "<SegmentTemplate media='$Time$' presentationTimeOffset='{max}'><SegmentTimeline>\
+                 <S t='{}' d='3' r='-1'/></SegmentTimeline></SegmentTemplate>",
+                max - 1
+            )
+        ),
+        times
+    );
+    let numbers = "the segment numbers run past 64 bits";
+    assert_eq!(
+        reason(
+            "SegmentTemplate",
+            2,
+            &format!("<SegmentTemplate media='$Number$' duration='1' startNumber='{max}'/>")
+        ),
+        numbers
+    );
+    assert_eq!(
+        reason(
+            "SegmentTemplate",
+            2,
+            &format!(
+                "<SegmentTemplate media='$Number$'><SegmentTimeline><S n='{max}' d='1' r='3'/>\
+                 </SegmentTimeline></SegmentTemplate>"
+            )
+        ),
+        numbers
+    );
+    assert_eq!(
+        reason(
+            "SegmentList",
+            2,
+            &format!("<SegmentList startNumber='{max}'><SegmentURL media='a'/></SegmentList>")
+        ),
+        numbers
+    );
+    // A period of 500 thousand million years, in ticks as fine as they get.
+    let text = format!(
+        "<MPD mediaPresentationDuration='PT{max}S'><Period><AdaptationSet>\
+         <SegmentTemplate media='$Number$' duration='1' timescale='{max}'/>\
+         <Representation/></AdaptationSet></Period></MPD>"
+    );
+    assert!(matches!(refused(&text), DashError::InvalidElement { .. }));
+}
+
+#[test]
+fn links() {
+    let bad = "https://[::1/x";
+    for description in [
+        format!("<BaseURL>{bad}</BaseURL>"),
+        format!("<SegmentTemplate media='{bad}'/>"),
+        format!("<SegmentTemplate media='a' initialization='{bad}'/>"),
+        format!("<SegmentList><Initialization sourceURL='{bad}'/></SegmentList>"),
+    ] {
+        assert_eq!(
+            refused(&described(&description)),
+            DashError::InvalidUrl { line: 2 },
+            "{description}"
+        );
+    }
+    let long = "x".repeat(Limits::MAX_LINK_BYTES + 1);
+    for description in [
+        format!("<BaseURL>{long}</BaseURL>"),
+        format!("<SegmentTemplate media='{long}'/>"),
+        format!("<SegmentTemplate media='a' initialization='{long}'/>"),
+        format!("<SegmentList><SegmentURL media='{long}'/></SegmentList>"),
+    ] {
+        assert_eq!(
+            refused(&described(&description)),
+            DashError::LinkTooLong { line: 2 }
+        );
+    }
+}
+
+#[test]
+fn a_bad_link_in_a_list_is_told_when_the_list_is_read() {
+    let text = described(
+        "<SegmentList><SegmentURL media='a'/>\n<SegmentURL media='https://[::1/x'/></SegmentList>",
+    );
+    let manifest = parse(&text, &Url::parse("https://media.example/").unwrap()).unwrap();
+    let encoding = &manifest.periods[0].adaptation_sets[0].representations[0];
+    let mut segments = encoding.segments().unwrap();
+    assert!(segments.next().unwrap().is_ok());
+    assert_eq!(
+        segments.next(),
+        Some(Err(DashError::InvalidUrl { line: 3 }))
+    );
+    assert_eq!(segments.next(), None);
+}
