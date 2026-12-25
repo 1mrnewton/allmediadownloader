@@ -180,12 +180,25 @@ Worth a closer look, because the documentation leaves it open:
     one quality is known, the others belong to it at any time.
   - A site that keeps the qualities of a video in quite another folder of the
     same server shows one video more than once. The button still sends the
-    master, if the first quality came within ten seconds.
+    master, if the first quality came within ten seconds and the playlists
+    have sizes or bitrates in their names or folders.
+  - A quality with an unusual name shows as a second video, and the button
+    sends it, when it comes more than ten seconds after the master: in
+    `/v/720p/index.m3u8` and `/v/trailer/index.m3u8` nothing tells whether the
+    second is a quality or another video. Known are sizes, bitrates, numbers
+    and the usual words, such as "source", "original", "auto" and "ultra"
+    (`QUALITY` and `LEVEL` in `lib/media.js`).
   - Two videos can count as one where their playlists lie beside a playlist
     called "master", where they come from two servers within ten seconds, or
     where the second one loads no master and its playlist lies where another
     quality of the first would: below the same folder, or beside a known one
-    with only another number or token.
+    with only another number or token. Not where the qualities are called like
+    their master, as `film1_720p.m3u8` is beside `film1.m3u8`: then
+    `film2_720p.m3u8` is another video.
+  - When a player goes to a second video within ten seconds, and names don't
+    tell that it is one, the button sends the first until a quality of the
+    second was seen. If these videos have no masters, it sends the first until
+    one more comes later or the page is loaded anew. The popup lists all of them.
 - A tag that plays a manifest fetches the segments itself. Those in another
   place than the playlists are known by their number, so the first two are
   listed until the third comes. And where such a page has three or more files
