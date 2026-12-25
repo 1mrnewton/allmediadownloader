@@ -43,6 +43,8 @@ pub(crate) trait Folders: Sync {
 /// What a folder holds itself.
 #[derive(Debug)]
 pub(crate) struct Contents<F> {
+    /// The folder's name, where the list tells it.
+    pub name: Option<String>,
     /// A link to each file that the same extractor takes.
     pub files: Vec<Url>,
     pub folders: Vec<F>,
@@ -55,6 +57,7 @@ pub(crate) struct Contents<F> {
 impl<F> Default for Contents<F> {
     fn default() -> Self {
         Self {
+            name: None,
             files: Vec::new(),
             folders: Vec::new(),
             others: 0,
@@ -68,7 +71,8 @@ pub(crate) struct Root<'a, F> {
     /// The link the user gave.
     pub page: &'a Url,
     pub id: String,
-    pub name: String,
+    /// `None` where only the list tells it.
+    pub name: Option<String>,
     pub folder: F,
 }
 
@@ -92,12 +96,13 @@ struct Found {
 /// Lists everything in `root` as a playlist.
 pub(crate) async fn playlist<S: Folders>(
     service: &S,
-    root: Root<'_, S::Folder>,
+    mut root: Root<'_, S::Folder>,
 ) -> Result<Extraction, ExtractError> {
     let mut found = Found::default();
     let mut seen = HashSet::from([root.folder.clone()]);
     // What the shared folder answers is the answer to the link.
-    let first = service.list(&root.folder, MAX_FILES).await?;
+    let mut first = service.list(&root.folder, MAX_FILES).await?;
+    root.name = root.name.or_else(|| first.name.take());
     let mut level = found.take(first, &mut seen);
     let mut opened = 0;
     for depth in 1.. {
@@ -144,7 +149,8 @@ pub(crate) async fn playlist<S: Folders>(
                 }
             }
         }
-        if found.full {
+        if found.files.len() == MAX_FILES {
+            found.full |= !next.is_empty();
             break;
         }
         level = next;
@@ -192,12 +198,13 @@ impl Found {
                 None => ExtractError::NoMedia(root.page.clone()),
             });
         }
+        let name = root.name.unwrap_or_else(|| root.id.clone());
         Ok(Extraction::Playlist(Playlist {
             extractor: S::ID.into(),
             id: root.id,
             title: Some(match left_out.as_str() {
-                "" => root.name,
-                _ => format!("{} ({left_out})", root.name),
+                "" => name,
+                _ => format!("{name} ({left_out})"),
             }),
             webpage_url: root.page.clone(),
             entries: self
@@ -302,7 +309,7 @@ mod tests {
             let root = Root {
                 page: &page,
                 id: "top".into(),
-                name: "Top".into(),
+                name: Some("Top".into()),
                 folder: "top".into(),
             };
             match playlist(self, root).await? {
@@ -341,6 +348,7 @@ mod tests {
                 self.now.fetch_sub(1, Ordering::SeqCst);
                 let found = self.folders.get(folder).ok_or(ExtractError::NotFound)?;
                 Ok(Contents {
+                    name: None,
                     files: found.files.clone(),
                     folders: found.folders.clone(),
                     ..*found
