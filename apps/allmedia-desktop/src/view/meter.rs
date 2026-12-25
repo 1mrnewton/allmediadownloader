@@ -21,14 +21,15 @@ impl MainView {
             Some(limit) => (format!("Limit {}", format::speed(limit)), t.text_secondary),
             None => ("No limit".to_owned(), t.text_tertiary),
         };
-        // The two sizes of the reading share a baseline.
+        // The two sizes of the reading share a baseline. The reading stands
+        // 4 px under the first line.
         let reading = div()
             .flex()
             .flex_none()
             .items_baseline()
             .gap(px(SP_4))
             .h(px(TEXT_XL.line))
-            .mb(px(SP_4));
+            .mt(px(SP_4));
         let reading = if self.list.is_transferring() {
             let (value, unit) = format::speed_parts(self.list.total_speed());
             reading
@@ -67,12 +68,14 @@ impl MainView {
                     .child(div().text_color(limit_color).child(limit_text)),
             )
             .child(reading)
+            // The graph stands 8 px under the reading; under the graph there
+            // is only the meter's own padding.
             .child(
                 speed_graph(self.speeds.iter().copied().collect(), limit, t)
                     .flex_none()
                     .w_full()
                     .h(px(METER_GRAPH_H))
-                    .mb(px(SP_8)),
+                    .mt(px(SP_8)),
             )
     }
 }
