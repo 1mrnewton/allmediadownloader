@@ -259,8 +259,8 @@ impl Actor {
 
     /// Removes the work folder of a complete job, once the database knows
     /// that it is complete. If the app were cut off before that, what is in
-    /// the folder tells the next start that the file is there. The record goes last, so a start of the app can make up for a
-    /// removal that was cut off.
+    /// the folder tells the next start that the file is there. The record goes
+    /// last, so a start of the app can make up for a removal that was cut off.
     pub(super) async fn drop_work(&mut self, id: JobId) {
         let Some(entry) = self.jobs.get(&id).filter(|e| e.has_leftovers()) else {
             return;
