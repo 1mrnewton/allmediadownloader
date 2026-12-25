@@ -168,7 +168,10 @@ const ENCODERS: &[(&str, &str)] = &[
 pub(crate) fn masters() -> &'static Path {
     static MADE: OnceLock<PathBuf> = OnceLock::new();
     MADE.get_or_init(|| {
-        let folder = super::scratch(&format!("masters-{}", std::process::id()));
+        // Each test program has its own, so that two can run at once.
+        let program = std::env::current_exe().expect("a program");
+        let program = program.file_stem().expect("a name").to_string_lossy();
+        let folder = super::scratch(&format!("masters-{program}"));
         for (codec, encoder) in ENCODERS {
             let source = if encoder.starts_with("-c:v") {
                 PICTURES
