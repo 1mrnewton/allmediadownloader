@@ -108,12 +108,16 @@ impl Actor {
             },
         }
         self.emit(CoreEvent::Removed(id));
-        self.purge(id, delete_files).await;
+        self.purge(id, delete_files, false).await;
         Ok(())
     }
 
     /// Deletes a stopped job from memory, disk and the database.
-    pub(super) async fn purge(&mut self, id: JobId, delete_files: bool) {
+    ///
+    /// `just_completed`: the run that ended a moment ago finished the file.
+    /// The saved state doesn't say so, because a job that is being removed
+    /// gets no further state.
+    pub(super) async fn purge(&mut self, id: JobId, delete_files: bool, just_completed: bool) {
         let Some(entry) = self.jobs.remove(&id) else {
             return;
         };
@@ -121,7 +125,8 @@ impl Actor {
         if let Some(dest) = &entry.rec.dest {
             // Partial data is useless without its record, so it always goes.
             remove_file_quietly(&part_path(dest));
-            if delete_files && entry.rec.state == JobState::Completed {
+            let file_exists = just_completed || entry.rec.state == JobState::Completed;
+            if delete_files && file_exists {
                 remove_file_quietly(dest);
             }
         }

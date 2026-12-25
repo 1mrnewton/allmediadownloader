@@ -224,7 +224,10 @@ impl Actor {
         };
 
         if let Some(delete_files) = entry.removing {
-            self.purge(id, delete_files).await;
+            // The engine may have finished the file before the pause that
+            // the removal sent could stop it.
+            let completed = matches!(result, Ok(Outcome::Completed { .. }));
+            self.purge(id, delete_files, completed).await;
         } else {
             // `None` leaves the saved progress as it is.
             let (update, state) = match result {
