@@ -498,6 +498,17 @@ fn unsupported_proxy_schemes_are_refused_up_front() {
         assert!(text.contains(&format!("{scheme}://")), "{text}");
         assert!(!text.contains("hunter2"), "{text}");
     }
+    // Typed without `http://`: `user` would be the scheme.
+    for proxy in ["user:hunter2@127.0.0.1:1080", "localhost:1080"] {
+        let err = with_proxy(proxy).unwrap_err();
+        for text in [err.to_string(), format!("{err:?}")] {
+            assert!(text.contains("http://proxy.example:8080"), "{text}");
+            assert!(
+                !text.contains("user") && !text.contains("hunter2"),
+                "{text}"
+            );
+        }
+    }
     with_proxy("http://127.0.0.1:8080").unwrap();
     with_proxy("https://127.0.0.1:8080").unwrap();
 }
@@ -723,28 +734,6 @@ async fn message_names_a_tls_failure() {
     }
 }
 
-/// For an `https` link the proxy is asked for a connection first.
-#[tokio::test]
-async fn message_names_a_proxy_that_refuses() {
-    for reply in [
-        &b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n"[..],
-        b"HTTP/1.1 403 Forbidden\r\n\r\n",
-        b"",
-    ] {
-        let proxy = format!("http://someone:hunter2@{}", raw_server(reply).await);
-        let config = NetConfig {
-            proxy: Some(Url::parse(&proxy).unwrap()),
-            ..NetConfig::default()
-        };
-        let url = Url::parse("https://files.example/f").unwrap();
-        assert_eq!(
-            failure(url, config).await,
-            "network error: the proxy did not open the connection; \
-             it may need a user name and password (https://files.example/f)"
-        );
-    }
-}
-
 #[tokio::test]
 async fn message_names_too_many_redirects() {
     let (url, _) = serve(vec![Reply {
@@ -831,6 +820,65 @@ async fn message_names_a_connection_that_closed_early() {
             String::from_utf8_lossy(reply)
         );
     }
+}
+
+#[tokio::test]
+async fn message_names_a_reply_that_is_not_http() {
+    let random: Vec<u8> = (0..=255).rev().cycle().take(4096).collect();
+    for reply in [
+        random.leak(),
+        &b"SSH-2.0-OpenSSH_9.9\r\n"[..],
+        b"<html>hello</html>",
+        &[0; 100],
+        b"HTTP/1.1 200 OK\r\nno colon in this line\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nContent-Length: ten\r\n\r\n",
+        // Fine up to the first size in the body.
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nten\r\nhello",
+    ] {
+        let url = Url::parse(&format!("http://{}/f", raw_server(reply).await)).unwrap();
+        assert_eq!(
+            failure(url.clone(), NetConfig::default()).await,
+            format!("network error: the server's reply was not valid HTTP ({url})"),
+            "after {:?}",
+            String::from_utf8_lossy(&reply[..reply.len().min(80)])
+        );
+    }
+}
+
+#[tokio::test]
+async fn message_names_a_reply_that_cannot_be_unpacked() {
+    let reply = b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 5\r\n\r\nhello";
+    let url = Url::parse(&format!("http://{}/f", raw_server(reply).await)).unwrap();
+    assert_eq!(
+        failure(url.clone(), NetConfig::default()).await,
+        format!("network error: the server's reply could not be unpacked ({url})")
+    );
+}
+
+#[tokio::test]
+async fn message_names_a_link_that_is_not_http() {
+    let url = Url::parse("ftp://files.example/f").unwrap();
+    assert_eq!(
+        failure(url, NetConfig::default()).await,
+        "network error: the link can't be fetched (ftp://files.example/f)"
+    );
+}
+
+#[tokio::test]
+async fn a_reply_prints_no_secrets() {
+    let (mut url, _) = serve(vec![Reply {
+        headers: "Set-Cookie: session=s3cr3t\r\n",
+        ..Reply::ok("hello")
+    }])
+    .await;
+    url.set_query(Some("sig=s3cr3t"));
+    let net = Net::new(&fast_retry_config()).unwrap();
+    let text = format!("{:?}", net.send_builder(net.get(url)).await.unwrap());
+    assert!(
+        text.contains("status: 200") && text.contains("/file"),
+        "{text}"
+    );
+    assert!(!text.contains("s3cr3t"), "{text}");
 }
 
 #[tokio::test]

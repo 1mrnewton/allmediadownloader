@@ -8,6 +8,8 @@
 //!   hammered (and the user never gets banned) no matter how many jobs run.
 //! - [`RetryPolicy`] retries transient failures (timeouts, 429, 5xx) with
 //!   exponential backoff and honours `Retry-After`.
+//! - [`NetError`] says what went wrong in words for the user, tells a proxy's
+//!   failure from the site's, and never prints the secret parts of a link.
 //!
 //! A [`NetResponse`] keeps its host permit until it is dropped, so a slot stays
 //! taken for the whole time a body is being downloaded, not only while headers
@@ -18,12 +20,17 @@ mod config;
 mod date;
 mod error;
 mod limiter;
+mod link;
+mod proxy;
+mod redirect;
 mod retry;
 
 pub use client::{Net, NetResponse};
 pub use config::{DEFAULT_USER_AGENT, NetConfig};
 pub use error::NetError;
 pub use limiter::{HostLimiter, HostPermit};
+pub use link::shown;
+pub use proxy::ProxyFailure;
 pub use retry::RetryPolicy;
 
 // Re-exported so downstream crates don't need their own reqwest dependency.
