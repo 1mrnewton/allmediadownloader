@@ -710,8 +710,16 @@ impl Node {
                     }
                 }
                 Body::Error(_) => {
-                    if let Some(pending) = self.take_pending(from, &message.transaction) {
-                        self.unanswered(pending, now);
+                    match self.take_pending(from, &message.transaction) {
+                        // It is there, and may have its reasons.
+                        Some(Pending {
+                            purpose: Purpose::Announce { id },
+                            ..
+                        }) => self.announced(id, false, now),
+                        // All other queries have an answer. A node without
+                        // one is of no use.
+                        Some(pending) => self.unanswered(pending, now),
+                        None => {}
                     }
                 }
             },

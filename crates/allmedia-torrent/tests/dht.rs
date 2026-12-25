@@ -604,6 +604,54 @@ fn a_node_looks_after_itself_in_time() {
     assert!((50..600).contains(&stats.timeouts), "{}", stats.timeouts);
     // What it saves is still something to start from.
     assert_eq!(node.saved(now).nodes.len(), 8);
+
+    // The network is back: one answer, and it goes on from there.
+    let (to, ask) = loop {
+        now = node.next_tick();
+        node.tick(now);
+        if let Some(query) = sent(&mut node).pop() {
+            break query;
+        }
+    };
+    let answer = message(&ask.transaction, Body::Reply(Reply::new(ALICE)));
+    node.handle(to, &answer, now);
+    assert_eq!(node.stats(now).good_nodes, 1);
+}
+
+#[test]
+fn a_node_that_refuses_an_announce_is_still_a_good_one() {
+    let mut options = NodeOptions::default();
+    let from = at("5.5.5.5:5");
+    options.bootstrap = vec![from];
+    let mut node = node(1, options, START);
+    let lookup = node.announce(TORRENT, 6881, START);
+    let ask = sent(&mut node).pop().unwrap().1;
+    let reply = Reply {
+        token: Some(b"token".to_vec()),
+        ..Reply::new(ALICE)
+    };
+    node.handle(from, &message(&ask.transaction, Body::Reply(reply)), START);
+    let announce = sent(&mut node).pop().unwrap().1;
+    let expected = Question::AnnouncePeer {
+        info_hash: TORRENT,
+        port: 6881,
+        implied_port: false,
+        token: b"token".to_vec(),
+    };
+    assert!(matches!(&announce.body, Body::Query(query) if query.question == expected));
+    let refusal = Refusal {
+        code: Refusal::PROTOCOL,
+        text: "bad token".to_owned(),
+    };
+    let refusal = message(&announce.transaction, Body::Error(refusal));
+    node.handle(from, &refusal, START);
+    let Some(Event::Finished { lookup: id, report }) = node.poll_event() else {
+        panic!("the lookup should be over");
+    };
+    assert_eq!(id, lookup);
+    assert_eq!((report.announced_to, report.accepted), (1, 0));
+    assert_eq!(node.stats(START).good_nodes, 1);
+    assert_eq!(node.stats(START).timeouts, 0);
 }
 
 #[test]
