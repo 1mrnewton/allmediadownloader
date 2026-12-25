@@ -119,3 +119,23 @@ fn a_getter_that_throws_something_of_its_own_only_loses_its_text() {
     assert!(!js.is_poisoned());
     assert_eq!(js.eval("1 + 1"), Ok(Value::from(2)));
 }
+
+#[test]
+fn a_getter_for_the_message_runs_and_its_text_is_what_arrives() {
+    let mut js = sandbox(TIME);
+    let error = js
+        .eval(
+            "var asked = 0;
+             var error = new Error('the plain message');
+             Object.defineProperty(error, 'message', {
+                 get: function () { asked++; return 'from the getter'; }
+             });
+             throw error;",
+        )
+        .expect_err("throws");
+    assert!(
+        matches!(&error, JsError::Exception { message, .. } if message == "from the getter"),
+        "{error:?}"
+    );
+    assert_eq!(js.eval("asked"), Ok(Value::from(1)));
+}
