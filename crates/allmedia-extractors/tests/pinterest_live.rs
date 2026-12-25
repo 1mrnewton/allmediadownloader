@@ -3,7 +3,8 @@
 //! A handful of requests; don't run it in a loop.
 
 use allmedia_extract::{
-    ExtractCx, ExtractError, Extraction, Selection, Selector, Url, types::MediaInfo,
+    ExtractCx, ExtractError, Extraction, Selection, Selector, Url,
+    types::{MediaInfo, Protocol},
 };
 use allmedia_net::{Net, NetConfig, StatusCode};
 
@@ -76,6 +77,14 @@ async fn public_video_and_its_file() {
     assert!(info.duration_ms.is_some_and(|d| d > 0));
 
     check_size(&cx, &info, true).await;
+    // The stream has smaller sizes than the file.
+    let streams = info.formats.iter().filter(|f| f.protocol == Protocol::Hls);
+    let smaller: Vec<_> = streams.filter(|f| f.kind.has_video()).collect();
+    assert!(!smaller.is_empty(), "{:?}", info.formats);
+    for quality in smaller {
+        assert!(quality.width.is_some_and(|w| w < 720), "{quality:?}");
+        assert!(quality.tbr_kbps.is_some(), "{quality:?}");
+    }
 
     for (link, told) in MORE_FILES {
         let url = Url::parse(link).expect("url");
