@@ -46,7 +46,6 @@ mod tests;
 mod toolbar;
 mod words;
 
-use commands::Command;
 use keys::TabPlace;
 use model::{Columns, Downloads, Filter, Selection, Toggle};
 
@@ -456,7 +455,7 @@ impl MainView {
     fn update_menus(&mut self, window: &Window, cx: &mut Context<Self>) {
         let offers = self.offers();
         let labels = menus::Labels {
-            resumes: offers.toggle == Command::Resume,
+            toggle: offers.toggle,
             resumes_all: !offers.can_pause_all && offers.can_resume_all,
             in_list: self.list_focus.is_focused(window),
         };

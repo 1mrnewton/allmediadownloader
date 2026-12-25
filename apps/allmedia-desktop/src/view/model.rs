@@ -997,9 +997,11 @@ impl Downloads {
         ids_of(&self.those(ids, |_| true))
     }
 
-    /// The failed ones of these downloads.
+    /// The failed ones of these downloads, the oldest first as they are tried
+    /// again.
     pub(super) fn failed(&self, ids: &[JobId]) -> Vec<JobId> {
-        ids_of(&self.those(ids, |row| row.state() == State::Failed))
+        let failed = self.those(ids, |row| row.state() == State::Failed);
+        ids_of(&failed.into_iter().rev().collect::<Vec<_>>())
     }
 
     /// The finished one to open or to show: the one the keyboard is on, or

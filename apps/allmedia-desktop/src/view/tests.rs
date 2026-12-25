@@ -9,7 +9,7 @@ use allmedia_testkit::{Server, ServerConfig, serve};
 use gpui::{Entity, Modifiers, MouseButton, Pixels, TestAppContext, VisualTestContext, px, size};
 use tokio::runtime::Runtime;
 
-use super::{model::Area, *};
+use super::{commands::Command, model::Area, *};
 use crate::{
     input,
     quit::wait_for,
@@ -322,6 +322,27 @@ fn a_disabled_item_does_nothing(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_failed_download_is_offered_retry_once(cx: &mut TestAppContext) {
+    let mut screen = open("menu-retry", cx);
+    let paused = screen.show("a.zip", JobState::Paused);
+    let broken = screen.show("b.zip", failed());
+    let offered = |screen: &mut Screen, ids: &[JobId]| {
+        let [first, ..] = screen.read(|view| commands::groups(view.list.toggle_command(ids)));
+        let allowed = |command: &Command| screen.read(|view| view.list.allows(*command, ids));
+        first.into_iter().filter(allowed).collect::<Vec<_>>()
+    };
+    assert_eq!(offered(&mut screen, &[broken]), [Command::Retry]);
+    assert_eq!(offered(&mut screen, &[paused]), [Command::Resume]);
+    // Resume takes both of them, and Retry the failed one.
+    let both = [Command::Resume, Command::Retry];
+    assert_eq!(offered(&mut screen, &[paused, broken]), both);
+
+    screen.press("row b.zip", MouseButton::Right);
+    screen.place("item Retry");
+    assert!(!screen.has_drawn("item Resume"));
+}
+
+#[gpui::test]
 fn both_menus_have_the_same_items(cx: &mut TestAppContext) {
     let mut screen = open("menu-same", cx);
     for state in [JobState::Paused, JobState::Completed, failed()] {
@@ -332,7 +353,7 @@ fn both_menus_have_the_same_items(cx: &mut TestAppContext) {
         for command in every {
             let allowed = screen.read(|view| view.list.allows(command, &[id]));
             assert_eq!(offers.allow(command), allowed);
-            let Some(action) = command.action(false) else {
+            let Some(action) = command.action(offers.toggle, false) else {
                 continue;
             };
             let on_offer = screen

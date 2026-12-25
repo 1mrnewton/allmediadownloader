@@ -31,11 +31,16 @@ pub(super) enum Command {
 }
 
 /// The commands in the order of the menus, with a line between the groups.
-/// The first is one place: it pauses, or resumes when nothing can be paused.
+///
+/// The first is what Space does, `toggle`: it pauses, or resumes when nothing
+/// can be paused, or tries again when all there is to resume has failed. In
+/// that case Retry is not there a second time.
 pub(super) fn groups(toggle: Command) -> [Vec<Command>; 3] {
     use Command as C;
+    let retry = (toggle != C::Retry).then_some(C::Retry);
+    let first = [toggle].into_iter().chain(retry);
     [
-        vec![toggle, C::Retry, C::StartNow, C::ChooseQuality],
+        first.chain([C::StartNow, C::ChooseQuality]).collect(),
         vec![C::Open, C::Reveal, C::CopyLink, C::CopyDetails],
         vec![C::Remove, C::DeleteFiles],
     ]
@@ -58,15 +63,18 @@ impl Command {
         }
     }
 
-    /// The key that does the same while the list has the focus.
-    fn shortcut(self) -> Option<&'static str> {
+    /// The key that does the same while the list has the focus. Space does
+    /// `toggle`.
+    fn shortcut(self, toggle: Self) -> Option<&'static str> {
         match self {
-            Self::Pause | Self::Resume => Some(key::TOGGLE),
+            _ if self == toggle => Some(key::TOGGLE),
             Self::Open => Some(key::OPEN),
             Self::Reveal => Some(key::REVEAL),
             Self::CopyLink => Some(key::COPY),
             Self::Remove => Some(key::REMOVE),
-            Self::Retry
+            Self::Pause
+            | Self::Resume
+            | Self::Retry
             | Self::StartNow
             | Self::ChooseQuality
             | Self::CopyDetails
@@ -79,10 +87,11 @@ impl Command {
     ///
     /// An item with a single key only works where the key does, and the menu
     /// is for wherever the focus is. So it names the key while the list has
-    /// the focus, and else runs an action that has none.
-    pub(super) fn action(self, in_list: bool) -> Option<Box<dyn Action>> {
+    /// the focus, and else runs an action that has none. `toggle` is what
+    /// Space does.
+    pub(super) fn action(self, toggle: Self, in_list: bool) -> Option<Box<dyn Action>> {
         Some(match self {
-            Self::Pause | Self::Resume if in_list => Box::new(keys::ToggleSelected),
+            _ if self == toggle && in_list => Box::new(keys::ToggleSelected),
             Self::Pause | Self::Resume => Box::new(keys::ToggleFromMenu),
             Self::Retry => Box::new(keys::RetrySelected),
             Self::StartNow => Box::new(keys::StartSelectedNow),
@@ -120,6 +129,7 @@ impl Downloads {
     /// What the first place of the menus does to these downloads.
     pub(super) fn toggle_command(&self, ids: &[JobId]) -> Command {
         match self.toggle(ids) {
+            Some(Toggle::Resume(ids)) if self.failed(&ids).len() == ids.len() => Command::Retry,
             Some(Toggle::Resume(_)) => Command::Resume,
             Some(Toggle::Pause(_)) | None => Command::Pause,
         }
@@ -171,7 +181,8 @@ impl MainView {
     /// it was opened for, whatever is selected when one is chosen.
     pub(super) fn row_menu_entries(&self, ids: &[JobId], cx: &mut Context<Self>) -> Vec<MenuEntry> {
         let mut entries = Vec::new();
-        for group in groups(self.list.toggle_command(ids)) {
+        let toggle = self.list.toggle_command(ids);
+        for group in groups(toggle) {
             if !entries.is_empty() {
                 entries.push(MenuEntry::Separator);
             }
@@ -183,7 +194,7 @@ impl MainView {
                         // The window is there, or there would be no menu.
                         let _ = main.update(cx, |main, cx| main.perform(command, &ids, window, cx));
                     });
-                if let Some(shortcut) = command.shortcut() {
+                if let Some(shortcut) = command.shortcut(toggle) {
                     item = item.shortcut(shortcut);
                 }
                 if command == Command::DeleteFiles {

@@ -3,7 +3,8 @@
 //! by their keys and in the window.
 //!
 //! An item that can't act now is disabled, never left out, so a menu does
-//! not change under the hand. The system asks for each item whether its
+//! not change under the hand. Only the first of the Download menu follows the
+//! selection: it is Pause, Resume or Retry. The system asks for each item whether its
 //! action has a handler.
 
 use gpui::{App, Menu, MenuItem, OsAction};
@@ -16,10 +17,10 @@ use crate::{input, log::OpenLog};
 
 /// What in the menus follows the window. The menu bar is set again only when
 /// a part of it changes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Labels {
-    /// Space would resume the selection, not pause it.
-    pub(super) resumes: bool,
+    /// What Space does to the selection: pause, resume or retry.
+    pub(super) toggle: Command,
     /// Nothing is left to pause: the item resumes all.
     pub(super) resumes_all: bool,
     /// The list has the focus, so its single keys act.
@@ -40,13 +41,8 @@ fn menus(labels: Labels) -> Vec<Menu> {
         if now { then } else { otherwise }
     };
     // The items of the row menu, with one about all downloads between them.
-    let toggle = if labels.resumes {
-        Command::Resume
-    } else {
-        Command::Pause
-    };
     let mut download = Vec::new();
-    for (at, group) in commands::groups(toggle).into_iter().enumerate() {
+    for (at, group) in commands::groups(labels.toggle).into_iter().enumerate() {
         if at == 2 {
             download.push(line());
             download.push(MenuItem::action(
@@ -60,7 +56,7 @@ fn menus(labels: Labels) -> Vec<Menu> {
         download.extend(group.into_iter().filter_map(|command| {
             Some(MenuItem::Action {
                 name: command.label().into(),
-                action: command.action(labels.in_list)?,
+                action: command.action(labels.toggle, labels.in_list)?,
                 os_action: None,
             })
         }));
@@ -152,6 +148,12 @@ mod tests {
 
     use super::*;
 
+    const REST: Labels = Labels {
+        toggle: Command::Pause,
+        resumes_all: false,
+        in_list: false,
+    };
+
     fn names(menu: &Menu) -> Vec<String> {
         let items = menu.items.iter().filter_map(|item| match item {
             MenuItem::Action { name, .. } => Some(name.to_string()),
@@ -162,7 +164,7 @@ mod tests {
 
     #[test]
     fn the_menus_hold_what_the_design_names() {
-        let menus = menus(Labels::default());
+        let menus = menus(REST);
         let held: Vec<(&str, String)> = menus
             .iter()
             .map(|menu| (menu.name.as_ref(), names(menu).join(" · ")))
@@ -200,7 +202,7 @@ mod tests {
 
     #[test]
     fn a_menu_neither_starts_nor_ends_with_a_line() {
-        for menu in menus(Labels::default()) {
+        for menu in menus(REST) {
             let ends = [menu.items.first(), menu.items.last()];
             for item in ends {
                 assert!(
@@ -215,23 +217,26 @@ mod tests {
     #[test]
     fn the_words_follow_what_the_action_would_do() {
         let download = |labels| names(&menus(labels)[4]);
-        let rest = download(Labels::default());
+        let rest = download(REST);
         assert!(rest.contains(&"Pause".to_owned()) && rest.contains(&"Pause all".to_owned()));
         let paused = download(Labels {
-            resumes: true,
+            toggle: Command::Resume,
             resumes_all: true,
             in_list: true,
         });
         assert!(paused.contains(&"Resume".to_owned()));
         assert!(paused.contains(&"Resume all".to_owned()));
+        // For a failed one trying again is resuming, and said once.
+        let failed = download(Labels {
+            toggle: Command::Retry,
+            ..REST
+        });
+        assert_eq!(failed[..2], ["Retry", "Start now"]);
     }
 
     /// Away from the list, then in it.
     fn every_focus() -> [Labels; 2] {
-        [false, true].map(|in_list| Labels {
-            in_list,
-            ..Labels::default()
-        })
+        [false, true].map(|in_list| Labels { in_list, ..REST })
     }
 
     /// Each item of the menus with the key it shows.
@@ -277,5 +282,10 @@ mod tests {
         let [elsewhere, in_list] = every_focus();
         assert!(single(elsewhere).is_empty(), "{:?}", single(elsewhere));
         assert_eq!(single(in_list), ["Pause", "Remove from list"]);
+        let on_failed = Labels {
+            toggle: Command::Retry,
+            ..in_list
+        };
+        assert_eq!(single(on_failed), ["Retry", "Remove from list"]);
     }
 }
