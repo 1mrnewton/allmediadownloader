@@ -292,6 +292,7 @@ async fn a_gif_is_its_file() {
     ];
     let info = media(from_pages(LINK, pages).await);
     assert_eq!(ids(&info), ["hls-240p-500", "fallback-480"]);
+    assert_eq!(default_choice(&info), "fallback-480");
     let silent = |f: &Format| f.kind == FormatKind::VideoOnly;
     assert!(info.formats.iter().all(silent), "{:?}", info.formats);
 }

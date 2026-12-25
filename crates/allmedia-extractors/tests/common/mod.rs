@@ -1,6 +1,9 @@
 //! What the tests of the sites whose videos are streams share.
 
-use allmedia_extract::{ExtractError, Selection, Selector, types::MediaInfo};
+use allmedia_extract::{
+    ExtractError, Selection, Selector,
+    types::{FormatKind, MediaInfo},
+};
 use allmedia_net::{NetConfig, RetryPolicy};
 
 /// A network that reports a refusal at once.
@@ -24,12 +27,25 @@ pub(crate) fn default_choice(info: &MediaInfo) -> String {
     choice(info, "bv*+ba/b/ba")
 }
 
+/// What the app downloads for this selector. Where nothing has sound, a video
+/// without any counts as whole, as in the core.
 pub(crate) fn choice(info: &MediaInfo, selector: &str) -> String {
     let selector = Selector::parse(selector).expect("selector");
-    match selector.select(&info.formats, info.duration_ms) {
-        Some(Selection::Single(f)) => f.id.clone(),
-        Some(Selection::Merge { video, audio }) => format!("{}+{}", video.id, audio.id),
-        None => "nothing".to_owned(),
+    let mut formats = info.formats.clone();
+    let mut picked = selector.select(&formats, info.duration_ms).map(names);
+    if picked.is_none() && !formats.iter().any(|f| f.kind.has_audio()) {
+        for format in &mut formats {
+            format.kind = FormatKind::Muxed;
+        }
+        picked = selector.select(&formats, info.duration_ms).map(names);
+    }
+    picked.unwrap_or_else(|| "nothing".to_owned())
+}
+
+fn names(picked: Selection<'_>) -> String {
+    match picked {
+        Selection::Single(f) => f.id.clone(),
+        Selection::Merge { video, audio } => format!("{}+{}", video.id, audio.id),
     }
 }
 
