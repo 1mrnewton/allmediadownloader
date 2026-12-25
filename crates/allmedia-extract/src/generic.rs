@@ -11,6 +11,7 @@ mod players;
 mod stated;
 mod videos;
 
+use allmedia_net::{NetResponse, header};
 use allmedia_types::{Format, FormatKind, MediaInfo, Protocol};
 use tracing::debug;
 use url::Url;
@@ -37,6 +38,13 @@ const PAGE_EXTS: &[&str] = &[
     "jspx", "jsf", "do", "cgi", "cfm",
 ];
 
+/// Extensions of pictures.
+const PICTURE_EXTS: &[&str] = &[
+    "jpg", "jpeg", "jpe", "jfif", "png", "apng", "gif", "webp", "avif", "heic", "heif", "jxl",
+    "bmp", "tif", "tiff", "svg", "ico",
+];
+/// What to say we accept when asking for a page.
+const PAGES: &str = "text/html,application/xhtml+xml,*/*;q=0.8";
 /// The extension of Ogg files with a picture.
 const OGG_VIDEO: &str = "ogv";
 
@@ -62,55 +70,40 @@ impl Extractor for Generic {
             if drm::is_listed_service(cx, url) {
                 return Err(ExtractError::Drm);
             }
-            let response = cx
-                .get(
-                    url,
-                    &[("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")],
-                )
-                .await?;
-            let final_url = response.url().clone();
-            let mime = response
-                .headers()
-                .get(allmedia_net::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_owned();
-            let html_page = mime.contains("html");
-            let ext_says_media = ext_from_url(&final_url).is_some_and(|e| is_media_ext(&e));
-            if is_media_mime(&mime) || (!html_page && ext_says_media) {
-                let size = response.content_length();
-                let info = direct(&final_url, &mime, size);
-                if drm::is_manifest_type(&info.formats[0].ext, &mime) {
-                    let page = cx.read_text(response).await;
-                    let info = direct_stream(cx, info, page).await?;
-                    return Ok(Extraction::Media(Box::new(info)));
-                }
-                // Dropping the response stops the transfer; the accelerator
-                // fetches the file itself.
-                drop(response);
+            let page = match read_file(cx, cx.get(url, &[("Accept", PAGES)]).await?).await? {
+                Answer::File(info) => return Ok(Extraction::Media(info)),
+                Answer::Page(page) => page,
+            };
+            let final_url = page.url().clone();
+            // Read, or let go, before anything else is asked for: a page that
+            // is kept waiting keeps its place among the connections to the host.
+            let page = if same_host(url, &final_url) {
+                Some(cx.read_text(page).await?)
+            } else {
+                drop(page);
+                None
+            };
+            if let Some((page_url, text)) = &page
+                && drm::is_manifest_type(&ext_from_url(page_url).unwrap_or_default(), "")
+                && drm::is_manifest(text)
+            {
+                // A manifest the server calls a web page.
+                let info = direct(page_url, "", None);
+                let reply = Ok((page_url.clone(), text.clone()));
+                let info = direct_stream(cx, info, reply).await?;
                 return Ok(Extraction::Media(Box::new(info)));
             }
-            let to_save = response
-                .headers()
-                .get(allmedia_net::header::CONTENT_DISPOSITION)
-                .is_some_and(|v| is_attachment(v.as_bytes()));
-            if !html_page || to_save {
-                return Err(ExtractError::PlainFile(final_url));
+            if names_media_or_picture(url)
+                && let Some(info) = ask_for_file(cx, url).await?
+            {
+                return Ok(Extraction::Media(info));
             }
-            if !same_host(url, &final_url) {
+            let Some((page_url, page)) = page else {
                 // A short link to a page elsewhere: that site may have an
                 // extractor of its own. If not, the registry comes back here
                 // with the final link, which stays on its host.
                 return Ok(Extraction::Redirect(final_url));
-            }
-            let (page_url, page) = cx.read_text(response).await?;
-            let ext = ext_from_url(&page_url).unwrap_or_default();
-            if drm::is_manifest_type(&ext, "") && drm::is_manifest(&page) {
-                // A manifest the server calls a web page.
-                let info = direct(&page_url, "", None);
-                let info = direct_stream(cx, info, Ok((page_url, page))).await?;
-                return Ok(Extraction::Media(Box::new(info)));
-            }
+            };
             let (page, videos) = page::read(&page_url, &page);
             if videos.is_empty() && names_a_file(&page_url) {
                 // Some servers call every file a web page.
@@ -120,6 +113,65 @@ impl Extractor for Generic {
             page.describe(videos)
         })
     }
+}
+
+/// What a server answered with.
+enum Answer {
+    /// A media file or a stream.
+    File(Box<MediaInfo>),
+    /// A web page to read.
+    Page(NetResponse),
+}
+
+/// Tells a web page from a file. A file that is no media, or one the server
+/// wants saved, is an [`ExtractError::PlainFile`].
+async fn read_file(cx: &ExtractCx, response: NetResponse) -> Result<Answer, ExtractError> {
+    let final_url = response.url().clone();
+    let mime = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    let html_page = mime.contains("html");
+    let ext_says_media = ext_from_url(&final_url).is_some_and(|e| is_media_ext(&e));
+    if is_media_mime(&mime) || (!html_page && ext_says_media) {
+        let mut info = direct(&final_url, &mime, response.content_length());
+        if drm::is_manifest_type(&info.formats[0].ext, &mime) {
+            let page = cx.read_text(response).await;
+            info = direct_stream(cx, info, page).await?;
+        }
+        // Otherwise dropping the response stops the transfer; the accelerator
+        // fetches the file itself.
+        return Ok(Answer::File(Box::new(info)));
+    }
+    let to_save = response
+        .headers()
+        .get(header::CONTENT_DISPOSITION)
+        .is_some_and(|v| is_attachment(v.as_bytes()));
+    if !html_page || to_save {
+        return Err(ExtractError::PlainFile(final_url));
+    }
+    Ok(Answer::Page(response))
+}
+
+/// Asks once more for a link that ends like a picture or a media file and
+/// brought a web page. Some servers show the file in a page of theirs to
+/// whoever takes pages, as a browser does, and send it to everyone else.
+///
+/// `None` if there is only the page.
+async fn ask_for_file(cx: &ExtractCx, url: &Url) -> Result<Option<Box<MediaInfo>>, ExtractError> {
+    let response = match cx.get(url, &[("Accept", "*/*")]).await {
+        Ok(response) => response,
+        Err(error) => {
+            debug!(%url, %error, "no file behind the page");
+            return Ok(None);
+        }
+    };
+    Ok(match read_file(cx, response).await? {
+        Answer::File(info) => Some(info),
+        Answer::Page(_) => None,
+    })
 }
 
 /// Puts what the manifests of the videos offer in the place of the streams
@@ -318,6 +370,12 @@ fn names_a_file(url: &Url) -> bool {
     ext_from_url(url).is_some_and(|ext| {
         ext.contains(|c: char| c.is_ascii_alphabetic()) && !PAGE_EXTS.contains(&ext.as_str())
     })
+}
+
+/// Whether the link ends like a picture or a media file.
+fn names_media_or_picture(url: &Url) -> bool {
+    media_ext(url).is_some()
+        || ext_from_url(url).is_some_and(|ext| PICTURE_EXTS.contains(&ext.as_str()))
 }
 
 /// Whether a `Content-Disposition` says that the reply is a file to save and
