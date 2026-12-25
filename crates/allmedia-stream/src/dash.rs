@@ -50,6 +50,7 @@ use crate::{
 
 mod index;
 mod layout;
+mod shared;
 mod tracks;
 
 use index::Index;
@@ -150,7 +151,8 @@ pub async fn plan(
 /// a stream. Each needs a folder of its own.
 ///
 /// - The pieces of several periods come one after the other, and the first
-///   of each later period is in [`Fetched::discontinuities`].
+///   of each later period is in [`Fetched::discontinuities`]. Of a file that
+///   several periods use, each brings only what plays in it.
 /// - A file with an index in front (`SegmentBase`) is fetched in the pieces
 ///   the index lists, and the index itself is left out. When the index
 ///   cannot be used, the file is fetched whole, as one segment without an
@@ -173,7 +175,8 @@ pub async fn plan(
 /// - [`StreamError::PieceLink`] when a segment has a link that cannot be
 ///   used. The whole list is looked at before the first piece is asked for.
 /// - [`StreamError::Unsupported`] when the periods have different
-///   initialization sections, or are a complete file each.
+///   initialization sections, are a complete file each, or use the same part
+///   of a file in a way that does not say what each of them plays.
 pub async fn fetch(
     net: &Net,
     request: &StreamRequest,

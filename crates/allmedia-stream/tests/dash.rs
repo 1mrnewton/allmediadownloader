@@ -677,6 +677,199 @@ async fn periods_that_cannot_be_joined_are_refused_before_a_piece() {
     }
 }
 
+/// Periods of the track `v` as (milliseconds, where they begin in the media,
+/// description).
+fn cut_into(periods: &[(u32, u32, &str)]) -> String {
+    let period = |(length, start, description): &(u32, u32, &str)| {
+        let offset = format!(" timescale='1000' presentationTimeOffset='{start}' ");
+        let description = description
+            .replace("<SegmentBase ", &format!("<SegmentBase{offset}"))
+            .replace("<SegmentList ", &format!("<SegmentList{offset}"))
+            .replace("<SegmentTemplate ", &format!("<SegmentTemplate{offset}"));
+        let seconds = f64::from(*length) / 1000.0;
+        let track = video("v", &description);
+        format!("<Period duration='PT{seconds}S'>{track}</Period>")
+    };
+    let all: String = periods.iter().map(period).collect();
+    format!("<MPD type='static'>{all}</MPD>")
+}
+
+/// Two files with an index, `all.mp4` of sixteen seconds and `ad.mp4` of
+/// eight, that start alike.
+fn film_and_advert() -> (Indexed, Indexed, Files) {
+    let film = Indexed::new(30, 4);
+    let mut advert = Indexed::new(40, 2);
+    advert.init = film.init.clone();
+    let files = Files::from([
+        ("/v/all.mp4".to_owned(), film.file()),
+        ("/v/ad.mp4".to_owned(), advert.file()),
+    ]);
+    (film, advert, files)
+}
+
+#[tokio::test]
+async fn a_file_cut_into_periods_by_time_is_fetched_once() {
+    let (film, advert, files) = film_and_advert();
+    let all = film.description();
+    let ad = advert.description().replace("all.mp4", "ad.mp4");
+    let [a, _, c, d] = &film.segments[..] else {
+        panic!("four segments");
+    };
+    let shown = advert.segments.concat();
+    for (periods, segments, seams, seconds) in [
+        (
+            vec![(8000, 0, &*all), (8000, 8000, &all)],
+            film.segments.concat(),
+            vec![2],
+            16.0,
+        ),
+        // Lengths that were rounded.
+        (
+            vec![(8040, 0, &all), (7960, 7990, &all)],
+            film.segments.concat(),
+            vec![2],
+            16.0,
+        ),
+        // The second segment plays in both, and goes to the first.
+        (
+            vec![(6000, 0, &all), (10_000, 6000, &all)],
+            film.segments.concat(),
+            vec![2],
+            16.0,
+        ),
+        // Something else in between, and a part nobody plays.
+        (
+            vec![(4000, 0, &all), (8000, 0, &ad), (8000, 8000, &all)],
+            [&a[..], &shown, c, d].concat(),
+            vec![1, 3],
+            20.0,
+        ),
+        // Shown twice, all of it.
+        (
+            vec![(8000, 0, &ad), (16_000, 0, &all), (8000, 0, &ad)],
+            [&shown[..], &film.segments.concat(), &shown].concat(),
+            vec![2, 6],
+            32.0,
+        ),
+    ] {
+        let server = serve(&cut_into(&periods), files.clone()).await;
+        let request = StreamRequest::new(server.url(MANIFEST));
+        // What is not played takes nothing of the limit. One segment more is
+        // looked at when it plays in two periods.
+        let options = FetchOptions {
+            limits: Limits {
+                max_segments: if periods.len() == 2 { 5 } else { 8 },
+                ..Limits::default()
+            },
+            ..options()
+        };
+        let folder = folder("dash-cut");
+        let fetched = dash::fetch(&net(), &request, "v", &folder, &options).await;
+        let fetched = fetched.unwrap();
+        let want = [&film.init[..], &segments].concat();
+        assert!(joined(&fetched) == want, "{periods:?}");
+        assert_eq!(fetched.discontinuities, seams, "{periods:?}");
+        let off = fetched.duration.as_secs_f64() - seconds;
+        assert!(off.abs() < 0.1, "{periods:?}: {:?}", fetched.duration);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_file_that_is_not_cut_between_its_segments_is_refused() {
+    let (film, advert, files) = film_and_advert();
+    let all = film.description();
+    let ad = advert.description().replace("all.mp4", "ad.mp4");
+    for periods in [
+        // The advert comes in the middle of a segment.
+        vec![(6000, 0, &*all), (8000, 0, &ad), (10_000, 6000, &all)],
+        // Six seconds play twice, and not all of a segment.
+        vec![(8000, 0, &all), (14_000, 2000, &all)],
+        // The second begins where the file has ended.
+        vec![(8000, 0, &all), (8000, 60_000, &all)],
+    ] {
+        let server = serve(&cut_into(&periods), files.clone()).await;
+        let folder = folder("dash-badly-cut");
+        let error = fetch(&server, "v", &folder).await.unwrap_err();
+        assert!(matches!(error, StreamError::Unsupported(_)), "{error}");
+        // The manifest, and the index for each period.
+        assert_eq!(server.requests().len(), 1 + periods.len());
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn periods_that_list_the_same_parts_or_links_fetch_them_once() {
+    let (init, segments) = media(33, 4);
+    let whole = [&init[..], &segments.concat()].concat();
+    let mut files = numbered("/v/", &init, &segments);
+    files.insert("/v/all.mp4".to_owned(), whole.clone());
+
+    let mut offset = init.len();
+    let mut parts = String::new();
+    for segment in &segments {
+        let end = offset + segment.len();
+        parts += &format!("<SegmentURL mediaRange='{offset}-{}'/>", end - 1);
+        offset = end;
+    }
+    let timeline = "<SegmentTimeline><S t='0' d='4000' r='3'/></SegmentTimeline>";
+    let parts = format!(
+        "<BaseURL>all.mp4</BaseURL><SegmentList >\
+         <Initialization range='0-{}'/>{timeline}{parts}</SegmentList>",
+        init.len() - 1
+    );
+    let links = format!(
+        "<SegmentTemplate initialization='init.mp4' media='s-$Number$.m4s'>{timeline}\
+         </SegmentTemplate>"
+    );
+    for description in [&*parts, &links] {
+        // Between two segments, and in the middle of one.
+        for (first, second) in [(8000, 8000), (6000, 10_000)] {
+            let periods = [(first, 0, description), (second, first, description)];
+            let server = serve(&cut_into(&periods), files.clone()).await;
+            let folder = folder("dash-cut-list");
+            let fetched = fetch(&server, "v", &folder).await.unwrap();
+            assert!(joined(&fetched) == whole, "{description}");
+            assert_eq!(fetched.discontinuities, [2]);
+            assert_eq!(fetched.duration, Duration::from_secs(16));
+            assert_eq!(server.requests().len(), 6);
+            std::fs::remove_dir_all(folder).unwrap();
+        }
+    }
+
+    // All segments have one length and count from the start of the period,
+    // so by the manifest each period plays the first two. By their place in
+    // the media they are not the same.
+    let parts = parts
+        .replace(timeline, "")
+        .replace("<SegmentList ", "<SegmentList duration='4000' ");
+    let periods = [(8000, 0, &*parts), (8000, 8000, &parts)];
+    let server = serve(&cut_into(&periods), files).await;
+    let folder = folder("dash-cut-unclear");
+    let error = fetch(&server, "v", &folder).await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "not supported yet: a stream with two periods that use the same part of a file"
+    );
+    assert_eq!(server.requests().len(), 1);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// Whole, the file cannot be joined to itself, and that is not what is wrong.
+#[tokio::test]
+async fn an_index_that_does_not_come_for_a_file_of_several_periods() {
+    let film = Indexed::new(30, 4);
+    let all = film.description();
+    let status = Arc::new(AtomicU16::new(503));
+    let manifest = cut_into(&[(8000, 0, &all), (8000, 8000, &all)]);
+    let server = moody(manifest, film.file(), &status).await;
+    let folder = folder("dash-cut-503");
+    let error = fetch(&server, "v", &folder).await.unwrap_err();
+    assert!(matches!(error, StreamError::Index { tries: 2, .. }));
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
 // What is refused
 
 const WIDEVINE: &str =

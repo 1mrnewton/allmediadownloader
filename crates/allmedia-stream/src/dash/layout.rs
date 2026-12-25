@@ -1,13 +1,19 @@
 //! From a track to the list of pieces to bring to disk. No I/O.
 
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 use allmedia_dash::{
     Addressing, ByteRange, DashError, Resource, SegmentBase, SegmentIndex, Segments,
 };
 use url::Url;
 
-use super::tracks::{Part, container};
+use super::{
+    shared,
+    tracks::{Part, container},
+};
 use crate::{
     Container, Limits, PieceId, StreamError,
     aside::Wanted,
@@ -28,8 +34,12 @@ const WHOLE_FILES: StreamError =
 #[derive(Debug)]
 pub(super) struct Section {
     init: Option<Resource>,
-    segments: Vec<Segment>,
+    pub(super) segments: Vec<Segment>,
     duration: Duration,
+    /// How long the period is, when that is known.
+    period: Option<Duration>,
+    /// Where on the media's own clock the period starts, in seconds.
+    pub(super) offset: f64,
     /// See [`Layout::last_may_be_missing`].
     last_may_be_missing: Option<Duration>,
     /// The one segment is a complete file, or should be.
@@ -38,12 +48,18 @@ pub(super) struct Section {
     is_ts: bool,
     /// Set when the file may have an index to cut it up by.
     pub(super) file: Option<SegmentBase>,
+    /// Another period uses that file too.
+    is_shared: bool,
 }
 
 #[derive(Debug)]
-struct Segment {
-    url: Url,
-    range: Option<ByteRange>,
+pub(super) struct Segment {
+    pub(super) url: Url,
+    pub(super) range: Option<ByteRange>,
+    /// When it starts, in seconds from the start of the period, and how many
+    /// it lasts: as far as the manifest says.
+    pub(super) start: Option<f64>,
+    pub(super) duration: Option<f64>,
 }
 
 /// What a track takes of the limits so far.
@@ -106,7 +122,8 @@ pub(super) fn sections(
             other => StreamError::Manifest(other),
         })?;
         let known = part.period.duration.or(whole.filter(|_| parts.len() == 1));
-        let mut section = section(segments, known, &mut room, wanted)?;
+        let mut section = section(segments, known, false, &mut room, wanted)?;
+        section.offset = addressing.time_offset();
         let mime_type = part.representation.mime_type.as_deref();
         section.is_ts = container(mime_type) == Container::MpegTs;
         section.whole = matches!(&section.segments[..], [only] if only.range.is_none())
@@ -121,6 +138,14 @@ pub(super) fn sections(
             section.file = base.index_range.is_some().then(|| base.clone());
         }
         sections.push(section);
+    }
+    let mut users: HashMap<Url, usize> = HashMap::new();
+    for file in sections.iter().filter_map(|section| section.file.as_ref()) {
+        *users.entry(file.url.clone()).or_default() += 1;
+    }
+    for section in &mut sections {
+        let file = section.file.as_ref();
+        section.is_shared = file.is_some_and(|file| users[&file.url] > 1);
     }
     // Checked before the first request, that for an index included.
     for section in &sections {
@@ -147,11 +172,12 @@ fn check_link(url: &Url, piece: PieceId, limits: &Limits) -> Result<(), StreamEr
     Ok(())
 }
 
-/// Goes through a list to its end. `known` is how long it plays, for when
-/// the segments do not say.
+/// Goes through a list to its end. `known` is how long the period is.
+/// `only_played` leaves out what does not play in it.
 fn section(
     list: Segments<'_>,
     known: Option<Duration>,
+    only_played: bool,
     room: &mut Room,
     wanted: &Wanted,
 ) -> Result<Section, StreamError> {
@@ -162,8 +188,9 @@ fn section(
     let mut segments = Vec::new();
     let mut seconds = Some(0.0);
     let mut last = None;
-    for segment in list {
-        if segments.len() % SEGMENTS_BETWEEN_CHECKS == 0 {
+    let period = known.map(|known| known.as_secs_f64());
+    for (index, segment) in list.enumerate() {
+        if index % SEGMENTS_BETWEEN_CHECKS == 0 {
             wanted.check()?;
         }
         let piece = PieceId::Segment(room.segments);
@@ -174,13 +201,19 @@ fn section(
             },
             cause => StreamError::PieceLink { piece, cause },
         })?;
+        let segment = Segment {
+            url: segment.url,
+            range: segment.byte_range,
+            start: segment.start,
+            duration: segment.duration,
+        };
+        if only_played && !segment.plays_in(period) {
+            continue;
+        }
         room.segment(&segment.url)?;
         last = segment.duration;
         seconds = seconds.zip(segment.duration).map(|(sum, more)| sum + more);
-        segments.push(Segment {
-            url: segment.url,
-            range: segment.byte_range,
-        });
+        segments.push(segment);
     }
     let time = |seconds: f64| Duration::try_from_secs_f64(seconds).ok();
     let mut duration = seconds.and_then(time).or(known).unwrap_or_default();
@@ -199,10 +232,13 @@ fn section(
         init,
         segments,
         duration,
+        period: known,
+        offset: 0.0,
         last_may_be_missing: Some(last),
         whole: false,
         is_ts: false,
         file: None,
+        is_shared: false,
     })
 }
 
@@ -211,10 +247,41 @@ impl Section {
     pub(super) fn len(&self) -> usize {
         self.segments.len()
     }
+
+    /// How long the period is.
+    pub(super) fn seconds(&self) -> Option<f64> {
+        self.period.map(|period| period.as_secs_f64())
+    }
+
+    /// Counts only what the period plays of its segments.
+    pub(super) fn time_what_plays(&mut self) {
+        let period = self.seconds();
+        let played = self
+            .segments
+            .iter()
+            .map(|segment| segment.played_in(period));
+        let seconds = played.sum::<Option<f64>>();
+        if let Some(sum) = seconds.and_then(|sum| Duration::try_from_secs_f64(sum).ok()) {
+            self.duration = sum;
+        }
+    }
+
+    /// Takes out the segments at these places, which are in order.
+    pub(super) fn remove(&mut self, places: &[usize]) {
+        let count = self.segments.len();
+        if places.last().is_some_and(|last| last + 1 == count) {
+            self.last_may_be_missing = None;
+        }
+        let mut places = places.iter().peekable();
+        let mut place = 0..count;
+        self.segments
+            .retain(|_| places.next_if_eq(&&place.next().unwrap_or(count)).is_none());
+    }
 }
 
 /// Cuts a file up by the index that was read from it. It stays one whole file
-/// when the index does not fit. `room` counts the pieces of all such files,
+/// when the index does not fit, or has nothing the period plays. Of a file
+/// that other periods use as well only that is listed. `room` counts the pieces of all such files,
 /// so that their lists stay in bounds before [`layout`] counts everything.
 pub(super) fn cut(
     whole: Section,
@@ -228,11 +295,16 @@ pub(super) fn cut(
     let Ok(segments) = file.segments(index) else {
         return Ok(whole);
     };
-    let known = Some(whole.duration);
-    Ok(Section {
-        last_may_be_missing: None,
-        ..section(segments, known, room, wanted)?
-    })
+    let mut section = section(segments, whole.period, whole.is_shared, room, wanted)?;
+    if section.segments.is_empty() {
+        return Ok(whole);
+    }
+    section.last_may_be_missing = None;
+    section.offset = whole.offset;
+    if whole.is_shared {
+        section.time_what_plays();
+    }
+    Ok(section)
 }
 
 /// Puts the periods one after the other. `stream` is the caller's word for
@@ -243,7 +315,7 @@ pub(super) fn layout(
     stream: Option<&str>,
     track: &str,
 ) -> Result<Layout, StreamError> {
-    let sections: Vec<Section> = sections
+    let mut sections: Vec<Section> = sections
         .into_iter()
         .filter(|section| !section.segments.is_empty())
         .collect();
@@ -253,10 +325,6 @@ pub(super) fn layout(
             room.segment(&segment.url)?;
         }
     }
-    let Some(last) = sections.last() else {
-        return Err(StreamError::NoSegments);
-    };
-    let last_may_be_missing = last.last_may_be_missing;
     if sections.len() > 1 {
         let complete = |section: &Section| section.init.is_none() && !section.is_ts;
         if sections.iter().all(complete) {
@@ -266,7 +334,12 @@ pub(super) fn layout(
         if sections.iter().any(has_init) && !sections.iter().all(has_init) {
             return Err(INITS_DIFFER);
         }
+        shared::keep_what_plays(&mut sections)?;
     }
+    let Some(last) = sections.last() else {
+        return Err(StreamError::NoSegments);
+    };
+    let last_may_be_missing = last.last_may_be_missing;
 
     // One text for the stream and the track in it. The length in front keeps
     // the end of one from being taken for the start of the other.

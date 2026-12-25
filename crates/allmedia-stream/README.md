@@ -159,10 +159,20 @@ fetched and they are compared: when they differ, the fetch ends in
 `StreamError::Unsupported`. So does a stream whose periods are a complete file
 each.
 
+Several periods may use one file, and say with `presentationTimeOffset` which
+part of it they play. Then each period brings only the segments that play in it
+(for more than a tenth of a second, as lengths are rounded). A segment that lies
+across the border of two periods that follow each other in the media comes once,
+with the first of them. One that plays from start to end in two periods comes
+twice, because it is shown twice. Anything else that would bring the same part
+of a file twice ends in `StreamError::Unsupported` before the first segment is
+asked for. A file that only one period uses comes with all its index lists.
+
 **Not fetched**: live manifests and those that do not say where the stream ends
 (`StreamError::Live`), and tracks under any `ContentProtection`, of their own
-or of the set, period or manifest around them (`StreamError::Drm`), which is looked at before anything else in the manifest
-and before any segment is asked for.
+or of the set, period or manifest around them (`StreamError::Drm`), which is
+looked at before anything else in the manifest and before any segment is asked
+for.
 
 ## Stopping and carrying on
 
