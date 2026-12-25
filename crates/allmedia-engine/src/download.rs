@@ -15,7 +15,7 @@ use tracing::{debug, info, warn};
 use crate::{
     EngineError, ProbeInfo, Progress, RateLimiter, Segment, SegmentTable, Source, SourceRequest,
     file::PartFile,
-    probe::{self, content_range_start},
+    probe::{self, content_range_start, content_range_total},
     segments::SegmentIdx,
 };
 
@@ -31,8 +31,14 @@ pub struct DownloadOptions {
     pub write_buffer: usize,
     /// Speed limit for this download alone (on top of the engine-wide one).
     pub limit: RateLimiter,
-    /// Consecutive failures a connection tolerates before the download fails.
+    /// Failures in a row a connection tolerates before the download fails.
+    /// A failure after new bytes arrived starts the count again, so a link
+    /// that keeps breaking but keeps delivering is retried for as long as it
+    /// takes.
     pub max_retries: u32,
+    /// Wait before the first retry. It doubles with every further failure in
+    /// a row, up to 32 times this.
+    pub retry_delay: Duration,
     /// Where partial data goes. Defaults to `<dest>.part`.
     pub part_path: Option<PathBuf>,
 }
@@ -45,6 +51,7 @@ impl Default for DownloadOptions {
             write_buffer: 256 * 1024,
             limit: RateLimiter::unlimited(),
             max_retries: 5,
+            retry_delay: Duration::from_millis(500),
             part_path: None,
         }
     }
@@ -53,6 +60,10 @@ impl Default for DownloadOptions {
 /// Everything needed to continue a paused download later, even after the app
 /// restarts. Store it however you like (it's `Serialize`); pass it back in
 /// [`DownloadRequest::resume`].
+///
+/// It describes bytes in the partial file, so it is only used if that file
+/// is still there at its full length and the server still has the same
+/// file. Otherwise the download starts over.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResumeState {
     pub total: u64,
@@ -247,15 +258,80 @@ const UNKNOWN: u64 = u64::MAX;
 enum Signal {
     Run,
     Pause,
-    /// Another connection failed for good; stop without saving more.
+    /// Another connection failed for good. The rest write out what they
+    /// already hold (it stays resumable) and stop; the download ends with
+    /// that connection's error.
     Abort,
 }
 
+/// What identifies the file being downloaded: its size and the validators
+/// the server sent with it.
 #[derive(Debug, Clone)]
 struct FileMeta {
     total: u64,
     etag: Option<String>,
     last_modified: Option<String>,
+}
+
+/// The validators of one response, for [`FileMeta::difference`].
+#[derive(Debug, Default, Clone, Copy)]
+struct Seen<'a> {
+    total: Option<u64>,
+    etag: Option<&'a str>,
+    last_modified: Option<&'a str>,
+    /// The response's `Date`, to recognise a `Last-Modified` that is just
+    /// the time of the answer.
+    date: Option<&'a str>,
+}
+
+impl FileMeta {
+    /// Compares a range response with the file this download started with.
+    /// `Some(what differs)` means the server now has another file. Only what
+    /// both sides sent is compared: a missing header proves nothing.
+    fn difference(&self, seen: Seen<'_>) -> Option<String> {
+        if let Some(total) = seen.total
+            && total != self.total
+        {
+            return Some(format!(
+                "its size was {} bytes and is now {total}",
+                self.total
+            ));
+        }
+        if let (Some(ours), Some(theirs)) = (self.etag.as_deref(), seen.etag) {
+            // The ETag is the better validator: when it's there it decides,
+            // and the date isn't looked at (mirrors of one file often
+            // agree on the ETag but not on the date).
+            return (!same_etag(ours, theirs))
+                .then(|| format!("its ETag was {ours} and is now {theirs}"));
+        }
+        if let (Some(ours), Some(theirs)) = (self.last_modified.as_deref(), seen.last_modified)
+            && ours != theirs
+            // Some servers stamp every answer with the current time. Such a
+            // date says nothing about the file, so it can't condemn it.
+            && seen.date != Some(theirs)
+        {
+            return Some(format!(
+                "it was last modified {ours} and is now dated {theirs}"
+            ));
+        }
+        None
+    }
+}
+
+/// The ETag, if it may be sent as `If-Range`: that header needs a strong
+/// validator, so a weak ETag (`W/"..."`) doesn't qualify. Neither does
+/// `Last-Modified`: with one-second resolution it only counts as strong
+/// under conditions a client can't check.
+fn strong_etag(tag: &str) -> Option<&str> {
+    (tag.len() >= 2 && tag.starts_with('"') && tag.ends_with('"')).then_some(tag)
+}
+
+/// Two ETags name the same content. The weakness prefix is ignored (HTTP's
+/// "weak comparison"), because servers add it for reasons that don't change
+/// the bytes we get: we always ask for the uncompressed file.
+fn same_etag(a: &str, b: &str) -> bool {
+    let opaque = |tag: &'_ str| -> String { tag.trim().trim_start_matches("W/").to_owned() };
+    opaque(a) == opaque(b)
 }
 
 #[derive(Debug)]
@@ -353,6 +429,10 @@ struct Ctx {
     file: PartFile,
     shared: Arc<Shared>,
     options: DownloadOptions,
+    /// The file as the probe saw it (on a resume, with the validators saved
+    /// at the pause where the probe had none). Every range response is
+    /// checked against it.
+    meta: FileMeta,
 }
 
 /// The request connections use now. `generation` goes up on each refresh,
@@ -362,6 +442,13 @@ struct Current {
     url: Url,
     generation: u64,
     refreshes: u32,
+    /// The `If-Range` value of range requests: the strong ETag this run's
+    /// probe returned, if it returned one. Never a tag saved at an earlier
+    /// pause: the server asked now may have no ETag for the file (a fresh
+    /// link can lead to another host), and it answers a tag it can't
+    /// confirm with the whole file. For the same reason it is dropped when
+    /// a server answers it that way in mid-download ([`FetchError::Unconfirmed`]).
+    if_range: Option<String>,
 }
 
 const MAX_REFRESHES: u32 = 3;
@@ -377,8 +464,16 @@ enum SegmentEnd {
     Yield,
 }
 
+#[derive(Debug)]
 enum FetchError {
-    Expired { generation: u64 },
+    Expired {
+        generation: u64,
+    },
+    /// The server answered `If-Range` with the whole file, but named no
+    /// ETag and nothing else that differs from our file: it has no ETag for
+    /// it, so it couldn't confirm ours. Not a changed file; ask again
+    /// without `If-Range`.
+    Unconfirmed,
     Other(EngineError),
 }
 
@@ -398,18 +493,35 @@ async fn run_segmented(
     let total = info.total.expect("segmentable implies a known size");
     let opts = &request.options;
 
-    let resumed = request.resume.as_ref().filter(|r| {
-        let ok = r.matches(info);
-        if !ok {
-            info!("file changed on the server since the pause; starting over");
-        }
-        ok
-    });
+    let part_path = request.part_path();
+    let resumed = request
+        .resume
+        .as_ref()
+        .filter(|r| {
+            let ok = r.matches(info);
+            if !ok {
+                info!("file changed on the server since the pause; starting over");
+            }
+            ok
+        })
+        .filter(|_| {
+            // The saved segments describe bytes in the part file. If that
+            // file is gone or isn't the full length any more, they describe
+            // nothing: opening it again would create zeros where data is
+            // claimed to be.
+            let ok = part_file_is_intact(&part_path, total);
+            if !ok {
+                warn!(
+                    path = %part_path.display(),
+                    "partial file is missing or was cut short; starting over"
+                );
+            }
+            ok
+        });
     let table = match resumed {
         Some(r) => SegmentTable::from_segments(&r.segments, opts.min_split),
         None => SegmentTable::plan(total, opts.connections, opts.min_split),
     };
-    let part_path = request.part_path();
     let file = PartFile::open(&part_path, resumed.is_none())?;
     file.set_len(total)?;
 
@@ -417,11 +529,18 @@ async fn run_segmented(
         .downloaded
         .store(table.downloaded(), Ordering::Relaxed);
     *shared.table() = Some(table);
-    *shared.meta.lock().unwrap_or_else(|e| e.into_inner()) = Some(FileMeta {
+    // A resumed download keeps a validator the server didn't repeat this
+    // time, so it isn't lost for the checks below or for the next pause.
+    let saved = |pick: fn(&ResumeState) -> &Option<String>| resumed.and_then(|r| pick(r).clone());
+    let meta = FileMeta {
         total,
-        etag: info.etag.clone(),
-        last_modified: info.last_modified.clone(),
-    });
+        etag: info.etag.clone().or_else(|| saved(|r| &r.etag)),
+        last_modified: info
+            .last_modified
+            .clone()
+            .or_else(|| saved(|r| &r.last_modified)),
+    };
+    *shared.meta.lock().unwrap_or_else(|e| e.into_inner()) = Some(meta.clone());
 
     let ctx = Arc::new(Ctx {
         engine: engine.clone(),
@@ -431,10 +550,16 @@ async fn run_segmented(
             url: info.url.clone(),
             generation: 0,
             refreshes: 0,
+            if_range: info
+                .etag
+                .as_deref()
+                .and_then(strong_etag)
+                .map(str::to_owned),
         }),
         file: file.clone(),
         shared: shared.clone(),
         options: opts.clone(),
+        meta,
     });
 
     let workers: Vec<_> = (0..opts.connections.max(1))
@@ -468,6 +593,12 @@ async fn run_segmented(
     })
 }
 
+/// A resume may only trust its saved segments if the part file they were
+/// written to is still there at its full, preallocated length.
+fn part_file_is_intact(path: &std::path::Path, total: u64) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == total)
+}
+
 async fn worker(ctx: Arc<Ctx>, id: usize) -> Result<(), EngineError> {
     loop {
         if ctx.shared.signal() != Signal::Run {
@@ -499,11 +630,22 @@ async fn worker(ctx: Arc<Ctx>, id: usize) -> Result<(), EngineError> {
 /// Downloads one segment to the end, retrying transient failures and
 /// refreshing an expired link.
 async fn drive_segment(ctx: &Ctx, idx: SegmentIdx) -> Result<SegmentEnd, EngineError> {
+    let cursor = || ctx.shared.with_table(|t| t.segment(idx).cursor());
+    // Failures in a row. A failure after the segment moved forward is a
+    // first failure again: a link that breaks every few hundred kilobytes
+    // still gets the whole file, however long it is.
     let mut failures = 0;
+    let mut cursor_at_failure = cursor();
     loop {
         match fetch_segment(ctx, idx).await {
             Ok(end) => return Ok(end),
             Err(FetchError::Expired { generation }) => refresh(ctx, generation).await?,
+            // Can't loop: the next request goes out without `If-Range`, and
+            // only an answer to that header ends here.
+            Err(FetchError::Unconfirmed) => {
+                info!("server has no ETag for the file; range requests go on without If-Range");
+                ctx.current.lock().await.if_range = None;
+            }
             // Like IDM: if the server caps connections per client, use fewer
             // instead of failing. Only when another connection is making
             // progress; otherwise this is the only way forward, so retry.
@@ -512,9 +654,17 @@ async fn drive_segment(ctx: &Ctx, idx: SegmentIdx) -> Result<SegmentEnd, EngineE
             {
                 return Ok(SegmentEnd::Yield);
             }
-            Err(FetchError::Other(e)) if e.is_transient() && failures < ctx.options.max_retries => {
+            Err(FetchError::Other(e)) if e.is_transient() => {
+                let now = cursor();
+                if now > cursor_at_failure {
+                    failures = 0;
+                }
+                cursor_at_failure = now;
+                if failures >= ctx.options.max_retries {
+                    return Err(e);
+                }
                 failures += 1;
-                let wait = Duration::from_millis(500) * 2u32.pow(failures.min(6) - 1);
+                let wait = retry_wait(ctx.options.retry_delay, failures);
                 warn!(segment = idx, error = %e, failures, "connection failed, retrying");
                 if wait_or_stop(ctx, wait).await {
                     return Ok(SegmentEnd::Stopped);
@@ -523,6 +673,12 @@ async fn drive_segment(ctx: &Ctx, idx: SegmentIdx) -> Result<SegmentEnd, EngineE
             Err(FetchError::Other(e)) => return Err(e),
         }
     }
+}
+
+/// How long to wait before retry number `failures` (1 = the first): the
+/// base delay, doubled for each further failure in a row, at most 32 times.
+fn retry_wait(base: Duration, failures: u32) -> Duration {
+    base * 2u32.pow(failures.clamp(1, 6) - 1)
 }
 
 /// Resolves once the download is paused or aborted. Drops the watch guard
@@ -562,27 +718,41 @@ async fn fetch_segment(ctx: &Ctx, idx: SegmentIdx) -> Result<SegmentEnd, FetchEr
     if seg.is_done() {
         return Ok(SegmentEnd::Done);
     }
-    let (req, url, generation) = {
+    let (req, url, generation, if_range) = {
         let cur = ctx.current.lock().await;
-        (cur.req.clone(), cur.url.clone(), cur.generation)
+        (
+            cur.req.clone(),
+            cur.url.clone(),
+            cur.generation,
+            cur.if_range.clone(),
+        )
     };
 
     let net = &ctx.engine.net;
     let range = seg.range_header();
+    // `If-Range` tells the server which version we hold pieces of. If it has
+    // another one it answers 200 with the whole file instead of a range from
+    // the wrong file.
+    let mut builder = probe::build(net, &req, &url, Some(&range));
+    if let Some(tag) = &if_range {
+        builder = builder.header(header::IF_RANGE, tag);
+    }
     // Connecting, TLS and the HTTP layer's own retries can take a while, so
     // pause must be able to interrupt them, not only the body transfer.
     let mut signal = ctx.shared.signal.subscribe();
     let sent = tokio::select! {
         biased;
         _ = stopped(&mut signal) => return Ok(SegmentEnd::Stopped),
-        sent = net.send_builder(probe::build(net, &req, &url, Some(&range))) => sent,
+        sent = net.send_builder(builder) => sent,
     };
     let mut res = match sent {
         Ok(res) => res,
         Err(e) if e.is_link_expired() => return Err(FetchError::Expired { generation }),
         Err(e) => return Err(EngineError::Net(e).into()),
     };
-    check_partial(&res, seg.cursor())?;
+    // Before a single byte of the body is read: is this still our file?
+    let answer = Answer::of(&res);
+    check_partial(&answer, seg.cursor(), &ctx.meta, if_range.is_some())?;
     debug!(segment = idx, %range, "connection open");
 
     let _active = ActiveGuard::new(&ctx.shared.active);
@@ -594,7 +764,19 @@ async fn fetch_segment(ctx: &Ctx, idx: SegmentIdx) -> Result<SegmentEnd, FetchEr
                 flush(ctx, idx, &mut buf).await?;
                 return Ok(SegmentEnd::Stopped);
             }
-            chunk = res.chunk() => chunk.map_err(EngineError::Net)?,
+            chunk = res.chunk() => chunk,
+        };
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(e) => {
+                // The connection broke. What it delivered so far is good
+                // data from a checked response: keep it, so the retry starts
+                // after it and counts as progress.
+                if flush(ctx, idx, &mut buf).await? {
+                    return Ok(SegmentEnd::Done);
+                }
+                return Err(EngineError::Net(e).into());
+            }
         };
         let Some(chunk) = chunk else {
             let reached_end = flush(ctx, idx, &mut buf).await?;
@@ -638,23 +820,83 @@ async fn flush(ctx: &Ctx, idx: SegmentIdx, buf: &mut Vec<u8>) -> Result<bool, En
     Ok(len < want || ctx.shared.with_table(|t| t.segment(idx).is_done()))
 }
 
-/// A range response must be `206` and start exactly where we asked.
-fn check_partial(res: &NetResponse, expected_start: u64) -> Result<(), EngineError> {
-    if res.status() != StatusCode::PARTIAL_CONTENT {
+/// What [`check_partial`] looks at in the answer to a range request.
+#[derive(Debug, Default, Clone, Copy)]
+struct Answer<'a> {
+    status: StatusCode,
+    content_range: Option<&'a str>,
+    /// The length of the body, when the server stated it.
+    content_length: Option<u64>,
+    etag: Option<&'a str>,
+    last_modified: Option<&'a str>,
+    date: Option<&'a str>,
+}
+
+impl<'a> Answer<'a> {
+    fn of(res: &'a NetResponse) -> Self {
+        let text = |name: header::HeaderName| res.headers().get(name).and_then(|v| v.to_str().ok());
+        Self {
+            status: res.status(),
+            content_range: text(header::CONTENT_RANGE),
+            content_length: text(header::CONTENT_LENGTH).and_then(|v| v.trim().parse().ok()),
+            etag: text(header::ETAG),
+            last_modified: text(header::LAST_MODIFIED),
+            date: text(header::DATE),
+        }
+    }
+
+    /// The validators of this answer; `total` is the size of the whole file
+    /// as this answer states it.
+    fn seen(&self, total: Option<u64>) -> Seen<'a> {
+        Seen {
+            total,
+            etag: self.etag,
+            last_modified: self.last_modified,
+            date: self.date,
+        }
+    }
+}
+
+/// A range response must be `206`, come from the file the download started
+/// with, and start exactly where we asked.
+fn check_partial(
+    answer: &Answer<'_>,
+    expected_start: u64,
+    meta: &FileMeta,
+    sent_if_range: bool,
+) -> Result<(), FetchError> {
+    if answer.status != StatusCode::PARTIAL_CONTENT {
+        if sent_if_range && answer.status == StatusCode::OK {
+            // A 200 to a request with `If-Range` is the server saying "I
+            // can't confirm that version, here is the file I have". The
+            // whole file is in the body, so its length is the file's size.
+            if let Some(what) = meta.difference(answer.seen(answer.content_length)) {
+                return Err(EngineError::file_changed(what).into());
+            }
+            // Nothing it sent differs from our file. With no ETag in the
+            // answer, the server has none for this file and could not have
+            // matched ours whatever it holds. (With our ETag in the answer
+            // it simply ignored the range: the error below.)
+            if answer.etag.is_none() {
+                return Err(FetchError::Unconfirmed);
+            }
+        }
         return Err(EngineError::protocol(format!(
             "expected 206 Partial Content for a range request, got {}",
-            res.status()
-        )));
+            answer.status
+        ))
+        .into());
     }
-    let start = res
-        .headers()
-        .get(header::CONTENT_RANGE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(content_range_start);
+    let total = answer.content_range.and_then(content_range_total);
+    if let Some(what) = meta.difference(answer.seen(total)) {
+        return Err(EngineError::file_changed(what).into());
+    }
+    let start = answer.content_range.and_then(content_range_start);
     if start != Some(expected_start) {
         return Err(EngineError::protocol(format!(
             "server sent range starting at {start:?}, asked for {expected_start}"
-        )));
+        ))
+        .into());
     }
     Ok(())
 }
@@ -672,6 +914,8 @@ async fn run_single(
 ) -> Result<Outcome, EngineError> {
     let opts = &request.options;
     let part_path = request.part_path();
+    // Every failure here counts, also one after many bytes: without ranges
+    // a retry starts from zero, so no attempt builds on the one before.
     let mut failures = 0;
     loop {
         match single_attempt(engine, request, &req, info, shared, &part_path).await {
@@ -681,8 +925,7 @@ async fn run_single(
                 failures += 1;
                 warn!(error = %e, failures, "download failed, restarting from zero");
                 shared.downloaded.store(0, Ordering::Relaxed);
-                tokio::time::sleep(Duration::from_millis(500) * 2u32.pow(failures.min(6) - 1))
-                    .await;
+                tokio::time::sleep(retry_wait(opts.retry_delay, failures)).await;
             }
             Err(e) => return Err(e),
         }
@@ -769,4 +1012,220 @@ async fn single_attempt(
         path: request.dest.clone(),
         bytes: offset,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meta(etag: Option<&str>, last_modified: Option<&str>) -> FileMeta {
+        FileMeta {
+            total: 1000,
+            etag: etag.map(str::to_owned),
+            last_modified: last_modified.map(str::to_owned),
+        }
+    }
+
+    const OLD: &str = "Wed, 21 Oct 2015 07:28:00 GMT";
+    const NEW: &str = "Thu, 22 Oct 2015 09:00:00 GMT";
+
+    #[test]
+    fn same_file_when_everything_sent_agrees() {
+        let m = meta(Some("\"a\""), Some(OLD));
+        let seen = Seen {
+            total: Some(1000),
+            etag: Some("\"a\""),
+            last_modified: Some(OLD),
+            date: Some(NEW),
+        };
+        assert_eq!(m.difference(seen), None);
+        // A server that sends nothing to compare can't contradict us.
+        assert_eq!(m.difference(Seen::default()), None);
+        assert_eq!(meta(None, None).difference(seen), None);
+    }
+
+    #[test]
+    fn another_size_is_another_file() {
+        let seen = Seen {
+            total: Some(1001),
+            etag: Some("\"a\""),
+            ..Seen::default()
+        };
+        let what = meta(Some("\"a\""), None).difference(seen).unwrap();
+        assert!(what.contains("1000") && what.contains("1001"), "{what}");
+    }
+
+    #[test]
+    fn another_etag_is_another_file() {
+        let m = meta(Some("\"a\""), Some(OLD));
+        let seen = |etag| Seen {
+            total: Some(1000),
+            etag: Some(etag),
+            last_modified: Some(OLD),
+            date: None,
+        };
+        assert!(m.difference(seen("\"b\"")).is_some());
+        // Weak and strong forms of one tag name the same bytes.
+        assert_eq!(m.difference(seen("W/\"a\"")), None);
+        assert_eq!(meta(Some("W/\"a\""), None).difference(seen("\"a\"")), None);
+    }
+
+    #[test]
+    fn matching_etag_outranks_the_date() {
+        let seen = Seen {
+            etag: Some("\"a\""),
+            last_modified: Some(NEW),
+            ..Seen::default()
+        };
+        assert_eq!(meta(Some("\"a\""), Some(OLD)).difference(seen), None);
+    }
+
+    #[test]
+    fn another_date_is_another_file_when_there_is_no_etag() {
+        let m = meta(None, Some(OLD));
+        let seen = Seen {
+            last_modified: Some(NEW),
+            date: Some("Fri, 23 Oct 2015 10:00:00 GMT"),
+            ..Seen::default()
+        };
+        assert!(m.difference(seen).is_some());
+        // Only one side has an ETag: the dates still decide.
+        let with_etag = Seen {
+            etag: Some("\"a\""),
+            ..seen
+        };
+        assert!(m.difference(with_etag).is_some());
+    }
+
+    #[test]
+    fn a_date_that_is_just_the_time_of_the_answer_is_ignored() {
+        let seen = Seen {
+            last_modified: Some(NEW),
+            date: Some(NEW),
+            ..Seen::default()
+        };
+        assert_eq!(meta(None, Some(OLD)).difference(seen), None);
+    }
+
+    /// A `200` with the whole 1000-byte file, as a server sends when it
+    /// can't confirm the `If-Range` it was asked with.
+    fn whole_file() -> Answer<'static> {
+        Answer {
+            status: StatusCode::OK,
+            content_length: Some(1000),
+            ..Answer::default()
+        }
+    }
+
+    #[test]
+    fn a_whole_file_without_an_etag_does_not_condemn_ours() {
+        // The server has no ETag for the file: it could not have matched
+        // ours. Asking again without If-Range is the way on.
+        let m = meta(Some("\"a\""), Some(OLD));
+        let unconfirmed = |answer| {
+            matches!(
+                check_partial(&answer, 0, &m, true),
+                Err(FetchError::Unconfirmed)
+            )
+        };
+        assert!(unconfirmed(whole_file()));
+        // Neither does it need to state the length, or repeat the date.
+        assert!(unconfirmed(Answer {
+            content_length: None,
+            last_modified: Some(OLD),
+            ..whole_file()
+        }));
+    }
+
+    #[test]
+    fn a_whole_file_that_differs_is_a_changed_file() {
+        let m = meta(Some("\"a\""), Some(OLD));
+        let changed = |answer| {
+            matches!(
+                check_partial(&answer, 0, &m, true),
+                Err(FetchError::Other(EngineError::FileChanged(_)))
+            )
+        };
+        assert!(changed(Answer {
+            etag: Some("\"b\""),
+            ..whole_file()
+        }));
+        assert!(changed(Answer {
+            content_length: Some(1001),
+            ..whole_file()
+        }));
+        assert!(changed(Answer {
+            last_modified: Some(NEW),
+            ..whole_file()
+        }));
+    }
+
+    #[test]
+    fn a_whole_file_is_never_taken_for_a_range() {
+        let m = meta(Some("\"a\""), None);
+        let refused = |answer, sent_if_range| {
+            matches!(
+                check_partial(&answer, 0, &m, sent_if_range),
+                Err(FetchError::Other(EngineError::Protocol(_)))
+            )
+        };
+        // Our ETag came back: the server just doesn't do ranges here.
+        let ours = Answer {
+            etag: Some("\"a\""),
+            ..whole_file()
+        };
+        assert!(refused(ours, true));
+        // No If-Range was sent, so a 200 is no answer to it.
+        assert!(refused(whole_file(), false));
+        assert!(refused(ours, false));
+    }
+
+    #[test]
+    fn a_range_of_our_file_is_accepted() {
+        let m = meta(Some("\"a\""), None);
+        let range = Answer {
+            status: StatusCode::PARTIAL_CONTENT,
+            content_range: Some("bytes 100-199/1000"),
+            content_length: Some(100),
+            etag: Some("\"a\""),
+            ..Answer::default()
+        };
+        assert!(check_partial(&range, 100, &m, true).is_ok());
+        // A server without an ETag can't contradict us.
+        let bare = Answer {
+            etag: None,
+            ..range
+        };
+        assert!(check_partial(&bare, 100, &m, false).is_ok());
+        assert!(matches!(
+            check_partial(&range, 200, &m, true),
+            Err(FetchError::Other(EngineError::Protocol(_)))
+        ));
+        let other = Answer {
+            etag: Some("\"b\""),
+            ..range
+        };
+        assert!(matches!(
+            check_partial(&other, 100, &m, true),
+            Err(FetchError::Other(EngineError::FileChanged(_)))
+        ));
+    }
+
+    #[test]
+    fn retry_waits_double_up_to_a_cap() {
+        let base = Duration::from_millis(500);
+        let waits: Vec<u64> = (1..=8)
+            .map(|n| retry_wait(base, n).as_millis() as u64)
+            .collect();
+        assert_eq!(waits, [500, 1000, 2000, 4000, 8000, 16000, 16000, 16000]);
+        assert_eq!(retry_wait(Duration::from_millis(10), 3).as_millis(), 40);
+    }
+
+    #[test]
+    fn only_a_strong_etag_goes_into_if_range() {
+        assert_eq!(strong_etag("\"a\""), Some("\"a\""));
+        assert_eq!(strong_etag("W/\"a\""), None);
+        assert_eq!(strong_etag("a"), None, "not a valid tag");
+        assert_eq!(strong_etag("\""), None, "one quote is not a tag");
+    }
 }
