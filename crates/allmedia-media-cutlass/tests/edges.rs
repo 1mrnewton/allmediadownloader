@@ -465,6 +465,60 @@ fn a_file_that_is_cut_short_is_unreadable_and_nothing_is_written() {
 }
 
 #[test]
+fn what_comes_after_the_last_box_of_a_whole_file_is_passed_over() {
+    let text = [&[0; 4][..], b"served from the cache\n"].concat();
+    let long = b"served from the cache\n".repeat(200);
+    for (name, rest) in [
+        ("av.mp4", &[0; 4][..]),
+        ("av.mp4", b"\r\n"),
+        ("av.mp4", &text),
+        ("av.mp4", &long),
+        ("av.mp4", b"\x7f\xff\xff\xfffree"),
+        ("av.frag.mp4", &[0; 3]),
+        ("av.frag.mp4", b"\0\0\x01"),
+        ("av.frag.mp4", &text),
+        ("av.frag.mp4", &long[..1024]),
+    ] {
+        let dir = support::scratch("scrap");
+        let input = dir.join(name);
+        let bytes = fs::read(fixture(name)).expect("read");
+        fs::write(&input, [&bytes[..], rest].concat()).expect("write");
+        let output = support::run(remux(input, dir.join("out.mp4")))
+            .unwrap_or_else(|error| panic!("{name} and {rest:x?}: {error}"));
+        let (got, want) = (read(&output.path).unwrap(), read(&fixture(name)).unwrap());
+        assert_eq!(got.video().samples.len(), want.video().samples.len());
+        assert_eq!(got.audio().samples.len(), want.audio().samples.len());
+    }
+
+    // Zeros after the last piece of a stream.
+    let dir = support::scratch("scrap-pieces");
+    let op = join(&dir, &SEGMENTS);
+    let last = dir.join("seg2.m4s");
+    let bytes = fs::read(&last).expect("read");
+    fs::write(&last, [&bytes[..], &[0; 6]].concat()).expect("write");
+    let output = support::run(op).expect("joined");
+    let got = read(&output.path).expect("read back");
+    let want = read_pieces(&pieces(&SEGMENTS)).expect("read");
+    assert_eq!(got.video().samples.len(), want.video().samples.len());
+}
+
+#[test]
+fn a_box_that_is_cut_off_is_not_passed_over() {
+    let bytes = fs::read(fixture("av.frag.mp4")).expect("read");
+    let find = |kind: &[u8; 4]| bytes.windows(4).rposition(|w| w == kind).expect("one") - 4;
+    let (moof, mdat) = (find(b"moof"), find(b"mdat"));
+    // In the name of a fragment and behind it, before its media, and in that.
+    for keep in [moof + 6, moof + 8, moof + 60, mdat, mdat + 3, mdat + 30] {
+        let dir = support::scratch("cut-box");
+        let input = dir.join("av.mp4");
+        fs::write(&input, &bytes[..keep]).expect("write");
+        let error = support::run(remux(input, dir.join("out.mp4"))).expect_err("cut short");
+        let (_, reason) = unreadable(&error);
+        assert!(reason.contains("cut short"), "at {keep}: {reason}");
+    }
+}
+
+#[test]
 fn a_file_that_is_not_mp4_is_unreadable() {
     let dir = support::scratch("not-mp4");
     let input = dir.join("page.mp4");

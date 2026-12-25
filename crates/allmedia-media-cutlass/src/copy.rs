@@ -459,6 +459,7 @@ fn misread(pieces: &mut Pieces<'_>, control: &Control, from: usize, error: &Erro
 /// Opens one input and picks the tracks to copy from it.
 fn open<'a>(input: &Input, watch: &'a Watch<'a>) -> Result<Reading<'a>, MediaError> {
     let mut pieces = Pieces::open(&input.paths, watch)?;
+    heads::pass_over_scrap(&mut pieces);
     let demux = match IsoBmff::open(&mut pieces) {
         Ok(demux) => demux,
         Err(error) => {
