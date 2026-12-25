@@ -10,11 +10,17 @@ media files behind it.
   no I/O, usable on its own.
 
   ```text
-  bv*+ba/b                    best video + best audio, else best single file
-  bv*[res<=1080]+ba/b         the same, at most 1080p
+  bv*+ba/b/bv                 best video + best audio, else best single file,
+                              else the best silent video (the default)
+  bv*[res<=1080]+ba/b         best video at most 1080p, with sound
   bv[ext=mp4]+ba[ext=m4a]     MP4 video with M4A audio
   ba[filesize<20M]            best audio under 20 MB
   ```
+
+  `res` is the short side of the frame, so it reads the same for portrait and
+  landscape video; `height` and `width` are the frame's own. `+` pairs a video
+  and an audio-only format, in either order. If the video already has sound it
+  is picked alone, never merged with another track.
 
   `Preset` (`Best`, `MaxHeight(h)`, `Compatible`, `Audio`) covers the usual choices.
 - **`Generic`**: the fallback extractor. Handles direct media links and pages
@@ -39,7 +45,7 @@ let cx = ExtractCx::new(Net::new(&NetConfig::default())?);
 
 let url = Url::parse("https://example.com/video-page")?;
 if let Extraction::Media(info) = registry.extract(&cx, &url).await? {
-    let pick = Selector::parse("bv*+ba/b")?.select(&info.formats, info.duration_ms);
+    let pick = Selector::parse("bv*+ba/b/bv")?.select(&info.formats, info.duration_ms);
     println!("{}: {pick:?}", info.title);
 }
 # Ok(()) }
