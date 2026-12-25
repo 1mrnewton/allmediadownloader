@@ -1,0 +1,259 @@
+//! Why an assembly ended without a result.
+
+use std::{
+    error::Error,
+    fmt, io,
+    path::{Path, PathBuf},
+};
+
+use allmedia_engine::EngineError;
+use allmedia_media::{MediaError, Unsupported};
+use allmedia_net::NetError;
+use allmedia_stream::StreamError;
+use tokio::task::JoinError;
+
+use crate::PartId;
+
+/// Why an assembly ended without a result. Pausing is not an error; see
+/// [`Outcome::Paused`](crate::Outcome::Paused).
+///
+/// What was downloaded stays in the work folder, and
+/// [`AssemblyControl::resume_record`](crate::AssemblyControl::resume_record)
+/// says how far it is, so the next start carries on from there.
+///
+/// Messages and `Debug` output never show the query or the headers of a
+/// link.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum AssembleError {
+    /// The assembly makes no sense as given. The text says why.
+    Invalid(&'static str),
+    /// No media backend takes an operation the assembly needs. Nothing was
+    /// downloaded.
+    Unsupported(Unsupported),
+    /// There is a file at the destination, and
+    /// [`AssemblyOptions::overwrite`](crate::AssemblyOptions::overwrite) is
+    /// not set. The file is as it was. When it appeared while the parts were
+    /// downloading, they are kept: start again with another destination.
+    DestinationExists {
+        /// The file.
+        path: PathBuf,
+    },
+    /// Another assembly has the work folder, in this process or in another
+    /// one, and did not leave it within a few seconds.
+    Busy {
+        /// The work folder.
+        work: PathBuf,
+    },
+    /// The work folder holds files that no assembly put there. Nothing was
+    /// changed.
+    NotAWorkFolder {
+        /// The folder.
+        path: PathBuf,
+    },
+    /// A part could not be downloaded. The others were stopped.
+    Part {
+        /// Which part.
+        part: PartId,
+        /// Why, as the part's own downloader says it.
+        cause: Box<PartError>,
+    },
+    /// The parts are complete, and the media operation failed. They are
+    /// kept. When it says that a part can't be read, starting again ends the
+    /// same way: only [`discard`](crate::discard) brings the part anew.
+    Finish(MediaError),
+    /// The work folder or the destination could not be read or written.
+    Io {
+        /// The file or folder.
+        path: PathBuf,
+        /// What the system said.
+        source: io::Error,
+    },
+    /// The task that ran the assembly panicked, or its runtime is gone.
+    Crashed(JoinError),
+}
+
+/// Why a part could not be downloaded.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum PartError {
+    /// The accelerator's error, for a part that is a file.
+    File(EngineError),
+    /// The fetcher's error, for a part that is a stream.
+    Stream(StreamError),
+}
+
+impl PartError {
+    /// The part's link has run out and there was no fresh one. Look the
+    /// media up again and start with the new links and the same record.
+    pub fn is_expired(&self) -> bool {
+        match self {
+            Self::File(EngineError::LinkExpired) => true,
+            Self::File(EngineError::Net(error)) | Self::Stream(StreamError::Net(error)) => {
+                NetError::is_link_expired(error)
+            }
+            Self::File(_) => false,
+            Self::Stream(error) => error.is_expired(),
+        }
+    }
+}
+
+impl AssembleError {
+    /// The part the error is about, when it is about one.
+    pub fn part(&self) -> Option<PartId> {
+        match self {
+            Self::Part { part, .. } => Some(*part),
+            _ => None,
+        }
+    }
+
+    /// See [`PartError::is_expired`].
+    pub fn is_expired(&self) -> bool {
+        matches!(self, Self::Part { cause, .. } if cause.is_expired())
+    }
+
+    pub(crate) fn io(path: &Path, source: io::Error) -> Self {
+        Self::Io {
+            path: path.to_owned(),
+            source,
+        }
+    }
+}
+
+impl fmt::Display for AssembleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(why) => write!(f, "this can't be put together: {why}"),
+            Self::Unsupported(unsupported) => unsupported.fmt(f),
+            Self::DestinationExists { path } => {
+                write!(f, "{}: there is a file already", path.display())
+            }
+            Self::Busy { work } => {
+                write!(f, "{}: another download is using it", work.display())
+            }
+            Self::NotAWorkFolder { path } => {
+                write!(f, "{}: the folder holds other files", path.display())
+            }
+            Self::Part { part, cause } => {
+                write!(f, "the {} could not be downloaded: {cause}", part.role)
+            }
+            Self::Finish(error) => write!(f, "the parts could not be put together: {error}"),
+            Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
+            Self::Crashed(_) => f.write_str("the download stopped unexpectedly"),
+        }
+    }
+}
+
+impl Error for AssembleError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Unsupported(unsupported) => Some(unsupported),
+            Self::Part { cause, .. } => Some(cause.as_ref()),
+            Self::Finish(error) => Some(error),
+            Self::Io { source, .. } => Some(source),
+            Self::Crashed(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for PartError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::File(error) => error.fmt(f),
+            Self::Stream(error) => error.fmt(f),
+        }
+    }
+}
+
+impl Error for PartError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::File(error) => Some(error),
+            Self::Stream(error) => Some(error),
+        }
+    }
+}
+
+impl From<Unsupported> for AssembleError {
+    fn from(unsupported: Unsupported) -> Self {
+        Self::Unsupported(unsupported)
+    }
+}
+
+impl From<EngineError> for PartError {
+    fn from(error: EngineError) -> Self {
+        Self::File(error)
+    }
+}
+
+impl From<StreamError> for PartError {
+    fn from(error: StreamError) -> Self {
+        Self::Stream(error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use allmedia_net::{StatusCode, Url};
+
+    use super::*;
+    use crate::PartRole;
+
+    fn status(code: u16) -> NetError {
+        NetError::Status {
+            status: StatusCode::from_u16(code).expect("a status"),
+            url: Url::parse("https://cdn.example/v.mp4?sig=s3cr3t").expect("a url"),
+        }
+    }
+
+    fn sound(cause: impl Into<PartError>) -> AssembleError {
+        AssembleError::Part {
+            part: PartId {
+                index: 1,
+                role: PartRole::Sound,
+            },
+            cause: Box::new(cause.into()),
+        }
+    }
+
+    #[test]
+    fn an_expired_link_can_be_told_from_other_failures() {
+        for expired in [
+            sound(EngineError::LinkExpired),
+            sound(EngineError::Net(status(403))),
+            sound(StreamError::Net(status(410))),
+            sound(StreamError::Expired {
+                piece: None,
+                status: 403,
+            }),
+        ] {
+            assert!(expired.is_expired(), "{expired}");
+        }
+        for other in [
+            sound(EngineError::Net(status(404))),
+            sound(StreamError::Live),
+            sound(StreamError::Drm {
+                system: "FairPlay".into(),
+            }),
+            AssembleError::Invalid("no part"),
+        ] {
+            assert!(!other.is_expired(), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_failed_part_is_named_and_its_link_is_not_shown() {
+        let error = sound(EngineError::Net(status(404)));
+        assert_eq!(
+            error.to_string(),
+            "the sound could not be downloaded: \
+             server returned 404 Not Found for https://cdn.example/v.mp4"
+        );
+        assert_eq!(error.part().map(|part| part.index), Some(1));
+        assert!(!format!("{error:?}").contains("s3cr3t"));
+        // The cause is kept, all the way down.
+        let cause = error.source().and_then(Error::source).expect("a cause");
+        assert!(cause.is::<EngineError>());
+    }
+}
