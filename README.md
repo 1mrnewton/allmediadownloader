@@ -10,9 +10,11 @@ A native download manager for Windows, macOS and Linux, written in Rust:
 
 From the creator of the All Media Downloader iOS Shortcut (1MrNewton on RoutineHub).
 
-> Status: early development. M2 done: a desktop window with a download queue
-> that survives restarts, on top of the multi-connection accelerator. No media
-> extraction yet; that's M3. See [ROADMAP.md](ROADMAP.md).
+> Status: early development. M2 is done: a desktop window with a download queue
+> that survives restarts, on top of the multi-connection accelerator. M3 is in
+> progress: TikTok links and pages with standard video markup download in the
+> app; more sites, the quality picker and playlists are being built. See
+> [ROADMAP.md](ROADMAP.md).
 
 ## Layout
 
