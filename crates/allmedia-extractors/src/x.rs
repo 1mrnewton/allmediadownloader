@@ -731,10 +731,9 @@ fn unescape(s: &str) -> String {
     if !s.contains('&') {
         return s.to_owned();
     }
+    // `&amp;` last, so that an escaped `&lt;` (`&amp;lt;`) stays text.
     s.replace("&lt;", "<")
         .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
         .replace("&amp;", "&")
 }
 
@@ -923,6 +922,10 @@ mod tests {
         let bare = json!({"legacy": {"full_text": "https://t.co/AbCdEfGh01"}});
         assert_eq!(post_text(&bare), None);
         assert_eq!(post_text(&json!({"legacy": {}})), None);
+
+        // Somebody writing about HTML: what they typed comes back.
+        let typed = json!({"legacy": {"full_text": "use &amp;lt; for &lt; &quot;"}});
+        assert_eq!(post_text(&typed).as_deref(), Some("use &lt; for < &quot;"));
 
         // A long post keeps its full text in a note; the short text is cut.
         let long = json!({
