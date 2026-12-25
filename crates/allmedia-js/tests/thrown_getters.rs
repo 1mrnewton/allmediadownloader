@@ -52,3 +52,15 @@ fn a_getter_that_asks_for_too_much_at_once_ends_the_call_at_the_memory_limit() {
         );
     }
 }
+
+#[test]
+fn a_getter_on_a_thrown_object_that_is_not_an_error_is_bound_the_same() {
+    assert_ends_at(
+        &JsError::MemoryLimit,
+        "throw { get message() { var all = []; for (;;) { all.push('item ' + all.length); } } };",
+    );
+    assert_ends_at(
+        &JsError::MemoryLimit,
+        "throw new Proxy({}, { get: function () { return new Uint8Array(1e9); } });",
+    );
+}
