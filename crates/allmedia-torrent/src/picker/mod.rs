@@ -31,9 +31,11 @@
 //!
 //! **Endgame.** When no wanted block is free any more, the ones that are
 //! still on their way are asked from further peers, each from three at most.
-//! The third place is only for a peer that has sent something and was not
-//! [too late](Picker::timed_out) since, so that peers which never answer
-//! cannot take all three. The first one to arrive ends the other requests,
+//! The third place is not for a peer that was
+//! [too late](Picker::timed_out) and has sent nothing since, so that peers
+//! which never answer cannot take all three again and again. One that has not
+//! had the time to show anything yet leaves that place to those that have sent
+//! something, if there are any. The first one to arrive ends the other requests,
 //! and [`Received::New`] names the peers to send a cancel to. Pieces that are
 //! [reserved for one peer](#bad-peers) have no part in it, and do not keep it
 //! from the others.
@@ -57,28 +59,42 @@
 //! Once a peer is named, what failed with a block from it is explained. It no
 //! longer counts against the other senders, and they share pieces again.
 //!
-//! So a single peer among good ones whose blocks are always bad is named by
-//! the **first piece it completes after its first failure**. Besides these
-//! two, only pieces can fail because of it in which it already had a part at
-//! the time of that first failure: it had sent a block of them or been asked
-//! for one. With `n` such pieces that makes at most **`2 + n` failed pieces**,
-//! however many good peers there are.
+//! ## How much harm a bad peer can do
 //!
-//! The bound is for one bad peer. With several, naming one also clears the
-//! others of the pieces that they spoiled together with it, and a piece that
-//! fails later with a block of the named one counts against nobody else. So
-//! another bad peer may share pieces again, and spoil them, until one of them
-//! puts it back on probation. For that peer the count then starts anew, but
-//! only once for each other bad one, because each is named only once.
+//! Take a single peer among good ones whose blocks are always bad. These
+//! pieces can fail because of it, and no others:
+//!
+//! - the first one, after which it is on probation;
+//! - those in which it already had a part at that time: it had sent a block of
+//!   them or been asked for one. Say there are `n`;
+//! - one [open piece](#pieces-that-are-started-over), because a peer on
+//!   probation shares only one at a time, and none after the second failure;
+//! - the first one it completes by itself, which names it.
+//!
+//! That makes at most **`3 + n` failed pieces**, however many good peers there
+//! are, and whether they stay, choke us, leave or are slow.
+//!
+//! With several bad peers, naming one also clears the others of the pieces
+//! that they spoiled together with it, and a piece that fails later with a
+//! block of the named one counts against nobody else. So another bad peer may
+//! share pieces again. For that peer the count then starts anew, but only once
+//! for each other bad one, because each is named only once.
+//!
+//! A peer that sends good pieces when it is alone, and spoils what it shares,
+//! cannot be named. But after `f` failures it has to send `f` whole good
+//! pieces before it may share again. In a torrent of `p` pieces it gets there
+//! `√(2p)` times at most, and each time the count starts anew.
+//!
+//! ## Pieces that are started over
 //!
 //! A piece that is reserved for one peer is started over by another that has
 //! nothing else left to do:
 //!
 //! - if the first one leaves, chokes us or does not send what it was asked
-//!   for. After the third time the piece is open to everyone, those on
-//!   probation included, so that a swarm of peers that come and go gets it
-//!   done. That is the one exception to the bound: such a piece can fail once
-//!   more, and then the count starts anew.
+//!   for. After the third time the piece is **open**, and stays so: several
+//!   peers may share it, so that a swarm of peers that come and go gets it
+//!   done. Peers on probation have no part in that, apart from the single
+//!   piece counted above. They may still do an open piece alone.
 //! - if the first one is slow: it has had the piece for ten seconds, and will
 //!   need ten more and twice as long for the rest as the other for all of it.
 //!   So one slow peer does not hold up the end of a download, and the piece
@@ -86,14 +102,28 @@
 //!   that others share, because it may not add to those. It also does so if
 //!   nothing has come of one for a minute.
 //!
-//! How fast the other one will be is only a guess, and new peers may join for
-//! ever. Two things keep a piece from being started over again and again:
+//! How fast the other one will be is only a guess, peers choke us and serve us
+//! again, and new ones may join for ever. Some things keep a piece from being
+//! started over again and again:
 //!
 //! - A peer that has not sent anything yet is expected to be slow, with 32 KiB
 //!   a second, and only one such peer gets a try at each piece.
-//! - From the fourth time on, the ten seconds double with every time a slow
-//!   peer has lost the piece. A peer that needs a time `t` for the piece and
-//!   sends steadily can lose it only until they are more than `t / 2`.
+//! - An open piece is not given up as soon as nobody can go on with it, but
+//!   when nothing has come of it for ten seconds. Whoever had it may be back
+//!   by then.
+//! - From the fourth time on that a piece is taken from a slow peer, or an
+//!   open one from whoever had it, these ten seconds double each time. A peer
+//!   that needs a time `t` for the piece and sends steadily can lose it only
+//!   until they are more than `t / 2`, and one that chokes us now and then
+//!   only until they are longer than it stays away.
+//! - Whoever has lost the piece waits twice as long for it as those that have
+//!   not, and once more for each peer that lost it earlier. So peers that do
+//!   nothing with it cannot pass it to and fro while another one waits.
+//!
+//! So a download ends if one good peer has everything and stays, or chokes us
+//! or leaves and comes back again and again, also if that is never for long
+//! enough to send a whole piece. With many bad peers it can take long, because
+//! each may have the piece for that time before the good one does.
 //!
 //! The blocks that had come are then asked for again, also those that
 //! [`Picker::received`] had called new. The requests that are still open at a
