@@ -1,10 +1,11 @@
-//! The rules of the piece picker, one by one.
+//! The rules of the piece picker, one by one, and then all of them against
+//! random events.
 //!
 //! No test reads a clock: every time is written down.
 
 mod common;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use allmedia_torrent::Info;
@@ -836,4 +837,566 @@ fn rare_pieces_that_a_peer_lacks_are_passed_over_once() {
             assert!(cost(&mut picker, peer) <= 2);
         }
     }
+}
+
+// Random events.
+
+/// What the test knows about a peer.
+struct Known {
+    pieces: BTreeSet<u32>,
+    choking: bool,
+    allowed: BTreeSet<u32>,
+    open: BTreeSet<Block>,
+    /// Requests that were given up and may still be answered.
+    late: Vec<Block>,
+    avoid: BTreeMap<u32, Duration>,
+}
+
+/// A picker, and beside it a plain record of what has to be true.
+struct Model {
+    picker: Picker,
+    info: Info,
+    random: Random,
+    now: Duration,
+    peers: BTreeMap<PeerKey, Known>,
+    next_key: u64,
+    files: Vec<Priority>,
+    sequential: bool,
+    have: BTreeSet<u32>,
+    /// Blocks that are here, of pieces we do not have.
+    arrived: BTreeMap<Block, PeerKey>,
+    unchecked: BTreeSet<u32>,
+    /// Pieces fail in this run.
+    failures: bool,
+    /// The next piece may fail.
+    may_fail: bool,
+    /// Pieces that may have been reserved for one peer.
+    reserved: BTreeSet<u32>,
+    suspects: BTreeSet<PeerKey>,
+    named: BTreeSet<PeerKey>,
+    seen: Seen,
+}
+
+/// How often the random events led to something worth testing.
+#[derive(Debug, Default)]
+struct Seen {
+    rarest: u32,
+    sequential: u32,
+    endgame: u32,
+    suspects: u32,
+    named: u32,
+    started_over: u32,
+}
+
+impl Model {
+    fn new(seed: u64) -> Self {
+        let mut random = Random::new(seed);
+        let piece_length = u64::from(BLOCK_SIZE) * (1 + random.below(4)) as u64
+            - if random.one_in(3) { 1000 } else { 0 };
+        let files: Vec<u64> = (0..1 + random.below(4))
+            .map(|_| random.below(9 * piece_length as usize) as u64)
+            .chain([1])
+            .collect();
+        let info = info(piece_length, &files);
+        let count = info.piece_count() as u32;
+        let kept = if random.one_in(2) { 0 } else { 5 };
+        let have: BTreeSet<u32> = (0..kept.min(count))
+            .map(|_| random.below(count as usize) as u32)
+            .collect();
+        let field = some(count, have.iter().copied());
+        let failures = random.one_in(2);
+        Self {
+            picker: Picker::new(&info, &field, seed).expect("a picker"),
+            files: vec![Priority::Normal; files.len()],
+            info,
+            now: s(random.below(1000) as u64),
+            peers: BTreeMap::new(),
+            next_key: 1,
+            sequential: false,
+            have,
+            arrived: BTreeMap::new(),
+            unchecked: BTreeSet::new(),
+            failures,
+            may_fail: failures,
+            reserved: BTreeSet::new(),
+            suspects: BTreeSet::new(),
+            named: BTreeSet::new(),
+            seen: Seen::default(),
+            random,
+        }
+    }
+
+    fn count(&self) -> u32 {
+        self.info.piece_count() as u32
+    }
+
+    fn blocks_of(&self, index: u32) -> Vec<Block> {
+        let size = self.info.piece_size(index as usize).unwrap_or(0) as u32;
+        let begins = (0..size).step_by(BLOCK_SIZE as usize);
+        begins
+            .map(|begin| Block {
+                index,
+                begin,
+                length: (size - begin).min(BLOCK_SIZE),
+            })
+            .collect()
+    }
+
+    /// The priority of a piece, from the files that have a byte in it.
+    fn priority(&self, index: u32) -> Priority {
+        let start = u64::from(index) * self.info.piece_length();
+        let end = start + self.info.piece_size(index as usize).unwrap_or(0);
+        let files = self.info.files().iter().zip(&self.files);
+        files
+            .filter(|(file, _)| {
+                file.length() > 0 && file.offset() < end && file.offset() + file.length() > start
+            })
+            .map(|(_, priority)| *priority)
+            .max()
+            .unwrap_or(Priority::Skip)
+    }
+
+    fn is_end(&self, index: u32) -> bool {
+        let length = self.info.piece_length();
+        self.info
+            .files()
+            .iter()
+            .zip(&self.files)
+            .any(|(file, priority)| {
+                file.length() > 0
+                    && *priority != Priority::Skip
+                    && [file.offset(), file.offset() + file.length() - 1]
+                        .iter()
+                        .any(|byte| byte / length == u64::from(index))
+            })
+    }
+
+    fn missing(&self) -> Vec<u32> {
+        (0..self.count())
+            .filter(|index| !self.have.contains(index) && self.priority(*index) != Priority::Skip)
+            .collect()
+    }
+
+    fn asked(&self, block: &Block) -> usize {
+        self.peers
+            .values()
+            .filter(|peer| peer.open.contains(block))
+            .count()
+    }
+
+    fn is_free(&self, block: &Block) -> bool {
+        !self.arrived.contains_key(block) && self.asked(block) == 0
+    }
+
+    fn is_untouched(&self, index: u32) -> bool {
+        self.blocks_of(index)
+            .iter()
+            .all(|block| self.is_free(block))
+    }
+
+    fn some_peer(&mut self) -> Option<PeerKey> {
+        let keys: Vec<PeerKey> = self.peers.keys().copied().collect();
+        (!keys.is_empty()).then(|| *self.random.pick(&keys))
+    }
+
+    fn some_piece(&mut self) -> u32 {
+        let count = self.count() as usize;
+        self.random.below(count) as u32
+    }
+
+    fn join(&mut self, everything: bool) -> PeerKey {
+        let key = PeerKey(self.next_key);
+        self.next_key += 1;
+        let part = self.random.below(101);
+        let pieces: BTreeSet<u32> = (0..self.count())
+            .filter(|_| everything || self.random.below(100) < part)
+            .collect();
+        let field = some(self.count(), pieces.iter().copied());
+        if self.random.one_in(2) {
+            self.picker.join(key, field);
+        } else {
+            self.picker.join(key, Bitfield::none(self.count()));
+            self.picker.set_pieces(key, field);
+        }
+        let known = Known {
+            pieces,
+            choking: true,
+            allowed: BTreeSet::new(),
+            open: BTreeSet::new(),
+            late: Vec::new(),
+            avoid: BTreeMap::new(),
+        };
+        self.peers.insert(key, known);
+        key
+    }
+
+    fn unchoke(&mut self, peer: PeerKey) {
+        self.picker.unchoked(peer);
+        if let Some(known) = self.peers.get_mut(&peer) {
+            known.choking = false;
+        }
+    }
+
+    fn leave(&mut self, peer: PeerKey) {
+        self.picker.leave(peer);
+        self.peers.remove(&peer);
+    }
+
+    /// Asks for blocks and checks every one of them.
+    fn next(&mut self, peer: PeerKey, how_many: usize) {
+        let blocks = self.picker.next(peer, how_many, self.now);
+        assert!(blocks.len() <= how_many);
+        for block in blocks {
+            self.check_request(peer, block);
+            if let Some(known) = self.peers.get_mut(&peer) {
+                assert!(known.open.insert(block), "asked twice: {block:?}");
+            }
+        }
+    }
+
+    fn check_request(&mut self, peer: PeerKey, block: Block) {
+        let index = block.index;
+        let known = &self.peers[&peer];
+        assert!(self.blocks_of(index).contains(&block), "no such block");
+        assert!(known.pieces.contains(&index), "the peer lacks it");
+        assert!(!known.choking || known.allowed.contains(&index), "choked");
+        assert!(
+            known
+                .avoid
+                .get(&index)
+                .is_none_or(|until| *until <= self.now)
+        );
+        assert!(!self.have.contains(&index), "we have it");
+        assert_ne!(self.priority(index), Priority::Skip, "not wanted");
+        assert!(!self.unchecked.contains(&index), "it is being checked");
+        assert!(!self.named.contains(&peer), "a bad peer is asked");
+
+        // Whoever is on probation gets whole pieces, even of what others began.
+        if self.suspects.contains(&peer) {
+            self.reserved.insert(index);
+        }
+        if self.arrived.contains_key(&block) {
+            // Only possible after failures, for a piece that was reserved
+            // for one peer and is started over by another.
+            assert!(
+                self.failures && self.reserved.contains(&index),
+                "asked for after it arrived"
+            );
+            // All its blocks are free again, and each comes by here in turn.
+            self.arrived.remove(&block);
+            self.seen.started_over += 1;
+        }
+        let asked = self.asked(&block);
+        if asked > 0 {
+            self.seen.endgame += 1;
+            assert!(asked < 3, "asked from more than three");
+            let missing = self.missing();
+            let mut open = missing.iter().flat_map(|index| self.blocks_of(*index));
+            assert!(
+                !open.any(|block| self.is_free(&block)),
+                "not the endgame yet"
+            );
+        } else if !self.failures {
+            self.check_choice(peer, block);
+            self.seen.sequential += u32::from(self.sequential);
+            self.seen.rarest += u32::from(!self.sequential && self.have.len() >= 4);
+        }
+    }
+
+    /// Compares a request for a free block with what the rules say, looking
+    /// at every piece.
+    fn check_choice(&self, peer: PeerKey, block: Block) {
+        let known = &self.peers[&peer];
+        let mode_is_random = !self.sequential && self.have.len() < 4;
+        let rank = |index: u32| {
+            let rarity = if self.sequential {
+                (u32::from(!self.is_end(index)), index)
+            } else if mode_is_random {
+                (0, 0)
+            } else {
+                (self.picker.holders(index), 0)
+            };
+            let priority = std::cmp::Reverse(self.priority(index));
+            (self.is_untouched(index), priority, rarity)
+        };
+        let best = self
+            .missing()
+            .into_iter()
+            .filter(|index| {
+                known.pieces.contains(index)
+                    && (!known.choking || known.allowed.contains(index))
+                    && known
+                        .avoid
+                        .get(index)
+                        .is_none_or(|until| *until <= self.now)
+                    && self
+                        .blocks_of(*index)
+                        .iter()
+                        .any(|block| self.is_free(block))
+            })
+            .map(rank)
+            .min();
+        assert_eq!(
+            Some(rank(block.index)),
+            best,
+            "{block:?} is not the best choice"
+        );
+    }
+
+    fn receive(&mut self, peer: PeerKey, block: Block) {
+        let was_open = self
+            .peers
+            .get_mut(&peer)
+            .is_some_and(|known| known.open.remove(&block));
+        let received = self.picker.received(peer, block, self.now);
+        let Received::New { complete, cancel } = received else {
+            assert!(!was_open, "a block we asked for is unwanted");
+            return;
+        };
+        assert!(!self.have.contains(&block.index));
+        let mut others: Vec<PeerKey> = Vec::new();
+        for (key, known) in &mut self.peers {
+            if known.open.remove(&block) {
+                known.late.push(block);
+                others.push(*key);
+            }
+        }
+        assert_eq!(BTreeSet::from_iter(cancel), BTreeSet::from_iter(others));
+        let before = self.arrived.insert(block, peer);
+        assert!(before.is_none() || self.failures, "taken twice");
+        let all = self.blocks_of(block.index);
+        let all_here = all.iter().all(|block| self.arrived.contains_key(block));
+        assert!(all_here || !complete);
+        assert!(complete || !all_here || self.failures);
+        if complete {
+            self.unchecked.insert(block.index);
+        }
+    }
+
+    fn check(&mut self, index: u32) {
+        self.unchecked.remove(&index);
+        let senders: BTreeSet<PeerKey> = self
+            .blocks_of(index)
+            .iter()
+            .filter_map(|block| self.arrived.remove(block))
+            .collect();
+        if self.may_fail && self.random.one_in(2) {
+            let failed = self.picker.failed(index);
+            if let Some(bad) = failed.bad {
+                assert_eq!(senders, BTreeSet::from([bad]));
+                self.named.insert(bad);
+                self.seen.named += 1;
+                if let Some(known) = self.peers.get_mut(&bad) {
+                    known.open.clear();
+                }
+            } else {
+                assert!(senders.len() > 1);
+            }
+            self.seen.suspects += u32::from(!failed.suspects.is_empty());
+            self.suspects.extend(failed.suspects);
+            self.reserved.insert(index);
+        } else {
+            assert_eq!(self.picker.verified(index), []);
+            self.have.insert(index);
+        }
+    }
+
+    fn event(&mut self) {
+        self.now += Duration::from_millis(self.random.below(4000) as u64);
+        let Some(peer) = self.some_peer() else {
+            let everything = self.random.one_in(3);
+            self.join(everything);
+            return;
+        };
+        let piece = self.some_piece();
+        let open: Vec<Block> = self.peers[&peer].open.iter().copied().collect();
+        match self.random.below(32) {
+            0 if self.peers.len() < 8 => {
+                let everything = self.random.one_in(3);
+                let new = self.join(everything);
+                if self.random.one_in(2) {
+                    self.unchoke(new);
+                }
+            }
+            1 if self.random.one_in(2) => self.leave(peer),
+            2 => {
+                self.picker.have(peer, piece);
+                self.known(peer).pieces.insert(piece);
+            }
+            3 => {
+                // Without the fast extension the requests are gone.
+                let dropped = if self.random.one_in(2) { open } else { vec![] };
+                self.picker.choked(peer, &dropped);
+                let known = self.known(peer);
+                known.choking = true;
+                known.open.retain(|block| !dropped.contains(block));
+                known.late.extend(dropped);
+            }
+            4..=6 => self.unchoke(peer),
+            7 => {
+                self.picker.allowed_fast(peer, piece);
+                self.known(peer).allowed.insert(piece);
+            }
+            8 => self.picker.suggested(peer, piece),
+            9 if !open.is_empty() => {
+                let block = *self.random.pick(&open);
+                self.picker.rejected(peer, block, self.now);
+                let until = self.now + s(30);
+                let known = self.known(peer);
+                known.open.remove(&block);
+                if known.choking {
+                    known.allowed.remove(&block.index);
+                } else {
+                    known.avoid.insert(block.index, until);
+                }
+            }
+            10 if !open.is_empty() => {
+                let block = *self.random.pick(&open);
+                assert!(self.picker.timed_out(peer, block, self.now));
+                let until = self.now + s(30);
+                let known = self.known(peer);
+                known.open.remove(&block);
+                known.late.push(block);
+                known.avoid.insert(block.index, until);
+            }
+            11 if self.random.one_in(4) => {
+                use Priority::{High, Low, Normal, Skip};
+                for number in 0..self.files.len() {
+                    self.files[number] = *self.random.pick(&[Skip, Low, Normal, High]);
+                }
+                let cancel = self.picker.set_files(&self.files).expect("files");
+                for (peer, block) in cancel {
+                    assert_eq!(self.priority(block.index), Priority::Skip);
+                    assert!(self.known(peer).open.remove(&block));
+                }
+            }
+            12 if self.random.one_in(4) => {
+                self.sequential = !self.sequential;
+                self.picker.set_sequential(self.sequential);
+            }
+            13 => {
+                let late = std::mem::take(&mut self.known(peer).late);
+                for block in late {
+                    // It may have been asked for again.
+                    if !self.known(peer).open.contains(&block) {
+                        self.receive(peer, block);
+                    }
+                }
+            }
+            14 | 15 => {
+                if let Some(index) = self.unchecked.first().copied() {
+                    self.check(index);
+                }
+            }
+            16..=22 if !open.is_empty() => {
+                for block in open {
+                    if self.random.one_in(2) && self.known(peer).open.contains(&block) {
+                        self.receive(peer, block);
+                    }
+                }
+            }
+            _ => {
+                let how_many = 1 + self.random.below(6);
+                self.next(peer, how_many);
+            }
+        }
+        self.compare();
+    }
+
+    fn known(&mut self, peer: PeerKey) -> &mut Known {
+        self.peers.get_mut(&peer).expect("a peer")
+    }
+
+    /// Everything the picker says about itself against the record.
+    fn compare(&self) {
+        let missing = self.missing();
+        assert_eq!(self.picker.is_complete(), missing.is_empty());
+        for (key, known) in &self.peers {
+            let open = known.open.iter().copied();
+            assert!(self.picker.requested(*key).eq(open), "{key}");
+            let interesting = missing.iter().any(|index| known.pieces.contains(index));
+            let expected = interesting && !self.named.contains(key);
+            assert_eq!(self.picker.is_interesting(*key), expected, "{key}");
+        }
+        for index in 0..self.count() {
+            let holders = self
+                .peers
+                .values()
+                .filter(|known| known.pieces.contains(&index));
+            assert_eq!(self.picker.holders(index) as usize, holders.count());
+        }
+    }
+
+    /// Brings the download to its end with a new peer that has everything.
+    /// Half of the time all others leave without another word, and then it
+    /// alone has to be enough, at once. The rest of the time they stay and
+    /// answer what they are asked.
+    fn finish(&mut self) {
+        self.may_fail = false;
+        let all_leave = self.random.one_in(2);
+        for peer in self.peers.keys().copied().collect::<Vec<_>>() {
+            if all_leave || self.named.contains(&peer) {
+                self.leave(peer);
+            }
+        }
+        let seed = self.join(true);
+        self.unchoke(seed);
+        let mut idle = 0;
+        while !self.picker.is_complete() {
+            while let Some(index) = self.unchecked.first().copied() {
+                self.check(index);
+            }
+            let mut busy = false;
+            for peer in self.peers.keys().copied().collect::<Vec<_>>() {
+                self.next(peer, 7);
+                for block in self.known(peer).open.clone() {
+                    busy = true;
+                    if self.known(peer).open.contains(&block) {
+                        self.receive(peer, block);
+                    }
+                }
+            }
+            if !busy && self.unchecked.is_empty() && !self.picker.is_complete() {
+                // Whoever refused a block may be waited for.
+                idle += 1;
+                assert!(!all_leave && idle < 5, "stuck");
+                self.now += s(10);
+            }
+        }
+        self.compare();
+    }
+}
+
+#[test]
+fn random_events_never_break_a_rule() {
+    let mut total = Seen::default();
+    for seed in 0..12_000 {
+        let run = std::panic::catch_unwind(|| {
+            let mut model = Model::new(seed);
+            for _ in 0..80 {
+                model.event();
+            }
+            model.finish();
+            model.seen
+        });
+        let Ok(seen) = run else {
+            panic!("seed {seed} breaks a rule, see above");
+        };
+        total.rarest += seen.rarest;
+        total.sequential += seen.sequential;
+        total.endgame += seen.endgame;
+        total.suspects += seen.suspects;
+        total.named += seen.named;
+        total.started_over += seen.started_over;
+    }
+    println!("{total:?}");
+    let counts = [
+        total.rarest,
+        total.sequential,
+        total.endgame,
+        total.suspects,
+        total.named,
+        total.started_over,
+    ];
+    assert!(counts.iter().all(|count| *count > 300), "{total:?}");
 }
