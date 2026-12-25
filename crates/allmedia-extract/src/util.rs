@@ -289,6 +289,54 @@ pub fn link(v: &Value) -> Option<Url> {
     matches!(url.scheme(), "http" | "https").then_some(url)
 }
 
+/// Unix seconds of a UTC date (`(year, month, day)`, counted from 1) and time
+/// of day (`(hour, minute, second)`). `None` for a day that is not in the
+/// calendar, a year outside 0 to 9999 or a time past the end of the day. A
+/// leap second (`:60`) counts as the first second after it.
+pub fn unix_time(date: (i64, i64, i64), clock: (i64, i64, i64)) -> Option<i64> {
+    let (year, month, day) = date;
+    let (hour, minute, second) = clock;
+    if !(0..=9999).contains(&year)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let last_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if !(1..=last_day).contains(&day) {
+        return None;
+    }
+    // Years are counted from March, so that a leap day comes last and the
+    // months before it have a regular pattern: 153 days every 5 months.
+    let (y, m) = if month > 2 {
+        (year, month - 3)
+    } else {
+        (year - 1, month + 9)
+    };
+    let leap_days = y.div_euclid(4) - y.div_euclid(100) + y.div_euclid(400);
+    // 719468 days lie between 0000-03-01 and 1970-01-01.
+    let days = 365 * y + leap_days + (153 * m + 2) / 5 + day - 1 - 719_468;
+    Some(days * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+/// One side of a frame that is scaled so that its side of `from` pixels
+/// becomes `to` pixels. Rounded to an even number, as encoders need it.
+pub fn scaled_side(side: u32, from: u32, to: u32) -> u32 {
+    if side == from {
+        return to;
+    }
+    let exact = f64::from(side) * f64::from(to) / f64::from(from.max(1));
+    ((exact / 2.0).round() * 2.0) as u32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -386,6 +434,59 @@ mod tests {
         }
         // Missing keys read as null.
         assert_eq!(text(&json!({})["nope"]), None);
+    }
+
+    #[test]
+    fn calendar_dates_to_unix_time() {
+        let midnight = (0, 0, 0);
+        for (date, clock, want) in [
+            ((1970, 1, 1), midnight, 0),
+            ((1969, 12, 31), (23, 59, 59), -1),
+            ((2000, 2, 29), midnight, 951_782_400),
+            ((2000, 3, 1), midnight, 951_868_800),
+            ((2024, 2, 29), (12, 0, 0), 1_709_208_000),
+            ((2100, 3, 1), midnight, 4_107_542_400),
+            // The last second a signed 32-bit count can hold.
+            ((2038, 1, 19), (3, 14, 7), 2_147_483_647),
+            // A leap second is the next day's first.
+            ((2016, 12, 31), (23, 59, 60), 1_483_228_800),
+            // The limits.
+            ((0, 1, 1), midnight, -62_167_219_200),
+            ((9999, 12, 31), (23, 59, 59), 253_402_300_799),
+        ] {
+            assert_eq!(unix_time(date, clock), Some(want), "{date:?} {clock:?}");
+        }
+        for (date, clock) in [
+            ((2023, 2, 29), midnight),
+            ((1900, 2, 29), midnight),
+            ((2100, 2, 29), midnight),
+            ((2024, 2, 30), midnight),
+            ((2024, 4, 31), midnight),
+            ((2024, 1, 32), midnight),
+            ((2024, 1, 0), midnight),
+            ((2024, 0, 1), midnight),
+            ((2024, 13, 1), midnight),
+            ((-1, 1, 1), midnight),
+            ((10_000, 1, 1), midnight),
+            ((i64::MAX, i64::MAX, i64::MAX), midnight),
+            ((i64::MIN, 1, 1), midnight),
+            ((2024, 1, 1), (24, 0, 0)),
+            ((2024, 1, 1), (0, 60, 0)),
+            ((2024, 1, 1), (0, 0, 61)),
+            ((2024, 1, 1), (-1, 0, 0)),
+            ((2024, 1, 1), (0, i64::MAX, 0)),
+        ] {
+            assert_eq!(unix_time(date, clock), None, "{date:?} {clock:?}");
+        }
+    }
+
+    #[test]
+    fn scaled_frames() {
+        assert_eq!(scaled_side(1280, 720, 480), 854);
+        assert_eq!(scaled_side(1920, 1080, 720), 1280);
+        assert_eq!(scaled_side(720, 720, 481), 481);
+        assert_eq!(scaled_side(100, 0, 50), 5000);
+        assert_eq!(scaled_side(u32::MAX, 1, u32::MAX), u32::MAX);
     }
 
     #[test]

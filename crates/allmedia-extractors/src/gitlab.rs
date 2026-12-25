@@ -3,7 +3,7 @@
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Url,
     types::{FileInfo, Playlist, PlaylistEntry},
-    util::ext_from_url,
+    util::{ext_from_url, link},
 };
 use serde_json::Value;
 
@@ -274,6 +274,7 @@ fn from_release(page: &Url, project: &str, release: &Value) -> Result<Extraction
         .iter()
         // Runbooks are web pages, and images live in a container registry.
         .filter(|l| !matches!(l["link_type"].as_str(), Some("runbook" | "image")))
+        .filter(|l| !is_other_scheme(l))
         .map(|l| (l, asset(page, l)))
         // A package is a file whatever its link looks like.
         .filter(|(l, f)| {
@@ -309,8 +310,15 @@ fn from_release(page: &Url, project: &str, release: &Value) -> Result<Extraction
     }
 }
 
-fn link(value: &Value) -> Option<Url> {
-    Url::parse(value.as_str()?).ok()
+/// Whether a release link leads somewhere that is not on the web. GitLab
+/// also takes `ftp:` links, which cannot be fetched here; the rest of the
+/// release still can.
+fn is_other_scheme(asset: &Value) -> bool {
+    link(&asset["direct_asset_url"]).is_none()
+        && asset["url"]
+            .as_str()
+            .and_then(|s| Url::parse(s).ok())
+            .is_some_and(|url| !matches!(url.scheme(), "http" | "https"))
 }
 
 fn last_segment(url: &Url) -> Option<String> {
@@ -641,6 +649,18 @@ mod tests {
         ] {
             assert_eq!(is_web_page(&url(link)), page, "{link}");
         }
+    }
+
+    #[test]
+    fn links_off_the_web_are_left_out() {
+        let json = r#"{"tag_name": "v1", "assets": {"links": [
+            {"name": "old mirror", "url": "ftp://files.example/tool.zip"},
+            {"name": "tool", "url": "https://files.example/tool.zip"}
+        ]}}"#;
+        let Ok(Extraction::File(file)) = read(json) else {
+            panic!("expected the one file that can be fetched");
+        };
+        assert_eq!(file.url.as_str(), "https://files.example/tool.zip");
     }
 
     #[test]
