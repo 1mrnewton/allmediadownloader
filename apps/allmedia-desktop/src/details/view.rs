@@ -9,7 +9,11 @@ use gpui::{
     canvas, div, point, prelude::*, px,
 };
 
-use super::{Details, parts::shows_ring, scrollbar::Scrollbar};
+use super::{
+    Details,
+    parts::{is_keyboard_nav, shows_ring},
+    scrollbar::Scrollbar,
+};
 use crate::{
     theme::{
         BORDER, CONTROL_SM, DETAILS_BREAK_FACTS, DETAILS_H, DETAILS_MIN_H, DETAILS_TAB_BAR_H,
@@ -89,6 +93,13 @@ struct Drag {
     height: f32,
 }
 
+/// A button among the facts, which may be scrolled out of sight.
+pub(super) struct FactButton {
+    pub(super) focus: FocusHandle,
+    /// Where it was drawn last.
+    pub(super) place: Rc<Cell<Bounds<Pixels>>>,
+}
+
 pub(crate) struct DetailsPane {
     pub(super) details: Details,
     /// The tab the user chose last. A download that has no such tab shows its
@@ -106,6 +117,8 @@ pub(crate) struct DetailsPane {
 
     tabs_focus: FocusHandle,
     close_focus: FocusHandle,
+    pub(super) folder_button: FactButton,
+    pub(super) link_button: FactButton,
     pub(super) files_focus: FocusHandle,
     /// The file that Space ticks.
     pub(super) file_row: usize,
@@ -119,7 +132,7 @@ pub(crate) struct DetailsPane {
     pub(super) graph: Rc<Cell<Bounds<Pixels>>>,
     /// The sample under the pointer, in seconds ago.
     pub(super) pointed: Option<usize>,
-    _files_focused: Subscription,
+    _focused: [Subscription; 3],
 }
 
 impl EventEmitter<DetailsEvent> for DetailsPane {}
@@ -135,14 +148,21 @@ impl DetailsPane {
         let rows = list.0.borrow().base_handle.clone();
         let files_focused = cx.on_focus(&files_focus, window, |pane, _, cx| {
             // Tab brings the ring back to where it was.
-            if cx
-                .try_global::<crate::theme::KeyboardNav>()
-                .is_some_and(|nav| nav.0)
-            {
+            if is_keyboard_nav(cx) {
                 pane.reveal_file();
+                draw_again(cx);
             }
-            cx.notify();
         });
+        let mut button = || {
+            let (focus, place) = (stop(cx), Rc::<Cell<Bounds<Pixels>>>::default());
+            let at = place.clone();
+            let focused = cx.on_focus(&focus, window, move |pane, _, cx| {
+                pane.reveal(at.get(), cx);
+            });
+            (FactButton { focus, place }, focused)
+        };
+        let (folder_button, folder_focused) = button();
+        let (link_button, link_focused) = button();
         Self {
             details: Details::Nothing,
             wanted: Tab::default(),
@@ -153,6 +173,8 @@ impl DetailsPane {
             completing: None,
             tabs_focus: stop(cx),
             close_focus: stop(cx),
+            folder_button,
+            link_button,
             files_focus,
             file_row: 0,
             area_bar: cx.new(|_| Scrollbar::new(area.clone())),
@@ -161,7 +183,7 @@ impl DetailsPane {
             list,
             graph: Rc::default(),
             pointed: None,
-            _files_focused: files_focused,
+            _focused: [files_focused, folder_focused, link_focused],
         }
     }
 
@@ -273,6 +295,27 @@ impl DetailsPane {
 
     pub(super) fn is_at_end(&self) -> bool {
         -self.area.offset().y >= self.area.max_offset().height - AT_END
+    }
+
+    /// Scrolls the facts as far as it takes to see what Tab has gone to, with
+    /// its ring and the space around it.
+    fn reveal(&self, place: Bounds<Pixels>, cx: &mut Context<Self>) {
+        if !is_keyboard_nav(cx) {
+            return;
+        }
+        let view = self.area.bounds();
+        let (over, under) = (
+            view.top() + px(SP_12) - place.top(),
+            place.bottom() + px(SP_12) - view.bottom(),
+        );
+        let mut offset = self.area.offset();
+        if over > px(0.) {
+            offset.y = (offset.y + over).min(px(0.));
+        } else if under > px(0.) {
+            offset.y -= under;
+        }
+        self.area.set_offset(offset);
+        draw_again(cx);
     }
 
     fn tab_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -507,6 +550,15 @@ impl DetailsPane {
         }
         cx.notify();
     }
+}
+
+/// For what listens to the focus: that is told while the window is drawn, when
+/// gpui takes no notice of a change.
+fn draw_again(cx: &mut Context<DetailsPane>) {
+    let pane = cx.weak_entity();
+    cx.defer(move |cx| {
+        let _ = pane.update(cx, |_, cx| cx.notify());
+    });
 }
 
 /// A height within what the pane may have in a column as high as `room`.

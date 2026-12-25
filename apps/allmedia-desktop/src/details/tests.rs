@@ -317,6 +317,23 @@ fn the_overview_fits_at_the_default_height_and_scrolls_at_the_least(cx: &mut Tes
 }
 
 #[gpui::test]
+fn tab_scrolls_to_the_button_it_goes_to(cx: &mut TestAppContext) {
+    let mut pane = open(one(plain()), cx);
+    pane.resize((520., 452.));
+    let link = |pane: &mut Harness| pane.bounds("fact Link").bottom();
+    let foot = pane.bounds("details").bottom();
+    assert!(link(&mut pane) > foot);
+    pane.keys("tab tab tab");
+    assert!(link(&mut pane) < foot);
+    pane.keys("enter");
+    assert_eq!(pane.events(), [DetailsEvent::CopyLink]);
+    // And back up.
+    pane.keys("shift-tab");
+    let area = pane.bounds("area");
+    assert!(pane.bounds("fact Saved to").top() >= area.top());
+}
+
+#[gpui::test]
 fn the_facts_stand_in_four_columns_or_two(cx: &mut TestAppContext) {
     let mut pane = open(one(plain()), cx);
     let columns = |pane: &mut Harness| {
@@ -435,13 +452,26 @@ fn the_ring_stays_in_view_among_thousands_of_files(cx: &mut TestAppContext) {
     let mut pane = open(one(torrent(5000)), cx);
     pane.click("tab Files");
     pane.keys("tab end");
+    let foot = pane.bounds("details").bottom();
     let last = pane.bounds("file 4999");
-    assert_eq!(last.bottom(), pane.bounds("details").bottom());
+    assert_eq!(last.bottom(), foot);
     // Only what is in view is drawn.
     assert!(!pane.was_drawn("file 2500"));
     // One row up is in view already: nothing moves.
     pane.keys("up");
     assert_eq!(pane.bounds("file 4999"), last);
+    // Whoever scrolls away comes back to it with Tab.
+    pane.keys("shift-tab");
+    pane.read(|pane| {
+        let rows = pane.list.0.borrow().base_handle.clone();
+        rows.set_offset(point(px(0.), px(0.)));
+    });
+    pane.keys("tab");
+    let end = pane.read(|pane| {
+        let rows = pane.list.0.borrow().base_handle.clone();
+        rows.bounds().size.height - rows.offset().y
+    });
+    assert_eq!(end, px(4999. * TABLE_ROW_H));
     pane.keys("home");
     let first = pane.bounds("file 0");
     assert_eq!(first.size.height, px(TABLE_ROW_H));

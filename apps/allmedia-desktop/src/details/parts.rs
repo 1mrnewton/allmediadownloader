@@ -33,11 +33,14 @@ pub(super) fn nothing(text: &'static str, t: &Theme) -> Div {
         .child(text)
 }
 
+/// Whether the last move was made with the keyboard.
+pub(super) fn is_keyboard_nav(cx: &App) -> bool {
+    cx.try_global::<KeyboardNav>().is_some_and(|nav| nav.0)
+}
+
 /// Whether the ring of what has this focus is drawn.
 pub(super) fn shows_ring(focus: &FocusHandle, window: &Window, cx: &App) -> bool {
-    focus.is_focused(window)
-        && window.is_window_active()
-        && cx.try_global::<KeyboardNav>().is_some_and(|nav| nav.0)
+    focus.is_focused(window) && window.is_window_active() && is_keyboard_nav(cx)
 }
 
 // ---- a link or a path in a small room -------------------------------------------

@@ -2,11 +2,14 @@
 
 use std::rc::Rc;
 
-use gpui::{AnyElement, Context, Div, IntoElement, SharedString, div, prelude::*, px, relative};
+use gpui::{
+    AnyElement, Context, Div, IntoElement, SharedString, canvas, div, prelude::*, px, relative,
+};
 
 use super::{
     Details, DetailsEvent, DetailsPane, Download, Several, State,
     parts::{features_name, nothing, short_line},
+    view::FactButton,
     words::{self, NO_VALUE},
 };
 use crate::{
@@ -61,7 +64,7 @@ impl DetailsPane {
             .child(heading(download.name.clone(), words::summary(download), t))
             .children(message)
             .children(self.bar_of(download, t))
-            .child(self.grid(facts_of(download, cx), t))
+            .child(self.grid(self.facts_of(download, cx), t))
     }
 
     /// The bar of a download that has something on its way. Like its row, a
@@ -148,6 +151,62 @@ impl DetailsPane {
             grid = grid.child(div().flex().children(row.collect::<Vec<_>>()));
         }
         grid
+    }
+
+    fn facts_of(&self, download: &Download, cx: &Context<Self>) -> Vec<Fact> {
+        let source = match &download.host {
+            Some(host) => cut_text("source", host.clone(), 1)
+                .flex_1()
+                .features(features_data())
+                .into_any_element(),
+            None => plain(None::<SharedString>),
+        };
+        let folder = match &download.folder {
+            Some(folder) => with_button(
+                short_line("saved to", paths::shown(folder)),
+                IconButton::new("open folder", "folder", "Open folder")
+                    .small()
+                    .focus_handle(&self.folder_button.focus)
+                    .on_press(cx.listener(|_, _, _, cx| cx.emit(DetailsEvent::OpenFolder))),
+                &self.folder_button,
+            ),
+            None => plain(None::<SharedString>),
+        };
+        let link = if download.link.is_empty() {
+            plain(None::<SharedString>)
+        } else {
+            with_button(
+                short_line("link", download.link.clone()).features(features_data()),
+                IconButton::new("copy link", "copy", "Copy link")
+                    .small()
+                    .focus_handle(&self.link_button.focus)
+                    .on_press(cx.listener(|_, _, _, cx| cx.emit(DetailsEvent::CopyLink))),
+                &self.link_button,
+            )
+        };
+        let added = download
+            .added
+            .zip(format::Day::today())
+            .and_then(|(at, today)| format::when(at, today));
+        let format = match &download.format {
+            Some(format) => cut_text("format", format.clone(), 1)
+                .flex_1()
+                .into_any_element(),
+            None => plain(None::<SharedString>),
+        };
+        vec![
+            ("Source", source),
+            ("Saved to", folder),
+            ("Added", plain(added)),
+            (
+                "Average speed",
+                plain(download.average_speed.map(format::speed)),
+            ),
+            ("Format", format),
+            ("Size", plain(download.total.map(format::size))),
+            ("Time left", plain(download.time_left.map(format::duration))),
+            ("Link", link),
+        ]
     }
 }
 
@@ -258,66 +317,23 @@ fn plain(value: Option<impl Into<SharedString>>) -> AnyElement {
     div().whitespace_nowrap().child(value).into_any_element()
 }
 
-fn facts_of(download: &Download, cx: &Context<DetailsPane>) -> Vec<Fact> {
-    let source = match &download.host {
-        Some(host) => cut_text("source", host.clone(), 1)
-            .flex_1()
-            .features(features_data())
-            .into_any_element(),
-        None => plain(None::<SharedString>),
-    };
-    let folder = match &download.folder {
-        Some(folder) => with_button(
-            short_line("saved to", paths::shown(folder)),
-            IconButton::new("open folder", "folder", "Open folder")
-                .small()
-                .on_press(cx.listener(|_, _, _, cx| cx.emit(DetailsEvent::OpenFolder))),
-        ),
-        None => plain(None::<SharedString>),
-    };
-    let link = if download.link.is_empty() {
-        plain(None::<SharedString>)
-    } else {
-        with_button(
-            short_line("link", download.link.clone()).features(features_data()),
-            IconButton::new("copy link", "copy", "Copy link")
-                .small()
-                .on_press(cx.listener(|_, _, _, cx| cx.emit(DetailsEvent::CopyLink))),
-        )
-    };
-    let added = download
-        .added
-        .zip(format::Day::today())
-        .and_then(|(at, today)| format::when(at, today));
-    let format = match &download.format {
-        Some(format) => cut_text("format", format.clone(), 1)
-            .flex_1()
-            .into_any_element(),
-        None => plain(None::<SharedString>),
-    };
-    vec![
-        ("Source", source),
-        ("Saved to", folder),
-        ("Added", plain(added)),
-        (
-            "Average speed",
-            plain(download.average_speed.map(format::speed)),
-        ),
-        ("Format", format),
-        ("Size", plain(download.total.map(format::size))),
-        ("Time left", plain(download.time_left.map(format::duration))),
-        ("Link", link),
-    ]
-}
-
-fn with_button(value: Div, button: IconButton) -> AnyElement {
+fn with_button(value: Div, button: IconButton, known: &FactButton) -> AnyElement {
+    let place = known.place.clone();
+    let place = canvas(move |bounds, _, _| place.set(bounds), |_, (), _, _| ());
     div()
         .flex()
         .min_w_0()
         .items_center()
-        .gap(px(SP_4))
+        // Room for the ring around the button.
+        .gap(px(SP_6))
         .child(value)
-        .child(div().flex_none().child(button))
+        .child(
+            div()
+                .relative()
+                .flex_none()
+                .child(place.absolute().inset_0())
+                .child(button),
+        )
         .into_any_element()
 }
 
