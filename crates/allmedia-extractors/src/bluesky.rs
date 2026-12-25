@@ -267,6 +267,7 @@ fn video(
     }];
     let mut info = new_media(ID, post_id(post)?, post.title(), page, formats);
     info.description = text(&post.record["text"]);
+    info.timestamp = post.record["createdAt"].as_str().and_then(unix_time);
     info.uploader = post.author_name().map(|name| Author {
         name,
         id: post.handle(),
@@ -298,6 +299,47 @@ fn picture_ext(url: &Url, patches: &PatchSet) -> String {
         Some((_, ext @ ("jpg" | "png" | "webp"))) => ext.into(),
         _ => patches.str(ID, "picture_ext", PICTURE_EXT).into(),
     }
+}
+
+fn two_digits(n: &i64) -> bool {
+    (0..100).contains(n)
+}
+
+/// Unix seconds from an RFC 3339 time such as `2024-10-21T15:06:12.244Z`.
+fn unix_time(s: &str) -> Option<i64> {
+    let (date, time) = s.trim().split_once(['T', 't', ' '])?;
+    let mut date = date.splitn(3, '-').map(|n| n.parse::<i64>().ok());
+    let (year, month, day) = (date.next()??, date.next()??, date.next()??);
+    let zone_at = time.find(['Z', 'z', '+', '-'])?;
+    let (clock, zone) = time.split_at(zone_at);
+    let mut clock = clock.split('.').next()?.splitn(3, ':');
+    let mut part = || clock.next()?.parse::<i64>().ok().filter(two_digits);
+    let (hour, minute, second) = (part()?, part()?, part()?);
+    let offset = match zone.split_at_checked(1)? {
+        ("Z" | "z", "") => 0,
+        (sign, rest) => {
+            let (h, m) = rest.split_once(':')?;
+            let h = h.parse::<i64>().ok().filter(two_digits)?;
+            let m = m.parse::<i64>().ok().filter(two_digits)?;
+            let seconds = h * 3600 + m * 60;
+            if sign == "-" { -seconds } else { seconds }
+        }
+    };
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || !(0..=9999).contains(&year) {
+        return None;
+    }
+    // Days since 1970-01-01, counting years from March so that a leap day
+    // comes last.
+    let (y, m) = if month > 2 {
+        (year, month - 3)
+    } else {
+        (year - 1, month + 9)
+    };
+    let days =
+        365 * y + y.div_euclid(4) - y.div_euclid(100) + y.div_euclid(400) + (153 * m + 2) / 5 + day
+            - 1
+            - 719_468;
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second - offset)
 }
 
 #[cfg(test)]
@@ -376,6 +418,7 @@ mod tests {
             info.webpage_url.as_str(),
             "https://bsky.app/profile/sample.example/post/3kvideo000001"
         );
+        assert_eq!(info.timestamp, Some(1_729_523_172));
         let uploader = info.uploader.as_ref().expect("uploader");
         assert_eq!(uploader.name, "Sample Author");
         assert_eq!(uploader.id.as_deref(), Some("sample.example"));
@@ -483,5 +526,22 @@ mod tests {
 
         let err = parse(&json("{}")).expect_err("unknown shape");
         assert!(err.to_string().contains("may need an update"), "{err}");
+    }
+
+    #[test]
+    fn times() {
+        for (s, want) in [
+            ("1970-01-01T00:00:00Z", Some(0)),
+            ("2024-02-29T12:00:00.5Z", Some(1_709_208_000)),
+            ("2024-02-29T14:00:00+02:00", Some(1_709_208_000)),
+            ("2024-02-29T06:30:00-05:30", Some(1_709_208_000)),
+            ("2024-13-01T00:00:00Z", None),
+            ("2024-02-29T9000000000000000000:00:00Z", None),
+            ("2024-02-29T00:00:00+9000000000000000000:00", None),
+            ("2024-02-29", None),
+            ("soon", None),
+        ] {
+            assert_eq!(unix_time(s), want, "{s}");
+        }
     }
 }
