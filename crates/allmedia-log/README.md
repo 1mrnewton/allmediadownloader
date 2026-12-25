@@ -164,12 +164,18 @@ The user may post it in public, so it holds less than the log:
   with the rest of its line, and so does the word after `Bearer` or `Basic`;
 - so do logins, e-mail addresses and queries that stand in no link.
 
-**It can still hold** the names of files and folders, which often are the
-titles of what somebody downloads, and paths outside the home folder; the names
-of sites; the path of a link that was written without its scheme
-(`site.example/private/page`); and any secret that nothing marks as one. Keep
-those out of panic messages, as out of the log. The app shows the whole report
-before anything is posted.
+**It can still hold**
+
+- the names of files and folders, which often are the titles of what somebody
+  downloads;
+- paths outside the home folder, and on Windows the home folder's short name
+  (`C:\Users\AMAOWU~1`);
+- the names of sites, and the path of a link that was written without its
+  scheme (`site.example/private/page`);
+- any other secret, such as what follows `password=`. Keep those out of panic
+  messages, as out of the log.
+
+The app shows the whole report before anything is posted.
 
 ### Reading a backtrace
 

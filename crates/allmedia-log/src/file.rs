@@ -162,9 +162,10 @@ pub(crate) fn newest_lines(path: &Path, max: u64) -> String {
         // Bounded: another thread may write as fast as this one reads.
         file.take(max).read_to_end(&mut text)?;
         if from > 0 {
-            // The first line is most likely cut.
-            let whole = text.iter().position(|&b| b == b'\n').map_or(0, |i| i + 1);
-            text.drain(..whole);
+            // The first line is most likely cut, and what it lost may be the
+            // word that says that the rest is a secret.
+            let cut = text.iter().position(|&b| b == b'\n');
+            text.drain(..cut.map_or(text.len(), |end| end + 1));
         }
         Ok(text)
     };
@@ -284,6 +285,7 @@ mod tests {
         assert_eq!(newest_lines(&path, 100), "line 3\nline 4\nline 5\n");
         // A line that is not all there is left out.
         assert_eq!(newest_lines(&path, 10), "line 4\nline 5\n");
+        assert_eq!(newest_lines(&path, 4), "");
         fs::write(&path, [0xff, b'a', b'\n']).unwrap();
         fs::remove_file(older(&path)).unwrap();
         assert_eq!(newest_lines(&path, 100), "\u{fffd}a\n");

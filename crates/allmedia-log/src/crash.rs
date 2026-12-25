@@ -122,7 +122,8 @@ impl Installed {
 }
 
 /// This run of the app, as the hook knows it. All of it is looked up before
-/// there is a panic: the hook asks nobody and waits for no lock.
+/// there is a panic, so that the hook waits for no lock of ours. The standard
+/// library has one for backtraces, which no panic comes from under.
 #[derive(Debug)]
 struct Run {
     folder: PathBuf,
