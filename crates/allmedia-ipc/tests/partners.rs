@@ -1,0 +1,259 @@
+//! Partners that are broken, hostile or of another build, speaking to the
+//! socket by hand.
+#![cfg(unix)]
+#![allow(clippy::unwrap_used)]
+
+mod support;
+
+use std::{
+    fs::{self, File},
+    time::{Duration, Instant},
+};
+
+use allmedia_ipc::{
+    Claim, Client, ClientError, Error, Event, Listener, MAX_CLIENTS, Reply, Request, VERSION, claim,
+};
+use support::{Folder, LIMIT, primary, send};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{UnixListener, UnixStream},
+    time::timeout,
+};
+
+fn frame(json: &str) -> Vec<u8> {
+    let length = u32::try_from(json.len()).unwrap().to_le_bytes();
+    [&length[..], json.as_bytes()].concat()
+}
+
+fn hello(version: u32) -> Vec<u8> {
+    frame(&format!(
+        r#"{{"protocol":"allmedia-ipc","version":{version},"later":[1]}}"#
+    ))
+}
+
+async fn read_frame(stream: &mut UnixStream) -> serde_json::Value {
+    let length = stream.read_u32_le().await.unwrap();
+    let mut body = vec![0; length as usize];
+    stream.read_exact(&mut body).await.unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+/// Connects and writes `bytes`. The other side may have hung up before the
+/// last of them.
+async fn connect(folder: &Folder, bytes: &[u8]) -> UnixStream {
+    let mut stream = UnixStream::connect(folder.socket()).await.unwrap();
+    let _ = stream.write_all(bytes).await;
+    stream
+}
+
+/// Waits until the other side has hung up.
+async fn hung_up(stream: &mut UnixStream) {
+    let mut rest = Vec::new();
+    let _ = timeout(LIMIT, stream.read_to_end(&mut rest))
+        .await
+        .expect("the connection stays open");
+}
+
+async fn dropped(listener: &mut Listener) -> ClientError {
+    match timeout(LIMIT, listener.next()).await.unwrap() {
+        Some(Event::Dropped(error)) => error,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn broken_clients_are_dropped() {
+    let folder = Folder::new();
+    let mut listener = primary(&folder.endpoint()).await;
+    let after_hello = |more: &[u8]| [&hello(VERSION), more].concat();
+    let cases = [
+        (vec![0xff; 4], ClientError::TooLong(u32::MAX)),
+        (after_hello(&[0xff; 4]), ClientError::TooLong(u32::MAX)),
+        (frame("{\"protocol\":"), ClientError::Protocol),
+        (frame("{}"), ClientError::Protocol),
+        (b"GET / HTTP/1.1\r\n\r\n".to_vec(), {
+            ClientError::TooLong(u32::from_le_bytes(*b"GET "))
+        }),
+        (
+            frame(r#"{"protocol":"other","version":1}"#),
+            ClientError::Protocol,
+        ),
+        (after_hello(&frame("{\"request\":")), ClientError::Protocol),
+    ];
+    for (bytes, expected) in cases {
+        let mut stream = connect(&folder, &bytes).await;
+        assert_eq!(dropped(&mut listener).await, expected, "{bytes:?}");
+        hung_up(&mut stream).await;
+    }
+    // Nothing, half a length, half a message: each time nothing follows.
+    let mut silent = Vec::new();
+    for bytes in [
+        vec![],
+        vec![1, 0],
+        frame("{}")[..5].to_vec(),
+        after_hello(&[]),
+        after_hello(&[9, 0, 0, 0, b'{']),
+    ] {
+        silent.push(connect(&folder, &bytes).await);
+    }
+    for stream in &mut silent {
+        assert_eq!(dropped(&mut listener).await, ClientError::TooSlow);
+        hung_up(stream).await;
+    }
+    // Half a message, and gone.
+    let mut stream = connect(&folder, &after_hello(&[9, 0, 0, 0, b'{'])).await;
+    read_frame(&mut stream).await;
+    drop(stream);
+    assert_eq!(dropped(&mut listener).await, ClientError::CutOff);
+}
+
+#[tokio::test]
+async fn others_are_served_beside_broken_clients() {
+    let folder = Folder::new();
+    let mut listener = primary(&folder.endpoint()).await;
+    let mut broken = Vec::new();
+    for bytes in [
+        vec![],
+        vec![1],
+        [&hello(VERSION)[..], &[9, 0, 0, 0]].concat(),
+    ] {
+        for _ in 0..(MAX_CLIENTS / 4) {
+            broken.push(connect(&folder, &bytes).await);
+        }
+    }
+    let client = Client::new(&folder.endpoint());
+    let started = Instant::now();
+    let request = Request::add(["https://a.example/f"]);
+    let app = async {
+        match listener.next().await {
+            Some(Event::Request { answer, .. }) => answer.accept(),
+            other => panic!("{other:?}"),
+        }
+    };
+    let (accepted, reply) = tokio::join!(app, send(&client, &request));
+    assert!(accepted);
+    assert_eq!(reply, Reply::Accepted);
+    // Well before the first of the others has had its time.
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn more_silent_clients_than_places_only_delay_the_others() {
+    let folder = Folder::new();
+    let _listener = primary(&folder.endpoint()).await;
+    let mut silent = Vec::new();
+    for _ in 0..(MAX_CLIENTS + 10) {
+        silent.push(connect(&folder, &[]).await);
+    }
+    let client = Client::new(&folder.endpoint());
+    assert_eq!(send(&client, &Request::Ping).await, Reply::Accepted);
+}
+
+#[tokio::test]
+async fn a_client_that_floods_gets_one_answer_and_is_dropped() {
+    let folder = Folder::new();
+    let _listener = primary(&folder.endpoint()).await;
+    let ping = frame(r#"{"request":"ping"}"#);
+    let mut stream = connect(&folder, &[hello(VERSION), ping.clone()].concat()).await;
+    let flood = async { while stream.write_all(&ping).await.is_ok() {} };
+    timeout(LIMIT, flood).await.expect("the flood goes on");
+}
+
+#[tokio::test]
+async fn a_client_of_another_version_is_told_ours() {
+    let folder = Folder::new();
+    let mut listener = primary(&folder.endpoint()).await;
+    for theirs in [VERSION - 1, VERSION + 1] {
+        let mut stream = connect(&folder, &hello(theirs)).await;
+        assert_eq!(read_frame(&mut stream).await["version"], VERSION);
+        drop(stream);
+        assert_eq!(
+            dropped(&mut listener).await,
+            ClientError::Version {
+                ours: VERSION,
+                theirs
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_app_of_another_version_is_a_clear_error() {
+    let folder = Folder::new();
+    fs::create_dir(folder.path().join("ipc")).unwrap();
+    let lock = File::create(folder.path().join("ipc").join("lock")).unwrap();
+    lock.try_lock().unwrap();
+    let other = UnixListener::bind(folder.socket()).unwrap();
+    let app = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = other.accept().await.unwrap();
+            read_frame(&mut stream).await;
+            stream.write_all(&hello(VERSION + 1)).await.unwrap();
+            // It must not be sent anything it may misunderstand.
+            assert_eq!(stream.read(&mut [0; 16]).await.unwrap(), 0);
+        }
+    });
+    let is_version = |e: &Error| matches!(e, Error::Version { ours, theirs } if *ours == VERSION && *theirs == VERSION + 1);
+    let claimed = claim(&folder.endpoint()).await;
+    assert!(matches!(&claimed, Err(e) if is_version(e)), "{claimed:?}");
+    let client = Client::new(&folder.endpoint());
+    let sent = client.send(&Request::Ping, LIMIT).await;
+    assert!(matches!(&sent, Err(e) if is_version(e)), "{sent:?}");
+    assert!(!app.is_finished());
+    app.abort();
+}
+
+#[tokio::test]
+async fn requests_that_make_no_sense_are_refused_with_a_reason() {
+    let folder = Folder::new();
+    let _listener = primary(&folder.endpoint()).await;
+    for (request, reason) in [
+        (r#"{"request":"dance"}"#, "unknown"),
+        (r#"{"request":"add"}"#, "invalid"),
+        (r#"{"request":"add","links":[]}"#, "invalid"),
+        (r#"{"request":"add","links":[{"url":"a\nb"}]}"#, "invalid"),
+    ] {
+        let mut stream = connect(&folder, &[hello(VERSION), frame(request)].concat()).await;
+        read_frame(&mut stream).await;
+        let reply = read_frame(&mut stream).await;
+        assert_eq!(reply["reply"], "refused", "{request}");
+        assert_eq!(reply["reason"], reason, "{request}");
+    }
+}
+
+/// It holds the lock and never listens.
+#[tokio::test]
+async fn an_app_that_hangs_is_not_replaced() {
+    let folder = Folder::new();
+    fs::create_dir(folder.path().join("ipc")).unwrap();
+    let lock = File::create(folder.path().join("ipc").join("lock")).unwrap();
+    lock.try_lock().unwrap();
+    let client = Client::new(&folder.endpoint());
+    let sent = client
+        .send(&Request::Ping, Duration::from_millis(200))
+        .await;
+    assert!(matches!(sent, Err(Error::Unresponsive)), "{sent:?}");
+    let claimed = claim(&folder.endpoint()).await;
+    assert!(matches!(claimed, Err(Error::Unresponsive)), "{claimed:?}");
+}
+
+/// As when it is just starting: the lock first, then the socket.
+#[tokio::test]
+async fn a_client_waits_for_an_app_that_is_starting() {
+    let folder = Folder::new();
+    fs::create_dir(folder.path().join("ipc")).unwrap();
+    let lock = File::create(folder.path().join("ipc").join("lock")).unwrap();
+    lock.try_lock().unwrap();
+    let endpoint = folder.endpoint();
+    let second = tokio::spawn(async move { claim(&endpoint).await });
+    let client = Client::new(&folder.endpoint());
+    let sent = tokio::spawn(async move { send(&client, &Request::Ping).await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!second.is_finished() && !sent.is_finished());
+    drop(lock);
+    // The one that waited is the app now.
+    let Claim::Primary(_listener) = second.await.unwrap().unwrap() else {
+        panic!("nobody else is the app");
+    };
+    assert_eq!(sent.await.unwrap(), Reply::Accepted);
+}

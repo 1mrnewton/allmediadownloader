@@ -151,7 +151,8 @@ async fn run(
 
 async fn serve(mut stream: sys::ServerStream, guard: sys::Guard, events: mpsc::Sender<Event>) {
     let served = match guard.check(&stream) {
-        Ok(()) => talk(&mut stream, &events).await,
+        Ok(true) => talk(&mut stream, &events).await,
+        Ok(false) => Ok(()),
         Err(e) => Err(e),
     };
     if let Err(error) = served {

@@ -180,10 +180,13 @@ pub(crate) struct Guard {
 }
 
 impl Guard {
-    pub(crate) fn check(self, stream: &UnixStream) -> Result<(), ClientError> {
+    /// `false` if the client has left already.
+    pub(crate) fn check(self, stream: &UnixStream) -> Result<bool, ClientError> {
         match stream.peer_cred() {
-            Ok(peer) if peer.uid() == self.user => Ok(()),
+            Ok(peer) if peer.uid() == self.user => Ok(true),
             Ok(_) => Err(ClientError::OtherUser),
+            // Only some systems remember who it was.
+            Err(e) if e.kind() == io::ErrorKind::NotConnected => Ok(false),
             Err(e) => Err(ClientError::Io(e.kind())),
         }
     }

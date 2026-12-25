@@ -119,8 +119,8 @@ impl Acceptor {
 pub(crate) struct Guard;
 
 impl Guard {
-    pub(crate) fn check(self, _stream: &NamedPipeServer) -> Result<(), ClientError> {
-        Ok(())
+    pub(crate) fn check(self, _stream: &NamedPipeServer) -> Result<bool, ClientError> {
+        Ok(true)
     }
 }
 
