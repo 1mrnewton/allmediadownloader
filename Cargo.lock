@@ -149,6 +149,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "allmedia-media"
+version = "0.1.0"
+dependencies = [
+ "allmedia-types",
+ "url",
+]
+
+[[package]]
 name = "allmedia-net"
 version = "0.1.0"
 dependencies = [
@@ -177,6 +185,13 @@ version = "0.1.0"
 dependencies = [
  "allmedia-net",
  "tokio",
+]
+
+[[package]]
+name = "allmedia-torrent"
+version = "0.1.0"
+dependencies = [
+ "ring",
 ]
 
 [[package]]
