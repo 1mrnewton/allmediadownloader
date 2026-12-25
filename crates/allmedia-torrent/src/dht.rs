@@ -11,7 +11,7 @@
 //! - [`Saved`] is what to keep from one run to the next.
 //!
 //! With the cargo feature `net`, which is on by default, `Dht` runs a node
-//! on a UDP socket.
+//! on a UDP socket, in a task of its own.
 //!
 //! IPv4 only.
 //!
@@ -39,6 +39,8 @@ mod id;
 pub mod krpc;
 mod limit;
 mod lookup;
+#[cfg(feature = "net")]
+mod net;
 mod node;
 mod peers;
 mod random;
@@ -50,6 +52,8 @@ mod tokens;
 pub use id::{Contact, Distance, NodeId};
 pub use limit::{MAX_REPLIES, MAX_REPLIES_PER_ADDRESS};
 pub use lookup::{MAX_PEERS, MAX_QUERIES};
+#[cfg(feature = "net")]
+pub use net::{Dht, DhtConfig, Search, Stopped};
 pub use node::{
     Event, LookupId, MAX_LOOKUPS, MAX_PACKET, Node, NodeOptions, QUERY_TIMEOUT, Report, Stats,
 };
