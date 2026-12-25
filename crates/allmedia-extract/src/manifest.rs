@@ -48,8 +48,9 @@
 //! - Key-frame streams for seeking, other camera angles, and encodings that
 //!   only add to another one.
 //! - A DASH representation that cannot be told by its id: one without an id,
-//!   one that shares its id with another in the same period, and one that is
-//!   not in every period.
+//!   one that shares its id with another in the same period, one that is not
+//!   in every period, and one whose id is video in one period and sound in
+//!   another.
 //! - Everything past the best [`MAX_FORMATS`] of one manifest.
 //!
 //! Text from a manifest that is shown to people is cut to 64 characters and

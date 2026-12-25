@@ -286,6 +286,23 @@ fn only_what_is_in_every_period() {
 }
 
 #[test]
+fn an_id_that_means_something_else_in_another_period() {
+    let avc = r#"codecs="avc1.64001f""#;
+    let first = set(
+        "video/mp4",
+        &(representation("1", avc) + &representation("2", avc) + &representation("4", avc)),
+    ) + &set("audio/mp4", &representation("3", ""));
+    let second = set("audio/mp4", &(representation("1", "") + &representation("3", "")))
+        // It does not say what is in it, so it may be the same.
+        + &set("video/mp4", &representation("2", ""))
+        // Here the sound is in the same stream as the picture.
+        + &set("video/mp4", &representation("4", r#"codecs="avc1.64001f,mp4a.40.2""#));
+    let formats = dash(&mpd(&[first.clone(), second.clone()]));
+    assert_eq!(ids(&formats), ["dash-2", "dash-3"]);
+    assert_eq!(ids(&dash(&mpd(&[second, first]))), ["dash-2", "dash-3"]);
+}
+
+#[test]
 fn representations_that_are_not_for_playing() {
     let trick =
         r#"<EssentialProperty schemeIdUri="http://dashif.org/guidelines/trickmode" value="1"/>"#;

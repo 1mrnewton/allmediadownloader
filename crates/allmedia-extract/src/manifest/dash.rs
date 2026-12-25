@@ -1,9 +1,6 @@
 //! The formats of a DASH manifest.
 
-use std::{
-    collections::{HashMap, HashSet},
-    time::Duration,
-};
+use std::{collections::HashMap, time::Duration};
 
 use allmedia_dash::{AdaptationSet, ContentType, Manifest, Period, Representation};
 use allmedia_types::{Format, FormatKind, Protocol};
@@ -21,7 +18,8 @@ const MAX_TRACK: usize = 512;
 ///
 /// They all have the manifest's link; [`Format::track`] tells them apart. So
 /// a representation is offered only when its id names it alone: exactly once
-/// in every period. The details are those of the first period.
+/// in every period, and always for the same kind of thing. The details are
+/// those of the first period.
 ///
 /// A video that names no codecs is taken to be silent when the manifest has
 /// sound beside it.
@@ -33,7 +31,7 @@ pub fn dash_formats(manifest: &Manifest, manifest_url: &Url) -> Vec<Format> {
     };
     let ids = offered_ids(first);
     let others: Vec<_> = others.iter().map(offered_ids).collect();
-    let is_sound = |(set, representation): &(&AdaptationSet, &Representation)| {
+    let is_sound = |(set, representation): &Found<'_>| {
         kind(set, representation, false) == Some(FormatKind::AudioOnly)
     };
     let has_sound = representations(first).any(|found| is_sound(&found));
@@ -43,10 +41,14 @@ pub fn dash_formats(manifest: &Manifest, manifest_url: &Url) -> Vec<Format> {
         let Some(id) = representation.id.as_deref() else {
             continue;
         };
-        let everywhere = ids.contains(id) && others.iter().all(|ids| ids.contains(id));
-        let Some(kind) = kind(set, representation, has_sound).filter(|_| everywhere) else {
+        let Some(kind) = kind(set, representation, has_sound) else {
             continue;
         };
+        // One track is made of all the periods, so they must agree on it.
+        let same = |ids: &HashMap<_, _>| ids.get(id).is_some_and(|found| may_be(*found, kind));
+        if !ids.contains_key(id) || !others.iter().all(same) {
+            continue;
+        }
         let codecs = Codecs::of(&representation.codecs);
         let side = |side: Option<u32>| side.filter(|side| *side > 0 && kind.has_video());
         let tbr_kbps = kbps(representation.bandwidth);
@@ -94,26 +96,37 @@ pub(super) fn duration_ms(manifest: &Manifest) -> Option<u64> {
     real_duration(u64::try_from(whole?.as_millis()).ok()?)
 }
 
-fn representations(period: &Period) -> impl Iterator<Item = (&AdaptationSet, &Representation)> {
+fn representations(period: &Period) -> impl Iterator<Item = Found<'_>> {
     let sets = period.adaptation_sets.iter();
     sets.flat_map(|set| set.representations.iter().map(move |one| (set, one)))
 }
 
+/// A representation and the set it is in.
+type Found<'a> = (&'a AdaptationSet, &'a Representation);
+
 /// The ids in a period that stand for one representation alone, and one we can
 /// offer.
-fn offered_ids(period: &Period) -> HashSet<&str> {
-    let mut ids: HashMap<&str, bool> = HashMap::new();
+fn offered_ids(period: &Period) -> HashMap<&str, Found<'_>> {
+    let mut ids: HashMap<&str, Option<Found<'_>>> = HashMap::new();
     for (set, representation) in representations(period) {
         let Some(id) = representation.id.as_deref() else {
             continue;
         };
         let usable = is_usable(set, representation) && !id.is_empty() && id.len() <= MAX_TRACK;
         ids.entry(id)
-            .and_modify(|offered| *offered = false)
-            .or_insert(usable);
+            .and_modify(|offered| *offered = None)
+            .or_insert(usable.then_some((set, representation)));
     }
-    let offered = ids.into_iter().filter(|(_, offered)| *offered);
-    offered.map(|(id, _)| id).collect()
+    let ids = ids.into_iter();
+    ids.filter_map(|(id, found)| Some((id, found?))).collect()
+}
+
+/// Whether a representation is of this kind, or does not say enough to tell
+/// that it is not.
+fn may_be((set, representation): Found<'_>, wanted: FormatKind) -> bool {
+    [false, true]
+        .map(|sound_beside| kind(set, representation, sound_beside))
+        .contains(&Some(wanted))
 }
 
 /// Whether a representation can be played on its own, and by us.
