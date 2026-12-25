@@ -1,0 +1,186 @@
+// What a request is, judged by its address, its type and its answer alone.
+// Nothing here reads a body.
+
+import { isAd, web } from "./hosts.js";
+
+/** Files below this are previews, blips and trackers. */
+export const TINY = 200 * 1024;
+
+/** The longest address the app takes. */
+export const MAX_URL = 16 * 1024;
+
+const FORMATS = {
+  mp4: ["MP4", "video"],
+  m4v: ["MP4", "video"],
+  webm: ["WebM", "video"],
+  mkv: ["MKV", "video"],
+  mov: ["MOV", "video"],
+  avi: ["AVI", "video"],
+  flv: ["FLV", "video"],
+  ogv: ["OGG", "video"],
+  mp3: ["MP3", "audio"],
+  m4a: ["M4A", "audio"],
+  aac: ["AAC", "audio"],
+  ogg: ["OGG", "audio"],
+  oga: ["OGG", "audio"],
+  opus: ["Opus", "audio"],
+  flac: ["FLAC", "audio"],
+  wav: ["WAV", "audio"],
+};
+
+const BY_MIME = {
+  "video/mp4": "mp4",
+  "video/x-m4v": "mp4",
+  "video/webm": "webm",
+  "video/x-matroska": "mkv",
+  "video/quicktime": "mov",
+  "video/x-msvideo": "avi",
+  "video/x-flv": "flv",
+  "video/ogg": "ogv",
+  "audio/mpeg": "mp3",
+  "audio/mp3": "mp3",
+  "audio/mp4": "m4a",
+  "audio/x-m4a": "m4a",
+  "audio/aac": "aac",
+  "audio/ogg": "ogg",
+  "audio/webm": "webm",
+  "audio/flac": "flac",
+  "audio/x-flac": "flac",
+  "audio/wav": "wav",
+  "audio/x-wav": "wav",
+};
+
+const HLS = new Set([
+  "application/vnd.apple.mpegurl",
+  "application/x-mpegurl",
+  "application/mpegurl",
+  "audio/mpegurl",
+  "audio/x-mpegurl",
+]);
+
+/** Types that say nothing, so that the extension in the address decides. */
+const VAGUE = new Set(["", "application/octet-stream", "binary/octet-stream", "text/plain"]);
+
+const PIECE_EXTENSIONS = new Set(["ts", "m4s", "m4f", "cmfv", "cmfa", "cmft", "m2ts"]);
+const PIECE_TYPES = new Set(["video/mp2t", "video/iso.segment", "audio/iso.segment"]);
+/** "seg-12.mp4", "init.mp4", "chunk_3-0.webm", but not "segments-explained.mp4". */
+const PIECE_NAME = /^(?:init|(?:.*[-_.])?(?:seg|segment|frag|fragment|chunk|part)[-_.]?\d+.*)$/i;
+
+/** Query parameters by which players ask for a part of one file. */
+const PART_PARAMETERS = ["range", "bytestart", "byteend", "byterange"];
+
+export function fileName(url) {
+  const last = web(url)?.pathname.split("/").pop() ?? "";
+  try {
+    return decodeURIComponent(last);
+  } catch {
+    return last;
+  }
+}
+
+export function extension(url) {
+  return /\.([a-z0-9]{1,5})$/i.exec(fileName(url))?.[1].toLowerCase() ?? "";
+}
+
+/**
+ * One key for all requests of one file. A server that signs its links gives
+ * the same file a new query every time, so the query counts only where the
+ * path does not name a media file.
+ */
+export function keyOf(url) {
+  const parsed = web(url);
+  if (!parsed) return null;
+  const named = extension(url);
+  if (FORMATS[named] || named === "m3u8" || named === "mpd") return parsed.origin + parsed.pathname;
+  for (const name of PART_PARAMETERS) parsed.searchParams.delete(name);
+  return parsed.origin + parsed.pathname + parsed.search;
+}
+
+/** The value of a header, whatever the case of its name. */
+export function header(headers, name) {
+  return headers?.find((one) => one.name.toLowerCase() === name)?.value ?? "";
+}
+
+/** The size of the whole file, if the answer tells. */
+export function sizeOf(status, headers) {
+  const total = /\/(\d+)\s*$/.exec(header(headers, "content-range"))?.[1];
+  if (total) return Number(total);
+  const length = header(headers, "content-length");
+  return status !== 206 && /^\d+$/.test(length) ? Number(length) : null;
+}
+
+/**
+ * `{ kind, format, media, size }` for something to list, where kind is "file",
+ * "hls" or "dash"; `{ kind: "tiny" | "ad" }` for what must stay out even if
+ * the page also has it in a tag; `null` for everything else.
+ */
+export function classify({ url, method = "GET", status, headers }) {
+  const parsed = web(url);
+  if (!parsed || url.length > MAX_URL) return null;
+  if (!((status >= 200 && status < 300 && status !== 204) || status === 304)) return null;
+
+  const mime = header(headers, "content-type").split(";")[0].trim().toLowerCase();
+  const named = extension(url);
+  const vague = VAGUE.has(mime);
+
+  if (HLS.has(mime) || (vague && named === "m3u8")) {
+    return isAd(url) ? { kind: "ad" } : { kind: "hls" };
+  }
+  if (mime === "application/dash+xml" || (named === "mpd" && (vague || /[/+]xml$/.test(mime)))) {
+    return isAd(url) ? { kind: "ad" } : { kind: "dash" };
+  }
+
+  const type = vague ? (FORMATS[named] && named) : BY_MIME[mime];
+  const media = mime.startsWith("audio/") ? "audio" : mime.startsWith("video/") ? "video" : FORMATS[type]?.[1];
+  if (!media) return null;
+  if (isAd(url)) return { kind: "ad" };
+  if (method !== "GET" || PIECE_TYPES.has(mime) || isPiece(parsed, named)) return null;
+
+  const size = sizeOf(status, headers);
+  if (size !== null && size < TINY) return { kind: "tiny" };
+  return { kind: "file", media, format: FORMATS[type ?? named]?.[0] ?? null, size };
+}
+
+function isPiece(parsed, named) {
+  if (PIECE_EXTENSIONS.has(named)) return true;
+  const name = parsed.pathname.split("/").pop().replace(/\.[a-z0-9]+$/i, "");
+  return PIECE_NAME.test(name) || PART_PARAMETERS.some((one) => parsed.searchParams.has(one));
+}
+
+/** What a tag's own address says about its file, before any answer is seen. */
+export function describe(url, media) {
+  const named = extension(url);
+  if (named === "m3u8") return { kind: "hls" };
+  if (named === "mpd") return { kind: "dash" };
+  return { kind: "file", media, format: FORMATS[named]?.[0] ?? null, size: null };
+}
+
+/** How long after a master its player is still fetching the playlists it names. */
+const FAMILY_TIME = 10_000;
+const MASTER_NAME = /master|manifest/i;
+const VARIANT_NAME =
+  /(?:^|[-_.])(?:v?\d{3,4}p?\d*|\d+k(?:bps)?|v\d+|audio|video|subs?|subtitles|chunklist|media|low|mid|medium|high|hd|sd)(?:[-_.]|$)/i;
+
+/**
+ * Whether the playlist `url`, asked for at `at`, belongs to the master
+ * `entry`. The playlists are not read, so this goes by place, name and time:
+ * a folder below the master is its own; beside it or elsewhere the name must
+ * fit, or the request must come right after.
+ */
+export function belongsTo(entry, url, at) {
+  const master = web(entry.url);
+  const other = web(url);
+  if (!master || !other) return false;
+  const folder = master.pathname.slice(0, master.pathname.lastIndexOf("/") + 1);
+  const theirs = other.pathname.slice(0, other.pathname.lastIndexOf("/") + 1);
+  const name = other.pathname.slice(theirs.length).replace(/\.m3u8$/i, "");
+  if (master.origin === other.origin) {
+    // The root is everybody's folder, so being below it says nothing.
+    if (folder !== "/" && theirs !== folder && theirs.startsWith(folder)) return true;
+    const stem = master.pathname.slice(folder.length).replace(/\.m3u8$/i, "");
+    if (theirs === folder && (VARIANT_NAME.test(name) || (stem && name.startsWith(stem) && /^[-_.]/.test(name.slice(stem.length))))) {
+      return true;
+    }
+  }
+  return !MASTER_NAME.test(name) && at >= entry.at && at - entry.at <= FAMILY_TIME;
+}
