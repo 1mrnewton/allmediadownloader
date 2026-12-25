@@ -17,8 +17,8 @@ use super::rules::{AddressRules, same_24};
 pub(super) const MAX_IN_FLIGHT: usize = 3;
 
 /// The most queries one lookup sends. An ordinary one needs a third of
-/// that. Nodes that keep inventing closer ones run into it, and so does a
-/// search without a network that has many saved nodes to try.
+/// that. Nodes that keep inventing closer ones can make it send all of them,
+/// and so does a search without a network that has many saved nodes to try.
 pub const MAX_QUERIES: usize = 100;
 
 /// The most nodes a lookup keeps in mind: as many as the answers to all its
@@ -26,18 +26,33 @@ pub const MAX_QUERIES: usize = 100;
 /// a node that is still to be asked by naming many others.
 const MAX_CANDIDATES: usize = MAX_QUERIES * K + 200;
 
-/// An address or network gets this many times its places among the eight
-/// closest before no more of its nodes are asked that only itself has named.
-/// Nodes met on the way to the target must not keep out a closer one of the
-/// same network; but one that names ever closer nodes of its own must not
-/// use up all queries.
+/// An address or network has this many times its places among the eight
+/// closest asked in the order of their distance. More of its nodes have to
+/// wait until nobody else is left to ask. Those that did not answer do not
+/// count.
 ///
-/// Nodes that others have named are not held to this. Else a stranger could
-/// use it up for a network that is not his: he names nodes that are there,
-/// but under ids next to the target, and the one that is really next to it
-/// is never asked. Two networks that name each other's nodes get around it,
-/// up to [`MAX_QUERIES`], but they have the eight places between them anyway.
+/// It is more than once its places, because nodes met on the way to the
+/// target must not keep out a closer one of the same network. And there is
+/// an end to it, because machines that name ever closer nodes, of their own
+/// or of each other, must not use up the queries before others are asked.
+///
+/// The nodes beyond it wait and are not given up. Else a stranger could use
+/// it up for a network that is not his: he names nodes that are there, but
+/// under ids next to the target, and the one that is really next to it would
+/// never be asked.
 const ASKED_FOR_EACH_PLACE: usize = 2;
+
+/// Of the nodes that had to wait, those are asked that somebody outside
+/// their network has named, until this many times the places of their address
+/// or network have answered under the ids they were named with. That is as
+/// far as two machines get that name ever closer ports of each other.
+///
+/// Nodes that answer under another id do not count: it is no fault of theirs
+/// what a stranger has called them. Machines that do so on purpose can make
+/// a lookup send all [`MAX_QUERIES`], but only after the nodes that did not
+/// have to wait, and in [turn](Lookup::next_in_turn) with the other networks
+/// that had to.
+const AS_NAMED_FOR_EACH_PLACE: usize = 4;
 
 /// The most peers one lookup gives.
 pub const MAX_PEERS: usize = 1_000;
@@ -46,7 +61,11 @@ pub const MAX_PEERS: usize = 1_000;
 enum State {
     New,
     Asked,
-    Answered { token: Option<Vec<u8>> },
+    Answered {
+        token: Option<Vec<u8>>,
+        /// Its id is the one it was asked under.
+        as_named: bool,
+    },
     Failed,
 }
 
@@ -61,10 +80,18 @@ struct Candidate {
 impl Candidate {
     fn token(&self) -> Option<&[u8]> {
         match &self.state {
-            State::Answered { token } => token.as_deref(),
+            State::Answered { token, .. } => token.as_deref(),
             _ => None,
         }
     }
+}
+
+/// A query that waits for an answer.
+#[derive(Debug, Clone, Copy)]
+struct InFlight {
+    address: SocketAddrV4,
+    /// Sent to a node that had to wait: see [`ASKED_FOR_EACH_PLACE`].
+    had_to_wait: bool,
 }
 
 /// What to do next.
@@ -98,7 +125,7 @@ pub(super) struct Lookup {
     /// are not enough candidates, or when none of those answers.
     seeds: VecDeque<SocketAddrV4>,
     /// Queries waiting for an answer.
-    in_flight: Vec<SocketAddrV4>,
+    in_flight: Vec<InFlight>,
     peers: BTreeSet<SocketAddrV4>,
     queries: usize,
     answers: usize,
@@ -145,20 +172,40 @@ impl Lookup {
 
     /// The eight closest nodes that have not failed: the lookup is about
     /// these. By their place in the list.
-    fn window(&self) -> Vec<usize> {
-        self.closest_where(|candidate| match candidate.state {
-            State::New if candidate.named_by_others => true,
-            State::New => {
-                let asked = self
-                    .candidates
-                    .iter()
-                    .filter(|other| matches!(other.state, State::Asked | State::Answered { .. }));
-                let asked = asked.map(|other| other.contact.address);
-                let address = candidate.contact.address;
-                !self.rules.crowded_by(ASKED_FOR_EACH_PLACE, address, asked)
+    ///
+    /// Of the nodes not asked yet it has those that need not wait, and
+    /// `with_waiting` those as well that may be asked after them. See
+    /// [`ASKED_FOR_EACH_PLACE`] and [`AS_NAMED_FOR_EACH_PLACE`].
+    fn window(&self, with_waiting: bool) -> Vec<usize> {
+        let (mut asked, mut as_named) = (Vec::new(), Vec::new());
+        for candidate in &self.candidates {
+            let address = candidate.contact.address;
+            match candidate.state {
+                State::New | State::Failed => continue,
+                State::Answered {
+                    as_named: false, ..
+                } => {}
+                State::Asked | State::Answered { .. } => as_named.push(address),
             }
-            State::Asked | State::Answered { .. } => true,
-            State::Failed => false,
+            asked.push(address);
+        }
+        let has_room = |times, address, others: &[SocketAddrV4]| {
+            !self
+                .rules
+                .crowded_by(times, address, others.iter().copied())
+        };
+        self.closest_where(|candidate| {
+            let address = candidate.contact.address;
+            match candidate.state {
+                State::New => {
+                    has_room(ASKED_FOR_EACH_PLACE, address, &asked)
+                        || with_waiting
+                            && candidate.named_by_others
+                            && has_room(AS_NAMED_FOR_EACH_PLACE, address, &as_named)
+                }
+                State::Asked | State::Answered { .. } => true,
+                State::Failed => false,
+            }
         })
     }
 
@@ -186,17 +233,18 @@ impl Lookup {
 
     /// The next thing to do. An address it says to ask counts as asked.
     pub(super) fn step(&mut self) -> Step {
-        let mut window = self.window();
+        let mut window = self.window(false);
         while window.len() < K
             && let Some(contact) = self.spares.pop_front()
         {
             // This node itself knows it.
             self.add(contact, true);
-            window = self.window();
+            window = self.window(false);
         }
+        let with_waiting = self.window(true);
         let has_answered =
             |index: &usize| matches!(self.candidates[*index].state, State::Answered { .. });
-        if window.len() == K && window.iter().all(has_answered) {
+        if with_waiting.len() == K && with_waiting.iter().all(has_answered) {
             return Step::Done;
         }
         if self.queries < MAX_QUERIES {
@@ -208,15 +256,23 @@ impl Lookup {
             {
                 return step;
             }
-            let new = window
-                .iter()
-                .find(|index| self.candidates[**index].state == State::New);
-            if let Some(index) = new {
-                return self.ask_candidate(*index, false);
+            let closest = self.new_in(&window).next();
+            if let Some(index) = closest {
+                return self.ask_candidate(index, false);
             }
             if window.len() < K
                 && let Some(step) = self.ask_seed()
             {
+                return step;
+            }
+            // The answer to any other query may name nodes that need not wait.
+            if self.in_flight.iter().all(|query| query.had_to_wait)
+                && let Some(index) = self.next_in_turn(&with_waiting)
+            {
+                let step = self.ask_candidate(index, false);
+                if let Some(query) = self.in_flight.last_mut() {
+                    query.had_to_wait = true;
+                }
                 return step;
             }
         }
@@ -225,6 +281,25 @@ impl Lookup {
         } else {
             Step::Wait
         }
+    }
+
+    /// The nodes of a window that have not been asked, closest first.
+    fn new_in(&self, window: &[usize]) -> impl Iterator<Item = usize> {
+        let is_new = |index: &usize| self.candidates[*index].state == State::New;
+        window.iter().copied().filter(is_new)
+    }
+
+    /// Of the nodes of a window that have not been asked, the closest one of
+    /// the network that has been asked least. So one that keeps naming
+    /// closer nodes does not keep the others from their turn.
+    fn next_in_turn(&self, window: &[usize]) -> Option<usize> {
+        self.new_in(window).min_by_key(|index| {
+            let address = self.candidates[*index].contact.address;
+            let asked = self.candidates.iter().filter(|other| {
+                other.state != State::New && same_24(other.contact.address, address)
+            });
+            asked.count()
+        })
     }
 
     /// Adds a node to ask for others.
@@ -275,7 +350,10 @@ impl Lookup {
     }
 
     fn ask(&mut self, address: SocketAddrV4, seed: bool) -> Step {
-        self.in_flight.push(address);
+        self.in_flight.push(InFlight {
+            address,
+            had_to_wait: false,
+        });
         self.queries += 1;
         Step::Ask { address, seed }
     }
@@ -283,7 +361,10 @@ impl Lookup {
     /// Takes a query out of those in flight. False if this lookup sent none
     /// to the address.
     fn landed(&mut self, address: SocketAddrV4) -> bool {
-        let position = self.in_flight.iter().position(|asked| *asked == address);
+        let position = self
+            .in_flight
+            .iter()
+            .position(|query| query.address == address);
         position.map(|index| self.in_flight.remove(index)).is_some()
     }
 
@@ -313,9 +394,8 @@ impl Lookup {
         self.answers += 1;
         self.failures = 0;
         // Its place is where its own id puts it, whatever others said.
-        if let Some(index) = self.asked(address) {
-            self.candidates.remove(index);
-        }
+        let asked = self.asked(address);
+        let asked = asked.map(|index| self.candidates.remove(index).contact);
         let contact = Contact {
             id: reply.id,
             address,
@@ -324,6 +404,7 @@ impl Lookup {
             .retain(|candidate| candidate.contact.address != address);
         let state = State::Answered {
             token: reply.token.clone(),
+            as_named: asked == Some(contact),
         };
         self.insert(Candidate {
             contact,
@@ -792,6 +873,179 @@ mod tests {
             }
             assert_eq!(asked, most);
         }
+    }
+
+    /// Port `n` of one of two machines. The higher it is, the closer to the
+    /// target, and all are closer than any [`node`].
+    fn machine(which: u8, n: u8) -> Contact {
+        let mut id = [0; 20];
+        id[12] = 255 - n;
+        id[13] = which;
+        let ip = [66 + which, 6, 6, 6].into();
+        Contact {
+            id: NodeId::new(id),
+            address: SocketAddrV4::new(ip, 1000 + u16::from(n)),
+        }
+    }
+
+    /// Runs a lookup to its end. The two machines answer at every port and
+    /// name eight closer ones of each other, `as_named` or under an id far
+    /// from the target. `others` has the replies of all other nodes. Gives
+    /// the addresses that were asked.
+    fn run_against_machines(
+        lookup: &mut Lookup,
+        as_named: bool,
+        others: impl Fn(SocketAddrV4) -> Reply,
+    ) -> Vec<SocketAddrV4> {
+        let mut asked = Vec::new();
+        while let Step::Ask { address, .. } = lookup.step() {
+            asked.push(address);
+            let which = address.ip().octets()[0].wrapping_sub(66);
+            let reply = if which < 2 {
+                let n = (address.port() - 1000) as u8;
+                let closer = (n..=u8::MAX).skip(1).take(8);
+                Reply {
+                    nodes: Some(closer.map(|n| machine(1 - which, n)).collect()),
+                    token: Some(vec![6]),
+                    ..Reply::new(
+                        if as_named {
+                            machine(which, n)
+                        } else {
+                            node(250)
+                        }
+                        .id,
+                    )
+                }
+            } else {
+                others(address)
+            };
+            lookup.answered(address, &reply);
+        }
+        assert_eq!(lookup.step(), Step::Done);
+        asked
+    }
+
+    #[test]
+    fn two_machines_that_name_each_other_do_not_use_up_the_queries() {
+        // Node 100 knows the holders, 50 to 53, and the two machines.
+        let mut lookup = lookup(100..=104);
+        for which in [0, 1] {
+            lookup.add(machine(which, 1), true);
+        }
+        let asked = run_against_machines(&mut lookup, true, |address| {
+            let n = address.ip().octets()[2];
+            reply(n, if n == 100 { 50..54 } else { 0..0 })
+        });
+        let is_machine = |address: &SocketAddrV4| address.ip().octets()[0] >= 66;
+        // Four ports of each are asked like anybody else. The others wait
+        // until all holders have been asked, and four more of each follow.
+        let last_holder = asked.iter().rposition(|address| !is_machine(address));
+        let (before, after) = asked.split_at(last_holder.unwrap());
+        assert_eq!(
+            before.iter().filter(|address| is_machine(address)).count(),
+            8
+        );
+        assert_eq!(after.len() - 1, 8);
+        for holder in addresses(50..54) {
+            assert!(asked.contains(&holder), "{holder}");
+        }
+        // They have the places two addresses can have, and no more.
+        let closest = lookup.closest_with_token().into_iter();
+        let closest: Vec<Contact> = closest.map(|(contact, _)| contact).collect();
+        assert_eq!(closest[4..], [node(50), node(51), node(52), node(53)]);
+    }
+
+    #[test]
+    fn machines_and_false_ids_together_do_not_hide_a_node() {
+        // Sixteen nodes at the address of the closest one are named under
+        // ids next to the target, and so are the two machines.
+        let ip = *neighbour(50).address.ip();
+        let false_names = |ports: std::ops::Range<u8>| {
+            let named = ports.map(|port| Contact {
+                address: SocketAddrV4::new(ip, port.into()),
+                ..node(port)
+            });
+            named.collect::<Vec<Contact>>()
+        };
+        for as_named in [true, false] {
+            let mut lookup = lookup([200, 201, 202]);
+            let asked = run_against_machines(&mut lookup, as_named, |address| {
+                let naming = |own: u8, nodes: Vec<Contact>| Reply {
+                    nodes: Some(nodes.into_iter().collect()),
+                    ..Reply::new(node(own).id)
+                };
+                if address == neighbour(50).address {
+                    return Reply::new(node(50).id);
+                }
+                match address.ip().octets()[2] {
+                    200 => naming(200, false_names(1..9)),
+                    201 => naming(201, false_names(9..17)),
+                    202 => naming(202, vec![machine(0, 1), machine(1, 1), neighbour(50)]),
+                    // Where these really are.
+                    _ => Reply::new(node(100 + address.port() as u8).id),
+                }
+            });
+            assert!(asked.contains(&neighbour(50).address), "{as_named}");
+            assert!(lookup.closest().contains(&neighbour(50)), "{as_named}");
+            if as_named {
+                assert!(asked.len() < 40, "{}", asked.len());
+            } else {
+                assert_eq!(asked.len(), MAX_QUERIES);
+            }
+        }
+    }
+
+    #[test]
+    fn nodes_of_an_address_on_the_way_do_not_hide_a_closer_one() {
+        let mut lookup = lookup([200]);
+        let ip = *neighbour(50).address.ip();
+        let at = |n: u8| Contact {
+            address: SocketAddrV4::new(ip, n.into()),
+            ..node(n)
+        };
+        // Two at a time, each pair closer than the one before, and all of
+        // them where they are said to be.
+        for pair in [[56, 57], [54, 55], [52, 53], [50, 51]] {
+            for n in pair {
+                lookup.add(at(n), true);
+            }
+            while let Step::Ask { address, .. } = lookup.step() {
+                let id = if *address.ip() == ip {
+                    node(address.port() as u8).id
+                } else {
+                    node(200).id
+                };
+                lookup.answered(address, &Reply::new(id));
+            }
+        }
+        assert_eq!(lookup.closest(), [at(50), at(51), node(200)]);
+    }
+
+    #[test]
+    fn nodes_that_have_to_wait_do_so_while_others_may_be_named() {
+        let mut lookup = lookup([200, 201]);
+        asks(&mut lookup);
+        let naming = |own: u8, nodes: Vec<Contact>| Reply {
+            nodes: Some(nodes.into_iter().collect()),
+            ..Reply::new(node(own).id)
+        };
+        lookup.answered(
+            node(200).address,
+            &naming(200, (1..=8).map(neighbour).collect()),
+        );
+        while let Step::Ask { address, .. } = lookup.step() {
+            let n = address.ip().octets()[3];
+            lookup.answered(address, &Reply::new(node(100 + n).id));
+        }
+        // The network has had its eight, and two more of it are known.
+        lookup.add(neighbour(9), true);
+        lookup.add(neighbour(10), true);
+        assert_eq!(lookup.step(), Step::Wait);
+        lookup.answered(node(201).address, &naming(201, vec![node(60)]));
+        assert_eq!(asks(&mut lookup), addresses([60]));
+        lookup.answered(node(60).address, &reply(60, []));
+        let rest = [neighbour(9).address, neighbour(10).address];
+        assert_eq!(asks(&mut lookup), rest);
     }
 
     #[test]
