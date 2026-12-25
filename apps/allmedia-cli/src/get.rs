@@ -110,6 +110,7 @@ pub(crate) async fn get(args: GetArgs) -> Result<()> {
         Ok(End::Kept(result)) => (true, result),
         Err(e) => (true, Err(e.to_string())),
     };
+    log_is_gone(&database, Instant::now() + CLOSE_WAIT).await;
     if !keep {
         delete_database(&database).await;
     }
@@ -269,7 +270,7 @@ impl Run {
                 JobState::Completed => return Ok(self.finish(&job).await),
                 JobState::Failed { reason } => {
                     let reason = reason.clone();
-                    return Ok(self.failed(&job, reason));
+                    return Ok(self.failed(&job, reason).await);
                 }
                 _ => {}
             }
@@ -307,7 +308,7 @@ impl Run {
             JobState::Completed => return self.finish(&job).await,
             JobState::Failed { reason } => {
                 let reason = reason.clone();
-                return self.failed(&job, reason);
+                return self.failed(&job, reason).await;
             }
             _ => {}
         }
@@ -347,15 +348,21 @@ impl Run {
         }
     }
 
-    fn failed(&mut self, job: &JobView, reason: String) -> End {
+    async fn failed(&mut self, job: &JobView, reason: String) -> End {
         self.end_line();
-        if job.downloaded > 0 {
+        let keep = if job.downloaded > 0 {
             eprintln!(
                 "Progress kept ({}). Run the same command to retry.",
                 of_total(job)
             );
-        }
-        End::Kept(Err(reason))
+            true
+        } else {
+            // Nothing to continue, so nothing to keep. After Ctrl-C the core
+            // has stopped and can't take the partial file away; then the
+            // record that names it stays too.
+            self.core.remove(job.id, false).await.is_err()
+        };
+        End::new(keep, Err(reason))
     }
 
     /// Stops the core and waits until it has let go of its database.
@@ -448,16 +455,20 @@ fn of_total(job: &JobView) -> String {
     }
 }
 
-/// Deletes the database and everything SQLite and the store keep beside it
-/// (`-wal`, `-shm`, the lock file).
-async fn delete_database(database: &Path) {
-    let deadline = Instant::now() + CLOSE_WAIT;
-    // SQLite removes its write-ahead log as the last step of closing.
+/// Waits until SQLite has removed its write-ahead log, the last step of
+/// closing the database. A process that ends before that leaves the log.
+async fn log_is_gone(database: &Path, deadline: Instant) {
     let mut log = database.as_os_str().to_owned();
     log.push("-wal");
     while Path::new(&log).exists() && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+}
+
+/// Deletes the closed database and everything SQLite, the store and this
+/// file keep beside it (`-wal`, `-shm`, the lock file, the options).
+async fn delete_database(database: &Path) {
+    let deadline = Instant::now() + CLOSE_WAIT;
     for path in database_files(database) {
         // Windows refuses while another program (a virus scanner, mostly)
         // has the file open.

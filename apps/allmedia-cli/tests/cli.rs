@@ -393,15 +393,14 @@ async fn the_folder_overrides_are_honoured() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_failure_keeps_its_record_and_the_same_command_retries() {
+async fn a_failure_with_nothing_saved_leaves_nothing_and_can_be_retried() {
     let server = serve(ServerConfig::new(300 * KIB)).await;
     let sandbox = Sandbox::new("retry");
     let link = server.url();
     *server.state.valid_path.lock().unwrap() = "/elsewhere".into();
     let ran = sandbox.run(&["get", link.as_str()]).fails_with("403");
     assert!(!ran.err.contains("Progress kept"), "{}", ran.err);
-    assert_eq!(sandbox.databases().len(), 1);
-    assert!(sandbox.files("out").is_empty());
+    assert!(sandbox.files("").is_empty(), "nothing to continue");
 
     *server.state.valid_path.lock().unwrap() = "/file.bin".into();
     sandbox.run(&["get", link.as_str()]).ok();
@@ -540,6 +539,8 @@ mod interrupted {
         assert!(ran.err.contains("Downloading "), "{}", ran.err);
         assert!(ran.err.contains("Paused at "), "{}", ran.err);
         assert_eq!(sandbox.databases().len(), 1);
+        let left = sandbox.files("data");
+        assert!(!left.iter().any(|f| f.ends_with("-wal")), "{left:?}");
         assert_eq!(sandbox.files("out"), ["file.bin.amdpart"]);
         let begun = range_starts(&server, 0);
         assert_eq!(begun.len(), 2, "{begun:?}");
