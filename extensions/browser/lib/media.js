@@ -299,15 +299,17 @@ export function belongsTo(entry, url, at) {
   }
 
   const below = other.folder.slice(first.folder.length);
+  // "master.m3u8" with "master_720p.m3u8" or "master_0.m3u8".
+  if (isMaster(other) && !below && startsWithName(first, other.name) && !isPartial(first)) return soon || saysSize(other.name.slice(first.name.length));
   // One server has all of a video's playlists called "manifest", in folders named by the bitrate.
   if (isMaster(other)) return !!below && isMaster(first) && saysQuality(below);
   const rest = below + other.name;
   // "film.m3u8" with "film_720.m3u8" or "film/0/index.m3u8". But "film-2" may be the next film.
   if (startsWithName(first, rest)) {
     const tail = rest.slice(first.name.length);
+    if (isNext(first, tail, entry.variants)) return false;
     return soon || tail[0] === "/" || saysVariant(tail) || wordsOf(tail).some((word) => /^\d{3,}$/.test(word) && !/^(?:19|20)\d\d$/.test(word));
   }
-    if (isNext(first, tail, entry.variants)) return false;
   // "film-1.m3u8" and "film-2_720p.m3u8".
   const [here, there] = [serialOf(first.name), serialOf(rest)];
   if (isVariant(first) || (here && there && here !== there)) return false;
@@ -362,8 +364,6 @@ function carriesName(master, { folder, name }) {
   return !!own && [...folder.split("/"), name].some((part) => part === master.name || startsWithName(master, part) || ownPart(part) === own);
 }
 
-/** Whether folders below a master name what the `known` ones name: a quality, a number, or something else. */
-function isKindOf(known, folders) {
 /** Whether a number behind a master's name counts the videos, for a known quality has its size there: "film-2" beside "film_720p". */
 function isNext(master, tail, variants) {
   const isCounted = (text) => /^\d{1,2}$/.test(wordsOf(text)[0] ?? "");
@@ -378,6 +378,8 @@ export function sharedName(master, url) {
   return [...other.folder.split("/"), other.name].some((part) => part === first.name || startsWithName(first, part)) ? first.name.length : 0;
 }
 
+/** Whether folders below a master name what the `known` ones name: a quality, a number, or something else. */
+function isKindOf(known, folders) {
   if (known.length !== folders.length) return folders.some((part) => saysLevel(part, known.join(" ")));
   const isNumber = (part) => wordsOf(part).some((word) => NUMBER.test(word));
   return known.every((part, i) => {
@@ -403,12 +405,12 @@ function losesQuality(known, other) {
   return says(known) && !says(other);
 }
 
-/** The same place on the same server, or on one with another number, but for the quality and one number or token among the folders. */
-function isAlike(known, other) {
 /** Whether a folder or a name is nothing but a quality or a track, as "720p60" and "audio_only" are. "video" may as well hold all videos. */
 const isBare = (text, known) =>
   !/^(?:video|media)?$/i.test(text) && wordsOf(text).every((word) => isLevel(word, known) || word === "only");
 
+/** The same place on the same server, or on one with another number, but for the quality and one number or token among the folders. */
+function isAlike(known, other) {
   const server = ({ origin }) => origin.replace(/\d+/g, "0");
   const [mine, theirs] = [known.folder.split("/"), other.folder.split("/")];
   if (server(known) !== server(other) || mine.length !== theirs.length) return false;
@@ -428,9 +430,9 @@ export function goesBefore(entry, later) {
   const [first, other] = [place(entry.url), place(later.url)];
   if (!soonAfter(entry, later.at) || isVariant(first) || isMaster(other)) return false;
   const alike = (text) => text.replace(/\d+/g, "0");
+  if (COUNT.test(other.name) && !COUNT.test(first.name)) return true;
   return saysVariant(other.name) || saysVariant(other.inside ?? "") || alike(first.name) !== alike(other.name);
 }
-  if (COUNT.test(other.name) && !COUNT.test(first.name)) return true;
 
 /**
  * Whether the playlist `variant`, taken for one of `master`, proves that this
