@@ -385,6 +385,13 @@ impl Stream {
         }
     }
 
+    /// Lays every piece out anew.
+    pub(crate) fn lay_out(&mut self, layout: Layout) {
+        for piece in &mut self.pieces {
+            *piece = lay_out(piece, layout);
+        }
+    }
+
     /// Reads the first pieces as the one file they were cut from.
     pub(crate) fn read(&self, pieces: usize) -> Movie {
         let mut bytes = self.init.clone();
@@ -489,6 +496,82 @@ pub(crate) fn stream(pieces: usize, heard: impl Fn(usize) -> bool) -> Stream {
     }
     assert_eq!(cut.len(), pieces, "one fragment in each piece");
     Stream { init, pieces: cut }
+}
+
+/// How a piece holds its two tracks. [`stream`] makes the first of these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Layout {
+    /// One fragment, the picture's samples before the sound's.
+    PictureFirst,
+    /// One fragment, the sound's samples before the picture's.
+    SoundFirst,
+    /// A fragment for the picture, then one for the sound.
+    Apart,
+}
+
+/// Lays a piece made by [`stream`] out anew.
+fn lay_out(piece: &[u8], layout: Layout) -> Vec<u8> {
+    let boxes = children(piece);
+    let find = |wanted: &[u8; 4]| {
+        let (_, range) = boxes
+            .iter()
+            .find(|(kind, _)| kind == wanted)
+            .expect("a box of the piece");
+        piece[range.clone()].to_vec()
+    };
+    let (moof, mdat) = (find(b"moof"), find(b"mdat"));
+    let boxed = |kind: &[u8; 4], body: &[u8]| {
+        let size = u32::try_from(body.len() + 8).expect("a small box");
+        [&size.to_be_bytes(), &kind[..], body].concat()
+    };
+    let mut header = Vec::new();
+    // Each track's description, where in it the place of its samples is
+    // stated, and its samples.
+    let mut parts: Vec<(Vec<u8>, usize, Vec<u8>)> = Vec::new();
+    let mut starts = Vec::new();
+    for (kind, range) in children(&moof[8..]) {
+        let bytes = moof[8..][range].to_vec();
+        if &kind != b"traf" {
+            header = bytes;
+            continue;
+        }
+        let runs: Vec<_> = children(&bytes[8..])
+            .into_iter()
+            .filter(|(kind, _)| kind == b"trun")
+            .collect();
+        assert_eq!(runs.len(), 1, "one run of samples");
+        // After the box's header, version, flags and number of samples.
+        let at = 8 + runs[0].1.start + 16;
+        let offset = u32::from_be_bytes(bytes[at..at + 4].try_into().expect("four"));
+        starts.push(offset as usize - moof.len());
+        parts.push((bytes, at, Vec::new()));
+    }
+    for (index, start) in starts.iter().enumerate() {
+        let end = starts.get(index + 1).copied().unwrap_or(mdat.len());
+        parts[index].2 = mdat[*start..end].to_vec();
+    }
+    let fragment = |parts: &mut [(Vec<u8>, usize, Vec<u8>)]| {
+        let head = 8 + header.len() + parts.iter().map(|part| part.0.len()).sum::<usize>();
+        let mut offset = head + 8;
+        let mut body = header.clone();
+        let mut media = Vec::new();
+        for (traf, at, samples) in parts {
+            let place = u32::try_from(offset).expect("a small piece");
+            traf[*at..*at + 4].copy_from_slice(&place.to_be_bytes());
+            body.extend_from_slice(traf);
+            media.extend_from_slice(samples);
+            offset += samples.len();
+        }
+        [boxed(b"moof", &body), boxed(b"mdat", &media)].concat()
+    };
+    match layout {
+        Layout::PictureFirst => fragment(&mut parts),
+        Layout::SoundFirst => {
+            parts.reverse();
+            fragment(&mut parts)
+        }
+        Layout::Apart => parts.chunks_mut(1).flat_map(fragment).collect(),
+    }
 }
 
 /// The boxes in `bytes`, each with its kind and where it lies.

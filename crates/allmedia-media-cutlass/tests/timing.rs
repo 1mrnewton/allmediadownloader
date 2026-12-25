@@ -11,8 +11,8 @@ mod support;
 use allmedia_media::{Container, MediaOp, Output};
 
 use support::{
-    Movie, ONE_FRAME, PICTURE, PICTURE_SCALE, PIECE_SECONDS, SOUND, SOUND_SCALE, Stream, aac, h264,
-    listing, read, stream,
+    Layout, Movie, ONE_FRAME, PICTURE, PICTURE_SCALE, PIECE_SECONDS, SOUND, SOUND_SCALE, Stream,
+    aac, h264, listing, read, stream,
 };
 
 /// One packet of the fixtures' sound: 1024 samples at 44.1 kHz.
@@ -340,6 +340,149 @@ fn larger_overlaps_leave_picture_and_sound_in_step() {
             }
             let (got, want) = (joined.output.ends(), joined.input.ends() + start);
             assert!((got - want).abs() < EXACT, "ends at {got}, not {want}");
+        }
+    }
+}
+
+const LAYOUTS: [Layout; 3] = [Layout::PictureFirst, Layout::SoundFirst, Layout::Apart];
+
+/// Makes a stream in which each piece starts `steps(piece, track)`
+/// milliseconds from the end of the one before it, joins it in every
+/// layout, and checks that picture and sound are in step in every piece.
+fn stays_in_step(name: &str, pieces: usize, steps: impl Fn(usize, u32) -> i64) {
+    // Far enough in that no step leads to before zero.
+    let start = 1000 * 1000;
+    let moved = |piece: usize, track| start + (1..=piece).map(|n| steps(n, track)).sum::<i64>();
+    let mut made = stream(pieces, everywhere);
+    let times: Vec<[i64; 2]> = (0..pieces)
+        .map(|piece| [moved(piece, PICTURE), moved(piece, SOUND)])
+        .collect();
+    made.retime(|piece, track, time| time + ticks(track, times[piece][track as usize - 1]));
+    let firsts: Vec<[usize; 2]> = (0..=pieces).map(|piece| first_of(&made, piece)).collect();
+    for layout in LAYOUTS {
+        let mut stream = Stream {
+            init: made.init.clone(),
+            pieces: made.pieces.clone(),
+        };
+        stream.lay_out(layout);
+        let joined = join(&format!("{name}-{layout:?}"), &stream);
+        let [picture, sound] = joined.shifts();
+        for piece in 0..pieces {
+            // The middle and the end of the piece.
+            for part in [2, 1] {
+                let at = |track: usize| {
+                    let (from, to) = (firsts[piece][track], firsts[piece + 1][track]);
+                    from + (to - from - 1) / part
+                };
+                let apart = sound[at(1)] - picture[at(0)];
+                assert!(
+                    apart.abs() < ONE_FRAME,
+                    "{name}, {layout:?}, piece {piece}: {apart} s apart"
+                );
+            }
+        }
+    }
+}
+
+/// A restart: how far back it is from the end of piece `piece - 1` to the
+/// start of the stream, in milliseconds.
+fn restart(piece: usize) -> i64 {
+    -480 * piece as i64
+}
+
+#[test]
+fn steps_on_both_sides_of_a_limit_keep_picture_and_sound_in_step() {
+    // The fourth piece steps back by a little less than a limit in one
+    // track and by a little more in the other. The fifth breaks the clock.
+    for (limit, less, more) in [("rounding", 49, 51), ("overlap", 990, 1010)] {
+        for (way, picture, sound) in [("less", less, more), ("more", more, less)] {
+            let first = |track| if track == PICTURE { -picture } else { -sound };
+            for (what, second, every) in [
+                ("restart", restart(4), 0),
+                ("back", -10_000, 0),
+                ("forward", 30_000, 0),
+                ("steps", -200, -200),
+                ("small-steps", -60, -60),
+            ] {
+                let name = format!("sides-{limit}-{way}-{what}");
+                stays_in_step(&name, 12, |piece, track| match piece {
+                    ..3 => 0,
+                    3 => first(track),
+                    4 => second,
+                    _ => every,
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn steps_of_any_size_keep_picture_and_sound_in_step() {
+    // A small generator of numbers that look random and are the same in
+    // every run.
+    let mut state = 0x2545_F491_4F6C_DD1Du64;
+    let mut next = |from: i64, to: i64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        from + (state % (to - from + 1) as u64) as i64
+    };
+    for (name, from, to, pieces) in [
+        ("around-rounding", -55, -45, 300),
+        ("larger", -200, -51, 300),
+        ("around-overlap", -1005, -995, 100),
+        ("around-hole", 9990, 10_010, 60),
+        ("mixed", -1500, 1500, 200),
+    ] {
+        // Both tracks step together, but for a few milliseconds.
+        let steps: Vec<[i64; 2]> = (0..pieces)
+            .map(|_| {
+                let step = next(from, to);
+                [step, step + next(-3, 3)]
+            })
+            .collect();
+        // What one track is off by is put right in the next piece.
+        stays_in_step(&format!("random-{name}"), pieces, |piece, track| {
+            let [picture, sound] = steps[piece];
+            let owed = steps[piece - 1][0] - steps[piece - 1][1];
+            if track == PICTURE || piece == 1 {
+                if track == PICTURE { picture } else { sound }
+            } else {
+                sound + owed
+            }
+        });
+    }
+}
+
+#[test]
+fn a_track_that_comes_back_at_a_break_is_in_step() {
+    // No sound in the pieces two to four. The clock steps back at the
+    // fifth, by as much as the sound was away for, or nearly.
+    const PIECES: usize = 12;
+    for back in [500, 940, 1200, 1400, 1440, 1480, 1700, 2400] {
+        for layout in LAYOUTS {
+            // A piece without sound can only be laid out one way.
+            let mut stream = stream(PIECES, |piece| !(2..5).contains(&piece));
+            stream.retime(|piece, track, time| {
+                let away = if track == SOUND && piece >= 5 {
+                    1440
+                } else {
+                    0
+                };
+                let step = if piece >= 5 { back } else { 0 };
+                time + ticks(track, 5000 + away - step)
+            });
+            stream.lay_out(layout);
+            let joined = join(&format!("comes-back-{back}-{layout:?}"), &stream);
+            let [picture, sound] = joined.shifts();
+            for piece in 5..PIECES {
+                let [pictures, sounds] = first_of(&stream, piece);
+                let apart = sound[sounds] - picture[pictures];
+                assert!(
+                    apart.abs() < ONE_FRAME,
+                    "{back} ms, {layout:?}, piece {piece}: {apart} s apart"
+                );
+            }
         }
     }
 }
