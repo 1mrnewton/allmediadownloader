@@ -1,0 +1,215 @@
+//! How much memory a hostile playlist can make a plan or a fetch use at the
+//! default limits.
+//!
+//! Each case is a playlist built to take as much as the limits let through.
+//! It is read in a process of its own, so that the system's count of that
+//! process's largest size is the answer, with nothing else in it.
+
+#![cfg(any(target_os = "macos", target_os = "linux"))]
+#![allow(clippy::unwrap_used)]
+
+mod support;
+
+use std::{path::PathBuf, process::Command, sync::Arc};
+
+use allmedia_stream::{FetchOptions, Limits, StreamError, StreamRequest, Url, fetch, plan};
+use support::{Reply, Server, playlist};
+
+const MB: u64 = 1_000_000;
+/// The bound the README states.
+const MOST: u64 = 200 * MB;
+/// The default of `Limits::max_resolved_bytes`.
+const BUDGET: usize = 64 * 1024 * 1024;
+
+/// The process under measurement. Does nothing unless a test here started
+/// it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "started by the other test in this file"]
+async fn measured() {
+    let Ok(link) = std::env::var("MEMORY_TEST_LINK") else {
+        return;
+    };
+    let request = StreamRequest::new(Url::parse(&link).unwrap());
+    let result = match std::env::var("MEMORY_TEST_FOLDER") {
+        Err(_) => plan(&support::net(), &request, &Limits::default())
+            .await
+            .map(|_| ()),
+        Ok(folder) => {
+            let folder = PathBuf::from(folder);
+            fetch(&support::net(), &request, &folder, &FetchOptions::default())
+                .await
+                .map(|_| ())
+        }
+    };
+    match result {
+        Ok(()) => println!("ended: planned"),
+        // The server refuses every piece: all of the fetch's lists exist by
+        // then, and 100 000 downloads are spared.
+        Err(StreamError::Expired { piece: Some(_), .. }) => println!("ended: expired"),
+        Err(error) => println!("ended: {error}"),
+    }
+    #[cfg(target_os = "linux")]
+    println!("{}", std::fs::read_to_string("/proc/self/status").unwrap());
+}
+
+/// Runs [`measured`] and returns how it ended and its largest size in bytes.
+fn measure(link: &Url, folder: Option<&PathBuf>) -> (String, u64) {
+    let test = std::env::current_exe().unwrap();
+    let mut command = if cfg!(target_os = "macos") {
+        let mut time = Command::new("/usr/bin/time");
+        time.arg("-l").arg(test);
+        time
+    } else {
+        Command::new(test)
+    };
+    command
+        .args(["--exact", "measured", "--ignored", "--nocapture"])
+        .env("MEMORY_TEST_LINK", link.as_str());
+    if let Some(folder) = folder {
+        command.env("MEMORY_TEST_FOLDER", folder);
+    }
+    let output = command.output().unwrap();
+    let text = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+    let number = |line: &str| -> Option<u64> {
+        line.split_whitespace()
+            .find_map(|word| word.parse::<u64>().ok())
+    };
+    let size = text.lines().find_map(|line| {
+        if line.contains("maximum resident set size") {
+            return number(line);
+        }
+        // In units of 1024 bytes.
+        line.starts_with("VmHWM:")
+            .then(|| number(line))?
+            .map(|size| size * 1024)
+    });
+    let ended = text
+        .lines()
+        .find_map(|line| line.split_once("ended: "))
+        .map(|(_, how)| how.to_owned());
+    match (ended, size) {
+        (Some(ended), Some(size)) => (ended, size),
+        _ => panic!("nothing was measured:\n{text}"),
+    }
+}
+
+/// A media playlist with `lines` for every one of `count` segments.
+fn media(count: usize, lines: impl Fn(usize) -> String) -> String {
+    let mut text = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:6\n");
+    for index in 0..count {
+        text.push_str(&lines(index));
+    }
+    text + "#EXT-X-ENDLIST\n"
+}
+
+/// The playlists, with the length of the address each is served at.
+fn cases() -> Vec<(&'static str, usize, Vec<u8>)> {
+    const SEGMENTS: usize = 100_000;
+    let whole = media(SEGMENTS, |i| format!("#EXTINF:6,\ns{i:05}\n"));
+    let parts = media(SEGMENTS, |i| {
+        format!("#EXTINF:6,\n#EXT-X-BYTERANGE:9@0\ns{i:05}\n")
+    });
+    let keys = media(SEGMENTS, |i| {
+        format!("#EXT-X-KEY:METHOD=AES-128,URI=\"k{i:05}\"\n#EXTINF:6,\ns{i:05}\n")
+    });
+    // Eight keys in force at once, all of them new for every segment.
+    let many_keys = media(20_000, |i| {
+        let mut lines = String::new();
+        for format in 0..8 {
+            lines.push_str(&format!(
+                "#EXT-X-KEY:METHOD=AES-128,KEYFORMAT=\"{format}\",URI=\"{i}\"\n"
+            ));
+        }
+        lines + &format!("#EXTINF:6,\ns{i:05}\n")
+    });
+    let titles = media(SEGMENTS, |i| {
+        format!("#EXTINF:6,{}\ns{i:05}\n", "t".repeat(140))
+    });
+    // Bytes that are no text: three for each once read, nine once in a link.
+    let mut binary = b"#EXTM3U\n".to_vec();
+    for _ in 0..SEGMENTS {
+        binary.extend_from_slice(b"#EXTINF:6,\n");
+        binary.extend_from_slice(&[0xff; 40]);
+        binary.push(b'\n');
+    }
+    binary.extend_from_slice(b"#EXT-X-ENDLIST\n");
+    let mut master = String::from("#EXTM3U\n");
+    for index in 0..9_999 {
+        master.push_str(&format!("#EXT-X-STREAM-INF:BANDWIDTH=1\nv{index:04}\n"));
+    }
+    let codecs = format!(
+        "#EXTM3U\n#EXT-X-STREAM-INF:CODECS=\"{}\"\nv\n",
+        "a,".repeat(1_300_000)
+    );
+    let attributes = format!(
+        "#EXTM3U\n#EXT-X-MAP:URI=\"i\",{}\n#EXTINF:6,\ns\n#EXT-X-ENDLIST\n",
+        "A=,".repeat(950_000)
+    );
+    vec![
+        ("whole files", 620, whole.into()),
+        ("parts of files", 300, parts.into()),
+        ("a key for every segment", 215, keys.into()),
+        ("eight keys for every segment", 144, many_keys.into()),
+        ("long titles", 500, titles.into()),
+        ("bytes that are no text", 175, binary),
+        ("a master playlist", 6_600, master.into()),
+        ("a list of codecs", 100, codecs.into()),
+        ("a list of attributes", 100, attributes.into()),
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_plan_and_a_fetch_at_the_default_limits_stay_below_200_mb() {
+    for (name, address, body) in cases() {
+        let body = Arc::new(body);
+        let server = Server::start({
+            let body = Arc::clone(&body);
+            move |request| {
+                if request.path().ends_with("/index.m3u8") {
+                    Reply {
+                        body: body.to_vec(),
+                        ..playlist("")
+                    }
+                } else {
+                    Reply::status(403)
+                }
+            }
+        })
+        .await;
+        let around = server.url("/").as_str().len() + "/index.m3u8".len();
+        let link = server.url(&format!("/{}/index.m3u8", "d".repeat(address - around)));
+        assert_eq!(link.as_str().len(), address);
+
+        let planned = {
+            let link = link.clone();
+            tokio::task::spawn_blocking(move || measure(&link, None))
+        };
+        let (ended, size) = planned.await.unwrap();
+        println!("{name}: plan {ended}, {} MB", size / MB);
+        // Some end in a refusal after parsing (eight key formats read as
+        // DRM). None may end in the limit, which would measure nothing.
+        assert!(!ended.contains("written out"), "{name}: past the limit");
+        assert!(size < MOST, "{name}: a plan took {size} bytes");
+
+        // The case is as large as the limits allow: a tenth more is refused.
+        let tighter = Limits {
+            max_resolved_bytes: (BUDGET - BUDGET / 10) as u64,
+            ..Limits::default()
+        };
+        let result = plan(&support::net(), &StreamRequest::new(link.clone()), &tighter).await;
+        assert!(
+            matches!(result, Err(StreamError::LinksTooLarge { .. })),
+            "{name}: far from the limit"
+        );
+
+        let folder = support::folder("memory");
+        let fetched = {
+            let folder = folder.clone();
+            tokio::task::spawn_blocking(move || measure(&link, Some(&folder)))
+        };
+        let (ended, size) = fetched.await.unwrap();
+        println!("{name}: fetch {ended}, {} MB", size / MB);
+        assert!(size < MOST, "{name}: a fetch took {size} bytes");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+}

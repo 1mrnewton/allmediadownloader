@@ -138,12 +138,10 @@ pub(crate) fn layout(
         };
         pieces.push(Piece {
             id: PieceId::Segment(index),
-            // A copy is as long as the link; the parser's own string may have
-            // room for twice that, and is given back here.
-            url: segment.uri.clone(),
             range: segment.byte_range,
             name: format!("seg-{index:06}.{}", extension(&segment.uri)),
             identity: identity(stream, &segment.uri, segment.byte_range),
+            url: segment.uri,
             key,
         });
     }

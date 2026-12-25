@@ -177,12 +177,25 @@ numbers; these are the defaults.
 | What | Limit | Past it |
 |---|---|---|
 | Playlist text | 16 MiB (`max_playlist_bytes`), counted as it is read, whatever the server declares | `PlaylistTooLarge` |
+| One link: the playlist's address, as given and after redirects, a piece's, and that of a piece's key | 8 KiB (`max_link_bytes`) | `LinkTooLong` |
+| The playlist's text and its links, each written out in full | 64 MiB (`max_resolved_bytes`), counted from the text before it is parsed | `LinksTooLarge` |
 | Segments in a media playlist | 100 000 (`max_segments`) | `TooManySegments` |
 | Entries in a master playlist | 10 000 (the parser's own limit) | `Playlist` |
 | One piece | 4 GiB (`max_piece_bytes`); for a byte-range piece also never more than its range says | `Piece` with `TooLarge`: the download stops before the extra bytes reach the disk |
 | The whole stream | none by default (`max_total_bytes`) | `TooLarge` |
 | Requests at the same time | 6 (`FetchOptions::parallel`), and the client's limit per host | they wait |
 | Tries for one piece | 4 (`piece_retries` + 1), each with at most the client's redirects (10) | `Piece` |
+
+**Memory.** A playlist's links are kept as full addresses, so `seg-0.ts` at
+an address of 8000 bytes costs 8000 bytes, once for every segment.
+`max_resolved_bytes` bounds that product: for every line with a link (a
+segment, `EXT-X-MAP`, `EXT-X-KEY`, `EXT-X-MEDIA` and the like) the address
+and the line are counted on top of the text. 100 000 segments pass with an
+address of up to about 600 bytes. `tests/memory.rs` builds playlists that
+use the default limits up in nine different ways and has each read in a
+process of its own: measured on macOS on 2026-12-25, the whole process
+stayed below 160 MB for a plan and below 170 MB for a fetch up to its first
+piece. The test fails at 200 MB.
 
 A whole-file piece must be answered with status 200 and at least one byte.
 Another status that is no error (204, say) and an empty body are failed
