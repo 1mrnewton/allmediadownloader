@@ -458,6 +458,33 @@ fn drm_among_several_session_keys_wins() {
     assert_eq!(master.protection(), drm(DrmSystem::Widevine));
 }
 
+#[test]
+fn a_session_key_that_cannot_be_read_is_left_out_and_the_rest_is_read() {
+    let master = master(
+        "#EXTM3U\n\
+         #EXT-X-SESSION-KEY:URI=\"no-method.bin\"\n\
+         #EXT-X-SESSION-KEY:METHOD=AES-128\n\
+         #EXT-X-SESSION-KEY:METHOD=AES-128,URI=\"k.bin\",IV=0xNO\n\
+         #EXT-X-SESSION-KEY:METHOD=AES-128,URI=\"https://[::1/k.bin\"\n\
+         #EXT-X-SESSION-KEY\n\
+         #EXT-X-STREAM-INF:BANDWIDTH=1\nv.m3u8\n",
+    );
+    assert!(master.session_keys.is_empty());
+    assert_eq!(master.protection(), Protection::Clear);
+    assert_eq!(master.variants.len(), 1, "the variant is still there");
+
+    // A key that can be read beside them still counts.
+    let master = playlist(
+        "#EXTM3U\n\
+         #EXT-X-SESSION-KEY:METHOD=AES-128\n\
+         #EXT-X-SESSION-KEY:METHOD=SAMPLE-AES,URI=\"skd://vault.test/a\",KEYFORMAT=\"com.apple.streamingkeydelivery\"\n\
+         #EXT-X-STREAM-INF:BANDWIDTH=1\nv.m3u8\n",
+    );
+    let master = master.as_master().unwrap();
+    assert_eq!(master.session_keys.len(), 1);
+    assert_eq!(master.protection(), drm(DrmSystem::FairPlay));
+}
+
 /// The initialization section of the first segment.
 fn first_map(media: &MediaPlaylist) -> &Map {
     media.segments[0].map.as_deref().unwrap()

@@ -600,8 +600,11 @@ impl<'a> Reader<'a> {
     fn session_key(&mut self, line: usize, value: &str) -> Result<(), HlsError> {
         self.count_entry()?;
         let attributes = AttributeList::parse(value);
-        // `METHOD=NONE` has no place here; it is no key, so nothing is kept.
-        if let Some(key) = read_key(&attributes, self.base, line, "EXT-X-SESSION-KEY")? {
+        // A session key announces what the media playlists will ask for;
+        // nothing is decrypted with it, and each media playlist states its
+        // keys again. One that cannot be read is left out, and so is
+        // `METHOD=NONE`, which has no place here and is no key.
+        if let Ok(Some(key)) = read_key(&attributes, self.base, line, "EXT-X-SESSION-KEY") {
             self.session_keys.push(key);
         }
         Ok(())

@@ -297,23 +297,6 @@ fn more_key_formats_at_once_than_any_stream_has() {
 }
 
 #[test]
-fn a_session_key_that_cannot_be_used() {
-    let tag = "EXT-X-SESSION-KEY";
-    assert_eq!(
-        refused("#EXTM3U\n#EXT-X-SESSION-KEY:URI=\"k\"\n"),
-        invalid(2, tag, "METHOD is missing")
-    );
-    assert_eq!(
-        refused("#EXTM3U\n#EXT-X-SESSION-KEY:METHOD=AES-128\n"),
-        invalid(2, tag, "an AES-128 key needs a URI")
-    );
-    assert_eq!(
-        refused("#EXTM3U\n#EXT-X-SESSION-KEY:METHOD=AES-128,URI=\"k\",IV=0xNO\n"),
-        invalid(2, tag, "IV is not a 128-bit hexadecimal number")
-    );
-}
-
-#[test]
 fn sequence_numbers_that_cannot_be_read() {
     let reason = "not a whole number that fits 64 bits";
     for number in ["", "first", "-1", "1.0", "18446744073709551616", "0x10"] {
@@ -423,10 +406,6 @@ fn links_that_cannot_be_resolved() {
         (format!("#EXTM3U\n#EXT-X-MAP:URI=\"{BAD_LINK}\"\n"), 2),
         (
             format!("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"{BAD_LINK}\"\n"),
-            2,
-        ),
-        (
-            format!("#EXTM3U\n#EXT-X-SESSION-KEY:METHOD=AES-128,URI=\"{BAD_LINK}\"\n"),
             2,
         ),
     ];
