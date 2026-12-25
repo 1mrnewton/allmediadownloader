@@ -74,7 +74,10 @@ fn one_huge_request_hits_the_limit() {
 }
 
 #[test]
-fn a_script_cannot_catch_running_out_and_carry_on() {
+fn a_script_that_catches_everything_and_keeps_allocating_still_ends_at_the_limit() {
+    // `try`/`catch` does not see the engine's out-of-memory error. Now and
+    // then the engine can only throw a bare `null`, which this loop does
+    // catch; it then asks for more and ends at the limit a moment later.
     assert_out_of_memory(
         "var all = [];
          for (;;) {
