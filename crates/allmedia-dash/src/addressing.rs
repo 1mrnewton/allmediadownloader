@@ -47,6 +47,22 @@ pub(crate) fn whole(text: &str) -> Option<u64> {
     text.parse().ok()
 }
 
+/// Resolves a link of the element on this line.
+pub(crate) fn join(base: &Url, link: &str, line: usize) -> Result<Url, DashError> {
+    if link.len() > Limits::MAX_LINK_BYTES {
+        return Err(DashError::LinkTooLong { line });
+    }
+    let url = base
+        .join(link)
+        .map_err(|_| DashError::InvalidUrl { line })?;
+    // The address above adds to it, and so do characters that are written as
+    // three bytes each.
+    if url.as_str().len() > Limits::MAX_LINK_BYTES {
+        return Err(DashError::LinkTooLong { line });
+    }
+    Ok(url)
+}
+
 /// A file, or a part of one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resource {
@@ -243,9 +259,7 @@ pub(crate) struct ListEntry {
 impl ListEntry {
     pub(crate) fn url(&self, base: &Url) -> Result<Url, DashError> {
         match &self.media {
-            Some(media) => base
-                .join(media)
-                .map_err(|_| DashError::InvalidUrl { line: self.line }),
+            Some(media) => join(base, media, self.line),
             None => Ok(base.clone()),
         }
     }
@@ -374,9 +388,7 @@ impl SegmentTemplate {
     }
 
     fn link(&self, number: u64, time: u64) -> Result<Url, DashError> {
-        self.base
-            .join(&self.media.fill(number, time))
-            .map_err(|_| DashError::InvalidUrl { line: self.line })
+        join(&self.base, &self.media.fill(number, time), self.line)
     }
 }
 
@@ -595,8 +607,9 @@ pub struct Segment {
 /// The pieces of one stream, in order: see [`Representation::segments`].
 ///
 /// An iterator that makes each link when it is asked for. An item is an
-/// error when its link cannot be resolved; go through the whole list before
-/// the first download to know that none is.
+/// error when its link cannot be resolved or is longer than
+/// [`Limits::MAX_LINK_BYTES`]; go through the whole list before the first
+/// download to know that none is.
 ///
 /// [`Representation::segments`]: crate::Representation::segments
 #[derive(Debug, Clone)]

@@ -154,7 +154,8 @@ end in wrong bytes on disk. This is every refusal of `parse`. Each is a
   `Limits::max_attribute_bytes` (65 536) or more than 128 on one element.
 
 `segments()` adds one: a list that goes on to the end of a period with no known
-end. An item of the list is an error when its link cannot be resolved.
+end. An item of the list is an error when its link cannot be resolved or is too
+long.
 
 Everything else is let through:
 

@@ -149,6 +149,62 @@ fn periods_sets_and_encodings_are_counted_together() {
 }
 
 #[test]
+fn links_are_measured_after_they_are_resolved() {
+    let too_long = DashError::LinkTooLong { line: 2 };
+    let described = |description: &str| {
+        format!(
+            "<MPD mediaPresentationDuration='PT40S'><Period><AdaptationSet><Representation>\n\
+             {description}</Representation></AdaptationSet></Period></MPD>"
+        )
+    };
+    let read = |description: &str| {
+        let manifest = parse(&described(description), &address())?;
+        let encoding = &manifest.periods[0].adaptation_sets[0].representations[0];
+        let segments = encoding.segments()?;
+        segments.collect::<Result<Vec<_>, _>>()
+    };
+    let half = "x".repeat(Limits::MAX_LINK_BYTES / 2);
+    let folder = format!("<BaseURL>{half}/</BaseURL>");
+    // Four bytes that become twelve in a link.
+    let wide = "\u{1f600}".repeat(1000);
+    for link in [half.as_str(), wide.as_str()] {
+        for outer in ["", folder.as_str()] {
+            let expected = outer.is_empty() && link == half;
+            for description in [
+                format!("{outer}<SegmentTemplate media='{link}$Number$' duration='4'/>"),
+                format!("{outer}<SegmentList><SegmentURL media='{link}'/></SegmentList>"),
+            ] {
+                match read(&description) {
+                    Ok(_) => assert!(expected),
+                    Err(error) => assert!(!expected && error == too_long, "{error}"),
+                }
+            }
+        }
+    }
+
+    // The limit is exact.
+    let room = Limits::MAX_LINK_BYTES - "https://media.example/a/".len();
+    let numbered = |length: usize| {
+        let name = "x".repeat(length);
+        format!("<SegmentTemplate media='{name}$Number$' duration='4'/>")
+    };
+    // Ten segments, and the last has a number of two digits.
+    assert_eq!(read(&numbered(room - 2)).unwrap().len(), 10);
+    let manifest = parse(&described(&numbered(room - 1)), &address()).unwrap();
+    let encoding = &manifest.periods[0].adaptation_sets[0].representations[0];
+    let segments: Vec<_> = encoding.segments().unwrap().collect();
+    assert!(segments[..9].iter().all(Result::is_ok));
+    assert_eq!(segments[9..], [Err(too_long.clone())]);
+    let list = |length: usize| {
+        let name = "x".repeat(length);
+        format!("<SegmentList><SegmentURL media='{name}'/></SegmentList>")
+    };
+    let longest = read(&list(room)).unwrap().remove(0);
+    assert_eq!(longest.url.as_str().len(), Limits::MAX_LINK_BYTES);
+    assert_eq!(read(&list(room + 1)), Err(too_long));
+}
+
+#[test]
 fn a_doctype_with_nested_entities_is_refused() {
     let mut text = String::from("<?xml version='1.0'?>\n<!DOCTYPE MPD [\n<!ENTITY a0 'ha'>\n");
     for level in 1..60 {

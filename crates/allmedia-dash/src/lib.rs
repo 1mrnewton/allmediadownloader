@@ -79,7 +79,7 @@
 //!
 //! [`Representation::segments`] adds one: a list that goes on to the end of a
 //! period with no known end. An item of the list is an error when its link
-//! cannot be resolved.
+//! cannot be resolved or is too long.
 //!
 //! Everything else is let through:
 //!

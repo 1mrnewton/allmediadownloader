@@ -12,7 +12,7 @@ use url::{Position, Url};
 use crate::Limits;
 use crate::addressing::{
     Addressing, ByteRange, ListEntry, Resource, Run, Schedule, SegmentBase, SegmentList,
-    SegmentTemplate, SingleFile, TemplateParts, Timeline, Timing, whole,
+    SegmentTemplate, SingleFile, TemplateParts, Timeline, Timing, join, whole,
 };
 use crate::duration;
 use crate::error::DashError;
@@ -450,20 +450,6 @@ impl Base<'_> {
 /// files on different servers; the first is used. An empty one names nothing.
 fn base_link<'d, 'a>(node: Node<'d, 'a>) -> Option<Node<'d, 'a>> {
     node.all("BaseURL").find(|link| !link.text().is_empty())
-}
-
-fn join(base: &Url, link: &str, line: usize) -> Result<Url, DashError> {
-    if link.len() > Limits::MAX_LINK_BYTES {
-        return Err(DashError::LinkTooLong { line });
-    }
-    let url = base
-        .join(link)
-        .map_err(|_| DashError::InvalidUrl { line })?;
-    // Several `BaseURL`s inside each other add up.
-    if url.as_str().len() > Limits::MAX_LINK_BYTES {
-        return Err(DashError::LinkTooLong { line });
-    }
-    Ok(url)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
