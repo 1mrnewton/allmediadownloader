@@ -11,7 +11,7 @@
 use std::process::ExitCode;
 
 use allmedia_hls::{
-    ByteRange, MasterPlaylist, MediaPlaylist, Playlist, Protection, Rendition, parse,
+    Aes128, ByteRange, MasterPlaylist, MediaPlaylist, Playlist, Protection, Rendition, parse,
 };
 use url::Url;
 
@@ -48,6 +48,19 @@ fn count(number: usize, what: &str) -> String {
 
 fn bytes(range: ByteRange) -> String {
     format!("{} bytes at {}", range.length, range.offset)
+}
+
+/// What it takes to read a segment or an initialization section, for the end
+/// of its line: the key link and IV, the DRM system, or nothing when clear.
+fn key_note(aes: Option<Aes128<'_>>, protection: &Protection) -> String {
+    if let Some(aes) = aes {
+        let iv: String = aes.iv.iter().map(|byte| format!("{byte:02x}")).collect();
+        format!("  key {}  iv {iv}", aes.key_uri)
+    } else if let Protection::Drm(system) = protection {
+        format!("  DRM ({system})")
+    } else {
+        String::new()
+    }
 }
 
 fn protection(protection: &Protection) -> String {
@@ -136,14 +149,22 @@ fn print_media(media: &MediaPlaylist) {
     println!("\n{}", count(media.segments.len(), "segment"));
     let mut map_shown = None;
     for segment in &media.segments {
-        // The map is printed where it starts to apply.
+        // The map is printed where it starts to apply, with the key it is
+        // itself encrypted with. That is the key in force at its tag, which
+        // need not be the key of the segments under it.
         let map = segment.map.as_deref();
         if map != map_shown {
             if let Some(map) = map {
-                match map.byte_range {
-                    Some(range) => println!("  map  {}  {}", map.uri, bytes(range)),
-                    None => println!("  map  {}", map.uri),
+                let mut line = format!("  map  {}", map.uri);
+                if let Some(range) = map.byte_range {
+                    line.push_str(&format!("  {}", bytes(range)));
                 }
+                line.push_str(&key_note(map.aes128(), &map.protection()));
+                // Said out loud where the segments around it are encrypted.
+                if map.keys.is_empty() && media.protection() != Protection::Clear {
+                    line.push_str("  not encrypted");
+                }
+                println!("{line}");
             }
             map_shown = map;
         }
@@ -158,12 +179,7 @@ fn print_media(media: &MediaPlaylist) {
         if let Some(range) = segment.byte_range {
             line.push_str(&format!("  {}", bytes(range)));
         }
-        if let Some(aes) = segment.aes128() {
-            let iv: String = aes.iv.iter().map(|byte| format!("{byte:02x}")).collect();
-            line.push_str(&format!("  key {}  iv {iv}", aes.key_uri));
-        } else if let Protection::Drm(system) = segment.protection() {
-            line.push_str(&format!("  DRM ({system})"));
-        }
+        line.push_str(&key_note(segment.aes128(), &segment.protection()));
         println!("{line}");
     }
 }
