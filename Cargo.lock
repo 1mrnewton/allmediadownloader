@@ -270,6 +270,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "allmedia-sign"
+version = "0.1.0"
+dependencies = [
+ "allmedia-patches",
+ "allmedia-signed",
+]
+
+[[package]]
 name = "allmedia-signed"
 version = "0.1.0"
 dependencies = [

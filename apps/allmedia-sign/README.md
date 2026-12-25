@@ -1,0 +1,82 @@
+# allmedia-sign
+
+The maintainer's tool: makes the key that signs patch files, and signs them.
+Users don't get it. What a patch file says is described in
+[`allmedia-patches`](../../crates/allmedia-patches/README.md), the bytes of a
+signed file in [`allmedia-signed`](../../crates/allmedia-signed/README.md).
+
+```
+allmedia-sign keygen --out <KEYFILE>
+allmedia-sign public <KEYFILE>
+allmedia-sign sign --kind patches --serial <N> --key <KEYFILE> <PAYLOAD> --out <FILE>
+allmedia-sign verify --public <KEY> <FILE>
+```
+
+Build it with `cargo build --release -p allmedia-sign`. It makes no
+connections, so it also runs on a machine without network.
+
+## Once: make the key
+
+1. On a machine you trust, best one that is offline, with a USB stick or an
+   encrypted disk image as the place for the key:
+
+   ```
+   allmedia-sign keygen --out /Volumes/KEYS/allmedia-patches.key
+   ```
+
+   It prints the public key (64 hexadecimal digits) and its id. The file is the
+   secret half, in PKCS#8 and **not encrypted**. Only your user can read it
+   (mode 0600). On Windows it gets the permissions of its folder, so choose the
+   folder with care.
+2. Make a second copy and keep it somewhere else. If the key is lost, new
+   patches need a release of the app with a new key.
+3. Never put the key into the repository, a chat, a cloud folder or CI. Whoever
+   has it can change where the app looks for things.
+4. Put the public key into the app, into `Config::keys` of `allmedia-patches`,
+   together with the address of the file in `Config::source`. The public key is
+   no secret. `allmedia-sign public <KEYFILE>` prints it again.
+
+## Each time: sign and publish
+
+1. Write `patches.json`:
+
+   ```json
+   {
+     "patches": {
+       "instagram": {"doc_id": "8845758582119845"}
+     }
+   }
+   ```
+
+   The file replaces the one before it as a whole, so keep the values that are
+   still needed.
+2. Sign it, with a serial number that is higher than in every file before. The
+   date and a counter do well: `2026122501` is the first of 25 December 2026.
+   Apps refuse a file with a lower number than one they have seen, for good. So
+   take care not to type a digit too many.
+
+   ```
+   allmedia-sign sign --kind patches --serial 2026122501 \
+       --key /Volumes/KEYS/allmedia-patches.key patches.json --out patches.signed
+   ```
+
+   A payload the app could not read is not signed.
+3. Check the file as the app will:
+
+   ```
+   allmedia-sign verify --public <public key> patches.signed
+   ```
+4. Publish `patches.signed` at the address the app asks, over `https`. Its
+   content is public.
+
+To take a patch back, publish a file without it, under a new, higher number.
+Putting the old file back does nothing: apps refuse it.
+
+## If the key is stolen
+
+Make a new one, and ship a release with only the new public key in it. The
+serial numbers of the old key stop counting with it. Installations that are not
+updated go on trusting the old key.
+
+For a planned change, ship a release with both keys first, and sign with the
+new one once most people have it. Go on counting where the old key left off.
