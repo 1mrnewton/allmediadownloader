@@ -4,6 +4,8 @@
 //!
 //! - [`Announce`] is what it tells a tracker, [`Reply`] what comes back, and
 //!   [`Swarm`] the counts of a scrape.
+//! - [`http`] turns an announce into a link and reads the bencoded reply
+//!   (BEP 3, 7, 23, 48).
 //!
 //! # Links hold secrets
 //!
@@ -13,6 +15,7 @@
 
 mod announce;
 mod error;
+pub mod http;
 mod link;
 mod reply;
 
