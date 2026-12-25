@@ -32,7 +32,8 @@ pub(crate) fn decode(text: &str, plus_is_space: bool) -> String {
     }
 }
 
-fn hex_digit(character: u8) -> Option<u8> {
+/// The value of a hex digit in either case.
+pub(crate) fn hex_digit(character: u8) -> Option<u8> {
     match character {
         b'0'..=b'9' => Some(character - b'0'),
         b'a'..=b'f' => Some(character - b'a' + 10),

@@ -197,7 +197,9 @@ tracker.
 A private tracker knows its members by a key in the path or the query of its
 link. Errors, `Debug` output and log lines therefore name a tracker by scheme
 and host only (`TrackerName`), and what a tracker's own message repeats of
-its link is replaced by `***`. The links themselves come only from
+its link is replaced by `***`: every part of four characters or more, in any
+letter case and with or without percent signs, except for plain words such as
+`announce` and `passkey`. The links themselves come only from
 `Tiers::iter` and the functions that build a link.
 
 ### Limits

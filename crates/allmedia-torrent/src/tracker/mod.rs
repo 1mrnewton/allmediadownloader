@@ -26,6 +26,8 @@ mod link;
 #[cfg(feature = "net")]
 mod net;
 mod reply;
+#[cfg(feature = "net")]
+mod secrets;
 mod tiers;
 pub mod udp;
 

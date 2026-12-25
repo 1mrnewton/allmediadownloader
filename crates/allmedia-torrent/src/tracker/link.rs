@@ -3,9 +3,6 @@
 
 use std::fmt;
 
-#[cfg(feature = "net")]
-use crate::magnet::percent;
-
 /// A tracker link in its parts, borrowed from the link.
 ///
 /// Only as much is parsed as this module needs. HTTP links are read once
@@ -76,6 +73,14 @@ impl<'a> Link<'a> {
         self.scheme.eq_ignore_ascii_case("udp")
     }
 
+    /// The user name and password before the host; empty if there are none.
+    #[cfg(feature = "net")]
+    pub(super) fn login(&self) -> &'a str {
+        let base = &self.base[..self.base.len() - self.authority.len()];
+        base.split_once("://")
+            .map_or("", |(_, login)| login.trim_end_matches('@'))
+    }
+
     /// The host without the brackets of an IPv6 address, and the port.
     /// `None` if there is no port, which a UDP link must have, or if it is 0.
     #[cfg(feature = "net")]
@@ -142,45 +147,6 @@ impl fmt::Debug for TrackerName {
     }
 }
 
-/// Shorter parts of a link are words more often than they are keys.
-#[cfg(feature = "net")]
-const SHORTEST_SECRET: usize = 4;
-
-/// Takes the parts of `link` that can be secret out of `text`, a message of
-/// that tracker. A tracker that refuses a passkey may well repeat it.
-#[cfg(feature = "net")]
-pub(super) fn without_secrets(text: &str, link: &str) -> String {
-    let Some(link) = Link::parse(link) else {
-        return text.to_owned();
-    };
-    let login = link.base[..link.base.len() - link.authority.len()]
-        .split_once("://")
-        .map_or("", |(_, login)| login.trim_end_matches('@'));
-    let query = link.query.unwrap_or_default();
-    let mut secrets: Vec<String> = Vec::new();
-    // The parts that say nothing about the member.
-    let common = |part: &str| part.starts_with("announce") || part.starts_with("scrape");
-    let parts = login
-        .split(':')
-        .chain(link.path.split('/'))
-        .chain(query.split('&').filter_map(|pair| {
-            // A bare key can be the passkey itself.
-            pair.split_once('=')
-                .map_or(Some(pair), |(_, value)| Some(value))
-        }))
-        .filter(|part| part.len() >= SHORTEST_SECRET && !common(part));
-    for part in parts {
-        secrets.push(part.to_owned());
-        secrets.push(percent::decode(part, false));
-    }
-    // The longest first: one secret can be a part of another.
-    secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
-    secrets
-        .iter()
-        .filter(|secret| !secret.is_empty())
-        .fold(text.to_owned(), |text, secret| text.replace(secret, "***"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,21 +205,5 @@ mod tests {
         ] {
             assert_eq!(host_and_port(link), None, "{link}");
         }
-    }
-
-    #[cfg(feature = "net")]
-    #[test]
-    fn a_message_loses_what_it_repeats_of_the_link() {
-        let link =
-            "https://user:hunter22@t.example/0123abcd/announce?passkey=k%2Fey77&uid=12&bareword";
-        assert_eq!(
-            without_secrets(
-                "announce: 0123abcd is unknown, k/ey77 or k%2Fey77 too",
-                link
-            ),
-            "announce: *** is unknown, *** or *** too"
-        );
-        assert_eq!(without_secrets("hunter22 bareword 12", link), "*** *** 12");
-        assert_eq!(without_secrets("as it was", "no link"), "as it was");
     }
 }

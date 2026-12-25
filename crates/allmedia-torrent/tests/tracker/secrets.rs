@@ -60,6 +60,39 @@ async fn a_key_across_the_end_of_a_long_message_is_not_shown() {
     }
 }
 
+/// Links of other shapes, over the network. The unit tests have more of them.
+#[tokio::test]
+async fn a_refusal_that_repeats_the_key_of_an_unusual_link_is_cleaned() {
+    let refuses = HttpTracker::start(|_| ok(b"d14:failure reason15:bad sEcReTkEy !e")).await;
+    let udp_refuses = UdpTracker::start(|_, request| {
+        vec![refusal(request, "bad sEcReTkEy !".to_owned()).to_bytes()]
+    })
+    .await;
+    for tail in [
+        "/a?SECRETKEY=",
+        "/a?passkey=announceSECRETKEY",
+        "/announceSECRETKEY",
+        "/a?a=1;passkey=SECRETKEY",
+        "/announce?a=b=SECRETKEY",
+        "/SECRETKEY.announce",
+        "/announce.php/x:SECRETKEY",
+        "/%53ECRETKEY/announce",
+    ] {
+        for link in [refuses.link(tail), udp_refuses.link(tail)] {
+            let mut announcer = quick(&[&[link]]);
+            let result = announcer.announce(UNFINISHED, LIMIT).await;
+            let Err(Error::AllFailed(errors)) = result else {
+                panic!("the tracker refused");
+            };
+            assert_eq!(
+                errors[0].1,
+                Error::Failure("bad *** !".to_owned()),
+                "{tail}"
+            );
+        }
+    }
+}
+
 /// The answer of a UDP tracker that refuses whatever it is asked.
 fn refusal(request: &Request, message: String) -> Response {
     let (Request::Connect { transaction_id }

@@ -13,8 +13,9 @@ use allmedia_net::Net;
 use tokio::time::{Instant, timeout};
 use tracing::debug;
 
-use super::link::{Link, without_secrets};
+use super::link::Link;
 use super::reply::message;
+use super::secrets::without_secrets;
 use super::udp::{Request, Response, UrlData};
 use super::{
     Announce, Error, Event, MAX_SCRAPE_HASHES, MIN_INTERVAL, Reply, Swarm, Tiers, TrackerName,
@@ -512,8 +513,7 @@ fn no_answer(link: &str, error: Error) -> (TrackerName, Error) {
 /// A tracker's own words, fit to be shown and without what they repeat of its
 /// link. They are shortened last: a key that is cut in two is not found.
 fn discreet(text: &[u8], link: &str) -> String {
-    let text = String::from_utf8_lossy(text);
-    message(without_secrets(&text, link).as_bytes())
+    message(&without_secrets(text, link))
 }
 
 type Boxed<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
