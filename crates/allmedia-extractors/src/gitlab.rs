@@ -25,6 +25,7 @@ const ISSUES: &str = "GitLab issues and merge requests; copy the link of an atta
 /// First parts of an address that are no group, two or more parts deep. From
 /// GitLab's list of reserved names.
 const SITE_PAGES: &[&str] = &[
+    ".well-known",
     "admin",
     "api",
     "assets",
@@ -36,6 +37,7 @@ const SITE_PAGES: &[&str] = &[
     "import",
     "jwt",
     "login",
+    "o",
     "oauth",
     "profile",
     "projects",
@@ -50,26 +52,43 @@ const SITE_PAGES: &[&str] = &[
 ];
 
 /// What follows a project in old links, which have no `-` in between. The
-/// first ones are names no project can have; the others can be the name of
-/// one, but hardly ever are.
+/// first ones are names no project can have. The others can be: a project
+/// called `pipelines` then gets no name here, which is better than calling
+/// the pipelines of another one a project.
 const OLD_ROUTES: &[&str] = &[
     "badges",
     "blame",
     "blob",
     "builds",
-    "commit",
     "commits",
+    "create",
+    "create_dir",
     "edit",
     "files",
     "find_file",
     "new",
+    "preview",
     "raw",
     "refs",
     "tree",
+    "update",
     "wikis",
+    // Not reserved.
+    "activity",
+    "commit",
+    "compare",
+    "container_registry",
+    "environments",
     "issues",
+    "jobs",
+    "labels",
     "merge_requests",
+    "milestones",
+    "pipeline_schedules",
+    "pipelines",
     "releases",
+    "repository",
+    "snippets",
     "tags",
     "uploads",
 ];
@@ -599,6 +618,19 @@ mod tests {
             "https://gitlab.com/users/sign_in",
             "https://gitlab.com/explore/projects",
             "https://gitlab.com/groups/g/-/issues",
+            "https://gitlab.com/.well-known/security.txt",
+            "https://gitlab.com/o/default/projects",
+            // Old links to pages without a name here, and to files.
+            "https://gitlab.com/g/p/commit/0a1b2c3",
+            "https://gitlab.com/g/s/p/commit/0a1b2c3",
+            "https://gitlab.com/g/p/compare/v1...v2",
+            "https://gitlab.com/g/p/pipelines/1",
+            "https://gitlab.com/g/p/milestones/1",
+            "https://gitlab.com/g/p/labels",
+            "https://gitlab.com/g/p/snippets",
+            "https://gitlab.com/g/p/activity",
+            "https://gitlab.com/g/p/jobs/1/artifacts/download",
+            "https://gitlab.com/g/p/repository/main/archive.zip",
             "https://gitlab.com/g/p/raw/main/a.zip",
             "https://gitlab.com/g/p/uploads/0123abc/a.mp4",
             "https://gitlab.com/g/p/-/raw/main/a.zip",
