@@ -552,3 +552,19 @@ fn a_run_can_move_to_another_thread() {
     let run = sendable(router.run_on("ready", merge(), &NoProgress, CancelToken::new()));
     assert!(block_on(run).is_ok());
 }
+
+#[test]
+fn what_crosses_threads_can() {
+    fn shareable<T: Send + Sync>() {}
+    fn sendable<T: Send>() {}
+    // A router is shared by every job; a token is cancelled from the UI.
+    shareable::<MediaRouter>();
+    shareable::<CancelToken>();
+    shareable::<MediaOp>();
+    shareable::<OpSpec>();
+    shareable::<MediaOutput>();
+    shareable::<MediaError>();
+    shareable::<allmedia_media::Unsupported>();
+    sendable::<allmedia_media::Cancelled>();
+    sendable::<BoxFuture<'static, Result<MediaOutput, MediaError>>>();
+}
