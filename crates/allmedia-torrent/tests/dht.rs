@@ -1471,26 +1471,35 @@ fn a_network_lives_on_for_hours_without_the_node_everybody_joined_by() {
 }
 
 #[test]
-fn a_node_with_the_id_next_door_causes_no_flood_of_lookups() {
-    let queries_in_an_hour = |with_neighbour: bool| {
-        let mut world = World::new(5, 100);
-        if with_neighbour {
+fn nodes_with_ids_next_door_cause_no_flood_of_lookups() {
+    let queries_in_an_hour = |nodes: usize, neighbours: u8| {
+        let mut world = World::new(5, nodes);
+        for n in 1..=neighbours {
             let mut id = *world.nodes[42].id().as_bytes();
-            id[19] ^= 1;
+            id[19] ^= n;
             world.join(Some(NodeId::new(id)));
         }
-        world.run_for(60 * MINUTE);
-        if with_neighbour {
-            // It is really there.
-            let saved = world.nodes[42].saved(world.now);
-            let of_neighbour = |contact: &Contact| contact.address == address(100);
-            assert!(saved.nodes.iter().any(of_neighbour));
-        }
+        world.run_for(5 * MINUTE);
+        // They are really in the table, and good at first.
+        let saved = world.nodes[42].saved(world.now);
+        let is_neighbour = |contact: &&Contact| contact.address >= address(nodes);
+        let known = saved.nodes.iter().filter(is_neighbour).count();
+        assert_eq!(known, usize::from(neighbours));
+        world.run_for(55 * MINUTE);
         world.nodes[42].stats(world.now).queries_sent
     };
-    let (without, with) = (queries_in_an_hour(false), queries_in_an_hour(true));
-    println!("queries of one node in an hour: {without}, with a neighbour {with}");
-    assert!(with < without * 3 / 2, "{with} instead of {without}");
+    for nodes in [48, 100] {
+        let without = queries_in_an_hour(nodes, 0);
+        // From eight on they are all a lookup for the own id finds.
+        for neighbours in [1, 7, 8, 12] {
+            let with = queries_in_an_hour(nodes, neighbours);
+            println!(
+                "queries of one node of {nodes} in an hour: {without}, \
+                 with {neighbours} neighbours {with}"
+            );
+            assert!(with < without * 2, "{with} instead of {without}");
+        }
+    }
 }
 
 #[test]

@@ -346,15 +346,26 @@ impl RoutingTable {
     /// The surroundings of the own id count as one bucket. If each of them
     /// counted, a single node with an id next to the own one would bring a
     /// lookup for every bucket on the way there.
+    ///
+    /// Eight such nodes are all there is to the surroundings, and the way
+    /// there is outside. So the first bucket that stays empty although nodes
+    /// for it have been looked for ends the search for more: each bucket
+    /// stands for half as many ids as the one before, and those behind it
+    /// have even less to find. Of them, only those with nodes are refreshed.
     pub(super) fn idle(&self, now: Duration) -> Option<usize> {
         let is_old = |bucket: &Bucket| now.saturating_sub(bucket.changed) >= FRESH;
+        let has_idle_nodes = |bucket: &Bucket| !bucket.entries.is_empty() && is_old(bucket);
         let (far, near) = self.buckets.split_at(self.surroundings());
+        let mut is_beyond = false;
         far.iter()
-            .position(|bucket| is_old(bucket) || !bucket.searched && bucket.entries.len() < K / 2)
-            .or_else(|| {
-                let is_idle = |bucket: &Bucket| !bucket.entries.is_empty() && is_old(bucket);
-                near.iter().any(is_idle).then_some(far.len())
+            .position(|bucket| {
+                if is_beyond {
+                    return has_idle_nodes(bucket);
+                }
+                is_beyond = bucket.searched && bucket.entries.is_empty();
+                is_old(bucket) || !bucket.searched && bucket.entries.len() < K / 2
             })
+            .or_else(|| near.iter().any(has_idle_nodes).then_some(far.len()))
     }
 
     /// Takes note that a bucket is being refreshed, and gives the id to look
@@ -632,6 +643,7 @@ mod tests {
             table.replied(node(4, n), MINUTE);
         }
         table.replied(node(5, 0), MINUTE);
+        table.replied(node(0, 0), MINUTE);
         // From bucket 3 on there are only five nodes: the surroundings.
         assert_eq!(table.surroundings(), 3);
         // Bucket 2 has enough nodes.
@@ -668,6 +680,36 @@ mod tests {
             table.refresh(index, [0; 20], FRESH);
         }
         assert_eq!(refreshed, [0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn behind_a_bucket_nobody_is_found_for_only_those_with_nodes_are_refreshed() {
+        let mut table = table();
+        for bucket in 0..3 {
+            for n in 0..8 {
+                table.replied(node(bucket, n), Duration::ZERO);
+            }
+        }
+        table.replied(node(40, 0), Duration::ZERO);
+        for bucket in 150..158 {
+            table.replied(node(bucket, 0), Duration::ZERO);
+        }
+        assert_eq!(table.surroundings(), 151);
+        let refreshed = |table: &mut RoutingTable, now| {
+            let indices = std::iter::from_fn(|| {
+                let index = table.idle(now)?;
+                table.refresh(index, [0; 20], now);
+                Some(index)
+            });
+            indices.collect::<Vec<usize>>()
+        };
+        // Bucket 3 is tried once, and then with all others in their turn.
+        assert_eq!(refreshed(&mut table, MINUTE), [3]);
+        let later = FRESH + MINUTE;
+        assert_eq!(refreshed(&mut table, later), [0, 1, 2, 3, 40, 150, 151]);
+        // There is somebody after all, so it goes on with the next one.
+        table.replied(node(3, 0), later);
+        assert_eq!(refreshed(&mut table, later), [4]);
     }
 
     #[test]
