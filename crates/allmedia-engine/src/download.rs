@@ -469,6 +469,14 @@ impl Drop for Seat {
     }
 }
 
+/// A connection slot, with the seat it was given to. A slot is for one
+/// host: after a fresh link moved the download elsewhere, one from the old
+/// host is of no use for a request to the new one.
+struct Slot {
+    seat: Arc<Seat>,
+    permit: HostPermit,
+}
+
 async fn run(
     engine: Engine,
     request: DownloadRequest,
@@ -505,6 +513,10 @@ struct Ctx {
     engine: Engine,
     source: Arc<dyn Source>,
     current: tokio::sync::Mutex<Current>,
+    /// Counts the times a fresh link moved the download to another host
+    /// ([`Current::seat`] changed). A connection that waits for a slot on
+    /// the old host watches it, and goes on waiting on the new one.
+    moved: watch::Sender<u64>,
     file: PartFile,
     shared: Arc<Shared>,
     options: DownloadOptions,
@@ -644,6 +656,7 @@ async fn run_segmented(
                 .map(str::to_owned),
             seat: Arc::new(Seat::take(&engine.net, &info.url)?),
         }),
+        moved: watch::Sender::new(0),
         file: file.clone(),
         shared: shared.clone(),
         options: opts.clone(),
@@ -703,19 +716,18 @@ async fn worker(ctx: Arc<Ctx>, id: usize) -> Result<(), EngineError> {
         }
         // The slot comes before the range: while this connection waits for
         // its turn on the host, the others can still take every range.
-        let seat = ctx.current.lock().await.seat.clone();
-        let permit = tokio::select! {
+        let slot = tokio::select! {
             biased;
-            _ = stopped(&mut signal) => return Ok(()),
             // The others took the last range while this one waited (or
             // finished the file). It leaves the queue now: the download
             // must not wait for a slot it has no use for, and nobody
             // should give a connection up for it.
             _ = nothing_to_claim(&mut claimable) => continue,
-            permit = seat.connection() => permit,
+            slot = connection(&ctx, &mut signal) => slot,
         };
-        let permit = match permit {
-            Ok(permit) => permit,
+        let slot = match slot {
+            Ok(Some(slot)) => slot,
+            Ok(None) => return Ok(()), // paused or aborted
             Err(e) => {
                 ctx.shared.signal.send_replace(Signal::Abort);
                 return Err(e);
@@ -724,7 +736,7 @@ async fn worker(ctx: Arc<Ctx>, id: usize) -> Result<(), EngineError> {
         let Some(idx) = ctx.shared.with_table(|t| t.claim(id)) else {
             return Ok(()); // the others took it meanwhile
         };
-        let result = drive_segment(&ctx, idx, permit).await;
+        let result = drive_segment(&ctx, idx, slot).await;
         ctx.shared.with_table(|t| t.release(idx));
         match result {
             Ok(SegmentEnd::Done) => {}
@@ -750,15 +762,42 @@ async fn worker(ctx: Arc<Ctx>, id: usize) -> Result<(), EngineError> {
     }
 }
 
-/// Downloads one segment to the end, retrying transient failures and
-/// refreshing an expired link. `permit` is the host slot for the first
-/// request; a retry waits for one of its own.
-async fn drive_segment(
+/// Waits for a connection slot on the host the download fetches from. If a
+/// fresh link moves the download to another host meanwhile, it leaves the
+/// old host's queue and waits on the new one. `None`: paused or aborted.
+async fn connection(
     ctx: &Ctx,
-    idx: SegmentIdx,
-    permit: HostPermit,
-) -> Result<SegmentEnd, EngineError> {
-    let mut permit = Some(permit);
+    signal: &mut watch::Receiver<Signal>,
+) -> Result<Option<Slot>, EngineError> {
+    let mut moved = ctx.moved.subscribe();
+    loop {
+        // Marked as seen before the seat is read: a move after this point
+        // ends the wait below, and one before it is already in the seat.
+        moved.borrow_and_update();
+        // A refresh holds the lock while it asks the source for a link,
+        // which can take a while. A pause doesn't sit that out.
+        let seat = tokio::select! {
+            biased;
+            _ = stopped(signal) => return Ok(None),
+            current = ctx.current.lock() => current.seat.clone(),
+        };
+        tokio::select! {
+            biased;
+            _ = stopped(signal) => return Ok(None),
+            _ = changed(&mut moved) => {}
+            permit = seat.connection() => {
+                let permit = permit?;
+                return Ok(Some(Slot { seat, permit }));
+            }
+        }
+    }
+}
+
+/// Downloads one segment to the end, retrying transient failures and
+/// refreshing an expired link. `slot` is the host slot for the first
+/// request; a retry waits for one of its own.
+async fn drive_segment(ctx: &Ctx, idx: SegmentIdx, slot: Slot) -> Result<SegmentEnd, EngineError> {
+    let mut slot = Some(slot);
     let cursor = || ctx.shared.with_table(|t| t.segment(idx).cursor());
     // Failures in a row. A failure after the segment moved forward is a
     // first failure again: a link that breaks every few hundred kilobytes
@@ -766,7 +805,7 @@ async fn drive_segment(
     let mut failures = 0;
     let mut cursor_at_failure = cursor();
     loop {
-        match fetch_segment(ctx, idx, permit.take()).await {
+        match fetch_segment(ctx, idx, slot.take()).await {
             Ok(end) => return Ok(end),
             Err(FetchError::Expired { generation }) => refresh(ctx, generation).await?,
             // Can't loop: the next request goes out without `If-Range`, and
@@ -825,6 +864,14 @@ async fn nothing_to_claim(rx: &mut watch::Receiver<bool>) {
     }
 }
 
+/// Resolves when the watched value changes.
+async fn changed<T>(rx: &mut watch::Receiver<T>) {
+    if rx.changed().await.is_err() {
+        // The download is gone, and so is whoever would have waited.
+        std::future::pending::<()>().await;
+    }
+}
+
 /// Sleeps, but wakes early on pause/abort. Returns `true` if stopped.
 async fn wait_or_stop(ctx: &Ctx, wait: Duration) -> bool {
     let mut rx = ctx.shared.signal.subscribe();
@@ -845,8 +892,10 @@ async fn refresh(ctx: &Ctx, seen: u64) -> Result<(), EngineError> {
     info!("download link expired; asking the source for a fresh one");
     let fresh = ctx.source.refresh().await?;
     if !cur.seat.is_at(&fresh.url) {
-        // The fresh link is on another host: the download moves there.
+        // The fresh link is on another host: the download moves there, and
+        // so do its connections that wait for a slot on the old one.
         cur.seat = Arc::new(Seat::take(&ctx.engine.net, &fresh.url)?);
+        ctx.moved.send_modify(|moves| *moves += 1);
     }
     cur.url = fresh.url.clone();
     cur.req = fresh;
@@ -858,31 +907,48 @@ async fn refresh(ctx: &Ctx, seen: u64) -> Result<(), EngineError> {
 async fn fetch_segment(
     ctx: &Ctx,
     idx: SegmentIdx,
-    permit: Option<HostPermit>,
+    mut slot: Option<Slot>,
 ) -> Result<SegmentEnd, FetchError> {
+    if ctx.shared.with_table(|t| t.segment(idx).is_done()) {
+        return Ok(SegmentEnd::Done);
+    }
+    let mut signal = ctx.shared.signal.subscribe();
+    // The link and a slot on its host, as one: the slot has to be from the
+    // seat that belongs to the link the request goes to. A slot that was
+    // waited for on a host the download has left since (a refresh can come
+    // between the grant and here) is given back, and the wait starts again
+    // where the download is now. Otherwise the request would take a slot
+    // of the new host that isn't counted as this download's.
+    let (req, url, generation, if_range, Slot { seat, permit }) = loop {
+        let (req, url, generation, if_range, seat) = {
+            let cur = ctx.current.lock().await;
+            (
+                cur.req.clone(),
+                cur.url.clone(),
+                cur.generation,
+                cur.if_range.clone(),
+                cur.seat.clone(),
+            )
+        };
+        if let Some(held) = slot.take() {
+            if Arc::ptr_eq(&held.seat, &seat) {
+                break (req, url, generation, if_range, held);
+            }
+            // From a host the download has left: given back before the
+            // wait for the next one starts.
+            drop(held);
+        }
+        slot = match connection(ctx, &mut signal).await? {
+            Some(slot) => Some(slot),
+            None => return Ok(SegmentEnd::Stopped),
+        };
+    };
+    // Read after the wait: another connection may have taken the end of
+    // this range meanwhile.
     let seg = ctx.shared.with_table(|t| t.segment(idx));
     if seg.is_done() {
         return Ok(SegmentEnd::Done);
     }
-    let (req, url, generation, if_range, seat) = {
-        let cur = ctx.current.lock().await;
-        (
-            cur.req.clone(),
-            cur.url.clone(),
-            cur.generation,
-            cur.if_range.clone(),
-            cur.seat.clone(),
-        )
-    };
-    let mut signal = ctx.shared.signal.subscribe();
-    let permit = match permit {
-        Some(permit) => permit,
-        None => tokio::select! {
-            biased;
-            _ = stopped(&mut signal) => return Ok(SegmentEnd::Stopped),
-            permit = seat.connection() => permit?,
-        },
-    };
 
     let net = &ctx.engine.net;
     let range = seg.range_header();

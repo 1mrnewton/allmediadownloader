@@ -706,6 +706,95 @@ async fn a_download_is_done_with_its_last_byte_while_streams_hold_every_slot() {
     }
 }
 
+/// A source whose link expires once, and whose fresh link is on another
+/// server.
+#[derive(Debug)]
+struct Moving {
+    first: Url,
+    then: Url,
+}
+
+impl Source for Moving {
+    fn request(&self) -> BoxFuture<'_, Result<SourceRequest, EngineError>> {
+        let req = SourceRequest::new(self.first.clone());
+        Box::pin(async move { Ok(req) })
+    }
+
+    fn refresh(&self) -> BoxFuture<'_, Result<SourceRequest, EngineError>> {
+        let req = SourceRequest::new(self.then.clone());
+        Box::pin(async move { Ok(req) })
+    }
+}
+
+#[tokio::test]
+async fn a_download_that_moves_to_another_host_takes_every_connection_along() {
+    // Two slots per host, eight connections: two fetch from the first
+    // server and six wait for a slot there when its link expires. The fresh
+    // link is on a second server (same file, another port). The six must
+    // follow the download there and ask for their slots as its connections,
+    // not arrive with a slot of the first server and get in as strangers.
+    let config = || ServerConfig {
+        chunk_delay: Duration::from_millis(20),
+        ..ServerConfig::new(8 * MIB)
+    };
+    let (old, new) = (serve(config()).await, serve(config()).await);
+    let net = Net::new(&NetConfig {
+        max_connections_per_host: 2,
+        ..NetConfig::default()
+    })
+    .unwrap();
+    let engine = Engine::new(net.clone());
+    let dir = TempDir::new("moved");
+    let dest = dir.path("out.bin");
+    let source = Arc::new(Moving {
+        first: old.url(),
+        then: new.url(),
+    });
+    let mut req = DownloadRequest::new(source, &dest);
+    req.options = options();
+
+    let handle = engine.start(req);
+    eventually(
+        Duration::from_secs(20),
+        "two connections to the first",
+        || (old.state.active_on("/file.bin") == 2).then_some(()),
+    )
+    .await;
+    // The link expires: the first server cuts what it was sending and
+    // answers 403 from now on.
+    *old.state.valid_path.lock().unwrap() = "/gone".into();
+
+    // On the second server the download is the only party from its first
+    // request to its last, so both slots are its share all the time. A
+    // connection that got in outside of it would be a second party there,
+    // and halve that.
+    let limiter = net.limiter();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut most = 0;
+    while !handle.is_finished() {
+        assert!(Instant::now() < deadline, "{:?}", handle.progress());
+        assert_eq!(
+            limiter.share(&new.url()).unwrap(),
+            2,
+            "a connection outside the download"
+        );
+        most = most.max(handle.progress().connections);
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let outcome = handle.wait().await.unwrap();
+    assert!(matches!(outcome, Outcome::Completed { .. }), "{outcome:?}");
+    assert_file(&dest, &new.body);
+
+    assert!(!new.state.requests_to("/file.bin").is_empty());
+    // (Not the server's own count: it still counts a connection the client
+    // has closed until its next write fails.)
+    assert_eq!(most, 2, "connections the download counted");
+    // Nothing of it is left on either host.
+    for server in [&old, &new] {
+        assert_eq!(limiter.available(&server.url_for("/file.bin")).unwrap(), 2);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The engine-wide speed limit
 // ---------------------------------------------------------------------------
