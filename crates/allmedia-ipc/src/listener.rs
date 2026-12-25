@@ -162,18 +162,22 @@ async fn run(
     let mut clients = JoinSet::new();
     // Those whose request has not come yet, the oldest first.
     let mut silent: VecDeque<Silent> = VecDeque::new();
+    // When one was sent away and no place has become free since.
+    let mut sent_one: Option<Instant> = None;
     loop {
         silent.retain(|client| !client.send_away.is_closed());
         let full = clients.len() >= MAX_CLIENTS;
-        let oldest = silent.front().filter(|_| full).map(|client| client.since);
+        // One place is enough, so the next one may keep its own for now. But
+        // the one that was sent away may stay: its request came just then.
+        let oldest = silent.front().filter(|_| full);
+        let since = oldest.map(|client| sent_one.map_or(client.since, |at| at.max(client.since)));
         select! {
             _ = &mut stopped => break,
-            Some(_) = clients.join_next() => {}
-            () = out_of_patience(oldest) => {
+            Some(_) = clients.join_next() => sent_one = None,
+            () = out_of_patience(since) => {
                 let client = silent.pop_front();
                 if client.is_some_and(|client| client.send_away.send(()).is_ok()) {
-                    // One place is enough; the next one may keep its own.
-                    let _ = clients.join_next().await;
+                    sent_one = Some(Instant::now());
                 }
             }
             accepted = acceptor.accept(), if !full => match accepted {
@@ -202,9 +206,9 @@ struct Silent {
     send_away: oneshot::Sender<()>,
 }
 
-/// Never, if there is no `oldest`.
-async fn out_of_patience(oldest: Option<Instant>) {
-    match oldest {
+/// Never, if nobody is waited for.
+async fn out_of_patience(since: Option<Instant>) {
+    match since {
         Some(since) => sleep_until(since + PATIENCE).await,
         None => pending().await,
     }

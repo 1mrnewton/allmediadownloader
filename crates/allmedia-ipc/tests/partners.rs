@@ -187,6 +187,54 @@ async fn clients_that_wait_for_the_app_are_not_sent_away() {
     assert_eq!(late.await.unwrap(), Reply::Accepted);
 }
 
+/// All places are taken by clients that wait for the app, and the request of
+/// the last one comes at the moment it is sent away.
+#[tokio::test]
+async fn closing_does_not_wait_for_a_client_that_was_sent_away() {
+    let folder = Folder::new();
+    let mut listener = primary(&folder.endpoint()).await;
+    let show = frame(r#"{"request":"show"}"#);
+    let mut held = Vec::new();
+    for _ in 1..MAX_CLIENTS {
+        let stream = connect(&folder, &[&hello(VERSION)[..], &show].concat()).await;
+        match timeout(LIMIT, listener.next()).await.unwrap() {
+            Some(Event::Request { answer, .. }) => held.push((stream, answer)),
+            other => panic!("{other:?}"),
+        }
+    }
+    let connected = Instant::now();
+    let mut late = connect(&folder, &hello(VERSION)).await;
+    read_frame(&mut late).await;
+    // From now on every task has its turn about 100 ms after it is woken. So
+    // the listener, whose patience ends after 250 ms, sends the client away
+    // before the client gets to see that its request is there.
+    let others: Vec<_> = (0..100)
+        .map(|_| {
+            tokio::spawn(async {
+                loop {
+                    std::thread::sleep(Duration::from_millis(1));
+                    tokio::task::yield_now().await;
+                }
+            })
+        })
+        .collect();
+    let late = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(320).saturating_sub(connected.elapsed()));
+        late.try_write(&show).unwrap();
+        late
+    });
+    // Its request, or that it was dropped.
+    let event = timeout(LIMIT, listener.next()).await.unwrap();
+    for other in others {
+        other.abort();
+    }
+    let started = Instant::now();
+    listener.close().await;
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(5), "{took:?} after {event:?}");
+    drop((held, late));
+}
+
 #[tokio::test]
 async fn a_client_that_floods_gets_one_answer_and_is_dropped() {
     let folder = Folder::new();
