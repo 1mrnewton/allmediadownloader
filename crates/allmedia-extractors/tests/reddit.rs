@@ -1,0 +1,115 @@
+//! The Reddit extractor through the registry, over local HTTP.
+
+use std::sync::Arc;
+
+use allmedia_extract::{ExtractCx, ExtractError, Extraction, PatchSet, Url, types::MediaInfo};
+use allmedia_net::{Net, NetConfig};
+use allmedia_testkit::{Page, ServerConfig, serve, serve_pages};
+
+const EMBED: &str = include_str!("fixtures/reddit-embed-video.html");
+const GONE: &str = include_str!("fixtures/reddit-embed-gone.html");
+const JSON: &str = include_str!("fixtures/reddit-video.json");
+
+const LINK: &str = "https://www.reddit.com/r/aww/comments/1abc23/a_slug/";
+const EMBED_PATH: &str = "/embed/r/aww/comments/1abc23/";
+const JSON_PATH: &str = "/web/comments/1abc23/.json?raw_json=1";
+
+/// Extracts `link` with the site's three hosts under these addresses.
+async fn extract(link: &str, embed: &str, web: &str) -> Result<Extraction, ExtractError> {
+    let mut patches = PatchSet::new();
+    patches.set("reddit", "embed_base", format!("{embed}/embed").into());
+    patches.set("reddit", "web_base", format!("{web}/web").into());
+    patches.set("reddit", "video_base", format!("{embed}/video").into());
+    let net = Net::new(&NetConfig::default()).expect("net");
+    let cx = ExtractCx::new(net).with_patches(Arc::new(patches));
+    allmedia_extractors::registry()
+        .extract(&cx, &Url::parse(link).expect("url"))
+        .await
+}
+
+async fn from_pages(link: &str, pages: Vec<Page>) -> Result<Extraction, ExtractError> {
+    let base = serve_pages(pages).await;
+    extract(link, &base, &base).await
+}
+
+fn media(result: Result<Extraction, ExtractError>) -> MediaInfo {
+    match result {
+        Ok(Extraction::Media(info)) => *info,
+        other => panic!("expected media: {other:?}"),
+    }
+}
+
+fn ids(info: &MediaInfo) -> Vec<&str> {
+    info.formats.iter().map(|f| f.id.as_str()).collect()
+}
+
+#[tokio::test]
+async fn embed_page_is_asked_first() {
+    let pages = vec![
+        Page::new(EMBED_PATH, "text/html", EMBED),
+        Page::new(JSON_PATH, "application/json", JSON),
+    ];
+    let info = media(from_pages(LINK, pages).await);
+    assert_eq!(info.id, "1abc23");
+    assert_eq!(
+        ids(&info),
+        ["hls", "dash", "mp4-480", "mp4-854", "mp4-1280"]
+    );
+}
+
+#[tokio::test]
+async fn links_without_a_community() {
+    let page = Page::new("/embed/r/reddit/comments/1abc23/", "text/html", EMBED);
+    let info = media(from_pages("https://redd.it/1abc23", vec![page]).await);
+    assert_eq!(info.id, "1abc23");
+}
+
+#[tokio::test]
+async fn json_answers_where_the_embed_page_does_not() {
+    let json = || Page::new(JSON_PATH, "application/json", JSON);
+    let info = media(from_pages(LINK, vec![json()]).await);
+    assert_eq!(ids(&info), ["fallback-1920", "hls", "dash"]);
+
+    let pages = vec![Page::new(EMBED_PATH, "text/html", GONE), json()];
+    assert_eq!(media(from_pages(LINK, pages).await).id, "1abc23");
+}
+
+#[tokio::test]
+async fn missing_and_refused_posts() {
+    assert!(matches!(
+        from_pages(LINK, Vec::new()).await,
+        Err(ExtractError::NotFound)
+    ));
+
+    // Answers 403 to everything asked here.
+    let refusing = serve(ServerConfig::new(1)).await;
+    assert!(matches!(
+        extract(LINK, &refusing.base, &refusing.base).await,
+        Err(ExtractError::LoginRequired)
+    ));
+    // With the JSON form refused, the embed page's word counts.
+    let embed = serve_pages(vec![Page::new(EMBED_PATH, "text/html", GONE)]).await;
+    assert!(matches!(
+        extract(LINK, &embed, &refusing.base).await,
+        Err(ExtractError::NotFound)
+    ));
+}
+
+#[tokio::test]
+async fn video_link_without_its_post() {
+    let link = "https://v.redd.it/vid0example1";
+    let manifest = Page::new(
+        "/video/vid0example1/HLSPlaylist.m3u8",
+        "application/x-mpegurl",
+        "#EXTM3U\n",
+    );
+    let info = media(from_pages(link, vec![manifest]).await);
+    assert_eq!(info.title, "Reddit video vid0example1");
+    assert_eq!(info.webpage_url.as_str(), link);
+    assert_eq!(ids(&info), ["hls", "dash"]);
+
+    assert!(matches!(
+        from_pages(link, Vec::new()).await,
+        Err(ExtractError::NotFound)
+    ));
+}
