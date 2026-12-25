@@ -1,6 +1,11 @@
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
-use reqwest::{Method, StatusCode, header::HeaderMap};
+use reqwest::{
+    Method, StatusCode,
+    header::{DATE, HeaderMap, RETRY_AFTER},
+};
+
+use crate::date::parse_http_date;
 
 /// When and how long to wait before retrying a request.
 ///
@@ -86,10 +91,10 @@ impl RetryPolicy {
     }
 
     /// Wait before retry number `retry` (1 = first retry). Uses the server's
-    /// `Retry-After` (in seconds) when present, capped at `max_delay`.
+    /// `Retry-After` (seconds or a date) when present, capped at `max_delay`.
     pub fn delay(&self, retry: u32, headers: Option<&HeaderMap>) -> Duration {
-        if let Some(secs) = headers.and_then(retry_after_secs) {
-            return Duration::from_secs(secs).min(self.max_delay);
+        if let Some(wait) = headers.and_then(retry_after) {
+            return wait.min(self.max_delay);
         }
         let factor = 2u32.saturating_pow(retry.saturating_sub(1));
         self.base_delay.saturating_mul(factor).min(self.max_delay)
@@ -101,21 +106,27 @@ fn changes_nothing(method: &Method) -> bool {
     matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
 }
 
-/// Parses `Retry-After: <seconds>`. The HTTP-date form is rare for the sites
-/// we talk to and isn't worth a date parser; it falls back to backoff.
-fn retry_after_secs(headers: &HeaderMap) -> Option<u64> {
-    headers
-        .get(reqwest::header::RETRY_AFTER)?
-        .to_str()
-        .ok()?
-        .trim()
-        .parse()
-        .ok()
+/// The wait a server asks for in `Retry-After`, given in seconds or as a date.
+/// A date that has passed means no wait.
+///
+/// A date is compared with the reply's own `Date` when it has one, so a wrong
+/// clock on this machine doesn't matter.
+pub(crate) fn retry_after(headers: &HeaderMap) -> Option<Duration> {
+    let text = |name| headers.get(name)?.to_str().ok().map(str::trim);
+    let value = text(RETRY_AFTER)?;
+    if let Ok(seconds) = value.parse() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let until = parse_http_date(value)?;
+    let now = text(DATE)
+        .and_then(parse_http_date)
+        .unwrap_or_else(SystemTime::now);
+    Some(until.duration_since(now).unwrap_or_default())
 }
 
 #[cfg(test)]
 mod tests {
-    use reqwest::header::{HeaderValue, RETRY_AFTER};
+    use reqwest::header::HeaderValue;
 
     use super::*;
 
@@ -148,15 +159,42 @@ mod tests {
         assert_eq!(p.delay(1, Some(&h)), Duration::from_secs(1));
     }
 
-    #[test]
-    fn http_date_retry_after_falls_back_to_backoff() {
-        let p = policy();
+    fn headers(retry_after: &'static str, date: Option<&'static str>) -> HeaderMap {
         let mut h = HeaderMap::new();
-        h.insert(
-            RETRY_AFTER,
-            HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
+        h.insert(RETRY_AFTER, HeaderValue::from_static(retry_after));
+        if let Some(date) = date {
+            h.insert(DATE, HeaderValue::from_static(date));
+        }
+        h
+    }
+
+    #[test]
+    fn retry_after_date_counts_from_the_date_of_the_reply() {
+        let h = headers(
+            "Wed, 21 Oct 2015 07:28:30 GMT",
+            Some("Wed, 21 Oct 2015 07:28:00 GMT"),
         );
-        assert_eq!(p.delay(2, Some(&h)), Duration::from_millis(200));
+        assert_eq!(retry_after(&h), Some(Duration::from_secs(30)));
+        assert_eq!(policy().delay(1, Some(&h)), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn retry_after_date_counts_from_now_without_a_date_header() {
+        let h = headers("Fri, 31 Dec 9999 23:59:59 GMT", None);
+        assert!(retry_after(&h).unwrap() > Duration::from_secs(1_000_000));
+        assert_eq!(policy().delay(1, Some(&h)), Duration::from_secs(1));
+
+        let past = headers("Wed, 21 Oct 2015 07:28:00 GMT", None);
+        assert_eq!(retry_after(&past), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn unreadable_retry_after_falls_back_to_backoff() {
+        for value in ["soon", "-5", "1.5", ""] {
+            let h = headers(value, None);
+            assert_eq!(retry_after(&h), None, "{value:?}");
+            assert_eq!(policy().delay(2, Some(&h)), Duration::from_millis(200));
+        }
     }
 
     #[test]
