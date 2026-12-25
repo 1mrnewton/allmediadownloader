@@ -133,6 +133,50 @@ fn pieces_from_the_middle_of_a_stream_start_at_zero() {
 }
 
 #[test]
+fn a_stream_of_hundreds_of_pieces_is_joined() {
+    let dir = support::scratch("many-pieces");
+    let init = place(INIT, &dir).expect("place");
+    // The same three pieces a hundred times over. Their clock starts again
+    // each time, which a stream does when a broadcast restarts; the copy
+    // closes each restart up.
+    let segments: Vec<PathBuf> = (0..300)
+        .map(|number| {
+            let to = dir.join(format!("piece-{number:03}.m4s"));
+            fs::copy(fixture(SEGMENTS[number % 3]), &to).expect("copy");
+            to
+        })
+        .collect();
+    let op = MediaOp::JoinSegments {
+        init: Some(init.clone()),
+        segments: segments.clone(),
+        streams: vec![h264(MP4), aac(MP4)],
+        out: Output::new(dir.join("out.mp4"), MP4),
+    };
+    let output = support::run(op).expect("joined");
+    support::plain_layout(&output.path, b"isom").expect("a plain file");
+
+    let got = read(&output.path).expect("read back");
+    let mut all = vec![init];
+    all.extend(segments);
+    let want = read_pieces(&all).expect("read the pieces");
+    assert_eq!(got.video().samples.len(), 25 * 100);
+    assert_eq!(got.audio().samples.len(), 45 * 100);
+    for (got, want) in got.tracks.iter().zip(&want.tracks) {
+        assert_eq!(got.samples.len(), want.samples.len());
+        let mut clock = 0;
+        for (got, want) in got.samples.iter().zip(&want.samples) {
+            assert_eq!(got.payload, want.payload);
+            assert_eq!(got.dts, clock);
+            clock += i64::from(got.duration);
+        }
+    }
+    // A hundred seconds of picture, give or take the restarts' seams.
+    let length = got.video().ends();
+    assert!((99.0..101.0).contains(&length), "{length}");
+    assert_eq!(listing(&dir).len(), 302);
+}
+
+#[test]
 fn pieces_without_the_piece_that_describes_them_are_unreadable() {
     let dir = support::scratch("bare-pieces");
     let seg0 = place(SEGMENTS[0], &dir).expect("place");
