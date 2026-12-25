@@ -232,6 +232,11 @@ fn from_json(media: &Value, asked: &str, patches: &PatchSet) -> Result<Extractio
         return Err(ExtractError::parse(ID, "no post in the page's data"));
     }
     let post = Post::new(node, asked, patches);
+
+    if let Some(slides) = node["carousel_media"].as_array().filter(|s| !s.is_empty()) {
+        return post.carousel(slides).map(Extraction::Playlist);
+    }
+
     let (code, title, page) = (post.code.clone(), post.title.clone(), post.page.clone());
     if let Some(info) = post.video(node, code, title, page) {
         return Ok(Extraction::Media(Box::new(info)));
@@ -242,7 +247,8 @@ fn from_json(media: &Value, asked: &str, patches: &PatchSet) -> Result<Extractio
     Err(ExtractError::NoMedia(post.page))
 }
 
-/// What every item of a post shares.
+/// What every item of a post shares: a carousel's slides carry no caption,
+/// account or date of their own.
 struct Post<'a> {
     node: &'a Value,
     code: String,
@@ -278,7 +284,7 @@ impl<'a> Post<'a> {
         }
     }
 
-    /// The video in `item`, if it is one.
+    /// The video in `item` (the post itself or one slide), if it is one.
     fn video(&self, item: &Value, id: String, title: String, page: Url) -> Option<MediaInfo> {
         let url = item["video_versions"]
             .as_array()?
@@ -301,6 +307,41 @@ impl<'a> Post<'a> {
         info.http_headers
             .insert("Referer".into(), self.referer.to_owned());
         Some(info)
+    }
+
+    /// A post with several slides, in the post's order. Videos come with
+    /// everything known about them; pictures are plain links to fetch.
+    fn carousel(&self, slides: &[Value]) -> Result<Playlist, ExtractError> {
+        let mut entries = Vec::new();
+        for (slide, n) in slides.iter().zip(1..) {
+            // The slide's number is its place in the post, so it stays the
+            // same however many pictures stand before a video.
+            let id = format!("{}-{n}", self.code);
+            let title = format!("{} ({n})", self.title);
+            if let Some(info) = self.video(slide, id, title, self.slide_page(n)) {
+                entries.push(PlaylistEntry::Media(Box::new(info)));
+            } else if let Some(url) = picture(slide) {
+                entries.push(PlaylistEntry::Url { url });
+            }
+        }
+        if entries.is_empty() {
+            return Err(ExtractError::NoMedia(self.page.clone()));
+        }
+        Ok(Playlist {
+            extractor: ID.into(),
+            id: self.code.clone(),
+            title: Some(self.title.clone()),
+            webpage_url: self.page.clone(),
+            entries,
+        })
+    }
+
+    /// The site's own link to one slide of a post.
+    fn slide_page(&self, n: usize) -> Url {
+        let mut page = self.page.clone();
+        page.query_pairs_mut()
+            .append_pair("img_index", &n.to_string());
+        page
     }
 
     /// A post that is one picture: an ordinary file, named after the post.
@@ -750,6 +791,7 @@ mod tests {
     const VIDEO_PAGE: &str = include_str!("../tests/fixtures/instagram-video.html");
     const REEL_PAGE: &str = include_str!("../tests/fixtures/instagram-reel.html");
     const PICTURE_PAGE: &str = include_str!("../tests/fixtures/instagram-picture.html");
+    const CAROUSEL_PAGE: &str = include_str!("../tests/fixtures/instagram-carousel.html");
     const VIDEO: &str = include_str!("../tests/fixtures/instagram-video.json");
     const REEL: &str = include_str!("../tests/fixtures/instagram-reel.json");
     const PICTURE: &str = include_str!("../tests/fixtures/instagram-picture.json");
@@ -1105,6 +1147,72 @@ mod tests {
 
     #[test]
     fn a_carousel_keeps_the_order_of_the_post() {
+        let Extraction::Playlist(list) = read(CAROUSEL_PAGE, "CxAmPlE0004").expect("carousel")
+        else {
+            panic!("expected a playlist");
+        };
+        assert_eq!(list.extractor, "instagram");
+        assert_eq!(list.id, "CxAmPlE0004");
+        assert_eq!(list.title.as_deref(), Some("A weekend at the market"));
+        assert_eq!(
+            list.webpage_url.as_str(),
+            "https://www.instagram.com/p/CxAmPlE0004/"
+        );
+
+        // Picture, video, picture, video.
+        let [
+            PlaylistEntry::Url { url: first },
+            PlaylistEntry::Media(second),
+            PlaylistEntry::Url { url: third },
+            PlaylistEntry::Media(fourth),
+        ] = list.entries.as_slice()
+        else {
+            panic!("entries: {:?}", list.entries);
+        };
+        assert!(first.path().ends_with("/slide-0004-1.jpg"));
+        assert!(first.as_str().contains("stp=dst-jpg_e35_tt6&"));
+        assert!(third.path().ends_with("/slide-0004-3.webp"));
+
+        // A video is numbered by its place in the post, not by the
+        // shortcode the site gives the slide.
+        assert_eq!(second.id, "CxAmPlE0004-2");
+        assert_eq!(second.title, "A weekend at the market (2)");
+        assert_eq!(
+            second.webpage_url.as_str(),
+            "https://www.instagram.com/p/CxAmPlE0004/?img_index=2"
+        );
+        assert!(second.formats[0].url.path().ends_with("/slide-0004-2.mp4"));
+        // What a slide lacks comes from the post.
+        assert_eq!(second.timestamp, Some(1_790_000_300));
+        assert_eq!(
+            second.uploader.as_ref().and_then(|u| u.id.as_deref()),
+            Some("sample.gallery")
+        );
+        assert!(
+            second
+                .description
+                .as_deref()
+                .is_some_and(|d| d.ends_with("#market"))
+        );
+        assert_eq!(second.http_headers["Referer"], "https://www.instagram.com/");
+
+        assert_eq!(fourth.id, "CxAmPlE0004-4");
+        assert_eq!(fourth.formats[0].id, "video");
+        assert!(fourth.formats[0].url.path().ends_with("/slide-0004-4.mp4"));
+    }
+
+    #[test]
+    fn a_carousel_with_nothing_to_fetch_has_no_media() {
+        let mut media = page_media(CAROUSEL_PAGE, &PatchSet::new()).expect("the post");
+        // One video whose link is gone.
+        media["if_not_gated_logged_out"]["carousel_media"] =
+            serde_json::json!([{ "media_type": 2, "display_uri": "https://media.example/a.jpg" }]);
+        let err = from_json(&media, "CxAmPlE0004", &PatchSet::new()).expect_err("no media");
+        assert!(matches!(err, ExtractError::NoMedia(_)), "{err}");
+    }
+
+    #[test]
+    fn a_carousel_from_the_query() {
         let Extraction::Playlist(list) = parse(CAROUSEL, "CxAmPlE0004").expect("carousel") else {
             panic!("expected a playlist");
         };
@@ -1160,7 +1268,7 @@ mod tests {
     }
 
     #[test]
-    fn a_carousel_with_nothing_to_fetch_has_no_media() {
+    fn a_carousel_from_the_query_with_nothing_to_fetch() {
         let mut reply: Value = serde_json::from_str(CAROUSEL).expect("fixture");
         let slides = &mut reply["data"]["xdt_shortcode_media"]["edge_sidecar_to_children"];
         *slides = serde_json::json!({ "edges": [{ "node": { "is_video": true } }] });
