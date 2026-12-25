@@ -2,6 +2,7 @@
 
 use allmedia_net::header::{self, HeaderMap};
 use allmedia_types::{Format, FormatKind, Headers, MediaInfo, Protocol};
+use serde_json::Value;
 use url::Url;
 
 const AUDIO_EXTS: &[&str] = &["mp3", "m4a", "aac", "opus", "ogg", "oga", "flac", "wav"];
@@ -241,9 +242,37 @@ pub fn cookies_set_by(headers: &HeaderMap) -> Option<String> {
     (!pairs.is_empty()).then(|| pairs.join("; "))
 }
 
+/// A whole number from JSON, or a string holding one (sites use both, often
+/// for the same field). Fractions are cut off; negative numbers are `None`.
+pub fn number(v: &Value) -> Option<u64> {
+    match v {
+        Value::Number(n) => n
+            .as_u64()
+            .or_else(|| n.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64)),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// A non-empty string from JSON, trimmed, or a number written as one (ids).
+pub fn text(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// An absolute `http(s)` link from a JSON string.
+pub fn link(v: &Value) -> Option<Url> {
+    let url = Url::parse(v.as_str()?).ok()?;
+    matches!(url.scheme(), "http" | "https").then_some(url)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn url(s: &str) -> Url {
         Url::parse(s).expect("url")
@@ -290,6 +319,33 @@ mod tests {
             Some("one two…")
         );
         assert_eq!(title_from_text("   ", 80), None);
+    }
+
+    #[test]
+    fn json_values() {
+        assert_eq!(number(&json!(15)), Some(15));
+        assert_eq!(number(&json!(" 1700000000 ")), Some(1_700_000_000));
+        assert_eq!(number(&json!(29.97)), Some(29));
+        assert_eq!(number(&json!(u64::MAX)), Some(u64::MAX));
+        for none in [json!(-1), json!(-0.5), json!("1x"), json!(""), json!(null)] {
+            assert_eq!(number(&none), None, "{none}");
+        }
+
+        assert_eq!(text(&json!(" a b ")).as_deref(), Some("a b"));
+        assert_eq!(text(&json!(42)).as_deref(), Some("42"));
+        for none in [json!("  "), json!(null), json!(true), json!(["a"])] {
+            assert_eq!(text(&none), None, "{none}");
+        }
+
+        assert_eq!(
+            link(&json!("https://cdn.example/a?b=1")),
+            Some(url("https://cdn.example/a?b=1"))
+        );
+        for none in [json!(""), json!("/a"), json!("blob:https://x/1"), json!(3)] {
+            assert_eq!(link(&none), None, "{none}");
+        }
+        // Missing keys read as null.
+        assert_eq!(text(&json!({})["nope"]), None);
     }
 
     #[test]
