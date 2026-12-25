@@ -46,15 +46,26 @@ fn cx(base: &str, more: &[(&str, &str)]) -> ExtractCx {
     for (name, value) in more {
         patches.set("youtube", name, (*value).into());
     }
+    ExtractCx::new(net(None)).with_patches(Arc::new(patches))
+}
+
+/// A context as the product has it, except that every request, whatever its
+/// address, ends up at `proxy`. Nothing reaches the site.
+fn cx_behind(proxy: &str) -> ExtractCx {
+    ExtractCx::new(net(Some(url(proxy))))
+}
+
+fn net(proxy: Option<Url>) -> Net {
     // One try: the rate-limit answer is not waited out.
     let config = NetConfig {
+        proxy,
         retry: RetryPolicy {
             max_attempts: 1,
             ..RetryPolicy::default()
         },
         ..NetConfig::default()
     };
-    ExtractCx::new(Net::new(&config).expect("net")).with_patches(Arc::new(patches))
+    Net::new(&config).expect("net")
 }
 
 async fn extract(cx: &ExtractCx, link: &str) -> Result<Extraction, ExtractError> {
@@ -104,9 +115,14 @@ fn every_link_form_is_this_extractors() {
 #[tokio::test]
 async fn lists_are_answered_without_a_request() {
     let server = serve_pages_logged(vec![]).await;
-    let cx = cx(&server.base, &[]);
+    let cx = cx_behind(&server.base);
     for link in [
         "https://www.youtube.com/playlist?list=PL0123456789",
+        "https://www.youtube.com/watch?list=PL0123456789",
+        "https://www.youtube.com/embed/videoseries?list=PL0123456789",
+        "https://www.youtube.com/channel/UC4QobU6STFB0P71PMvOGN5A",
+        "https://www.youtube.com/c/jawed",
+        "https://www.youtube.com/user/jawed",
         "https://www.youtube.com/@jawed/videos",
         "https://www.youtube.com/results?search_query=zoo",
         "https://www.youtube.com/feed/subscriptions",
@@ -128,8 +144,35 @@ async fn lists_are_answered_without_a_request() {
 }
 
 #[tokio::test]
+async fn nothing_but_the_site_itself_is_asked_and_once() {
+    // The proxy refuses to open a connection, so this ends at the first
+    // request, and shows whose server it was for.
+    let server = serve_pages_logged(vec![]).await;
+    let cx = cx_behind(&server.base);
+    let links = [
+        "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+        "https://youtu.be/jNQXAC9IVRw",
+        "https://m.youtube.com/shorts/jNQXAC9IVRw",
+        "https://www.youtube-nocookie.com/embed/jNQXAC9IVRw",
+        "http://www.youtube.com/live/jNQXAC9IVRw",
+    ];
+    for link in links {
+        let err = extract(&cx, link).await.expect_err("no connection");
+        assert!(matches!(err, ExtractError::Net(_)), "{link}: {err}");
+    }
+    let log = server.request_log.lock().expect("log");
+    let asked: Vec<(&str, &str)> = log
+        .iter()
+        .map(|r| (r.method.as_str(), r.path.as_str()))
+        .collect();
+    assert_eq!(asked, [("CONNECT", "www.youtube.com:443"); 5]);
+}
+
+#[tokio::test]
 async fn a_video_as_the_site_answers_today() {
-    let page = Page::new("/watch?v=jNQXAC9IVRw", "text/html; charset=utf-8", PAGE);
+    // The site gives every visitor a cookie. It is not kept.
+    let page = Page::new("/watch?v=jNQXAC9IVRw", "text/html; charset=utf-8", PAGE)
+        .with_header("Set-Cookie", "given=1; Path=/");
     let server = serve_pages_logged(vec![
         page,
         watch_page("BGQWPY4IigY", SHORT),
@@ -144,6 +187,8 @@ async fn a_video_as_the_site_answers_today() {
         "https://www.youtube.com/watch?v=jNQXAC9IVRw",
         "https://youtu.be/jNQXAC9IVRw?t=2",
         "https://www.youtube.com/embed/jNQXAC9IVRw",
+        "https://www.youtube-nocookie.com/embed/jNQXAC9IVRw",
+        "https://www.youtube.com/live/jNQXAC9IVRw",
         "https://music.youtube.com/watch?v=jNQXAC9IVRw&list=PL0123456789",
         "https://www.youtube.com/shorts/BGQWPY4IigY",
         "https://www.youtube.com/watch?v=0e3GPea1Tyg",
@@ -156,11 +201,14 @@ async fn a_video_as_the_site_answers_today() {
         assert_eq!(err.to_string(), "YouTube videos aren't supported yet");
     }
     let asked = server.requests_to("/watch?v=jNQXAC9IVRw");
-    assert_eq!(asked.len(), 4);
-    assert!(asked.iter().all(|r| r.method == "GET"));
-    assert_eq!(asked[0].header("Accept-Language"), Some("en"));
-    assert_eq!(asked[0].header("Cookie"), None);
-    assert_eq!(server.request_log.lock().expect("log").len(), 6);
+    assert_eq!(asked.len(), 6);
+    for request in &asked {
+        assert_eq!(request.method, "GET");
+        assert!(request.body.is_empty());
+        assert_eq!(request.header("Accept-Language"), Some("en"));
+        assert_eq!(request.header("Cookie"), None);
+    }
+    assert_eq!(server.request_log.lock().expect("log").len(), 8);
 }
 
 #[tokio::test]
@@ -276,14 +324,26 @@ async fn a_reply_with_links_gives_formats() {
     };
     assert_eq!(kinds(FormatKind::Muxed), 1);
     assert_eq!(kinds(FormatKind::VideoOnly), 3);
-    assert_eq!(kinds(FormatKind::AudioOnly), 6);
+    assert_eq!(kinds(FormatKind::AudioOnly), 8);
     for format in info.formats.iter().filter(|f| f.protocol == Protocol::Http) {
         assert!(
             format.filesize.is_some_and(|size| size > 0),
             "{}",
             format.id
         );
-        assert!(format.vcodec.is_some() || format.acodec.is_some());
+        assert_eq!(format.vcodec.is_some(), format.kind.has_video());
+        assert_eq!(format.acodec.is_some(), format.kind.has_audio());
+        assert!(format.tbr_kbps.is_some(), "{}", format.id);
+    }
+    let languages: Vec<(&str, &str)> = info
+        .formats
+        .iter()
+        .filter_map(|f| Some((f.id.as_str(), f.language.as_deref()?)))
+        .collect();
+    assert_eq!(languages, [("139-es.3", "es"), ("139-en-US.4", "en-US")]);
+    // These need the site's player code, or have no link at all.
+    for left_out in ["242", "250", "250-drc", "278", "395", "dash"] {
+        assert!(!ids.contains(&left_out), "{left_out}");
     }
 
     // What downloads today: the file that already has sound.
