@@ -147,6 +147,76 @@ fn the_global_object_has_one_symbol_key_and_a_plain_prototype() {
     );
 }
 
+/// Every name a script can see on the `Error` function itself. An exact list
+/// for the same reason as [`GLOBALS`]: the engine has put settings of its own
+/// here before.
+const ON_ERROR: &[&str] = &[
+    "captureStackTrace",
+    "isError",
+    "length",
+    "name",
+    "prototype",
+];
+
+/// The two settings the engine adds to `Error` and the sandbox takes away.
+/// Both are accessors that store what a script assigns inside the engine.
+const ENGINE_SETTINGS: &[&str] = &["prepareStackTrace", "stackTraceLimit"];
+
+/// Every kind of error a script can name.
+const ERROR_KINDS: &[&str] = &[
+    "Error",
+    "AggregateError",
+    "EvalError",
+    "InternalError",
+    "RangeError",
+    "ReferenceError",
+    "SuppressedError",
+    "SyntaxError",
+    "TypeError",
+    "URIError",
+];
+
+#[test]
+fn the_error_function_holds_no_setting_of_the_engine() {
+    let mut js = sandbox();
+    let names = js
+        .eval("Object.getOwnPropertyNames(Error).sort()")
+        .expect("eval");
+    let names: Vec<&str> = names
+        .as_array()
+        .expect("an array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(names, ON_ERROR);
+    assert_eq!(
+        js.eval("Object.getOwnPropertySymbols(Error).length"),
+        Ok(Value::Number(0.0))
+    );
+    for setting in ENGINE_SETTINGS {
+        assert_eq!(
+            js.eval(&format!(
+                "Object.getOwnPropertyDescriptor(Error, '{setting}')"
+            )),
+            Ok(Value::Undefined),
+            "{setting}"
+        );
+        // The other kinds of error inherit from `Error` what it has.
+        for kind in ERROR_KINDS {
+            assert_eq!(
+                js.eval(&format!("typeof {kind}.{setting}")),
+                Ok(Value::from("undefined")),
+                "{kind}.{setting}"
+            );
+            assert_eq!(
+                js.eval(&format!("'{setting}' in {kind}")),
+                Ok(Value::Bool(false)),
+                "{kind}.{setting}"
+            );
+        }
+    }
+}
+
 #[test]
 fn host_names_are_undefined() {
     let mut js = sandbox();
