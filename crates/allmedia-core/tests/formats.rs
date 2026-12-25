@@ -4,7 +4,9 @@
 
 mod support;
 
-use allmedia_core::{AddRequest, Core, CoreError, FailureKind, JobState};
+use std::path::Path;
+
+use allmedia_core::{AddRequest, Core, CoreError, FailureKind, JobId, JobState};
 use allmedia_extract::Url;
 use allmedia_store::Store;
 use allmedia_testkit::{ServerConfig, serve};
@@ -61,6 +63,8 @@ async fn a_job_downloads_the_format_its_own_selector_picks() {
         matches!(refused, Err(CoreError::InvalidFormat(_))),
         "{refused:?}"
     );
+    let words = refused.unwrap_err().to_string();
+    assert_eq!(words.matches("selector").count(), 1, "{words}");
     assert_eq!(
         core.list().await.unwrap().len(),
         before,
@@ -69,18 +73,40 @@ async fn a_job_downloads_the_format_its_own_selector_picks() {
     core.shutdown().await.unwrap();
 }
 
+/// A selector of the job's own. The 1080p file that the page gains later
+/// fits it too, and is better.
+const OWN: &str = "b[height<=1080]";
+
 /// A page with one 720p file, part of which a paused job has on disk when
 /// the core stops. Returns the job and what it had downloaded.
-async fn paused_part_way(
-    core: &allmedia_core::CoreHandle,
-    link: &str,
-) -> (allmedia_core::JobId, u64) {
-    let id = core.add(AddRequest::new(link)).await.unwrap();
+async fn paused_part_way(core: &allmedia_core::CoreHandle, link: &str) -> (JobId, u64) {
+    let id = core
+        .add(AddRequest {
+            format: Some(OWN.into()),
+            ..AddRequest::new(link)
+        })
+        .await
+        .unwrap();
     wait_for(core, id, "saved progress", |j| j.downloaded > 0).await;
     core.pause(id).await.unwrap();
     let paused = wait_for(core, id, "pause", is(JobState::Paused)).await;
     assert_eq!(paused.details.format.as_deref(), Some("720p mp4"));
     (id, paused.downloaded)
+}
+
+/// What the database holds about the job: its selector, the id of its
+/// format, and all the rest.
+async fn saved(database: &Path, id: JobId) -> (String, String, serde_json::Value) {
+    let store = Store::open(database).unwrap();
+    let job = store.get_job(id).await.unwrap().unwrap();
+    let meta: serde_json::Value = serde_json::from_str(&job.meta.unwrap()).unwrap();
+    let text = |v: &serde_json::Value| v.as_str().unwrap().to_owned();
+    assert_eq!(meta["format"]["ids"].as_array().unwrap().len(), 1);
+    (
+        text(&meta["selector"]),
+        text(&meta["format"]["ids"][0]),
+        meta,
+    )
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -103,6 +129,9 @@ async fn a_resumed_job_takes_its_format_again_after_a_restart() {
     let (id, had) = paused_part_way(&core, &link).await;
     core.shutdown().await.unwrap();
     drop(core);
+    let database = dir.join("amd.sqlite3");
+    let (selector, format, _) = saved(&database, id).await;
+    assert_eq!((selector.as_str(), format.as_str()), (OWN, "720"));
 
     // The page now lists a better format, and lists it first. It is another
     // file; the job must not move to it.
@@ -132,6 +161,9 @@ async fn a_resumed_job_takes_its_format_again_after_a_restart() {
         "the rest of the same file, and nothing of the other"
     );
     core.shutdown().await.unwrap();
+    drop(core);
+    let (selector, format, _) = saved(&database, id).await;
+    assert_eq!((selector.as_str(), format.as_str()), (OWN, "720"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -185,9 +217,7 @@ async fn a_job_whose_format_is_gone_fails_instead_of_switching() {
     drop(core);
 
     // The kind of the failure is part of what is saved.
-    let store = Store::open(&dir.join("amd.sqlite3")).unwrap();
-    let saved = store.get_job(id).await.unwrap().unwrap();
-    let meta: serde_json::Value = serde_json::from_str(&saved.meta.unwrap()).unwrap();
+    let (selector, format, meta) = saved(&dir.join("amd.sqlite3"), id).await;
+    assert_eq!((selector.as_str(), format.as_str()), (OWN, "720"));
     assert_eq!(meta["failure"], "format_gone");
-    assert_eq!(meta["format"]["ids"][0], "720");
 }

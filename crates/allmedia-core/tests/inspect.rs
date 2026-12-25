@@ -199,6 +199,7 @@ async fn a_link_that_cannot_be_looked_at_fails_with_its_kind() {
     let mut cfg = config(&dir);
     cfg.extractors = site.registry();
     let core = Core::spawn(cfg).await.unwrap();
+    let mut events = core.subscribe();
 
     let kind = |result: Result<Inspection, CoreError>| match result {
         Err(CoreError::Failed(failure)) => {
@@ -222,6 +223,7 @@ async fn a_link_that_cannot_be_looked_at_fails_with_its_kind() {
         assert!(matches!(refused, Err(CoreError::InvalidUrl(_))), "{bad}");
     }
     assert!(core.list().await.unwrap().is_empty());
+    assert!(events.try_recv().is_err());
     core.shutdown().await.unwrap();
     assert!(matches!(
         core.inspect("http://127.0.0.1:9/watch/1").await,
