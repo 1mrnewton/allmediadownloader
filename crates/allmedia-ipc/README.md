@@ -39,9 +39,9 @@ the holder of the lock removes a socket. The lock file is never deleted.
 - A process that finds the lock taken and nobody listening waits: the other
   one is just starting, or just quitting. After 5 seconds it gives up with
   `Error::Unresponsive`; it never takes the place of an app that hangs.
-- `Listener::close` removes the socket and the note, refuses what nobody has answered,
-  gives the replies under way a second, and lets go of the lock. Dropping the
-  listener does the same without waiting for replies.
+- `Listener::close` removes the socket and the note, refuses what nobody has
+  answered, gives the replies under way a second, and lets go of the lock.
+  Dropping the listener does the same without waiting for replies.
 
 ## Where the socket is
 
