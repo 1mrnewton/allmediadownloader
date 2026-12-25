@@ -1,0 +1,18 @@
+[package]
+name = "allmedia-media-ffmpeg"
+description = "A media backend for allmedia-media that runs an installed ffmpeg as a separate process: merge, remux, join segments, extract or convert audio, tags and cover art."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["ffmpeg", "media", "mux", "remux", "audio"]
+categories = ["multimedia", "multimedia::video", "multimedia::audio"]
+
+[dependencies]
+allmedia-media = { path = "../allmedia-media", version = "0.1.0" }
+
+[lints]
+workspace = true

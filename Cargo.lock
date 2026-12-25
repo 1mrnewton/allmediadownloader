@@ -171,6 +171,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "allmedia-media-ffmpeg"
+version = "0.1.0"
+dependencies = [
+ "allmedia-media",
+]
+
+[[package]]
 name = "allmedia-net"
 version = "0.1.0"
 dependencies = [
