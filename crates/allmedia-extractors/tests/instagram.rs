@@ -242,6 +242,8 @@ async fn the_query_carries_what_the_page_handed_out() {
     let page = requests.recv().expect("page request");
     assert!(page.starts_with("GET /p/CxAmPlE0001/ "), "{page}");
     assert!(header(&page, "user-agent").is_some_and(|ua| ua.starts_with("Mozilla/5.0")));
+    // Without this header the site serves a page with no post in it.
+    assert_eq!(header(&page, "sec-fetch-mode"), Some("navigate"));
 
     let query = requests.recv().expect("query request");
     assert!(query.starts_with("POST /graphql/query "), "{query}");

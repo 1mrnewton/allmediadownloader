@@ -23,6 +23,10 @@ const QUERY_PATH: &str = "/graphql/query";
 /// The site answers its own web app, so the requests look like a browser's.
 const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 \
     (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+/// The page request says it is a person opening a link. Without this the
+/// site answers with its "not available" view and no post in the page.
+const FETCH_MODE_HEADER: &str = "Sec-Fetch-Mode";
+const FETCH_MODE: &str = "navigate";
 const APP_ID: &str = "936619743392459";
 const APP_ID_HEADER: &str = "X-IG-App-ID";
 const TOKEN_HEADER: &str = "X-FB-LSD";
@@ -163,10 +167,15 @@ struct Page {
 }
 
 async fn fetch_page(cx: &ExtractCx, url: &Url) -> Result<Page, ExtractError> {
+    let patches = cx.patches();
     let headers = [
-        ("User-Agent", cx.patches().str(ID, "user_agent", USER_AGENT)),
+        ("User-Agent", patches.str(ID, "user_agent", USER_AGENT)),
         ("Accept", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8"),
         ("Accept-Language", "en-US,en;q=0.9"),
+        (
+            patches.str(ID, "fetch_mode_header", FETCH_MODE_HEADER),
+            patches.str(ID, "fetch_mode", FETCH_MODE),
+        ),
     ];
     let response = cx
         .get(url, &headers)
