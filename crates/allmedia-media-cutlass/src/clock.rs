@@ -15,6 +15,10 @@
 //!   given time, never from the sum of the lengths, nothing adds up. A step
 //!   back counts as rounding up to [`ROUNDING`], or when the sample is still
 //!   decoded after the one before it, whose length was then overstated.
+//! - **An overlap in one track is that track's own.** When a track steps
+//!   back by up to [`LONGEST_OVERLAP`] and another carries on where it was,
+//!   the clock did not break. All samples keep their times, and those of the
+//!   overlap, for which the output has no room, pass by in an instant.
 //! - **A stretch with nothing in it is held**, up to [`LONGEST_HOLE`]: a
 //!   piece is missing, and everything after it keeps its time. What counts
 //!   is the stretch in which *no* track has a sample. A track that stops
@@ -56,6 +60,10 @@ pub(crate) const LONGEST_HOLE: Time = 10 * SECOND;
 /// A step back of up to this much is rounding in the input's times.
 const ROUNDING: Time = SECOND / 20;
 
+/// The longest step back in one track that is taken as an overlap in that
+/// track when another track carries on.
+const LONGEST_OVERLAP: Time = SECOND;
+
 /// How far past the end of a stretch a track may still carry it on, when
 /// another track has moved to the next one already. Tracks do not end at
 /// the same instant.
@@ -90,8 +98,9 @@ struct Stretch {
     first: Time,
     /// The furthest end of any sample while this is the newest stretch.
     reach: Time,
-    /// How far the clock jumped to get here, in either direction.
-    jump: Time,
+    /// How far back the clock jumped to get here; negative for a jump
+    /// forward.
+    back: Time,
     /// What each track had to say about the break before this stretch.
     crossings: Vec<Crossing>,
     /// What is taken off the times of this stretch, once it is known.
@@ -116,7 +125,7 @@ enum Verdict {
     StayApart,
     /// It belongs to the newest stretch.
     Join,
-    /// The clock broke, by this much.
+    /// The clock broke and jumped this far back.
     Break(Time),
 }
 
@@ -160,11 +169,18 @@ impl Clock {
             Some(position) => self.judge(position, at),
         };
         let stretch = match verdict {
-            Verdict::Break(jump) => {
+            Verdict::Break(back) => {
+                // After a short step back the other tracks may well be past
+                // it already.
+                let reached = self
+                    .stretches
+                    .last()
+                    .filter(|_| (0..=LONGEST_OVERLAP).contains(&back))
+                    .map_or(end, |before| before.reach);
                 self.stretches.push(Stretch {
                     first: at,
-                    reach: end,
-                    jump,
+                    reach: end.max(reached),
+                    back,
                     crossings: vec![Crossing::default(); self.tracks.len()],
                     correction: None,
                 });
@@ -236,14 +252,14 @@ impl Clock {
             return if follows && at <= current.reach + LONGEST_HOLE {
                 Verdict::Stay
             } else {
-                Verdict::Break(back.abs())
+                Verdict::Break(back)
             };
         }
 
         // Another track has moved on. This one may still have samples from
         // before the break to come.
         let before = &self.stretches[newest - 1];
-        let tail = LONGEST_TAIL.min(current.jump / 2);
+        let tail = LONGEST_TAIL.min(current.back.abs() / 2);
         if position.stretch + 1 == newest
             && follows
             && back.abs() <= ROUNDING
@@ -257,7 +273,7 @@ impl Clock {
         if follows && -back <= LONGEST_HOLE {
             return Verdict::StayApart;
         }
-        Verdict::Break(back.abs())
+        Verdict::Break(back)
     }
 
     /// What to take off the decode times of `track` in `stretch`, in the
@@ -285,6 +301,7 @@ impl Clock {
             .unwrap_or(stretch.first);
         let mut smallest: Option<Time> = None;
         for (track, crossing) in self.tracks.iter().zip(&stretch.crossings) {
+            let overlap = (0..=LONGEST_OVERLAP).contains(&stretch.back);
             let from = match (crossing.from, track.position) {
                 (Some(from), _) => from,
                 // It has had no sample yet, or its first one is here.
@@ -292,8 +309,22 @@ impl Clock {
                 (None, Some(position)) if position.stretch >= index => continue,
                 (None, Some(_)) if track.apart_from >= Some(index) => continue,
                 (None, Some(_)) if !now => return None,
+                // It was there when the step came and has not made it.
+                (None, Some(position))
+                    if overlap && position.end >= stretch.first + stretch.back - ROUNDING =>
+                {
+                    return self.stretches[position.stretch].correction;
+                }
                 (None, Some(position)) => (position.stretch, position.end),
             };
+            if let Some(head) = crossing.head
+                && overlap
+                && head - from.1 >= -ROUNDING
+            {
+                // The clock went on for this track. The step was an overlap
+                // in another one, whose samples are to keep their times.
+                return self.stretches[from.0].correction;
+            }
             let ended = from.1 - self.stretches[from.0].correction.unwrap_or(0);
             let room = crossing.head.unwrap_or(earliest) - ended;
             smallest = Some(smallest.map_or(room, |smallest| smallest.min(room)));
@@ -336,11 +367,19 @@ mod tests {
         [90, 48][track]
     }
 
-    /// Places a run of one track from `from` to `to`, as one long sample,
-    /// and returns its stretch.
+    /// Places a run of one track from `from` to `to`, in samples of 10 ms
+    /// or, over a tenth of a second, of a tenth of the run. Returns the
+    /// stretch of the last.
     fn run(clock: &mut Clock, track: usize, from: i64, to: i64) -> usize {
-        let length = u32::try_from((to - from) * scale(track)).expect("a length");
-        clock.place(track, from * scale(track), length)
+        let step = ((to - from) / 10).max(10);
+        let mut stretch = 0;
+        let mut at = from;
+        while at < to {
+            let length = u32::try_from(step.min(to - at) * scale(track)).expect("a length");
+            stretch = clock.place(track, at * scale(track), length);
+            at += step;
+        }
+        stretch
     }
 
     /// What is known of a correction, in milliseconds.
@@ -366,10 +405,33 @@ mod tests {
     }
 
     #[test]
+    fn an_overlap_in_one_track_only_is_not_a_break() {
+        for (stepping, going) in [(PICTURE, SOUND), (SOUND, PICTURE)] {
+            let mut clock = clock();
+            // Pieces of 500 ms that start 200 ms early, against pieces of
+            // 500 ms that do not, until they are 60 s apart.
+            for piece in 0..300 {
+                let stepped = run(&mut clock, stepping, piece * 300, piece * 300 + 500);
+                let went = run(&mut clock, going, piece * 500, piece * 500 + 500);
+                assert_eq!(off(&mut clock, stepped, false), Some(0), "{piece}");
+                assert_eq!(off(&mut clock, went, false), Some(0), "{piece}");
+            }
+        }
+        // The same step in both is a break.
+        let mut clock = clock();
+        run(&mut clock, PICTURE, 0, 500);
+        run(&mut clock, SOUND, 0, 500);
+        run(&mut clock, PICTURE, 300, 800);
+        run(&mut clock, SOUND, 300, 800);
+        assert_eq!(off(&mut clock, 1, false), Some(-200));
+    }
+
+    #[test]
     fn an_overstated_length_is_not_a_break() {
         let mut clock = clock();
         run(&mut clock, PICTURE, 0, 40);
-        run(&mut clock, PICTURE, 40, 3000);
+        let length = u32::try_from(2960 * scale(PICTURE)).expect("a length");
+        assert_eq!(clock.place(PICTURE, 40 * scale(PICTURE), length), 0);
         assert_eq!(run(&mut clock, PICTURE, 80, 120), 0);
     }
 
@@ -472,15 +534,24 @@ mod tests {
     #[test]
     fn a_track_that_does_not_come_is_not_waited_for_when_asked_now() {
         let mut clock = clock();
-        run(&mut clock, PICTURE, 0, 1000);
-        run(&mut clock, SOUND, 0, 1100);
-        run(&mut clock, PICTURE, 0, 1000);
+        run(&mut clock, PICTURE, 0, 2000);
+        run(&mut clock, SOUND, 0, 2100);
+        run(&mut clock, PICTURE, 0, 2000);
         assert_eq!(off(&mut clock, 1, false), None);
         // The new picture waits for the end of the sound.
-        assert_eq!(off(&mut clock, 1, true), Some(-1100));
+        assert_eq!(off(&mut clock, 1, true), Some(-2100));
         // The sound that comes after all goes by the same correction.
         assert_eq!(run(&mut clock, SOUND, 600, 1000), 1);
-        assert_eq!(off(&mut clock, 1, false), Some(-1100));
+        assert_eq!(off(&mut clock, 1, false), Some(-2100));
+
+        // After a short step it is taken to have gone on, if it was there.
+        for (sound_ends, wanted) in [(2000, 0), (1000, -200)] {
+            let mut clock = self::clock();
+            run(&mut clock, PICTURE, 0, 2000);
+            run(&mut clock, SOUND, 0, sound_ends);
+            run(&mut clock, PICTURE, 1800, 2400);
+            assert_eq!(off(&mut clock, 1, true), Some(wanted));
+        }
     }
 
     #[test]
