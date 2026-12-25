@@ -23,6 +23,9 @@ GET OPTIONS:
     -l, --limit <RATE>          Speed limit, e.g. 500K, 2M, 1.5MB (per second)
     -H, --header <'K: V'>       Extra request header (repeatable)
 
+OPTIONS OF GET AND INFO:
+    -v, --verbose               Show the log while the command runs, in more detail
+
 Without --output or --dir, files are saved in the folder that
 ALLMEDIA_DOWNLOAD_DIR names, else in the current folder.
 
@@ -32,12 +35,18 @@ FORMAT EXAMPLES:
     -f ba                       Audio only
     -f <ID>                     The format with this id in `amd info`
 
-Press Ctrl-C to pause. Run the same command again to resume.";
+Press Ctrl-C to pause. Run the same command again to resume.
+
+What happened, and why a download failed, is in the log file. It holds no
+logins, no header values and no queries of links. At 1 MiB it is renamed to
+amd.log.1 and a new one starts; if several commands do that at the same
+moment, all that was in it can be lost. ALLMEDIA_LOG sets how much is written:
+error, warn, info (the default) or debug.";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
     Get(GetArgs),
-    Info { url: String },
+    Info { url: String, verbose: bool },
     Help,
     Version,
 }
@@ -54,6 +63,8 @@ pub(crate) struct GetArgs {
     pub(crate) connections: Option<usize>,
     pub(crate) limit: Option<u64>,
     pub(crate) headers: Vec<(String, String)>,
+    /// Copy the log to standard error, with more in it.
+    pub(crate) verbose: bool,
 }
 
 pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
@@ -66,9 +77,11 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, S
         "-V" | "--version" => Ok(Command::Version),
         "info" => {
             let mut url = None;
+            let mut verbose = false;
             for arg in args {
                 match arg.as_str() {
                     "-h" | "--help" => return Ok(Command::Help),
+                    "-v" | "--verbose" => verbose = true,
                     flag if flag.starts_with('-') => {
                         return Err(format!("unknown option `{flag}`"));
                     }
@@ -79,7 +92,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, S
                 }
             }
             let url = url.ok_or("`amd info` needs a URL")?;
-            Ok(Command::Info { url })
+            Ok(Command::Info { url, verbose })
         }
         "get" => parse_get(args),
         other => Err(format!("unknown command `{other}`")),
@@ -93,6 +106,7 @@ fn parse_get(mut args: impl Iterator<Item = String>) -> Result<Command, String> 
         match arg.as_str() {
             "-h" | "--help" => return Ok(Command::Help),
             "--force" => out.force = true,
+            "-v" | "--verbose" => out.verbose = true,
             "-f" | "--format" => out.format = Some(value(&arg)?),
             "-o" | "--output" => out.output = Some(value(&arg)?.into()),
             "-d" | "--dir" => out.dir = Some(value(&arg)?.into()),
@@ -117,8 +131,9 @@ fn parse_get(mut args: impl Iterator<Item = String>) -> Result<Command, String> 
                 let (k, val) = v
                     .split_once(':')
                     .ok_or(format!("header `{v}` must look like 'Name: value'"))?;
-                out.headers
-                    .push((k.trim().to_owned(), val.trim().to_owned()));
+                let (k, val) = (k.trim(), val.trim());
+                check_header(k, val)?;
+                out.headers.push((k.to_owned(), val.to_owned()));
             }
             flag if flag.starts_with('-') => return Err(format!("unknown option `{flag}`")),
             url if out.url.is_empty() => out.url = url.to_owned(),
@@ -135,6 +150,19 @@ fn parse_get(mut args: impl Iterator<Item = String>) -> Result<Command, String> 
         return Err("--force only goes with --output".into());
     }
     Ok(Command::Get(out))
+}
+
+/// Refuses a header that HTTP has no way to send (RFC 9110, sections 5.1 and
+/// 5.5), which is a typing mistake.
+fn check_header(name: &str, value: &str) -> Result<(), String> {
+    let in_name = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+    if name.is_empty() || !name.bytes().all(in_name) {
+        return Err(format!("`{name}` isn't a valid header name"));
+    }
+    if value.bytes().any(|b| b.is_ascii_control() && b != b'\t') {
+        return Err(format!("the value of the header `{name}` isn't valid"));
+    }
+    Ok(())
 }
 
 /// `500`, `500K`, `2M`, `1.5MB`, `1G` → bytes per second (binary units).
@@ -192,6 +220,19 @@ mod tests {
     }
 
     #[test]
+    fn headers_may_hold_what_http_can_send() {
+        let Ok(Command::Get(g)) = p(&["get", "u", "-H", "x_a.b: é\t=:;", "-H", "Empty:"]) else {
+            panic!()
+        };
+        let headers: Vec<(&str, &str)> = g
+            .headers
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(headers, [("x_a.b", "é\t=:;"), ("Empty", "")]);
+    }
+
+    #[test]
     fn errors() {
         assert!(p(&["get"]).is_err());
         assert!(p(&["get", "u", "-c", "0"]).is_err());
@@ -201,6 +242,9 @@ mod tests {
         assert!(p(&["get", "u", "-f"]).is_err());
         assert!(p(&["get", "u", "--force"]).is_err(), "needs --output");
         assert!(p(&["get", "u", "-l", "0.0001K"]).is_err());
+        for header in ["Bad Name: x", ": x", "Näme: x", "X: a\nb", "no colon"] {
+            assert!(p(&["get", "u", "-H", header]).is_err(), "{header:?}");
+        }
         assert!(p(&["info"]).is_err());
         assert!(p(&["info", "u", "v"]).is_err());
         assert!(p(&["info", "--bogus"]).is_err());
@@ -216,7 +260,24 @@ mod tests {
         assert_eq!(p(&["info", "--help"]), Ok(Command::Help));
         assert_eq!(p(&["info", "u", "-h"]), Ok(Command::Help));
         assert_eq!(p(&["-V"]), Ok(Command::Version));
-        assert_eq!(p(&["info", "u"]), Ok(Command::Info { url: "u".into() }));
+    }
+
+    #[test]
+    fn verbose_goes_with_both_commands() {
+        for (args, want) in [
+            (&["info", "u"][..], false),
+            (&["info", "-v", "u"], true),
+            (&["info", "u", "--verbose"], true),
+        ] {
+            let url = "u".into();
+            assert_eq!(p(args), Ok(Command::Info { url, verbose: want }));
+        }
+        for (args, want) in [(&["get", "u"][..], false), (&["get", "-v", "u"], true)] {
+            let Ok(Command::Get(g)) = p(args) else {
+                panic!("{args:?}")
+            };
+            assert_eq!(g.verbose, want);
+        }
     }
 
     #[test]

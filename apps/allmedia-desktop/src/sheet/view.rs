@@ -1,0 +1,1248 @@
+//! The sheet on screen: a header and a footer that stay, and between them a
+//! body that scrolls.
+
+use std::{cell::Cell, path::PathBuf, rc::Rc, time::Duration};
+
+use gpui::{
+    Animation, AnimationExt, AnyElement, App, Context, DismissEvent, Div, Entity, EventEmitter,
+    FocusHandle, Focusable, IntoElement, KeyDownEvent, Pixels, Render, ScrollHandle, SharedString,
+    Stateful, Window, canvas, div, ease_out_quint, point, prelude::*, px, quadratic,
+};
+
+use super::{
+    choice::{Choice, Choosing, Row},
+    list,
+    offer::{Contents, FormatOffer, Offer, Preset, PresetOffer, Size, SubtitleOffer},
+    parts,
+    scrollbar::Scrollbar,
+    words,
+};
+use crate::{
+    format, paths,
+    theme::{
+        BORDER, BUTTON_MIN_W, BUTTON_PRIMARY_MIN_W, CHECKBOX, CONTROL_LG, CONTROL_SM,
+        FMT_COL_BITRATE, FMT_COL_CONTAINS, FMT_COL_QUALITY, FMT_COL_SIZE, FeaturesExt,
+        LIST_COL_DURATION, LIST_COL_NUMBER, MS_PANEL_IN, MS_PANEL_OUT, OneLine, PANEL_RISE,
+        PRESET_ROW_H, ReduceMotion, SHEET_LABEL_W, SHEET_TOP, SHEET_W, SHEET_WINDOW_MARGIN, SP_4,
+        SP_8, SP_12, SP_16, TABLE_HEADER_H, TABLE_ROW_H, TEXT_MD, TEXT_MD_STRONG, TEXT_SM,
+        TEXT_SM_STRONG, TextExt, Theme, features_data,
+    },
+    ui::{Button, ButtonKind, ButtonSize, Check, Checkbox, Select, TooltipExt, cut_text},
+};
+
+/// What stands in a table cell that has no value.
+const NO_VALUE: &str = "–";
+const TITLE_LINES: usize = 2;
+/// The button over the formats table, with room for its focus ring.
+const TABLE_BUTTON_ROW_H: f32 = CONTROL_SM + 2. * SP_4;
+
+/// What the user did.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum SheetEvent {
+    /// The sheet stays, with its button busy, until it is closed or told
+    /// what went wrong.
+    Download {
+        choice: Choice,
+        /// The preset is to be the default from now on.
+        remember: bool,
+        folder: PathBuf,
+        /// The language of the sound, when the video offers a choice.
+        sound: Option<String>,
+        subtitles: Option<SubtitleOffer>,
+    },
+    /// The sheet is closing by itself.
+    Cancel,
+    ChangeFolder,
+    /// The link has expired and the page is to be read again. The sheet
+    /// waits for [`FormatSheet::set_offer`].
+    ReadAgain,
+    OpenSettings,
+}
+
+/// What went wrong while the sheet is open (§5.10.3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Message {
+    /// Nothing can be downloaded without ffmpeg, and it is not there.
+    NeedsFfmpeg,
+    Expired,
+    /// The choice does not fit. Shown until another one is chosen that does,
+    /// or that may: one of unknown size is let through, to be refused in its
+    /// turn.
+    NoSpace {
+        disk: SharedString,
+        free: u64,
+    },
+}
+
+pub(crate) struct Options {
+    pub(crate) folder: PathBuf,
+    /// The default from the settings, chosen when the sheet opens.
+    pub(crate) preset: Preset,
+}
+
+/// The top of a group of rows in the body, as if the body were not scrolled.
+type Place = Rc<Cell<Pixels>>;
+
+pub(crate) struct FormatSheet {
+    offer: Offer,
+    default: Preset,
+    chosen: Choosing,
+    remember: bool,
+    folder: PathBuf,
+    message: Option<Message>,
+    /// The choice is the one the message was about, whatever is known of its
+    /// size.
+    refused: bool,
+    busy: bool,
+    closing: bool,
+    sound: Option<Entity<Select>>,
+    subtitles: Option<Entity<Select>>,
+
+    /// Holds the focus of everything in the sheet.
+    panel: FocusHandle,
+    /// The presets and the formats table: one radio group, one tab stop.
+    quality: FocusHandle,
+    table: FocusHandle,
+    /// The box for all videos and the videos: one tab stop.
+    list: FocusHandle,
+    cancel: FocusHandle,
+    /// The row of the list the keyboard is on. 0 is the box for all.
+    cursor: usize,
+    /// What had the focus before the sheet took it.
+    back: Option<FocusHandle>,
+
+    scroll: ScrollHandle,
+    scrollbar: Entity<Scrollbar>,
+    presets_at: Place,
+    table_button_at: Place,
+    formats_at: Place,
+    sound_at: Place,
+    subtitles_at: Place,
+    list_at: Place,
+    /// The choice is to come into sight once the rows have their places: they
+    /// are new, or something over them has come or gone.
+    to_reveal: bool,
+}
+
+impl EventEmitter<SheetEvent> for FormatSheet {}
+/// The sheet has faded out and is to be dropped.
+impl EventEmitter<DismissEvent> for FormatSheet {}
+
+impl Focusable for FormatSheet {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.panel.clone()
+    }
+}
+
+impl FormatSheet {
+    /// A sheet that takes the focus. The window draws it as the last child of
+    /// its root, which it covers, and drops it on [`DismissEvent`].
+    pub(crate) fn new(
+        offer: Offer,
+        options: Options,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        // The window that is not the active one draws no ring.
+        cx.observe_window_activation(window, |_, _, cx| cx.notify())
+            .detach();
+        // The view that opened it may be dropped, and the sheet with it.
+        cx.on_release_in(window, |sheet, window, cx| sheet.give_back(window, cx))
+            .detach();
+        let scroll = ScrollHandle::new();
+        let mut sheet = Self {
+            chosen: Choosing::new(&offer, options.preset),
+            default: options.preset,
+            remember: false,
+            folder: options.folder,
+            message: None,
+            refused: false,
+            busy: false,
+            closing: false,
+            sound: None,
+            subtitles: None,
+            panel: cx.focus_handle(),
+            quality: cx.focus_handle(),
+            table: cx.focus_handle(),
+            list: cx.focus_handle(),
+            cancel: cx.focus_handle(),
+            cursor: 0,
+            back: window.focused(cx),
+            scrollbar: cx.new(|_| Scrollbar::new(scroll.clone())),
+            scroll,
+            presets_at: Place::default(),
+            table_button_at: Place::default(),
+            formats_at: Place::default(),
+            sound_at: Place::default(),
+            subtitles_at: Place::default(),
+            list_at: Place::default(),
+            to_reveal: true,
+            offer,
+        };
+        sheet.offer_languages(None, None, cx);
+        // When a mouse press opens it, the element under the pointer would
+        // take the focus back.
+        window.prevent_default();
+        window.focus(sheet.home());
+        sheet
+    }
+
+    /// Shows a fresh offer for the same link and keeps what was chosen, as
+    /// far as it is still there. Whatever was wrong with the old one is over.
+    pub(crate) fn set_offer(&mut self, offer: Offer, cx: &mut Context<Self>) {
+        self.chosen = self.chosen.renewed(&self.offer, &offer, self.default);
+        let (sound, subtitles) = self.languages(cx);
+        let same_languages = self.offer.languages() == offer.languages();
+        self.offer = offer;
+        self.message = None;
+        self.busy = false;
+        self.cursor = 0;
+        self.to_reveal = true;
+        // The focus may be in one of the selects.
+        if !same_languages {
+            self.offer_languages(sound, subtitles, cx);
+        }
+        cx.notify();
+    }
+
+    /// Says what is wrong, or that it no longer is. The user can act again.
+    pub(crate) fn set_message(&mut self, message: Option<Message>, cx: &mut Context<Self>) {
+        let had_one = self.message.is_some();
+        self.message = message;
+        self.refused = self.message.is_some();
+        self.busy = false;
+        if self.message.is_some() {
+            // It stands at the top of the body.
+            self.scroll.set_offset(point(px(0.), px(0.)));
+            self.to_reveal = false;
+        } else if had_one {
+            self.to_reveal = true;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
+        self.busy = busy;
+        cx.notify();
+    }
+
+    pub(crate) fn set_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        self.folder = folder;
+        cx.notify();
+    }
+
+    /// Fades out and gives the focus back.
+    pub(crate) fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
+        self.closing = true;
+        self.give_back(window, cx);
+        if ReduceMotion::is_on(cx) {
+            cx.emit(DismissEvent);
+            return;
+        }
+        cx.spawn(async move |sheet, cx| {
+            let fade = Duration::from_millis(MS_PANEL_OUT);
+            cx.background_executor().timer(fade).await;
+            // The window may be gone by now.
+            let _ = sheet.update(cx, |_, cx| cx.emit(DismissEvent));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    // ---- state ------------------------------------------------------------------
+
+    /// The selects for the languages. `sound` and `subtitles` were chosen
+    /// before and stay when they are still offered.
+    fn offer_languages(
+        &mut self,
+        sound: Option<String>,
+        subtitles: Option<SubtitleOffer>,
+        cx: &mut Context<Self>,
+    ) {
+        (self.sound, self.subtitles) = (None, None);
+        let (sounds, offered) = self.offer.languages();
+        if sounds.len() > 1 {
+            let at = |lang| sounds.iter().position(|s| Some(&s.lang) == lang);
+            let chosen = at(sound.as_ref())
+                .or_else(|| sounds.iter().position(|s| s.original))
+                .unwrap_or(0);
+            let names: Vec<_> = sounds.iter().map(words::sound_name).collect();
+            self.sound = Some(cx.new(|cx| Select::new(names, chosen, cx)));
+        }
+        if !offered.is_empty() {
+            let at = subtitles.and_then(|was| offered.iter().position(|s| *s == was));
+            let names = std::iter::once(SharedString::from("None"))
+                .chain(offered.iter().map(words::subtitle_name));
+            // The first is None.
+            let chosen = at.map_or(0, |at| at + 1);
+            self.subtitles = Some(cx.new(|cx| Select::new(names, chosen, cx)));
+        }
+    }
+
+    fn languages(&self, cx: &App) -> (Option<String>, Option<SubtitleOffer>) {
+        let (sounds, subtitles) = self.offer.languages();
+        let chosen = |select: &Option<Entity<Select>>| Some(select.as_ref()?.read(cx).chosen());
+        let sound = chosen(&self.sound).and_then(|ix| sounds.get(ix));
+        let subtitle = chosen(&self.subtitles)
+            .and_then(|ix| ix.checked_sub(1))
+            .and_then(|ix| subtitles.get(ix));
+        (sound.map(|s| s.lang.clone()), subtitle.cloned())
+    }
+
+    /// Whether there is too little room for the choice, as far as is known.
+    fn lacks_space(&self) -> bool {
+        let Some(Message::NoSpace { free, .. }) = &self.message else {
+            return false;
+        };
+        self.refused || self.chosen.known_bytes(&self.offer) > *free
+    }
+
+    /// Changes the choice. What was refused before says nothing about a new
+    /// one.
+    fn change(&mut self, change: impl FnOnce(&mut Choosing, &Offer)) {
+        let before = self.chosen.choice(&self.offer);
+        change(&mut self.chosen, &self.offer);
+        if self.chosen.choice(&self.offer) != before {
+            self.refused = false;
+        }
+    }
+
+    /// Changes the row of the radio group.
+    fn change_row(&mut self, change: impl FnOnce(&mut Choosing, &Offer)) {
+        let lacked = self.lacks_space();
+        self.change(change);
+        // The message comes and goes above the rows and moves them.
+        self.to_reveal |= self.lacks_space() != lacked;
+    }
+
+    /// The choice, if it can be downloaded now.
+    fn ready(&self) -> Option<Choice> {
+        let stopped = matches!(self.message, Some(Message::NeedsFfmpeg | Message::Expired))
+            || self.lacks_space();
+        self.chosen.choice(&self.offer).filter(|_| !stopped)
+    }
+
+    /// Presses the primary button, whichever it is.
+    fn act(&mut self, cx: &mut Context<Self>) {
+        if self.busy || self.closing {
+            return;
+        }
+        let event = if self.message == Some(Message::Expired) {
+            SheetEvent::ReadAgain
+        } else {
+            let Some(choice) = self.ready() else {
+                return;
+            };
+            let (sound, subtitles) = self.languages(cx);
+            SheetEvent::Download {
+                choice,
+                remember: self.remembers(),
+                folder: self.folder.clone(),
+                sound,
+                subtitles,
+            }
+        };
+        self.busy = true;
+        cx.emit(event);
+        cx.notify();
+    }
+
+    fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.closing {
+            cx.emit(SheetEvent::Cancel);
+            self.close(window, cx);
+        }
+    }
+
+    /// Only a preset can become the default. A format of the table belongs to
+    /// this one video, so the box is off and out of use while one is chosen,
+    /// and comes back as it was.
+    fn can_remember(&self) -> bool {
+        matches!(self.chosen.row(), Some(Row::Preset(_)))
+    }
+
+    fn remembers(&self) -> bool {
+        self.remember && self.can_remember()
+    }
+
+    fn choose(&mut self, row: Row, window: &mut Window, cx: &mut Context<Self>) {
+        self.change_row(|chosen, offer| chosen.choose(offer, row));
+        window.focus(&self.quality);
+        cx.notify();
+    }
+
+    fn toggle_table(&mut self, cx: &mut Context<Self>) {
+        let default = self.default;
+        self.change_row(|chosen, offer| chosen.toggle_table(offer, default));
+        if self.chosen.table_open() {
+            // In a small window the table opens below the edge of the body.
+            let rows = TABLE_ROW_H * self.offer.formats().len() as f32;
+            let table = TABLE_BUTTON_ROW_H + TABLE_HEADER_H + rows;
+            self.reveal_row(&self.table_button_at, 0, table, cx);
+            // It may be far down in the table.
+            self.to_reveal |= matches!(self.chosen.row(), Some(Row::Format(_)));
+        }
+        cx.notify();
+    }
+
+    fn tick(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.cursor = row;
+        self.change(|chosen, offer| match row.checked_sub(1) {
+            None => chosen.tick_all(offer),
+            Some(video) => chosen.tick(offer, video),
+        });
+        window.focus(&self.list);
+        cx.notify();
+    }
+
+    // ---- keyboard ---------------------------------------------------------------
+
+    /// Where the focus goes when nothing else has it: the choice, or Cancel
+    /// when there is nothing to choose.
+    fn home(&self) -> &FocusHandle {
+        if self.has_quality() {
+            &self.quality
+        } else {
+            &self.cancel
+        }
+    }
+
+    fn has_quality(&self) -> bool {
+        self.chosen.has_rows(&self.offer)
+    }
+
+    fn has_videos(&self) -> bool {
+        self.offer.videos().iter().any(|v| v.reason.is_none())
+    }
+
+    fn give_back(&mut self, window: &mut Window, cx: &mut App) {
+        // The controls are inside the panel, but it may not have been drawn
+        // yet.
+        let ours = self.panel.contains_focused(window, cx) || self.home().is_focused(window);
+        if !ours {
+            return;
+        }
+        match self.back.take() {
+            Some(back) => window.focus(&back),
+            None => window.blur(),
+        }
+    }
+
+    /// Runs after a frame. A control that had the focus may be gone, and then
+    /// keys would go past the sheet to what lies behind.
+    fn keep_focus(sheet: Entity<Self>, window: &mut Window, cx: &mut App) {
+        let lost = |window: &mut Window, cx: &mut App| {
+            let this = sheet.read(cx);
+            let gone = !this.closing && !this.panel.contains_focused(window, cx);
+            gone && !parts::is_held(window)
+        };
+        if !lost(window, cx) {
+            return;
+        }
+        // A menu that has just taken the focus is drawn only now: look once
+        // more after that.
+        let before = window.focused(cx);
+        let sheet = sheet.downgrade();
+        window.on_next_frame(move |window, cx| {
+            let Some(sheet) = sheet.upgrade() else {
+                return;
+            };
+            let this = sheet.read(cx);
+            let still = window.focused(cx) == before && !this.closing;
+            if still && !this.panel.contains_focused(window, cx) {
+                let home = this.home().clone();
+                window.focus(&home);
+            }
+        });
+        window.refresh();
+    }
+
+    /// Return and Escape belong to the sheet, wherever the focus is in it.
+    /// Space presses the control that has the focus.
+    fn on_key_first(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // The menu of a select is over the sheet and answers first.
+        if event.keystroke.modifiers.modified() || parts::in_menu(window) {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "enter" => {
+                cx.stop_propagation();
+                // Held down since before the sheet opened, it is no answer.
+                if !event.is_held {
+                    self.act(cx);
+                }
+            }
+            "escape" => {
+                cx.stop_propagation();
+                self.cancel(window, cx);
+            }
+            _ => {}
+        }
+    }
+
+    /// Tab goes round inside, the arrows move the choice, and no other key
+    /// gets out.
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        if let Some(back) = parts::tab_direction(&event.keystroke) {
+            parts::cycle_focus(&self.panel, back, window, cx);
+            self.reveal_focused(window, cx);
+            cx.notify();
+            return;
+        }
+        if event.keystroke.modifiers.modified() {
+            return;
+        }
+        let in_list = self.list.is_focused(window);
+        match event.keystroke.key.as_str() {
+            "up" if in_list => self.move_cursor(false, cx),
+            "down" if in_list => self.move_cursor(true, cx),
+            "up" => self.step(false, window, cx),
+            "down" => self.step(true, window, cx),
+            "space" if in_list && !event.is_held => self.tick(self.cursor, window, cx),
+            // With nothing chosen yet, the first there is.
+            "space" if self.chosen.row().is_none() => self.step(true, window, cx),
+            _ => {}
+        }
+    }
+
+    fn step(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_quality() {
+            return;
+        }
+        self.change_row(|chosen, offer| chosen.step(offer, forward));
+        window.focus(&self.quality);
+        self.reveal_chosen(cx);
+        cx.notify();
+    }
+
+    fn move_cursor(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let videos = self.offer.videos();
+        let can = |row: &usize| *row == 0 || videos[*row - 1].reason.is_none();
+        let next = if forward {
+            (self.cursor + 1..=videos.len()).find(can)
+        } else {
+            (0..self.cursor).rev().find(can)
+        };
+        if let Some(next) = next {
+            self.cursor = next;
+            self.reveal_row(&self.list_at, next, TABLE_ROW_H, cx);
+            cx.notify();
+        }
+    }
+
+    /// Runs after a layout, which says where the choice is.
+    fn reveal_if_due(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.to_reveal) {
+            self.reveal_chosen(cx);
+            cx.notify();
+        }
+    }
+
+    fn reveal_chosen(&self, cx: &mut Context<Self>) {
+        match self.chosen.row() {
+            // The first row brings the label over it and a message back.
+            Some(Row::Preset(0)) => self.reveal(px(0.), px(0.), cx),
+            Some(Row::Preset(ix)) => self.reveal_row(&self.presets_at, ix, PRESET_ROW_H, cx),
+            Some(Row::Format(ix)) => self.reveal_row(&self.formats_at, ix, TABLE_ROW_H, cx),
+            None => {}
+        }
+    }
+
+    /// Brings what Tab has reached into sight, when it is in the body.
+    fn reveal_focused(&self, window: &Window, cx: &mut Context<Self>) {
+        let holds = |select: &Option<Entity<Select>>| {
+            let focus = select.as_ref().map(|select| select.focus_handle(cx));
+            focus.is_some_and(|focus| focus.contains_focused(window, cx))
+        };
+        if self.quality.is_focused(window) {
+            self.reveal_chosen(cx);
+        } else if self.table.is_focused(window) {
+            self.reveal_row(&self.table_button_at, 0, TABLE_BUTTON_ROW_H, cx);
+        } else if holds(&self.sound) {
+            self.reveal_row(&self.sound_at, 0, PRESET_ROW_H, cx);
+        } else if holds(&self.subtitles) {
+            self.reveal_row(&self.subtitles_at, 0, PRESET_ROW_H, cx);
+        } else if self.list.is_focused(window) {
+            self.reveal_row(&self.list_at, self.cursor, TABLE_ROW_H, cx);
+        }
+    }
+
+    fn reveal_row(&self, group: &Place, ix: usize, height: f32, cx: &mut Context<Self>) {
+        let top = group.get() + px(height) * ix as f32 - self.scroll.bounds().top();
+        self.reveal(top, top + px(height), cx);
+    }
+
+    /// Scrolls the body as little as brings this part of it into sight, or
+    /// the beginning of it when it is too long.
+    fn reveal(&self, top: Pixels, bottom: Pixels, cx: &mut Context<Self>) {
+        let (offset, view) = (self.scroll.offset(), self.scroll.bounds().size.height);
+        let margin = px(SP_8);
+        let y = if top + offset.y < margin {
+            (margin - top).min(px(0.))
+        } else if bottom + offset.y > view - margin {
+            (view - margin - bottom).max(margin - top)
+        } else {
+            return;
+        };
+        if y == offset.y {
+            return;
+        }
+        self.scroll.set_offset(point(offset.x, y));
+        self.scrollbar.update(cx, Scrollbar::show);
+    }
+
+    #[cfg(test)]
+    pub(super) fn scrolled(&self, _: &App) -> Pixels {
+        self.scroll.offset().y
+    }
+
+    #[cfg(test)]
+    pub(super) fn all_box(&self) -> Check {
+        self.chosen.all(&self.offer)
+    }
+
+    // ---- drawing ----------------------------------------------------------------
+
+    fn header(&self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let picture = self.offer.picture.as_ref();
+        let picture = picture.and_then(|picture| parts::thumbnail(picture, t, window, cx));
+        let under = words::under_heading(&self.offer);
+        div()
+            .debug_selector(|| "header".into())
+            .flex()
+            .flex_none()
+            .items_start()
+            .gap(px(SP_12))
+            .p(px(SP_16))
+            .border_b(px(BORDER))
+            .border_color(t.border_hairline)
+            .children(picture)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        cut_text("title", words::heading(&self.offer), TITLE_LINES)
+                            .text(TEXT_MD_STRONG)
+                            .text_color(t.text_primary),
+                    )
+                    .when(!under.is_empty(), |text| {
+                        text.child(
+                            cut_text("facts", under, 1)
+                                .text(TEXT_SM)
+                                .text_color(t.text_secondary),
+                        )
+                    }),
+            )
+    }
+
+    fn body(&self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let scrollbar = self.scrollbar.clone();
+        let content = div()
+            .flex()
+            .flex_col()
+            .px(px(SP_16))
+            .py(px(SP_8))
+            .children(self.message(t))
+            .child(parts::section("Quality", None, t).debug_selector(|| "quality".into()))
+            .child(self.presets(t, window, cx))
+            .map(|body| match &self.offer.contents {
+                Contents::One { formats, .. } => body
+                    .when(!formats.is_empty(), |body| {
+                        body.child(self.table_button(formats.len(), window, cx))
+                    })
+                    .when(self.chosen.table_open(), |body| {
+                        body.child(self.table(formats, t, window, cx))
+                    })
+                    .children(
+                        self.sound.as_ref().map(|sound| {
+                            language("Sound", sound, t).child(self.place(&self.sound_at))
+                        }),
+                    )
+                    .children(self.subtitles.as_ref().map(|subtitles| {
+                        language("Subtitles", subtitles, t).child(self.place(&self.subtitles_at))
+                    }))
+                    .when(self.subtitles.is_some(), |body| {
+                        body.child(
+                            div()
+                                .pl(px(SP_8 + SHEET_LABEL_W))
+                                .pr(px(SP_8))
+                                .pb(px(SP_4))
+                                .text(TEXT_SM)
+                                .text_color(t.text_tertiary)
+                                .child(SUBTITLES_HELP),
+                        )
+                    }),
+                Contents::Several(_) => body
+                    .child(self.videos_label(t))
+                    .child(self.videos(t, window, cx)),
+            });
+        // The scrollbar lies over the edge of what scrolls and stays.
+        div()
+            .debug_selector(|| "body".into())
+            .relative()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .child(
+                div()
+                    .id("body")
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .on_scroll_wheel(move |_, _, cx| scrollbar.update(cx, Scrollbar::show))
+                    .child(content),
+            )
+            .child(self.scrollbar.clone())
+    }
+
+    fn message(&self, t: &Theme) -> Option<Div> {
+        let danger = matches!(self.message, Some(Message::NoSpace { .. }));
+        Some(parts::message(danger, self.message_text()?, t))
+    }
+
+    /// What the message says now, if it still applies.
+    pub(super) fn message_text(&self) -> Option<String> {
+        Some(match self.message.as_ref()? {
+            Message::NeedsFfmpeg => {
+                "Every format of this video needs ffmpeg, and it isn’t installed.".to_owned()
+            }
+            Message::Expired => "This link has expired. The page has to be read again.".to_owned(),
+            Message::NoSpace { .. } if !self.lacks_space() => return None,
+            Message::NoSpace { disk, free } => {
+                // Without the whole size nobody can say how much is missing.
+                let needed = self.chosen.size(&self.offer).bytes();
+                let missing = needed
+                    .and_then(|needed| needed.checked_sub(*free))
+                    .filter(|missing| *missing > 0)
+                    .map_or_else(|| "some space".to_owned(), format::size);
+                format!(
+                    "Not enough space on {disk} for this. Free up {missing} or pick a smaller \
+                     format."
+                )
+            }
+        })
+    }
+
+    fn presets(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> Div {
+        let focus = self.quality.clone().tab_stop(self.has_quality());
+        let ringed = parts::shows_ring(&self.quality, window, cx);
+        let rows: Vec<_> = self
+            .offer
+            .presets
+            .iter()
+            .enumerate()
+            .map(|(ix, preset)| self.preset(ix, preset, ringed, t, cx))
+            .collect();
+        div()
+            .relative()
+            .track_focus(&focus)
+            .child(self.place(&self.presets_at))
+            .children(rows)
+    }
+
+    fn preset(
+        &self,
+        ix: usize,
+        offered: &PresetOffer,
+        ringed: bool,
+        t: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let chosen = self.chosen.row() == Some(Row::Preset(ix));
+        let available = offered.reason.is_none();
+        let facts = if self.offer.is_several() {
+            // Without all the sizes there is no total worth showing.
+            match self.chosen.total(&self.offer, ix) {
+                Size::Unknown => String::new(),
+                size => size.text(),
+            }
+        } else {
+            words::joined(
+                [offered.facts.to_string(), offered.size.text()]
+                    .iter()
+                    .filter(|fact| !fact.is_empty()),
+            )
+        };
+        parts::row(
+            ("preset", ix),
+            PRESET_ROW_H,
+            available,
+            ringed && chosen,
+            t,
+            cx,
+        )
+        .debug_selector(|| format!("preset {ix}"))
+        .gap(px(SP_8))
+        .child(parts::radio(chosen, available, t))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .one_line()
+                .text(if chosen { TEXT_MD_STRONG } else { TEXT_MD })
+                .text_color(if available {
+                    t.text_primary
+                } else {
+                    t.text_disabled
+                })
+                .child(offered.preset.name()),
+        )
+        .child(match &offered.reason {
+            Some(reason) => parts::reason(reason, t),
+            None => div()
+                .flex_none()
+                .text(TEXT_SM)
+                .text_color(t.text_secondary)
+                .whitespace_nowrap()
+                .child(facts),
+        })
+        .when(available, |row| {
+            row.on_click(cx.listener(move |sheet, _, window, cx| {
+                sheet.choose(Row::Preset(ix), window, cx);
+            }))
+        })
+    }
+
+    fn table_button(&self, formats: usize, window: &Window, cx: &mut Context<Self>) -> Div {
+        let sheet = cx.weak_entity();
+        let label = format!("All formats ({})", format::count(formats));
+        let row = div()
+            .relative()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(TABLE_BUTTON_ROW_H))
+            .child(self.place(&self.table_button_at));
+        row.child(
+            parts::disclosure(
+                "all-formats",
+                label.into(),
+                self.chosen.table_open(),
+                &self.table.clone().tab_stop(true),
+                move |_, cx| {
+                    let _ = sheet.update(cx, |sheet, cx| sheet.toggle_table(cx));
+                },
+                window,
+                cx,
+            )
+            .debug_selector(|| "all formats".into()),
+        )
+    }
+
+    fn table(
+        &self,
+        formats: &[FormatOffer],
+        t: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let ringed = parts::shows_ring(&self.quality, window, cx);
+        let rows: Vec<_> = formats
+            .iter()
+            .enumerate()
+            .map(|(ix, format)| self.format(ix, format, ringed, t, cx))
+            .collect();
+        let head = columns(div())
+            .h(px(TABLE_HEADER_H))
+            .px(px(SP_8))
+            .text(TEXT_SM)
+            .text_color(t.text_tertiary)
+            .child(div().flex_none().w(px(CHECKBOX)))
+            .child(cell(FMT_COL_QUALITY).child("Quality"))
+            .child(cell(FMT_COL_CONTAINS).child("Contains"))
+            .child(div().flex_1().min_w_0().child("Format"))
+            .child(cell(FMT_COL_BITRATE).justify_end().child("Bitrate"))
+            .child(cell(FMT_COL_SIZE).justify_end().child("Size"));
+        div().child(head).child(
+            div()
+                .relative()
+                .child(self.place(&self.formats_at))
+                .children(rows),
+        )
+    }
+
+    fn format(
+        &self,
+        ix: usize,
+        format: &FormatOffer,
+        ringed: bool,
+        t: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let chosen = self.chosen.row() == Some(Row::Format(ix));
+        let available = format.reason.is_none();
+        let (first, rest) = if available {
+            (t.text_primary, t.text_secondary)
+        } else {
+            (t.text_disabled, t.text_disabled)
+        };
+        let bitrate = format.bitrate_kbps.map(words::bitrate);
+        let row = parts::row(
+            ("format", ix),
+            TABLE_ROW_H,
+            available,
+            ringed && chosen,
+            t,
+            cx,
+        );
+        columns(row)
+            .debug_selector(|| format!("format {ix}"))
+            .text(TEXT_SM)
+            .text_color(rest)
+            .child(parts::radio(chosen, available, t))
+            .child(
+                cell(FMT_COL_QUALITY)
+                    .text_color(first)
+                    .when(chosen, |cell| cell.text(TEXT_SM_STRONG))
+                    .child(format.quality.clone().unwrap_or_else(|| NO_VALUE.into())),
+            )
+            .child(cell(FMT_COL_CONTAINS).child(words::contains(format.kind)))
+            .child(cut_text("format", format.format.clone(), 1).flex_1())
+            .map(|row| match &format.reason {
+                Some(reason) => row.child(
+                    cell(FMT_COL_BITRATE + SP_12 + FMT_COL_SIZE)
+                        .justify_end()
+                        .child(parts::reason(reason, t)),
+                ),
+                None => row
+                    .child(
+                        cell(FMT_COL_BITRATE)
+                            .justify_end()
+                            .child(bitrate.unwrap_or_else(|| NO_VALUE.to_owned())),
+                    )
+                    .child(cell(FMT_COL_SIZE).justify_end().child(format.size.text())),
+            })
+            .when(available, |row| {
+                row.on_click(cx.listener(move |sheet, _, window, cx| {
+                    sheet.choose(Row::Format(ix), window, cx);
+                }))
+            })
+    }
+
+    fn videos_label(&self, t: &Theme) -> Div {
+        let selected = format!(
+            "{} of {} selected",
+            format::count(self.chosen.ticked()),
+            format::count(self.offer.videos().len()),
+        );
+        parts::section("Videos", Some(selected.into()), t)
+    }
+
+    /// The box for all of them, then the videos. Only those in sight are
+    /// drawn: a playlist can have thousands.
+    fn videos(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> Div {
+        let available = self.has_videos();
+        let ringed = self.cursor == 0 && parts::shows_ring(&self.list, window, cx);
+        let all = parts::row("all", TABLE_ROW_H, available, ringed, t, cx)
+            .debug_selector(|| "all".into())
+            .gap(px(SP_12))
+            .child(parts::check_box(self.chosen.all(&self.offer), available, t))
+            .child(
+                div()
+                    .text(TEXT_MD)
+                    .text_color(if available {
+                        t.text_primary
+                    } else {
+                        t.text_disabled
+                    })
+                    .child("All"),
+            )
+            .when(available, |row| {
+                row.on_click(cx.listener(|sheet, _, window, cx| sheet.tick(0, window, cx)))
+            });
+        let draw = cx.processor(|sheet, range: std::ops::Range<usize>, window, cx| {
+            let t = Theme::of(cx);
+            let ringed = parts::shows_ring(&sheet.list, window, cx);
+            range
+                .map(|ix| sheet.video(ix, ringed, &t, cx).into_any_element())
+                .collect::<Vec<AnyElement>>()
+        });
+        div()
+            .relative()
+            .track_focus(&self.list.clone().tab_stop(available))
+            .child(self.place(&self.list_at))
+            .child(all)
+            .child(list::rows(self.offer.videos().len(), TABLE_ROW_H, draw))
+    }
+
+    fn video(&self, ix: usize, ringed: bool, t: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
+        let video = &self.offer.videos()[ix];
+        let available = video.reason.is_none();
+        let ink = |ink| if available { ink } else { t.text_disabled };
+        let ticked = Check::from(self.chosen.is_ticked(ix));
+        // The box for all is row 0.
+        let row = ix + 1;
+        parts::row(
+            ("video", ix),
+            TABLE_ROW_H,
+            available,
+            ringed && self.cursor == row,
+            t,
+            cx,
+        )
+        .debug_selector(|| format!("video {ix}"))
+        .gap(px(SP_12))
+        .text(TEXT_SM)
+        .child(parts::check_box(ticked, available, t))
+        .child(
+            cell(LIST_COL_NUMBER)
+                .justify_end()
+                .text_color(ink(t.text_tertiary))
+                .child(row.to_string()),
+        )
+        .child(
+            cut_text("title", video.title.clone(), 1)
+                .flex_1()
+                .text(TEXT_MD)
+                .text_color(ink(t.text_primary)),
+        )
+        .child(match &video.reason {
+            Some(reason) => parts::reason(reason, t),
+            None => cell(LIST_COL_DURATION)
+                .justify_end()
+                .text_color(t.text_secondary)
+                .children(video.duration.map(words::media_length)),
+        })
+        .when(available, |line| {
+            line.on_click(cx.listener(move |sheet, _, window, cx| sheet.tick(row, window, cx)))
+        })
+    }
+
+    fn footer(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
+        let remember = Checkbox::new("remember", "Use this quality from now on", self.remembers())
+            .disabled(!self.can_remember())
+            .on_change(cx.listener(|sheet, on: &bool, _, cx| {
+                sheet.remember = *on;
+                cx.notify();
+            }));
+        let cancel = Button::new("cancel", "Cancel")
+            .size(ButtonSize::Large)
+            .min_width(BUTTON_MIN_W)
+            .focus_handle(&self.cancel)
+            .on_press(cx.listener(|sheet, _, window, cx| sheet.cancel(window, cx)));
+        let settings = (self.message == Some(Message::NeedsFfmpeg)).then(|| {
+            Button::new("settings", "Settings…")
+                .size(ButtonSize::Large)
+                .on_press(cx.listener(|_, _, _, cx| cx.emit(SheetEvent::OpenSettings)))
+        });
+        div()
+            .debug_selector(|| "footer".into())
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap(px(SP_8))
+            .px(px(SP_16))
+            .py(px(SP_12))
+            .border_t(px(BORDER))
+            .border_color(t.border_hairline)
+            .child(
+                div().flex().h(px(CONTROL_SM)).child(
+                    div()
+                        .debug_selector(|| "remember box".into())
+                        .child(remember),
+                ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(SP_16))
+                    .h(px(CONTROL_LG))
+                    .child(self.save_to(t, cx))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .gap(px(SP_8))
+                            .child(cancel)
+                            .children(settings)
+                            .child(self.primary(cx)),
+                    ),
+            )
+    }
+
+    fn save_to(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
+        let whole = paths::shown(&self.folder);
+        let short = format::middle(&whole);
+        // The tooltip has all of a path that was shortened, by us or by the
+        // edge of its box.
+        let folder = if short == whole {
+            cut_text("folder", whole, 1)
+        } else {
+            div()
+                .id("folder")
+                .min_w_0()
+                .one_line()
+                .child(short)
+                .tip(whole)
+        };
+        div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap(px(SP_8))
+            .child(
+                div()
+                    .flex_none()
+                    .text(TEXT_SM)
+                    .text_color(t.text_tertiary)
+                    .child("Save to"),
+            )
+            .child(
+                folder
+                    .text(TEXT_MD)
+                    .text_color(t.text_secondary)
+                    .features(features_data()),
+            )
+            .child(
+                Button::new("change-folder", "Change…")
+                    .kind(ButtonKind::Quiet)
+                    .size(ButtonSize::Small)
+                    .on_press(cx.listener(|_, _, _, cx| cx.emit(SheetEvent::ChangeFolder))),
+            )
+    }
+
+    pub(super) fn primary_label(&self) -> String {
+        match self.chosen.ticked() {
+            _ if self.message == Some(Message::Expired) => "Read again".to_owned(),
+            0 => "Download".to_owned(),
+            ticked => format!("Download {}", format::count(ticked)),
+        }
+    }
+
+    fn primary(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let expired = self.message == Some(Message::Expired);
+        let button = Button::new("primary", self.primary_label())
+            .kind(ButtonKind::Primary)
+            .size(ButtonSize::Large)
+            .min_width(BUTTON_PRIMARY_MIN_W)
+            .disabled(!expired && self.ready().is_none())
+            // While it fades out it looks as it was pressed.
+            .busy(self.busy && !self.closing)
+            .on_press(cx.listener(|sheet, _, _, cx| sheet.act(cx)));
+        div().debug_selector(|| "primary".into()).child(button)
+    }
+
+    /// An unseen child that notes where the group it stands in begins.
+    fn place(&self, group: &Place) -> impl IntoElement + use<> {
+        let (group, scroll) = (group.clone(), self.scroll.clone());
+        canvas(
+            move |bounds, _, _| group.set(bounds.top() - scroll.offset().y),
+            |_, (), _, _| (),
+        )
+        .absolute()
+        .inset_0()
+    }
+}
+
+const SUBTITLES_HELP: &str =
+    "Saved inside the video when the format allows it, otherwise as a file beside it.";
+
+/// Lays the cells of a table row side by side.
+fn columns<E: Styled>(row: E) -> E {
+    row.flex().flex_none().items_center().gap(px(SP_12))
+}
+
+/// A cell of a fixed width. What it holds is never cut.
+fn cell(width: f32) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .w(px(width))
+        .whitespace_nowrap()
+}
+
+/// A row with a language to choose.
+fn language(name: &'static str, select: &Entity<Select>, t: &Theme) -> Div {
+    div()
+        .relative()
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(px(PRESET_ROW_H))
+        .px(px(SP_8))
+        .child(
+            div()
+                .flex_none()
+                .w(px(SHEET_LABEL_W))
+                .text(TEXT_MD)
+                .text_color(t.text_secondary)
+                .child(name),
+        )
+        .child(select.clone())
+}
+
+impl Render for FormatSheet {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = Theme::of(cx);
+        let tallest = window.viewport_size().height - px(SHEET_WINDOW_MARGIN);
+        let panel = parts::panel(&t)
+            .debug_selector(|| "sheet".into())
+            .track_focus(&self.panel)
+            .key_context(parts::DIALOG)
+            .capture_key_down(cx.listener(Self::on_key_first))
+            .on_key_down(cx.listener(Self::on_key))
+            .relative()
+            .flex()
+            .flex_col()
+            .w(px(SHEET_W))
+            .max_h(tallest)
+            .child(self.header(&t, window, cx))
+            .child(self.body(&t, window, cx))
+            .child(self.footer(&t, cx))
+            .child(
+                canvas(|_, _, _| (), {
+                    let sheet = cx.weak_entity();
+                    move |_, (), window, cx| {
+                        let laid_out = sheet.clone();
+                        cx.defer(move |cx| {
+                            let _ = laid_out.update(cx, Self::reveal_if_due);
+                        });
+                        window.on_next_frame(move |window, cx| {
+                            if let Some(sheet) = sheet.upgrade() {
+                                Self::keep_focus(sheet, window, cx);
+                            }
+                        });
+                    }
+                })
+                .absolute(),
+            );
+
+        // The scrim takes every press, and a press on it does nothing.
+        let scrim = div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_start()
+            .justify_center()
+            .pt(px(SHEET_TOP))
+            .bg(t.scrim);
+        if ReduceMotion::is_on(cx) {
+            return scrim.child(panel).into_any_element();
+        }
+        if self.closing {
+            let fade = Animation::new(Duration::from_millis(MS_PANEL_OUT)).with_easing(quadratic);
+            return scrim
+                .child(panel)
+                .with_animation("out", fade, |all, gone| all.opacity(1. - gone))
+                .into_any_element();
+        }
+        let rise = Animation::new(Duration::from_millis(MS_PANEL_IN)).with_easing(ease_out_quint());
+        scrim
+            .child(panel.with_animation("rise", rise.clone(), |panel, shown| {
+                panel.top(px(PANEL_RISE * (1. - shown)))
+            }))
+            .with_animation("in", rise, |all, shown| all.opacity(shown))
+            .into_any_element()
+    }
+}

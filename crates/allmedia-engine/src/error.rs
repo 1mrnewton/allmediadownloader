@@ -1,4 +1,8 @@
-use std::{error::Error, fmt, io};
+use std::{
+    error::Error,
+    fmt, io,
+    path::{Path, PathBuf},
+};
 
 use allmedia_net::{NetError, ProxyFailure};
 
@@ -11,6 +15,8 @@ pub enum EngineError {
     /// The HTTP layer failed. An error the engine reports names the address
     /// without a user name and password, also when a redirect named them.
     Net(NetError),
+    /// The disk failed: it is full, a file can't be opened, and so on. See
+    /// also [`EngineError::is_partial_file_gone`].
     Io(io::Error),
     /// The server broke the HTTP range contract (wrong `Content-Range`, a 200
     /// to a range request mid-download, a body shorter than promised, ...).
@@ -32,6 +38,31 @@ impl EngineError {
 
     pub(crate) fn file_changed(what: impl Into<String>) -> Self {
         Self::FileChanged(what.into())
+    }
+
+    /// Whether the download failed because its partial file went away while
+    /// it ran: it was moved or deleted, alone or with its folder, or its
+    /// disk was unplugged.
+    ///
+    /// What was downloaded went with it, so don't tell the user that
+    /// progress was kept. [`DownloadControl::resume_state`] still describes
+    /// the bytes that were in the file, and its count is not zero. Passing
+    /// it on is safe but only helps if the file comes back; otherwise the
+    /// next run finds it missing and starts from zero, creating the folder
+    /// again.
+    ///
+    /// Such an error is an [`EngineError::Io`] of the kind
+    /// [`io::ErrorKind::NotFound`]. Other errors can be that too (the
+    /// folder of the destination is missing, say), so ask this method
+    /// rather than the kind.
+    ///
+    /// It is noticed when a write fails or when the download is complete.
+    /// Most systems go on writing to a deleted file without complaint, so
+    /// it can take until the end.
+    ///
+    /// [`DownloadControl::resume_state`]: crate::DownloadControl::resume_state
+    pub fn is_partial_file_gone(&self) -> bool {
+        matches!(self, Self::Io(e) if e.get_ref().is_some_and(|e| e.is::<PartFileGone>()))
     }
 
     /// The server is refusing more work from us right now (429 Too Many
@@ -61,6 +92,29 @@ impl EngineError {
         }
     }
 }
+
+/// The reason inside an [`EngineError::Io`] for which
+/// [`EngineError::is_partial_file_gone`] is true.
+#[derive(Debug)]
+pub(crate) struct PartFileGone(PathBuf);
+
+impl PartFileGone {
+    pub(crate) fn error(path: &Path) -> io::Error {
+        io::Error::new(io::ErrorKind::NotFound, Self(path.to_owned()))
+    }
+}
+
+impl fmt::Display for PartFileGone {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "the partial file {} was moved or deleted during the download",
+            self.0.display()
+        )
+    }
+}
+
+impl Error for PartFileGone {}
 
 impl fmt::Display for EngineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -127,6 +181,51 @@ impl From<io::Error> for EngineError {
     }
 }
 
+/// Why [`reserve`](crate::reserve) didn't get a path.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ReserveError {
+    /// Something is there already: another download's partial file, most
+    /// likely. Try the next name.
+    Taken,
+    /// The file can't be created there. Another name in the same folder
+    /// won't help.
+    Io(io::Error),
+}
+
+impl fmt::Display for ReserveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Taken => f.write_str("the path of the partial file is taken"),
+            Self::Io(e) => write!(f, "couldn't create the partial file: {e}"),
+        }
+    }
+}
+
+impl Error for ReserveError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Taken => None,
+            Self::Io(e) => Some(e),
+        }
+    }
+}
+
+impl From<io::Error> for ReserveError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl From<ReserveError> for io::Error {
+    fn from(e: ReserveError) -> Self {
+        match e {
+            ReserveError::Taken => Self::new(io::ErrorKind::AlreadyExists, e),
+            ReserveError::Io(e) => e,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -168,6 +267,20 @@ mod tests {
             });
             assert_eq!(e.is_transient(), again, "{e}");
         }
+    }
+
+    #[test]
+    fn a_missing_partial_file_is_told_from_other_missing_files() {
+        let gone = EngineError::from(PartFileGone::error(Path::new("/d/a.bin.part")));
+        assert!(gone.is_partial_file_gone());
+        assert!(!gone.is_transient());
+        assert_eq!(
+            gone.to_string(),
+            "disk error: the partial file /d/a.bin.part was moved or deleted during the download"
+        );
+        let other = EngineError::from(io::Error::from(io::ErrorKind::NotFound));
+        assert!(!other.is_partial_file_gone());
+        assert!(!EngineError::LinkExpired.is_partial_file_gone());
     }
 
     #[test]

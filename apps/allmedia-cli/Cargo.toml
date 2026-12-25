@@ -16,12 +16,13 @@ path = "src/main.rs"
 
 [dependencies]
 allmedia-core.workspace = true
-# `amd info` still asks the extractors itself, until the core can look at a
-# link without adding a download.
+# Only for its `Selector`: a bad `-f` is refused before anything is written.
 allmedia-extract.workspace = true
-allmedia-extractors.workspace = true
-allmedia-net.workspace = true
+# The log file. By path: only the apps use it.
+allmedia-log = { path = "../../crates/allmedia-log" }
 tokio = { workspace = true, features = ["signal"] }
+# The tool's own lines in the log.
+tracing.workspace = true
 
 [dev-dependencies]
 allmedia-testkit.workspace = true

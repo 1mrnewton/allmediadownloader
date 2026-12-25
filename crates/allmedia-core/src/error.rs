@@ -75,6 +75,14 @@ impl Error for CoreError {
     }
 }
 
+impl CoreError {
+    /// Whether the core can't start because its database is open in another
+    /// process: another copy of the app, which may be about to end.
+    pub fn is_in_use(&self) -> bool {
+        matches!(self, Self::Store(StoreError::InUse { .. }))
+    }
+}
+
 impl From<StoreError> for CoreError {
     fn from(e: StoreError) -> Self {
         Self::Store(e)

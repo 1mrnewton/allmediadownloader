@@ -6,7 +6,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use allmedia_core::CoreError;
 use allmedia_log::Config;
 use gpui::{App, Global, actions};
 use tracing::{info, warn};
@@ -59,19 +58,6 @@ pub(crate) fn init(file: Option<PathBuf>, data: PathBuf, cx: &mut App) {
     });
 }
 
-/// Why the core refused a link, as the log may hold it. The core names a
-/// scheme it does not support, and what it takes for one in
-/// `name:password@host` is the name.
-pub(crate) fn refusal(link: &str, e: &CoreError) -> String {
-    let may_name_a_login = link.split_once(':').is_some_and(|(_, rest)| {
-        !rest.starts_with("//") && (rest.contains('@') || rest.contains("%40"))
-    });
-    match e {
-        CoreError::InvalidUrl(_) if may_name_a_login => "invalid link".to_owned(),
-        e => e.to_string(),
-    }
-}
-
 /// Opens a folder in the system's file manager. For a folder that does not
 /// exist, shows the closest thing above it that does: often what is in the
 /// way of making it.
@@ -114,32 +100,6 @@ mod tests {
         assert_eq!(closest(&file.join("data")), Some(file.as_path()));
     }
 
-    #[test]
-    fn a_refusal_names_no_login() {
-        let folders = Folders::new("refused");
-        let core = start_core(&folders.0).unwrap();
-        for (link, said) in [
-            ("name:pass@h.test/v", "invalid link"),
-            ("name:pass%40h.test/v", "invalid link"),
-            ("ftp:/name:pass@h.test/v", "invalid link"),
-            // Here the scheme is certain, or there is no login.
-            (
-                "ftp://name:pass@h.test/v",
-                "invalid link: ftp links aren't supported yet",
-            ),
-            (
-                "magnet:?xt=1",
-                "invalid link: magnet links aren't supported yet",
-            ),
-            ("h.test/v?t=1", "invalid link: relative URL without a base"),
-        ] {
-            let e = wait_for(core.add(AddRequest::new(link)), PATIENCE)
-                .unwrap()
-                .unwrap_err();
-            assert_eq!(refusal(link, &e), said, "{link}");
-        }
-    }
-
     /// The only test that starts the log: a process has one.
     #[test]
     fn a_failed_download_leaves_its_reason_in_the_log() {
@@ -164,8 +124,12 @@ mod tests {
         // The reason, as the log may hold it: without the link's query.
         let reason = reason.replace("?token=t0psecret", "");
         let text = fs::read_to_string(&file).unwrap();
-        let line = text.lines().find(|line| line.contains("download failed"));
-        assert!(line.unwrap().contains(&reason), "{reason}: {text}");
+        // Downloads of the tests beside this one may have failed as well.
+        let mut failed = text.lines().filter(|line| line.contains("download failed"));
+        assert!(
+            failed.any(|line| line.contains(&reason)),
+            "{reason}: {text}"
+        );
         assert!(!text.contains("token"), "{text}");
         assert!(!text.contains("t0psecret"), "{text}");
     }
