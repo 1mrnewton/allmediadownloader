@@ -18,6 +18,7 @@ use tokio::sync::broadcast::{Receiver, error::RecvError};
 use tracing::{error, info, warn};
 
 use crate::{
+    format::Day,
     input::{Submit, TextInput},
     paths,
     theme::{
@@ -73,6 +74,8 @@ pub(crate) struct MainView {
     columns: Columns,
     /// Total speed, one sample per second, newest last.
     speeds: VecDeque<u64>,
+    /// The day the rows are read on, which tells how they write a date.
+    today: Option<Day>,
     toasts: Entity<Toasts>,
     offers: Option<Rc<commands::Offers>>,
     /// The row menu and the dialog, while there is one.
@@ -165,7 +168,11 @@ impl MainView {
                 cx.background_executor()
                     .timer(Duration::from_millis(MS_SPEED_SAMPLE))
                     .await;
-                if this.update(cx, |v, cx| v.sample_speed(cx)).is_err() {
+                let told = this.update(cx, |v, cx| {
+                    v.sample_speed(cx);
+                    v.turn_page(cx);
+                });
+                if told.is_err() {
                     return;
                 }
             }
@@ -188,6 +195,7 @@ impl MainView {
             visible: Vec::new(),
             columns: Columns::default(),
             speeds: VecDeque::from(vec![0; SPEED_SAMPLES_METER]),
+            today: Day::today(),
             toasts: cx.new(|cx| Toasts::new(window, cx)),
             offers: None,
             row_menu: None,
@@ -306,6 +314,16 @@ impl MainView {
         }
         self.speeds.push_back(speed);
         cx.notify();
+    }
+
+    /// After midnight the times of today are those of yesterday, also in a
+    /// window where nothing else changes.
+    fn turn_page(&mut self, cx: &mut Context<Self>) {
+        let today = Day::today();
+        if self.today != today {
+            self.today = today;
+            cx.notify();
+        }
     }
 
     // ---- user actions -------------------------------------------------------

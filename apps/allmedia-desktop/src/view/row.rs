@@ -15,6 +15,7 @@ use super::{
     words::key,
 };
 use crate::{
+    format::Day,
     theme::{
         self, BORDER, COL_ACTIONS_W, COL_RATE_W, CONTROL_MD, FileKind, KeyboardNav, MARKER,
         NAME_MIN_W, OneLine, ROW_H, Ring, SLOT, SP_2, SP_4, SP_6, SP_8, SP_12, SP_16, TEXT_MD,
@@ -174,7 +175,7 @@ impl MainView {
             ..*t
         };
         base.child(progress_column(row, columns, &self.stage, &on_row))
-            .child(rate_column(row, t))
+            .child(rate_column(row, self.today, t))
             .map(|base| {
                 if columns.has_actions() {
                     let column = div()
@@ -635,8 +636,8 @@ fn progress_column(row: &Row, columns: Columns, stage: &Stage, t: &Theme) -> Div
         )
 }
 
-fn rate_column(row: &Row, t: &Theme) -> Div {
-    let (speed, left) = row.rate_text();
+fn rate_column(row: &Row, today: Option<Day>, t: &Theme) -> Div {
+    let (speed, time) = row.rate_text(today);
     two_lines()
         .flex_none()
         .items_end()
@@ -655,7 +656,7 @@ fn rate_column(row: &Row, t: &Theme) -> Div {
                 .h(px(TEXT_SM.line))
                 .text(TEXT_SM)
                 .text_color(t.text_tertiary)
-                .children(left),
+                .children(time),
         )
 }
 

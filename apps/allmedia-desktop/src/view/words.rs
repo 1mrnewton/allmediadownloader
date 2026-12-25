@@ -38,6 +38,11 @@ pub(super) mod key {
     pub(in crate::view) const CLEAR: &str = on_mac("Escape", "Esc");
 }
 
+/// How long a download still waits: `2nd in queue`.
+pub(super) fn queue_place(place: usize) -> String {
+    format!("{} in queue", format::ordinal(place))
+}
+
 /// What is asked before `count` downloads leave the list, of which `losing`
 /// have not finished and take the `on_disk` bytes they have with them. `only`
 /// is the name of a single one. `files` of them are finished and keep their

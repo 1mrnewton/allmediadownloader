@@ -11,7 +11,7 @@ use allmedia_core::{CoreEvent, JobId, JobProgress, JobState, JobView, Settings};
 
 use super::{failures, words};
 use crate::{
-    format,
+    format::{self, Day},
     theme::{COL_PROGRESS_NARROW_W, COL_PROGRESS_W, ROW_BREAK_ACTIONS, ROW_BREAK_PROGRESS},
 };
 
@@ -113,33 +113,46 @@ impl Row {
     }
 
     /// The facts after the state word, in order. The last one may be cut.
+    /// What the core does not know is left out.
     pub(super) fn facts(&self) -> Vec<String> {
-        let mut facts = Vec::new();
-        match self.state() {
-            // A sentence stands there instead: `failure_message`.
-            State::Failed => return facts,
+        let details = &self.job.details;
+        let host = || self.host();
+        let format = || details.format.as_deref().map(format::chosen_format);
+        let facts = match self.state() {
+            State::Queued => {
+                let place = details.queue_position;
+                [place.map(words::queue_place), host(), None]
+            }
+            State::FindingMedia | State::Paused => [host(), None, None],
+            // Without a size there is no split into connections to speak of,
+            // and what is there of the row says less.
+            State::Downloading if self.job.total.is_none() => [host(), None, None],
+            State::Downloading => {
+                let several = (self.connections > 1).then_some(self.connections);
+                let connections = several.map(|n| format!("{n} connections"));
+                [host(), format(), connections]
+            }
+            State::Done => [host(), format(), None],
             // The fact here is what it is doing, which the core does not
             // say yet.
-            State::Finishing => return facts,
-            State::Queued
-            | State::FindingMedia
-            | State::Downloading
-            | State::Paused
-            | State::Done => facts.extend(format::host(&self.job.url)),
-        }
-        // Without a size there is no split into connections to speak of.
-        if self.state() == State::Downloading && self.job.total.is_some() && self.connections > 1 {
-            facts.push(format!("{} connections", self.connections));
-        }
-        facts
+            State::Finishing => [None, None, None],
+            // A sentence stands there instead: `failure_message`.
+            State::Failed => [None, None, None],
+        };
+        facts.into_iter().flatten().collect()
+    }
+
+    /// The server the link names.
+    fn host(&self) -> Option<String> {
+        let known = self.job.details.host.clone();
+        known.or_else(|| format::host(&self.job.url))
     }
 
     /// What a failed row says after its state word. `folder` is where files
     /// are saved, as it is shown.
     pub(super) fn failure_message(&self, folder: &str) -> Option<String> {
         let reason = self.failure_detail()?;
-        let host = format::host(&self.job.url);
-        let kind = self.job.details.failure;
+        let (kind, host) = (self.job.details.failure, self.host());
         Some(failures::sentence(kind, reason, host.as_deref(), folder))
     }
 
@@ -178,16 +191,24 @@ impl Row {
         }
     }
 
-    /// The speed, and the time left when it is known. Only a transfer has
-    /// them; every other state leaves the column empty.
-    pub(super) fn rate_text(&self) -> (Option<String>, Option<String>) {
-        if self.state() != State::Downloading {
-            return (None, None);
+    /// The two lines of the last column: the speed of a transfer over the
+    /// time left, when that is known, and under nothing when a finished one
+    /// finished. Every other state leaves the column empty.
+    pub(super) fn rate_text(&self, today: Option<Day>) -> (Option<String>, Option<String>) {
+        match self.state() {
+            State::Downloading => (
+                Some(format::speed(self.speed)),
+                self.eta.map(format::time_left),
+            ),
+            State::Done => {
+                let finished = self.job.details.completed_at.zip(today);
+                (
+                    None,
+                    finished.and_then(|(at, today)| format::when(at, today)),
+                )
+            }
+            _ => (None, None),
         }
-        (
-            Some(format::speed(self.speed)),
-            self.eta.map(format::time_left),
-        )
     }
 
     /// Whether taking this row off the list throws away work: what an
@@ -1125,6 +1146,8 @@ impl Downloads {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
     use allmedia_core::{FailureKind, JobDetails};
 
     use super::*;
@@ -1664,6 +1687,54 @@ mod tests {
     }
 
     #[test]
+    fn a_queued_row_says_its_place_in_the_queue_first() {
+        let mut r = row(JobState::Queued, 0, None);
+        r.job.details.queue_position = Some(2);
+        // The format waits until there is a transfer it says something about.
+        r.job.details.format = Some("1080p mp4".to_owned());
+        assert_eq!(r.facts(), ["2nd in queue", "example.com"]);
+        r.job.details.queue_position = Some(1);
+        assert_eq!(r.facts(), ["1st in queue", "example.com"]);
+        // The place is only told while there is one.
+        for state in every_state() {
+            if state != JobState::Queued {
+                r.job.state = state;
+                assert!(!r.facts().iter().any(|fact| fact.contains("queue")));
+            }
+        }
+    }
+
+    #[test]
+    fn a_media_row_names_the_chosen_format() {
+        let mut r = row(JobState::Downloading, 250, Some(1000));
+        r.connections = 8;
+        r.job.details.format = Some("1080p mp4".to_owned());
+        assert_eq!(r.facts(), ["example.com", "1080p MP4", "8 connections"]);
+        r.job.total = None;
+        assert_eq!(r.facts(), ["example.com"]);
+        r.job.state = JobState::Paused;
+        assert_eq!(r.facts(), ["example.com"]);
+        r.job.state = JobState::Completed;
+        assert_eq!(r.facts(), ["example.com", "1080p MP4"]);
+        r.job.details.format = Some("audio m4a".to_owned());
+        assert_eq!(r.facts(), ["example.com", "audio M4A"]);
+        // A plain file has none.
+        r.job.details.format = None;
+        assert_eq!(r.facts(), ["example.com"]);
+    }
+
+    #[test]
+    fn the_host_is_the_one_the_core_names() {
+        let mut r = row(JobState::Paused, 0, None);
+        r.job.details.host = Some("media.example.org".to_owned());
+        assert_eq!(r.facts(), ["media.example.org"]);
+        r.job.state = failed();
+        r.job.details.failure = Some(FailureKind::RateLimited);
+        let message = r.failure_message("Downloads").unwrap();
+        assert!(message.contains("media.example.org"), "{message}");
+    }
+
+    #[test]
     fn the_source_host_is_a_fact_of_the_states_that_name_it() {
         for state in [
             JobState::Queued,
@@ -1781,19 +1852,50 @@ mod tests {
 
     #[test]
     fn only_a_transfer_has_a_rate() {
+        let today = Day::today();
         let mut r = row(JobState::Downloading, 250, Some(1000));
         // The speed is always written, so the column does not blink.
-        assert_eq!(r.rate_text(), (Some("0 B/s".to_owned()), None));
+        assert_eq!(r.rate_text(today), (Some("0 B/s".to_owned()), None));
         r.speed = 3 * MB;
         r.eta = Some(292);
         assert_eq!(
-            r.rate_text(),
+            r.rate_text(today),
             (Some("3.00 MB/s".to_owned()), Some("4m 52s left".to_owned()))
         );
         for state in every_state() {
             if state != JobState::Downloading {
                 r.job.state = state;
-                assert_eq!(r.rate_text(), (None, None));
+                assert_eq!(r.rate_text(today), (None, None));
+            }
+        }
+    }
+
+    #[test]
+    fn a_done_row_says_when_it_finished() {
+        let today = Day::today();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let now = i64::try_from(now.as_millis()).unwrap();
+        let mut r = row(JobState::Completed, 1000, Some(1000));
+        r.job.details.completed_at = Some(now);
+        let (speed, time) = r.rate_text(today);
+        assert_eq!(speed, None);
+        let time = time.unwrap();
+        assert_eq!(Some(&time), format::when(now, today.unwrap()).as_ref());
+        // Long ago it is a date.
+        r.job.details.completed_at = Some(1_765_540_800_000);
+        let time = r.rate_text(today).1.unwrap();
+        assert!(time.ends_with(" Dec 2025"), "{time}");
+
+        // Nothing is made up: no time, or no calendar to tell it by.
+        assert_eq!(r.rate_text(None), (None, None));
+        r.job.details.completed_at = None;
+        assert_eq!(r.rate_text(today), (None, None));
+        // A time left over from before says nothing of another state.
+        r.job.details.completed_at = Some(now);
+        for state in every_state() {
+            if state != JobState::Completed {
+                r.job.state = state;
+                assert_ne!(r.rate_text(today).1.as_deref(), Some(time.as_str()));
             }
         }
     }
