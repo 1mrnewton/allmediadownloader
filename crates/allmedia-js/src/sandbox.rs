@@ -368,6 +368,23 @@ mod tests {
     }
 
     #[test]
+    fn a_stack_trace_limit_stored_in_one_call_and_replaced_in_the_next_is_let_go_of() {
+        let mut js = Sandbox::new(Limits::default()).expect("a sandbox");
+        js.run("Error.stackTraceLimit = { kept: 'for now' };")
+            .expect("run");
+        js.run("Error.stackTraceLimit = function () {};")
+            .expect("run");
+        js.run("Error.stackTraceLimit = 1;").expect("run");
+        assert_eq!(
+            js.eval("new Error('still fine').message"),
+            Ok(Value::from("still fine"))
+        );
+        tear_down(js);
+        let mut fresh = Sandbox::new(Limits::default()).expect("a sandbox");
+        assert_eq!(fresh.eval("6 * 7"), Ok(Value::Number(42.0)));
+    }
+
+    #[test]
     fn a_sandbox_can_be_sent_to_another_thread() {
         fn assert_send<T: Send>() {}
         assert_send::<Sandbox>();
