@@ -19,9 +19,9 @@ A multi-connection HTTP download engine ("download accelerator") for tokio apps.
 - **Never replaces a file by accident**: if anything is at the destination when
   the download is complete (a file, a folder, a link, also a broken one), it is
   left alone and the download is saved as `name (1).ext`, `name (2).ext`, and so
-  on. `Outcome::Completed` says where. The name is taken in one step with the
-  check, so nothing can slip in between. `DownloadOptions::replace` turns this
-  off; the old file is then replaced by the complete new one only.
+  on. `Outcome::Completed` says where. Checking the
+  name and taking it is one step for the system, so two programs never both get
+  it. `DownloadOptions::replace` turns this off; the old file is then replaced by the complete new one only.
 - **One partial file, one download**: `reserve(part_path)` creates the partial
   file while you choose a name, and exactly one of any number of callers, also
   in other processes, gets the path. It stays reserved through pauses, failures

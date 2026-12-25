@@ -216,7 +216,9 @@ impl Drop for Reservation {
 /// A plain rename replaces whatever has the name, and looking first leaves
 /// a gap in which something can appear. So the name is taken first, with an
 /// empty file that the system creates only where nothing is, and the rename
-/// then replaces that file of ours.
+/// then replaces that file of ours. What this can't prevent is a program
+/// that itself replaces files without looking, or writes into ones it finds,
+/// and does so to our empty file in the instant before the rename.
 ///
 /// If the process dies between the two steps, the empty file stays, next to
 /// the complete partial file. No data is lost: the download, resumed, finds
