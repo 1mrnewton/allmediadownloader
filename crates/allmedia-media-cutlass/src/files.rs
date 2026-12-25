@@ -94,8 +94,9 @@ pub(crate) struct Pieces<'a> {
     /// The file system's own account of the last failed read. The demuxer
     /// passes on only the kind of the failure.
     fault: Option<(PathBuf, io::Error)>,
-    /// Whether the start of a fragment was read since this was last asked.
-    fragment: bool,
+    /// The place in `parts` of the file whose fragment was come to last, if
+    /// that was since this was last asked.
+    fragment: Option<usize>,
 }
 
 impl<'a> Pieces<'a> {
@@ -123,7 +124,7 @@ impl<'a> Pieces<'a> {
             open: None,
             watch,
             fault: None,
-            fragment: false,
+            fragment: None,
         })
     }
 
@@ -148,11 +149,12 @@ impl<'a> Pieces<'a> {
     }
 
     /// Whether the demuxer came to a new fragment since this was last
-    /// called. It does not say so itself, and gives samples of the fragment
-    /// it is in and no other. So a sample is the first of its fragment when
-    /// a `moof` was read on the way to it.
-    pub(crate) fn passed_fragment(&mut self) -> bool {
-        std::mem::take(&mut self.fragment)
+    /// called, and if so, the number of the file that fragment starts in. It
+    /// does not say so itself, and gives samples of the fragment it is in
+    /// and no other. So a sample is the first of its fragment when a `moof`
+    /// was read on the way to it.
+    pub(crate) fn passed_fragment(&mut self) -> Option<usize> {
+        self.fragment.take()
     }
 
     /// The index of the part that holds position `at`; one past the last
@@ -231,7 +233,7 @@ impl Source for Pieces<'_> {
         }
         // The header of a box is read on its own: its size, then its kind.
         if matches!(buf, [_, _, _, _, b'm', b'o', b'o', b'f']) {
-            self.fragment = true;
+            self.fragment = Some(self.part_at(at));
         }
         self.watch.count(wanted);
         Ok(())
@@ -420,17 +422,21 @@ mod tests {
     #[test]
     fn the_start_of_a_fragment_is_noticed_once() {
         let dir = folder("fragment");
-        let path = dir.join("a");
-        fs::write(&path, b"\0\0\0\x08moof\0\0\0\x08mdat").expect("write");
+        let paths = [dir.join("a"), dir.join("b")];
+        for path in &paths {
+            fs::write(path, b"\0\0\0\x08moof\0\0\0\x08mdat").expect("write");
+        }
         let control = Control::idle();
         let watch = Watch::new(&control);
-        let mut pieces = Pieces::open(&[path], &watch).expect("open");
+        let mut pieces = Pieces::open(&paths, &watch).expect("open");
         let mut buf = [0u8; 8];
         pieces.read_exact_at(8, &mut buf).expect("read");
-        assert!(!pieces.passed_fragment());
-        pieces.read_exact_at(0, &mut buf).expect("read");
-        assert!(pieces.passed_fragment());
-        assert!(!pieces.passed_fragment());
+        assert_eq!(pieces.passed_fragment(), None);
+        for (at, file) in [(0, 0), (16, 1)] {
+            pieces.read_exact_at(at, &mut buf).expect("read");
+            assert_eq!(pieces.passed_fragment(), Some(file));
+            assert_eq!(pieces.passed_fragment(), None);
+        }
     }
 
     #[test]

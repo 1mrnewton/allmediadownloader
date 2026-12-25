@@ -46,8 +46,19 @@
 //! each other again.
 //!
 //! Some files put each track into a piece of its own, one after the other.
-//! Such pieces are taken together, up to the next one of the track that
-//! came first in the file. If their tracks are not cut at the same moment,
+//! Such pieces are taken together, one of each track. Which ones belong to
+//! each other is found anew every time, because the order of the tracks may
+//! change on the way and the first piece may lack one:
+//!
+//! - Pieces from different files of the input are never taken together.
+//! - Inside a file, a piece goes with the one before it or with the one after
+//!   it, whichever starts nearer to it in time, and with the one before it
+//!   when there is little between them. Both can look the same only when a
+//!   file has a track missing at its start and its clock steps back by just
+//!   the length of a piece. Then the wrong one may be taken, until a step of
+//!   another length tells them apart.
+//!
+//! If the tracks are not cut at the same moment,
 //! samples from before a break can be taken together with samples from after
 //! it. A break of one to ten seconds is then closed up in two steps, which
 //! keeps picture and sound in step and costs a pause as long as the break.
@@ -101,6 +112,8 @@ struct Piece {
     parts: Vec<Option<Part>>,
     /// What is taken off the times of each track, once it is decided.
     corrections: Option<Vec<Time>>,
+    /// The number of the file it starts in.
+    file: usize,
 }
 
 /// Where a track is on the output's clock.
@@ -152,8 +165,6 @@ pub(crate) struct Clock {
     decided: usize,
     /// The number of the first piece that [`Track::place`] does not cover.
     placed: usize,
-    /// The track of the input's very first sample.
-    leader: usize,
 }
 
 impl Clock {
@@ -175,23 +186,27 @@ impl Clock {
             dropped: 0,
             decided: 0,
             placed: 0,
-            leader: 0,
         }
     }
 
     /// Takes the next sample in reading order and returns the number of the
-    /// piece it is in. `opens` says that a new piece starts with it.
-    pub(crate) fn place(&mut self, track: usize, decode: i64, duration: u32, opens: bool) -> usize {
+    /// piece it is in. When a new piece starts with it, `opens` is the number
+    /// of the file that piece starts in.
+    pub(crate) fn place(
+        &mut self,
+        track: usize,
+        decode: i64,
+        duration: u32,
+        opens: Option<usize>,
+    ) -> usize {
         let timescale = self.tracks[track].timescale;
         let at = time(decode, timescale);
         let end = at + time(i64::from(duration), timescale);
-        if self.known() == 0 {
-            self.leader = track;
-        }
-        if opens || self.pieces.is_empty() {
+        if opens.is_some() || self.pieces.is_empty() {
             self.pieces.push_back(Piece {
                 parts: vec![None; self.tracks.len()],
                 corrections: None,
+                file: opens.unwrap_or(0),
             });
         }
         if let Some(piece) = self.pieces.back_mut() {
@@ -244,27 +259,30 @@ impl Clock {
         // A piece is read to its end when another follows it.
         let whole = |number: usize| now || number + 1 < self.known();
         let first = self.piece(self.decided)?;
-        let mut seen: Vec<bool> = first.parts.iter().map(Option::is_some).collect();
+        let mut heads = first.heads();
         let mut to = self.decided + 1;
-        let all = seen.iter().all(|seen| *seen);
+        let all = heads.iter().all(Option::is_some);
         if all || first.only_track().is_none() {
             return (all || whole(self.decided)).then_some(to);
         }
-        // It has one track so far. Those that follow with one other track
-        // each belong to it.
+        // It has one track so far. Those that follow in the same file with
+        // one other track each may belong to it.
         if !whole(self.decided) {
             return None;
         }
-        while !seen.iter().all(|seen| *seen) {
+        while !heads.iter().all(Option::is_some) {
             let Some(next) = self.piece(to) else {
                 return now.then_some(to);
             };
             match next.only_track() {
-                Some(track) if !seen[track] && track != self.leader => {
+                Some(track) if heads[track].is_none() && next.file == first.file => {
                     if !whole(to) {
                         return None;
                     }
-                    seen[track] = true;
+                    if self.goes_with_later(&heads, to, now)? {
+                        break;
+                    }
+                    heads[track] = next.heads()[track];
                     to += 1;
                 }
                 _ => break,
@@ -273,14 +291,44 @@ impl Clock {
         Some(to)
     }
 
+    /// Whether a piece with one track belongs to those that come after it
+    /// and not to those before it, whose tracks start at `heads`. It is
+    /// nearer in time to the ones it belongs to. Compared are the two pieces
+    /// around it that have the same track. `None` while the later one is not
+    /// known.
+    fn goes_with_later(&self, heads: &[Option<Time>], number: usize, now: bool) -> Option<bool> {
+        let piece = self.piece(number)?;
+        let track = piece.only_track()?;
+        let at = piece.heads()[track]?;
+        let mut passed = vec![false; heads.len()];
+        passed[track] = true;
+        for number in number + 1.. {
+            let Some(later) = self.piece(number) else {
+                return now.then_some(false);
+            };
+            let Some(other) = later.only_track() else {
+                return Some(false);
+            };
+            if later.file != piece.file || passed[other] {
+                return Some(false);
+            }
+            if let (Some(before), Some(after)) = (heads[other], later.heads()[other]) {
+                // When it is about as near to both, the order decides.
+                return Some((after - at).abs() + ROUNDING < (at - before).abs());
+            }
+            passed[other] = true;
+        }
+        Some(false)
+    }
+
     /// Decides on the pieces from the first undecided one up to `to`.
     fn decide(&mut self, to: usize) {
         self.settle();
         let pieces = self.decided - self.dropped..to - self.dropped;
         let mut heads = vec![None; self.tracks.len()];
         for piece in self.pieces.range(pieces.clone()) {
-            for (head, part) in heads.iter_mut().zip(&piece.parts) {
-                *head = head.or(part.map(|part| part.first));
+            for (head, first) in heads.iter_mut().zip(piece.heads()) {
+                *head = head.or(first);
             }
         }
         self.correct(&heads);
@@ -437,6 +485,12 @@ impl Clock {
 }
 
 impl Piece {
+    /// When the first sample of each track in it starts.
+    fn heads(&self) -> Vec<Option<Time>> {
+        let first = |part: &Option<Part>| part.map(|part| part.first);
+        self.parts.iter().map(first).collect()
+    }
+
     /// The one track that has samples in it, if there is only one.
     fn only_track(&self) -> Option<usize> {
         let mut tracks = (0..self.parts.len()).filter(|track| self.parts[*track].is_some());
@@ -483,15 +537,20 @@ mod tests {
     /// another, in samples of 10 ms or, over a tenth of a second, of a tenth
     /// of the run. Returns the piece's number.
     fn piece(clock: &mut Clock, runs: &[(usize, i64, i64)]) -> usize {
+        piece_in(clock, 0, runs)
+    }
+
+    /// The same for a piece that starts in this file.
+    fn piece_in(clock: &mut Clock, file: usize, runs: &[(usize, i64, i64)]) -> usize {
         let mut number = 0;
-        let mut opens = true;
+        let mut opens = Some(file);
         for (track, from, to) in runs {
             let step = ((to - from) / 10).max(10);
             let mut at = *from;
             while at < *to {
                 let length = u32::try_from(step.min(to - at) * scale(*track)).expect("a length");
                 number = clock.place(*track, at * scale(*track), length, opens);
-                opens = false;
+                opens = None;
                 at += step;
             }
         }
@@ -593,7 +652,7 @@ mod tests {
         let mut clock = clock();
         piece(&mut clock, &[(PICTURE, 0, 40)]);
         let length = u32::try_from(2960 * scale(PICTURE)).expect("a length");
-        clock.place(PICTURE, 40 * scale(PICTURE), length, false);
+        clock.place(PICTURE, 40 * scale(PICTURE), length, None);
         piece(&mut clock, &[(PICTURE, 80, 120)]);
         assert_eq!(off(&mut clock, 1, true), Some(0));
     }
@@ -628,7 +687,7 @@ mod tests {
         piece(&mut clock, &[(PICTURE, 0, 500)]);
         assert_eq!(off(&mut clock, 1, false), None, "the sound may be first");
         for at in (60..500).step_by(10) {
-            clock.place(SOUND, at * scale(SOUND), 480, false);
+            clock.place(SOUND, at * scale(SOUND), 480, None);
         }
         // The sound follows on directly, the picture 20 ms after its end.
         assert_eq!(off(&mut clock, 1, false), Some(-1020));
@@ -682,7 +741,7 @@ mod tests {
         // The new picture waits for the end of the sound.
         assert_eq!(off(&mut clock, 1, true), Some(-2100));
         // The sound that comes after all goes by the same correction.
-        clock.place(SOUND, 600 * scale(SOUND), 480, false);
+        clock.place(SOUND, 600 * scale(SOUND), 480, None);
         assert_eq!(off(&mut clock, 1, false), Some(-2100));
         // When the piece is over, nothing more can come.
         piece(&mut clock, &[(PICTURE, 0, 2000)]);
@@ -694,7 +753,7 @@ mod tests {
     fn a_restart_is_seen_however_short_the_time_before_it_was() {
         let mut clock = Clock::new([1000]);
         for number in 0..5 {
-            assert_eq!(clock.place(0, 500, 40, true), number);
+            assert_eq!(clock.place(0, 500, 40, Some(0)), number);
             let wanted = -40 * i64::try_from(number).expect("small");
             assert_eq!(clock.correction(number, 0, false), Some(wanted));
         }
@@ -763,6 +822,66 @@ mod tests {
         let restarted = off(&mut clock, 8, false).expect("known");
         assert_eq!(off(&mut clock, 9, false), Some(restarted));
         assert!(restarted < -951, "{restarted}");
+    }
+
+    /// Reads pieces of 500 ms with one track each, given as (file, track,
+    /// start), and returns what is taken off each of them.
+    fn one_by_one(pieces: &[(usize, usize, i64)]) -> Vec<i64> {
+        let mut clock = clock();
+        for (file, track, from) in pieces {
+            piece_in(&mut clock, *file, &[(*track, *from, from + 500)]);
+        }
+        let corrections = (0..pieces.len()).map(|number| off(&mut clock, number, true));
+        corrections.collect::<Option<_>>().expect("known")
+    }
+
+    #[test]
+    fn pieces_of_one_track_from_different_files_are_not_taken_together() {
+        for (first, second) in [(PICTURE, SOUND), (SOUND, PICTURE)] {
+            // The clock starts again in every file. The first has the tracks
+            // in the other order, or has one of them only.
+            let others = [(1, second, 0), (1, first, 0), (2, second, 0), (2, first, 0)];
+            let turned = [&[(0, first, 0), (0, second, 0)], &others[..]].concat();
+            assert_eq!(one_by_one(&turned), [0, 0, -500, -500, -1000, -1000]);
+            let alone = [&[(0, first, 0)], &others[..]].concat();
+            assert_eq!(one_by_one(&alone), [0, -500, -500, -1000, -1000]);
+        }
+    }
+
+    #[test]
+    fn pieces_of_one_track_in_one_file_go_with_the_nearest() {
+        for (first, second) in [(PICTURE, SOUND), (SOUND, PICTURE)] {
+            // After a first piece with one track only, the other track comes
+            // first. The clock steps back by 5 s at the fourth.
+            let pieces = [
+                (0, first, 9000),
+                (0, second, 9500),
+                (0, first, 9500),
+                (0, second, 10_000),
+                (0, first, 10_000),
+                (0, second, 5500),
+                (0, first, 5500),
+                (0, second, 6000),
+                (0, first, 6000),
+            ];
+            let wanted = [0, 0, 0, 0, 0, -5000, -5000, -5000, -5000];
+            assert_eq!(one_by_one(&pieces), wanted);
+        }
+    }
+
+    #[test]
+    fn a_piece_of_one_track_waits_to_see_which_is_nearer() {
+        let mut clock = clock();
+        piece(&mut clock, &[(PICTURE, 0, 500)]);
+        piece(&mut clock, &[(PICTURE, 500, 1000)]);
+        piece(&mut clock, &[(SOUND, 0, 500)]);
+        assert_eq!(off(&mut clock, 1, false), None, "the sound is not whole");
+        clock.place(PICTURE, 0, 900, Some(0));
+        // The sound belongs to the picture that has just come.
+        assert_eq!(off(&mut clock, 1, false), Some(0));
+        assert_eq!(off(&mut clock, 2, false), None);
+        assert_eq!(off(&mut clock, 2, true), Some(-1000));
+        assert_eq!(off(&mut clock, 3, true), Some(-1000));
     }
 
     #[test]

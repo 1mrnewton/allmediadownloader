@@ -12,12 +12,13 @@
 //! in the output, within one frame or one packet of sound. Two rules keep it
 //! so. [`Clock`] says for every piece of an input what is taken off its times
 //! to put them on the output's clock, and corrects a break in the input's
-//! clock by one amount for all tracks. [`Track`] then puts the sample there. A plain MP4 stores
-//! no times, only lengths, so the one way to move a sample is to change the
-//! length of the one before it, which is why one sample per track is kept
-//! back. Its length is the distance to the time the next sample is due, and
-//! at least one tick. What one sample is too short to take up is therefore
-//! still owed when the next one comes, and is taken from that one.
+//! clock by one amount for all tracks. [`Track`] then puts the sample there.
+//! A plain MP4 stores no times, only lengths, so the one way to move a
+//! sample is to change the length of the one before it, which is why one
+//! sample per track is kept back. Its length is the distance to the time the
+//! next sample is due, and at least one tick. What one sample is too short to
+//! take up is therefore still owed when the next one comes, and is taken from
+//! that one.
 
 use std::{
     collections::VecDeque,
@@ -190,8 +191,9 @@ struct Reading<'a> {
     /// What the clock takes off the times of the first of them, once that
     /// is known.
     correction: Option<i64>,
-    /// Whether the next sample is the first of a piece of the input.
-    opens: bool,
+    /// The number of the file a new piece of the input starts in, when the
+    /// next sample is the first of that piece.
+    opens: Option<usize>,
     done: bool,
 }
 
@@ -214,13 +216,13 @@ impl Reading<'_> {
                 Ok(Some(packet)) => {
                     // The samples of a track that is left behind may be the
                     // first of a piece.
-                    self.opens |= self.pieces.passed_fragment();
+                    self.opens = self.pieces.passed_fragment().or(self.opens);
                     let track = self
                         .tracks
                         .iter()
                         .position(|track| track.from == packet.track_id);
                     if let Some(track) = track {
-                        let opens = std::mem::take(&mut self.opens);
+                        let opens = self.opens.take();
                         let piece = self.clock.place(track, packet.dts, packet.duration, opens);
                         self.waiting_bytes += packet.payload.len();
                         self.waiting.push_back(Waiting {
@@ -551,7 +553,7 @@ fn open<'a>(input: &Input, watch: &'a Watch<'a>) -> Result<Reading<'a>, MediaErr
         waiting: VecDeque::new(),
         waiting_bytes: 0,
         correction: None,
-        opens: false,
+        opens: None,
         done: false,
     })
 }
@@ -680,7 +682,7 @@ mod tests {
             .filter_map(|packet| {
                 // Every sample as a piece of its own. A track on its own
                 // has no other to wait for.
-                let piece = clock.place(0, packet.dts, packet.duration, true);
+                let piece = clock.place(0, packet.dts, packet.duration, Some(0));
                 let correction = clock.correction(piece, 0, false).expect("known");
                 track.take(packet, correction)
             })
