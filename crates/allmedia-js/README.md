@@ -64,9 +64,11 @@ language and scripts commonly need it, so it is there. Nothing else about the
 machine is visible.
 
 **Memory is bounded** (`Limits::memory_bytes`, 32 MiB by default) by the
-engine's allocator. A script that asks for more is stopped with
-`JsError::MemoryLimit`, and the host process carries on. A result copied back
-to Rust may not be larger than the same limit.
+engine's allocator: a script never holds more than that, and the host process
+carries on whatever the script tries. A script that asks for more is stopped
+with `JsError::MemoryLimit`, unless it manages to catch the failure itself
+(see "Where the guarantees end"). A result copied back to Rust may not be
+larger than the same limit.
 
 **Stack is bounded** (`Limits::stack_bytes`, 1 MiB by default). Runaway
 recursion ends in the language's own `RangeError`, which the script may catch;
