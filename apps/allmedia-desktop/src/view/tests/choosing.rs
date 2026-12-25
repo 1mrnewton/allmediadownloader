@@ -11,9 +11,13 @@ use std::{
 
 use allmedia_core::{Format, FormatKind, Headers, MediaInfo, MediaRouter, Protocol, Registry, Url};
 use allmedia_extract::{BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Generic};
+use allmedia_testkit::{Page, serve_pages};
 
 use super::*;
-use crate::sheet::{Choice, FormatSheet, Preset};
+use crate::{
+    sheet::{Choice, FormatSheet, Preset},
+    theme::{WINDOW_DEFAULT, WINDOW_MIN},
+};
 
 /// Far enough apart for two links not to count as added together.
 const APART: Duration = Duration::from_millis(300);
@@ -644,4 +648,98 @@ fn a_sheet_goes_when_its_download_does(cx: &mut TestAppContext) {
     wait_for(core.remove(id, false), PATIENCE).unwrap().unwrap();
     screen.until("the sheet to close", |view| !view.choosing.is_open());
     assert!(screen.field_has_focus());
+}
+
+#[gpui::test]
+fn the_sheet_fits_every_window_and_needs_no_mouse(cx: &mut TestAppContext) {
+    let (mut screen, _site) = open_site("choose-sizes", cx);
+    let sizes = [WINDOW_MIN, WINDOW_DEFAULT];
+    let looks = [ThemeChoice::Dark, ThemeChoice::Light];
+    for (width, height) in sizes {
+        for theme in looks {
+            screen.cx.simulate_resize(size(px(width), px(height)));
+            screen.cx.update(|window, cx| {
+                cx.set_global(theme.theme(window.appearance()));
+                window.refresh();
+            });
+            screen.paste("talk");
+            let sheet = screen.until_sheet("talk");
+            let id = screen.until_waits("talk");
+            screen.a_while();
+            let inside = |screen: &mut Screen, name| {
+                let part = screen.place(name);
+                assert!(
+                    part.left() >= px(0.)
+                        && part.top() >= px(0.)
+                        && part.right() <= px(width)
+                        && part.bottom() <= px(height),
+                    "{name} in {width} x {height}: {part:?}"
+                );
+                part
+            };
+            let body = inside(&mut screen, "body");
+            let footer = inside(&mut screen, "footer");
+            assert!(body.bottom() <= footer.top());
+
+            // The table, and down to its last row, which comes into sight.
+            screen.keys("tab space shift-tab");
+            screen.keys("down down down down down down down");
+            let chosen = sheet.read_with(screen.cx, |sheet, _| sheet.chosen());
+            assert_eq!(chosen, Some(Choice::Format("low".into())));
+            let (body, row) = (screen.place("body"), screen.place("format 2"));
+            assert!(
+                row.top() >= body.top() && row.bottom() <= body.bottom(),
+                "{row:?} in {body:?}"
+            );
+            // Tab goes round without leaving, and Escape goes back.
+            screen.keys("tab tab tab tab tab");
+            assert!(screen.read(|view| view.choosing.is_open()));
+            screen.keys("escape");
+            screen.until("the row to go", |view| view.list.get(id).is_none());
+            assert!(screen.field_has_focus());
+        }
+    }
+}
+
+/// A real page and the extractor that reads any page, with nothing made up.
+#[gpui::test]
+fn a_page_with_three_files_gives_the_one_that_was_chosen(cx: &mut TestAppContext) {
+    let ground = Ground::new("choose-page");
+    let files = QUALITIES.map(|(id, _, len)| {
+        let path = format!("/{id}.mp4");
+        let body = ground.server.add_file(&path, len, "\"v1\"");
+        (path, body)
+    });
+    let sources = files.each_ref().map(|(path, _)| {
+        let link = ground.server.url_for(path);
+        format!("<source src=\"{link}\" type=\"video/mp4\">")
+    });
+    let page = format!(
+        "<html><head><title>A talk</title></head><body><video>{}</video></body></html>",
+        sources.concat()
+    );
+    let page = Page::new("/talk.html", "text/html", page);
+    let base = ground.runtime.block_on(serve_pages(vec![page]));
+    let config = CoreConfig::new(&ground.folders.0.downloads);
+    let mut screen = open_on(ground, config, cx);
+    screen.paste_link(&format!("{base}/talk.html"));
+    let sheet = screen.until_sheet("A talk");
+    let id = screen.read(|view| view.list.rows()[0].job.id);
+
+    screen.keys("tab space shift-tab");
+    screen.keys("down down down down down down down");
+    let chosen = sheet.read_with(screen.cx, |sheet, _| sheet.chosen());
+    assert!(matches!(chosen, Some(Choice::Format(_))), "{chosen:?}");
+    screen.keys("enter");
+    let got = screen.file(id);
+    let (path, _) = files
+        .iter()
+        .find(|(_, body)| **body == got)
+        .expect("one of the three");
+    for (other, _) in files.iter().filter(|(other, _)| other != path) {
+        assert!(
+            screen.server.state.requests_to(other).is_empty(),
+            "{other} beside {path}"
+        );
+    }
 }
