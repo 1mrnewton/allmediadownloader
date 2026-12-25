@@ -1,6 +1,8 @@
 //! Shared Dropbox links. See `docs/extractors/dropbox.md`.
 
-use allmedia_extract::{BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url};
+use allmedia_extract::{
+    BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, html,
+};
 
 use crate::gdrive::percent_decode;
 
@@ -8,6 +10,12 @@ const ID: &str = "dropbox";
 
 /// Defaults for values kept in the [`PatchSet`].
 const BASE_URL: &str = "https://www.dropbox.com";
+const PASSWORD_PATH: &str = "/sm/password";
+const TRAFFIC_TEXT: &str = "generating too much traffic";
+const SIGN_IN_TITLE: &str = "Log in";
+
+/// Titles of the pages for a link that is deleted, wrong or no longer shared.
+const GONE_TITLES: [&str; 4] = ["Invalid Link", "No Access", "Error", "404"];
 
 /// Shared Dropbox files, and folders as one zip.
 #[derive(Debug, Clone, Copy, Default)]
@@ -80,6 +88,68 @@ fn download_link(link: &Link, url: &Url, patches: &PatchSet) -> Result<Url, Extr
     Ok(out)
 }
 
+/// What the page Dropbox sent instead of a file means. No I/O.
+///
+/// The pages are built by scripts, so there is no message to read: the title
+/// tells most of them apart.
+fn page_error(page_url: &Url, page: &str, patches: &PatchSet) -> ExtractError {
+    let password = patches.str(ID, "password_path", PASSWORD_PATH);
+    if page_url.path().starts_with(password)
+        || page.contains(password)
+        || embedded_data(page).any(|data| contains(&data, password.as_bytes()))
+    {
+        return ExtractError::Refused("this Dropbox link is protected by a password".into());
+    }
+    if page.contains(patches.str(ID, "traffic_text", TRAFFIC_TEXT)) {
+        return ExtractError::Refused(
+            "this Dropbox link had too many downloads and is switched off for now".into(),
+        );
+    }
+    let title = html::title(page).unwrap_or_default();
+    if title.contains(patches.str(ID, "sign_in_title", SIGN_IN_TITLE)) {
+        return ExtractError::LoginRequired;
+    }
+    if GONE_TITLES.iter().any(|gone| title.contains(gone)) {
+        return ExtractError::NotFound;
+    }
+    ExtractError::parse(ID, format!("a page instead of the file: {title:?}"))
+}
+
+/// The page's data: base64 text in quotes, in the scripts that fill the page.
+fn embedded_data(page: &str) -> impl Iterator<Item = Vec<u8>> {
+    page.split('"')
+        .filter(|s| s.len() >= 40)
+        .filter_map(from_base64)
+}
+
+fn contains(data: &[u8], what: &[u8]) -> bool {
+    !what.is_empty() && data.windows(what.len()).any(|w| w == what)
+}
+
+/// Decodes standard base64. `None` if `s` is anything else.
+fn from_base64(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim_end_matches('=').as_bytes();
+    let mut out = Vec::with_capacity(s.len() / 4 * 3 + 2);
+    let (mut bits, mut held) = (0u32, 0u32);
+    for b in s {
+        let value = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        bits = (bits << 6 | u32::from(value)) & 0xffff;
+        held += 6;
+        if held >= 8 {
+            held -= 8;
+            out.push((bits >> held) as u8);
+        }
+    }
+    Some(out)
+}
+
 impl Extractor for Dropbox {
     fn id(&self) -> &'static str {
         ID
@@ -101,6 +171,9 @@ impl Extractor for Dropbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const GONE: &str = include_str!("../tests/fixtures/dropbox-gone.html");
+    const PASSWORD: &str = include_str!("../tests/fixtures/dropbox-password.html");
 
     fn url(s: &str) -> Url {
         Url::parse(s).expect("url")
@@ -197,5 +270,54 @@ mod tests {
         ] {
             assert_eq!(classify(&url(link)), None, "{link}");
         }
+    }
+
+    #[test]
+    fn pages_instead_of_the_file() {
+        let none = PatchSet::new();
+        let link = url("https://www.dropbox.com/scl/fi/abc123/a.pdf?dl=1");
+        let read = |page: &str| page_error(&link, page, &none);
+
+        assert!(matches!(read(GONE), ExtractError::NotFound));
+        for title in ["No Access", "Error"] {
+            let page = GONE.replace("Invalid Link", title);
+            assert!(matches!(read(&page), ExtractError::NotFound), "{title}");
+        }
+        assert!(matches!(
+            read("<title>Log in to Dropbox</title>"),
+            ExtractError::LoginRequired
+        ));
+        assert!(matches!(
+            read("<title>Dropbox - New page</title>"),
+            ExtractError::Parse { .. }
+        ));
+        let traffic = "<title>Dropbox - Error</title> This account's links are \
+                       generating too much traffic and have been temporarily disabled!";
+        assert!(matches!(read(traffic), ExtractError::Refused(_)));
+    }
+
+    #[test]
+    fn password_pages() {
+        let none = PatchSet::new();
+        let link = url("https://www.dropbox.com/scl/fi/abc123/a.pdf?dl=1");
+        let form = url("https://www.dropbox.com/sm/password?cont=x");
+        for (page_url, page) in [
+            (&link, PASSWORD),
+            (&link, r#"<a href="/sm/password?content_id=1">"#),
+            (&form, "<title>Dropbox</title>"),
+        ] {
+            let err = page_error(page_url, page, &none);
+            assert_eq!(
+                err.to_string(),
+                "the site refused: this Dropbox link is protected by a password"
+            );
+        }
+    }
+
+    #[test]
+    fn base64() {
+        assert_eq!(from_base64("Zm9vYmE=").as_deref(), Some(&b"fooba"[..]));
+        assert_eq!(from_base64("+/8A").as_deref(), Some(&[0xfb, 0xff, 0][..]));
+        assert_eq!(from_base64("not base64"), None);
     }
 }
