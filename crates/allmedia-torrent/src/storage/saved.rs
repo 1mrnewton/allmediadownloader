@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! "AMDSTATE"            8 bytes
-//! version, here 1       4 bytes, big-endian as every number here
+//! version, here 2       4 bytes, big-endian as every number here
 //! info-hash            20 bytes
 //! number of files       8 bytes
 //! stamp of the side file, then of each file, each:
@@ -11,19 +11,21 @@
 //!   length              8 bytes
 //!   last change         8 bytes of seconds since 1970, signed,
 //!                       and 4 of nanoseconds
-//! the pieces            as in a `bitfield` message
+//! the pieces that are known, whether they were there or not,
+//! and those that were there, each as in a `bitfield` message
 //! SHA-1 of all that    20 bytes
 //! ```
 
 use std::fs::Metadata;
 use std::time::UNIX_EPOCH;
 
+use super::pieces::Found;
 use super::{Layout, Span};
 use crate::InfoHash;
 use crate::peer::Bitfield;
 
 const MAGIC: &[u8; 8] = b"AMDSTATE";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const STAMP: usize = 1 + 8 + 8 + 4;
 
 /// What the disk says about one file.
@@ -112,8 +114,8 @@ pub(super) struct Saved {
 }
 
 impl Saved {
-    /// The bytes to keep, with the pieces that were there.
-    pub(super) fn to_bytes(&self, info_hash: InfoHash, pieces: &Bitfield) -> Vec<u8> {
+    /// The bytes to keep, with what was known about the pieces.
+    pub(super) fn to_bytes(&self, info_hash: InfoHash, found: &Found) -> Vec<u8> {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(MAGIC);
         bytes.extend_from_slice(&VERSION.to_be_bytes());
@@ -122,19 +124,21 @@ impl Saved {
         for stamp in std::iter::once(&self.parts).chain(&self.files) {
             bytes.extend_from_slice(&stamp.to_bytes());
         }
-        bytes.extend_from_slice(pieces.as_bytes());
+        bytes.extend_from_slice(found.known().as_bytes());
+        bytes.extend_from_slice(found.have.as_bytes());
         let hash = InfoHash::of(&bytes);
         bytes.extend_from_slice(hash.as_bytes());
         bytes
     }
 
     /// Reads what [`to_bytes`](Self::to_bytes) wrote. `None` for anything
-    /// else, and for the state of another torrent.
+    /// else, and for the state of another torrent. After the files come the
+    /// pieces that were known, and those that were there.
     pub(super) fn from_bytes(
         bytes: &[u8],
         info_hash: InfoHash,
         layout: &Layout,
-    ) -> Option<(Self, Bitfield)> {
+    ) -> Option<(Self, Bitfield, Bitfield)> {
         let (mut rest, hash) = bytes.split_last_chunk::<{ InfoHash::LEN }>()?;
         if InfoHash::of(rest).as_bytes() != hash
             || take(&mut rest)? != *MAGIC
@@ -148,8 +152,11 @@ impl Saved {
         let files = (0..layout.file_count())
             .map(|_| Stamp::from_bytes(&take(&mut rest)?))
             .collect::<Option<_>>()?;
-        let pieces = Bitfield::from_bytes(rest, layout.piece_count()).ok()?;
-        Some((Self { parts, files }, pieces))
+        let count = layout.piece_count();
+        let (known, have) = rest.split_at_checked(Bitfield::bytes_for(count))?;
+        let known = Bitfield::from_bytes(known, count).ok()?;
+        let have = Bitfield::from_bytes(have, count).ok()?;
+        Some((Self { parts, files }, known, have))
     }
 
     /// True if the bytes of a file are where they were `then`, and nobody

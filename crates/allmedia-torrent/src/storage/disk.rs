@@ -9,7 +9,7 @@ use std::sync::{Mutex, PoisonError, RwLock, RwLockReadGuard};
 
 use super::handles::{Handle, Handles, Key, read_all_at, write_all_at};
 use super::parts::{Folder, Parts};
-use super::pieces::{At, Files, Pieces};
+use super::pieces::{At, Files, Found, Pieces};
 use super::root::Root;
 use super::saved::{Saved, Stamp, reaches};
 use super::{CheckProgress, Error, Layout, Selection, Storage, names};
@@ -169,8 +169,11 @@ impl DiskStorage {
     /// What is known about the pieces now, for [`resume`](Self::resume) after
     /// a restart. The caller keeps the bytes; they mean nothing to others.
     ///
-    /// It can be taken at any time, and the last one is good after a crash
-    /// too: only files that were written to since are checked again. After a
+    /// It can be taken at any time, also during a check or after one that was
+    /// called off, and the last one is good after a crash too: only the files
+    /// that were written to since are checked again, and the pieces nobody
+    /// had [checked](Storage::check) or [verified](Storage::verify) to the
+    /// end since the last block was written to them. After a
     /// power failure a file can lack what the system had not put on the disk
     /// yet, so call [`sync`](Self::sync) first if the state has to hold then.
     pub fn save_state(&self) -> Result<Vec<u8>, Error> {
@@ -179,12 +182,13 @@ impl DiskStorage {
         let saved = self.files.stamps(&self.files.selection())?;
         // The pieces after the files: what is written in between makes a
         // file newer than its stamp, and then it is checked.
-        Ok(saved.to_bytes(self.info_hash, &self.pieces.have()))
+        Ok(saved.to_bytes(self.info_hash, &self.pieces.found()))
     }
 
     /// Finds out which pieces are there, as [`check`](Storage::check) does,
-    /// but believes a saved state about every piece whose files have the size
-    /// and the time of their last change that they had then.
+    /// but believes a saved state about every piece that was known then and
+    /// whose files have the size and the time of their last change that they
+    /// had then.
     ///
     /// Bytes that are no saved state, one of another torrent or of another
     /// version are not an error: then everything is checked.
@@ -198,14 +202,13 @@ impl DiskStorage {
     ) -> Result<Bitfield, Error> {
         let layout = self.pieces.layout();
         let files = &self.files;
-        let Some((then, had)) = Saved::from_bytes(saved, self.info_hash, layout) else {
+        let Some((then, known_then, had)) = Saved::from_bytes(saved, self.info_hash, layout) else {
             return self.check(progress, cancel);
         };
         files.folder.handles.close_idle();
         let now = files.stamps(&files.selection())?;
-        let mut known = Bitfield::none(layout.piece_count());
-        let mut have = known.clone();
-        for piece in 0..layout.piece_count() {
+        let mut found = Found::nothing(layout.piece_count());
+        for piece in known_then.iter() {
             let is_known = layout
                 .spans(piece, 0..u64::MAX)
                 .filter(|span| !span.is_empty())
@@ -214,13 +217,11 @@ impl DiskStorage {
                         && now.reaches(&span, layout.file_length(span.file))
                 });
             if is_known {
-                known.set(piece);
-                if had.get(piece) {
-                    have.set(piece);
-                }
+                found.mark(piece, had.get(piece));
             }
         }
-        self.pieces.replace_have(have);
+        let known = found.known();
+        self.pieces.replace_found(found);
         self.pieces.check(files, &known, progress, cancel)
     }
 }

@@ -761,6 +761,122 @@ fn without(torrent: &Torrent, left_out: &[u32]) -> Bitfield {
     pieces
 }
 
+/// A complete download that no storage has looked at, of 40 pieces in the
+/// first file and 24 in the second.
+fn complete() -> (Torrent, Folder) {
+    let files = [("a", 640 * KIB), ("b", 384 * KIB)];
+    let torrent = Torrent::new("complete", 16 * KIB, &files);
+    let folder = Folder::new();
+    torrent.save(&folder.root());
+    (torrent, folder)
+}
+
+/// A new storage, as after a restart.
+fn restart(torrent: &Torrent, folder: &Folder) -> DiskStorage {
+    DiskStorage::open(folder.root(), &torrent.info, Selection::all()).unwrap()
+}
+
+/// Resumes from a state to the end.
+fn resume(storage: &DiskStorage, saved: &[u8]) -> (Bitfield, u32) {
+    counting(|progress| storage.resume(saved, progress, &AtomicBool::new(false)))
+}
+
+/// Resumes from a state, calls it off after `pieces` more pieces, and gives
+/// the state saved then.
+fn resume_a_bit(storage: &DiskStorage, saved: &[u8], pieces: u32) -> Vec<u8> {
+    let cancel = AtomicBool::new(false);
+    let mut end = None;
+    let result = storage.resume(
+        saved,
+        &mut |progress| {
+            let end = *end.get_or_insert(progress.done + pieces);
+            cancel.store(progress.done == end, Ordering::Relaxed);
+        },
+        &cancel,
+    );
+    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    storage.save_state().unwrap()
+}
+
+#[test]
+fn a_check_that_was_called_off_goes_on_after_a_restart() {
+    let (torrent, folder) = complete();
+    let saved = resume_a_bit(&restart(&torrent, &folder), &[], 3);
+    // Called off once more: what the first one found is not lost.
+    let storage = restart(&torrent, &folder);
+    let saved = resume_a_bit(&storage, &saved, 10);
+    assert_eq!(storage.have().count(), 13);
+    let (pieces, hashed) = resume(&restart(&torrent, &folder), &saved);
+    assert!(pieces.is_all());
+    assert_eq!(hashed, 64 - 13);
+
+    // The same if only one file has to be checked again.
+    let storage = restart(&torrent, &folder);
+    resume(&storage, &saved);
+    let saved = storage.save_state().unwrap();
+    let file = OpenOptions::new()
+        .write(true)
+        .open(storage.path(0).unwrap())
+        .unwrap();
+    file.set_modified(SystemTime::now() + Duration::from_secs(5))
+        .unwrap();
+    let saved = resume_a_bit(&restart(&torrent, &folder), &saved, 8);
+    let (pieces, hashed) = resume(&restart(&torrent, &folder), &saved);
+    assert!(pieces.is_all());
+    assert_eq!(hashed, 40 - 8);
+}
+
+#[test]
+fn a_state_saved_before_a_check_claims_nothing() {
+    let (torrent, folder) = complete();
+    let saved = restart(&torrent, &folder).save_state().unwrap();
+    let (pieces, hashed) = resume(&restart(&torrent, &folder), &saved);
+    assert!(pieces.is_all());
+    assert_eq!(hashed, 64);
+}
+
+#[test]
+fn a_state_can_be_saved_during_a_check() {
+    let (torrent, folder) = complete();
+    // Of a piece that is wrong it is known as well.
+    let path = restart(&torrent, &folder).path(0).unwrap();
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[5 * 16 * KIB] ^= 1;
+    fs::write(&path, &bytes).unwrap();
+
+    let storage = restart(&torrent, &folder);
+    // The second time every piece is known already, and in doubt again.
+    for _ in 0..2 {
+        let mut states = Vec::new();
+        let mut save = |_| states.push(storage.save_state().unwrap());
+        storage.check(&mut save, &AtomicBool::new(false)).unwrap();
+        assert_eq!(states.len(), 65);
+        for (done, saved) in (0..).zip(&states) {
+            let (pieces, hashed) = resume(&restart(&torrent, &folder), saved);
+            assert_eq!((missing(&pieces), hashed), (vec![5], 64 - done));
+        }
+    }
+}
+
+#[test]
+fn a_piece_written_to_since_it_was_checked_is_checked_again() {
+    let (torrent, folder) = complete();
+    let path = restart(&torrent, &folder).path(0).unwrap();
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[5 * 16 * KIB] ^= 1;
+    fs::write(&path, &bytes).unwrap();
+    let storage = restart(&torrent, &folder);
+    assert_eq!(missing(&check(&storage).0), [5]);
+
+    // The right bytes come, and the app is stopped before they are checked.
+    let block = torrent.blocks(5)[0];
+    storage.write_block(block, torrent.data_of(block)).unwrap();
+    let saved = storage.save_state().unwrap();
+    let (pieces, hashed) = resume(&restart(&torrent, &folder), &saved);
+    assert!(pieces.is_all());
+    assert_eq!(hashed, 1);
+}
+
 #[test]
 fn a_state_saved_after_a_file_was_cut_short_is_not_believed() {
     let torrent = Torrent::single("film.mkv", 32 * KIB, 200 * KIB);

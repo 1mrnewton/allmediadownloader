@@ -66,11 +66,59 @@ pub(super) trait Files {
 pub(super) struct Pieces {
     layout: Layout,
     hashes: Vec<[u8; InfoHash::LEN]>,
-    /// The pieces that are there and were checked.
-    have: Mutex<Bitfield>,
+    found: Mutex<Found>,
     /// Several blocks of a piece may be written at once, but none while the
     /// piece is checked: what was hashed must be what is there afterwards.
     locks: [RwLock<()>; LOCKS],
+}
+
+/// What is known about the pieces.
+#[derive(Debug, Clone)]
+pub(super) struct Found {
+    /// The pieces that are there and were checked.
+    pub(super) have: Bitfield,
+    /// By piece: somebody looked for it to the end, and nothing was written
+    /// to it since. If it is not in `have` it is not there then, or wrong.
+    looked: Vec<bool>,
+}
+
+impl Found {
+    /// Nothing is known about any piece.
+    pub(super) fn nothing(pieces: u32) -> Self {
+        Self {
+            have: Bitfield::none(pieces),
+            looked: vec![false; pieces as usize],
+        }
+    }
+
+    /// The pieces somebody looked for.
+    pub(super) fn known(&self) -> Bitfield {
+        let mut known = Bitfield::none(self.have.pieces());
+        for (piece, _) in (0..).zip(&self.looked).filter(|(_, looked)| **looked) {
+            known.set(piece);
+        }
+        known
+    }
+
+    /// Notes what a look at a piece has found.
+    pub(super) fn mark(&mut self, piece: u32, is_there: bool) {
+        self.looked[piece as usize] = true;
+        if is_there {
+            self.have.set(piece);
+        } else if self.have.get(piece) {
+            // Rare: a piece that was good has gone bad on the disk.
+            let mut rest = Bitfield::none(self.have.pieces());
+            for other in self.have.iter().filter(|other| *other != piece) {
+                rest.set(other);
+            }
+            self.have = rest;
+        }
+    }
+
+    /// Notes that a piece has to be looked for again to be sure of it.
+    fn doubt(&mut self, piece: u32) {
+        self.looked[piece as usize] = false;
+    }
 }
 
 impl Pieces {
@@ -80,7 +128,7 @@ impl Pieces {
             return Err(Error::PieceTooLong(layout.longest_piece()));
         }
         Ok(Self {
-            have: Mutex::new(Bitfield::none(layout.piece_count())),
+            found: Mutex::new(Found::nothing(layout.piece_count())),
             layout,
             hashes: info.pieces().to_vec(),
             locks: [const { RwLock::new(()) }; LOCKS],
@@ -91,30 +139,20 @@ impl Pieces {
         &self.layout
     }
 
-    fn lock_have(&self) -> MutexGuard<'_, Bitfield> {
-        self.have.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock_found(&self) -> MutexGuard<'_, Found> {
+        self.found.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(super) fn have(&self) -> Bitfield {
-        self.lock_have().clone()
+        self.lock_found().have.clone()
     }
 
-    pub(super) fn replace_have(&self, pieces: Bitfield) {
-        *self.lock_have() = pieces;
+    pub(super) fn found(&self) -> Found {
+        self.lock_found().clone()
     }
 
-    fn mark(&self, piece: u32, is_there: bool) {
-        let mut have = self.lock_have();
-        if is_there {
-            have.set(piece);
-        } else if have.get(piece) {
-            // Rare: a piece that was good has gone bad on the disk.
-            let mut rest = Bitfield::none(have.pieces());
-            for other in have.iter().filter(|other| *other != piece) {
-                rest.set(other);
-            }
-            *have = rest;
-        }
+    pub(super) fn replace_found(&self, found: Found) {
+        *self.lock_found() = found;
     }
 
     fn lock_of(&self, piece: u32) -> &RwLock<()> {
@@ -172,12 +210,13 @@ impl Pieces {
             .lock_of(piece)
             .read()
             .unwrap_or_else(PoisonError::into_inner);
-        if self.lock_have().get(piece) {
+        if self.lock_found().have.get(piece) {
             return Err(Error::AlreadyVerified(piece));
         }
         if !self.is_wanted(files, piece) {
             return Err(Error::NotWanted(piece));
         }
+        self.lock_found().doubt(piece);
         let begin = u64::from(block.begin);
         for span in self.layout.spans(piece, begin..begin + data.len() as u64) {
             // Both ends are at most the length of `data`.
@@ -190,7 +229,7 @@ impl Pieces {
     pub(super) fn read_block(&self, files: &dyn Files, block: Block) -> Result<Vec<u8>, Error> {
         self.layout.check_block(block)?;
         let piece = block.index;
-        if !self.lock_have().get(piece) {
+        if !self.lock_found().have.get(piece) {
             return Err(Error::NotVerified(piece));
         }
         // Padding is what no span covers, and stays zero.
@@ -227,11 +266,13 @@ impl Pieces {
             .lock_of(piece)
             .write()
             .unwrap_or_else(PoisonError::into_inner);
+        // Until this is through: it can fail or be called off.
+        self.lock_found().doubt(piece);
         let is_good = self.is_there(files, piece)? && {
             hashing();
             self.is_intact(files, piece, cancel)?
         };
-        self.mark(piece, is_good);
+        self.lock_found().mark(piece, is_good);
         Ok(is_good)
     }
 
@@ -288,7 +329,8 @@ impl Pieces {
     }
 
     /// Checks every piece but those in `known`, which are marked right
-    /// already.
+    /// already. If it does not come to the end, the pieces it has not
+    /// reached stay as they were, but count as not looked for.
     pub(super) fn check(
         &self,
         files: &dyn Files,
@@ -301,6 +343,12 @@ impl Pieces {
             total: self.layout.piece_count(),
             hashed: 0,
         };
+        {
+            let mut found = self.lock_found();
+            for piece in known.iter_missing() {
+                found.doubt(piece);
+            }
+        }
         progress(state);
         for piece in known.iter_missing() {
             stop_if(cancel)?;

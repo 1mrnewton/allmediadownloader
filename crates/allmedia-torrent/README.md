@@ -289,7 +289,8 @@ fn download(
   change at any time.
 - **Finding what is there.** `check` reads everything and changes nothing.
   `save_state` gives bytes to keep, and `resume` takes them and reads only the
-  files whose size or time of change is not the same any more.
+  files whose size or time of change is not the same any more, and what was not
+  checked yet when the state was saved.
 - **Errors** tell a full disk (`DiskFull`), a missing permission
   (`NoPermission`) and a missing file (`Missing`) apart, each with the path.
 - **Limits.** At most 64 files are open at once. Pieces longer than 4 GiB are
