@@ -12,6 +12,7 @@ mod error;
 mod op;
 mod operand;
 mod progress;
+mod router;
 mod stream;
 
 pub use backend::{BoxFuture, MediaBackend, MediaOutput, Support};
@@ -22,4 +23,5 @@ pub use error::{MediaError, Refusal, Unsupported};
 pub use op::{MediaOp, OpKind, OpSpec};
 pub use operand::{AudioTarget, Input, Output, SubtitleInput, Tags};
 pub use progress::{NoProgress, Progress, ProgressSink};
+pub use router::MediaRouter;
 pub use stream::{Codec, StreamDesc, StreamKind};

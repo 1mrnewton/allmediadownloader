@@ -56,7 +56,8 @@ impl Unsupported {
     /// name.
     pub fn unknown_backend(&self) -> Option<&str> {
         let forced = self.forced.as_deref()?;
-        (!self.backends.contains(&forced)).then_some(forced)
+        let known = |name: &&str| name.eq_ignore_ascii_case(forced);
+        (!self.backends.iter().any(known)).then_some(forced)
     }
 }
 
