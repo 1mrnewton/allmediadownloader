@@ -130,6 +130,11 @@ fn from_json(
             found = quoted;
         }
     }
+    if found.attachments.is_empty()
+        && let Some(elsewhere) = card_hand_off(post)
+    {
+        return elsewhere;
+    }
     hand_back(found, pick, patches)
 }
 
@@ -408,6 +413,19 @@ fn card_value<'a>(values: &'a Value, key: &str) -> Option<&'a str> {
         .and_then(|value| text(&value["value"]["string_value"]))
 }
 
+/// Where a card sends a post that has no media of the site's own.
+fn card_hand_off(post: &Value) -> Option<Result<Extraction, ExtractError>> {
+    let (kind, values) = card(post)?;
+    match kind {
+        // Another site's player: that site's extractor takes it from here.
+        "player" => {
+            let player = Url::parse(card_value(values, "player_url")?).ok()?;
+            matches!(player.scheme(), "http" | "https").then(|| Ok(Extraction::Redirect(player)))
+        }
+        _ => None,
+    }
+}
+
 /// Videos that sit in a card instead of being attached, as in posts made
 /// with the site's advertising tools. The card describes itself in JSON
 /// kept as text; its media have the shape of attachments.
@@ -636,6 +654,7 @@ mod tests {
     use allmedia_extract::types::Protocol;
     use serde_json::json;
 
+    const CARD_PLAYER: &str = include_str!("../tests/fixtures/x-card-player.json");
     const CARD_VIDEO: &str = include_str!("../tests/fixtures/x-card-video.json");
     const GIF: &str = include_str!("../tests/fixtures/x-gif.json");
     const MIXED: &str = include_str!("../tests/fixtures/x-mixed.json");
@@ -1389,6 +1408,29 @@ mod tests {
         let mut reply: Value = serde_json::from_str(CARD_VIDEO).expect("json");
         reply["data"]["tweetResult"]["result"]["card"]["legacy"]["binding_values"][0]["value"]["string_value"] =
             json!("{not json");
+        assert!(matches!(
+            from_json(&reply, None, &PatchSet::new()),
+            Err(ExtractError::NoMedia(_))
+        ));
+    }
+
+    #[test]
+    fn a_card_that_plays_another_site() {
+        match parse(CARD_PLAYER, None).expect("extraction") {
+            Extraction::Redirect(to) => {
+                assert_eq!(to.as_str(), "https://player.videos.example/video/551?h=abc")
+            }
+            other => panic!("expected a hand-off, got {other:?}"),
+        }
+        // The other site's link is not ours to match again.
+        assert_eq!(
+            classify(&url("https://player.videos.example/video/551?h=abc")),
+            None
+        );
+
+        // A card of a kind we do nothing with: the post has no media.
+        let mut reply: Value = serde_json::from_str(CARD_PLAYER).expect("json");
+        reply["data"]["tweetResult"]["result"]["card"]["legacy"]["name"] = json!("summary");
         assert!(matches!(
             from_json(&reply, None, &PatchSet::new()),
             Err(ExtractError::NoMedia(_))
