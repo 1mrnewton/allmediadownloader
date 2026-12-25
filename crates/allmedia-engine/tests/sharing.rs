@@ -824,7 +824,7 @@ async fn a_download_that_moves_to_another_host_takes_every_connection_along() {
             2,
             "a connection outside the download"
         );
-        most = most.max(handle.progress().connections);
+        most = most.max(2 - limiter.available(&new.url()).unwrap());
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
     let outcome = handle.wait().await.unwrap();
@@ -832,9 +832,9 @@ async fn a_download_that_moves_to_another_host_takes_every_connection_along() {
     assert_file(&dest, &new.body);
 
     assert!(!new.state.requests_to("/file.bin").is_empty());
-    // (Not the server's own count: it still counts a connection the client
-    // has closed until its next write fails.)
-    assert_eq!(most, 2, "connections the download counted");
+    // (Not the download's own count: a connection to the first server that
+    // has not noticed the cut yet is in it.)
+    assert_eq!(most, 2, "it used both slots there");
     // Nothing of it is left on either host.
     for server in [&old, &new] {
         assert_eq!(limiter.available(&server.url_for("/file.bin")).unwrap(), 2);
