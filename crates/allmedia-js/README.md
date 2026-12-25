@@ -151,7 +151,12 @@ between calls, and a promise cannot be returned as a value.
   `JsError::Conversion`, and so is anything nested more than 128 levels deep,
   which is also how an object that contains itself ends.
 - The name, message and stack of an exception are chosen by the script. They
-  are cut to 256 bytes (name) and 8 KiB (message, stack).
+  are cut to 256 bytes (name) and 8 KiB (message, stack). Reading them calls
+  no `toString` or `valueOf`, but a getter the script defined for one of them
+  does run, inside the same call and under the same limits.
+- Text that is not plain ASCII is written out as UTF-8 inside the engine
+  before it is handed over, so returning a large string needs that much room
+  left under `memory_bytes`.
 
 ## Building
 
