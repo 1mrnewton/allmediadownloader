@@ -39,6 +39,6 @@ pub(crate) use {
     },
     view::{
         Facts, Ffmpeg, Options, PathKind, PickPath, SettingsEvent, SettingsView, Update,
-        system_picker,
+        system_picker, window_options,
     },
 };

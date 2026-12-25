@@ -19,6 +19,35 @@ use crate::{
     ui::{Button, ButtonSize},
 };
 
+/// The texts, one after the other: the app's own two, then what is built into
+/// it.
+const TEXTS: [(&str, &str); 3] = [
+    (
+        "All Media Downloader: MIT or Apache 2.0, as you choose",
+        include_str!("../../../../LICENSE-MIT"),
+    ),
+    ("", include_str!("../../../../LICENSE-APACHE")),
+    (
+        "Inter, the font of the app: SIL Open Font License 1.1",
+        include_str!("../../assets/fonts/OFL.txt"),
+    ),
+];
+
+fn all() -> SharedString {
+    let texts = TEXTS.map(|(what, text)| {
+        // Spaces that centre a line would only push it out of the box.
+        let lines: Vec<_> = text.lines().map(str::trim).collect();
+        let text = lines.join("\n");
+        let text = text.trim();
+        if what.is_empty() {
+            text.to_owned()
+        } else {
+            format!("{what}\n\n{text}")
+        }
+    });
+    texts.join("\n\n\n").into()
+}
+
 pub(super) struct Licences {
     text: SharedString,
     /// The box with the text, which the arrows scroll.
@@ -32,12 +61,12 @@ pub(super) struct Licences {
 impl EventEmitter<DismissEvent> for Licences {}
 
 impl Licences {
-    pub(super) fn open(text: SharedString, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(super) fn open(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let page = cx.focus_handle().tab_stop(true);
         let scroll = ScrollHandle::new();
         let overlay = Overlay::open(&page, window, cx);
         Self {
-            text,
+            text: all(),
             page,
             close: cx.focus_handle(),
             scrollbar: cx.new(|_| Scrollbar::new(scroll.clone())),
@@ -138,5 +167,23 @@ impl Render for Licences {
                 ),
             );
         self.overlay.draw(panel, cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_licences_of_the_app_and_its_font_are_there() {
+        let all = all();
+        for part in [
+            "MIT License",
+            "Apache License",
+            "SIL OPEN FONT LICENSE Version 1.1",
+            "The Inter Project Authors",
+        ] {
+            assert!(all.contains(part), "{part}");
+        }
     }
 }

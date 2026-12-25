@@ -4,9 +4,10 @@
 use std::{collections::HashMap, path::PathBuf, rc::Rc};
 
 use gpui::{
-    AnyElement, App, Context, DismissEvent, Div, Entity, EventEmitter, FocusHandle, Focusable,
-    IntoElement, KeyDownEvent, PathPromptOptions, Render, ScrollHandle, SharedString, Stateful,
-    Subscription, Task, Window, div, prelude::*, px,
+    AnyElement, App, Bounds, Context, DismissEvent, Div, Entity, EventEmitter, FocusHandle,
+    Focusable, IntoElement, KeyDownEvent, PathPromptOptions, Render, ScrollHandle, SharedString,
+    Stateful, Subscription, Task, TitlebarOptions, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowOptions, div, point, prelude::*, px, size,
 };
 
 use super::{
@@ -27,11 +28,32 @@ use super::{
 use crate::{
     theme::{
         BORDER, FeaturesExt, NAV_ITEM_H, NAV_MARKER, NUMBER_FIELD_W, R_BAR, R_MD, Ring,
-        SETTINGS_CONTENT_W, SETTINGS_NAV_W, SIDEBAR_TOP, SIDEBAR_TOP_MAC, SP_8, SP_12, SP_16,
-        SP_24, TEXT_LG, TEXT_MD, TEXT_MD_STRONG, TextExt, Theme, features_ui, focus_ring,
+        SETTINGS_CONTENT_W, SETTINGS_DEFAULT, SETTINGS_MIN, SETTINGS_NAV_W, SIDEBAR_TOP,
+        SIDEBAR_TOP_MAC, SP_8, SP_12, SP_16, SP_24, TEXT_LG, TEXT_MD, TEXT_MD_STRONG,
+        TRAFFIC_LIGHTS, TextExt, Theme, features_ui, focus_ring,
     },
     ui::{Dialog, Select, Selected, icon, keyboard_root},
 };
+
+/// The window as it opens. The id of the app is still to be added.
+pub(crate) fn window_options(cx: &App) -> WindowOptions {
+    let (width, height) = SETTINGS_DEFAULT;
+    let (min_width, min_height) = SETTINGS_MIN;
+    let (lights_x, lights_y) = TRAFFIC_LIGHTS;
+    let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(min_width), px(min_height))),
+        // As the main window: on macOS the buttons sit over the nav.
+        titlebar: Some(TitlebarOptions {
+            title: Some("Settings".into()),
+            appears_transparent: cfg!(target_os = "macos"),
+            traffic_light_position: Some(point(px(lights_x), px(lights_y))),
+        }),
+        window_background: WindowBackgroundAppearance::Opaque,
+        ..Default::default()
+    }
+}
 
 /// A section of the window. Its rows stand in groups with a line between
 /// them.
@@ -101,8 +123,6 @@ pub(crate) struct Facts {
     pub(crate) version: SharedString,
     pub(crate) update: Update,
     pub(crate) ffmpeg: Ffmpeg,
-    /// The licences of the app and of all it is made with.
-    pub(crate) licences: SharedString,
 }
 
 /// What is known of a newer version (§5.23).
@@ -339,6 +359,19 @@ impl SettingsView {
             }
         }
         cx.notify();
+    }
+
+    /// Goes to the section that has this row: the format sheet leads to
+    /// ffmpeg, the banner of an update to the version.
+    pub(crate) fn show(&mut self, row: Row, window: &mut Window, cx: &mut Context<Self>) {
+        let has_it = |ix: &usize| {
+            let mut rows = SECTIONS[*ix].groups.iter().copied().flatten();
+            rows.any(|one| *one == row)
+        };
+        let section = self.shown_sections().find(has_it);
+        if let Some(ix) = section {
+            self.show_section(ix, window, cx);
+        }
     }
 
     /// Takes what is typed as if its field had been left. For the owner to
@@ -631,8 +664,7 @@ impl SettingsView {
     }
 
     pub(super) fn show_licences(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.facts.licences.clone();
-        let licences = cx.new(|cx| Licences::open(text, window, cx));
+        let licences = cx.new(|cx| Licences::open(window, cx));
         self.show_over(&licences, Over::Licences(licences.clone()), Vec::new(), cx);
     }
 
@@ -698,7 +730,7 @@ impl SettingsView {
             self.sync_field(row, window, cx);
         }
         self.reset_times(window, cx);
-        self.scroll.set_offset(gpui::point(px(0.), px(0.)));
+        self.scroll.set_offset(point(px(0.), px(0.)));
     }
 
     /// Up and Down move the ring through the nav; Return or Space goes to the

@@ -86,7 +86,7 @@ impl Time {
     }
 
     /// Reads what was typed: "22:00", "7:30", "7.30", or "7" for the hour.
-    pub(super) fn parse(text: &str) -> Option<Self> {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
         let number = |text: &str, digits: std::ops::RangeInclusive<usize>| {
             let is_one = digits.contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit());
             is_one.then(|| text.parse().ok()).flatten()

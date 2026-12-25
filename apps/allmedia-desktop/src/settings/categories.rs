@@ -26,7 +26,7 @@ pub(crate) struct Category {
 
 impl Category {
     /// One without a rule, which is what "Add category" begins with.
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             name: String::new(),
             kind: FileKind::Other,
