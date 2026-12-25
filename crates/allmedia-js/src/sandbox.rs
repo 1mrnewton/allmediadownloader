@@ -52,4 +52,15 @@ impl Sandbox {
     pub fn eval(&mut self, source: &str) -> Result<Value, JsError> {
         self.engine.eval(source)
     }
+
+    /// Runs `source` as a script and ignores its last value. This is the way
+    /// to load a script whose job is to define functions: it cannot fail
+    /// because of what the last statement happens to evaluate to.
+    ///
+    /// # Errors
+    ///
+    /// Any [`JsError`] except [`JsError::Conversion`].
+    pub fn run(&mut self, source: &str) -> Result<(), JsError> {
+        self.engine.run(source)
+    }
 }

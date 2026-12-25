@@ -127,6 +127,11 @@ impl Engine {
         })
     }
 
+    /// Runs `source` as a global script and throws its last value away.
+    pub(crate) fn run(&self, source: &str) -> Result<(), JsError> {
+        self.enter(Step::Load, |ctx, _| evaluate(ctx, source).map(drop))
+    }
+
     /// Runs `body` inside the engine and turns what went wrong, if anything,
     /// into a [`JsError`].
     fn enter<T>(
@@ -137,7 +142,13 @@ impl Engine {
         let watch = &self.watch;
         watch.start(self.limits.time_per_call);
         let outcome = self.context.with(|ctx| {
-            let outcome = body(&ctx, watch).map_err(|failure| explain(&ctx, failure, step));
+            let mut outcome = body(&ctx, watch).map_err(|failure| explain(&ctx, failure, step));
+            // The callbacks the script queued run once it is done, as they
+            // would in a browser, also when it ended by throwing.
+            if !outcome.as_ref().is_err_and(JsError::is_limit) && run_queued_callbacks(&ctx, watch)
+            {
+                outcome = Err(JsError::MemoryLimit);
+            }
             // An interrupted call is out of time whatever it seemed to
             // return: something in it was cut short.
             if watch.ran_out() {
@@ -149,6 +160,29 @@ impl Engine {
         watch.stop();
         outcome
     }
+}
+
+/// Runs the promise callbacks and microtasks waiting in the queue, and the
+/// ones those queue in turn, until none are left or the time is up. Returns
+/// true if one of them ran the engine out of memory.
+///
+/// A callback that throws is like a rejected promise nobody handles: it is
+/// nobody's error, so the rest still run.
+fn run_queued_callbacks(ctx: &Ctx<'_>, watch: &Watch) -> bool {
+    while !watch.out_of_time() {
+        match ctx.drain_jobs() {
+            Ok(()) => break,
+            Err(failed) => {
+                if failed
+                    .into_value(ctx)
+                    .is_ok_and(|thrown| is_out_of_memory(&thrown))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Evaluates `source` as a global script.
