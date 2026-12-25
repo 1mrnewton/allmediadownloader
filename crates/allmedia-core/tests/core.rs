@@ -16,7 +16,8 @@ use allmedia_extract::{
     types::FileInfo,
 };
 use allmedia_net::{NetConfig, RetryPolicy};
-use allmedia_testkit::{Page, ServerConfig, serve, serve_pages};
+use allmedia_store::Store;
+use allmedia_testkit::{Page, Server, ServerConfig, serve, serve_pages};
 
 const KIB: usize = 1024;
 
@@ -99,6 +100,31 @@ fn is(state: JobState) -> impl Fn(&JobView) -> bool {
     move |j| j.state == state
 }
 
+/// Makes the server cut every download connection after 300 KiB. A download
+/// over one connection then saves some progress and can't finish (the
+/// engine gives up long after a test's own time limit), so a test can catch
+/// it part-way without depending on timing. The cut is above the engine's
+/// write buffer (256 KiB), so each connection gets bytes to disk first.
+fn hold_back(server: &Server) {
+    server.state.drop_after.store(300 * KIB, Ordering::SeqCst);
+    server.state.drops_left.store(usize::MAX, Ordering::SeqCst);
+}
+
+/// Ends [`hold_back`]: connections run to the end again.
+fn let_through(server: &Server) {
+    server.state.drops_left.store(0, Ordering::SeqCst);
+}
+
+/// The ranges asked for since `from` (an earlier length of the server's
+/// range log), without the one-byte probes.
+fn ranges_since(server: &Server, from: usize) -> Vec<String> {
+    server.state.range_log.lock().unwrap()[from..]
+        .iter()
+        .filter(|r| *r != "bytes=0-0")
+        .cloned()
+        .collect()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn downloads_and_reports_events() {
     let server = serve(ServerConfig::new(600 * KIB)).await;
@@ -178,6 +204,61 @@ async fn pause_and_resume_continue_the_same_file() {
     assert!(
         resumed.iter().all(|r| !r.starts_with("bytes=0-")),
         "resume fetched only the rest ({resumed:?})"
+    );
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failure_before_the_download_starts_keeps_saved_progress() {
+    let server = serve(ServerConfig::new(2048 * KIB)).await;
+    hold_back(&server);
+    let dir = temp_dir("early-failure");
+    let mut cfg = config(&dir);
+    cfg.database = Some(dir.join("amd.sqlite3"));
+    cfg.connections = 1;
+    let core = Core::spawn(cfg.clone()).await.unwrap();
+
+    let id = core
+        .add(AddRequest::new(server.url().as_str()))
+        .await
+        .unwrap();
+    wait_for(&core, id, "saved progress", |j| j.downloaded > 0).await;
+    core.pause(id).await.unwrap();
+    let paused = wait_for(&core, id, "pause", is(JobState::Paused)).await;
+    assert!(paused.downloaded > 0 && paused.downloaded < 2048 * KIB as u64);
+
+    // The server refuses the link, so the next attempt fails before any
+    // byte is asked for. What was saved must survive that.
+    *server.state.valid_path.lock().unwrap() = "/moved.bin".into();
+    core.resume(id).await.unwrap();
+    let failed = wait_for(&core, id, "failure", |j| {
+        matches!(j.state, JobState::Failed { .. })
+    })
+    .await;
+    assert_eq!(failed.downloaded, paused.downloaded);
+    assert_eq!(failed.total, paused.total);
+    core.shutdown().await.unwrap();
+    drop(core);
+
+    let store = Store::open(&dir.join("amd.sqlite3")).unwrap();
+    let saved = store.list_jobs().await.unwrap().remove(0);
+    assert_eq!(saved.downloaded, paused.downloaded);
+    assert!(saved.resume.is_some(), "the resume data is still stored");
+    drop(store);
+
+    // The link works again: the retry continues where the pause left off.
+    *server.state.valid_path.lock().unwrap() = "/file.bin".into();
+    let_through(&server);
+    let before = server.state.range_log.lock().unwrap().len();
+    let core = Core::spawn(cfg).await.unwrap();
+    core.resume(id).await.unwrap();
+    let done = wait_for(&core, id, "completion", is(JobState::Completed)).await;
+    assert_eq!(std::fs::read(done.dest.unwrap()).unwrap(), *server.body);
+    let asked = ranges_since(&server, before);
+    assert!(!asked.is_empty());
+    assert!(
+        asked.iter().all(|r| !r.starts_with("bytes=0-")),
+        "the retry fetched only the rest ({asked:?})"
     );
     core.shutdown().await.unwrap();
 }
