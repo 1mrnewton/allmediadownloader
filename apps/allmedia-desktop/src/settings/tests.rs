@@ -8,8 +8,8 @@ use std::{
 };
 
 use gpui::{
-    Bounds, Entity, FocusHandle, Modifiers, MouseButton, Pixels, Point, Task, TestAppContext,
-    VisualTestContext, point, px, size,
+    Bounds, Entity, FocusHandle, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton,
+    Pixels, Point, Task, TestAppContext, VisualTestContext, point, px, size,
 };
 
 use super::{dialog::CategoryDialog, values::ChangeId, *};
@@ -107,6 +107,24 @@ impl Harness<'_> {
     fn keys(&mut self, keys: &str) {
         for key in keys.split(' ') {
             self.cx.simulate_keystrokes(key);
+            self.let_go(key);
+        }
+    }
+
+    fn let_go(&mut self, key: &str) {
+        let keystroke = Keystroke::parse(key).unwrap();
+        self.cx.simulate_event(KeyUpEvent { keystroke });
+    }
+
+    /// Presses a key and does not let go of it: it is sent again and again.
+    fn hold(&mut self, key: &str) {
+        self.cx.simulate_keystrokes(key);
+        for _ in 0..3 {
+            let keystroke = Keystroke::parse(key).unwrap();
+            self.cx.simulate_event(KeyDownEvent {
+                keystroke,
+                is_held: true,
+            });
         }
     }
 
@@ -978,6 +996,42 @@ fn a_new_category_needs_a_name_and_something_to_match(cx: &mut TestAppContext) {
     assert!(window.dialog().is_none());
     assert_eq!(window.changes().len(), 1);
     assert_eq!(window.names().last().map(String::as_str), Some("Talks"));
+}
+
+#[gpui::test]
+fn the_press_that_opens_the_dialog_does_not_answer_it(cx: &mut TestAppContext) {
+    let mut window = open(Row::Categories, cx);
+    let name_error = |window: &mut Harness| {
+        let dialog = window.dialog().expect("the dialog is open");
+        dialog.read_with(window.cx, |dialog, cx| dialog.name_error(cx))
+    };
+    // From the list, from its menu, and for a new category.
+    window.keys("tab");
+    window.hold("enter");
+    assert_eq!(window.dialog_name().as_deref(), Some("Video"));
+    window.let_go("enter");
+    window.keys("escape alt-enter");
+    window.hold("enter");
+    assert_eq!(window.dialog_name().as_deref(), Some("Video"));
+    window.let_go("enter");
+    window.keys("escape");
+    window.click("nav Categories");
+    window.keys("shift-tab");
+    window.hold("enter");
+    assert_eq!(name_error(&mut window), None);
+    // The next press is one.
+    window.let_go("enter");
+    window.keys("enter");
+    assert_eq!(name_error(&mut window).as_deref(), Some("Enter a name."));
+    window.keys("escape");
+    // It was let go in another window, a picker for example.
+    window.cx.simulate_keystrokes("enter");
+    assert!(window.dialog().is_some());
+    window.cx.deactivate_window();
+    window.cx.update(|window, _| window.activate_window());
+    window.cx.run_until_parked();
+    window.cx.simulate_keystrokes("enter");
+    assert_eq!(name_error(&mut window).as_deref(), Some("Enter a name."));
 }
 
 #[gpui::test]

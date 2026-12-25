@@ -1,9 +1,12 @@
 //! The small pieces the settings window is drawn from, where the widgets in
 //! `ui` have none to give.
 
-use std::path::Path;
+use std::{cell::Cell, path::Path, rc::Rc};
 
-use gpui::{App, BoxShadow, Div, FocusHandle, Hsla, Keystroke, Window, div, point, prelude::*, px};
+use gpui::{
+    App, BoxShadow, Div, FocusHandle, Hsla, KeyDownEvent, KeyUpEvent, Keystroke, Window, div,
+    point, prelude::*, px,
+};
 
 use super::fitted::path_line;
 use crate::theme::{
@@ -78,6 +81,39 @@ pub(super) fn is_press(stroke: &Keystroke) -> bool {
 pub(super) fn tab_direction(stroke: &Keystroke) -> Option<bool> {
     let m = &stroke.modifiers;
     (stroke.key == "tab" && !m.control && !m.alt && !m.platform && !m.function).then_some(m.shift)
+}
+
+/// Whether Return is down since before the field that has the focus got it.
+///
+/// A field hears of Return as an action, which does not say that the key is
+/// only held. So the press that opened a dialog would go on and answer it.
+/// The window tells of its keys here, and whoever has a field asks.
+#[derive(Clone, Default)]
+pub(super) struct ReturnHeld(Rc<Cell<bool>>);
+
+impl ReturnHeld {
+    /// A key went down, and no field took it: another one than Return ends
+    /// the repeats of that.
+    pub(super) fn key_down(&self, event: &KeyDownEvent) {
+        let stroke = &event.keystroke;
+        self.0
+            .set(stroke.key == "enter" && !stroke.modifiers.modified());
+    }
+
+    pub(super) fn key_up(&self, event: &KeyUpEvent) {
+        if event.keystroke.key == "enter" {
+            self.0.set(false);
+        }
+    }
+
+    /// The keys go to another window, and so does the end of this press.
+    pub(super) fn forget(&self) {
+        self.0.set(false);
+    }
+
+    pub(super) fn is_on(&self) -> bool {
+        self.0.get()
+    }
 }
 
 /// Moves the focus to the next control inside `panel`, or the one before.

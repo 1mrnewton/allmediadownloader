@@ -12,7 +12,7 @@ use super::{
     categories::{Category, read_name, read_sites, read_types},
     field::{Field, FieldEvent, Look},
     overlay::Overlay,
-    parts::{cycle_focus, note, path_field, tab_direction},
+    parts::{ReturnHeld, cycle_focus, note, path_field, tab_direction},
 };
 use crate::{
     theme::{
@@ -43,6 +43,7 @@ pub(super) struct CategoryDialog {
     downloads: PathBuf,
     pick_path: PickPath,
     is_picking: bool,
+    return_held: ReturnHeld,
     cancel: FocusHandle,
     save: FocusHandle,
     overlay: Overlay,
@@ -59,6 +60,7 @@ impl CategoryDialog {
         taken: Vec<String>,
         downloads: PathBuf,
         pick_path: PickPath,
+        return_held: ReturnHeld,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -78,6 +80,9 @@ impl CategoryDialog {
                 &field,
                 window,
                 |dialog, field, event, window, cx| match event {
+                    // Held down since before the dialog opened, it is no
+                    // answer.
+                    FieldEvent::Entered if dialog.return_held.is_on() => {}
                     FieldEvent::Entered => dialog.save(window, cx),
                     FieldEvent::Left => dialog.check(&field.clone(), cx),
                     FieldEvent::Step { .. } => {}
@@ -101,6 +106,7 @@ impl CategoryDialog {
             downloads,
             pick_path,
             is_picking: false,
+            return_held,
             cancel: cx.focus_handle(),
             save: cx.focus_handle(),
             overlay,
@@ -110,6 +116,11 @@ impl CategoryDialog {
     #[cfg(test)]
     pub(super) fn name<'a>(&self, cx: &'a gpui::App) -> &'a str {
         self.name.read(cx).text(cx)
+    }
+
+    #[cfg(test)]
+    pub(super) fn name_error(&self, cx: &gpui::App) -> Option<String> {
+        self.name.read(cx).error().map(ToString::to_string)
     }
 
     /// What is wrong with a field, if anything. A name that is not there yet
@@ -203,7 +214,7 @@ impl CategoryDialog {
         match event.keystroke.key.as_str() {
             "enter" => {
                 cx.stop_propagation();
-                // Held down since before the dialog opened, it is no answer.
+                // As in a field.
                 if !event.is_held {
                     self.save(window, cx);
                 }

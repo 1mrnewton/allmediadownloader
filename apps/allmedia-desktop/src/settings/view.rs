@@ -15,7 +15,7 @@ use super::{
     dialog::CategoryDialog,
     field::{Field, FieldEvent, Look},
     licences::Licences,
-    parts::{is_keyboard_nav, is_press, shows_ring},
+    parts::{ReturnHeld, is_keyboard_nav, is_press, shows_ring},
     reveal::Reveal,
     schedule::Schedule,
     scrollbar::Scrollbar,
@@ -248,6 +248,7 @@ pub(crate) struct SettingsView {
     pub(super) schedule: Schedule,
     pub(super) categories: CategoryTable,
     pub(super) is_picking: bool,
+    pub(super) return_held: ReturnHeld,
     pub(super) over: Option<(Over, Vec<Subscription>)>,
     scroll: ScrollHandle,
     scrollbar: Entity<Scrollbar>,
@@ -271,8 +272,11 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> Self {
         // A window behind another shows no focus and a grey marker.
-        cx.observe_window_activation(window, |_, _, cx| cx.notify())
-            .detach();
+        cx.observe_window_activation(window, |view, _, cx| {
+            view.return_held.forget();
+            cx.notify();
+        })
+        .detach();
         let root = cx.focus_handle();
         window.focus(&root);
         let scroll = ScrollHandle::new();
@@ -293,6 +297,7 @@ impl SettingsView {
             schedule: Schedule::new(cx),
             categories: CategoryTable::new(cx),
             is_picking: false,
+            return_held: ReturnHeld::default(),
             over: None,
             scrollbar: cx.new(|_| Scrollbar::new(scroll.clone())),
             scroll,
@@ -953,7 +958,9 @@ impl Render for SettingsView {
         let nav = self.nav(&t, window, cx).into_any_element();
         let content = self.content(&t, window, cx);
         keyboard_root(div(), &self.root)
+            .capture_key_up(cx.listener(|view, event, _, _| view.return_held.key_up(event)))
             .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                view.return_held.key_down(event);
                 if event.keystroke.key == "escape" && view.stop_drag(window, cx) {
                     cx.stop_propagation();
                 }

@@ -242,7 +242,13 @@ fn press(keys: Vec<Keystroke>, window: WindowHandle<SettingsView>, cx: &mut App)
         for key in keys {
             cx.background_executor().timer(KEY_PAUSE).await;
             let _ = cx.update_window(window.into(), |_, window, cx| {
+                let is_return = key.key == "enter";
                 window.dispatch_keystroke(key, cx);
+                // gpui lets nobody else send that a key was let go. Another
+                // key, one that does nothing, ends a press of Return as well.
+                if is_return && let Ok(other) = Keystroke::parse("f20") {
+                    window.dispatch_keystroke(other, cx);
+                }
             });
         }
     })

@@ -131,9 +131,11 @@ impl SettingsView {
         let others = list.iter().enumerate().filter(|(at, _)| Some(*at) != ix);
         let taken = others.map(|(_, other)| other.name.clone()).collect();
         let (downloads, pick_path) = (self.values.save_to.clone(), self.pick_path.clone());
+        let held = self.return_held.clone();
         let before = category.clone();
-        let dialog =
-            cx.new(|cx| CategoryDialog::open(category, taken, downloads, pick_path, window, cx));
+        let dialog = cx.new(|cx| {
+            CategoryDialog::open(category, taken, downloads, pick_path, held, window, cx)
+        });
         let saved = cx.subscribe_in(
             &dialog,
             window,
