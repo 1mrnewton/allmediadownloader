@@ -218,6 +218,41 @@ fn the_error_function_holds_no_setting_of_the_engine() {
 }
 
 #[test]
+fn a_stack_trace_limit_a_script_sets_is_a_property_the_engine_never_reads() {
+    let mut js = sandbox();
+    // Thirty calls deep, the engine lists ten of them: its own limit.
+    js.run(
+        "function linesAt(depth) {
+             return depth ? linesAt(depth - 1) : new Error('deep').stack.trim().split('\\n').length;
+         }",
+    )
+    .expect("run");
+    assert_eq!(js.eval("linesAt(30)"), Ok(Value::Number(10.0)));
+    // Assigning makes a property like any other.
+    assert_eq!(
+        js.eval(
+            "Error.stackTraceLimit = 0;
+             JSON.stringify(Object.getOwnPropertyDescriptor(Error, 'stackTraceLimit'))"
+        ),
+        Ok(Value::from(
+            r#"{"value":0,"writable":true,"enumerable":true,"configurable":true}"#
+        ))
+    );
+    assert_eq!(js.eval("linesAt(30)"), Ok(Value::Number(10.0)));
+    // The engine would turn its own limit into a number for every error it
+    // builds, which runs the `valueOf` of an object stored there, in the
+    // middle of building the error. Nothing asks this object for its value.
+    js.run(
+        "var asked = 0;
+         Error.stackTraceLimit = { valueOf: function () { asked++; return 2; } };",
+    )
+    .expect("run");
+    assert_eq!(js.eval("linesAt(30)"), Ok(Value::Number(10.0)));
+    assert!(js.eval("null.missing").is_err());
+    assert_eq!(js.eval("asked"), Ok(Value::Number(0.0)));
+}
+
+#[test]
 fn host_names_are_undefined() {
     let mut js = sandbox();
     for name in ABSENT {
