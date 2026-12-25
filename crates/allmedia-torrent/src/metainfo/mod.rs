@@ -40,10 +40,10 @@
 //!   the same.
 //! - **On disk** ([`Info::safe_path`]): what is plain is kept and every
 //!   other byte is written as `%XX`, so `Песня.mp3` in Windows-1251 is
-//!   `%CF%E5%F1%ED%FF.mp3`. That covers the bytes that are not UTF-8, the
-//!   characters a disk cannot hold and `%` itself, so nothing is lost: files
-//!   whose names differ stay different files, and torrents whose names
-//!   differ get a folder each.
+//!   `%CF%E5%F1%ED%FF.mp3`. That covers the bytes that are not UTF-8, `%`
+//!   itself and everything that would otherwise become a `_` (see
+//!   [Paths](#paths)), so nothing is lost: files whose names differ stay
+//!   different files, and torrents whose names differ get a folder each.
 //!
 //! A `\` in such a name is not a separator. 0x5C is the second byte of many
 //! characters in Shift-JIS, GBK and Big5 (`表紙.jpg` has one), so next to

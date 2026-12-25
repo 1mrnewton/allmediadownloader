@@ -173,8 +173,8 @@ everywhere. Two files that would land on one path, or a file standing where
 another needs a folder, make the torrent invalid.
 
 A name that is not UTF-8 keeps every byte on its way to the disk: what is
-plain stays, and the rest (the bytes that are not UTF-8, the characters above
-and `%`) is written as `%XX`. `Песня.mp3` and `Слово.mp3` in Windows-1251
+plain stays, and the rest (the bytes that are not UTF-8, `%`, and all that
+would become a `_` above) is written as `%XX`. `Песня.mp3` and `Слово.mp3` in Windows-1251
 both show as `�����.mp3`, and are `%CF%E5%F1%ED%FF.mp3` and
 `%D1%EB%EE%E2%EE.mp3` on disk.
 

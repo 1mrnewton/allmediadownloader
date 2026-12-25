@@ -32,9 +32,11 @@ impl Name {
     /// The one for the disk must not lose anything, or two files whose names
     /// differ only in such bytes would become one. It keeps what is plain
     /// and writes every other byte as `%XX`: the bytes that are not UTF-8,
-    /// the characters a disk cannot hold (the same ones [`safe_part`]
-    /// replaces) and `%` itself. Different bytes always give different
-    /// names.
+    /// `%` itself, and all that [`safe_part`] would turn into a `_` that
+    /// might already be there (the characters a disk cannot hold, dots and
+    /// spaces at the end, the first letter of a device name). Different
+    /// bytes always give different names, and `safe_part` leaves them as
+    /// they are.
     pub(crate) fn read(bytes: &[u8]) -> Self {
         match std::str::from_utf8(bytes) {
             Ok(text) => Self {
@@ -51,28 +53,38 @@ impl Name {
 
 /// The disk form of a name that is not UTF-8: see [`Name::read`].
 fn escape(bytes: &[u8]) -> String {
-    fn push(name: &mut String, byte: u8) {
+    /// Adds every byte of `text` to `name` as `%XX`.
+    fn push(name: &mut String, text: &[u8]) {
         const HEX: &[u8; 16] = b"0123456789ABCDEF";
-        name.push('%');
-        name.push(char::from(HEX[usize::from(byte >> 4)]));
-        name.push(char::from(HEX[usize::from(byte & 0xf)]));
+        for byte in text {
+            name.push('%');
+            name.push(char::from(HEX[usize::from(byte >> 4)]));
+            name.push(char::from(HEX[usize::from(byte & 0xf)]));
+        }
     }
 
     let mut name = String::with_capacity(bytes.len());
     for chunk in bytes.utf8_chunks() {
         for character in chunk.valid().chars() {
             if character == '%' || is_unsafe(character) {
-                let mut utf8 = [0; 4];
-                for byte in character.encode_utf8(&mut utf8).bytes() {
-                    push(&mut name, byte);
-                }
+                push(&mut name, character.encode_utf8(&mut [0; 4]).as_bytes());
             } else {
                 name.push(character);
             }
         }
-        for byte in chunk.invalid() {
-            push(&mut name, *byte);
+        push(&mut name, chunk.invalid());
+    }
+
+    let end = name.split_off(name.trim_end_matches(['.', ' ']).len());
+    push(&mut name, end.as_bytes());
+    if is_device_name(&name) {
+        let mut characters = name.chars();
+        let mut escaped = String::with_capacity(name.len() + 2);
+        if let Some(first) = characters.next() {
+            push(&mut escaped, first.encode_utf8(&mut [0; 4]).as_bytes());
         }
+        escaped.push_str(characters.as_str());
+        name = escaped;
     }
     name
 }
@@ -355,14 +367,26 @@ mod tests {
         assert_eq!(escaped(b"a:b*c?\xff"), "a%3Ab%2Ac%3F%FF");
         assert_eq!(escaped(b"<\">|/\\\xff"), "%3C%22%3E%7C%2F%5C%FF");
         assert_eq!(escaped(b"\xc2\x85\x7f\xff"), "%C2%85%7F%FF");
-        // Nothing is left for the last step to replace, bar the end of the
-        // name and the device names.
-        for bytes in [&b"a:b\xff"[..], b"\xff|\\", b"tab\t\xff"] {
+        // Dots and spaces at the end, and the names of devices.
+        assert_eq!(escaped(b"\xff."), "%FF%2E");
+        assert_eq!(escaped(b"\xff. ."), "%FF%2E%20%2E");
+        assert_eq!(escaped(b"a.b \xff c"), "a.b %FF c");
+        assert_eq!(escaped(b"nul.\xff"), "%6Eul.%FF");
+        assert_eq!(escaped(b"COM1 .\xff"), "%43OM1 .%FF");
+        assert_eq!(escaped(b"null.\xff"), "null.%FF");
+        // Nothing is left for the last step to change.
+        for bytes in [
+            &b"a:b\xff"[..],
+            b"\xff|\\",
+            b"tab\t\xff",
+            b"\xff.",
+            b"\xff ",
+            b"nul.\xff",
+            b"lpt\xc2\xb9.\xff. ",
+        ] {
             let name = escaped(bytes);
             assert_eq!(safe_part(&name), name);
         }
-        assert_eq!(safe_part(&escaped(b"\xff.")), "%FF_");
-        assert_eq!(safe_part(&escaped(b"nul.\xff")), "_nul.%FF");
     }
 
     #[test]
@@ -399,10 +423,16 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for first in 0..=255u8 {
             for second in 0..=255u8 {
-                let name = Name::read(&[0xff, first, second]);
-                assert!(seen.insert(name.escaped.unwrap()), "{first:#x} {second:#x}");
+                let name = Name::read(&[0xff, first, second]).escaped.unwrap();
+                // Nor to one that changes on its way to the disk.
+                assert_eq!(safe_part(&name), name);
+                assert!(seen.insert(name), "{first:#x} {second:#x}");
             }
         }
+        // A device name and the name it would be given on disk.
+        let on_disk = |bytes: &[u8]| safe_part(&Name::read(bytes).escaped.unwrap());
+        assert_ne!(on_disk(b"nul.\xff"), on_disk(b"_nul.\xff"));
+        assert_ne!(on_disk(b"\xff."), on_disk(b"\xff_"));
         // Names that are the same once shown stay apart on disk.
         let (one, two) = (Name::read(b"\xcf\xe5.mp3"), Name::read(b"\xd1\xeb.mp3"));
         assert_eq!(one.shown, two.shown);
