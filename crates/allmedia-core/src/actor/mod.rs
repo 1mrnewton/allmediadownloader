@@ -1,5 +1,32 @@
 //! The core's single owner of state. Commands from UIs, results from download
 //! tasks and timers all arrive here in order, so job state needs no locks.
+//!
+//! This file holds the state, loading, the run loop and command dispatch.
+//! The rest is split by concern:
+//!
+//! - `jobs`: what the user does to one job (add, pause, resume, remove)
+//! - `schedule`: the queue, and a run from its start to its result
+//! - `progress`: progress events and the periodic save
+//! - `shutdown`: stopping without losing progress
+//!
+//! Rules every part keeps:
+//!
+//! 1. Only the actor changes job state or calls the store. A job's task
+//!    sends [`Internal`] messages and never sees an [`Entry`].
+//! 2. Every `Internal` message carries the generation of its run; a message
+//!    from an earlier run is ignored.
+//! 3. State changes go through `set_state`, which updates memory, saves and
+//!    tells the UIs.
+//! 4. A job holds a queue slot exactly while `entry.run` is set. Whatever
+//!    clears `run` is followed by `schedule()` (by the command dispatcher,
+//!    for commands) and, during shutdown, by `check_shutdown()`.
+//! 5. A job's task may be aborted only in [`Phase::Probing`]. Once the
+//!    engine has started it runs in a task of its own; stop it through its
+//!    control.
+//! 6. Once `rec.dest` is set it is never worked out again, and no other job
+//!    may take it.
+//! 7. A job with `removing` set is gone as far as the user knows: use
+//!    `visible_mut` for anything a user asks for.
 
 mod jobs;
 mod progress;
