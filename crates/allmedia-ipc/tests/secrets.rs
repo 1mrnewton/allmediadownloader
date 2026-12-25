@@ -8,7 +8,7 @@ use std::{
     sync::{Mutex, PoisonError},
 };
 
-use allmedia_ipc::{Client, Event, Header, Link, Request};
+use allmedia_ipc::{Client, Event, Header, Link, Reply, Request};
 use support::{Folder, LIMIT, primary, secondary};
 use tracing::{
     Metadata, Subscriber,
@@ -94,6 +94,36 @@ async fn no_header_value_login_or_query_is_ever_shown() {
         let (event, reply) = tokio::join!(app, client.send(&request, LIMIT));
         show(&event);
         show(&reply);
+    }
+
+    // Links that end nowhere in particular, or don't look like one.
+    for (url, expected) in [
+        (
+            "https://anna:hunter2@h.example/f?q=my s3cr3t&sig=s3cr3t",
+            "can't take https://h.example/…: Cookie …",
+        ),
+        (
+            "https://anna:hun hunter2@h.example/f",
+            "can't take https://h.example/…: Cookie …",
+        ),
+        (
+            "anna:hunter2@h.example/f?sig=s3cr3t",
+            "can't take …: Cookie …",
+        ),
+    ] {
+        let request = with(|l| l.url = url.into());
+        let app = async {
+            let Some(Event::Request { answer, .. }) = listener.next().await else {
+                panic!("no request came");
+            };
+            assert!(answer.refuse(&format!("can't take {url}: Cookie session=s3cr3t")));
+        };
+        let ((), reply) = tokio::join!(app, client.send(&request, LIMIT));
+        show(&reply);
+        let Reply::Refused(refusal) = reply.unwrap() else {
+            panic!("it was refused");
+        };
+        assert_eq!(refusal.message, expected);
     }
 
     // Refused before it is sent.

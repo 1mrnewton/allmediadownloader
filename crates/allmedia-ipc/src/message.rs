@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{frame, link, request::Problem};
+use crate::{frame, link::Secrets, request::Problem};
 
 /// The version of the protocol. Raised only for a change that a partner can't
 /// skip: new fields are ignored and new requests refused by those who don't
@@ -47,15 +47,20 @@ pub enum Reply {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Refusal {
     pub reason: Reason,
-    /// For people. Links in it are shortened to their host.
+    /// For people. Has no header values in it, and of links at most the host.
     pub message: String,
 }
 
 impl Refusal {
     pub(crate) fn new(reason: Reason, message: &str) -> Self {
+        Self::about(&Secrets::default(), reason, message)
+    }
+
+    /// With a message that may repeat the texts of the request.
+    pub(crate) fn about(request: &Secrets, reason: Reason, message: &str) -> Self {
         Self {
             reason,
-            message: link::shown_in(message).chars().take(MAX_REASON).collect(),
+            message: request.hide(message).chars().take(MAX_REASON).collect(),
         }
     }
 

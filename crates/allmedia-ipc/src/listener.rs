@@ -1,6 +1,6 @@
 //! The side that is asked: the app.
 
-use std::time::Duration;
+use std::{fmt, time::Duration};
 
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite},
@@ -13,6 +13,7 @@ use tokio::{
 use crate::{
     ClientError, Endpoint, Error, Reason, Refusal, Reply, Request, VERSION,
     frame::{self, DecodeError, FrameError},
+    link::Secrets,
     lock::Lock,
     message::{self, Hello},
     sys,
@@ -51,22 +52,33 @@ pub enum Event {
 
 /// The way to answer one request. A request whose answer is dropped is
 /// refused as [`Reason::Unanswered`].
-#[derive(Debug)]
 #[must_use = "dropping it refuses the request"]
-pub struct Answer(oneshot::Sender<Reply>);
+pub struct Answer {
+    reply: oneshot::Sender<Reply>,
+    /// What the message of a refusal must not repeat.
+    secrets: Secrets,
+}
 
 impl Answer {
     /// Tells the client that the app has taken the request. `false` if it no
     /// longer waits.
     pub fn accept(self) -> bool {
-        self.0.send(Reply::Accepted).is_ok()
+        self.reply.send(Reply::Accepted).is_ok()
     }
 
     /// Tells the client that the app does not take the request, and why. The
-    /// message is for people; links in it are shortened to their host.
+    /// message is for people. The links of the request are shortened to their
+    /// host in it, and its header values left out. It is cut off at any other
+    /// link, so say first what matters.
     pub fn refuse(self, message: &str) -> bool {
-        let refusal = Refusal::new(Reason::Declined, message);
-        self.0.send(Reply::Refused(refusal)).is_ok()
+        let refusal = Refusal::about(&self.secrets, Reason::Declined, message);
+        self.reply.send(Reply::Refused(refusal)).is_ok()
+    }
+}
+
+impl fmt::Debug for Answer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Answer").finish_non_exhaustive()
     }
 }
 
@@ -240,11 +252,12 @@ async fn ask(request: Request, events: &mpsc::Sender<Event>) -> Option<Reply> {
         let refusal = Refusal::new(Reason::Unanswered, "the app did not answer the request");
         Reply::Refused(refusal)
     };
-    let (answer, answered) = oneshot::channel();
-    let event = Event::Request {
-        request,
-        answer: Answer(answer),
+    let (reply, answered) = oneshot::channel();
+    let answer = Answer {
+        reply,
+        secrets: Secrets::of(&request),
     };
+    let event = Event::Request { request, answer };
     let asked = async {
         if events.send(event).await.is_err() {
             return unanswered();

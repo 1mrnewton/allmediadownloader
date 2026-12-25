@@ -71,8 +71,13 @@ Any program that runs as the same user may connect. Others may not:
 
 Headers can hold cookies, and links can hold logins and tokens. `Debug`
 output, errors and log lines show the names of headers without their values,
-and of a link its scheme and host. Titles and file names are not shown. Links
-in the message of a refusal are shortened the same way.
+and of a link its scheme and host. Titles and file names are not shown.
+
+The message of a refusal gets the same care: the links and header values of
+the request are found in it, whatever is in them, and replaced. At any other
+link the message is cut off, because nobody can tell where a link with spaces
+in it ends. An address without a scheme that was not in the request is not
+recognised.
 
 What comes in is checked against the limits below and otherwise left as it
 is. **A suggested file name is only a suggestion**: it may contain `../`.
