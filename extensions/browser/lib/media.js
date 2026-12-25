@@ -443,7 +443,7 @@ export function provesMaster(master, variant) {
   const [first, other] = [place(master), place(variant)];
   if (!first || !other) return false;
   const elsewhere = other.origin !== first.origin || other.folder !== first.folder;
-  return elsewhere || isMaster(first) || isPlaylist(first) || startsWithName(first, other.name);
+  return elsewhere || isMaster(first) || isPlaylist(first) || (!isVariant(first) && startsWithName(first, other.name));
 }
 
 /** Whether a playlist is called like a part of a video, by a language, a number or a word for a quality, and not like a video. */
