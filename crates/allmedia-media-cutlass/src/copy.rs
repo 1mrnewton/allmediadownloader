@@ -202,7 +202,9 @@ impl Reading<'_> {
                     self.look(self.pieces.files(), control)?;
                     break;
                 }
-                Err(error) => return Err(fault::read_failed(&mut self.pieces, control, &error)),
+                Err(error) => {
+                    return Err(misread(&mut self.pieces, control, self.looked_at, &error));
+                }
             };
             if let Some(file) = self.pieces.passed_fragment()
                 && file != self.file
@@ -435,6 +437,22 @@ fn number(readings: &mut [Reading<'_>]) {
     }
 }
 
+/// The error for a failure to read an input, naming the file that is at
+/// fault. A file that does not end where its last box does fails only when
+/// the demuxer is in a later one, so those from number `from` on are looked
+/// at first.
+fn misread(pieces: &mut Pieces<'_>, control: &Control, from: usize, error: &Error) -> MediaError {
+    let reading = pieces.reading().unwrap_or(0);
+    if !control.stopped() && !pieces.failed() {
+        for file in from..reading {
+            if let Err(error) = heads::read(pieces, control, file, &[]) {
+                return error;
+            }
+        }
+    }
+    fault::read_failed(pieces, control, reading, error)
+}
+
 /// Opens one input and picks the tracks to copy from it.
 fn open<'a>(input: &Input, watch: &'a Watch<'a>) -> Result<Reading<'a>, MediaError> {
     let mut pieces = Pieces::open(&input.paths, watch)?;
@@ -456,7 +474,7 @@ fn open<'a>(input: &Input, watch: &'a Watch<'a>) -> Result<Reading<'a>, MediaErr
                     "it is a piece of a stream, and the piece that describes the stream is missing",
                 ));
             }
-            return Err(fault::read_failed(&mut pieces, watch.control, &error));
+            return Err(misread(&mut pieces, watch.control, 0, &error));
         }
     };
     let path = pieces

@@ -161,6 +161,17 @@ impl<'a> Pieces<'a> {
         self.parts.first().map(|part| part.path.as_path())
     }
 
+    /// The number of the file that was read last.
+    pub(crate) fn reading(&self) -> Option<usize> {
+        self.open.as_ref().map(|(file, _)| *file)
+    }
+
+    /// Whether the file system failed a read, and [`Self::take_fault`] has
+    /// its account of it.
+    pub(crate) fn failed(&self) -> bool {
+        self.fault.is_some()
+    }
+
     /// The last read failure, taken out.
     pub(crate) fn take_fault(&mut self) -> Option<(PathBuf, io::Error)> {
         self.fault.take()

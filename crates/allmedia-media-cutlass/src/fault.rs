@@ -17,17 +17,27 @@ use crate::{
     job::Control,
 };
 
-/// The error for a failure to open or read an input.
-pub(crate) fn read_failed(pieces: &mut Pieces<'_>, control: &Control, error: &Error) -> MediaError {
+/// The error for a failure to open or read an input. `reading` is the number
+/// of the file that was read when it came up.
+pub(crate) fn read_failed(
+    pieces: &mut Pieces<'_>,
+    control: &Control,
+    reading: usize,
+    error: &Error,
+) -> MediaError {
     if control.stopped() {
         return MediaError::Cancelled;
     }
     if let Some((path, system)) = pieces.take_fault() {
         return MediaError::input(path, &system);
     }
+    // Inside a box the reader counts from the start of that box, so a place
+    // before the file it was in is no place in the input.
+    let start = pieces.range(reading).start;
     let path = position(error)
+        .filter(|at| *at >= start)
         .and_then(|at| pieces.path_at(at))
-        .or_else(|| pieces.first_path())
+        .or_else(|| pieces.path(reading))
         .unwrap_or(Path::new(""));
     MediaError::unreadable(path, why_unreadable(error, pieces.len()))
 }

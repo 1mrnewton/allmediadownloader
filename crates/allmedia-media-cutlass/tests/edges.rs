@@ -336,6 +336,43 @@ fn whole_files_that_are_not_in_fragments_are_not_joined_in_part() {
 }
 
 #[test]
+fn a_piece_that_is_cut_short_or_damaged_is_the_one_named() {
+    let stream = stream(4, |_| true);
+    let whole = [&stream.init[..], &stream.pieces[0]].concat();
+    let from_first = |first: &[u8]| [&[first.to_vec()][..], &stream.pieces[1..]].concat();
+    let from_init = |init: &[u8]| [&[init.to_vec()][..], &stream.pieces].concat();
+    for described in [false, true] {
+        // The first file, in its media, in what describes that, and in what
+        // describes the stream.
+        for less in [1, 50, 700, stream.pieces[0].len() - 40] {
+            let name = format!("cut-first-{less}-{described}");
+            let files = from_first(&whole[..whole.len() - less]);
+            let reason = refused(&name, &files, described, 0);
+            assert!(reason.contains("cut short"), "{name}: {reason}");
+        }
+        for less in [1, 50] {
+            let name = format!("cut-init-{less}-{described}");
+            let files = from_init(&stream.init[..stream.init.len() - less]);
+            let reason = refused(&name, &files, described, 0);
+            assert!(reason.contains("cut short"), "{name}: {reason}");
+        }
+        // A later one, first the same way, then with a number of samples
+        // that its description has no room for.
+        let mut files = from_init(&stream.init);
+        let piece = files[3].len();
+        files[3].truncate(piece - 50);
+        let name = format!("cut-later-{described}");
+        let reason = refused(&name, &files, described, 3);
+        assert!(reason.contains("cut short"), "{name}: {reason}");
+
+        let mut files = from_init(&stream.init);
+        let run = files[3].windows(4).position(|w| w == b"trun").expect("one");
+        files[3][run + 8..run + 12].copy_from_slice(&1000u32.to_be_bytes());
+        refused(&format!("damaged-later-{described}"), &files, described, 3);
+    }
+}
+
+#[test]
 fn pieces_without_the_piece_that_describes_them_are_unreadable() {
     let dir = support::scratch("bare-pieces");
     let seg0 = place(SEGMENTS[0], &dir).expect("place");

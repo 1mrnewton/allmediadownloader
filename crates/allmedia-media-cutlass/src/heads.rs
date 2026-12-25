@@ -51,7 +51,7 @@ pub(crate) fn read(
     tracks: &[u32],
 ) -> Result<Vec<Option<Head>>, MediaError> {
     walk(pieces, file, tracks).map_err(|trouble| match trouble {
-        Trouble::Read(error) => fault::read_failed(pieces, control, &error),
+        Trouble::Read(error) => fault::read_failed(pieces, control, file, &error),
         Trouble::Bad(reason) => {
             MediaError::unreadable(pieces.path(file).unwrap_or("".as_ref()), reason)
         }
