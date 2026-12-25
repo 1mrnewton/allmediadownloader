@@ -453,12 +453,20 @@ impl SettingsView {
         .rounded(px(R_MD))
         .hover(move |s| s.bg(hover))
         .when(is_dragged, |row| row.opacity(OPACITY_DRAGGED))
-        .on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
+        .on_any_mouse_down(cx.listener(move |view, _, window, cx| {
             view.categories.at = ix;
+            // The keys go on from here, so the list has to have them, and not
+            // the unseen part around the row. The menu's button keeps them.
+            if !window.default_prevented() {
+                window.focus(&view.categories.focus);
+                window.prevent_default();
+            }
+            cx.notify();
+        }))
+        .on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
             if event.click_count() == 2 {
                 view.edit_category(Some(ix), window, cx);
             }
-            cx.notify();
         }))
         .on_drag(Dragged(ix), move |_, _, _, cx| {
             // The window may be gone by now.

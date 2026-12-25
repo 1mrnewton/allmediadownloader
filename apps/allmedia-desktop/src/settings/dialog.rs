@@ -107,6 +107,11 @@ impl CategoryDialog {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn name<'a>(&self, cx: &'a gpui::App) -> &'a str {
+        self.name.read(cx).text(cx)
+    }
+
     /// What is wrong with a field, if anything. A name that is not there yet
     /// is no mistake until Save is pressed.
     fn check(&self, field: &Entity<Field>, cx: &mut Context<Self>) {

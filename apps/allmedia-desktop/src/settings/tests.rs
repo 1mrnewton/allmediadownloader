@@ -201,6 +201,13 @@ impl Harness<'_> {
         })
     }
 
+    /// The name in the category dialog, if that is open.
+    fn dialog_name(&mut self) -> Option<String> {
+        let dialog = self.dialog()?;
+        let name = dialog.read_with(self.cx, |dialog, cx| dialog.name(cx).to_owned());
+        Some(name)
+    }
+
     fn has_dialog(&mut self) -> bool {
         self.view.read_with(self.cx, |view, _| view.over.is_some())
     }
@@ -882,6 +889,26 @@ fn a_category_is_edited_in_a_dialog(cx: &mut TestAppContext) {
     assert!(window.dialog().is_some());
     window.keys("x escape");
     assert!(window.dialog().is_none());
+    assert_eq!(window.changes(), []);
+}
+
+#[gpui::test]
+fn the_keys_go_on_from_the_category_that_was_clicked(cx: &mut TestAppContext) {
+    let mut window = open(Row::Categories, cx);
+    window.click("category 2");
+    window.keys("enter");
+    assert_eq!(window.dialog_name().as_deref(), Some("Images"));
+    window.keys("escape");
+    window.click("category 2");
+    window.keys("down enter");
+    assert_eq!(window.dialog_name().as_deref(), Some("Archives"));
+    window.keys("escape");
+    // The button in the row has keys of its own: Return opens its menu.
+    window.click("more 4");
+    window.keys("escape enter");
+    assert_eq!(window.dialog_name(), None);
+    window.keys("down enter");
+    assert_eq!(window.dialog_name().as_deref(), Some("Documents"));
     assert_eq!(window.changes(), []);
 }
 
