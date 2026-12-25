@@ -417,6 +417,7 @@ fn link(v: &Value) -> Option<Url> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use allmedia_extract::types::Protocol;
 
     fn url(s: &str) -> Url {
         Url::parse(s).expect("url")
@@ -482,6 +483,176 @@ mod tests {
             ("https://notredd.it/1abc23", None),
         ] {
             assert_eq!(classify(&url(link)), want, "{link}");
+        }
+    }
+
+    fn parse(json: &str) -> Result<Extraction, ExtractError> {
+        let json = serde_json::from_str(json).expect("json");
+        from_json(&json, &PatchSet::new())
+    }
+
+    fn media(extraction: Extraction) -> MediaInfo {
+        match extraction {
+            Extraction::Media(info) => *info,
+            other => panic!("expected media: {other:?}"),
+        }
+    }
+
+    /// A reply holding one post with these fields.
+    fn reply(fields: &str) -> String {
+        format!(
+            r#"[{{"kind":"Listing","data":{{"children":[{{"kind":"t3","data":{{
+                "id":"1abc23","title":"A post","permalink":"/r/aww/comments/1abc23/a_post/",
+                {fields}}}}}]}}}}]"#
+        )
+    }
+
+    fn ids(info: &MediaInfo) -> Vec<&str> {
+        info.formats.iter().map(|f| f.id.as_str()).collect()
+    }
+
+    #[test]
+    fn hosted_video() {
+        let info = media(parse(include_str!("../tests/fixtures/reddit-video.json")).expect("post"));
+        assert_eq!(info.id, "1abc23");
+        assert_eq!(info.title, "Otter & friends learn to swim");
+        assert_eq!(
+            info.webpage_url.as_str(),
+            "https://www.reddit.com/r/aww/comments/1abc23/otter_friends_learn_to_swim/"
+        );
+        assert_eq!(
+            info.uploader.as_ref().expect("author").name,
+            "u/sample_user"
+        );
+        assert_eq!(info.timestamp, Some(1_700_000_000));
+        assert_eq!(info.duration_ms, Some(21_000));
+        assert_eq!(info.best_thumbnail().expect("thumbnail").width, Some(1080));
+
+        assert_eq!(ids(&info), ["fallback-1920", "hls", "dash"]);
+        let fallback = &info.formats[0];
+        // The post has sound, and this file does not carry it.
+        assert_eq!(fallback.kind, FormatKind::VideoOnly);
+        assert_eq!(fallback.protocol, Protocol::Http);
+        assert_eq!(fallback.note.as_deref(), Some("without sound"));
+        assert_eq!((fallback.width, fallback.height), (Some(1080), Some(1920)));
+        assert_eq!(info.formats[1].protocol, Protocol::Hls);
+        assert_eq!(info.formats[1].kind, FormatKind::Muxed);
+        assert_eq!(info.formats[2].protocol, Protocol::Dash);
+        assert_eq!(info.formats[2].kind, FormatKind::Muxed);
+        // Links arrive escaped now and then.
+        assert_eq!(
+            info.formats[2].url.as_str(),
+            "https://v.redd.it/vid0example1/DASHPlaylist.mpd?a=1&v=1"
+        );
+    }
+
+    #[test]
+    fn gif_loses_nothing_without_sound() {
+        let info = media(parse(include_str!("../tests/fixtures/reddit-gif.json")).expect("post"));
+        assert_eq!(ids(&info), ["fallback-480", "hls", "dash"]);
+        assert!(info.formats.iter().all(|f| f.kind == FormatKind::VideoOnly));
+        assert!(info.formats.iter().all(|f| f.note.is_none()));
+    }
+
+    #[test]
+    fn crosspost_uses_the_original_post() {
+        let info =
+            media(parse(include_str!("../tests/fixtures/reddit-crosspost.json")).expect("post"));
+        // The title and author are of the post the user asked for.
+        assert_eq!(info.id, "1cross1");
+        assert_eq!(info.title, "Look at this");
+        assert_eq!(
+            info.uploader.as_ref().expect("author").name,
+            "u/second_user"
+        );
+        assert_eq!(ids(&info), ["fallback-720", "hls", "dash"]);
+        assert_eq!(info.thumbnails.len(), 1);
+    }
+
+    #[test]
+    fn gallery_keeps_its_order() {
+        let list = match parse(include_str!("../tests/fixtures/reddit-gallery.json")) {
+            Ok(Extraction::Playlist(list)) => list,
+            other => panic!("expected a playlist: {other:?}"),
+        };
+        assert_eq!(list.id, "1gall01");
+        assert_eq!(list.title.as_deref(), Some("Three pictures and a clip"));
+        let picture = |s: &str| PlaylistEntry::Url { url: url(s) };
+        // One picture failed to process and is left out.
+        assert_eq!(list.entries.len(), 4);
+        assert_eq!(list.entries[0], picture("https://i.redd.it/zpicture1.jpg"));
+        assert_eq!(list.entries[1], picture("https://i.redd.it/apicture2.png"));
+        assert_eq!(list.entries[2], picture("https://i.redd.it/mpicture3.gif"));
+        let PlaylistEntry::Media(clip) = &list.entries[3] else {
+            panic!("expected a video: {:?}", list.entries[3]);
+        };
+        assert_eq!(clip.id, "bclip4");
+        assert_eq!(ids(clip), ["hls", "dash"]);
+    }
+
+    #[test]
+    fn single_picture() {
+        let Ok(Extraction::File(file)) =
+            parse(include_str!("../tests/fixtures/reddit-picture.json"))
+        else {
+            panic!("expected a file");
+        };
+        assert_eq!(file.name, "Sunrise over the lagoon.jpeg");
+        assert_eq!(file.url.as_str(), "https://i.redd.it/pic0example1.jpeg");
+        assert_eq!(file.webpage_url.path(), "/r/aww/comments/1pict01/sunrise/");
+    }
+
+    #[test]
+    fn link_posts_go_to_the_other_site() {
+        let Ok(Extraction::Redirect(to)) =
+            parse(include_str!("../tests/fixtures/reddit-link.json"))
+        else {
+            panic!("expected a redirect");
+        };
+        // Although Reddit offers a silent preview of it.
+        assert_eq!(to.as_str(), "https://videos.example/watch?v=1&t=5");
+    }
+
+    #[test]
+    fn linked_gif_uses_the_preview_video() {
+        let json = reply(
+            r#""post_hint":"link","url":"https://gifs.example/abc.gifv",
+            "preview":{"reddit_video_preview":{"fallback_url":
+            "https://v.redd.it/prev0example/DASH_480.mp4","height":480,"width":600,
+            "duration":4,"dash_url":"https://v.redd.it/prev0example/DASHPlaylist.mpd"}}"#,
+        );
+        let info = media(parse(&json).expect("post"));
+        assert_eq!(ids(&info), ["fallback-480"]);
+        assert_eq!(info.formats[0].kind, FormatKind::VideoOnly);
+        assert_eq!(info.formats[0].protocol, Protocol::Http);
+        assert_eq!(info.duration_ms, Some(4_000));
+    }
+
+    #[test]
+    fn posts_without_media() {
+        let own = r#""is_self":true,"url":"https://www.reddit.com/r/aww/comments/1abc23/a_post/""#;
+        assert!(matches!(parse(&reply(own)), Err(ExtractError::NoMedia(_))));
+        // Another post is worth following; the post itself never is.
+        let other = r#""url":"https://www.reddit.com/r/aww/comments/1other1/x/""#;
+        assert!(matches!(parse(&reply(other)), Ok(Extraction::Redirect(_))));
+        let listing = r#""url":"https://www.reddit.com/r/aww/""#;
+        assert!(matches!(
+            parse(&reply(listing)),
+            Err(ExtractError::NoMedia(_))
+        ));
+    }
+
+    #[test]
+    fn json_failures() {
+        assert!(matches!(
+            parse(include_str!("../tests/fixtures/reddit-removed.json")),
+            Err(ExtractError::NotFound)
+        ));
+        for odd in ["{}", "[]", r#"[{"data":{"children":[]}}]"#] {
+            assert!(
+                matches!(parse(odd), Err(ExtractError::Parse { .. })),
+                "{odd}"
+            );
         }
     }
 }
