@@ -4,20 +4,34 @@
 use std::{path::PathBuf, sync::Arc};
 
 use allmedia_engine::{
-    DownloadControl, DownloadRequest, Engine, Outcome, ProbeInfo, ResumeState, Source,
-    SourceRequest, UrlSource,
+    DownloadControl, DownloadRequest, Engine, EngineError, Outcome, ProbeInfo, Progress,
+    ResumeState, Source, SourceRequest, UrlSource,
 };
 use allmedia_store::JobId;
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     task::AbortHandle,
 };
 use tracing::error;
 
-use crate::{media::Media, naming::part_path};
+use crate::{
+    Failure,
+    media::{Download, Facts, Looked, Media, Plan},
+    naming::part_path,
+    source::{PageSource, RefreshFailure},
+};
 
 /// Messages from download tasks back to the actor.
 pub(crate) enum Internal {
+    /// The link was a page, and this is what it told: the title, the site,
+    /// the format chosen. Sent before anything else, so a job that fails
+    /// later (no format to download, a probe that is refused) still has its
+    /// title.
+    Learned {
+        id: JobId,
+        generation: u64,
+        facts: Facts,
+    },
     /// The probe finished; the actor decides where the file goes (it knows
     /// every other job's destination). `None` means "stop quietly".
     NeedDest {
@@ -31,17 +45,41 @@ pub(crate) enum Internal {
     Started {
         id: JobId,
         generation: u64,
-        control: DownloadControl,
+        control: RunControl,
     },
     Finished {
         id: JobId,
         generation: u64,
-        /// The error is already a message for the user.
-        result: Result<Outcome, String>,
+        result: Result<Outcome, Failure>,
     },
     /// The task panicked, so no `Finished` will come. Sent by the watcher
     /// that [`JobTask::spawn`] starts.
     Crashed { id: JobId, generation: u64 },
+}
+
+/// Status and pause of a run whose download has started.
+pub(crate) struct RunControl {
+    download: DownloadControl,
+    /// Raised to end a look for a fresh link, which the engine waits for
+    /// without watching for a pause.
+    stop: watch::Sender<bool>,
+}
+
+impl RunControl {
+    /// Asks the download to stop; `Finished` follows once it has.
+    pub(crate) fn pause(&self) {
+        // In this order: whoever sees the flag must find the pause too.
+        self.download.pause();
+        self.stop.send_replace(true);
+    }
+
+    pub(crate) fn progress(&self) -> Progress {
+        self.download.progress()
+    }
+
+    pub(crate) fn resume_state(&self) -> Option<ResumeState> {
+        self.download.resume_state()
+    }
 }
 
 /// One download's life: find the media, probe, get a destination, download.
@@ -53,6 +91,8 @@ pub(crate) struct JobTask {
     pub(crate) itx: mpsc::UnboundedSender<Internal>,
     /// The link the user added.
     pub(crate) link: SourceRequest,
+    /// How the job chooses its format.
+    pub(crate) plan: Plan,
     pub(crate) connections: usize,
     pub(crate) resume: Option<ResumeState>,
 }
@@ -90,14 +130,41 @@ impl JobTask {
             });
         };
 
-        let (request, name) = match self.media.resolve(self.link.clone()).await {
-            Ok(r) => r,
+        let Looked { facts, download } = self.media.resolve(&self.link, &self.plan).await;
+        // An ordinary file has nothing to tell, and its link is all there
+        // is. What was found on a page can be found there again when the
+        // link stops working; the format is the one this run chose.
+        let again = facts.as_ref().map(|facts| Plan {
+            selector: self.plan.selector.clone(),
+            remembered: facts.format.clone(),
+        });
+        if let Some(facts) = facts {
+            let _ = self.itx.send(Internal::Learned {
+                id,
+                generation,
+                facts,
+            });
+        }
+        let Download { request, name } = match download {
+            Ok(download) => download,
             Err(e) => return finish(Err(e)),
         };
-        let source: Arc<dyn Source> = Arc::new(UrlSource(request));
+        let no_fresh_link = RefreshFailure::default();
+        let (stop, stopped) = watch::channel(false);
+        let source: Arc<dyn Source> = match again {
+            None => Arc::new(UrlSource(request)),
+            Some(plan) => Arc::new(PageSource::new(
+                self.media.clone(),
+                self.link.clone(),
+                plan,
+                request,
+                no_fresh_link.clone(),
+                stopped,
+            )),
+        };
         let probe = match self.engine.probe(&*source).await {
             Ok(p) => p,
-            Err(e) => return finish(Err(e.to_string())),
+            Err(e) => return finish(Err(e.into())),
         };
         let (tx, rx) = oneshot::channel();
         let asked = self.itx.send(Internal::NeedDest {
@@ -125,8 +192,22 @@ impl JobTask {
         let _ = self.itx.send(Internal::Started {
             id,
             generation,
-            control: handle.control(),
+            control: RunControl {
+                download: handle.control(),
+                stop,
+            },
         });
-        finish(handle.wait().await.map_err(|e| e.to_string()));
+        finish(handle.wait().await.map_err(|e| {
+            // The engine only says that the link expired; the source knows
+            // why there was no other.
+            let why = match e {
+                EngineError::LinkExpired => no_fresh_link
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take(),
+                _ => None,
+            };
+            why.unwrap_or_else(|| Failure::from(e))
+        }));
     }
 }
