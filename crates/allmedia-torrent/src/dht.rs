@@ -31,9 +31,11 @@
 //! - Every table has a limit: nodes, peers for each torrent and in all, the
 //!   nodes and the queries of a lookup, packets waiting to be sent.
 //!
-//! What remains: someone with many addresses in many networks can place
-//! nodes around an info-hash and hide its peers or name false ones. A peer
-//! from here is a hint. The pieces it sends are checked anyway.
+//! What remains: someone with addresses in several networks can place nodes
+//! around an info-hash and hide its peers or name false ones. And a lookup
+//! asks only so many nodes: whoever answers it with invented ones wastes
+//! some of its queries. A peer from here is a hint. The pieces it sends are
+//! checked anyway.
 
 mod id;
 pub mod krpc;

@@ -10,7 +10,7 @@ use std::net::SocketAddrV4;
 use super::id::{Contact, NodeId};
 use super::krpc::Reply;
 use super::routing::K;
-use super::rules::AddressRules;
+use super::rules::{AddressRules, same_24};
 
 /// Queries of one lookup that wait for an answer at the same time: the alpha
 /// of Kademlia.
@@ -25,9 +25,16 @@ pub const MAX_QUERIES: usize = 100;
 const MAX_CANDIDATES: usize = 200;
 
 /// An address or network gets this many times its places among the eight
-/// closest before no more of its nodes are asked. Nodes met on the way to
-/// the target must not keep out a closer one of the same network; but one
-/// that names ever closer nodes of its own must not use up all queries.
+/// closest before no more of its nodes are asked that only itself has named.
+/// Nodes met on the way to the target must not keep out a closer one of the
+/// same network; but one that names ever closer nodes of its own must not
+/// use up all queries.
+///
+/// Nodes that others have named are not held to this. Else a stranger could
+/// use it up for a network that is not his: he names nodes that are there,
+/// but under ids next to the target, and the one that is really next to it
+/// is never asked. Two networks that name each other's nodes get around it,
+/// up to [`MAX_QUERIES`], but they have the eight places between them anyway.
 const ASKED_FOR_EACH_PLACE: usize = 2;
 
 /// The most peers one lookup gives.
@@ -45,6 +52,8 @@ enum State {
 struct Candidate {
     contact: Contact,
     state: State,
+    /// Somebody outside its own network has named it.
+    named_by_others: bool,
 }
 
 impl Candidate {
@@ -136,6 +145,7 @@ impl Lookup {
     /// these. By their place in the list.
     fn window(&self) -> Vec<usize> {
         self.closest_where(|candidate| match candidate.state {
+            State::New if candidate.named_by_others => true,
             State::New => {
                 let asked = self
                     .candidates
@@ -178,7 +188,8 @@ impl Lookup {
         while window.len() < K
             && let Some(contact) = self.spares.pop_front()
         {
-            self.add(contact);
+            // This node itself knows it.
+            self.add(contact, true);
             window = self.window();
         }
         let has_answered =
@@ -312,10 +323,14 @@ impl Lookup {
         let state = State::Answered {
             token: reply.token.clone(),
         };
-        self.insert(Candidate { contact, state });
+        self.insert(Candidate {
+            contact,
+            state,
+            named_by_others: false,
+        });
 
         for node in reply.nodes.iter().flat_map(|nodes| nodes.iter()).take(K) {
-            self.add(node);
+            self.add(node, !same_24(node.address, address));
         }
         self.found(reply.values.iter().flatten().copied())
     }
@@ -337,8 +352,12 @@ impl Lookup {
         new
     }
 
-    /// Adds a node someone spoke of.
-    fn add(&mut self, contact: Contact) {
+    /// Adds a node someone spoke of. `by_others` is true if that was not a
+    /// node of the same network.
+    fn add(&mut self, contact: Contact, by_others: bool) {
+        for candidate in &mut self.candidates {
+            candidate.named_by_others |= by_others && candidate.contact == contact;
+        }
         // An address may come with several ids, because if only the first
         // one counted, a false id could hide a node. Once it has been asked,
         // its answer settles that.
@@ -353,6 +372,7 @@ impl Lookup {
             self.insert(Candidate {
                 contact,
                 state: State::New,
+                named_by_others: by_others,
             });
         }
     }
@@ -657,11 +677,78 @@ mod tests {
         neighbours_hide_the_closest(true);
     }
 
+    /// A liar names nodes that are there under ids next to the target. They
+    /// answer, and their own ids are far from it. An honest node has named
+    /// the closest one, which is in the same network.
+    fn nodes_under_false_ids_hide_the_closest(live: impl Iterator<Item = SocketAddrV4>) {
+        let live: Vec<SocketAddrV4> = live.collect();
+        let mut lookup = lookup([200, 201]);
+        asks(&mut lookup);
+        let naming = |own: u8, nodes: Vec<Contact>| Reply {
+            nodes: Some(nodes.into_iter().collect()),
+            ..Reply::new(node(own).id)
+        };
+        let named = (1..).zip(&live).map(|(n, address)| Contact {
+            address: *address,
+            ..node(n)
+        });
+        lookup.answered(node(200).address, &naming(200, named.collect()));
+        lookup.answered(node(201).address, &naming(201, vec![neighbour(50)]));
+        let mut asked = Vec::new();
+        while let Step::Ask { address, .. } = lookup.step() {
+            asked.push(address);
+            let id = if address == neighbour(50).address {
+                node(50).id
+            } else {
+                node(100 + asked.len() as u8).id
+            };
+            lookup.answered(address, &Reply::new(id));
+        }
+        assert_eq!(asked[..live.len()], live);
+        assert_eq!(asked[live.len()..], [neighbour(50).address]);
+        assert_eq!(lookup.closest()[0], neighbour(50));
+    }
+
+    #[test]
+    fn nodes_of_a_network_under_false_ids_do_not_hide_its_closest() {
+        nodes_under_false_ids_hide_the_closest((1..=8).map(|n| neighbour(n).address));
+    }
+
+    #[test]
+    fn nodes_of_an_address_under_false_ids_do_not_hide_its_closest() {
+        let ip = *neighbour(50).address.ip();
+        nodes_under_false_ids_hide_the_closest((1..=8).map(|port| SocketAddrV4::new(ip, port)));
+    }
+
+    #[test]
+    fn it_counts_who_named_a_node_and_not_who_did_so_first() {
+        let mut lookup = lookup([]);
+        // Eight nodes of a network, the last of which names two more.
+        for n in 101..=108 {
+            lookup.add(neighbour(n), true);
+        }
+        while let Step::Ask { address, .. } = lookup.step() {
+            let n = address.ip().octets()[3];
+            // Farther than it was said to be, so the next one is asked too.
+            let id = node(n + 100).id;
+            let named = if n == 108 { vec![1, 2] } else { vec![] };
+            let reply = Reply {
+                nodes: Some(named.into_iter().map(neighbour).collect()),
+                ..Reply::new(id)
+            };
+            lookup.answered(address, &reply);
+        }
+        assert_eq!(lookup.queries(), 8);
+        // Now a node of another network names one of the two.
+        lookup.add(neighbour(2), true);
+        assert_eq!(asks(&mut lookup), [neighbour(2).address]);
+    }
+
     #[test]
     fn invented_nodes_that_are_closer_give_way_once_they_have_failed() {
         let mut lookup = lookup([]);
         for n in [9, 1, 2, 3, 4, 5, 6, 7, 8] {
-            lookup.add(neighbour(n));
+            lookup.add(neighbour(n), true);
         }
         let mut asked = 0;
         loop {
@@ -687,7 +774,7 @@ mod tests {
                     .parse()
                     .unwrap(),
             };
-            lookup.add(contact(0));
+            lookup.add(contact(0), true);
             let mut asked = 0;
             while let Step::Ask { address, .. } = lookup.step() {
                 let n = (address.port() - 1000) as u8;
@@ -707,11 +794,11 @@ mod tests {
         let mut lookup = lookup([]);
         let address = node(50).address;
         for n in 1..=8 {
-            lookup.add(Contact { address, ..node(n) });
+            lookup.add(Contact { address, ..node(n) }, true);
         }
         assert_eq!(asks(&mut lookup), [address]);
         lookup.answered(address, &reply(50, []));
-        lookup.add(Contact { address, ..node(9) });
+        lookup.add(Contact { address, ..node(9) }, true);
         assert_eq!(lookup.step(), Step::Done);
         assert_eq!(lookup.closest(), [node(50)]);
     }
@@ -719,10 +806,11 @@ mod tests {
     #[test]
     fn endless_closer_nodes_run_into_the_limit() {
         let mut lookup = lookup([]);
-        lookup.add(Contact {
+        let first = Contact {
             id: NodeId::new([0xee; 20]),
             address: "2.0.0.1:1".parse().unwrap(),
-        });
+        };
+        lookup.add(first, true);
         let mut n: u32 = 0;
         loop {
             match lookup.step() {
