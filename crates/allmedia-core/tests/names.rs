@@ -347,6 +347,9 @@ async fn a_file_made_of_parts_replaces_too_but_no_other_than_the_named() {
     let core = Core::spawn(cfg).await.unwrap();
     let downloads = dir.join("downloads");
     std::fs::create_dir_all(&downloads).unwrap();
+    // The result could turn out to need this extension. As long as it does
+    // not, the file is in nobody's way.
+    std::fs::write(downloads.join("Sunset.mkv"), "mine").unwrap();
     std::fs::write(downloads.join("Sunset.mp4"), "old").unwrap();
     let get = async || {
         let mut request = AddRequest::new(format!("{}/watch/1", server.base));
@@ -358,12 +361,7 @@ async fn a_file_made_of_parts_replaces_too_but_no_other_than_the_named() {
     assert_eq!(get().await.name, "Sunset.mp4");
     let made = std::fs::read(downloads.join("Sunset.mp4")).unwrap();
     assert_eq!(movie(&made), joined());
-    assert_eq!(files_in(&downloads), ["Sunset.mp4"]);
-
-    // The result could turn out to need another extension, and that file is
-    // not the one that was named.
-    std::fs::write(downloads.join("Sunset.mkv"), "mine").unwrap();
-    assert_eq!(get().await.name, "Sunset (1).mp4");
+    assert_eq!(files_in(&downloads), ["Sunset.mkv", "Sunset.mp4"]);
     assert_eq!(
         std::fs::read(downloads.join("Sunset.mkv")).unwrap(),
         b"mine"

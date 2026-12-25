@@ -201,7 +201,10 @@ pub struct AddRequest {
     /// safe, it does nothing.
     ///
     /// This counts for that name alone. A folder stays, and so does the file
-    /// another download is making; the job's file is then numbered. The leave
+    /// another download is making; the job's file is then numbered. A
+    /// download made of parts can turn out to need another container than
+    /// the name says: then its file gets that extension, the named one stays,
+    /// and one that has the new name already stays too. The leave
     /// to replace ends with the core: a job that is finished after a restart
     /// is numbered, too, because nobody has said so again.
     pub replace: bool,

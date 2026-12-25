@@ -515,7 +515,7 @@ impl JobTask {
         assembly.options.files.connections = self.connections;
         assembly.options.guessed = guessed;
         assembly.options.other_containers = containers_instead(&shapes);
-        assembly.options.overwrite = replace && !has_others(&assembly);
+        assembly.options.overwrite = replace;
         // The actor removes the folder once it has stored the success.
         assembly.options.keep_note = true;
         let mut resume = match &self.resume {
@@ -622,17 +622,6 @@ impl JobTask {
             .decrypt_with(Arc::new(aes));
         Ok(allmedia_assemble::Part::stream(Arc::new(stream), streams))
     }
-}
-
-/// Whether there is a file that has the name of the result but for its
-/// extension, in one of the containers the result may turn out to need.
-/// Leave to overwrite would count for that file too, and nobody has given it.
-fn has_others(assembly: &Assembly) -> bool {
-    let mut others = assembly.options.other_containers.iter();
-    others.any(|container| {
-        let other = assembly.dest.with_extension(container.extension());
-        other != assembly.dest && std::fs::symlink_metadata(other).is_ok()
-    })
 }
 
 /// Whether a tool that knows more formats could do something with the part

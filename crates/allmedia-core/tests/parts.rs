@@ -711,6 +711,22 @@ async fn a_stream_without_a_description_is_what_its_pieces_say() {
     assert_eq!(s.files(), ["Sunset.mp3"]);
     s.core.remove(id, true).await.unwrap();
     assert_eq!(s.files(), [""; 0]);
+
+    // Leave to replace the M4A that is there is none for an MP3.
+    let downloads = s.dir.join("downloads");
+    for name in ["Sunset.m4a", "Sunset.mp3"] {
+        std::fs::write(downloads.join(name), "mine").unwrap();
+    }
+    let mut request = AddRequest::new(format!("{}/watch/1", s.server.base));
+    request.filename = Some("Sunset.m4a".into());
+    request.replace = true;
+    let id = s.core.add(request).await.unwrap();
+    assert_eq!(s.completes(id).await.name, "Sunset (1).mp3");
+    s.core.remove(id, true).await.unwrap();
+    assert_eq!(s.files(), ["Sunset.m4a", "Sunset.mp3"]);
+    for name in s.files() {
+        assert_eq!(std::fs::read(downloads.join(name)).unwrap(), b"mine");
+    }
     s.core.shutdown().await.unwrap();
 }
 
