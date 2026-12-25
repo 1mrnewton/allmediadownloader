@@ -7,13 +7,12 @@ use allmedia_extract::{
 };
 use serde_json::Value;
 
-use crate::github::{release_title, url_at, url_with};
+use crate::github::{file_link, release_title, url_with};
 
 const ID: &str = "gitlab";
 
-/// Defaults for values kept in the patch set.
+/// Default for a value kept in the patch set.
 const API_BASE: &str = "https://gitlab.com/api/v4";
-const WEB_BASE: &str = "https://gitlab.com";
 
 /// What [`ExtractError::NotSupported`] calls the pages that are no file, and
 /// where the files are.
@@ -256,8 +255,7 @@ impl Extractor for GitLab {
             let (project, tag) = match classify(url) {
                 Some(Link::File(name)) => {
                     // The link gives a name whether or not there is a file.
-                    let base = cx.patches().str(ID, "web_base", WEB_BASE);
-                    let link = url_at(ID, base, url)?;
+                    let link = file_link(cx, ID, url)?;
                     let head = probe_file(cx, &link).await.map_err(refusal)?;
                     // Not `is_page`: a job can keep a web page as its file.
                     if head.url.path() == SIGN_IN {
@@ -269,8 +267,7 @@ impl Extractor for GitLab {
                 }
                 Some(Link::Page(what)) => return Err(ExtractError::NotSupported(what)),
                 Some(Link::Unnamed) => {
-                    let base = cx.patches().str(ID, "web_base", WEB_BASE);
-                    let link = url_at(ID, base, url)?;
+                    let link = file_link(cx, ID, url)?;
                     let head = probe(cx, &link).await.map_err(refusal)?;
                     // A project closed to visitors sends them to its sign-in page.
                     if head.is_page {

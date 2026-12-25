@@ -14,8 +14,6 @@ const ID: &str = "github";
 /// Defaults for values kept in the patch set.
 const API_BASE: &str = "https://api.github.com";
 const API_VERSION: &str = "2022-11-28";
-/// Where a file is asked for before it is offered.
-const WEB_BASE: &str = "https://github.com";
 
 /// The source archives GitHub makes for every tag.
 const ARCHIVES: [&str; 2] = ["zip", "tar.gz"];
@@ -30,7 +28,7 @@ const ISSUES: &str = "GitHub issues and pull requests; copy the link of an attac
 
 /// First parts of an address that are pages of the site and not accounts, so
 /// that `/features/actions` is not called a repository. GitHub publishes no
-/// list of them; these are the ones its own pages lead to.
+/// list of them. One that is missing here only gets the wrong name.
 const SITE_PAGES: &[&str] = &[
     "about",
     "account",
@@ -156,9 +154,18 @@ fn archive_name(repo: &str, file: &str) -> Option<String> {
     })
 }
 
-/// `url` as it is on another server: `base` is the site itself, unless the
-/// patch set names one that stands in for it.
-pub(crate) fn url_at(extractor: &'static str, base: &str, url: &Url) -> Result<Url, ExtractError> {
+/// Where to ask for the file behind `url`: the link as it is, unless the
+/// patch set names a server that stands in for the site (`web_base`). Headers
+/// that came with a link only go to its own origin, so a `www.` stays too.
+pub(crate) fn file_link(
+    cx: &ExtractCx,
+    extractor: &'static str,
+    url: &Url,
+) -> Result<Url, ExtractError> {
+    let base = cx.patches().get(extractor, "web_base");
+    let Some(base) = base.and_then(Value::as_str) else {
+        return Ok(url.clone());
+    };
     let mut link = url_with(extractor, base, &[])?;
     link.set_path(url.path());
     link.set_query(url.query());
@@ -199,8 +206,7 @@ impl Extractor for GitHub {
             let release = match classify(url) {
                 Some(Link::File(name)) => {
                     // The link gives a name whether or not there is a file.
-                    let base = cx.patches().str(ID, "web_base", WEB_BASE);
-                    let link = url_at(ID, base, url)?;
+                    let link = file_link(cx, ID, url)?;
                     let head = probe_file(cx, &link).await.map_err(file_refusal)?;
                     let mut file = FileInfo::new(ID, name, url.clone(), url.clone());
                     file.size = head.size;
