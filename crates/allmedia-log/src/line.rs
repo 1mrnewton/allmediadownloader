@@ -35,14 +35,19 @@ pub(crate) fn line(event: &Event<'_>, now: SystemTime) -> String {
     text.push_str(&parts.fields);
 
     // Links are cut before line breaks are escaped: a break ends a link.
-    let mut line = one_line(&without_link_secrets(&text));
-    if line.len() > MAX_LINE {
-        let end = (0..=MAX_LINE).rev().find(|&i| line.is_char_boundary(i));
-        line.truncate(end.unwrap_or(0));
-        line.push('…');
-    }
+    let mut line = one_line(&without_link_secrets(&text, Keep::Path));
+    cut(&mut line, MAX_LINE);
     line.push('\n');
     line
+}
+
+/// Cuts a text that is longer than `max` bytes, and marks the cut.
+pub(crate) fn cut(text: &mut String, max: usize) {
+    if text.len() > max {
+        let end = (0..=max).rev().find(|&i| text.is_char_boundary(i));
+        text.truncate(end.unwrap_or(0));
+        text.push('…');
+    }
 }
 
 /// The message, and the other fields as ` name=value`.
@@ -100,7 +105,7 @@ fn is_quoted(value: &str) -> bool {
 
 /// Line breaks, control characters and marks that change the direction of
 /// the text, escaped.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 1);
     for c in text.chars() {
         let hidden = matches!(
@@ -116,10 +121,30 @@ fn one_line(text: &str) -> String {
     out
 }
 
-/// The text with every link reduced to scheme, host and path. A query is
-/// where signatures and tokens travel. In a link without a host
+/// How much of a link stays, besides its scheme and host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Keep {
+    /// The path as well: the log stays on the user's computer, and says
+    /// which download a line is about.
+    Path,
+    /// Nothing: a crash report may be posted in public.
+    Host,
+}
+
+impl Keep {
+    /// Stands for a link of which nothing may stay.
+    fn unknown(self) -> &'static str {
+        match self {
+            Self::Path => "…",
+            Self::Host => "<link>",
+        }
+    }
+}
+
+/// The text with every link reduced to scheme, host and, if wanted, path. A
+/// query is where signatures and tokens travel. In a link without a host
 /// (`magnet:?…`) it is all there is, so only the scheme stays.
-fn without_link_secrets(text: &str) -> String {
+pub(crate) fn without_link_secrets(text: &str, keep: Keep) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(colon) = rest.find(':') {
@@ -128,7 +153,7 @@ fn without_link_secrets(text: &str) -> String {
         rest = if let Some(link) = after.strip_prefix("//") {
             let (link, after) = link.split_at(link_end(link));
             out.push_str("//");
-            push_link(link, &mut out);
+            push_link(link, keep, &mut out);
             after
         } else if after.starts_with('?') {
             &after[link_end(after)..]
@@ -172,7 +197,7 @@ pub fn bare_link(link: &str) -> String {
     if unsure {
         out.push('…');
     } else {
-        push_link(rest, &mut out);
+        push_link(rest, Keep::Path, &mut out);
     }
     out
 }
@@ -189,7 +214,7 @@ fn link_end(text: &str) -> usize {
 const SLASHES: [char; 2] = ['/', '\\'];
 
 /// Appends what may be known of a link, given without its `scheme://`.
-fn push_link(link: &str, out: &mut String) {
+fn push_link(link: &str, keep: Keep, out: &mut String) {
     let mut link = link.split(['?', '#']).next().unwrap_or("");
     loop {
         // More slashes than two do not make the host a part of the path.
@@ -200,10 +225,13 @@ fn push_link(link: &str, out: &mut String) {
         let (host, path) = link.split_at(host_end);
         let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
         if !is_host(host) {
-            out.push('…');
+            out.push_str(keep.unknown());
             return;
         }
         out.push_str(host);
+        if keep == Keep::Host {
+            return;
+        }
         // The path may hold another link, with a login of its own.
         let Some(inner) = path.find("://") else {
             out.push_str(path);
@@ -336,7 +364,36 @@ mod tests {
             ),
             ("MAGNET:?xt=1", "MAGNET:"),
         ] {
-            assert_eq!(without_link_secrets(given), kept);
+            assert_eq!(without_link_secrets(given, Keep::Path), kept);
+        }
+    }
+
+    #[test]
+    fn a_link_in_a_report_is_its_scheme_and_host() {
+        for (given, kept) in [
+            (
+                "https://u:p@a.test:81/v/w?sig=1#t failed",
+                "https://a.test:81 failed",
+            ),
+            ("(https://a.test/v), then", "(https://a.test then"),
+            ("https:///u:p@a.test/v", "https:///a.test"),
+            (
+                "https://old.test/web/https://u:p@a.test/v n=1",
+                "https://old.test n=1",
+            ),
+            ("https://u:pa?ss@a.test/v n=1", "https://<link> n=1"),
+            ("https://u:pa/ss@a.test/v n=1", "https://<link> n=1"),
+            (
+                "https://u%3Apass%40a.test%2Fv%3Ft=1 n=1",
+                "https://<link> n=1",
+            ),
+            (
+                "magnet:?xt=urn:btih:ab&tr=http://t.test/key n=1",
+                "magnet: n=1",
+            ),
+            ("http://[::1]:80/a", "http://[::1]:80"),
+        ] {
+            assert_eq!(without_link_secrets(given, Keep::Host), kept);
         }
     }
 
@@ -409,7 +466,7 @@ mod tests {
         for part in ["://", ":?", "https://u:p@a.test/", "https://a.test/?q "] {
             let text = part.repeat(200_000);
             let start = std::time::Instant::now();
-            without_link_secrets(&text);
+            without_link_secrets(&text, Keep::Path);
             assert!(start.elapsed() < Duration::from_secs(5), "{part}");
         }
     }
