@@ -9,7 +9,7 @@ use url::Url;
 
 use crate::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, drm, html,
-    manifest::{self, Offer},
+    manifest::{self, Offer, Seen},
     util::{
         ext_from_mime, ext_from_url, is_media_ext, is_media_mime, kind_from_mime, name_from_url,
         new_format, new_media, parse_iso_duration, protocol_from_ext,
@@ -115,7 +115,14 @@ impl Extractor for Generic {
 /// was found.
 async fn read_streams(cx: &ExtractCx, mut info: MediaInfo) -> Result<MediaInfo, ExtractError> {
     let mut list = Listing::default();
+    let mut seen = Seen::default();
     let mut manifests = 0;
+    // The headers the streams themselves would be fetched with.
+    let headers: Vec<(String, String)> = info
+        .http_headers
+        .iter()
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
     for found in std::mem::take(&mut info.formats) {
         if found.protocol == Protocol::Http {
             list.add_file(found);
@@ -130,14 +137,7 @@ async fn read_streams(cx: &ExtractCx, mut info: MediaInfo) -> Result<MediaInfo, 
             // Not checked, so not offered.
             continue;
         }
-        // The headers the stream itself would be fetched with.
-        let headers: Vec<(String, String)> = info
-            .http_headers
-            .iter()
-            .chain(&found.http_headers)
-            .map(|(name, value)| (name.clone(), value.clone()))
-            .collect();
-        let offer = manifest::read(cx, &found.url, &headers).await;
+        let offer = manifest::read_once(cx, &found.url, &headers, &mut seen).await;
         list.add_stream(found, offer);
     }
     list.into_media(info)
@@ -152,7 +152,9 @@ async fn direct_stream(
     let mut list = Listing::default();
     for found in std::mem::take(&mut info.formats) {
         let offer = match &reply {
-            Ok((url, text)) => manifest::read_text(cx, &found.url, url, text, &[]).await,
+            Ok((url, text)) => {
+                manifest::read_text(cx, &found.url, url, text, &[], &mut Seen::default()).await
+            }
             Err(_) => {
                 // Broken off on the way.
                 list.add_unread(found);
@@ -210,7 +212,7 @@ impl Listing {
         self.duration_ms = self.duration_ms.or(offer.duration_ms);
         match offer.formats.as_slice() {
             // The link has one quality, and is that quality's own.
-            [only] if only.url == found.url && only.track.is_none() => self.formats.push(Format {
+            [only] if offer.is_one_quality(&found.url) => self.formats.push(Format {
                 ext: only.ext.clone(),
                 ..found
             }),

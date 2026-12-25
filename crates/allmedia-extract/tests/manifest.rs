@@ -518,8 +518,8 @@ async fn a_page_with_streams() {
     let server = serve_pages_logged(pages).await;
     let info = page(&server).await.expect("media");
 
-    // Every manifest is asked for once, and the first quality of each master
-    // for its keys.
+    // Every playlist is asked for once: the manifests, and the first quality
+    // of each master for its keys.
     assert_eq!(
         paths(&server),
         [
@@ -547,6 +547,60 @@ async fn a_page_with_streams() {
     assert_eq!((info.duration_ms, info.is_live), (Some(10_500), false));
     let again = page(&server).await.expect("media");
     assert_eq!(again, info);
+}
+
+#[tokio::test]
+async fn a_playlist_is_asked_for_once_in_any_order() {
+    let master = |variant: &str| {
+        format!(
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\n{variant}\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=2000000\nhigh.m3u8\n"
+        )
+    };
+    let pages = || {
+        vec![
+            Page::new("/m.m3u8", HLS, master("q.m3u8")),
+            Page::new("/same.m3u8", HLS, master("q.m3u8")),
+            Page::new("/q.m3u8", HLS, quality("") + "#EXT-X-ENDLIST\n"),
+            Page::new("/dark.m3u8", HLS, master("key.m3u8")),
+            Page::new(
+                "/key.m3u8",
+                HLS,
+                quality(&format!("#EXT-X-KEY:{FAIRPLAY}\n")),
+            ),
+            Page::new("/lost.m3u8", HLS, master("gone.m3u8")),
+        ]
+    };
+    // What the page names, what is asked for, and how many formats come out.
+    for (named, asked, formats) in [
+        (&["q", "m"][..], &["q", "m"][..], Some(2)),
+        (&["m", "q"], &["m", "q"], Some(2)),
+        (&["m", "same"], &["m", "q", "same"], Some(2)),
+        (&["key", "dark"], &["key", "dark"], None),
+        (&["dark", "key"], &["dark", "key"], None),
+        (&["gone", "lost"], &["gone", "lost"], Some(2)),
+    ] {
+        let tags = named
+            .iter()
+            .map(|name| format!("<video src=\"/{name}.m3u8\"></video>"));
+        let mut pages = pages();
+        pages.push(Page::new("/watch", "text/html", tags.collect::<String>()));
+        let server = serve_pages_logged(pages).await;
+        let got = page(&server).await;
+
+        let mut want = vec!["/watch".to_owned()];
+        want.extend(asked.iter().map(|name| format!("/{name}.m3u8")));
+        assert_eq!(paths(&server), want, "{named:?}");
+        match (got, formats) {
+            (Ok(info), Some(count)) => {
+                assert_eq!(info.formats.len(), count, "{named:?}");
+                let known = (!named.contains(&"lost")).then_some(10_500);
+                assert_eq!(info.duration_ms, known, "{named:?}");
+            }
+            (Err(ExtractError::Drm), None) => {}
+            (got, _) => panic!("{named:?}: {got:?}"),
+        }
+    }
 }
 
 #[tokio::test]

@@ -99,6 +99,14 @@ pub struct Offer {
     pub is_live: bool,
 }
 
+impl Offer {
+    /// Whether `url`, which this was read from, is the link of its only
+    /// quality and not of a manifest that lists it.
+    pub(crate) fn is_one_quality(&self, url: &Url) -> bool {
+        matches!(self.formats.as_slice(), [only] if only.url == *url && only.track.is_none())
+    }
+}
+
 /// Fetches the HLS playlist or DASH manifest at `url` and lists what it
 /// offers. Which of the two it is, its content decides.
 ///
@@ -122,8 +130,58 @@ pub async fn read(
     url: &Url,
     headers: &[(String, String)],
 ) -> Result<Offer, ExtractError> {
-    let (base, text) = cx.get_text(url, &borrowed(headers)).await?;
-    read_text(cx, url, &base, &text, headers).await
+    read_once(cx, url, headers, &mut Seen::default()).await
+}
+
+/// What the playlists read for one page turned out to be, by the links they
+/// were asked for under. All of them are asked for with the same headers.
+#[derive(Default)]
+pub(crate) struct Seen(HashMap<Url, Known>);
+
+#[derive(Clone, Copy)]
+enum Known {
+    /// Under DRM.
+    Protected,
+    /// A media playlist, which is one quality.
+    Quality(Length),
+    /// Not to be had, or something that says neither.
+    Nothing,
+}
+
+/// How long a stream is, and whether it is still going on.
+#[derive(Debug, Clone, Copy)]
+struct Length {
+    duration_ms: Option<u64>,
+    is_live: bool,
+}
+
+/// [`read`] for one of several manifests. A playlist in `seen` is not asked
+/// for again: a page may name a master and its first variant, in any order.
+pub(crate) async fn read_once(
+    cx: &ExtractCx,
+    url: &Url,
+    headers: &[(String, String)],
+    seen: &mut Seen,
+) -> Result<Offer, ExtractError> {
+    match seen.0.get(url) {
+        Some(Known::Protected) => return Err(ExtractError::Drm),
+        Some(Known::Quality(length)) => return Ok(one_quality(url, *length)),
+        Some(Known::Nothing) | None => {}
+    }
+    let offer = match cx.get_text(url, &borrowed(headers)).await {
+        Ok((base, text)) => read_text(cx, url, &base, &text, headers, seen).await,
+        Err(error) => Err(error),
+    };
+    let known = match &offer {
+        Err(ExtractError::Drm) => Known::Protected,
+        Ok(offer) if offer.is_one_quality(url) => Known::Quality(Length {
+            duration_ms: offer.duration_ms,
+            is_live: offer.is_live,
+        }),
+        _ => Known::Nothing,
+    };
+    seen.0.insert(url.clone(), known);
+    offer
 }
 
 /// [`read`] for a manifest that is here already: `text` came from `url`, and
@@ -134,10 +192,11 @@ pub(crate) async fn read_text(
     base: &Url,
     text: &str,
     headers: &[(String, String)],
+    seen: &mut Seen,
 ) -> Result<Offer, ExtractError> {
     let offer = if drm::is_hls(text) {
         match allmedia_hls::parse(text, base) {
-            Ok(Playlist::Master(master)) => master_offer(cx, &master, headers).await?,
+            Ok(Playlist::Master(master)) => master_offer(cx, &master, headers, seen).await?,
             Ok(Playlist::Media(media)) => media_offer(url, &media)?,
             Err(error) => return Err(refused("hls", text, base, &error)),
         }
@@ -176,6 +235,7 @@ async fn master_offer(
     cx: &ExtractCx,
     master: &allmedia_hls::MasterPlaylist,
     headers: &[(String, String)],
+    seen: &mut Seen,
 ) -> Result<Offer, ExtractError> {
     if master.protection().is_drm() {
         return Err(ExtractError::Drm);
@@ -193,47 +253,76 @@ async fn master_offer(
     let Some(first) = first else {
         return Ok(offer);
     };
-    match cx.get_text(first, &borrowed(headers)).await {
-        Ok((base, text)) => match allmedia_hls::parse(&text, &base) {
-            // Whatever it turns out to be: a master in a master's place can
-            // name a DRM system too.
-            Ok(playlist) if playlist.protection().is_drm() => return Err(ExtractError::Drm),
-            Ok(Playlist::Media(media)) => {
-                let one = media_offer(first, &media)?;
-                offer.duration_ms = one.duration_ms;
-                offer.is_live = one.is_live;
-            }
-            Ok(Playlist::Master(_)) => {}
-            Err(error) => {
-                if drm::system_in_broken(&text, &base).is_some() {
-                    return Err(ExtractError::Drm);
+    let known = match seen.0.get(first) {
+        Some(known) => *known,
+        None => {
+            let known = match cx.get_text(first, &borrowed(headers)).await {
+                Ok((base, text)) => variant(&base, &text),
+                Err(error) => {
+                    debug!(url = %first, %error, "first variant not read");
+                    Known::Nothing
                 }
-                debug!(url = %base, %error, "first variant not read");
-            }
-        },
-        Err(error) => debug!(url = %first, %error, "first variant not read"),
+            };
+            seen.0.insert(first.clone(), known);
+            known
+        }
+    };
+    match known {
+        Known::Protected => return Err(ExtractError::Drm),
+        Known::Quality(length) => {
+            offer.duration_ms = length.duration_ms;
+            offer.is_live = length.is_live;
+        }
+        Known::Nothing => {}
     }
     Ok(offer)
 }
 
-/// The one format of a media playlist found at `url`.
+/// What the playlist of a variant says that its master does not.
+fn variant(base: &Url, text: &str) -> Known {
+    match allmedia_hls::parse(text, base) {
+        // Whatever it turns out to be: a master in a variant's place can name
+        // a DRM system too.
+        Ok(playlist) if playlist.protection().is_drm() => Known::Protected,
+        Ok(Playlist::Media(media)) => Known::Quality(length(&media)),
+        Ok(Playlist::Master(_)) => Known::Nothing,
+        Err(_) if drm::system_in_broken(text, base).is_some() => Known::Protected,
+        Err(error) => {
+            debug!(url = %base, %error, "first variant not read");
+            Known::Nothing
+        }
+    }
+}
+
+/// The offer of a media playlist found at `url`.
 fn media_offer(url: &Url, media: &MediaPlaylist) -> Result<Offer, ExtractError> {
     if media.protection().is_drm() {
         return Err(ExtractError::Drm);
     }
+    Ok(one_quality(url, length(media)))
+}
+
+fn length(media: &MediaPlaylist) -> Length {
     let seconds = media.total_duration();
     let known = !media.is_live() && seconds.is_finite();
-    Ok(Offer {
-        formats: vec![Format {
-            protocol: allmedia_types::Protocol::Hls,
-            ..new_format("hls", url.clone(), "mp4")
-        }],
+    Length {
         // The cast stops at zero and at the largest number there is.
         duration_ms: known
             .then(|| (seconds * 1000.0).round() as u64)
             .and_then(real_duration),
         is_live: media.is_live(),
-    })
+    }
+}
+
+fn one_quality(url: &Url, length: Length) -> Offer {
+    Offer {
+        formats: vec![Format {
+            protocol: allmedia_types::Protocol::Hls,
+            ..new_format("hls", url.clone(), "mp4")
+        }],
+        duration_ms: length.duration_ms,
+        is_live: length.is_live,
+    }
 }
 
 fn dash_offer(url: &Url, manifest: &allmedia_dash::Manifest) -> Result<Offer, ExtractError> {
