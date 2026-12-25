@@ -44,7 +44,7 @@ pub mod tracker;
 pub use info_hash::{InfoHash, ParseInfoHashError};
 pub use magnet::Magnet;
 pub use metainfo::{Info, Metainfo};
-pub use peer_id::PeerId;
+pub use peer_id::{NoRandomBytes, PeerId};
 
 /// Runs the examples of the README as tests, so they cannot go stale.
 #[cfg(doctest)]
