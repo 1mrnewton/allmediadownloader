@@ -19,7 +19,8 @@ const MAX_ASKED: usize = 2;
 /// Peers of one size that fill a copy of their own at a time.
 const MAX_ALONE: usize = 4;
 
-/// How long an answer may take, until the peer has been silent once.
+/// How long a peer that owes answers may say nothing, until it has been
+/// silent once. Also how long nobody else is asked for the last pieces.
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A peer that let this many times pass in a row is given up.
@@ -161,15 +162,35 @@ enum State {
     Bad,
 }
 
+/// A request without an answer yet.
+#[derive(Debug, Clone, Copy)]
+struct Owed {
+    piece: u32,
+    /// When the peer was asked.
+    since: Duration,
+    /// The peer has been silent since, so it may never come. If it is only
+    /// slow, it still will, and before all that was asked for later.
+    late: bool,
+}
+
+impl Owed {
+    /// True if others need not be asked for the same yet.
+    fn is_fresh(&self, now: Duration) -> bool {
+        self.since + TIMEOUT > now
+    }
+}
+
 #[derive(Debug)]
 struct Peer<K> {
     /// The size it claims.
     size: u32,
     state: State,
-    /// Pieces asked for, and when the wait for each is over.
-    open: Vec<(u32, Duration)>,
-    /// Pieces whose time has passed without an answer.
-    late: BTreeSet<u32>,
+    /// Requests that it has not answered, in the order they were sent.
+    owed: Vec<Owed>,
+    /// When its time to answer one of those that are not late is over.
+    until: Duration,
+    /// Pieces that it seems to have forgotten. They are welcome all the same.
+    lost: BTreeSet<u32>,
     /// How many requests it has had in all.
     asked: u32,
     /// How often in a row it let the time pass.
@@ -187,8 +208,9 @@ impl<K: Copy + Eq> Peer<K> {
         Self {
             size,
             state: State::Useful,
-            open: Vec::new(),
-            late: BTreeSet::new(),
+            owed: Vec::new(),
+            until: Duration::ZERO,
+            lost: BTreeSet::new(),
             asked: 0,
             silent: 0,
             refusals: 0,
@@ -207,21 +229,61 @@ impl<K: Copy + Eq> Peer<K> {
         self.own = Assembly::default();
     }
 
+    /// The requests that are expected to be answered.
+    fn open(&self) -> usize {
+        self.owed.iter().filter(|owed| !owed.late).count()
+    }
+
+    /// What it owes counts, also when it is late: a slow peer sends that
+    /// first, and more requests would only make its queue longer. One that has
+    /// gone silent may have forgotten all, so it gets one more.
     fn may_be_asked(&self, now: Duration) -> bool {
-        let window = if self.silent == 0 { MAX_OPEN } else { 1 };
-        self.state == State::Useful
+        let room = if self.silent == 0 {
+            self.owed.len() < MAX_OPEN
+        } else {
+            self.open() == 0
+        };
+        room && self.state == State::Useful
             && self.rest_until <= now
             && self.asked < self.allowance()
-            && self.open.len() < window
+    }
+
+    fn ask(&mut self, piece: u32, now: Duration) {
+        if self.open() == 0 {
+            self.until = now + TIMEOUT * (1 << self.silent.min(MAX_SILENT));
+        }
+        self.owed.push(Owed {
+            piece,
+            since: now,
+            late: false,
+        });
+        self.asked += 1;
     }
 
     /// Takes note of an answer. False if nobody asked for it.
-    fn answers(&mut self, piece: u32) -> bool {
-        let open = self.open.iter().position(|(asked, _)| *asked == piece);
-        if let Some(at) = open {
-            self.open.swap_remove(at);
+    fn answers(&mut self, piece: u32, now: Duration) -> bool {
+        if let Some(at) = self.owed.iter().position(|owed| owed.piece == piece) {
+            // Answers come in the order of the requests, more or less. What
+            // was passed over and is not recent will hardly come any more.
+            self.owed.remove(at);
+            let passed = self.owed.extract_if(..at, |owed| !owed.is_fresh(now));
+            self.lost.extend(passed.map(|owed| owed.piece));
+        } else if !self.lost.remove(&piece) {
+            return false;
         }
-        self.late.remove(&piece) || open.is_some()
+        // It is there, so the rest can be expected again.
+        self.silent = 0;
+        self.until = now + TIMEOUT;
+        for owed in &mut self.owed {
+            owed.late = false;
+        }
+        true
+    }
+
+    /// Nothing is expected of it any more, but may still come.
+    fn forget_owed(&mut self) {
+        let owed = self.owed.drain(..);
+        self.lost.extend(owed.map(|owed| owed.piece));
     }
 }
 
@@ -271,8 +333,11 @@ impl<K: Copy + Ord> Fetch<K> {
             if known.size != size {
                 self.size_changed(peer, size);
             } else if known.state != State::Bad {
-                known.state = State::Useful;
-                known.silent = 0;
+                if known.state == State::GivenUp {
+                    known.state = State::Useful;
+                    known.silent = 0;
+                    known.forget_owed();
+                }
                 known.refusals = 0;
                 known.rest_until = Duration::ZERO;
             }
@@ -288,7 +353,15 @@ impl<K: Copy + Ord> Fetch<K> {
 
     /// A peer sent a piece: the fields of a [`MetadataMessage::Data`]. What
     /// nobody asked for is ignored.
-    pub fn piece(&mut self, peer: K, piece: u32, total_size: Option<u32>, data: &[u8]) {
+    pub fn piece(
+        &mut self,
+        peer: K,
+        piece: u32,
+        total_size: Option<u32>,
+        data: &[u8],
+        now: Duration,
+    ) {
+        self.now = self.now.max(now);
         let Some(sender) = self.peers.get_mut(&peer) else {
             return;
         };
@@ -299,7 +372,7 @@ impl<K: Copy + Ord> Fetch<K> {
         if let Some(other) = total_size.filter(|other| *other != size) {
             return self.size_changed(peer, other);
         }
-        if !sender.answers(piece) {
+        if !sender.answers(piece, self.now) {
             return;
         }
         let length = MetadataMessage::piece_len(size, piece);
@@ -307,7 +380,6 @@ impl<K: Copy + Ord> Fetch<K> {
             return self.blame(peer, size, Fault::PieceLength(data.len()));
         }
         sender.state = State::Useful;
-        sender.silent = 0;
         sender.refusals = 0;
 
         let group = self.groups.entry(size).or_default();
@@ -338,7 +410,10 @@ impl<K: Copy + Ord> Fetch<K> {
         };
         // Several requests are open, so rejects come in groups. One group
         // counts once.
-        if sender.state != State::Bad && sender.answers(piece) && sender.rest_until <= self.now {
+        if sender.state != State::Bad
+            && sender.answers(piece, self.now)
+            && sender.rest_until <= self.now
+        {
             sender.rest_until = self.now + REST * (1 << sender.refusals.min(MAX_REFUSALS));
             sender.refusals += 1;
             if sender.refusals >= MAX_REFUSALS {
@@ -374,7 +449,11 @@ impl<K: Copy + Ord> Fetch<K> {
         peers
             .flat_map(|peer| {
                 let rest = (peer.state == State::Useful).then_some(peer.rest_until);
-                peer.open.iter().map(|(_, until)| *until).chain(rest)
+                let until = (peer.open() > 0).then_some(peer.until);
+                // From then on others may be asked for the same.
+                let owed = peer.owed.iter().filter(|_| peer.silent == 0);
+                let stale = owed.map(|owed| owed.since + TIMEOUT);
+                stale.chain(until).chain(rest)
             })
             .filter(|time| *time > self.now)
             .min()
@@ -385,8 +464,7 @@ impl<K: Copy + Ord> Fetch<K> {
     pub fn needs_peers(&self) -> bool {
         !self.finished
             && self.peers.values().all(|peer| {
-                peer.open.is_empty()
-                    && (peer.state != State::Useful || peer.asked >= peer.allowance())
+                peer.open() == 0 && (peer.state != State::Useful || peer.asked >= peer.allowance())
             })
     }
 
@@ -510,26 +588,20 @@ impl<K: Copy + Ord> Fetch<K> {
         self.groups.clear();
     }
 
-    /// Ends the wait for answers whose time has passed.
+    /// Ends the wait for peers that have said nothing for too long.
     fn expire(&mut self) {
-        let now = self.now;
         for peer in self.peers.values_mut() {
-            let before = peer.open.len();
-            let late = &mut peer.late;
-            peer.open.retain(|(piece, until)| {
-                let waits = *until > now;
-                if !waits {
-                    late.insert(*piece);
+            let silent = peer.open() > 0 && peer.until <= self.now;
+            if silent {
+                for owed in &mut peer.owed {
+                    owed.late = true;
                 }
-                waits
-            });
+            }
             if peer.state != State::Useful {
                 continue;
             }
-            if peer.open.len() < before {
-                peer.silent += 1;
-            }
-            let spent = peer.asked >= peer.allowance() && peer.open.is_empty();
+            peer.silent += u32::from(silent);
+            let spent = peer.asked >= peer.allowance() && peer.open() == 0;
             if peer.silent >= MAX_SILENT || spent {
                 peer.give_up();
             }
@@ -543,7 +615,7 @@ impl<K: Copy + Ord> Fetch<K> {
             .filter(|(_, peer)| peer.may_be_asked(self.now))
             .map(|(key, peer)| {
                 let pieces = Reverse(peer.own.len());
-                (peer.silent, peer.open.len(), pieces, *key)
+                (peer.silent, peer.open(), pieces, *key)
             })
             .collect();
         free.sort_unstable();
@@ -555,57 +627,80 @@ impl<K: Copy + Ord> Fetch<K> {
                 continue;
             }
             if let Some(peer) = self.peers.get_mut(&key) {
-                let until = self.now + TIMEOUT * (1 << peer.silent.min(MAX_SILENT));
-                peer.open.push((piece, until));
-                peer.late.remove(&piece);
-                peer.asked += 1;
+                peer.ask(piece, self.now);
             }
             return Some(Action::Ask { peer: key, piece });
         }
         None
     }
 
-    /// What to ask a peer for.
+    /// What to ask a peer for: the first of the pieces that are the least
+    /// likely to be on their way already.
     fn choose(&self, key: K) -> Option<u32> {
         let peer = self.peers.get(&key)?;
         let group = self.groups.get(&peer.size)?;
-        let is_open = |piece| peer.open.iter().any(|(open, _)| *open == piece);
-        let pieces = 0..piece_count(peer.size);
-        // Those of the same size that are expected to answer.
-        let others = self.peers.iter().filter(|(other, state)| {
-            **other != key
-                && state.size == peer.size
-                && state.state == State::Useful
-                && state.silent == 0
-        });
+        // Those of the same size.
+        let others = self.peers.iter();
+        let others = others.filter(|(other, state)| **other != key && state.size == peer.size);
+        let others = others.map(|(_, other)| other);
         if group.alone {
             // Who waits for memory or has gone silent does not count, or those
             // that hold the memory might never be asked for the rest.
-            let busy = others.filter(|(_, other)| !other.open.is_empty()).count();
-            if peer.open.is_empty() && busy >= MAX_ALONE {
+            let busy = others.filter(|other| {
+                other.state == State::Useful && other.silent == 0 && other.open() > 0
+            });
+            if peer.open() == 0 && busy.count() >= MAX_ALONE {
                 return None;
             }
-            let mut pieces = pieces;
-            return pieces.find(|piece| !peer.own.has(*piece) && !is_open(*piece));
+            return self.least(peer, &peer.own, |_| Some(0));
         }
-        let mut asked: BTreeMap<u32, usize> = BTreeMap::new();
-        for (piece, _) in others.flat_map(|(_, other)| &other.open) {
-            *asked.entry(*piece).or_default() += 1;
+        // By how many each piece is owed, and by how many of those that are
+        // expected to send it soon.
+        let mut asked: BTreeMap<u32, (usize, usize)> = BTreeMap::new();
+        for other in others {
+            let expected = other.state == State::Useful && other.silent == 0;
+            for owed in &other.owed {
+                let (all, soon) = asked.entry(owed.piece).or_default();
+                *all += 1;
+                *soon += usize::from(expected && owed.is_fresh(self.now));
+            }
         }
-        // The first piece that nobody was asked for, else the first that only
-        // one was.
-        let mut second = None;
-        for piece in pieces {
-            if group.shared.has(piece) || is_open(piece) {
+        self.least(peer, &group.shared, |piece| match asked.get(&piece) {
+            None => Some(0),
+            Some((_, soon)) if *soon >= MAX_ASKED => None,
+            Some((all, _)) => Some(*all),
+        })
+    }
+
+    /// The first piece not in `copy` that this peer owes the fewest times, and
+    /// of those the one with the lowest `count`. Without a count it is left
+    /// out.
+    fn least(
+        &self,
+        peer: &Peer<K>,
+        copy: &Assembly<K>,
+        count: impl Fn(u32) -> Option<usize>,
+    ) -> Option<u32> {
+        let mut best = None;
+        for piece in (0..piece_count(peer.size)).filter(|piece| !copy.has(*piece)) {
+            let mut owed = peer.owed.iter().filter(|owed| owed.piece == piece);
+            if owed.any(|owed| !owed.late) {
                 continue;
             }
-            match asked.get(&piece) {
-                None => return Some(piece),
-                Some(count) if *count < MAX_ASKED => second = second.or(Some(piece)),
-                Some(_) => {}
+            let own = peer.owed.iter().filter(|owed| owed.piece == piece).count();
+            let own = own + usize::from(peer.lost.contains(&piece));
+            let Some(count) = count(piece) else {
+                continue;
+            };
+            let rank = (own, count, piece);
+            if best.is_none_or(|best| rank < best) {
+                best = Some(rank);
+            }
+            if (own, count) == (0, 0) {
+                break;
             }
         }
-        second
+        best.map(|(.., piece)| piece)
     }
 
     /// Sees to it that `bytes` more fit into the memory for the copy that
@@ -620,7 +715,7 @@ impl<K: Copy + Ord> Fetch<K> {
             _ => (false, size, Reverse(peer.own.len()), Some(key)),
         };
         loop {
-            let open: usize = self.peers.values().map(|peer| peer.open.len()).sum();
+            let open: usize = self.peers.values().map(Peer::open).sum();
             if self.memory() + open * PIECE_SIZE + bytes <= Self::MAX_MEMORY {
                 return true;
             }

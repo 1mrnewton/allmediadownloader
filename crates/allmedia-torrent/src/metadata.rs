@@ -30,7 +30,7 @@
 //!             // MetadataMessage::Request { piece } goes out, and this comes back:
 //!             match other.answer("us", piece) {
 //!                 MetadataMessage::Data { piece, total_size, data } => {
-//!                     fetch.piece(peer, piece, total_size, data);
+//!                     fetch.piece(peer, piece, total_size, data, now);
 //!                 }
 //!                 _ => fetch.rejected(peer, piece, now),
 //!             }
@@ -47,7 +47,7 @@
 //!
 //! Tell a [`Fetch`] what happens, with [`arrived`](Fetch::arrived),
 //! [`piece`](Fetch::piece), [`rejected`](Fetch::rejected) and
-//! [`left`](Fetch::left). After that, and when the time in
+//! [`left`](Fetch::left). Right after that, and when the time in
 //! [`deadline`](Fetch::deadline) has come, call [`poll`](Fetch::poll) until it
 //! returns `None`.
 //!
@@ -81,10 +81,15 @@
 //!   goes before a larger one, which starts again later. A liar can only
 //!   push in front with a small size, and is through with it the sooner.
 //!   While a full copy is put together it exists twice.
-//! - A peer has four requests open at a time. An answer may take 10 seconds;
-//!   after that others are asked, and the peer gets one request at a time and
-//!   twice as long for each. After the third silence in a row it is given up,
-//!   until something comes from it after all.
+//! - A peer has four requests open at a time. It is silent when nothing has
+//!   come from it for 10 seconds, however many answers it owes, so a slow peer
+//!   that keeps sending is not. A silent one gets one more request and twice
+//!   as long, as it may have forgotten the others. After the third silence in
+//!   a row it is given up, until something comes from it after all.
+//! - It is not asked twice for the same piece while there is another. What it
+//!   owes is in its queue, and the same again would only make that longer.
+//! - Others are asked for a piece that was asked for 10 seconds ago, but
+//!   before that for those that nobody was asked for.
 //! - After a reject others are asked, and the peer is left alone for 30
 //!   seconds, then for twice as long each time. The fifth in a row is the
 //!   last.
