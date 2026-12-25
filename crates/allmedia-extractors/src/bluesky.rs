@@ -435,6 +435,8 @@ fn server_in(document: &Value) -> Option<Url> {
 fn is_public_name(url: &Url) -> bool {
     url.port().is_none()
         && url.domain().is_some_and(|d| {
+            // `localhost.` is the same name as `localhost`.
+            let d = d.trim_end_matches('.');
             d.contains('.') && !d.ends_with(".local") && !d.ends_with(".localhost")
         })
 }
@@ -706,6 +708,8 @@ mod tests {
         );
         for did in [
             "did:web:localhost",
+            "did:web:localhost.",
+            "did:web:printer.local.",
             "did:web:127.0.0.1",
             "did:web:sample.example:8080",
             "did:plc:../x",
@@ -717,6 +721,10 @@ mod tests {
             "http://data.example",
             "https://10.0.0.1",
             "https://localhost",
+            "https://localhost.",
+            "https://printer.local",
+            "https://printer.local.",
+            "https://app.localhost.",
         ] {
             let doc = serde_json::json!({ "service": [
                 { "type": "AtprotoPersonalDataServer", "serviceEndpoint": server }
