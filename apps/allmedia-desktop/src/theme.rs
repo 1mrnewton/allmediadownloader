@@ -106,6 +106,12 @@ pub(crate) struct Theme {
 impl Global for Theme {}
 
 impl Theme {
+    /// The theme in force. It is `Copy`, so a render can hold it while it
+    /// borrows the context again.
+    pub(crate) fn of(cx: &App) -> Self {
+        *cx.global::<Self>()
+    }
+
     /// The theme for a window appearance: the two dark appearances give the
     /// dark theme, everything else the light one.
     pub(crate) fn for_appearance(appearance: WindowAppearance) -> Self {
@@ -240,6 +246,44 @@ impl Theme {
             seg_head: c(0x1C1A17),
             shadow_menu: ca(0x1C1A1724),
             shadow_dialog: ca(0x1C1A1733),
+        }
+    }
+}
+
+/// Which theme the app uses: the system's, or one that is forced.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ThemeChoice {
+    /// Follow the window's appearance, and follow it when it changes.
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeChoice {
+    /// The environment variable that forces a theme: `light` or `dark`.
+    /// Anything else, or nothing, follows the system. It lets both themes be
+    /// looked at without touching the system's setting.
+    pub(crate) const ENV: &str = "ALLMEDIA_THEME";
+
+    pub(crate) fn from_env() -> Self {
+        Self::parse(std::env::var(Self::ENV).ok().as_deref())
+    }
+
+    fn parse(value: Option<&str>) -> Self {
+        match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("light") => Self::Light,
+            Some("dark") => Self::Dark,
+            _ => Self::System,
+        }
+    }
+
+    /// The theme this choice gives in a window with `appearance`.
+    pub(crate) fn theme(self, appearance: WindowAppearance) -> Theme {
+        match self {
+            Self::System => Theme::for_appearance(appearance),
+            Self::Light => Theme::light(),
+            Self::Dark => Theme::dark(),
         }
     }
 }
@@ -809,7 +853,45 @@ impl<T: Styled> OneLine for T {}
 
 #[cfg(test)]
 mod tests {
-    use super::FileKind;
+    use gpui::WindowAppearance;
+
+    use super::{FileKind, Theme, ThemeChoice};
+
+    #[test]
+    fn dark_appearances_give_the_dark_theme() {
+        assert_eq!(Theme::for_appearance(WindowAppearance::Dark), Theme::dark());
+        assert_eq!(
+            Theme::for_appearance(WindowAppearance::VibrantDark),
+            Theme::dark()
+        );
+        assert_eq!(
+            Theme::for_appearance(WindowAppearance::Light),
+            Theme::light()
+        );
+        assert_eq!(
+            Theme::for_appearance(WindowAppearance::VibrantLight),
+            Theme::light()
+        );
+        assert_ne!(Theme::dark(), Theme::light());
+    }
+
+    #[test]
+    fn the_variable_forces_a_theme() {
+        assert_eq!(ThemeChoice::parse(Some("dark")), ThemeChoice::Dark);
+        assert_eq!(ThemeChoice::parse(Some(" Light ")), ThemeChoice::Light);
+        assert_eq!(ThemeChoice::parse(Some("")), ThemeChoice::System);
+        assert_eq!(ThemeChoice::parse(Some("sepia")), ThemeChoice::System);
+        assert_eq!(ThemeChoice::parse(None), ThemeChoice::System);
+    }
+
+    #[test]
+    fn a_forced_theme_ignores_the_window() {
+        let (light, dark) = (WindowAppearance::Light, WindowAppearance::Dark);
+        assert_eq!(ThemeChoice::Dark.theme(light), Theme::dark());
+        assert_eq!(ThemeChoice::Light.theme(dark), Theme::light());
+        assert_eq!(ThemeChoice::System.theme(dark), Theme::dark());
+        assert_eq!(ThemeChoice::System.theme(light), Theme::light());
+    }
 
     #[test]
     fn kinds_from_names() {
