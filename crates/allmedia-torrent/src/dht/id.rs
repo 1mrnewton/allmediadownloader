@@ -37,24 +37,26 @@ impl NodeId {
 
     /// How far two ids are from each other: their bits combined with
     /// exclusive or, to be compared as one large number.
-    pub fn distance(&self, other: &Self) -> [u8; Self::LEN] {
-        let mut distance = self.0;
-        for (byte, other) in distance.iter_mut().zip(other.0) {
-            *byte ^= other;
-        }
-        distance
+    pub fn distance(&self, other: &Self) -> Distance {
+        let ((high, low), (other_high, other_low)) = (self.halves(), other.halves());
+        Distance(high ^ other_high, low ^ other_low)
+    }
+
+    /// The id as one number of 160 bits, in two parts.
+    fn halves(&self) -> (u128, u32) {
+        let high = self.0.first_chunk().copied().map_or(0, u128::from_be_bytes);
+        let low = self.0.last_chunk().copied().map_or(0, u32::from_be_bytes);
+        (high, low)
     }
 
     /// How many bits the two ids have in common at the start: 0 to 160.
     pub(super) fn shared_bits(&self, other: &Self) -> usize {
-        let mut bits = 0;
-        for byte in self.distance(other) {
-            bits += byte.leading_zeros() as usize;
-            if byte != 0 {
-                break;
-            }
-        }
-        bits
+        let Distance(high, low) = self.distance(other);
+        let bits = match high {
+            0 => u128::BITS + low.leading_zeros(),
+            _ => high.leading_zeros(),
+        };
+        bits as usize
     }
 
     /// An id that has exactly the first `bits` bits in common with this one
@@ -70,6 +72,10 @@ impl NodeId {
         Self(bytes)
     }
 }
+
+/// How far two ids are from each other. See [`NodeId::distance`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Distance(u128, u32);
 
 impl From<InfoHash> for NodeId {
     /// The place in the id space where the peers of a torrent are kept.
@@ -161,12 +167,15 @@ mod tests {
     #[test]
     fn distance_is_exclusive_or_compared_as_a_number() {
         let own = NodeId::new([0b1010_1010; 20]);
-        assert_eq!(own.distance(&own), [0; 20]);
+        assert_eq!(own.distance(&own), Distance(0, 0));
         let mut near = *own.as_bytes();
         near[19] ^= 0xff;
         let mut far = *own.as_bytes();
         far[0] ^= 1;
-        assert!(own.distance(&NodeId::new(near)) < own.distance(&NodeId::new(far)));
+        let (near, far) = (NodeId::new(near), NodeId::new(far));
+        assert_eq!(own.distance(&near), Distance(0, 0xff));
+        assert_eq!(far.distance(&own), Distance(1 << 120, 0));
+        assert!(own.distance(&near) < own.distance(&far));
     }
 
     #[test]

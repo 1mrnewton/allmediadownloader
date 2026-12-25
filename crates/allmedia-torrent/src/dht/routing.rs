@@ -64,6 +64,8 @@ struct Bucket {
     entries: Vec<Entry>,
     /// When a node was last added or answered.
     changed: Duration,
+    /// Nodes for it have been looked for at least once.
+    searched: bool,
     /// A node that has answered and gets the place of the first one that
     /// turns out to be gone.
     newcomer: Option<Entry>,
@@ -102,6 +104,7 @@ impl RoutingTable {
         let bucket = Bucket {
             entries: Vec::new(),
             changed: now,
+            searched: false,
             newcomer: None,
         };
         Self {
@@ -293,7 +296,7 @@ impl RoutingTable {
             .filter(|entry| entry.status(now) == Status::Good)
             .map(|entry| entry.contact)
             .collect();
-        good.sort_unstable_by_key(|contact| contact.id.distance(target));
+        good.sort_by_cached_key(|contact| contact.id.distance(target));
         good.truncate(K);
         good
     }
@@ -303,7 +306,7 @@ impl RoutingTable {
     /// a network every node looks bad, and one of them may be back.
     pub(super) fn closest_to_ask(&self, target: &NodeId, now: Duration) -> Vec<Contact> {
         let mut entries: Vec<&Entry> = self.entries().collect();
-        entries.sort_unstable_by_key(|entry| {
+        entries.sort_by_cached_key(|entry| {
             let is_bad = entry.status(now) == Status::Bad;
             (is_bad, entry.contact.id.distance(target))
         });
@@ -324,17 +327,22 @@ impl RoutingTable {
         entries.iter().map(|entry| entry.contact).collect()
     }
 
-    /// The first bucket that was left alone for 15 minutes, among those that
-    /// can be expected to have nodes: not the ones closer to the own id than
-    /// any node known.
+    /// The first bucket to look for nodes for, if there is any: one that was
+    /// left alone for 15 minutes, or one that is less than half full and was
+    /// never looked after. Joining a network brings nodes that are close,
+    /// and without some that are far the rest of it would be out of reach.
+    ///
+    /// Buckets closer to the own id than any node known are left out:
+    /// nothing can be expected there.
     pub(super) fn idle(&self, now: Duration) -> Option<usize> {
         let deepest = self
             .buckets
             .iter()
             .rposition(|bucket| !bucket.entries.is_empty())?;
-        self.buckets[..=deepest]
-            .iter()
-            .position(|bucket| now.saturating_sub(bucket.changed) >= FRESH)
+        self.buckets[..=deepest].iter().position(|bucket| {
+            now.saturating_sub(bucket.changed) >= FRESH
+                || !bucket.searched && bucket.entries.len() < K / 2
+        })
     }
 
     /// Takes note that a bucket is being refreshed, and gives the id to look
@@ -346,6 +354,7 @@ impl RoutingTable {
         now: Duration,
     ) -> NodeId {
         self.buckets[index].changed = now;
+        self.buckets[index].searched = true;
         self.own.at_distance(index, random)
     }
 }
@@ -599,19 +608,28 @@ mod tests {
     }
 
     #[test]
-    fn a_bucket_left_alone_is_refreshed_once() {
+    fn a_bucket_is_refreshed_once_when_nearly_empty_and_when_left_alone() {
         let mut table = table();
         assert_eq!(table.idle(FRESH), None);
-        table.replied(node(2, 0), MINUTE);
-        assert_eq!(table.idle(FRESH - MINUTE), None);
-        // Buckets 0 and 1 are empty but closer ones are not.
-        assert_eq!(table.idle(FRESH), Some(0));
-        for index in 0..2 {
-            let target = table.refresh(index, [0xff; 20], FRESH);
+        for n in 0..4 {
+            table.replied(node(2, n), MINUTE);
+        }
+        table.replied(node(3, 0), MINUTE);
+        // Bucket 2 has enough. Beyond 3 there is nothing to be expected.
+        for index in [0, 1, 3] {
+            assert_eq!(table.idle(MINUTE), Some(index));
+            let target = table.refresh(index, [0xff; 20], MINUTE);
             assert_eq!(OWN.shared_bits(&target), index);
         }
         assert_eq!(table.idle(FRESH), None);
-        assert_eq!(table.idle(FRESH + MINUTE), Some(2));
+        // An answer from one of its nodes is enough to put a bucket off.
+        table.replied(node(3, 0), 2 * MINUTE);
+        for index in 0..3 {
+            assert_eq!(table.idle(FRESH + MINUTE), Some(index));
+            table.refresh(index, [0; 20], FRESH + MINUTE);
+        }
+        assert_eq!(table.idle(FRESH + MINUTE), None);
+        assert_eq!(table.idle(FRESH + 2 * MINUTE), Some(3));
     }
 
     #[test]

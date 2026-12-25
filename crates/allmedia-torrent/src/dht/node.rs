@@ -30,6 +30,10 @@ pub const MAX_LOOKUPS: usize = 16;
 /// How often the node looks after its table and its peers.
 const HOUSEKEEPING: Duration = Duration::from_secs(10);
 
+/// The pause between the refresh of one bucket and the next. When a node has
+/// just started there are some ten of them to go through.
+const REFRESH_PAUSE: Duration = Duration::from_secs(1);
+
 /// The first pause between two tries to join the network. It doubles with
 /// every try that does not bring enough nodes.
 const FIRST_JOIN_PAUSE: Duration = Duration::from_secs(15);
@@ -150,6 +154,12 @@ enum Goal {
     Peers,
     /// The caller wants peers, and to be one.
     Announce { port: u16 },
+}
+
+impl Goal {
+    fn is_for_peers(self) -> bool {
+        matches!(self, Self::Peers | Self::Announce { .. })
+    }
 }
 
 /// A lookup before its first query.
@@ -457,8 +467,8 @@ impl Node {
         }
         if good >= K {
             self.join_pause = FIRST_JOIN_PAUSE;
-        } else {
-            self.housekeeping_at = self.housekeeping_at.min(self.join_at.max(now));
+        } else if self.join_at > now {
+            self.housekeeping_at = self.housekeeping_at.min(self.join_at);
         }
     }
 
@@ -483,21 +493,27 @@ impl Node {
         while self.running.len() < MAX_LOOKUPS
             && let Some(wanted) = self.waiting.pop_front()
         {
-            let known = self.table.closest_to_ask(&wanted.target, now);
+            let Wanted { id, target, goal } = wanted;
+            let known = self.table.closest_to_ask(&target, now);
+            let seeds = self.bootstrap.clone();
+            let mut lookup = Lookup::new(self.own, target, self.rules, known, seeds);
+            if goal.is_for_peers() {
+                // This node can be one of those that keep them.
+                let random = self.random.bytes().map_or(0, usize::from_be_bytes);
+                let info_hash = InfoHash::new(*target.as_bytes());
+                let peers = lookup.found(self.store.get(&info_hash, random, now));
+                if !peers.is_empty() {
+                    self.events.push_back(Event::Peers { lookup: id, peers });
+                }
+            }
             let running = Running {
-                target: wanted.target,
-                goal: wanted.goal,
-                lookup: Lookup::new(
-                    self.own,
-                    wanted.target,
-                    self.rules,
-                    known,
-                    self.bootstrap.clone(),
-                ),
+                target,
+                goal,
+                lookup,
                 announcing: None,
             };
-            self.running.insert(wanted.id, running);
-            self.advance(wanted.id, now);
+            self.running.insert(id, running);
+            self.advance(id, now);
         }
     }
 
@@ -506,13 +522,14 @@ impl Node {
         while let Some(running) = self.running.get_mut(&id)
             && running.announcing.is_none()
         {
-            let question = match running.goal {
-                Goal::Join | Goal::Refresh | Goal::Nodes => Question::FindNode {
-                    target: running.target,
-                },
-                Goal::Peers | Goal::Announce { .. } => Question::GetPeers {
+            let question = if running.goal.is_for_peers() {
+                Question::GetPeers {
                     info_hash: InfoHash::new(*running.target.as_bytes()),
-                },
+                }
+            } else {
+                Question::FindNode {
+                    target: running.target,
+                }
             };
             match running.lookup.step() {
                 Step::Ask { address, seed } => {
@@ -564,7 +581,9 @@ impl Node {
         let Some(running) = self.running.remove(&id) else {
             return;
         };
-        if !matches!(running.goal, Goal::Join | Goal::Refresh) {
+        if matches!(running.goal, Goal::Join | Goal::Refresh) {
+            self.housekeeping_at = self.housekeeping_at.min(now + REFRESH_PAUSE);
+        } else {
             let announcing = running.announcing.unwrap_or_default();
             self.events.push_back(Event::Finished {
                 lookup: id,
@@ -751,9 +770,7 @@ impl Node {
             Purpose::Lookup { id, .. } => {
                 if let Some(running) = self.running.get_mut(&id) {
                     let peers = running.lookup.answered(address, reply);
-                    if !peers.is_empty()
-                        && matches!(running.goal, Goal::Peers | Goal::Announce { .. })
-                    {
+                    if !peers.is_empty() && running.goal.is_for_peers() {
                         self.events.push_back(Event::Peers { lookup: id, peers });
                     }
                     self.advance(id, now);

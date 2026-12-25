@@ -219,8 +219,16 @@ impl Lookup {
         for node in reply.nodes.iter().flat_map(|nodes| nodes.iter()).take(K) {
             self.add(node);
         }
+        self.found(reply.values.iter().flatten().copied())
+    }
+
+    /// Takes note of peers, and gives those not heard of before.
+    pub(super) fn found(
+        &mut self,
+        peers: impl IntoIterator<Item = SocketAddrV4>,
+    ) -> Vec<SocketAddrV4> {
         let mut new = Vec::new();
-        for peer in reply.values.iter().flatten().copied() {
+        for peer in peers {
             if self.peers.len() >= MAX_PEERS {
                 break;
             }

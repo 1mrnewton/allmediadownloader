@@ -47,7 +47,7 @@ mod rules;
 mod saved;
 mod tokens;
 
-pub use id::{Contact, NodeId};
+pub use id::{Contact, Distance, NodeId};
 pub use limit::{MAX_REPLIES, MAX_REPLIES_PER_ADDRESS};
 pub use lookup::{MAX_PEERS, MAX_QUERIES};
 pub use node::{
