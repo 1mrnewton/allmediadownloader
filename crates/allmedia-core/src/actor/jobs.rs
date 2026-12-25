@@ -14,13 +14,7 @@ use crate::{
 
 impl Actor {
     pub(super) async fn add(&mut self, req: AddRequest) -> Result<JobId, CoreError> {
-        let url = Url::parse(req.url.trim()).map_err(|e| CoreError::InvalidUrl(e.to_string()))?;
-        if !matches!(url.scheme(), "http" | "https") {
-            return Err(CoreError::InvalidUrl(format!(
-                "{} links aren't supported yet",
-                url.scheme()
-            )));
-        }
+        let url = parse_link(&req.url)?;
         let mut meta = JobMeta::default();
         if let Some(selector) = req.format.as_deref().map(str::trim)
             && !selector.is_empty()
@@ -143,6 +137,18 @@ impl Actor {
             warn!(%id, "couldn't delete job from database: {e}");
         }
     }
+}
+
+/// A link the core can work with.
+pub(super) fn parse_link(text: &str) -> Result<Url, CoreError> {
+    let url = Url::parse(text.trim()).map_err(|e| CoreError::InvalidUrl(e.to_string()))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(CoreError::InvalidUrl(format!(
+            "{} links aren't supported yet",
+            url.scheme()
+        )));
+    }
+    Ok(url)
 }
 
 fn remove_file_quietly(path: &Path) {

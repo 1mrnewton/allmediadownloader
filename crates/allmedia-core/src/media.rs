@@ -3,12 +3,48 @@
 
 use std::sync::Arc;
 
-use crate::{CoreError, Failure, FailureKind, FormatPick};
-use allmedia_engine::SourceRequest;
+use allmedia_engine::{Engine, SourceRequest, UrlSource};
 use allmedia_extract::{
     ExtractCx, ExtractError, Extraction, Registry, Selection, Selector,
-    types::{FileInfo, Format, FormatKind, MediaInfo, Protocol},
+    types::{FileInfo, Format, FormatKind, MediaInfo, Playlist, Protocol},
 };
+use allmedia_net::Url;
+
+use crate::{CoreError, Failure, FailureKind, FormatPick};
+
+/// What is behind a link, as [`crate::CoreHandle::inspect`] found it.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum Inspection {
+    /// A page with one video or audio.
+    #[non_exhaustive]
+    Media {
+        info: Box<MediaInfo>,
+        /// The format a download of this link would take with the app's
+        /// default selector ([`crate::CoreConfig::format`]), or the failure
+        /// it would end in. A job with a selector of its own may choose
+        /// another.
+        pick: Result<FormatPick, Failure>,
+    },
+    /// An ordinary file that a site shares on a page of its own.
+    File(Box<FileInfo>),
+    /// Several items: an album, a folder, a post with more than one video
+    /// or picture.
+    Playlist(Playlist),
+    /// A link straight to a file, as its server describes it.
+    #[non_exhaustive]
+    Plain {
+        /// A safe filename from the server's headers or the link.
+        name: String,
+        /// Size in bytes, when the server says.
+        size: Option<u64>,
+        /// The server honours ranges: the download can use several
+        /// connections and continue after a pause.
+        resumable: bool,
+        /// The link after redirects.
+        url: Url,
+    },
+}
 
 /// What the core needs to find media behind links. Cheap to clone.
 #[derive(Clone)]
@@ -114,6 +150,29 @@ impl Media {
         match &plan.remembered {
             Some(pick) => format_gone(pick).into(),
             None => looked,
+        }
+    }
+
+    /// What is behind `url`, without downloading it.
+    pub(crate) async fn inspect(&self, engine: &Engine, url: Url) -> Result<Inspection, Failure> {
+        match self.registry.extract(&self.cx, &url).await {
+            Ok(Extraction::Media(info)) => {
+                let pick = pick(&info, &self.selector).map(FormatPick::of);
+                Ok(Inspection::Media { info, pick })
+            }
+            Ok(Extraction::File(file)) => Ok(Inspection::File(file)),
+            Ok(Extraction::Playlist(list)) => Ok(Inspection::Playlist(list)),
+            Ok(Extraction::Redirect(url)) => Err(ExtractError::RedirectLoop(url).into()),
+            Err(ExtractError::PlainFile(_)) => {
+                let probe = engine.probe(&UrlSource::new(url)).await?;
+                Ok(Inspection::Plain {
+                    name: probe.filename,
+                    size: probe.total,
+                    resumable: probe.ranges,
+                    url: probe.url,
+                })
+            }
+            Err(e) => Err(e.into()),
         }
     }
 }
@@ -236,7 +295,7 @@ fn same_format<'a>(info: &'a MediaInfo, remembered: &FormatPick) -> Result<&'a F
 }
 
 /// The format `selector` downloads from `info`. The job path and
-/// `inspect` both choose here, so what a UI shows before a download
+/// [`Media::inspect`] both choose here, so what a UI shows before a download
 /// is what the download takes.
 ///
 /// Only a single file can be downloaded until streams (HLS/DASH) and merging
@@ -364,8 +423,6 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use allmedia_extract::{DEFAULT_SELECTOR, Preset, types::Headers};
-
-    use allmedia_net::Url;
 
     use super::*;
     use crate::DEFAULT_FORMAT;

@@ -9,6 +9,11 @@
 //! [`CoreConfig::format`], named after the media's title; a link to an
 //! ordinary file downloads as it is.
 //!
+//! [`CoreHandle::inspect`] looks at a link without downloading it: the
+//! media and its formats, with the one a download would take. The types it
+//! answers with are re-exported here, so an app needs no other crate to
+//! read them.
+//!
 //! ## Threading
 //!
 //! The core runs on its own tokio runtime ([`Core::start`]) or inside an
@@ -38,11 +43,18 @@ use std::{
     time::Duration,
 };
 
-pub use allmedia_extract::Registry;
+pub use allmedia_extract::{
+    Registry, Url,
+    types::{
+        Author, FileInfo, Format, FormatKind, Headers, MediaInfo, Playlist, PlaylistEntry,
+        Protocol, Subtitle, Thumbnail,
+    },
+};
 use allmedia_net::NetConfig;
 pub use allmedia_store::{JobId, JobState};
 pub use error::CoreError;
 pub use failure::{Failure, FailureKind};
+pub use media::Inspection;
 pub use meta::FormatPick;
 use tokio::{
     runtime::Runtime,
@@ -213,6 +225,7 @@ pub(crate) enum Command {
         reply: oneshot::Sender<Result<(), CoreError>>,
     },
     List(oneshot::Sender<Vec<JobView>>),
+    Inspect(String, oneshot::Sender<Result<Inspection, CoreError>>),
     Settings(oneshot::Sender<Settings>),
     SetSpeedLimit(u64, oneshot::Sender<Result<(), CoreError>>),
     SetMaxActive(usize, oneshot::Sender<Result<(), CoreError>>),
@@ -322,6 +335,19 @@ impl CoreHandle {
     /// All jobs in queue order.
     pub async fn list(&self) -> Result<Vec<JobView>, CoreError> {
         self.ask(Command::List).await
+    }
+
+    /// What is behind a link, without adding a download: the media on a
+    /// page with its formats and the one a download would take, a file a
+    /// site shares, a list of items, or an ordinary file as its server
+    /// describes it.
+    ///
+    /// Nothing is added to the list and no event is sent. A link that
+    /// can't be looked at fails with [`CoreError::Failed`], which carries
+    /// the same kind and words a download of it would fail with.
+    pub async fn inspect(&self, url: &str) -> Result<Inspection, CoreError> {
+        let url = url.to_owned();
+        self.ask(|r| Command::Inspect(url, r)).await?
     }
 
     pub async fn settings(&self) -> Result<Settings, CoreError> {

@@ -2,6 +2,8 @@ use std::{error::Error, fmt};
 
 use allmedia_store::{JobId, StoreError};
 
+use crate::Failure;
+
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum CoreError {
@@ -16,6 +18,9 @@ pub enum CoreError {
     /// The action doesn't apply in the job's current state (e.g. resuming a
     /// completed download).
     NotAllowed(&'static str),
+    /// Looking at a link failed ([`crate::CoreHandle::inspect`]): what kind
+    /// of failure it was, and the words for the user.
+    Failed(Failure),
     /// The core has stopped.
     Shutdown,
 }
@@ -30,6 +35,7 @@ impl fmt::Display for CoreError {
             Self::InvalidFormat(e) => write!(f, "invalid format selector: {e}"),
             Self::NoSuchJob(id) => write!(f, "no download with id {id}"),
             Self::NotAllowed(why) => f.write_str(why),
+            Self::Failed(e) => e.fmt(f),
             Self::Shutdown => f.write_str("the downloader has stopped"),
         }
     }
@@ -40,6 +46,7 @@ impl Error for CoreError {
         match self {
             Self::Store(e) => Some(e),
             Self::Net(e) => Some(e),
+            Self::Failed(e) => Some(e),
             _ => None,
         }
     }

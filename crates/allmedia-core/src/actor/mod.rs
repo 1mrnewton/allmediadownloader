@@ -51,11 +51,11 @@ use tokio::{
     task::AbortHandle,
     time::{MissedTickBehavior, interval},
 };
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::{
-    Command, CoreConfig, CoreError, CoreEvent, Failure, JobDetails, JobView, Settings,
-    media::Media, meta::JobMeta, naming::name_from_url, task::Internal,
+    Command, CoreConfig, CoreError, CoreEvent, Failure, FailureKind, Inspection, JobDetails,
+    JobView, Settings, media::Media, meta::JobMeta, naming::name_from_url, task::Internal,
 };
 
 const SETTING_SPEED_LIMIT: &str = "speed_limit";
@@ -282,6 +282,7 @@ impl Actor {
             Command::List(reply) => {
                 let _ = reply.send(self.views());
             }
+            Command::Inspect(url, reply) => self.inspect(&url, reply),
             Command::Settings(reply) => {
                 let _ = reply.send(self.settings());
             }
@@ -332,6 +333,37 @@ impl Actor {
             }
             Command::Shutdown(reply) => self.begin_shutdown(Some(reply)).await,
         }
+    }
+
+    /// Looks at a link in a task of its own: the site may take seconds to
+    /// answer, and the actor has jobs to mind. Nothing here touches a job.
+    fn inspect(&self, url: &str, mut reply: oneshot::Sender<Result<Inspection, CoreError>>) {
+        let url = match jobs::parse_link(url) {
+            Ok(url) => url,
+            Err(e) => {
+                let _ = reply.send(Err(e));
+                return;
+            }
+        };
+        let (media, engine) = (self.media.clone(), self.engine.clone());
+        tokio::spawn(async move {
+            // A second task, so that an extractor's crash is an answer too.
+            let look = tokio::spawn(async move { media.inspect(&engine, url).await });
+            let stop = look.abort_handle();
+            let looked = tokio::select! {
+                looked = look => looked,
+                // Nobody is waiting for the answer any more.
+                () = reply.closed() => return stop.abort(),
+            };
+            let result = looked.unwrap_or_else(|e| {
+                error!("looking at a link crashed: {e}");
+                Err(Failure::new(
+                    FailureKind::Internal,
+                    "the app hit an internal error with this link; try again",
+                ))
+            });
+            let _ = reply.send(result.map_err(CoreError::Failed));
+        });
     }
 
     // ---- helpers ------------------------------------------------------------
