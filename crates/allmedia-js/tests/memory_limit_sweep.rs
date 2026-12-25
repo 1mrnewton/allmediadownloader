@@ -113,3 +113,14 @@ fn a_chain_of_promise_callbacks_ends_at_the_limit_wherever_it_falls() {
          'returned'",
     );
 }
+
+#[test]
+fn an_async_loop_ends_at_the_limit_wherever_it_falls() {
+    assert_always_the_memory_limit(
+        "var all = [];
+         (async function () {
+             for (;;) { all.push(await ('item ' + all.length)); }
+         })();
+         'returned'",
+    );
+}
