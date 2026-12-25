@@ -1,0 +1,224 @@
+// Where servers put the playlists of one video, and that they count as one
+// video whenever the player asks for them. The layouts are examples made up
+// for these tests; nothing here is fetched from anywhere.
+
+import { describe, expect, test } from "bun:test";
+import { Browser } from "./browser.js";
+import { Page, load } from "./dom.js";
+
+const AllMedia = await load();
+const HLS = { mime: "application/vnd.apple.mpegurl" };
+const LABEL = "Download this video";
+const HOME = "https://cdn.test";
+const EDGE = "https://edge.test";
+
+const SOON = 300;
+const GAPS = [SOON, 45_000, 10 * 60_000];
+
+const token = (seed) => seed.repeat(15);
+
+/**
+ * Each makes the video number `n` (1 or 2): its master, then two qualities.
+ * A video of the first list is known by names and places at any time.
+ */
+const NAMED = {
+  "out_0": (n) => [`/${n}/live/master.m3u8`, `/${n}/live/out_0.m3u8`, `/${n}/live/out_1.m3u8`],
+  "stream_0": (n) => [`/${n}/live/master.m3u8`, `/${n}/live/stream_0.m3u8`, `/${n}/live/stream_1.m3u8`],
+  "bare counts": (n) => [`/${n}/live/master.m3u8`, `/${n}/live/0.m3u8`, `/${n}/live/1.m3u8`],
+  "tokens beside a master": (n) => [`/${n}/live/master.m3u8`, `/${n}/live/${token("9f8e")}.m3u8`, `/${n}/live/${token("7d6c")}.m3u8`],
+  "a language and a number": (n) => [`/${n}/live/manifest.m3u8`, `/${n}/live/en.m3u8`, `/${n}/live/1234.m3u8`],
+  "the video's name in all": (n) => [`/live/cats${n}-master.m3u8`, `/live/cats${n}-1080p.m3u8`, `/live/cats${n}-audio.m3u8`],
+  "bitrates behind the name": (n) => [`/v/film${n}.m3u8`, `/v/film${n}_1200.m3u8`, `/v/film${n}_2500.m3u8`],
+  "a folder of the video's name": (n) => [`/v/film${n}.m3u8`, `/v/film${n}/720p/index.m3u8`, `/v/film${n}/1080p/index.m3u8`],
+  "chunklists": (n) => [`/${n}/v/playlist.m3u8`, `/${n}/v/chunklist_w1234567_b1628000.m3u8`, `/${n}/v/chunklist_w1234567_b2628000.m3u8`],
+  "index-f1": (n) => [`/${n}/v/index.m3u8`, `/${n}/v/index-f1-v1-a1.m3u8`, `/${n}/v/index-f2-v1-a1.m3u8`],
+  "index in short ids": (n) => [`/${n}/v/index.m3u8`, `/${n}/v/a81f/index.m3u8`, `/${n}/v/b72e/index.m3u8`],
+  "all called master or manifest": (n) => [`/${n}/v/master.m3u8`, `/${n}/v/1080p/manifest.m3u8`, `/${n}/v/720p/manifest.m3u8`],
+  "bitrates in brackets": (n) => [
+    `/x${n}.ism/manifest(format=m3u8-aapl)`,
+    `/x${n}.ism/QualityLevels(1128472)/Manifest(video,format=m3u8-aapl)`,
+    `/x${n}.ism/QualityLevels(2128472)/Manifest(video,format=m3u8-aapl)`,
+  ],
+};
+
+/** Here the first quality is known only because it follows its master at once. */
+const TIMED = {
+  "one letter for a folder": (n) => [`/v${n}/main.m3u8`, `/v${n}/a/prog_index.m3u8`, `/v${n}/b/prog_index.m3u8`],
+  "random names in folders of sizes": (n) => [
+    `/ext/1${n}/pu/pl/kQzXbWnYpLmRtVsA.m3u8`,
+    `/ext/1${n}/pu/pl/avc1/480x270/Zr8TqLw2NcVb5YxD.m3u8`,
+    `/ext/1${n}/pu/pl/avc1/1280x720/mHjGfDsAqWeRtYuI.m3u8`,
+  ],
+  "lo and hi": (n) => [`/v/7${n}/film.m3u8`, `/v/7${n}/lo/a1.m3u8`, `/v/7${n}/hi/b2.m3u8`],
+  "counted folders": (n) => [`/v/7${n}/film.m3u8`, `/v/7${n}/1/list.m3u8`, `/v/7${n}/2/list.m3u8`],
+  "numbers beside a playlist": (n) => [`/v/7${n}/playlist.m3u8`, `/v/7${n}/1234.m3u8`, `/v/7${n}/5678.m3u8`],
+  "numbers beside an index": (n) => [`/v/7${n}/index.m3u8`, `/v/7${n}/1234.m3u8`, `/v/7${n}/5678.m3u8`],
+  "a master in the root": (n) => [`https://v${n}.test/master.m3u8`, `https://v${n}.test/stream_0/playlist.m3u8`, `https://v${n}.test/stream_1/playlist.m3u8`],
+  "a folder put in between": (n) => [`/uu${n}/10s/film.m3u8`, `/uu${n}/8f14e45f/10s/rendition.m3u8`, `/uu${n}/c9f0f895/10s/rendition.m3u8`],
+  "a token for a name on another host": (n) => [`/channel/foo${n}.m3u8`, `${EDGE}/v1/playlist/${token(`a${n}`)}.m3u8`, `${EDGE}/v1/playlist/${token(`b${n}`)}.m3u8`],
+  "a token for a folder on another host": (n) => [`/8412${n}.m3u8`, `${EDGE}/${token(`a${n}`)}/rendition.m3u8`, `${EDGE}/${token(`b${n}`)}/rendition.m3u8`],
+  "a token and a size for folders on another host": (n) => [`/m/8412${n}.m3u8`, `${EDGE}/${token(`a${n}`)}/720p/index.m3u8`, `${EDGE}/${token(`b${n}`)}/1080p/index.m3u8`],
+  "numbered hosts": (n) => [`/m/8412${n}.m3u8`, `https://edge1.test/${n}/720p.m3u8`, `https://edge2.test/${n}/1080p.m3u8`],
+  "a master of a size on another host": (n) => [`/x/12${n}/master.m3u8`, `${EDGE}/x/12${n}/master_720.m3u8`, `${EDGE}/x/12${n}/master_1080.m3u8`],
+  "a master in a folder of a size on another host": (n) => [`/x/12${n}/master.m3u8`, `${EDGE}/x/12${n}/720p/master.m3u8`, `${EDGE}/x/12${n}/1080p/master.m3u8`],
+};
+
+const whole = (urls) => urls.map((url) => new URL(url, HOME).href);
+
+const TABLE = [
+  ...Object.entries(NAMED).flatMap(([name, make]) => GAPS.flatMap((first) => GAPS.map((second) => [name, first, second, make]))),
+  ...Object.entries(TIMED).flatMap(([name, make]) => GAPS.map((second) => [name, SOON, second, make])),
+];
+
+async function open(browser, frameId = 0) {
+  const page = new Page();
+  await browser.join(AllMedia, 1, page, frameId);
+  return {
+    page,
+    /** Points at the player there, presses its button, and returns the link that went to the app. */
+    async press(top = 0) {
+      await page.point(100, top + 100);
+      await browser.settle();
+      const box = page.document.querySelector("allmedia-button").shadow.querySelector(".box");
+      expect([box.hidden, box.querySelector("span").textContent]).toEqual([false, LABEL]);
+      const before = browser.messages("add").length;
+      box.querySelector(".main").fire("click");
+      await browser.settle();
+      await page.later(3000);
+      expect(browser.messages("add")).toHaveLength(before + 1);
+      return browser.messages("add").at(-1).links[0].url;
+    },
+  };
+}
+
+async function tab() {
+  const browser = new Browser();
+  await browser.visit(1, "https://site.test/watch");
+  return browser;
+}
+
+describe("one video", () => {
+  test.concurrent.each(TABLE)("%s, the first quality after %d ms and the second after %d", async (_, first, second, make) => {
+    const browser = await tab();
+    const { page, press } = await open(browser);
+    page.player("video", "blob:https://site.test/1");
+    const [master, one, other] = whole(make(1));
+    await browser.request(1, master, HLS);
+    await browser.request(1, one, { ...HLS, later: first });
+    await browser.request(1, other, { ...HLS, later: second });
+    // Back to the first one, as adaptive players do.
+    await browser.request(1, one, { ...HLS, later: second });
+    expect(browser.badges.get(1)).toBe("1");
+    expect(await press()).toBe(master);
+  });
+});
+
+describe("two videos on one page", () => {
+  test.concurrent.each(TABLE)("%s, played by two tags, after %d ms and %d", async (_, first, second, make) => {
+    const browser = await tab();
+    const { page, press } = await open(browser);
+    const videos = [whole(make(1)), whole(make(2))];
+    videos.forEach(([master], i) => page.player("video", master, { top: i * 400 }));
+    for (const [master, one] of videos) {
+      await browser.request(1, master, { ...HLS, type: "media" });
+      await browser.request(1, one, { ...HLS, type: "media", later: first });
+    }
+    for (const [, , other] of videos) await browser.request(1, other, { ...HLS, type: "media", later: second });
+    expect(browser.badges.get(1)).toBe("2");
+    expect([await press(0), await press(400)]).toEqual(videos.map(([master]) => master));
+  });
+
+  test.concurrent.each(TABLE)("%s, played by scripts in two frames, after %d ms and %d", async (_, first, second, make) => {
+    const browser = await tab();
+    const videos = [whole(make(1)), whole(make(2))];
+    const frames = [await open(browser, 4), await open(browser, 7)];
+    for (const { page } of frames) page.player("video", "blob:https://site.test/1");
+    // Both at the same time.
+    for (const [step, later] of [0, first, second].entries()) {
+      await browser.request(1, videos[0][step], { ...HLS, frameId: 4, later });
+      await browser.request(1, videos[1][step], { ...HLS, frameId: 7 });
+    }
+    expect(browser.badges.get(1)).toBe("2");
+    expect([await frames[0].press(), await frames[1].press()]).toEqual(videos.map(([master]) => master));
+  });
+
+  test.concurrent.each(TABLE)("%s, one after the other in one player, after %d ms and %d", async (_, first, second, make) => {
+    const browser = await tab();
+    const { page, press } = await open(browser);
+    page.player("video", "blob:https://site.test/1");
+    const videos = [whole(make(1)), whole(make(2))];
+    for (const [master, one, other] of videos) {
+      await browser.request(1, master, { ...HLS, later: 60_000 });
+      await browser.request(1, one, { ...HLS, later: first });
+      await browser.request(1, other, { ...HLS, later: second });
+    }
+    expect(browser.badges.get(1)).toBe("2");
+    // The player has the one that came last.
+    expect(await press()).toBe(videos[1][0]);
+    for (const { id } of await browser.rows(1)) await browser.popup(1, { type: "download", id });
+    expect(browser.messages("add").slice(1).map(({ links }) => links[0].url).sort()).toEqual(videos.map(([master]) => master).sort());
+  });
+});
+
+test("a master on another host is a second video, also below a version's folder", async () => {
+  for (const second of [`${EDGE}/v/8/master.m3u8`, `${EDGE}/api/v2/master.m3u8`]) {
+    for (const gap of GAPS) expect(await play(["/v/7/master.m3u8", second], gap)).toEqual([2, second]);
+  }
+});
+
+/** The entries, and the link of the button of the page's only player, after `urls` were asked for with these gaps between them. */
+async function play(urls, ...gaps) {
+  const browser = await tab();
+  const { page, press } = await open(browser);
+  page.player("video", "blob:https://site.test/1");
+  for (const [i, url] of whole(urls).entries()) await browser.request(1, url, { ...HLS, later: i ? gaps[i - 1] : 0 });
+  return [Number(browser.badges.get(1)), await press()];
+}
+
+describe("a second video beside a master with a known quality is one of its own", () => {
+  test.each([
+    ["a folder of another name", "/videos/intro.m3u8", "/videos/intro/720p.m3u8", "/videos/film/index.m3u8"],
+    ["another name", "/videos/intro.m3u8", "/videos/intro_720p.m3u8", "/videos/film_720p.m3u8"],
+    ["another number", "/videos/film.m3u8", "/videos/film_720.m3u8", "/videos/film-2.m3u8"],
+    ["a name where the known one has a size", "/v/film.m3u8", "/v/720p/index.m3u8", "/v/trailer/index.m3u8"],
+    ["a name where the known one has a number", "/v/film.m3u8", "/v/1/list.m3u8", "/v/trailer/list.m3u8"],
+    ["a name beside numbers", "/v/playlist.m3u8", "/v/1234.m3u8", "/v/trailer.m3u8"],
+    ["a master below the first", "/v/film.m3u8", "/v/1/list.m3u8", "/v/2/master.m3u8"],
+    ["a master in the known one's place", "/v/film.m3u8", `${EDGE}/v/7/index.m3u8`, `${EDGE}/v/8/master.m3u8`],
+    ["the same place in another folder", "/v/77/index.m3u8", "/v/77/720p/index.m3u8", "/v/78/720p/index.m3u8"],
+    ["another folder on the other host", "/m/1.m3u8", `${EDGE}/cats/720p.m3u8`, `${EDGE}/dogs/720p.m3u8`],
+    ["two other numbers on the other host", "/m/1.m3u8", `${EDGE}/7/1/x.m3u8`, `${EDGE}/8/2/x.m3u8`],
+    ["another host", "/m/1.m3u8", `${EDGE}/7/720p.m3u8`, "https://far.test/7/1080p.m3u8"],
+    ["a name in the root", "/master.m3u8", "/stream_0/playlist.m3u8", "/film/playlist.m3u8"],
+  ])("%s", async (_, master, known, second) => {
+    for (const gap of GAPS.slice(1)) expect(await play([master, known, second], SOON, gap)).toEqual([2, whole([second])[0]]);
+  });
+});
+
+test("the button keeps to the master where its qualities are entries of their own", async () => {
+  const urls = ["/lists/42.m3u8", "/hls/42/720p.m3u8", "/hls/42/1080p.m3u8", "/hls/42/480p.m3u8"];
+  for (const gap of GAPS) expect((await play(urls, SOON, gap, gap))[1]).toBe(`${HOME}/lists/42.m3u8`);
+  // But the next video is the next video.
+  expect((await play([...urls, "/lists/43.m3u8"], SOON, 45_000, 45_000, 45_000))[1]).toBe(`${HOME}/lists/43.m3u8`);
+});
+
+describe("a page that never loads a master offers what it did", () => {
+  // How many entries, and which of them the button sends: asked for at once, and minutes apart.
+  test.each([
+    [["/hls/720p.m3u8", "/hls/1080p.m3u8"], 2, [1, 1]],
+    [["/hls/cats-720p.m3u8", "/hls/cats-1080p.m3u8"], 2, [1, 1]],
+    [["/v/720p/index.m3u8", "/v/1080p/index.m3u8"], 2, [0, 1]],
+    [["/v/720p/index.m3u8", "/v/1080p/index.m3u8", "/v/480p/index.m3u8"], 3, [0, 2]],
+    [["/v/1/index.m3u8", "/v/2/index.m3u8"], 2, [1, 1]],
+    [["/v/chunklist_b1628000.m3u8", "/v/chunklist_b2628000.m3u8"], 2, [1, 1]],
+    [["/v/720p.m3u8", `${EDGE}/v/1080p.m3u8`], 2, [1, 1]],
+    [["/v/720p.m3u8"], 1, [0, 0]],
+  ])("%j", async (urls, count, [soon, late]) => {
+    for (const gap of GAPS) expect(await play(urls, gap, gap)).toEqual([count, whole(urls)[gap === SOON ? soon : late]]);
+  });
+
+  test("also where the first two came at once and the third much later", async () => {
+    const urls = ["/v/720p/index.m3u8", "/v/1080p/index.m3u8", "/v/480p/index.m3u8"];
+    expect(await play(urls, SOON, 45_000)).toEqual([3, whole(urls)[2]]);
+  });
+});
