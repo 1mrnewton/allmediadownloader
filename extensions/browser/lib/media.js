@@ -405,11 +405,16 @@ function losesQuality(known, other) {
 
 /** The same place on the same server, or on one with another number, but for the quality and one number or token among the folders. */
 function isAlike(known, other) {
+/** Whether a folder or a name is nothing but a quality or a track, as "720p60" and "audio_only" are. "video" may as well hold all videos. */
+const isBare = (text, known) =>
+  !/^(?:video|media)?$/i.test(text) && wordsOf(text).every((word) => isLevel(word, known) || word === "only");
+
   const server = ({ origin }) => origin.replace(/\d+/g, "0");
   const [mine, theirs] = [known.folder.split("/"), other.folder.split("/")];
-  if (server(known) !== server(other) || mine.length !== theirs.length || nameOf(known, known) !== nameOf(other, known)) return false;
+  if (server(known) !== server(other) || mine.length !== theirs.length) return false;
+  if (nameOf(known, known) !== nameOf(other, known) && !isBare(other.name, known.name)) return false;
   if ([...mine, known.name].some((part, i) => losesQuality(part, [...theirs, other.name][i]))) return false;
-  const others = mine.flatMap((part, i) => (part === theirs[i] ? [] : [[pattern(part, part), pattern(theirs[i], part)]]));
+  const others = mine.flatMap((part, i) => (part === theirs[i] || isBare(theirs[i], part) ? [] : [[pattern(part, part), pattern(theirs[i], part)]]));
   return others.every(([one, two]) => one === two) && others.filter(([one]) => one.includes("#")).length <= 1;
 }
 
