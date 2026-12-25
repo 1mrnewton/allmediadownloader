@@ -610,7 +610,6 @@ async fn gains(handles: &[&allmedia_engine::DownloadHandle], window: Duration) -
 }
 
 #[tokio::test]
-#[ignore = "reproduces the fault; the fix follows"]
 async fn a_speed_limit_is_shared_evenly_between_downloads() {
     // Two downloads on eight connections each and a stream of unknown
     // length on one, under a limit of 1 MiB/s. The host has slots for all

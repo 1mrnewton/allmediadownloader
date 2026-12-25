@@ -13,7 +13,8 @@ use tokio::{sync::watch, task::JoinHandle};
 use tracing::{debug, info, warn};
 
 use crate::{
-    EngineError, ProbeInfo, Progress, RateLimiter, Segment, SegmentTable, Source, SourceRequest,
+    EngineError, ProbeInfo, Progress, RateLimiter, RateShare, Segment, SegmentTable, Source,
+    SourceRequest,
     file::PartFile,
     probe::{self, content_range_start, content_range_total},
     segments::SegmentIdx,
@@ -29,7 +30,8 @@ pub struct DownloadOptions {
     pub min_split: u64,
     /// Bytes buffered per connection before each disk write.
     pub write_buffer: usize,
-    /// Speed limit for this download alone (on top of the engine-wide one).
+    /// Speed limit for this download alone (on top of the engine-wide one,
+    /// of which every download gets an even part).
     pub limit: RateLimiter,
     /// Failures in a row a connection tolerates before the download fails.
     /// A failure after new bytes arrived starts the count again, so a link
@@ -154,6 +156,11 @@ impl Engine {
 
     /// Speed limit shared by every download of this engine. Change it live
     /// with [`RateLimiter::set_rate`].
+    ///
+    /// It is divided evenly between the downloads that are running: one on
+    /// a single connection gets as much as one on eight, and what a
+    /// download doesn't use goes to the others. Together they stay on the
+    /// limit.
     pub fn global_limit(&self) -> &RateLimiter {
         &self.global_limit
     }
@@ -253,6 +260,12 @@ impl DownloadControl {
 }
 
 const UNKNOWN: u64 = u64::MAX;
+
+/// A connection writes what it has received at least this often, however
+/// little it is. Progress counts written bytes: under a speed limit a
+/// connection can take seconds to fill its write buffer, and a download
+/// would look stalled and then jump.
+const FLUSH_EVERY: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Signal {
@@ -483,6 +496,8 @@ struct Ctx {
     file: PartFile,
     shared: Arc<Shared>,
     options: DownloadOptions,
+    /// This download's part of the engine-wide speed limit.
+    global: RateShare,
     /// The file as the probe saw it (on a resume, with the validators saved
     /// at the pause where the probe had none). Every range response is
     /// checked against it.
@@ -620,6 +635,7 @@ async fn run_segmented(
         file: file.clone(),
         shared: shared.clone(),
         options: opts.clone(),
+        global: engine.global_limit.share(),
         meta,
     });
 
@@ -869,6 +885,7 @@ async fn fetch_segment(
 
     let _active = ActiveGuard::new(&ctx.shared.active);
     let mut buf = Vec::with_capacity(ctx.options.write_buffer);
+    let mut flushed = std::time::Instant::now();
     loop {
         let chunk = tokio::select! {
             biased;
@@ -900,12 +917,27 @@ async fn fetch_segment(
             );
         };
 
+        // The bytes are here. What is left is to wait until the speed
+        // limits allow them, and a pause doesn't have to sit that out.
         let n = chunk.len() as u64;
-        ctx.engine.global_limit.consume(n).await;
-        ctx.options.limit.consume(n).await;
         buf.extend_from_slice(&chunk);
-        if buf.len() >= ctx.options.write_buffer && flush(ctx, idx, &mut buf).await? {
-            return Ok(SegmentEnd::Done);
+        let limits = async {
+            ctx.global.consume(n).await;
+            ctx.options.limit.consume(n).await;
+        };
+        tokio::select! {
+            biased;
+            _ = stopped(&mut signal) => {
+                flush(ctx, idx, &mut buf).await?;
+                return Ok(SegmentEnd::Stopped);
+            }
+            _ = limits => {}
+        }
+        if buf.len() >= ctx.options.write_buffer || flushed.elapsed() >= FLUSH_EVERY {
+            if flush(ctx, idx, &mut buf).await? {
+                return Ok(SegmentEnd::Done);
+            }
+            flushed = std::time::Instant::now();
         }
         if seat.should_yield() {
             // Another download on this host waits for its share. Closing
@@ -1040,6 +1072,7 @@ async fn run_single(
     // One connection, and it is never given up for another download: with
     // no ranges that would throw away everything received so far.
     let seat = Seat::take(&engine.net, &info.url)?;
+    let global = engine.global_limit.share();
     // Every failure here counts, also one after many bytes: without ranges
     // a retry starts from zero, so no attempt builds on the one before.
     let mut failures = 0;
@@ -1052,6 +1085,7 @@ async fn run_single(
             shared,
             part_path: &part_path,
             seat: &seat,
+            global: &global,
         };
         match single_attempt(attempt).await {
             Ok(outcome) => return Ok(outcome),
@@ -1076,6 +1110,8 @@ struct Attempt<'a> {
     shared: &'a Arc<Shared>,
     part_path: &'a std::path::Path,
     seat: &'a Seat,
+    /// This download's part of the engine-wide speed limit.
+    global: &'a RateShare,
 }
 
 async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
@@ -1087,6 +1123,7 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
         shared,
         part_path,
         seat,
+        global,
     } = attempt;
     let net = &engine.net;
     let mut signal = shared.signal.subscribe();
@@ -1118,6 +1155,7 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
     let _active = ActiveGuard::new(&shared.active);
     let mut offset = 0u64;
     let mut buf = Vec::with_capacity(request.options.write_buffer);
+    let mut flushed = std::time::Instant::now();
     loop {
         let chunk = tokio::select! {
             biased;
@@ -1131,14 +1169,26 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
         match chunk {
             Some(chunk) => {
                 let n = chunk.len() as u64;
-                engine.global_limit.consume(n).await;
-                request.options.limit.consume(n).await;
                 buf.extend_from_slice(&chunk);
-                if buf.len() >= request.options.write_buffer {
+                let limits = async {
+                    global.consume(n).await;
+                    request.options.limit.consume(n).await;
+                };
+                tokio::select! {
+                    biased;
+                    _ = stopped(&mut signal) => {
+                        drop(file);
+                        let _ = std::fs::remove_file(part_path);
+                        return Ok(Outcome::Paused(None));
+                    }
+                    _ = limits => {}
+                }
+                if buf.len() >= request.options.write_buffer || flushed.elapsed() >= FLUSH_EVERY {
                     let len = buf.len() as u64;
                     file.write_at(offset, std::mem::take(&mut buf)).await?;
                     offset += len;
                     shared.downloaded.store(offset, Ordering::Relaxed);
+                    flushed = std::time::Instant::now();
                 }
             }
             None => {
