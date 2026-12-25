@@ -59,9 +59,12 @@ engine's own command-line tool has are not compiled into this crate at all. A
 test compares the global object against an exact list of names, so an engine
 update cannot add one unnoticed.
 
-**The clock is the one thing a script can read.** `Date` is part of the
-language and scripts commonly need it, so it is there. Nothing else about the
-machine is visible.
+**The clock and the time zone are what a script can read of the machine.**
+`Date` is part of the language and scripts commonly need it, so it is there,
+and with it comes the machine's time zone: `getTimezoneOffset()` returns it
+and the text of a date shows it. The crate hands a script nothing else: no
+environment, no paths, no user or host name. What the language itself gives
+away remains, such as the processor's byte order, which typed arrays show.
 
 **Memory is bounded** (`Limits::memory_bytes`, 32 MiB by default) by the
 engine's allocator: a script never holds more than that, and the host process
