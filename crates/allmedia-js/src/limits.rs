@@ -20,16 +20,35 @@ pub struct Limits {
     ///
     /// A value handed back to Rust is copied, and the copy may not be larger
     /// than this either.
-    pub memory_bytes: usize,
-    /// How much native stack a script may use below the point where the
-    /// sandbox was created, in bytes. This is what stops runaway recursion.
     ///
-    /// The thread that owns the sandbox must really have this much stack
-    /// free; the limit cannot make the thread's stack bigger. Values above
-    /// 16 MiB are lowered to 16 MiB.
+    /// This limit also decides how long the worst script can keep one
+    /// processor core busy after it has been given up on; see
+    /// [`time_per_call`](Self::time_per_call). Do not set it far above what
+    /// the scripts need.
+    pub memory_bytes: usize,
+    /// How much native stack a script may use, in bytes. This is what stops
+    /// runaway recursion.
+    ///
+    /// The sandbox's own thread is created with this much stack and working
+    /// room on top, so the limit holds whatever thread the caller is on. One
+    /// nested call takes about 1 KiB in an optimised build and about 9 KiB in
+    /// a debug build (measured on aarch64 macOS), so the default allows about
+    /// a thousand nested calls in a release build and about a hundred in a
+    /// debug build. Values above 16 MiB are lowered to 16 MiB.
     pub stack_bytes: usize,
     /// How long one [`eval`](crate::Sandbox::eval), [`run`](crate::Sandbox::run)
     /// or [`call`](crate::Sandbox::call) may take, start to finish.
+    ///
+    /// The engine checks the clock at every loop turn and function call and
+    /// inside most of its long-running built-ins, and a script stopped that
+    /// way is stopped for good. A few built-ins do their whole work without
+    /// looking at the clock; searching a very large string for a very large
+    /// piece of text is one. A script inside such an operation cannot be
+    /// stopped. The caller still gets [`JsError::TimeLimit`](crate::JsError)
+    /// in time, at most half as long again as the limit (and never more than
+    /// a second) after it, but the sandbox's thread keeps a processor core
+    /// busy until the operation ends by itself, which is bounded only by how
+    /// much data `memory_bytes` lets the script build.
     pub time_per_call: Duration,
 }
 
@@ -47,13 +66,13 @@ impl Limits {
     }
 }
 
-/// Room for the small scripts this crate is for, with a wide margin: 64 MiB
-/// of memory, 256 KiB of stack and two seconds per call.
+/// Room for the small scripts this crate is for, with a wide margin: 32 MiB
+/// of memory, 1 MiB of stack and two seconds per call.
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            memory_bytes: 64 * 1024 * 1024,
-            stack_bytes: 256 * 1024,
+            memory_bytes: 32 * 1024 * 1024,
+            stack_bytes: 1024 * 1024,
             time_per_call: Duration::from_secs(2),
         }
     }
@@ -66,8 +85,8 @@ mod tests {
     #[test]
     fn defaults_are_bounded() {
         let limits = Limits::default();
-        assert_eq!(limits.memory_bytes, 64 * 1024 * 1024);
-        assert_eq!(limits.stack_bytes, 256 * 1024);
+        assert_eq!(limits.memory_bytes, 32 * 1024 * 1024);
+        assert_eq!(limits.stack_bytes, 1024 * 1024);
         assert_eq!(limits.time_per_call, Duration::from_secs(2));
     }
 
