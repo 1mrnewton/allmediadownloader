@@ -43,6 +43,12 @@ pub struct DownloadOptions {
     pub retry_delay: Duration,
     /// Where partial data goes. Defaults to `<dest>.part`.
     pub part_path: Option<PathBuf>,
+    /// What happens when something is at [`DownloadRequest::dest`] by the
+    /// time the download is complete. Off (the default): it stays as it is,
+    /// and the download is saved under the next free name, which
+    /// [`Outcome::Completed`] tells. On: a file there is replaced, in one
+    /// step and only by the complete download.
+    pub replace: bool,
 }
 
 impl Default for DownloadOptions {
@@ -55,6 +61,7 @@ impl Default for DownloadOptions {
             max_retries: 5,
             retry_delay: Duration::from_millis(500),
             part_path: None,
+            replace: false,
         }
     }
 }
@@ -97,6 +104,9 @@ impl ResumeState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     Completed {
+        /// Where the file is. Not always [`DownloadRequest::dest`]: if
+        /// something was there by the end of the download, this is
+        /// `name (1).ext`, `name (2).ext`, and so on.
         path: PathBuf,
         bytes: u64,
     },
@@ -109,8 +119,16 @@ pub enum Outcome {
 #[derive(Debug, Clone)]
 pub struct DownloadRequest {
     pub source: Arc<dyn Source>,
-    /// Final path. The file is written to the part path and renamed here
-    /// when complete (replacing any existing file).
+    /// Final path. The file is written to the part path and renamed when
+    /// complete. If anything is here by then (a file, a folder, a link,
+    /// also a broken one), it is left alone and the download gets the next
+    /// free name, `name (1).ext` and so on, unless
+    /// [`DownloadOptions::replace`] is set. [`Outcome::Completed`] says
+    /// where the file is.
+    ///
+    /// A process killed in the instant in which the file gets its name can
+    /// leave an empty file under it. The partial file is complete then, and
+    /// resuming the download saves it under the next free name.
     pub dest: PathBuf,
     pub options: DownloadOptions,
     pub resume: Option<ResumeState>,
@@ -698,12 +716,9 @@ async fn run_segmented(
     }
     drop(ctx);
 
-    file.finish(request.dest.clone()).await?;
-    info!(path = %request.dest.display(), bytes = total, "download complete");
-    Ok(Outcome::Completed {
-        path: request.dest.clone(),
-        bytes: total,
-    })
+    let path = file.finish(request.dest.clone(), opts.replace).await?;
+    info!(path = %path.display(), bytes = total, "download complete");
+    Ok(Outcome::Completed { path, bytes: total })
 }
 
 /// Runs `connections` workers until all have stopped. The first error in
@@ -1447,10 +1462,12 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
         )));
     }
     shared.total.store(offset, Ordering::Relaxed);
-    file.finish(request.dest.clone()).await?;
-    info!(path = %request.dest.display(), bytes = offset, "download complete");
+    let path = file
+        .finish(request.dest.clone(), request.options.replace)
+        .await?;
+    info!(path = %path.display(), bytes = offset, "download complete");
     Ok(Outcome::Completed {
-        path: request.dest.clone(),
+        path,
         bytes: offset,
     })
 }

@@ -1,4 +1,5 @@
-//! The partial file every connection writes into, at explicit offsets.
+//! The partial file every connection writes into, at explicit offsets, and
+//! how it becomes the finished file.
 
 use std::{
     fs::{File, OpenOptions},
@@ -6,6 +7,8 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+
+use crate::MAX_FILENAME_BYTES;
 
 /// A file opened once and shared by all connections. Writes go to explicit
 /// offsets (`pwrite` on Unix, `seek_write` on Windows), so connections never
@@ -50,15 +53,121 @@ impl PartFile {
             .map_err(io::Error::other)?
     }
 
-    /// Flushes data to disk and moves the file to its final name.
-    pub(crate) async fn finish(self, dest: PathBuf) -> io::Result<()> {
+    /// Flushes data to disk and moves the file to its final name, which it
+    /// returns: `dest`, or with `replace` off and something there already,
+    /// the next free name after it ([`numbered`]).
+    pub(crate) async fn finish(self, dest: PathBuf, replace: bool) -> io::Result<PathBuf> {
         tokio::task::spawn_blocking(move || {
             self.file.sync_all()?;
             drop(self.file);
-            std::fs::rename(&self.path, &dest)
+            place(&self.path, dest, replace)
         })
         .await
         .map_err(io::Error::other)?
+    }
+}
+
+/// Moves the complete partial file to its final name and returns that name.
+///
+/// A plain rename replaces whatever has the name, and looking first leaves
+/// a gap in which something can appear. So the name is taken first, with an
+/// empty file that the system creates only where nothing is, and the rename
+/// then replaces that file of ours.
+///
+/// If the process dies between the two steps, the empty file stays, next to
+/// the complete partial file. No data is lost: the download, resumed, finds
+/// nothing missing and is saved under the next free name. The empty file is
+/// not cleaned up then, because nothing tells it from one the user made.
+fn place(part: &Path, dest: PathBuf, replace: bool) -> io::Result<PathBuf> {
+    if replace {
+        std::fs::rename(part, &dest)?;
+        return Ok(dest);
+    }
+    let name = take_name(&dest)?;
+    if let Err(e) = std::fs::rename(part, &name) {
+        remove_if_empty(&name);
+        return Err(e);
+    }
+    Ok(name)
+}
+
+/// Creates an empty file at `dest`, or at the first numbered name after it
+/// where nothing is, and returns its path.
+fn take_name(dest: &Path) -> io::Result<PathBuf> {
+    let mut path = dest.to_owned();
+    let mut n = 0u32;
+    loop {
+        match create_new(&path) {
+            Ok(_) => return Ok(path),
+            Err(e) if is_taken(&e, &path) => {
+                let Some(name) = dest.file_name() else {
+                    return Err(e); // a root folder, or a path ending in `..`
+                };
+                n += 1;
+                path = dest.with_file_name(numbered(&name.to_string_lossy(), n));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Creates a file where nothing is, also no folder and no broken link. The
+/// system does the check and the creation as one step, so of any number of
+/// callers, in this process or others, exactly one succeeds.
+fn create_new(path: &Path) -> io::Result<File> {
+    OpenOptions::new().write(true).create_new(true).open(path)
+}
+
+/// Whether [`create_new`] failed because something is at `path`.
+fn is_taken(e: &io::Error, path: &Path) -> bool {
+    match e.kind() {
+        io::ErrorKind::AlreadyExists => true,
+        // Windows can also refuse access to a name in use, for example
+        // while the file that had it is being deleted.
+        io::ErrorKind::PermissionDenied => std::fs::symlink_metadata(path).is_ok(),
+        _ => false,
+    }
+}
+
+/// Takes back a file made with [`create_new`]. One that has content by now
+/// is somebody's data, however it got there, and stays.
+fn remove_if_empty(path: &Path) {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == 0) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// `name` with a counter before its extension: `stem (n).ext`, at most
+/// [`MAX_FILENAME_BYTES`] long. Where that takes shortening, the stem loses
+/// its end; the counter and the extension stay.
+fn numbered(name: &str, n: u32) -> String {
+    let (stem, ext) = split_extension(name);
+    let tail = format!(" ({n}){ext}");
+    let mut end = MAX_FILENAME_BYTES
+        .saturating_sub(tail.len())
+        .min(stem.len());
+    while !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{tail}", stem[..end].trim_end())
+}
+
+/// Stem and extension (with its dot), by the rule `sanitize_filename`
+/// shortens names with: only something short made of letters and digits is
+/// an extension, not the end of a sentence with a dot in it.
+fn split_extension(name: &str) -> (&str, &str) {
+    let ext = |dot: usize| &name[dot + 1..];
+    match name.rfind('.') {
+        Some(dot)
+            if dot > 0
+                && (1..=16).contains(&ext(dot).len())
+                && ext(dot)
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || c == '_' || c == '-') =>
+        {
+            name.split_at(dot)
+        }
+        _ => (name, ""),
     }
 }
 
@@ -83,4 +192,37 @@ fn write_all_at(file: &File, mut buf: &[u8], mut offset: u64) -> io::Result<()> 
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_counter_goes_before_the_extension() {
+        assert_eq!(numbered("a.zip", 1), "a (1).zip");
+        assert_eq!(numbered("a.zip", 12), "a (12).zip");
+        assert_eq!(numbered("a.tar.gz", 2), "a.tar (2).gz");
+        assert_eq!(numbered("README", 1), "README (1)");
+        assert_eq!(numbered(".profile", 1), ".profile (1)");
+        assert_eq!(
+            numbered("Mr. Smith goes to town", 1),
+            "Mr. Smith goes to town (1)"
+        );
+        // Not taken for a counter to go on from: it may be part of the name.
+        assert_eq!(numbered("Film (1999).mp4", 1), "Film (1999) (1).mp4");
+    }
+
+    #[test]
+    fn a_numbered_name_stays_within_the_limit() {
+        for stem in ["a", "ü", "€", "🎬"] {
+            for n in [1, 99, 12345] {
+                let long = format!("{}.mp4", stem.repeat(300));
+                let name = numbered(&long, n);
+                assert!(name.len() <= MAX_FILENAME_BYTES, "{} bytes", name.len());
+                assert!(name.len() > MAX_FILENAME_BYTES - 4, "cut more than needed");
+                assert!(name.ends_with(&format!("{stem} ({n}).mp4")), "{name}");
+            }
+        }
+    }
 }
