@@ -188,6 +188,11 @@ const MASTER = /^(?:playlist)?(?:master|manifest|multivariant)(?:playlist)?\d*$/
 /** Heights, sizes, bitrates and words for them. Any other number may be an id or a year. */
 const QUALITY =
   /^(?:\d{3,4}p\d{0,3}|144|180|216|234|240|270|288|360|396|404|406|432|450|468|480|486|504|540|544|576|608|648|720|864|900|960|1080|1152|1440|2160|4320|\d{3,4}x\d{3,4}|\d+k(?:b|bps)?|[1-9]\d{2,4}000|[bw]\d{4,}|v\d{1,2}|[fu]?hd|sd|[hl]q|low|mid|medium|high|qualitylevels)$/;
+/**
+ * More words for a quality. Each may as well be the name of a master or of a
+ * video, so they count only beside a playlist that is known to be a quality.
+ */
+const LEVEL = /^(?:source|src|orig|original|auto|ultra|max|min|best|worst|highest|lowest|higher|lower|full|fullhd|normal|standard|default|small|large|tiny|mobile|hdr\d*|sdr)$/;
 const TRACK = /^(?:audio|video|subs?|subtitles|captions|chunklist|media)$/;
 /** Words that name no video. */
 const PLAIN = /^(?:index|playlist|main|stream|video|variant|level|out|output|live|hls|prog)$/;
@@ -203,6 +208,10 @@ const saysQuality = (text) => wordsOf(text).some((word) => QUALITY.test(word));
 const saysVariant = (text) => wordsOf(text).some((word) => QUALITY.test(word) || TRACK.test(word));
 /** The same without "v2", which is as often the version of a server's interface. */
 const saysSize = (text) => wordsOf(text).some((word) => QUALITY.test(word) && !/^v\d/.test(word));
+/** Whether a word says it beside the known quality `known`: there "a1" is a sound track if that one is "v5". */
+const isLevel = (word, known) =>
+  [QUALITY, TRACK, LEVEL].some((one) => one.test(word)) || (/^a\d{1,2}$/.test(word) && wordsOf(known).some((one) => /^v\d{1,2}$/.test(one)));
+const saysLevel = (text, known) => wordsOf(text).some((word) => isLevel(word, known));
 /** What is left of a name without the words for a master, a quality or nothing: the video's own part. */
 const ownPart = (text) =>
   wordsOf(text).filter((word) => ![MASTER, QUALITY, TRACK, PLAIN, COUNT].some((one) => one.test(word))).join(" ");
@@ -218,10 +227,13 @@ function isToken(text) {
   return text.length >= 24 && turns >= 4;
 }
 
-/** A part of a path without its quality, and with "#" for each number or token: what all qualities of a video share. */
-function pattern(part) {
+/**
+ * A part of a path without its quality, and with "#" for each number or token:
+ * what all qualities of a video share. `known` is that part in a known one.
+ */
+function pattern(part, known) {
   if (isToken(part)) return "#";
-  const words = wordsOf(part).filter((word) => !QUALITY.test(word) && !TRACK.test(word));
+  const words = wordsOf(part).filter((word) => !isLevel(word, known));
   const numbered = (word) => NUMBER.test(word) || HEX.test(word) || turnsOf(word) > 1;
   return words.map((word) => (numbered(word) ? "#" : word.replace(/\d+/g, "#"))).join(" ");
 }
@@ -314,7 +326,8 @@ export function isLike(master, variant, url) {
   const [first, known, other] = [place(master), place(variant), place(url)];
   if (!first || !known || !other) return false;
   // Another master is another video, unless it is one of a single quality.
-  if (isMaster(other) && !isPartial(other)) return false;
+  const isOne = isPartial(other) || (isPartial(known) && (saysLevel(other.name, known.name) || saysLevel(other.inside ?? "", known.inside ?? "")));
+  if (isMaster(other) && !isOne) return false;
   const below = (one) => (one.origin === first.origin && one.folder.startsWith(first.folder) ? one.folder.slice(first.folder.length) : null);
   const [mine, theirs] = [below(known), below(other)];
   if ((mine === null) !== (theirs === null)) return false;
@@ -328,7 +341,7 @@ export function isLike(master, variant, url) {
   }
   if (mine === null && known.origin === first.origin) {
     const [at, there] = [insertedAt(first, known), insertedAt(first, other)];
-    if (at > 0 && at === there && nameOf(known) === nameOf(other)) return true;
+    if (at > 0 && at === there && nameOf(known, known) === nameOf(other, known)) return true;
   }
   return isAlike(known, other);
 }
@@ -344,11 +357,11 @@ function carriesName(master, { folder, name }) {
 
 /** Whether folders below a master name what the `known` ones name: a quality, a number, or something else. */
 function isKindOf(known, folders) {
-  if (known.length !== folders.length) return folders.some(saysVariant);
+  if (known.length !== folders.length) return folders.some((part) => saysLevel(part, known.join(" ")));
   const isNumber = (part) => wordsOf(part).some((word) => NUMBER.test(word));
   return known.every((part, i) => {
-    if (part === folders[i] || saysVariant(folders[i])) return true;
-    return !saysVariant(part) && (!isNumber(part) || isNumber(folders[i]));
+    if (part === folders[i] || saysLevel(folders[i], part)) return true;
+    return !saysLevel(part, part) && (!isNumber(part) || isNumber(folders[i]));
   });
 }
 
@@ -360,11 +373,12 @@ function insertedAt(first, other) {
   return at > 0 && short.slice(at).every((part, i) => part === long[at + 1 + i]) ? at : 0;
 }
 
-const nameOf = ({ name }) => (LANGUAGE.test(name) && !saysVariant(name) ? "language" : pattern(name));
+const nameOf = ({ name }, known) => (LANGUAGE.test(name) && !saysLevel(name, known.name) ? "language" : pattern(name, known.name));
 
 /** Whether a quality is named in the one and not in the other. A token names one only if chance can't have made it. */
 function losesQuality(known, other) {
-  const says = (part) => (isToken(part) ? wordsOf(part).some((word) => /^\d{3,4}(?:p\d{0,3}|x\d{3,4})$/.test(word) || TRACK.test(word)) : saysVariant(part));
+  const sure = [/^\d{3,4}(?:p\d{0,3}|x\d{3,4})$/, TRACK, LEVEL];
+  const says = (part) => (isToken(part) ? wordsOf(part).some((word) => sure.some((one) => one.test(word))) : saysLevel(part, known));
   return says(known) && !says(other);
 }
 
@@ -372,9 +386,9 @@ function losesQuality(known, other) {
 function isAlike(known, other) {
   const server = ({ origin }) => origin.replace(/\d+/g, "0");
   const [mine, theirs] = [known.folder.split("/"), other.folder.split("/")];
-  if (server(known) !== server(other) || mine.length !== theirs.length || nameOf(known) !== nameOf(other)) return false;
+  if (server(known) !== server(other) || mine.length !== theirs.length || nameOf(known, known) !== nameOf(other, known)) return false;
   if ([...mine, known.name].some((part, i) => losesQuality(part, [...theirs, other.name][i]))) return false;
-  const others = mine.flatMap((part, i) => (part === theirs[i] ? [] : [[pattern(part), pattern(theirs[i])]]));
+  const others = mine.flatMap((part, i) => (part === theirs[i] ? [] : [[pattern(part, part), pattern(theirs[i], part)]]));
   return others.every(([one, two]) => one === two) && others.filter(([one]) => one.includes("#")).length <= 1;
 }
 
