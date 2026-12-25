@@ -161,3 +161,21 @@ fn a_callback_that_awaits_and_fills_the_memory_ends_the_call_at_the_memory_limit
          'returned'",
     );
 }
+
+#[test]
+fn a_promise_rejected_with_null_and_left_alone_looks_like_the_memory_limit() {
+    // A bare `null` is what the engine throws when it has no memory left to
+    // build an error, so a script that rejects with one and handles it
+    // nowhere is taken for that, as an uncaught `throw null` is.
+    assert_out_of_memory("Promise.reject(null); 'returned'");
+    // Handled, even later in the same call, it is the script's own business.
+    let mut js = small_sandbox();
+    let value = js.eval(
+        "var seen = 'nothing';
+         var rejected = Promise.reject(null);
+         rejected.catch(function (reason) { seen = String(reason); });
+         'returned'",
+    );
+    assert_eq!(value, Ok(Value::from("returned")));
+    assert_eq!(js.eval("seen"), Ok(Value::from("null")));
+}
