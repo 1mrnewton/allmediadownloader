@@ -11,6 +11,10 @@ const ID: &str = "reddit";
 
 /// Defaults for values kept in the [`PatchSet`].
 const WEB_BASE: &str = "https://www.reddit.com";
+const EMBED_BASE: &str = "https://embed.reddit.com";
+const JSON_SUFFIX: &str = ".json?raw_json=1";
+/// Empty: the app's own User-Agent.
+const USER_AGENT: &str = "";
 const VIDEO_BASE: &str = "https://v.redd.it";
 const IMAGE_BASE: &str = "https://i.redd.it";
 
@@ -85,10 +89,79 @@ impl Extractor for Reddit {
 
     fn extract<'a>(
         &'a self,
-        _cx: &'a ExtractCx,
+        cx: &'a ExtractCx,
         url: &'a Url,
     ) -> BoxFuture<'a, Result<Extraction, ExtractError>> {
-        Box::pin(async move { Err(ExtractError::Unsupported(url.clone())) })
+        Box::pin(async move {
+            match classify(url) {
+                Some(Link::Post { community, id }) => post(cx, community.as_deref(), &id).await,
+                Some(Link::Video(_)) => Err(ExtractError::NotSupported("Reddit video links")),
+                Some(Link::Share) => Err(ExtractError::NotSupported("Reddit share links")),
+                None => Err(ExtractError::Unsupported(url.clone())),
+            }
+        })
+    }
+}
+
+/// Fetches a post: its embed page, then its JSON form if the embed page has
+/// no answer.
+async fn post(
+    cx: &ExtractCx,
+    community: Option<&str>,
+    id: &str,
+) -> Result<Extraction, ExtractError> {
+    // The embed page insists on a community, but finds the post by its id
+    // whichever is named.
+    let community = community.unwrap_or("r/reddit");
+    let base = cx.patches().str(ID, "embed_base", EMBED_BASE);
+    let embed = address(&format!("{base}/{community}/comments/{id}/"))?;
+    let reason = match fetch(cx, &embed).await {
+        Ok((_, page)) => match from_embed(&page, cx.patches()) {
+            Ok(found) => return Ok(found),
+            Err(e) => e,
+        },
+        // Asking elsewhere would not help, or not be polite.
+        Err(e @ ExtractError::RateLimited) => return Err(e),
+        Err(e @ ExtractError::Net(_)) if e.http_status().is_none() => return Err(e),
+        Err(e) => e,
+    };
+
+    let base = cx.patches().str(ID, "web_base", WEB_BASE);
+    let suffix = cx.patches().str(ID, "json_suffix", JSON_SUFFIX);
+    let json = address(&format!("{base}/comments/{id}/{suffix}"))?;
+    match fetch(cx, &json).await {
+        // Sent to the sign-in page instead of an answer.
+        Ok((landed, _)) if landed.path().starts_with("/login") => Err(reason),
+        Ok((_, body)) => {
+            let json = serde_json::from_str(&body)
+                .map_err(|e| ExtractError::parse(ID, format!("post JSON: {e}")))?;
+            from_json(&json, cx.patches())
+        }
+        // Reddit refuses this form to whole networks, so a refusal says
+        // nothing about the post; what the embed page said does.
+        Err(ExtractError::LoginRequired) => Err(reason),
+        Err(e) => Err(e),
+    }
+}
+
+fn address(url: &str) -> Result<Url, ExtractError> {
+    Url::parse(url).map_err(|e| ExtractError::parse(ID, format!("{url}: {e}")))
+}
+
+/// GETs a page, with refusals turned into their own kinds.
+async fn fetch(cx: &ExtractCx, url: &Url) -> Result<(Url, String), ExtractError> {
+    let agent = cx.patches().str(ID, "user_agent", USER_AGENT);
+    let headers = [("User-Agent", agent)];
+    let headers = if agent.is_empty() { &[][..] } else { &headers };
+    cx.get_text(url, headers).await.map_err(refusal)
+}
+
+fn refusal(e: ExtractError) -> ExtractError {
+    match e.http_status() {
+        Some(401 | 403) => ExtractError::LoginRequired,
+        Some(404 | 410) => ExtractError::NotFound,
+        Some(429) => ExtractError::RateLimited,
+        _ => e,
     }
 }
 
