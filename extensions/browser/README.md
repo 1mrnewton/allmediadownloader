@@ -70,8 +70,9 @@ Back come `{"id":9,"ok":true}`, for a ping also `running` and `version`, or
 `{"id":9,"ok":false,"error":"…","message":"…"}` with `not_running`, `refused`,
 `bad_request`, `version` or `unknown_outcome`. A browser that could not start
 the host counts as `not_running`; a host that ends without an answer counts as
-`unknown_outcome`. After that a link is not sent again from the same page,
-because the app may have it.
+`unknown_outcome`. After that the link is not sent again until the browser is
+closed, not by a click, the menu or a download, because the app may have it.
+A download of that link stays in the browser.
 
 ## The files
 

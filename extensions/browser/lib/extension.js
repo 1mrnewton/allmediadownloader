@@ -135,7 +135,7 @@ export function start(api) {
 
   api.downloads.onCreated.addListener((item) => {
     // Not in line with the tabs: the app may take its time to start.
-    settings.ready.then(() => sender.download(item));
+    Promise.all([settings.ready, store.ready]).then(() => sender.download(item));
   });
 
   // The menu

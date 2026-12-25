@@ -10,13 +10,16 @@ import { isProtected, playerOf } from "./tab.js";
 /** A download that began longer ago is one of the browser's list, not a new one. */
 const FRESH = 60_000;
 
+/** What a link is remembered by. Some sites keep a page's address behind the "#". */
+const linkKey = (url) => keyOf(url) + (/^#[!/]/.test(web(url).hash) ? web(url).hash : "");
+
 export class Sender {
   #api;
   #host;
   #store;
   #settings;
   #book;
-  /** Hand-overs under way: a second click waits for the first one's answer. */
+  /** Hand-overs under way, by link: who wants the same one waits for that answer. */
   #open = new Map();
   #seen = new Set();
 
@@ -38,7 +41,7 @@ export class Sender {
     // The headers now, the page's title later: they may be gone by then.
     const headers = pick(this.#book.of(tabId, entryId), { clicked: true });
     const { url, kind, frame } = entry;
-    return this.#once(tabId, tab, kind === "page" ? url : entry.keys[0], async () => {
+    return this.#once([...new Set([linkKey(url), ...(kind === "page" ? [] : entry.keys)])], async () => {
       const page = await this.#page(tabId, tab);
       return link({
         url: kind === "page" && frame === 0 ? (page.pageUrl ?? url) : url,
@@ -67,28 +70,27 @@ export class Sender {
   async #link(tabId, tab, url) {
     if (!web(url) || url.length > MAX_URL) return { state: "bad_request" };
     if (isProtectedService(url)) return { state: "protected" };
-    return this.#once(tabId, tab, keyOf(url), async () => link({ url, ...(await this.#page(tabId, tab)) }));
+    return this.#once([linkKey(url)], async () => link({ url, ...(await this.#page(tabId, tab)) }));
   }
 
   /**
-   * Sends one link and never the same one twice at a time. If no answer came,
-   * the app may have it: then this page can't send it again.
+   * Sends one link, known by `keys`, and never the same one twice at a time.
+   * If no answer came, the app may have it: then it is not sent again, from
+   * no page and by no way.
    */
-  #once(tabId, tab, key, make) {
-    if (tab.unknown.includes(key)) return Promise.resolve({ state: "unknown_outcome" });
-    const name = `${tabId} ${key}`;
-    if (!this.#open.has(name)) {
-      const sending = (async () => {
-        const answer = await this.#host.add([await make()]);
-        if (answer.error === "unknown_outcome") {
-          tab.unknown.push(key);
-          if (this.#store.get(tabId) === tab) await this.#store.save(tabId);
-        }
-        return answer.ok ? { state: "sent" } : { state: answer.error, message: answer.message };
-      })().finally(() => this.#open.delete(name));
-      this.#open.set(name, sending);
-    }
-    return this.#open.get(name);
+  #once(keys, make) {
+    if (this.#store.isUnknown(keys)) return Promise.resolve({ state: "unknown_outcome" });
+    const open = keys.find((key) => this.#open.has(key));
+    if (open) return this.#open.get(open);
+    const sending = (async () => {
+      const answer = await this.#host.add([await make()]);
+      if (answer.error === "unknown_outcome") await this.#store.addUnknown(keys);
+      return answer.ok === true ? { state: "sent" } : { state: answer.error, message: answer.message };
+    })().finally(() => {
+      for (const key of keys) this.#open.delete(key);
+    });
+    for (const key of keys) this.#open.set(key, sending);
+    return sending;
   }
 
   async #page(tabId, tab) {
@@ -110,7 +112,8 @@ export class Sender {
     if (load && (load.method !== "GET" || load.signedIn)) return false;
     const headers = load ? load.headers : [];
     if (!load && web(item.referrer)) headers.push({ name: "Referer", value: item.referrer });
-    const answer = await this.#host.add([
+    const keys = [...new Set([linkKey(url), linkKey(item.url)])];
+    const { state } = await this.#once(keys, async () =>
       link({
         url,
         pageUrl: item.referrer,
@@ -118,8 +121,8 @@ export class Sender {
         fileName: item.filename?.split(/[\\/]/).pop(),
         headers,
       }),
-    ]);
-    if (answer.ok !== true) return false;
+    );
+    if (state !== "sent") return false;
     await this.#api.downloads.cancel(item.id).catch(() => {});
     return true;
   }

@@ -86,7 +86,7 @@ test("two clicks at once are one message", async () => {
   expect(browser.messages("add")).toHaveLength(1);
 });
 
-test("without an answer the same video is not sent again from this page, not even after a restart", async () => {
+test("without an answer the same video is not sent again from its page, not even after a restart", async () => {
   const browser = await caught();
   browser.app = failing(FAILURES.unknown_outcome[0]);
   expect(await browser.page(1, { type: "download", id: 1 })).toMatchObject({ state: "unknown_outcome" });
@@ -94,6 +94,40 @@ test("without an answer the same video is not sent again from this page, not eve
   expect(await browser.popup(1, { type: "download", id: 1 })).toEqual({ state: "unknown_outcome" });
   await browser.choose(1, { mediaType: "video", srcUrl: "https://cdn.test/film.mp4" });
   expect(browser.messages("add")).toHaveLength(1);
+});
+
+test("without an answer a link is not sent again by any way", async () => {
+  const browser = await caught();
+  const linkUrl = "https://files.test/big.iso";
+  const item = { url: linkUrl };
+  browser.app = failing(FAILURES.unknown_outcome[0]);
+  await browser.choose(1, { linkUrl });
+  await browser.download({ id: 1, ...item });
+  await browser.download({ id: 2, ...item });
+  await browser.visit(1, "https://site.test/watch");
+  await browser.choose(1, { linkUrl });
+  browser.start();
+  await browser.download({ id: 3, ...item });
+  await browser.visit(2, "https://other.test/");
+  await browser.choose(2, { linkUrl });
+  expect(browser.messages("add")).toHaveLength(1);
+  expect(browser.toldOf("notice").at(-1)).toEqual([2, { type: "notice", state: "unknown_outcome" }]);
+  expect(browser.cancelled).toEqual([]);
+  // Another link of the same server is another matter.
+  await browser.download({ id: 4, url: "https://files.test/other.iso" });
+  expect(browser.messages("add")).toHaveLength(2);
+});
+
+test("a video without an answer is not sent as a download either, nor the other way round", async () => {
+  const browser = await caught();
+  browser.app = failing(FAILURES["a host that ended"][0]);
+  await browser.page(1, { type: "download", id: 1 });
+  await browser.download({ id: 1, url: "https://cdn.test/film.mp4" });
+  expect(browser.messages("add")).toHaveLength(1);
+  await browser.download({ id: 2, url: "https://cdn.test/b.mp4" });
+  await browser.request(1, "https://cdn.test/b.mp4", file);
+  expect(await browser.popup(1, { type: "download", id: 2 })).toEqual({ state: "unknown_outcome" });
+  expect(browser.messages("add")).toHaveLength(2);
 });
 
 test("after a clear no the user can try again", async () => {

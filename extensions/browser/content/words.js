@@ -9,7 +9,7 @@ globalThis.AllMedia.words = {
   sent: "Sent to All Media Downloader",
   protected: "DRM-protected, can’t be downloaded",
   notRunning: "All Media Downloader isn’t running. Open it and try again.",
-  noAnswer: "No answer from All Media Downloader. Look there before you try again.",
+  noAnswer: "No answer from All Media Downloader. It may have this already: look there.",
   version: "This extension and All Media Downloader don’t fit together. Update both.",
   refused: "All Media Downloader didn’t take this.",
   gone: "This video is no longer on the page.",

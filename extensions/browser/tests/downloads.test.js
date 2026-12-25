@@ -36,6 +36,19 @@ for (const [name, [answer]] of Object.entries(FAILURES)) {
   });
 }
 
+test("a second download of the link waits for the first one's answer", async () => {
+  const browser = taking();
+  let answer;
+  browser.app = (message) => new Promise((resolve) => (answer = () => resolve({ id: message.id, ok: false, error: "unknown_outcome" })));
+  await browser.download({ id: 5 });
+  await browser.download({ id: 6 });
+  answer();
+  await browser.settle();
+  await browser.download({ id: 7 });
+  expect(browser.messages("add")).toHaveLength(1);
+  expect(browser.cancelled).toEqual([]);
+});
+
 describe("left to the browser", () => {
   const left = {
     "a blob": { url: "blob:https://site.test/1", finalUrl: "blob:https://site.test/1" },

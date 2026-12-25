@@ -32,8 +32,6 @@ export function newTab(url = null, since = 0) {
     protected: false,
     /** Keys of single files that turned out to be protected. */
     protectedKeys: [],
-    /** Links whose hand-over ended without an answer. Never sent again. */
-    unknown: [],
   };
 }
 
