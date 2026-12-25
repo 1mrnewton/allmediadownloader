@@ -5,6 +5,7 @@ use std::fmt;
 use std::future::pending;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::num::NonZeroU16;
 use std::time::Duration;
 
 use tokio::net::{UdpSocket, lookup_host};
@@ -113,7 +114,7 @@ impl std::error::Error for Stopped {}
 struct Wanted {
     info_hash: InfoHash,
     /// The port to announce, if any.
-    port: Option<u16>,
+    port: Option<NonZeroU16>,
     found: mpsc::Sender<Found>,
 }
 
@@ -182,17 +183,21 @@ impl Dht {
     }
 
     /// Looks for the peers of a torrent and lets others know that there is a
-    /// new one, which accepts connections on `port` (not 0) at the address
-    /// this machine is seen at.
+    /// new one, which accepts connections on `port` at the address this
+    /// machine is seen at.
     ///
     /// The announcement comes at the end of the search, so let it run to its
     /// end: [`Search::finish`] says how many nodes took it. They forget it
     /// after half an hour; announce again every quarter of an hour or so.
-    pub async fn announce(&self, info_hash: InfoHash, port: u16) -> Result<Search, Stopped> {
+    pub async fn announce(&self, info_hash: InfoHash, port: NonZeroU16) -> Result<Search, Stopped> {
         self.search(info_hash, Some(port)).await
     }
 
-    async fn search(&self, info_hash: InfoHash, port: Option<u16>) -> Result<Search, Stopped> {
+    async fn search(
+        &self,
+        info_hash: InfoHash,
+        port: Option<NonZeroU16>,
+    ) -> Result<Search, Stopped> {
         // There is room for all a lookup can give, so the task never waits
         // for whoever reads it.
         let (found, results) = mpsc::channel(MAX_PEERS + 1);

@@ -9,6 +9,7 @@ mod common;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddrV4};
+use std::num::NonZeroU16;
 use std::time::Duration;
 
 use allmedia_torrent::InfoHash;
@@ -34,6 +35,10 @@ const ALICE: NodeId = NodeId::new(*b"abcdefghij0123456789");
 
 fn at(address: &str) -> SocketAddrV4 {
     address.parse().unwrap()
+}
+
+fn port(port: u16) -> NonZeroU16 {
+    port.try_into().unwrap()
 }
 
 /// A node that draws its random numbers from `seed`.
@@ -659,7 +664,7 @@ fn a_node_that_refuses_an_announce_is_still_a_good_one() {
     let from = at("5.5.5.5:5");
     options.bootstrap = vec![from];
     let mut node = node(1, options, START);
-    let lookup = node.announce(TORRENT, 6881, START);
+    let lookup = node.announce(TORRENT, port(6881), START);
     let ask = sent(&mut node).pop().unwrap().1;
     let reply = Reply {
         token: Some(b"token".to_vec()),
@@ -964,7 +969,7 @@ fn busy_node(seed: u64) -> Node {
     let mut node = quiet_node(seed);
     fill_table(&mut node, 200, START);
     node.find_peers(TORRENT, START);
-    node.announce(InfoHash::of(b"x"), 6881, START);
+    node.announce(InfoHash::of(b"x"), port(6881), START);
     node
 }
 
@@ -1300,7 +1305,7 @@ impl World {
     }
 
     fn announce(&mut self, index: usize) -> Report {
-        let lookup = self.nodes[index].announce(TORRENT, 7000, self.now);
+        let lookup = self.nodes[index].announce(TORRENT, port(7000), self.now);
         self.finish(index, lookup).1
     }
 

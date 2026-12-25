@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::net::SocketAddrV4;
+use std::num::NonZeroU16;
 use std::time::Duration;
 
 use super::id::{Contact, NodeId};
@@ -153,7 +154,7 @@ enum Goal {
     /// The caller wants peers.
     Peers,
     /// The caller wants peers, and to be one.
-    Announce { port: u16 },
+    Announce { port: NonZeroU16 },
 }
 
 impl Goal {
@@ -386,7 +387,7 @@ impl Node {
     ///
     /// Others forget it after half an hour, so it has to be done again
     /// before that.
-    pub fn announce(&mut self, info_hash: InfoHash, port: u16, now: Duration) -> LookupId {
+    pub fn announce(&mut self, info_hash: InfoHash, port: NonZeroU16, now: Duration) -> LookupId {
         self.want(info_hash.into(), Goal::Announce { port }, now)
     }
 
@@ -594,7 +595,7 @@ impl Node {
             for (contact, token) in running.lookup.closest_with_token() {
                 let question = Question::AnnouncePeer {
                     info_hash,
-                    port,
+                    port: port.get(),
                     implied_port: false,
                     token,
                 };

@@ -12,6 +12,7 @@
 #![allow(clippy::unwrap_used)]
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::num::NonZeroU16;
 use std::time::Duration;
 
 use allmedia_torrent::InfoHash;
@@ -25,6 +26,10 @@ use tokio::time::{Instant, sleep, timeout};
 const LIMIT: Duration = Duration::from_secs(30);
 
 const TORRENT: InfoHash = InfoHash::new(*b"mnopqrstuvwxyz123456");
+
+fn port(port: u16) -> NonZeroU16 {
+    port.try_into().unwrap()
+}
 
 /// A node on 127.0.0.1 that knows one other, or none.
 fn local(bootstrap: Option<&Dht>) -> DhtConfig {
@@ -75,7 +80,7 @@ async fn one_of_a_dozen_nodes_announces_and_another_finds_it() {
     settled(&nodes, 8).await;
     assert!(peers(&nodes[7]).await.is_empty());
 
-    let search = nodes[3].announce(TORRENT, 7003).await.unwrap();
+    let search = nodes[3].announce(TORRENT, port(7003)).await.unwrap();
     let report = timeout(LIMIT, search.finish()).await.unwrap().unwrap();
     assert_eq!((report.announced_to, report.accepted), (8, 8));
     let peer: SocketAddr = "127.0.0.1:7003".parse().unwrap();
@@ -92,7 +97,7 @@ async fn one_of_a_dozen_nodes_announces_and_another_finds_it() {
 async fn a_node_comes_back_with_its_id_and_its_nodes() {
     let nodes = network(10).await;
     settled(&nodes, 8).await;
-    let search = nodes[2].announce(TORRENT, 7002).await.unwrap();
+    let search = nodes[2].announce(TORRENT, port(7002)).await.unwrap();
     search.finish().await.unwrap();
 
     let address = nodes[9].local_addr();
@@ -119,7 +124,7 @@ async fn a_node_comes_back_with_its_id_and_its_nodes() {
 async fn the_first_search_finds_a_peer_though_all_saved_nodes_are_gone() {
     let nodes = network(10).await;
     settled(&nodes, 8).await;
-    let search = nodes[2].announce(TORRENT, 7002).await.unwrap();
+    let search = nodes[2].announce(TORRENT, port(7002)).await.unwrap();
     search.finish().await.unwrap();
 
     // Sockets that never answer, so nobody else can get their ports.
