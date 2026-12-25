@@ -1023,6 +1023,44 @@ fn tags_that_read_like_messages() {
 
 #[test]
 #[ignore = "needs ffmpeg"]
+fn names_of_tags_that_read_like_messages() {
+    let folder = scratch("message-tag-names");
+    mux(&folder, "h264+aac", "in.mp4", "");
+    for name in [
+        "[info] Output \\#0",
+        "[info] Input \\#1, mov, from 'file:z':",
+        "[info]   Duration: 00:00:09.00, start: 9.0\\\n[info]   Stream \\#0:0: Audio: mp3, 1 Hz",
+    ] {
+        let text = format!(";FFMETADATA1\nKEY\\\n{name}=value\n");
+        fs::write(folder.join("tags"), text).expect("write");
+        ffmpeg(
+            &folder,
+            "-i in.mp4 -f ffmetadata -i tags -map 0 -map_metadata 1 -c copy \
+             -movflags use_metadata_tags odd.mp4",
+        );
+        let input = folder.join("odd.mp4");
+        // The name is in the file as it was meant.
+        let bytes = fs::read(&input).expect("read");
+        let start = name.split('\\').next().expect("a start");
+        let printed = format!("KEY\n{start}");
+        assert!(
+            bytes
+                .windows(printed.len())
+                .any(|part| part == printed.as_bytes())
+        );
+
+        let out = folder.join("out.mkv");
+        run(MediaOp::Remux {
+            input: Input::new(&input, vec![h264(), aac().in_container(Container::Mp4)]),
+            out: Output::new(&out, Container::Mkv),
+        })
+        .unwrap_or_else(|error| panic!("{name}: {error}"));
+        holds(&out, &["h264", "aac"], SECONDS);
+    }
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
 fn chapters_and_languages_survive_tagging() {
     let folder = scratch("chapters");
     fs::write(

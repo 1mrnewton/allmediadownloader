@@ -95,11 +95,14 @@ impl SeenStream {
 }
 
 /// Collects what ffmpeg prints about its inputs, a line at a time.
+///
+/// Among that are the tags of the files, and while a line break in what a
+/// tag says is printed as such, one in a tag's name starts a line that can
+/// pass for ffmpeg's own. So a line counts only where ffmpeg would print it.
+/// There is no output in such a run, and no line is read as the start of one.
 #[derive(Debug, Default)]
 pub(crate) struct Look {
     inputs: Vec<Seen>,
-    /// Outputs are described in the same words, after the inputs.
-    past_inputs: bool,
     /// Whether the newest input's own tags are over. They come between its
     /// name and its length, and can be called anything.
     past_tags: bool,
@@ -110,15 +113,12 @@ impl Look {
         let Some(text) = line.trim_end().strip_prefix("[info] ") else {
             return;
         };
-        if text.starts_with("Output #") {
-            self.past_inputs = true;
-        }
-        if self.past_inputs {
-            return;
-        }
-        if text.starts_with("Input #") {
-            self.inputs.push(Seen::default());
-            self.past_tags = false;
+        if let Some(name) = text.strip_prefix("Input #") {
+            let number = name.split_once(',').and_then(|(n, _)| n.parse().ok());
+            if number == Some(self.inputs.len()) && (self.past_tags || self.inputs.is_empty()) {
+                self.inputs.push(Seen::default());
+                self.past_tags = false;
+            }
             return;
         }
         let Some(input) = self.inputs.last_mut() else {
@@ -126,6 +126,8 @@ impl Look {
         };
         if let Some(times) = text.strip_prefix("  Duration: ") {
             self.past_tags = true;
+            // The last one is ffmpeg's. What came before it was a tag.
+            input.streams.clear();
             let mut parts = times.split(", ");
             input.duration = parts.next().and_then(clock);
             input.start = parts
@@ -330,7 +332,7 @@ mod tests {
     }
 
     #[test]
-    fn outputs_and_other_lines_are_not_inputs() {
+    fn other_lines_are_not_inputs() {
         let seen = look(
             "\
 [info] Input #0, mp3, from 'file:a.mp3':
@@ -343,8 +345,6 @@ mod tests {
 [info]   Stream #0:0: Audio: mp3 (mp3float), 44100 Hz, stereo, fltp, 128 kb/s
 [info]     Metadata:
 [info]       Stream #0:5: Audio: aac, 48000 Hz, mono, fltp: its name says so
-[info] Output #0, mp3, to 'file:b.mp3':
-[info]   Stream #0:1: Audio: mp3, 44100 Hz, stereo, fltp, 128 kb/s
 ",
         );
         assert_eq!(seen.len(), 1);
@@ -353,5 +353,40 @@ mod tests {
         assert_eq!(seen[0].duration, Some(3.0));
         assert_eq!(look(""), []);
         assert_eq!(look("[info]   Stream #0:0: Audio: mp3, 1 Hz"), []);
+    }
+
+    #[test]
+    fn names_of_tags_that_read_like_messages() {
+        for name in [
+            "Output #0, mp3, to 'file:b.mp3':",
+            "Input #1, mp3, from 'file:b.mp3':",
+            "Input #0, mp3, from 'file:b.mp3':",
+            "Input #what",
+            "  Duration: 00:00:09.00, start: 9.000000, bitrate: 1 kb/s",
+            "  Duration: 00:00:09.00, start: 9.000000\n[info]   Stream #0:0: Audio: mp3, 1 Hz",
+            "  Stream #0:0: Audio: mp3, 1 Hz",
+        ] {
+            let seen = look(&format!(
+                "\
+[info] Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'file:a.mp4':
+[info]   Metadata:
+[info]     KEY
+[info] {name}: v
+[info]     encoder         : Lavf62.12.101
+[info]   Duration: 00:00:02.00, start: 0.000000, bitrate: 351 kb/s
+[info]   Stream #0:0[0x1](und): Video: h264 (Main) (avc1 / 0x31637661), yuv420p, 128x96, 25 fps
+[info] Input #1, mp3, from 'file:a.mp3':
+[info]   Duration: 00:00:03.00, start: 0.000000, bitrate: 128 kb/s
+[info]   Stream #1:0: Audio: mp3 (mp3float), 44100 Hz, stereo, fltp, 128 kb/s
+"
+            ));
+            assert_eq!(seen.len(), 2, "{name}");
+            for (seen, seconds, codec) in [(&seen[0], 2.0, "h264"), (&seen[1], 3.0, "mp3")] {
+                assert_eq!(seen.duration, Some(seconds), "{name}");
+                assert_eq!(seen.start, Some(0.0), "{name}");
+                assert_eq!(seen.streams.len(), 1, "{name}");
+                assert_eq!(seen.streams[0].codec, codec, "{name}");
+            }
+        }
     }
 }
