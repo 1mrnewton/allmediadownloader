@@ -10,6 +10,43 @@ use serde_json::Value;
 const ID: &str = "x";
 
 /// Defaults for values kept in the [`PatchSet`].
+///
+/// The web app asks its API as a guest: it trades the token every visitor's
+/// page carries for a guest token, then sends both with a query that is
+/// known to the server by an id. All of it changes without notice.
+const API_BASE: &str = "https://api.x.com";
+const GUEST_PATH: &str = "/1.1/guest/activate.json";
+/// The same for every visitor: the page of a signed-out reader carries it in
+/// plain sight. It names the web app, not an account.
+const BEARER: &str = "AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA";
+const QUERY_ID: &str = "2ICDjqPd81tulZcYrtpTuQ";
+const OPERATION: &str = "TweetResultByRestId";
+/// `{id}` stands for the post id.
+const VARIABLES: &str =
+    r#"{"tweetId":"{id}","withCommunity":false,"includePromotedContent":false,"withVoice":false}"#;
+/// The server rejects the query unless every switch it expects is named.
+const FEATURES: &str = concat!(
+    r#"{"creator_subscriptions_tweet_preview_api_enabled":true,"#,
+    r#""tweetypie_unmention_optimization_enabled":true,"#,
+    r#""responsive_web_edit_tweet_api_enabled":true,"#,
+    r#""graphql_is_translatable_rweb_tweet_is_translatable_enabled":true,"#,
+    r#""view_counts_everywhere_api_enabled":true,"#,
+    r#""longform_notetweets_consumption_enabled":true,"#,
+    r#""responsive_web_twitter_article_tweet_consumption_enabled":false,"#,
+    r#""tweet_awards_web_tipping_enabled":false,"#,
+    r#""freedom_of_speech_not_reach_fetch_enabled":true,"#,
+    r#""standardized_nudges_misinfo":true,"#,
+    r#""tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled":true,"#,
+    r#""longform_notetweets_rich_text_read_enabled":true,"#,
+    r#""longform_notetweets_inline_media_enabled":true,"#,
+    r#""responsive_web_graphql_exclude_directive_enabled":true,"#,
+    r#""verified_phone_label_enabled":false,"#,
+    r#""responsive_web_media_download_video_enabled":false,"#,
+    r#""responsive_web_graphql_skip_user_profile_image_extensions_enabled":false,"#,
+    r#""responsive_web_graphql_timeline_navigation_enabled":true,"#,
+    r#""responsive_web_enhance_cards_enabled":false}"#,
+);
+const FIELD_TOGGLES: &str = r#"{"withArticleRichContentState":false}"#;
 const PICTURE_SIZE: &str = "orig";
 
 /// Where posts and profiles live.
@@ -101,6 +138,34 @@ impl Extractor for X {
             }
         })
     }
+}
+
+/// Where to ask for a guest token.
+fn guest_url(patches: &PatchSet) -> Result<Url, ExtractError> {
+    let base = patches.str(ID, "api_base", API_BASE).trim_end_matches('/');
+    let path = patches.str(ID, "guest_path", GUEST_PATH);
+    Url::parse(&format!("{base}{path}"))
+        .map_err(|_| ExtractError::parse(ID, "the guest token address is not a link"))
+}
+
+/// The query for one post, as the web app sends it.
+fn query_url(patches: &PatchSet, id: &str) -> Result<Url, ExtractError> {
+    let base = patches.str(ID, "api_base", API_BASE).trim_end_matches('/');
+    let query_id = patches.str(ID, "query_id", QUERY_ID);
+    let operation = patches.str(ID, "operation", OPERATION);
+    let mut url = Url::parse(&format!("{base}/graphql/{query_id}/{operation}"))
+        .map_err(|_| ExtractError::parse(ID, "the post query address is not a link"))?;
+    url.query_pairs_mut()
+        .append_pair(
+            "variables",
+            &patches.str(ID, "variables", VARIABLES).replace("{id}", id),
+        )
+        .append_pair("features", patches.str(ID, "features", FEATURES))
+        .append_pair(
+            "fieldToggles",
+            patches.str(ID, "field_toggles", FIELD_TOGGLES),
+        );
+    Ok(url)
 }
 
 /// Reads the reply to the post query. No I/O. `pick` is the attachment a
@@ -1511,6 +1576,73 @@ mod tests {
         assert!(matches!(
             held(json!({"status": "Available"})),
             ExtractError::NoMedia(_)
+        ));
+    }
+
+    #[test]
+    fn requests() {
+        let none = PatchSet::new();
+        assert_eq!(
+            guest_url(&none).expect("guest").as_str(),
+            "https://api.x.com/1.1/guest/activate.json"
+        );
+        let query = query_url(&none, "1700000000000000001").expect("query");
+        assert_eq!(query.host_str(), Some("api.x.com"));
+        assert_eq!(
+            query.path(),
+            "/graphql/2ICDjqPd81tulZcYrtpTuQ/TweetResultByRestId"
+        );
+        let sent: Vec<(String, Value)> = query
+            .query_pairs()
+            .map(|(name, value)| {
+                (
+                    name.into_owned(),
+                    serde_json::from_str(&value).expect("json"),
+                )
+            })
+            .collect();
+        let names: Vec<&str> = sent.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["variables", "features", "fieldToggles"]);
+        assert_eq!(sent[0].1["tweetId"], "1700000000000000001");
+        assert_eq!(
+            sent[1].1.as_object().map(|switches| switches.len()),
+            Some(19)
+        );
+        assert!(sent[2].1.is_object());
+
+        // Everything the site may change can be replaced without a rebuild.
+        let patches = PatchSet::from_json(
+            r#"{"x": {
+                "api_base": "http://127.0.0.1:9/",
+                "guest_path": "/guest",
+                "query_id": "NewId",
+                "operation": "PostById",
+                "variables": "{\"postId\":\"{id}\"}",
+                "features": "{\"a\":true}",
+                "field_toggles": "{}"
+            }}"#,
+        )
+        .expect("patches");
+        assert_eq!(
+            guest_url(&patches).expect("guest").as_str(),
+            "http://127.0.0.1:9/guest"
+        );
+        let query = query_url(&patches, "42").expect("query");
+        assert_eq!(query.path(), "/graphql/NewId/PostById");
+        let sent: Vec<(String, String)> = query.query_pairs().into_owned().collect();
+        assert_eq!(sent[0], ("variables".into(), r#"{"postId":"42"}"#.into()));
+        assert_eq!(sent[1], ("features".into(), r#"{"a":true}"#.into()));
+        assert_eq!(sent[2], ("fieldToggles".into(), "{}".into()));
+
+        let mut broken = PatchSet::new();
+        broken.set(ID, "api_base", "not a link".into());
+        assert!(matches!(
+            guest_url(&broken),
+            Err(ExtractError::Parse { .. })
+        ));
+        assert!(matches!(
+            query_url(&broken, "42"),
+            Err(ExtractError::Parse { .. })
         ));
     }
 }
