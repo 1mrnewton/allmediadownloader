@@ -5,6 +5,7 @@
 mod cookie;
 mod domain;
 mod error;
+mod file;
 mod time;
 
 /// The URL type of this crate's API, from the `url` crate.
