@@ -338,7 +338,7 @@ fn random_and_damaged_input_never_panics() {
         run(&bytes);
     }
 
-    assert!(inputs >= 20_000, "{inputs} inputs");
+    assert_eq!(inputs, 23_000);
     // The generators must reach both sides of every check.
     assert!(decoded > 5000, "{decoded} inputs decoded");
     assert!(decoded < inputs - 5000, "{decoded} inputs decoded");
