@@ -394,6 +394,14 @@ struct Line {
     from: u32,
     /// It sends for 40 seconds, then nothing for 80, and so on.
     pauses: bool,
+    /// Slows down when so many pieces are missing: from then on it sends one
+    /// at a time, and never the last. 0 is never.
+    stops: usize,
+    /// How often it rejects all that it is asked for before each of those. If
+    /// it is 0, it says nothing instead for 9 seconds, which is not yet silence.
+    rejects: u32,
+    /// The size it claims, if it is not the right one. It has to be smaller.
+    claims: Option<u32>,
 }
 
 impl Line {
@@ -420,6 +428,9 @@ fn line(speed: u32) -> Line {
         lies: false,
         from: 0,
         pauses: false,
+        stops: 0,
+        rejects: 0,
+        claims: None,
     }
 }
 
@@ -431,73 +442,160 @@ fn liar(speed: u32) -> Line {
     }
 }
 
+/// Sends most of it fast, and then as little as it can get away with.
+fn stopper(stops: usize, rejects: u32, from: u32) -> Line {
+    Line {
+        stops,
+        rejects,
+        from,
+        ..liar(2_000_000)
+    }
+}
+
+/// A [`Line`] at work.
+#[derive(Default)]
+struct Sender {
+    /// What it still has to answer.
+    queue: VecDeque<u32>,
+    /// When it is through with the first of it.
+    through: Duration,
+    asked: u32,
+    /// The piece that it sends falsely.
+    lie: Option<u32>,
+    /// What we should have from it. When it is asked for one of them again,
+    /// it knows that we threw its copy away.
+    sent: BTreeSet<u32>,
+    /// How often it has rejected since the last piece.
+    rejected: u32,
+}
+
+impl Sender {
+    /// Takes up the first request in the queue.
+    fn start(&mut self, line: &Line, size: u32, now: Duration) {
+        let Some(piece) = self.queue.front() else {
+            return;
+        };
+        if line.stops > 0 && self.sent.contains(piece) {
+            self.sent.clear();
+        }
+        let length = MetadataMessage::piece_len(size, *piece).expect("it is one of them");
+        let takes = f64::from(length) / f64::from(line.speed);
+        self.through = line.through(now, takes);
+        if self.is_stopping(line, size) && line.rejects == 0 {
+            self.through += Duration::from_secs(9);
+        }
+    }
+
+    fn missing(&self, size: u32) -> usize {
+        size.div_ceil(PIECE as u32) as usize - self.sent.len()
+    }
+
+    fn is_stopping(&self, line: &Line, size: u32) -> bool {
+        line.stops > 0 && self.missing(size) <= line.stops
+    }
+
+    /// True if it does not send what is first in the queue.
+    fn refuses(&self, line: &Line, size: u32) -> bool {
+        self.is_stopping(line, size) && (self.rejected < line.rejects || self.missing(size) == 1)
+    }
+}
+
+/// How a search among lines ended.
+struct End {
+    found: bool,
+    seconds: f64,
+    /// Of each line.
+    asked: Vec<u32>,
+}
+
 /// How many seconds it takes, and how many requests.
 fn on_lines(raw: &[u8], lines: &[Line]) -> (f64, u32) {
-    let size = raw.len() as u32;
+    let end = search(raw, lines);
+    assert!(end.found, "{lines:?}: it stopped at {} s", end.seconds);
+    (end.seconds, end.asked.iter().sum())
+}
+
+/// Runs until the search is over or nothing more will happen.
+fn search(raw: &[u8], lines: &[Line]) -> End {
+    let sizes = lines.iter();
+    let sizes: Vec<u32> = sizes
+        .map(|line| line.claims.unwrap_or(raw.len() as u32))
+        .collect();
     let mut fetch = Fetch::new(InfoHash::of(raw));
-    // What each still has to send, and when the first of it is through.
-    let mut queues: Vec<VecDeque<u32>> = vec![VecDeque::new(); lines.len()];
-    let mut through = vec![Duration::ZERO; lines.len()];
-    let mut asked = vec![0u32; lines.len()];
-    let mut lied = vec![false; lines.len()];
-    let sent_at = |peer: usize, piece, now| {
-        let length = MetadataMessage::piece_len(size, piece).expect("it is one of them");
-        let line: &Line = &lines[peer];
-        line.through(now, f64::from(length) / f64::from(line.speed))
-    };
+    let mut senders: Vec<Sender> = lines.iter().map(|_| Sender::default()).collect();
     let mut coming: BTreeSet<(Duration, usize)> = lines
         .iter()
         .enumerate()
         .map(|(peer, line)| (Duration::from_secs(line.from.into()), peer))
         .collect();
     let mut now = Duration::ZERO;
+    let ended = |senders: &[Sender], now: Duration, found| End {
+        found,
+        seconds: now.as_secs_f64(),
+        asked: senders.iter().map(|sender| sender.asked).collect(),
+    };
     loop {
         while let Some((_, peer)) = coming.first().filter(|(at, _)| *at <= now).copied() {
             coming.pop_first();
-            fetch.arrived(peer as Peer, size);
+            fetch.arrived(peer as Peer, sizes[peer]);
         }
         while let Some(action) = fetch.poll(now) {
             match action {
                 Action::Ask { peer, piece } => {
-                    let peer = peer as usize;
-                    asked[peer] += 1;
-                    if lines[peer].forgets > 0 && asked[peer].is_multiple_of(lines[peer].forgets) {
+                    let (sender, line) = (&mut senders[peer as usize], &lines[peer as usize]);
+                    sender.asked += 1;
+                    if line.forgets > 0 && sender.asked.is_multiple_of(line.forgets) {
                         continue;
                     }
-                    if queues[peer].is_empty() {
-                        through[peer] = sent_at(peer, piece, now);
+                    sender.queue.push_back(piece);
+                    if sender.queue.len() == 1 {
+                        sender.start(line, sizes[peer as usize], now);
                     }
-                    queues[peer].push_back(piece);
                 }
                 Action::Done(info) => {
                     assert_eq!(info.as_bytes(), raw);
-                    return (now.as_secs_f64(), asked.iter().sum());
+                    return ended(&senders, now, true);
                 }
-                Action::Fault { peer, .. } => assert!(lied[peer as usize], "{lines:?}"),
+                Action::Fault { peer, .. } => {
+                    let claims = lines[peer as usize].claims;
+                    assert!(senders[peer as usize].lie.or(claims).is_some(), "{lines:?}");
+                }
                 Action::Unusable(error) => panic!("{error}"),
             }
         }
-        let busy = (0..lines.len()).filter(|peer| !queues[*peer].is_empty());
-        let sent = busy.min_by_key(|peer| through[*peer]);
+        assert!(fetch.memory() <= Fetch::<Peer>::MAX_MEMORY);
+        let busy = (0..lines.len()).filter(|peer| !senders[*peer].queue.is_empty());
+        let next = busy.min_by_key(|peer| senders[*peer].through);
         let arrival = coming.first().map(|(at, _)| *at);
         let deadline = fetch.deadline().into_iter().chain(arrival).min();
-        let Some(sent) = sent.filter(|sent| deadline.is_none_or(|time| through[*sent] <= time))
-        else {
-            now = deadline.unwrap_or_else(|| panic!("{lines:?}: it stopped at {now:?}"));
+        let next = next.filter(|next| deadline.is_none_or(|time| senders[*next].through <= time));
+        let Some(next) = next else {
+            let Some(time) = deadline else {
+                assert!(fetch.needs_peers(), "{lines:?}: it waits for nothing");
+                return ended(&senders, now, false);
+            };
+            now = time;
             continue;
         };
-        now = through[sent];
-        let piece = queues[sent].pop_front().expect("it is busy");
-        if let Some(next) = queues[sent].front() {
-            through[sent] = sent_at(sent, *next, now);
+        let (sender, line, size) = (&mut senders[next], &lines[next], sizes[next]);
+        now = now.max(sender.through);
+        if sender.refuses(line, size) {
+            sender.rejected += 1;
+            for piece in sender.queue.drain(..) {
+                fetch.rejected(next as Peer, piece, now);
+            }
+            continue;
         }
+        let piece = sender.queue.pop_front().expect("it is busy");
+        sender.sent.insert(piece);
+        sender.rejected = 0;
+        sender.start(line, size, now);
         let start = piece as usize * PIECE;
-        let mut data = raw[start..raw.len().min(start + PIECE)].to_vec();
-        if lines[sent].lies && !lied[sent] {
+        let mut data = raw[start..(size as usize).min(start + PIECE)].to_vec();
+        if line.lies && *sender.lie.get_or_insert(piece) == piece {
             data[0] ^= 1;
-            lied[sent] = true;
         }
-        fetch.piece(sent as Peer, piece, Some(size), &data, now);
+        fetch.piece(next as Peer, piece, Some(size), &data, now);
     }
 }
 
@@ -625,6 +723,150 @@ fn a_fast_peer_gets_the_memory_that_slow_ones_hold() {
         });
         let (time, _) = on_lines(&raw, &lines);
         assert!(time < f64::from(from) + 12.0, "{from}: {time} s");
+    }
+}
+
+/// Checks a search with honest peers after `liars`, and returns how many seconds
+/// it took. The honest ones must not be asked for more than what one that
+/// allows everything four times gives out.
+fn found_after(raw: &[u8], liars: &[Line], honest: &[Line]) -> f64 {
+    let end = search(raw, &[liars, honest].concat());
+    assert!(end.found, "stopped at {} s: {liars:?}", end.seconds);
+    let most = Serve::<Peer>::TIMES * raw.len().div_ceil(PIECE) as u32;
+    let asked = &end.asked[liars.len()..];
+    assert!(asked.iter().all(|asked| *asked <= most), "{asked:?}");
+    end.seconds
+}
+
+/// With so few pieces missing they always look like the ones that are ready
+/// first, and there are enough of them to fill all the memory.
+#[test]
+fn liars_that_stop_short_and_rest_do_not_shut_honest_peers_out() {
+    // 489, 245 and 999 pieces.
+    let searches = [
+        (400_000, 4, 1, &[10, 50][..]),
+        (400_000, 4, 3, &[10, 50]),
+        (200_000, 8, 3, &[10]),
+        (818_000, 2, 3, &[50]),
+    ];
+    let check = |pieces: usize, liars: usize, honest: usize, short: &[usize]| {
+        let raw = info(pieces, 13);
+        let alone = raw.len() as f64 / 1_000_000.0;
+        for &stops in short {
+            for rejects in [0, 1, 4] {
+                for from in [0, 30] {
+                    let line = Line {
+                        from,
+                        ..line(1_000_000)
+                    };
+                    let liars = vec![stopper(stops, rejects, 0); liars];
+                    let time = found_after(&raw, &liars, &vec![line; honest]);
+                    // Those that send a piece every 9 seconds can keep their
+                    // turns with that, one each. The others lose the turn as
+                    // soon as somebody is faster.
+                    let mut most = f64::from(from) + 3.0 * alone;
+                    if rejects == 0 {
+                        most += (liars.len() * stops * 9) as f64;
+                    }
+                    assert!(time < most, "{stops}, {rejects}, {from}: {time} s");
+                }
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        for (pieces, liars, honest, short) in searches {
+            scope.spawn(move || check(pieces, liars, honest, short));
+        }
+    });
+}
+
+/// The most seconds until a peer has everything that needs `alone` seconds for
+/// it by itself, if these liars were there before it. Each has one turn, and
+/// keeps it for as long as something comes from it every 90 seconds.
+fn after_turns_of(liars: &[Line], raw: &[u8], from: u32, alone: f64) -> f64 {
+    let turns = liars.iter().filter(|liar| liar.from <= from).map(|liar| {
+        let each = match liar.rejects {
+            0 => 9,
+            1 => 30,
+            // After the second rest it is over.
+            _ => 0,
+        };
+        let fast = raw.len() as f64 / f64::from(liar.speed);
+        fast + (liar.stops * each) as f64 + 90.0
+    });
+    f64::from(from) + 3.0 * alone + turns.sum::<f64>()
+}
+
+/// Each wave is faster than the honest peer and finds the memory full.
+#[test]
+fn waves_of_fast_liars_do_not_shut_an_honest_peer_out() {
+    let raw = info(400_000, 14);
+    let check = |every: u32, speed: u32, small: bool| {
+        for (stops, rejects) in [(0, 0), (50, 1), (25, 4)] {
+            for from in [0, 30] {
+                let liars = (0..40).map(|n| Line {
+                    // Smaller sizes go first, each with a copy of its own.
+                    claims: small.then(|| raw.len() as u32 - (n + 1) * 20_000),
+                    ..stopper(stops, rejects, n / 4 * every)
+                });
+                let liars: Vec<Line> = liars.collect();
+                let honest = Line {
+                    from,
+                    ..line(speed)
+                };
+                let time = found_after(&raw, &liars, &[honest]);
+                let alone = raw.len() as f64 / f64::from(speed);
+                let most = after_turns_of(&liars, &raw, from, alone);
+                assert!(time < most, "{every}, {honest:?}: {time} s, not {most} s");
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        for (every, speed) in [(5, 1_000_000), (60, 100_000)] {
+            for small in [false, true] {
+                scope.spawn(move || check(every, speed, small));
+            }
+        }
+    });
+}
+
+/// It needs its turn, as it is never among the fastest. For 300 bytes a second
+/// each piece is a silence of nearly a minute.
+#[test]
+fn liars_that_stop_short_do_not_shut_a_slow_peer_out() {
+    let raw = info(400_000, 16);
+    for speed in [300, 5_000] {
+        for (stops, rejects) in [(10, 0), (25, 1)] {
+            let liars = [stopper(stops, rejects, 0); 6];
+            let time = found_after(&raw, &liars, &[line(speed)]);
+            let alone = raw.len() as f64 / f64::from(speed);
+            let most = after_turns_of(&liars, &raw, 0, alone);
+            assert!(time < most, "{speed}: {time} s, not {most} s");
+        }
+    }
+}
+
+/// Without an honest peer all of them are asked as often as they may be, and
+/// then the search says that it needs others.
+#[test]
+fn liars_that_stop_short_do_not_keep_a_search_going() {
+    for (pieces, liars) in [(400_000, 8), (818_000, 4)] {
+        let raw = info(pieces, 15);
+        let count = raw.len().div_ceil(PIECE) as u32;
+        for (stops, rejects) in [(10, 0), (25, 4)] {
+            for every in [0, 60] {
+                let lines = (0..liars).map(|n| stopper(stops, rejects, n * every));
+                let lines: Vec<Line> = lines.collect();
+                // `search` checks what `needs_peers` says.
+                let end = search(&raw, &lines);
+                assert!(!end.found);
+                // Outside of its turns, and in those before and after the
+                // shared copy turned out to be wrong.
+                let most = 2 * count + 2 * (4 * count + 16);
+                assert!(end.asked.iter().all(|asked| *asked <= most));
+                assert!(end.seconds < 86_400.0, "{} s", end.seconds);
+            }
+        }
     }
 }
 
