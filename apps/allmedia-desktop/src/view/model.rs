@@ -135,6 +135,22 @@ impl Row {
     }
 }
 
+/// The left of the status bar: how many items are listed and how much is
+/// still to come, with a part that is zero left out.
+pub(super) fn status_text(items: usize, bytes_left: u64) -> String {
+    let mut parts = Vec::new();
+    if items > 0 {
+        parts.push(format::items(items));
+    }
+    if bytes_left > 0 {
+        parts.push(format!("{} left", format::size(bytes_left)));
+    }
+    parts.join(SEPARATOR)
+}
+
+/// Between facts on one line.
+pub(super) const SEPARATOR: &str = " · ";
+
 /// Whether the link field holds something that reads as a link, so it is
 /// set as a machine string. Nothing is checked: the core decides what a
 /// link is when it is added.
@@ -959,6 +975,19 @@ mod tests {
         assert!(list.any_can_pause() && !list.any_can_resume());
         list.reset(vec![job(JobState::Paused)]);
         assert!(!list.any_can_pause() && list.any_can_resume());
+    }
+
+    #[test]
+    fn the_status_line_leaves_out_what_is_zero() {
+        assert_eq!(status_text(0, 0), "");
+        assert_eq!(status_text(1, 0), "1 item");
+        assert_eq!(status_text(8, 0), "8 items");
+        assert_eq!(
+            status_text(8, 3 * 1024 * MB + 51 * MB),
+            "8 items · 3.05 GB left"
+        );
+        assert_eq!(status_text(0, 5 * MB), "5.00 MB left");
+        assert_eq!(status_text(1204, 0), "1,204 items");
     }
 
     #[test]
