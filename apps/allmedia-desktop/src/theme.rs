@@ -489,6 +489,9 @@ pub(crate) const SCROLLBAR_THUMB_MIN: f32 = 24.;
 // ---- bars and charts (§5.5, §5.6) -------------------------------------------
 pub(crate) const BAR_H: f32 = 4.;
 pub(crate) const BAR_HEAD: (f32, f32) = (2., 8.);
+// The least width of a range that is not empty (§5.5, rule 2). Not in the
+// design's token list.
+pub(crate) const BAR_RANGE_MIN: f32 = 1.;
 pub(crate) const DETAILS_BAR_H: f32 = 12.;
 pub(crate) const DETAILS_BAR_HEAD: (f32, f32) = (2., 18.);
 pub(crate) const BAR_TICK_H: f32 = 4.;

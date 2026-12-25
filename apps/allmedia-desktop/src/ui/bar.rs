@@ -9,7 +9,7 @@ use gpui::{
 };
 
 use crate::theme::{
-    BAR_H, BAR_HEAD, BAR_INDETERMINATE, MARK_RANGES, MS_INDETERMINATE, R_BAR, Theme,
+    BAR_H, BAR_HEAD, BAR_INDETERMINATE, BAR_RANGE_MIN, MARK_RANGES, MS_INDETERMINATE, R_BAR, Theme,
 };
 
 /// What a bar shows.
@@ -85,6 +85,21 @@ fn track(color: Hsla) -> Div {
     div().absolute().inset_0().rounded(px(R_BAR)).bg(color)
 }
 
+/// The least width a range is drawn at, whatever the track's width makes of
+/// its fractions. A range with a head is never thinner than the head, so a
+/// start can be seen; a range that holds anything is never thinner than one
+/// pixel, so a little saved progress can be seen beside its "<1%". An empty
+/// range without a head is not drawn at all.
+fn least_width(from: f32, to: f32, head: bool) -> Option<f32> {
+    if head {
+        Some(BAR_HEAD.0)
+    } else if to > from {
+        Some(BAR_RANGE_MIN)
+    } else {
+        None
+    }
+}
+
 /// A square-ended range between two fractions of the track. A head sits at
 /// its end and stands above and below the track.
 fn range(from: f32, to: f32, color: Hsla, head: Option<Hsla>) -> Div {
@@ -95,8 +110,9 @@ fn range(from: f32, to: f32, color: Hsla, head: Option<Hsla>) -> Div {
         .bottom_0()
         .left(relative(from))
         .w(relative((to - from).max(0.)))
-        // Never thinner than its head, so a start can be seen.
-        .when(head.is_some(), |range| range.min_w(px(BAR_HEAD.0)))
+        .when_some(least_width(from, to, head.is_some()), |range, least| {
+            range.min_w(px(least))
+        })
         .bg(color)
         .children(head.map(|head| {
             div()
@@ -107,4 +123,29 @@ fn range(from: f32, to: f32, color: Hsla, head: Option<Hsla>) -> Div {
                 .h(px(BAR_HEAD.1))
                 .bg(head)
         }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_range_that_holds_anything_is_at_least_a_pixel_wide() {
+        // 0.1% of a 200 px track is a fifth of a pixel.
+        assert_eq!(least_width(0., 0.001, false), Some(BAR_RANGE_MIN));
+        assert_eq!(least_width(0.6, 0.78, false), Some(BAR_RANGE_MIN));
+    }
+
+    #[test]
+    fn a_range_with_a_head_is_at_least_as_wide_as_the_head() {
+        assert_eq!(least_width(0., 0.001, true), Some(BAR_HEAD.0));
+        // A transfer that has nothing yet still shows where it starts.
+        assert_eq!(least_width(0., 0., true), Some(BAR_HEAD.0));
+    }
+
+    #[test]
+    fn an_empty_range_at_rest_has_no_width() {
+        assert_eq!(least_width(0., 0., false), None);
+        assert_eq!(least_width(0.5, 0.5, false), None);
+    }
 }
