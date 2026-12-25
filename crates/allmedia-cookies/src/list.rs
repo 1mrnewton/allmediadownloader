@@ -17,11 +17,12 @@ pub struct CookieList {
 }
 
 impl CookieList {
-    /// The most bytes that are read, 16 MB. A browser that keeps 3000 cookies
-    /// of the greatest length stays below it.
+    /// The most bytes that are read, 16 MB. 3000 cookies of the greatest
+    /// length stay below it.
     pub const MAX_BYTES: usize = 16 * 1024 * 1024;
 
-    /// The most cookies in one list. Browsers keep about 3000.
+    /// The most cookies in one list. RFC 6265 asks browsers to keep at least
+    /// 3000.
     pub const MAX_COOKIES: usize = 10_000;
 
     /// How many of the refused cookies are listed one by one.
