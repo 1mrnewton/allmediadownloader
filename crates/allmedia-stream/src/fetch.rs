@@ -11,7 +11,7 @@ use std::{
 };
 
 use allmedia_hls::Playlist;
-use allmedia_net::{Net, NetError, NetResponse, header::CONTENT_RANGE};
+use allmedia_net::{Net, NetError, NetResponse, ProxyFailure, header::CONTENT_RANGE};
 use tokio::{
     fs::{self, File},
     io::AsyncReadExt,
@@ -706,6 +706,10 @@ fn refused(piece: PieceId, error: NetError) -> Failure {
     match error {
         NetError::Status { status, .. } => Failure::Retry(PieceError::Status(status.as_u16())),
         NetError::Transport(_) => Failure::Retry(transport(error)),
+        // It wants the same login the next time.
+        NetError::Proxy { failure, .. } if failure != ProxyFailure::LoginRequired => {
+            Failure::Retry(PieceError::Transport(error))
+        }
         // The client cannot send this request at all.
         other => Failure::Final(PieceError::Transport(other)),
     }
@@ -787,6 +791,22 @@ mod tests {
         assert_eq!(content_range("items 0-9/10"), None);
         assert_eq!(content_range("bytes 0-9"), None);
         assert_eq!(content_range("bytes a-b/10"), None);
+    }
+
+    #[test]
+    fn a_proxy_is_tried_again_unless_it_wants_another_login() {
+        for (failure, again) in [
+            (ProxyFailure::Unreachable, true),
+            (ProxyFailure::LoginRequired, false),
+        ] {
+            let error = NetError::Proxy {
+                failure,
+                proxy: "http://proxy.example:3128".parse().unwrap(),
+                source: None,
+            };
+            let refused = refused(PieceId::Init, error);
+            assert_eq!(matches!(refused, Failure::Retry(_)), again, "{failure:?}");
+        }
     }
 
     #[test]
