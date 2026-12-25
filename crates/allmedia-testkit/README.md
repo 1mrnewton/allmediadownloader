@@ -49,6 +49,8 @@ arrives eight times as fast as on one.
 |---|---|
 | `redirect(path, to)` | `path` answers `302` with `Location: to`. `to` is a path on this server or an absolute URL, such as a second server's `url()` |
 | `add_file(path, len, etag)` | A second file on its own path, with its own length, ETag and bytes. Not affected by `valid_path`. Returns its content |
+| `add_body(path, body, etag)` | The same with the test's own content: a real video, a playlist, a segment |
+| `expire(path)` | An added file's link runs out: 403 from now on, and transfers in flight are cut |
 | `add_stream(path, len)` | A file of unknown length on its own path: `200` without `Content-Length`, ETag or ranges, ended by closing the connection. Returns its content |
 | `require_basic_auth(path, user, password)` | `path` answers `401` unless the request carries `Authorization: Basic` with exactly these credentials. Checked before anything else the path does, a redirect included. Returns the URL without credentials |
 | `set_chunk_delay(path, delay)` | Throttles one path on its own, instead of `chunk_delay_ms` |
