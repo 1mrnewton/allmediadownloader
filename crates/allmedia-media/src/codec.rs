@@ -36,6 +36,10 @@ impl VideoCodec {
             "h265" | "h.265" | "hevc" => return Some(Self::Hevc),
             _ => {}
         }
+        // One codec, not a list: which of several would be the video?
+        if text.contains(',') {
+            return None;
+        }
         // A registered string is a sample entry name, then details after dots.
         match text.split('.').next()? {
             "avc1" | "avc3" => Some(Self::H264),
@@ -86,7 +90,8 @@ impl AudioCodec {
     ///   write them for their AAC tracks, and nothing else is in use under
     ///   that name without its number.
     ///
-    /// Anything else is `None`: AC-3, E-AC-3, DTS, an empty string.
+    /// Anything else is `None`: AC-3, E-AC-3, DTS, an empty string, a list
+    /// of several codecs.
     pub fn parse(text: &str) -> Option<Self> {
         let text = text.trim().to_ascii_lowercase();
         match text.as_str() {
@@ -191,6 +196,8 @@ mod tests {
             "aacp",
             "avc1.64001F",
             "vp9",
+            "mp4a.40.2,avc1.64001F",
+            "mp4a, opus",
         ] {
             assert_eq!(AudioCodec::parse(text), None, "{text:?}");
         }
@@ -258,6 +265,8 @@ mod tests {
             "h2645",
             "mp4a.40.2",
             "opus",
+            "avc1.64001F,mp4a.40.2",
+            "avc1.64001F, mp4a.40.2",
         ] {
             assert_eq!(VideoCodec::parse(text), None, "{text:?}");
         }
