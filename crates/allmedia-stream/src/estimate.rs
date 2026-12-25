@@ -18,7 +18,7 @@
 use allmedia_hls::AttributeList;
 use url::{Position, Url};
 
-use crate::{Limits, StreamError, request::is_http};
+use crate::{Limits, StreamError, aside::Wanted, request::is_http};
 
 /// The tags the parser reads as a list of attributes and that carry a link.
 /// A key and a section are kept once, however many segments share them, but
@@ -39,6 +39,8 @@ const ATTRIBUTE_COST: u64 = 64;
 /// Counted for each entry of a `CODECS` list: a string of its own, however
 /// short.
 const CODEC_COST: u64 = 48;
+/// How often the count looks whether it is still wanted.
+const LINES_BETWEEN_CHECKS: usize = 1024;
 
 /// The memory that `text` takes, once as it is and once more for what the
 /// parser copies out of it (titles, names, codecs), and that of every link
@@ -49,8 +51,13 @@ const CODEC_COST: u64 = 48;
 /// [`StreamError::PlaylistLinkTooLong`] at the first link that is longer
 /// than [`Limits::max_link_bytes`] as it stands in the text, and
 /// [`StreamError::LinksTooLarge`] as soon as the count passes
-/// [`Limits::max_resolved_bytes`].
-pub(crate) fn resolved_bytes(text: &str, base: &Url, limits: &Limits) -> Result<u64, StreamError> {
+/// [`Limits::max_resolved_bytes`]. Also when the count is not wanted any more.
+pub(crate) fn resolved_bytes(
+    text: &str,
+    base: &Url,
+    limits: &Limits,
+    wanted: &Wanted,
+) -> Result<u64, StreamError> {
     let mut count = 2 * text.len() as u64;
     // Text without the header is no playlist, a web page say. The parser
     // refuses it at its first line and reads no link.
@@ -91,6 +98,9 @@ pub(crate) fn resolved_bytes(text: &str, base: &Url, limits: &Limits) -> Result<
     };
 
     for (index, line) in text.lines().enumerate() {
+        if index % LINES_BETWEEN_CHECKS == 0 {
+            wanted.check()?;
+        }
         let (number, line) = (index + 1, line.trim());
         if line.is_empty() {
             continue;
@@ -194,6 +204,10 @@ mod tests {
     use super::*;
 
     const ADDRESS: &str = "https://media.example/show/720p/index.m3u8";
+
+    fn resolved_bytes(text: &str, base: &Url, limits: &Limits) -> Result<u64, StreamError> {
+        Wanted::always(|wanted| super::resolved_bytes(text, base, limits, wanted))
+    }
 
     /// An address of exactly `length` bytes.
     fn address(length: usize) -> Url {

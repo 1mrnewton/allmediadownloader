@@ -38,6 +38,7 @@
 //! no logger.
 
 pub mod aes;
+mod aside;
 mod container;
 mod control;
 pub mod dash;

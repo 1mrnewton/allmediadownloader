@@ -1,9 +1,14 @@
-//! Fetching a playlist: a bounded read, then the parser.
+//! Fetching a playlist or a manifest: a bounded read, then the parser.
 
 use allmedia_hls::{HlsError, Playlist};
 use url::Url;
 
-use crate::{Limits, StreamError, estimate, request::Sender};
+use crate::{
+    Limits, StreamError,
+    aside::{Wanted, aside},
+    estimate,
+    request::Sender,
+};
 
 /// A playlist and where it really came from.
 #[derive(Debug)]
@@ -14,21 +19,35 @@ pub(crate) struct Loaded {
     pub(crate) url: Url,
 }
 
-/// Fetches and parses the playlist at `url`.
+/// The text of a playlist or a manifest, as it came.
+#[derive(Debug)]
+pub(crate) struct Answer {
+    pub(crate) body: Vec<u8>,
+    /// The address after redirects.
+    pub(crate) url: Url,
+}
+
+impl Answer {
+    /// The body as text. The bytes and a text made from them are never both
+    /// kept.
+    pub(crate) fn into_text(self) -> String {
+        String::from_utf8(self.body)
+            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
+    }
+}
+
+/// Fetches the text at `url`.
 ///
 /// No more than [`Limits::max_playlist_bytes`] are read, also when the
 /// server declares less or nothing, and the bound counts the text after any
 /// compression is undone. An address longer than
 /// [`Limits::max_link_bytes`] is refused: the one asked for before it is
-/// asked for, and the one a redirect led to before its answer is read. A
-/// playlist with a link longer than that in its text, or whose links come
-/// to more than [`Limits::max_resolved_bytes`], is refused before it is
-/// parsed.
-pub(crate) async fn load(
+/// asked for, and the one a redirect led to before its answer is read.
+pub(crate) async fn read(
     sender: &Sender,
     url: &Url,
     limits: &Limits,
-) -> Result<Loaded, StreamError> {
+) -> Result<Answer, StreamError> {
     let too_long = || StreamError::LinkTooLong {
         piece: None,
         limit: limits.max_link_bytes,
@@ -69,14 +88,32 @@ pub(crate) async fn load(
         }
         body.extend_from_slice(&chunk);
     }
-    let url = response.url().clone();
-    // Dropped before parsing: the host slot is free for the pieces.
-    drop(response);
+    // The host slot is given back here, before anybody parses.
+    Ok(Answer {
+        body,
+        url: response.url().clone(),
+    })
+}
 
-    // The bytes and a text made from them are never both kept.
-    let text = String::from_utf8(body)
-        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
-    estimate::resolved_bytes(&text, &url, limits)?;
+/// Fetches and parses the playlist at `url`, as [`read`] does.
+///
+/// A playlist with a link longer than [`Limits::max_link_bytes`] in its
+/// text, or whose links come to more than [`Limits::max_resolved_bytes`], is
+/// refused before it is parsed.
+pub(crate) async fn load(
+    sender: &Sender,
+    url: &Url,
+    limits: &Limits,
+) -> Result<Loaded, StreamError> {
+    let answer = read(sender, url, limits).await?;
+    let limits = limits.clone();
+    aside(move |wanted| parse(answer, &limits, wanted)).await
+}
+
+fn parse(answer: Answer, limits: &Limits, wanted: &Wanted) -> Result<Loaded, StreamError> {
+    let url = answer.url.clone();
+    let text = answer.into_text();
+    estimate::resolved_bytes(&text, &url, limits, wanted)?;
     let parser_limits = allmedia_hls::Limits {
         max_segments: limits.max_segments,
         ..allmedia_hls::Limits::default()

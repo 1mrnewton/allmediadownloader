@@ -23,6 +23,7 @@ use tokio::{
 use crate::{
     Cancel, Decryptor, EncryptedPiece, Limits, PieceError, PieceId, Progress, ProgressFn,
     StreamError, StreamRequest, Throttle,
+    aside::aside,
     container::{self, Container},
     disk::{Disk, DiskIdle, FolderLock, PartFile},
     pieces::{self, Layout, Piece},
@@ -141,19 +142,29 @@ pub async fn fetch(
     options: &FetchOptions,
 ) -> Result<Fetched, StreamError> {
     let sender = Sender::new(net, request)?;
-    let loaded = tokio::select! {
+    let layout = tokio::select! {
         biased;
         () = options.cancel.cancelled() => return Err(StreamError::Cancelled),
-        loaded = playlist::load(&sender, &request.url, &options.limits) => loaded?,
+        layout = read_playlist(&sender, request, options) => layout?,
     };
+    download(sender, layout, folder, options).await
+}
+
+/// Fetches the playlist and lists its pieces.
+async fn read_playlist(
+    sender: &Sender,
+    request: &StreamRequest,
+    options: &FetchOptions,
+) -> Result<Layout, StreamError> {
+    let loaded = playlist::load(sender, &request.url, &options.limits).await?;
     let Playlist::Media(media) = loaded.playlist else {
         return Err(StreamError::NotMediaPlaylist);
     };
+    let limits = options.limits.clone();
     let can_decrypt = options.decryptor.is_some();
     // An empty text says nothing about the stream.
-    let stream = request.identity.as_deref().filter(|text| !text.is_empty());
-    let layout = pieces::layout(media, &options.limits, can_decrypt, stream)?;
-    download(sender, layout, folder, options).await
+    let stream = request.identity.clone().filter(|text| !text.is_empty());
+    aside(move |_| pieces::layout(media, &limits, can_decrypt, stream.as_deref())).await
 }
 
 /// What a worker tells the task that runs the fetch.
