@@ -7,6 +7,7 @@ mod kind;
 mod language;
 mod log;
 mod look;
+mod scratch;
 mod support;
 mod version;
 
