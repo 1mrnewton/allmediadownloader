@@ -1,8 +1,17 @@
 //! Pinterest pins (pinterest.com, pin.it). See `docs/extractors/pinterest.md`.
 
-use allmedia_extract::{BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Url};
+use allmedia_extract::{BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url};
+use serde_json::{Value, json};
 
 const ID: &str = "pinterest";
+
+/// Defaults for values kept in the [`PatchSet`].
+const API_BASE: &str = "https://www.pinterest.com";
+const FIELD_SET: &str = "unauth_react_main_pin";
+/// The page of the site's own web app that the request claims to come from.
+/// Without one the site answers 403.
+const HANDLER: &str = "www/pin/[id].js";
+const HANDLER_HEADER: &str = "X-Pinterest-PWS-Handler";
 
 /// Pinterest pins (pinterest.com, pin.it): videos, pictures and players of
 /// other sites.
@@ -79,11 +88,45 @@ impl Extractor for Pinterest {
 
     fn extract<'a>(
         &'a self,
-        _cx: &'a ExtractCx,
+        cx: &'a ExtractCx,
         url: &'a Url,
     ) -> BoxFuture<'a, Result<Extraction, ExtractError>> {
-        Box::pin(async move { Err(ExtractError::Unsupported(url.clone())) })
+        Box::pin(async move {
+            let id = match classify(url) {
+                Some(Link::Pin(id)) => id,
+                Some(Link::Short) => {
+                    return Err(ExtractError::NotSupported("Pinterest short links"));
+                }
+                None => return Err(ExtractError::Unsupported(url.clone())),
+            };
+            let request = pin_request(&id, cx.patches())?;
+            let headers = [(HANDLER_HEADER, cx.patches().str(ID, "handler", HANDLER))];
+            let reply: Value = cx.get_json(ID, &request, &headers).await?;
+            from_reply(&reply, &id)
+        })
     }
+}
+
+fn pin_request(id: &str, patches: &PatchSet) -> Result<Url, ExtractError> {
+    let base = patches.str(ID, "api_base", API_BASE).trim_end_matches('/');
+    let mut url = Url::parse(&format!("{base}/resource/PinResource/get/"))
+        .map_err(|e| ExtractError::parse(ID, format!("api_base: {e}")))?;
+    let field_set = patches.str(ID, "field_set", FIELD_SET);
+    let data = json!({ "options": { "field_set_key": field_set, "id": id } });
+    url.query_pairs_mut().append_pair("data", &data.to_string());
+    Ok(url)
+}
+
+/// Reads the pin from the reply to a pin request. No I/O.
+fn from_reply(reply: &Value, id: &str) -> Result<Extraction, ExtractError> {
+    let response = &reply["resource_response"];
+    let pin = &response["data"];
+    if pin["id"].is_null() {
+        return Err(ExtractError::parse(ID, "no pin in the reply"));
+    }
+    let page = Url::parse(&format!("https://www.pinterest.com/pin/{id}/"))
+        .map_err(|e| ExtractError::parse(ID, format!("pin id: {e}")))?;
+    Err(ExtractError::NoMedia(page))
 }
 
 #[cfg(test)]
@@ -152,5 +195,17 @@ mod tests {
         ] {
             assert_eq!(classify(&url(link)), want, "{link}");
         }
+    }
+
+    const PIN: &str = "1000000000000001";
+
+    fn reply(s: &str) -> Value {
+        serde_json::from_str(s).expect("json")
+    }
+
+    #[test]
+    fn failures() {
+        let err = from_reply(&reply("{}"), PIN).expect_err("unknown shape");
+        assert!(err.to_string().contains("may need an update"), "{err}");
     }
 }
