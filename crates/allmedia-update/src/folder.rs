@@ -83,8 +83,16 @@ impl Folder {
     /// it for longer than it takes to write two small files.
     pub(crate) fn hold_manifest(&self) -> Result<Hold, Error> {
         let (path, file) = self.lock_file("manifest.lock")?;
-        if let Err(e) = file.lock() {
-            no_locks(&path, &e);
+        loop {
+            match file.lock() {
+                Ok(()) => break,
+                // A signal came while it waited.
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => {
+                    no_locks(&path, &e);
+                    break;
+                }
+            }
         }
         Ok(Hold(file))
     }
