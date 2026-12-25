@@ -147,7 +147,12 @@ async fn a_finish_whose_handle_was_dropped_is_done_again_from_the_parts() {
     let world = World::new("finish-dropped", 10, Duration::ZERO).await;
     let handle = hanging(&world).await;
     let control = handle.control();
+    assert_eq!(world.results().len(), 1, "the backend's temporary file");
     drop(handle);
+    // Nobody waits for it, so it is looked at until it is over.
+    until(&control, |_| world.results().is_empty()).await;
+    let kept = names(&world.work());
+    assert!(kept.contains(&"part-0".into()) && kept.contains(&"part-1.media".into()));
     let record = stored(&control.resume_record());
     // The start waits until the one before has left the folder.
     finishes_from_the_parts(world, record).await;
