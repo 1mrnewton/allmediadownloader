@@ -10,16 +10,18 @@ use gpui::{
 use super::{
     PathKind, PickPath,
     categories::{Category, read_name, read_sites, read_types},
-    field::{Field, FieldEvent, Look},
     overlay::Overlay,
-    parts::{ReturnHeld, note, path_field},
+    parts::{ReturnHeld, note},
 };
 use crate::{
     theme::{
         BUTTON_MIN_W, CONTROL_MD, DIALOG_W, SHEET_LABEL_W, SP_8, SP_12, SP_20, TEXT_LG, TEXT_MD,
         TextExt, Theme,
     },
-    ui::{Button, ButtonKind, ButtonSize, cycle_focus, tab_direction},
+    ui::{
+        Button, ButtonKind, ButtonSize, Field, FieldEvent, FieldLook, cycle_focus, path_field,
+        tab_direction,
+    },
 };
 
 const TYPES_HELP: &str = "Extensions separated by spaces, without the dot.";
@@ -71,9 +73,9 @@ impl CategoryDialog {
         };
         let before = category.unwrap_or_else(Category::new);
         let mut field = |name, text: &str, data| {
-            let look = Look {
+            let look = FieldLook {
                 data,
-                ..Look::default()
+                ..FieldLook::default()
             };
             let field = cx.new(|cx| Field::new(name, look, "", text, window, cx));
             cx.subscribe_in(

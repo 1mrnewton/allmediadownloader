@@ -29,6 +29,9 @@ mod fonts;
 #[allow(dead_code)] // The path line needs two of these.
 #[path = "../src/format.rs"]
 mod format;
+#[allow(dead_code)] // The fields use the input of the window, but not all of it.
+#[path = "../src/input.rs"]
+mod input;
 #[allow(dead_code)] // As above.
 #[path = "../src/paths.rs"]
 mod paths;

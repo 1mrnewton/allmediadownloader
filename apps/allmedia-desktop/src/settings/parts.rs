@@ -1,16 +1,12 @@
 //! The small pieces the settings window is drawn from, where the widgets in
 //! `ui` have none to give.
 
-use std::{cell::Cell, path::Path, rc::Rc};
+use std::{cell::Cell, rc::Rc};
 
 use gpui::{Div, Hsla, KeyDownEvent, KeyUpEvent, Window, div, prelude::*, px};
 
-use crate::{
-    theme::{
-        BORDER, CONTROL_MD, FeaturesExt, SETTINGS_CONTENT_W, SETTINGS_NAV_W, SP_4, SP_8, SP_12,
-        SP_24, TEXT_MD, TEXT_SM, TextExt, Theme, features_data,
-    },
-    ui::path_line,
+use crate::theme::{
+    BORDER, SETTINGS_CONTENT_W, SETTINGS_NAV_W, SP_4, SP_8, SP_12, SP_24, TEXT_SM, TextExt, Theme,
 };
 
 // ---- text and lines --------------------------------------------------------------
@@ -64,39 +60,7 @@ impl ReturnHeld {
     }
 }
 
-// ---- paths ----------------------------------------------------------------------
-
-/// A path that is not typed but chosen (§5.8): shortened in the middle, and
-/// 8 px after it the button that opens the system's picker. Without a path,
-/// `none` says why.
-pub(super) fn path_field(
-    path: Option<&Path>,
-    none: &'static str,
-    choose: impl IntoElement,
-    t: &Theme,
-) -> Div {
-    let text = match path {
-        Some(path) => div()
-            .min_w_0()
-            .features(features_data())
-            .text_color(t.text_secondary)
-            .child(path_line("path", path)),
-        None => div()
-            .flex_none()
-            .whitespace_nowrap()
-            .text_color(t.text_tertiary)
-            .child(none),
-    };
-    div()
-        .flex()
-        .items_center()
-        .min_w_0()
-        .h(px(CONTROL_MD))
-        .gap(px(SP_8))
-        .text(TEXT_MD)
-        .child(text)
-        .child(div().flex_none().child(choose))
-}
+// ---- room -----------------------------------------------------------------------
 
 /// Whether the content has less room than its column can take. That is so in
 /// the smallest windows, and there the wide rows move closer together.

@@ -100,7 +100,7 @@ fn shape(text: SharedString, window: &Window) -> ShapedLine {
 }
 
 /// How wide a line of text is, in the same style.
-pub(crate) fn text_width(text: &SharedString, window: &Window) -> Pixels {
+pub(super) fn text_width(text: &SharedString, window: &Window) -> Pixels {
     shape(text.clone(), window).width
 }
 

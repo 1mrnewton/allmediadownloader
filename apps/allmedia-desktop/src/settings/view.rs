@@ -13,7 +13,6 @@ use gpui::{
 use super::{
     category_table::CategoryTable,
     dialog::CategoryDialog,
-    field::{Field, FieldEvent, Look},
     licences::Licences,
     parts::ReturnHeld,
     reveal::Reveal,
@@ -32,8 +31,8 @@ use crate::{
         TRAFFIC_LIGHTS, TextExt, Theme, features_ui, focus_ring,
     },
     ui::{
-        Dialog, Scrollbar, Select, Selected, icon, is_keyboard_nav, is_press, keyboard_root,
-        shows_ring,
+        Dialog, Field, FieldEvent, FieldLook, Scrollbar, Select, Selected, icon, is_keyboard_nav,
+        is_press, keyboard_root, shows_ring,
     },
 };
 
@@ -436,15 +435,15 @@ impl SettingsView {
     // ---- fields -----------------------------------------------------------------
 
     fn make_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let number = |unit| Look {
+        let number = |unit| FieldLook {
             width: Some(NUMBER_FIELD_W),
             unit,
             steps: true,
             data: false,
         };
-        let command = Look {
+        let command = FieldLook {
             data: true,
-            ..Look::default()
+            ..FieldLook::default()
         };
         for (row, name, look, placeholder) in [
             (Row::DownloadsAtOnce, "at once", number(None), ""),

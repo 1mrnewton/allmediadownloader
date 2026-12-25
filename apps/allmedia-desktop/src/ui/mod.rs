@@ -9,6 +9,7 @@ mod button;
 #[allow(dead_code)] // The checkbox is in dialogs; the rest is for the format sheet and settings.
 mod choice;
 mod dialog;
+mod field;
 mod fitted;
 mod focus;
 mod icon;
@@ -27,7 +28,8 @@ pub(crate) use {
     bar::{BarFill, mark_bar, segment_bar, working_bar},
     button::{Button, ButtonKind, ButtonSize, IconButton, hover_label, primary_button},
     dialog::{Dialog, DialogEvent, DialogText},
-    fitted::{fitted_line, path_line, text_width},
+    field::{Field, FieldEvent, FieldLook, path_field},
+    fitted::{fitted_line, path_line},
     focus::{
         DIALOG, MENU, cycle_focus, is_keyboard_nav, is_press, keyboard_root, shows_ring,
         tab_direction,
