@@ -1,0 +1,935 @@
+//! From the elements of a manifest to its typed form.
+//!
+//! What an outer element says holds for everything inside it until an inner
+//! one says otherwise. So the walk goes from the outside in and carries what
+//! applies along: the address, the protection, and how segments are found.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use url::Url;
+
+use crate::Limits;
+use crate::addressing::{
+    Addressing, ByteRange, ListEntry, Resource, Run, Schedule, SegmentBase, SegmentList,
+    SegmentTemplate, SingleFile, TemplateParts, Timeline, Timing, whole,
+};
+use crate::duration;
+use crate::error::DashError;
+use crate::manifest::{AdaptationSet, ContentType, FrameRate, Manifest, Period, Representation};
+use crate::protection::{self, Protection};
+use crate::template::{Place, Template};
+use crate::xml::{self, Node};
+
+/// The link that stands for "nothing at all" in an `xlink:href`.
+const RESOLVE_TO_ZERO: &str = "urn:mpeg:dash:resolve-to-zero:2013";
+/// The longest a descriptive value may be to be kept.
+const MAX_DESCRIPTION_BYTES: usize = 1024;
+const ROLE_SCHEME: &str = "urn:mpeg:dash:role:2011";
+const TRICK_MODE_SCHEME: &str = "http://dashif.org/guidelines/trickmode";
+
+pub(crate) fn protection(text: &str, limits: &Limits) -> Result<Protection, DashError> {
+    let document = xml::read(text, "MPD", limits)?;
+    Ok(document
+        .nodes()
+        .filter(|node| node.is("ContentProtection"))
+        .fold(Protection::Clear, |found, node| {
+            found.or(protection::of_element(node))
+        }))
+}
+
+pub(crate) fn parse(text: &str, address: &Url, limits: &Limits) -> Result<Manifest, DashError> {
+    let document = xml::read(text, "MPD", limits)?;
+    let root = document.root();
+    let live = root
+        .attribute("type")
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("dynamic"));
+    let total = fixed_duration(root, "MPD", "mediaPresentationDuration")?;
+
+    let mut periods = Vec::new();
+    for node in root.all("Period") {
+        if !is_linked(node, "Period")? {
+            periods.push(node);
+        }
+    }
+    if periods.is_empty() {
+        return Err(DashError::Empty);
+    }
+
+    let mut parser = Parser { limits, entries: 0 };
+    let outer = Outer {
+        base: Base {
+            url: Arc::new(address.clone()),
+            names_a_file: false,
+        }
+        .inside(root)?,
+        protection: protection::inside(root),
+        segments: None,
+        period: None,
+    };
+    let times = period_times(&periods, live, total)?;
+    let mut read = Vec::new();
+    for (node, (start, duration)) in periods.into_iter().zip(times) {
+        read.push(parser.period(node, start, duration, &outer)?);
+    }
+
+    let loose = |name| root.attribute(name).and_then(duration::parse);
+    Ok(Manifest {
+        live,
+        duration: total,
+        minimum_update_period: loose("minimumUpdatePeriod"),
+        time_shift_buffer_depth: loose("timeShiftBufferDepth"),
+        availability_start_time: owned(root.attribute("availabilityStartTime")),
+        outer_protection: read
+            .iter()
+            .fold(outer.protection, |found, (_, own)| found.or(own.clone())),
+        periods: read.into_iter().map(|(period, _)| period).collect(),
+    })
+}
+
+/// The start and the duration of a period, as far as they are known.
+type Span = (Option<Duration>, Option<Duration>);
+
+/// When each period starts and how long it is, as far as that is known.
+fn period_times(
+    periods: &[Node<'_, '_>],
+    live: bool,
+    total: Option<Duration>,
+) -> Result<Vec<Span>, DashError> {
+    let mut times = Vec::new();
+    // Where the period before ends. The first one of a recording starts at
+    // 0; one of a live stream that has no start is only announced.
+    let mut follows = (!live).then_some(Duration::ZERO);
+    for node in periods {
+        let start = fixed_duration(*node, "Period", "start")?.or(follows);
+        let duration = fixed_duration(*node, "Period", "duration")?;
+        follows = start
+            .zip(duration)
+            .and_then(|(start, duration)| start.checked_add(duration));
+        times.push((start, duration));
+    }
+    // A period without a duration of its own lasts to the start of the next,
+    // and the last one to the end of the presentation.
+    let mut end = total;
+    for (start, duration) in times.iter_mut().rev() {
+        *duration = duration.or_else(|| end?.checked_sub((*start)?));
+        end = *start;
+    }
+    Ok(times)
+}
+
+struct Parser<'l> {
+    limits: &'l Limits,
+    /// Periods, adaptation sets and representations so far.
+    entries: usize,
+}
+
+/// What applies to an element from the ones around it.
+struct Outer {
+    base: Base,
+    protection: Protection,
+    segments: Option<SegmentInfo>,
+    /// The length of the period.
+    period: Option<Duration>,
+}
+
+impl Outer {
+    /// What applies inside `node`: its own word first, then that from
+    /// outside.
+    fn inside(&self, node: Node<'_, '_>, limits: &Limits) -> Result<Self, DashError> {
+        Ok(Self {
+            base: self.base.inside(node)?,
+            protection: self.protection.clone().or(protection::inside(node)),
+            segments: SegmentInfo::inside(node, self.segments.as_ref(), limits)?,
+            period: self.period,
+        })
+    }
+}
+
+impl Parser<'_> {
+    fn count_entry(&mut self) -> Result<(), DashError> {
+        self.entries += 1;
+        if self.entries > self.limits.max_entries {
+            return Err(DashError::TooManyEntries {
+                limit: self.limits.max_entries,
+            });
+        }
+        Ok(())
+    }
+
+    /// A period, and what applies to it as a whole in terms of protection.
+    fn period(
+        &mut self,
+        node: Node<'_, '_>,
+        start: Option<Duration>,
+        duration: Option<Duration>,
+        outer: &Outer,
+    ) -> Result<(Period, Protection), DashError> {
+        self.count_entry()?;
+        let outer = Outer {
+            period: duration,
+            ..outer.inside(node, self.limits)?
+        };
+        let mut adaptation_sets = Vec::new();
+        for set in node.all("AdaptationSet") {
+            if !is_linked(set, "AdaptationSet")? {
+                adaptation_sets.push(self.adaptation_set(set, &outer)?);
+            }
+        }
+        let period = Period {
+            id: owned(node.attribute("id")),
+            start,
+            duration,
+            adaptation_sets,
+        };
+        Ok((period, outer.protection))
+    }
+
+    fn adaptation_set(
+        &mut self,
+        node: Node<'_, '_>,
+        outer: &Outer,
+    ) -> Result<AdaptationSet, DashError> {
+        self.count_entry()?;
+        let outer = outer.inside(node, self.limits)?;
+        let stated = stated_content_type(node);
+        let channels = channels(node);
+        let mut representations = Vec::new();
+        for representation in node.all("Representation") {
+            self.count_entry()?;
+            representations.push(self.representation(
+                representation,
+                node,
+                &outer,
+                stated.as_ref(),
+                channels,
+            )?);
+        }
+
+        let roles = node
+            .all("Role")
+            .filter(|role| has_scheme(*role, ROLE_SCHEME))
+            .filter_map(|role| owned(role.attribute("value")));
+        let property = |node: Node<'_, '_>| {
+            (node.is("EssentialProperty") || node.is("SupplementalProperty"))
+                && has_scheme(node, TRICK_MODE_SCHEME)
+        };
+        Ok(AdaptationSet {
+            id: owned(node.attribute("id")),
+            content_type: stated
+                .or_else(|| content_type(node.attribute("mimeType"), node.attribute("codecs")))
+                .or_else(|| representations.first()?.content_type.clone()),
+            language: owned(node.attribute("lang")),
+            roles: roles.collect(),
+            label: node
+                .all("Label")
+                .map(|label| label.text())
+                .find(|text| !text.is_empty())
+                .map(str::to_owned),
+            trick_mode: node.children().any(property),
+            representations,
+            own_protection: outer.protection,
+        })
+    }
+
+    fn representation(
+        &self,
+        node: Node<'_, '_>,
+        set: Node<'_, '_>,
+        outer: &Outer,
+        stated: Option<&ContentType>,
+        set_channels: Option<u32>,
+    ) -> Result<Representation, DashError> {
+        let outer = outer.inside(node, self.limits)?;
+        let inherited = |name| node.attribute(name).or_else(|| set.attribute(name));
+        let id = node.attribute("id");
+        let bandwidth = node.attribute("bandwidth").and_then(whole);
+        let mime_type = inherited("mimeType");
+        let codecs = inherited("codecs");
+        let sub_protection = node
+            .all("SubRepresentation")
+            .fold(Protection::Clear, |found, part| {
+                found.or(protection::inside(part))
+            });
+
+        // Not part of DASH: two sites write the size of the file beside its
+        // link, each in its own way.
+        let content_length = node
+            .attribute("FBContentLength")
+            .or_else(|| node.first("BaseURL")?.foreign_attribute("contentLength"));
+
+        Ok(Representation {
+            id: id.map(str::to_owned),
+            bandwidth,
+            content_type: stated.cloned().or_else(|| content_type(mime_type, codecs)),
+            mime_type: owned(mime_type),
+            codecs: owned(codecs)
+                .unwrap_or_default()
+                .split(',')
+                .map(str::trim)
+                .filter(|codec| !codec.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            width: number(inherited("width")),
+            height: number(inherited("height")),
+            frame_rate: inherited("frameRate").and_then(FrameRate::from_text),
+            audio_sampling_rate: number(inherited("audioSamplingRate")),
+            channels: channels(node).or(set_channels),
+            content_length: content_length.and_then(whole),
+            depends_on: node
+                .attribute("dependencyId")
+                .unwrap_or_default()
+                .split_ascii_whitespace()
+                .map(str::to_owned)
+                .collect(),
+            addressing: self.addressing(node, id, bandwidth, &outer)?,
+            protection: outer.protection.or(sub_protection),
+        })
+    }
+
+    /// Where a representation's bytes are, from everything that applies to
+    /// it.
+    fn addressing(
+        &self,
+        node: Node<'_, '_>,
+        id: Option<&str>,
+        bandwidth: Option<u64>,
+        outer: &Outer,
+    ) -> Result<Addressing, DashError> {
+        let base = &outer.base;
+        let period = outer.period;
+        let Some(info) = &outer.segments else {
+            return Ok(Addressing::SingleFile(SingleFile {
+                url: base.file(node.line(), "Representation")?.clone(),
+                period,
+            }));
+        };
+
+        let line = info.line;
+        let schedule = Schedule {
+            timescale: info.timescale.unwrap_or(1),
+            offset: info.presentation_time_offset.unwrap_or(0),
+            timing: info.timing.clone(),
+            period,
+        };
+        let start_number = info.start_number.unwrap_or(1);
+        let initialization = info
+            .initialization
+            .as_ref()
+            .map(|section| section.resolve(base, id, bandwidth, info.kind.name()))
+            .transpose()?;
+
+        Ok(match info.kind {
+            Kind::Base => {
+                let url = base.file(node.line(), "Representation")?.clone();
+                Addressing::SegmentBase(SegmentBase {
+                    index_range: info.index_range,
+                    // An `Initialization` that names the whole file says
+                    // nothing about where in it the section is.
+                    initialization: initialization
+                        .filter(|section| section.byte_range.is_some() || section.url != url),
+                    url,
+                    timescale: schedule.timescale,
+                    presentation_time_offset: schedule.offset,
+                    period,
+                })
+            }
+            Kind::List => {
+                let entries = info.entries.clone().unwrap_or_default();
+                if let Some(line) = entries.needs_base {
+                    base.file(line, "SegmentURL")?;
+                }
+                let entries = entries.list;
+                start_number.checked_add(entries.len() as u64).ok_or(
+                    DashError::InvalidElement {
+                        line,
+                        element: "SegmentList",
+                        reason: "the segment numbers run past 64 bits",
+                    },
+                )?;
+                Addressing::SegmentList(SegmentList {
+                    initialization,
+                    start_number,
+                    base: base.url.clone(),
+                    entries,
+                    schedule,
+                })
+            }
+            Kind::Template => {
+                let media = info.media.as_ref().ok_or(DashError::InvalidElement {
+                    line,
+                    element: "SegmentTemplate",
+                    reason: "media is missing",
+                })?;
+                let parts = TemplateParts {
+                    line,
+                    base: base.url.clone(),
+                    media: Template::new(&media.text, id, bandwidth, Place { line: media.line })?,
+                    initialization,
+                    start_number,
+                    end_number: info.end_number,
+                    schedule,
+                };
+                Addressing::SegmentTemplate(SegmentTemplate::new(parts, self.limits)?)
+            }
+        })
+    }
+}
+
+/// The address links are resolved against.
+#[derive(Debug, Clone)]
+struct Base {
+    url: Arc<Url>,
+    /// Whether a `BaseURL` led here. Without one the address is still that
+    /// of the manifest, which is no media file.
+    names_a_file: bool,
+}
+
+impl Base {
+    /// The address inside `node`. Several `BaseURL`s side by side are the
+    /// same files on different servers; the first is used.
+    fn inside(&self, node: Node<'_, '_>) -> Result<Self, DashError> {
+        let Some(link) = node.first("BaseURL") else {
+            return Ok(self.clone());
+        };
+        Ok(Self {
+            url: Arc::new(join(&self.url, link.text(), link.line())?),
+            names_a_file: true,
+        })
+    }
+
+    /// The address as that of a media file.
+    fn file(&self, line: usize, element: &'static str) -> Result<&Url, DashError> {
+        if self.names_a_file {
+            Ok(&self.url)
+        } else {
+            Err(DashError::InvalidElement {
+                line,
+                element,
+                reason: "no BaseURL and no segments say where the media is",
+            })
+        }
+    }
+}
+
+fn join(base: &Url, link: &str, line: usize) -> Result<Url, DashError> {
+    if link.len() > Limits::MAX_LINK_BYTES {
+        return Err(DashError::LinkTooLong { line });
+    }
+    let url = base
+        .join(link)
+        .map_err(|_| DashError::InvalidUrl { line })?;
+    // Several `BaseURL`s inside each other add up.
+    if url.as_str().len() > Limits::MAX_LINK_BYTES {
+        return Err(DashError::LinkTooLong { line });
+    }
+    Ok(url)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Base,
+    List,
+    Template,
+}
+
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Base => "SegmentBase",
+            Self::List => "SegmentList",
+            Self::Template => "SegmentTemplate",
+        }
+    }
+}
+
+/// What the `SegmentBase`, `SegmentList` or `SegmentTemplate` elements that
+/// apply at one place say together. Each value is the innermost one written.
+///
+/// Texts and lists are shared, so a long list on an adaptation set is not
+/// copied for each encoding in it.
+#[derive(Debug, Clone)]
+struct SegmentInfo {
+    kind: Kind,
+    line: usize,
+    timescale: Option<u64>,
+    presentation_time_offset: Option<u64>,
+    start_number: Option<u64>,
+    end_number: Option<u64>,
+    timing: Option<Timing>,
+    index_range: Option<ByteRange>,
+    initialization: Option<Initialization>,
+    media: Option<Text>,
+    entries: Option<Entries>,
+}
+
+/// The `SegmentURL`s of a list.
+#[derive(Debug, Clone, Default)]
+struct Entries {
+    list: Arc<[ListEntry]>,
+    /// The line of the first that has no link of its own and needs a
+    /// `BaseURL`.
+    needs_base: Option<usize>,
+}
+
+/// A text from an attribute, and the line of its element.
+#[derive(Debug, Clone)]
+struct Text {
+    text: Arc<str>,
+    line: usize,
+}
+
+#[derive(Debug, Clone)]
+enum Initialization {
+    /// The `initialization` attribute of a template.
+    Template(Text),
+    /// An `Initialization` element.
+    Element {
+        source: Option<Text>,
+        range: Option<ByteRange>,
+        line: usize,
+    },
+}
+
+impl Initialization {
+    fn resolve(
+        &self,
+        base: &Base,
+        id: Option<&str>,
+        bandwidth: Option<u64>,
+        element: &'static str,
+    ) -> Result<Resource, DashError> {
+        match self {
+            Self::Template(text) => {
+                let line = text.line;
+                let template = Template::new(&text.text, id, bandwidth, Place { line })?;
+                if !template.is_fixed() {
+                    return Err(DashError::InvalidElement {
+                        line,
+                        element,
+                        reason: "initialization depends on a segment",
+                    });
+                }
+                Ok(Resource {
+                    url: join(&base.url, &template.fill(0, 0), line)?,
+                    byte_range: None,
+                })
+            }
+            Self::Element {
+                source,
+                range,
+                line,
+            } => Ok(Resource {
+                url: match source {
+                    Some(source) => join(&base.url, &source.text, *line)?,
+                    None => base.file(*line, "Initialization")?.clone(),
+                },
+                byte_range: *range,
+            }),
+        }
+    }
+}
+
+impl SegmentInfo {
+    /// What applies inside `node`: its own element, completed with what
+    /// applies outside. An element of another kind than the one outside
+    /// starts afresh.
+    fn inside(
+        node: Node<'_, '_>,
+        outer: Option<&Self>,
+        limits: &Limits,
+    ) -> Result<Option<Self>, DashError> {
+        let mut own: Option<Self> = None;
+        for child in node.children() {
+            let kinds = [Kind::Base, Kind::List, Kind::Template];
+            let Some(kind) = kinds.into_iter().find(|kind| child.is(kind.name())) else {
+                continue;
+            };
+            if kind == Kind::List && is_linked(child, "SegmentList")? {
+                continue;
+            }
+            if own.is_some() {
+                return Err(DashError::InvalidElement {
+                    line: child.line(),
+                    element: kind.name(),
+                    reason: "a second description of the segments in one place",
+                });
+            }
+            own = Some(Self::read(child, kind, limits)?);
+        }
+        let Some(own) = own else {
+            return Ok(outer.cloned());
+        };
+        let Some(outer) = outer.filter(|outer| outer.kind == own.kind).cloned() else {
+            return Ok(Some(own));
+        };
+        Ok(Some(Self {
+            kind: own.kind,
+            line: own.line,
+            timescale: own.timescale.or(outer.timescale),
+            presentation_time_offset: own
+                .presentation_time_offset
+                .or(outer.presentation_time_offset),
+            start_number: own.start_number.or(outer.start_number),
+            end_number: own.end_number.or(outer.end_number),
+            timing: own.timing.or(outer.timing),
+            index_range: own.index_range.or(outer.index_range),
+            initialization: own.initialization.or(outer.initialization),
+            media: own.media.or(outer.media),
+            entries: own.entries.or(outer.entries),
+        }))
+    }
+
+    fn read(node: Node<'_, '_>, kind: Kind, limits: &Limits) -> Result<Self, DashError> {
+        let line = node.line();
+        let invalid = |reason| DashError::InvalidElement {
+            line,
+            element: kind.name(),
+            reason,
+        };
+        let number = |name, reason| match node.attribute(name) {
+            Some(text) => whole(text).map(Some).ok_or_else(|| invalid(reason)),
+            None => Ok(None),
+        };
+        let text = |name| {
+            node.attribute(name).map(|text| Text {
+                text: Arc::from(text),
+                line,
+            })
+        };
+
+        let timescale = number("timescale", "timescale is not a whole number")?;
+        if timescale == Some(0) {
+            return Err(invalid("timescale is 0"));
+        }
+        let duration = number("duration", "duration is not a whole number")?;
+        if duration == Some(0) {
+            return Err(invalid("duration is 0"));
+        }
+        // Where both are written, the timeline is the more exact.
+        let mut timing = duration.map(Timing::Duration);
+        if let Some(timeline) = node.first("SegmentTimeline")
+            && !is_linked(timeline, "SegmentTimeline")?
+        {
+            timing = Some(Timing::Timeline(Arc::new(read_timeline(timeline, limits)?)));
+        }
+
+        let initialization = match (kind, text("initialization")) {
+            (Kind::Template, Some(text)) => Some(Initialization::Template(text)),
+            _ => node
+                .first("Initialization")
+                .map(read_initialization)
+                .transpose()?,
+        };
+        let entries = match kind {
+            Kind::List => read_entries(node, limits)?,
+            _ => None,
+        };
+        Ok(Self {
+            kind,
+            line,
+            timescale,
+            presentation_time_offset: number(
+                "presentationTimeOffset",
+                "presentationTimeOffset is not a whole number",
+            )?,
+            start_number: number("startNumber", "startNumber is not a whole number")?,
+            end_number: number("endNumber", "endNumber is not a whole number")?,
+            timing,
+            // Without it the file is fetched whole, which is right as well.
+            index_range: node.attribute("indexRange").and_then(ByteRange::from_text),
+            initialization,
+            media: text("media"),
+            entries,
+        })
+    }
+}
+
+fn read_initialization(node: Node<'_, '_>) -> Result<Initialization, DashError> {
+    Ok(Initialization::Element {
+        source: node.attribute("sourceURL").map(|text| Text {
+            text: Arc::from(text),
+            line: node.line(),
+        }),
+        range: byte_range(node, "Initialization", "range")?,
+        line: node.line(),
+    })
+}
+
+/// The `SegmentURL`s of a list. `None` when it has none, so that those of
+/// the list outside apply.
+fn read_entries(node: Node<'_, '_>, limits: &Limits) -> Result<Option<Entries>, DashError> {
+    let mut entries = Vec::new();
+    for child in node.all("SegmentURL") {
+        if entries.len() >= limits.max_segments {
+            return Err(DashError::TooManySegments {
+                limit: limits.max_segments,
+            });
+        }
+        let media = child.attribute("media");
+        if media.is_some_and(|media| media.len() > Limits::MAX_LINK_BYTES) {
+            return Err(DashError::LinkTooLong { line: child.line() });
+        }
+        entries.push(ListEntry {
+            line: child.line(),
+            media: media.map(Box::from),
+            range: byte_range(child, "SegmentURL", "mediaRange")?,
+        });
+    }
+    let nameless = |entry: &&ListEntry| entry.media.is_none() && entry.range.is_none();
+    if entries.len() > 1
+        && let Some(entry) = entries.iter().find(nameless)
+    {
+        return Err(DashError::InvalidElement {
+            line: entry.line,
+            element: "SegmentURL",
+            reason: "neither media nor mediaRange says which segment it is",
+        });
+    }
+    let on_base = entries.iter().find(|entry| entry.media.is_none());
+    let needs_base = on_base.map(|entry| entry.line);
+    Ok((!entries.is_empty()).then(|| Entries {
+        needs_base,
+        list: entries.into(),
+    }))
+}
+
+fn read_timeline(node: Node<'_, '_>, limits: &Limits) -> Result<Timeline, DashError> {
+    let mut timeline = Timeline::default();
+    let mut time = 0_u64;
+    let mut nodes = node.all("S").peekable();
+    while let Some(node) = nodes.next() {
+        let invalid = |reason| DashError::InvalidElement {
+            line: node.line(),
+            element: "S",
+            reason,
+        };
+        let too_long = || invalid("the times run past 64 bits");
+        let number = |node: Node<'_, '_>, name, reason| match node.attribute(name) {
+            Some(text) => whole(text).map(Some).ok_or_else(|| invalid(reason)),
+            None => Ok(None),
+        };
+
+        let start = number(node, "t", "t is not a whole number")?.unwrap_or(time);
+        let duration =
+            number(node, "d", "d is not a whole number")?.ok_or_else(|| invalid("d is missing"))?;
+        let repeat = node.attribute("r").unwrap_or("0");
+        let count = if repeat
+            .strip_prefix('-')
+            .and_then(whole)
+            .is_some_and(|r| r > 0)
+        {
+            // Any negative number: up to the next `S`, or the end of the
+            // period for the last one.
+            match nodes.peek() {
+                None => None,
+                Some(next) => {
+                    let until = number(*next, "t", "t is not a whole number")?
+                        .ok_or_else(|| invalid("r is negative and the next S has no t"))?;
+                    let gap = until.checked_sub(start).filter(|gap| *gap > 0);
+                    let gap = gap.ok_or_else(|| {
+                        invalid("r is negative and the next S does not start later")
+                    })?;
+                    Some(gap.div_ceil(duration.max(1)))
+                }
+            }
+        } else {
+            let repeat = whole(repeat).ok_or_else(|| invalid("r is not a whole number"))?;
+            Some(repeat.saturating_add(1))
+        };
+        if duration == 0 && count != Some(1) {
+            return Err(invalid("d is 0 and the segment repeats"));
+        }
+
+        if let Some(count) = count {
+            timeline.counted = timeline.counted.saturating_add(count);
+            if timeline.counted > limits.max_segments as u64 {
+                return Err(DashError::TooManySegments {
+                    limit: limits.max_segments,
+                });
+            }
+            time = count
+                .checked_mul(duration)
+                .and_then(|length| start.checked_add(length))
+                .ok_or_else(too_long)?;
+        }
+        let first_number = number(node, "n", "n is not a whole number")?;
+        timeline.highest_number = timeline.highest_number.max(first_number);
+        timeline.runs.push(Run {
+            start,
+            duration,
+            count,
+            number: first_number,
+        });
+    }
+    Ok(timeline)
+}
+
+/// Whether an element stands for one in another document. The one such link
+/// that is allowed stands for nothing, and the element is left out.
+fn is_linked(node: Node<'_, '_>, element: &'static str) -> Result<bool, DashError> {
+    match node.foreign_attribute("href") {
+        None => Ok(false),
+        Some(link) if link.eq_ignore_ascii_case(RESOLVE_TO_ZERO) => Ok(true),
+        Some(_) => Err(DashError::XlinkNotSupported {
+            line: node.line(),
+            element,
+        }),
+    }
+}
+
+fn byte_range(
+    node: Node<'_, '_>,
+    element: &'static str,
+    name: &'static str,
+) -> Result<Option<ByteRange>, DashError> {
+    let Some(text) = node.attribute(name) else {
+        return Ok(None);
+    };
+    let range = ByteRange::from_text(text).ok_or(DashError::InvalidElement {
+        line: node.line(),
+        element,
+        reason: "the byte range is not first-last",
+    })?;
+    Ok(Some(range))
+}
+
+/// A duration that the number of segments may depend on.
+fn fixed_duration(
+    node: Node<'_, '_>,
+    element: &'static str,
+    name: &'static str,
+) -> Result<Option<Duration>, DashError> {
+    let Some(text) = node.attribute(name) else {
+        return Ok(None);
+    };
+    let duration = duration::parse(text).ok_or(DashError::InvalidElement {
+        line: node.line(),
+        element,
+        reason: "a time that is not a fixed ISO 8601 duration",
+    })?;
+    Ok(Some(duration))
+}
+
+/// A descriptive text. What an adaptation set says is copied to each of its
+/// representations, so one that is far too long to mean anything is dropped.
+fn owned(text: Option<&str>) -> Option<String> {
+    text.filter(|text| text.len() <= MAX_DESCRIPTION_BYTES)
+        .map(str::to_owned)
+}
+
+fn number(text: Option<&str>) -> Option<u32> {
+    whole(text?)?.try_into().ok()
+}
+
+fn has_scheme(node: Node<'_, '_>, scheme: &str) -> bool {
+    node.attribute("schemeIdUri")
+        .is_some_and(|written| written.eq_ignore_ascii_case(scheme))
+}
+
+/// What the set itself calls its content.
+fn stated_content_type(set: Node<'_, '_>) -> Option<ContentType> {
+    let mut components = set.all("ContentComponent");
+    let component = components.next().filter(|_| components.next().is_none());
+    set.attribute("contentType")
+        .or_else(|| component?.attribute("contentType"))
+        .map(ContentType::from_text)
+}
+
+/// What a MIME type and codecs say about the content.
+fn content_type(mime_type: Option<&str>, codecs: Option<&str>) -> Option<ContentType> {
+    let mime_type = mime_type?.to_ascii_lowercase();
+    let (top, sub) = mime_type.split_once('/')?;
+    if top != "application" {
+        return Some(ContentType::from_text(top));
+    }
+    let codecs = codecs.unwrap_or_default().to_ascii_lowercase();
+    let is_text = ["stpp", "wvtt"]
+        .iter()
+        .any(|codec| codecs.starts_with(codec))
+        || sub.contains("ttml")
+        || sub.ends_with("vtt");
+    Some(if is_text {
+        ContentType::Text
+    } else {
+        ContentType::Other(mime_type)
+    })
+}
+
+/// The number of audio channels, from the first configuration directly
+/// inside `node` that is in a scheme known here.
+fn channels(node: Node<'_, '_>) -> Option<u32> {
+    node.all("AudioChannelConfiguration").find_map(|element| {
+        let value = element.attribute("value")?;
+        let scheme = element.attribute("schemeIdUri")?.to_ascii_lowercase();
+        match scheme.as_str() {
+            "urn:mpeg:dash:23003:3:audio_channel_configuration:2011"
+            | "tag:dts.com,2014:dash:audio_channel_configuration:2012"
+            | "urn:dts:dash:audio_channel_configuration:2012" => number(Some(value)),
+            "urn:mpeg:mpegb:cicp:channelconfiguration" => cicp_channels(whole(value)?),
+            "tag:dolby.com,2014:dash:audio_channel_configuration:2011"
+            | "urn:dolby:dash:audio_channel_configuration:2011" => dolby_channels(value),
+            _ => None,
+        }
+        .filter(|channels| *channels > 0)
+    })
+}
+
+/// The channels of a layout number (ISO/IEC 23091-3).
+fn cicp_channels(layout: u64) -> Option<u32> {
+    const CHANNELS: [u32; 21] = [
+        0, 1, 2, 3, 4, 5, 6, 8, 2, 3, 4, 7, 8, 24, 8, 12, 10, 12, 14, 12, 14,
+    ];
+    CHANNELS.get(usize::try_from(layout).ok()?).copied()
+}
+
+/// The channels of a Dolby speaker mask: 16 bits as four hexadecimal digits,
+/// some of them standing for a pair of speakers.
+fn dolby_channels(mask: &str) -> Option<u32> {
+    const PAIRS: u16 = 0x0674;
+    if mask.len() != 4 || !mask.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mask = u16::from_str_radix(mask, 16).ok()?;
+    Some(mask.count_ones() + (mask & PAIRS).count_ones())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dolby_masks_count_pairs_twice() {
+        for (mask, channels) in [
+            ("4000", 1),
+            ("A000", 2),
+            ("F801", 6),
+            ("f801", 6),
+            ("FA01", 8),
+        ] {
+            assert_eq!(dolby_channels(mask), Some(channels), "{mask}");
+        }
+        for mask in ["", "F80", "0F801", "+801", "G801"] {
+            assert_eq!(dolby_channels(mask), None, "{mask:?}");
+        }
+    }
+
+    #[test]
+    fn content_types() {
+        let kind = |mime, codecs| content_type(Some(mime), codecs);
+        assert_eq!(kind("video/mp4", None), Some(ContentType::Video));
+        assert_eq!(kind("Audio/webm", None), Some(ContentType::Audio));
+        assert_eq!(kind("text/vtt", None), Some(ContentType::Text));
+        assert_eq!(kind("image/jpeg", None), Some(ContentType::Image));
+        assert_eq!(
+            kind("application/mp4", Some("stpp.ttml.im1t")),
+            Some(ContentType::Text)
+        );
+        assert_eq!(kind("application/ttml+xml", None), Some(ContentType::Text));
+        assert_eq!(
+            kind("application/mp4", None),
+            Some(ContentType::Other("application/mp4".to_owned()))
+        );
+        assert_eq!(content_type(None, Some("avc1")), None);
+    }
+}

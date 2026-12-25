@@ -1,1 +1,215 @@
 //! A DASH manifest parser: the text of an MPD in, typed data out.
+//!
+//! Written from ISO/IEC 23009-1. This crate does no I/O and has no async
+//! code: the caller fetches the manifest and hands over its text and the URL
+//! it came from. Every link in the result is resolved against that URL and
+//! the `BaseURL`s in the manifest.
+//!
+//! ```
+//! use allmedia_dash::{Url, parse};
+//!
+//! let text = r#"<MPD type="static" mediaPresentationDuration="PT10S">
+//!   <Period>
+//!     <AdaptationSet mimeType="video/mp4">
+//!       <SegmentTemplate timescale="1000" duration="4000"
+//!         initialization="$RepresentationID$/init.mp4" media="$RepresentationID$/$Number%03d$.m4s"/>
+//!       <Representation id="720p" bandwidth="2500000" width="1280" height="720" codecs="avc1.64001f"/>
+//!     </AdaptationSet>
+//!   </Period>
+//! </MPD>"#;
+//! let manifest = parse(text, &Url::parse("https://media.example/show/manifest.mpd")?)?;
+//!
+//! let quality = &manifest.periods[0].adaptation_sets[0].representations[0];
+//! assert_eq!(quality.height, Some(720));
+//!
+//! let segments = quality.segments()?;
+//! let init = segments.initialization().ok_or("no initialization section")?;
+//! assert_eq!(init.url.as_str(), "https://media.example/show/720p/init.mp4");
+//! let segments = segments.collect::<Result<Vec<_>, _>>()?;
+//! assert_eq!(segments.len(), 3);
+//! assert_eq!(segments[2].url.as_str(), "https://media.example/show/720p/003.m4s");
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! # What is refused, and what is let through
+//!
+//! Real manifests are sloppy, so the parser is strict only where a mistake
+//! would end in wrong bytes on disk. This is every refusal of [`parse`]:
+//!
+//! - **Not a manifest**: no `MPD` element at the root; no `Period`.
+//! - **XML**: tags that do not match or do not end; an attribute without a
+//!   value in quotes, written twice, or with a `<` in it; an entity that is
+//!   not one of the five named ones or a character number; a `DOCTYPE` or
+//!   another declaration.
+//! - **`xlink:href`** on a `Period`, `AdaptationSet`, `SegmentList` or
+//!   `SegmentTimeline`: the element is in another document. (The one link
+//!   that stands for nothing, `urn:mpeg:dash:resolve-to-zero:2013`, is
+//!   followed: the element is left out.)
+//! - **Times**: a `mediaPresentationDuration`, or a `start` or `duration` of
+//!   a `Period`, that is not an ISO 8601 duration, or counts years or
+//!   months.
+//! - **Links**: a `BaseURL`, an initialization section or a template's first
+//!   segment that cannot be resolved; a link longer than
+//!   [`Limits::MAX_LINK_BYTES`].
+//! - **No place**: a representation, a `SegmentURL` or an `Initialization`
+//!   that has neither a link of its own nor a `BaseURL` anywhere above it.
+//! - **Segments in general**: two of `SegmentBase`, `SegmentList` and
+//!   `SegmentTemplate` in one element; a `timescale`, `duration`,
+//!   `startNumber`, `endNumber` or `presentationTimeOffset` that is not a
+//!   whole number; a `timescale` or `duration` of 0; times and numbers that
+//!   run past 64 bits.
+//! - **`Initialization` and `SegmentURL`**: a byte range that is not
+//!   `first-last`; a `SegmentURL` with neither `media` nor `mediaRange`
+//!   among others.
+//! - **`SegmentTemplate`**: no `media`; a placeholder that is not known, has
+//!   no partner `$`, or a format other than `%0Nd`; `$RepresentationID$` or
+//!   `$Bandwidth$` where the representation has none; `$Number$` or `$Time$`
+//!   in `initialization`; the same link for several segments; `$Time$` with
+//!   no times, or with a fixed duration and a `presentationTimeOffset`.
+//! - **`SegmentTimeline`**: an `S` without `d`; a `t`, `d`, `r` or `n` that
+//!   is not a whole number; a `d` of 0 that repeats; a negative `r` when the
+//!   next `S` has no `t` or does not start later.
+//! - **Size**: more than [`Limits::max_segments`] segments in one
+//!   representation; more than [`Limits::max_entries`] periods, adaptation
+//!   sets and representations together; more elements, deeper nesting or
+//!   longer attributes than [`Limits`] allows.
+//!
+//! [`Representation::segments`] adds one: a list that goes on to the end of a
+//! period with no known end. An item of the list is an error when its link
+//! cannot be resolved.
+//!
+//! Everything else is let through:
+//!
+//! - **Read as if it were right**: a byte-order mark; any namespace prefix,
+//!   or none; a bare `&` in a link; elements and attributes this crate does
+//!   not know; anything after the end of the `MPD` element.
+//! - **Read as absent**: descriptive values that are missing or malformed (a
+//!   `bandwidth` that is not a number), and an `indexRange` that cannot be
+//!   read: the file is then fetched whole.
+//! - **The first of several**: `BaseURL`s side by side, which are the same
+//!   files on other servers. A `SegmentTimeline` beside a `duration` is the
+//!   one that counts.
+//!
+//! The parser never panics, whatever the text, and does not call itself, so
+//! no nesting overflows the stack. It never sizes an allocation from a
+//! number in the text, and [`Limits`] bounds how much it keeps.
+//!
+//! # Protection
+//!
+//! [`Representation::protection`] and [`Manifest::protection`] say whether a
+//! stream is clear or under DRM, and name the system. Any
+//! `ContentProtection` counts, the generic `mp4protection` one alone too.
+//! This crate decrypts nothing and does not hand out what a DRM client would
+//! need: key ids, `pssh` data and licence links are not in the result.
+//! [`protection`] answers the question alone, also for a manifest [`parse`]
+//! refuses.
+
+mod addressing;
+mod duration;
+mod error;
+mod index;
+mod manifest;
+mod parser;
+mod protection;
+mod template;
+mod xml;
+
+/// The URL type of this crate's API, from the `url` crate.
+pub use url::Url;
+
+pub use addressing::{
+    Addressing, ByteRange, Resource, Segment, SegmentBase, SegmentList, SegmentTemplate, Segments,
+    SingleFile,
+};
+pub use error::{DashError, IndexError};
+pub use index::{IndexReference, SegmentIndex, read_sidx};
+pub use manifest::{AdaptationSet, ContentType, FrameRate, Manifest, Period, Representation};
+pub use protection::{DrmSystem, Protection};
+
+/// How much of a manifest the parser takes before it gives up.
+///
+/// A manifest is small for what it describes: one attribute can ask for a
+/// million million segments. The limits keep a hostile or broken one from
+/// turning into a very large amount of work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Limits {
+    /// The most segments one representation may have. The default is
+    /// 100 000: more than two days of two-second segments.
+    pub max_segments: usize,
+    /// The most periods, adaptation sets and representations, counted
+    /// together. The default is 10 000.
+    pub max_entries: usize,
+    /// The most XML elements. The default is 500 000: a `SegmentTimeline`
+    /// may have one for each segment, in every adaptation set.
+    pub max_elements: usize,
+    /// How deep elements may be nested. The default is 64. A manifest goes
+    /// about 7 deep.
+    pub max_depth: usize,
+    /// The longest an attribute's value may be, in bytes as written. The
+    /// default is 65 536.
+    pub max_attribute_bytes: usize,
+}
+
+impl Limits {
+    /// The most attributes one element may have.
+    pub const MAX_ATTRIBUTES: usize = 128;
+
+    /// The longest a link may be as the manifest writes it, with all
+    /// placeholders filled in, and after it is resolved against the address
+    /// above it: 8192 bytes. Common servers refuse longer ones.
+    pub const MAX_LINK_BYTES: usize = 8 * 1024;
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_segments: 100_000,
+            max_entries: 10_000,
+            max_elements: 500_000,
+            max_depth: 64,
+            max_attribute_bytes: 64 * 1024,
+        }
+    }
+}
+
+/// Parses the text of a manifest that was fetched from `address`.
+///
+/// Links are resolved against `address` and the `BaseURL`s on the way to
+/// them. Uses the default [`Limits`].
+///
+/// # Errors
+///
+/// See [`DashError`] and the crate documentation for what is refused.
+pub fn parse(text: &str, address: &Url) -> Result<Manifest, DashError> {
+    parse_with(text, address, &Limits::default())
+}
+
+/// [`parse`] with limits of the caller's choosing.
+///
+/// # Errors
+///
+/// See [`DashError`] and the crate documentation for what is refused.
+pub fn parse_with(text: &str, address: &Url, limits: &Limits) -> Result<Manifest, DashError> {
+    parser::parse(text, address, limits)
+}
+
+/// What the `ContentProtection` elements of a manifest say, wherever they
+/// stand, and nothing else.
+///
+/// [`Manifest::protection`] gives the same answer for a manifest that
+/// [`parse`] reads. This one needs only the XML to be in order, so a
+/// protected stream can be named as such even when its segments are
+/// described in a way that is refused.
+///
+/// # Errors
+///
+/// When the text is not a manifest, not well-formed XML, or larger than the
+/// default [`Limits`] allow.
+pub fn protection(text: &str) -> Result<Protection, DashError> {
+    parser::protection(text, &Limits::default())
+}
+
+/// The examples in the README are compiled and run with the doc tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod readme {}
