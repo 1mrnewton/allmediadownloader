@@ -28,6 +28,11 @@ const REST: Duration = Duration::from_secs(30);
 /// A peer that rejected this many times in a row is given up.
 const MAX_REFUSALS: u32 = 5;
 
+/// How long the copy whose turn it is may stay as it is, if others wait for
+/// theirs. A peer is given up after 70 seconds of silence, and it can take 20
+/// until it is asked for a piece that others were asked for first.
+const PATIENCE: Duration = Duration::from_secs(90);
+
 /// How many of its last pieces tell how fast a peer is, at most.
 const RECENT: u32 = 16;
 
@@ -117,6 +122,10 @@ pub struct Fetch<K> {
     peers: BTreeMap<K, Peer<K>>,
     /// By the size that their peers claim.
     groups: BTreeMap<u32, Group<K>>,
+    /// The copy that others have to leave alone.
+    turn: Option<Turn<K>>,
+    /// The next number for those who wait for a turn.
+    next_ticket: u64,
     /// Findings that `poll` has not returned yet.
     found: VecDeque<Action<K>>,
     finished: bool,
@@ -124,9 +133,24 @@ pub struct Fetch<K> {
     now: Duration,
 }
 
+/// Which copy: the one that all peers of a size share, or that of one peer.
+type CopyOf<K> = (u32, Option<K>);
+
+/// One copy at a time is sure of its memory until it is complete, however
+/// fast the others are. All get their turn, one after the other, so liars
+/// cannot keep an honest peer from its end.
+#[derive(Debug)]
+struct Turn<K> {
+    copy: CopyOf<K>,
+    /// When a piece was added last, or the turn began.
+    grew: Duration,
+}
+
 /// The peers that claim one size.
 #[derive(Debug)]
 struct Group<K> {
+    /// The lower, the sooner it is the turn of the shared copy.
+    ticket: u64,
     /// The copy they all add to. Stays empty once `alone` is set.
     shared: Assembly<K>,
     /// A shared copy was wrong, so each peer fills its own.
@@ -135,9 +159,10 @@ struct Group<K> {
     sums: Vec<Sum<K>>,
 }
 
-impl<K> Default for Group<K> {
-    fn default() -> Self {
+impl<K> Group<K> {
+    fn new(ticket: u64) -> Self {
         Self {
+            ticket,
             shared: Assembly::default(),
             alone: false,
             sums: Vec::new(),
@@ -191,8 +216,13 @@ struct Peer<K> {
     until: Duration,
     /// Pieces that it seems to have forgotten. They are welcome all the same.
     lost: BTreeSet<u32>,
-    /// How many requests it has had in all.
+    /// The lower, the sooner it is the turn of its own copy.
+    ticket: u64,
+    /// How many requests it has had for a copy whose turn it was not.
     asked: u32,
+    /// How many it has had for a copy whose turn it was, since the shared one
+    /// was wrong last.
+    asked_in_turn: u32,
     /// How often in a row it let the time pass.
     silent: u32,
     /// How often in a row it rejected.
@@ -210,14 +240,16 @@ struct Peer<K> {
 }
 
 impl<K: Copy + Eq> Peer<K> {
-    fn new(size: u32) -> Self {
+    fn new(size: u32, ticket: u64) -> Self {
         Self {
             size,
+            ticket,
             state: State::Useful,
             owed: Vec::new(),
             until: Duration::ZERO,
             lost: BTreeSet::new(),
             asked: 0,
+            asked_in_turn: 0,
             silent: 0,
             refusals: 0,
             rest_until: Duration::ZERO,
@@ -228,9 +260,24 @@ impl<K: Copy + Eq> Peer<K> {
         }
     }
 
-    /// The most requests it ever gets.
-    fn allowance(&self) -> u32 {
-        4 * piece_count(self.size) + 16
+    /// True if it may get another request for a copy whose turn it is, or is
+    /// not. What it is asked for outside its turn can be lost to a faster
+    /// peer, so that never takes from what it needs in its turn. An honest
+    /// peer may give out everything only four times: twice is left for the
+    /// turns of the shared copy and of its own.
+    fn has_requests(&self, in_turn: bool) -> bool {
+        let pieces = piece_count(self.size);
+        if in_turn {
+            self.asked_in_turn < 4 * pieces + 16
+        } else {
+            self.asked < (2 * pieces).max(16)
+        }
+    }
+
+    /// True if something can still come of it.
+    fn is_useful(&self) -> bool {
+        let more = self.open() > 0 || self.has_requests(true) || self.has_requests(false);
+        self.state == State::Useful && more
     }
 
     /// The requests that are expected to be answered.
@@ -241,18 +288,16 @@ impl<K: Copy + Eq> Peer<K> {
     /// What it owes counts, also when it is late: a slow peer sends that
     /// first, and more requests would only make its queue longer. One that has
     /// gone silent may have forgotten all, so it gets one more.
-    fn may_be_asked(&self, now: Duration) -> bool {
+    fn may_be_asked(&self, in_turn: bool, now: Duration) -> bool {
         let room = if self.silent == 0 {
             self.owed.len() < MAX_OPEN
         } else {
             self.open() == 0
         };
-        room && self.state == State::Useful
-            && self.rest_until <= now
-            && self.asked < self.allowance()
+        room && self.state == State::Useful && self.rest_until <= now && self.has_requests(in_turn)
     }
 
-    fn ask(&mut self, piece: u32, now: Duration) {
+    fn ask(&mut self, piece: u32, in_turn: bool, now: Duration) {
         if self.open() == 0 {
             self.until = now + TIMEOUT * (1 << self.silent.min(MAX_SILENT));
         }
@@ -261,7 +306,11 @@ impl<K: Copy + Eq> Peer<K> {
             since: now,
             late: false,
         });
-        self.asked += 1;
+        if in_turn {
+            self.asked_in_turn += 1;
+        } else {
+            self.asked += 1;
+        }
         self.works_since.get_or_insert(now);
     }
 
@@ -316,11 +365,11 @@ impl<K: Copy + Eq> Peer<K> {
     }
 }
 
-/// How much a copy deserves its memory: the smaller the more. Copies of peers
-/// that were given up, and of a size that nobody claims now, come last, then
-/// the larger sizes, and of one size those that will take the longest. Slow
-/// peers cannot keep the memory from a fast one that way, however much of it
-/// they have filled.
+/// How much a copy deserves its memory when it is not its turn: the smaller
+/// the more. Copies of peers that were given up, and of a size that nobody
+/// claims now, come last, then the larger sizes, and of one size those that
+/// will take the longest. Slow peers cannot keep the memory from a fast one
+/// that way, however much of it they have filled.
 type Rank<K> = (bool, u32, Duration, Option<K>);
 
 impl<K: Copy + Ord> Fetch<K> {
@@ -342,6 +391,8 @@ impl<K: Copy + Ord> Fetch<K> {
             info_hash,
             peers: BTreeMap::new(),
             groups: BTreeMap::new(),
+            turn: None,
+            next_ticket: 0,
             found: VecDeque::new(),
             finished: false,
             now: Duration::ZERO,
@@ -374,12 +425,20 @@ impl<K: Copy + Ord> Fetch<K> {
             }
             return;
         }
-        self.peers.insert(peer, Peer::new(size));
+        let ticket = self.ticket();
+        self.peers.insert(peer, Peer::new(size, ticket));
         if size == 0 || size > Self::MAX_SIZE {
             self.blame(peer, size, Fault::Size(size));
         } else {
-            self.groups.entry(size).or_default();
+            let group = self.groups.entry(size);
+            group.or_insert_with(|| Group::new(ticket));
         }
+    }
+
+    /// The last place among those who wait for a turn.
+    fn ticket(&mut self) -> u64 {
+        self.next_ticket += 1;
+        self.next_ticket
     }
 
     /// A peer sent a piece: the fields of a [`MetadataMessage::Data`]. What
@@ -414,7 +473,9 @@ impl<K: Copy + Ord> Fetch<K> {
         sender.refusals = 0;
         sender.has_sent();
 
-        let group = self.groups.entry(size).or_default();
+        let Some(group) = self.groups.get_mut(&size) else {
+            return;
+        };
         if group.alone {
             if !sender.own.has(piece) && self.make_room(peer, data.len()) {
                 self.add_alone(peer, size, piece, data);
@@ -476,6 +537,7 @@ impl<K: Copy + Ord> Fetch<K> {
             return None;
         }
         self.expire();
+        self.take_turns();
         self.ask()
     }
 
@@ -491,6 +553,7 @@ impl<K: Copy + Ord> Fetch<K> {
                 let stale = owed.map(|owed| owed.since + TIMEOUT);
                 stale.chain(until).chain(rest)
             })
+            .chain(self.turn_ends())
             .filter(|time| *time > self.now)
             .min()
     }
@@ -499,9 +562,10 @@ impl<K: Copy + Ord> Fetch<K> {
     /// a peer that [`arrived`](Self::arrived) later can help then.
     pub fn needs_peers(&self) -> bool {
         !self.finished
-            && self.peers.values().all(|peer| {
-                peer.open() == 0 && (peer.state != State::Useful || peer.asked >= peer.allowance())
-            })
+            && self
+                .peers
+                .values()
+                .all(|peer| peer.open() == 0 && !peer.is_useful())
     }
 
     /// True once the dictionary has been found. Nothing happens after that.
@@ -528,19 +592,40 @@ impl<K: Copy + Ord> Fetch<K> {
     /// Names a peer that claimed `size`, and forgets what it sent.
     fn blame(&mut self, peer: K, size: u32, fault: Fault) {
         if let Some(bad) = self.peers.get_mut(&peer) {
-            *bad = Peer::new(bad.size);
+            *bad = Peer::new(bad.size, bad.ticket);
             bad.state = State::Bad;
         }
         if let Some(group) = self.groups.get_mut(&size) {
             group.shared.remove_sender(peer);
             group.sums.retain(|sum| sum.from != peer);
+            if !group.alone {
+                self.start_again(size);
+            }
         }
         self.found.push_back(Action::Fault { peer, fault });
         self.tidy();
     }
 
+    /// Pieces of the shared copy were false, so what its peers were asked for
+    /// may have been in vain. That happens once for each peer that is named,
+    /// and once when the peers go on alone.
+    fn start_again(&mut self, size: u32) {
+        let peers = self.peers.values_mut();
+        for peer in peers.filter(|peer| peer.size == size) {
+            peer.asked_in_turn = 0;
+        }
+    }
+
+    /// Notes that a copy has got a piece.
+    fn has_grown(&mut self, copy: CopyOf<K>) {
+        if let Some(turn) = self.turn.as_mut().filter(|turn| turn.copy == copy) {
+            turn.grew = self.now;
+        }
+    }
+
     /// Adds to the copy that all peers of a size share.
     fn add_shared(&mut self, peer: K, size: u32, piece: u32, data: &[u8]) {
+        self.has_grown((size, None));
         let Some(group) = self.groups.get_mut(&size) else {
             return;
         };
@@ -569,10 +654,12 @@ impl<K: Copy + Ord> Fetch<K> {
                 sender.own.add(piece, from, data);
             }
         }
+        self.start_again(size);
     }
 
     /// Adds to the copy that only this peer fills.
     fn add_alone(&mut self, peer: K, size: u32, piece: u32, data: &[u8]) {
+        self.has_grown((size, Some(peer)));
         let Some(sender) = self.peers.get_mut(&peer) else {
             return;
         };
@@ -637,35 +724,106 @@ impl<K: Copy + Ord> Fetch<K> {
                 continue;
             }
             peer.silent += u32::from(silent);
-            let spent = peer.asked >= peer.allowance() && peer.open() == 0;
-            if peer.silent >= MAX_SILENT || spent {
+            if peer.silent >= MAX_SILENT {
                 peer.state = State::GivenUp;
             }
         }
     }
 
-    /// Opens one more request, at the peer that has the fewest. Of those that
-    /// fill their own copies, first at the one that will be ready first.
+    /// The copy that a peer adds to.
+    fn copy_of(&self, key: K, peer: &Peer<K>) -> CopyOf<K> {
+        (peer.size, self.is_alone(peer.size).then_some(key))
+    }
+
+    fn has_turn(&self, copy: CopyOf<K>) -> bool {
+        self.turn.as_ref().is_some_and(|turn| turn.copy == copy)
+    }
+
+    /// The copy that has waited the longest for its turn, of those that a
+    /// peer can be asked for.
+    fn waits_for_turn(&self) -> Option<CopyOf<K>> {
+        let peers = self.peers.iter().filter(|(_, peer)| {
+            let rests = peer.rest_until > self.now;
+            peer.state == State::Useful && !rests && peer.has_requests(true)
+        });
+        let copies = peers.filter_map(|(key, peer)| {
+            let copy = self.copy_of(*key, peer);
+            let ticket = match copy.1 {
+                Some(_) => peer.ticket,
+                None => self.groups.get(&peer.size)?.ticket,
+            };
+            (!self.has_turn(copy)).then_some((ticket, copy))
+        });
+        copies.min().map(|(_, copy)| copy)
+    }
+
+    /// When the turn ends although its peers may still have something.
+    fn turn_ends(&self) -> Option<Duration> {
+        let turn = self.turn.as_ref()?;
+        self.waits_for_turn()?;
+        Some(turn.grew + PATIENCE)
+    }
+
+    /// Lets the next one have its turn if the last is through with it.
+    fn take_turns(&mut self) {
+        if let Some(turn) = &self.turn {
+            let copy = turn.copy;
+            let mut peers = self.peers.iter();
+            let goes_on = peers.any(|(key, peer)| {
+                let more = peer.open() > 0 || peer.has_requests(true);
+                self.copy_of(*key, peer) == copy && peer.state == State::Useful && more
+            });
+            if goes_on && self.turn_ends().is_none_or(|end| end > self.now) {
+                return;
+            }
+        }
+        let next = self.waits_for_turn();
+        if let Some(turn) = self.turn.take() {
+            let last = self.ticket();
+            let (size, key) = turn.copy;
+            if let Some(key) = key {
+                if let Some(peer) = self.peers.get_mut(&key) {
+                    peer.ticket = last;
+                }
+            } else if let Some(group) = self.groups.get_mut(&size) {
+                group.ticket = last;
+            }
+        }
+        self.turn = next.map(|copy| Turn {
+            copy,
+            grew: self.now,
+        });
+    }
+
+    /// Opens one more request. First for the copy whose turn it is, then at
+    /// the peer that has the fewest. Of those that fill their own copies,
+    /// first at the one that will be ready first.
     fn ask(&mut self) -> Option<Action<K>> {
         let peers = self.peers.iter();
         let mut free: Vec<_> = peers
-            .filter(|(_, peer)| peer.may_be_asked(self.now))
-            .map(|(key, peer)| {
-                let alone = self.is_alone(peer.size);
-                let needs = alone.then(|| peer.needs(self.now));
-                (peer.silent, needs, peer.open(), *key)
+            .filter_map(|(key, peer)| {
+                let copy = self.copy_of(*key, peer);
+                let in_turn = self.has_turn(copy);
+                let needs = copy.1.map(|_| peer.needs(self.now));
+                peer.may_be_asked(in_turn, self.now)
+                    .then(|| (!in_turn, peer.silent, needs, peer.open(), *key))
             })
             .collect();
         free.sort_unstable();
-        for (.., key) in free {
+        for (waits, .., key) in free {
             let Some(piece) = self.choose(key) else {
                 continue;
             };
             if !self.make_room(key, PIECE_SIZE) {
+                // Others have so many requests open that even a turn has to
+                // wait. The first that is answered or late makes room.
+                if let Some(turn) = self.turn.as_mut().filter(|_| !waits) {
+                    turn.grew = self.now;
+                }
                 continue;
             }
             if let Some(peer) = self.peers.get_mut(&key) {
-                peer.ask(piece, self.now);
+                peer.ask(piece, !waits, self.now);
             }
             return Some(Action::Ask { peer: key, piece });
         }
@@ -686,15 +844,23 @@ impl<K: Copy + Ord> Fetch<K> {
         let others = self.peers.iter();
         let others = others.filter(|(other, state)| **other != key && state.size == peer.size);
         if group.alone {
+            if self.has_turn((peer.size, Some(key))) {
+                return self.least(peer, &peer.own, |_| Some(0));
+            }
             // More copies than there is memory for would only push each other
-            // out. Those that are ready first go on, not those that were
-            // there first, or slow peers could make a fast one wait.
+            // out. One place is for the copy whose turn it is. Of the others,
+            // those that are ready first go on, not those that were there
+            // first, or slow peers could fill all the places.
             let mine = (peer.needs(self.now), key);
             let ahead = others.filter(|(key, other)| {
-                let busy = other.state == State::Useful && other.silent == 0 && other.open() > 0;
+                let waits = !self.has_turn((other.size, Some(**key)));
+                let busy =
+                    waits && other.state == State::Useful && other.silent == 0 && other.open() > 0;
                 busy && (other.needs(self.now), **key) < mine
             });
-            let copies = Self::MAX_MEMORY / (piece_count(peer.size) as usize * PIECE_SIZE);
+            let bytes = |size| piece_count(size) as usize * PIECE_SIZE;
+            let turn = self.turn.as_ref().map_or(0, |turn| bytes(turn.copy.0));
+            let copies = (Self::MAX_MEMORY - turn) / bytes(peer.size);
             if ahead.count() >= copies {
                 return None;
             }
@@ -712,9 +878,15 @@ impl<K: Copy + Ord> Fetch<K> {
                 *soon += usize::from(expected && owed.is_fresh(self.now));
             }
         }
+        // Any number of peers could take the last pieces upon them one after
+        // the other and send nothing. If that costs a turn its time, all are
+        // asked.
+        let turn = self.turn.as_ref();
+        let stands_still = turn
+            .is_some_and(|turn| turn.copy == (peer.size, None) && turn.grew + TIMEOUT <= self.now);
         self.least(peer, &group.shared, |piece| match asked.get(&piece) {
             None => Some(0),
-            Some((_, soon)) if *soon >= MAX_ASKED => None,
+            Some((_, soon)) if *soon >= MAX_ASKED && !stands_still => None,
             Some((all, _)) => Some(*all),
         })
     }
@@ -751,29 +923,29 @@ impl<K: Copy + Ord> Fetch<K> {
     }
 
     /// Sees to it that `bytes` more fit into the memory for the copy that
-    /// this peer adds to, at the cost of copies that deserve it less.
+    /// this peer adds to, at the cost of copies that deserve it less. If it is
+    /// the turn of that copy, no other deserves it more.
     fn make_room(&mut self, key: K, bytes: usize) -> bool {
         let Some(peer) = self.peers.get(&key) else {
             return false;
         };
-        let size = peer.size;
-        let mine: Rank<K> = if self.is_alone(size) {
-            (false, size, peer.needs(self.now), Some(key))
-        } else {
-            (false, size, Duration::ZERO, None)
-        };
+        let copy = self.copy_of(key, peer);
+        let in_turn = self.has_turn(copy);
+        let needs = copy.1.map_or(Duration::ZERO, |_| peer.needs(self.now));
+        let mine: Rank<K> = (false, peer.size, needs, copy.1);
         loop {
             let open: usize = self.peers.values().map(Peer::open).sum();
             if self.memory() + open * PIECE_SIZE + bytes <= Self::MAX_MEMORY {
                 return true;
             }
             match self.least_deserving() {
-                Some(rank) if rank > mine => self.drop_copy(rank),
+                Some(rank) if in_turn || rank > mine => self.drop_copy(rank),
                 _ => return false,
             }
         }
     }
 
+    /// Of all copies but the one whose turn it is.
     fn least_deserving(&self) -> Option<Rank<K>> {
         let claimed = self.claimed();
         let groups = self.groups.iter();
@@ -784,10 +956,13 @@ impl<K: Copy + Ord> Fetch<K> {
         let own = peers
             .filter(|(_, peer)| peer.own.len() > 0)
             .map(|(key, peer)| {
-                let given_up = peer.state != State::Useful;
-                (given_up, peer.size, peer.needs(self.now), Some(*key))
+                let needs = peer.needs(self.now);
+                (!peer.is_useful(), peer.size, needs, Some(*key))
             });
-        shared.chain(own).max()
+        let copies = shared.chain(own);
+        copies
+            .filter(|(_, size, _, key)| !self.has_turn((*size, *key)))
+            .max()
     }
 
     fn drop_copy(&mut self, (_, size, _, key): Rank<K>) {
@@ -804,7 +979,7 @@ impl<K: Copy + Ord> Fetch<K> {
     fn claimed(&self) -> BTreeSet<u32> {
         let peers = self.peers.values();
         peers
-            .filter(|peer| peer.state == State::Useful)
+            .filter(|peer| peer.is_useful())
             .map(|peer| peer.size)
             .collect()
     }
