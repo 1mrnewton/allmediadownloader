@@ -14,7 +14,7 @@ use std::{
 use allmedia_ipc::{
     Claim, Client, ClientError, Error, Event, Listener, MAX_CLIENTS, Reply, Request, VERSION, claim,
 };
-use support::{Folder, LIMIT, primary, send};
+use support::{Folder, LIMIT, primary, secondary, send};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
@@ -139,15 +139,52 @@ async fn others_are_served_beside_broken_clients() {
 }
 
 #[tokio::test]
-async fn more_silent_clients_than_places_only_delay_the_others() {
+async fn more_silent_clients_than_places_hardly_delay_the_others() {
     let folder = Folder::new();
     let _listener = primary(&folder.endpoint()).await;
     let mut silent = Vec::new();
-    for _ in 0..(MAX_CLIENTS + 10) {
+    for _ in 0..(MAX_CLIENTS * 2) {
         silent.push(connect(&folder, &[]).await);
+        // The system's queue is short, so the listener must keep up.
+        tokio::task::yield_now().await;
     }
-    let client = Client::new(&folder.endpoint());
+    let started = Instant::now();
+    let client = secondary(&folder.endpoint()).await;
     assert_eq!(send(&client, &Request::Ping).await, Reply::Accepted);
+    // Well before the first of the others has had its time.
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+/// All places are taken, but not by silent clients.
+#[tokio::test]
+async fn clients_that_wait_for_the_app_are_not_sent_away() {
+    let folder = Folder::new();
+    let mut listener = primary(&folder.endpoint()).await;
+    let ask = || {
+        let client = Client::new(&folder.endpoint());
+        tokio::spawn(async move { send(&client, &Request::Show).await })
+    };
+    let clients: Vec<_> = (0..MAX_CLIENTS).map(|_| ask()).collect();
+    let mut answers = Vec::new();
+    while answers.len() < MAX_CLIENTS {
+        match timeout(LIMIT, listener.next()).await.unwrap() {
+            Some(Event::Request { answer, .. }) => answers.push(answer),
+            other => panic!("{other:?}"),
+        }
+    }
+    let late = ask();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    for answer in answers {
+        assert!(answer.accept());
+    }
+    for client in clients {
+        assert_eq!(client.await.unwrap(), Reply::Accepted);
+    }
+    match timeout(LIMIT, listener.next()).await.unwrap() {
+        Some(Event::Request { answer, .. }) => assert!(answer.accept()),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(late.await.unwrap(), Reply::Accepted);
 }
 
 #[tokio::test]

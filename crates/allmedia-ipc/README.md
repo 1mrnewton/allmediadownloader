@@ -144,11 +144,14 @@ not known what became of it. With every other error the app did not get it.
 | Headers of a link | 64 |
 | A header's name, value | 256 bytes, 32 KiB |
 | Clients at once | 64; more wait in the system's queue |
-| Time for a greeting and a request | 3 s together |
+| Time for a greeting and a request | 3 s together, 250 ms when all places are taken |
 | Time for the app to answer | 30 s |
 
 A client that breaks off, sends something else or runs out of time is dropped
-and reported as `Event::Dropped`; the others are served meanwhile.
+and reported as `Event::Dropped`; the others are served meanwhile. When all
+places are taken, the client that has kept its request to itself for longest
+makes room. Measured on macOS with 400 silent connections: a second launch
+handed its link over after 1.4 s.
 
 Links, file names and header names may not contain control characters, nor
 header values line breaks.

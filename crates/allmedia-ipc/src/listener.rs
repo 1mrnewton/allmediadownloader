@@ -1,13 +1,15 @@
 //! The side that is asked: the app.
 
-use std::{fmt, fs, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::VecDeque, fmt, fs, future::pending, path::PathBuf, sync::Arc, time::Duration,
+};
 
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite},
     select,
     sync::{mpsc, oneshot},
     task::{JoinHandle, JoinSet},
-    time::{sleep, timeout},
+    time::{Instant, sleep, sleep_until, timeout},
 };
 
 use crate::{
@@ -21,12 +23,16 @@ use crate::{
 };
 
 /// The most clients served at once. More wait in the system's queue until one
-/// of these is done, which the time limits below see to.
+/// of these is done, or is sent away because it says nothing.
 pub const MAX_CLIENTS: usize = 64;
 
 /// For the greeting and the request together. They come from this machine, so
 /// a client that means it needs a few milliseconds.
 const READ_LIMIT: Duration = Duration::from_secs(3);
+/// The same when all places are taken, so that silent clients can't hold up
+/// the others for long. With places left there is no hurry: the machine may
+/// be busy.
+const PATIENCE: Duration = Duration::from_millis(250);
 /// For a client to take in what is written to it.
 const WRITE_LIMIT: Duration = Duration::from_secs(3);
 /// For the app to answer a request.
@@ -152,13 +158,29 @@ async fn run(
     mut stopped: oneshot::Receiver<()>,
 ) {
     let mut clients = JoinSet::new();
+    // Those whose request has not come yet, the oldest first.
+    let mut silent: VecDeque<Silent> = VecDeque::new();
     loop {
+        silent.retain(|client| !client.send_away.is_closed());
+        let full = clients.len() >= MAX_CLIENTS;
+        let oldest = silent.front().filter(|_| full).map(|client| client.since);
         select! {
             _ = &mut stopped => break,
             Some(_) = clients.join_next() => {}
-            accepted = acceptor.accept(), if clients.len() < MAX_CLIENTS => match accepted {
+            () = out_of_patience(oldest) => {
+                let client = silent.pop_front();
+                if client.is_some_and(|client| client.send_away.send(()).is_ok()) {
+                    // One place is enough; the next one may keep its own.
+                    let _ = clients.join_next().await;
+                }
+            }
+            accepted = acceptor.accept(), if !full => match accepted {
                 Ok(stream) => {
-                    clients.spawn(serve(stream, acceptor.guard(), token.clone(), events.clone()));
+                    let (send_away, sent_away) = oneshot::channel();
+                    let since = Instant::now();
+                    silent.push_back(Silent { since, send_away });
+                    let (guard, token) = (acceptor.guard(), token.clone());
+                    clients.spawn(serve(stream, guard, token, sent_away, events.clone()));
                 }
                 Err(error) => {
                     tracing::warn!(%error, "couldn't accept a client");
@@ -172,14 +194,29 @@ async fn run(
     let _ = timeout(CLOSE_LIMIT, rest).await;
 }
 
+struct Silent {
+    since: Instant,
+    /// Closed as soon as the client has sent its request or is gone.
+    send_away: oneshot::Sender<()>,
+}
+
+/// Never, if there is no `oldest`.
+async fn out_of_patience(oldest: Option<Instant>) {
+    match oldest {
+        Some(since) => sleep_until(since + PATIENCE).await,
+        None => pending().await,
+    }
+}
+
 async fn serve(
     mut stream: sys::ServerStream,
     guard: sys::Guard,
     token: Arc<Token>,
+    sent_away: oneshot::Receiver<()>,
     events: mpsc::Sender<Event>,
 ) {
     let served = match guard.check(&stream) {
-        Ok(true) => talk(&mut stream, &token, &events).await,
+        Ok(true) => talk(&mut stream, &token, sent_away, &events).await,
         Ok(false) => Ok(()),
         Err(e) => Err(e),
     };
@@ -193,22 +230,30 @@ async fn serve(
 async fn talk<S>(
     stream: &mut S,
     token: &Token,
+    sent_away: oneshot::Receiver<()>,
     events: &mpsc::Sender<Event>,
 ) -> Result<(), ClientError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let request = match timeout(READ_LIMIT, receive(stream, token)).await {
-        Ok(Ok(Some(request))) => request,
+    let received = async {
+        select! {
+            biased;
+            received = timeout(READ_LIMIT, receive(stream, token)) => received.ok(),
+            Ok(()) = sent_away => None,
+        }
+    };
+    let request = match received.await {
+        Some(Ok(Some(request))) => request,
         // It only wanted to know whether somebody is here.
-        Ok(Ok(None)) => return Ok(()),
-        Ok(Err(error)) => {
+        Some(Ok(None)) => return Ok(()),
+        Some(Err(error)) => {
             if let ClientError::Version { .. } = error {
                 leave(stream).await;
             }
             return Err(error);
         }
-        Err(_) => return Err(ClientError::TooSlow),
+        None => return Err(ClientError::TooSlow),
     };
     let reply = match request {
         Ok(Request::Ping) => Some(Reply::Accepted),
