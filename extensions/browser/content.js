@@ -112,6 +112,7 @@ globalThis.AllMedia.watch = (window, runtime) => {
       if (busy || id === null) return;
       const player = current;
       busy = true;
+      window.clearTimeout(hiding);
       show("sending", words.sending);
       const said = outcome(await ask({ type: "download", id }));
       say(said, () => {
