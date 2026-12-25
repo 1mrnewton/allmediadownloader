@@ -407,7 +407,7 @@ fn on_lines(raw: &[u8], lines: &[Line]) -> (f64, u32) {
     // What each still has to send, and when the first of it is through.
     let mut queues: Vec<VecDeque<u32>> = vec![VecDeque::new(); lines.len()];
     let mut through = vec![Duration::ZERO; lines.len()];
-    let mut asked = vec![0; lines.len()];
+    let mut asked = vec![0u32; lines.len()];
     let mut lied = vec![false; lines.len()];
     let takes = |peer: usize, piece| {
         let length = MetadataMessage::piece_len(size, piece).expect("it is one of them");
