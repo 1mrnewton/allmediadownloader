@@ -18,7 +18,7 @@
 use allmedia_hls::AttributeList;
 use url::{Position, Url};
 
-use crate::{Limits, StreamError};
+use crate::{Limits, StreamError, request::is_http};
 
 /// The tags the parser reads as a list of attributes and that carry a link.
 /// A key and a section are kept once, however many segments share them, but
@@ -152,8 +152,10 @@ fn written_out(link: &str, base: &Url) -> u64 {
             // The parser does not keep it either.
             return 0;
         };
-        // As it was written: it fits the room it got at the start.
-        if full.as_str() == link {
+        // An http link that is written out as it stands fits the room it got
+        // at the start, which is its own length. Other kinds of link may be
+        // put together anew: a `file` link ends up with twice the room.
+        if full.as_str() == link && is_http(&full) {
             return link.len() as u64;
         }
         full.as_str().len()
@@ -336,6 +338,12 @@ mod tests {
             // Written out and taken away again.
             "\u{fc}\u{fc}\u{fc}\u{fc}\u{fc}\u{fc}\u{fc}\u{fc}/../a",
             "//h/\u{fc}\u{fc}\u{fc}\u{fc}\u{fc}\u{fc}\u{fc}\u{fc}/../a",
+            // Written out as they stand, and yet a `file` link takes more.
+            "skd://key-server.example/one/two/three/four/five",
+            "data:text/plain;base64,QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=",
+            "urn:uuid:94ce86fb-07ff-4f43-adb8-93d2fa968ca2",
+            "file:///a/folder/with/a/long/name/and/a/file/seg-0.ts",
+            "ftp://media.example/a/folder/with/a/long/name/seg-0.ts",
         ]
         .map(str::to_owned);
         // Host names that grow: each label a sign that stands for several
