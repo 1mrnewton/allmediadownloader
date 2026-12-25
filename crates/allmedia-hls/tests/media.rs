@@ -2,6 +2,8 @@
 
 #![allow(clippy::unwrap_used)]
 
+use std::sync::Arc;
+
 use allmedia_hls::{ByteRange, MediaPlaylist, Playlist, PlaylistType, Protection, parse};
 use url::Url;
 
@@ -239,6 +241,89 @@ fn a_range_with_no_offset_carries_on_after_one_with_an_offset() {
         ranges(&media(text)),
         [Some((100, 4_000)), Some((50, 4_100)), Some((25, 10))]
     );
+}
+
+#[test]
+fn a_map_applies_to_the_segments_after_it_until_the_next_one() {
+    let text = "#EXTM3U\n\
+        #EXT-X-VERSION:7\n\
+        #EXT-X-TARGETDURATION:4\n\
+        #EXTINF:4,\n\
+        intro.ts\n\
+        #EXT-X-MAP:URI=\"init/video-a.mp4?v=2\"\n\
+        #EXTINF:4,\n\
+        a-1.m4s\n\
+        #EXTINF:4,\n\
+        a-2.m4s\n\
+        #EXT-X-DISCONTINUITY\n\
+        #EXT-X-MAP:URI=\"/packed/all.mp4\",BYTERANGE=\"812@0\"\n\
+        #EXTINF:4,\n\
+        #EXT-X-BYTERANGE:40000@812\n\
+        /packed/all.mp4\n\
+        #EXTINF:4,\n\
+        #EXT-X-BYTERANGE:38000\n\
+        /packed/all.mp4\n\
+        #EXT-X-ENDLIST\n";
+    let media = media(text);
+    let maps: Vec<Option<&str>> = media
+        .segments
+        .iter()
+        .map(|segment| segment.map.as_ref().map(|map| map.uri.as_str()))
+        .collect();
+    assert_eq!(
+        maps,
+        [
+            None, // the map comes after this segment
+            Some("https://media.test/vod/show-42/720p/init/video-a.mp4?v=2"),
+            Some("https://media.test/vod/show-42/720p/init/video-a.mp4?v=2"),
+            Some("https://media.test/packed/all.mp4"),
+            Some("https://media.test/packed/all.mp4"),
+        ]
+    );
+
+    let first = media.segments[1].map.as_ref().unwrap();
+    assert_eq!(first.byte_range, None, "the whole file");
+    assert!(
+        Arc::ptr_eq(first, media.segments[2].map.as_ref().unwrap()),
+        "shared, not copied"
+    );
+
+    let second = media.segments[3].map.as_ref().unwrap();
+    assert_eq!(
+        second.byte_range,
+        Some(ByteRange {
+            length: 812,
+            offset: 0
+        })
+    );
+    assert_eq!(
+        ranges(&media)[3..],
+        [Some((40_000, 812)), Some((38_000, 40_812))]
+    );
+}
+
+#[test]
+fn a_map_range_with_no_offset_starts_at_the_top() {
+    let text = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\",BYTERANGE=\"720\"\n#EXTINF:2,\ns.m4s\n";
+    let media = media(text);
+    let map = media.segments[0].map.as_ref().unwrap();
+    assert_eq!(
+        map.byte_range,
+        Some(ByteRange {
+            length: 720,
+            offset: 0
+        })
+    );
+    assert_eq!(
+        map.uri.as_str(),
+        "https://media.test/vod/show-42/720p/init.mp4"
+    );
+}
+
+#[test]
+fn a_map_no_segment_follows_changes_nothing() {
+    let text = "#EXTM3U\n#EXTINF:2,\na.ts\n#EXT-X-MAP:URI=\"late.mp4\"\n";
+    assert_eq!(media(text).segments[0].map, None);
 }
 
 #[test]
