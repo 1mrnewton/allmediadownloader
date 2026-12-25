@@ -144,6 +144,37 @@ fn unescape(s: &str) -> String {
         .replace("&amp;", "&")
 }
 
+/// `Wed May 15 06:53:20 +0000 2024`, the site's way of writing when a post
+/// was made, as Unix seconds. It is always in UTC.
+fn timestamp(created_at: &str) -> Option<i64> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let parts: Vec<&str> = created_at.split_whitespace().collect();
+    let [_weekday, month, day, clock, "+0000", year] = parts.as_slice() else {
+        return None;
+    };
+    let month = i64::try_from(MONTHS.iter().position(|m| m == month)?).ok()? + 1;
+    let day: i64 = day.parse().ok().filter(|d| (1..=31).contains(d))?;
+    let year: i64 = year.parse().ok().filter(|y| (1970..=9999).contains(y))?;
+    let clock: Vec<i64> = clock.split(':').filter_map(|n| n.parse().ok()).collect();
+    let [hour @ 0..=23, minute @ 0..=59, second @ 0..=60] = clock.as_slice() else {
+        return None;
+    };
+    // Days since 1970-01-01, counting years from March so that the leap day
+    // comes last.
+    let (y, m) = if month > 2 {
+        (year, month - 3)
+    } else {
+        (year - 1, month + 9)
+    };
+    let (era, year_of_era) = (y.div_euclid(400), y.rem_euclid(400));
+    let day_of_year = (153 * m + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    Some(days * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
 /// A string with something in it.
 fn text(v: &Value) -> Option<&str> {
     v.as_str().map(str::trim).filter(|s| !s.is_empty())
@@ -296,6 +327,24 @@ mod tests {
             post_text(&long).as_deref(),
             Some("The first words and all the rest https://example.com/more")
         );
+    }
+
+    #[test]
+    fn times() {
+        for (written, want) in [
+            ("Wed May 15 06:53:20 +0000 2024", Some(1_715_756_000)),
+            ("Thu Jan 01 00:00:00 +0000 1970", Some(0)),
+            ("Tue Feb 29 23:59:59 +0000 2000", Some(951_868_799)),
+            ("Tue Mar 21 20:50:14 +0000 2006", Some(1_142_974_214)),
+            ("Fri Dec 25 12:00:00 +0000 2026", Some(1_798_200_000)),
+            ("Wed May 15 06:53:20 +0100 2024", None),
+            ("Wed Mai 15 06:53:20 +0000 2024", None),
+            ("Wed May 15 06:53 +0000 2024", None),
+            ("2024-05-15T06:53:20Z", None),
+            ("", None),
+        ] {
+            assert_eq!(timestamp(written), want, "{written}");
+        }
     }
 
     #[test]
