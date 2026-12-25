@@ -7,14 +7,15 @@ use std::{
 };
 
 use allmedia_engine::{Outcome, ProbeInfo, ResumeState, SpeedMeter, sanitize_filename};
-use allmedia_extract::Selector;
+use allmedia_extract::{Selector, types::MediaInfo};
 use allmedia_net::Url;
 use allmedia_store::{JobId, JobState, ProgressUpdate};
 use tracing::{info, warn};
 
-use super::{Actor, Phase, Run, progress::resume_update};
+use super::{Actor, Entry, Phase, Run, progress::resume_update};
 use crate::{
     Failure, FailureKind,
+    choice::Offer,
     failure::CRASHED,
     media::{Facts, Plan, link_request},
     naming::unique_dest,
@@ -68,18 +69,12 @@ impl Actor {
                 })
                 .ok()
         });
-        let selector = match &entry.meta.selector {
-            None => self.media.default_selector(),
-            Some(text) => match Selector::parse(text) {
-                Ok(selector) => Arc::new(selector),
-                Err(e) => {
-                    // `add` checks it; a selector from another version of
-                    // the app may not read here.
-                    let failure = Failure::new(FailureKind::Other, e.to_string());
-                    self.fail(id, failure).await;
-                    return;
-                }
-            },
+        let selector = match self.selector_of(entry) {
+            Ok(selector) => selector,
+            Err(failure) => {
+                self.fail(id, failure).await;
+                return;
+            }
         };
         let plan = Plan {
             selector,
@@ -94,6 +89,8 @@ impl Actor {
             itx: self.itx.clone(),
             link,
             plan,
+            // A job that has a file already is past the question.
+            ask: entry.meta.ask && entry.rec.dest.is_none(),
             connections: usize::from(entry.rec.connections.max(1)),
             resume,
         };
@@ -113,6 +110,18 @@ impl Actor {
         self.set_state(id, JobState::Probing).await;
     }
 
+    /// The job's own selector, or the app's.
+    pub(super) fn selector_of(&self, entry: &Entry) -> Result<Arc<Selector>, Failure> {
+        match &entry.meta.selector {
+            None => Ok(self.media.default_selector()),
+            // It was checked when it was given; one from another version of
+            // the app may not read here.
+            Some(text) => Selector::parse(text)
+                .map(Arc::new)
+                .map_err(|e| Failure::new(FailureKind::Other, e.to_string())),
+        }
+    }
+
     // ---- messages from download tasks -------------------------------------
 
     pub(super) async fn internal(&mut self, msg: Internal) {
@@ -124,6 +133,15 @@ impl Actor {
             } => {
                 if self.run_mut(id, generation).is_some() {
                     self.learned(id, facts).await;
+                }
+            }
+            Internal::Offered {
+                id,
+                generation,
+                info,
+            } => {
+                if self.run_mut(id, generation).is_some() {
+                    self.offered(id, *info).await;
                 }
             }
             Internal::NeedDest {
@@ -198,6 +216,23 @@ impl Actor {
             self.save_meta(id).await;
             self.announce(id);
         }
+    }
+
+    /// The run has ended with a choice for the user: the job waits, out of
+    /// the queue, until [`Actor::choose`].
+    async fn offered(&mut self, id: JobId, info: MediaInfo) {
+        let Some(entry) = self.jobs.get_mut(&id) else {
+            return;
+        };
+        entry.run = None;
+        entry.offer = Offer::new(info);
+        entry.meta.awaiting_choice = true;
+        // The mark first: a job that is saved as under way with the mark on
+        // it loads as waiting.
+        self.save_meta(id).await;
+        self.set_state(id, JobState::Paused).await;
+        self.schedule().await;
+        self.check_shutdown();
     }
 
     async fn assign_dest(

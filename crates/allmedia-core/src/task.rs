@@ -7,6 +7,7 @@ use allmedia_engine::{
     DownloadControl, DownloadRequest, Engine, EngineError, Outcome, ProbeInfo, Progress,
     ResumeState, Source, SourceRequest, UrlSource,
 };
+use allmedia_extract::types::MediaInfo;
 use allmedia_store::JobId;
 use tokio::{
     sync::{mpsc, oneshot, watch},
@@ -16,7 +17,7 @@ use tracing::error;
 
 use crate::{
     Failure,
-    media::{Download, Facts, Looked, Media, Plan},
+    media::{Download, Facts, Looked, Media, Plan, can_choose},
     naming::part_path,
     source::{PageSource, RefreshFailure},
 };
@@ -31,6 +32,13 @@ pub(crate) enum Internal {
         id: JobId,
         generation: u64,
         facts: Facts,
+    },
+    /// The page has been read and its media is the user's to choose from
+    /// ([`JobTask::ask`]). The run is over: no `Finished` follows.
+    Offered {
+        id: JobId,
+        generation: u64,
+        info: Box<MediaInfo>,
     },
     /// The probe finished; the actor decides where the file goes (it knows
     /// every other job's destination). `None` means "stop quietly".
@@ -93,6 +101,9 @@ pub(crate) struct JobTask {
     pub(crate) link: SourceRequest,
     /// How the job chooses its format.
     pub(crate) plan: Plan,
+    /// Stop once a media has been found, so that the user can choose its
+    /// format.
+    pub(crate) ask: bool,
     pub(crate) connections: usize,
     pub(crate) resume: Option<ResumeState>,
 }
@@ -130,7 +141,20 @@ impl JobTask {
             });
         };
 
-        let Looked { facts, download } = self.media.resolve(&self.link, &self.plan).await;
+        let Looked {
+            mut facts,
+            media,
+            download,
+        } = self.media.resolve(&self.link, &self.plan).await;
+        // If no format can be downloaded there is nothing to ask, and the
+        // job fails below with the reason.
+        let offered = media.filter(|info| self.ask && can_choose(info).is_ok());
+        if offered.is_some()
+            && let Some(facts) = &mut facts
+        {
+            // What the selector would take is not the user's choice.
+            facts.format = None;
+        }
         // An ordinary file has nothing to tell, and its link is all there
         // is. What was found on a page can be found there again when the
         // link stops working; the format is the one this run chose.
@@ -144,6 +168,14 @@ impl JobTask {
                 generation,
                 facts,
             });
+        }
+        if let Some(info) = offered {
+            let _ = self.itx.send(Internal::Offered {
+                id,
+                generation,
+                info,
+            });
+            return;
         }
         let Download { request, name } = match download {
             Ok(download) => download,

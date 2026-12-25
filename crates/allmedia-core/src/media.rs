@@ -20,10 +20,10 @@ pub enum Inspection {
     #[non_exhaustive]
     Media {
         info: Box<MediaInfo>,
-        /// The format a download of this link would take with the app's
-        /// default selector ([`crate::CoreConfig::format`]), or the failure
-        /// it would end in. A job with a selector of its own may choose
-        /// another.
+        /// The format a download would take if nobody chose one, or the
+        /// failure it would end in. [`crate::CoreHandle::inspect`] answers
+        /// for the app's default selector ([`crate::CoreConfig::format`]),
+        /// [`crate::CoreHandle::choices`] for the job's own if it has one.
         pick: Result<FormatPick, Failure>,
     },
     /// An ordinary file that a site shares on a page of its own.
@@ -44,6 +44,13 @@ pub enum Inspection {
         /// The link after redirects.
         url: Url,
     },
+}
+
+impl Inspection {
+    pub(crate) fn of_media(info: Box<MediaInfo>, selector: &Selector) -> Self {
+        let pick = pick(&info, selector).map(FormatPick::of);
+        Self::Media { info, pick }
+    }
 }
 
 /// What the core needs to find media behind links. Cheap to clone.
@@ -71,6 +78,9 @@ pub(crate) struct Looked {
     /// link is an ordinary file (looking again would find nothing new), or
     /// the look itself failed.
     pub(crate) facts: Option<Facts>,
+    /// The media on the page, with all its formats. `None` where there is
+    /// nothing to choose from.
+    pub(crate) media: Option<Box<MediaInfo>>,
     pub(crate) download: Result<Download, Failure>,
 }
 
@@ -86,6 +96,7 @@ impl From<Failure> for Looked {
     fn from(failure: Failure) -> Self {
         Self {
             facts: None,
+            media: None,
             download: Err(failure),
         }
     }
@@ -124,7 +135,7 @@ impl Media {
     /// if it is an ordinary file.
     pub(crate) async fn resolve(&self, link: &SourceRequest, plan: &Plan) -> Looked {
         let looked = match self.extract(link).await {
-            Ok(Extraction::Media(info)) => return media(&info, plan, link),
+            Ok(Extraction::Media(info)) => return media(info, plan, link),
             Ok(Extraction::File(file)) => shared_file(*file, link),
             Ok(Extraction::Playlist(_)) => {
                 return Failure::new(
@@ -139,6 +150,7 @@ impl Media {
             }
             Err(ExtractError::PlainFile(_)) => Looked {
                 facts: None,
+                media: None,
                 download: Ok(Download {
                     request: link.clone(),
                     name: None,
@@ -159,17 +171,16 @@ impl Media {
         self.registry.extract(&cx, &link.url).await
     }
 
-    /// What is behind `link`, without downloading it.
+    /// What is behind `link`, without downloading it, and what `selector`
+    /// would take of it.
     pub(crate) async fn inspect(
         &self,
         engine: &Engine,
         link: SourceRequest,
+        selector: &Selector,
     ) -> Result<Inspection, Failure> {
         match self.extract(&link).await {
-            Ok(Extraction::Media(info)) => {
-                let pick = pick(&info, &self.selector).map(FormatPick::of);
-                Ok(Inspection::Media { info, pick })
-            }
+            Ok(Extraction::Media(info)) => Ok(Inspection::of_media(info, selector)),
             Ok(Extraction::File(file)) => Ok(Inspection::File(file)),
             Ok(Extraction::Playlist(list)) => Ok(Inspection::Playlist(list)),
             Ok(Extraction::Redirect(url)) => Err(ExtractError::RedirectLoop(url).into()),
@@ -274,6 +285,7 @@ fn shared_file(file: FileInfo, link: &SourceRequest) -> Looked {
             site: file.extractor,
             ..Facts::default()
         }),
+        media: None,
         download: Ok(Download {
             request,
             name: (!name.is_empty()).then(|| name.to_owned()),
@@ -283,7 +295,7 @@ fn shared_file(file: FileInfo, link: &SourceRequest) -> Looked {
 
 /// The download of one format of `info`, the media at `link`, chosen by
 /// `plan`.
-fn media(info: &MediaInfo, plan: &Plan, link: &SourceRequest) -> Looked {
+fn media(info: Box<MediaInfo>, plan: &Plan, link: &SourceRequest) -> Looked {
     let title = info.title.trim();
     let mut facts = Facts {
         title: (!title.is_empty()).then(|| title.to_owned()),
@@ -293,8 +305,8 @@ fn media(info: &MediaInfo, plan: &Plan, link: &SourceRequest) -> Looked {
         format: None,
     };
     let chosen = match &plan.remembered {
-        Some(remembered) => same_format(info, remembered),
-        None => pick(info, &plan.selector),
+        Some(remembered) => same_format(&info, remembered),
+        None => pick(&info, &plan.selector),
     };
     let download = chosen.map(|format| {
         facts.format = Some(FormatPick::of(format));
@@ -314,7 +326,50 @@ fn media(info: &MediaInfo, plan: &Plan, link: &SourceRequest) -> Looked {
     });
     Looked {
         facts: Some(facts),
+        media: Some(info),
         download,
+    }
+}
+
+/// Whether there is anything to choose from: `Err` is why no format of
+/// `info` can be downloaded, whichever was chosen.
+pub(crate) fn can_choose(info: &MediaInfo) -> Result<(), Failure> {
+    if info.drm {
+        return Err(ExtractError::Drm.into());
+    }
+    if info.formats.is_empty() {
+        return Err(ExtractError::NoMedia(info.webpage_url.clone()).into());
+    }
+    if info.formats.iter().all(|f| f.protocol != Protocol::Http) {
+        return Err(stream_only());
+    }
+    Ok(())
+}
+
+/// The formats a user picked by their ids. `info` is what the page offered;
+/// without it only the run can tell whether it has them.
+pub(crate) fn pick_ids(
+    info: Option<&MediaInfo>,
+    ids: Vec<String>,
+) -> Result<FormatPick, CoreError> {
+    let id = match ids.as_slice() {
+        [] => return Err(CoreError::InvalidFormat("no format was chosen".into())),
+        [id] => id,
+        _ => return Err(CoreError::Failed(needs_merging())),
+    };
+    if info.is_some_and(|info| info.formats.iter().all(|f| f.id != *id)) {
+        let unknown = format!("this download has no format {id:?}");
+        return Err(CoreError::InvalidFormat(unknown));
+    }
+    let picked = FormatPick {
+        ids,
+        label: String::new(),
+    };
+    match info {
+        Some(info) => same_format(info, &picked)
+            .map(FormatPick::of)
+            .map_err(CoreError::Failed),
+        None => Ok(picked),
     }
 }
 
@@ -358,21 +413,13 @@ fn same_format<'a>(info: &'a MediaInfo, remembered: &FormatPick) -> Result<&'a F
 ///   cannot be had yet. A selector that asks for the picture alone (`bv`)
 ///   still gets it.
 pub(crate) fn pick<'a>(info: &'a MediaInfo, selector: &Selector) -> Result<&'a Format, Failure> {
-    if info.drm {
-        return Err(ExtractError::Drm.into());
-    }
-    if info.formats.is_empty() {
-        return Err(ExtractError::NoMedia(info.webpage_url.clone()).into());
-    }
+    can_choose(info)?;
     let files: Vec<Format> = info
         .formats
         .iter()
         .filter(|f| f.protocol == Protocol::Http)
         .cloned()
         .collect();
-    if files.is_empty() {
-        return Err(stream_only());
-    }
     let has_sound = info.formats.iter().any(|f| f.kind.has_audio());
     let has_video = info.formats.iter().any(|f| f.kind.has_video());
     let duration = info.duration_ms;

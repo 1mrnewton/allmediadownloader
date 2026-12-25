@@ -46,6 +46,14 @@ pub(crate) struct JobMeta {
     /// Why the job failed. Cleared when it is tried again.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) failure: Option<FailureKind>,
+    /// The user wants to choose the format ([`crate::AddRequest::ask`]) and
+    /// has not done so yet.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) ask: bool,
+    /// The page has been read and the job waits for that choice. Its state
+    /// is `Paused` meanwhile.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) awaiting_choice: bool,
 }
 
 impl JobMeta {
@@ -76,6 +84,8 @@ impl JobMeta {
             format: field(id, &mut map, "format"),
             selector: field(id, &mut map, "selector"),
             failure: field(id, &mut map, "failure"),
+            ask: field(id, &mut map, "ask").unwrap_or_default(),
+            awaiting_choice: field(id, &mut map, "awaiting_choice").unwrap_or_default(),
         }
     }
 
@@ -122,6 +132,8 @@ mod tests {
             }),
             selector: Some("b[height<=720]".into()),
             failure: Some(FailureKind::FormatGone),
+            ask: true,
+            awaiting_choice: true,
         };
         let text = meta.to_json().unwrap();
         assert_eq!(read(&text), meta);

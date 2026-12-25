@@ -30,6 +30,12 @@
 //! answers with are re-exported here, so an app needs no other crate to
 //! read them.
 //!
+//! ## Letting the user choose
+//!
+//! A job added with [`AddRequest::ask`] is read first and then waits, out of
+//! the queue, until [`CoreHandle::choose`] says which format to take. The
+//! wait outlives a restart.
+//!
 //! ## Threading
 //!
 //! The core runs on its own tokio runtime ([`Core::start`]) or inside an
@@ -45,6 +51,7 @@
 //! it gets `RecvError::Lagged`; call [`CoreHandle::list`] to resync.
 
 mod actor;
+mod choice;
 mod error;
 mod failure;
 mod media;
@@ -152,6 +159,29 @@ pub struct AddRequest {
     /// [`CoreConfig::format`]. The format chosen at the first look at the
     /// page stays the job's format for good.
     pub format: Option<String>,
+    /// Read the link and let the user choose before anything is downloaded.
+    ///
+    /// Once the page has been read, the job waits as [`JobState::Paused`]
+    /// with [`JobDetails::awaiting_choice`] set and leaves its queue slot to
+    /// the next one. [`CoreHandle::choices`] tells what it offers and
+    /// [`CoreHandle::choose`] starts it. A selector in
+    /// [`AddRequest::format`] is then only what `choices` suggests. A link to
+    /// an ordinary file has nothing to choose and downloads at once, and a
+    /// media no format of which can be downloaded fails.
+    pub ask: bool,
+}
+
+/// What the user picked for a job that waits for it
+/// ([`CoreHandle::choose`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Choice {
+    /// Whatever this selector takes, in the language of
+    /// [`allmedia_extract::Selector`].
+    Selector(String),
+    /// These formats, by [`Format::id`]. Only one for now: a video and its
+    /// sound cannot be merged yet.
+    Formats(Vec<String>),
 }
 
 impl AddRequest {
@@ -208,6 +238,9 @@ pub struct JobDetails {
     /// The job's place among the queued jobs, 1 for the next to start.
     /// `None` for a job that is not waiting in the queue.
     pub queue_position: Option<usize>,
+    /// The job's page has been read and the job, which is
+    /// [`JobState::Paused`], waits for [`CoreHandle::choose`].
+    pub awaiting_choice: bool,
     /// When the download completed, in Unix milliseconds.
     pub completed_at: Option<i64>,
 }
@@ -258,6 +291,8 @@ pub(crate) enum Command {
         headers: Vec<(String, String)>,
         reply: oneshot::Sender<Result<Inspection, CoreError>>,
     },
+    Choices(JobId, oneshot::Sender<Result<Inspection, CoreError>>),
+    Choose(JobId, Choice, oneshot::Sender<Result<(), CoreError>>),
     Settings(oneshot::Sender<Settings>),
     SetSpeedLimit(u64, oneshot::Sender<Result<(), CoreError>>),
     SetMaxActive(usize, oneshot::Sender<Result<(), CoreError>>),
@@ -352,6 +387,9 @@ impl CoreHandle {
 
     /// Re-queues a paused or failed job. A pause that has not come through
     /// yet is taken back: the job goes on, or stops and is queued again.
+    ///
+    /// A job that waits for a choice is not started by this
+    /// ([`CoreError::NotAllowed`]): it needs [`CoreHandle::choose`].
     pub async fn resume(&self, id: JobId) -> Result<(), CoreError> {
         self.ask(|r| Command::Resume(id, r)).await?
     }
@@ -401,6 +439,32 @@ impl CoreHandle {
         .await?
     }
 
+    /// What a job that waits for a choice ([`JobDetails::awaiting_choice`])
+    /// offers. [`CoreError::NotAllowed`] for any other job.
+    ///
+    /// This is what the job's page told when it was read. After a restart,
+    /// or when that is more than 5 minutes ago, the page is read again,
+    /// which can take as long and fail as [`CoreHandle::inspect`] does; the
+    /// job goes on waiting then.
+    pub async fn choices(&self, id: JobId) -> Result<Inspection, CoreError> {
+        self.ask(|r| Command::Choices(id, r)).await?
+    }
+
+    /// Takes the user's choice for a job that waits for one and puts the job
+    /// in the queue. The choice stays with the job for good.
+    ///
+    /// The job goes on waiting when the choice is refused:
+    ///
+    /// - [`CoreError::InvalidFormat`]: the selector doesn't parse, or the
+    ///   job has no format with that id.
+    /// - [`CoreError::Failed`]: nothing the page offered fits the selector,
+    ///   or the format can't be downloaded yet (more than one id, a stream).
+    ///
+    /// A job that doesn't wait is [`CoreError::NotAllowed`].
+    pub async fn choose(&self, id: JobId, choice: Choice) -> Result<(), CoreError> {
+        self.ask(|r| Command::Choose(id, choice, r)).await?
+    }
+
     pub async fn settings(&self) -> Result<Settings, CoreError> {
         self.ask(Command::Settings).await
     }
@@ -423,7 +487,8 @@ impl CoreHandle {
         self.ask(Command::PauseAll).await?
     }
 
-    /// Puts every paused download back in the queue. Like
+    /// Puts every paused download back in the queue, but for those that wait
+    /// for a choice ([`JobDetails::awaiting_choice`]). Like
     /// [`CoreHandle::pause_all`], it fails with [`CoreError::SomeRefused`]
     /// when some of them could not be resumed.
     pub async fn resume_all(&self) -> Result<(), CoreError> {

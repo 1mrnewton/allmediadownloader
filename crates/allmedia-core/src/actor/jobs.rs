@@ -9,8 +9,16 @@ use tracing::warn;
 
 use super::{Actor, Entry, Phase};
 use crate::{
-    AddRequest, CoreError, CoreEvent, media::parse_selector, meta::JobMeta, naming::part_path,
+    AddRequest, Choice, CoreError, CoreEvent,
+    choice::Offer,
+    media::{parse_selector, pick, pick_ids},
+    meta::JobMeta,
+    naming::part_path,
 };
+
+/// The answer to a question about the choice of a job that has none open.
+pub(super) const NOT_WAITING: CoreError =
+    CoreError::NotAllowed("this download isn't waiting for a choice");
 
 impl Actor {
     pub(super) async fn add(&mut self, req: AddRequest) -> Result<JobId, CoreError> {
@@ -22,6 +30,7 @@ impl Actor {
             parse_selector(selector)?;
             meta.selector = Some(selector.to_owned());
         }
+        meta.ask = req.ask;
         let mut rec = JobRecord::new(
             url.as_str(),
             req.dir.unwrap_or_else(|| self.config.download_dir.clone()),
@@ -85,11 +94,45 @@ impl Actor {
             run.pause_requested = false;
             return Ok(());
         }
+        if entry.awaits_choice() {
+            return Err(CoreError::NotAllowed(
+                "choose a quality for this download first",
+            ));
+        }
         if !entry.rec.state.can_resume() || entry.run.is_some() {
             return Err(CoreError::NotAllowed("this download isn't paused"));
         }
         // A new try: the last failure is history.
         entry.meta.failure = None;
+        self.save_meta(id).await;
+        self.set_state(id, JobState::Queued).await;
+        Ok(())
+    }
+
+    /// Takes the user's choice for a job that waits for it and puts the job
+    /// in the queue. What cannot be downloaded is refused where that is
+    /// known already, and the job goes on waiting.
+    pub(super) async fn choose(&mut self, id: JobId, choice: Choice) -> Result<(), CoreError> {
+        let entry = self.visible_mut(id)?;
+        if !entry.awaits_choice() {
+            return Err(NOT_WAITING);
+        }
+        let offered = entry.offer.last_seen();
+        match choice {
+            Choice::Selector(text) => {
+                let selector = parse_selector(text.trim())?;
+                if let Some(info) = offered {
+                    pick(&info, &selector).map_err(CoreError::Failed)?;
+                }
+                entry.meta.selector = Some(text.trim().to_owned());
+            }
+            Choice::Formats(ids) => {
+                entry.meta.format = Some(pick_ids(offered.as_deref(), ids)?);
+            }
+        }
+        entry.meta.ask = false;
+        entry.meta.awaiting_choice = false;
+        entry.offer = Offer::default();
         self.save_meta(id).await;
         self.set_state(id, JobState::Queued).await;
         Ok(())

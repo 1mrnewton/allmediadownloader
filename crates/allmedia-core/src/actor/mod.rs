@@ -31,6 +31,9 @@
 //!    changes it calls `save_meta`. Views are sent with `announce`, which
 //!    remembers the queue position it told, so `announce_queue` can tell
 //!    the UIs about the jobs whose place moved.
+//! 9. A job that waits for its user's choice is `Paused` with a mark in its
+//!    meta (`awaits_choice`) and has no run. Only `choose` ends the wait;
+//!    whatever resumes jobs leaves it alone.
 
 mod jobs;
 mod progress;
@@ -56,6 +59,7 @@ use tracing::{debug, error, info, warn};
 use crate::{
     Command, CoreConfig, CoreError, CoreEvent, Failure, FailureKind, Inspection, JobDetails,
     JobView, Settings,
+    choice::Offer,
     media::{Media, link_request},
     meta::JobMeta,
     naming::name_from_url,
@@ -71,6 +75,8 @@ struct Entry {
     /// What the core has learned about the job. `rec.meta` is its saved
     /// form.
     meta: JobMeta,
+    /// What there is to choose, while the job waits for that choice.
+    offer: Offer,
     run: Option<Run>,
     meter: SpeedMeter,
     /// The user removed this job while it was downloading; the removal
@@ -86,6 +92,7 @@ impl Entry {
         Self {
             rec,
             meta,
+            offer: Offer::default(),
             run: None,
             meter: SpeedMeter::new(),
             removing: None,
@@ -96,6 +103,11 @@ impl Entry {
     /// Waiting in the queue for a free slot.
     fn is_waiting(&self) -> bool {
         self.removing.is_none() && self.rec.state == JobState::Queued
+    }
+
+    /// Paused until the user has chosen a format.
+    fn awaits_choice(&self) -> bool {
+        self.meta.awaiting_choice && self.rec.state == JobState::Paused
     }
 
     /// Told to pause, and its download has not stopped yet.
@@ -172,14 +184,16 @@ impl Actor {
         let mut order = Vec::new();
         let mut jobs = HashMap::new();
         for mut rec in store.list_jobs().await? {
+            let meta = JobMeta::read(rec.id, rec.meta.as_deref());
             // Anything that was in flight when the app stopped goes back in
-            // the queue (or is paused, if the user turned that off).
+            // the queue (or is paused, if the user turned that off). A job
+            // that waits for a choice goes on waiting.
             let was_running = matches!(
                 rec.state,
                 JobState::Queued | JobState::Probing | JobState::Downloading | JobState::Finalizing
             );
             if was_running {
-                let next = if config.resume_on_start {
+                let next = if config.resume_on_start && !meta.awaiting_choice {
                     JobState::Queued
                 } else {
                     JobState::Paused
@@ -190,7 +204,6 @@ impl Actor {
                 }
             }
             order.push(rec.id);
-            let meta = JobMeta::read(rec.id, rec.meta.as_deref());
             jobs.insert(rec.id, Entry::new(rec, meta));
         }
         // The first `list` tells these places; only later moves are news.
@@ -302,6 +315,12 @@ impl Actor {
                 headers,
                 reply,
             } => self.inspect(&url, &headers, reply),
+            Command::Choices(id, reply) => self.choices(id, reply),
+            Command::Choose(id, choice, reply) => {
+                let r = self.choose(id, choice).await;
+                self.schedule().await;
+                let _ = reply.send(r);
+            }
             Command::Settings(reply) => {
                 let _ = reply.send(self.settings());
             }
@@ -346,9 +365,11 @@ impl Actor {
                 let _ = reply.send(all_or_some("paused", refused, ids.len()));
             }
             Command::ResumeAll(reply) => {
-                // One that is still on its way to paused counts too.
-                let ids =
-                    self.visible_where(|e| e.rec.state == JobState::Paused || e.is_stopping());
+                // One that is still on its way to paused counts too. One
+                // that waits for a choice was not paused by anybody.
+                let ids = self.visible_where(|e| {
+                    (e.rec.state == JobState::Paused && !e.awaits_choice()) || e.is_stopping()
+                });
                 let mut refused = 0;
                 for id in &ids {
                     if let Err(e) = self.resume(*id).await {
@@ -363,13 +384,12 @@ impl Actor {
         }
     }
 
-    /// Looks at a link in a task of its own: the site may take seconds to
-    /// answer, and the actor has jobs to mind. Nothing here touches a job.
+    /// Looks at a link that belongs to no job.
     fn inspect(
         &self,
         url: &str,
         headers: &[(String, String)],
-        mut reply: oneshot::Sender<Result<Inspection, CoreError>>,
+        reply: oneshot::Sender<Result<Inspection, CoreError>>,
     ) {
         let link = match jobs::parse_link(url) {
             Ok(url) => link_request(url, headers),
@@ -379,10 +399,48 @@ impl Actor {
             }
         };
         let (media, engine) = (self.media.clone(), self.engine.clone());
+        let selector = media.default_selector();
+        self.look(reply, async move {
+            media.inspect(&engine, link, &selector).await
+        });
+    }
+
+    /// Answers with what a waiting job offers, from memory if it can.
+    fn choices(&self, id: JobId, reply: oneshot::Sender<Result<Inspection, CoreError>>) {
+        let waiting = match self.jobs.get(&id).filter(|e| e.removing.is_none()) {
+            None => Err(CoreError::NoSuchJob(id)),
+            Some(entry) if !entry.awaits_choice() => Err(jobs::NOT_WAITING),
+            Some(entry) => jobs::parse_link(&entry.rec.url).and_then(|url| {
+                let selector = self.selector_of(entry).map_err(CoreError::Failed)?;
+                Ok((link_request(url, &entry.rec.headers), selector, entry))
+            }),
+        };
+        let (link, selector, entry) = match waiting {
+            Ok(found) => found,
+            Err(e) => {
+                let _ = reply.send(Err(e));
+                return;
+            }
+        };
+        let offer = entry.offer.clone();
+        let (media, engine) = (self.media.clone(), self.engine.clone());
+        self.look(reply, async move {
+            offer.inspect(&media, &engine, link, &selector).await
+        });
+    }
+
+    /// Runs a look at a link in a task of its own and sends its answer: the
+    /// site may take seconds, and the actor has jobs to mind. A look changes
+    /// no job.
+    fn look(
+        &self,
+        mut reply: oneshot::Sender<Result<Inspection, CoreError>>,
+        look: impl Future<Output = Result<Inspection, Failure>> + Send + 'static,
+    ) {
         let mut closing = self.closing.subscribe();
         tokio::spawn(async move {
             // A second task, so that an extractor's crash is an answer too.
-            let look = tokio::spawn(async move { media.inspect(&engine, link).await });
+            let look = tokio::spawn(look);
             let stop = look.abort_handle();
             let looked = tokio::select! {
                 looked = look => looked,
@@ -598,6 +656,7 @@ fn view(entry: &Entry, queue_position: Option<usize>) -> JobView {
                 .failure
                 .filter(|_| matches!(rec.state, JobState::Failed { .. })),
             queue_position,
+            awaiting_choice: entry.awaits_choice(),
             completed_at: rec.completed_at,
         },
     }
