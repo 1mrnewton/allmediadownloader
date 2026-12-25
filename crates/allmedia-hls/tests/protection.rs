@@ -643,7 +643,7 @@ fn the_encrypted_playlist_written_for_the_example() {
         seen,
         [
             (120, first.clone(), written),
-            (121, first, written),
+            (121, first.clone(), written),
             (122, second.clone(), default_iv(122)),
             (123, second, default_iv(123)),
         ]
@@ -672,4 +672,14 @@ fn the_encrypted_playlist_written_for_the_example() {
             "/live/ch1/next/init.mp4"
         ]
     );
+
+    // The first header is encrypted like its segments, the second is clear.
+    let packed = media.segments[0].map.as_deref().unwrap();
+    assert_eq!(packed.protection(), Protection::Aes128);
+    let aes = packed.aes128().unwrap();
+    assert_eq!(aes.key_uri.as_str(), first);
+    assert_eq!(aes.iv, written);
+    let next = media.segments[2].map.as_deref().unwrap();
+    assert_eq!(next.protection(), Protection::Clear);
+    assert_eq!(next.aes128(), None);
 }

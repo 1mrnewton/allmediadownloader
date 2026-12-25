@@ -5,8 +5,9 @@
 #EXT-X-PLAYLIST-TYPE:VOD
 
 # Fragmented MP4 in one file: a header, then one range for each segment.
-#EXT-X-MAP:URI="packed/all.mp4",BYTERANGE="812@0"
+# The key stands before the map, so the header is encrypted with it too.
 #EXT-X-KEY:METHOD=AES-128,URI="keys/first.bin",IV=0x000102030405060708090A0B0C0D0E0F
+#EXT-X-MAP:URI="packed/all.mp4",BYTERANGE="812@0"
 #EXTINF:4.000,
 #EXT-X-BYTERANGE:40000@812
 packed/all.mp4
@@ -14,8 +15,11 @@ packed/all.mp4
 #EXT-X-BYTERANGE:38000
 packed/all.mp4
 
-# A new key with no IV of its own: each segment's number is its IV.
+# A new key with no IV of its own: each segment's number is its IV. The
+# first key ends before the map and the new one starts after it, so this
+# header is not encrypted.
 #EXT-X-DISCONTINUITY
+#EXT-X-KEY:METHOD=NONE
 #EXT-X-MAP:URI="next/init.mp4"
 #EXT-X-KEY:METHOD=AES-128,URI="https://keys.media.test/second.bin?v=2"
 #EXTINF:3.500,
