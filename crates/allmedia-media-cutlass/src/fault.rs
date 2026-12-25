@@ -42,7 +42,7 @@ pub(crate) fn read_failed(
         .unwrap_or(Path::new(""));
     let path = path.to_owned();
     let reason = why_unreadable(error, pieces.len());
-    if is_damage(error) || *error == Error::NotThisFamily && is_text(pieces, start) {
+    if is_damage(error) || *error == Error::NotThisFamily && !is_other_media(pieces, start) {
         MediaError::unreadable(path, reason)
     } else {
         MediaError::unfit(path, reason, Vec::new())
@@ -64,23 +64,67 @@ fn is_damage(error: &Error) -> bool {
     )
 }
 
-/// Whether the file that starts at `at` begins with text, which is no media
-/// of any kind: a server's error message, or a page to sign in on. Nothing at
-/// all is no media either.
-fn is_text(pieces: &mut Pieces<'_>, at: u64) -> bool {
-    let len = pieces.len().saturating_sub(at).min(64);
-    let mut head = vec![0; usize::try_from(len).unwrap_or(0)];
-    if pieces.peek(at, &mut head).is_err() {
+/// Whether the file that starts at `at` is media of a kind that is not read
+/// here and that another tool may take. Anything else is no media at all: a
+/// server's error message, a page to sign in on, zeros, noise, or nothing.
+fn is_other_media(pieces: &mut Pieces<'_>, at: u64) -> bool {
+    let len = pieces.len().saturating_sub(at);
+    let mut head = vec![0; usize::try_from(len.min(1024)).unwrap_or(0)];
+    pieces.peek(at, &mut head).is_ok() && (is_known(&head) || starts_with_a_box(&head, len))
+}
+
+/// Whether media in another container starts like this.
+fn is_known(head: &[u8]) -> bool {
+    /// A packet of MPEG-TS, and one with the time in front of it.
+    const PACKETS: [(usize, usize); 2] = [(0, 188), (4, 192)];
+    const STARTS: [&[u8]; 9] = [
+        // Matroska and WebM.
+        b"\x1a\x45\xdf\xa3",
+        b"OggS",
+        // Sound with a tag in front of it, most often MP3 or AAC.
+        b"ID3",
+        b"fLaC",
+        b"FLV\x01",
+        // AVI and WAV.
+        b"RIFF",
+        b"#!AMR",
+        // Windows Media.
+        b"\x30\x26\xb2\x75\x8e\x66\xcf\x11",
+        // MPEG program streams.
+        b"\0\0\x01\xba",
+    ];
+    STARTS.iter().any(|start| head.starts_with(start))
+        || PACKETS.iter().any(|(first, size)| {
+            let mut packets = head.iter().skip(*first).step_by(*size);
+            // One of them alone could be a letter.
+            head.len() > first + size && packets.all(|sync| *sync == 0x47)
+        })
+        || is_sound_frame(head)
+}
+
+/// Whether a frame of raw AAC or MP3 starts like this.
+fn is_sound_frame(head: &[u8]) -> bool {
+    let [0xff, second, third, ..] = head else {
         return false;
-    }
-    let whole = match std::str::from_utf8(&head) {
-        Ok(_) => head.len(),
-        // A character that was cut in two where the reading stopped.
-        Err(error) if error.error_len().is_none() => error.valid_up_to(),
-        Err(_) => return false,
     };
-    let is_control = |byte: &u8| *byte < b' ' && !byte.is_ascii_whitespace();
-    !head[..whole].iter().any(is_control)
+    let aac = second & 0xf6 == 0xf0 && (third >> 2) & 0xf <= 12;
+    let mp3 = second & 0xe0 == 0xe0
+        // No such version, layer, bit rate or sample rate.
+        && second & 0x18 != 0x08
+        && second & 0x06 != 0
+        && third & 0xf0 != 0xf0
+        && third & 0x0c != 0x0c;
+    aac || mp3
+}
+
+/// Whether a box that fits in a file of `len` bytes starts like this. Some
+/// tools look for MP4 behind one that nobody knows.
+fn starts_with_a_box(head: &[u8], len: u64) -> bool {
+    let Some([a, b, c, d, name @ ..]) = head.first_chunk::<8>() else {
+        return false;
+    };
+    let size = u64::from(u32::from_be_bytes([*a, *b, *c, *d]));
+    (8..=len).contains(&size) && name.iter().all(|byte| (b' '..=b'~').contains(byte))
 }
 
 /// The error for a failure to write the output.
@@ -234,6 +278,41 @@ mod tests {
         ] {
             assert!(!is_damage(&other), "{other}");
         }
+    }
+
+    #[test]
+    fn other_media_is_told_from_what_is_none() {
+        let mut packets = vec![0xff; 1024];
+        packets
+            .iter_mut()
+            .step_by(188)
+            .for_each(|sync| *sync = 0x47);
+        for media in [
+            b"\x1a\x45\xdf\xa3\x01\0\0\0",
+            b"OggS\0\x02\0\0",
+            b"ID3\x04\0\0\0\0",
+            // Raw AAC and MP3.
+            b"\xff\xf1\x50\x80\x02\x1f\xfc\0",
+            b"\xff\xfb\x90\x64\0\0\0\0",
+            b"RIFF\0\0\0\0",
+            &packets,
+        ] as [&[u8]; 7]
+        {
+            assert!(is_known(media), "{:x?}", &media[..8]);
+        }
+        for none in [
+            &[0; 1024][..],
+            &[0xff; 1024],
+            b"Not found",
+            b"G and more",
+            b"",
+        ] {
+            assert!(!is_known(none), "{none:x?}");
+        }
+        assert!(starts_with_a_box(b"\0\0\0\x10junk", 16));
+        assert!(!starts_with_a_box(b"\0\0\0\x10junk", 15));
+        assert!(!starts_with_a_box(&[0; 20], 20));
+        assert!(!starts_with_a_box(b"Sorry, gone", 2000));
     }
 
     #[test]

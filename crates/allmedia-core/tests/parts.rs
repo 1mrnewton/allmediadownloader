@@ -650,6 +650,33 @@ async fn a_part_that_is_damaged_is_downloaded_anew() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_part_that_is_no_media_is_not_blamed_on_ffmpeg() {
+    let s = Setup::new("parts-noise", gated(&Gate::default())).await;
+    s.offer_pair(200 * KIB);
+    let mut seed = 7u32;
+    let noise = (0..20_000).map(|_| {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        (seed >> 16) as u8
+    });
+    for (what, body) in [("noise", noise.collect()), ("zeros", vec![0; 20_000])] {
+        s.server.add_body(VIDEO, body, &format!("\"{what}\""));
+        let id = s.add().await;
+        let reason = expect_failure(&s.core, id, FailureKind::Server).await;
+        assert!(reason.contains("not an MP4 file"), "{what}: {reason}");
+        assert_eq!(s.files(), [""; 0], "{what} is kept");
+        s.core.remove(id, true).await.unwrap();
+    }
+
+    // WebM is media, and worth keeping for a tool that reads it.
+    let webm = [b"\x1a\x45\xdf\xa3".to_vec(), vec![0x42; 20_000]].concat();
+    s.server.add_body(VIDEO, webm, "\"webm\"");
+    let id = s.add().await;
+    expect_failure(&s.core, id, FailureKind::NeedsFfmpeg).await;
+    assert_eq!(s.files(), [format!(".amd-{id}")]);
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_few_bytes_after_the_end_of_a_part_do_no_harm() {
     let s = Setup::new("parts-scrap", |_| {}).await;
     s.offer_pair(200 * KIB);
