@@ -653,6 +653,38 @@ async fn expired_link_is_refreshed_mid_download() {
     );
 }
 
+#[tokio::test]
+async fn refresh_to_a_server_without_an_etag_continues() {
+    let server = serve(ServerConfig {
+        chunk_delay: Duration::from_millis(20),
+        ..ServerConfig::new(3 * MIB)
+    })
+    .await;
+    let dir = TempDir::new("refresh-no-etag");
+    let dest = dir.path("out.bin");
+    let source = Arc::new(RotatingSource {
+        base: server.base.clone(),
+        next_path: Mutex::new("/file.bin?sig=fresh".into()),
+        refreshes: AtomicUsize::new(0),
+    });
+    let mut req = DownloadRequest::new(source.clone(), &dest);
+    req.options = options();
+
+    let handle = engine().start(req);
+    wait_for_bytes(&handle, 256 * KIB as u64).await;
+    // The old link dies, and the fresh one is answered by a server that has
+    // no ETag for the file. It can't confirm the tag from the probe, so it
+    // answers `If-Range` with the whole file: that is not a changed file.
+    server.state.etag.lock().unwrap().clear();
+    *server.state.valid_path.lock().unwrap() = "/file.bin?sig=fresh".into();
+    server.state.chunk_delay_ms.store(0, Ordering::SeqCst);
+
+    let outcome = handle.wait().await.unwrap();
+    assert!(matches!(outcome, Outcome::Completed { .. }), "{outcome:?}");
+    assert_file(&dest, &server.body);
+    assert_eq!(source.refreshes.load(Ordering::SeqCst), 1);
+}
+
 /// Starts a download whose link will expire, with a refresh that hands out
 /// `/other.bin`: a bigger file with another ETag and other bytes. Whether
 /// the server honours `If-Range` or not, the engine must notice.
