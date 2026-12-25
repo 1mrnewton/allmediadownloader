@@ -234,3 +234,86 @@ impl Actor {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use allmedia_extract::{Registry, Url, types::PlaylistEntry};
+    use allmedia_store::JobState;
+    use tokio::sync::broadcast;
+
+    use super::*;
+    use crate::{AddRequest, CoreConfig};
+
+    /// An actor nobody runs, with a paused job that found a list of `n`
+    /// items. No link is ever fetched.
+    async fn expanded(n: usize) -> (Actor, broadcast::Receiver<CoreEvent>, JobId) {
+        let mut config = CoreConfig::new(std::env::temp_dir().join("amd-never-written"));
+        config.extractors = Registry::new();
+        config.max_active = 1;
+        let (events, receiver) = broadcast::channel(4096);
+        let mut actor = Actor::load(config, events).await.unwrap();
+        let request = AddRequest {
+            paused: true,
+            ..AddRequest::new("http://127.0.0.1:9/list")
+        };
+        let id = actor.add(request).await.unwrap();
+        let link = |n| Url::parse(&format!("http://127.0.0.1:9/{n}.bin")).unwrap();
+        let list = Playlist {
+            extractor: "test".into(),
+            id: "1".into(),
+            title: None,
+            webpage_url: link(0),
+            entries: (0..n)
+                .map(|n| PlaylistEntry::Url { url: link(n) })
+                .collect(),
+        };
+        actor.expand(id, &list, None).await.unwrap();
+        (actor, receiver, id)
+    }
+
+    #[tokio::test]
+    async fn new_jobs_are_told_a_few_at_a_time_and_as_they_are_by_then() {
+        let (mut actor, mut events, list) = expanded(450).await;
+        let ids = actor.order.clone();
+        assert_eq!(ids.len(), 450);
+        let mut told = move || {
+            let mut told = Vec::new();
+            while let Ok(event) = events.try_recv() {
+                told.push(event);
+            }
+            told
+        };
+        assert!(matches!(told().as_slice(), [CoreEvent::Added(j)] if j.id == list));
+
+        // One is paused and one removed before anybody has heard of them. A
+        // UI that has listed them meanwhile must hear of the removal.
+        actor.pause(ids[1]).await.unwrap();
+        actor.remove(ids[2], false).await.unwrap();
+        assert_eq!(told(), [CoreEvent::Removed(ids[2])]);
+        actor.queue_moved = true;
+        actor.announce_queue();
+        assert_eq!(told(), [], "no news of a place before that of the job");
+
+        let mut added = Vec::new();
+        for sent in [199, 200, 50] {
+            actor.announce_news();
+            let mut news = told();
+            if sent == 50 {
+                assert_eq!(news.pop(), Some(CoreEvent::Removed(list)));
+            }
+            assert_eq!(news.len(), sent);
+            added.extend(news.into_iter().map(|event| match event {
+                CoreEvent::Added(j) => j,
+                other => panic!("{other:?}"),
+            }));
+        }
+        assert_eq!(added, actor.views());
+        assert_eq!(added[1].state, JobState::Paused);
+        assert_eq!(added[2].details.queue_position, Some(2));
+        actor.announce_news();
+        actor.announce_queue();
+        assert_eq!(told(), [], "nothing is told twice");
+    }
+}
