@@ -470,3 +470,56 @@ fn what_aes128_hands_out_is_plain_data() {
         })
     );
 }
+
+#[test]
+fn the_encrypted_playlist_written_for_the_example() {
+    let media = media(include_str!("playlists/encrypted.m3u8"));
+    assert_eq!(media.protection(), Protection::Aes128);
+    assert_eq!(media.media_sequence, 120);
+    assert!(media.ended);
+
+    let seen: Vec<(u64, String, [u8; 16])> = media
+        .segments
+        .iter()
+        .map(|segment| {
+            let aes = segment.aes128().unwrap();
+            (segment.sequence, aes.key_uri.to_string(), aes.iv)
+        })
+        .collect();
+    let written = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    let first = "https://media.test/live/ch1/keys/first.bin".to_owned();
+    let second = "https://keys.media.test/second.bin?v=2".to_owned();
+    assert_eq!(
+        seen,
+        [
+            (120, first.clone(), written),
+            (121, first, written),
+            (122, second.clone(), default_iv(122)),
+            (123, second, default_iv(123)),
+        ]
+    );
+
+    let ranges: Vec<Option<(u64, u64)>> = media
+        .segments
+        .iter()
+        .map(|segment| segment.byte_range.map(|range| (range.length, range.offset)))
+        .collect();
+    assert_eq!(
+        ranges,
+        [Some((40_000, 812)), Some((38_000, 40_812)), None, None]
+    );
+    let maps: Vec<&str> = media
+        .segments
+        .iter()
+        .map(|segment| segment.map.as_ref().unwrap().uri.path())
+        .collect();
+    assert_eq!(
+        maps,
+        [
+            "/live/ch1/packed/all.mp4",
+            "/live/ch1/packed/all.mp4",
+            "/live/ch1/next/init.mp4",
+            "/live/ch1/next/init.mp4"
+        ]
+    );
+}
