@@ -526,14 +526,15 @@ async fn the_cookie_of_the_page_stays_with_its_host() {
         s.completes(id).await;
     }
 
-    let log = cdn.state.request_log.lock().unwrap();
-    assert!(log.len() >= 2 + 1 + 4 + 4, "{}", log.len());
-    for request in log.iter() {
-        for name in ["Cookie", "Authorization"] {
-            assert_eq!(request.header(name), None, "{}", request.path);
+    {
+        let log = cdn.state.request_log.lock().unwrap();
+        assert!(log.len() >= 2 + 1 + 4 + 4, "{}", log.len());
+        for request in log.iter() {
+            for name in ["Cookie", "Authorization"] {
+                assert_eq!(request.header(name), None, "{}", request.path);
+            }
         }
     }
-    drop(log);
     let own = s.server.state.requests_to("/own/index.m3u8");
     assert!(!own.is_empty());
     for request in own {
