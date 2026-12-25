@@ -63,8 +63,23 @@ const WAITING: (usize, usize) = (4 * 1024 * 1024, 1024);
 const WRONG: u32 = 3;
 const RUN: u32 = 32;
 
-/// How many signs are kept. Two PES packets may wait, and a third come in.
-const SIGNS: usize = 4;
+/// How long before a picture is shown it may be decoded: five minutes. That
+/// is two pictures that stand for as long as any do.
+const AHEAD: i64 = 300 * SECOND;
+
+/// The most that may lie between the last sound of one file and the first of
+/// the next for the sound to have gone on, when nothing says how far its PES
+/// packets are apart.
+const JOINED: i64 = 2 * SECOND;
+
+/// Of how many files is kept what each stream had in them.
+const FILES: usize = 64;
+
+/// How many pictures may wait for the sound of their file to start.
+const LINE: usize = 64;
+
+/// How many signs are kept: those of what waits, and of one that comes in.
+const SIGNS: usize = LINE + 2;
 
 /// Which of the two streams that are copied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +109,53 @@ pub(crate) struct Line {
     heard: [Option<Heard>; 2],
     /// The first time each had since a PES packet of the other started.
     since: [Option<Heard>; 2],
+    /// The times each had in the last files.
+    spans: [VecDeque<Span>; 2],
+}
+
+/// The times a stream had in one file so far, right or not.
+#[derive(Debug, Clone, Copy)]
+struct Span {
+    file: u64,
+    first: u64,
+    last: u64,
+    /// How far they reach to both sides of the first.
+    least: i64,
+    most: i64,
+    /// The furthest that two in a row are apart, unless one is missing there.
+    step: Option<i64>,
+}
+
+impl Span {
+    /// Whether a time lies among them, or no further from them than this.
+    fn covers(&self, time: u64, slack: i64) -> bool {
+        let off = distance(self.first, time);
+        (self.least - slack..=self.most + slack).contains(&off)
+            || [self.least, self.most]
+                .iter()
+                .any(|end| distance(moved(self.first, *end), time).abs() <= slack)
+    }
+}
+
+/// What the other stream says of the clock between two times of this one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Link {
+    /// It went on, or both are in one file.
+    On,
+    /// It went back.
+    Back,
+    Unknown,
+}
+
+/// Whether a time is in order with one next to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Order {
+    Yes,
+    No,
+    /// There is none next to it by the same clock.
+    Free,
+    /// It is not, and nothing says whether both are by the same clock.
+    Unknown,
 }
 
 /// A time that a stream had, and the file it was in.
@@ -108,6 +170,8 @@ struct Heard {
 #[derive(Debug, Clone, Copy)]
 struct Sign {
     time: u64,
+    /// When the picture is shown, if that is another time.
+    show: Option<u64>,
     /// The file it started in.
     file: u64,
     before: Option<Heard>,
@@ -115,6 +179,21 @@ struct Sign {
 }
 
 impl Sign {
+    /// Whether it is among the times that the sound had in its file, or no
+    /// further from them than this. One that is decoded early is when it is
+    /// shown.
+    fn is_among(&self, sound: &Span, slack: i64) -> bool {
+        let show = self
+            .show
+            .filter(|show| (0..=AHEAD).contains(&distance(self.time, *show)));
+        sound.covers(self.time, slack) || show.is_some_and(|show| sound.covers(show, slack))
+    }
+
+    /// How far it is from a time.
+    fn is_off(&self, from: u64) -> i64 {
+        distance(self.time, from).abs()
+    }
+
     /// The times of the other stream.
     fn others(&self) -> impl Iterator<Item = u64> {
         let others = [self.before, self.after].into_iter().flatten();
@@ -162,6 +241,62 @@ impl Sign {
 }
 
 impl Line {
+    /// Takes a time that one of the streams has in a file.
+    fn hear(&mut self, which: Which, Heard { time, file }: Heard) {
+        let spans = &mut self.spans[which as usize];
+        if let Some(span) = spans.back_mut().filter(|span| span.file == file) {
+            let off = distance(span.first, time);
+            (span.least, span.most) = (span.least.min(off), span.most.max(off));
+            let step = distance(span.last, time);
+            let is_step = (1..=JOINED).contains(&step);
+            span.step = span.step.max(is_step.then_some(step));
+            span.last = time;
+            return;
+        }
+        if spans.len() >= FILES {
+            spans.pop_front();
+        }
+        spans.push_back(Span {
+            file,
+            first: time,
+            last: time,
+            least: 0,
+            most: 0,
+            step: None,
+        });
+    }
+
+    /// What one of the streams had in a file.
+    fn span(&self, which: Which, file: u64) -> Option<&Span> {
+        self.spans[which as usize]
+            .iter()
+            .find(|span| span.file == file)
+    }
+
+    /// What the times of one of the streams say of the clock between two
+    /// files.
+    fn link(&self, which: Which, from: u64, to: u64) -> Link {
+        if from == to {
+            return Link::On;
+        }
+        let ends = [from, to].map(|file| self.span(which, file).is_some());
+        if ends != [true, true] {
+            return Link::Unknown;
+        }
+        let spans = self.spans[which as usize].iter();
+        let between = spans.filter(|span| (from..=to).contains(&span.file));
+        let steps = between.clone().zip(between.skip(1)).map(|(a, b)| {
+            let most = a.step.map_or(JOINED, |step| 2 * step + ROUNDING);
+            (distance(a.last, b.first), most)
+        });
+        steps.fold(Link::On, |link, (step, most)| match link {
+            Link::Back => link,
+            _ if step < -ROUNDING => Link::Back,
+            _ if step > most => Link::Unknown,
+            _ => link,
+        })
+    }
+
     /// Puts a time on the line, at the place that is nearest to the last.
     fn place(&mut self, raw: u64) -> i64 {
         // The line starts one turn in, so that what comes a little before
@@ -185,6 +320,8 @@ pub(crate) struct Times {
     at: Option<u64>,
     /// The file it was in.
     file: u64,
+    /// The first time in that file.
+    first: Option<u64>,
     /// How far from it the next is due.
     step: Option<i64>,
     /// How far the last two that hold are apart, however far that is.
@@ -192,9 +329,9 @@ pub(crate) struct Times {
     /// The signs of the PES packets that started and are not settled.
     signs: VecDeque<Sign>,
     /// What waits to be sure of a time: a PES packet that has one, and what
-    /// came after it, with the length of its sound where that is known. Two
-    /// may wait where a clock starts, because of two times that don't agree
-    /// it takes a third to say which is wrong.
+    /// came after it, with the length of its sound where that is known. More
+    /// may wait where a clock starts. Of two times that don't agree it takes a
+    /// third to say which is wrong, or the sound, when that comes.
     waiting: VecDeque<(Part<RawPes>, Option<i64>)>,
     /// Wrong times, and how many held since the last of them.
     wrong: u32,
@@ -207,6 +344,7 @@ impl Times {
             which,
             at: None,
             file: 0,
+            first: None,
             step: None,
             apart: None,
             signs: VecDeque::new(),
@@ -229,7 +367,8 @@ impl Times {
 
     /// A PES packet with this time starts. All of it may come much later: many
     /// say where they end only by the start of the next.
-    pub(crate) fn starts(&mut self, time: u64, file: u64, line: &mut Line) {
+    /// `show` is when it is shown, if it says so.
+    pub(crate) fn starts(&mut self, time: u64, show: Option<u64>, file: u64, line: &mut Line) {
         let (this, other) = (self.which as usize, 1 - self.which as usize);
         let after = line.since[other].take();
         if let Some(last) = self.signs.back_mut() {
@@ -240,21 +379,25 @@ impl Times {
         }
         self.signs.push_back(Sign {
             time,
+            show,
             file,
             before: line.heard[other],
             after: None,
         });
         let heard = Heard { time, file };
+        line.hear(self.which, heard);
         line.heard[this] = Some(heard);
         line.since[this].get_or_insert(heard);
     }
 
-    /// The sign of the PES packet with this time.
-    fn sign(&self, time: u64, file: u64, line: &Line) -> Sign {
-        let place = self.signs.iter().position(|sign| sign.time == time);
+    /// The sign of the first PES packet with this time, from the one with this
+    /// number on. Two clips may have the same times.
+    fn sign(&self, from: usize, time: u64, file: u64, line: &Line) -> Sign {
+        let place = self.place_of(from, time);
         let known = place.and_then(|place| self.signs.get(place));
         let mut sign = known.copied().unwrap_or(Sign {
             time,
+            show: None,
             file,
             before: None,
             after: None,
@@ -263,6 +406,11 @@ impl Times {
             sign.after = line.since[1 - self.which as usize];
         }
         sign
+    }
+
+    fn place_of(&self, from: usize, time: u64) -> Option<usize> {
+        let mut signs = self.signs.iter().skip(from);
+        Some(from + signs.position(|sign| sign.time == time)?)
     }
 
     /// Takes what comes next and adds what is ready to `out`. `lasts` is the
@@ -275,8 +423,10 @@ impl Times {
         out: &mut Vec<Part<Pes>>,
     ) -> Result<(), String> {
         if let (Part::Pes { pes, .. }, Some(time)) = (&part, stated(&part)) {
-            if !self.signs.iter().any(|sign| sign.time == time) {
-                self.starts(time, pes.position, line);
+            let file = pes.position;
+            let is_it = |sign: &Sign| (sign.time, sign.file) == (time, file);
+            if !self.signs.iter().any(is_it) {
+                self.starts(time, pes.pts, pes.position, line);
             }
             self.settle(Some(time), line, out)?;
         } else if self.waiting.is_empty() {
@@ -309,9 +459,11 @@ impl Times {
             let untimed = self.waiting.iter();
             let untimed = untimed.take_while(|(part, _)| stated(part).is_none());
             let next_time = rival.or(next);
+            let place = self.place_of(0, time);
+            let later = place.map_or(0, |place| place + 1);
             let around = Around {
-                sign: self.sign(time, pes.position, line),
-                next_sign: next_time.map(|time| self.sign(time, pes.position, line)),
+                sign: self.sign(0, time, pes.position, line),
+                next_sign: next_time.map(|time| self.sign(later, time, pes.position, line)),
                 time,
                 next: next_time,
                 after: rival.and(next),
@@ -326,11 +478,23 @@ impl Times {
                 self.waiting.push_front((part, lasts));
                 return Ok(());
             };
-            if let Some(place) = self.signs.iter().position(|sign| sign.time == time) {
+            if let Some(place) = place {
                 self.signs.drain(..=place);
             }
             if !holds {
                 self.count_wrong()?;
+                let Part::Pes { pes, .. } = part else {
+                    continue;
+                };
+                out.push(self.mended(pes, short, &around, line));
+                continue;
+            }
+            // One that is a little before the first of its file is moved
+            // behind it. One of the two is wrong by too little to be noticed.
+            let is_before = |first: u64| {
+                !around.is_new_file && (-ROUNDING..=0).contains(&distance(first, time))
+            };
+            if self.first.is_some_and(is_before) {
                 let Part::Pes { pes, .. } = part else {
                     continue;
                 };
@@ -348,13 +512,20 @@ impl Times {
                 Which::Picture => stepped.or(self.step),
                 Which::Sound => around.lasts,
             };
-            self.at = Some(time);
-            self.file = pes.position;
+            self.goes_to(time, pes.position);
             let decode = line.place(time);
             let show = pes.pts.map(|raw| time::unwrap(raw, decode));
             out.push(part.map(|pes| with(pes, show, Some(decode))));
         }
         Ok(())
+    }
+
+    /// This is the last time now.
+    fn goes_to(&mut self, time: u64, file: u64) {
+        if self.at.is_none() || self.file != file {
+            self.first = Some(time);
+        }
+        (self.at, self.file) = (Some(time), file);
     }
 
     fn count_wrong(&mut self) -> Result<(), String> {
@@ -374,6 +545,148 @@ impl Times {
     /// stream, and where they say nothing, by the other stream. `None` when
     /// one more is needed to tell.
     fn holds(&self, around: &Around, line: &Line) -> Option<bool> {
+        let told = match self.which {
+            Which::Picture => self.holds_in_its_file(around, line),
+            Which::Sound => self.holds_by_lengths(around),
+        };
+        match told {
+            Told::Is(holds) => Some(holds),
+            Told::Later if !around.over => None,
+            Told::Later | Told::Nothing => self.holds_by_others(around, line),
+        }
+    }
+
+    /// Whether the time of a picture is right, as far as its file says.
+    ///
+    /// Inside a file times only go forward, so one that is in order with those
+    /// next to it is right, however far apart they are and wherever the sound
+    /// is at that moment: that may be written long before the pictures. The
+    /// sound also says whether the clock went on between two files. Where a
+    /// clock starts or ends there is nothing to be in order with. There a time
+    /// is right that lies among those the sound has in the same file.
+    fn holds_in_its_file(&self, around: &Around, line: &Line) -> Told {
+        let Around { time, next, .. } = *around;
+        let sign = &around.sign;
+        let sound = line.span(Which::Sound, sign.file);
+        let order = |near: Option<(u64, u64)>, is_before: bool| {
+            let Some((other, file)) = near else {
+                return Order::Free;
+            };
+            let (from, to, files) = match is_before {
+                true => (other, time, (file, sign.file)),
+                false => (time, other, (sign.file, file)),
+            };
+            let in_order = distance(from, to) >= -ROUNDING;
+            match line.link(Which::Sound, files.0, files.1) {
+                Link::Back => Order::Free,
+                _ if in_order => Order::Yes,
+                Link::On => Order::No,
+                Link::Unknown => Order::Unknown,
+            }
+        };
+        let before = order(self.at.map(|at| (at, self.file)), true);
+        let next_file = around.next_sign.map(|next| next.file);
+        let after = order(next.zip(next_file), false);
+        let [picture, heard] = line.heard;
+        let is_read = |file: u64| picture.is_some_and(|last| last.file == file);
+        let is_due = |file: u64| is_read(file) && line.span(Which::Sound, file).is_none();
+        let may_come = heard.is_some()
+            && self.waiting.len() < LINE
+            && (is_due(sign.file) || next_file.is_some_and(is_due));
+        let is_among = |slack| sound.is_some_and(|sound| sign.is_among(sound, slack));
+        match (before, after) {
+            (Order::Yes, Order::Yes) => Told::Is(true),
+            (Order::Free, Order::Yes | Order::Free) if is_among(NEAR) => Told::Is(true),
+            (Order::Yes, Order::Free) if next.is_some() => match (self.at, sound) {
+                (Some(at), Some(sound)) => {
+                    let is_due = self
+                        .step
+                        .is_some_and(|step| (distance(at, time) - step).abs() <= EXACT);
+                    let holds = is_due
+                        || is_among(SECOND)
+                        || self.holds_at_the_end(at, around, Some(sound.last));
+                    Told::Is(holds)
+                }
+                _ => Told::Nothing,
+            },
+            // Only when the next one is no better did the pictures go back
+            // where the sound did not.
+            (Order::No, Order::Yes) => match self.at.zip(next) {
+                Some((at, next)) if distance(at, next) >= -ROUNDING => Told::Is(false),
+                _ => Told::Nothing,
+            },
+            (Order::No, Order::Free) => Told::Is(false),
+            (Order::Yes, Order::No) => match self.at.zip(next) {
+                Some((at, next)) => self.is_the_right_one(at, next, around),
+                None => Told::Nothing,
+            },
+            (Order::Free, Order::No) => match around.next_sign {
+                Some(next) => is_the_right_first(sign, &next, sound, around.after),
+                None => Told::Nothing,
+            },
+            // Its sound may still come, or that of the next file.
+            (Order::Unknown, _) | (_, Order::Unknown) if may_come => Told::Later,
+            // It was not there on one side, or left a gap. That it is where
+            // this one is says enough.
+            (Order::Unknown, Order::Yes | Order::Free)
+            | (Order::Yes | Order::Free, Order::Unknown)
+                if is_among(SECOND) =>
+            {
+                Told::Is(true)
+            }
+            _ => Told::Nothing,
+        }
+    }
+
+    /// Which of two times in one file is right that are the wrong way round,
+    /// this one or the next, when both come after the last that holds.
+    fn is_the_right_one(&self, at: u64, next: u64, around: &Around) -> Told {
+        let time = around.time;
+        let step = distance(at, time);
+        if distance(at, next) < -ROUNDING {
+            return Told::Is(true);
+        }
+        if self.step.is_some_and(|due| (step - due).abs() <= EXACT) {
+            return Told::Is(true);
+        }
+        let Some(after) = around.after else {
+            return Told::Later;
+        };
+        match (distance(time, after) >= 0, distance(next, after) >= 0) {
+            (false, true) => Told::Is(false),
+            (true, false) => Told::Is(true),
+            // Either would do.
+            (true, true) => Told::Is(!self.is_paced(distance(at, next) / 2)),
+            (false, false) => Told::Nothing,
+        }
+    }
+
+    /// Whether the time of sound is right, as far as the lengths of the sound
+    /// say. That is asked only at the start of a stream.
+    fn holds_by_lengths(&self, around: &Around) -> Told {
+        let (None, Some(lasts), Some(next)) = (self.at, around.lasts, around.next) else {
+            return Told::Nothing;
+        };
+        let fits = |from, to, lasts: i64| (distance(from, to) - lasts).abs() <= ROUNDING;
+        if fits(around.time, next, lasts) {
+            return Told::Is(true);
+        }
+        match around.after {
+            None => Told::Later,
+            // Most have the same length.
+            Some(after)
+                if fits(next, after, lasts) && distance(around.time, next).abs() <= NEAR =>
+            {
+                Told::Is(false)
+            }
+            Some(_) => Told::Nothing,
+        }
+    }
+
+    /// Whether a time is right, by those before and after it in the same
+    /// stream, and where they say nothing, by the other stream. `None` when
+    /// one more is needed to tell.
+    fn holds_by_others(&self, around: &Around, line: &Line) -> Option<bool> {
         let Around {
             time, next, after, ..
         } = *around;
@@ -411,7 +724,10 @@ impl Times {
                     around.over || follows(time, after?) || !follows(next, after?)
                 }
             }
-            (Some(at), None) => self.holds_at_the_end(at, around, line),
+            (Some(at), None) => {
+                let other = line.heard[1 - self.which as usize];
+                self.holds_at_the_end(at, around, other.map(|other| other.time))
+            }
             (Some(at), Some(next)) => {
                 // How far the next is from where it is due, if this one is
                 // right and if it isn't.
@@ -466,8 +782,9 @@ impl Times {
             .is_some_and(|apart| (step - apart).abs() <= ROUNDING)
     }
 
-    /// Whether the last time is right.
-    fn holds_at_the_end(&self, at: u64, around: &Around, line: &Line) -> bool {
+    /// Whether the last time is right, of the stream or before its clock went
+    /// back. `other` is the last time the other stream had.
+    fn holds_at_the_end(&self, at: u64, around: &Around, other: Option<u64>) -> bool {
         let time = around.time;
         let step = distance(at, time);
         // Inside a file no time goes back, and sound says how long it lasts.
@@ -478,7 +795,7 @@ impl Times {
         if !around.is_new_file && step < least - ROUNDING {
             return false;
         }
-        let Some(Heard { time: other, .. }) = line.heard[1 - self.which as usize] else {
+        let Some(other) = other else {
             return self.is_due(at, time);
         };
         let past = distance(other, time);
@@ -551,7 +868,7 @@ impl Times {
             (Some(at), Some(next)) if follows(at, next) => {
                 let between = distance(at, next);
                 let step = if step < between { step } else { between / 2 };
-                moved(at, step)
+                moved(at, step.max(1))
             }
             // A clock starts anew where a file does.
             (Some(at), Some(_)) if !around.is_new_file => moved(at, step),
@@ -559,8 +876,7 @@ impl Times {
             // Nothing says how long before the next this sound starts.
             _ => return Part::Break,
         };
-        self.at = Some(time);
-        self.file = pes.position;
+        self.goes_to(time, pes.position);
         if self.which == Which::Sound {
             // It follows on from the sound before it.
             self.step = around.lasts;
@@ -601,6 +917,30 @@ impl Times {
             true => Some(moved(next, -self.step.unwrap_or(USUAL))),
             false => Some(sound),
         }
+    }
+}
+
+/// What is known of whether a time is right.
+enum Told {
+    Is(bool),
+    /// More when another time has come.
+    Later,
+    Nothing,
+}
+
+/// Which of the first two times of a clock is right when they are the wrong
+/// way round. `sound` is what the sound had in the file.
+fn is_the_right_first(this: &Sign, next: &Sign, sound: Option<&Span>, after: Option<u64>) -> Told {
+    let Some(after) = after else {
+        return Told::Later;
+    };
+    let fits = |sign: &Sign| distance(sign.time, after) >= 0;
+    match (fits(this), fits(next), sound) {
+        (true, false, _) => Told::Is(true),
+        (false, true, _) => Told::Is(false),
+        // The one that is nearer to where the sound starts.
+        (true, true, Some(sound)) => Told::Is(this.is_off(sound.first) <= next.is_off(sound.first)),
+        _ => Told::Nothing,
     }
 }
 
@@ -737,7 +1077,10 @@ mod tests {
                             -2 if number == 0 && wrong == 0 => 0,
                             // Sound goes on from the sound before it.
                             -1 => {
-                                assert_eq!((which, number), (Which::Sound, wrong));
+                                assert_eq!(which, Which::Sound);
+                                // The second also when the first is late by so
+                                // little that it isn't noticed.
+                                assert!(number == wrong || (number == 1 && wrong == 0));
                                 0
                             }
                             at => at - right[number] as i64,
@@ -853,17 +1196,17 @@ mod tests {
         let mut open = None;
         for time in pictures.iter().map(|time| *time as i64 + start) {
             while at < time + ahead {
-                sound.starts(at as u64, 0, &mut line);
+                sound.starts(at as u64, None, 0, &mut line);
                 sound.take(pes(at), Some(LONG), &mut line, &mut heard)?;
                 at += LONG;
             }
-            picture.starts(time as u64, 0, &mut line);
+            picture.starts(time as u64, None, 0, &mut line);
             if let Some(open) = open.replace(time) {
                 picture.take(pes(open), None, &mut line, &mut out)?;
             }
         }
         for _ in 0..100 {
-            sound.starts(at as u64, 0, &mut line);
+            sound.starts(at as u64, None, 0, &mut line);
             sound.take(pes(at), Some(LONG), &mut line, &mut heard)?;
             at += LONG;
         }
@@ -952,12 +1295,12 @@ mod tests {
             };
             for (_, time, which) in all {
                 if which == Which::Sound {
-                    sound.starts(time, 0, &mut line);
+                    sound.starts(time, None, 0, &mut line);
                     let done = sound.take(pes(time), Some(13_440), &mut line, &mut heard);
                     done.expect("read");
                     continue;
                 }
-                picture.starts(time, 0, &mut line);
+                picture.starts(time, None, 0, &mut line);
                 if let Some(open) = open.replace(time) {
                     let done = picture.take(pes(open), None, &mut line, &mut out);
                     done.expect("read");

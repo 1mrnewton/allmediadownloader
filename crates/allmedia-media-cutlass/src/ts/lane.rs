@@ -84,6 +84,9 @@ pub(crate) fn follows(last: u8, count: u8) -> bool {
 pub(crate) struct Common {
     line: Line,
     pub(crate) counting: Counting,
+    /// The number of the file that has what is being taken in, which may have
+    /// waited until a later one was read. It stays when that is refused.
+    pub(crate) taking: Option<usize>,
 }
 
 pub(crate) struct Lane {
@@ -220,7 +223,8 @@ impl Lane {
         if header.start {
             let (shown, decoded) = pes_times(payload);
             if let Some(time) = decoded.or(shown) {
-                self.times.starts(time, file as u64, &mut common.line);
+                self.times
+                    .starts(time, shown, file as u64, &mut common.line);
             }
         }
         let mut whole = Vec::new();
@@ -250,13 +254,16 @@ impl Lane {
         };
         let mut timed = Vec::new();
         let done = self.times.take(part, lasts, &mut common.line, &mut timed);
-        self.timed(timed)?;
+        self.timed(timed, common)?;
         done.map_err(Refused::Because)
     }
 
-    fn timed(&mut self, parts: Vec<Part<Pes>>) -> Result<(), Refused> {
+    fn timed(&mut self, parts: Vec<Part<Pes>>, common: &mut Common) -> Result<(), Refused> {
         let out = &mut self.out;
         let done = parts.into_iter().try_for_each(|part| {
+            if let Part::Pes { pes, .. } = &part {
+                common.taking = usize::try_from(pes.position).ok();
+            }
             match (&mut self.media, part) {
                 (Media::Picture(picture), Part::Pes { pes, short: false }) => {
                     picture.push(pes, out)?;
@@ -276,6 +283,9 @@ impl Lane {
             Ok(())
         });
         self.keep();
+        if done.is_ok() {
+            common.taking = None;
+        }
         done
     }
 
@@ -318,7 +328,7 @@ impl Lane {
         self.flush(common)?;
         let mut timed = Vec::new();
         let done = self.times.settle(None, &mut common.line, &mut timed);
-        self.timed(timed)?;
+        self.timed(timed, common)?;
         done.map_err(Refused::Because)?;
         match &mut self.media {
             Media::Picture(picture) => {

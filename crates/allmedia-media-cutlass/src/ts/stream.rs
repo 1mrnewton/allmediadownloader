@@ -146,7 +146,8 @@ impl<'a> Stream<'a> {
 
     fn refused(&self, refused: Refused) -> Stop {
         let last = self.pieces.files().saturating_sub(1);
-        let path = self.file_path(self.file.min(last));
+        let file = self.common.taking.unwrap_or(self.file);
+        let path = self.file_path(file.min(last));
         match refused {
             Refused::Change => Stop::SetsChange,
             Refused::Protected(mark) => MediaError::protected(path, mark).into(),
