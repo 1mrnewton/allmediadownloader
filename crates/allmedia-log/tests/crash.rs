@@ -5,7 +5,7 @@
 //! catches their panics. Here `main` is the main thread, and a panic on it is
 //! the end.
 //!
-//! Two of the roles end with an abort. On macOS the system keeps a log of its
+//! Three of the roles end with an abort. On macOS the system keeps a log of its
 //! own of each, in `~/Library/Logs/DiagnosticReports`.
 
 #![allow(clippy::unwrap_used)]
@@ -34,10 +34,14 @@ const FOLDER: &str = "ALLMEDIA_CRASH_TEST_FOLDER";
 /// The name of the user, whose home folder has a space in it.
 const USER: &str = "ama owusu";
 
-const CHECKS: [(&str, fn()); 12] = [
+const CHECKS: [(&str, fn()); 13] = [
     ("a_panic_on_the_main_thread", a_panic_on_the_main_thread),
     ("a_panic_on_another_thread", a_panic_on_another_thread),
     ("a_panic_inside_the_hook", a_panic_inside_the_hook),
+    (
+        "a_panic_inside_a_panics_message",
+        a_panic_inside_a_panics_message,
+    ),
     ("a_panic_that_cannot_unwind", a_panic_that_cannot_unwind),
     ("a_panic_that_is_caught", a_panic_that_is_caught),
     ("a_panic_inside_the_log", a_panic_inside_the_log),
@@ -122,6 +126,12 @@ fn role(name: &str, folder: &Path) {
             println!("goes on");
             installed.ended();
         }
+        "in message" => {
+            let installed = start();
+            let _ = thread::spawn(|| panic!("{Broken}")).join();
+            println!("goes on");
+            installed.ended();
+        }
         "no unwind" => {
             extern "C" fn callback() {
                 panic!("inside a callback of the system");
@@ -138,12 +148,6 @@ fn role(name: &str, folder: &Path) {
             installed.ended();
         }
         "in log" => {
-            struct Broken;
-            impl Display for Broken {
-                fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
-                    panic!("a value that cannot be written")
-                }
-            }
             init(Config::new(folder.join("logs").join("app.log"))).unwrap();
             let installed = start();
             info!(target: "allmedia_test", "before");
@@ -199,6 +203,14 @@ fn role(name: &str, folder: &Path) {
             installed.ended();
         }
         other => unreachable!("{other}"),
+    }
+}
+
+struct Broken;
+
+impl Display for Broken {
+    fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+        panic!("a value that cannot be written")
     }
 }
 
@@ -391,6 +403,15 @@ fn a_panic_inside_the_hook() {
     assert!(text.contains("\nMessage: the first one\n"), "{text}");
     assert!(text.contains("\nBacktrace"), "{text}");
     assert_eq!(app.last_run(), "Panicked");
+}
+
+fn a_panic_inside_a_panics_message() {
+    let app = App::new("in-message");
+    let run = app.run("in message");
+    // The standard library calls no hook for either of the two.
+    assert!(run.aborted() && !run.went_on(), "{run}");
+    assert!(app.reports().is_empty());
+    assert_eq!(app.last_run(), "Killed");
 }
 
 fn a_panic_that_cannot_unwind() {

@@ -76,10 +76,13 @@ pub struct About {
 pub enum LastRun {
     /// As it should, or there was none.
     Clean,
-    /// Without a word: it was killed, it did what the system does not allow,
-    /// or the power went. There is no report. A few kinds of panic look the
-    /// same: one while a panic's message is put together, and one in a
-    /// destructor of a thread-local value.
+    /// Without a word: it was killed, it used memory that is not its own, or
+    /// the power went. There is no report to show.
+    ///
+    /// Two rare panics look the same. One in the middle of putting a panic's
+    /// message together ends the process before any hook is called. One in
+    /// the destructor of a thread-local value has a report, which says that
+    /// the app went on.
     Killed,
     /// With a panic. [`unseen`] has its report.
     Panicked,
