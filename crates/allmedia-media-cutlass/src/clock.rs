@@ -124,9 +124,11 @@ struct Track {
     /// When the sample that is shown last is shown, and until when, on the
     /// output's clock.
     shown: Option<(Time, Time)>,
-    /// Whether the last break was closed up by when samples are shown. Then
-    /// they may be due to be decoded too early.
+    /// Whether the way from decode to show became another in a file since the
+    /// last break. Then samples may be due to be decoded too early.
     by_show: bool,
+    /// How much later the last sample is decoded than it is due.
+    late: Time,
 }
 
 /// A track at the start of a file.
@@ -187,6 +189,7 @@ impl Clock {
                     waits: None,
                     shown: None,
                     by_show: false,
+                    late: 0,
                 })
                 .collect(),
         }
@@ -225,6 +228,10 @@ impl Clock {
                 Some(Start { decode, show })
             })
             .collect();
+        for (number, head) in heads.iter().enumerate() {
+            let step = head.and_then(|head| self.step(number, head));
+            self.tracks[number].by_show |= step.is_some_and(|(_, by_show)| by_show);
+        }
         self.correct(&heads);
         for track in &mut self.tracks {
             track.began = None;
@@ -258,7 +265,8 @@ impl Clock {
             Some(next) if track.by_show => ticks(next.min(shown) - due, track.timescale).max(0),
             _ => 0,
         };
-        let starts = due + time(later, track.timescale);
+        track.late = time(later, track.timescale);
+        let starts = due + track.late;
         let end = starts + time(i64::from(duration), track.timescale);
         if let (Some(began), Some(place)) = (track.began, track.place)
             && starts < place.end
@@ -365,9 +373,14 @@ impl Clock {
     fn arrival(&self, track: usize, start: Start) -> Arrival {
         let at = start.decode;
         let Track {
-            correction, place, ..
+            correction,
+            place,
+            late,
+            ..
         } = self.tracks[track];
-        let starts = at - correction;
+        // One that is due after the last was is in order, also when that one
+        // is decoded later than it was due.
+        let starts = at - correction + late;
         let step = place.map(|place| starts - place.end);
         let goes_on = place.is_some_and(|place| {
             let step = starts - place.end;
