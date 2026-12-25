@@ -1,2 +1,6 @@
-//! Peer exchange (BEP 11): the messages, and what to believe of them. Not
-//! written yet.
+//! Peer exchange (BEP 11): peers tell each other whom they are connected to.
+
+mod message;
+mod network;
+
+pub use message::{PexFlags, PexMessage, PexPeer};
