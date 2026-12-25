@@ -41,7 +41,9 @@ pub struct DownloadOptions {
     /// Wait before the first retry. It doubles with every further failure in
     /// a row, up to 32 times this.
     pub retry_delay: Duration,
-    /// Where partial data goes. Defaults to `<dest>.part`.
+    /// Where partial data goes. Defaults to `<dest>.part`. A file that is
+    /// here already is taken for this download's own, from an earlier run or
+    /// from [`reserve`](crate::reserve), and written over.
     pub part_path: Option<PathBuf>,
     /// What happens when something is at [`DownloadRequest::dest`] by the
     /// time the download is complete. Off (the default): it stays as it is,
@@ -1319,6 +1321,9 @@ async fn run_single(
 ) -> Result<Outcome, EngineError> {
     let opts = &request.options;
     let part_path = request.part_path();
+    // A partial file that is there before the first attempt was reserved
+    // for this download, or is its own from an earlier run.
+    let reserved = std::fs::symlink_metadata(&part_path).is_ok();
     // One connection, and it is never given up for another download: with
     // no ranges that would throw away everything received so far.
     let seat = Seat::take(&engine.net, &info.url)?;
@@ -1334,6 +1339,7 @@ async fn run_single(
             info,
             shared,
             part_path: &part_path,
+            reserved,
             seat: &seat,
             global: &global,
         };
@@ -1359,6 +1365,9 @@ struct Attempt<'a> {
     info: &'a ProbeInfo,
     shared: &'a Arc<Shared>,
     part_path: &'a std::path::Path,
+    /// The partial file was there when the download started: a pause
+    /// empties it instead of deleting it.
+    reserved: bool,
     seat: &'a Seat,
     /// This download's part of the engine-wide speed limit.
     global: &'a RateShare,
@@ -1372,6 +1381,7 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
         info,
         shared,
         part_path,
+        reserved,
         seat,
         global,
     } = attempt;
@@ -1410,8 +1420,7 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
         let chunk = tokio::select! {
             biased;
             _ = stopped(&mut signal) => {
-                drop(file);
-                let _ = std::fs::remove_file(part_path);
+                file.discard(reserved);
                 return Ok(Outcome::Paused(None));
             }
             chunk = res.chunk() => chunk.map_err(EngineError::from)?,
@@ -1427,8 +1436,7 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
                     tokio::select! {
                         biased;
                         _ = stopped(&mut signal) => {
-                            drop(file);
-                            let _ = std::fs::remove_file(part_path);
+                            file.discard(reserved);
                             return Ok(Outcome::Paused(None));
                         }
                         _ = limits => {}

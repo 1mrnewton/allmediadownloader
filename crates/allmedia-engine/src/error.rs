@@ -181,6 +181,51 @@ impl From<io::Error> for EngineError {
     }
 }
 
+/// Why [`reserve`](crate::reserve) didn't get a path.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ReserveError {
+    /// Something is there already: another download's partial file, most
+    /// likely. Try the next name.
+    Taken,
+    /// The file can't be created there. Another name in the same folder
+    /// won't help.
+    Io(io::Error),
+}
+
+impl fmt::Display for ReserveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Taken => f.write_str("the path of the partial file is taken"),
+            Self::Io(e) => write!(f, "couldn't create the partial file: {e}"),
+        }
+    }
+}
+
+impl Error for ReserveError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Taken => None,
+            Self::Io(e) => Some(e),
+        }
+    }
+}
+
+impl From<io::Error> for ReserveError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl From<ReserveError> for io::Error {
+    fn from(e: ReserveError) -> Self {
+        match e {
+            ReserveError::Taken => Self::new(io::ErrorKind::AlreadyExists, e),
+            ReserveError::Io(e) => e,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

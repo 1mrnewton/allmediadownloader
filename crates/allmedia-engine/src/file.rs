@@ -8,7 +8,10 @@ use std::{
     sync::Arc,
 };
 
-use crate::{MAX_FILENAME_BYTES, error::PartFileGone};
+use crate::{
+    MAX_FILENAME_BYTES,
+    error::{PartFileGone, ReserveError},
+};
 
 /// A file opened once and shared by all connections. Writes go to explicit
 /// offsets (`pwrite` on Unix, `seek_write` on Windows), so connections never
@@ -52,6 +55,20 @@ impl PartFile {
             .await
             .map_err(io::Error::other)?
             .map_err(|e| gone_or(e, &self.path))
+    }
+
+    /// Drops what was written: a paused download that can't be resumed has
+    /// no use for it. A `reserved` file stays, empty, because it is what
+    /// keeps the path for this download.
+    pub(crate) fn discard(self, reserved: bool) {
+        // If this fails, a few bytes stay on disk until the next run
+        // truncates the file. No reason to fail the pause.
+        let _ = if reserved {
+            self.file.set_len(0)
+        } else {
+            drop(self.file);
+            std::fs::remove_file(&self.path)
+        };
     }
 
     /// Flushes data to disk and moves the file to its final name, which it
@@ -110,6 +127,87 @@ fn is_another_file(open: &File, path: &Path) -> bool {
     match (open.metadata(), std::fs::metadata(path)) {
         (Ok(ours), Ok(there)) => ours.len() != there.len(),
         _ => false,
+    }
+}
+
+/// Claims the path of a partial file before a download starts, by creating
+/// the file, empty. Exactly one caller gets a path, however many ask for it
+/// at once, in this process or in others; the rest get
+/// [`ReserveError::Taken`]. The folder is created if it isn't there.
+///
+/// A download opens whatever is at its partial path, because it may be its
+/// own from an earlier run. So two that chose the same name would write
+/// into one file. Reserving the path while choosing the name prevents that:
+///
+/// ```
+/// use std::path::PathBuf;
+/// use allmedia_engine::{ReserveError, reserve};
+///
+/// # fn choose(folder: PathBuf) -> std::io::Result<()> {
+/// let mut n = 0;
+/// let part = loop {
+///     let part = folder.join(format!("video-{n}.mp4.part"));
+///     match reserve(&part) {
+///         Ok(reservation) => break reservation,
+///         Err(ReserveError::Taken) => n += 1,
+///         Err(e) => return Err(e.into()),
+///     }
+/// };
+/// // Write down that this download owns the path, then keep the file and
+/// // start the download with it as `DownloadOptions::part_path`.
+/// let part_path = part.keep();
+/// # std::fs::remove_file(part_path)
+/// # }
+/// # choose(std::env::temp_dir().join(format!("amd-reserve-{}", std::process::id()))).unwrap();
+/// # std::fs::remove_dir(std::env::temp_dir().join(format!("amd-reserve-{}", std::process::id()))).unwrap();
+/// ```
+///
+/// The file is the reservation. It holds from here until the download is
+/// complete, also while it is paused, after it failed and when the process
+/// restarts: starting the download again with the same path needs no new
+/// one, with a resume state or without. If the download is given up, delete
+/// the file to free the path.
+pub fn reserve(part_path: impl Into<PathBuf>) -> Result<Reservation, ReserveError> {
+    let path = part_path.into();
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    match create_new(&path) {
+        Ok(_) => Ok(Reservation { path, kept: false }),
+        Err(e) if is_taken(&e, &path) => Err(ReserveError::Taken),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The path of a partial file, claimed with [`reserve`]. Dropping it frees
+/// the path again, by deleting the empty file; [`Reservation::keep`] leaves
+/// the file for the download.
+#[derive(Debug)]
+#[must_use = "dropping a reservation frees the path"]
+pub struct Reservation {
+    path: PathBuf,
+    kept: bool,
+}
+
+impl Reservation {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Hands the file over to the download, and returns its path. Call this
+    /// before the download starts: until something is written, dropping the
+    /// reservation would delete the file under it.
+    pub fn keep(mut self) -> PathBuf {
+        self.kept = true;
+        std::mem::take(&mut self.path)
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if !self.kept {
+            remove_if_empty(&self.path);
+        }
     }
 }
 
