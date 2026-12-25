@@ -3,7 +3,7 @@
 use std::net::{Ipv4Addr, SocketAddrV4};
 
 /// The most nodes with one IP address in the routing table, and among the
-/// nodes one lookup considers.
+/// eight closest of a lookup.
 pub(super) const MAX_PER_ADDRESS: usize = 2;
 
 /// The most nodes from one /24 network, in the same places.
@@ -61,6 +61,16 @@ impl AddressRules {
         address: SocketAddrV4,
         others: impl Iterator<Item = SocketAddrV4>,
     ) -> bool {
+        self.crowded_by(1, address, others)
+    }
+
+    /// The same with limits that are `times` as high.
+    pub(super) fn crowded_by(
+        self,
+        times: usize,
+        address: SocketAddrV4,
+        others: impl Iterator<Item = SocketAddrV4>,
+    ) -> bool {
         if self == Self::Local {
             return false;
         }
@@ -69,7 +79,7 @@ impl AddressRules {
             same_address += usize::from(other.ip() == address.ip());
             same_network += usize::from(same_24(other, address));
         }
-        same_address >= MAX_PER_ADDRESS || same_network >= MAX_PER_NETWORK
+        same_address >= times * MAX_PER_ADDRESS || same_network >= times * MAX_PER_NETWORK
     }
 }
 
@@ -165,5 +175,10 @@ mod tests {
         assert!(crowded(strict, "1.2.3.9:3", &same_network));
         assert!(!crowded(strict, "1.2.4.9:3", &same_network));
         assert!(!crowded(AddressRules::Local, "1.2.3.4:3", &same_network));
+
+        let twice =
+            |others: &[SocketAddrV4]| strict.crowded_by(2, at("1.2.3.9:3"), others.iter().copied());
+        assert!(!twice(&same_network));
+        assert!(twice(&[same_network, same_network].concat()));
     }
 }

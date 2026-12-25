@@ -23,6 +23,12 @@ pub const MAX_QUERIES: usize = 100;
 /// The most nodes a lookup keeps in mind. The farthest are dropped.
 const MAX_CANDIDATES: usize = 200;
 
+/// An address or network gets this many times its places among the eight
+/// closest before no more of its nodes are asked. Nodes met on the way to
+/// the target must not keep out a closer one of the same network; but one
+/// that names ever closer nodes of its own must not use up all queries.
+const ASKED_FOR_EACH_PLACE: usize = 2;
+
 /// The most peers one lookup gives.
 pub const MAX_PEERS: usize = 1_000;
 
@@ -38,6 +44,15 @@ enum State {
 struct Candidate {
     contact: Contact,
     state: State,
+}
+
+impl Candidate {
+    fn token(&self) -> Option<&[u8]> {
+        match &self.state {
+            State::Answered { token } => token.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 /// What to do next.
@@ -112,36 +127,63 @@ impl Lookup {
 
     /// The eight closest nodes that have not failed: the lookup is about
     /// these. By their place in the list.
-    fn window(&self) -> impl Iterator<Item = usize> {
-        (0..self.candidates.len())
-            .filter(|index| self.candidates[*index].state != State::Failed)
-            .take(K)
+    fn window(&self) -> Vec<usize> {
+        self.closest_where(|candidate| match candidate.state {
+            State::New => {
+                let asked = self
+                    .candidates
+                    .iter()
+                    .filter(|other| matches!(other.state, State::Asked | State::Answered { .. }));
+                let asked = asked.map(|other| other.contact.address);
+                let address = candidate.contact.address;
+                !self.rules.crowded_by(ASKED_FOR_EACH_PLACE, address, asked)
+            }
+            State::Asked | State::Answered { .. } => true,
+            State::Failed => false,
+        })
+    }
+
+    /// The eight closest nodes of which `counts` is true, by their place in
+    /// the list.
+    ///
+    /// The rules on addresses hold here as in the routing table, or one host
+    /// could surround the target with itself. They hold here and not where a
+    /// node is added, so that of one network it is the closest that count,
+    /// and not the ones somebody happened to name first.
+    fn closest_where(&self, counts: impl Fn(&Candidate) -> bool) -> Vec<usize> {
+        let address = |index: usize| self.candidates[index].contact.address;
+        let mut closest = Vec::with_capacity(K);
+        for (index, candidate) in self.candidates.iter().enumerate() {
+            if closest.len() == K {
+                break;
+            }
+            let others = closest.iter().map(|other| address(*other));
+            if counts(candidate) && !self.rules.crowded(address(index), others) {
+                closest.push(index);
+            }
+        }
+        closest
     }
 
     /// The next thing to do. An address it says to ask counts as asked.
     pub(super) fn step(&mut self) -> Step {
-        let known = self.window().count();
-        let answered = self
-            .window()
-            .filter(|index| matches!(self.candidates[*index].state, State::Answered { .. }))
-            .count();
-        if answered == K {
+        let window = self.window();
+        let has_answered =
+            |index: &usize| matches!(self.candidates[*index].state, State::Answered { .. });
+        if window.len() == K && window.iter().all(has_answered) {
             return Step::Done;
         }
         if self.queries < MAX_QUERIES {
             if self.in_flight.len() >= MAX_IN_FLIGHT {
                 return Step::Wait;
             }
-            let new = self
-                .window()
-                .find(|index| self.candidates[*index].state == State::New);
+            let new = window
+                .iter()
+                .find(|index| self.candidates[**index].state == State::New);
             if let Some(index) = new {
-                let candidate = &mut self.candidates[index];
-                candidate.state = State::Asked;
-                let address = candidate.contact.address;
-                return self.ask(address, false);
+                return self.ask_candidate(*index, false);
             }
-            if known < K
+            if window.len() < K
                 && let Some(address) = self.next_seed()
             {
                 return self.ask(address, true);
@@ -164,6 +206,18 @@ impl Lookup {
             }
         }
         None
+    }
+
+    fn ask_candidate(&mut self, index: usize, seed: bool) -> Step {
+        let candidate = &mut self.candidates[index];
+        candidate.state = State::Asked;
+        let address = candidate.contact.address;
+        // The same address under other ids: which one is right, its answer
+        // will tell.
+        self.candidates.retain(|candidate| {
+            candidate.contact.address != address || candidate.state != State::New
+        });
+        self.ask(address, seed)
     }
 
     fn ask(&mut self, address: SocketAddrV4, seed: bool) -> Step {
@@ -210,7 +264,7 @@ impl Lookup {
             address,
         };
         self.candidates
-            .retain(|candidate| candidate.contact != contact);
+            .retain(|candidate| candidate.contact.address != address);
         let state = State::Answered {
             token: reply.token.clone(),
         };
@@ -239,21 +293,18 @@ impl Lookup {
         new
     }
 
-    /// Adds a node someone spoke of. The rules on addresses hold here as in
-    /// the routing table, or one host could surround the target with itself.
+    /// Adds a node someone spoke of.
     fn add(&mut self, contact: Contact) {
-        let addresses = || {
-            self.candidates
-                .iter()
-                .map(|candidate| candidate.contact.address)
+        // An address may come with several ids, because if only the first
+        // one counted, a false id could hide a node. Once it has been asked,
+        // its answer settles that.
+        let known = |candidate: &Candidate| {
+            candidate.contact == contact
+                || candidate.contact.address == contact.address && candidate.state != State::New
         };
-        // The same address may come with another id. If only the first one
-        // counted, a false id could hide a node.
-        let known = |candidate: &Candidate| candidate.contact == contact;
         if contact.id != self.own
             && self.rules.allow(contact.address)
             && !self.candidates.iter().any(known)
-            && !self.rules.crowded(contact.address, addresses())
         {
             self.insert(Candidate {
                 contact,
@@ -282,28 +333,21 @@ impl Lookup {
 
     /// The eight closest nodes that answered.
     pub(super) fn closest(&self) -> Vec<Contact> {
-        self.answered_nodes()
-            .map(|(contact, _)| contact)
-            .take(K)
+        let answered = |candidate: &Candidate| matches!(candidate.state, State::Answered { .. });
+        self.closest_where(answered)
+            .into_iter()
+            .map(|index| self.candidates[index].contact)
             .collect()
     }
 
     /// The eight closest nodes that gave a token, which are the ones to
     /// announce to.
     pub(super) fn closest_with_token(&self) -> Vec<(Contact, Vec<u8>)> {
-        self.answered_nodes()
-            .filter_map(|(contact, token)| Some((contact, token.clone()?)))
-            .take(K)
+        self.closest_where(|candidate| candidate.token().is_some())
+            .into_iter()
+            .map(|index| &self.candidates[index])
+            .filter_map(|candidate| Some((candidate.contact, candidate.token()?.to_vec())))
             .collect()
-    }
-
-    fn answered_nodes(&self) -> impl Iterator<Item = (Contact, &Option<Vec<u8>>)> {
-        self.candidates
-            .iter()
-            .filter_map(|candidate| match &candidate.state {
-                State::Answered { token } => Some((candidate.contact, token)),
-                _ => None,
-            })
     }
 }
 
@@ -460,7 +504,125 @@ mod tests {
             ..Reply::new(node(100).id)
         };
         lookup.answered(node(100).address, &reply);
-        assert_eq!(lookup.candidates.len(), 1 + 4);
+        let mut asked = 0;
+        while let Step::Ask { address, .. } = lookup.step() {
+            asked += 1;
+            let n = address.ip().octets()[3];
+            let own = Reply::new(node(n).id);
+            lookup.answered(address, &own);
+        }
+        assert_eq!(asked, 4);
+        assert_eq!(lookup.closest().len(), 1 + 4);
+    }
+
+    /// Node `n` in the network 50.50.50.0/24.
+    fn neighbour(n: u8) -> Contact {
+        Contact {
+            address: format!("50.50.50.{n}:6881").parse().unwrap(),
+            ..node(n)
+        }
+    }
+
+    /// Two nodes: the first names four neighbours far from the target, the
+    /// second then names the closest one, number 1.
+    fn neighbours_hide_the_closest(neighbours_answer: bool) {
+        let mut lookup = lookup([200, 201]);
+        asks(&mut lookup);
+        let naming = |own: u8, others: &[u8]| Reply {
+            nodes: Some(others.iter().copied().map(neighbour).collect()),
+            ..Reply::new(node(own).id)
+        };
+        lookup.answered(node(200).address, &naming(200, &[101, 102, 103, 104]));
+        for address in asks(&mut lookup) {
+            if neighbours_answer {
+                let n = address.ip().octets()[3];
+                lookup.answered(address, &naming(n, &[]));
+            }
+        }
+        let rest = asks(&mut lookup);
+        if neighbours_answer {
+            assert_eq!(rest, [neighbour(103).address, neighbour(104).address]);
+            for n in [103, 104] {
+                lookup.answered(neighbour(n).address, &naming(n, &[]));
+            }
+        }
+        lookup.answered(node(201).address, &naming(201, &[1]));
+        assert_eq!(asks(&mut lookup), [neighbour(1).address]);
+        lookup.answered(neighbour(1).address, &naming(1, &[]));
+        assert_eq!(lookup.closest()[0], neighbour(1));
+        // Still no more than four of one network.
+        let of_network = |contact: &Contact| contact.address.ip().octets()[0] == 50;
+        let count = lookup.closest().into_iter().filter(of_network).count();
+        assert_eq!(count, if neighbours_answer { 4 } else { 1 });
+    }
+
+    #[test]
+    fn far_nodes_that_are_not_there_do_not_hide_the_closest_of_their_network() {
+        neighbours_hide_the_closest(false);
+    }
+
+    #[test]
+    fn far_nodes_that_answer_do_not_hide_the_closest_of_their_network() {
+        neighbours_hide_the_closest(true);
+    }
+
+    #[test]
+    fn invented_nodes_that_are_closer_give_way_once_they_have_failed() {
+        let mut lookup = lookup([]);
+        for n in [9, 1, 2, 3, 4, 5, 6, 7, 8] {
+            lookup.add(neighbour(n));
+        }
+        let mut asked = 0;
+        loop {
+            let Step::Ask { address, .. } = lookup.step() else {
+                panic!("the real one was not asked");
+            };
+            asked += 1;
+            if address == neighbour(9).address {
+                break;
+            }
+            lookup.failed(address);
+        }
+        assert_eq!(asked, 9);
+    }
+
+    #[test]
+    fn one_network_that_names_ever_closer_nodes_gets_few_queries() {
+        for (hosts, most) in [(1, 4), (250, 8)] {
+            let mut lookup = lookup([]);
+            let contact = |n: u8| Contact {
+                id: node(255 - n).id,
+                address: format!("6.6.6.{}:{}", n % hosts, 1000 + u16::from(n))
+                    .parse()
+                    .unwrap(),
+            };
+            lookup.add(contact(0));
+            let mut asked = 0;
+            while let Step::Ask { address, .. } = lookup.step() {
+                let n = (address.port() - 1000) as u8;
+                let reply = Reply {
+                    nodes: Some((n + 1..n + 9).map(contact).collect()),
+                    ..Reply::new(contact(n).id)
+                };
+                lookup.answered(address, &reply);
+                asked += 1;
+            }
+            assert_eq!(asked, most);
+        }
+    }
+
+    #[test]
+    fn an_address_is_asked_once_under_whatever_ids_it_is_named() {
+        let mut lookup = lookup([]);
+        let address = node(50).address;
+        for n in 1..=8 {
+            lookup.add(Contact { address, ..node(n) });
+        }
+        assert_eq!(asks(&mut lookup), [address]);
+        lookup.answered(address, &reply(50, []));
+        lookup.add(Contact { address, ..node(9) });
+        assert_eq!(lookup.step(), Step::Done);
+        assert_eq!(lookup.closest(), [node(50)]);
     }
 
     #[test]
