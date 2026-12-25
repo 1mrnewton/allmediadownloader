@@ -150,6 +150,9 @@ struct Turn<K> {
     copy: CopyOf<K>,
     /// When a piece was added last, or the turn began.
     grew: Duration,
+    /// How often a piece came that was there already. See
+    /// [`has_repeated`](Fetch::has_repeated).
+    repeats: usize,
 }
 
 /// The peers that claim one size.
@@ -500,7 +503,9 @@ impl<K: Copy + Ord> Fetch<K> {
             return;
         };
         if group.alone {
-            if !sender.own.has(piece) && self.make_room(peer, data.len()) {
+            if sender.own.has(piece) {
+                self.has_repeated((size, Some(peer)));
+            } else if self.make_room(peer, data.len()) {
                 self.add_alone(peer, size, piece, data);
             }
         } else if group.shared.has(piece) {
@@ -642,6 +647,20 @@ impl<K: Copy + Ord> Fetch<K> {
     /// Notes that a copy has got a piece.
     fn has_grown(&mut self, copy: CopyOf<K>) {
         if let Some(turn) = self.turn.as_mut().filter(|turn| turn.copy == copy) {
+            turn.grew = self.now;
+        }
+    }
+
+    /// Notes that a peer sent a piece again that is in its own copy. When it
+    /// was asked for that, all that was missing was in its queue, and then
+    /// the copy was dropped or turned out to be wrong. A slow peer has to get
+    /// through them before it can add anything, so they count for its turn,
+    /// but no more than were in the queue when it began.
+    fn has_repeated(&mut self, copy: CopyOf<K>) {
+        if let Some(turn) = self.turn.as_mut().filter(|turn| turn.copy == copy)
+            && turn.repeats < MAX_OWED
+        {
+            turn.repeats += 1;
             turn.grew = self.now;
         }
     }
@@ -818,6 +837,7 @@ impl<K: Copy + Ord> Fetch<K> {
         self.turn = next.map(|copy| Turn {
             copy,
             grew: self.now,
+            repeats: 0,
         });
     }
 
@@ -1028,5 +1048,35 @@ impl<K: Copy + Ord> Fetch<K> {
                 None => return,
             };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a slow peer was asked for twice before its turn is in front of
+    /// all that it can add.
+    #[test]
+    fn repeats_do_not_cost_a_slow_peer_its_turn_but_have_a_limit() {
+        let size = 20 * MetadataMessage::PIECE_SIZE;
+        let mut fetch = Fetch::new(InfoHash::of(b""));
+        fetch.arrived(1, size);
+        fetch.arrived(2, size);
+        fetch.groups.get_mut(&size).unwrap().alone = true;
+        let own = &mut fetch.peers.get_mut(&1).unwrap().own;
+        own.add(0, 1, [1; PIECE_SIZE].into());
+        fetch.take_turns();
+        assert!(fetch.has_turn((size, Some(1))));
+        for round in 1..=MAX_OWED as u32 + 2 {
+            let now = Duration::from_secs(68) * round;
+            fetch.peers.get_mut(&1).unwrap().ask(0, true, now);
+            fetch.piece(1, 0, None, &[1; PIECE_SIZE], now);
+            fetch.take_turns();
+            // The one after the last that counts comes within the 90 seconds.
+            let keeps = round <= MAX_OWED as u32 + 1;
+            assert_eq!(fetch.has_turn((size, Some(1))), keeps, "{round}");
+        }
+        assert!(fetch.has_turn((size, Some(2))));
     }
 }
