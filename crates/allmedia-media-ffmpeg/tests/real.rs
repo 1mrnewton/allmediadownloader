@@ -1687,6 +1687,71 @@ fn files_that_are_not_what_was_said() {
 
 #[test]
 #[ignore = "needs ffmpeg"]
+fn raw_audio_of_every_rate_and_what_is_none() {
+    let folder = scratch("raw-audio");
+    let extract = |path: &Path, codec, container, convert: Option<AudioCodec>| {
+        let to = convert.map_or(Container::Mkv, |_| Container::Mp3);
+        MediaOp::ExtractAudio {
+            input: Input::new(path, vec![stream(codec, container)]),
+            out: Output::new(folder.join("out"), to),
+            convert: convert.map(AudioTarget::new),
+        }
+    };
+    for (codec, container, encoder, rates) in [
+        (
+            AudioCodec::Mp3,
+            Container::Mp3,
+            "libmp3lame -f mp3",
+            &[8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000][..],
+        ),
+        (
+            AudioCodec::Aac,
+            Container::Aac,
+            "aac -f adts",
+            &[8000, 16000, 24000, 44100, 48000, 96000],
+        ),
+    ] {
+        for rate in rates {
+            for options in ["-b:a 8k -ac 1", "-b:a 64k -ac 2", "-b:a 320k -ac 2"] {
+                ffmpeg(
+                    &folder,
+                    &format!(
+                        "-f lavfi -i sine=440:r={rate}:d=1 {options} \
+                         -metadata title=Song -c:a {encoder} sound"
+                    ),
+                );
+                let sound = folder.join("sound");
+                let done = run(extract(&sound, codec, container, None))
+                    .unwrap_or_else(|error| panic!("{container}, {rate}, {options}: {error}"));
+                fs::remove_file(&done.path).expect("removed");
+            }
+        }
+        // Still encrypted, as pieces are when nobody took the key for them.
+        // The tag before it may be in the clear.
+        let sound = folder.join("sound");
+        let mut state = 1u32;
+        let hidden: Vec<u8> = fs::read(&sound)
+            .expect("read")
+            .into_iter()
+            .map(|byte| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                byte ^ state.to_be_bytes()[0]
+            })
+            .collect();
+        let tag = b"ID3\x04\0\0\0\0\0\x0aPRIV\0\0\0\0\0\0";
+        for bytes in [hidden.clone(), [&tag[..], &hidden].concat()] {
+            fs::write(&sound, bytes).expect("write");
+            for convert in [None, Some(AudioCodec::Mp3)] {
+                let (path, reason) = refused(extract(&sound, codec, container, convert));
+                assert_eq!(path, sound);
+                assert!(reason.starts_with("it is not "), "{reason}");
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
 fn the_shared_suite() {
     let folder = scratch("conformance");
     let input =

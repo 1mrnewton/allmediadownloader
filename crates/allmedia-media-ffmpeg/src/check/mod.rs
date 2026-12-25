@@ -234,7 +234,8 @@ pub(crate) fn media(
         Kind::Matroska => matroska::look(&mut bytes, false),
         Kind::Ts => ts::look(&mut bytes, &mut ts::Stream::default()),
         Kind::Ogg => ogg::look(&mut bytes, id3_length(&head).unwrap_or(0), false),
-        Kind::Aac | Kind::Mp3 => announced(&head),
+        Kind::Aac => announced(&head).and_then(|()| frames::file(&mut bytes, Frames::Aac)),
+        Kind::Mp3 => announced(&head).and_then(|()| frames::file(&mut bytes, Frames::Mp3)),
         Kind::Other => announced(&head).and_then(|()| asf::look(&mut bytes)),
     }
     .map_err(|fault| fault.of(path, kind))?;
@@ -1021,6 +1022,24 @@ mod tests {
                 verdict(media(&path, Some(container), &go_on)),
                 format!("it is not {container}")
             );
+        }
+        // Raw audio is known by eleven bits, which noise has here and there.
+        // So has a stream that is still encrypted.
+        let mut noise: Vec<u8> = (0..100_000_u32)
+            .map(|n| n.wrapping_mul(2_654_435_761).to_be_bytes()[1])
+            .collect();
+        for start in [[0xa5, 0xa5], [0xff, 0xf1], [0xff, 0xfb]] {
+            noise[..2].copy_from_slice(&start);
+            fs::write(&path, &noise).expect("write");
+            for (container, name) in [(Container::Aac, "raw AAC"), (Container::Mp3, "MP3")] {
+                let reason = verdict(media(&path, Some(container), &go_on));
+                let other = format!("it is MP3, not {container}");
+                let another = format!("it is raw AAC, not {container}");
+                assert!(
+                    [format!("it is not {name}"), other, another].contains(&reason),
+                    "{container}: {reason}"
+                );
+            }
         }
     }
 

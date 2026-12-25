@@ -1,9 +1,9 @@
 //! Raw AAC and MP3: a piece of such a stream is one frame after another.
 //!
 //! ffmpeg passes over whatever is between two frames. That is right for a
-//! file, where any program may have left a tag, so a file is not gone
-//! through here. In a stream it means that a whole piece can be something
-//! else and nobody hears of it.
+//! file, where any program may have left a tag, so a file only has to show
+//! that it has frames at all. In a stream it means that a whole piece can be
+//! something else and nobody hears of it.
 
 use std::io::{Read, Seek};
 
@@ -20,11 +20,31 @@ pub(super) enum Frames {
 /// wherever a piece was cut, the next frame starts before this.
 const LONGEST: usize = 8 * 1024;
 
+/// How far behind the tags at the start of a file its first frame may be.
+/// ffmpeg looks no further for the first one of MP3.
+const FARTHEST: usize = 64 * 1024;
+
 /// How many frames in a row prove that they are frames.
 const PROOF: usize = 3;
 
 /// The longest beginning of a frame that is looked at.
 const HEADER: usize = 6;
+
+/// Whether there are frames at the start of a file, behind its tags. What
+/// comes after them is not looked at.
+pub(super) fn file(bytes: &mut Bytes<'_, impl Read + Seek>, kind: Frames) -> Result<(), Fault> {
+    let mut at = 0u64;
+    while let Some(tag) = id3_length(bytes.at(at, 10)?) {
+        at = at.saturating_add(tag);
+    }
+    let rest = usize::try_from(bytes.len().saturating_sub(at)).unwrap_or(usize::MAX);
+    let near = bytes.at(at, FARTHEST + PROOF * LONGEST)?;
+    if (0..near.len().min(FARTHEST)).any(|from| kind.is_proven(near, from, rest)) {
+        Ok(())
+    } else {
+        Err(Fault::Damaged(0))
+    }
+}
 
 /// Goes through a piece of a stream, which has a tag with the time before
 /// its first frame, or none.
@@ -216,10 +236,39 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_file_shows_that_it_has_frames() {
+        for (kind, frames) in [(Frames::Aac, aac_frames(40)), (Frames::Mp3, mp3_frames(40))] {
+            let tag = b"ID3\x04\0\0\0\0\0\x0aPRIV\0\0\0\0\0\0";
+            let check = |file: &[u8]| super::file(&mut bytes(file), kind);
+            for before in [&b""[..], tag, &tag.repeat(3), &[0; 60_000], &[0xff; 3000]] {
+                let file = [before, &frames].concat();
+                assert!(check(&file).is_ok(), "{kind:?} after {}", before.len());
+                // Whatever happened to the rest of it.
+                assert!(check(&[&file[..], &[0; 9000], &frames].concat()).is_ok());
+                assert!(check(&file[..file.len() - 100]).is_ok());
+            }
+            let one = frames.len() / 40;
+            assert!(check(&frames[..one]).is_ok());
+            for file in [&[][..], tag, &[0; 70_000], &noise(200_000), &[0xff; 9000]] {
+                let found = check(file);
+                assert!(matches!(found, Err(Fault::Damaged(0))), "{found:?}");
+            }
+            assert!(check(&[&[0; 70_000][..], &frames].concat()).is_err());
+        }
+        // Each is not the other.
+        assert!(super::file(&mut bytes(&aac_frames(40)), Frames::Mp3).is_err());
+        assert!(super::file(&mut bytes(&mp3_frames(40)), Frames::Aac).is_err());
+    }
+
+    fn noise(len: u32) -> Vec<u8> {
+        (0..len)
+            .map(|n| n.wrapping_mul(2_654_435_761).to_be_bytes()[1])
+            .collect()
+    }
+
+    #[test]
     fn what_is_no_frames_at_all() {
-        let noise: Vec<u8> = (0..50_000_u32)
-            .map(|n| (n.wrapping_mul(2_654_435_761) >> 13) as u8)
-            .collect();
+        let noise = noise(50_000);
         for kind in [Frames::Aac, Frames::Mp3] {
             for piece in [
                 &noise[..],
