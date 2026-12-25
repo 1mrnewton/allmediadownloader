@@ -2,11 +2,15 @@
 
 use std::sync::Arc;
 
-use allmedia_extract::{ExtractCx, ExtractError, Extraction, PatchSet, Url};
+use allmedia_extract::{
+    ExtractCx, ExtractError, Extraction, PatchSet, Selection, Selector, Url, types::Protocol,
+};
 use allmedia_net::{Net, NetConfig};
 use allmedia_testkit::{Page, serve_pages};
 
+const VIDEO: &str = include_str!("fixtures/bluesky-video.json");
 const SIGNED_IN: &str = include_str!("fixtures/bluesky-signed-in-only.json");
+const DID: &str = include_str!("fixtures/bluesky-did.json");
 
 /// The path the API is asked on for a post.
 fn thread(actor: &str, rkey: &str) -> String {
@@ -29,13 +33,33 @@ async fn extract(cx: &ExtractCx, link: &str) -> Result<Extraction, ExtractError>
 }
 
 #[tokio::test]
-async fn posts_that_cannot_be_shown() {
-    let cx = cx(vec![Page::new(
-        &thread("sample.example", "3khidden00001"),
-        "application/json",
-        SIGNED_IN,
-    )])
+async fn a_video_post_with_its_original_file() {
+    let json = "application/json";
+    let cx = cx(vec![
+        Page::new(&thread("sample.example", "3kvideo000001"), json, VIDEO),
+        Page::new("/did:plc:sampleauthor000000000001", json, DID),
+        Page::new(&thread("sample.example", "3khidden00001"), json, SIGNED_IN),
+    ])
     .await;
+
+    let found = extract(
+        &cx,
+        "https://bsky.app/profile/sample.example/post/3kvideo000001",
+    )
+    .await
+    .expect("extract");
+    let Extraction::Media(info) = found else {
+        panic!("expected media");
+    };
+    let ids: Vec<&str> = info.formats.iter().map(|f| f.id.as_str()).collect();
+    assert_eq!(ids, ["hls", "source"]);
+    // What the app picks today must be the plain file.
+    let selector = Selector::parse("b").expect("selector");
+    assert!(matches!(
+        selector.select(&info.formats, info.duration_ms),
+        Some(Selection::Single(f)) if f.id == "source" && f.protocol == Protocol::Http
+    ));
+
     // The author wants signed-in viewers only.
     let hidden = "https://bsky.app/profile/sample.example/post/3khidden00001";
     assert!(matches!(

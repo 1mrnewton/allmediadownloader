@@ -2,8 +2,8 @@
 
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url,
-    types::{Author, FileInfo, Format, Playlist, PlaylistEntry, Thumbnail},
-    util::{link, new_format, new_media, text, title_from_text},
+    types::{Author, FileInfo, Format, MediaInfo, Playlist, PlaylistEntry, Thumbnail},
+    util::{ext_from_mime, link, new_format, new_media, text, title_from_text},
 };
 use serde_json::Value;
 
@@ -17,6 +17,8 @@ const PICTURE_EXT: &str = "webp";
 
 /// Longest title made from a post's text.
 const TITLE_CHARS: usize = 80;
+/// An aspect ratio with a side below this is a ratio (`16:9`), not a size.
+const MIN_PIXELS: u32 = 100;
 
 /// Bluesky posts (bsky.app): videos, pictures and links to other sites.
 #[derive(Debug, Clone, Copy, Default)]
@@ -73,7 +75,17 @@ impl Extractor for Bluesky {
             let post = classify(url).ok_or_else(|| ExtractError::Unsupported(url.clone()))?;
             let request = thread_url(&post, cx.patches())?;
             let thread: Value = cx.get_json(ID, &request, &[]).await.map_err(explain)?;
-            from_thread(&thread, url, cx.patches())
+            match from_thread(&thread, url, cx.patches())? {
+                Found::Done(extraction) => Ok(extraction),
+                Found::Video { mut info, upload } => {
+                    // The stream is usable on its own, so a data server we
+                    // can't find only costs the original file.
+                    if let Some(server) = data_server(cx, &upload.did).await {
+                        add_upload(&mut info, &upload, &server);
+                    }
+                    Ok(Extraction::Media(info))
+                }
+            }
         })
     }
 }
@@ -102,6 +114,27 @@ fn explain(e: ExtractError) -> ExtractError {
     }
 }
 
+/// What a post turned out to hold.
+#[derive(Debug)]
+enum Found {
+    Done(Extraction),
+    /// A video whose original upload can still be looked up.
+    Video {
+        info: Box<MediaInfo>,
+        upload: Upload,
+    },
+}
+
+/// The file the author uploaded, as the post's record names it.
+#[derive(Debug, Default)]
+struct Upload {
+    did: String,
+    cid: String,
+    ext: &'static str,
+    size: Option<u64>,
+    pixels: Option<(u32, u32)>,
+}
+
 /// A post seen on its own or quoted in another; the API lays the two out
 /// differently.
 #[derive(Clone, Copy)]
@@ -113,14 +146,17 @@ struct Post<'a> {
 }
 
 impl<'a> Post<'a> {
-    /// The embed that holds media. A post that quotes another and has media of
-    /// its own wraps both.
-    fn media(&self) -> &'a Value {
-        if self.embed["media"].is_object() {
-            &self.embed["media"]
-        } else {
-            self.embed
-        }
+    /// The embed that holds media, as shown and as recorded. A post that
+    /// quotes another and has media of its own wraps both.
+    fn media(&self) -> (&'a Value, &'a Value) {
+        let inner = |v: &'a Value| {
+            if v["media"].is_object() {
+                &v["media"]
+            } else {
+                v
+            }
+        };
+        (inner(self.embed), inner(&self.record["embed"]))
     }
 
     fn quoted(&self) -> Option<Post<'a>> {
@@ -181,11 +217,7 @@ impl<'a> Post<'a> {
 }
 
 /// Reads the media from a post-thread reply. No I/O.
-fn from_thread(
-    thread: &Value,
-    asked: &Url,
-    patches: &PatchSet,
-) -> Result<Extraction, ExtractError> {
+fn from_thread(thread: &Value, asked: &Url, patches: &PatchSet) -> Result<Found, ExtractError> {
     let node = &thread["thread"];
     if let Some("app.bsky.feed.defs#notFoundPost" | "app.bsky.feed.defs#blockedPost") =
         node["$type"].as_str()
@@ -218,12 +250,12 @@ fn from_post(
     post: &Post<'_>,
     asked: &Url,
     patches: &PatchSet,
-) -> Result<Option<Extraction>, ExtractError> {
-    let view = post.media();
+) -> Result<Option<Found>, ExtractError> {
+    let (view, record) = post.media();
     let page = post.page().unwrap_or_else(|| asked.clone());
 
     if let Some(stream) = link(&view["playlist"]) {
-        return video(post, view, stream, page).map(Some);
+        return video(post, view, record, stream, page).map(Some);
     }
 
     let pictures: Vec<Url> = view["images"]
@@ -236,10 +268,10 @@ fn from_post(
         let ext = picture_ext(picture, patches);
         let name = format!("{}.{ext}", post.title());
         let file = FileInfo::new(ID, name, picture.clone(), page);
-        return Ok(Some(Extraction::File(Box::new(file))));
+        return Ok(Some(Found::Done(Extraction::File(Box::new(file)))));
     }
     if !pictures.is_empty() {
-        return Ok(Some(Extraction::Playlist(Playlist {
+        return Ok(Some(Found::Done(Extraction::Playlist(Playlist {
             extractor: ID.into(),
             id: post_id(post)?,
             title: Some(post.title()),
@@ -248,18 +280,19 @@ fn from_post(
                 .into_iter()
                 .map(|url| PlaylistEntry::Url { url })
                 .collect(),
-        })));
+        }))));
     }
 
-    Ok(link(&view["external"]["uri"]).map(Extraction::Redirect))
+    Ok(link(&view["external"]["uri"]).map(|to| Found::Done(Extraction::Redirect(to))))
 }
 
 fn video(
     post: &Post<'_>,
     view: &Value,
+    record: &Value,
     stream: Url,
     page: Url,
-) -> Result<Extraction, ExtractError> {
+) -> Result<Found, ExtractError> {
     // The ladder behind the playlist tops out at its own sizes, so the
     // post's aspect ratio says nothing about this format.
     let formats = vec![Format {
@@ -283,7 +316,32 @@ fn video(
         })
         .into_iter()
         .collect();
-    Ok(Extraction::Media(Box::new(info)))
+    let info = Box::new(info);
+
+    let blob = &record["video"];
+    let (Some(did), Some(cid)) = (
+        text(&post.author["did"]),
+        text(&blob["ref"]["$link"]).or_else(|| text(&view["cid"])),
+    ) else {
+        return Ok(Found::Done(Extraction::Media(info)));
+    };
+    let side = |name: &str| {
+        view["aspectRatio"][name]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| *n >= MIN_PIXELS)
+    };
+    let upload = Upload {
+        did,
+        cid,
+        ext: blob["mimeType"]
+            .as_str()
+            .and_then(ext_from_mime)
+            .unwrap_or("mp4"),
+        size: blob["size"].as_u64(),
+        pixels: side("width").zip(side("height")),
+    };
+    Ok(Found::Video { info, upload })
 }
 
 fn post_id(post: &Post<'_>) -> Result<String, ExtractError> {
@@ -302,8 +360,25 @@ fn picture_ext(url: &Url, patches: &PatchSet) -> String {
     }
 }
 
+/// Adds the file as the author uploaded it.
+fn add_upload(info: &mut MediaInfo, upload: &Upload, server: &Url) {
+    let Ok(mut url) = server.join("/xrpc/com.atproto.sync.getBlob") else {
+        return;
+    };
+    url.query_pairs_mut()
+        .append_pair("did", &upload.did)
+        .append_pair("cid", &upload.cid);
+    // Last: it is what the stream was made from, so never worse.
+    info.formats.push(Format {
+        width: upload.pixels.map(|p| p.0),
+        height: upload.pixels.map(|p| p.1),
+        filesize: upload.size,
+        note: Some("Original".into()),
+        ..new_format("source", url, upload.ext)
+    });
+}
+
 /// The server that keeps an account's files, from the account's DID document.
-#[allow(dead_code)] // The original file comes next.
 async fn data_server(cx: &ExtractCx, did: &str) -> Option<Url> {
     let document: Value = cx
         .get_json(ID, &did_document_url(did, cx.patches())?, &[])
@@ -439,19 +514,20 @@ mod tests {
     const QUOTE: &str = include_str!("../tests/fixtures/bluesky-quote.json");
     const LINK: &str = include_str!("../tests/fixtures/bluesky-link.json");
     const SIGNED_IN: &str = include_str!("../tests/fixtures/bluesky-signed-in-only.json");
+    const DID: &str = include_str!("../tests/fixtures/bluesky-did.json");
 
     fn json(s: &str) -> Value {
         serde_json::from_str(s).expect("json")
     }
 
-    fn parse(thread: &Value) -> Result<Extraction, ExtractError> {
+    fn parse(thread: &Value) -> Result<Found, ExtractError> {
         let asked = url("https://bsky.app/profile/sample.example/post/3k");
         from_thread(thread, &asked, &PatchSet::new())
     }
 
     #[test]
     fn reads_a_video_post() {
-        let Ok(Extraction::Media(info)) = parse(&json(VIDEO)) else {
+        let Ok(Found::Video { mut info, upload }) = parse(&json(VIDEO)) else {
             panic!("expected a video");
         };
         assert_eq!(info.id, "3kvideo000001");
@@ -469,20 +545,43 @@ mod tests {
             Some("https://bsky.app/profile/did:plc:sampleauthor000000000001")
         );
         assert_eq!(info.thumbnails.len(), 1);
-        let [hls] = info.formats.as_slice() else {
+
+        let server = server_in(&json(DID)).expect("server");
+        add_upload(&mut info, &upload, &server);
+        let [hls, source] = info.formats.as_slice() else {
             panic!("{:?}", info.formats);
         };
         assert_eq!((hls.id.as_str(), hls.protocol), ("hls", Protocol::Hls));
         assert_eq!(hls.kind, FormatKind::Muxed);
+        assert_eq!(
+            (source.id.as_str(), source.protocol),
+            ("source", Protocol::Http)
+        );
+        assert_eq!(source.kind, FormatKind::Muxed);
+        assert_eq!(source.ext, "mp4");
+        assert_eq!(source.filesize, Some(2_446_223));
+        assert_eq!((source.width, source.height), (Some(720), Some(1280)));
+        assert_eq!(
+            source.url.as_str(),
+            "https://data.example/xrpc/com.atproto.sync.getBlob\
+             ?did=did%3Aplc%3Asampleauthor000000000001&cid=bafkreisamplevideo"
+        );
     }
 
     #[test]
     fn a_quoted_video_counts_when_the_post_has_none() {
-        let Ok(Extraction::Media(info)) = parse(&json(QUOTE)) else {
+        let Ok(Found::Video { info, upload }) = parse(&json(QUOTE)) else {
             panic!("expected a video");
         };
         assert_eq!(info.id, "3kvideo000001");
         assert_eq!(info.title, "The quoted video");
+        assert_eq!(upload.did, "did:plc:sampleauthor000000000001");
+        assert_eq!(
+            (upload.cid.as_str(), upload.ext),
+            ("bafkreiquotedvideo", "mov")
+        );
+        // 16:9 is a ratio, not a size.
+        assert_eq!(upload.pixels, None);
     }
 
     #[test]
@@ -495,20 +594,20 @@ mod tests {
             "media": json(PICTURES)["thread"]["post"]["embed"],
             "record": quoted,
         });
-        let Ok(Extraction::Playlist(list)) = parse(&thread) else {
+        let Ok(Found::Done(Extraction::Playlist(list))) = parse(&thread) else {
             panic!("expected the pictures");
         };
         assert_eq!(list.id, "3kquoting0001");
         assert_eq!(list.title.as_deref(), Some("Look at this"));
 
         thread["thread"]["post"]["embed"]["media"] = Value::Null;
-        assert!(matches!(parse(&thread), Ok(Extraction::Media(_))));
+        assert!(matches!(parse(&thread), Ok(Found::Video { .. })));
     }
 
     #[test]
     fn pictures() {
         let mut thread = json(PICTURES);
-        let Ok(Extraction::Playlist(list)) = parse(&thread) else {
+        let Ok(Found::Done(Extraction::Playlist(list))) = parse(&thread) else {
             panic!("expected a playlist");
         };
         assert_eq!(list.title.as_deref(), Some("Sample Author on Bluesky"));
@@ -522,7 +621,7 @@ mod tests {
         if let Some(images) = thread["thread"]["post"]["embed"]["images"].as_array_mut() {
             images.truncate(1);
         }
-        let Ok(Extraction::File(file)) = parse(&thread) else {
+        let Ok(Found::Done(Extraction::File(file))) = parse(&thread) else {
             panic!("expected a file");
         };
         assert_eq!(file.name, "Sample Author on Bluesky.webp");
@@ -539,7 +638,7 @@ mod tests {
     fn a_link_to_another_site_is_handed_over() {
         assert!(matches!(
             parse(&json(LINK)),
-            Ok(Extraction::Redirect(to)) if to.as_str() == "https://video.example/watch/42"
+            Ok(Found::Done(Extraction::Redirect(to))) if to.as_str() == "https://video.example/watch/42"
         ));
     }
 
