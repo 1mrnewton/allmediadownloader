@@ -5,7 +5,7 @@
 
 use std::time::{Duration, Instant};
 
-use allmedia_js::{JsError, Limits, Sandbox};
+use allmedia_js::{JsError, Limits, Sandbox, Value};
 
 const TIME: Duration = Duration::from_millis(300);
 
@@ -99,4 +99,23 @@ fn a_getter_that_throws_an_error_with_the_same_getter_is_not_followed() {
          }
          again();",
     );
+}
+
+#[test]
+fn a_getter_that_throws_something_of_its_own_only_loses_its_text() {
+    let mut js = sandbox(TIME);
+    let error = js
+        .eval(
+            "var error = new TypeError('x');
+             Object.defineProperty(error, 'message', { get: function () { throw 'no'; } });
+             throw error;",
+        )
+        .expect_err("throws");
+    assert!(
+        matches!(&error, JsError::Exception { name, message, .. }
+            if name == "TypeError" && message.is_empty()),
+        "{error:?}"
+    );
+    assert!(!js.is_poisoned());
+    assert_eq!(js.eval("1 + 1"), Ok(Value::from(2)));
 }
