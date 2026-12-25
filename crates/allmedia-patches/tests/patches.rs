@@ -1,0 +1,446 @@
+//! Fetching, checking and caching, against a local server.
+
+#![allow(clippy::unwrap_used, unreachable_pub)]
+
+mod support;
+
+use std::{fs, sync::Arc, time::Duration};
+
+use allmedia_extract::ExtractCx;
+use allmedia_net::Url;
+use allmedia_patches::{Error, Patches, Refresh, Refusal};
+use allmedia_signed::{Kind, MAX_LEN};
+use support::{Answer, Folder, Site, config, doc_id, sign, signed, start, test_key};
+
+fn nowhere() -> Url {
+    Url::parse("http://127.0.0.1:1/patches.signed").unwrap()
+}
+
+#[tokio::test]
+async fn a_new_file_is_used_and_survives_a_restart_without_network() {
+    let (key, folder) = (test_key(), Folder::new("restart"));
+    let site = Site::new(Answer::File(signed(&key, 1, "one"), None)).await;
+
+    let patches = start(&site.url, &folder, &[&key]);
+    assert_eq!(patches.load_cached().unwrap(), None);
+    assert_eq!(
+        (doc_id(&patches).as_str(), patches.serial()),
+        ("the default", None)
+    );
+    assert!(
+        !folder.0.exists(),
+        "nothing is written before there is a file"
+    );
+
+    let Refresh::New(values) = patches.refresh().await.unwrap() else {
+        panic!("nothing new");
+    };
+    assert_eq!(values.str("instagram", "doc_id", ""), "one");
+    assert!(Arc::ptr_eq(&values, &patches.current()));
+    assert_eq!(patches.serial(), Some(1));
+    assert_eq!(patches.refresh().await.unwrap(), Refresh::NothingNew);
+
+    let restarted = start(&nowhere(), &folder, &[&key]);
+    assert_eq!(restarted.load_cached().unwrap(), Some(values));
+    assert_eq!(
+        (doc_id(&restarted).as_str(), restarted.serial()),
+        ("one", Some(1))
+    );
+    assert!(matches!(restarted.refresh().await, Err(Error::Net(_))));
+    assert_eq!(doc_id(&restarted), "one");
+}
+
+/// The way an extractor meets it.
+#[tokio::test]
+async fn an_extractor_reads_the_new_value_after_a_refresh() {
+    let (key, folder) = (test_key(), Folder::new("extractor"));
+    let file = |serial, base: &str| {
+        let payload = format!(r#"{{"patches": {{"gitlab": {{"api_base": "{base}"}}}}}}"#);
+        sign(&key, serial, &payload)
+    };
+    let site = Site::new(Answer::File(file(1, "https://one.example"), None)).await;
+    let config = config(Some(&site.url), &folder, &[&key]);
+    let net = config.net.clone();
+    let patches = Patches::new(config);
+    let read = || {
+        let cx = ExtractCx::new(net.clone()).with_patches(patches.current());
+        let base = cx
+            .patches()
+            .str("gitlab", "api_base", "https://default.example");
+        base.to_owned()
+    };
+    assert_eq!(read(), "https://default.example");
+    assert!(matches!(patches.refresh().await, Ok(Refresh::New(_))));
+    assert_eq!(read(), "https://one.example");
+    site.publishes(&file(2, "https://two.example"));
+    assert!(matches!(patches.refresh().await, Ok(Refresh::New(_))));
+    assert_eq!(read(), "https://two.example");
+    // Taken back, so the default counts again.
+    site.publishes(&sign(&key, 3, r#"{"patches": {}}"#));
+    assert!(matches!(patches.refresh().await, Ok(Refresh::New(_))));
+    assert_eq!(read(), "https://default.example");
+}
+
+#[tokio::test]
+async fn whatever_goes_wrong_leaves_the_values_and_the_cache_alone() {
+    let (key, stranger) = (test_key(), test_key());
+    let folder = Folder::new("failures");
+    let site = Site::new(Answer::File(signed(&key, 5, "five"), Some("\"v5\""))).await;
+    let mut config = config(Some(&site.url), &folder, &[&key]);
+    config.timeout = Duration::from_millis(500);
+    let patches = Patches::new(config);
+    assert!(matches!(patches.refresh().await, Ok(Refresh::New(_))));
+    let before = folder.content();
+
+    // The same port under a name: plain http, and not a loopback address.
+    let elsewhere = Site::new(Answer::File(signed(&key, 9, "elsewhere"), None)).await;
+    let insecure = elsewhere.url.as_str().replace("127.0.0.1", "localhost");
+
+    let new = signed(&key, 6, "six");
+    let mut damaged = new.clone();
+    let middle = damaged.len() / 2;
+    damaged[middle] ^= 1;
+    let update = key.sign(Kind::Update, 6, b"{\"patches\": {}}").unwrap();
+
+    type Expected = fn(&Error) -> bool;
+    let cases: Vec<(&str, Answer, Expected)> = vec![
+        ("older", Answer::File(signed(&key, 4, "four"), None), |e| {
+            matches!(e, Error::Refused(Refusal::OldSerial { serial: 4, min: 5 }))
+        }),
+        ("damaged", Answer::File(damaged, None), |e| {
+            matches!(e, Error::Refused(Refusal::BadSignature))
+        }),
+        (
+            "cut",
+            Answer::File(new[..new.len() - 1].to_vec(), None),
+            |e| matches!(e, Error::Refused(Refusal::CutShort)),
+        ),
+        (
+            "stranger",
+            Answer::File(signed(&stranger, 6, "x"), None),
+            |e| matches!(e, Error::Refused(Refusal::UnknownKey(_))),
+        ),
+        ("other kind", Answer::File(update, None), |e| {
+            matches!(e, Error::Refused(Refusal::WrongKind { .. }))
+        }),
+        ("a page", Answer::File(b"<html>".to_vec(), None), |e| {
+            matches!(e, Error::Refused(Refusal::NotSigned))
+        }),
+        (
+            "other shape",
+            Answer::File(sign(&key, 6, "[]"), None),
+            |e| matches!(e, Error::Payload(_)),
+        ),
+        (
+            "404",
+            Answer::Status("404 Not Found"),
+            |e| matches!(e, Error::Net(e) if e.status().is_some_and(|s| s == 404)),
+        ),
+        (
+            "503",
+            Answer::Status("503 Service Unavailable"),
+            |e| matches!(e, Error::Net(e) if e.status().is_some_and(|s| s == 503)),
+        ),
+        ("silence", Answer::Silence, |e| {
+            matches!(e, Error::TimedOut(_))
+        }),
+        ("trickle", Answer::Trickle, |e| {
+            matches!(e, Error::TimedOut(_))
+        }),
+        ("huge", Answer::Announce(MAX_LEN + 1), |e| {
+            matches!(e, Error::TooLarge)
+        }),
+        ("endless", Answer::Endless, |e| matches!(e, Error::TooLarge)),
+        (
+            "to http",
+            Answer::Redirect(insecure),
+            |e| matches!(e, Error::Insecure(link) if link.starts_with("http://localhost:")),
+        ),
+    ];
+    for (name, answer, expected) in cases {
+        site.answers(answer);
+        let error = patches.refresh().await.expect_err(name);
+        assert!(expected(&error), "{name}: {error:?}");
+        assert!(!error.to_string().is_empty());
+        assert_eq!(
+            (doc_id(&patches).as_str(), patches.serial()),
+            ("five", Some(5)),
+            "{name}"
+        );
+        assert_eq!(folder.content(), before, "{name}");
+    }
+    assert_eq!(elsewhere.asked().len(), 1, "the redirect was followed");
+
+    let restarted = start(&nowhere(), &folder, &[&key]);
+    restarted.load_cached().unwrap();
+    assert_eq!(doc_id(&restarted), "five");
+    site.publishes(&new);
+    assert!(matches!(patches.refresh().await, Ok(Refresh::New(_))));
+    assert_eq!(doc_id(&patches), "six");
+}
+
+#[tokio::test]
+async fn a_redirect_within_the_rules_is_followed() {
+    let (key, folder) = (test_key(), Folder::new("redirect"));
+    let files = Site::new(Answer::File(signed(&key, 1, "one"), None)).await;
+    let site = Site::new(Answer::Redirect(files.url.to_string())).await;
+    let patches = start(&site.url, &folder, &[&key]);
+    assert!(matches!(patches.refresh().await, Ok(Refresh::New(_))));
+}
+
+#[tokio::test]
+async fn without_a_key_or_a_source_nothing_happens() {
+    let (key, folder) = (test_key(), Folder::new("off"));
+    let site = Site::new(Answer::File(signed(&key, 1, "one"), None)).await;
+    // There is a file in the cache, from when there was a key.
+    assert!(start(&site.url, &folder, &[&key]).refresh().await.is_ok());
+    let before = folder.content();
+    site.asked();
+
+    let no_key = start(&site.url, &folder, &[]);
+    assert_eq!(no_key.load_cached().unwrap(), None);
+    assert_eq!(no_key.refresh().await.unwrap(), Refresh::Off);
+    assert_eq!(doc_id(&no_key), "the default");
+    let no_source = Patches::new(config(None, &folder, &[&key]));
+    assert_eq!(no_source.refresh().await.unwrap(), Refresh::Off);
+    assert_eq!(site.asked(), [], "no request");
+    assert_eq!(folder.content(), before);
+}
+
+#[tokio::test]
+async fn an_insecure_source_is_not_asked() {
+    let (key, folder) = (test_key(), Folder::new("insecure"));
+    let site = Site::new(Answer::File(signed(&key, 1, "one"), None)).await;
+    let link = site.url.as_str().replace("127.0.0.1", "localhost") + "?token=hunter2";
+    let patches = start(&Url::parse(&link).unwrap(), &folder, &[&key]);
+    let error = patches.refresh().await.unwrap_err();
+    assert!(matches!(error, Error::Insecure(_)), "{error:?}");
+    assert!(!format!("{error} {error:?}").contains("hunter2"));
+    assert_eq!(site.asked(), []);
+}
+
+#[tokio::test]
+async fn the_etag_saves_the_second_fetch() {
+    let (key, folder) = (test_key(), Folder::new("etag"));
+    let site = Site::new(Answer::File(signed(&key, 1, "one"), Some("\"v1\""))).await;
+    let v1 = Some("\"v1\"".to_owned());
+
+    let patches = start(&site.url, &folder, &[&key]);
+    assert!(matches!(patches.refresh().await, Ok(Refresh::New(_))));
+    assert_eq!(patches.refresh().await.unwrap(), Refresh::NothingNew);
+    assert_eq!(site.asked(), [None, v1.clone()]);
+
+    // Also after a restart, with or without a look at the cache first.
+    let restarted = start(&site.url, &folder, &[&key]);
+    restarted.load_cached().unwrap();
+    assert_eq!(restarted.refresh().await.unwrap(), Refresh::NothingNew);
+    let hasty = start(&site.url, &folder, &[&key]);
+    assert!(matches!(hasty.refresh().await, Ok(Refresh::New(_))));
+    assert_eq!(doc_id(&hasty), "one");
+    assert_eq!(site.asked(), [v1.clone(), v1.clone()]);
+
+    site.answers(Answer::File(signed(&key, 2, "two"), Some("\"v2\"")));
+    assert!(matches!(patches.refresh().await, Ok(Refresh::New(_))));
+    assert_eq!(doc_id(&patches), "two");
+    assert_eq!(site.asked(), [v1]);
+
+    // An ETag of one server is not told to another.
+    let other = Site::new(Answer::File(signed(&key, 2, "two"), Some("\"v2\""))).await;
+    let moved = start(&other.url, &folder, &[&key]);
+    moved.load_cached().unwrap();
+    assert_eq!(moved.refresh().await.unwrap(), Refresh::NothingNew);
+    assert_eq!(other.asked(), [None]);
+}
+
+#[tokio::test]
+async fn a_damaged_cache_is_ignored_and_repaired() {
+    let (key, stranger) = (test_key(), test_key());
+    let folder = Folder::new("damaged");
+    let good = signed(&key, 5, "five");
+    let site = Site::new(Answer::File(good.clone(), Some("\"v5\""))).await;
+    assert!(start(&site.url, &folder, &[&key]).refresh().await.is_ok());
+
+    let mut flipped = good.clone();
+    flipped[60] ^= 1;
+    for (name, bad) in [
+        ("empty", Vec::new()),
+        ("flipped", flipped),
+        ("cut", good[..50].to_vec()),
+        ("huge", vec![b'x'; 2 * MAX_LEN]),
+        ("by a stranger", signed(&stranger, 9, "nine")),
+        ("an old one", signed(&key, 4, "four")),
+    ] {
+        fs::write(folder.signed(), bad).unwrap();
+        let patches = start(&site.url, &folder, &[&key]);
+        let error = patches.load_cached().expect_err(name);
+        assert!(matches!(error, Error::Refused(_)), "{name}: {error:?}");
+        assert_eq!(doc_id(&patches), "the default", "{name}");
+
+        site.asked();
+        assert!(
+            matches!(patches.refresh().await, Ok(Refresh::New(_))),
+            "{name}"
+        );
+        assert_eq!(site.asked(), [None], "{name}: the whole file, not a 304");
+        assert_eq!(doc_id(&patches), "five", "{name}");
+        assert_eq!(fs::read(folder.signed()).unwrap(), good, "{name}");
+    }
+
+    // The same while the app runs.
+    let patches = start(&site.url, &folder, &[&key]);
+    patches.load_cached().unwrap();
+    fs::remove_file(folder.signed()).unwrap();
+    assert_eq!(patches.refresh().await.unwrap(), Refresh::NothingNew);
+    assert_eq!(fs::read(folder.signed()).unwrap(), good);
+}
+
+#[tokio::test]
+async fn an_old_file_can_not_be_played_back() {
+    let (key, folder) = (test_key(), Folder::new("playback"));
+    let site = Site::new(Answer::File(signed(&key, 5, "five"), None)).await;
+    let refresh = async || start(&site.url, &folder, &[&key]).refresh().await;
+    let is_old = |result| {
+        matches!(
+            result,
+            Err(Error::Refused(Refusal::OldSerial { min: 5, .. }))
+        )
+    };
+    assert!(refresh().await.is_ok());
+
+    site.publishes(&signed(&key, 4, "four"));
+    assert!(is_old(refresh().await));
+    // The number is known without the file, and without the note.
+    let signed_file = fs::read(folder.signed()).unwrap();
+    fs::remove_file(folder.signed()).unwrap();
+    assert!(is_old(refresh().await));
+    fs::write(folder.signed(), signed_file).unwrap();
+    for note in ["", "{", "[]", r#"{"seen": 5}"#] {
+        fs::write(folder.note(), note).unwrap();
+        assert!(is_old(refresh().await), "{note}");
+    }
+    fs::remove_file(folder.note()).unwrap();
+    assert!(is_old(refresh().await));
+}
+
+#[tokio::test]
+async fn a_file_for_other_versions_is_left_alone_but_counted() {
+    let (key, folder) = (test_key(), Folder::new("versions"));
+    let site = Site::new(Answer::File(signed(&key, 1, "one"), Some("\"v1\""))).await;
+    let patches = start(&site.url, &folder, &[&key]);
+    assert!(matches!(patches.refresh().await, Ok(Refresh::New(_))));
+
+    let newer = r#"{"app": {"from": "0.4.0"}, "patches": {"instagram": {"doc_id": "newer"}}}"#;
+    let newer = sign(&key, 3, newer);
+    site.answers(Answer::File(newer.clone(), Some("\"v3\"")));
+    let other = Refresh::NotForThisVersion { serial: 3 };
+    assert_eq!(patches.refresh().await.unwrap(), other);
+    assert_eq!(
+        (doc_id(&patches).as_str(), patches.serial()),
+        ("one", Some(1))
+    );
+
+    // Number 3 was seen, so number 2 is old. What is in use still loads.
+    site.publishes(&signed(&key, 2, "two"));
+    let error = patches.refresh().await.unwrap_err();
+    assert!(matches!(
+        error,
+        Error::Refused(Refusal::OldSerial { serial: 2, min: 3 })
+    ));
+    let restarted = start(&site.url, &folder, &[&key]);
+    restarted.load_cached().unwrap();
+    assert_eq!(doc_id(&restarted), "one");
+
+    // The app is updated and gets it, also from a server with ETags.
+    site.answers(Answer::File(newer, Some("\"v3\"")));
+    let mut config = config(Some(&site.url), &folder, &[&key]);
+    config.app_version = "0.4.0".parse().unwrap();
+    let updated = Patches::new(config);
+    updated.load_cached().unwrap();
+    assert!(matches!(updated.refresh().await, Ok(Refresh::New(_))));
+    assert_eq!(doc_id(&updated), "newer");
+
+    // Back to the old version: the cached file is not for it, and no 304 may
+    // hide that.
+    let back = start(&site.url, &folder, &[&key]);
+    assert_eq!(back.load_cached().unwrap(), None);
+    site.asked();
+    assert_eq!(back.refresh().await.unwrap(), other);
+    assert_eq!(site.asked(), [None]);
+    assert_eq!(doc_id(&back), "the default");
+}
+
+#[tokio::test]
+async fn a_key_is_replaced_and_its_numbers_go_with_it() {
+    let (old, new) = (test_key(), test_key());
+    let folder = Folder::new("keys");
+    // Somebody stole the old key and used up all numbers.
+    let site = Site::new(Answer::File(signed(&old, u64::MAX, "stolen"), None)).await;
+    assert!(start(&site.url, &folder, &[&old]).refresh().await.is_ok());
+
+    site.publishes(&signed(&new, 8, "eight"));
+    let both = start(&site.url, &folder, &[&old, &new]);
+    assert!(
+        both.refresh().await.is_err(),
+        "while the old key is trusted"
+    );
+
+    let replaced = start(&site.url, &folder, &[&new]);
+    let error = replaced.load_cached().unwrap_err();
+    assert!(matches!(error, Error::Refused(Refusal::UnknownKey(_))));
+    assert!(matches!(replaced.refresh().await, Ok(Refresh::New(_))));
+    let restarted = start(&nowhere(), &folder, &[&new]);
+    restarted.load_cached().unwrap();
+    assert_eq!(doc_id(&restarted), "eight");
+}
+
+/// The process may end between the two files.
+#[tokio::test]
+async fn a_new_file_with_an_old_note_is_fine() {
+    let (key, folder) = (test_key(), Folder::new("between"));
+    let site = Site::new(Answer::File(signed(&key, 1, "one"), Some("\"v1\""))).await;
+    assert!(start(&site.url, &folder, &[&key]).refresh().await.is_ok());
+    let two = signed(&key, 2, "two");
+    fs::write(folder.signed(), &two).unwrap();
+
+    let patches = start(&site.url, &folder, &[&key]);
+    patches.load_cached().unwrap();
+    assert_eq!(doc_id(&patches), "two");
+    site.asked();
+    site.answers(Answer::File(two, Some("\"v2\"")));
+    assert_eq!(patches.refresh().await.unwrap(), Refresh::NothingNew);
+    assert_eq!(site.asked(), [None], "the ETag is of the file before");
+    site.publishes(&signed(&key, 1, "one"));
+    assert!(patches.refresh().await.is_err());
+}
+
+#[tokio::test]
+async fn a_cache_that_can_not_be_written_is_reported() {
+    let (key, folder) = (test_key(), Folder::new("unwritable"));
+    fs::write(&folder.0, "a file where the folder should be").unwrap();
+    let site = Site::new(Answer::File(signed(&key, 1, "one"), None)).await;
+    let patches = start(&site.url, &folder, &[&key]);
+    let error = patches.refresh().await.unwrap_err();
+    assert!(matches!(error, Error::Cache { .. }), "{error:?}");
+    assert_eq!(doc_id(&patches), "the default");
+    fs::remove_file(&folder.0).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refreshes_at_the_same_time_take_turns() {
+    let (key, folder) = (test_key(), Folder::new("turns"));
+    let site = Site::new(Answer::File(signed(&key, 1, "one"), Some("\"v1\""))).await;
+    let patches = start(&site.url, &folder, &[&key]);
+    let tasks: Vec<_> = (0..8)
+        .map(|_| {
+            let patches = patches.clone();
+            tokio::spawn(async move { patches.refresh().await.unwrap() })
+        })
+        .collect();
+    let mut new = 0;
+    for task in tasks {
+        new += usize::from(matches!(task.await.unwrap(), Refresh::New(_)));
+    }
+    assert_eq!(new, 1);
+    let names: Vec<_> = folder.content().into_iter().map(|(path, _)| path).collect();
+    assert_eq!(names, [folder.note(), folder.signed()], "nothing left over");
+}

@@ -268,6 +268,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "allmedia-patches"
+version = "0.1.0"
+dependencies = [
+ "allmedia-extract",
+ "allmedia-net",
+ "allmedia-signed",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "allmedia-sign"
+version = "0.1.0"
+dependencies = [
+ "allmedia-patches",
+ "allmedia-signed",
+]
+
+[[package]]
+name = "allmedia-signed"
+version = "0.1.0"
+dependencies = [
+ "ring",
+]
+
+[[package]]
 name = "allmedia-store"
 version = "0.1.0"
 dependencies = [

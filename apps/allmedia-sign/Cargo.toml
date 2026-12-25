@@ -1,0 +1,19 @@
+[package]
+name = "allmedia-sign"
+description = "The maintainer's tool: makes the signing key and signs patch files. Not shipped."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+publish = false
+
+[dependencies]
+# Reads a payload as the app will, before it is signed.
+allmedia-patches = { path = "../../crates/allmedia-patches" }
+allmedia-signed = { path = "../../crates/allmedia-signed", features = ["sign"] }
+
+[lints]
+workspace = true
