@@ -122,7 +122,7 @@ fetch too, but nobody waits for the disk work then.
 | What happens | What the fetch does |
 |---|---|
 | No answer, a timeout, 408, 429, 5xx | The client retries the request itself (`NetConfig::retry`) |
-| Any failure after that: a status such as 404, a connection that breaks, a body that stops short | The whole piece is asked for again, `piece_retries` times (3 by default), waiting 250 ms, then twice as long each time |
+| Any failure after that: a status such as 404, an answer that is not 200 or 206, a connection that breaks, a body that stops short or has no bytes at all | The whole piece is asked for again, `piece_retries` times (3 by default), waiting 250 ms, then twice as long each time |
 | Still missing after the retries | `StreamError::Piece` with the piece's number, the number of tries and the last cause |
 | 401, 403 or 410, for the playlist or a piece | `StreamError::Expired` at once, with no retry. Look the stream up again and fetch into the same folder |
 | A server that breaks the rules (see the limits) | `StreamError::Piece` after one try |
@@ -163,10 +163,14 @@ numbers; these are the defaults.
 | Requests at the same time | 6 (`FetchOptions::parallel`), and the client's limit per host | they wait |
 | Tries for one piece | 4 (`piece_retries` + 1), each with at most the client's redirects (10) | `Piece` |
 
+A whole-file piece must be answered with status 200 and at least one byte.
+Another status that is no error (204, say) and an empty body are failed
+tries like any other, and nothing empty is ever kept as a piece.
+
 A byte-range piece must be answered with status 206 and a `Content-Range`
-for exactly the bytes asked for (or with the whole file, when the range is
-the whole file). Other bytes, an unnamed part or the whole file in place of
-a part end the piece after one try.
+for exactly the bytes asked for (or with status 200 and the whole file, when
+the range is the whole file). Other bytes, an unnamed part or the whole file
+in place of a part end the piece after one try.
 
 Links must be `http` or `https`: the playlist's own, and every piece's.
 

@@ -503,6 +503,11 @@ async fn try_piece(
     // piece while this one is finished on disk.
     drop(response);
 
+    // No piece of a stream is empty. An answer without a byte is a server
+    // that had nothing to give this time, whatever its headers said.
+    if counted.bytes == 0 {
+        return Err(Failure::Retry(PieceError::Empty));
+    }
     if let Some(exact) = expected.exact
         && counted.bytes != exact
     {
@@ -562,7 +567,13 @@ struct Expected {
 /// Checks an answer's status and headers against what was asked for,
 /// before a byte of the body is read.
 fn expect(piece: &Piece, response: &NetResponse, limits: &Limits) -> Result<Expected, Failure> {
-    let partial = response.status().as_u16() == 206;
+    // The file comes with 200 and a part of it with 206. Any other answer
+    // the client lets through (204, say) brings no piece.
+    let status = response.status().as_u16();
+    if status != 200 && status != 206 {
+        return Err(Failure::Retry(PieceError::Status(status)));
+    }
+    let partial = status == 206;
     let declared = response.content_length();
     let Some(range) = piece.range else {
         if partial {

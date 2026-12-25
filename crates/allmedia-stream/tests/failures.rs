@@ -181,6 +181,90 @@ async fn a_body_that_always_stops_short_fails_the_piece() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_without_bytes_is_no_piece() {
+    use support::Length;
+    // Three ways to answer with nothing: 204, and 200 with an empty body
+    // whose length is declared or not.
+    type Answer = fn() -> Reply;
+    let no_content: Answer = || Reply::status(204);
+    let declared: Answer = || Reply::ok(Vec::new());
+    let undeclared: Answer = || Reply::ok(Vec::new()).length(Length::Unsaid);
+    for (name, answer) in [
+        ("204", no_content),
+        ("declared", declared),
+        ("undeclared", undeclared),
+    ] {
+        let vod = Arc::new(Vod::ts(3));
+        let server = server_with(&vod, move |_, _, _| Some(answer())).await;
+        let folder = support::folder(&format!("empty-{name}"));
+        let options = FetchOptions {
+            parallel: 1,
+            ..options()
+        };
+        let result = fetch(
+            &support::net(),
+            &StreamRequest::new(server.url("/v/index.m3u8")),
+            &folder,
+            &options,
+        )
+        .await;
+        match (name, result) {
+            (
+                "204",
+                Err(StreamError::Piece {
+                    piece: PieceId::Segment(0),
+                    tries: 4,
+                    cause: PieceError::Status(204),
+                }),
+            )
+            | (
+                "declared" | "undeclared",
+                Err(StreamError::Piece {
+                    piece: PieceId::Segment(0),
+                    tries: 4,
+                    cause: PieceError::Empty,
+                }),
+            ) => {}
+            (_, other) => panic!("{name}: expected segment 0 to fail, got {other:?}"),
+        }
+        // Asked again like any piece that did not come, and never kept:
+        // the folder holds the state file, which lists nothing.
+        assert_eq!(server.hits("/v/seg-0.ts"), 4, "{name}");
+        let names: Vec<String> = std::fs::read_dir(&folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, ["stream.state"], "{name}");
+        let state = std::fs::read_to_string(folder.join("stream.state")).unwrap();
+        assert_eq!(state.lines().count(), 1, "{name}: {state}");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_piece_that_comes_empty_twice_and_then_whole_is_retried() {
+    let vod = Arc::new(Vod::ts(4));
+    let server = server_with(&vod, |index, request, _| {
+        (index == 2 && request.nth < 2).then(|| Reply::status(204))
+    })
+    .await;
+    let folder = support::folder("empty-twice");
+    let fetched = fetch(
+        &support::net(),
+        &StreamRequest::new(server.url("/v/index.m3u8")),
+        &folder,
+        &options(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(server.hits("/v/seg-2.ts"), 3);
+    for (index, path) in fetched.segments.iter().enumerate() {
+        assert_eq!(std::fs::read(path).unwrap(), vod.segments[index]);
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pieces_answering_403_410_or_401_end_in_the_expired_error() {
     for status in [403u16, 410, 401] {
         let vod = Arc::new(Vod::ts(10));

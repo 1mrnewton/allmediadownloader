@@ -124,8 +124,11 @@ pub enum StreamError {
 #[non_exhaustive]
 pub enum PieceError {
     /// The server answered with this status, after the client's own
-    /// retries.
+    /// retries. Also a status that is no error and brings no piece, such as
+    /// 204: the file comes with 200, a part of it with 206.
     Status(u16),
+    /// The server answered with no bytes at all. No piece is empty.
+    Empty,
     /// The connection could not be made, or broke while the piece arrived.
     Transport(NetError),
     /// The piece ended before all of it had arrived.
@@ -259,6 +262,7 @@ impl fmt::Display for PieceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Status(status) => write!(f, "the server answered {status}"),
+            Self::Empty => f.write_str("the server sent no bytes"),
             Self::Transport(_) => f.write_str("the connection failed"),
             Self::Short { expected, received } => {
                 write!(f, "{received} of {expected} bytes arrived")
