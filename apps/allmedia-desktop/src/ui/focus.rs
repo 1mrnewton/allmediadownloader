@@ -37,6 +37,10 @@ pub(super) fn control_focus(
 /// the user is moving with the keyboard, and the window is the active one.
 /// The control is `relative()` and adds this as its last child.
 ///
+/// A control that is disabled while it has the focus keeps it, so that Tab
+/// goes on from there, but shows no ring: it can't be used. `focus` comes from
+/// [`control_focus`] and knows.
+///
 /// `border` is the width of the control's own border, or 0. An absolute child
 /// is placed from the inside of that border, and the ring's distance counts
 /// from the outside, so without it the gap would be a pixel short.
@@ -48,7 +52,8 @@ pub(super) fn ring(
     window: &Window,
     cx: &App,
 ) -> Option<Div> {
-    (focus.is_focused(window) && window.is_window_active() && keyboard_nav(cx))
+    let on = focus.tab_stop && focus.is_focused(window);
+    (on && window.is_window_active() && keyboard_nav(cx))
         .then(|| focus_ring(placement, radius, cx).m(px(-border)))
 }
 
