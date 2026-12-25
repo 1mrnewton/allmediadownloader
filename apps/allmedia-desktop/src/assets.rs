@@ -17,9 +17,9 @@ macro_rules! icons {
 }
 
 icons!(
-    "active", "all", "app", "archive", "audio", "close", "document", "done", "download", "failed",
-    "file", "folder", "image", "link", "more", "open", "pause", "paused", "play", "plus", "queue",
-    "retry", "torrent", "upload", "video",
+    "active", "all", "app", "archive", "audio", "close", "copy", "document", "done", "download",
+    "failed", "file", "folder", "image", "link", "more", "open", "pause", "paused", "play", "plus",
+    "queue", "retry", "torrent", "upload", "video",
 );
 
 /// Serves [`ICONS`] to gpui's `svg()` element.
