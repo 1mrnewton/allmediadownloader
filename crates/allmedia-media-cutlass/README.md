@@ -215,7 +215,8 @@ order than they are stored in, that can't be told, and the input is refused.
 | A piece is missing | A hole of up to ten seconds stays, a longer one is closed up, for both tracks alike |
 | A piece is cut in the middle, or packets are missing | The picture that is not whole is left out. Frames of sound that are whole stay |
 | A piece is empty, or has tables only | Passed over |
-| A piece has bytes in it that are no packets | They are passed over, and the picture they are in is left out |
+| A piece has filling behind its packets: one byte over and over, or a few bytes of any kind | Passed over. Nothing is left out |
+| A piece has other bytes in it that are no packets | They are passed over, and the picture they are in is left out |
 | A piece has no packet at all | Refused: it is something else, such as an error page |
 | The first pieces do not start with a key picture | Pictures before the first key picture are left out, sound is not |
 | A later piece does not | Copied as it is |

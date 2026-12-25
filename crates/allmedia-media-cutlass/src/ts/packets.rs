@@ -6,6 +6,10 @@
 //! instance. So in every file the place and the spacing of the packets are
 //! found by looking for that byte at even distances, and found again when it
 //! is missing where it should be.
+//!
+//! Some servers, and some ways to decrypt a piece, leave filling behind the
+//! last packet: zeros, or one other byte over and over. Nothing is lost there,
+//! and if a packet is missing beside it, its number tells.
 
 use allmedia_media::MediaError;
 use cutlass_isobmff::{Error, Source as _};
@@ -21,6 +25,10 @@ const CHUNK: usize = 64 * 1024;
 
 /// The distance over which a search needs to see packets follow each other.
 const RUN: usize = (SYNC_RUN - 1) * PacketSize::Fec.stride() + 1;
+
+/// So many bytes that are no packets may have had packets under them of
+/// which the numbers tell nothing, because they count to 16.
+const UNCOUNTED: u64 = 16 * TS_PACKET_BYTES as u64;
 
 /// What comes next in the stream.
 #[derive(Debug, PartialEq, Eq)]
@@ -121,9 +129,11 @@ impl Packets {
             let from = self.from();
             let there = self.buffer.len() - from;
             if there < TS_PACKET_BYTES {
-                // The file stops inside a packet.
+                // The file stops inside a packet, or has a few bytes more
+                // than its packets.
+                let is_packet = self.buffer[from] == SYNC_BYTE;
                 self.at = self.end;
-                return Ok(Step::Lost);
+                return Ok(if is_packet { Step::Lost } else { Step::Ended });
             }
             if self.buffer[from] == SYNC_BYTE {
                 self.at += size.stride() as u64;
@@ -133,17 +143,15 @@ impl Packets {
         }
         // At the start of a file there is nothing yet to be lost. After it,
         // the last packet may have been short, and the next one start in it.
-        let lost = match self.size.take() {
-            Some(size) => {
-                self.at = (self.at + 1).saturating_sub(size.stride() as u64);
-                self.at = self.at.max(self.start);
-                true
-            }
-            None => false,
-        };
+        let due = self.at;
+        let before = self.size.take();
+        if let Some(size) = before {
+            self.at = (self.at + 1).saturating_sub(size.stride() as u64);
+            self.at = self.at.max(self.start);
+        }
         self.search(pieces)?;
         Ok(match self.size {
-            _ if lost => Step::Lost,
+            _ if before.is_some() && !self.is_filling(due) => Step::Lost,
             Some(_) => return self.step(pieces),
             None => Step::Ended,
         })
@@ -181,6 +189,23 @@ impl Packets {
             }
             self.at += (window.len() - RUN) as u64;
         }
+    }
+
+    /// Whether everything between `from`, where a packet was due, and `at` is
+    /// filling: the same byte all the way, and not for long.
+    fn is_filling(&self, from: u64) -> bool {
+        let passed = self
+            .at
+            .checked_sub(from)
+            .filter(|passed| *passed < UNCOUNTED);
+        let Some(passed) = passed.and_then(|passed| usize::try_from(passed).ok()) else {
+            return false;
+        };
+        let start = from.checked_sub(self.buffered_at);
+        let bytes = start
+            .and_then(|start| usize::try_from(start).ok())
+            .and_then(|start| self.buffer.get(start..)?.get(..passed));
+        bytes.is_some_and(|bytes| bytes.windows(2).all(|two| two[0] == two[1]))
     }
 
     /// Where `at` is in the buffer.
@@ -339,6 +364,42 @@ mod tests {
             seen,
             [0, 1, 2, 3, 4, 5, 6, 7, -1, -2, 9, 10, 11, 12, 13, 14, -2]
         );
+    }
+
+    #[test]
+    fn filling_after_a_packet_is_no_loss() {
+        for len in [1, 10, 100, 187, 188, 189, 400, 3007] {
+            for byte in [0, 0x10, 0xFF] {
+                let tail = vec![byte; len];
+                let files = [
+                    [packets(0..9), tail.clone(), packets(9..15)].concat(),
+                    [packets(15..21), tail].concat(),
+                    packets(21..27),
+                ];
+                let seen = read("ts-filling", &files).expect("read");
+                let want: Vec<i32> = [
+                    (0..15).collect(),
+                    vec![-2],
+                    (15..21).collect(),
+                    vec![-2],
+                    (21..27).collect(),
+                    vec![-2],
+                ]
+                .concat();
+                assert_eq!(seen, want, "{len} times {byte}");
+            }
+        }
+        // A few bytes of any kind that don't start like a packet. More of
+        // them, or very many that are alike, may have been packets.
+        let mixed: Vec<u8> = (0..150).collect();
+        for (tail, lost) in [
+            (mixed.clone(), false),
+            (mixed.repeat(2), true),
+            (vec![0; 3008], true),
+        ] {
+            let seen = read("ts-tail", &[[packets(0..6), tail].concat()]).expect("read");
+            assert_eq!(seen.contains(&-1), lost, "{seen:?}");
+        }
     }
 
     #[test]

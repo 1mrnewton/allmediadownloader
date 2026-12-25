@@ -169,7 +169,8 @@ fn what_is_not_a_packet_or_not_of_the_streams_is_passed_over() {
     // Between two of them something may be missing, so the picture that was
     // on its way is not taken.
     let middle = pieces.0[2].len() / 2 / ts::PACKET * ts::PACKET;
-    pieces.0[2].splice(middle..middle, [0x22; 333]);
+    let mixed = (0..333).map(|number| (number % 7) as u8);
+    pieces.0[2].splice(middle..middle, mixed);
     let (got, want) = (joined("ts-rubbish-inside", &pieces), origin("h264"));
     let start = shifts(got.audio(), want.audio(), 0..10)[0];
     assert_eq!(
@@ -177,6 +178,25 @@ fn what_is_not_a_packet_or_not_of_the_streams_is_passed_over() {
         1
     );
     assert!(missing(got.audio(), want.audio(), start, "sound").is_empty());
+}
+
+#[test]
+fn filling_behind_the_packets_costs_nothing() {
+    for name in ["h264", "hevc"] {
+        for len in [1, 10, 16, 100, 188, 400, 2000] {
+            for byte in [0, 0x10, 0xFF] {
+                let mut pieces = Pieces::of(name);
+                for piece in &mut pieces.0 {
+                    piece.extend(vec![byte; len]);
+                }
+                let label = format!("ts-filling-{name}");
+                is_whole(&joined(&label, &pieces), name);
+                // The same in one file, as one makes by putting them together.
+                let whole = Pieces(vec![pieces.whole()]);
+                is_whole(&joined(&label, &whole), name);
+            }
+        }
+    }
 }
 
 /// The fixture with its own tables taken out and others put in front.
