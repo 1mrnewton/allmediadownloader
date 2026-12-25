@@ -6,4 +6,4 @@
 
 mod codec;
 
-pub use codec::VideoCodec;
+pub use codec::{AudioCodec, VideoCodec};

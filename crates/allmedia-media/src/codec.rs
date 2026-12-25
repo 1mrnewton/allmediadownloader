@@ -58,9 +58,152 @@ impl fmt::Display for VideoCodec {
     }
 }
 
+/// An audio codec the pipeline knows by name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum AudioCodec {
+    /// AAC of the kinds players handle everywhere: LC, HE and HE v2, and the
+    /// older Main, SSR and LTP.
+    Aac,
+    Opus,
+    Mp3,
+    Vorbis,
+    Flac,
+}
+
+impl AudioCodec {
+    /// Reads a codec from what an extractor or a manifest carries.
+    ///
+    /// Understands the plain names (`aac`, `opus`, `mp3`, `vorbis`, `flac`)
+    /// in any letter case, and the `mp4a` family:
+    ///
+    /// - `mp4a.40.N` by its audio object type `N`: 1 to 5 and 29 are AAC,
+    ///   34 is MP3. Other types (low-delay AAC, xHE-AAC, ...) are `None`,
+    ///   because a plain AAC decoder cannot play them.
+    /// - `mp4a.66`, `mp4a.67` and `mp4a.68` are AAC as MPEG-2 defines it;
+    ///   `mp4a.69` and `mp4a.6B` are MP3.
+    /// - `mp4a` and `mp4a.40` with nothing after are read as AAC. Sites
+    ///   write them for their AAC tracks, and nothing else is in use under
+    ///   that name without its number.
+    ///
+    /// Anything else is `None`: AC-3, E-AC-3, DTS, an empty string.
+    pub fn parse(text: &str) -> Option<Self> {
+        let text = text.trim().to_ascii_lowercase();
+        match text.as_str() {
+            "aac" => return Some(Self::Aac),
+            "opus" => return Some(Self::Opus),
+            "mp3" => return Some(Self::Mp3),
+            "vorbis" => return Some(Self::Vorbis),
+            "flac" => return Some(Self::Flac),
+            _ => {}
+        }
+        let mut parts = text.split('.');
+        if parts.next()? != "mp4a" {
+            return None;
+        }
+        let codec = match (parts.next(), parts.next()) {
+            (None, _) | (Some("40"), None) => Self::Aac,
+            (Some("40"), Some(object_type)) => match object_type.parse::<u8>().ok()? {
+                1..=5 | 29 => Self::Aac,
+                34 => Self::Mp3,
+                _ => return None,
+            },
+            (Some("66" | "67" | "68"), None) => Self::Aac,
+            (Some("69" | "6b"), None) => Self::Mp3,
+            _ => return None,
+        };
+        // Nothing may follow: "mp4a.40.2.1" is not a string anyone defines.
+        parts.next().is_none().then_some(codec)
+    }
+}
+
+impl fmt::Display for AudioCodec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Aac => "AAC",
+            Self::Opus => "Opus",
+            Self::Mp3 => "MP3",
+            Self::Vorbis => "Vorbis",
+            Self::Flac => "FLAC",
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_codecs_from_plain_names() {
+        for (text, want) in [
+            ("aac", AudioCodec::Aac),
+            ("AAC", AudioCodec::Aac),
+            ("opus", AudioCodec::Opus),
+            ("Opus", AudioCodec::Opus),
+            ("mp3", AudioCodec::Mp3),
+            ("vorbis", AudioCodec::Vorbis),
+            ("flac", AudioCodec::Flac),
+            ("fLaC", AudioCodec::Flac),
+            (" opus\n", AudioCodec::Opus),
+        ] {
+            assert_eq!(AudioCodec::parse(text), Some(want), "{text}");
+        }
+    }
+
+    #[test]
+    fn audio_codecs_from_the_mp4a_family() {
+        for (text, want) in [
+            ("mp4a.40.2", AudioCodec::Aac),
+            ("mp4a.40.02", AudioCodec::Aac),
+            ("mp4a.40.5", AudioCodec::Aac),
+            ("mp4a.40.29", AudioCodec::Aac),
+            ("mp4a.40.1", AudioCodec::Aac),
+            ("MP4A.40.2", AudioCodec::Aac),
+            ("mp4a.67", AudioCodec::Aac),
+            ("mp4a", AudioCodec::Aac),
+            ("mp4a.40", AudioCodec::Aac),
+            ("mp4a.40.34", AudioCodec::Mp3),
+            ("mp4a.69", AudioCodec::Mp3),
+            ("mp4a.6B", AudioCodec::Mp3),
+        ] {
+            assert_eq!(AudioCodec::parse(text), Some(want), "{text}");
+        }
+    }
+
+    #[test]
+    fn unknown_audio_codecs_stay_unknown() {
+        for text in [
+            "",
+            "none",
+            "ac-3",
+            "ec-3",
+            "mp4a.a5",
+            "mp4a.a6",
+            "mp4a.40.42",
+            "mp4a.40.23",
+            "mp4a.40.x",
+            "mp4a.40.2.1",
+            "mp4a.67.2",
+            "mp4ax",
+            "dtsc",
+            "pcm",
+            "wma",
+            "aacp",
+            "avc1.64001F",
+            "vp9",
+        ] {
+            assert_eq!(AudioCodec::parse(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn audio_codecs_have_plain_names() {
+        assert_eq!(AudioCodec::Aac.to_string(), "AAC");
+        assert_eq!(AudioCodec::Opus.to_string(), "Opus");
+        assert_eq!(AudioCodec::Mp3.to_string(), "MP3");
+        assert_eq!(AudioCodec::Vorbis.to_string(), "Vorbis");
+        assert_eq!(AudioCodec::Flac.to_string(), "FLAC");
+    }
 
     #[test]
     fn video_codecs_from_registered_strings() {
