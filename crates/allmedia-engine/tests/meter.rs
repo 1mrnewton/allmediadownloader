@@ -1,0 +1,247 @@
+//! `SpeedMeter` over time, fed with made-up instants: nothing here sleeps.
+
+#![allow(clippy::unwrap_used)]
+
+use std::time::{Duration, Instant};
+
+use allmedia_engine::{Progress, SpeedMeter};
+
+const KIB: u64 = 1024;
+const MIB: u64 = 1024 * KIB;
+const RATE: u64 = 2 * MIB;
+
+/// What the meter said at one reading.
+#[derive(Debug, Clone, Copy)]
+struct Reading {
+    ms: u64,
+    downloaded: u64,
+    speed: u64,
+    eta: Option<u64>,
+}
+
+/// Feeds the meter at the given times. `counter` gives the bytes so far.
+fn feed(
+    times: impl IntoIterator<Item = u64>,
+    total: u64,
+    counter: impl Fn(u64) -> u64,
+) -> Vec<Reading> {
+    let mut meter = SpeedMeter::new();
+    let t0 = Instant::now();
+    times
+        .into_iter()
+        .map(|ms| {
+            let downloaded = counter(ms);
+            let speed = meter.sample(t0 + Duration::from_millis(ms), downloaded);
+            let eta = meter.eta_secs(&Progress {
+                downloaded,
+                total: Some(total),
+                connections: 4,
+            });
+            Reading {
+                ms,
+                downloaded,
+                speed,
+                eta,
+            }
+        })
+        .collect()
+}
+
+fn every(step: u64, until: u64) -> impl Iterator<Item = u64> {
+    (0..=until).step_by(step as usize)
+}
+
+/// `RATE` delivered as one burst every 500 ms, the first one at `phase`.
+fn bursts(phase: u64) -> impl Fn(u64) -> u64 {
+    move |ms| {
+        if ms < phase {
+            0
+        } else {
+            ((ms - phase) / 500 + 1) * (RATE / 2)
+        }
+    }
+}
+
+fn off_by(value: u64, wanted: u64) -> f64 {
+    (value as f64 - wanted as f64).abs() / wanted as f64
+}
+
+#[test]
+fn smooth_rate_is_exact_from_the_second_reading() {
+    for r in &feed(every(100, 20_000), 100 * RATE, |ms| ms * RATE / 1000)[1..] {
+        assert!(off_by(r.speed, RATE) < 0.001, "{r:?}");
+    }
+}
+
+#[test]
+fn bursts_every_500_ms_read_within_10_percent_after_3_s_and_1_percent_after_5_5_s() {
+    for phase in [0, 100, 200, 300, 400, 500] {
+        for r in feed(every(100, 60_000), 100 * RATE, bursts(phase)) {
+            // A first burst only 100 or 200 ms in is well ahead of the rate.
+            // That is a true part of the average since the first reading, and
+            // weighs more than 10% of it for a little longer.
+            let early = phase == 100 || phase == 200;
+            let settled = if early { 4600 } else { 3000 };
+            if r.ms >= settled {
+                assert!(off_by(r.speed, RATE) < 0.10, "phase {phase}: {r:?}");
+            }
+            if r.ms >= 5500 {
+                assert!(off_by(r.speed, RATE) < 0.01, "phase {phase}: {r:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn sampling_every_100_ms_and_every_1_s_agree_within_5_percent() {
+    let total = 100 * RATE;
+    // An early first burst counts differently until the window has passed it.
+    for (phase, settled) in [(100, 6000), (300, 6000), (500, 1000)] {
+        let fast = feed(every(100, 60_000), total, bursts(phase));
+        let slow = feed(every(1000, 60_000), total, bursts(phase));
+        for s in slow.iter().filter(|r| r.ms >= settled) {
+            let f = fast[(s.ms / 100) as usize];
+            assert_eq!(f.ms, s.ms);
+            assert!(
+                off_by(s.speed, f.speed) < 0.05,
+                "phase {phase}: {f:?} {s:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn irregular_sampling_agrees_within_10_percent_after_5_s() {
+    // Steps between 40 ms and 1.4 s. A long step hides when in it the last
+    // burst came, by up to one 500 ms gap in a window of 5 s.
+    let steps = [40, 260, 700, 1000, 1400, 600];
+    let mut now = 0;
+    let times: Vec<u64> = std::iter::once(0)
+        .chain(steps.iter().cycle().take(90).map(|step| {
+            now += step;
+            now
+        }))
+        .collect();
+    for phase in [100, 300, 500] {
+        let readings = feed(times.clone(), 100 * RATE, bursts(phase));
+        for r in readings.iter().filter(|r| r.ms >= 5500) {
+            assert!(off_by(r.speed, RATE) < 0.10, "phase {phase}: {r:?}");
+        }
+    }
+}
+
+#[test]
+fn time_left_on_bursts_moves_under_10_percent_and_is_within_15_percent_of_the_truth() {
+    let total = 100 * RATE;
+    for phase in [100, 200, 300, 400, 500] {
+        let readings = feed(every(100, 85_000), total, bursts(phase));
+        // Withheld for the first moments, then always there.
+        assert!(readings.iter().all(|r| r.ms < 2000 || r.eta.is_some()));
+        for r in &readings {
+            let Some(eta) = r.eta else { continue };
+            let truth = (100_000 + phase - 500 - r.ms) as f64 / 1000.0;
+            assert!((eta as f64 - truth).abs() / truth < 0.15, "{r:?}");
+        }
+        for pair in readings.windows(2) {
+            if let (Some(a), Some(b)) = (pair[0].eta, pair[1].eta) {
+                assert!(off_by(b, a) < 0.10, "phase {phase}: {pair:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn stall_reads_0_with_no_time_left_within_5_s_and_never_rises() {
+    let last = 20_000;
+    let arrive = bursts(500);
+    let readings = feed(every(100, 40_000), 100 * RATE, |ms| arrive(ms.min(last)));
+    let stalled: Vec<_> = readings.iter().filter(|r| r.ms >= last).collect();
+    for pair in stalled.windows(2) {
+        assert!(pair[1].speed <= pair[0].speed, "{pair:?}");
+    }
+    for r in stalled {
+        if r.ms >= last + 2500 {
+            assert!(r.speed < RATE * 6 / 10, "{r:?}");
+        }
+        if r.ms >= last + 5000 {
+            assert_eq!((r.speed, r.eta), (0, None), "{r:?}");
+        }
+    }
+}
+
+#[test]
+fn after_a_60_s_stall_speed_is_back_in_5_s_and_time_left_in_2_s() {
+    let counter = |ms: u64| (ms.min(20_000) + ms.saturating_sub(80_000)) * RATE / 1000;
+    for r in feed(every(100, 100_000), 200 * RATE, counter) {
+        assert!(r.speed <= RATE + 1, "{r:?}");
+        if r.ms > 85_000 {
+            assert!(off_by(r.speed, RATE) < 0.01, "{r:?}");
+        }
+        if r.ms > 80_000 {
+            let truth = (200 * RATE - r.downloaded) / RATE;
+            match r.eta {
+                Some(eta) => assert!(off_by(eta, truth) < 0.02, "{r:?}"),
+                None => assert!(r.ms < 82_000, "{r:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn restart_from_a_lower_count_resets_to_0_then_reads_the_new_rate() {
+    // A resumed download: the counter does not start at 0.
+    let counter = |ms: u64| {
+        if ms < 10_000 {
+            500 * MIB + ms * RATE / 1000
+        } else {
+            (ms - 10_000) * (RATE / 4) / 1000
+        }
+    };
+    for r in feed(every(100, 20_000), 1000 * MIB, counter) {
+        match r.ms {
+            0 | 10_000 => assert_eq!((r.speed, r.eta), (0, None), "{r:?}"),
+            ms if ms < 10_000 => assert!(off_by(r.speed, RATE) < 0.001, "{r:?}"),
+            _ => assert!(off_by(r.speed, RATE / 4) < 0.001, "{r:?}"),
+        }
+    }
+}
+
+#[test]
+fn doubled_rate_is_half_followed_in_3_s_and_fully_in_5_5_s() {
+    let turn = 20_000;
+    let arrive = bursts(500);
+    let counter = |ms: u64| arrive(ms) + arrive(ms.max(turn)) - arrive(turn);
+    for r in feed(every(100, 40_000), 200 * RATE, counter) {
+        assert!(r.speed <= 2 * RATE + 1, "overshoot: {r:?}");
+        if r.ms >= turn + 3000 {
+            assert!(r.speed >= RATE * 3 / 2, "{r:?}");
+        }
+        if r.ms >= turn + 5500 {
+            assert!(off_by(r.speed, 2 * RATE) < 0.01, "{r:?}");
+        }
+    }
+}
+
+#[test]
+fn limited_clumps_every_2_6_s_keep_speed_within_25_and_time_left_within_15_percent() {
+    // 200 KB/s: eight connections write 64 KiB each within 400 ms, then all
+    // wait off the debt until the next round 2.6 s later.
+    let round = 8 * 64 * KIB;
+    let period = 2600;
+    let rate = round * 1000 / period;
+    let counter = |ms: u64| {
+        let (rounds, into) = (ms / period, ms % period);
+        rounds * round + (into / 50).min(8) * 64 * KIB
+    };
+    let total = 300 * round;
+    let readings = feed(every(100, 120_000), total, counter);
+    for r in readings.iter().filter(|r| r.ms >= 5000) {
+        assert!(off_by(r.speed, rate) < 0.25, "{r:?}, wanted {rate}");
+    }
+    for pair in readings.windows(2).filter(|p| p[0].ms >= 10_000) {
+        let (a, b) = (pair[0].eta.unwrap(), pair[1].eta.unwrap());
+        let truth = (total - pair[1].downloaded) / rate;
+        assert!(off_by(b, truth) < 0.15, "{pair:?}, wanted {truth}");
+        assert!(off_by(b, a) < 0.10, "{pair:?}");
+    }
+}
