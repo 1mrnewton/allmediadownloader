@@ -174,8 +174,8 @@ impl Peers {
 pub(super) fn message(bytes: &[u8]) -> String {
     // A character has at most four bytes.
     let bytes = &bytes[..bytes.len().min(4 * MAX_MESSAGE)];
-    String::from_utf8_lossy(bytes)
-        .trim()
+    let text: String = String::from_utf8_lossy(bytes)
+        .trim_start()
         .chars()
         .map(|character| {
             if character.is_control() {
@@ -185,7 +185,8 @@ pub(super) fn message(bytes: &[u8]) -> String {
             }
         })
         .take(MAX_MESSAGE)
-        .collect()
+        .collect();
+    text.trim().to_owned()
 }
 
 /// A tracker id worth sending back.
