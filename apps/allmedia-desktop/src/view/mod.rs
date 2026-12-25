@@ -244,8 +244,7 @@ impl Render for MainView {
             .h_full()
             .flex()
             .flex_col()
-            .child(self.render_header(cx))
-            .child(self.render_add_bar(window, cx))
+            .child(self.render_toolbar(window, cx))
             .child(self.render_list(cx))
             .child(self.render_status_bar(&t));
 
