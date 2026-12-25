@@ -105,3 +105,31 @@ fn scripts_run_as_ordinary_code_unless_they_ask_for_strict() {
         "{error:?}"
     );
 }
+
+#[test]
+fn a_last_value_that_cannot_be_copied_fails_eval_but_not_run() {
+    let mut js = sandbox();
+    let error = js.eval("(function named() {})").expect_err("a function");
+    assert!(matches!(error, JsError::Conversion(_)), "{error:?}");
+    js.run("(function named() {})").expect("run");
+}
+
+#[test]
+fn run_keeps_what_the_script_defined() {
+    let mut js = sandbox();
+    js.run("var kept = 'still here';").expect("run");
+    assert_eq!(js.eval("kept").expect("eval"), Value::from("still here"));
+}
+
+#[test]
+fn run_reports_what_the_script_threw() {
+    let mut js = sandbox();
+    let error = js
+        .run("throw new TypeError('no good')")
+        .expect_err("throws");
+    assert!(
+        matches!(&error, JsError::Exception { name, message, .. }
+            if name == "TypeError" && message == "no good"),
+        "{error:?}"
+    );
+}
