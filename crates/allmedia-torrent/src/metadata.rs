@@ -136,8 +136,7 @@
 //!   wrong: once for each peer of its size that is named while they share it,
 //!   and once when all go on alone. A peer that has used up both is given up,
 //!   and nobody is for less while it hands out what it is asked for. So a
-//!   search among peers of which
-//!   none has the right bytes comes to an end, and
+//!   search among peers of which none has the right bytes comes to an end, and
 //!   [`needs_peers`](Fetch::needs_peers) says so.
 //!
 //! [`Duration`]: std::time::Duration
