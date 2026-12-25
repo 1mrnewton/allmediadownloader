@@ -88,20 +88,24 @@ fn is_unsafe(character: char) -> bool {
 /// True for the names Windows gives to devices, with or without an extension
 /// and in any letter case.
 fn is_device_name(name: &str) -> bool {
+    const DEVICES: [&str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
     let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
-    let stem = stem.to_ascii_uppercase();
-    if matches!(
-        stem.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) {
+    if DEVICES
+        .iter()
+        .any(|device| stem.eq_ignore_ascii_case(device))
+    {
         return true;
     }
-    let mut characters = stem.chars();
-    let prefix: String = characters.by_ref().take(3).collect();
-    let number = characters.next();
-    (prefix == "COM" || prefix == "LPT")
-        && characters.next().is_none()
-        && number.is_some_and(|digit| digit.is_ascii_digit() || matches!(digit, '¹' | '²' | '³'))
+    // COM1 to COM9 and LPT1 to LPT9, the digit also as a superscript.
+    let Some((port, number)) = stem.split_at_checked(3) else {
+        return false;
+    };
+    let mut number = number.chars();
+    (port.eq_ignore_ascii_case("COM") || port.eq_ignore_ascii_case("LPT"))
+        && matches!(
+            (number.next(), number.next()),
+            (Some(digit), None) if digit.is_ascii_digit() || matches!(digit, '¹' | '²' | '³')
+        )
 }
 
 /// The files of one torrent as a tree of names, to find two files that
