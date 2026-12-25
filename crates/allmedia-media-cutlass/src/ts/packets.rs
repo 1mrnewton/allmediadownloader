@@ -9,7 +9,9 @@
 //!
 //! Some servers, and some ways to decrypt a piece, leave filling behind the
 //! last packet: zeros, or one other byte over and over. Nothing is lost there,
-//! and if a packet is missing beside it, its number tells.
+//! and if a packet is missing beside it, its number tells. A single byte
+//! between two packets is no filling: it is as likely what a hole has left of
+//! a packet.
 
 use allmedia_media::MediaError;
 use cutlass_isobmff::{Error, Source as _};
@@ -136,11 +138,25 @@ impl Packets {
                 // The file stops inside a packet, or has a few bytes more
                 // than its packets.
                 let is_packet = self.buffer[from] == SYNC_BYTE;
+                let is_filling = is_one_byte(&self.buffer[from..]);
                 self.at = self.end;
-                return Ok(match is_packet {
-                    true => Step::Lost { damaged: false },
-                    false => Step::Ended,
-                });
+                if is_packet {
+                    return Ok(Step::Lost { damaged: false });
+                }
+                if is_filling || !self.found {
+                    return Ok(Step::Ended);
+                }
+                // Or bytes are missing from the last one that was read, and
+                // what is left is the end of another. That one starts as far
+                // from the end of the file as it is long.
+                let whole = (size.stride() - size.sync_offset()) as u64;
+                self.at = self.end.saturating_sub(whole).max(self.start);
+                self.fill(pieces, TS_PACKET_BYTES)?;
+                if self.buffer[self.from()] == SYNC_BYTE {
+                    return Ok(Step::Lost { damaged: true });
+                }
+                self.at = self.end;
+                return Ok(Step::Ended);
             }
             if self.buffer[from] == SYNC_BYTE {
                 self.at += size.stride() as u64;
@@ -167,6 +183,21 @@ impl Packets {
     /// Looks for the next packets in the file from `at` on, and sets
     /// `size` and `at` to what it finds, or `at` to the end.
     fn search(&mut self, pieces: &mut Pieces<'_>) -> Result<(), Error> {
+        if self.at == self.start {
+            // Two at the very start will do. The next may be damaged, and
+            // that has to be seen.
+            self.fill(pieces, CHUNK)?;
+            let window = &self.buffer[self.from()..];
+            let is_packet = |at: usize| window.get(at) == Some(&SYNC_BYTE);
+            let first = PacketSize::ALL.into_iter().find(|size| {
+                is_packet(size.sync_offset()) && is_packet(size.sync_offset() + size.stride())
+            });
+            if let Some(size) = first {
+                self.at += size.sync_offset() as u64;
+                self.size = Some(size);
+                return Ok(());
+            }
+        }
         loop {
             self.fill(pieces, CHUNK)?;
             let from = self.from();
@@ -212,7 +243,7 @@ impl Packets {
         let bytes = start
             .and_then(|start| usize::try_from(start).ok())
             .and_then(|start| self.buffer.get(start..)?.get(..passed));
-        bytes.is_some_and(|bytes| bytes.windows(2).all(|two| two[0] == two[1]))
+        bytes.is_some_and(is_one_byte)
     }
 
     /// Where `at` is in the buffer.
@@ -238,6 +269,11 @@ impl Packets {
             pieces.peek(self.at, &mut self.buffer)
         }
     }
+}
+
+/// Whether these bytes are one byte over and over. A single one says nothing.
+fn is_one_byte(bytes: &[u8]) -> bool {
+    bytes.len() != 1 && bytes.windows(2).all(|two| two[0] == two[1])
 }
 
 enum Step {
@@ -365,6 +401,33 @@ mod tests {
     }
 
     #[test]
+    fn a_loss_is_told_near_the_start_and_the_end_of_a_file() {
+        // From inside packet 2, or 7, to inside the next. What is left of
+        // that one, or of the last, says nothing about where it starts.
+        for hole in [2u8, 7] {
+            let from = usize::from(hole) * 188 + 60;
+            let mut file = packets(0..9);
+            // Bytes that differ, as those of a packet mostly do.
+            for (at, byte) in file.iter_mut().enumerate() {
+                if at % 188 > 100 {
+                    *byte = (at % 188) as u8;
+                }
+            }
+            file.drain(from..from + 100);
+            let seen = read("ts-loss-ends", &[file]).expect("read");
+            let want: Vec<i32> = [
+                (0..i32::from(hole)).collect(),
+                // It is filled up with the next, whose number it shows.
+                vec![i32::from(hole) + 1, -1],
+                (i32::from(hole) + 1..9).collect(),
+                vec![-2],
+            ]
+            .concat();
+            assert_eq!(seen, want, "{from}");
+        }
+    }
+
+    #[test]
     fn a_file_that_stops_inside_a_packet_is_a_loss() {
         let mut file = packets(0..9);
         file.truncate(8 * 188 + 100);
@@ -377,7 +440,7 @@ mod tests {
 
     #[test]
     fn filling_after_a_packet_is_no_loss() {
-        for len in [1, 10, 100, 187, 188, 189, 400, 3007] {
+        for len in [2, 10, 100, 187, 188, 189, 400, 3007] {
             for byte in [0, 0x10, 0xFF] {
                 let tail = vec![byte; len];
                 let files = [
@@ -398,6 +461,12 @@ mod tests {
                 assert_eq!(seen, want, "{len} times {byte}");
             }
         }
+        // One byte says nothing between packets, where as many may be missing
+        // but for one. Behind the last it is filling.
+        let files = [[packets(0..9), vec![0], packets(9..15), vec![0]].concat()];
+        let seen = read("ts-filling", &files).expect("read");
+        let want = [(0..9).collect(), vec![-1], (9..15).collect(), vec![-2]];
+        assert_eq!(seen, want.concat());
         // A few bytes of any kind that don't start like a packet. More of
         // them, or very many that are alike, may have been packets.
         let mixed: Vec<u8> = (0..150).collect();

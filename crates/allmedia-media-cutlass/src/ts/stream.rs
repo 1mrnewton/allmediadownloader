@@ -11,11 +11,17 @@
 //! clear that it will have none. That is a few pictures' worth of data. When
 //! it is more than [`CROWDED`], the wait is over in any case, so what is held
 //! does not depend on how long a file or a stream is.
+//!
+//! Where bytes are missing from the middle of a packet, it still looks like
+//! one: it is filled up with the start of the next, and only that no other
+//! starts where it ends says so. So the last packet is kept back until it is
+//! known what comes after it, and passed over when it is not whole.
 
 use std::path::Path;
 
 use allmedia_media::{MediaError, StreamKind};
 use cutlass_mpegts::{
+    TS_PACKET_BYTES,
     packet::{self, Header},
     psi::Elementary,
 };
@@ -49,8 +55,11 @@ pub(crate) struct Stream<'a> {
     /// The packets of tables: their number, the last count, and whether the
     /// file that is read has had one.
     counts: Vec<(u16, u8, bool)>,
-    /// The number of the last packet.
-    last: u16,
+    /// The last packet and the number of its file, until it is known whether
+    /// it is whole.
+    kept: Option<([u8; TS_PACKET_BYTES], usize)>,
+    /// The number of the file that is being worked on.
+    file: usize,
     /// The kinds of stream that are wanted and that no table listed yet.
     pub(crate) missing: Vec<StreamKind>,
     /// Those of them that a table lists now, and their packets.
@@ -73,7 +82,8 @@ impl<'a> Stream<'a> {
             lanes,
             common: Common::default(),
             counts: Vec::new(),
-            last: packet::NULL_PID,
+            kept: None,
+            file: 0,
             missing: Vec::new(),
             late: Vec::new(),
             appeared: false,
@@ -91,16 +101,20 @@ impl<'a> Stream<'a> {
         let done = match self.packets.next(&mut self.pieces, control)? {
             Some(Event::Packet(bytes)) => {
                 let bytes = *bytes;
-                self.packet(&bytes)
+                let done = self.pass();
+                self.kept = Some((bytes, self.packets.file()));
+                done
             }
             Some(Event::Lost { damaged }) => {
-                let mut lanes = self.lanes.iter_mut();
-                lanes.try_for_each(|lane| {
-                    let damaged = damaged && lane.pid == Some(self.last);
-                    lane.lose(damaged, &mut self.common)
+                if damaged {
+                    self.kept = None;
+                }
+                self.pass().and_then(|()| {
+                    let mut lanes = self.lanes.iter_mut();
+                    lanes.try_for_each(|lane| lane.lose(&mut self.common))
                 })
             }
-            Some(Event::Ended(_)) => {
+            Some(Event::Ended(_)) => self.pass().and_then(|()| {
                 // A track that was not in the file does not go on in the
                 // next as if it had been.
                 self.common.counting.next_file();
@@ -112,7 +126,7 @@ impl<'a> Stream<'a> {
                     true => Ok(()),
                     false => lane.finish(false, &mut self.common),
                 })
-            }
+            }),
             None => {
                 self.over = true;
                 self.finish(|_| true)
@@ -135,7 +149,7 @@ impl<'a> Stream<'a> {
             Refused::Change => Stop::SetsChange,
             Refused::Because(reason) => {
                 let last = self.pieces.files().saturating_sub(1);
-                let file = self.packets.file().min(last);
+                let file = self.file.min(last);
                 MediaError::unreadable(self.file_path(file), reason).into()
             }
         }
@@ -145,7 +159,17 @@ impl<'a> Stream<'a> {
         self.pieces.path(file).unwrap_or(Path::new(""))
     }
 
-    fn packet(&mut self, bytes: &[u8; 188]) -> Result<(), Refused> {
+    /// Has the packet that was kept back do what it does.
+    fn pass(&mut self) -> Result<(), Refused> {
+        if let Some((bytes, file)) = self.kept.take() {
+            self.file = file;
+            self.packet(&bytes)?;
+        }
+        self.file = self.packets.file();
+        Ok(())
+    }
+
+    fn packet(&mut self, bytes: &[u8; TS_PACKET_BYTES]) -> Result<(), Refused> {
         // A packet that says of itself that it is damaged is missing.
         let Ok(parsed) = packet::parse(bytes) else {
             return Ok(());
@@ -154,13 +178,12 @@ impl<'a> Stream<'a> {
         if header.error || !header.payload {
             return Ok(());
         }
-        self.last = header.pid;
         if let Some(lane) = self
             .lanes
             .iter_mut()
             .find(|lane| lane.pid == Some(header.pid))
         {
-            return lane.packet(&parsed, bytes, self.packets.file(), &mut self.common);
+            return lane.packet(&parsed, bytes, self.file, &mut self.common);
         }
         if !self.tables.has(header.pid) {
             // One that is listed and stays empty is left out.

@@ -193,6 +193,10 @@ fn filling_behind_the_packets_costs_nothing() {
                 let label = format!("ts-filling-{name}");
                 is_whole(&joined(&label, &pieces), name);
                 // The same in one file, as one makes by putting them together.
+                // A single byte there looks like all but one missing.
+                if len == 1 {
+                    continue;
+                }
                 let whole = Pieces(vec![pieces.whole()]);
                 is_whole(&joined(&label, &whole), name);
             }
@@ -511,6 +515,43 @@ fn wherever_a_piece_is_cut_no_picture_comes_out_in_part() {
                     missing.iter().all(|at| *at < third),
                     "{name}, {spread:?}, cut at {cut}: {missing:?}"
                 );
+            }
+        }
+    }
+}
+
+#[test]
+fn wherever_bytes_are_missing_nothing_comes_out_in_part() {
+    // From inside one packet to inside another, of any stream, so that the
+    // first is filled up with what is behind the hole.
+    let lens = [1, 70, 187, 189, 714, 1011, 1885];
+    for (number, name) in ["h264", "plain", "hevc"].into_iter().enumerate() {
+        for spread in [None, Some((1000, false))] {
+            let mut whole = Pieces::of(name);
+            if let Some((size, stated)) = spread {
+                whole.spread_pictures(size, stated);
+            }
+            for through in [true, false] {
+                whole.recount(through);
+                for len in lens {
+                    // Up to the last packet. When the start of that is gone
+                    // too, what is left looks like bytes behind the packets.
+                    let last = whole.0[1].len() - ts::PACKET - len;
+                    for from in (number * 31..=last).step_by(607) {
+                        let mut pieces = whole.clone();
+                        pieces.0[1].drain(from..from + len);
+                        let label = format!("{name}, {spread:?}, {through}: {len} from {from}");
+                        let (got, want) = (joined("ts-bytes", &pieces), origin(name));
+                        let start = shifts(got.audio(), want.audio(), 0..10)[0];
+                        let pictures = missing(got.video(), want.video(), start, &label);
+                        let sounds = missing(got.audio(), want.audio(), start, &label);
+                        // No more than what the hole touches: the packets it is
+                        // in, and what those before and after them hold.
+                        let packets = len / ts::PACKET + 3;
+                        assert!(pictures.len() <= packets, "{label}: {pictures:?}");
+                        assert!(sounds.len() <= 16 + packets, "{label}: {sounds:?}");
+                    }
+                }
             }
         }
     }

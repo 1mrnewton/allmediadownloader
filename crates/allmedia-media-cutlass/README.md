@@ -247,6 +247,7 @@ stream is taken for a damaged one, in these cases:
 | A piece is empty, or has tables only | Passed over |
 | A piece has filling behind its packets: one byte over and over, or a few bytes of any kind | Passed over. Nothing is left out |
 | A piece has other bytes in it that are no packets | They are passed over, and the picture they are in is left out |
+| Bytes are missing from the middle of a packet | It is filled up with what comes behind the hole, and no other packet starts where it ends. It counts as missing with all that is in it, and so do the pictures and the sound it had a part of |
 | A piece has no packet at all | Refused: it is something else, such as an error page |
 | The first pieces do not start with a key picture | Pictures before the first key picture are left out, sound is not |
 | A later piece does not | Copied as it is |
@@ -259,6 +260,13 @@ can't be seen, and the picture is written as far as it goes, in the last piece
 of a stream, in a stream that counts anew in every piece, and when a multiple of
 16 packets is missing, because the count goes to 16. Two streams or tables have
 to agree that the count goes on before it is relied on.
+
+**A hole that can't be seen.** When the number of bytes that are missing is a
+multiple of 188 and they are not whole packets, everything after the hole is
+where it should be, and the packet it starts in passes for whole. The same goes
+for a hole that reaches into the last packet of a piece: what is left of that
+looks like a few bytes behind the packets. The picture or sound in that packet
+may then be written with a part of another in it.
 
 **Sound.** AAC frames are taken out of their ADTS headers, which make the
 description of the track. HE-AAC (v1 and v2) that is signalled only inside the
@@ -329,7 +337,7 @@ cargo test -p allmedia-media-cutlass --test ffprobe -- --ignored   # needs ffpro
   with only this backend planning the MP4 merge on it.
 - `tests/ts.rs`: transport streams. Pieces cut at every packet, tables that
   change, several programs, a picture or sound that starts late, holes, damage,
-  packets lost at every place, protection, changed parameter
+  packets lost at every place, bytes missing from inside them, protection, changed parameter
   sets, and 300 streams damaged at random. The pieces were cut from an MP4
   with nothing re-encoded, and every sample is compared with that MP4's.
 - `tests/memory.rs`: 160 MB of pictures through a process that stays at its

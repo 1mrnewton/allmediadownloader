@@ -205,8 +205,11 @@ impl Lane {
             if first_in_file {
                 common.counting.joins(follows);
             }
-            if !follows && !anew {
-                self.lose(false, common)?;
+            // What was over at the end of the last file does not go on, even
+            // if the number happens to be the next.
+            let is_over = first_in_file && self.filled && !header.start;
+            if (!follows && !anew) || is_over {
+                self.lose(common)?;
             }
         }
         self.last = Some((header.continuity, *bytes));
@@ -286,9 +289,9 @@ impl Lane {
 
     /// Something of the stream is missing here. A picture that is not whole
     /// is left out. A PES packet of sound has many frames, and those that
-    /// came are whole. `damaged` says that the last packet may be so too.
-    pub(crate) fn lose(&mut self, damaged: bool, common: &mut Common) -> Result<(), Refused> {
-        if self.filled && !damaged {
+    /// came are whole.
+    pub(crate) fn lose(&mut self, common: &mut Common) -> Result<(), Refused> {
+        if self.filled {
             // The PES packet was over, and what is missing came after it.
             self.flush(common)?;
         }
