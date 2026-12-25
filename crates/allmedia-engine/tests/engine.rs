@@ -39,6 +39,7 @@ fn options() -> DownloadOptions {
         connections: 4,
         min_split: 256 * KIB as u64,
         write_buffer: 64 * KIB,
+        retry_delay: Duration::from_millis(10),
         ..DownloadOptions::default()
     }
 }
@@ -431,6 +432,104 @@ async fn dropped_connections_are_retried() {
         .wait()
         .await
         .unwrap();
+    assert_file(&dest, &server.body);
+}
+
+/// One connection to a server that cuts every range response after
+/// `cut_after` bytes.
+fn flaky(server: &allmedia_testkit::Server, cut_after: usize, dest: &Path) -> DownloadRequest {
+    server.state.drops_left.store(usize::MAX, Ordering::SeqCst);
+    server.state.drop_after.store(cut_after, Ordering::SeqCst);
+    let mut req = request(server.url(), dest);
+    req.options.connections = 1;
+    req
+}
+
+#[tokio::test]
+async fn a_link_that_keeps_breaking_but_delivers_completes() {
+    // 3 MiB in replies of 256 KiB: twelve cuts, far more than max_retries,
+    // but every one of them after progress.
+    let server = serve(ServerConfig::new(3 * MIB)).await;
+    let dir = TempDir::new("flaky");
+    let dest = dir.path("out.bin");
+    let mut req = flaky(&server, 256 * KIB, &dest);
+    req.options.max_retries = 3;
+
+    let outcome = engine().start(req).wait().await.unwrap();
+
+    assert!(matches!(outcome, Outcome::Completed { .. }), "{outcome:?}");
+    assert_file(&dest, &server.body);
+    let replies = server.state.range_log.lock().unwrap().len() - 1;
+    assert!(replies >= 12, "expected a dozen cut replies, got {replies}");
+}
+
+#[tokio::test]
+async fn a_server_that_never_sends_data_fails_after_max_retries() {
+    // Headers, then the connection closes: no attempt makes progress.
+    let server = serve(ServerConfig::new(3 * MIB)).await;
+    let dir = TempDir::new("no-data");
+    let dest = dir.path("out.bin");
+    let mut req = flaky(&server, 0, &dest);
+    req.options.max_retries = 3;
+
+    let err = engine().start(req).wait().await.unwrap_err();
+
+    assert!(matches!(err, EngineError::Net(_)), "got {err:?}");
+    assert!(!dest.exists());
+    let log = server.state.range_log.lock().unwrap().clone();
+    // The probe, the first try and max_retries retries, all for byte 0.
+    assert_eq!(log.len(), 1 + 1 + 3, "{log:?}");
+    assert!(
+        log[1..].iter().all(|r| r.starts_with("bytes=0-")),
+        "{log:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_link_that_stops_delivering_fails_after_max_retries_more() {
+    // Progress resets the count, but it doesn't switch it off: once the
+    // server stops sending data, max_retries failures in a row end it.
+    let server = serve(ServerConfig {
+        chunk_delay: Duration::from_millis(2),
+        ..ServerConfig::new(8 * MIB)
+    })
+    .await;
+    let dir = TempDir::new("stalls");
+    let dest = dir.path("out.bin");
+    let mut req = flaky(&server, 256 * KIB, &dest);
+    req.options.max_retries = 3;
+
+    let handle = engine().start(req);
+    let control = handle.control();
+    wait_for_bytes(&handle, 1024 * KIB as u64).await; // through four cuts
+    server.state.drop_after.store(0, Ordering::SeqCst);
+    let err = handle.wait().await.unwrap_err();
+
+    assert!(matches!(err, EngineError::Net(_)), "got {err:?}");
+    assert!(!dest.exists());
+    // What arrived is still there to resume from.
+    let state = control.resume_state().unwrap();
+    assert!(state.downloaded() >= 1024 * KIB as u64, "{state:?}");
+    // The cut that ended the last reply with data was failure one of the
+    // row; max_retries tries without data followed, all for the same byte.
+    let log = server.state.range_log.lock().unwrap().clone();
+    let stuck_at = format!("bytes={}-", state.downloaded());
+    let stuck = log.iter().filter(|r| r.starts_with(&stuck_at)).count();
+    assert_eq!(stuck, 3, "tries at {stuck_at}: {log:?}");
+}
+
+#[tokio::test]
+async fn bytes_received_before_a_cut_are_kept() {
+    // Replies shorter than the write buffer: nothing is written unless the
+    // buffer is flushed when the connection breaks.
+    let server = serve(ServerConfig::new(MIB)).await;
+    let dir = TempDir::new("short-replies");
+    let dest = dir.path("out.bin");
+    let mut req = flaky(&server, 100 * KIB, &dest);
+    req.options.write_buffer = 4 * MIB;
+    req.options.max_retries = 2;
+
+    engine().start(req).wait().await.unwrap();
     assert_file(&dest, &server.body);
 }
 
