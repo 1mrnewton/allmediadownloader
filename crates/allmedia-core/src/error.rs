@@ -9,7 +9,8 @@ pub enum CoreError {
     Net(allmedia_net::NetError),
     Io(String),
     InvalidUrl(String),
-    /// [`crate::CoreConfig::format`] isn't a valid selector.
+    /// [`crate::CoreConfig::format`] or [`crate::AddRequest::format`] isn't
+    /// a valid selector.
     InvalidFormat(String),
     NoSuchJob(JobId),
     /// The action doesn't apply in the job's current state (e.g. resuming a

@@ -8,7 +8,9 @@ use allmedia_store::{JobId, JobRecord, JobState};
 use tracing::warn;
 
 use super::{Actor, Entry, Phase};
-use crate::{AddRequest, CoreError, CoreEvent, meta::JobMeta, naming::part_path};
+use crate::{
+    AddRequest, CoreError, CoreEvent, media::parse_selector, meta::JobMeta, naming::part_path,
+};
 
 impl Actor {
     pub(super) async fn add(&mut self, req: AddRequest) -> Result<JobId, CoreError> {
@@ -18,6 +20,13 @@ impl Actor {
                 "{} links aren't supported yet",
                 url.scheme()
             )));
+        }
+        let mut meta = JobMeta::default();
+        if let Some(selector) = req.format.as_deref().map(str::trim)
+            && !selector.is_empty()
+        {
+            parse_selector(selector)?;
+            meta.selector = Some(selector.to_owned());
         }
         let mut rec = JobRecord::new(
             url.as_str(),
@@ -32,11 +41,12 @@ impl Actor {
         if req.paused {
             rec.state = JobState::Paused;
         }
+        rec.meta = meta.to_json();
         self.store.insert_job(rec.clone()).await?;
 
         let id = rec.id;
         self.order.push(id);
-        self.jobs.insert(id, Entry::new(rec, JobMeta::default()));
+        self.jobs.insert(id, Entry::new(rec, meta));
         if let Some(v) = self.view_to_send(id) {
             self.emit(CoreEvent::Added(v));
         }

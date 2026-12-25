@@ -107,6 +107,11 @@ pub struct AddRequest {
     pub filename: Option<String>,
     /// Add it paused instead of queued.
     pub paused: bool,
+    /// Which format to download when the link is a page with media, in the
+    /// selector language of [`allmedia_extract::Selector`]. `None` uses
+    /// [`CoreConfig::format`]. The format chosen at the first look at the
+    /// page stays the job's format for good.
+    pub format: Option<String>,
 }
 
 impl AddRequest {
@@ -286,6 +291,10 @@ impl CoreHandle {
     }
 
     /// Adds a download. It starts when a queue slot is free.
+    ///
+    /// Fails with [`CoreError::InvalidUrl`] for a link that isn't `http` or
+    /// `https`, and with [`CoreError::InvalidFormat`] for a selector in
+    /// [`AddRequest::format`] that doesn't parse.
     pub async fn add(&self, request: AddRequest) -> Result<JobId, CoreError> {
         self.ask(|r| Command::Add(request, r)).await?
     }
