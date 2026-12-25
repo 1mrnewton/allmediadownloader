@@ -327,9 +327,11 @@ fn video(list: &Value) -> Option<Video> {
             }
         } else {
             let ext = ext_from_url(url).unwrap_or_else(|| "mp4".into());
+            // The numbered encodings state the size of the upload, not theirs.
+            let stated = |side: &str| size(&v[side]).filter(|_| !key.starts_with("V_EXP"));
             Format {
-                width: size(&v["width"]),
-                height: size(&v["height"]),
+                width: stated("width"),
+                height: stated("height"),
                 ..new_format(id, url.clone(), &ext)
             }
         });
@@ -450,7 +452,7 @@ fn size(v: &Value) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use allmedia_extract::types::FormatKind;
+    use allmedia_extract::{Selection, Selector, types::FormatKind};
 
     fn url(s: &str) -> Url {
         Url::parse(s).expect("url")
@@ -604,6 +606,17 @@ mod tests {
         assert_eq!(first.id, "1000000000000001-1");
         assert_eq!(first.title, "Paper boat (1)");
         assert_eq!(ids(first), ["v_hlsv3_mobile", "v_exp3", "v_exp5", "v_exp7"]);
+        assert!(
+            first
+                .formats
+                .iter()
+                .all(|f| (f.width, f.height) == (None, None))
+        );
+        let selector = Selector::parse("b").expect("selector");
+        assert!(matches!(
+            selector.select(&first.formats, first.duration_ms),
+            Some(Selection::Single(f)) if f.id == "v_exp7"
+        ));
         assert!(picture.path().starts_with("/originals/"), "{picture}");
         assert_eq!(last.id, "1000000000000001-3");
 
