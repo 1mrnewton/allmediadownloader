@@ -229,7 +229,8 @@ impl NetResponse {
         Ok(self.response.bytes().await?)
     }
 
-    /// Whole body as text, decoded using the response charset.
+    /// Whole body as text, read as UTF-8 whatever charset the server names.
+    /// Bytes that aren't valid UTF-8 become `U+FFFD`.
     pub async fn text(self) -> Result<String, NetError> {
         Ok(self.response.text().await?)
     }
