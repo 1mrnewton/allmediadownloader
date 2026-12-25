@@ -5,11 +5,18 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::atomic::Ordering,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
-use allmedia_core::{CoreConfig, CoreHandle, JobId, JobState, JobView};
+use allmedia_core::{CoreConfig, CoreHandle, FailureKind, JobId, JobState, JobView};
+use allmedia_extract::{
+    BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Generic, Registry, Url,
+    types::{Format, FormatKind, Headers, MediaInfo, Protocol},
+};
 use allmedia_net::{NetConfig, RetryPolicy};
 use allmedia_testkit::Server;
 
@@ -141,4 +148,141 @@ pub(crate) fn ranges_since(server: &Server, from: usize) -> Vec<String> {
         .filter(|r| *r != "bytes=0-0")
         .cloned()
         .collect()
+}
+
+/// Waits for the job to fail and returns it with the words of its failure.
+pub(crate) async fn wait_for_failure(core: &CoreHandle, id: JobId) -> (JobView, String) {
+    let failed = wait_for(core, id, "failure", |j| {
+        matches!(j.state, JobState::Failed { .. })
+    })
+    .await;
+    let JobState::Failed { reason } = failed.state.clone() else {
+        unreachable!()
+    };
+    (failed, reason)
+}
+
+/// Waits for the job to fail and checks the kind; the words must be there
+/// too. Returns the words.
+pub(crate) async fn expect_failure(core: &CoreHandle, id: JobId, kind: FailureKind) -> String {
+    let (failed, reason) = wait_for_failure(core, id).await;
+    assert_eq!(failed.details.failure, Some(kind), "{reason}");
+    assert!(reason.contains(' '), "words for a person: {reason:?}");
+    reason
+}
+
+type Answer = Box<dyn Fn(&Url) -> Result<Extraction, ExtractError> + Send + Sync>;
+
+/// Stands in for a site: every link whose path starts with `/watch/` is one
+/// of its pages. The test says what a page answers, and can change that
+/// while the core runs. Clones share the answer.
+#[derive(Clone)]
+pub(crate) struct Site {
+    answer: Arc<Mutex<Answer>>,
+    extractions: Arc<AtomicUsize>,
+}
+
+impl Site {
+    pub(crate) const ID: &'static str = "testsite";
+
+    pub(crate) fn new(
+        answer: impl Fn(&Url) -> Result<Extraction, ExtractError> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            answer: Arc::new(Mutex::new(Box::new(answer))),
+            extractions: Arc::default(),
+        }
+    }
+
+    /// What the site's pages answer from now on.
+    pub(crate) fn set(
+        &self,
+        answer: impl Fn(&Url) -> Result<Extraction, ExtractError> + Send + Sync + 'static,
+    ) {
+        *self.answer.lock().unwrap() = Box::new(answer);
+    }
+
+    /// How often a page of the site was looked at.
+    pub(crate) fn extractions(&self) -> usize {
+        self.extractions.load(Ordering::SeqCst)
+    }
+
+    /// This site, with the generic extractor for every other link.
+    pub(crate) fn registry(&self) -> Registry {
+        let mut registry = Registry::new();
+        registry.add(self.clone());
+        registry.set_fallback(Generic);
+        registry
+    }
+}
+
+impl Extractor for Site {
+    fn id(&self) -> &'static str {
+        Self::ID
+    }
+
+    fn matches(&self, url: &Url) -> bool {
+        url.path().starts_with("/watch/")
+    }
+
+    fn extract<'a>(
+        &'a self,
+        _cx: &'a ExtractCx,
+        url: &'a Url,
+    ) -> BoxFuture<'a, Result<Extraction, ExtractError>> {
+        Box::pin(async move {
+            self.extractions.fetch_add(1, Ordering::SeqCst);
+            (self.answer.lock().unwrap())(url)
+        })
+    }
+}
+
+/// A page of [`Site`] with these formats.
+pub(crate) fn media(page: &Url, title: &str, formats: Vec<Format>) -> MediaInfo {
+    MediaInfo {
+        extractor: Site::ID.into(),
+        id: "1".into(),
+        title: title.into(),
+        webpage_url: page.clone(),
+        uploader: None,
+        description: None,
+        timestamp: None,
+        duration_ms: None,
+        thumbnails: Vec::new(),
+        formats,
+        subtitles: Vec::new(),
+        http_headers: Headers::new(),
+        drm: false,
+        is_live: false,
+    }
+}
+
+/// [`media`] as an extractor's answer.
+pub(crate) fn page(
+    page: &Url,
+    title: &str,
+    formats: Vec<Format>,
+) -> Result<Extraction, ExtractError> {
+    Ok(Extraction::Media(Box::new(media(page, title, formats))))
+}
+
+/// An MP4 file with video and sound, `height` pixels high, at `url`.
+pub(crate) fn mp4(id: &str, height: u32, url: Url) -> Format {
+    Format {
+        id: id.into(),
+        kind: FormatKind::Muxed,
+        protocol: Protocol::Http,
+        url,
+        ext: "mp4".into(),
+        vcodec: None,
+        acodec: None,
+        width: Some(height * 16 / 9),
+        height: Some(height),
+        fps: None,
+        tbr_kbps: None,
+        filesize: None,
+        language: None,
+        note: None,
+        http_headers: Headers::new(),
+    }
 }
