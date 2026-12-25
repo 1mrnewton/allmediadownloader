@@ -68,6 +68,11 @@ impl Sandbox {
         finish(self.command(args).spawn().unwrap())
     }
 
+    /// The log, or nothing if there is none.
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.path("data/logs/amd.log")).unwrap_or_default()
+    }
+
     /// Every file under `sub`, as paths relative to it, sorted. Not the log,
     /// which every run writes to.
     fn files(&self, sub: &str) -> Vec<String> {
@@ -553,6 +558,195 @@ async fn info_downloads_and_writes_nothing() {
         .ok();
     assert!(media.requests_to("/clip.mp4").is_empty());
     assert!(sandbox.files("").is_empty());
+}
+
+/// Whether a line on stderr is one of the log's: they start with a time.
+fn is_log_line(line: &str) -> bool {
+    let b = line.as_bytes();
+    b.len() > 24 && b[4] == b'-' && b[10] == b'T' && b[23] == b'Z' && b[24] == b' '
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_log_has_the_warnings_of_a_download_that_works_in_the_end() {
+    let server = serve(ServerConfig::new(300 * KIB)).await;
+    server.state.drops_left.store(3, Ordering::SeqCst);
+    let sandbox = Sandbox::new("log-warning");
+    let ran = sandbox.run(&["get", server.url().as_str(), "-c", "1"]).ok();
+    assert_eq!(
+        std::fs::read(sandbox.path("out/file.bin")).unwrap(),
+        *server.body
+    );
+    let log = sandbox.log();
+    let warning = log.lines().find(|l| l.contains(" WARN "));
+    let warning = warning.unwrap_or_else(|| panic!("no warning in {log}"));
+    assert!(warning.contains("allmedia_engine"), "{warning}");
+    assert!(warning.contains("connection failed, retrying"), "{warning}");
+    // One line says which command this was.
+    assert!(log.contains(" allmedia_cli amd get version="), "{log}");
+    // Without -v, none of it is on the screen.
+    assert!(!ran.err.lines().any(is_log_line), "{}", ran.err);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn verbose_shows_the_log_while_it_is_written() {
+    let server = serve(ServerConfig::new(300 * KIB)).await;
+    let sandbox = Sandbox::new("verbose");
+    let link = server.url();
+    for args in [
+        ["get", link.as_str(), "-v"],
+        ["info", "--verbose", link.as_str()],
+    ] {
+        let before = sandbox.log().len();
+        let ran = sandbox.run(&args).ok();
+        let shown: Vec<&str> = ran.err.lines().filter(|l| is_log_line(l)).collect();
+        let log = sandbox.log();
+        let written: Vec<&str> = log[before..].lines().collect();
+        assert_eq!(shown, written, "{args:?}");
+        // More than without it.
+        assert!(shown.iter().any(|l| l.contains(" DEBUG ")), "{shown:?}");
+    }
+    // The answer of `info` is alone on standard output.
+    let ran = sandbox.run(&["info", "-v", link.as_str()]).ok();
+    assert!(
+        ran.out.starts_with("name:        file.bin\n"),
+        "{}",
+        ran.out
+    );
+    assert!(!ran.out.lines().any(is_log_line), "{}", ran.out);
+    let ran = sandbox.run(&["info", link.as_str()]).ok();
+    assert!(ran.err.is_empty(), "{}", ran.err);
+
+    // The level can be set from outside.
+    let before = sandbox.log().len();
+    let mut command = sandbox.command(&["info", link.as_str()]);
+    command.env("ALLMEDIA_LOG", "error");
+    finish(command.spawn().unwrap()).ok();
+    assert_eq!(sandbox.log().len(), before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failure_tells_no_secrets() {
+    let site = serve_pages(vec![
+        Page::new("/text?token=t0psecret", "text/html", "<title>None</title>"),
+        Page::new("/away?token=t0psecret", "text/plain", "")
+            .with_status(302)
+            .with_header("Location", "/gone?sig=t0psecret"),
+    ])
+    .await;
+    let refused = serve(ServerConfig::new(10)).await;
+    // Cuts the download, so that the engine warns, then refuses it.
+    let cut = serve(ServerConfig::new(64 * KIB)).await;
+    cut.state.drops_left.store(usize::MAX, Ordering::SeqCst);
+    *cut.state.valid_path.lock().unwrap() = "/file.bin?token=t0psecret".into();
+    let state = cut.state.clone();
+    tokio::spawn(async move {
+        // The look, the probe and the first try.
+        while state.requests.load(Ordering::SeqCst) < 3 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        *state.valid_path.lock().unwrap() = "/elsewhere".into();
+    });
+    let sandbox = Sandbox::new("secrets");
+
+    let links = [
+        (format!("{}/text", site), "no video or audio found on "),
+        (format!("{}/away", site), "404"),
+        (format!("{}/file.bin", refused.base), "403"),
+        (
+            format!("{}/file.bin", cut.base),
+            "the download link expired",
+        ),
+    ];
+    for (link, why) in links {
+        let link = link.replace("http://", "http://alice:hunter2@") + "?token=t0psecret";
+        let ran = sandbox
+            .run(&["get", &link, "-v", "-H", "Cookie: s=ch0colate"])
+            .fails_with(why);
+        let log = sandbox.log();
+        assert!(log.contains(" ERROR allmedia_cli "), "{log}");
+        for secret in ["alice", "hunter2", "t0psecret", "ch0colate"] {
+            assert!(!ran.err.contains(secret), "{secret} in {}", ran.err);
+            assert!(!log.contains(secret), "{secret} in {log}");
+        }
+    }
+
+    assert!(sandbox.log().contains("connection failed, retrying"));
+
+    // Links that are broken, with a login in them.
+    for link in [
+        "alice:hunter2@h.test/v?token=t0psecret",
+        "ftp:/alice:hunter2@h.test/v",
+        "http//alice:hunter2@h.test/v",
+        "http://alice:hunter2@:x/v",
+    ] {
+        for command in ["get", "info"] {
+            let ran = sandbox.run(&[command, "-v", link]).fails_with("");
+            for text in [&ran.err, &sandbox.log()] {
+                assert!(
+                    !text.contains("alice") && !text.contains("hunter2"),
+                    "{link}: {text}"
+                );
+                assert!(!text.contains("t0psecret"), "{link}: {text}");
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn info_works_without_a_log() {
+    let server = serve(ServerConfig::new(1536)).await;
+    let sandbox = Sandbox::new("no-log");
+    let look = || {
+        let ran = sandbox.run(&["info", server.url().as_str()]).ok();
+        assert!(ran.out.contains("1.5 KiB (1536 bytes)"), "{}", ran.out);
+        let lines: Vec<&str> = ran.err.lines().collect();
+        assert_eq!(lines.len(), 1, "{}", ran.err);
+        assert!(lines[0].starts_with("warning: "), "{}", ran.err);
+        assert!(lines[0].contains("amd.log"), "{}", ran.err);
+    };
+    // A file stands where the data folder should be.
+    std::fs::write(sandbox.path("data"), "").unwrap();
+    look();
+    #[cfg(unix)]
+    {
+        use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+
+        std::fs::remove_file(sandbox.path("data")).unwrap();
+        std::fs::create_dir(sandbox.path("data")).unwrap();
+        let rights = |mode| {
+            std::fs::set_permissions(sandbox.path("data"), Permissions::from_mode(mode)).unwrap();
+        };
+        rights(0o555);
+        // Root may write anywhere, so there is nothing to see as root.
+        let root = std::fs::write(sandbox.path("data/probe"), "").is_ok();
+        if !root {
+            look();
+        }
+        rights(0o755);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn runs_at_the_same_time_share_the_log() {
+    const RUNS: usize = 8;
+    let server = serve(ServerConfig::new(1536)).await;
+    let sandbox = Sandbox::new("shared-log");
+    let children: Vec<Child> = (0..RUNS)
+        .map(|_| {
+            let mut command = sandbox.command(&["info", server.url().as_str()]);
+            command.env("ALLMEDIA_LOG", "debug").spawn().unwrap()
+        })
+        .collect();
+    let pids: Vec<u32> = children.iter().map(Child::id).collect();
+    for child in children {
+        finish(child).ok();
+    }
+    let log = sandbox.log();
+    assert!(log.lines().all(is_log_line), "{log}");
+    for pid in pids {
+        assert!(log.contains(&format!(" pid={pid} ")), "{pid} in {log}");
+    }
+    assert_eq!(log.matches("core stopped").count(), RUNS, "{log}");
 }
 
 /// Ctrl-C can only be sent with the tools at hand on Unix.
