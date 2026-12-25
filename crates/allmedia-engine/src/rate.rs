@@ -23,7 +23,7 @@
 //! each share used and how long it had to wait.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, hash_map::Entry},
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
@@ -386,10 +386,10 @@ impl State {
         if self.rate == 0 {
             return None;
         }
-        if !self.members.contains_key(&share) {
+        if let Entry::Vacant(missing) = self.members.entry(share) {
             // The limiter used directly for the first time (or again after
             // a rest), or a share that left while a caller was on its way.
-            self.members.insert(share, Member::new());
+            missing.insert(Member::new());
             self.divide();
         }
         let m = self.members.get_mut(&share)?;
