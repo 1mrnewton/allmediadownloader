@@ -47,6 +47,13 @@ the core from M2, and M6 is independent enough to start any time after M2.
 
 **Verified:** a real 70 MiB download, paused and resumed, SHA-256 matching the official sum.
 
+**Carried over** (found when the code was mapped on 2026-12-25; each was reproduced with a test):
+- [ ] A resume checks its partial file first: if the file is missing or shorter than expected, the download starts over instead of finishing as a corrupt file
+- [ ] A refreshed link must be the same file: the size and the validators are checked on every range reply
+- [ ] Cookies and `Authorization` are not sent on to another host after a redirect
+- [ ] Retries count failures in a row, so a slow connection that keeps making progress never fails the download
+- [ ] Long file names are shortened to fit the file system, keeping the extension
+
 ## M2 Core + desktop window ✅
 
 - [x] `allmedia-store`: SQLite on its own thread, WAL, numbered migrations
