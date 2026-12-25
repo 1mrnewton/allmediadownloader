@@ -78,6 +78,13 @@ impl Actor {
 
     pub(super) async fn resume(&mut self, id: JobId) -> Result<(), CoreError> {
         let entry = self.visible_mut(id)?;
+        if let Some(run) = entry.run.as_mut().filter(|r| r.pause_requested) {
+            // The pause has not come through yet. The download may be past
+            // the point where it can be called off, so it stops and then
+            // goes back in the queue (see `finished`).
+            run.pause_requested = false;
+            return Ok(());
+        }
         if !entry.rec.state.can_resume() || entry.run.is_some() {
             return Err(CoreError::NotAllowed("this download isn't paused"));
         }

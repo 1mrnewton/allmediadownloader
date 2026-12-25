@@ -40,7 +40,8 @@ impl fmt::Display for CoreError {
             Self::Net(e) => e.fmt(f),
             Self::Io(e) => write!(f, "{e}"),
             Self::InvalidUrl(e) => write!(f, "invalid link: {e}"),
-            Self::InvalidFormat(e) => write!(f, "invalid format selector: {e}"),
+            // The parser's own words, which name the place in the selector.
+            Self::InvalidFormat(e) => f.write_str(e),
             Self::NoSuchJob(id) => write!(f, "no download with id {id}"),
             Self::NotAllowed(why) => f.write_str(why),
             Self::SomeRefused {

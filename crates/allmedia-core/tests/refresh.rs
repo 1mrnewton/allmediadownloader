@@ -113,6 +113,30 @@ async fn a_page_that_no_longer_answers_says_why_there_is_no_fresh_link() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_page_that_refuses_is_asked_once_for_all_connections() {
+    let server = serve(ServerConfig::new(4 * SIZE)).await;
+    hold_back(&server);
+    let link = Arc::new(Mutex::new(server.url()));
+    let site = site_with_link(&link);
+    let dir = temp_dir("refresh-once");
+    let mut cfg = config(&dir);
+    cfg.connections = 4;
+    cfg.extractors = site.registry();
+    let core = Core::spawn(cfg).await.unwrap();
+    let id = core
+        .add(AddRequest::new(format!("{}/watch/1", server.base)))
+        .await
+        .unwrap();
+    wait_for(&core, id, "saved progress", |j| j.downloaded > 0).await;
+
+    site.set(|_| Err(ExtractError::LoginRequired));
+    expire_link(&server);
+    expect_failure(&core, id, FailureKind::SignInNeeded).await;
+    assert_eq!(site.extractions(), 2, "one look to start, one to refresh");
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_format_that_left_the_page_mid_download_is_gone() {
     let server = serve(ServerConfig::new(SIZE)).await;
     let link = Arc::new(Mutex::new(server.url()));

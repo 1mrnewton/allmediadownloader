@@ -97,6 +97,11 @@ impl Entry {
     fn is_waiting(&self) -> bool {
         self.removing.is_none() && self.rec.state == JobState::Queued
     }
+
+    /// Told to pause, and its download has not stopped yet.
+    fn is_stopping(&self) -> bool {
+        self.run.as_ref().is_some_and(|r| r.pause_requested)
+    }
 }
 
 /// A job that currently has a task.
@@ -321,7 +326,9 @@ impl Actor {
                 // Everything that is waiting or under way, whether or not
                 // it can be paused at this moment: one that can't is told
                 // to the caller, not skipped.
-                let ids = self.visible_where(|s| !s.is_terminal() && *s != JobState::Paused);
+                let ids = self.visible_where(|e| {
+                    !e.rec.state.is_terminal() && e.rec.state != JobState::Paused
+                });
                 let mut refused = 0;
                 for id in &ids {
                     if let Err(e) = self.pause(*id).await {
@@ -335,7 +342,9 @@ impl Actor {
                 let _ = reply.send(all_or_some("paused", refused, ids.len()));
             }
             Command::ResumeAll(reply) => {
-                let ids = self.visible_where(|s| *s == JobState::Paused);
+                // One that is still on its way to paused counts too.
+                let ids =
+                    self.visible_where(|e| e.rec.state == JobState::Paused || e.is_stopping());
                 let mut refused = 0;
                 for id in &ids {
                     if let Err(e) = self.resume(*id).await {
@@ -477,9 +486,10 @@ impl Actor {
         if entry.rec.meta == text {
             return;
         }
-        entry.rec.meta.clone_from(&text);
-        if let Err(e) = self.store.set_meta(id, text).await {
-            warn!(%id, "couldn't save what is known about the download: {e}");
+        match self.store.set_meta(id, text.clone()).await {
+            Ok(()) => entry.rec.meta = text,
+            // Left as it was, so the next change tries again.
+            Err(e) => warn!(%id, "couldn't save what is known about the download: {e}"),
         }
     }
 
@@ -494,14 +504,14 @@ impl Actor {
         self.set_state(id, JobState::Failed { reason }).await;
     }
 
-    /// The jobs the user can see whose state fits, in list order.
-    fn visible_where(&self, fits: impl Fn(&JobState) -> bool) -> Vec<JobId> {
+    /// The jobs the user can see that fit, in list order.
+    fn visible_where(&self, fits: impl Fn(&Entry) -> bool) -> Vec<JobId> {
         self.order
             .iter()
             .filter(|id| {
                 self.jobs
                     .get(id)
-                    .is_some_and(|e| e.removing.is_none() && fits(&e.rec.state))
+                    .is_some_and(|e| e.removing.is_none() && fits(e))
             })
             .copied()
             .collect()
@@ -573,7 +583,11 @@ fn view(entry: &Entry, queue_position: Option<usize>) -> JobView {
                 .as_ref()
                 .map(|f| f.label.clone())
                 .filter(|label| !label.is_empty()),
-            failure: meta.failure,
+            // A job that was under way when the app was killed can have the
+            // kind of an earlier failure saved with it.
+            failure: meta
+                .failure
+                .filter(|_| matches!(rec.state, JobState::Failed { .. })),
             queue_position,
             completed_at: rec.completed_at,
         },
@@ -734,7 +748,7 @@ mod tests {
             generation: u64::MAX,
             task: lingering.abort_handle(),
             phase: Phase::Starting,
-            pause_requested: true,
+            pause_requested: false,
         });
         actor.max_active = 1;
 
@@ -757,5 +771,34 @@ mod tests {
             [JobState::Queued, JobState::Paused, JobState::Queued]
         );
         lingering.abort();
+    }
+
+    #[tokio::test]
+    async fn what_was_asked_of_a_download_holds_when_shutdown_runs_out_of_time() {
+        let (mut actor, ids) = actor_with_paused_jobs(3).await;
+        let stuck = tokio::spawn(std::future::pending::<()>());
+        // Running, told to pause, removed: none of them has stopped.
+        for (id, pause_requested) in ids.iter().zip([false, true, true]) {
+            actor.set_state(*id, JobState::Downloading).await;
+            actor.jobs.get_mut(id).unwrap().run = Some(Run {
+                generation: u64::MAX,
+                task: stuck.abort_handle(),
+                phase: Phase::Starting,
+                pause_requested,
+            });
+        }
+        actor.jobs.get_mut(&ids[2]).unwrap().removing = Some(false);
+
+        actor.settle_unstopped().await;
+        let saved: Vec<_> = actor.store.list_jobs().await.unwrap();
+        let saved: Vec<_> = saved.into_iter().map(|j| (j.id, j.state)).collect();
+        assert_eq!(
+            saved,
+            [
+                // Loads as queued next time.
+                (ids[0], JobState::Downloading),
+                (ids[1], JobState::Paused),
+            ]
+        );
     }
 }

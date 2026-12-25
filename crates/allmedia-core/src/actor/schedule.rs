@@ -79,9 +79,8 @@ impl Actor {
                 Err(e) => {
                     // `add` checks it; a selector from another version of
                     // the app may not read here.
-                    let reason = format!("invalid format selector: {e}");
-                    self.fail(id, Failure::new(FailureKind::Other, reason))
-                        .await;
+                    let failure = Failure::new(FailureKind::Other, e.to_string());
+                    self.fail(id, failure).await;
                     return;
                 }
             },
@@ -192,15 +191,14 @@ impl Actor {
         };
         let before = entry.meta.clone();
         let meta = &mut entry.meta;
-        meta.title = facts.title;
         meta.site = Some(facts.site);
-        meta.thumbnail = facts.thumbnail;
-        meta.duration_ms = facts.duration_ms;
+        // A page that says less than it did last time takes nothing back.
+        meta.title = facts.title.or(meta.title.take());
+        meta.thumbnail = facts.thumbnail.or(meta.thumbnail.take());
+        meta.duration_ms = facts.duration_ms.or(meta.duration_ms);
         // The first choice stays for the life of the job; the task was told
         // to take it again, so this is the same format.
-        if facts.format.is_some() {
-            meta.format = facts.format;
-        }
+        meta.format = facts.format.or(meta.format.take());
         if *meta != before {
             self.save_meta(id).await;
             self.announce(id);
@@ -309,11 +307,12 @@ impl Actor {
                     Ok(JobState::Completed),
                 ),
                 Ok(Outcome::Paused(state)) => {
-                    // Paused by shutdown: pick it up again on next start.
-                    let next = if self.shutdown.is_some() && !run.pause_requested {
-                        JobState::Queued
-                    } else {
+                    // Stopped by a shutdown, or by a pause the user has
+                    // taken back since: it goes on when it can.
+                    let next = if run.pause_requested {
                         JobState::Paused
+                    } else {
+                        JobState::Queued
                     };
                     (
                         Some(resume_update(entry.rec.total, state.as_ref())),
@@ -323,10 +322,13 @@ impl Actor {
                 Err(e) => {
                     info!(%id, kind = ?e.kind, "download failed: {e}");
                     let update = match &run.phase {
-                        Phase::Downloading(control) => Some(resume_update(
-                            entry.rec.total,
-                            control.resume_state().as_ref(),
-                        )),
+                        // The engine has no state when it could not even
+                        // open the partial file (a disk that is read-only
+                        // for the moment): as below. If it did write one
+                        // without ranges, the lengths tell it so next time.
+                        Phase::Downloading(control) => control
+                            .resume_state()
+                            .map(|state| resume_update(entry.rec.total, Some(&state))),
                         // The run failed before the engine started (the
                         // link, the site or the network): the partial file
                         // was not touched, so what an earlier run saved
