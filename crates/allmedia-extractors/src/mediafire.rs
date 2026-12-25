@@ -1,12 +1,16 @@
-//! MediaFire file pages. See `docs/extractors/mediafire.md`.
+//! MediaFire files and folders. See `docs/extractors/mediafire.md`.
 
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, host_matches, html,
     types::FileInfo,
-    util::{from_base64, last_segment, query_value},
+    util::{self, from_base64, last_segment, query_value, small_number, text},
 };
+use serde_json::Value;
 
-use crate::github::url_with;
+use crate::{
+    folder::{Contents, Folders, MAX_FILES, Root, playlist},
+    github::url_with,
+};
 
 const ID: &str = "mediafire";
 
@@ -18,8 +22,11 @@ const NAME_CLASS: &str = "dl-btn-label";
 const PASSWORD_CLASS: &str = "passwordPrompt";
 const ERROR_CLASS: &str = "error_msg_title";
 const BLOCKED_CLASS: &str = "errorFileBlocked";
+const API_VERSION: &str = "1.5";
+/// Entries in one reply about a folder: the most there can be.
+const CHUNK_SIZE: &str = "1000";
 
-/// MediaFire file pages.
+/// MediaFire files and folders.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MediaFire;
 
@@ -28,7 +35,8 @@ pub struct MediaFire;
 enum Link {
     /// A file, by its key.
     File(String),
-    Folder,
+    /// A folder, by its key.
+    Folder(String),
 }
 
 fn classify(url: &Url) -> Option<Link> {
@@ -49,7 +57,11 @@ fn classify(url: &Url) -> Option<Link> {
         ["file" | "download" | "view" | "file_premium", key, ..] if is_key(key) => {
             Some(Link::File((*key).to_owned()))
         }
-        ["folder", key, ..] if is_key(key) => Some(Link::Folder),
+        ["folder", key, ..] if is_key(key) => {
+            // Who opens a folder inside gets its key added after a `#`.
+            let inside = url.fragment().filter(|f| f.len() == 13 && is_key(f));
+            Some(Link::Folder(inside.unwrap_or(key).to_owned()))
+        }
         [] | ["download.php"] => {
             // Old links are the bare key. Files have 11 or 15 characters,
             // folders 13.
@@ -57,7 +69,7 @@ fn classify(url: &Url) -> Option<Link> {
             match key.len() {
                 _ if !is_key(key) => None,
                 11 | 15 => Some(Link::File(key.to_owned())),
-                13 => Some(Link::Folder),
+                13 => Some(Link::Folder(key.to_owned())),
                 _ => None,
             }
         }
@@ -82,7 +94,7 @@ impl Extractor for MediaFire {
         Box::pin(async move {
             let key = match classify(url) {
                 Some(Link::File(key)) => key,
-                Some(Link::Folder) => return Err(ExtractError::NotSupported("MediaFire folders")),
+                Some(Link::Folder(key)) => return folder(cx, url, key).await,
                 None => return Err(ExtractError::Unsupported(url.clone())),
             };
             let base = cx.patches().str(ID, "base", BASE);
@@ -98,13 +110,188 @@ impl Extractor for MediaFire {
                 });
             }
             let (final_url, page) = cx.read_text(response).await?;
-            if classify(&final_url) == Some(Link::Folder) {
-                return Err(ExtractError::NotSupported("MediaFire folders"));
+            if let Some(Link::Folder(_)) = classify(&final_url) {
+                return Ok(Extraction::Redirect(final_url));
             }
             let file = from_page(url, &page, cx.patches())?;
             Ok(Extraction::File(Box::new(file)))
         })
     }
+}
+
+/// A folder, and which kinds of things are in it.
+#[derive(Debug)]
+struct Folder {
+    key: String,
+    files: bool,
+    folders: bool,
+}
+
+impl Folder {
+    /// From the site's description of a folder. A kind it doesn't count is
+    /// looked for.
+    fn from_info(info: &Value) -> Result<Self, ExtractError> {
+        let some = |count: &Value| util::number(count) != Some(0);
+        Ok(Self {
+            key: text(&info["folderkey"])
+                .ok_or_else(|| ExtractError::parse(ID, "a folder without a key"))?,
+            files: some(&info["file_count"]),
+            folders: some(&info["folder_count"]),
+        })
+    }
+}
+
+async fn folder(cx: &ExtractCx, url: &Url, key: String) -> Result<Extraction, ExtractError> {
+    let api = Api(cx);
+    let reply = api.call("get_info.php", &[("folder_key", &key)]).await?;
+    let info = &reply["folder_info"];
+    let root = Root {
+        page: url,
+        name: text(&info["name"]),
+        folder: Folder::from_info(info)?,
+        id: key,
+    };
+    playlist(&api, root).await
+}
+
+/// The site's public interface. It takes no key for folders that are public.
+struct Api<'a>(&'a ExtractCx);
+
+impl Api<'_> {
+    async fn call(&self, name: &str, query: &[(&str, &str)]) -> Result<Value, ExtractError> {
+        let (cx, patches) = (self.0, self.0.patches());
+        let base = patches.str(ID, "base", BASE);
+        let version = patches.str(ID, "api_version", API_VERSION);
+        let mut link = url_with(ID, base, &["api", version, "folder", name])?;
+        link.query_pairs_mut()
+            .extend_pairs(query)
+            .append_pair("response_format", "json");
+        let response = cx.get_any(&link, &[]).await?;
+        match response.status_error() {
+            None => answer(&cx.read_text(response).await?.1, None),
+            Some(error) => answer(&cx.read_refusal(response).await, Some(error.into())),
+        }
+    }
+
+    /// Everything of one kind (`files` or `folders`) in a folder, and whether
+    /// there is more. Stops once there are more than `room`.
+    async fn content(
+        &self,
+        folder: &Folder,
+        kind: &str,
+        room: usize,
+    ) -> Result<(Vec<Value>, bool), ExtractError> {
+        let mut found = Vec::new();
+        for chunk in 1.. {
+            let query = [
+                ("folder_key", folder.key.as_str()),
+                ("content_type", kind),
+                ("chunk", &chunk.to_string()),
+                (
+                    "chunk_size",
+                    self.0.patches().str(ID, "chunk_size", CHUNK_SIZE),
+                ),
+            ];
+            let mut reply = self.call("get_content.php", &query).await?;
+            // Not by index, here and in `answer`: to change a value that way
+            // panics where the site sends a list instead of an object.
+            let entries = reply.pointer_mut(&format!("/folder_content/{kind}"));
+            let Some(Value::Array(entries)) = entries.map(Value::take) else {
+                return Err(ExtractError::parse(ID, format!("a folder without {kind}")));
+            };
+            // An empty chunk that announces more would go on for ever.
+            let more = reply["folder_content"]["more_chunks"] == "yes" && !entries.is_empty();
+            found.extend(entries);
+            if !more || found.len() >= room {
+                return Ok((found, more));
+            }
+        }
+        unreachable!("the chunks are counted without end")
+    }
+}
+
+impl Folders for Api<'_> {
+    const ID: &'static str = ID;
+    const OTHERS: &'static str = "MediaFire items that aren't files";
+    type Folder = Folder;
+
+    fn key(folder: &Folder) -> &str {
+        &folder.key
+    }
+
+    fn list<'a>(
+        &'a self,
+        folder: &'a Folder,
+        room: usize,
+    ) -> BoxFuture<'a, Result<Contents<Folder>, ExtractError>> {
+        Box::pin(async move {
+            let mut found = Contents::default();
+            if folder.files {
+                let (files, more) = self.content(folder, "files", room).await?;
+                found.cut = more;
+                for file in &files {
+                    found.files.push(entry_link(file)?);
+                }
+            }
+            if folder.folders {
+                if found.files.len() >= room {
+                    found.cut = true;
+                    return Ok(found);
+                }
+                let (folders, more) = self.content(folder, "folders", MAX_FILES).await?;
+                found.cut |= more;
+                for folder in &folders {
+                    found.folders.push(Folder::from_info(folder)?);
+                }
+            }
+            Ok(found)
+        })
+    }
+}
+
+/// The page of a file listed in a folder.
+fn entry_link(file: &Value) -> Result<Url, ExtractError> {
+    let given = util::link(&file["links"]["normal_download"]);
+    if let Some(link) = given.filter(|link| matches!(classify(link), Some(Link::File(_)))) {
+        return Ok(link);
+    }
+    let key = text(&file["quickkey"])
+        .ok_or_else(|| ExtractError::parse(ID, "a file in the folder has no key"))?;
+    url_with(ID, BASE, &["file", &key])
+}
+
+/// Reads a reply of the interface. `error` is what its status says, if that
+/// is not a success. No I/O.
+fn answer(body: &str, error: Option<ExtractError>) -> Result<Value, ExtractError> {
+    match error {
+        Some(e) if e.http_status() == Some(429) => return Err(ExtractError::RateLimited),
+        Some(e) if e.http_status().is_some_and(|s| s >= 500) => return Err(e),
+        _ => {}
+    }
+    let reply = serde_json::from_str::<Value>(body).map(|mut reply| {
+        let response = reply.get_mut("response").map(Value::take);
+        response.unwrap_or_default()
+    });
+    let reply = match (reply, error) {
+        (Ok(reply), None) if reply["result"] == "Success" => return Ok(reply),
+        (Ok(reply), _) if reply["error"].is_number() => reply,
+        (_, Some(e)) => return Err(e),
+        (Ok(_), None) => return Err(ExtractError::parse(ID, "a reply without a result")),
+        (Err(e), None) => return Err(ExtractError::parse(ID, e.to_string())),
+    };
+    Err(match small_number(&reply["error"]) {
+        Some(112) => ExtractError::NotFound,
+        // Private, and not shared with whoever asks.
+        Some(114) => ExtractError::LoginRequired,
+        number => {
+            let message = reply["message"].as_str().and_then(plain_text);
+            ExtractError::Refused(match (message, number) {
+                (Some(message), _) => format!("MediaFire says \"{message}\""),
+                (None, Some(number)) => format!("MediaFire answers with error {number}"),
+                (None, None) => "MediaFire doesn't open this folder".into(),
+            })
+        }
+    })
 }
 
 /// What the status and the address of a refusal say.
@@ -271,6 +458,7 @@ mod tests {
     #[test]
     fn links() {
         let file = |key: &str| Some(Link::File(key.into()));
+        let folder = |key: &str| Some(Link::Folder(key.into()));
         for (link, expected) in [
             (
                 "https://www.mediafire.com/file/abcde12345fghij",
@@ -298,11 +486,20 @@ mod tests {
             ),
             (
                 "https://www.mediafire.com/folder/abcde12345fgh/Stuff",
-                Some(Link::Folder),
+                folder("abcde12345fgh"),
             ),
             (
                 "https://www.mediafire.com/?abcde12345fgh",
-                Some(Link::Folder),
+                folder("abcde12345fgh"),
+            ),
+            // The address while a folder inside is open.
+            (
+                "https://www.mediafire.com/folder/abcde12345fgh/Stuff#zyxwv98765utr",
+                folder("zyxwv98765utr"),
+            ),
+            (
+                "https://www.mediafire.com/folder/abcde12345fgh/Stuff#top",
+                folder("abcde12345fgh"),
             ),
             ("https://www.mediafire.com/", None),
             ("https://www.mediafire.com/?utm_source=x", None),

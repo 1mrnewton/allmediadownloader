@@ -173,6 +173,7 @@ dependencies = [
  "allmedia-testkit",
  "serde_json",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

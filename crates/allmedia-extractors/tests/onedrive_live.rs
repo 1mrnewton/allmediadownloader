@@ -1,15 +1,24 @@
 //! Against the real sites. Run with
 //! `cargo test -p allmedia-extractors --test onedrive_live -- --ignored`.
-//! Three requests for the personal share, two for the SharePoint one.
+//! Three requests for the personal share, two for the SharePoint one, nine for
+//! the folder and one that is gone.
 //! Only the first 100 bytes of each file are asked for.
 
-use allmedia_extract::{ExtractCx, Extraction, Url, types::FileInfo};
+use allmedia_extract::{
+    ExtractCx, ExtractError, Extraction, Url,
+    types::{FileInfo, PlaylistEntry},
+};
 use allmedia_net::{Net, NetConfig, StatusCode};
 
 /// Other people's shares, open to anyone for years. They may disappear, and
 /// then these tests fail through no fault of the code.
 const PERSONAL: &str = "https://1drv.ms/v/s!AtOM4nXMml6LhVtwL9LELS4JOEN7?e=294Cws";
 const SHAREPOINT: &str = "https://greaternyace.sharepoint.com/:v:/s/acementornydrive/ETski5eAfNVEoPRZUAyy1wEBpLgVFYWso5bjbZjfBLlPUg?e=PQUfVb";
+/// Trained models of an open-source video codec, which its README links.
+const FOLDER: &str =
+    "https://1drv.ms/f/c/2866592d5c55df8c/IgAalzb_985lQ79GkXyW2P5OASPpZHHcrcGWEVQxO-mQCVg?e=qyvMN6";
+/// A folder that was shared once.
+const GONE: &str = "https://1drv.ms/f/c/8eb5bd32c534a1d1/QtGhNMUyvbUggI5pAAAAAAAAKjWf9HxrAn-GDQ";
 
 async fn file_at(link: &str) -> FileInfo {
     let cx = ExtractCx::new(Net::new(&NetConfig::default()).expect("net"));
@@ -44,4 +53,30 @@ async fn public_sharepoint_share() {
     let file = file_at(SHAREPOINT).await;
     assert_eq!(file.name, "930103681233985536.mp4");
     assert_eq!(file.size, Some(351_866_951));
+}
+
+#[tokio::test]
+#[ignore = "talks to OneDrive"]
+async fn public_folder_and_one_that_is_gone() {
+    let cx = ExtractCx::new(Net::new(&NetConfig::default()).expect("net"));
+    let registry = allmedia_extractors::registry();
+
+    let link = Url::parse(FOLDER).expect("url");
+    let got = registry.extract(&cx, &link).await.expect("extract");
+    let Extraction::Playlist(list) = got else {
+        panic!("expected a list: {got:?}");
+    };
+    assert_eq!(list.title.as_deref(), Some("CVPR2026"));
+    // Four on 2026-12-25.
+    println!("{} entries", list.entries.len());
+    let Some(PlaylistEntry::Url { url }) = list.entries.first() else {
+        panic!("expected links: {list:?}");
+    };
+    let file = file_at(url.as_str()).await;
+    println!("the first is {}, {:?} bytes", file.name, file.size);
+    assert!(file.name.ends_with(".pth.tar"), "{}", file.name);
+
+    let gone = Url::parse(GONE).expect("url");
+    let got = registry.extract(&cx, &gone).await;
+    assert!(matches!(got, Err(ExtractError::NotFound)), "{got:?}");
 }

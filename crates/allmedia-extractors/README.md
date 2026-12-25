@@ -11,12 +11,12 @@ in".
 |---|---|---|---|
 | Bluesky | `bluesky` | Posts: videos (also the uploaded file), pictures, links to other sites, media in a quoted post | Posts of authors who only want signed-in viewers |
 | Dropbox | `dropbox` | Shared files; shared folders, as one zip | Links with a password; links switched off for too much traffic |
-| Google Drive | `gdrive` | Shared files, also large ones behind the "can't scan for viruses" page | Folders, not yet; private files; files over their download limit |
+| Google Drive | `gdrive` | Shared files, also large ones behind the "can't scan for viruses" page; shared folders | Google documents, sheets and slides, which are no files; private files and folders; files over their download limit |
 | GitHub | `github` | Release files, whole releases, source archives | Private repositories |
 | GitLab | `gitlab` | On gitlab.com: release files, whole releases, source archives, package files, files of CI jobs | GitLab on other servers; private projects |
 | Instagram | `instagram` | Public posts, reels and carousels, share links | Profiles, not yet; stories and highlights, which need signing in |
-| MediaFire | `mediafire` | Files | Folders, not yet; files with a password; files MediaFire holds back |
-| OneDrive | `onedrive` | Files anyone with the link can open, on OneDrive and SharePoint | Folders and OneNote notebooks, not yet; links for people who have access already |
+| MediaFire | `mediafire` | Files; public folders | Private folders; files with a password; files MediaFire holds back |
+| OneDrive | `onedrive` | Files anyone with the link can open, on OneDrive and SharePoint; shared folders on a personal OneDrive | Folders on SharePoint and OneDrive for work or school, not yet: they only open with a cookie from the share link, which the client doesn't keep; OneNote notebooks, not yet; links for people who have access already |
 | Pinterest | `pinterest` | Pins: videos, pictures, stories and carousels; `pin.it` links | Boards and profiles, not yet; links whose id starts with `e1_` |
 | Reddit | `reddit` | Posts: videos, GIFs, pictures, galleries, links to other sites; `v.redd.it` and share links | Listings (communities, users, search), not yet; private, quarantined and banned communities |
 | TikTok | `tiktok` | Videos, short links and embeds | Photo posts and profiles, not yet; private and age-restricted videos |
@@ -28,8 +28,25 @@ A link that belongs to none of them goes to the generic extractor of
 `allmedia-extract`, which takes direct media links, manifests, and pages that
 describe their media in standard markup.
 
+## Shared folders
+
+A shared folder on Google Drive, MediaFire or a personal OneDrive becomes a
+list with the folder's name and a link to each file. A file is only looked at
+when its own turn comes, so one with a password is in the list and refused
+later.
+
+Files in folders inside come after those of the folder itself, in the same
+list. A list ends at 1000 files, at five folders below the one that was
+shared, and after opening 200 folders. Where that leaves something out, or a
+folder inside is closed, or something in it is no file, the title of the list
+says so: "Recordings (first 1000 files)".
+
+## Protected media
+
 Protected media is never downloaded. Where a site or a stream says that it is
 under DRM, that is the answer.
+
+## Use
 
 ```rust
 use allmedia_extractors::registry;
