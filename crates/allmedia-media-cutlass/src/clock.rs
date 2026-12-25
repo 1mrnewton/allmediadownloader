@@ -33,6 +33,14 @@
 //! before it that stand for long. Until it is shown nothing has ended: the
 //! time up to there is no hole, and after a break nothing is shown before it.
 //!
+//! The same goes for the first picture of a file. An encoder that puts pictures
+//! between others has it decoded one or two whole pictures early, which is many
+//! seconds when they stand for long. So where a file says when its first samples
+//! are shown, tracks belong together when these times are near each other, and
+//! a break is closed up by them where the decode times would leave a gap. Such
+//! a picture is then due to be decoded before the end of what is there already.
+//! It is decoded later, and shown when it should be ([`Taken::later`]).
+//!
 //! Only a track that was in the file before can say that the clock goes on.
 //! One that was away and comes back at the very time it left is no sign of
 //! anything: the clock may have been set back meanwhile.
@@ -113,6 +121,12 @@ struct Track {
     /// output's clock. This is after the track's end when a picture is still to
     /// be shown long after all that were decoded.
     waits: Option<Time>,
+    /// When the sample that is shown last is shown, and until when, on the
+    /// output's clock.
+    shown: Option<(Time, Time)>,
+    /// Whether the last break was closed up by when samples are shown. Then
+    /// they may be due to be decoded too early.
+    by_show: bool,
 }
 
 /// A track at the start of a file.
@@ -120,11 +134,30 @@ struct Arrival {
     track: usize,
     /// The time of its first sample there, on the input's clock.
     at: Time,
+    /// When that is shown.
+    show: Time,
     /// How far that is from the end of its last sample; negative for a step
     /// back. `None` for a track that had no sample before.
     step: Option<Time>,
     /// Whether the track goes on from where it was.
     goes_on: bool,
+}
+
+/// When a track starts in a file, on the input's clock.
+#[derive(Debug, Clone, Copy)]
+struct Start {
+    decode: Time,
+    /// When its first sample is shown, if the file says so.
+    show: Option<Time>,
+}
+
+/// What the clock does to the times of a sample, in the track's ticks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Taken {
+    /// What is taken off both.
+    pub(crate) off: i64,
+    /// How much later it is decoded, which is still not after it is shown.
+    pub(crate) later: i64,
 }
 
 /// The times of a track start again inside a file.
@@ -152,6 +185,8 @@ impl Clock {
                     began: None,
                     delay: None,
                     waits: None,
+                    shown: None,
+                    by_show: false,
                 })
                 .collect(),
         }
@@ -171,15 +206,23 @@ impl Clock {
                 place.furthest = place.furthest.max(end);
             }
         }
-        let heads: Vec<Option<Time>> = self
+        let heads: Vec<Option<Start>> = self
             .tracks
             .iter()
             .zip(heads)
             .map(|(track, head)| {
-                Some(match (*head)? {
-                    Head::At(decode) => time(decode, track.timescale),
-                    Head::FollowsOn => track.place.map_or(0, |place| place.end + track.correction),
-                })
+                let (decode, show) = match (*head)? {
+                    Head::At(decode) => (time(decode, track.timescale), None),
+                    Head::Shown { decode, show } => {
+                        let show = time(show, track.timescale);
+                        (time(decode, track.timescale), Some(show))
+                    }
+                    Head::FollowsOn => {
+                        let end = track.place.map_or(0, |place| place.end + track.correction);
+                        (end, None)
+                    }
+                };
+                Some(Start { decode, show })
             })
             .collect();
         self.correct(&heads);
@@ -188,8 +231,8 @@ impl Clock {
         }
     }
 
-    /// Takes the next sample of a track and says what to take off its decode
-    /// time, in the track's ticks. `show` is when it is shown.
+    /// Takes the next sample of a track and says what to take off its times.
+    /// `show` is when it is shown.
     ///
     /// The times inside a file may step back by [`ROUNDING`], and further
     /// when the length of the sample before was overstated: up to the whole
@@ -201,21 +244,34 @@ impl Clock {
         decode: i64,
         show: i64,
         duration: u32,
-    ) -> Result<i64, StartsAgain> {
+    ) -> Result<Taken, StartsAgain> {
         let track = &mut self.tracks[track];
         let on_output = |ticks: i64| time(ticks, track.timescale) - track.correction;
-        let starts = on_output(decode);
-        let end = on_output(decode.saturating_add(i64::from(duration)));
+        let due = on_output(decode);
+        let shown = on_output(show);
+        // The first one that can still be decoded in its turn.
+        let next = track.place.map(|place| {
+            let after = place.last + time(1, track.timescale);
+            if track.corrected { place.end } else { after }
+        });
+        let later = match next {
+            Some(next) if track.by_show => ticks(next.min(shown) - due, track.timescale).max(0),
+            _ => 0,
+        };
+        let starts = due + time(later, track.timescale);
+        let end = starts + time(i64::from(duration), track.timescale);
         if let (Some(began), Some(place)) = (track.began, track.place)
             && starts < place.end
             && (starts <= began || starts < place.last - ROUNDING)
         {
             return Err(StartsAgain);
         }
-        let delay = on_output(show) - starts;
         track.began.get_or_insert(starts);
-        let waits = starts + delay - *track.delay.get_or_insert(delay);
+        let waits = shown - *track.delay.get_or_insert(shown - due);
         track.waits = track.waits.max(Some(waits));
+        if track.shown.is_none_or(|(last, _)| shown >= last) {
+            track.shown = Some((shown, shown + end - starts));
+        }
         track.place = Some(Place {
             first: match track.place {
                 Some(place) if !track.corrected => place.first,
@@ -226,12 +282,15 @@ impl Clock {
             furthest: track.place.map_or(end, |place| place.furthest),
         });
         track.corrected = false;
-        Ok(ticks(track.correction, track.timescale))
+        Ok(Taken {
+            off: ticks(track.correction, track.timescale),
+            later,
+        })
     }
 
     /// Corrects the clock where a file starts, if it broke there. `heads`
-    /// holds the time of each track's first sample in it.
-    fn correct(&mut self, heads: &[Option<Time>]) {
+    /// says when each track starts in it.
+    fn correct(&mut self, heads: &[Option<Start>]) {
         let places = self.tracks.iter().filter_map(|track| track.place);
         let Some(reached) = places.map(|place| place.furthest).max() else {
             return;
@@ -253,13 +312,23 @@ impl Clock {
         let unheard = witnesses.peek().is_none();
         let going: Vec<&Arrival> = witnesses.filter(|arrival| arrival.goes_on).collect();
 
-        let starts = here
-            .iter()
-            .map(|arrival| arrival.at - self.tracks[arrival.track].correction)
-            .min();
-        let too_long = starts.is_some_and(|starts| starts - reached > LONGEST_HOLE);
+        // Until something is there again. A picture alone that is decoded in
+        // its turn says that the clock went on, however late it is shown.
+        let starts = here.iter().map(|arrival| {
+            let at = if here.len() > 1 {
+                arrival.show
+            } else {
+                arrival.at
+            };
+            at - self.tracks[arrival.track].correction
+        });
+        let too_long = starts
+            .min()
+            .is_some_and(|starts| starts - reached > LONGEST_HOLE);
         // Tracks that had clocks of their own and are near each other again.
-        let near = |a: &Arrival, b: &Arrival| (a.at - b.at).abs() <= LONGEST_HOLE;
+        let near = |a: &Arrival, b: &Arrival| {
+            (a.at - b.at).abs().min((a.show - b.show).abs()) <= LONGEST_HOLE
+        };
         let reunited = here.iter().any(|a| {
             here.iter().any(|b| {
                 near(a, b) && self.tracks[a.track].correction != self.tracks[b.track].correction
@@ -293,7 +362,8 @@ impl Clock {
         self.close_up(heads, |track| moves.contains(&track));
     }
 
-    fn arrival(&self, track: usize, at: Time) -> Arrival {
+    fn arrival(&self, track: usize, start: Start) -> Arrival {
+        let at = start.decode;
         let Track {
             correction, place, ..
         } = self.tracks[track];
@@ -308,6 +378,7 @@ impl Clock {
         Arrival {
             track,
             at,
+            show: start.show.unwrap_or(at),
             step,
             goes_on,
         }
@@ -316,20 +387,29 @@ impl Clock {
     /// Gives the tracks that `moves` picks the largest correction that puts
     /// none of them before its own end. A track that is not here counts as
     /// starting with the first that is.
-    fn close_up(&mut self, heads: &[Option<Time>], moves: impl Fn(usize) -> bool) {
+    fn close_up(&mut self, heads: &[Option<Start>], moves: impl Fn(usize) -> bool) {
         let picked = |number: &usize| moves(*number);
-        let Some(earliest) = (0..heads.len())
-            .filter(picked)
-            .filter_map(|number| heads[number])
-            .min()
-        else {
+        // By how much each track would have to move, and whether its first
+        // sample is then shown when the last one ends.
+        let steps: Vec<Option<(Time, bool)>> = (0..heads.len())
+            .map(|number| self.step(number, heads[number]?))
+            .collect();
+        let begins = |number: usize| {
+            let by_show = steps[number].is_some_and(|(_, by_show)| by_show);
+            let start = heads[number]?;
+            Some(start.show.filter(|_| by_show).unwrap_or(start.decode))
+        };
+        let Some(earliest) = (0..heads.len()).filter(picked).filter_map(begins).min() else {
             return;
         };
         let correction = (0..heads.len())
             .filter(picked)
-            .filter_map(|number| {
-                let place = self.tracks[number].place?;
-                Some(heads[number].unwrap_or(earliest) - place.furthest)
+            .filter_map(|number| match steps[number] {
+                Some((step, _)) => Some(step),
+                None => {
+                    let begins = begins(number).unwrap_or(earliest);
+                    Some(begins - self.tracks[number].place?.furthest)
+                }
             })
             .min();
         let Some(correction) = correction else { return };
@@ -337,8 +417,23 @@ impl Clock {
             if moves(number) {
                 track.correction = correction;
                 track.corrected = true;
+                track.by_show = steps[number].is_some_and(|(_, by_show)| by_show);
             }
         }
+    }
+
+    /// The largest correction that puts a track that starts like this after
+    /// its own end, and whether that goes by when its samples are shown. It
+    /// does when the way from decode to show is another now than it was at the
+    /// end. Otherwise both come to the same, but for a few pictures that are
+    /// shown before the first.
+    fn step(&self, track: usize, start: Start) -> Option<(Time, bool)> {
+        let track = &self.tracks[track];
+        let by_decode = start.decode - track.place?.furthest;
+        let by_show = start.show.zip(track.shown);
+        let by_show = by_show.map(|(show, (_, end))| show - end);
+        let by_show = by_show.filter(|by_show| (by_show - by_decode).abs() > SECOND);
+        Some(by_show.map_or((by_decode, false), |by_show| (by_show, true)))
     }
 }
 
@@ -369,6 +464,11 @@ mod tests {
     /// Picture in 90000ths and sound in 48000ths of a second. Times below
     /// are in milliseconds, which both hold exactly.
     const SCALES: [i64; 2] = [90, 48];
+
+    /// What is taken off, and nothing decoded later.
+    fn off(by: i64) -> Result<Taken, StartsAgain> {
+        Ok(Taken { off: by, later: 0 })
+    }
 
     fn clock() -> Clock {
         Clock::new([90_000, 48_000])
@@ -405,8 +505,9 @@ mod tests {
     fn sample(clock: &mut Clock, track: usize, at: i64, length: i64) -> Result<i64, StartsAgain> {
         let scale = SCALES[track];
         let length = u32::try_from(length * scale).expect("a length");
-        let off = clock.sample(track, at * scale, at * scale, length)?;
-        Ok(off / scale)
+        let taken = clock.sample(track, at * scale, at * scale, length)?;
+        assert_eq!(taken.later, 0);
+        Ok(taken.off / scale)
     }
 
     /// A file with both tracks from one time to another.
@@ -433,21 +534,108 @@ mod tests {
         let enter = |last: i64, next: i64| {
             let mut clock = Clock::new([1000]);
             for (decode, show) in [(0, 100), (100, 200), (200, last)] {
-                assert_eq!(clock.sample(0, decode, show, 100), Ok(0));
+                assert_eq!(clock.sample(0, decode, show, 100), off(0));
             }
             clock.enter(&[Some(Head::At(next))]);
             clock.sample(0, next, next + 100, 100)
         };
         // Nothing is shown for more than ten seconds.
-        assert_eq!(enter(300, 10_300), Ok(0));
-        assert_eq!(enter(300, 10_301), Ok(10_001));
+        assert_eq!(enter(300, 10_300), off(0));
+        assert_eq!(enter(300, 10_301), off(10_001));
         // One is still to be shown shortly before that, or then.
         for last in [500, 5000, 20_000] {
-            assert_eq!(enter(last, 10_301), Ok(0), "{last}");
+            assert_eq!(enter(last, 10_301), off(0), "{last}");
         }
         // After a break none is shown before it.
-        assert_eq!(enter(20_000, -50_000), Ok(-50_000 - 19_900));
-        assert_eq!(enter(300, -50_000), Ok(-50_000 - 300));
+        assert_eq!(enter(20_000, -50_000), off(-50_000 - 19_900));
+        assert_eq!(enter(300, -50_000), off(-50_000 - 300));
+    }
+
+    /// Reads a file of pictures, given as (decode, show, length), and sound
+    /// from one time to another. Returns when each picture is decoded and
+    /// shown on the output, and when the sound starts there.
+    fn early(
+        clock: &mut Clock,
+        pictures: &[(i64, i64, i64)],
+        sound: (i64, i64),
+    ) -> (Vec<(i64, i64)>, i64) {
+        let [picture_scale, sound_scale] = SCALES;
+        let (decode, show, _) = pictures[0];
+        clock.enter(&[
+            Some(Head::Shown {
+                decode: decode * picture_scale,
+                show: show * picture_scale,
+            }),
+            Some(Head::At(sound.0 * sound_scale)),
+        ]);
+        let mut placed = Vec::new();
+        for (decode, show, length) in pictures {
+            let length = u32::try_from(length * picture_scale).expect("a length");
+            let (decode, show) = (decode * picture_scale, show * picture_scale);
+            let taken = clock.sample(PICTURE, decode, show, length).expect("fits");
+            let decode = decode - taken.off + taken.later;
+            assert!(decode <= show - taken.off, "decoded before it is shown");
+            placed.push((decode / picture_scale, (show - taken.off) / picture_scale));
+        }
+        let sounds = (sound.0..sound.1).step_by(20);
+        let sounds = sounds.map(|at| at - sample(clock, SOUND, at, 20).expect("fits"));
+        (placed, sounds.min().expect("sound"))
+    }
+
+    #[test]
+    fn a_first_picture_that_is_decoded_long_before_it_is_shown_leaves_no_gap() {
+        // A clip of moving pictures, then one whose first picture stands for
+        // 20 s and is decoded that early, with its sound from when it is
+        // shown. The clock starts anew, further back or further on.
+        for start in [0, 9000, 100_000] {
+            for length in [6000, 30_000] {
+                let mut clock = clock();
+                let moving = [(0, 80, 40), (40, 120, length - 40)];
+                early(&mut clock, &moving, (80, length + 80));
+                let still = [
+                    (start, start + 20_040, 40),
+                    (start + 20_000, start + 40_040, 40),
+                    (start + 20_040, start + 40_080, 40),
+                ];
+                let (placed, sound) = early(&mut clock, &still, (start + 20_040, start + 41_000));
+                let from = length + 80;
+                assert_eq!(sound, from, "{start}, {length}");
+                let shown: Vec<i64> = placed.iter().map(|(_, show)| *show).collect();
+                assert_eq!(shown, [from, from + 20_000, from + 20_040]);
+                assert_eq!(placed[0].0, length, "decoded in its turn");
+                assert!(placed.is_sorted_by(|a, b| a.0 < b.0), "{placed:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn pictures_alone_follow_on_from_when_the_last_was_shown() {
+        // Each stands for 12 s and is decoded 24 s early, and moving pictures
+        // come after them, on a clock of their own.
+        let mut clock = Clock::new([1000]);
+        let mut shown = Vec::new();
+        for (first, from, delay, step) in [
+            (true, 0, 24_000, 12_000),
+            (false, 1000, 80, 40),
+            (false, 0, 24_000, 12_000),
+        ] {
+            if !first {
+                clock.enter(&[Some(Head::Shown {
+                    decode: from,
+                    show: from + delay,
+                })]);
+            }
+            for number in 0..4 {
+                let decode = from + number * step;
+                let length = u32::try_from(step).expect("a length");
+                let taken = clock.sample(0, decode, decode + delay, length);
+                shown.push(decode + delay - taken.expect("fits").off);
+            }
+        }
+        let still = [24_000, 36_000, 48_000, 60_000];
+        let moving = [72_000, 72_040, 72_080, 72_120];
+        let again = still.map(|at| at + 72_160 - 24_000);
+        assert_eq!(shown, [still, moving, again].concat());
     }
 
     #[test]
@@ -617,21 +805,21 @@ mod tests {
         let mut clock = Clock::new([1000]);
         for number in 0..5 {
             clock.enter(&[Some(Head::At(500))]);
-            assert_eq!(clock.sample(0, 500, 500, 40), Ok(-40 * number));
+            assert_eq!(clock.sample(0, 500, 500, 40), off(-40 * number));
         }
     }
 
     #[test]
     fn a_track_that_states_no_time_follows_on() {
         let mut clock = Clock::new([1000]);
-        for (head, decode, off) in [
+        for (head, decode, by) in [
             (Head::At(700), 700, 0),
             (Head::FollowsOn, 740, 0),
             (Head::At(0), 0, -780),
             (Head::FollowsOn, 40, -780),
         ] {
             clock.enter(&[Some(head)]);
-            assert_eq!(clock.sample(0, decode, decode, 40), Ok(off), "{head:?}");
+            assert_eq!(clock.sample(0, decode, decode, 40), off(by), "{head:?}");
         }
     }
 

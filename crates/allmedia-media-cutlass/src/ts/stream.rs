@@ -282,7 +282,10 @@ impl<'a> Stream<'a> {
         self.entered = Some(next);
         let heads = self.lanes.iter().map(|lane| {
             let frame = lane.front().filter(|frame| frame.file == next)?;
-            Some(Head::At(frame.packet.dts))
+            Some(Head::Shown {
+                decode: frame.packet.dts,
+                show: frame.packet.pts,
+            })
         });
         Some(Step::File(heads.collect()))
     }

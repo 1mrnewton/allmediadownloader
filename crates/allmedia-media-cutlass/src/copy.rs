@@ -202,7 +202,7 @@ impl<'a> Reading<'a> {
             if control.stopped() {
                 return Err(MediaError::Cancelled.into());
             }
-            let (track, packet) = match self.samples.next(control)? {
+            let (track, mut packet) = match self.samples.next(control)? {
                 None => break,
                 Some(Step::File(heads)) => {
                     self.clock.enter(&heads);
@@ -210,7 +210,7 @@ impl<'a> Reading<'a> {
                 }
                 Some(Step::Sample { track, packet }) => (track, packet),
             };
-            let correction = self
+            let taken = self
                 .clock
                 .sample(track, packet.dts, packet.pts, packet.duration)
                 .map_err(|StartsAgain| {
@@ -220,10 +220,11 @@ impl<'a> Reading<'a> {
                         Vec::new(),
                     )
                 })?;
+            packet.dts = packet.dts.saturating_add(taken.later);
             self.next = Some(Next {
                 track,
                 packet,
-                correction,
+                correction: taken.off,
             });
         }
         Ok(())
@@ -488,9 +489,9 @@ mod tests {
             .filter_map(|packet| {
                 // Every sample as a file of its own.
                 clock.enter(&[Some(Head::At(packet.dts))]);
-                let correction = clock.sample(0, packet.dts, packet.pts, packet.duration);
-                let correction = correction.expect("a file does not start again");
-                track.take(packet, correction)
+                let taken = clock.sample(0, packet.dts, packet.pts, packet.duration);
+                let taken = taken.expect("a file does not start again");
+                track.take(packet, taken.off)
             })
             .collect();
         out.extend(track.last());
