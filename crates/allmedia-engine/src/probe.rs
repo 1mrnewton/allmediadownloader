@@ -31,6 +31,12 @@ impl ProbeInfo {
 
 /// Builds a request with the source's headers and no compression. Compression
 /// is turned off on purpose: byte offsets must match the file on disk.
+///
+/// `url` is where the request goes. It is the source's own link, or the
+/// address that link redirected to ([`ProbeInfo::url`]). The source's
+/// headers were given for its own link: when `url` is on another host, the
+/// ones that carry credentials stay behind, as they do when the HTTP client
+/// follows the redirect itself.
 pub(crate) fn build(
     net: &Net,
     req: &SourceRequest,
@@ -40,13 +46,31 @@ pub(crate) fn build(
     let mut b = net
         .get(url.clone())
         .header(header::ACCEPT_ENCODING, "identity");
+    let other_host = !same_host(&req.url, url);
     for (k, v) in &req.headers {
+        if other_host && is_credential(k) {
+            continue;
+        }
         b = b.header(k.as_str(), v.as_str());
     }
     if let Some(range) = range {
         b = b.header(header::RANGE, range);
     }
     b
+}
+
+/// Same host and port (the default port counts when none is written). A
+/// different port is a different server, which gets no credentials either.
+fn same_host(a: &Url, b: &Url) -> bool {
+    a.host_str() == b.host_str() && a.port_or_known_default() == b.port_or_known_default()
+}
+
+/// Headers that identify the user to one site and must not travel to
+/// another.
+fn is_credential(name: &str) -> bool {
+    ["cookie", "authorization", "proxy-authorization"]
+        .iter()
+        .any(|h| name.trim().eq_ignore_ascii_case(h))
 }
 
 /// Asks for the first byte only (`Range: bytes=0-0`). A `206` reveals range
@@ -300,6 +324,50 @@ mod tests {
         assert_eq!(percent_decode("100%").as_deref(), Some("100%"));
         assert_eq!(percent_decode("%zz").as_deref(), Some("%zz"));
         assert_eq!(percent_decode("%ff"), None, "invalid UTF-8");
+    }
+
+    fn headers_sent(from: &str, to: &str) -> Vec<String> {
+        let net = Net::new(&allmedia_net::NetConfig::default()).unwrap();
+        let req = SourceRequest::new(Url::parse(from).unwrap())
+            .header("Cookie", "a=1")
+            .header("AUTHORIZATION", "Bearer x")
+            .header("proxy-authorization", "Basic x")
+            .header("Referer", "https://site.example/page")
+            .header("User-Agent", "test");
+        let built = build(&net, &req, &Url::parse(to).unwrap(), Some("bytes=0-0"))
+            .build()
+            .unwrap();
+        let mut names: Vec<String> = built.headers().keys().map(|k| k.to_string()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn credentials_go_only_to_the_host_they_were_given_for() {
+        let all = [
+            "accept-encoding",
+            "authorization",
+            "cookie",
+            "proxy-authorization",
+            "range",
+            "referer",
+            "user-agent",
+        ];
+        let without = ["accept-encoding", "range", "referer", "user-agent"];
+        let from = "https://site.example/get?id=1";
+
+        assert_eq!(headers_sent(from, from), all);
+        assert_eq!(headers_sent(from, "https://site.example/other/path"), all);
+        assert_eq!(headers_sent(from, "https://site.example:443/x"), all);
+        assert_eq!(headers_sent(from, "https://SITE.example/x"), all);
+
+        assert_eq!(headers_sent(from, "https://cdn.example/file"), without);
+        assert_eq!(headers_sent(from, "https://sub.site.example/file"), without);
+        assert_eq!(
+            headers_sent(from, "https://site.example:8443/file"),
+            without
+        );
+        assert_eq!(headers_sent(from, "http://site.example/file"), without);
     }
 
     #[test]
