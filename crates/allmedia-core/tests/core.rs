@@ -113,11 +113,13 @@ async fn wait_until(what: &str, f: impl Fn() -> bool) {
     }
 }
 
-/// Makes the server cut every download connection after 300 KiB. A download
-/// over one connection then saves some progress and can't finish (the
-/// engine gives up long after a test's own time limit), so a test can catch
-/// it part-way without depending on timing. The cut is above the engine's
-/// write buffer (256 KiB), so each connection gets bytes to disk first.
+/// Makes the server cut every download connection after 300 KiB. The engine
+/// tries a cut connection again five times, so a connection whose piece of
+/// the file is 2048 KiB or more saves some progress and never reaches the
+/// end; the download would fail after about 15 s, past a test's own time
+/// limit. A test can so catch a download part-way without depending on
+/// timing. The cut is above the engine's write buffer (256 KiB), so every
+/// try gets bytes to disk.
 fn hold_back(server: &Server) {
     server.state.drop_after.store(300 * KIB, Ordering::SeqCst);
     server.state.drops_left.store(usize::MAX, Ordering::SeqCst);
