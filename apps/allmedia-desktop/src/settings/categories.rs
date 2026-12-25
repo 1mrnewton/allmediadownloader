@@ -145,8 +145,7 @@ pub(super) fn read_name<'a>(
     if name.is_empty() {
         Err("Enter a name.".to_owned())
     } else if is_name(OTHER) || others.any(is_name) {
-        let name = quoted(&name);
-        Err(format!("There is already a category called {name}."))
+        Err("There is already a category with this name.".to_owned())
     } else {
         Ok(name)
     }
@@ -287,10 +286,6 @@ mod tests {
                 "é".repeat(24)
             )
         );
-        let name = "a".repeat(24);
-        let taken = |name: &str| read_name(name, [name].into_iter()).unwrap_err();
-        assert!(taken(&name).ends_with(&format!(" {name}.")));
-        assert!(taken(&format!("{name}b")).ends_with(&format!(" {name}….")));
     }
 
     #[test]
@@ -398,7 +393,7 @@ mod tests {
         // Whatever is left over is always there.
         assert_eq!(
             read("other").unwrap_err(),
-            "There is already a category called other."
+            "There is already a category with this name."
         );
     }
 
