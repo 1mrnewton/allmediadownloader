@@ -1,9 +1,9 @@
 //! Against the real site. Run with
 //! `cargo test -p allmedia-extractors --test instagram_live -- --ignored --nocapture`.
 //!
-//! Two requests for the post and one for the first bytes of its file. The
-//! site is quick to turn anonymous visitors away: run this once, never in a
-//! loop, and not again for a while after a refusal.
+//! One request for the post's page and one for the first bytes of its file.
+//! The site is quick to turn anonymous visitors away: run this once, never
+//! in a loop, and not again for a while after a refusal.
 
 use allmedia_extract::{ExtractCx, ExtractError, Extraction, Selection, Selector, Url};
 use allmedia_net::{Net, NetConfig, RetryPolicy, StatusCode};
@@ -36,12 +36,26 @@ async fn public_reel_and_its_file() {
             e
             @ (ExtractError::RateLimited | ExtractError::LoginRequired | ExtractError::Refused(_)),
         ) => panic!("the site turned this anonymous visitor away today: {e} ({e:?})"),
+        // The same view is served for a request the site does not take
+        // for a browser's, so look at the request before the post.
+        Err(e @ ExtractError::NotFound) => {
+            panic!("the site showed its \"not available\" view for a post that exists: {e}")
+        }
         Err(e) => panic!("extract: {e} ({e:?})"),
     };
     println!("{info:#?}");
     assert_eq!(info.id, "Chunk8-jurw");
     assert!(!info.title.is_empty());
+    assert_eq!(
+        info.webpage_url.as_str(),
+        "https://www.instagram.com/reel/Chunk8-jurw/"
+    );
     assert!(info.duration_ms.is_some_and(|d| d > 0));
+    assert_eq!(
+        info.uploader.as_ref().and_then(|u| u.id.as_deref()),
+        Some("instagram")
+    );
+    assert!(!info.thumbnails.is_empty());
 
     let Some(Selection::Single(best)) = Selector::parse("b")
         .expect("selector")
