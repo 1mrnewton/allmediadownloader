@@ -110,17 +110,19 @@ pub async fn plan(
         });
     }
     Ok(match loaded.playlist {
-        Playlist::Master(master) => Plan::Master(master_plan(&master, loaded.url)),
+        Playlist::Master(master) => Plan::Master(master_plan(master, loaded.url)),
         Playlist::Media(_) => Plan::Media(MediaPlan { url: loaded.url }),
     })
 }
 
-fn master_plan(master: &MasterPlaylist, url: Url) -> MasterPlan {
+/// Takes the playlist apart instead of copying it, so its links are not in
+/// memory twice.
+fn master_plan(master: MasterPlaylist, url: Url) -> MasterPlan {
     let variants = master
         .variants
-        .iter()
+        .into_iter()
         .map(|variant| Variant {
-            url: variant.uri.clone(),
+            url: variant.uri,
             bandwidth: variant.bandwidth,
             average_bandwidth: variant.average_bandwidth,
             resolution: variant.resolution.map(|size| Resolution {
@@ -128,21 +130,21 @@ fn master_plan(master: &MasterPlaylist, url: Url) -> MasterPlan {
                 height: size.height,
             }),
             frame_rate: variant.frame_rate,
-            codecs: variant.codecs.clone(),
-            audio_group: variant.audio.clone(),
+            codecs: variant.codecs,
+            audio_group: variant.audio,
         })
         .collect();
     let audio = master
         .renditions
-        .iter()
+        .into_iter()
         .filter(|rendition| rendition.kind == MediaType::Audio)
         .map(|rendition| AudioTrack {
-            group: rendition.group_id.clone(),
-            url: rendition.uri.clone(),
-            language: rendition.language.clone(),
-            name: rendition.name.clone(),
-            default: rendition.default,
             channels: rendition.channel_count(),
+            group: rendition.group_id,
+            url: rendition.uri,
+            language: rendition.language,
+            name: rendition.name,
+            default: rendition.default,
         })
         .collect();
     MasterPlan {

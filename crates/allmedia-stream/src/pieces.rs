@@ -1,6 +1,6 @@
 //! From a media playlist to the list of pieces to bring to disk. No I/O.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use allmedia_hls::{ByteRange, MediaPlaylist, Protection};
 use url::Url;
@@ -27,7 +27,9 @@ pub(crate) struct Piece {
 /// The key of a piece under ordinary AES-128 encryption.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PieceKey {
-    pub(crate) uri: Url,
+    /// Shared by all the pieces under the same key: one long link must not
+    /// be kept once for every segment.
+    pub(crate) uri: Arc<Url>,
     pub(crate) iv: [u8; 16],
     /// The media sequence number; `None` for the initialization section.
     pub(crate) sequence: Option<u64>,
@@ -53,8 +55,11 @@ pub(crate) struct Layout {
 /// before a single piece is asked for: DRM, a live stream, encryption
 /// nobody can undo, a link that is not http, a declared size past the
 /// limits.
+///
+/// The playlist is taken apart on the way, so its links are not in memory
+/// twice.
 pub(crate) fn layout(
-    media: &MediaPlaylist,
+    media: MediaPlaylist,
     limits: &Limits,
     can_decrypt: bool,
 ) -> Result<Layout, StreamError> {
@@ -73,19 +78,29 @@ pub(crate) fn layout(
     let Some(first) = media.segments.first() else {
         return Err(StreamError::NoSegments);
     };
+    let init = first.map.clone();
     if media.segments.len() > limits.max_segments {
         return Err(StreamError::TooManySegments {
             limit: limits.max_segments,
         });
     }
 
+    let seconds = media.total_duration();
+    let mut keys = KeyLinks::new(limits);
     let mut pieces = Vec::with_capacity(media.segments.len() + 1);
-    if let Some(map) = first.map.as_deref() {
+    if let Some(map) = init.as_deref() {
         let key = match map.protection() {
             Protection::Clear => None,
             // The parser refuses an encrypted section without an IV, so the
             // key is always there.
-            _ => Some(map.aes128().ok_or(StreamError::Encrypted)?),
+            _ => {
+                let key = map.aes128().ok_or(StreamError::Encrypted)?;
+                Some(PieceKey {
+                    uri: keys.shared(key.key_uri, PieceId::Init)?,
+                    iv: key.iv,
+                    sequence: None,
+                })
+            }
         };
         pieces.push(Piece {
             id: PieceId::Init,
@@ -93,18 +108,14 @@ pub(crate) fn layout(
             range: map.byte_range,
             name: format!("init.{}", extension(&map.uri)),
             identity: identity(&map.uri, map.byte_range),
-            key: key.map(|key| PieceKey {
-                uri: key.key_uri.clone(),
-                iv: key.iv,
-                sequence: None,
-            }),
+            key,
         });
     }
     let has_init = !pieces.is_empty();
 
     let mut discontinuities = Vec::new();
-    for (index, segment) in media.segments.iter().enumerate() {
-        if segment.map != first.map {
+    for (index, segment) in media.segments.into_iter().enumerate() {
+        if segment.map != init {
             return Err(StreamError::Unsupported(
                 "a playlist whose initialization section changes part way through",
             ));
@@ -114,19 +125,24 @@ pub(crate) fn layout(
         }
         let key = match segment.protection() {
             Protection::Clear => None,
-            _ => Some(segment.aes128().ok_or(StreamError::Encrypted)?),
+            _ => {
+                let key = segment.aes128().ok_or(StreamError::Encrypted)?;
+                Some(PieceKey {
+                    uri: keys.shared(key.key_uri, PieceId::Segment(index))?,
+                    iv: key.iv,
+                    sequence: Some(segment.sequence),
+                })
+            }
         };
         pieces.push(Piece {
             id: PieceId::Segment(index),
+            // A copy is as long as the link; the parser's own string may have
+            // room for twice that, and is given back here.
             url: segment.uri.clone(),
             range: segment.byte_range,
             name: format!("seg-{index:06}.{}", extension(&segment.uri)),
             identity: identity(&segment.uri, segment.byte_range),
-            key: key.map(|key| PieceKey {
-                uri: key.key_uri.clone(),
-                iv: key.iv,
-                sequence: Some(segment.sequence),
-            }),
+            key,
         });
     }
 
@@ -161,13 +177,47 @@ pub(crate) fn layout(
         return Err(StreamError::TooLarge { piece: None, limit });
     }
 
-    let seconds = media.total_duration();
     Ok(Layout {
         pieces,
         has_init,
         duration: Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX),
         discontinuities,
     })
+}
+
+/// Hands out one shared copy of a key's link for all the pieces under it.
+struct KeyLinks {
+    longest: usize,
+    last: Option<Arc<Url>>,
+}
+
+impl KeyLinks {
+    fn new(limits: &Limits) -> Self {
+        Self {
+            longest: limits.max_link_bytes,
+            last: None,
+        }
+    }
+
+    /// The copy of `link`. Pieces under the same key follow each other, and
+    /// a link that differs from the one before had a line of its own in the
+    /// playlist, so looking back by one is enough.
+    fn shared(&mut self, link: &Url, piece: PieceId) -> Result<Arc<Url>, StreamError> {
+        if link.as_str().len() > self.longest {
+            return Err(StreamError::LinkTooLong {
+                piece: Some(piece),
+                limit: self.longest,
+            });
+        }
+        if let Some(last) = &self.last
+            && **last == *link
+        {
+            return Ok(Arc::clone(last));
+        }
+        let link = Arc::new(link.clone());
+        self.last = Some(Arc::clone(&link));
+        Ok(link)
+    }
 }
 
 /// The last part of a link's path: `seg-12.ts` of `/show/720p/seg-12.ts`.
@@ -233,7 +283,7 @@ mod tests {
     }
 
     fn plain(text: &str) -> Result<Layout, StreamError> {
-        layout(&media(text), &Limits::default(), false)
+        layout(media(text), &Limits::default(), false)
     }
 
     const TS: &str = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n\
@@ -335,7 +385,7 @@ mod tests {
 
     #[test]
     fn with_a_decryptor_every_encrypted_piece_carries_its_key() {
-        let layout = layout(&media(AES), &Limits::default(), true).expect("a layout");
+        let layout = layout(media(AES), &Limits::default(), true).expect("a layout");
         let first = layout.pieces[0].key.as_ref().expect("a key");
         assert_eq!(
             first.uri.as_str(),
@@ -362,12 +412,37 @@ mod tests {
     }
 
     #[test]
+    fn pieces_under_one_key_share_its_link_and_the_link_has_the_limit_of_any_other() {
+        let text = format!(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:6\n\
+             #EXT-X-KEY:METHOD=AES-128,URI=\"{}\"\n\
+             #EXTINF:6,\ns-0.ts\n#EXTINF:6,\ns-1.ts\n#EXT-X-ENDLIST\n",
+            "k".repeat(300)
+        );
+        let whole = layout(media(&text), &Limits::default(), true).expect("a layout");
+        let link = |index: usize| &whole.pieces[index].key.as_ref().expect("a key").uri;
+        assert!(Arc::ptr_eq(link(0), link(1)));
+
+        let limits = Limits {
+            max_link_bytes: 300,
+            ..Limits::default()
+        };
+        assert!(matches!(
+            layout(media(&text), &limits, true),
+            Err(StreamError::LinkTooLong {
+                piece: Some(PieceId::Segment(0)),
+                limit: 300
+            })
+        ));
+    }
+
+    #[test]
     fn drm_is_refused_before_anything_else_and_never_reaches_a_decryptor() {
         let fairplay = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n\
             #EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://key\",KEYFORMAT=\"com.apple.streamingkeydelivery\"\n\
             #EXTINF:6,\nseg-0.ts\n";
         for can_decrypt in [false, true] {
-            match layout(&media(fairplay), &Limits::default(), can_decrypt) {
+            match layout(media(fairplay), &Limits::default(), can_decrypt) {
                 Err(StreamError::Drm { system }) => assert_eq!(system, "FairPlay"),
                 other => panic!("expected a DRM error, got {other:?}"),
             }
@@ -414,13 +489,13 @@ mod tests {
             ..Limits::default()
         };
         assert!(matches!(
-            layout(&media(&long), &limits, false),
+            layout(media(&long), &limits, false),
             Err(StreamError::LinkTooLong {
                 piece: Some(PieceId::Segment(1)),
                 limit: 200
             })
         ));
-        assert!(layout(&media(&long), &Limits::default(), false).is_ok());
+        assert!(layout(media(&long), &Limits::default(), false).is_ok());
     }
 
     #[test]
@@ -434,7 +509,7 @@ mod tests {
             ..Limits::default()
         };
         assert!(matches!(
-            layout(&media(ranges), &piece, false),
+            layout(media(ranges), &piece, false),
             Err(StreamError::TooLarge {
                 piece: Some(PieceId::Segment(1)),
                 limit: 1000
@@ -445,13 +520,13 @@ mod tests {
             ..Limits::default()
         };
         assert!(matches!(
-            layout(&media(ranges), &total, false),
+            layout(media(ranges), &total, false),
             Err(StreamError::TooLarge {
                 piece: None,
                 limit: 5000
             })
         ));
-        assert!(layout(&media(ranges), &Limits::default(), false).is_ok());
+        assert!(layout(media(ranges), &Limits::default(), false).is_ok());
     }
 
     #[test]
@@ -461,7 +536,7 @@ mod tests {
             ..Limits::default()
         };
         assert!(matches!(
-            layout(&media(TS), &limits, false),
+            layout(media(TS), &limits, false),
             Err(StreamError::TooManySegments { limit: 2 })
         ));
     }

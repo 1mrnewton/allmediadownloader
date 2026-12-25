@@ -135,7 +135,7 @@ pub async fn fetch(
         loaded = playlist::load(&sender, &request.url, &options.limits) => {
             match loaded?.playlist {
                 Playlist::Media(media) => {
-                    pieces::layout(&media, &options.limits, options.decryptor.is_some())?
+                    pieces::layout(media, &options.limits, options.decryptor.is_some())?
                 }
                 Playlist::Master(_) => return Err(StreamError::NotMediaPlaylist),
             }
