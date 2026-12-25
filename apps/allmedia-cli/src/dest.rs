@@ -110,14 +110,8 @@ impl Dest {
     }
 
     /// The name, without extension, of the database for this download: the
-    /// same command gets the same one every time.
-    ///
-    /// Besides the link and the destination it covers what the core fixes
-    /// when a download is added and what decides which bytes arrive: the
-    /// headers and the format. Continuing a half-finished MP4 with
-    /// `-f ba`, or with yesterday's cookie although a new one was given,
-    /// would be wrong, so those are downloads of their own.
-    pub(crate) fn key(&self, url: &str, headers: &[(String, String)], format: &str) -> String {
+    /// same link and destination get the same one every time.
+    pub(crate) fn key(&self, url: &str) -> String {
         let (kind, path) = match self {
             Self::Folder(dir) => ("folder", identity(dir)),
             Self::File { path, .. } => {
@@ -125,17 +119,24 @@ impl Dest {
                 ("file", folder.join(path.file_name().unwrap_or_default()))
             }
         };
-        let path = path.to_string_lossy();
-        let mut hash = Fnv::new();
-        for field in [url, kind, &path, format] {
-            hash.field(field);
-        }
-        for (name, value) in headers {
-            hash.field(name);
-            hash.field(value);
-        }
-        format!("{:016x}", hash.0)
+        hash([url, kind, &path.to_string_lossy()])
     }
+}
+
+/// Stands for the options that decide which bytes arrive, and that the core
+/// fixes when a download is added: the headers and the format. A download
+/// can only be continued with the ones it was started with.
+pub(crate) fn options_key(headers: &[(String, String)], format: &str) -> String {
+    let headers = headers.iter().flat_map(|(k, v)| [k.as_str(), v.as_str()]);
+    hash([format].into_iter().chain(headers))
+}
+
+fn hash<'a>(fields: impl IntoIterator<Item = &'a str>) -> String {
+    let mut hash = Fnv::new();
+    for field in fields {
+        hash.field(field);
+    }
+    format!("{:016x}", hash.0)
 }
 
 /// Something is at `path`, even if only a broken link.
@@ -293,7 +294,7 @@ mod tests {
     fn the_key_names_one_command() {
         with_dir("key", |dir| {
             let dest = |args: &GetArgs| Dest::new(args, dir).unwrap();
-            let key = |args: &GetArgs| dest(args).key("https://x.test/a", &[], "b/ba");
+            let key = |args: &GetArgs| dest(args).key("https://x.test/a");
             let here = key(&folder(dir));
             assert_eq!(here.len(), 16);
             assert_eq!(here, key(&GetArgs::default()), "the same folder");
@@ -312,11 +313,22 @@ mod tests {
             std::fs::create_dir(dir.join("new")).unwrap();
             assert_eq!(before, key(&folder(dir.join("new"))));
 
-            let d = dest(&folder(dir));
-            let header = [("Cookie".to_owned(), "a=b".to_owned())];
-            assert_ne!(here, d.key("https://x.test/b", &[], "b/ba"));
-            assert_ne!(here, d.key("https://x.test/a", &[], "ba"));
-            assert_ne!(here, d.key("https://x.test/a", &header, "b/ba"));
+            assert_ne!(here, dest(&folder(dir)).key("https://x.test/b"));
         });
+    }
+
+    #[test]
+    fn the_options_key_covers_headers_and_format() {
+        let header = |k: &str, v: &str| (k.to_owned(), v.to_owned());
+        let plain = options_key(&[], "b/ba");
+        assert_eq!(plain, options_key(&[], "b/ba"));
+        assert_ne!(plain, options_key(&[], "ba"));
+        let old = options_key(&[header("Cookie", "s=old")], "b/ba");
+        assert_ne!(plain, old);
+        assert_ne!(old, options_key(&[header("Cookie", "s=new")], "b/ba"));
+        assert_ne!(
+            options_key(&[header("ab", "c")], "b"),
+            options_key(&[header("a", "bc")], "b")
+        );
     }
 }

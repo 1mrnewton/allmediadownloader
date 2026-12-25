@@ -600,6 +600,75 @@ mod interrupted {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn other_headers_take_the_place_of_the_unfinished_download() {
+        let server = slow_server(4 * MIB).await;
+        let sandbox = Sandbox::new("fresh-cookie");
+        let link = server.url();
+        let get = |more: &[&'static str]| {
+            let mut args = vec!["get", link.as_str(), "-c", "2"];
+            args.extend(more);
+            args.into_iter().map(str::to_owned).collect::<Vec<_>>()
+        };
+        let old = get(&["-H", "Cookie: s=old"]);
+        let old: Vec<&str> = old.iter().map(String::as_str).collect();
+        stop_after(&sandbox, &server, &old, MIB).await.ok();
+        assert_eq!(sandbox.databases().len(), 1);
+
+        let from = server.state.requests_to("/file.bin").len();
+        let ran = sandbox.run(&get(&["-H", "Cookie: s=new"])).ok();
+        assert!(ran.err.contains("is replaced"), "{}", ran.err);
+        let asked = server.state.requests_to("/file.bin").split_off(from);
+        assert!(asked.iter().all(|r| r.header("cookie") == Some("s=new")));
+        assert_eq!(sandbox.files(""), ["out/file.bin"], "nothing left behind");
+        assert_eq!(
+            std::fs::read(sandbox.path("out/file.bin")).unwrap(),
+            *server.body
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn another_format_takes_the_place_of_the_unfinished_download() {
+        let server = slow_server(10).await;
+        server.add_file("/clip.mp4", 4 * MIB, "\"a\"");
+        let webm = server.add_file("/clip.webm", 90 * KIB, "\"b\"");
+        let link = page(format!(
+            "<title>Two</title><video><source src=\"{}\"><source src=\"{}\"></video>",
+            server.url_for("/clip.mp4"),
+            server.url_for("/clip.webm")
+        ))
+        .await;
+        let sandbox = Sandbox::new("other-format");
+        let mp4 = ["get", &link, "-f", "b[ext=mp4]"];
+        stop_after(&sandbox, &server, &mp4, MIB).await.ok();
+        assert_eq!(sandbox.files("out"), ["Two.mp4.amdpart"]);
+
+        sandbox.run(&["get", &link, "-f", "b[ext=webm]"]).ok();
+        assert_eq!(sandbox.files(""), ["out/Two.webm"]);
+        assert_eq!(std::fs::read(sandbox.path("out/Two.webm")).unwrap(), *webm);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_second_run_of_a_running_command_is_refused() {
+        let server = slow_server(8 * MIB).await;
+        let sandbox = Sandbox::new("twice");
+        let link = server.url();
+        let args = ["get", link.as_str()];
+        let first = sandbox.command(&args).spawn().unwrap();
+        until("some data", || {
+            server.state.bytes_served.load(Ordering::SeqCst) > MIB as u64
+        })
+        .await;
+        let ran = sandbox.run(&args);
+        assert_eq!(ran.code, Some(1), "{}", ran.err);
+        finish(first).ok();
+        assert_eq!(sandbox.files(""), ["out/file.bin"]);
+        assert_eq!(
+            std::fs::read(sandbox.path("out/file.bin")).unwrap(),
+            *server.body
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_forced_replacement_keeps_the_old_file_until_it_is_complete() {
         let server = slow_server(4 * MIB).await;
         let sandbox = Sandbox::new("force-resume");

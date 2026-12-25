@@ -1,9 +1,15 @@
 //! `amd get`: one download through a core of its own.
 //!
 //! The core's database is a small file for this one download, named after
-//! the command ([`Dest::key`]), so the same command finds its saved progress
-//! again, and different downloads in several terminals don't get in each
-//! other's way. The file is deleted when the download is complete.
+//! the link and the destination ([`Dest::key`]), so the same command finds
+//! its saved progress again, and different downloads in several terminals
+//! don't get in each other's way. The file is deleted when the download is
+//! complete.
+//!
+//! The core fixes a job's headers and format when it is added. A small file
+//! beside the database remembers which ones those were
+//! ([`options_key`]): a command with other ones, a fresh cookie say, takes
+//! the place of the unfinished download instead of continuing it.
 
 use std::{
     ffi::OsStr,
@@ -23,7 +29,13 @@ use tokio::sync::{
     mpsc,
 };
 
-use crate::{Result, args::GetArgs, dest::Dest, headers::WithHeaders, parse_url, paths, ui};
+use crate::{
+    Result,
+    args::GetArgs,
+    dest::{Dest, options_key},
+    headers::WithHeaders,
+    parse_url, paths, ui,
+};
 
 /// How often the status line is drawn on a terminal, and in a log.
 const DRAW_TTY: Duration = Duration::from_millis(200);
@@ -41,13 +53,18 @@ pub(crate) async fn get(args: GetArgs) -> Result<()> {
         None => std::env::current_dir()?,
     };
     let dest = Dest::new(&args, &default)?;
-    let key = dest.key(url.as_str(), &args.headers, format);
+    let key = dest.key(url.as_str());
     let database = std::path::absolute(paths::data())?
         .join("cli")
         .join(format!("{key}.sqlite3"));
     if !database.exists() {
         dest.check_free()?;
     }
+
+    let options = Options {
+        file: database.with_extension("sqlite3.options"),
+        key: options_key(&args.headers, format),
+    };
 
     let mut config = CoreConfig::new(dest.folder());
     config.database = Some(database.clone());
@@ -74,6 +91,7 @@ pub(crate) async fn get(args: GetArgs) -> Result<()> {
         events,
         interrupts,
         dest,
+        options,
         tty: std::io::stderr().is_terminal(),
         line_open: false,
         last_draw: None,
@@ -128,11 +146,41 @@ enum End {
     Nothing(std::result::Result<(), String>),
 }
 
+impl End {
+    fn new(keep: bool, result: std::result::Result<(), String>) -> Self {
+        if keep {
+            Self::Kept(result)
+        } else {
+            Self::Nothing(result)
+        }
+    }
+}
+
+/// The headers and format of the job in the database, see [`options_key`].
+struct Options {
+    /// Named like the database, so it is deleted together with it.
+    file: PathBuf,
+    key: String,
+}
+
+impl Options {
+    /// Whether the job in the database was added with these.
+    fn same(&self) -> bool {
+        std::fs::read_to_string(&self.file).is_ok_and(|saved| saved == self.key)
+    }
+
+    fn save(&self) -> std::result::Result<(), String> {
+        std::fs::write(&self.file, &self.key)
+            .map_err(|e| format!("couldn't write {}: {e}", self.file.display()))
+    }
+}
+
 struct Run {
     core: CoreHandle,
     events: broadcast::Receiver<CoreEvent>,
     interrupts: mpsc::UnboundedReceiver<()>,
     dest: Dest,
+    options: Options,
     tty: bool,
     /// The cursor is at the end of a status line.
     line_open: bool,
@@ -149,21 +197,34 @@ impl Run {
         self.core.set_speed_limit(limit).await?;
 
         let old = self.core.list().await?.into_iter().next();
+        let same = self.options.same();
         let (mut job, mut saved) = match old {
             // The last run was cut off just before it tidied up.
-            Some(job) if is_finished(&job) => return Ok(self.finish(&job).await),
-            Some(job) if job.state.can_resume() && job.downloaded > 0 => {
+            Some(job) if same && is_finished(&job) => return Ok(self.finish(&job).await),
+            Some(job) if same && job.state.can_resume() && job.downloaded > 0 => {
                 self.core.resume(job.id).await?;
                 let saved = job.downloaded;
                 (job, Some(saved))
             }
-            // Nothing worth continuing, so this run's options (the number of
-            // connections, say) apply from the start.
+            // Nothing this command can continue, so it starts afresh, with
+            // its own options.
             old => {
+                if let Err(e) = self.dest.check_free() {
+                    let nothing = old.is_none_or(|job| job.downloaded == 0);
+                    return Ok(End::new(!nothing, Err(e)));
+                }
                 if let Some(job) = old {
+                    if !same && job.downloaded > 0 && !is_finished(&job) {
+                        eprintln!(
+                            "The last run used other headers or another format; \
+                             its partial download ({}) is replaced.",
+                            of_total(&job)
+                        );
+                    }
+                    // Takes the partial file along, so its name is free.
                     self.core.remove(job.id, false).await?;
                 }
-                if let Err(e) = self.dest.check_free() {
+                if let Err(e) = self.options.save() {
                     return Ok(End::Nothing(Err(e)));
                 }
                 let id = self.core.add(request).await?;
