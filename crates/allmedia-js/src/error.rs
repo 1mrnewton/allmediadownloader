@@ -13,7 +13,9 @@ pub enum JsError {
     /// Almost always this means the source text is not valid JavaScript. It
     /// is also what a script gets reported as when it raises a `SyntaxError`
     /// of its own while loading, for example by handing broken text to
-    /// `JSON.parse` or `eval`; `stack` then shows where.
+    /// `JSON.parse` or `eval`; `stack` then shows where. And in rare cases
+    /// it is what running out of memory in the middle of reading a large
+    /// script looks like; see [`MemoryLimit`](Self::MemoryLimit).
     Syntax {
         /// What the engine could not parse.
         message: String,
@@ -54,9 +56,21 @@ pub enum JsError {
     /// its result could not be copied out within the limit. The sandbox is
     /// poisoned.
     ///
-    /// The bound on memory itself holds without exception. What is not
-    /// promised is that running out always ends the call, because a script
-    /// can sometimes catch it and carry on inside the same bound:
+    /// This is how the memory bound ends a script that is not written to
+    /// break it: one that is larger than the limit allows, or that fills an
+    /// array, an object or a string without end. It is not a promise about
+    /// every script. Three things are outside it.
+    ///
+    /// **A script written to exhaust memory can end the process instead.**
+    /// The engine does not recover from running out of memory in every
+    /// place. A script that calls `bind` with four thousand arguments in a
+    /// loop, keeping each result, runs out halfway through making a bound
+    /// function; the engine then reads a null pointer and the process dies
+    /// with a segmentation fault. No error is returned, this one included.
+    /// The script is kept in `tests/known_abort.rs`.
+    ///
+    /// **A script can sometimes catch running out and carry on**, inside the
+    /// same limit:
     ///
     /// - `try`/`catch` does not see the engine's out-of-memory error, but a
     ///   promise does: thrown inside a promise's function, the error becomes
@@ -71,6 +85,14 @@ pub enum JsError {
     /// it, and the sandbox is not poisoned. So this error says that running
     /// out of memory ended a call; its absence does not say that no script
     /// ever ran out.
+    ///
+    /// **Running out while a script is being read can look like a syntax
+    /// error.** When the request the engine cannot meet is the one for more
+    /// room for compiled code, its parser goes on for a moment with what it
+    /// has and may report [`Syntax`](Self::Syntax) for source that is valid.
+    /// Measured with the 2.6 MB script of `tests/large_script.rs`: one limit
+    /// in 330 between 96 KiB and 44 MiB. Nothing of the script has run then,
+    /// and the sandbox stays usable.
     ///
     /// The other way round, a script can look as if it ran out: an uncaught
     /// `null`, and an uncaught `InternalError` without a message of its own,
