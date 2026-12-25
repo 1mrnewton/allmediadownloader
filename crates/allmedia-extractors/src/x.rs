@@ -1,13 +1,16 @@
 //! Posts on X (x.com, twitter.com). See `docs/extractors/x.md`.
 
 use allmedia_extract::{
-    BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Url, host_matches,
-    types::{Author, Format, FormatKind, MediaInfo, Playlist, PlaylistEntry, Thumbnail},
+    BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, host_matches,
+    types::{Author, FileInfo, Format, FormatKind, MediaInfo, Playlist, PlaylistEntry, Thumbnail},
     util::{ext_from_mime, ext_from_url, new_format, new_media, title_from_text},
 };
 use serde_json::Value;
 
 const ID: &str = "x";
+
+/// Defaults for values kept in the [`PatchSet`].
+const PICTURE_SIZE: &str = "orig";
 
 /// Where posts and profiles live.
 const SITE: &str = "https://x.com";
@@ -102,22 +105,30 @@ impl Extractor for X {
 
 /// Reads the reply to the post query. No I/O. `pick` is the attachment a
 /// `/video/<n>` or `/photo/<n>` link asks for.
-fn from_json(reply: &Value, pick: Option<usize>) -> Result<Extraction, ExtractError> {
+fn from_json(
+    reply: &Value,
+    pick: Option<usize>,
+    patches: &PatchSet,
+) -> Result<Extraction, ExtractError> {
     let result = &reply["data"]["tweetResult"]["result"];
     if !result.is_object() {
         return Err(ExtractError::parse(ID, "no post in the reply"));
     }
-    hand_back(read_post(result)?, pick)
+    hand_back(read_post(result)?, pick, patches)
 }
 
 /// What the post's attachments come to.
-fn hand_back(post: Post, pick: Option<usize>) -> Result<Extraction, ExtractError> {
+fn hand_back(
+    post: Post,
+    pick: Option<usize>,
+    patches: &PatchSet,
+) -> Result<Extraction, ExtractError> {
     // A number past the end picks nothing: the whole post is handed back.
     let pick = pick.filter(|n| *n <= post.attachments.len());
     let mut found: Vec<Attachment> = (1..)
         .zip(&post.attachments)
         .filter(|(n, _)| pick.is_none_or(|picked| picked == *n))
-        .filter_map(|(n, item)| attachment(&post, item, n))
+        .filter_map(|(n, item)| attachment(&post, item, n, patches))
         .collect();
     if found.len() > 1 {
         return Ok(Extraction::Playlist(Playlist {
@@ -129,12 +140,14 @@ fn hand_back(post: Post, pick: Option<usize>) -> Result<Extraction, ExtractError
                 .into_iter()
                 .map(|found| match found {
                     Attachment::Video(info) => PlaylistEntry::Media(info),
+                    Attachment::Picture(file) => PlaylistEntry::Url { url: file.url },
                 })
                 .collect(),
         }));
     }
     match found.pop() {
         Some(Attachment::Video(info)) => Ok(Extraction::Media(info)),
+        Some(Attachment::Picture(file)) => Ok(Extraction::File(file)),
         None => Err(ExtractError::NoMedia(post.page)),
     }
 }
@@ -142,11 +155,12 @@ fn hand_back(post: Post, pick: Option<usize>) -> Result<Extraction, ExtractError
 /// One attachment, ready to hand back.
 enum Attachment {
     Video(Box<MediaInfo>),
+    Picture(Box<FileInfo>),
 }
 
 /// The post's `n`-th attachment (counted from 1) as something to download.
 /// `None` for a kind we do not know, or one with nothing to fetch.
-fn attachment(post: &Post, item: &Value, n: usize) -> Option<Attachment> {
+fn attachment(post: &Post, item: &Value, n: usize, patches: &PatchSet) -> Option<Attachment> {
     // In a post with several attachments each gets the site's own number,
     // which is also how its link picks it.
     let several = post.attachments.len() > 1;
@@ -176,6 +190,20 @@ fn attachment(post: &Post, item: &Value, n: usize) -> Option<Attachment> {
             info.duration_ms = number(&item["video_info"]["duration_millis"]);
             info.thumbnails = thumbnail(item).into_iter().collect();
             Some(Attachment::Video(Box::new(info)))
+        }
+        "photo" => {
+            // The picture as it was uploaded, under the site's name for it.
+            let mut url = link(&item["media_url_https"])?;
+            let name = url.path_segments()?.next_back()?.to_owned();
+            if name.is_empty() {
+                return None;
+            }
+            url.query_pairs_mut()
+                .append_pair("name", patches.str(ID, "picture_size", PICTURE_SIZE));
+            let (_, _, page) = numbered("photo");
+            Some(Attachment::Picture(Box::new(FileInfo::new(
+                ID, name, url, page,
+            ))))
         }
         _ => None,
     }
@@ -459,6 +487,9 @@ mod tests {
     use serde_json::json;
 
     const GIF: &str = include_str!("../tests/fixtures/x-gif.json");
+    const MIXED: &str = include_str!("../tests/fixtures/x-mixed.json");
+    const PICTURE: &str = include_str!("../tests/fixtures/x-picture.json");
+    const PICTURES: &str = include_str!("../tests/fixtures/x-pictures.json");
     const VIDEO: &str = include_str!("../tests/fixtures/x-video.json");
     const VIDEOS: &str = include_str!("../tests/fixtures/x-videos.json");
 
@@ -747,7 +778,11 @@ mod tests {
     }
 
     fn parse(reply: &str, pick: Option<usize>) -> Result<Extraction, ExtractError> {
-        from_json(&serde_json::from_str(reply).expect("json"), pick)
+        from_json(
+            &serde_json::from_str(reply).expect("json"),
+            pick,
+            &PatchSet::new(),
+        )
     }
 
     #[test]
@@ -808,7 +843,10 @@ mod tests {
         };
         let first = ids(parse(VIDEO, None).expect("first"));
         assert_eq!(first, ids(parse(VIDEO, None).expect("again")));
-        assert_eq!(first, ids(from_json(&shuffled, None).expect("shuffled")));
+        assert_eq!(
+            first,
+            ids(from_json(&shuffled, None, &PatchSet::new()).expect("shuffled"))
+        );
     }
 
     #[test]
@@ -891,5 +929,111 @@ mod tests {
         // Its link carries no frame size; the attachment's own is used.
         assert_eq!((only.width, only.height), (Some(350), Some(262)));
         assert!(only.url.path().starts_with("/tweet_video/"));
+    }
+
+    #[test]
+    fn one_picture_is_a_file() {
+        let Extraction::File(file) = parse(PICTURE, None).expect("extraction") else {
+            panic!("expected a file");
+        };
+        assert_eq!(file.extractor, "x");
+        assert_eq!(file.name, "Pc0401iiiiJJJJ.jpg");
+        // The picture as it was uploaded, not the smaller one shown in the post.
+        assert_eq!(
+            file.url.as_str(),
+            "https://pbs.twimg.com/media/Pc0401iiiiJJJJ.jpg?name=orig"
+        );
+        assert_eq!(
+            file.webpage_url.as_str(),
+            "https://x.com/sample_creator/status/1700000000000000004"
+        );
+        assert_eq!(file.size, None);
+        assert!(file.http_headers.is_empty());
+        assert_eq!(
+            parse(PICTURE, Some(1)).expect("picked"),
+            Extraction::File(file)
+        );
+
+        // The size asked for can be changed without a rebuild.
+        let mut patches = PatchSet::new();
+        patches.set(ID, "picture_size", "4096x4096".into());
+        let reply = serde_json::from_str(PICTURE).expect("json");
+        let Extraction::File(file) = from_json(&reply, None, &patches).expect("patched") else {
+            panic!("expected a file");
+        };
+        assert_eq!(file.url.query(), Some("name=4096x4096"));
+    }
+
+    #[test]
+    fn several_pictures() {
+        let Extraction::Playlist(list) = parse(PICTURES, None).expect("extraction") else {
+            panic!("expected a playlist");
+        };
+        assert_eq!(list.id, "1700000000000000005");
+        assert_eq!(list.title.as_deref(), Some("Two from today"));
+        let links: Vec<&str> = list
+            .entries
+            .iter()
+            .map(|entry| match entry {
+                PlaylistEntry::Url { url } => url.as_str(),
+                other => panic!("expected a link, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            links,
+            [
+                "https://pbs.twimg.com/media/Pc0501iiiiJJJJ.jpg?name=orig",
+                "https://pbs.twimg.com/media/Pc0502iiiiJJJJ.jpg?name=orig"
+            ]
+        );
+        // The links are plain files on another host: nothing of ours claims them.
+        for link in links {
+            assert_eq!(classify(&url(link)), None);
+        }
+
+        // A link with /photo/2 is that one picture.
+        let Extraction::File(second) = parse(PICTURES, Some(2)).expect("picked") else {
+            panic!("expected a file");
+        };
+        assert_eq!(second.name, "Pc0502iiiiJJJJ.jpg");
+        assert_eq!(
+            second.webpage_url.as_str(),
+            "https://x.com/sample_creator/status/1700000000000000005/photo/2"
+        );
+    }
+
+    #[test]
+    fn pictures_and_videos_together() {
+        let Extraction::Playlist(list) = parse(MIXED, None).expect("extraction") else {
+            panic!("expected a playlist");
+        };
+        let [
+            PlaylistEntry::Url { url: picture },
+            PlaylistEntry::Media(video),
+        ] = list.entries.as_slice()
+        else {
+            panic!("expected a picture and a video, got {:?}", list.entries);
+        };
+        assert_eq!(
+            picture.as_str(),
+            "https://pbs.twimg.com/media/Pc0601iiiiJJJJ.jpg?name=orig"
+        );
+        // The video is the post's second attachment, and is numbered so.
+        assert_eq!(video.id, "1700000000000000006-2");
+        assert_eq!(video.title, "A still and the clip (2)");
+        assert_eq!(
+            video.webpage_url.as_str(),
+            "https://x.com/sample_creator/status/1700000000000000006/video/2"
+        );
+        assert_eq!(
+            video.formats.last().map(|f| f.id.as_str()),
+            Some("http-2176")
+        );
+
+        assert!(matches!(parse(MIXED, Some(1)), Ok(Extraction::File(_))));
+        let Extraction::Media(picked) = parse(MIXED, Some(2)).expect("picked") else {
+            panic!("expected media");
+        };
+        assert_eq!(picked, *video);
     }
 }
