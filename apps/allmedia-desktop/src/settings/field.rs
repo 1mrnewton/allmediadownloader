@@ -84,6 +84,9 @@ impl Field {
         cx.on_blur(&focus, window, |field, window, cx| {
             // Another window has come to the front. Nobody is done here.
             if !field.focus_handle(cx).is_focused(window) {
+                // Nothing stays selected behind the user's back.
+                let text = field.text(cx).to_owned();
+                field.write(&text, window, cx);
                 cx.emit(FieldEvent::Left);
             }
         })
@@ -119,12 +122,16 @@ impl Field {
         self.settled = text.to_owned().into();
         self.seen = self.settled.clone();
         if self.text(cx) != text {
-            self.input.update(cx, |input, cx| {
-                input.clear(cx);
-                input.replace_text_in_range(None, text, window, cx);
-            });
+            self.write(text, window, cx);
         }
         cx.notify();
+    }
+
+    fn write(&self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |input, cx| {
+            input.clear(cx);
+            input.replace_text_in_range(None, text, window, cx);
+        });
     }
 
     /// Says what is wrong with the text, until it is changed.
@@ -233,7 +240,7 @@ impl Render for Field {
         // The input's own handle, once more around it: the padding is part of
         // the field as well, and Tab stops here. Not while the field has the
         // focus, or Shift-Tab would come back to it.
-        let stop = !focus.is_focused(window) && !focus.tab_stop;
+        let stop = !focus.is_focused(window);
         let input = self.input.clone().into_any_element();
         field
             .track_focus(&focus.tab_stop(stop))
