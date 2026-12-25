@@ -1,8 +1,7 @@
 //! `amd`, the All Media Downloader command-line tool.
 //!
-//! `amd get` runs a core of its own (`allmedia-core`), the same one as in
-//! the desktop app, so both treat a link the same way. `amd info` asks the
-//! extractors directly.
+//! Both commands run a core of their own (`allmedia-core`), the same one as
+//! in the desktop app, so a link is treated the same way everywhere.
 
 mod args;
 mod dest;
@@ -14,7 +13,7 @@ mod ui;
 
 use std::{io::Write, process::ExitCode};
 
-use allmedia_net::Url;
+use allmedia_core::Url;
 use args::Command;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;

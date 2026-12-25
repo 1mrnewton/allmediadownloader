@@ -466,10 +466,77 @@ async fn info_on_a_plain_file() {
         "name:        report v2.zip",
         "size:        1.5 KiB (1536 bytes)",
         "resumable:   yes (multi-connection)",
-        "etag:        \"v1\"",
     ] {
         assert!(ran.out.contains(line), "{line:?} in {}", ran.out);
     }
+    assert!(!ran.out.contains("final url"), "{}", ran.out);
+
+    server.state.ranges.store(false, Ordering::SeqCst);
+    let moved = server.redirect("/latest", "/file.bin");
+    let ran = sandbox.run(&["info", moved.as_str()]).ok();
+    for line in [
+        "resumable:   no (single connection)".to_owned(),
+        format!("final url:   {}", server.url()),
+    ] {
+        assert!(ran.out.contains(&line), "{line:?} in {}", ran.out);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn info_marks_the_format_that_get_downloads() {
+    let media = serve(ServerConfig::new(10)).await;
+    let files = [
+        (
+            "/clip.webm",
+            media.add_file("/clip.webm", 90 * KIB, "\"a\""),
+        ),
+        ("/clip.mp4", media.add_file("/clip.mp4", 100 * KIB, "\"b\"")),
+        ("/clip.m4a", media.add_file("/clip.m4a", 20 * KIB, "\"c\"")),
+    ];
+    let sources: String = files
+        .iter()
+        .map(|(path, _)| format!("<source src=\"{}\">", media.url_for(path)))
+        .collect();
+    let link = page(format!("<title>Three</title><video>{sources}</video>")).await;
+    let sandbox = Sandbox::new("info-pick");
+
+    let ran = sandbox.run(&["info", &link]).ok();
+    assert!(ran.out.contains("title:       Three\n"), "{}", ran.out);
+    // The table: a line per format, below its heading.
+    let table: Vec<&str> = ran
+        .out
+        .lines()
+        .skip_while(|l| !l.trim_start().starts_with("id "))
+        .skip(1)
+        .take_while(|l| !l.is_empty())
+        .collect();
+    assert_eq!(table.len(), 3, "{}", ran.out);
+    let marked: Vec<&&str> = table.iter().filter(|l| l.starts_with("* ")).collect();
+    assert_eq!(marked.len(), 1, "{}", ran.out);
+    let ext = marked[0].split_whitespace().nth(2).unwrap();
+
+    sandbox.run(&["get", &link]).ok();
+    assert_eq!(sandbox.files("out"), [format!("Three.{ext}")]);
+    let (_, body) = files.iter().find(|(p, _)| p.ends_with(ext)).unwrap();
+    let saved = std::fs::read(sandbox.path("out").join(format!("Three.{ext}"))).unwrap();
+    assert_eq!(saved, **body);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn info_on_a_dead_link_is_an_error_in_words() {
+    let base = serve_pages(Vec::new()).await;
+    let sandbox = Sandbox::new("info-dead");
+    let ran = sandbox
+        .run(&["info", &format!("{base}/gone")])
+        .fails_with("server returned 404 Not Found for ");
+    assert!(ran.out.is_empty(), "{}", ran.out);
+    // Nobody answers on a port that was free a moment ago.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let link = format!("http://{}/a", listener.local_addr().unwrap());
+    drop(listener);
+    sandbox
+        .run(&["info", &link])
+        .fails_with("connection refused");
 }
 
 #[tokio::test(flavor = "multi_thread")]
