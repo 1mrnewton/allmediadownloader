@@ -1,0 +1,292 @@
+//! The side that is asked: the app.
+
+use std::time::Duration;
+
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite},
+    select,
+    sync::{mpsc, oneshot},
+    task::{JoinHandle, JoinSet},
+    time::{sleep, timeout},
+};
+
+use crate::{
+    ClientError, Endpoint, Error, Reason, Refusal, Reply, Request, VERSION,
+    frame::{self, DecodeError, FrameError},
+    lock::Lock,
+    message::{self, Hello},
+    sys,
+};
+
+/// The most clients served at once. More wait in the system's queue until one
+/// of these is done, which the time limits below see to.
+pub const MAX_CLIENTS: usize = 64;
+
+/// For the greeting and the request together. They come from this machine, so
+/// a client that means it needs a few milliseconds.
+const READ_LIMIT: Duration = Duration::from_secs(3);
+/// For a client to take in what is written to it.
+const WRITE_LIMIT: Duration = Duration::from_secs(3);
+/// For the app to answer a request.
+const ANSWER_LIMIT: Duration = Duration::from_secs(30);
+/// For a client to close its end once it has its reply.
+const LEAVE_LIMIT: Duration = Duration::from_secs(1);
+/// For the replies that are on their way when the app closes the listener.
+const CLOSE_LIMIT: Duration = Duration::from_secs(1);
+/// After the system refused to accept a client, as it does when the process
+/// has too many files open.
+const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
+
+/// What the app hears from its listener.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Event {
+    /// A request that keeps to the limits. Never a [`Request::Ping`].
+    Request { request: Request, answer: Answer },
+    /// A client was dropped before it had a request. Nothing needs doing;
+    /// [`ClientError::Version`] may be worth telling the user. Left out when
+    /// the app does not keep up.
+    Dropped(ClientError),
+}
+
+/// The way to answer one request. A request whose answer is dropped is
+/// refused as [`Reason::Unanswered`].
+#[derive(Debug)]
+#[must_use = "dropping it refuses the request"]
+pub struct Answer(oneshot::Sender<Reply>);
+
+impl Answer {
+    /// Tells the client that the app has taken the request. `false` if it no
+    /// longer waits.
+    pub fn accept(self) -> bool {
+        self.0.send(Reply::Accepted).is_ok()
+    }
+
+    /// Tells the client that the app does not take the request, and why. The
+    /// message is for people; links in it are shortened to their host.
+    pub fn refuse(self, message: &str) -> bool {
+        let refusal = Refusal::new(Reason::Declined, message);
+        self.0.send(Reply::Refused(refusal)).is_ok()
+    }
+}
+
+/// Makes this process the app for as long as it lives. Dropping it frees the
+/// place at once; [`Listener::close`] also finishes the replies under way.
+#[derive(Debug)]
+pub struct Listener {
+    events: mpsc::Receiver<Event>,
+    /// Ends the task when it is dropped, too.
+    stop: Option<oneshot::Sender<()>>,
+    task: JoinHandle<()>,
+    address: sys::Address,
+    /// Let go last, when the socket is gone.
+    _lock: Lock,
+}
+
+impl Listener {
+    pub(crate) async fn start(endpoint: &Endpoint, lock: Lock) -> Result<Self, Error> {
+        let address = endpoint.address().clone();
+        let acceptor = sys::Acceptor::new(&address).await?;
+        let (sender, events) = mpsc::channel(MAX_CLIENTS);
+        let (stop, stopped) = oneshot::channel();
+        Ok(Self {
+            events,
+            stop: Some(stop),
+            task: tokio::spawn(run(acceptor, sender, stopped)),
+            address,
+            _lock: lock,
+        })
+    }
+
+    /// The next event. `None` only if the runtime it was made in is gone.
+    pub async fn next(&mut self) -> Option<Event> {
+        self.events.recv().await
+    }
+
+    /// Stops listening, refuses the requests that nobody has answered, waits
+    /// a moment for the replies under way, and makes room for another
+    /// process.
+    pub async fn close(mut self) {
+        // First, so that whoever starts now waits for the lock.
+        self.address.remove();
+        self.stop.take();
+        self.events.close();
+        while self.events.try_recv().is_ok() {}
+        let _ = (&mut self.task).await;
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.task.abort();
+        self.address.remove();
+    }
+}
+
+async fn run(
+    mut acceptor: sys::Acceptor,
+    events: mpsc::Sender<Event>,
+    mut stopped: oneshot::Receiver<()>,
+) {
+    let mut clients = JoinSet::new();
+    loop {
+        select! {
+            _ = &mut stopped => break,
+            Some(_) = clients.join_next() => {}
+            accepted = acceptor.accept(), if clients.len() < MAX_CLIENTS => match accepted {
+                Ok(stream) => {
+                    clients.spawn(serve(stream, acceptor.guard(), events.clone()));
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "couldn't accept a client");
+                    sleep(ACCEPT_PAUSE).await;
+                }
+            },
+        }
+    }
+    drop(acceptor);
+    let rest = async { while clients.join_next().await.is_some() {} };
+    let _ = timeout(CLOSE_LIMIT, rest).await;
+}
+
+async fn serve(mut stream: sys::ServerStream, guard: sys::Guard, events: mpsc::Sender<Event>) {
+    let served = match guard.check(&stream) {
+        Ok(()) => talk(&mut stream, &events).await,
+        Err(e) => Err(e),
+    };
+    if let Err(error) = served {
+        tracing::warn!(%error, "dropped a client");
+        let _ = events.try_send(Event::Dropped(error));
+    }
+}
+
+/// One client: its greeting, ours, its request, our reply.
+async fn talk<S>(stream: &mut S, events: &mpsc::Sender<Event>) -> Result<(), ClientError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let request = match timeout(READ_LIMIT, receive(stream)).await {
+        Ok(Ok(Some(request))) => request,
+        // It only wanted to know whether somebody is here.
+        Ok(Ok(None)) => return Ok(()),
+        Ok(Err(error)) => {
+            if let ClientError::Version { .. } = error {
+                leave(stream).await;
+            }
+            return Err(error);
+        }
+        Err(_) => return Err(ClientError::TooSlow),
+    };
+    let reply = match request {
+        Ok(Request::Ping) => Some(Reply::Accepted),
+        Ok(request) => ask(request, events).await,
+        Err(refusal) => {
+            tracing::warn!(reason = %refusal.message, "refused a request");
+            Some(Reply::Refused(refusal))
+        }
+    };
+    // Without a reply the client learns by the closed connection that it is
+    // not known what became of its request.
+    if let Some(reply) = reply {
+        // Its texts are short.
+        let reply = frame::encode(&reply).map_err(|_| ClientError::Protocol)?;
+        write(stream, &reply).await?;
+        leave(stream).await;
+    }
+    Ok(())
+}
+
+type Received = Result<Request, Refusal>;
+
+/// The client's request, or why it must be refused. `None` if it left
+/// without one.
+async fn receive<S>(stream: &mut S) -> Result<Option<Received>, ClientError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let Some(hello) = frame::read(stream).await? else {
+        return Ok(None);
+    };
+    let hello: Hello = frame::decode(&hello).map_err(|_| ClientError::Protocol)?;
+    if !hello.is_ours() {
+        return Err(ClientError::Protocol);
+    }
+    let ours = frame::encode(&Hello::ours()).map_err(|_| ClientError::Protocol)?;
+    write(stream, &ours).await?;
+    if hello.version != VERSION {
+        return Err(ClientError::Version {
+            ours: VERSION,
+            theirs: hello.version,
+        });
+    }
+    let Some(body) = frame::read(stream).await? else {
+        return Ok(None);
+    };
+    match frame::decode::<Request>(&body) {
+        Ok(request) => Ok(Some(match request.check() {
+            Ok(()) => Ok(request),
+            Err(problem) => Err(Refusal::invalid(problem)),
+        })),
+        Err(DecodeError::Unexpected) => Ok(Some(Err(message::not_understood(&body)))),
+        Err(DecodeError::NotJson) => Err(ClientError::Protocol),
+    }
+}
+
+/// Hands `request` to the app. `None` if it does not answer in time.
+async fn ask(request: Request, events: &mpsc::Sender<Event>) -> Option<Reply> {
+    log(&request);
+    let unanswered = || {
+        let refusal = Refusal::new(Reason::Unanswered, "the app did not answer the request");
+        Reply::Refused(refusal)
+    };
+    let (answer, answered) = oneshot::channel();
+    let event = Event::Request {
+        request,
+        answer: Answer(answer),
+    };
+    let asked = async {
+        if events.send(event).await.is_err() {
+            return unanswered();
+        }
+        answered.await.unwrap_or_else(|_| unanswered())
+    };
+    let reply = timeout(ANSWER_LIMIT, asked).await.ok();
+    if reply.is_none() {
+        tracing::warn!("the app took too long to answer a request");
+    }
+    reply
+}
+
+fn log(request: &Request) {
+    let links = match request {
+        Request::Add { links } => links.as_slice(),
+        _ => &[],
+    };
+    tracing::info!(request = request.name(), links = links.len(), "a request");
+    for link in links {
+        tracing::debug!(link = link.shown(), headers = link.headers.len(), "a link");
+    }
+}
+
+async fn write(stream: &mut (impl AsyncWrite + Unpin), frame: &[u8]) -> Result<(), ClientError> {
+    match timeout(WRITE_LIMIT, frame::write(stream, frame)).await {
+        Ok(done) => done.map_err(|e| ClientError::Io(e.kind())),
+        Err(_) => Err(ClientError::TooSlow),
+    }
+}
+
+/// Waits for the client to close first. A Windows pipe that is closed on this
+/// side may take with it what the client has not read yet.
+async fn leave(stream: &mut (impl AsyncRead + Unpin)) {
+    let _ = timeout(LEAVE_LIMIT, stream.read(&mut [0])).await;
+}
+
+impl From<FrameError> for ClientError {
+    fn from(error: FrameError) -> Self {
+        match error {
+            FrameError::CutOff => Self::CutOff,
+            FrameError::TooLong(bytes) => Self::TooLong(bytes),
+            FrameError::Io(e) => Self::Io(e.kind()),
+        }
+    }
+}

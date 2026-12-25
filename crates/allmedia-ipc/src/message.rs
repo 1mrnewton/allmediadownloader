@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{link, request::Problem};
+use crate::{frame, link, request::Problem};
 
 /// The version of the protocol. Raised only for a change that a partner can't
 /// skip: new fields are ignored and new requests refused by those who don't
@@ -83,6 +83,21 @@ pub enum Reason {
     Other,
 }
 
+/// The refusal of a message that is JSON and not a [`crate::Request`].
+pub(crate) fn not_understood(body: &[u8]) -> Refusal {
+    #[derive(Deserialize)]
+    struct Named {
+        request: String,
+    }
+    match frame::decode::<Named>(body) {
+        Ok(named) if !matches!(named.request.as_str(), "show" | "add" | "ping") => Refusal::new(
+            Reason::Unknown,
+            "the app does not know this kind of request",
+        ),
+        _ => Refusal::new(Reason::Invalid, "the request lacks something"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,6 +126,19 @@ mod tests {
             serde_json::from_str::<Reply>(json).unwrap(),
             Reply::Refused(Refusal::new(Reason::Other, "no"))
         );
+    }
+
+    #[test]
+    fn a_newer_request_is_not_called_a_broken_one() {
+        for (body, reason) in [
+            (r#"{"request":"dance"}"#, Reason::Unknown),
+            (r#"{"request":"add"}"#, Reason::Invalid),
+            (r#"{"request":"add","links":[{}]}"#, Reason::Invalid),
+            (r#"{"request":1}"#, Reason::Invalid),
+            ("[]", Reason::Invalid),
+        ] {
+            assert_eq!(not_understood(body.as_bytes()).reason, reason, "{body}");
+        }
     }
 
     #[test]
