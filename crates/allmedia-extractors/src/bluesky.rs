@@ -101,7 +101,8 @@ fn explain(e: ExtractError) -> ExtractError {
     }
 }
 
-/// A post as the API lays it out.
+/// A post seen on its own or quoted in another; the API lays the two out
+/// differently.
 #[derive(Clone, Copy)]
 struct Post<'a> {
     uri: &'a Value,
@@ -119,6 +120,22 @@ impl<'a> Post<'a> {
         } else {
             self.embed
         }
+    }
+
+    fn quoted(&self) -> Option<Post<'a>> {
+        let outer = &self.embed["record"];
+        let view = if outer["record"].is_object() {
+            &outer["record"]
+        } else {
+            outer
+        };
+        // Blocked, deleted and non-post quotes have no `value`.
+        view["value"].is_object().then(|| Post {
+            uri: &view["uri"],
+            author: &view["author"],
+            record: &view["value"],
+            embed: &view["embeds"][0],
+        })
     }
 
     /// The author asked apps not to show their posts to signed-out people.
@@ -185,10 +202,15 @@ fn from_thread(
         embed: &post["embed"],
     };
     let label = patches.str(ID, "signed_in_label", SIGNED_IN_LABEL);
-    if post.signed_in_only(label) {
-        return Err(ExtractError::LoginRequired);
+    for post in [Some(post), post.quoted()].into_iter().flatten() {
+        if post.signed_in_only(label) {
+            return Err(ExtractError::LoginRequired);
+        }
+        if let Some(found) = from_post(&post, asked, patches)? {
+            return Ok(found);
+        }
     }
-    from_post(&post, asked, patches)?.ok_or_else(|| ExtractError::NoMedia(asked.clone()))
+    Err(ExtractError::NoMedia(asked.clone()))
 }
 
 fn from_post(
@@ -330,6 +352,7 @@ mod tests {
 
     const VIDEO: &str = include_str!("../tests/fixtures/bluesky-video.json");
     const PICTURES: &str = include_str!("../tests/fixtures/bluesky-pictures.json");
+    const QUOTE: &str = include_str!("../tests/fixtures/bluesky-quote.json");
     const LINK: &str = include_str!("../tests/fixtures/bluesky-link.json");
     const SIGNED_IN: &str = include_str!("../tests/fixtures/bluesky-signed-in-only.json");
 
@@ -369,11 +392,32 @@ mod tests {
     }
 
     #[test]
-    fn media_beside_a_quote_is_found() {
-        let mut thread = json(PICTURES);
-        let embed = &mut thread["thread"]["post"]["embed"];
-        *embed = serde_json::json!({ "media": embed.take(), "record": {} });
-        assert!(matches!(parse(&thread), Ok(Extraction::Playlist(_))));
+    fn a_quoted_video_counts_when_the_post_has_none() {
+        let Ok(Extraction::Media(info)) = parse(&json(QUOTE)) else {
+            panic!("expected a video");
+        };
+        assert_eq!(info.id, "3kvideo000001");
+        assert_eq!(info.title, "The quoted video");
+    }
+
+    #[test]
+    fn the_posts_own_media_beats_the_quoted_one() {
+        let mut thread = json(QUOTE);
+        let post = &mut thread["thread"]["post"];
+        let quoted = post["embed"].take();
+        post["embed"] = serde_json::json!({
+            "$type": "app.bsky.embed.recordWithMedia#view",
+            "media": json(PICTURES)["thread"]["post"]["embed"],
+            "record": quoted,
+        });
+        let Ok(Extraction::Playlist(list)) = parse(&thread) else {
+            panic!("expected the pictures");
+        };
+        assert_eq!(list.id, "3kquoting0001");
+        assert_eq!(list.title.as_deref(), Some("Look at this"));
+
+        thread["thread"]["post"]["embed"]["media"] = Value::Null;
+        assert!(matches!(parse(&thread), Ok(Extraction::Media(_))));
     }
 
     #[test]
@@ -420,6 +464,11 @@ mod tests {
             parse(&json(SIGNED_IN)),
             Err(ExtractError::LoginRequired)
         ));
+        // The same wish of a quoted author counts too.
+        let mut quote = json(QUOTE);
+        quote["thread"]["post"]["embed"]["record"]["author"]["labels"] =
+            json(SIGNED_IN)["thread"]["post"]["author"]["labels"].clone();
+        assert!(matches!(parse(&quote), Err(ExtractError::LoginRequired)));
 
         for kind in ["notFoundPost", "blockedPost"] {
             let thread = serde_json::json!({
