@@ -1,4 +1,16 @@
-//! A media backend that runs an installed ffmpeg as a separate process.
+#![doc = include_str!("../README.md")]
+//!
+//! # How a run goes
+//!
+//! 1. The inputs are checked here (`check`): present, whole, of the kind the
+//!    operation says, and not protected. ffmpeg would copy half a file or an
+//!    encrypted one and call it a success.
+//! 2. ffmpeg describes them, in a run with no output (`look`). An install
+//!    can lack ffprobe, so its messages are read.
+//! 3. The streams of the output are picked and the arguments written
+//!    (`plan`), both without touching anything.
+//! 4. ffmpeg does the work into a file beside the output (`process`,
+//!    `perform`), which is renamed when all is well (`scratch`).
 
 mod check;
 mod comment;

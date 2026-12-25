@@ -280,7 +280,9 @@ impl Run<'_> {
             None => Ok(seen),
             Some(source) if log.blames_an_input() => Err(MediaError::unreadable(
                 &source.path,
+                // It says "End of file" of a file with nothing it knows.
                 log.reason()
+                    .filter(|reason| reason != "End of file")
                     .unwrap_or_else(|| "ffmpeg can't read it".into()),
             )),
             Some(_) => Err(MediaError::backend(NAME, account(&log, status))),

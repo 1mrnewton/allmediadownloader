@@ -119,6 +119,9 @@ impl Opened {
             (Found::Unnamed(what), Some(said), _) => Err(format!("it is {what}, not {said}")),
             // ffmpeg has the last word on what is not recognised here.
             (Found::Unnamed(_) | Found::Unknown, None, _) => Ok(Kind::Other),
+            (_, Some(said), Some(Kind::Mp4)) if !mp4::might_start(&self.head) => {
+                Err(format!("it is not {said}"))
+            }
             (_, _, Some(said)) => Ok(said),
             (_, Some(_), None) => Ok(Kind::Other),
         }
@@ -647,6 +650,18 @@ mod tests {
             "its text is not UTF-8"
         );
         assert_eq!(check(b"", Srt), "it is empty");
+    }
+
+    #[test]
+    fn noise_is_not_media() {
+        let path = folder("check-noise").join("noise");
+        fs::write(&path, [0xa5; 5000]).expect("write");
+        for container in [Container::Mp4, Container::M4a] {
+            assert_eq!(
+                verdict(media(&path, Some(container))),
+                format!("it is not {container}")
+            );
+        }
     }
 
     #[test]

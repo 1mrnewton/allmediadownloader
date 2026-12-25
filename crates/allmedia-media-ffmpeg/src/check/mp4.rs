@@ -23,6 +23,13 @@ pub(super) fn starts(head: &[u8]) -> bool {
         .is_some_and(|name| FIRST.iter().any(|first| name == *first))
 }
 
+/// Whether this could be the beginning of a box at all: the name is in
+/// letters, whatever it is.
+pub(super) fn might_start(head: &[u8]) -> bool {
+    head.get(4..8)
+        .is_some_and(|name| name.iter().all(|byte| (b' '..=b'~').contains(byte)))
+}
+
 /// What a look through the boxes tells.
 #[derive(Debug, Default)]
 pub(super) struct Boxes {

@@ -967,10 +967,27 @@ fn files_that_are_not_what_was_said() {
         "its video is VP9, not H.264"
     );
     assert_eq!(refused(remux(&vp9, vec![aac()])).1, "it has no audio track");
-    let (path, reason) = refused(remux(&noise, vec![h264()]));
-    assert_eq!(path, noise);
-    assert!(!reason.is_empty());
-    println!("noise: {reason}");
+    for container in [
+        Container::Mp4,
+        Container::WebM,
+        Container::Mkv,
+        Container::Mp3,
+        Container::Ogg,
+        Container::Ts,
+        Container::Aac,
+    ] {
+        let codec: Codec = match container {
+            Container::Mp4 | Container::Ts => VideoCodec::H264.into(),
+            Container::WebM | Container::Mkv => VideoCodec::Vp9.into(),
+            Container::Mp3 => AudioCodec::Mp3.into(),
+            Container::Ogg => AudioCodec::Opus.into(),
+            _ => AudioCodec::Aac.into(),
+        };
+        let (path, reason) = refused(remux(&noise, vec![stream(codec, container)]));
+        assert_eq!(path, noise, "{container}");
+        println!("noise as {container}: {reason}");
+        assert!(!reason.is_empty() && !reason.contains("cut short"));
+    }
 }
 
 #[test]
