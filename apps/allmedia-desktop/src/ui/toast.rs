@@ -162,7 +162,9 @@ impl Default for ToastQueue {
 }
 
 impl ToastQueue {
-    /// Adds a toast. One too many takes the oldest away.
+    /// Adds a toast. One too many takes the oldest away: first one that is
+    /// fading out already, so that no toast goes unread for one that has been
+    /// closed. "Undo" closes its toast and shows the next in the same moment.
     fn push(&mut self, toast: Toast, now: Instant) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
@@ -172,8 +174,11 @@ impl ToastQueue {
             toast,
             stage: Stage::Shown(timer),
         });
-        let extra = self.entries.len().saturating_sub(TOASTS_MAX);
-        self.entries.drain(..extra);
+        while self.entries.len() > TOASTS_MAX {
+            let leaving = |entry: &Entry| matches!(entry.stage, Stage::Leaving(_));
+            let goes = self.entries.iter().position(leaving).unwrap_or(0);
+            self.entries.remove(goes);
+        }
         id
     }
 
@@ -482,6 +487,20 @@ mod tests {
         let (mut queue, now) = (ToastQueue::default(), Instant::now());
         let all: Vec<_> = (0..4).map(|_| queue.push(plain(), now)).collect();
         assert_eq!(ids(&queue), all[1..]);
+    }
+
+    #[test]
+    fn a_toast_that_is_leaving_makes_room_before_one_that_is_not() {
+        let (mut queue, now) = (ToastQueue::default(), Instant::now());
+        let error = queue.push(Toast::new(ToastKind::Error, "Can’t open the file."), now);
+        let done = queue.push(plain(), now);
+        let undo = queue.push(plain().action("Undo", |_, _| {}), now);
+        queue.close(undo, now);
+        let restored = queue.push(plain(), now);
+        assert_eq!(ids(&queue), [error, done, restored]);
+        // With nothing on its way out, the oldest goes, whatever it is.
+        let last = queue.push(plain(), now);
+        assert_eq!(ids(&queue), [done, restored, last]);
     }
 
     #[test]
