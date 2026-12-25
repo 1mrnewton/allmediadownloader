@@ -9,7 +9,7 @@ use allmedia_extract::{
     types::{FileInfo, Format, MediaInfo, Protocol},
 };
 
-use crate::CoreError;
+use crate::{CoreError, Failure, FailureKind};
 
 /// What the core needs to find media behind links. Cheap to clone.
 #[derive(Clone)]
@@ -37,17 +37,18 @@ impl Media {
     pub(crate) async fn resolve(
         &self,
         link: SourceRequest,
-    ) -> Result<(SourceRequest, Option<String>), String> {
+    ) -> Result<(SourceRequest, Option<String>), Failure> {
         match self.registry.extract(&self.cx, &link.url).await {
             Ok(Extraction::Media(info)) => self.pick(&info),
             Ok(Extraction::File(file)) => Ok(Self::file(*file)),
-            Ok(Extraction::Playlist(_)) => {
-                Err("playlists and profiles aren't supported yet".into())
-            }
+            Ok(Extraction::Playlist(_)) => Err(Failure::new(
+                FailureKind::Unsupported,
+                "posts with several items aren't supported yet",
+            )),
             // The registry follows these itself.
-            Ok(Extraction::Redirect(url)) => Err(ExtractError::RedirectLoop(url).to_string()),
+            Ok(Extraction::Redirect(url)) => Err(ExtractError::RedirectLoop(url).into()),
             Err(ExtractError::PlainFile(_)) => Ok((link, None)),
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(e.into()),
         }
     }
 
@@ -59,9 +60,9 @@ impl Media {
         (source, (!name.is_empty()).then(|| name.to_owned()))
     }
 
-    fn pick(&self, info: &MediaInfo) -> Result<(SourceRequest, Option<String>), String> {
+    fn pick(&self, info: &MediaInfo) -> Result<(SourceRequest, Option<String>), Failure> {
         if info.drm {
-            return Err(ExtractError::Drm.to_string());
+            return Err(ExtractError::Drm.into());
         }
         let format = choose_format(info, &self.selector)?;
         let mut source = SourceRequest::new(format.url.clone());
@@ -81,7 +82,8 @@ impl Media {
 
 /// The format to download. Until the media backend lands, only single files
 /// can be downloaded: no streams (HLS/DASH) and no merging video with audio.
-fn choose_format<'a>(info: &'a MediaInfo, selector: &Selector) -> Result<&'a Format, String> {
+fn choose_format<'a>(info: &'a MediaInfo, selector: &Selector) -> Result<&'a Format, Failure> {
+    let no_match = || Failure::new(FailureKind::Other, "no format matches the chosen quality");
     let files: Vec<Format> = info
         .formats
         .iter()
@@ -90,9 +92,12 @@ fn choose_format<'a>(info: &'a MediaInfo, selector: &Selector) -> Result<&'a For
         .collect();
     if files.is_empty() {
         return Err(if info.formats.is_empty() {
-            ExtractError::NoMedia(info.webpage_url.clone()).to_string()
+            ExtractError::NoMedia(info.webpage_url.clone()).into()
         } else {
-            "this media is only offered as a stream (HLS/DASH), which isn't supported yet".into()
+            Failure::new(
+                FailureKind::NeedsStreams,
+                "this media is only offered as a stream (HLS/DASH), which isn't supported yet",
+            )
         });
     }
     let single = |s: &Selector| match s.select(&files, info.duration_ms) {
@@ -107,9 +112,9 @@ fn choose_format<'a>(info: &'a MediaInfo, selector: &Selector) -> Result<&'a For
             .and_then(|s| single(&s)),
         None => None,
     }
-    .ok_or("no format matches the chosen quality")?;
+    .ok_or_else(no_match)?;
     info.formats
         .iter()
         .find(|f| f.id == id)
-        .ok_or_else(|| "no format matches the chosen quality".into())
+        .ok_or_else(no_match)
 }

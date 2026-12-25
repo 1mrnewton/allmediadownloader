@@ -14,7 +14,7 @@ use tokio::{
 };
 use tracing::error;
 
-use crate::{media::Media, naming::part_path};
+use crate::{Failure, media::Media, naming::part_path};
 
 /// Messages from download tasks back to the actor.
 pub(crate) enum Internal {
@@ -36,8 +36,7 @@ pub(crate) enum Internal {
     Finished {
         id: JobId,
         generation: u64,
-        /// The error is already a message for the user.
-        result: Result<Outcome, String>,
+        result: Result<Outcome, Failure>,
     },
     /// The task panicked, so no `Finished` will come. Sent by the watcher
     /// that [`JobTask::spawn`] starts.
@@ -97,7 +96,7 @@ impl JobTask {
         let source: Arc<dyn Source> = Arc::new(UrlSource(request));
         let probe = match self.engine.probe(&*source).await {
             Ok(p) => p,
-            Err(e) => return finish(Err(e.to_string())),
+            Err(e) => return finish(Err(e.into())),
         };
         let (tx, rx) = oneshot::channel();
         let asked = self.itx.send(Internal::NeedDest {
@@ -127,6 +126,6 @@ impl JobTask {
             generation,
             control: handle.control(),
         });
-        finish(handle.wait().await.map_err(|e| e.to_string()));
+        finish(handle.wait().await.map_err(Failure::from));
     }
 }

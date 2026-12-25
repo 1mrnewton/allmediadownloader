@@ -12,6 +12,7 @@ use tracing::{info, warn};
 
 use super::{Actor, Phase, Run, failed, progress::resume_update};
 use crate::{
+    Failure, FailureKind,
     naming::unique_dest,
     task::{Internal, JobTask},
 };
@@ -136,7 +137,8 @@ impl Actor {
                 if let Phase::Downloading(control) = &run.phase {
                     control.pause();
                 }
-                self.finished(id, Err(CRASHED.into())).await;
+                let crashed = Failure::new(FailureKind::Internal, CRASHED);
+                self.finished(id, Err(crashed)).await;
             }
         }
     }
@@ -218,7 +220,7 @@ impl Actor {
         Some(dest)
     }
 
-    async fn finished(&mut self, id: JobId, result: Result<Outcome, String>) {
+    async fn finished(&mut self, id: JobId, result: Result<Outcome, Failure>) {
         let Some(entry) = self.jobs.get_mut(&id) else {
             return;
         };
@@ -252,7 +254,7 @@ impl Actor {
                     (Some(resume_update(entry.rec.total, state.as_ref())), next)
                 }
                 Err(e) => {
-                    info!(%id, "download failed: {e}");
+                    info!(%id, kind = ?e.kind, "download failed: {e}");
                     let update = match &run.phase {
                         Phase::Downloading(control) => Some(resume_update(
                             entry.rec.total,
@@ -265,7 +267,7 @@ impl Actor {
                         // the next attempt start from zero.
                         Phase::Probing | Phase::Starting => None,
                     };
-                    (update, failed(e))
+                    (update, failed(e.message))
                 }
             };
             if let Some(update) = update {
