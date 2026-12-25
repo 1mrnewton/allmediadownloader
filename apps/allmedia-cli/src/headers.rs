@@ -8,7 +8,8 @@
 //! This is a stopgap: remove it when the core itself sends a job's headers
 //! while it looks at the link. Until then `-H` has no effect on a link that
 //! a site extractor claims, and what this file decides about a reply has to
-//! stay in step with [`Generic`].
+//! stay in step with [`Generic`]. It doesn't look for DRM in manifests as
+//! `Generic` does: a protected stream is refused as a stream, like any other.
 
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Generic, from_page,
