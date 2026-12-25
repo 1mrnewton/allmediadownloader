@@ -853,7 +853,7 @@ impl<T: Styled> OneLine for T {}
 
 #[cfg(test)]
 mod tests {
-    use gpui::WindowAppearance;
+    use gpui::{Hsla, Rgba, WindowAppearance};
 
     use super::{FileKind, Theme, ThemeChoice};
 
@@ -891,6 +891,375 @@ mod tests {
         assert_eq!(ThemeChoice::Light.theme(dark), Theme::light());
         assert_eq!(ThemeChoice::System.theme(dark), Theme::dark());
         assert_eq!(ThemeChoice::System.theme(light), Theme::light());
+    }
+
+    // ---- contrast (design system, section 2.7) --------------------------------
+
+    /// A colour as 8 bits per channel, which is how it reaches the screen.
+    fn rgb8(color: Hsla) -> [u8; 3] {
+        let c = Rgba::from(color);
+        [c.r, c.g, c.b].map(|channel| (channel * 255.).round() as u8)
+    }
+
+    /// A translucent fill laid over an opaque surface, rounded to 8 bits per
+    /// channel: what a hovered or pressed surface really shows.
+    fn over(fill: Hsla, surface: Hsla) -> [u8; 3] {
+        let (top, under, alpha) = (rgb8(fill), rgb8(surface), f64::from(fill.a));
+        [0, 1, 2]
+            .map(|i| (f64::from(top[i]) * alpha + f64::from(under[i]) * (1. - alpha)).round() as u8)
+    }
+
+    /// WCAG 2.x relative luminance.
+    fn luminance(color: [u8; 3]) -> f64 {
+        let [r, g, b] = color.map(|channel| {
+            let c = f64::from(channel) / 255.;
+            if c <= 0.03928 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        });
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
+    /// WCAG 2.x contrast ratio, 1 to 21.
+    fn ratio(a: [u8; 3], b: [u8; 3]) -> f64 {
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    const TEXT: f64 = 4.5;
+    /// Control edges, glyphs and chart marks.
+    const EDGE: f64 = 3.0;
+    /// Disabled text: exempt from 4.5, kept readable.
+    const DISABLED: f64 = 2.3;
+    /// A bar track against the row fill behind it: seen, not informative.
+    const TRACK: f64 = 1.15;
+
+    /// A surface a foreground can sit on: a background at rest, or with the
+    /// hover or the pressed fill over it.
+    type Surface = (&'static str, [u8; 3]);
+
+    fn rest(name: &'static str, bg: Hsla) -> Surface {
+        (name, rgb8(bg))
+    }
+
+    /// `bg` at rest, hovered and pressed, in that order.
+    fn three(t: &Theme, names: [&'static str; 3], bg: Hsla) -> [Surface; 3] {
+        [
+            (names[0], rgb8(bg)),
+            (names[1], over(t.fill_hover, bg)),
+            (names[2], over(t.fill_pressed, bg)),
+        ]
+    }
+
+    fn chrome(t: &Theme) -> [Surface; 3] {
+        let names = ["chrome", "chrome+hover", "chrome+pressed"];
+        three(t, names, t.bg_chrome)
+    }
+    fn sheet(t: &Theme) -> [Surface; 3] {
+        three(t, ["sheet", "sheet+hover", "sheet+pressed"], t.bg_sheet)
+    }
+    fn raised(t: &Theme) -> [Surface; 3] {
+        let names = ["raised", "raised+hover", "raised+pressed"];
+        three(t, names, t.bg_raised)
+    }
+    fn selected(t: &Theme) -> [Surface; 2] {
+        [
+            rest("selected", t.bg_selected),
+            rest("selected_hover", t.bg_selected_hover),
+        ]
+    }
+
+    /// Checks every foreground against every surface, apart from the pairs in
+    /// `skip`, and adds what falls short to `gaps`.
+    fn check(
+        gaps: &mut Vec<String>,
+        theme: &str,
+        foregrounds: &[(&'static str, Hsla)],
+        surfaces: &[Surface],
+        needs: f64,
+        skip: &[(&str, &str)],
+    ) {
+        for (fg_name, fg) in foregrounds {
+            for (bg_name, bg) in surfaces {
+                if skip.contains(&(fg_name, bg_name)) {
+                    continue;
+                }
+                let got = ratio(rgb8(*fg), *bg);
+                if got < needs {
+                    gaps.push(format!(
+                        "{theme}: {fg_name} on {bg_name} is {got:.2}, needs {needs}"
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Every pair of the tables in section 2.7, in one theme.
+    fn contrast_gaps(name: &str, t: &Theme) -> Vec<String> {
+        let mut gaps = Vec::new();
+        let [chrome, sheet, raised] = [chrome(t), sheet(t), raised(t)];
+        let selected = selected(t);
+        let field = rest("field", t.bg_field);
+
+        // Text on every surface it can sit on.
+        let surfaces = [&chrome[..], &sheet, &raised, &[field], &selected].concat();
+        check(
+            &mut gaps,
+            name,
+            &[
+                ("text_primary", t.text_primary),
+                ("text_secondary", t.text_secondary),
+                ("text_tertiary", t.text_tertiary),
+            ],
+            &surfaces,
+            TEXT,
+            // The only tertiary text on a raised surface is a menu item's
+            // shortcut, and that is text_secondary while the item is
+            // highlighted or pressed.
+            &[("text_tertiary", "raised+pressed")],
+        );
+
+        // State colours used as text. They are never in a field.
+        let surfaces = [&chrome[..], &sheet, &raised, &selected].concat();
+        check(
+            &mut gaps,
+            name,
+            &[
+                ("accent_text", t.accent_text),
+                ("state_downloading", t.state_downloading),
+                ("state_done", t.state_done),
+                ("state_failed", t.state_failed),
+                ("state_warning", t.state_warning),
+                ("state_paused", t.state_paused),
+                ("state_queued", t.state_queued),
+            ],
+            &surfaces,
+            TEXT,
+            // A queued state never sits on a raised surface.
+            &[("state_queued", "raised+pressed")],
+        );
+
+        // File-type glyphs. On a raised surface they are never pressed.
+        let surfaces = [&chrome[..], &sheet, &selected, &raised[..2]].concat();
+        check(
+            &mut gaps,
+            name,
+            &[
+                ("type_video", t.type_video),
+                ("type_audio", t.type_audio),
+                ("type_image", t.type_image),
+                ("type_archive", t.type_archive),
+                ("type_document", t.type_document),
+                ("type_app", t.type_app),
+                ("type_other", t.type_other),
+            ],
+            &surfaces,
+            EDGE,
+            &[],
+        );
+
+        // Control edges and fills against every surface and fill they can meet.
+        let surfaces = [&chrome[..], &sheet, &raised, &[field], &selected].concat();
+        check(
+            &mut gaps,
+            name,
+            &[
+                ("border_control", t.border_control),
+                ("border_strong", t.border_strong),
+                ("focus_ring", t.focus_ring),
+                ("accent", t.accent),
+                ("danger_fill", t.danger_fill),
+            ],
+            &surfaces,
+            EDGE,
+            // A hovered or pressed control draws its own edge in
+            // border_strong, and nothing with a border_control edge sits
+            // inside a hovered or pressed thing on chrome.
+            &[
+                ("border_control", "chrome+hover"),
+                ("border_control", "chrome+pressed"),
+            ],
+        );
+
+        // Chart lines.
+        check(
+            &mut gaps,
+            name,
+            &[
+                ("chart_down", t.chart_down),
+                ("chart_up", t.chart_up),
+                ("chart_limit", t.chart_limit),
+            ],
+            &[chrome[0], sheet[0]],
+            EDGE,
+            &[],
+        );
+
+        // Labels on the filled buttons, in all three states of the fill.
+        check(
+            &mut gaps,
+            name,
+            &[("text_on_accent", t.text_on_accent)],
+            &[
+                rest("accent", t.accent),
+                rest("accent_hover", t.accent_hover),
+                rest("accent_pressed", t.accent_pressed),
+            ],
+            TEXT,
+            &[],
+        );
+        check(
+            &mut gaps,
+            name,
+            &[("text_on_danger", t.text_on_danger)],
+            &[
+                rest("danger_fill", t.danger_fill),
+                rest("danger_fill_hover", t.danger_fill_hover),
+                rest("danger_fill_pressed", t.danger_fill_pressed),
+            ],
+            TEXT,
+            &[],
+        );
+
+        // Banners and tags: text and the matching state colour on each tint.
+        for (tint_name, tint, state_name, state) in [
+            (
+                "danger_subtle",
+                t.danger_subtle,
+                "state_failed",
+                t.state_failed,
+            ),
+            (
+                "warning_subtle",
+                t.warning_subtle,
+                "state_warning",
+                t.state_warning,
+            ),
+            ("info_subtle", t.info_subtle, "accent_text", t.accent_text),
+        ] {
+            check(
+                &mut gaps,
+                name,
+                &[
+                    ("text_primary", t.text_primary),
+                    ("text_secondary", t.text_secondary),
+                    (state_name, state),
+                ],
+                &[rest(tint_name, tint)],
+                TEXT,
+                &[],
+            );
+        }
+
+        // Selected text in a field.
+        check(
+            &mut gaps,
+            name,
+            &[("text_primary", t.text_primary)],
+            &[rest("text_selection", t.text_selection)],
+            TEXT,
+            &[],
+        );
+
+        // The bar's colours on both tracks. A retrying range is only drawn in
+        // the details bar, which is never in a selected row.
+        let on_bar = [
+            ("seg_done", t.seg_done),
+            ("seg_paused", t.seg_paused),
+            ("seg_done_ok", t.seg_done_ok),
+            ("seg_head", t.seg_head),
+            ("seg_retry", t.seg_retry),
+        ];
+        let track = rest("seg_empty", t.seg_empty);
+        let track_selected = rest("seg_empty_selected", t.seg_empty_selected);
+        check(&mut gaps, name, &on_bar, &[track], EDGE, &[]);
+        check(&mut gaps, name, &on_bar[..4], &[track_selected], EDGE, &[]);
+
+        // Disabled text only sits on these four surfaces.
+        check(
+            &mut gaps,
+            name,
+            &[("text_disabled", t.text_disabled)],
+            &[chrome[0], sheet[0], raised[0], field],
+            DISABLED,
+            &[],
+        );
+
+        // Each track against the row fills it rests on: a row at rest, a
+        // hovered row, a selected row and a selected row under the pointer.
+        check(
+            &mut gaps,
+            name,
+            &[("seg_empty", t.seg_empty)],
+            &sheet[..2],
+            TRACK,
+            &[],
+        );
+        check(
+            &mut gaps,
+            name,
+            &[("seg_empty_selected", t.seg_empty_selected)],
+            &selected,
+            TRACK,
+            &[],
+        );
+        gaps
+    }
+
+    #[test]
+    fn every_pair_of_the_dark_theme_has_enough_contrast() {
+        let gaps = contrast_gaps("dark", &Theme::dark());
+        assert!(gaps.is_empty(), "{}", gaps.join("\n"));
+    }
+
+    #[test]
+    fn every_pair_of_the_light_theme_has_enough_contrast() {
+        let gaps = contrast_gaps("light", &Theme::light());
+        assert!(gaps.is_empty(), "{}", gaps.join("\n"));
+    }
+
+    /// The formula against figures printed in the design system, so a slip in
+    /// the luminance or the compositing cannot make the two tests above pass.
+    #[test]
+    fn the_formula_gives_the_documented_figures() {
+        let close = |got: f64, documented: f64| (got - documented).abs() < 0.006;
+        let (dark, light) = (Theme::dark(), Theme::light());
+
+        assert!(close(ratio([0, 0, 0], [255, 255, 255]), 21.0));
+        assert!(close(
+            ratio(rgb8(dark.text_primary), rgb8(dark.bg_chrome)),
+            15.32
+        ));
+        assert!(close(
+            ratio(rgb8(light.text_primary), rgb8(light.bg_sheet)),
+            16.64
+        ));
+        // The composites printed in section 2.1.
+        assert_eq!(over(dark.fill_hover, dark.bg_sheet), [0x29, 0x27, 0x25]);
+        assert_eq!(over(dark.fill_pressed, dark.bg_raised), [0x3B, 0x39, 0x36]);
+        assert_eq!(over(light.fill_hover, light.bg_chrome), [0xE6, 0xE4, 0xDF]);
+        assert_eq!(over(light.fill_pressed, light.bg_sheet), [0xE7, 0xE6, 0xE4]);
+        // The lowest figures of the edge tables, both on a composite.
+        assert!(close(
+            ratio(
+                rgb8(dark.border_control),
+                over(dark.fill_pressed, dark.bg_raised)
+            ),
+            3.05
+        ));
+        assert!(close(
+            ratio(rgb8(light.border_control), rgb8(light.bg_selected_hover)),
+            3.10
+        ));
+        // A pair the tables rule out really is below the line.
+        assert!(
+            ratio(
+                rgb8(light.border_control),
+                over(light.fill_pressed, light.bg_chrome)
+            ) < EDGE
+        );
     }
 
     #[test]
