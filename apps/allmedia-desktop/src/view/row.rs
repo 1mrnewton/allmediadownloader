@@ -52,7 +52,11 @@ impl MainView {
             && self.selection.cursor() == Some(id);
         let (hover, pressed, selected_hover) = (t.fill_hover, t.fill_pressed, t.bg_selected_hover);
         let base = div()
-            .id(("row", ix))
+            // Known by the download, not by its place: when the list moves
+            // between press and release, the click must not land on the
+            // download that took the place. The parts inside need no more
+            // than a name, theirs begins with the row's.
+            .id(id.as_uuid())
             .group(ROW)
             .relative()
             .flex()
@@ -82,7 +86,7 @@ impl MainView {
                     .bg(t.border_hairline),
             )
             .child(slot(&row.job.name, t))
-            .child(name_column(row, ix, t));
+            .child(name_column(row, t));
         // Buttons show under the pointer and on a selected row.
         let shows = standing != Standing::Plain;
         let ring = has_ring.then(|| theme::focus_ring(Ring::Inside, 0., cx));
@@ -102,22 +106,20 @@ impl MainView {
                         // moves when the pointer arrives.
                         .child(
                             on_hover_unless(shows, div().size(px(CONTROL_MD)))
-                                .child(self.remove_button(id, ix, t, cx)),
+                                .child(self.remove_button(id, t, cx)),
                         )
-                        .child(
-                            ui::small_button(("retry", ix), "Retry", t).on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.toggle(id, cx);
-                                },
-                            )),
-                        ),
+                        .child(ui::small_button("retry", "Retry", t).on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle(id, cx);
+                            },
+                        ))),
                 )
                 .children(ring)
                 .into_any_element();
         }
 
-        let buttons = self.row_buttons(row, ix, t, cx);
+        let buttons = self.row_buttons(row, t, cx);
         // The track is drawn to stand out from the row it is on.
         let on_row = Theme {
             seg_empty: match standing {
@@ -126,7 +128,7 @@ impl MainView {
             },
             ..*t
         };
-        base.child(progress_column(row, ix, columns, &on_row))
+        base.child(progress_column(row, columns, &on_row))
             .child(rate_column(row, t))
             .map(|base| {
                 let buttons = div().flex().items_center().gap(px(SP_4)).children(buttons);
@@ -181,17 +183,11 @@ impl MainView {
     }
 
     /// The row's first action, then removing it.
-    fn row_buttons(
-        &self,
-        row: &Row,
-        ix: usize,
-        t: &Theme,
-        cx: &mut Context<Self>,
-    ) -> Vec<Stateful<Div>> {
+    fn row_buttons(&self, row: &Row, t: &Theme, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
         let id = row.job.id;
         let mut buttons = Vec::new();
         if let Some(action) = row.action() {
-            let button = ui::icon_button(("action", ix), action.icon(), CONTROL_MD, true, t);
+            let button = ui::icon_button("action", action.icon(), CONTROL_MD, true, t);
             buttons.push(match action {
                 Action::Pause | Action::Resume | Action::Retry => {
                     button.on_click(cx.listener(move |this, _, _, cx| {
@@ -213,20 +209,14 @@ impl MainView {
                 }
             });
         }
-        buttons.push(self.remove_button(id, ix, t, cx));
+        buttons.push(self.remove_button(id, t, cx));
         buttons
     }
 
     /// Stands where the row menu's button will be, until there is a row
     /// menu to hold Remove.
-    fn remove_button(
-        &self,
-        id: JobId,
-        ix: usize,
-        t: &Theme,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        ui::icon_button(("remove", ix), "close", CONTROL_MD, true, t).on_click(cx.listener(
+    fn remove_button(&self, id: JobId, t: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
+        ui::icon_button("remove", "close", CONTROL_MD, true, t).on_click(cx.listener(
             move |this, _, _, cx| {
                 cx.stop_propagation();
                 this.remove(id, cx);
@@ -273,12 +263,12 @@ fn two_lines() -> Div {
     div().flex().flex_col().gap(px(SP_2))
 }
 
-fn name_column(row: &Row, ix: usize, t: &Theme) -> Div {
+fn name_column(row: &Row, t: &Theme) -> Div {
     let state = row.state();
     let color = tone_color(state.tone(), t);
     let facts = row.facts();
     let mark = if state.is_busy() {
-        ui::spinner(("spinner", ix), color).into_any_element()
+        ui::spinner("spinner", color).into_any_element()
     } else {
         ui::mark(state.mark(), color).into_any_element()
     };
@@ -320,7 +310,7 @@ fn name_column(row: &Row, ix: usize, t: &Theme) -> Div {
         )
 }
 
-fn progress_column(row: &Row, ix: usize, columns: Columns, t: &Theme) -> Div {
+fn progress_column(row: &Row, columns: Columns, t: &Theme) -> Div {
     let fill = match row.bar() {
         Bar::None => None,
         Bar::Empty => Some(BarFill::Empty),
@@ -352,8 +342,8 @@ fn progress_column(row: &Row, ix: usize, columns: Columns, t: &Theme) -> Div {
                     // The completion step never takes up the clock of the
                     // bar that crossed the track before it.
                     let id = match fill {
-                        BarFill::Completed => ("bar-done", ix),
-                        _ => ("bar", ix),
+                        BarFill::Completed => "bar-done",
+                        _ => "bar",
                     };
                     ui::segment_bar(id, fill, t)
                 })),
