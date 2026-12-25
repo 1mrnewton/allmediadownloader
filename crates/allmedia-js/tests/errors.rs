@@ -134,7 +134,7 @@ fn a_thrown_value_that_is_not_an_error_is_described() {
 }
 
 #[test]
-fn describing_a_thrown_value_runs_none_of_the_scripts_code() {
+fn describing_a_thrown_value_calls_neither_its_tostring_nor_its_valueof() {
     let mut js = sandbox();
     // The thrown object would count every attempt to turn it into text.
     let error = js
