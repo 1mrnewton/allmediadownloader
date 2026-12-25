@@ -607,6 +607,10 @@ impl Element for TextElement {
 impl Render for TextInput {
     /// Draws only the text; the caller supplies the field around it.
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The Edit menu offers what has a handler here, so what would do
+        // nothing has none.
+        let has_text = !self.content.is_empty();
+        let has_selection = !self.selected_range.is_empty();
         div()
             .flex()
             .flex_1()
@@ -619,14 +623,19 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::right))
             .on_action(cx.listener(Self::select_left))
             .on_action(cx.listener(Self::select_right))
-            .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::home))
             .on_action(cx.listener(Self::end))
             .on_action(cx.listener(Self::enter))
             .on_action(cx.listener(Self::show_character_palette))
             .on_action(cx.listener(Self::paste))
-            .on_action(cx.listener(Self::cut))
-            .on_action(cx.listener(Self::copy))
+            .when(has_text, |field| {
+                field.on_action(cx.listener(Self::select_all))
+            })
+            .when(has_selection, |field| {
+                field
+                    .on_action(cx.listener(Self::cut))
+                    .on_action(cx.listener(Self::copy))
+            })
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
