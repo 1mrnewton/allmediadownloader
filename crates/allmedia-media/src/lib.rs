@@ -3,3 +3,7 @@
 //!
 //! This crate holds no backend: it never muxes, decodes or starts a process.
 //! A backend lives in its own crate and implements the trait defined here.
+
+mod codec;
+
+pub use codec::VideoCodec;
