@@ -1,0 +1,24 @@
+[package]
+name = "allmedia-native-host"
+description = "Passes the browser extension's requests on to the running All Media Downloader."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+publish = false
+
+[dependencies]
+# The way to the running app. By path: only the apps use it.
+allmedia-ipc = { path = "../../crates/allmedia-ipc" }
+serde.workspace = true
+# Raw values keep the fields of a message apart, so that a message with one
+# broken field still tells its id and gets its answer.
+serde_json = { workspace = true, features = ["raw_value"] }
+# What allmedia-ipc runs on.
+tokio.workspace = true
+
+[lints]
+workspace = true
