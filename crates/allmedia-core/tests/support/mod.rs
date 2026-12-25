@@ -23,8 +23,8 @@ use allmedia_testkit::Server;
 pub(crate) const KIB: usize = 1024;
 
 /// A folder for one test, inside the build's `target/` folder so nothing is
-/// written elsewhere on the machine. It is deleted when the test passes and
-/// kept for a look when it fails.
+/// written elsewhere on the machine. It is deleted when the test ends,
+/// whether it passed or failed.
 pub(crate) struct TestDir(PathBuf);
 
 impl std::ops::Deref for TestDir {
@@ -37,8 +37,15 @@ impl std::ops::Deref for TestDir {
 
 impl Drop for TestDir {
     fn drop(&mut self) {
-        if !std::thread::panicking() {
-            let _ = std::fs::remove_dir_all(&self.0);
+        // After a failure the core may still be running and put a file into
+        // a folder that is being emptied.
+        for _ in 0..20 {
+            match std::fs::remove_dir_all(&self.0) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => return,
+            }
         }
     }
 }

@@ -15,6 +15,30 @@ use allmedia_store::Store;
 use allmedia_testkit::{Page, ServerConfig, serve, serve_pages};
 use support::*;
 
+#[test]
+fn the_folder_of_a_test_goes_with_it_also_when_it_fails() {
+    let fill = |name: &str| {
+        let dir = temp_dir(name);
+        std::fs::create_dir_all(dir.join("downloads")).unwrap();
+        std::fs::write(dir.join("downloads/a.bin"), "x").unwrap();
+        dir
+    };
+    let passed = fill("folder-passed");
+    let path = passed.to_path_buf();
+    drop(passed);
+    assert!(!path.exists());
+
+    let path = std::sync::Mutex::new(std::path::PathBuf::new());
+    let failed = std::panic::catch_unwind(|| {
+        let dir = fill("folder-failed");
+        *path.lock().unwrap() = dir.to_path_buf();
+        assert!(!dir.exists(), "made to fail");
+    });
+    assert!(failed.is_err());
+    let path = path.lock().unwrap();
+    assert!(path.is_absolute() && !path.exists());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn downloads_and_reports_events() {
     let server = serve(ServerConfig::new(600 * KIB)).await;

@@ -55,17 +55,24 @@ mod tests {
 
     #[test]
     fn numbering_skips_files_and_other_jobs() {
-        let dir = std::env::temp_dir().join(format!("amd-naming-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        /// Deleted at the end, also when the test fails.
+        struct Folder(PathBuf);
+        impl Drop for Folder {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let folder =
+            Folder(std::env::temp_dir().join(format!("amd-naming-{}", std::process::id())));
+        let dir = folder.0.as_path();
+        std::fs::create_dir_all(dir).unwrap();
         std::fs::write(dir.join("a.zip"), b"").unwrap();
         let reserved = dir.join("a (1).zip");
 
-        let got = unique_dest(&dir, "a.zip", &[reserved.as_path()]);
+        let got = unique_dest(dir, "a.zip", &[reserved.as_path()]);
         assert_eq!(got, dir.join("a (2).zip"));
-        assert_eq!(unique_dest(&dir, "b.zip", &[]), dir.join("b.zip"));
-        assert_eq!(unique_dest(&dir, "README", &[]), dir.join("README"));
-
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(unique_dest(dir, "b.zip", &[]), dir.join("b.zip"));
+        assert_eq!(unique_dest(dir, "README", &[]), dir.join("README"));
     }
 
     #[test]

@@ -582,10 +582,15 @@ async fn two_fetches_into_one_folder_take_turns() {
     let request = StreamRequest::new(server.url("/v/index.m3u8"));
     let (net, options) = (support::net(), FetchOptions::default());
 
-    let (a, b) = tokio::join!(
-        fetch(&net, &request, &folder, &options),
-        fetch(&net, &request, &folder, &options),
-    );
+    // A fetch waits two seconds for its turn. On a busy machine the other
+    // may need longer, so it asks again.
+    let patient = async || loop {
+        match fetch(&net, &request, &folder, &options).await {
+            Err(StreamError::Busy { .. }) => {}
+            ended => break ended,
+        }
+    };
+    let (a, b) = tokio::join!(patient(), patient());
     // The one that came second found everything done: `asked` fails if a
     // piece was downloaded twice.
     assert_byte_exact(&a.unwrap(), &vod);

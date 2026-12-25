@@ -11,8 +11,9 @@ pub enum CoreError {
     Net(allmedia_net::NetError),
     Io(String),
     InvalidUrl(String),
-    /// [`crate::CoreConfig::format`] or [`crate::AddRequest::format`] isn't
-    /// a valid selector.
+    /// [`crate::CoreConfig::format`], [`crate::AddRequest::format`] or a
+    /// [`crate::Choice`] isn't a valid selector, or a choice names a format
+    /// the job doesn't have.
     InvalidFormat(String),
     NoSuchJob(JobId),
     /// The action doesn't apply in the job's current state (e.g. resuming a
@@ -26,9 +27,14 @@ pub enum CoreError {
         refused: usize,
         of: usize,
     },
-    /// Looking at a link failed ([`crate::CoreHandle::inspect`]): what kind
-    /// of failure it was, and the words for the user.
+    /// Looking at a link failed ([`crate::CoreHandle::inspect`],
+    /// [`crate::CoreHandle::choices`]), or a choice can't be downloaded
+    /// ([`crate::CoreHandle::choose`]): what kind of failure it is, and the
+    /// words for the user.
     Failed(Failure),
+    /// The core has stopped, but not everything was saved
+    /// ([`crate::CoreHandle::shutdown`]). Says what went wrong.
+    NotSaved(String),
     /// The core has stopped.
     Shutdown,
 }
@@ -50,6 +56,9 @@ impl fmt::Display for CoreError {
                 of,
             } => write!(f, "{refused} of {of} downloads couldn't be {action}"),
             Self::Failed(e) => e.fmt(f),
+            Self::NotSaved(why) => {
+                write!(f, "the downloader stopped without saving everything: {why}")
+            }
             Self::Shutdown => f.write_str("the downloader has stopped"),
         }
     }

@@ -5,7 +5,7 @@
 
 mod support;
 
-use std::sync::atomic::Ordering;
+use std::{sync::atomic::Ordering, time::Duration};
 
 use allmedia_core::{AddRequest, Core, CoreEvent, FailureKind, JobDetails, JobState};
 use allmedia_extract::{Extraction, types::Thumbnail};
@@ -123,8 +123,11 @@ async fn queued_jobs_know_their_place() {
         [None, None, Some(1), Some(2)]
     );
     let mut told = Vec::new();
-    while let Ok(event) = events.try_recv() {
-        if let CoreEvent::Changed(j) = event {
+    while told.len() < 3 {
+        let event = tokio::time::timeout(Duration::from_secs(10), events.recv())
+            .await
+            .expect("not every job was told its place");
+        if let CoreEvent::Changed(j) = event.unwrap() {
             told.push((j.id, j.state, j.details.queue_position));
         }
     }

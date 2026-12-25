@@ -4,7 +4,7 @@ use std::{error::Error, fmt};
 
 use allmedia_engine::EngineError;
 use allmedia_extract::ExtractError;
-use allmedia_net::{NetError, StatusCode};
+use allmedia_net::{NetError, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use tracing::error;
 
@@ -68,7 +68,9 @@ pub enum FailureKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure {
     pub kind: FailureKind,
-    /// A sentence for the user, without a full stop.
+    /// A sentence for the user, without a full stop. A link in it has lost
+    /// its query and login, which can hold secrets: the words are saved,
+    /// shown and logged.
     pub message: String,
 }
 
@@ -76,9 +78,57 @@ impl Failure {
     pub(crate) fn new(kind: FailureKind, message: impl Into<String>) -> Self {
         Self {
             kind,
-            message: message.into(),
+            message: shorten_links(&message.into()),
         }
     }
+}
+
+/// `text` with every link in it cut down to its scheme, host and path.
+///
+/// Done for all words at one place: links get into them from the errors of
+/// extractors, of the engine, and from what a site itself says.
+fn shorten_links(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(colon) = rest.find("://") {
+        let before = &rest[..colon];
+        let scheme = before
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || "+-.".contains(c)))
+            // The character found can be longer than a byte.
+            .map_or(0, |i| {
+                i + before[i..].chars().next().map_or(1, char::len_utf8)
+            });
+        out.push_str(&rest[..scheme]);
+        let link = &rest[scheme..];
+        // A `Url` writes none of these as they are. It does write a backtick
+        // into a query, so that one ends no link.
+        let end = link
+            .find(|c: char| c.is_whitespace() || "\"<>".contains(c))
+            .unwrap_or(link.len());
+        // The punctuation of the sentence is not the link's.
+        let end = link[..end]
+            .trim_end_matches([')', '\'', '`', ',', '.', ';', ':'])
+            .len()
+            .max(colon - scheme + "://".len());
+        out.push_str(&shorten_link(&link[..end]));
+        rest = &link[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn shorten_link(link: &str) -> String {
+    let Ok(mut url) = Url::parse(link) else {
+        // Not a link after all, or one too odd to tell its parts apart.
+        let scheme = link.split("://").next().unwrap_or_default();
+        return format!("{scheme}://...");
+    };
+    url.set_query(None);
+    url.set_fragment(None);
+    // These fail only for links that cannot carry a login.
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.into()
 }
 
 impl fmt::Display for Failure {
@@ -171,8 +221,6 @@ impl From<EngineError> for Failure {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use allmedia_net::Url;
-
     use super::*;
 
     fn url() -> Url {
@@ -213,6 +261,70 @@ mod tests {
             let failure = Failure::from(error);
             assert_eq!(failure.kind, kind, "{text}");
             assert_eq!(failure.message, text, "the words stay the error's own");
+        }
+    }
+
+    #[test]
+    fn links_in_the_words_lose_their_secrets() {
+        let cases = [
+            ("the disk is full", "the disk is full"),
+            (
+                "no video or audio found on https://me:pw@site.example/watch/1?sig=abc&e=1#t",
+                "no video or audio found on https://site.example/watch/1",
+            ),
+            (
+                "timed out (http://127.0.0.1:81/a?k=1), then https://b.example/c'd?k=2.",
+                "timed out (http://127.0.0.1:81/a), then https://b.example/c'd.",
+            ),
+            (
+                "said \"see https://b.example/x?k=(1)&e=2\" and left",
+                "said \"see https://b.example/x\" and left",
+            ),
+            (
+                "nothing on http://127.0.0.1:81/blog?k=a`t0psecret, sorry",
+                "nothing on http://127.0.0.1:81/blog, sorry",
+            ),
+            (
+                "open `https://b.example/x?k=1` first",
+                "open `https://b.example/x` first",
+            ),
+            (
+                "Zugriff auf\u{a0}…https://b.example/?k",
+                "Zugriff auf\u{a0}…https://b.example/",
+            ),
+            ("odd: http://?k=1 and ://?k=2", "odd: http://... and ://..."),
+            ("cut off at https://", "cut off at https://..."),
+        ];
+        for (text, want) in cases {
+            assert_eq!(Failure::new(FailureKind::Other, text).message, want);
+        }
+
+        // Whatever a query holds, as a `Url` writes it.
+        let odd: String = (' '..='~').filter(|c| *c != '#').collect();
+        let url = Url::parse(&format!("https://b.example/x?{odd}secret")).unwrap();
+        assert_eq!(
+            Failure::new(FailureKind::Other, format!("no media on {url}")).message,
+            "no media on https://b.example/x"
+        );
+
+        // Whichever way a link gets into an error.
+        let link = || Url::parse("https://me:pw@site.example/watch/1?sig=abc").unwrap();
+        for error in [
+            ExtractError::Unsupported(link()),
+            ExtractError::NoMedia(link()),
+            ExtractError::PlainFile(link()),
+            ExtractError::RedirectLoop(link()),
+            ExtractError::parse("site", format!("no data on {}", link())),
+            ExtractError::Refused(format!("open {} in the app", link())),
+        ] {
+            let message = Failure::from(error).message;
+            assert!(
+                message.contains("https://site.example/watch/1"),
+                "{message}"
+            );
+            for secret in ["?", "@", "abc", "pw"] {
+                assert!(!message.contains(secret), "{message}");
+            }
         }
     }
 

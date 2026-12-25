@@ -100,6 +100,15 @@ impl Source for PageSource {
                     Ok(found.request)
                 }
                 Err(failure) => {
+                    // A direct link to a media file is its own page, and a
+                    // page can go the way of its links. Either way what the
+                    // user has is a link that no longer works, not a server
+                    // that is broken.
+                    let failure = if looked.refused {
+                        Failure::from(EngineError::LinkExpired)
+                    } else {
+                        failure
+                    };
                     warn!(page = %self.link.url, kind = ?failure.kind, "no fresh link: {failure}");
                     *self.failure() = Some(failure);
                     Err(EngineError::LinkExpired)
