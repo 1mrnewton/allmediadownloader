@@ -95,7 +95,7 @@ impl Extractor for Reddit {
         Box::pin(async move {
             match classify(url) {
                 Some(Link::Post { community, id }) => post(cx, community.as_deref(), &id).await,
-                Some(Link::Video(_)) => Err(ExtractError::NotSupported("Reddit video links")),
+                Some(Link::Video(id)) => video(cx, &id, url).await,
                 Some(Link::Share) => Err(ExtractError::NotSupported("Reddit share links")),
                 None => Err(ExtractError::Unsupported(url.clone())),
             }
@@ -142,6 +142,40 @@ async fn post(
         Err(ExtractError::LoginRequired) => Err(reason),
         Err(e) => Err(e),
     }
+}
+
+/// Fetches a hosted video by its own id. Reddit redirects it to its post; if
+/// that is refused, the video's manifests are still there, only without a
+/// title.
+async fn video(cx: &ExtractCx, id: &str, link: &Url) -> Result<Extraction, ExtractError> {
+    let base = cx.patches().str(ID, "web_base", WEB_BASE);
+    match fetch(cx, &address(&format!("{base}/video/{id}"))?).await {
+        Ok((landed, _)) => {
+            if let Some(Link::Post { community, id }) = classify(&landed) {
+                return post(cx, community.as_deref(), &id).await;
+            }
+        }
+        Err(e @ ExtractError::RateLimited) => return Err(e),
+        Err(_) => {}
+    }
+
+    let formats = manifests(id, FormatKind::Muxed, cx.patches());
+    let hls = formats
+        .first()
+        .ok_or_else(|| ExtractError::parse(ID, "no link for the video"))?;
+    // Answers 403 for a video that doesn't exist.
+    fetch(cx, &hls.url).await.map_err(|e| match e {
+        ExtractError::LoginRequired => ExtractError::NotFound,
+        e => e,
+    })?;
+    let title = format!("Reddit video {id}");
+    Ok(Extraction::Media(Box::new(new_media(
+        ID,
+        id,
+        title,
+        link.clone(),
+        formats,
+    ))))
 }
 
 fn address(url: &str) -> Result<Url, ExtractError> {
