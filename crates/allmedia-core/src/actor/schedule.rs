@@ -1,0 +1,256 @@
+//! The queue and the life of a run: starting queued jobs, and the messages a
+//! job's task sends back until it has finished.
+
+use std::path::{Path, PathBuf};
+
+use allmedia_engine::{
+    Outcome, ProbeInfo, ResumeState, SourceRequest, SpeedMeter, sanitize_filename,
+};
+use allmedia_net::Url;
+use allmedia_store::{JobId, JobState, ProgressUpdate};
+use tracing::{info, warn};
+
+use super::{Actor, Phase, Run, failed, resume_update};
+use crate::{
+    naming::unique_dest,
+    task::{Internal, JobTask},
+};
+
+impl Actor {
+    /// Starts queued jobs, oldest first, while there are free slots.
+    pub(super) async fn schedule(&mut self) {
+        if self.shutdown.is_some() {
+            return;
+        }
+        let mut running = self.jobs.values().filter(|e| e.run.is_some()).count();
+        for id in self.order.clone() {
+            if running >= self.max_active {
+                break;
+            }
+            let ready = self.jobs.get(&id).is_some_and(|e| {
+                e.run.is_none() && e.removing.is_none() && e.rec.state == JobState::Queued
+            });
+            if ready {
+                self.start(id).await;
+                running += 1;
+            }
+        }
+    }
+
+    async fn start(&mut self, id: JobId) {
+        let Some(entry) = self.jobs.get(&id) else {
+            return;
+        };
+        let url = match Url::parse(&entry.rec.url) {
+            Ok(u) => u,
+            Err(e) => {
+                self.set_state(id, failed(format!("invalid link: {e}")))
+                    .await;
+                return;
+            }
+        };
+        let resume = entry
+            .rec
+            .resume
+            .as_deref()
+            .and_then(|json| serde_json::from_str::<ResumeState>(json).ok());
+        let mut link = SourceRequest::new(url);
+        link.headers = entry.rec.headers.clone();
+        let job = JobTask {
+            id,
+            generation: self.next_generation,
+            engine: self.engine.clone(),
+            media: self.media.clone(),
+            itx: self.itx.clone(),
+            link,
+            connections: usize::from(entry.rec.connections.max(1)),
+            resume,
+        };
+        self.next_generation += 1;
+
+        let generation = job.generation;
+        let task = tokio::spawn(job.run());
+        if let Some(entry) = self.jobs.get_mut(&id) {
+            entry.meter = SpeedMeter::new();
+            entry.run = Some(Run {
+                generation,
+                task,
+                phase: Phase::Probing,
+                pause_requested: false,
+            });
+        }
+        self.set_state(id, JobState::Probing).await;
+    }
+
+    // ---- messages from download tasks -------------------------------------
+
+    pub(super) async fn internal(&mut self, msg: Internal) {
+        match msg {
+            Internal::NeedDest {
+                id,
+                generation,
+                probe,
+                name,
+                reply,
+            } => {
+                let dest = self.assign_dest(id, generation, &probe, name).await;
+                let _ = reply.send(dest);
+            }
+            Internal::Started {
+                id,
+                generation,
+                control,
+            } => {
+                let Some(run) = self.run_mut(id, generation) else {
+                    // Stale run: make sure it stops.
+                    control.pause();
+                    return;
+                };
+                if run.pause_requested {
+                    control.pause();
+                }
+                run.phase = Phase::Downloading(control);
+            }
+            Internal::Finished {
+                id,
+                generation,
+                result,
+            } => {
+                if self.run_mut(id, generation).is_some() {
+                    self.finished(id, result).await;
+                }
+            }
+        }
+    }
+
+    async fn assign_dest(
+        &mut self,
+        id: JobId,
+        generation: u64,
+        probe: &ProbeInfo,
+        media_name: Option<String>,
+    ) -> Option<PathBuf> {
+        if self.shutdown.is_some() {
+            return None;
+        }
+        let entry = self.jobs.get(&id)?;
+        let run = entry.run.as_ref().filter(|r| r.generation == generation)?;
+        if !matches!(run.phase, Phase::Probing) {
+            return None;
+        }
+        let rec = &entry.rec;
+
+        let dest = match &rec.dest {
+            // Resuming: keep the file we started.
+            Some(dest) => dest.clone(),
+            None => {
+                let name = [
+                    rec.filename.clone(),
+                    media_name,
+                    Some(probe.filename.clone()),
+                ]
+                .into_iter()
+                .flatten()
+                .map(|n| sanitize_filename(&n))
+                .find(|n| !n.is_empty())
+                .unwrap_or_else(|| "download".into());
+                let taken: Vec<&Path> = self
+                    .jobs
+                    .values()
+                    .filter(|e| e.rec.id != id)
+                    .filter_map(|e| e.rec.dest.as_deref())
+                    .collect();
+                unique_dest(&rec.dir, &name, &taken)
+            }
+        };
+        let name = dest
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+
+        if let Some(parent) = dest.parent()
+            && let Err(e) = std::fs::create_dir_all(parent)
+        {
+            let reason = format!("couldn't create {}: {e}", parent.display());
+            if let Some(entry) = self.jobs.get_mut(&id) {
+                entry.run = None;
+            }
+            self.set_state(id, failed(reason)).await;
+            self.schedule().await;
+            return None;
+        }
+
+        if let Err(e) = self
+            .store
+            .set_destination(id, name.clone(), dest.clone())
+            .await
+        {
+            warn!(%id, "couldn't save destination: {e}");
+        }
+        let entry = self.jobs.get_mut(&id)?;
+        entry.rec.filename = Some(name);
+        entry.rec.dest = Some(dest.clone());
+        if probe.total.is_some() {
+            entry.rec.total = probe.total;
+        }
+        if let Some(run) = &mut entry.run {
+            run.phase = Phase::Starting;
+        }
+        self.set_state(id, JobState::Downloading).await;
+        Some(dest)
+    }
+
+    async fn finished(&mut self, id: JobId, result: Result<Outcome, String>) {
+        let Some(entry) = self.jobs.get_mut(&id) else {
+            return;
+        };
+        let Some(run) = entry.run.take() else {
+            return;
+        };
+        let last_resume = match &run.phase {
+            Phase::Downloading(control) => control.resume_state(),
+            _ => None,
+        };
+
+        if let Some(delete_files) = entry.removing {
+            self.purge(id, delete_files).await;
+        } else {
+            let (update, state) = match result {
+                Ok(Outcome::Completed { bytes, .. }) => (
+                    ProgressUpdate {
+                        total: Some(bytes),
+                        downloaded: bytes,
+                        resume: None,
+                    },
+                    JobState::Completed,
+                ),
+                Ok(Outcome::Paused(state)) => {
+                    // Paused by shutdown: pick it up again on next start.
+                    let next = if self.shutdown.is_some() && !run.pause_requested {
+                        JobState::Queued
+                    } else {
+                        JobState::Paused
+                    };
+                    (resume_update(entry.rec.total, state.as_ref()), next)
+                }
+                Err(e) => {
+                    info!(%id, "download failed: {e}");
+                    (
+                        resume_update(entry.rec.total, last_resume.as_ref()),
+                        failed(e),
+                    )
+                }
+            };
+            entry.rec.total = update.total;
+            entry.rec.downloaded = update.downloaded;
+            entry.rec.resume.clone_from(&update.resume);
+            if let Err(e) = self.store.save_progress(vec![(id, update)]).await {
+                warn!(%id, "couldn't save progress: {e}");
+            }
+            self.set_state(id, state).await;
+        }
+
+        self.schedule().await;
+        self.check_shutdown();
+    }
+}
