@@ -6,9 +6,7 @@ use std::{
     sync::Arc,
 };
 
-use allmedia_engine::{
-    Outcome, ProbeInfo, ResumeState, SourceRequest, SpeedMeter, sanitize_filename,
-};
+use allmedia_engine::{Outcome, ProbeInfo, ResumeState, SpeedMeter, sanitize_filename};
 use allmedia_extract::Selector;
 use allmedia_net::Url;
 use allmedia_store::{JobId, JobState, ProgressUpdate};
@@ -18,7 +16,7 @@ use super::{Actor, Phase, Run, progress::resume_update};
 use crate::{
     Failure, FailureKind,
     failure::CRASHED,
-    media::{Facts, Plan},
+    media::{Facts, Plan, link_request},
     naming::unique_dest,
     task::{Internal, JobTask},
 };
@@ -87,8 +85,7 @@ impl Actor {
             selector,
             remembered: entry.meta.format.clone(),
         };
-        let mut link = SourceRequest::new(url);
-        link.headers = entry.rec.headers.clone();
+        let link = link_request(url, &entry.rec.headers);
         let job = JobTask {
             id,
             generation: self.next_generation,

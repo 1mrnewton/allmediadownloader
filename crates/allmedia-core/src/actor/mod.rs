@@ -56,7 +56,7 @@ use tracing::{debug, error, info, warn};
 use crate::{
     Command, CoreConfig, CoreError, CoreEvent, Failure, FailureKind, Inspection, JobDetails,
     JobView, Settings,
-    media::Media,
+    media::{Media, link_request},
     meta::JobMeta,
     naming::name_from_url,
     source::raised,
@@ -297,7 +297,11 @@ impl Actor {
             Command::List(reply) => {
                 let _ = reply.send(self.views());
             }
-            Command::Inspect(url, reply) => self.inspect(&url, reply),
+            Command::Inspect {
+                url,
+                headers,
+                reply,
+            } => self.inspect(&url, &headers, reply),
             Command::Settings(reply) => {
                 let _ = reply.send(self.settings());
             }
@@ -361,9 +365,14 @@ impl Actor {
 
     /// Looks at a link in a task of its own: the site may take seconds to
     /// answer, and the actor has jobs to mind. Nothing here touches a job.
-    fn inspect(&self, url: &str, mut reply: oneshot::Sender<Result<Inspection, CoreError>>) {
-        let url = match jobs::parse_link(url) {
-            Ok(url) => url,
+    fn inspect(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        mut reply: oneshot::Sender<Result<Inspection, CoreError>>,
+    ) {
+        let link = match jobs::parse_link(url) {
+            Ok(url) => link_request(url, headers),
             Err(e) => {
                 let _ = reply.send(Err(e));
                 return;
@@ -373,7 +382,7 @@ impl Actor {
         let mut closing = self.closing.subscribe();
         tokio::spawn(async move {
             // A second task, so that an extractor's crash is an answer too.
-            let look = tokio::spawn(async move { media.inspect(&engine, url).await });
+            let look = tokio::spawn(async move { media.inspect(&engine, link).await });
             let stop = look.abort_handle();
             let looked = tokio::select! {
                 looked = look => looked,

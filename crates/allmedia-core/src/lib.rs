@@ -134,6 +134,12 @@ impl CoreConfig {
 #[derive(Debug, Clone, Default)]
 pub struct AddRequest {
     pub url: String,
+    /// Request headers that came with the link, such as the `Cookie` and
+    /// `Referer` a browser had for it. They are sent with every request for
+    /// the link and, while its page is read and its media downloaded, to
+    /// the link's own origin (scheme, host and port), never to another.
+    /// Headers that belong to a single request (`Host`, `Range`,
+    /// `Accept-Encoding`, `Connection`) are left out.
     pub headers: Vec<(String, String)>,
     /// Folder; defaults to [`CoreConfig::download_dir`].
     pub dir: Option<PathBuf>,
@@ -247,7 +253,11 @@ pub(crate) enum Command {
         reply: oneshot::Sender<Result<(), CoreError>>,
     },
     List(oneshot::Sender<Vec<JobView>>),
-    Inspect(String, oneshot::Sender<Result<Inspection, CoreError>>),
+    Inspect {
+        url: String,
+        headers: Vec<(String, String)>,
+        reply: oneshot::Sender<Result<Inspection, CoreError>>,
+    },
     Settings(oneshot::Sender<Settings>),
     SetSpeedLimit(u64, oneshot::Sender<Result<(), CoreError>>),
     SetMaxActive(usize, oneshot::Sender<Result<(), CoreError>>),
@@ -372,8 +382,23 @@ impl CoreHandle {
     /// the same kind and words a download of it would fail with. A shutdown
     /// ends the look with [`CoreError::Shutdown`].
     pub async fn inspect(&self, url: &str) -> Result<Inspection, CoreError> {
+        self.inspect_with(url, Vec::new()).await
+    }
+
+    /// Like [`CoreHandle::inspect`], for a link that came with headers of
+    /// its own. They are used as [`AddRequest::headers`] are.
+    pub async fn inspect_with(
+        &self,
+        url: &str,
+        headers: Vec<(String, String)>,
+    ) -> Result<Inspection, CoreError> {
         let url = url.to_owned();
-        self.ask(|r| Command::Inspect(url, r)).await?
+        self.ask(|reply| Command::Inspect {
+            url,
+            headers,
+            reply,
+        })
+        .await?
     }
 
     pub async fn settings(&self) -> Result<Settings, CoreError> {

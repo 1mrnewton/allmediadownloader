@@ -123,9 +123,9 @@ impl Media {
     /// media on the page, the file a site shares there, or the link itself
     /// if it is an ordinary file.
     pub(crate) async fn resolve(&self, link: &SourceRequest, plan: &Plan) -> Looked {
-        let looked = match self.registry.extract(&self.cx, &link.url).await {
-            Ok(Extraction::Media(info)) => return media(&info, plan),
-            Ok(Extraction::File(file)) => shared_file(*file),
+        let looked = match self.extract(link).await {
+            Ok(Extraction::Media(info)) => return media(&info, plan, link),
+            Ok(Extraction::File(file)) => shared_file(*file, link),
             Ok(Extraction::Playlist(_)) => {
                 return Failure::new(
                     FailureKind::Unsupported,
@@ -153,9 +153,19 @@ impl Media {
         }
     }
 
-    /// What is behind `url`, without downloading it.
-    pub(crate) async fn inspect(&self, engine: &Engine, url: Url) -> Result<Inspection, Failure> {
-        match self.registry.extract(&self.cx, &url).await {
+    /// Looks at `link` with the headers that came with it.
+    async fn extract(&self, link: &SourceRequest) -> Result<Extraction, ExtractError> {
+        let cx = self.cx.with_link_headers(&link.url, &link.headers);
+        self.registry.extract(&cx, &link.url).await
+    }
+
+    /// What is behind `link`, without downloading it.
+    pub(crate) async fn inspect(
+        &self,
+        engine: &Engine,
+        link: SourceRequest,
+    ) -> Result<Inspection, Failure> {
+        match self.extract(&link).await {
             Ok(Extraction::Media(info)) => {
                 let pick = pick(&info, &self.selector).map(FormatPick::of);
                 Ok(Inspection::Media { info, pick })
@@ -164,7 +174,7 @@ impl Media {
             Ok(Extraction::Playlist(list)) => Ok(Inspection::Playlist(list)),
             Ok(Extraction::Redirect(url)) => Err(ExtractError::RedirectLoop(url).into()),
             Err(ExtractError::PlainFile(_)) => {
-                let probe = engine.probe(&UrlSource::new(url)).await?;
+                let probe = engine.probe(&UrlSource(link)).await?;
                 Ok(Inspection::Plain {
                     name: probe.filename,
                     size: probe.total,
@@ -182,6 +192,36 @@ impl std::fmt::Debug for Media {
         f.debug_struct("Media")
             .field("registry", &self.registry)
             .finish_non_exhaustive()
+    }
+}
+
+/// The request for a link the user gave. Of the headers that came with it,
+/// those that were only about the request they are from stay out.
+pub(crate) fn link_request(url: Url, headers: &[(String, String)]) -> SourceRequest {
+    headers
+        .iter()
+        .filter(|(name, _)| ExtractCx::forwards(name))
+        .fold(SourceRequest::new(url), |request, (name, value)| {
+            request.header(name.trim(), value)
+        })
+}
+
+/// Adds the headers that came with the user's link to the request for a file
+/// that was found behind it, if the file is on the link's own origin (scheme,
+/// host and port). What a user has for one site never goes to another because
+/// a page pointed there. A header the extractor set stays as it set it.
+fn add_link_headers(request: &mut SourceRequest, link: &SourceRequest) {
+    if request.url.origin() != link.url.origin() {
+        return;
+    }
+    let own = request.headers.len();
+    for (name, value) in &link.headers {
+        let set = request.headers[..own]
+            .iter()
+            .any(|(k, _)| k.trim().eq_ignore_ascii_case(name));
+        if !set {
+            request.headers.push((name.clone(), value.clone()));
+        }
     }
 }
 
@@ -222,10 +262,12 @@ fn label(format: &Format) -> String {
     label
 }
 
-/// A file a site shares on a page: its own link, headers and name.
-fn shared_file(file: FileInfo) -> Looked {
+/// A file a site shares on the page at `link`: its own link, headers and
+/// name.
+fn shared_file(file: FileInfo, link: &SourceRequest) -> Looked {
     let mut request = SourceRequest::new(file.url);
     request.headers = file.http_headers.into_iter().collect();
+    add_link_headers(&mut request, link);
     let name = file.name.trim();
     Looked {
         facts: Some(Facts {
@@ -239,8 +281,9 @@ fn shared_file(file: FileInfo) -> Looked {
     }
 }
 
-/// The download of one format of `info`, chosen by `plan`.
-fn media(info: &MediaInfo, plan: &Plan) -> Looked {
+/// The download of one format of `info`, the media at `link`, chosen by
+/// `plan`.
+fn media(info: &MediaInfo, plan: &Plan, link: &SourceRequest) -> Looked {
     let title = info.title.trim();
     let mut facts = Facts {
         title: (!title.is_empty()).then(|| title.to_owned()),
@@ -262,6 +305,7 @@ fn media(info: &MediaInfo, plan: &Plan) -> Looked {
             .chain(&format.http_headers)
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
+        add_link_headers(&mut request, link);
         // A link straight to a file: the server's filename is better than
         // one made up from the URL.
         let name = (format.url != info.webpage_url && !title.is_empty())
@@ -646,6 +690,53 @@ mod tests {
             failure.message,
             "the format this download started with (360p mp4) is no longer offered"
         );
+    }
+
+    #[test]
+    fn link_headers_join_a_request_to_the_links_origin() {
+        let given = |list: &[(&str, &str)]| -> Vec<(String, String)> {
+            list.iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let link = link_request(
+            Url::parse("https://site.example/watch/1").unwrap(),
+            &given(&[
+                ("Cookie", "a=1"),
+                (" cookie", "b=2"),
+                ("referer", "https://site.example/"),
+                ("Host", "site.example"),
+                ("Range", "bytes=5-"),
+            ]),
+        );
+        assert_eq!(
+            link.headers,
+            given(&[
+                ("Cookie", "a=1"),
+                ("cookie", "b=2"),
+                ("referer", "https://site.example/"),
+            ])
+        );
+
+        let file = |url: &str| {
+            let mut request = SourceRequest::new(Url::parse(url).unwrap())
+                .header("Referer", "https://site.example/player");
+            add_link_headers(&mut request, &link);
+            request.headers
+        };
+        let own = ("Referer", "https://site.example/player");
+        assert_eq!(
+            file("https://site.example/clip.mp4"),
+            given(&[own, ("Cookie", "a=1"), ("cookie", "b=2")]),
+            "the extractor's own Referer stays"
+        );
+        for elsewhere in [
+            "https://cdn.example/clip.mp4",
+            "http://site.example/clip.mp4",
+            "https://site.example:8443/clip.mp4",
+        ] {
+            assert_eq!(file(elsewhere), given(&[own]), "{elsewhere}");
+        }
     }
 
     #[test]
