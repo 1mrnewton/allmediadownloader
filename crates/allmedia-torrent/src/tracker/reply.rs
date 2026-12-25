@@ -101,7 +101,9 @@ pub struct Swarm {
 /// Gathers the peers of one reply and keeps out what is no use.
 #[derive(Default)]
 pub(super) struct Peers {
+    /// With their addresses as the tracker wrote them.
     kept: Vec<Peer>,
+    /// The same addresses in canonical form.
     seen: HashSet<SocketAddr>,
 }
 
@@ -114,15 +116,15 @@ impl Peers {
     /// nothing can be connected to at its address.
     pub(super) fn add(&mut self, ip: IpAddr, port: u16, id: Option<PeerId>) {
         // An IPv4 address in IPv6 clothes is the same peer.
-        let ip = ip.to_canonical();
-        let nowhere = ip.is_unspecified()
-            || ip.is_multicast()
-            || matches!(ip, IpAddr::V4(ip) if ip.is_broadcast());
+        let canonical = ip.to_canonical();
+        let nowhere = canonical.is_unspecified()
+            || canonical.is_multicast()
+            || matches!(canonical, IpAddr::V4(ip) if ip.is_broadcast());
         if port == 0 || nowhere || self.is_full() {
             return;
         }
-        let address = SocketAddr::new(ip, port);
-        if self.seen.insert(address) {
+        if self.seen.insert(SocketAddr::new(canonical, port)) {
+            let address = SocketAddr::new(ip, port);
             self.kept.push(Peer { address, id });
         }
     }
@@ -164,9 +166,26 @@ impl Peers {
         Ok(())
     }
 
+    /// The peers with canonical addresses, ready to connect to.
     pub(super) fn into_vec(self) -> Vec<Peer> {
-        self.kept
+        let peers = self.kept.into_iter();
+        peers
+            .map(|peer| Peer {
+                address: canonical(peer.address),
+                ..peer
+            })
+            .collect()
     }
+
+    /// The addresses in the form the tracker wrote them in.
+    pub(super) fn into_addresses(self) -> Vec<SocketAddr> {
+        self.kept.iter().map(|peer| peer.address).collect()
+    }
+}
+
+/// The address with an IPv4 address in IPv6 clothes made a plain one.
+pub(super) fn canonical(address: SocketAddr) -> SocketAddr {
+    SocketAddr::new(address.ip().to_canonical(), address.port())
 }
 
 /// Makes the text of a tracker fit to be shown. The readers are handed one of

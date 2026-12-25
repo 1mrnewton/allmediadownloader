@@ -24,10 +24,14 @@ const REPLIES: &[&[u8]] = &[
 ];
 
 const PACKETS: &[&[u8]] = &[
-    // Responses to transaction 7: connect, announce, scrape, error.
+    // Responses to transaction 7: connect, announce, announce over IPv6 with
+    // an IPv4 peer, scrape, error.
     b"\0\0\0\0\0\0\0\x07\x11\x22\x33\x44\x55\x66\x77\x88",
     b"\0\0\0\x01\0\0\0\x07\0\0\x07\x08\0\0\0\x03\0\0\x01\x02\
       \xc0\0\x02\x01\x1a\xe1\xc6\x33\x64\x07\0\x50\xc6\x33\x64\x07\0\x51",
+    b"\0\0\0\x01\0\0\0\x07\0\0\x07\x08\0\0\0\x03\0\0\x01\x02\
+      \0\0\0\0\0\0\0\0\0\0\xff\xff\xc0\0\x02\x01\x1a\xe1\
+      \x20\x01\x0d\xb8\0\0\0\0\0\0\0\0\0\0\0\x01\0\x50",
     b"\0\0\0\x02\0\0\0\x07\0\0\0\x01\0\0\0\x02\0\0\0\x03",
     b"\0\0\0\x03\0\0\0\x07unregistered torrent",
     // Requests: connect, announce with an option, scrape.

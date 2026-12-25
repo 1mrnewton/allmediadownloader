@@ -197,6 +197,31 @@ fn an_announce_response_with_ipv6_peers() {
 }
 
 #[test]
+fn an_ipv4_peer_among_ipv6_peers() {
+    let response = Response::Announce {
+        transaction_id: TRANSACTION,
+        interval: 1_800,
+        leechers: 3,
+        seeders: 258,
+        peers: ["[::ffff:192.0.2.1]:6881", "[2001:db8::1]:80"]
+            .map(|peer| peer.parse().unwrap())
+            .to_vec(),
+    };
+    check_response(
+        &response,
+        b"\x00\x00\x00\x01\xa1\xb2\xc3\xd4\x00\x00\x07\x08\x00\x00\x00\x03\x00\x00\x01\x02\
+          \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xc0\x00\x02\x01\x1a\xe1\
+          \x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x50",
+        Family::V6,
+    );
+    // Whoever connects gets the plain address.
+    let peers = response.into_reply().unwrap().peers;
+    let expected: SocketAddr = "192.0.2.1:6881".parse().unwrap();
+    assert_eq!(peers[0].address, expected);
+    assert!(peers[1].address.is_ipv6());
+}
+
+#[test]
 fn a_scrape_request() {
     let bytes = [
         &b"\x11\x22\x33\x44\x55\x66\x77\x88\x00\x00\x00\x02\xa1\xb2\xc3\xd4"[..],

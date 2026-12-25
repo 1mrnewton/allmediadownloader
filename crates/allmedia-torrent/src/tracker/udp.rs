@@ -23,7 +23,7 @@ use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 
 use super::link::Link;
-use super::reply::{Peers, Wording, message};
+use super::reply::{Peers, Wording, canonical, message};
 use super::{Announce, Error, Event, MAX_SCRAPE_HASHES, Peer, Reply, Swarm};
 use crate::{InfoHash, PeerId};
 
@@ -302,7 +302,9 @@ pub enum Response {
         seeders: u32,
         /// Peers to connect to. Reading keeps at most
         /// [`MAX_PEERS`](super::MAX_PEERS) and drops those that nothing can
-        /// connect to, such as port 0.
+        /// connect to, such as port 0. In a packet over IPv6 an IPv4 peer is
+        /// an IPv4-mapped address (`::ffff:192.0.2.1`), and stays one here;
+        /// [`Response::into_reply`] makes it a plain one.
         peers: Vec<SocketAddr>,
     },
     /// The answer to a scrape.
@@ -426,13 +428,12 @@ impl Response {
                     Family::V4 => peers.add_compact_v4(reader.rest)?,
                     Family::V6 => peers.add_compact_v6(reader.rest)?,
                 }
-                let peers = peers.into_vec();
                 Ok(Self::Announce {
                     transaction_id,
                     interval,
                     leechers,
                     seeders,
-                    peers: peers.iter().map(|peer| peer.address).collect(),
+                    peers: peers.into_addresses(),
                 })
             }
             action::SCRAPE => {
@@ -476,7 +477,10 @@ impl Response {
                 peers,
                 ..
             } => {
-                let peers = peers.into_iter().map(|address| Peer { address, id: None });
+                let peers = peers.into_iter().map(|address| Peer {
+                    address: canonical(address),
+                    id: None,
+                });
                 let mut reply = Reply::new(Some(interval.into()), None, peers.collect());
                 reply.complete = Some(seeders);
                 reply.incomplete = Some(leechers);
