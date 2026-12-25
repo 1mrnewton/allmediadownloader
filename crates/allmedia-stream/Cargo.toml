@@ -1,0 +1,28 @@
+[package]
+name = "allmedia-stream"
+description = "Brings an HLS stream's pieces to disk: in parallel, resumable, with bounds on what a server can make it do. Does not mux."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["hls", "m3u8", "download", "streaming", "segments"]
+categories = ["multimedia", "network-programming"]
+
+[dependencies]
+# The playlist parser: master and media playlists, byte ranges, keys.
+allmedia-hls = { path = "../allmedia-hls", version = "0.1.0" }
+# The shared HTTP client: per-host limits and retries of transport errors.
+allmedia-net = { path = "../allmedia-net", version = "0.1.0" }
+# Pieces are written with tokio's file API, on top of the workspace's set.
+tokio = { workspace = true, features = ["fs", "io-util"] }
+url.workspace = true
+
+[dev-dependencies]
+# The tests bring their own small HTTP server.
+tokio = { workspace = true, features = ["net"] }
+
+[lints]
+workspace = true

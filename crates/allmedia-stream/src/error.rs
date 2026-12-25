@@ -1,0 +1,341 @@
+//! Why a plan or a fetch ended without a result.
+
+use std::{error::Error, fmt, io, path::PathBuf};
+
+use allmedia_hls::HlsError;
+use allmedia_net::NetError;
+
+/// One piece of a stream: what a failure is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PieceId {
+    /// The initialization section (`EXT-X-MAP`).
+    Init,
+    /// A segment, by its place in the playlist counted from 0: the same
+    /// number as its index in [`Fetched::segments`](crate::Fetched::segments).
+    Segment(usize),
+}
+
+impl fmt::Display for PieceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Init => f.write_str("the initialization section"),
+            Self::Segment(index) => write!(f, "segment {index}"),
+        }
+    }
+}
+
+/// Why a plan or a fetch ended without a result.
+///
+/// The messages never print a link: signed links are secrets, and messages
+/// end up in logs. The link is still there for a caller that wants it, in
+/// the [`NetError`] some variants carry.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum StreamError {
+    /// A link is not `http` or `https`: the caller's own when `piece` is
+    /// `None`, otherwise a piece's.
+    BadLink {
+        /// The piece whose link it is.
+        piece: Option<PieceId>,
+    },
+    /// A request header cannot be sent as written. The text names it.
+    BadHeader(String),
+    /// The playlist could not be fetched.
+    Net(NetError),
+    /// The playlist was fetched and cannot be read.
+    Playlist(HlsError),
+    /// The playlist is longer than [`Limits::max_playlist_bytes`].
+    ///
+    /// [`Limits::max_playlist_bytes`]: crate::Limits::max_playlist_bytes
+    PlaylistTooLarge {
+        /// The limit that was passed, in bytes.
+        limit: u64,
+    },
+    /// The playlist has more segments than [`Limits::max_segments`].
+    ///
+    /// [`Limits::max_segments`]: crate::Limits::max_segments
+    TooManySegments {
+        /// The limit that was passed.
+        limit: usize,
+    },
+    /// [`fetch`](crate::fetch) was given a master playlist. Plan it and
+    /// fetch one of its variants.
+    NotMediaPlaylist,
+    /// The playlist is complete and lists no segment.
+    NoSegments,
+    /// The stream is still running (the playlist has no `EXT-X-ENDLIST`).
+    Live,
+    /// The stream is encrypted the ordinary way (`METHOD=AES-128`) and no
+    /// [`Decryptor`](crate::Decryptor) was given.
+    Encrypted,
+    /// A DRM system holds the key. Nothing is downloaded.
+    Drm {
+        /// The system's name, or the key format or method that gave it away.
+        system: String,
+    },
+    /// The playlist is well formed and asks for something this crate does
+    /// not do yet. The text says what.
+    Unsupported(&'static str),
+    /// The server refused with 401, 403 or 410: a signed link has run out.
+    /// Planning again gives fresh links, and a fetch into the same folder
+    /// then downloads only what is missing.
+    Expired {
+        /// The piece that was refused, or `None` for the playlist itself.
+        piece: Option<PieceId>,
+        /// The status the server answered with.
+        status: u16,
+    },
+    /// A piece could not be downloaded. The pieces already complete stay in
+    /// the folder for the next fetch.
+    Piece {
+        /// Which piece.
+        piece: PieceId,
+        /// How many times it was asked for.
+        tries: u32,
+        /// What went wrong the last time.
+        cause: PieceError,
+    },
+    /// More bytes than a limit allows: [`Limits::max_piece_bytes`] for the
+    /// byte range a playlist declares for `piece`, or
+    /// [`Limits::max_total_bytes`] for the whole stream when `piece` is
+    /// `None`.
+    ///
+    /// [`Limits::max_piece_bytes`]: crate::Limits::max_piece_bytes
+    /// [`Limits::max_total_bytes`]: crate::Limits::max_total_bytes
+    TooLarge {
+        /// The piece that is too large, or `None` for the stream as a whole.
+        piece: Option<PieceId>,
+        /// The limit that was passed, in bytes.
+        limit: u64,
+    },
+    /// A file or the folder could not be read or written.
+    Io {
+        /// The file or folder.
+        path: PathBuf,
+        /// What the system said.
+        source: io::Error,
+    },
+    /// The caller cancelled the fetch. Complete pieces stay in the folder.
+    Cancelled,
+}
+
+/// What went wrong with one piece.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum PieceError {
+    /// The server answered with this status, after the client's own
+    /// retries.
+    Status(u16),
+    /// The connection could not be made, or broke while the piece arrived.
+    Transport(NetError),
+    /// The piece ended before all of it had arrived.
+    Short {
+        /// How many bytes the piece has.
+        expected: u64,
+        /// How many arrived.
+        received: u64,
+    },
+    /// The server sent more than the piece may have: more than its byte
+    /// range, or more than [`Limits::max_piece_bytes`]. The download
+    /// stopped there.
+    ///
+    /// [`Limits::max_piece_bytes`]: crate::Limits::max_piece_bytes
+    TooLarge {
+        /// The most the piece may have, in bytes.
+        limit: u64,
+    },
+    /// The server did not answer the byte range that was asked for. The
+    /// text says how.
+    Range(&'static str),
+    /// The [`Decryptor`](crate::Decryptor) failed on the piece.
+    Decrypt(Box<dyn Error + Send + Sync>),
+}
+
+impl StreamError {
+    /// True for [`StreamError::Expired`]: the caller should plan again and
+    /// fetch into the same folder.
+    pub fn is_expired(&self) -> bool {
+        matches!(self, Self::Expired { .. })
+    }
+
+    /// The piece the error is about, when it is about one.
+    pub fn piece(&self) -> Option<PieceId> {
+        match self {
+            Self::Piece { piece, .. } => Some(*piece),
+            Self::BadLink { piece }
+            | Self::Expired { piece, .. }
+            | Self::TooLarge { piece, .. } => *piece,
+            _ => None,
+        }
+    }
+
+    pub(crate) fn io(path: impl Into<PathBuf>, source: io::Error) -> Self {
+        Self::Io {
+            path: path.into(),
+            source,
+        }
+    }
+}
+
+impl fmt::Display for StreamError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BadLink { piece: None } => f.write_str("the playlist link is not http or https"),
+            Self::BadLink { piece: Some(piece) } => {
+                write!(f, "the link of {piece} is not http or https")
+            }
+            Self::BadHeader(what) => write!(f, "a request header cannot be sent: {what}"),
+            Self::Net(error) => match error.status() {
+                Some(status) => write!(f, "the playlist could not be fetched: {status}"),
+                None => f.write_str("the playlist could not be fetched: network error"),
+            },
+            Self::Playlist(error) => write!(f, "the playlist cannot be read: {error}"),
+            Self::PlaylistTooLarge { limit } => {
+                write!(f, "the playlist is larger than {limit} bytes")
+            }
+            Self::TooManySegments { limit } => {
+                write!(f, "the playlist has more than {limit} segments")
+            }
+            Self::NotMediaPlaylist => {
+                f.write_str("this is a master playlist: plan it and fetch one of its variants")
+            }
+            Self::NoSegments => f.write_str("the playlist lists no segment"),
+            Self::Live => f.write_str("live streams aren't supported yet"),
+            Self::Encrypted => f.write_str("encrypted streams aren't supported yet"),
+            Self::Drm { system } => {
+                write!(
+                    f,
+                    "the stream is protected by DRM ({system}) and cannot be downloaded"
+                )
+            }
+            Self::Unsupported(what) => write!(f, "not supported yet: {what}"),
+            Self::Expired {
+                piece: None,
+                status,
+            } => {
+                write!(f, "the playlist link has expired (status {status})")
+            }
+            Self::Expired {
+                piece: Some(piece),
+                status,
+            } => write!(f, "the link of {piece} has expired (status {status})"),
+            Self::Piece {
+                piece,
+                tries,
+                cause,
+            } => {
+                let times = if *tries == 1 { "try" } else { "tries" };
+                write!(
+                    f,
+                    "{piece} could not be downloaded after {tries} {times}: {cause}"
+                )
+            }
+            Self::TooLarge {
+                piece: Some(piece),
+                limit,
+            } => write!(f, "{piece} is declared larger than {limit} bytes"),
+            Self::TooLarge { piece: None, limit } => {
+                write!(f, "the stream is larger than {limit} bytes")
+            }
+            Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
+            Self::Cancelled => f.write_str("the fetch was cancelled"),
+        }
+    }
+}
+
+impl Error for StreamError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Net(error) => Some(error),
+            Self::Playlist(error) => Some(error),
+            Self::Piece { cause, .. } => Some(cause),
+            Self::Io { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for PieceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Status(status) => write!(f, "the server answered {status}"),
+            Self::Transport(_) => f.write_str("the connection failed"),
+            Self::Short { expected, received } => {
+                write!(f, "{received} of {expected} bytes arrived")
+            }
+            Self::TooLarge { limit } => {
+                write!(f, "the server sent more than the {limit} bytes it may have")
+            }
+            Self::Range(how) => write!(f, "the byte range was not answered: {how}"),
+            Self::Decrypt(error) => write!(f, "it could not be decrypted: {error}"),
+        }
+    }
+}
+
+impl Error for PieceError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Transport(error) => Some(error),
+            Self::Decrypt(error) => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_refusals_say_what_the_brief_asks() {
+        assert_eq!(
+            StreamError::Live.to_string(),
+            "live streams aren't supported yet"
+        );
+        assert_eq!(
+            StreamError::Encrypted.to_string(),
+            "encrypted streams aren't supported yet"
+        );
+        let drm = StreamError::Drm {
+            system: "FairPlay".to_owned(),
+        };
+        assert_eq!(
+            drm.to_string(),
+            "the stream is protected by DRM (FairPlay) and cannot be downloaded"
+        );
+    }
+
+    #[test]
+    fn a_failed_piece_is_named_with_its_number() {
+        let error = StreamError::Piece {
+            piece: PieceId::Segment(17),
+            tries: 4,
+            cause: PieceError::Status(404),
+        };
+        assert_eq!(
+            error.to_string(),
+            "segment 17 could not be downloaded after 4 tries: the server answered 404"
+        );
+        assert_eq!(error.piece(), Some(PieceId::Segment(17)));
+        assert!(!error.is_expired());
+    }
+
+    #[test]
+    fn an_expired_link_says_so_and_can_be_told_apart() {
+        let error = StreamError::Expired {
+            piece: Some(PieceId::Init),
+            status: 403,
+        };
+        assert!(error.is_expired());
+        assert_eq!(
+            error.to_string(),
+            "the link of the initialization section has expired (status 403)"
+        );
+    }
+
+    #[test]
+    fn is_a_std_error_that_can_cross_threads() {
+        let boxed: Box<dyn Error + Send + Sync> = Box::new(StreamError::Cancelled);
+        assert_eq!(boxed.to_string(), "the fetch was cancelled");
+    }
+}
