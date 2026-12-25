@@ -294,25 +294,11 @@ impl<'a> Post<'a> {
 
     /// The video in `item` (the post itself or one slide), if it is one.
     fn video(&self, item: &Value, id: String, title: String, page: Url) -> Option<MediaInfo> {
-        let url = item["video_versions"]
-            .as_array()?
-            .iter()
-            .find_map(|version| link(&version["url"]))?;
-        let size = |name: &str| number(&item[name]).and_then(|n| u32::try_from(n).ok());
-        let (width, height) = size("original_width")
-            .zip(size("original_height"))
-            .map(|post| file_size(&url, post, self.patches))
-            .unzip();
-        // The page also carries a DASH manifest (`video_dash_manifest`)
-        // with more encodings. Only the video's length is read from it.
-        let format = Format {
-            width,
-            height,
-            note: (item["has_audio"] == false).then(|| "no sound".to_owned()),
-            ..new_format("video", url, "mp4")
-        };
-
-        let mut info = new_media(ID, id, title, page, vec![format]);
+        let formats = self.formats(item);
+        if formats.is_empty() {
+            return None;
+        }
+        let mut info = new_media(ID, id, title, page, formats);
         info.description = self.caption.clone();
         info.timestamp = number(&self.node["taken_at"]).and_then(|t| i64::try_from(t).ok());
         info.duration_ms = manifest_duration(&item["video_dash_manifest"]);
@@ -320,6 +306,50 @@ impl<'a> Post<'a> {
         info.thumbnails = covers(item);
         info.http_headers.insert("Referer".into(), self.referer());
         Some(info)
+    }
+
+    /// The progressive files of the video in `item`, worst to best. The
+    /// page also carries a DASH manifest (`video_dash_manifest`) with more
+    /// encodings; only the video's length is read from it.
+    fn formats(&self, item: &Value) -> Vec<Format> {
+        // The site lists "versions" by a type number (101 to 103). Every
+        // post seen on 2026-12-25 had one link under all three, so a link
+        // is kept once, under the first type that names it.
+        let mut files: Vec<(Option<u64>, Url)> = Vec::new();
+        for version in item["video_versions"].as_array().into_iter().flatten() {
+            let kind = number(&version["type"]);
+            let Some(url) = link(&version["url"]) else {
+                continue;
+            };
+            // A type is a format's id below, so it is kept once as well.
+            if !files.iter().any(|(k, u)| *k == kind || *u == url) {
+                files.push((kind, url));
+            }
+        }
+
+        let alone = files.len() == 1;
+        let size = |name: &str| number(&item[name]).and_then(|n| u32::try_from(n).ok());
+        let post = size("original_width").zip(size("original_height"));
+        let mut formats: Vec<Format> = files
+            .into_iter()
+            .map(|(kind, url)| {
+                let id = match kind {
+                    _ if alone => "video".to_owned(),
+                    Some(kind) => format!("video-{kind}"),
+                    None => "video-0".to_owned(),
+                };
+                let (width, height) = post.map(|post| file_size(&url, post, self.patches)).unzip();
+                Format {
+                    width,
+                    height,
+                    note: (item["has_audio"] == false).then(|| "no sound".to_owned()),
+                    ..new_format(id, url, "mp4")
+                }
+            })
+            .collect();
+        // Stable: files of one size stay in the site's order.
+        formats.sort_by_key(|f| u64::from(f.width.unwrap_or(0)) * u64::from(f.height.unwrap_or(0)));
+        formats
     }
 
     /// A post with several slides, in the post's order. Videos come with
@@ -787,6 +817,50 @@ mod tests {
         assert_eq!(file_size(&renamed, (720, 1280), &patches), (480, 854));
         patches.set(ID, "encoding_key", "other_tag".into());
         assert_eq!(file_size(&renamed, (720, 1280), &patches), (720, 1280));
+    }
+
+    #[test]
+    fn versions_with_files_of_their_own_are_formats_worst_to_best() {
+        let none = PatchSet::new();
+        let mut media = page_media(VIDEO_PAGE, &none).expect("the post");
+        let version = |kind: Value, tag: &str, name: &str| {
+            let link = tagged(tag).as_str().replace("clip.mp4", name);
+            serde_json::json!({ "type": kind, "url": link })
+        };
+        media["if_not_gated_logged_out"]["video_versions"] = serde_json::json!([
+            version(101.into(), "xpv_progressive.INSTAGRAM.FEED.C3.1080.dash_baseline_1_v1", "a.mp4"),
+            version(102.into(), "xpv_progressive.INSTAGRAM.FEED.C3.720.dash_baseline_2_v1", "b.mp4"),
+            // The same file listed again, as the site does today.
+            version(103.into(), "xpv_progressive.INSTAGRAM.FEED.C3.720.dash_baseline_2_v1", "b.mp4"),
+            version(103.into(), "xpv_progressive.INSTAGRAM.FEED.C3.480.dash_baseline_3_v1", "c.mp4"),
+            // A type named twice keeps its first file, so ids stay unique.
+            version(103.into(), "xpv_progressive.INSTAGRAM.FEED.C3.360.dash_baseline_4_v1", "d.mp4"),
+            version(Value::Null, "xpv_progressive.INSTAGRAM.FEED.C3.240.dash_baseline_5_v1", "e.mp4"),
+            { "type": 104, "url": "not a link" },
+        ]);
+        let Extraction::Media(info) = from_json(&media, "CxAmPlE0001", &none).expect("video")
+        else {
+            panic!("expected media");
+        };
+        let listed: Vec<_> = info
+            .formats
+            .iter()
+            .map(|f| (f.id.as_str(), f.width, f.height))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("video-0", Some(240), Some(300)),
+                ("video-103", Some(480), Some(600)),
+                ("video-102", Some(720), Some(900)),
+                ("video-101", Some(1080), Some(1350)),
+            ]
+        );
+        assert!(info.formats[1].url.path().ends_with("/c.mp4"));
+        let best = Selector::parse("b")
+            .expect("selector")
+            .select(&info.formats, info.duration_ms);
+        assert!(matches!(best, Some(Selection::Single(f)) if f.id == "video-101"));
     }
 
     #[test]
