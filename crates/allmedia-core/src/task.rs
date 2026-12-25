@@ -4,12 +4,12 @@
 use std::{path::PathBuf, sync::Arc};
 
 use allmedia_engine::{
-    DownloadControl, DownloadRequest, Engine, EngineError, Outcome, ProbeInfo, ResumeState, Source,
-    SourceRequest, UrlSource,
+    DownloadControl, DownloadRequest, Engine, EngineError, Outcome, ProbeInfo, Progress,
+    ResumeState, Source, SourceRequest, UrlSource,
 };
 use allmedia_store::JobId;
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     task::AbortHandle,
 };
 use tracing::error;
@@ -45,7 +45,7 @@ pub(crate) enum Internal {
     Started {
         id: JobId,
         generation: u64,
-        control: DownloadControl,
+        control: RunControl,
     },
     Finished {
         id: JobId,
@@ -55,6 +55,31 @@ pub(crate) enum Internal {
     /// The task panicked, so no `Finished` will come. Sent by the watcher
     /// that [`JobTask::spawn`] starts.
     Crashed { id: JobId, generation: u64 },
+}
+
+/// Status and pause of a run whose download has started.
+pub(crate) struct RunControl {
+    download: DownloadControl,
+    /// Raised to end a look for a fresh link, which the engine waits for
+    /// without watching for a pause.
+    stop: watch::Sender<bool>,
+}
+
+impl RunControl {
+    /// Asks the download to stop; `Finished` follows once it has.
+    pub(crate) fn pause(&self) {
+        // In this order: whoever sees the flag must find the pause too.
+        self.download.pause();
+        self.stop.send_replace(true);
+    }
+
+    pub(crate) fn progress(&self) -> Progress {
+        self.download.progress()
+    }
+
+    pub(crate) fn resume_state(&self) -> Option<ResumeState> {
+        self.download.resume_state()
+    }
 }
 
 /// One download's life: find the media, probe, get a destination, download.
@@ -125,6 +150,7 @@ impl JobTask {
             Err(e) => return finish(Err(e)),
         };
         let no_fresh_link = RefreshFailure::default();
+        let (stop, stopped) = watch::channel(false);
         let source: Arc<dyn Source> = match again {
             None => Arc::new(UrlSource(request)),
             Some(plan) => Arc::new(PageSource::new(
@@ -133,6 +159,7 @@ impl JobTask {
                 plan,
                 request,
                 no_fresh_link.clone(),
+                stopped,
             )),
         };
         let probe = match self.engine.probe(&*source).await {
@@ -165,7 +192,10 @@ impl JobTask {
         let _ = self.itx.send(Internal::Started {
             id,
             generation,
-            control: handle.control(),
+            control: RunControl {
+                download: handle.control(),
+                stop,
+            },
         });
         finish(handle.wait().await.map_err(|e| {
             // The engine only says that the link expired; the source knows

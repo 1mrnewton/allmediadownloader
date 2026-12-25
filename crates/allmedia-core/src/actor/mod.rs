@@ -42,12 +42,12 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
-use allmedia_engine::{DownloadControl, Engine, SpeedMeter};
+use allmedia_engine::{Engine, SpeedMeter};
 use allmedia_extract::ExtractCx;
 use allmedia_net::{Net, Url};
 use allmedia_store::{JobId, JobRecord, JobState, Store};
 use tokio::{
-    sync::{broadcast, mpsc, oneshot},
+    sync::{broadcast, mpsc, oneshot, watch},
     task::AbortHandle,
     time::{MissedTickBehavior, interval},
 };
@@ -55,7 +55,12 @@ use tracing::{debug, error, info, warn};
 
 use crate::{
     Command, CoreConfig, CoreError, CoreEvent, Failure, FailureKind, Inspection, JobDetails,
-    JobView, Settings, media::Media, meta::JobMeta, naming::name_from_url, task::Internal,
+    JobView, Settings,
+    media::Media,
+    meta::JobMeta,
+    naming::name_from_url,
+    source::raised,
+    task::{Internal, RunControl},
 };
 
 const SETTING_SPEED_LIMIT: &str = "speed_limit";
@@ -112,7 +117,7 @@ enum Phase {
     Probing,
     /// Destination handed out; the engine is about to start.
     Starting,
-    Downloading(DownloadControl),
+    Downloading(RunControl),
 }
 
 pub(crate) struct Actor {
@@ -129,6 +134,9 @@ pub(crate) struct Actor {
     irx: mpsc::UnboundedReceiver<Internal>,
     /// Waiting shutdown callers and the time we stop waiting for downloads.
     shutdown: Option<(Vec<oneshot::Sender<()>>, Instant)>,
+    /// Raised when a shutdown begins, for the looks at links that belong to
+    /// no job ([`Actor::inspect`]).
+    closing: watch::Sender<bool>,
     done: bool,
 }
 
@@ -206,6 +214,7 @@ impl Actor {
             itx,
             irx,
             shutdown: None,
+            closing: watch::Sender::new(false),
             done: false,
         })
     }
@@ -235,6 +244,7 @@ impl Actor {
                 () = sleep_until(deadline), if deadline.is_some() => {
                     warn!("shutdown: downloads didn't stop in time; saving what we have");
                     self.save_progress().await;
+                    self.settle_unstopped().await;
                     self.finish_shutdown();
                 }
             }
@@ -351,6 +361,7 @@ impl Actor {
             }
         };
         let (media, engine) = (self.media.clone(), self.engine.clone());
+        let mut closing = self.closing.subscribe();
         tokio::spawn(async move {
             // A second task, so that an extractor's crash is an answer too.
             let look = tokio::spawn(async move { media.inspect(&engine, url).await });
@@ -359,6 +370,8 @@ impl Actor {
                 looked = look => looked,
                 // Nobody is waiting for the answer any more.
                 () = reply.closed() => return stop.abort(),
+                // Dropping `reply` tells the caller that the core stopped.
+                () = raised(&mut closing) => return stop.abort(),
             };
             let result = looked.unwrap_or_else(|e| {
                 error!("looking at a link crashed: {e}");

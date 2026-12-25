@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -180,6 +180,7 @@ type Answer = Box<dyn Fn(&Url) -> Result<Extraction, ExtractError> + Send + Sync
 pub(crate) struct Site {
     answer: Arc<Mutex<Answer>>,
     extractions: Arc<AtomicUsize>,
+    silent: Arc<AtomicBool>,
 }
 
 impl Site {
@@ -191,6 +192,7 @@ impl Site {
         Self {
             answer: Arc::new(Mutex::new(Box::new(answer))),
             extractions: Arc::default(),
+            silent: Arc::default(),
         }
     }
 
@@ -200,6 +202,12 @@ impl Site {
         answer: impl Fn(&Url) -> Result<Extraction, ExtractError> + Send + Sync + 'static,
     ) {
         *self.answer.lock().unwrap() = Box::new(answer);
+    }
+
+    /// While `on`, a look at a page never gets an answer, like a site that
+    /// has stopped responding. Looks that began meanwhile stay unanswered.
+    pub(crate) fn go_silent(&self, on: bool) {
+        self.silent.store(on, Ordering::SeqCst);
     }
 
     /// How often a page of the site was looked at.
@@ -232,6 +240,9 @@ impl Extractor for Site {
     ) -> BoxFuture<'a, Result<Extraction, ExtractError>> {
         Box::pin(async move {
             self.extractions.fetch_add(1, Ordering::SeqCst);
+            if self.silent.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
             (self.answer.lock().unwrap())(url)
         })
     }

@@ -1,9 +1,10 @@
 //! Where the bytes of a job come from when its link is a page: a download
 //! link that can be found again when it stops working.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use allmedia_engine::{BoxFuture, EngineError, Source, SourceRequest};
+use tokio::sync::watch;
 use tracing::{info, warn};
 
 use crate::{
@@ -14,6 +15,12 @@ use crate::{
 /// Why a [`PageSource`] could not find a fresh link. The engine only knows
 /// "the link expired"; the job's task reads the reason here.
 pub(crate) type RefreshFailure = Arc<Mutex<Option<Failure>>>;
+
+/// Resolves once `flag` is raised, or can't be any more because its owner
+/// is gone.
+pub(crate) async fn raised(flag: &mut watch::Receiver<bool>) {
+    let _ = flag.wait_for(|up| *up).await.map(|_| ());
+}
 
 /// The download link an extractor found on a page.
 ///
@@ -30,6 +37,8 @@ pub(crate) struct PageSource {
     plan: Plan,
     current: Mutex<SourceRequest>,
     failure: RefreshFailure,
+    /// Raised when the download is told to stop.
+    stop: watch::Receiver<bool>,
 }
 
 impl PageSource {
@@ -40,6 +49,7 @@ impl PageSource {
         plan: Plan,
         first: SourceRequest,
         failure: RefreshFailure,
+        stop: watch::Receiver<bool>,
     ) -> Self {
         Self {
             media,
@@ -47,32 +57,51 @@ impl PageSource {
             plan,
             current: Mutex::new(first),
             failure,
+            stop,
         }
+    }
+
+    fn current(&self) -> MutexGuard<'_, SourceRequest> {
+        self.current.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn failure(&self) -> MutexGuard<'_, Option<Failure>> {
+        self.failure.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
 impl Source for PageSource {
     fn request(&self) -> BoxFuture<'_, Result<SourceRequest, EngineError>> {
-        let request = self
-            .current
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let request = self.current().clone();
         Box::pin(async move { Ok(request) })
     }
 
     fn refresh(&self) -> BoxFuture<'_, Result<SourceRequest, EngineError>> {
         Box::pin(async move {
+            // Every connection finds the link expired and asks in its turn.
+            // One "no" from the page is the answer for all of them.
+            if self.failure().is_some() {
+                return Err(EngineError::LinkExpired);
+            }
             info!(page = %self.link.url, "the download link expired; looking at the page again");
-            match self.media.resolve(&self.link, &self.plan).await.download {
+            let mut stop = self.stop.clone();
+            let looked = tokio::select! {
+                biased;
+                // The engine does not look at a pause while it waits here,
+                // and a site can take minutes to give up. With the old link
+                // it goes on to its next request, sees the pause before it
+                // sends anything, and ends as paused.
+                () = raised(&mut stop) => return Ok(self.current().clone()),
+                looked = self.media.resolve(&self.link, &self.plan) => looked,
+            };
+            match looked.download {
                 Ok(found) => {
-                    let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
-                    current.clone_from(&found.request);
+                    self.current().clone_from(&found.request);
                     Ok(found.request)
                 }
                 Err(failure) => {
                     warn!(page = %self.link.url, kind = ?failure.kind, "no fresh link: {failure}");
-                    *self.failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(failure);
+                    *self.failure() = Some(failure);
                     Err(EngineError::LinkExpired)
                 }
             }
