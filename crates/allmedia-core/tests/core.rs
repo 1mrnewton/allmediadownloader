@@ -127,6 +127,16 @@ fn let_through(server: &Server) {
     server.state.drops_left.store(0, Ordering::SeqCst);
 }
 
+/// The first byte of a `Range` header value such as `bytes=100-199`.
+fn range_start(range: &str) -> usize {
+    let (start, _) = range
+        .strip_prefix("bytes=")
+        .unwrap()
+        .split_once('-')
+        .unwrap();
+    start.parse().unwrap()
+}
+
 /// The ranges asked for since `from` (an earlier length of the server's
 /// range log), without the one-byte probes.
 fn ranges_since(server: &Server, from: usize) -> Vec<String> {
@@ -407,11 +417,11 @@ async fn pausing_a_probing_job_starts_the_next_one() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn restart_restores_jobs_and_finishes_them() {
-    let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(5),
-        ..ServerConfig::new(2048 * KIB)
-    })
-    .await;
+    // Four connections, each with a 2048 KiB piece of the file: held back,
+    // none of them gets to the end of its piece.
+    const PIECE: usize = 2048 * KIB;
+    let server = serve(ServerConfig::new(4 * PIECE)).await;
+    hold_back(&server);
     let dir = temp_dir("restart");
     let mut cfg = config(&dir);
     cfg.database = Some(dir.join("amd.sqlite3"));
@@ -429,12 +439,12 @@ async fn restart_restores_jobs_and_finishes_them() {
         })
         .await
         .unwrap();
-    wait_for(&core, running, "download start", is(JobState::Downloading)).await;
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    wait_for(&core, running, "saved progress", |j| j.downloaded > 0).await;
     core.shutdown().await.unwrap();
     drop(core);
 
-    server.state.chunk_delay_ms.store(0, Ordering::Relaxed);
+    let_through(&server);
+    let before = server.state.range_log.lock().unwrap().len();
     let core = Core::spawn(cfg).await.unwrap();
     let jobs = core.list().await.unwrap();
     assert_eq!(
@@ -452,6 +462,13 @@ async fn restart_restores_jobs_and_finishes_them() {
     .await;
     assert_eq!(std::fs::read(done.dest.unwrap()).unwrap(), *server.body);
     assert_eq!(job(&core, parked).await.state, JobState::Paused);
+    // A download that starts over asks for whole pieces. One that continues
+    // asks for the rest of a piece, from somewhere inside it.
+    let asked = ranges_since(&server, before);
+    assert!(
+        asked.iter().any(|r| !range_start(r).is_multiple_of(PIECE)),
+        "the restart continued inside a piece ({asked:?})"
+    );
     core.shutdown().await.unwrap();
 }
 
