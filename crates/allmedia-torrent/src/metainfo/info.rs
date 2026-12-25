@@ -64,7 +64,8 @@ impl File {
     /// True if the file is padding (BEP 47): zero bytes put between files so
     /// that the next file starts on a piece boundary. Hybrid torrents always
     /// have them. The bytes count in pieces and offsets, but the file is not
-    /// content and need not exist on disk.
+    /// content and is not written to disk: [`Info::safe_path`] gives it no
+    /// path.
     pub fn is_padding(&self) -> bool {
         self.padding
     }
@@ -219,7 +220,9 @@ impl Info {
     }
 
     /// Where file `index` belongs on disk: a relative path to join onto the
-    /// download folder. `None` if there is no such file.
+    /// download folder. `None` if there is no such file, and for a
+    /// [padding file](File::is_padding), which has no place on disk: its
+    /// bytes are zeros that exist in the pieces only.
     ///
     /// For a single-file torrent it is the torrent's name; otherwise the name
     /// as a folder, then the file's own path. Every part is a plain name on
@@ -227,7 +230,7 @@ impl Info {
     /// is absolute, never holds `..` and cannot leave the folder it is joined
     /// onto. No two files of a torrent have the same safe path.
     pub fn safe_path(&self, index: usize) -> Option<PathBuf> {
-        let file = self.files.get(index)?;
+        let file = self.files.get(index).filter(|file| !file.padding)?;
         let mut path = PathBuf::from(safe_part(&self.name));
         if !self.single_file {
             path.extend(file.path.iter().map(|part| safe_part(part)));
@@ -802,6 +805,10 @@ mod tests {
         // Padding still takes its place in the data.
         assert_eq!(info.files()[2].offset(), 4);
         assert_eq!(info.total_length(), 8);
+        // But none on disk.
+        assert_eq!(info.safe_path(1), None);
+        assert_eq!(info.files()[1].path(), [".pad", "1"]);
+        assert_eq!(info.safe_path(2), Some(PathBuf::from("folder/b")));
         assert!(!parse(single()).unwrap().files()[0].is_padding());
     }
 

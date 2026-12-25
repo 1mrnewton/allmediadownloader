@@ -103,10 +103,14 @@ fn check_info(info: &Info) {
     assert_eq!(info.piece_size(info.piece_count()), None);
 
     // No file may land outside the folder its path is joined onto, and no
-    // two files on the same path.
+    // two files on the same path. Padding has no path on disk at all.
     let mut seen = HashSet::new();
-    for index in 0..info.files().len() {
-        let path = info.safe_path(index).expect("the file exists");
+    for (index, file) in info.files().iter().enumerate() {
+        let Some(path) = info.safe_path(index) else {
+            assert!(file.is_padding());
+            continue;
+        };
+        assert!(!file.is_padding());
         assert!(path.is_relative(), "{path:?}");
         assert!(path.components().count() >= 1);
         assert!(

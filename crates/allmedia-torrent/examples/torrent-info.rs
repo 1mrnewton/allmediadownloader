@@ -103,9 +103,11 @@ fn torrent(path: &str) -> Result<(), Box<dyn Error>> {
     println!("  files");
     for (index, file) in info.files().iter().enumerate() {
         // The path a download would write to, not the raw one from the file.
-        let path = info.safe_path(index).unwrap_or_default();
-        let padding = if file.is_padding() { "  (padding)" } else { "" };
-        println!("    {:>14}  {}{padding}", file.length(), path.display());
+        // Padding is not written, so it has none.
+        match info.safe_path(index) {
+            Some(path) => println!("    {:>14}  {}", file.length(), path.display()),
+            None => println!("    {:>14}  (padding)", file.length()),
+        }
     }
     println!("  magnet      {}", torrent.magnet());
     Ok(())
