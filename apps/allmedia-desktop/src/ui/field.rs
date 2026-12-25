@@ -254,13 +254,17 @@ impl Render for Field {
                 .children(unit(t.text_disabled));
         }
         let strong = t.border_strong;
-        // The input's own handle, once more around it: the padding is part of
-        // the field as well, and Tab stops here. Not while the field has the
-        // focus, or Shift-Tab would come back to it.
-        let stop = !focus.is_focused(window);
         let input = self.input.clone().into_any_element();
         field
-            .track_focus(&focus.tab_stop(stop))
+            // The padding is part of the field as well. It does not track the
+            // input's handle: gpui knows only the last place of a handle, and
+            // from there Shift-Tab would find the first and never get past.
+            .on_any_mouse_down(move |_, window, _| {
+                if !window.default_prevented() {
+                    window.focus(&focus);
+                    window.prevent_default();
+                }
+            })
             .cursor_text()
             .on_key_down(cx.listener(Self::on_key))
             .bg(t.bg_field)
@@ -391,4 +395,100 @@ pub(crate) fn path_field(
         .text(TEXT_MD)
         .child(text)
         .child(div().flex_none().child(choose))
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Modifiers, MouseButton, TestAppContext, VisualTestContext, point};
+
+    use super::*;
+    use crate::ui::cycle_focus;
+
+    /// A control, a field, and a panel with two controls that keeps Tab.
+    struct Page {
+        before: FocusHandle,
+        field: Entity<Field>,
+        panel: FocusHandle,
+        inside: [FocusHandle; 2],
+    }
+
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let stop = |focus: &FocusHandle| {
+                div()
+                    .size(px(CONTROL_MD))
+                    .track_focus(&focus.clone().tab_stop(true))
+            };
+            div()
+                .size_full()
+                .child(stop(&self.before))
+                .child(self.field.clone())
+                .child(
+                    div()
+                        .track_focus(&self.panel)
+                        .children(self.inside.iter().map(stop)),
+                )
+        }
+    }
+
+    fn page(cx: &mut TestAppContext) -> (Entity<Page>, &mut VisualTestContext) {
+        cx.update(|cx| cx.set_global(Theme::dark()));
+        let (page, cx) = cx.add_window_view(|window, cx| {
+            let look = FieldLook {
+                width: Some(120.),
+                ..FieldLook::default()
+            };
+            Page {
+                before: cx.focus_handle(),
+                field: cx.new(|cx| Field::new("field", look, "", "text", window, cx)),
+                panel: cx.focus_handle(),
+                inside: [(); 2].map(|()| cx.focus_handle()),
+            }
+        });
+        cx.run_until_parked();
+        (page, cx)
+    }
+
+    /// Before the window is drawn again: a dialog passes what is behind it
+    /// that way.
+    #[gpui::test]
+    fn a_field_is_one_stop_in_both_directions(cx: &mut TestAppContext) {
+        let (page, cx) = page(cx);
+        cx.update(|window, cx| {
+            let page = page.read(cx);
+            let field = page.field.focus_handle(cx);
+            let [first, last] = &page.inside;
+            let round = [&page.before, &field, first, last];
+
+            window.focus(last);
+            for stop in round {
+                window.focus_next();
+                assert_eq!(window.focused(cx).as_ref(), Some(stop));
+            }
+            for stop in round.into_iter().rev().skip(1) {
+                window.focus_prev();
+                assert_eq!(window.focused(cx).as_ref(), Some(stop));
+            }
+
+            window.focus(first);
+            cycle_focus(&page.panel, true, window, cx);
+            assert!(last.is_focused(window));
+            cycle_focus(&page.panel, false, window, cx);
+            assert!(first.is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    fn a_press_on_the_edge_of_a_field_is_in_the_field(cx: &mut TestAppContext) {
+        let (page, cx) = page(cx);
+        let field = cx.debug_bounds("field").expect("the field is drawn");
+        let edge = point(field.left() + px(SP_12 / 2.), field.center().y);
+        cx.simulate_mouse_down(edge, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(edge, MouseButton::Left, Modifiers::default());
+        let focus = page.read_with(cx, |page, cx| page.field.focus_handle(cx));
+        assert!(cx.update(|window, _| focus.is_focused(window)));
+        cx.simulate_input("more ");
+        let text = page.read_with(cx, |page, cx| page.field.read(cx).text(cx).to_owned());
+        assert!(text.contains("more"), "{text}");
+    }
 }
