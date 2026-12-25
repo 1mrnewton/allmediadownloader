@@ -7,16 +7,30 @@ pub(crate) const USAGE: &str = "\
 amd: All Media Downloader
 
 USAGE:
-    amd get <URL> [OPTIONS]     Download a file (resumes automatically)
+    amd get <URL> [OPTIONS]     Download a file, or the video or audio on a page
     amd info <URL>              Show the formats on a page, or a file's size and name
     amd --help | --version
 
 GET OPTIONS:
     -o, --output <FILE>         Save to this exact path
-    -d, --dir <DIR>             Save into this folder, with the server's filename
+        --force                 With --output: replace the file if it exists
+    -d, --dir <DIR>             Save into this folder, named after the media's
+                                title or the server's filename
+    -f, --format <SELECTOR>     Which format of a page's media to download
+                                (default b/ba: the best single file with video
+                                and sound, else the best audio)
     -c, --connections <N>       Connections per file (default 8)
     -l, --limit <RATE>          Speed limit, e.g. 500K, 2M, 1.5MB (per second)
     -H, --header <'K: V'>       Extra request header (repeatable)
+
+Without --output or --dir, files are saved in the folder that
+ALLMEDIA_DOWNLOAD_DIR names, else in the current folder.
+
+FORMAT EXAMPLES:
+    -f 'b[res<=?720]'           The best single file up to 720p
+    -f 'b[ext=webm]/b'          WebM if there is one, else the best
+    -f ba                       Audio only
+    -f <ID>                     The format with this id in `amd info`
 
 Press Ctrl-C to pause. Run the same command again to resume.";
 
@@ -32,7 +46,11 @@ pub(crate) enum Command {
 pub(crate) struct GetArgs {
     pub(crate) url: String,
     pub(crate) output: Option<PathBuf>,
+    /// Replace the file at `output`.
+    pub(crate) force: bool,
     pub(crate) dir: Option<PathBuf>,
+    /// A format selector, as typed.
+    pub(crate) format: Option<String>,
     pub(crate) connections: Option<usize>,
     pub(crate) limit: Option<u64>,
     pub(crate) headers: Vec<(String, String)>,
@@ -47,22 +65,35 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, S
         "-h" | "--help" | "help" => Ok(Command::Help),
         "-V" | "--version" => Ok(Command::Version),
         "info" => {
-            let url = args.next().ok_or("`amd info` needs a URL")?;
-            if let Some(extra) = args.next() {
-                return Err(format!("unexpected argument `{extra}`"));
+            let mut url = None;
+            for arg in args {
+                match arg.as_str() {
+                    "-h" | "--help" => return Ok(Command::Help),
+                    flag if flag.starts_with('-') => {
+                        return Err(format!("unknown option `{flag}`"));
+                    }
+                    extra if url.is_some() => {
+                        return Err(format!("unexpected argument `{extra}`"));
+                    }
+                    _ => url = Some(arg),
+                }
             }
+            let url = url.ok_or("`amd info` needs a URL")?;
             Ok(Command::Info { url })
         }
-        "get" => parse_get(args).map(Command::Get),
+        "get" => parse_get(args),
         other => Err(format!("unknown command `{other}`")),
     }
 }
 
-fn parse_get(mut args: impl Iterator<Item = String>) -> Result<GetArgs, String> {
+fn parse_get(mut args: impl Iterator<Item = String>) -> Result<Command, String> {
     let mut out = GetArgs::default();
     while let Some(arg) = args.next() {
         let mut value = |name: &str| args.next().ok_or(format!("`{name}` needs a value"));
         match arg.as_str() {
+            "-h" | "--help" => return Ok(Command::Help),
+            "--force" => out.force = true,
+            "-f" | "--format" => out.format = Some(value(&arg)?),
             "-o" | "--output" => out.output = Some(value(&arg)?.into()),
             "-d" | "--dir" => out.dir = Some(value(&arg)?.into()),
             "-c" | "--connections" => {
@@ -77,8 +108,9 @@ fn parse_get(mut args: impl Iterator<Item = String>) -> Result<GetArgs, String> 
             }
             "-l" | "--limit" => {
                 let v = value(&arg)?;
-                out.limit =
-                    Some(parse_rate(&v).ok_or(format!("`{v}` isn't a speed like 500K or 2M"))?);
+                out.limit = Some(parse_rate(&v).ok_or(format!(
+                    "`{v}` isn't a speed like 500K or 2M (at least 1 byte per second)"
+                ))?);
             }
             "-H" | "--header" => {
                 let v = value(&arg)?;
@@ -99,10 +131,15 @@ fn parse_get(mut args: impl Iterator<Item = String>) -> Result<GetArgs, String> 
     if out.output.is_some() && out.dir.is_some() {
         return Err("use either --output or --dir, not both".into());
     }
-    Ok(out)
+    if out.force && out.output.is_none() {
+        return Err("--force only goes with --output".into());
+    }
+    Ok(Command::Get(out))
 }
 
 /// `500`, `500K`, `2M`, `1.5MB`, `1G` → bytes per second (binary units).
+/// `None` for anything under 1 byte per second: the core reads 0 as "no
+/// limit", the opposite of what was asked.
 pub(crate) fn parse_rate(s: &str) -> Option<u64> {
     let s = s.trim().to_ascii_uppercase();
     let s = s.strip_suffix("/S").unwrap_or(&s);
@@ -114,7 +151,8 @@ pub(crate) fn parse_rate(s: &str) -> Option<u64> {
         _ => (s, 1.0),
     };
     let n: f64 = num.trim().parse().ok()?;
-    (n.is_finite() && n > 0.0).then_some((n * mult) as u64)
+    let rate = n * mult;
+    (rate.is_finite() && rate >= 1.0).then_some(rate as u64)
 }
 
 #[cfg(test)]
@@ -138,6 +176,8 @@ mod tests {
             "Referer: https://x.test",
             "-d",
             "/tmp",
+            "-f",
+            "ba",
         ])
         .unwrap() else {
             panic!()
@@ -147,6 +187,8 @@ mod tests {
         assert_eq!(g.limit, Some(2 * 1024 * 1024));
         assert_eq!(g.headers, vec![("Referer".into(), "https://x.test".into())]);
         assert_eq!(g.dir, Some("/tmp".into()));
+        assert_eq!(g.format, Some("ba".into()));
+        assert!(!g.force);
     }
 
     #[test]
@@ -156,6 +198,12 @@ mod tests {
         assert!(p(&["get", "u", "-o", "a", "-d", "b"]).is_err());
         assert!(p(&["get", "u", "--bogus"]).is_err());
         assert!(p(&["get", "u", "v"]).is_err());
+        assert!(p(&["get", "u", "-f"]).is_err());
+        assert!(p(&["get", "u", "--force"]).is_err(), "needs --output");
+        assert!(p(&["get", "u", "-l", "0.0001K"]).is_err());
+        assert!(p(&["info"]).is_err());
+        assert!(p(&["info", "u", "v"]).is_err());
+        assert!(p(&["info", "--bogus"]).is_err());
         assert!(p(&["frobnicate"]).is_err());
     }
 
@@ -163,6 +211,10 @@ mod tests {
     fn help_and_version() {
         assert_eq!(p(&[]), Ok(Command::Help));
         assert_eq!(p(&["--help"]), Ok(Command::Help));
+        assert_eq!(p(&["get", "--help"]), Ok(Command::Help));
+        assert_eq!(p(&["get", "u", "-h"]), Ok(Command::Help));
+        assert_eq!(p(&["info", "--help"]), Ok(Command::Help));
+        assert_eq!(p(&["info", "u", "-h"]), Ok(Command::Help));
         assert_eq!(p(&["-V"]), Ok(Command::Version));
         assert_eq!(p(&["info", "u"]), Ok(Command::Info { url: "u".into() }));
     }
@@ -175,6 +227,9 @@ mod tests {
         assert_eq!(parse_rate("1.5MB"), Some(1_572_864));
         assert_eq!(parse_rate("1G/s"), Some(1024 * 1024 * 1024));
         assert_eq!(parse_rate("0"), None);
+        assert_eq!(parse_rate("0.0001K"), None);
+        assert_eq!(parse_rate("0.9"), None);
+        assert_eq!(parse_rate("1"), Some(1));
         assert_eq!(parse_rate("fast"), None);
     }
 }

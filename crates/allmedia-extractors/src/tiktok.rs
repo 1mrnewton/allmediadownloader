@@ -17,6 +17,9 @@ const REFERER: &str = "https://www.tiktok.com/";
 /// What [`ExtractError::NotSupported`] calls photo posts.
 const PHOTO_POSTS: &str = "TikTok photo posts";
 
+/// What it calls the page of an account.
+const PROFILES: &str = "TikTok profiles";
+
 /// Longest title made from a caption.
 const TITLE_CHARS: usize = 80;
 
@@ -33,6 +36,8 @@ enum Link {
     /// An embed or old-style link: fetch the video page for this id instead.
     VideoId(String),
     Photo,
+    /// The page of an account.
+    Profile,
 }
 
 fn classify(url: &Url) -> Option<Link> {
@@ -48,6 +53,7 @@ fn classify(url: &Url) -> Option<Link> {
     match parts.as_slice() {
         [user, "video", id] if user.starts_with('@') && is_id(id) => Some(Link::Page),
         [user, "photo", id] if user.starts_with('@') && is_id(id) => Some(Link::Photo),
+        [user] if is_handle(user) => Some(Link::Profile),
         ["t", _code] => Some(Link::Page),
         ["embed", "v2", id] | ["embed", id] if is_id(id) => Some(Link::VideoId((*id).to_owned())),
         ["v", file] => {
@@ -55,6 +61,32 @@ fn classify(url: &Url) -> Option<Link> {
             is_id(id).then(|| Link::VideoId(id.to_owned()))
         }
         _ => None,
+    }
+}
+
+/// `@name` as the site writes accounts: letters, digits, `_` and `.`.
+fn is_handle(s: &str) -> bool {
+    s.strip_prefix('@').is_some_and(|name| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))
+    })
+}
+
+/// Why the page a request ended up on is not a video, if its address says
+/// so. Short links lead to all kinds of pages.
+fn not_a_video(landed: &Url) -> Option<ExtractError> {
+    match landed.path() {
+        "/login" => return Some(ExtractError::LoginRequired),
+        // Where the site sends a short link that leads nowhere (any more).
+        "/" => return Some(ExtractError::NotFound),
+        _ => {}
+    }
+    match classify(landed)? {
+        Link::Photo => Some(ExtractError::NotSupported(PHOTO_POSTS)),
+        Link::Profile => Some(ExtractError::NotSupported(PROFILES)),
+        Link::Page | Link::VideoId(_) => None,
     }
 }
 
@@ -83,17 +115,14 @@ impl Extractor for TikTok {
                     video_page(&id).ok_or_else(|| ExtractError::Unsupported(url.clone()))?
                 }
                 Some(Link::Photo) => return Err(ExtractError::NotSupported(PHOTO_POSTS)),
+                Some(Link::Profile) => return Err(ExtractError::NotSupported(PROFILES)),
                 None => return Err(ExtractError::Unsupported(url.clone())),
             };
             let response = cx.get(&page, &[]).await?;
             let cookies = cookies_set_by(response.headers());
             let (final_url, body) = cx.read_text(response).await?;
-            if final_url.path() == "/login" {
-                return Err(ExtractError::LoginRequired);
-            }
-            // A short link may lead to a photo post.
-            if classify(&final_url) == Some(Link::Photo) {
-                return Err(ExtractError::NotSupported(PHOTO_POSTS));
+            if let Some(error) = not_a_video(&final_url) {
+                return Err(error);
             }
             let info = from_page(&final_url, &body, cookies.as_deref(), cx.patches())?;
             Ok(Extraction::Media(Box::new(info)))
@@ -329,13 +358,62 @@ mod tests {
                 "https://www.tiktok.com/@a/photo/7012345678901234567",
                 Some(Link::Photo),
             ),
-            ("https://www.tiktok.com/@some.user", None),
+            ("https://www.tiktok.com/@some.user", Some(Link::Profile)),
+            (
+                "https://tiktok.com/@some_user1/?lang=en",
+                Some(Link::Profile),
+            ),
+            ("https://www.tiktok.com/@", None),
+            ("https://www.tiktok.com/@a/live", None),
+            ("https://www.tiktok.com/explore", None),
+            ("https://www.tiktok.com/", None),
             ("https://www.tiktok.com/@a/video/notanid", None),
             ("https://tiktok.com.example/@a/video/1", None),
             ("https://vm.tiktok.com/", None),
         ] {
             assert_eq!(classify(&url(link)), want, "{link}");
         }
+    }
+
+    #[tokio::test]
+    async fn profiles_are_named_without_a_request() {
+        use allmedia_net::{Net, NetConfig};
+        let cx = ExtractCx::new(Net::new(&NetConfig::default()).expect("net"));
+        let err = TikTok
+            .extract(&cx, &url("https://www.tiktok.com/@some.user"))
+            .await
+            .expect_err("profile");
+        assert!(
+            matches!(err, ExtractError::NotSupported("TikTok profiles")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn where_a_request_ends_up() {
+        let landed = |s: &str| not_a_video(&url(s));
+        // A dead short link, checked on 2026-12-25.
+        assert!(matches!(
+            landed("https://www.tiktok.com/?_r=1"),
+            Some(ExtractError::NotFound)
+        ));
+        assert!(matches!(
+            landed("https://www.tiktok.com/login?redirect_url=x"),
+            Some(ExtractError::LoginRequired)
+        ));
+        let what = |s: &str| landed(s).map(|e| e.to_string());
+        assert_eq!(
+            what("https://www.tiktok.com/@some.user?_r=1").as_deref(),
+            Some("TikTok profiles aren't supported yet")
+        );
+        assert_eq!(
+            what("https://www.tiktok.com/@a/photo/7012345678901234567").as_deref(),
+            Some("TikTok photo posts aren't supported yet")
+        );
+        assert_eq!(
+            what("https://www.tiktok.com/@/video/7012345678901234567"),
+            None
+        );
     }
 
     #[test]

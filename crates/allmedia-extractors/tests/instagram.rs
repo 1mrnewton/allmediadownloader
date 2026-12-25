@@ -147,10 +147,21 @@ async fn failures_by_kind() {
 }
 
 #[tokio::test]
-async fn profiles_and_tags_are_left_to_others() {
+async fn profiles_are_named_and_tags_left_to_others() {
+    // Turned down before any request: nothing listens at this address.
+    let err = extract(
+        &cx("http://127.0.0.1:9"),
+        "https://www.instagram.com/sample.studio/",
+    )
+    .await
+    .expect_err("profile");
+    assert!(
+        matches!(err, ExtractError::NotSupported("Instagram profiles")),
+        "{err}"
+    );
+
     let registry = allmedia_extractors::registry();
     for link in [
-        "https://www.instagram.com/sample.studio/",
         "https://www.instagram.com/explore/tags/harbour/",
         "https://www.instagram.com/reels/audio/123456789/",
     ] {
@@ -347,13 +358,16 @@ async fn a_share_link_that_ends_elsewhere() {
     let err = extract(&cx(&base), link).await.expect_err("sign-in page");
     assert!(matches!(err, ExtractError::LoginRequired), "{err}");
 
-    // On a profile: not something this extractor fetches.
+    // On a profile.
     let (base, _requests) = serve_script(vec![
         redirect("Location: /sample.studio/\r\n"),
         page(VIDEO_PAGE),
     ]);
     let err = extract(&cx(&base), link).await.expect_err("profile");
-    assert!(matches!(err, ExtractError::Unsupported(_)), "{err}");
+    assert!(
+        matches!(err, ExtractError::NotSupported("Instagram profiles")),
+        "{err}"
+    );
 
     // On a story.
     let (base, _requests) = serve_script(vec![
