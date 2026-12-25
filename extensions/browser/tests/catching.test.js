@@ -493,7 +493,7 @@ test.each([
 });
 
 describe("which playlist belongs to a master", () => {
-  const entry = { url: "https://a.test/v/film.m3u8", at: 0 };
+  const entry = { url: "https://a.test/v/film.m3u8", at: 0, variants: [] };
   const LATER = 60_000;
   test.each([
     ["https://a.test/v/hd/index.m3u8", LATER, true],

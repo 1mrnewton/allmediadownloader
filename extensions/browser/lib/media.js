@@ -216,6 +216,14 @@ const saysLevel = (text, known) => wordsOf(text).some((word) => isLevel(word, kn
 const ownPart = (text) =>
   wordsOf(text).filter((word) => ![MASTER, QUALITY, TRACK, PLAIN, COUNT].some((one) => one.test(word))).join(" ");
 
+/** The own part with the short number behind it, which counts the videos: "film 1" of "film-1_720p"; "" if there is none. */
+function serialOf(text) {
+  const own = ownPart(text);
+  const said = ` ${wordsOf(text).join(" ")} `;
+  const number = own && said.split(` ${own} `)[1]?.split(" ")[0];
+  return number && /^\d{1,2}$/.test(number) ? `${own} ${number}` : "";
+}
+
 /** How often small letters turn into big ones, letters into digits, or digits into letters. */
 const turnsOf = (text) => text.match(/[a-z](?=[A-Z\d])|[A-Z](?=\d)|\d(?=[A-Za-z])/g)?.length ?? 0;
 
@@ -299,7 +307,10 @@ export function belongsTo(entry, url, at) {
     const tail = rest.slice(first.name.length);
     return soon || tail[0] === "/" || saysVariant(tail) || wordsOf(tail).some((word) => /^\d{3,}$/.test(word) && !/^(?:19|20)\d\d$/.test(word));
   }
-  if (isVariant(first)) return false;
+    if (isNext(first, tail, entry.variants)) return false;
+  // "film-1.m3u8" and "film-2_720p.m3u8".
+  const [here, there] = [serialOf(first.name), serialOf(rest)];
+  if (isVariant(first) || (here && there && here !== there)) return false;
   // The root is everybody's folder, so being below it says nothing.
   const root = !!below && first.folder === "/";
   if (isMaster(first) && !ownPart(first.name) && !root) return true;
@@ -353,6 +364,20 @@ function carriesName(master, { folder, name }) {
 
 /** Whether folders below a master name what the `known` ones name: a quality, a number, or something else. */
 function isKindOf(known, folders) {
+/** Whether a number behind a master's name counts the videos, for a known quality has its size there: "film-2" beside "film_720p". */
+function isNext(master, tail, variants) {
+  const isCounted = (text) => /^\d{1,2}$/.test(wordsOf(text)[0] ?? "");
+  const tails = variants.map(place).filter((one) => one.origin === master.origin && one.folder === master.folder && startsWithName(master, one.name));
+  return tail[0] !== "/" && isCounted(tail) && tails.some(({ name }) => saysSize(name.slice(master.name.length))) && !tails.some(({ name }) => isCounted(name.slice(master.name.length)));
+}
+
+/** The length of a master's name if a folder or the name of the playlist `url` begins with it, else 0. */
+export function sharedName(master, url) {
+  const [first, other] = [place(master), place(url)];
+  if (!first || !other || isPlaylist(first)) return 0;
+  return [...other.folder.split("/"), other.name].some((part) => part === first.name || startsWithName(first, part)) ? first.name.length : 0;
+}
+
   if (known.length !== folders.length) return folders.some((part) => saysLevel(part, known.join(" ")));
   const isNumber = (part) => wordsOf(part).some((word) => NUMBER.test(word));
   return known.every((part, i) => {
