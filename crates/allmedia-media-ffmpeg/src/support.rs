@@ -125,7 +125,7 @@ fn tag(spec: &OpSpec) -> Option<String> {
         }
         match stream.codec {
             // A subtitle track that is in the file already stays in it.
-            Codec::Subtitle(_) if stream.container.is_some() => None,
+            Codec::Subtitle(_) if stream.container.is_some() => unreadable(stream),
             Codec::Subtitle(_) => Some("The container of the subtitles is not known".into()),
             _ => unreadable(stream).or_else(|| uncopyable(stream, out)),
         }
@@ -151,6 +151,10 @@ fn unreadable(stream: &StreamDesc) -> Option<String> {
     let there = match stream.codec {
         Codec::Video(Some(codec)) => can_be_in(container, codec.into()),
         Codec::Audio(Some(codec)) => can_be_in(container, codec.into()),
+        // WebM has one form of subtitles.
+        Codec::Subtitle(Some(format)) if container == Container::WebM => {
+            format == SubtitleFormat::WebVtt
+        }
         _ => true,
     };
     (!there).then(|| format!("Can't read {} from {container} files", what(stream.codec)))
@@ -235,7 +239,11 @@ fn subtitle(
     match stream.container {
         None if kind == OpKind::Merge => {}
         None => return Some("The container of the subtitles is not known".into()),
-        Some(Container::Mkv | Container::WebM) => {}
+        Some(Container::Mkv | Container::WebM) => {
+            if let Some(reason) = unreadable(stream) {
+                return Some(reason);
+            }
+        }
         Some(other) => return Some(format!("Can't read subtitles inside {other} files yet")),
     }
     match format {
@@ -431,6 +439,18 @@ mod tests {
             &inside(Container::Mp4, Container::Mkv),
             "Can't read subtitles inside MP4 files yet",
         );
+        // WebM holds WebVTT and nothing else.
+        let in_webm = |format: SubtitleFormat, kind| {
+            let subtitles = StreamDesc::subtitle(format).in_container(Container::WebM);
+            OpSpec::new(kind, vec![vp9(), subtitles], Container::WebM)
+        };
+        for kind in [OpKind::Remux, OpKind::Tag] {
+            yes(&in_webm(SubtitleFormat::WebVtt, kind));
+            no(
+                &in_webm(SubtitleFormat::Srt, kind),
+                "Can't read SubRip subtitles from WebM files",
+            );
+        }
 
         let bare = Encoders::default();
         assert_eq!(

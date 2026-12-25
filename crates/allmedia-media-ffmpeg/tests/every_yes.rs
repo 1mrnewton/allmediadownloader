@@ -67,6 +67,9 @@ fn name(codec: Codec) -> &'static str {
         Codec::Audio(Some(AudioCodec::Opus)) => "opus",
         Codec::Audio(Some(AudioCodec::Vorbis)) => "vorbis",
         Codec::Audio(Some(AudioCodec::Flac)) => "flac",
+        Codec::Subtitle(Some(SubtitleFormat::WebVtt)) => "webvtt",
+        Codec::Subtitle(Some(SubtitleFormat::Srt)) => "subrip",
+        Codec::Subtitle(Some(SubtitleFormat::Ass)) => "ass",
         other => panic!("no file is made of {other}"),
     }
 }
@@ -99,9 +102,16 @@ fn file(codecs: &[Codec], container: Container, options: &str) -> PathBuf {
         "pieces"
     };
     let file = format!("{codecs}-{mark}.{kind}");
+    // MP4 has subtitles in a form of its own.
+    let own = if kind == "mp4" { "-c:s mov_text" } else { "" };
     let mut made = made.lock().expect("lock");
     if made.insert(file.clone()) {
-        mux(folder, &codecs, &file, &format!("{options} -f {kind}"));
+        mux(
+            folder,
+            &codecs,
+            &file,
+            &format!("{own} {options} -f {kind}"),
+        );
     }
     folder.join(file)
 }
@@ -250,6 +260,7 @@ fn questions() -> Vec<Question> {
     }
     about_merges(&mut all);
     about_subtitles(&mut all);
+    about_subtitles_inside(&mut all);
     all
 }
 
@@ -385,6 +396,16 @@ const WORDS: [(SubtitleFormat, &str); 4] = [
     (SubtitleFormat::Ttml, "<tt></tt>"),
 ];
 
+/// ffmpeg's name for what subtitles are once they are in the output.
+fn form_in(to: Container, format: SubtitleFormat) -> &'static str {
+    match (to, format) {
+        (Container::Mp4, _) => "mov_text",
+        (Container::WebM, _) | (_, SubtitleFormat::WebVtt) => "webvtt",
+        (_, SubtitleFormat::Srt) => "subrip",
+        _ => "ass",
+    }
+}
+
 fn about_subtitles(all: &mut Vec<Question>) {
     let folder = scratch("every-subtitles");
     for (n, (format, text)) in WORDS.iter().enumerate() {
@@ -394,12 +415,7 @@ fn about_subtitles(all: &mut Vec<Question>) {
                 let subtitle = SubtitleInput::new(folder.join(n.to_string()), *format);
                 let videos = describe(&[video.into()], Container::Mkv);
                 let inputs = [videos.clone(), vec![subtitle.stream()]].concat();
-                let inside = match (to, format) {
-                    (Container::Mp4, _) => "mov_text",
-                    (Container::WebM, _) | (_, SubtitleFormat::WebVtt) => "webvtt",
-                    (_, SubtitleFormat::Srt) => "subrip",
-                    _ => "ass",
-                };
+                let inside = form_in(to, *format);
                 all.push(Question {
                     spec: OpSpec::new(OpKind::Merge, inputs, to),
                     make: Box::new(move |out| MediaOp::Merge {
@@ -413,6 +429,66 @@ fn about_subtitles(all: &mut Vec<Question>) {
                     }),
                     codecs: vec![name(video.into()).into(), inside.into()],
                 });
+            }
+        }
+    }
+}
+
+/// Subtitles that are a track of the input, beside its video and audio.
+fn about_subtitles_inside(all: &mut Vec<Question>) {
+    let formats = [
+        SubtitleFormat::WebVtt,
+        SubtitleFormat::Srt,
+        SubtitleFormat::Ass,
+    ];
+    for video in VIDEOS {
+        for from in [Container::Mkv, Container::WebM, Container::Mp4] {
+            let audio = match from {
+                Container::Mp4 => AudioCodec::Aac,
+                _ => AudioCodec::Opus,
+            };
+            if !exists(&[video.into(), audio.into()], from) {
+                continue;
+            }
+            for format in formats {
+                if from == Container::WebM && format != SubtitleFormat::WebVtt {
+                    // No such file, and the next test sees to it.
+                    continue;
+                }
+                let codecs = [video.into(), audio.into(), format.into()];
+                for streams in ways(&codecs, from) {
+                    let expected = |to| {
+                        let mut names = named(&codecs[..2]);
+                        names.push(form_in(to, format).into());
+                        names
+                    };
+                    for to in CONTAINERS {
+                        let said = streams.clone();
+                        all.push(Question {
+                            spec: OpSpec::new(OpKind::Remux, streams.clone(), to),
+                            make: Box::new(move |out| MediaOp::Remux {
+                                input: Input::new(file(&codecs, from, ""), said.clone()),
+                                out,
+                            }),
+                            codecs: expected(to),
+                        });
+                    }
+                    let said = streams.clone();
+                    all.push(Question {
+                        spec: OpSpec::new(OpKind::Tag, streams, from),
+                        make: Box::new(move |out| {
+                            let mut tags = Tags::default();
+                            tags.title = Some("A title".into());
+                            MediaOp::Tag {
+                                input: Input::new(file(&codecs, from, ""), said.clone()),
+                                out,
+                                tags,
+                                cover: None,
+                            }
+                        }),
+                        codecs: expected(from),
+                    });
+                }
             }
         }
     }
@@ -523,6 +599,15 @@ fn every_yes_is_kept() {
 #[test]
 #[ignore = "needs ffmpeg"]
 fn no_yes_to_a_file_that_is_not_tested() {
+    for format in [SubtitleFormat::Srt, SubtitleFormat::Ass] {
+        let codecs = [VideoCodec::Vp9.into(), format.into()];
+        for to in CONTAINERS {
+            for kind in [OpKind::Remux, OpKind::JoinSegments, OpKind::Tag] {
+                let spec = OpSpec::new(kind, describe(&codecs, Container::WebM), to);
+                assert!(!backend().supports(&spec).is_yes(), "{spec}");
+            }
+        }
+    }
     for codecs in shapes() {
         for from in CONTAINERS {
             if exists(&codecs, from) {

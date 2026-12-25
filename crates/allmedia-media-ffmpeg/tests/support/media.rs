@@ -167,6 +167,23 @@ const ENCODERS: &[(&str, &str)] = &[
     ("flac", "-c:a flac"),
 ];
 
+/// The same words in each form of subtitles, by ffmpeg's name for it, with
+/// the ending of such a file.
+const SUBTITLES: &[(&str, &str, &str)] = &[
+    (
+        "webvtt",
+        "vtt",
+        "WEBVTT\n\n00:00.500 --> 00:01.500\nHello\n",
+    ),
+    ("subrip", "srt", "1\n00:00:00,500 --> 00:00:01,500\nHello\n"),
+    (
+        "ass",
+        "ass",
+        "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Text\n\
+         Dialogue: 0,0:00:00.50,0:00:01.50,Hello\n",
+    ),
+];
+
 /// Two seconds of each codec, in Matroska, which holds them all. Made once;
 /// other files are copied from these.
 pub(crate) fn masters() -> &'static Path {
@@ -183,6 +200,10 @@ pub(crate) fn masters() -> &'static Path {
                 SOUND
             };
             ffmpeg(&folder, &format!("{source} {encoder} {codec}.mkv"));
+        }
+        for (codec, ending, text) in SUBTITLES {
+            std::fs::write(folder.join(format!("words.{ending}")), text).expect("write");
+            ffmpeg(&folder, &format!("-i words.{ending} -c copy {codec}.mkv"));
         }
         ffmpeg(
             &folder,

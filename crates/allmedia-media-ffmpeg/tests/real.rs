@@ -139,6 +139,75 @@ fn vp9_and_opus_into_webm() {
     holds(&out, &["vp9", "opus"], SECONDS);
 }
 
+#[test]
+#[ignore = "needs ffmpeg"]
+fn several_audio_and_subtitle_files_keep_their_order() {
+    let folder = scratch("merge-many");
+    let video = mux(&folder, "h264", "v.mp4", "");
+    let audio: Vec<Input> = [
+        ("aac", AudioCodec::Aac, Container::M4a, "a.m4a", "pt-BR"),
+        ("opus", AudioCodec::Opus, Container::WebM, "b.webm", "en"),
+        ("mp3", AudioCodec::Mp3, Container::Mp3, "c.mp3", "tw"),
+        ("aac", AudioCodec::Aac, Container::Mp4, "d.mp4", "fr"),
+    ]
+    .map(|(name, codec, container, file, language)| {
+        Input::new(
+            mux(&folder, name, file, ""),
+            vec![stream(codec, container).with_language(language)],
+        )
+    })
+    .into();
+    let subtitles: Vec<SubtitleInput> = [("de", "eins"), ("en", "one")]
+        .map(|(language, word)| {
+            let path = folder.join(format!("{language}.srt"));
+            let text = format!("1\n00:00:00,500 --> 00:00:01,500\n{word}\n");
+            fs::write(&path, text).expect("write");
+            SubtitleInput::new(path, SubtitleFormat::Srt).with_language(language)
+        })
+        .into();
+    let languages = ["por", "eng", "twi", "fra", "deu", "eng"];
+    for (container, form) in [(Container::Mp4, "mov_text"), (Container::Mkv, "subrip")] {
+        let out = folder.join(format!("out-{container}"));
+        let done = run(MediaOp::Merge {
+            video: Input::new(&video, vec![h264()]),
+            audio: audio.clone(),
+            subtitles: subtitles.clone(),
+            out: Output::new(&out, container),
+        })
+        .expect("merged");
+        holds(
+            &out,
+            &["h264", "aac", "opus", "mp3", "aac", form, form],
+            SECONDS,
+        );
+        let probe = probe(&out);
+        for (n, language) in languages.iter().enumerate() {
+            let found = probe.stream(n + 1, "tags/language");
+            // Matroska's older code for German and French is another one.
+            let same = found == Some(*language)
+                || matches!(
+                    (found, *language),
+                    (Some("ger"), "deu") | (Some("fre"), "fra")
+                );
+            assert!(same, "{container}, stream {}: {found:?}", n + 1);
+        }
+        let said: Vec<&str> = done
+            .streams
+            .iter()
+            .filter_map(|stream| stream.language.as_deref())
+            .collect();
+        assert_eq!(said, ["pt-BR", "en", "tw", "fr", "de", "en"], "{container}");
+        for (n, word) in [(5, "eins"), (6, "one")] {
+            ffmpeg(
+                &folder,
+                &format!("-i {} -map 0:{n} -f srt words.srt", out.display()),
+            );
+            let words = fs::read_to_string(folder.join("words.srt")).expect("read");
+            assert!(words.contains(word), "{container}, {n}: {words}");
+        }
+    }
+}
+
 /// The files of an HLS stream, by the numbers in their names.
 fn segments(folder: &Path, start: &str) -> Vec<PathBuf> {
     let mut found: Vec<(usize, PathBuf)> = names(folder)
