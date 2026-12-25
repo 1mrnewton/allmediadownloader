@@ -94,8 +94,12 @@ impl Template {
             match name {
                 "RepresentationID" if format.is_none() => {
                     let id = id.ok_or_else(|| place.invalid("$RepresentationID$ without an id"))?;
-                    grow(id.len())?;
-                    literal.push_str(id);
+                    // A `#` in an id is part of a name. As it is, it would
+                    // cut off the rest of the link. A `?` stays: what
+                    // follows it is sent.
+                    let hashes = id.bytes().filter(|byte| *byte == b'#').count();
+                    grow(id.len().saturating_add(2 * hashes))?;
+                    literal.push_str(&id.replace('#', "%23"));
                 }
                 "Bandwidth" => {
                     let bandwidth = bandwidth
@@ -130,6 +134,15 @@ impl Template {
     /// Whether the link is the same for every segment.
     pub(crate) fn is_fixed(&self) -> bool {
         self.parts.iter().all(|part| matches!(part, Part::Text(_)))
+    }
+
+    /// Whether every segment's link leads to the same file: nothing differs
+    /// before a `#`, and what follows one is never sent.
+    pub(crate) fn is_one_file(&self) -> bool {
+        self.parts
+            .iter()
+            .take_while(|part| !matches!(part, Part::Text(text) if text.contains('#')))
+            .all(|part| matches!(part, Part::Text(_)))
     }
 
     /// The link of one segment, not resolved yet.
@@ -216,6 +229,35 @@ mod tests {
         assert!(!template("$Number$").unwrap().is_fixed());
         assert!(!template("$Number$").unwrap().uses_time());
         assert!(template("$Time$").unwrap().uses_time());
+    }
+
+    #[test]
+    fn a_link_that_differs_only_after_a_hash_is_one_file() {
+        for (text, expected) in [
+            ("a", true),
+            ("a#$Number$", true),
+            ("a#b$RepresentationID$/$Time$", true),
+            ("$RepresentationID$#$Number$/$Time$", true),
+            ("$Number$", false),
+            ("$Number$#a", false),
+            ("a$Time$#$Number$", false),
+            ("a?n=$Number$", false),
+        ] {
+            assert_eq!(template(text).unwrap().is_one_file(), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_hash_in_an_id_is_part_of_the_name() {
+        let with_id =
+            |id: &str| Template::new("$RepresentationID$/$Number$", Some(id), None, PLACE);
+        let template = with_id("a#1#").unwrap();
+        assert_eq!(template.fill(7, 0), "a%231%23/7");
+        assert!(!template.is_one_file());
+        assert_eq!(with_id("a?b=1&c").unwrap().fill(7, 0), "a?b=1&c/7");
+        // What it grows by is counted.
+        let hashes = "#".repeat(Limits::MAX_LINK_BYTES / 2);
+        assert_eq!(with_id(&hashes), Err(DashError::LinkTooLong { line: 9 }));
     }
 
     #[test]

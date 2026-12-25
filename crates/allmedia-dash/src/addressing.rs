@@ -324,7 +324,7 @@ impl SegmentTemplate {
                     limit: limits.max_segments,
                 });
             }
-            if count > 1 && media.is_fixed() {
+            if count > 1 && media.is_one_file() {
                 return Err(invalid("media gives every segment the same link"));
             }
             start_number

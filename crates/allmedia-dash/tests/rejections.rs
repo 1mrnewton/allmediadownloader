@@ -384,6 +384,10 @@ fn templates() {
         "media gives every segment the same link"
     );
     assert_eq!(
+        of("media='a#$Number$' duration='4'"),
+        "media gives every segment the same link"
+    );
+    assert_eq!(
         of("media='$Time$'"),
         "$Time$ without a duration or a SegmentTimeline"
     );

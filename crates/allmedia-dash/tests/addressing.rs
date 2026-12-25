@@ -374,6 +374,21 @@ fn every_placeholder_and_the_dollar_itself() {
 // SegmentTemplate by time
 
 #[test]
+fn a_hash_in_an_id_does_not_cut_the_links_off() {
+    let all = read(
+        "<MPD mediaPresentationDuration='PT8S'><Period><AdaptationSet>\
+         <SegmentTemplate duration='4' initialization='$RepresentationID$/i.mp4' \
+         media='$RepresentationID$/$Number$.m4s'/><Representation id='a#1'/>\
+         </AdaptationSet></Period></MPD>",
+    );
+    assert_eq!(names(&all[0]), ["a%231/1.m4s", "a%231/2.m4s"]);
+    assert_eq!(
+        init(&all[0]).unwrap().url.as_str(),
+        "https://media.example/show/a%231/i.mp4"
+    );
+}
+
+#[test]
 fn a_timeline_with_repeats() {
     let template = one(
         "100",
