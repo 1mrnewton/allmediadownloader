@@ -53,6 +53,13 @@ pub enum MediaOp {
     },
     /// Title, artist, date and cover art written into the file. The streams
     /// are copied as they are.
+    ///
+    /// `cover` is a JPEG or PNG file. A backend may take other images; one
+    /// that does not returns
+    /// [`MediaError::InputUnreadable`](crate::MediaError::InputUnreadable)
+    /// naming the cover. Whether there is a cover at all is part of the
+    /// operation's shape ([`OpSpec::cover`]), so a backend that cannot embed
+    /// pictures is never chosen for an operation that has one.
     Tag {
         input: Input,
         out: Output,

@@ -83,6 +83,15 @@ impl MediaOutput {
 /// every sound operation of that shape. It never returns
 /// [`MediaError::Unsupported`] from `run` for a spec it said `Yes` to.
 ///
+/// The spec holds everything the answer may turn on: the kind of
+/// operation, every input stream, the output's container, an audio
+/// conversion ([`OpSpec::convert`]) and whether a cover image is embedded
+/// ([`OpSpec::cover`]). So a backend that writes text tags but cannot embed
+/// a picture says `No` to a tag with a cover and `Yes` to the same tag
+/// without one. What is not in the spec is no ground for refusing: when a
+/// file turns out not to be what the operation said it was, `run` returns
+/// [`MediaError::InputUnreadable`] for that file.
+///
 /// **`run` writes to a temporary path and renames.** The output is written
 /// under another name in the output's own folder, and renamed onto
 /// [`Output::path`] only once it is complete. A file that was at that path
