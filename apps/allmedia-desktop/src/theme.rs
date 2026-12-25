@@ -482,6 +482,11 @@ pub(crate) const MENU_GUTTER: f32 = 20.;
 pub(crate) const MENU_MIN_W: f32 = 180.;
 pub(crate) const MENU_MAX_W: f32 = 320.;
 pub(crate) const TOOLTIP_MAX_W: f32 = 280.;
+// Line and stack limits of §3.5, §5.0 and §5.14. Not in the design's token list.
+pub(crate) const TOOLTIP_MAX_LINES: usize = 4;
+pub(crate) const DIALOG_TITLE_MAX_LINES: usize = 2;
+pub(crate) const TOAST_MAX_LINES: usize = 2;
+pub(crate) const TOASTS_MAX: usize = 3;
 pub(crate) const SCROLLBAR_LANE: f32 = 10.;
 pub(crate) const SCROLLBAR_THUMB_W: f32 = 6.;
 pub(crate) const SCROLLBAR_THUMB_MIN: f32 = 24.;
@@ -949,6 +954,37 @@ mod tests {
                 TEXT,
                 &[],
             );
+
+            // A banner's small buttons sit on its tint: their labels and
+            // glyphs under the pointer, and their edges.
+            let on_tint = three(t, ["tint", "tint+hover", "tint+pressed"], tint);
+            check(
+                &mut gaps,
+                tint_name,
+                &[("text_primary", t.text_primary)],
+                &on_tint,
+                TEXT,
+                &[],
+            );
+            check(
+                &mut gaps,
+                tint_name,
+                &[
+                    ("border_strong", t.border_strong),
+                    ("focus_ring", t.focus_ring),
+                ],
+                &on_tint,
+                EDGE,
+                &[],
+            );
+            check(
+                &mut gaps,
+                tint_name,
+                &[("border_control", t.border_control)],
+                &on_tint[..1],
+                EDGE,
+                &[],
+            );
         }
 
         // Selected text in a field.
@@ -981,6 +1017,16 @@ mod tests {
             name,
             &[("text_disabled", t.text_disabled)],
             &[chrome[0], sheet[0], raised[0], field],
+            DISABLED,
+            &[],
+        );
+        // The one exception: the chosen segment of a disabled segmented
+        // control keeps its fill. Those controls are in settings, on the sheet.
+        check(
+            &mut gaps,
+            name,
+            &[("text_disabled", t.text_disabled)],
+            &[sheet[2]],
             DISABLED,
             &[],
         );
