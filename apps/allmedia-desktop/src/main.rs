@@ -4,6 +4,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod assets;
+mod details;
 mod fonts;
 mod format;
 mod input;
@@ -11,6 +12,7 @@ mod instance;
 mod log;
 mod paths;
 mod quit;
+mod settings;
 mod sheet;
 mod startup;
 #[cfg(test)]
