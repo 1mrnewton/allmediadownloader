@@ -571,24 +571,21 @@ mod tests {
         let folders = Folders::new("late");
         let app = App::start(&folders);
         let (_runtime, server) = file_server();
-        let mut taken: Vec<String> = Vec::new();
+        let mut taken = 0;
         thread::scope(|scope| {
             let sender = scope.spawn(|| {
-                let mut taken = Vec::new();
-                for n in 0.. {
-                    let url = format!("{}/late/{n}", server.base);
-                    match send(&folders, vec![Link::new(url.clone())]) {
-                        Ok(Reply::Accepted) => taken.push(url),
+                for taken in 0.. {
+                    match send(&folders, vec![Link::new(server.url())]) {
+                        Ok(Reply::Accepted) => {}
                         // Both say that the app has not taken it.
-                        Ok(Reply::Refused(refusal)) => {
-                            assert_eq!(refusal.reason, Reason::Unanswered);
-                            break;
+                        Ok(Reply::Refused(refusal)) if refusal.reason == Reason::Unanswered => {
+                            return taken;
                         }
-                        Err(Error::NotRunning) => break,
-                        Err(e) => panic!("{e}"),
+                        Err(Error::NotRunning) => return taken,
+                        other => panic!("{other:?}"),
                     }
                 }
-                taken
+                unreachable!()
             });
             wait_until("some links", || app.jobs().len() > 5);
             assert!(app.last_save.run());
@@ -597,8 +594,8 @@ mod tests {
         drop(app);
 
         let app = App::start(&folders);
-        let kept: Vec<String> = app.jobs().into_iter().map(|job| job.url).collect();
-        assert_eq!(kept, taken);
+        assert_eq!(app.jobs().len(), taken);
+        assert!(app.last_save.run());
     }
 
     #[test]

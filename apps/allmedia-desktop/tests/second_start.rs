@@ -13,8 +13,10 @@ use std::{
 use allmedia_ipc::{Claim, Endpoint, Event, Link, Listener, Request, claim};
 use tokio::time::timeout;
 
-/// A second start is done well before this, on a busy machine too.
-const LIMIT: Duration = Duration::from_secs(5);
+/// Long enough for anything that is going to happen. A second start takes
+/// some hundredths of a second, but the system may look into a program for
+/// seconds before it runs it for the first time.
+const LIMIT: Duration = Duration::from_secs(60);
 
 /// Folders for one test, deleted when it passes.
 struct Folders(PathBuf);
