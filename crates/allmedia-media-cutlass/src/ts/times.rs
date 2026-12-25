@@ -22,6 +22,13 @@
 //! other had when the PES packet *started* ([`Sign`]). When the next one of a
 //! still picture comes, the sound has long gone on.
 //!
+//! # Between two files
+//!
+//! A clock breaks only between two pieces, and each is a file of its own. So
+//! the first time in a file may lie anywhere when the other stream has one
+//! near it *in the same file*, and the last in a file is not judged by the
+//! next when the clock went back there. Inside a file neither is allowed.
+//!
 //! A time that is wrong by less than [`ROUNDING`] is not noticed. The copy
 //! evens that out.
 
@@ -120,15 +127,37 @@ impl Sign {
             .any(|other| distance(other, self.time).abs() <= most)
     }
 
+    /// The times of the other stream that were in this file.
+    fn here(&self) -> impl DoubleEndedIterator<Item = u64> {
+        let others = [self.before, self.after].into_iter().flatten();
+        let file = self.file;
+        let here = others.filter(move |other| other.file == file);
+        here.map(|other| other.time)
+    }
+
     /// Whether the other stream had a time in the same file that is near this
     /// one, and nearer to it than to `at`. Then both went to a new place.
     fn came_along(&self, at: u64) -> bool {
-        let others = [self.before, self.after].into_iter().flatten();
-        let mut here = others.filter(|other| other.file == self.file);
-        here.any(|other| {
-            let off = distance(other.time, self.time).abs();
-            off <= NEAR && off < distance(other.time, at).abs()
+        self.here().any(|other| {
+            let off = distance(other, self.time).abs();
+            off <= NEAR && off < distance(other, at).abs()
         })
+    }
+
+    /// Whether the clock went back between this and the next, which is in a
+    /// later file. This one is right beside the other stream, and that went
+    /// back too or was far beyond the next.
+    fn is_before_a_break(&self, next: &Self) -> bool {
+        let is_beside = |sign: &Self, other: u64| distance(other, sign.time).abs() <= SECOND;
+        let Some(last) = self.here().next_back() else {
+            return false;
+        };
+        let went_back = match next.here().next() {
+            Some(first) => distance(last, first) < -ROUNDING && is_beside(next, first),
+            // One stream may be written a little ahead of the other.
+            None => distance(last, next.time) < -SECOND,
+        };
+        self.file != next.file && went_back && self.here().any(|other| is_beside(self, other))
     }
 }
 
@@ -348,7 +377,15 @@ impl Times {
         let Around {
             time, next, after, ..
         } = *around;
+        let next_sign = around.next_sign.as_ref();
+        if next_sign.is_some_and(|next| around.sign.is_before_a_break(next)) {
+            // So the next says nothing of this one.
+            return Some(true);
+        }
         let is_near = around.sign.is_near(NEAR);
+        let is_next_new = next_sign.is_some_and(|next| next.file != around.sign.file);
+        // Whether a clock starts anew with this one.
+        let is_new = |at: u64| around.is_new_file && around.sign.came_along(at);
         // How long until the next, as far as that is known.
         let lasts = match self.which {
             Which::Picture => self.step,
@@ -389,18 +426,20 @@ impl Times {
                 }
                 match (follows(at, time), follows(time, next), follows(at, next)) {
                     (true, true, _) | (true, false, false) => true,
-                    // Right on time, so it is the next that is wrong.
-                    (true, false, true) => late <= EXACT,
+                    // Right on time, so it is the next that is wrong. Or that
+                    // starts a new clock: with one between them it would come
+                    // after the last if the old one went on.
+                    (true, false, true) => {
+                        let is_beside = around.is_alone() || around.sign.is_near(SECOND);
+                        late <= EXACT || (is_next_new && distance(at, next) <= 0 && is_beside)
+                    }
                     (false, true, false) => true,
-                    (false, true, true) => right <= wrong,
+                    (false, true, true) => right <= wrong || is_new(at),
                     // Both far from this one and near each other. Among
                     // pictures that stand long, the next may be the wrong one.
                     // Or a clock starts anew here, and this one stands so
                     // long that the next comes to be near the old place.
-                    (false, false, true) => {
-                        (around.is_new_file && around.sign.came_along(at))
-                            || self.is_still(at, around)
-                    }
+                    (false, false, true) => is_new(at) || self.is_still(at, around),
                     (false, false, false) if is_near || in_order(at, time, next) => true,
                     (false, false, false) => self.holds_far_from_all(at, next, around)?,
                 }
