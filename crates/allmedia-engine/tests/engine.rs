@@ -488,6 +488,162 @@ async fn expired_link_is_refreshed_mid_download() {
     );
 }
 
+/// Starts a download whose link will expire, with a refresh that hands out
+/// `/other.bin`: a bigger file with another ETag and other bytes. Whether
+/// the server honours `If-Range` or not, the engine must notice.
+async fn refresh_to_another_file(name: &str, ignore_if_range: bool) {
+    let server = serve(ServerConfig {
+        chunk_delay: Duration::from_millis(3),
+        ..ServerConfig::new(3 * MIB)
+    })
+    .await;
+    server.add_file("/other.bin", 4 * MIB, "\"other\"");
+    server
+        .state
+        .ignore_if_range
+        .store(ignore_if_range, Ordering::SeqCst);
+    let dir = TempDir::new(name);
+    let dest = dir.path("out.bin");
+    let source = Arc::new(RotatingSource {
+        base: server.base.clone(),
+        next_path: Mutex::new("/other.bin".into()),
+        refreshes: AtomicUsize::new(0),
+    });
+    let mut req = DownloadRequest::new(source.clone(), &dest);
+    req.options = options();
+
+    let handle = engine().start(req);
+    wait_for_bytes(&handle, 512 * KIB as u64).await;
+    *server.state.valid_path.lock().unwrap() = "/gone".into();
+    server.state.chunk_delay_ms.store(0, Ordering::SeqCst);
+
+    let result = handle.wait().await;
+    let err = result.expect_err("a different file must not complete");
+    assert!(matches!(err, EngineError::FileChanged(_)), "got {err:?}");
+    assert!(
+        err.to_string().contains("file changed on the server"),
+        "{err}"
+    );
+    assert_eq!(source.refreshes.load(Ordering::SeqCst), 1);
+    assert!(!dest.exists(), "nothing may appear at the destination");
+}
+
+#[tokio::test]
+async fn refresh_to_a_different_file_fails() {
+    // The server answers the stale If-Range with 200 and the whole new file.
+    refresh_to_another_file("refresh-other", false).await;
+}
+
+#[tokio::test]
+async fn refresh_to_a_different_file_fails_without_if_range_support() {
+    // The server answers 206 from the new file: only its size and ETag tell.
+    refresh_to_another_file("refresh-other-206", true).await;
+}
+
+/// The file is replaced on the server while it downloads: same link, same
+/// length, another ETag and other bytes.
+async fn replaced_mid_download(name: &str, ignore_if_range: bool) {
+    let server = serve(ServerConfig {
+        chunk_delay: Duration::from_millis(3),
+        ..ServerConfig::new(3 * MIB)
+    })
+    .await;
+    server
+        .state
+        .ignore_if_range
+        .store(ignore_if_range, Ordering::SeqCst);
+    let dir = TempDir::new(name);
+    let dest = dir.path("out.bin");
+
+    let handle = engine().start(request(server.url(), &dest));
+    wait_for_bytes(&handle, 512 * KIB as u64).await;
+    server.replace_file(3 * MIB, "\"v2\"");
+    server.state.chunk_delay_ms.store(0, Ordering::SeqCst);
+
+    let err = handle
+        .wait()
+        .await
+        .expect_err("a file mixed from two versions must not complete");
+    assert!(matches!(err, EngineError::FileChanged(_)), "got {err:?}");
+    assert!(!dest.exists(), "nothing may appear at the destination");
+}
+
+#[tokio::test]
+async fn file_replaced_mid_download_fails() {
+    replaced_mid_download("replaced", false).await;
+}
+
+#[tokio::test]
+async fn file_replaced_mid_download_fails_without_if_range_support() {
+    replaced_mid_download("replaced-206", true).await;
+}
+
+#[tokio::test]
+async fn file_with_a_new_date_mid_download_fails() {
+    // No ETag at all: Last-Modified is the only validator.
+    let server = serve(ServerConfig {
+        chunk_delay: Duration::from_millis(3),
+        ..ServerConfig::new(3 * MIB)
+    })
+    .await;
+    server.state.etag.lock().unwrap().clear();
+    *server.state.last_modified.lock().unwrap() = "Wed, 21 Oct 2015 07:28:00 GMT".into();
+    let dir = TempDir::new("redated");
+    let dest = dir.path("out.bin");
+
+    let handle = engine().start(request(server.url(), &dest));
+    wait_for_bytes(&handle, 512 * KIB as u64).await;
+    *server.state.last_modified.lock().unwrap() = "Thu, 22 Oct 2015 09:00:00 GMT".into();
+    server.cut_connections();
+    server.state.chunk_delay_ms.store(0, Ordering::SeqCst);
+
+    let err = handle.wait().await.expect_err("the file changed");
+    assert!(matches!(err, EngineError::FileChanged(_)), "got {err:?}");
+    assert!(!dest.exists());
+}
+
+#[tokio::test]
+async fn range_requests_name_the_version_they_continue() {
+    let server = serve(ServerConfig::new(2 * MIB)).await;
+    let dir = TempDir::new("if-range");
+    let dest = dir.path("out.bin");
+    engine()
+        .start(request(server.url(), &dest))
+        .wait()
+        .await
+        .unwrap();
+    assert_file(&dest, &server.body);
+
+    let log = server.state.request_log.lock().unwrap().clone();
+    let (probes, ranges): (Vec<_>, Vec<_>) = log
+        .iter()
+        .partition(|r| r.header("range") == Some("bytes=0-0"));
+    assert_eq!(probes.len(), 1);
+    assert_eq!(probes[0].header("if-range"), None, "nothing is known yet");
+    assert!(ranges.len() >= 4);
+    for r in ranges {
+        assert_eq!(r.header("if-range"), Some("\"v1\""), "{r:?}");
+    }
+}
+
+#[tokio::test]
+async fn weak_etag_is_not_sent_as_if_range() {
+    // If-Range needs a strong validator; a weak ETag must not be sent, but
+    // it still identifies the file when the server repeats it.
+    let server = serve(ServerConfig::new(2 * MIB)).await;
+    *server.state.etag.lock().unwrap() = "W/\"v1\"".into();
+    let dir = TempDir::new("weak-etag");
+    let dest = dir.path("out.bin");
+    engine()
+        .start(request(server.url(), &dest))
+        .wait()
+        .await
+        .unwrap();
+    assert_file(&dest, &server.body);
+    let log = server.state.request_log.lock().unwrap();
+    assert!(log.iter().all(|r| r.header("if-range").is_none()));
+}
+
 #[tokio::test]
 async fn expired_link_without_refresh_fails_cleanly() {
     let server = serve(ServerConfig {
