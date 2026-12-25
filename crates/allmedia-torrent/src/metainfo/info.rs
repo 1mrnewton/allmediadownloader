@@ -4,7 +4,7 @@ use std::fmt;
 use std::ops::Range;
 use std::path::PathBuf;
 
-use super::error::{Error, PathProblem};
+use super::error::{Error, PathProblem, Unsupported};
 use super::path::{PathTree, check_part, safe_part};
 use crate::InfoHash;
 use crate::bencode::{self, Dict, Value};
@@ -74,6 +74,15 @@ impl Info {
     pub(crate) fn from_value(value: &Value<'_>) -> Result<Self, Error> {
         let raw = value.raw();
         let dict = value.as_dict().ok_or(Error::WrongType("info"))?;
+
+        // Version 2 (BEP 52) describes its files in `file tree` with SHA-256
+        // hashes. A hybrid torrent also has everything version 1 needs and
+        // is read as version 1; one without `pieces` cannot be.
+        let version_2 = dict.get("meta version").and_then(Value::as_int) == Some(2)
+            || dict.get("file tree").is_some();
+        if version_2 && dict.get("pieces").is_none() {
+            return Err(Error::Unsupported(Unsupported::V2Only));
+        }
 
         let name = text(dict, "name", "name.utf-8")?;
         check_part(&name, true, true).map_err(Error::UnsafeName)?;
@@ -703,6 +712,59 @@ mod tests {
                 file: 0,
                 problem: PathProblem::ParentDir
             })
+        );
+    }
+
+    /// What version 2 adds to an info dictionary: one file, `a.txt`.
+    fn version_2_keys() -> [(&'static str, Item); 2] {
+        let leaf = Item::dict([(
+            "",
+            Item::dict([
+                ("length", Item::from(10)),
+                ("pieces root", Item::from(vec![7; 32])),
+            ]),
+        )]);
+        [
+            ("meta version", Item::from(2)),
+            ("file tree", Item::dict([("a.txt", leaf)])),
+        ]
+    }
+
+    #[test]
+    fn a_version_2_only_torrent_is_unsupported() {
+        let mut entries = vec![
+            ("name", Item::from("v2")),
+            ("piece length", Item::from(16384)),
+        ];
+        entries.extend(version_2_keys());
+        assert_eq!(parse(entries), Err(Error::Unsupported(Unsupported::V2Only)));
+        // Either key is enough to tell.
+        for key in ["meta version", "file tree"] {
+            let mut entries = vec![("name", Item::from("v2"))];
+            entries.extend(version_2_keys().into_iter().filter(|(k, _)| *k == key));
+            assert_eq!(parse(entries), Err(Error::Unsupported(Unsupported::V2Only)));
+        }
+    }
+
+    #[test]
+    fn a_hybrid_torrent_is_read_as_version_1() {
+        let mut entries = multi(vec![file(10, &["a.txt"])]);
+        entries.extend(version_2_keys());
+        let bytes = Item::dict(entries).encode();
+        let info = Info::from_bytes(&bytes).unwrap();
+        assert_eq!(info.files()[0].path(), ["a.txt"]);
+        assert_eq!(info.total_length(), 10);
+        assert_eq!(info.piece_count(), 3);
+        // The version 1 hash covers the whole dictionary, version 2 keys included.
+        assert_eq!(info.info_hash(), InfoHash::of(&bytes));
+    }
+
+    #[test]
+    fn a_version_1_torrent_without_pieces_is_just_incomplete() {
+        let entries = with(single(), "meta version", Some(Item::from(1)));
+        assert_eq!(
+            parse(with(entries, "pieces", None)),
+            Err(Error::Missing("pieces"))
         );
     }
 
