@@ -754,3 +754,86 @@ fn a_bad_peer_is_named_within_the_bound() {
     }
     assert!(worst > 1, "no piece was spoiled by several");
 }
+
+/// Lets 200 peers ask for a while in a torrent of `pieces` pieces. Returns
+/// the most pieces that one call looked at and the mean.
+fn cost(pieces: u32, sequential: bool, has: impl Fn(u64, u32) -> bool) -> (u64, u64) {
+    const CALLS: u64 = 4000;
+    let info = even(pieces, 2);
+    let mut picker = past_the_start(&info);
+    picker.set_sequential(sequential);
+    for peer in 0..200 {
+        let field = some(pieces, (0..pieces).filter(|index| has(peer, *index)));
+        join(&mut picker, PeerKey(peer), field);
+    }
+    let mut random = Random::new(5);
+    let (mut most, start) = (0, picker.looked_at());
+    for call in 0..CALLS {
+        let peer = PeerKey(call % 200);
+        let before = picker.looked_at();
+        let blocks = picker.next(peer, 1, NOW);
+        most = most.max(picker.looked_at() - before);
+        // As much happens in between as in a real swarm.
+        picker.have(
+            PeerKey(random.next() % 200),
+            random.below(pieces as usize) as u32,
+        );
+        for block in blocks {
+            if let Received::New { complete: true, .. } = picker.received(peer, block, NOW) {
+                picker.verified(block.index);
+            }
+        }
+    }
+    (most, (picker.looked_at() - start) / CALLS)
+}
+
+/// A number that belongs to a peer and a piece.
+fn chance(peer: u64, piece: u32) -> u64 {
+    Random::new(peer << 32 | u64::from(piece)).next() % 100
+}
+
+#[test]
+fn the_cost_of_a_call_does_not_grow_with_the_pieces() {
+    // Ten seeds, and peers that have half of the pieces.
+    let usual = |peer: u64, piece: u32| peer < 10 || chance(peer, piece) < 50;
+    for sequential in [false, true] {
+        for pieces in [5_000, 100_000] {
+            let (most, mean) = cost(pieces, sequential, usual);
+            println!("{pieces} pieces, sequential {sequential}: at most {most}, mean {mean}");
+            assert!(most <= 64 && mean <= 8, "{pieces}: {most}, {mean}");
+        }
+    }
+}
+
+#[test]
+fn rare_pieces_that_a_peer_lacks_are_passed_over_once() {
+    // The worst case: one seed has everything, and the other 199 peers have
+    // only the last tenth. Nine tenths of the pieces come before anything
+    // that most peers can be asked for.
+    let pieces = 100_000;
+    let has = |peer: u64, piece: u32| peer == 0 || piece >= pieces / 10 * 9;
+    let info = even(pieces, 1);
+    let mut picker = past_the_start(&info);
+    for peer in 0..200 {
+        let field = some(pieces, (0..pieces).filter(|index| has(peer, *index)));
+        join(&mut picker, PeerKey(peer), field);
+    }
+    let cost = |picker: &mut Picker, peer| {
+        let before = picker.looked_at();
+        let block = picker.next(PeerKey(peer), 1, NOW)[0];
+        picker.received(PeerKey(peer), block, NOW);
+        picker.verified(block.index);
+        picker.looked_at() - before
+    };
+    for peer in 1..200 {
+        assert!(cost(&mut picker, peer) > 80_000);
+    }
+    for peer in 1..200 {
+        assert!(cost(&mut picker, peer) < 300);
+    }
+    for _ in 0..10 {
+        for peer in 0..200 {
+            assert!(cost(&mut picker, peer) <= 2);
+        }
+    }
+}
