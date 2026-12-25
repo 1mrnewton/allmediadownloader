@@ -1,7 +1,7 @@
 //! Against the real site. Run with
 //! `cargo test -p allmedia-extractors --test instagram_live -- --ignored --nocapture`.
 //!
-//! One request for the post's page and one for the first bytes of its file.
+//! One request for the post's page and two for the first bytes of its files.
 //! The site is quick to turn anonymous visitors away: run this once, never
 //! in a loop, and not again for a while after a refusal.
 
@@ -65,14 +65,42 @@ async fn public_reel_and_its_file() {
     };
     assert!(best.width.is_some() && best.height.is_some(), "{best:?}");
 
+    // The direct file, and the encodings of the page's manifest: larger ones
+    // and no two under one id.
+    for f in &info.formats {
+        println!(
+            "{} {:?}x{:?} {:?} bytes",
+            f.id, f.width, f.height, f.filesize
+        );
+    }
+    assert!(info.formats.len() > 1, "{:?}", info.formats);
+    let mut ids: Vec<&str> = info.formats.iter().map(|f| f.id.as_str()).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), info.formats.len());
+    let Some(Selection::Single(largest)) = Selector::parse("bv")
+        .expect("selector")
+        .select(&info.formats, info.duration_ms)
+    else {
+        panic!("no encoding of the manifest in {:?}", info.formats);
+    };
+    assert_eq!((largest.width, largest.height), (Some(720), Some(1280)));
+
     // The first 100 bytes, with the headers the extractor said are needed.
-    let headers: Vec<(&str, &str)> = info
-        .http_headers
-        .iter()
-        .chain(&best.http_headers)
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .chain([("Range", "bytes=0-99")])
-        .collect();
-    let response = cx.get(&best.url, &headers).await.expect("file");
-    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    for format in [best, largest] {
+        let headers: Vec<(&str, &str)> = info
+            .http_headers
+            .iter()
+            .chain(&format.http_headers)
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .chain([("Range", "bytes=0-99")])
+            .collect();
+        let response = cx.get(&format.url, &headers).await.expect("file");
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        // The manifest's size is the whole file's.
+        if let Some(size) = format.filesize {
+            let range = response.headers()["content-range"].to_str().expect("text");
+            assert_eq!(range, format!("bytes 0-99/{size}"));
+        }
+    }
 }
