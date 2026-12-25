@@ -185,7 +185,8 @@ numbers; these are the defaults.
 |---|---|---|
 | Playlist text | 16 MiB (`max_playlist_bytes`), counted as it is read, whatever the server declares | `PlaylistTooLarge` |
 | One link: the playlist's address, as given and after redirects, a piece's, and that of a piece's key | 8 KiB (`max_link_bytes`) | `LinkTooLong` |
-| The playlist's text and its links, each written out in full | 64 MiB (`max_resolved_bytes`), counted from the text before it is parsed | `LinksTooLarge` |
+| One link as it stands in the playlist's text | the same 8 KiB, before the playlist is parsed | `PlaylistLinkTooLong` |
+| The memory the playlist's text and its links take, each link written out in full | 64 MiB (`max_resolved_bytes`), counted from the text before it is parsed | `LinksTooLarge` |
 | Segments in a media playlist | 100 000 (`max_segments`) | `TooManySegments` |
 | Entries in a master playlist | 10 000 (the parser's own limit) | `Playlist` |
 | One piece | 4 GiB (`max_piece_bytes`); for a byte-range piece also never more than its range says | `Piece` with `TooLarge`: the download stops before the extra bytes reach the disk |
@@ -195,13 +196,19 @@ numbers; these are the defaults.
 
 **Memory.** A playlist's links are kept as full addresses, so `seg-0.ts` at
 an address of 8000 bytes costs 8000 bytes, once for every segment.
-`max_resolved_bytes` bounds that product: for every line with a link (a
-segment, `EXT-X-MAP`, `EXT-X-KEY`, `EXT-X-MEDIA` and the like) the address
-and the line are counted on top of the text. 100 000 segments pass with an
-address of up to about 600 bytes. `tests/memory.rs` builds playlists that
-use the default limits up in nine different ways and has each read in a
-process of its own: measured on macOS on 2026-12-25, the whole process
-stayed below 160 MB for a plan and below 170 MB for a fetch up to its first
+`max_resolved_bytes` bounds that product. It counts the text twice (titles
+and names are copied out of it) and, for every line with a link (a segment,
+`EXT-X-MAP`, `EXT-X-KEY`, `EXT-X-MEDIA` and the like), twice the address
+without its query and the link, because a text that grows gets up to twice
+the room it needs. A full link that is kept as written counts once. An
+international host name can become four times as long when it is written in
+letters and digits, so a link that names a host is measured, not guessed.
+100 000 segments pass with an address of up to about 300 bytes.
+
+`tests/memory.rs` builds playlists that use the default limits up in
+fourteen different ways and has each read in a process of its own: measured
+on macOS on 2026-12-25, in debug and release builds, the whole process
+stayed below 125 MB for a plan and below 150 MB for a fetch up to its first
 piece. The test fails at 200 MB.
 
 A whole-file piece must be answered with status 200 and at least one byte.
