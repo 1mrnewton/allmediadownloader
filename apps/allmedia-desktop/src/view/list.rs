@@ -1,14 +1,14 @@
 //! The list of downloads: virtualized, with rows of one height.
 
-use gpui::{AnyElement, Context, prelude::*, uniform_list};
+use gpui::{AnyElement, Context, Window, prelude::*, uniform_list};
 
 use super::MainView;
 use crate::theme::Theme;
 
 impl MainView {
-    pub(super) fn render_list(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_list(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         if self.visible.is_empty() {
-            return self.render_empty(&Theme::of(cx)).into_any_element();
+            return self.render_empty(window, &Theme::of(cx)).into_any_element();
         }
         uniform_list(
             "downloads",

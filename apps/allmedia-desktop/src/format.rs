@@ -122,6 +122,63 @@ pub(crate) fn items(n: usize) -> String {
     format!("{} {noun}", count(n))
 }
 
+/// What stands for the parts left out of a link or a path.
+const LEFT_OUT: &str = "…";
+
+/// A link or a path with its middle left out, for a place that has no room
+/// for all of it. The cut is made in the string, so the end that tells one
+/// from another is never lost to an ellipsis at the edge.
+///
+/// A link loses its scheme and a leading `www.`, and keeps its host and its
+/// last path part: `releases.ubuntu.com/…/ubuntu-26.04-desktop-amd64.iso`.
+/// A path keeps its first part and its last two: `~/…/Videos/Saved`. With
+/// nothing between those to leave out, nothing is left out.
+pub(crate) fn middle(text: &str) -> String {
+    // A magnet link has no host and no path to keep.
+    if text.starts_with("magnet:") {
+        return text.to_owned();
+    }
+    match link_without_scheme(text) {
+        Some(link) => middle_of_link(link),
+        None => middle_of_path(text),
+    }
+}
+
+/// What follows `scheme://`, if the text starts with a scheme.
+fn link_without_scheme(text: &str) -> Option<&str> {
+    let (scheme, rest) = text.split_once("://")?;
+    let is_scheme = !scheme.is_empty()
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    is_scheme.then_some(rest)
+}
+
+fn middle_of_link(link: &str) -> String {
+    let link = link.strip_prefix("www.").unwrap_or(link);
+    // A query and a fragment are not parts of the path.
+    let path = link.split(['?', '#']).next().unwrap_or(link);
+    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    match parts.as_slice() {
+        [host, _, .., last] => format!("{host}/{LEFT_OUT}/{last}"),
+        _ => link.to_owned(),
+    }
+}
+
+fn middle_of_path(path: &str) -> String {
+    // Windows writes its paths with the other stroke.
+    let stroke = if path.contains('/') { '/' } else { '\\' };
+    let root_len = path.len() - path.trim_start_matches(stroke).len();
+    let (root, rest) = path.split_at(root_len);
+    let parts: Vec<&str> = rest.split(stroke).filter(|part| !part.is_empty()).collect();
+    match parts.as_slice() {
+        [first, _, .., parent, last] => {
+            format!("{root}{first}{stroke}{LEFT_OUT}{stroke}{parent}{stroke}{last}")
+        }
+        _ => path.to_owned(),
+    }
+}
+
 /// The least a speed graph's scale may be: under it, noise would look like
 /// activity.
 pub(crate) const GRAPH_FLOOR: u64 = 100 * 1024;
@@ -267,6 +324,74 @@ mod tests {
         assert_eq!(items(1), "1 item");
         assert_eq!(items(8), "8 items");
         assert_eq!(items(1204), "1,204 items");
+    }
+
+    #[test]
+    fn a_long_path_keeps_its_first_part_and_its_last_two() {
+        assert_eq!(
+            middle("~/dev/allmediadownloader/.worktrees/slot-3/target/review/dl"),
+            "~/…/review/dl"
+        );
+        assert_eq!(
+            middle("/Volumes/Media/Library/Application Support/Saved/Videos"),
+            "/Volumes/…/Saved/Videos"
+        );
+        assert_eq!(middle("~/Movies/2026/Saved/"), "~/…/2026/Saved");
+        assert_eq!(
+            middle("C:\\Users\\ama\\Videos\\Saved\\2026"),
+            "C:\\…\\Saved\\2026"
+        );
+        // A network share keeps both strokes of its root.
+        assert_eq!(
+            middle("\\\\nas\\media\\films\\2026\\saved"),
+            "\\\\nas\\…\\2026\\saved"
+        );
+    }
+
+    #[test]
+    fn a_path_with_nothing_to_leave_out_is_whole() {
+        for path in [
+            "~",
+            "~/Downloads",
+            "/mnt/disk/Downloads",
+            "C:\\Users\\ama",
+            "Downloads",
+            "",
+        ] {
+            assert_eq!(middle(path), path);
+        }
+    }
+
+    #[test]
+    fn a_long_link_keeps_its_host_and_its_last_part() {
+        assert_eq!(
+            middle("https://releases.ubuntu.com/26.04/desktop/ubuntu-26.04-desktop-amd64.iso"),
+            "releases.ubuntu.com/…/ubuntu-26.04-desktop-amd64.iso"
+        );
+        // What follows the path is not a part of it.
+        assert_eq!(
+            middle("https://www.example.com/a/b/file.zip?token=1&x=/y/z#top"),
+            "example.com/…/file.zip"
+        );
+    }
+
+    #[test]
+    fn a_short_link_only_loses_its_scheme_and_www() {
+        assert_eq!(
+            middle("https://www.example.com/file.zip"),
+            "example.com/file.zip"
+        );
+        assert_eq!(middle("http://example.com"), "example.com");
+        assert_eq!(
+            middle("https://example.com/file.zip?token=1"),
+            "example.com/file.zip?token=1"
+        );
+    }
+
+    #[test]
+    fn a_magnet_link_is_left_alone() {
+        let magnet = "magnet:?xt=urn:btih:c12fe1c06bba254a9dc9f519b335aa7c1367a88a&tr=udp://tracker.example/a/b/announce";
+        assert_eq!(middle(magnet), magnet);
     }
 
     #[test]

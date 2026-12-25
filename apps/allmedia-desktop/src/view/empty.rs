@@ -1,12 +1,13 @@
 //! What the list area shows when it has no rows.
 
 use gpui::{
-    Div, Font, FontFeatures, FontStyle, SharedString, StyledText, TextRun, div, prelude::*, px,
-    relative,
+    Div, Font, FontFeatures, FontStyle, SharedString, StyledText, TextRun, Window, div, prelude::*,
+    px, relative,
 };
 
 use super::MainView;
 use crate::{
+    format,
     theme::{
         self, COL_PROGRESS_W, EMPTY_FROM_TOP, EMPTY_TEXT_W, SP_8, SP_32, TEXT_LG, TEXT_MD, TEXT_SM,
         TextExt, Theme,
@@ -15,7 +16,7 @@ use crate::{
 };
 
 impl MainView {
-    pub(super) fn render_empty(&self, t: &Theme) -> Div {
+    pub(super) fn render_empty(&self, window: &Window, t: &Theme) -> Div {
         // Space above and below in the ratio that puts the content's
         // centre a little above the middle.
         let frame = div()
@@ -50,7 +51,16 @@ impl MainView {
 
         // Nothing at all: the mark at the size of a row bar, a heading and
         // two lines. It does not move and has no colour.
-        let (text, runs) = self.saved_to(&self.folder, t);
+        // A folder the line has no room for is shortened in the string,
+        // not wrapped and not cut at the edge.
+        let (mut text, mut runs) = self.saved_to(&self.folder, t);
+        let width = window
+            .text_system()
+            .shape_line(text.clone(), px(TEXT_SM.size), &runs, None)
+            .width;
+        if width > px(EMPTY_TEXT_W) {
+            (text, runs) = self.saved_to(&format::middle(&self.folder), t);
+        }
         frame
             .child(above)
             .child(
