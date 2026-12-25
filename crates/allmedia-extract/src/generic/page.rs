@@ -66,6 +66,17 @@ impl Video {
     }
 }
 
+/// How a video stands on its page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    /// It is the page's only one.
+    Only,
+    /// The page has others, without a link to them.
+    OnlyFound,
+    /// There are links to others as well.
+    Among,
+}
+
 /// What a page says apart from links.
 #[derive(Debug)]
 pub(super) struct Page {
@@ -74,6 +85,8 @@ pub(super) struct Page {
     title: Option<String>,
     /// JSON-LD objects that name no media.
     objects: Vec<Map<String, Value>>,
+    /// How many more videos the page has, without a link to them.
+    unlinked: usize,
 }
 
 /// Reads the markup of the page at `url`.
@@ -83,9 +96,10 @@ pub(super) fn read(url: &Url, html: &str) -> (Page, Vec<Video>) {
         meta: html::meta(html),
         title: html::title(html),
         objects: Vec::new(),
+        unlinked: 0,
     };
     let loose = manifest_links(html);
-    let mut places = vec![page.main_video()];
+    let mut places = Vec::from_iter(page.main_video());
     for object in json_ld_media(html) {
         let links = object_links(url, &object);
         if links.is_empty() {
@@ -116,18 +130,16 @@ pub(super) fn read(url: &Url, html: &str) -> (Page, Vec<Video>) {
         place.links.truncate(room);
         room -= place.links.len();
     }
-    let empty_players = places
-        .iter()
-        .filter(|place| place.about.is_played && place.links.is_empty())
-        .count();
-    places.retain(|place| !place.links.is_empty());
     let loose = loose
         .iter()
         .filter_map(|link| Link::new(url, Source::Loose, link, None))
         .take(room)
         .collect();
 
-    let mut found = videos::sort_out(places, empty_players, loose);
+    let mut found = videos::sort_out(places, loose);
+    let all = found.len();
+    found.retain(|video| !video.links.is_empty());
+    page.unlinked = all - found.len();
     if found.len() > MAX_VIDEOS {
         debug!(%url, videos = found.len(), "too many videos on one page");
         found.truncate(MAX_VIDEOS);
@@ -184,8 +196,8 @@ impl Page {
         html::meta_value(&self.meta, key)
     }
 
-    /// What Open Graph and Twitter cards describe, perhaps without a link.
-    fn main_video(&self) -> Found {
+    /// The video that Open Graph and Twitter cards link to.
+    fn main_video(&self) -> Option<Found> {
         let mut links = Vec::new();
         let mut add = |source, key: &str, mime: Option<&str>| {
             let link = self.get(key);
@@ -201,13 +213,13 @@ impl Page {
         for key in ["og:audio:secure_url", "og:audio:url", "og:audio"] {
             add(Source::OpenGraph, key, self.get("og:audio:type"));
         }
-        Found {
+        (!links.is_empty()).then(|| Found {
             links,
             about: About {
                 is_main: true,
                 ..About::default()
             },
-        }
+        })
     }
 
     /// The size Open Graph states, for its own video.
@@ -228,10 +240,14 @@ impl Page {
         let mut entries = Vec::new();
         let mut refusal = None;
         let titles = self.titles(&videos);
-        let is_only = videos.len() == 1;
+        let standing = match videos.as_slice() {
+            [_] if self.unlinked == 0 => Standing::Only,
+            [_] => Standing::OnlyFound,
+            _ => Standing::Among,
+        };
         for (mut video, title) in videos.into_iter().zip(titles) {
             if !video.formats.is_empty() {
-                let info = self.media(video, title, is_only);
+                let info = self.media(video, title, standing);
                 entries.push(PlaylistEntry::Media(Box::new(info)));
             } else if let Some(error) = video.refusal.take() {
                 keep_worse(&mut refusal, error);
@@ -276,7 +292,7 @@ impl Page {
     /// several, each has its own, or the page's with a number: a title that
     /// two of them share ("Video player") says nothing.
     fn titles(&self, videos: &[Video]) -> Vec<String> {
-        if let [only] = videos {
+        if let ([only], 0) = (videos, self.unlinked) {
             let objects = only.about.objects.iter().chain(&self.objects);
             let title = self
                 .og_title()
@@ -302,22 +318,30 @@ impl Page {
             .zip(&own)
             .map(|(video, own)| match own {
                 Some(title) if uses.get(title.as_str()) == Some(&1) => title.clone(),
+                _ if videos.len() == 1 => page.clone(),
                 _ => format!("{page} ({})", video.number),
             })
             .collect()
     }
 
     /// One video with all that is known of it. What the page says of itself
-    /// is said of its only video, or of its main one.
-    fn media(&self, video: Video, title: String, is_only: bool) -> MediaInfo {
+    /// is said of its only video, or of its main one. Where only one is found
+    /// of several, it is said of that one if nothing tells them apart.
+    fn media(&self, video: Video, title: String, standing: Standing) -> MediaInfo {
         let Video { about, number, .. } = video;
-        let page = |key: &str| self.get(key).filter(|_| is_only || about.is_main);
+        let is_only = standing == Standing::Only;
+        let is_pages = match standing {
+            Standing::Only => true,
+            Standing::OnlyFound => about.is_main || about.objects.is_empty(),
+            Standing::Among => about.is_main,
+        };
+        let page = |key: &str| self.get(key).filter(|_| is_pages);
         let others = self.objects.iter().filter(|_| is_only);
         let objects: Vec<&Map<String, Value>> = about.objects.iter().chain(others).collect();
         let object = |key: &str| text(objects.iter().copied(), key);
 
         let mut info = media(&self.url, title, video.formats);
-        if !is_only {
+        if standing == Standing::Among {
             info.id = format!("{}-{number}", info.id);
         }
         // Many hosts serve a file only to visitors of the page it is on.
@@ -833,6 +857,53 @@ mod tests {
         let players = r#"<video src="/og.mp4"></video><video src="/a.mp4"></video>"#;
         let page = [og, &ld("a"), players].concat();
         assert_eq!(listed(&page), ["Main: /og.mp4", "a: /a.mp4"]);
+    }
+
+    #[test]
+    fn a_player_without_a_link_is_one_more_video() {
+        // Beside a player that a script fills, another one shows something
+        // else than the main video: an ad, or a preview.
+        let og = r#"<meta property="og:title" content="Main">
+            <meta property="og:description" content="Page text">
+            <meta property="og:video" content="/main.mp4">"#;
+        let ld = json_ld(r#"{"@type":"VideoObject","name":"Talk","contentUrl":"/talk.mp4"}"#);
+        let promo = r#"<video src="/promo.mp4" autoplay muted loop></video>"#;
+        for empty in [
+            r#"<video id="player"></video>"#,
+            r#"<video src="blob:https://site.example/1-2"></video>"#,
+            r#"<video><source src="" type="video/mp4"></video>"#,
+            "<audio></audio>",
+        ] {
+            for players in [[empty, promo], [promo, empty]] {
+                let players = players.concat();
+                assert_eq!(
+                    listed(&format!("{og}{players}")),
+                    ["Main: /main.mp4", "Main (2): /promo.mp4"]
+                );
+                assert_eq!(
+                    listed(&format!("{ld}{players}")),
+                    ["Talk: /talk.mp4", "42 (2): /promo.mp4"]
+                );
+                assert_eq!(
+                    listed(&format!("{og}{ld}{players}")),
+                    ["Talk: /main.mp4 /talk.mp4", "Main (2): /promo.mp4"]
+                );
+            }
+            // On its own it shows what the page describes.
+            let m = media_of(&format!("{og}{ld}{empty}"));
+            assert_eq!((m.title.as_str(), m.id.as_str()), ("Main", "42"));
+            assert_eq!(paths(&m), "/main.mp4 /talk.mp4");
+        }
+
+        // The only one to be found has its own name, or that of the page.
+        let title = r#"<meta property="og:title" content="Main">
+            <meta property="og:description" content="Page text">"#;
+        let page = format!("{title}<video></video>{promo}");
+        let m = media_of(&page);
+        assert_eq!((m.title.as_str(), m.id.as_str()), ("Main", "42"));
+        assert_eq!(m.description.as_deref(), Some("Page text"));
+        let m = media_of(&page.replace("loop", r#"title="Promo""#));
+        assert_eq!(m.title, "Promo");
     }
 
     #[test]

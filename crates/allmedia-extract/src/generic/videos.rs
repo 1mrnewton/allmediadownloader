@@ -8,7 +8,9 @@
 //!   describe its main video.
 //! - Two places share a link.
 //! - The page has one of each: its main video, its only JSON-LD object and
-//!   its only player are one video described in different ways.
+//!   its only player are one video described in different ways. A player that
+//!   a script fills counts as well: beside one, a second player is not the
+//!   only one, though it may be the only one with a link.
 //!
 //! In doubt they stay apart. A video that is listed twice does less harm than
 //! the wrong file.
@@ -134,7 +136,9 @@ impl Found {
     /// Nothing but links to files that are no media: a document, a picture,
     /// a Flash player.
     fn is_other_file(&self) -> bool {
-        !self.has_media() && self.links.iter().all(|link| names_a_file(&link.url))
+        !self.links.is_empty()
+            && !self.has_media()
+            && self.links.iter().all(|link| names_a_file(&link.url))
     }
 
     fn join(&mut self, other: Self) {
@@ -168,16 +172,18 @@ impl Found {
 }
 
 /// The videos of a page, from the places that name them, in the same order.
+/// `loose` are links from no place in particular.
 ///
-/// `empty_players` is how many players on the page name no media, because a
-/// script fills them in. `loose` are links from no place in particular.
-pub(super) fn sort_out(places: Vec<Found>, empty_players: usize, loose: Vec<Link>) -> Vec<Found> {
+/// Some may be without links: the page has a video there, but does not say
+/// where it is.
+pub(super) fn sort_out(places: Vec<Found>, loose: Vec<Link>) -> Vec<Found> {
     let mut videos = join_by_link(places);
     join_descriptions(&mut videos);
-    if !videos.iter().all(Found::is_other_file) {
+    let has_better = |video: &Found| !video.links.is_empty() && !video.is_other_file();
+    if videos.iter().any(has_better) {
         videos.retain(|video| !video.is_other_file());
     }
-    add_loose(&mut videos, empty_players, loose);
+    add_loose(&mut videos, loose);
     videos
 }
 
@@ -293,7 +299,7 @@ fn only(videos: &[Found], is: Is) -> Option<usize> {
 /// nothing says whose they are, except an address that differs in the
 /// extension alone, as the HLS and the DASH manifest of a video often do. The
 /// others are listed as videos of their own.
-fn add_loose(videos: &mut Vec<Found>, empty_players: usize, loose: Vec<Link>) {
+fn add_loose(videos: &mut Vec<Found>, loose: Vec<Link>) {
     let mut known: HashSet<Url> = videos
         .iter()
         .flat_map(|video| video.links.iter().map(|link| link.url.clone()))
@@ -302,8 +308,7 @@ fn add_loose(videos: &mut Vec<Found>, empty_players: usize, loose: Vec<Link>) {
         .into_iter()
         .filter(|link| known.insert(link.url.clone()));
 
-    let players = videos.iter().filter(|video| video.about.is_played).count() + empty_players;
-    if videos.len().max(players) <= 1 {
+    if videos.len() <= 1 {
         let mut loose = loose.peekable();
         if videos.is_empty() && loose.peek().is_some() {
             videos.push(Found::default());
