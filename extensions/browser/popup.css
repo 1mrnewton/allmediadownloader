@@ -1,0 +1,131 @@
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+  /* The font shorthand of the tokens would set the figures back. */
+  font-variant-numeric: tabular-nums !important;
+}
+
+[hidden] { display: none !important; }
+
+body {
+  width: 320px;
+  padding: var(--sp-12);
+  background: var(--bg-raised);
+  color: var(--text-primary);
+  font: var(--text-md);
+  cursor: default;
+}
+
+header { display: flex; align-items: center; justify-content: space-between; }
+h1 { font: var(--text-md-strong); }
+
+#connection {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-6);
+  min-height: 16px;
+  color: var(--text-secondary);
+  font: var(--text-sm);
+}
+#connection.off, #message.failed { color: var(--state-warning); }
+
+/* At most five rows show, with the four hairlines between them. */
+#videos {
+  max-height: calc(5 * 44px);
+  margin-top: var(--sp-8);
+  overflow-y: auto;
+  list-style: none;
+}
+#videos:empty { display: none; }
+
+#videos li {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-12);
+  height: 44px;
+}
+#videos li + li { border-top: var(--border) solid var(--border-hairline); }
+/* Room for the focus ring, which the scrolling list would cut off. */
+#videos li > :last-child { margin-right: var(--sp-4); }
+
+.text { flex: 1; min-width: 0; }
+.title, .facts { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.facts { min-height: 16px; color: var(--text-secondary); font: var(--text-sm); }
+
+.tag {
+  flex: none;
+  height: var(--tag-h);
+  padding: 0 var(--sp-6);
+  border-radius: var(--r-sm);
+  background: var(--danger-subtle);
+  color: var(--state-failed);
+  font: var(--text-xs);
+  line-height: var(--tag-h);
+}
+
+#empty { margin-top: var(--sp-8); color: var(--text-tertiary); }
+#message { margin-top: var(--sp-8); color: var(--text-secondary); font: var(--text-sm); }
+
+footer {
+  margin-top: var(--sp-12);
+  padding-top: var(--sp-12);
+  border-top: var(--border) solid var(--border-hairline);
+}
+
+button { appearance: none; border: 0; background: none; color: inherit; cursor: default; }
+button:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: var(--focus-gap);
+}
+
+.small {
+  flex: none;
+  height: var(--control-sm);
+  padding: 0 calc(var(--sp-8) - var(--border));
+  border: var(--border) solid var(--border-control);
+  border-radius: var(--r-md);
+  color: var(--text-primary);
+  font: var(--text-sm-strong);
+}
+.small:hover:enabled { border-color: var(--border-strong); background: var(--fill-hover); }
+.small:active:enabled { border-color: var(--border-strong); background: var(--fill-pressed); }
+.small:disabled { border-color: var(--border-hairline); color: var(--text-disabled); }
+
+.link {
+  margin-top: var(--sp-8);
+  border-radius: var(--r-md);
+  color: var(--accent-text);
+  font: var(--text-md-strong);
+  cursor: pointer;
+}
+.link:hover { text-decoration: underline; }
+
+.check { display: flex; align-items: center; gap: var(--sp-8); min-height: 24px; }
+.check .label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.box { position: relative; flex: none; width: var(--checkbox); height: var(--checkbox); }
+.box input {
+  appearance: none;
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: var(--border) solid var(--border-control);
+  border-radius: var(--r-sm);
+  background: var(--bg-field);
+}
+.check:hover input:enabled { border-color: var(--border-strong); }
+.box input:checked:enabled { border: 0; background: var(--accent); }
+.box input:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: var(--focus-gap);
+}
+.box svg {
+  position: absolute;
+  inset: calc((var(--checkbox) - var(--mark)) / 2);
+  color: var(--text-on-accent);
+  pointer-events: none;
+  visibility: hidden;
+}
+.box input:checked + svg { visibility: visible; }
+.check:has(input:disabled) .label, .box input:disabled + svg { color: var(--text-disabled); }
+.box input:disabled { border-color: var(--border-hairline); }

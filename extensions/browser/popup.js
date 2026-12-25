@@ -1,0 +1,123 @@
+import { facts } from "./lib/facts.js";
+
+/** Fills the popup for the tab in front. Everything from a page is set as text. */
+export async function open(document, api) {
+  const { icon, outcome, words } = globalThis.AllMedia;
+  const window = document.defaultView;
+  const part = (id) => document.getElementById(id);
+  const ask = (message) => api.runtime.sendMessage({ ...message, tabId });
+
+  const [tab] = await api.tabs.query({ active: true, currentWindow: true });
+  const tabId = tab?.id ?? -1;
+
+  function make(tag, className, text) {
+    const element = document.createElement(tag);
+    if (className) element.className = className;
+    if (text !== undefined) element.textContent = text;
+    return element;
+  }
+
+  let clearing = null;
+  function say({ text, kind, time }) {
+    part("message").textContent = text;
+    part("message").className = kind === "sent" ? "" : "failed";
+    part("message").hidden = false;
+    window.clearTimeout(clearing);
+    clearing = window.setTimeout(() => {
+      part("message").hidden = true;
+    }, time);
+  }
+
+  /** Rows whose video is being handed over. */
+  const busy = new Set();
+
+  function row({ id, title, facts: known, protected: locked }) {
+    const item = make("li");
+    const text = make("div", "text");
+    const name = make("div", "title", title);
+    name.title = title;
+    text.append(name, make("div", "facts", facts(known)));
+    if (locked) {
+      item.append(text, make("span", "tag", "DRM-protected"));
+      return item;
+    }
+    const button = make("button", "small", "Download");
+    button.type = "button";
+    button.setAttribute("aria-label", `Download ${title}`);
+    button.disabled = busy.has(id);
+    button.addEventListener("click", async () => {
+      busy.add(id);
+      button.disabled = true;
+      const result = await ask({ type: "download", id });
+      busy.delete(id);
+      say(outcome(result));
+      await fill();
+    });
+    item.append(text, button);
+    return item;
+  }
+
+  function check(label, name, checked, enabled = true) {
+    const line = make("label", "check");
+    const box = make("span", "box");
+    const input = make("input");
+    input.type = "checkbox";
+    input.checked = checked;
+    input.disabled = !enabled;
+    input.addEventListener("change", async () => {
+      await ask({ type: "set", name, on: input.checked });
+      await fill();
+    });
+    box.append(input, icon(document, "mark-done"));
+    const text = make("span", "label", label);
+    text.title = label;
+    line.append(box, text);
+    return line;
+  }
+
+  let shown = "";
+  async function fill() {
+    const view = await ask({ type: "view" });
+    if (!view) return;
+    const now = JSON.stringify([view, [...busy]]);
+    // Only what is new is drawn, so that the focus stays where it is.
+    if (now === shown) return;
+    shown = now;
+    const focused = document.activeElement?.closest?.("li, label");
+    const place = focused && [...focused.parentElement.children].indexOf(focused);
+    const list = focused?.parentElement?.id;
+
+    part("videos").replaceChildren(...view.rows.map(row));
+    part("empty").hidden = view.rows.length > 0;
+    part("switches").replaceChildren(
+      ...(view.site ? [check(`Catch videos on ${view.site}`, "site", view.siteOn && view.catchVideos, view.catchVideos)] : []),
+      check("Catch videos on all sites", "catchVideos", view.catchVideos),
+      check("Take over downloads from the browser", "takeOver", view.takeOver),
+    );
+    if (list) part(list)?.children[place]?.querySelector("button, input")?.focus();
+  }
+
+  async function connect() {
+    const running = (await ask({ type: "ping" }))?.running === true;
+    const connection = part("connection");
+    connection.className = running ? "" : "off";
+    connection.replaceChildren(...(running ? [] : [icon(document, "mark-warning")]), running ? "Connected" : "Not running");
+  }
+
+  part("open").addEventListener("click", async () => {
+    const result = await ask({ type: "show" });
+    if (result?.state === "sent") window.close();
+    else say(outcome(result ?? { state: "not_running" }));
+  });
+  // A video caught while the popup is open.
+  api.storage.session.onChanged.addListener((changes) => {
+    if (`tab:${tabId}` in changes) fill();
+  });
+
+  await Promise.all([fill(), connect()]);
+}
+
+{
+  const api = globalThis.browser ?? globalThis.chrome;
+  if (api?.runtime?.id) open(document, api);
+}
