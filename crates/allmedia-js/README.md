@@ -57,7 +57,9 @@ or module loader; `import(...)` is refused and `import` statements do not
 parse. The functions for files, processes and the operating system that the
 engine's own command-line tool has are not compiled into this crate at all. A
 test compares the global object against an exact list of names, so an engine
-update cannot add one unnoticed.
+update cannot add one unnoticed. One extension of the engine is taken away:
+`Error.prepareStackTrace`, through which a script would be shown every error
+as it is built, the engine's own included.
 
 **The clock and the time zone are what a script can read of the machine.**
 `Date` is part of the language and scripts commonly need it, so it is there,
