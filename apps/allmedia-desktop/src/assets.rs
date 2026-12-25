@@ -47,6 +47,8 @@ icons!(
     "retry",
     "schedule",
     "settings",
+    "sort-down",
+    "sort-up",
     "torrent",
     "upload",
     "video",
