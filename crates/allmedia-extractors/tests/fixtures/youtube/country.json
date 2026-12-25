@@ -1,0 +1,9 @@
+{
+  "playabilityStatus": {
+    "status": "UNPLAYABLE",
+    "reason": "Video unavailable",
+    "errorScreen": {
+      "playerInterstitialRenderer": {"content": {"interstitialViewModel": {"description": {"content": "The uploader has not made this video available in your country"}}}}
+    }
+  }
+}

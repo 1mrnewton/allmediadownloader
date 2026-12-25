@@ -151,6 +151,126 @@ async fn a_second_file_has_its_own_length_etag_and_bytes() {
 }
 
 #[tokio::test]
+async fn a_protected_path_wants_its_password_on_every_request() {
+    let server = serve(ServerConfig::new(1000)).await;
+    let url = server.require_basic_auth("/file.bin", "user", "p@ss:word");
+    assert_eq!(url, server.url(), "returned without credentials");
+    let net = net();
+
+    // No header, another scheme, the wrong password: all 401.
+    for wrong in [None, Some("Bearer abc"), Some("Basic dXNlcjpub3Bl")] {
+        let mut b = net.get(url.clone());
+        if let Some(value) = wrong {
+            b = b.header("Authorization", value);
+        }
+        let err = net.send_builder(b).await.unwrap_err();
+        assert_eq!(err.status(), Some(StatusCode::UNAUTHORIZED), "{wrong:?}");
+    }
+    assert_eq!(server.state.unauthorized.load(Ordering::SeqCst), 3);
+
+    // base64("user:p@ss:word")
+    let b = net
+        .get(url)
+        .header("Authorization", "Basic dXNlcjpwQHNzOndvcmQ=")
+        .header("Range", "bytes=5-9");
+    let res = net.send_builder(b).await.unwrap();
+    assert_eq!(res.bytes().await.unwrap(), server.body[5..10]);
+
+    // Other paths are not protected, and a protected redirect is refused
+    // before it redirects.
+    server.add_file("/open.bin", 10, "\"o\"");
+    ranged(&net, server.url_for("/open.bin"), None).await;
+    server.redirect("/go", "/open.bin");
+    server.require_basic_auth("/go", "a", "b");
+    let err = net
+        .send_builder(net.get(server.url_for("/go")))
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), Some(StatusCode::UNAUTHORIZED));
+}
+
+#[tokio::test]
+async fn a_stream_has_no_length_and_no_ranges() {
+    let server = serve(ServerConfig::new(100)).await;
+    let stream = server.add_stream("/live", 40 * 1024);
+    let net = net();
+
+    let b = net
+        .get(server.url_for("/live"))
+        .header("Range", "bytes=5-9");
+    let res = net.send_builder(b).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.content_length(), None);
+    assert!(res.headers().get(header::CONTENT_RANGE).is_none());
+    assert!(res.headers().get(header::ETAG).is_none());
+    assert_eq!(res.bytes().await.unwrap(), stream[..]);
+}
+
+#[tokio::test]
+async fn connections_and_bytes_are_counted_per_path() {
+    let server = serve(ServerConfig {
+        chunk_delay: Duration::from_millis(20),
+        ..ServerConfig::new(256 * 1024)
+    })
+    .await;
+    server.add_file("/other.bin", 256 * 1024, "\"other\"");
+    let net = net();
+
+    let mut main = Vec::new();
+    for _ in 0..3 {
+        let mut res = net.send_builder(net.get(server.url())).await.unwrap();
+        res.chunk().await.unwrap();
+        main.push(res);
+    }
+    let mut other = net
+        .send_builder(net.get(server.url_for("/other.bin")))
+        .await
+        .unwrap();
+    other.chunk().await.unwrap();
+
+    assert_eq!(server.state.active_on("/file.bin"), 3);
+    assert_eq!(server.state.active_on("/other.bin"), 1);
+    assert_eq!(server.state.active_on("/nothing"), 0);
+    assert_eq!(server.state.active.load(Ordering::SeqCst), 4);
+    assert!(server.state.bytes_served_on("/file.bin") >= 3 * 16 * 1024);
+    assert!(server.state.bytes_served_on("/other.bin") >= 16 * 1024);
+
+    // Closed connections leave the count once the server writes again.
+    drop(main);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while server.state.active_on("/file.bin") > 0 {
+        assert!(std::time::Instant::now() < deadline, "still counted");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(server.state.max_active_on("/file.bin"), 3);
+    assert_eq!(server.state.active_on("/other.bin"), 1);
+}
+
+#[tokio::test]
+async fn one_path_can_be_throttled_on_its_own() {
+    let server = serve(ServerConfig::new(160 * 1024)).await;
+    let other = server.add_file("/slow.bin", 160 * 1024, "\"slow\"");
+    server.set_chunk_delay("/slow.bin", Duration::from_millis(40));
+    let net = net();
+
+    // Ten chunks with 40 ms after each: the slow file can't arrive in less
+    // than 0.36 s. The main file has no delay; it is only checked to arrive.
+    let start = std::time::Instant::now();
+    let res = net
+        .send_builder(net.get(server.url_for("/slow.bin")))
+        .await
+        .unwrap();
+    assert_eq!(res.bytes().await.unwrap(), other[..]);
+    assert!(
+        start.elapsed() >= Duration::from_millis(360),
+        "{:?}",
+        start.elapsed()
+    );
+    let res = net.send_builder(net.get(server.url())).await.unwrap();
+    assert_eq!(res.bytes().await.unwrap(), server.body[..]);
+}
+
+#[tokio::test]
 async fn replacing_the_main_file_cuts_open_transfers() {
     let server = serve(ServerConfig {
         chunk_delay: Duration::from_millis(20),

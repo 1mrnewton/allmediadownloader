@@ -20,12 +20,30 @@ A multi-connection HTTP download engine ("download accelerator") for tokio apps.
   keeps delivering is retried until the file is complete; `max_retries`
   failures without a new byte end the download.
 - **Credentials stay with their host**: `Cookie` and `Authorization` headers
-  given for a link are not sent to another host it redirects to.
+  given for a link are not sent to another host it redirects to. A user name
+  and password inside a link (`https://user:password@host/file`) go with
+  every request for the file as `Authorization: Basic`, under the same rule,
+  and are kept out of addresses, errors and log lines. A login that a
+  redirect names is left out of errors and log lines too; it stays in
+  `ProbeInfo::url`, which is where the file is fetched from.
 - **Safe file names**: `sanitize_filename` gives a name that works on every
   OS, at most 240 bytes, with its extension kept.
 - **Adapts to connection caps**: when a server answers extra connections with
   429/503, it carries on with fewer instead of failing.
-- **Speed limits**: per download and engine-wide, adjustable live.
+- **Downloads share a host's connections**: the connections one host allows
+  (`NetConfig::max_connections_per_host`) are divided evenly between the
+  downloads on it. A download that starts gets a connection at once and its
+  even part soon after: the others close connections they hold beyond theirs
+  at their next chunk, or within a quarter second when none arrives, and
+  those ranges stay open to their remaining connections. When a download
+  ends, the others grow back. With more downloads than connections they take
+  turns of about two seconds: one that starts then waits until a turn ends,
+  and the download that has been without a connection longest goes first. A
+  download that cannot resume keeps its connection.
+- **Speed limits**: per download and engine-wide, adjustable live. The
+  engine-wide limit is divided evenly between the running downloads, whatever
+  their number of connections; what one doesn't use goes to the others, and
+  together they stay on the limit.
 - Pauses within milliseconds, even while connections are still connecting.
 - Falls back to one connection when the server doesn't support ranges.
 

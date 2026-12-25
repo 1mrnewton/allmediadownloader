@@ -3,7 +3,9 @@
 //!
 //! - [`serve`]: a file server with `Range` support that can be told, while a
 //!   download runs, to throttle, drop connections, change or replace its
-//!   file, expire its link, redirect, and cap connections. It records every
+//!   file, expire its link, redirect, ask for a password, and cap
+//!   connections. It can serve several files at once, also one of unknown
+//!   length, counts connections and bytes per path, and records every
 //!   request it receives.
 //! - [`serve_pages`] and [`serve_pages_logged`]: fixed responses by path, for
 //!   code that reads pages and APIs.
@@ -13,6 +15,7 @@
 #![allow(clippy::unwrap_used, missing_debug_implementations)]
 
 use std::{
+    collections::HashMap,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -121,8 +124,18 @@ pub struct State {
     /// [`Server::redirect`].
     pub redirects: Mutex<Vec<(String, String)>>,
     /// Files besides the main one, each on its own path
-    /// ([`Server::add_file`]).
+    /// ([`Server::add_file`], [`Server::add_stream`]).
     files: Mutex<Vec<Arc<ExtraFile>>>,
+    /// Paths that want a password, as `(path, the Authorization value they
+    /// accept)` ([`Server::require_basic_auth`]).
+    auth: Mutex<Vec<(String, String)>>,
+    /// Requests refused with 401 for a missing or wrong `Authorization`.
+    pub unauthorized: AtomicUsize,
+    /// A delay per 16 KiB for single paths, instead of `chunk_delay_ms`
+    /// ([`Server::set_chunk_delay`]).
+    delays: Mutex<Vec<(String, u64)>>,
+    /// Counters per path ([`State::active_on`] and its neighbours).
+    paths: Mutex<HashMap<String, Arc<PathStats>>>,
     /// The main file's content after [`Server::replace_file`].
     replacement: Mutex<Option<Arc<Vec<u8>>>>,
     /// Goes up on [`Server::cut_connections`]; a transfer that started in an
@@ -135,6 +148,17 @@ struct ExtraFile {
     path: String,
     body: Arc<Vec<u8>>,
     etag: String,
+    /// Sent as a stream of unknown length: no `Content-Length`, no ranges,
+    /// the end of the connection is the end of the file.
+    stream: bool,
+}
+
+/// What one path has served.
+#[derive(Default)]
+struct PathStats {
+    active: AtomicUsize,
+    max_active: AtomicUsize,
+    bytes_served: AtomicU64,
 }
 
 impl State {
@@ -142,6 +166,39 @@ impl State {
     pub fn requests_to(&self, path: &str) -> Vec<RequestRecord> {
         let log = self.request_log.lock().unwrap();
         log.iter().filter(|r| r.path == path).cloned().collect()
+    }
+
+    /// Body transfers in flight on one path (including its query string):
+    /// the connections a client holds open to that file right now. A
+    /// connection the client closed leaves the count when the server next
+    /// writes to it, so allow a chunk or two of delay.
+    pub fn active_on(&self, path: &str) -> usize {
+        self.stats(path).active.load(Ordering::SeqCst)
+    }
+
+    /// The most body transfers one path had in flight at once.
+    pub fn max_active_on(&self, path: &str) -> usize {
+        self.stats(path).max_active.load(Ordering::SeqCst)
+    }
+
+    /// Body bytes written to sockets for one path. The client may not have
+    /// read all of them yet: a socket buffers.
+    pub fn bytes_served_on(&self, path: &str) -> u64 {
+        self.stats(path).bytes_served.load(Ordering::SeqCst)
+    }
+
+    fn stats(&self, path: &str) -> Arc<PathStats> {
+        let mut paths = self.paths.lock().unwrap();
+        paths.entry(path.to_owned()).or_default().clone()
+    }
+
+    /// The delay after each 16 KiB written on `path`, in milliseconds.
+    fn delay_on(&self, path: &str) -> u64 {
+        let delays = self.delays.lock().unwrap();
+        delays
+            .iter()
+            .find(|(p, _)| p == path)
+            .map_or_else(|| self.chunk_delay_ms.load(Ordering::SeqCst), |(_, ms)| *ms)
     }
 }
 
@@ -213,8 +270,50 @@ impl Server {
             path: path.to_owned(),
             body: body.clone(),
             etag: etag.to_owned(),
+            stream: false,
         }));
         body
+    }
+
+    /// Serves a file of unknown length on `path` and returns its content
+    /// ([`body_salted`] with salt 157): every answer is a `200` without
+    /// `Content-Length`, `ETag` or range support, and the body ends when the
+    /// connection closes, the way live or generated content is sent. A
+    /// client can only fetch it on one connection, from the start.
+    pub fn add_stream(&self, path: &str, len: usize) -> Arc<Vec<u8>> {
+        let body = Arc::new(body_salted(len, 157));
+        let mut files = self.state.files.lock().unwrap();
+        files.retain(|f| f.path != path);
+        files.push(Arc::new(ExtraFile {
+            path: path.to_owned(),
+            body: body.clone(),
+            etag: String::new(),
+            stream: true,
+        }));
+        body
+    }
+
+    /// Protects `path` with HTTP Basic authentication: a request without
+    /// `Authorization: Basic <user:password in base64>` gets `401` and no
+    /// body. It applies to whatever the path serves (the main file, another
+    /// file, a redirect) and returns the path's URL **without** the
+    /// credentials, so a test decides itself where to put them.
+    pub fn require_basic_auth(&self, path: &str, user: &str, password: &str) -> Url {
+        let accepted = format!("Basic {}", base64(format!("{user}:{password}").as_bytes()));
+        let mut auth = self.state.auth.lock().unwrap();
+        auth.retain(|(p, _)| p != path);
+        auth.push((path.to_owned(), accepted));
+        self.url_for(path)
+    }
+
+    /// Throttles one path on its own: `delay` after each 16 KiB written on
+    /// every connection to it, instead of `chunk_delay_ms`. With 16 KiB per
+    /// 20 ms a connection carries about 0.8 MiB/s, so a file fetched on
+    /// eight connections arrives eight times as fast as on one.
+    pub fn set_chunk_delay(&self, path: &str, delay: Duration) {
+        let mut delays = self.state.delays.lock().unwrap();
+        delays.retain(|(p, _)| p != path);
+        delays.push((path.to_owned(), delay.as_millis() as u64));
     }
 
     /// Replaces the main file, as when a site publishes a new version on the
@@ -340,6 +439,18 @@ async fn handle(
     state.request_log.lock().unwrap().push(req.clone());
     let range = req.header("range").map(str::to_owned);
 
+    let accepted = {
+        let auth = state.auth.lock().unwrap();
+        auth.iter()
+            .find(|(path, _)| *path == req.path)
+            .map(|(_, accepted)| accepted.clone())
+    };
+    if accepted.is_some_and(|accepted| req.header("authorization") != Some(accepted.as_str())) {
+        state.unauthorized.fetch_add(1, Ordering::SeqCst);
+        let resp = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"test\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        return socket.write_all(resp.as_bytes()).await;
+    }
+
     let redirect = {
         let redirects = state.redirects.lock().unwrap();
         redirects
@@ -358,6 +469,7 @@ async fn handle(
         files.iter().find(|f| f.path == req.path).cloned()
     };
     let is_main = extra.is_none();
+    let is_stream = extra.as_ref().is_some_and(|f| f.stream);
     if is_main && req.path != *state.valid_path.lock().unwrap() {
         let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         return socket.write_all(resp.as_bytes()).await;
@@ -373,7 +485,7 @@ async fn handle(
     };
     let epoch = state.epoch.load(Ordering::SeqCst);
     let len = body.len();
-    let mut ranged = state.ranges.load(Ordering::SeqCst) && range.is_some();
+    let mut ranged = state.ranges.load(Ordering::SeqCst) && range.is_some() && !is_stream;
     let cap = state.max_conns.load(Ordering::SeqCst);
     let is_probe = range.as_deref() == Some("bytes=0-0");
     if ranged && !is_probe && cap > 0 && state.active.load(Ordering::SeqCst) >= cap {
@@ -414,10 +526,10 @@ async fn handle(
         tokio::time::sleep(Duration::from_millis(header_delay)).await;
     }
 
-    let mut head = format!(
-        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n",
-        slice.len()
-    );
+    let mut head = format!("HTTP/1.1 {status}\r\nConnection: close\r\n");
+    if !is_stream {
+        head.push_str(&format!("Content-Length: {}\r\n", slice.len()));
+    }
     if !etag.is_empty() {
         head.push_str(&format!("ETag: {etag}\r\n"));
     }
@@ -437,8 +549,13 @@ async fn handle(
 
     let now = state.active.fetch_add(1, Ordering::SeqCst) + 1;
     state.max_active.fetch_max(now, Ordering::SeqCst);
+    let stats = state.stats(&req.path);
+    let now = stats.active.fetch_add(1, Ordering::SeqCst) + 1;
+    stats.max_active.fetch_max(now, Ordering::SeqCst);
     let slow = ranged && start == 0 && slice.len() > 1;
     let transfer = Transfer {
+        path: &req.path,
+        stats: &stats,
         // Only the main file's link can expire.
         expires_with: is_main.then_some(req.path.as_str()),
         epoch,
@@ -447,11 +564,16 @@ async fn handle(
     };
     let result = stream_body(&mut socket, &state, slice, transfer).await;
     state.active.fetch_sub(1, Ordering::SeqCst);
+    stats.active.fetch_sub(1, Ordering::SeqCst);
     result
 }
 
 /// What `stream_body` needs to know about the response it is sending.
 struct Transfer<'a> {
+    /// The path that was asked for.
+    path: &'a str,
+    /// That path's counters.
+    stats: &'a PathStats,
     /// The path this transfer dies with, once it is no longer `valid_path`.
     expires_with: Option<&'a str>,
     /// The server's epoch when the transfer started.
@@ -467,6 +589,8 @@ async fn stream_body(
     transfer: Transfer<'_>,
 ) -> std::io::Result<()> {
     let Transfer {
+        path,
+        stats,
         expires_with,
         epoch,
         ranged,
@@ -491,6 +615,7 @@ async fn stream_body(
                 let keep = cut.saturating_sub(sent);
                 socket.write_all(&piece[..keep]).await?;
                 state.bytes_served.fetch_add(keep as u64, Ordering::SeqCst);
+                stats.bytes_served.fetch_add(keep as u64, Ordering::SeqCst);
                 return Ok(()); // drop mid-body
             }
             _ => piece,
@@ -500,7 +625,10 @@ async fn stream_body(
         state
             .bytes_served
             .fetch_add(piece.len() as u64, Ordering::SeqCst);
-        let mut delay = state.chunk_delay_ms.load(Ordering::SeqCst);
+        stats
+            .bytes_served
+            .fetch_add(piece.len() as u64, Ordering::SeqCst);
+        let mut delay = state.delay_on(path);
         if slow {
             delay += state.slow_first_ms.load(Ordering::SeqCst);
         }
@@ -509,6 +637,27 @@ async fn stream_body(
         }
     }
     socket.flush().await
+}
+
+/// Standard base64 with padding, for the `Authorization` value a protected
+/// path accepts.
+fn base64(input: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for group in input.chunks(3) {
+        let n = group
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
+        for i in 0..4 {
+            if i <= group.len() {
+                out.push(ALPHABET[(n >> (18 - 6 * i)) as usize & 63] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
 }
 
 /// Decrements `n` if it's above zero. Returns whether it did.

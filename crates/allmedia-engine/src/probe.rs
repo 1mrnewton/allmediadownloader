@@ -3,7 +3,7 @@
 
 use allmedia_net::{Net, NetError, NetResponse, StatusCode, Url, header};
 
-use crate::{EngineError, SourceRequest};
+use crate::{EngineError, SourceRequest, source::is_credential};
 
 /// What the server said about a file before downloading it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11,7 +11,15 @@ pub struct ProbeInfo {
     /// URL after redirects. Connections use this directly, so redirects
     /// aren't followed again by every connection. If it is on another host
     /// than the source's link, the source's `Cookie`, `Authorization` and
-    /// `Proxy-Authorization` headers are not sent to it.
+    /// `Proxy-Authorization` headers are not sent to it, and neither are a
+    /// user name and password written into the source's link. Those two are
+    /// never part of this address.
+    ///
+    /// A redirect can name a login of its own
+    /// (`Location: https://user:password@host/file`). That one is part of
+    /// this address, because the file is fetched with it; the engine's
+    /// errors and log lines leave it out. Do the same before showing the
+    /// address anywhere.
     pub url: Url,
     /// Size in bytes, if the server said.
     pub total: Option<u64>,
@@ -39,26 +47,72 @@ impl ProbeInfo {
 /// headers were given for its own link: when `url` is on another host (or
 /// port, or scheme), the ones that carry credentials stay behind, as they do
 /// when the HTTP client follows the redirect itself.
+///
+/// A user name and password written into the source's link
+/// (`https://user:password@host/file`) are credentials of the same kind.
+/// They go out as an `Authorization: Basic` header on every request to the
+/// link's own host, the probe as much as each range, and never as part of
+/// the address, so no error or log line that names the address shows them.
 pub(crate) fn build(
     net: &Net,
     req: &SourceRequest,
     url: &Url,
     range: Option<&str>,
 ) -> allmedia_net::RequestBuilder {
-    let mut b = net
-        .get(url.clone())
-        .header(header::ACCEPT_ENCODING, "identity");
     let other_host = !same_host(&req.url, url);
+    // An address that names its own login (a redirect may) uses that one.
+    let login = Login::of(url).or_else(|| Login::of(&req.url).filter(|_| !other_host));
+    let mut b = net
+        .get(without_login(url))
+        .header(header::ACCEPT_ENCODING, "identity");
+    let mut authorized = false;
     for (k, v) in &req.headers {
         if other_host && is_credential(k) {
             continue;
         }
+        authorized |= k.trim().eq_ignore_ascii_case("authorization");
         b = b.header(k.as_str(), v.as_str());
+    }
+    // An `Authorization` header the source gave outranks the link's login:
+    // a server reads only one.
+    if let Some(login) = login.filter(|_| !authorized) {
+        b = b.basic_auth(login.user, login.password);
     }
     if let Some(range) = range {
         b = b.header(header::RANGE, range);
     }
     b
+}
+
+/// The user name and password written into a link.
+struct Login {
+    user: String,
+    password: Option<String>,
+}
+
+impl Login {
+    /// A link carries them percent-encoded; the server wants the characters
+    /// that were meant.
+    fn of(url: &Url) -> Option<Self> {
+        if url.username().is_empty() && url.password().is_none() {
+            return None;
+        }
+        let plain = |s: &str| percent_decode(s).unwrap_or_else(|| s.to_owned());
+        Some(Self {
+            user: plain(url.username()),
+            password: url.password().map(plain),
+        })
+    }
+}
+
+/// `url` without a user name and password: what is sent as the address, and
+/// what may be printed.
+pub(crate) fn without_login(url: &Url) -> Url {
+    let mut url = url.clone();
+    // Both fail only for links that can't carry a login in the first place.
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url
 }
 
 /// Same scheme, host and port (the default port counts when none is
@@ -69,14 +123,6 @@ fn same_host(a: &Url, b: &Url) -> bool {
     a.scheme() == b.scheme()
         && a.host_str() == b.host_str()
         && a.port_or_known_default() == b.port_or_known_default()
-}
-
-/// Headers that identify the user to one site and must not travel to
-/// another.
-fn is_credential(name: &str) -> bool {
-    ["cookie", "authorization", "proxy-authorization"]
-        .iter()
-        .any(|h| name.trim().eq_ignore_ascii_case(h))
 }
 
 /// Asks for the first byte only (`Range: bytes=0-0`). A `206` reveals range
@@ -425,6 +471,88 @@ mod tests {
             without
         );
         assert_eq!(headers_sent(secure, "https://site.example:8443/file"), all);
+    }
+
+    /// The address and the `Authorization` values of the request that
+    /// `build` makes for `to`, from a source at `from`.
+    fn login_sent(from: SourceRequest, to: &str) -> (String, Vec<String>) {
+        let net = Net::new(&allmedia_net::NetConfig::default()).unwrap();
+        let built = build(&net, &from, &Url::parse(to).unwrap(), None)
+            .build()
+            .unwrap();
+        let sent = built
+            .headers()
+            .get_all(header::AUTHORIZATION)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_owned())
+            .collect();
+        (built.url().to_string(), sent)
+    }
+
+    fn source(url: &str) -> SourceRequest {
+        SourceRequest::new(Url::parse(url).unwrap())
+    }
+
+    #[test]
+    fn a_login_in_the_link_becomes_a_header_for_its_own_host() {
+        // base64("user:pw")
+        let basic = vec!["Basic dXNlcjpwdw==".to_owned()];
+        let from = "https://user:pw@site.example/get";
+
+        // The link itself: the header, and an address without the login.
+        let (url, sent) = login_sent(source(from), from);
+        assert_eq!(url, "https://site.example/get");
+        assert_eq!(sent, basic);
+        // Where the link led on the same host, as range requests go.
+        let (url, sent) = login_sent(source(from), "https://site.example/files/a.bin");
+        assert_eq!(url, "https://site.example/files/a.bin");
+        assert_eq!(sent, basic);
+
+        // Another host, port or scheme gets nothing.
+        for other in [
+            "https://cdn.example/a.bin",
+            "https://site.example:8443/a.bin",
+            "http://site.example/a.bin",
+        ] {
+            let (url, sent) = login_sent(source(from), other);
+            assert_eq!(url, other);
+            assert!(sent.is_empty(), "{other}: {sent:?}");
+        }
+        // No login, no header.
+        let plain = "https://site.example/get";
+        assert!(login_sent(source(plain), plain).1.is_empty());
+    }
+
+    #[test]
+    fn a_login_is_decoded_and_may_lack_a_password() {
+        // base64("us@er:p:ss w/rd")
+        let from = "https://us%40er:p%3Ass%20w%2Frd@site.example/get";
+        let (_, sent) = login_sent(source(from), from);
+        assert_eq!(sent, ["Basic dXNAZXI6cDpzcyB3L3Jk"]);
+        // base64("user:")
+        let from = "https://user@site.example/get";
+        let (url, sent) = login_sent(source(from), from);
+        assert_eq!(url, "https://site.example/get");
+        assert_eq!(sent, ["Basic dXNlcjo="]);
+    }
+
+    #[test]
+    fn one_authorization_header_at_most() {
+        // A header from the source outranks the login in its link.
+        let from = "https://user:pw@site.example/get";
+        let explicit = source(from).header("authorization", "Bearer token");
+        let (url, sent) = login_sent(explicit.clone(), from);
+        assert_eq!(url, "https://site.example/get");
+        assert_eq!(sent, ["Bearer token"]);
+        // On another host neither is sent.
+        assert!(login_sent(explicit, "https://cdn.example/a").1.is_empty());
+
+        // An address with a login of its own (a redirect can name one) uses
+        // that, not the source's.
+        let (url, sent) = login_sent(source(from), "https://other:key@cdn.example/a");
+        assert_eq!(url, "https://cdn.example/a");
+        // base64("other:key")
+        assert_eq!(sent, ["Basic b3RoZXI6a2V5"]);
     }
 
     #[test]
