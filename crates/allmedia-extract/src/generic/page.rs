@@ -1108,11 +1108,11 @@ mod tests {
             say(&media_of(&(script.to_owned() + &others))),
             "42: /v.m3u8 None "
         );
-        // And a stream may be another's than the main video's.
-        let page = [og, &others, script].concat();
+        // Unless the page has only one of them itself.
+        let m = media_of(&[og, &others, script].concat());
         assert_eq!(
-            listed(&page),
-            ["Main & more: /main.mp4", "Main & more (2): /v.m3u8"]
+            say(&m),
+            "Main & more: /main.mp4 /v.m3u8 Some(60000) Page text"
         );
     }
 
@@ -1179,6 +1179,62 @@ mod tests {
         assert_eq!(listed(&page), ["Two: /main.mp4", "Main: /main-hd.mp4"]);
         let players = r#"<video src="/main.mp4"></video><video src="/main-hd.mp4"></video>"#;
         assert_eq!(entries_of(&[og, &main, players].concat()).len(), 2);
+    }
+
+    #[test]
+    fn a_stream_in_a_script_is_that_of_the_only_video_there() {
+        let og = r#"<meta property="og:title" content="Main">
+            <meta property="og:video" content="/main.mp4">"#;
+        let object = |name: &str, more: &str| {
+            json_ld(&format!(
+                r#"{{"@type":"VideoObject","name":"{name}"{more}}}"#
+            ))
+        };
+        let link = |file: &str| format!(r#","contentUrl":"/{file}.mp4""#);
+        let related = object("Related", "");
+        let empty = "<video></video>";
+        let script = |links: &[&str]| -> String {
+            let line = |link: &&str| format!("<script>x = 'https://site.example{link}'</script>");
+            links.iter().map(line).collect()
+        };
+        let both = object("Main", &link("main")) + &related;
+        let described = object("Main", "") + &related;
+        let title = "<title>Main</title>";
+        let hls_and_dash = script(&["/hls/master.m3u8", "/dash/v.mpd"]);
+        for (page, files) in [
+            (
+                [og, &both, &script(&["/hls/master.m3u8"])].concat(),
+                "/main.mp4 /hls/master.m3u8",
+            ),
+            (
+                [og, &both, &hls_and_dash].concat(),
+                "/main.mp4 /hls/master.m3u8 /dash/v.mpd",
+            ),
+            (
+                [title, &described, empty, &hls_and_dash].concat(),
+                "/hls/master.m3u8 /dash/v.mpd",
+            ),
+            (
+                [title, &described, &hls_and_dash].concat(),
+                "/hls/master.m3u8 /dash/v.mpd",
+            ),
+        ] {
+            let m = media_of(&page);
+            assert_eq!((m.title.as_str(), paths(&m).as_str()), ("Main", files));
+        }
+        // Two of a kind may be of two, and so may one beside two players or
+        // two links.
+        let one = script(&["/a.m3u8"]);
+        let two = script(&["/a.m3u8", "/b.m3u8"]);
+        for (page, count) in [
+            ([og, &both, &two].concat(), 3),
+            (og.replace(".mp4", ".m3u8") + &described + &one, 2),
+            ([title, &described, empty, &two].concat(), 2),
+            ([og, &both, &object("Other", &link("b")), &one].concat(), 3),
+            ([og, &both, empty, empty, &one].concat(), 2),
+        ] {
+            assert_eq!(entries_of(&page).len(), count, "{page}");
+        }
     }
 
     #[test]

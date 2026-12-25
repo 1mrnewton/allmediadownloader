@@ -19,12 +19,12 @@
 
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 
-use allmedia_types::Format;
+use allmedia_types::{Format, Protocol};
 use serde_json::{Map, Value};
 use url::{Position, Url};
 
 use super::{format, names_a_file};
-use crate::util::{ext_from_mime, ext_from_url, is_media_ext};
+use crate::util::{ext_from_mime, ext_from_url, is_media_ext, protocol_from_ext};
 
 /// Where a link was found, in the order in which formats are listed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -150,6 +150,11 @@ impl Found {
     /// A video, whether or not there is a link to it.
     fn is_video(&self) -> bool {
         !self.about.is_any_file || self.has_media()
+    }
+
+    /// More than a description: the page has a link to it, or a player for it.
+    fn is_shown(&self) -> bool {
+        self.about.is_main || self.about.is_played || !self.links.is_empty()
     }
 
     pub(super) fn join(&mut self, other: Self) {
@@ -324,27 +329,34 @@ fn only(videos: &[Found], is: Is) -> Option<usize> {
 
 /// Finds the videos of the links that stand in no place of their own.
 ///
-/// On a page with one video they are that video's. On a page with several
-/// nothing says whose they are, except an address that differs in the
-/// extension alone, as the HLS and the DASH manifest of a video often do. The
-/// others are listed as videos of their own.
+/// On a page with one video they are that video's. Others that the page only
+/// describes, with neither a link nor a player, are most likely the related
+/// ones: they do not count, unless there are too many streams for one video.
+/// On a page that shows several, nothing says whose the links are, except an
+/// address that differs in the extension alone, as the HLS and the DASH
+/// manifest of a video often do. The others are listed as videos of their own.
 fn add_loose(videos: &mut Vec<Found>, loose: Vec<Link>) {
     let mut known: HashSet<Url> = videos
         .iter()
         .flat_map(|video| video.links.iter().map(|link| link.url.clone()))
         .collect();
-    let loose = loose
+    let loose: Vec<Link> = loose
         .into_iter()
-        .filter(|link| known.insert(link.url.clone()));
+        .filter(|link| known.insert(link.url.clone()))
+        .collect();
+    if loose.is_empty() {
+        return;
+    }
 
-    if videos.len() <= 1 {
-        let mut loose = loose.peekable();
-        if videos.is_empty() && loose.peek().is_some() {
+    let mut shown = (0..videos.len()).filter(|i| videos.len() == 1 || videos[*i].is_shown());
+    let (first, second) = (shown.next(), shown.next());
+    let own = first.map_or(&[][..], |i| &videos[i].links);
+    if second.is_none() && (videos.len() <= 1 || is_one_of_each_kind(own.iter().chain(&loose))) {
+        let only = first.unwrap_or_else(|| {
             videos.push(Found::default());
-        }
-        if let Some(only) = videos.first_mut() {
-            only.links.extend(loose);
-        }
+            videos.len() - 1
+        });
+        videos[only].links.extend(loose);
         return;
     }
     let mut by_address: HashMap<String, usize> = HashMap::new();
@@ -365,6 +377,22 @@ fn add_loose(videos: &mut Vec<Found>, loose: Vec<Link>) {
             }
         }
     }
+}
+
+/// Whether the streams among the links may be those of one video: an HLS and a
+/// DASH manifest, but not two of a kind.
+fn is_one_of_each_kind<'a>(links: impl Iterator<Item = &'a Link>) -> bool {
+    let mut kinds: HashMap<&str, String> = HashMap::new();
+    links
+        .filter_map(|link| Some((link.ext.as_deref()?, address(&link.url))))
+        .filter(|(ext, _)| protocol_from_ext(ext) != Protocol::Http)
+        .all(|(kind, address)| match kinds.entry(kind) {
+            Entry::Occupied(known) => *known.get() == address,
+            Entry::Vacant(new) => {
+                new.insert(address);
+                true
+            }
+        })
 }
 
 /// A link without the extension of its file.
