@@ -735,3 +735,212 @@ async fn text_without_padding_is_refused_and_with_padding_is_fine() {
     );
     std::fs::remove_dir_all(&folder).unwrap();
 }
+
+/// One encrypted piece in a folder, handed to a decryptor without a fetch
+/// around it.
+struct Alone {
+    folder: PathBuf,
+    path: PathBuf,
+    key_uri: Url,
+    encrypted: Vec<u8>,
+    plain: Vec<u8>,
+}
+
+impl Alone {
+    fn new(name: &str, key_uri: Url, packets: usize) -> Self {
+        let folder = support::folder(name);
+        let plain = ts_segment(9, packets);
+        let encrypted = encrypt(&plain, KEY, IV);
+        Self {
+            path: folder.join("seg-000000.ts.part"),
+            folder,
+            key_uri,
+            encrypted,
+            plain,
+        }
+    }
+
+    /// Puts the encrypted piece into the folder.
+    fn write(&self) {
+        std::fs::write(&self.path, &self.encrypted).unwrap();
+    }
+
+    fn piece(&self) -> EncryptedPiece<'_> {
+        EncryptedPiece {
+            piece: PieceId::Segment(0),
+            path: &self.path,
+            key_uri: &self.key_uri,
+            iv: IV,
+            sequence: Some(0),
+        }
+    }
+}
+
+/// The text of a decryptor's error.
+fn text(result: Result<(), Box<dyn Error + Send + Sync>>) -> String {
+    result.unwrap_err().to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pieces_that_wait_for_one_key_share_the_answer_and_a_failure_is_not_kept() {
+    let server = Server::start(|request| {
+        let reply = if request.nth == 0 {
+            Reply::status(403)
+        } else {
+            Reply::ok(KEY)
+        };
+        reply.delay(Duration::from_millis(200))
+    })
+    .await;
+    let request = StreamRequest::new(server.url("/index.m3u8"));
+    let aes = Aes128::new(support::net(), &request).unwrap();
+    let pieces: Arc<Vec<Alone>> = Arc::new(
+        (0..8)
+            .map(|index| Alone::new(&format!("aes-share-{index}"), server.url("/key.bin"), 20))
+            .collect(),
+    );
+    // First the server refuses, then it gives the key: one request each.
+    for round in 1..=2 {
+        let mut tasks = tokio::task::JoinSet::new();
+        for index in 0..pieces.len() {
+            // A clone shares the keys.
+            let (aes, pieces) = (aes.clone(), Arc::clone(&pieces));
+            tasks.spawn(async move {
+                pieces[index].write();
+                aes.decrypt(pieces[index].piece()).await
+            });
+        }
+        for result in tasks.join_all().await {
+            if round == 1 {
+                assert_eq!(text(result), "the server refused the key (status 403)");
+            } else {
+                result.unwrap();
+            }
+        }
+        assert_eq!(server.hits("/key.bin"), round);
+    }
+    for piece in pieces.iter() {
+        assert!(std::fs::read(&piece.path).unwrap() == piece.plain);
+        std::fs::remove_dir_all(&piece.folder).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_piece_that_is_dropped_while_it_asks_for_the_key_leaves_the_others_waiting_for_nothing() {
+    // The first request is never answered.
+    let server = Server::start(|request| match request.nth {
+        0 => Reply::ok(KEY).delay(Duration::from_secs(3600)),
+        _ => Reply::ok(KEY),
+    })
+    .await;
+    let request = StreamRequest::new(server.url("/index.m3u8"));
+    let aes = Aes128::new(support::net(), &request).unwrap();
+    let first = Alone::new("aes-asks", server.url("/key.bin"), 20);
+    let second = Alone::new("aes-waits", server.url("/key.bin"), 20);
+    first.write();
+    second.write();
+
+    let asks = tokio::time::timeout(Duration::from_millis(200), aes.decrypt(first.piece()));
+    let waits = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::timeout(Duration::from_secs(20), aes.decrypt(second.piece())).await
+    };
+    let (asked, waited) = tokio::join!(asks, waits);
+    assert!(asked.is_err(), "the first one was dropped");
+    waited.unwrap().unwrap();
+    assert!(std::fs::read(&second.path).unwrap() == second.plain);
+    assert_eq!(server.hits("/key.bin"), 2);
+    std::fs::remove_dir_all(&first.folder).unwrap();
+    std::fs::remove_dir_all(&second.folder).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_passing_fault_of_the_key_server_does_not_end_the_fetch() {
+    let server = Server::start(|request| match request.nth {
+        0 => Reply::status(503),
+        1 => Reply::ok(KEY).cut_at(7),
+        _ => Reply::ok(KEY),
+    })
+    .await;
+    let request = StreamRequest::new(server.url("/index.m3u8"));
+    let aes = Aes128::new(support::net(), &request).unwrap();
+    let piece = Alone::new("aes-passing", server.url("/key.bin"), 20);
+    piece.write();
+    aes.decrypt(piece.piece()).await.unwrap();
+    assert!(std::fs::read(&piece.path).unwrap() == piece.plain);
+    assert_eq!(server.hits("/key.bin"), 3);
+    std::fs::remove_dir_all(&piece.folder).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_key_request_carries_the_streams_headers_and_credentials_only_home() {
+    let away = Server::start(|_| Reply::ok(KEY)).await;
+    let to = away.url("/redirected.bin");
+    let home = Server::start(move |request| match request.path() {
+        "/moved.bin" => Reply::redirect(to.as_str()),
+        _ => Reply::ok(KEY),
+    })
+    .await;
+    let request = StreamRequest::new(home.url("/index.m3u8"))
+        .header("Cookie", "session=1")
+        .header("Authorization", "Bearer abc")
+        .header("Referer", "https://media.example/watch")
+        .header("Range", "bytes=0-1");
+    let aes = Aes128::new(support::net(), &request).unwrap();
+    for link in [
+        home.url("/key.bin"),
+        away.url("/key.bin"),
+        home.url("/moved.bin"),
+    ] {
+        let piece = Alone::new("aes-headers", link, 20);
+        piece.write();
+        aes.decrypt(piece.piece()).await.unwrap();
+        std::fs::remove_dir_all(&piece.folder).unwrap();
+    }
+    for request in home.requests() {
+        assert_eq!(request.header("cookie"), Some("session=1"));
+        assert_eq!(request.header("authorization"), Some("Bearer abc"));
+        assert_eq!(
+            request.header("referer"),
+            Some("https://media.example/watch")
+        );
+        assert_eq!(request.header("range"), None);
+    }
+    let seen = away.requests();
+    assert_eq!(away.targets(), ["/key.bin", "/redirected.bin"]);
+    for request in seen {
+        assert_eq!(request.header("cookie"), None);
+        assert_eq!(request.header("authorization"), None);
+    }
+    assert_eq!(
+        away.requests()[0].header("referer"),
+        Some("https://media.example/watch")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_debug_form_shows_no_key_header_or_link() {
+    let server = Server::start(|_| Reply::ok(KEY)).await;
+    let request =
+        StreamRequest::new(server.url("/index.m3u8?token=SECRET")).header("Cookie", "id=SECRET");
+    let aes = Aes128::new(support::net(), &request).unwrap();
+    let piece = Alone::new("aes-debug", server.url("/key.bin?token=SECRET"), 20);
+    piece.write();
+    aes.decrypt(piece.piece()).await.unwrap();
+    assert_eq!(format!("{aes:?}"), "Aes128 { keys: 1, .. }");
+    assert_no_secrets(&format!("{:?}", options(aes)), &KEY);
+    std::fs::remove_dir_all(&piece.folder).unwrap();
+}
+
+#[test]
+fn a_request_that_cannot_be_sent_is_refused_at_once() {
+    let link = |text: &str| StreamRequest::new(Url::parse(text).unwrap());
+    let bad_link = Aes128::new(support::net(), &link("ftp://media.example/index.m3u8"));
+    assert!(matches!(
+        bad_link,
+        Err(StreamError::BadLink { piece: None })
+    ));
+    let bad_header = link("https://media.example/index.m3u8").header("Bad Name", "x");
+    let bad_header = Aes128::new(support::net(), &bad_header);
+    assert!(matches!(bad_header, Err(StreamError::BadHeader(_))));
+}
