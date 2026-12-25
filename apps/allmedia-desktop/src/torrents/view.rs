@@ -60,9 +60,10 @@ pub(crate) enum TorrentEvent {
 /// What is wrong while the sheet is open (§5.10.3).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Message {
-    /// The ticked files do not fit. Shown until so few are ticked that they
-    /// do. The sheet says the same by itself when it knows of too little
-    /// space, so this is for an answer to Download.
+    /// The ticked files do not fit. Shown while as much is ticked as now, even
+    /// if that is less than is free (others may want the same space), and while
+    /// more is ticked than is free. The sheet says the same by itself when it
+    /// knows of too little space, so this is for an answer to Download.
     NoSpace(DiskSpace),
     AlreadyListed,
 }
@@ -86,9 +87,8 @@ pub(crate) struct TorrentSheet {
     space: Option<DiskSpace>,
     /// What the window has said last.
     message: Option<Message>,
-    /// The ticked files were refused for want of space, whatever their size
-    /// says: others may want the same space.
-    refused: bool,
+    /// How much was ticked then. If it did not fit, neither does more.
+    ticked_then: u64,
     busy: bool,
     closing: bool,
 
@@ -149,7 +149,7 @@ impl TorrentSheet {
             folder: options.folder,
             space: options.space,
             message: None,
-            refused: false,
+            ticked_then: 0,
             busy: false,
             closing: false,
             panel: cx.focus_handle(),
@@ -174,8 +174,8 @@ impl TorrentSheet {
     /// again. What the sheet knows of the disk without a message stays.
     pub(crate) fn set_message(&mut self, message: Option<Message>, cx: &mut Context<Self>) {
         self.busy = false;
-        self.refused = matches!(message, Some(Message::NoSpace(_)));
         self.message = message;
+        self.ticked_then = self.tree.ticked_size();
         if self.message_text().is_some() {
             // It stands at the top of the body.
             self.scroll.set_offset(point(px(0.), px(0.)));
@@ -189,7 +189,8 @@ impl TorrentSheet {
         cx.notify();
     }
 
-    /// Another folder to save to, and what is known of its disk.
+    /// Another folder to save to, and what is known of its disk. Also for the
+    /// same folder when there is more space now, or less.
     pub(crate) fn set_folder(
         &mut self,
         folder: PathBuf,
@@ -202,7 +203,6 @@ impl TorrentSheet {
             // That was about the disk before.
             self.message = None;
         }
-        self.refused = false;
         cx.notify();
     }
 
@@ -236,14 +236,14 @@ impl TorrentSheet {
     /// The disk that has too little space for the ticked files, if it has, and
     /// how much is missing as far as is known.
     fn full_disk(&self) -> Option<(&DiskSpace, Option<u64>)> {
-        let space = match &self.message {
+        let ticked = self.tree.ticked_size();
+        let (space, refused) = match &self.message {
             // An answer knows better than what was known before.
-            Some(Message::NoSpace(space)) => space,
-            _ => self.space.as_ref()?,
+            Some(Message::NoSpace(space)) => (space, ticked >= self.ticked_then),
+            _ => (self.space.as_ref()?, false),
         };
-        let missing = self.tree.ticked_size().checked_sub(space.free);
-        let missing = missing.filter(|missing| *missing > 0);
-        (self.refused || missing.is_some()).then_some((space, missing))
+        let missing = ticked.checked_sub(space.free).filter(|size| *size > 0);
+        (refused || missing.is_some()).then_some((space, missing))
     }
 
     /// What the message at the top of the body says, if there is one.
@@ -293,8 +293,6 @@ impl TorrentSheet {
             Row::All => 0,
             Row::Node(ix) => ix,
         });
-        // What was refused before says nothing about another choice.
-        self.refused = false;
         // The message comes and goes above the rows and moves them.
         self.to_reveal |= self.starts_in_sight() && self.message_text().is_some() != told;
         window.focus(&self.list);

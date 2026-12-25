@@ -446,23 +446,40 @@ fn the_ticked_files_must_fit_on_the_disk(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn a_refusal_holds_until_the_ticks_change(cx: &mut TestAppContext) {
+fn a_refusal_holds_until_less_is_ticked(cx: &mut TestAppContext) {
     let mut sheet = open(nested(), cx);
-    sheet.keys("enter");
-    sheet.events();
+    // Without `four`, which is 8 of 15 MB.
+    sheet.click("node 6");
+    assert_eq!(sheet.files(), Some(vec![0, 1, 2]));
     // Something else has taken the space, or will.
     let full = |free| Some(Message::NoSpace(disk(free)));
     sheet.update(|sheet, cx| sheet.set_message(full(20 * MB), cx));
     assert!(sheet.message().unwrap().contains("Free up some space or"));
     assert_eq!(sheet.files(), None);
+    // More does not fit either.
+    sheet.click("node 6");
+    assert!(sheet.message().is_some());
+    assert_eq!(sheet.files(), None);
+    // Nor does another choice that is larger: 14 MB.
     sheet.click("node 3");
+    assert!(sheet.message().is_some());
+    assert_eq!(sheet.files(), None);
+    // 6 MB are less than the 7 that were refused.
+    sheet.click("node 6");
     assert_eq!(sheet.message(), None);
-    assert_eq!(sheet.files(), Some(vec![1, 2, 3]));
+    assert_eq!(sheet.files(), Some(vec![1, 2]));
+    // Those 7 again.
+    sheet.click("node 3");
+    assert!(sheet.message().is_some());
+    assert_eq!(sheet.files(), None);
+
+    // Less is not enough when it is more than there is: 1 MB for 6.
     sheet.update(|sheet, cx| sheet.set_message(full(MB), cx));
-    assert!(sheet.message().unwrap().contains("Free up 13.0 MB or"));
+    sheet.click("node 3");
+    assert!(sheet.message().unwrap().contains("Free up 5.00 MB or"));
     sheet.update(|sheet, cx| sheet.set_message(None, cx));
     assert_eq!(sheet.message(), None);
-    assert_eq!(sheet.files(), Some(vec![1, 2, 3]));
+    assert_eq!(sheet.files(), Some(vec![1, 2]));
 }
 
 #[gpui::test]
