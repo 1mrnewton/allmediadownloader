@@ -19,7 +19,9 @@ pub struct Limits {
     /// before any script runs).
     ///
     /// A value handed back to Rust is copied, and the copy may not be larger
-    /// than this either.
+    /// than this either. Text that is not plain ASCII is first written out
+    /// as UTF-8 inside the engine, so handing it over needs that much room
+    /// left under the limit as well.
     ///
     /// This limit also decides how long the worst script can keep one
     /// processor core busy after it has been given up on; see
