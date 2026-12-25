@@ -60,7 +60,9 @@ pub enum JsError {
     ///
     /// - `try`/`catch` does not see the engine's out-of-memory error, but a
     ///   promise does: thrown inside a promise's function, the error becomes
-    ///   a rejection the script can handle.
+    ///   a rejection, and a script that handles the rejection goes on. Only
+    ///   a rejection of this kind that nobody has handled when the call ends
+    ///   is reported as this error.
     /// - When memory is so full that the engine cannot even build its error
     ///   object, it throws a bare `null` instead, and `catch` takes that
     ///   like any other value.
@@ -74,7 +76,10 @@ pub enum JsError {
     /// `null`, and an uncaught `InternalError` without a message of its own,
     /// are what the engine throws when memory is nearly gone, so a script
     /// that really executes `throw null` or `throw new InternalError()` is
-    /// reported as this error too.
+    /// reported as this error too. So is a script that leaves a promise
+    /// rejected with `null` or with an `InternalError` unhandled when the
+    /// call ends; there the error's message is not looked at, so the
+    /// engine's "string too long" counts as well.
     MemoryLimit,
     /// A value cannot cross the boundary: a function, a symbol, a big
     /// integer, a promise, a proxy, a string with half a surrogate pair, or
