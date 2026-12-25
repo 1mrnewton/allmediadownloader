@@ -31,6 +31,7 @@ impl MainView {
             .relative()
             .flex()
             .items_center()
+            .w_full()
             .h(px(ROW_H))
             .px(px(SP_16))
             .hover(move |s| s.bg(hover))
