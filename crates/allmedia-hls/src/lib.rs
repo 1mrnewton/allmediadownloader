@@ -6,6 +6,8 @@
 
 mod attributes;
 mod error;
+mod key;
 
 pub use attributes::{AttributeList, AttributeValue, Resolution};
 pub use error::HlsError;
+pub use key::{DrmSystem, Key, KeyMethod, Protection, default_iv};
