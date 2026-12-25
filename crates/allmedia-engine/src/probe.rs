@@ -162,8 +162,9 @@ fn info_from_response(res: &NetResponse) -> ProbeInfo {
         (false, res.content_length())
     };
 
-    let filename = text(header::CONTENT_DISPOSITION)
-        .and_then(|v| filename_from_disposition(&v))
+    let filename = headers
+        .get(header::CONTENT_DISPOSITION)
+        .and_then(|v| filename_from_disposition(&text_from_bytes(v.as_bytes())))
         .or_else(|| filename_from_url(res.url()))
         .map(|n| sanitize_filename(&n))
         .filter(|n| !n.is_empty())
@@ -188,6 +189,21 @@ pub(crate) fn content_range_total(value: &str) -> Option<u64> {
 pub(crate) fn content_range_start(value: &str) -> Option<u64> {
     let rest = value.trim().strip_prefix("bytes")?.trim_start();
     rest.split_once('-')?.0.trim().parse().ok()
+}
+
+/// The text of a header value. Servers put names beyond ASCII into headers as
+/// they are, in UTF-8 or in the older ISO-8859-1. Text in the latter is
+/// almost never valid UTF-8 by accident.
+fn text_from_bytes(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_owned(),
+        Err(_) => latin1(bytes),
+    }
+}
+
+/// Decodes ISO-8859-1, in which every byte is the character of that number.
+fn latin1(bytes: &[u8]) -> String {
+    bytes.iter().copied().map(char::from).collect()
 }
 
 /// Reads the filename from a `Content-Disposition` header. Prefers the

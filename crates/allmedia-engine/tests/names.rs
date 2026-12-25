@@ -52,6 +52,12 @@ async fn name(path: &str, disposition: Option<&[u8]>) -> String {
     info.filename
 }
 
+/// The name of a file whose link ends in `from-link.bin` and whose server
+/// sends this header.
+async fn from_header(disposition: impl AsRef<[u8]>) -> String {
+    name("/from-link.bin", Some(disposition.as_ref())).await
+}
+
 /// The name in the link of a file whose server sends none.
 async fn from_link(path: &str) -> String {
     name(path, None).await
@@ -64,4 +70,18 @@ async fn percent_signs_that_escape_nothing_stay() {
     assert_eq!(from_link("/50%zz.zip").await, "50%zz.zip");
     assert_eq!(from_link("/all%20of%20100%").await, "all of 100%");
     assert_eq!(from_link("/%E6%97%A5%e6%9c%ac.zip").await, "日本.zip");
+}
+
+#[tokio::test]
+async fn header_with_raw_utf8_bytes() {
+    let header = "attachment; filename=\"naïve 日本.zip\"";
+    assert_eq!(from_header(header).await, "naïve 日本.zip");
+    let header = "attachment; filename=naïve.zip";
+    assert_eq!(from_header(header).await, "naïve.zip");
+}
+
+#[tokio::test]
+async fn header_with_raw_latin1_bytes() {
+    let header = b"attachment; filename=\"na\xEFve \xA9.zip\"";
+    assert_eq!(from_header(header).await, "naïve ©.zip");
 }
