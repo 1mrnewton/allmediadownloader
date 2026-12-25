@@ -80,7 +80,7 @@ use std::{
 };
 
 pub use allmedia_extract::{
-    Registry, Url,
+    Preset, Registry, Selection, Selector, Url,
     types::{
         Author, FileInfo, Format, FormatKind, Headers, MediaInfo, Playlist, PlaylistEntry,
         Protocol, Subtitle, Thumbnail,
