@@ -256,9 +256,9 @@ fn strings(value: Option<&Value>) -> Vec<String> {
 }
 
 /// Absolute `.m3u8`/`.mpd` links anywhere in the page, including inside
-/// scripts where `/` is often escaped as `\/`.
+/// scripts, where some characters are often escaped.
 fn manifest_links(page: &str) -> Vec<String> {
-    let text = page.replace("\\/", "/");
+    let text = unescape_script(page);
     let mut out: Vec<String> = Vec::new();
     let mut from = 0;
     while let Some(i) = text[from..].find("http") {
@@ -278,6 +278,34 @@ fn manifest_links(page: &str) -> Vec<String> {
             out.push(candidate);
         }
     }
+    out
+}
+
+/// Undoes the escapes that JSON writers put into links: `\/`, and `\u0026`
+/// for `&` and its like. Others stay as they are.
+fn unescape_script(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find('\\') {
+        out.push_str(&rest[..i]);
+        let escape = &rest[i + 1..];
+        let ascii = escape
+            .strip_prefix("u00")
+            .and_then(|hex| hex.get(..2))
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+            .filter(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\'' | b'\\'));
+        rest = if let Some(byte) = ascii {
+            out.push(char::from(byte));
+            &escape["u0026".len()..]
+        } else if let Some(after) = escape.strip_prefix('/') {
+            out.push('/');
+            after
+        } else {
+            out.push('\\');
+            escape
+        };
+    }
+    out.push_str(rest);
     out
 }
 
@@ -360,6 +388,23 @@ mod tests {
             m.formats[2].url.as_str(),
             "https://cdn.example/live/master.m3u8?token=a&b=1"
         );
+    }
+
+    #[test]
+    fn links_escaped_in_scripts() {
+        for (text, plain) in [
+            (r"https:\/\/a.test\/b", "https://a.test/b"),
+            (r"a?b=1\u0026c\u003d2\u002Fd", "a?b=1&c=2/d"),
+            (
+                r"\n \\ \u00e9 \u0022 \u005c \u+026 \u002 \",
+                r"\n \\ \u00e9 \u0022 \u005c \u+026 \u002 \",
+            ),
+            (r"é\u00é \é", r"é\u00é \é"),
+        ] {
+            assert_eq!(unescape_script(text), plain);
+        }
+        let page = r#"<script>{"a":"https:\/\/x.test\/v.m3u8?a=1\u0026b=2"}</script>"#;
+        assert_eq!(manifest_links(page), ["https://x.test/v.m3u8?a=1&b=2"]);
     }
 
     #[test]
