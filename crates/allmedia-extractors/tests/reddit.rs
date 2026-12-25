@@ -7,6 +7,7 @@ use allmedia_net::{Net, NetConfig, RetryPolicy};
 use allmedia_testkit::{Page, ServerConfig, serve, serve_pages, serve_pages_logged};
 
 const EMBED: &str = include_str!("fixtures/reddit-embed-video.html");
+const CROSSPOST: &str = include_str!("fixtures/reddit-embed-crosspost.html");
 const GONE: &str = include_str!("fixtures/reddit-embed-gone.html");
 const JSON: &str = include_str!("fixtures/reddit-video.json");
 
@@ -99,6 +100,25 @@ async fn embed_page_is_asked_first() {
         ids(&info),
         ["hls", "dash", "mp4-480", "mp4-854", "mp4-1280"]
     );
+}
+
+/// The embed page of a crosspost only names the video, so what the original
+/// post offers beyond its streams is missing, and the note says so.
+#[tokio::test]
+async fn crosspost_says_where_its_files_are() {
+    let page = Page::new("/embed/r/otters/comments/1cross1/", "text/html", CROSSPOST);
+    let link = "https://www.reddit.com/r/otters/comments/1cross1/look_at_this/";
+    let info = media(from_pages(link, vec![page]).await);
+    assert_eq!(info.id, "1cross1");
+    assert_eq!(ids(&info), ["hls", "dash"]);
+    for format in &info.formats {
+        assert_eq!(
+            format.note.as_deref(),
+            Some("crosspost; the original post's link offers files with sound"),
+            "{}",
+            format.id
+        );
+    }
 }
 
 #[tokio::test]

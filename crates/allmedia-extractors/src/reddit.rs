@@ -27,6 +27,10 @@ const BLOCKED_TEXT: &str = "blocked by network security";
 /// lists the plain files.
 const POST_HAS_FILES: &str = "the post's own link offers files with sound";
 
+/// The note on the formats of a crosspost that only names the video. Reddit
+/// doesn't say which post it was made from.
+const ORIGINAL_HAS_FILES: &str = "crosspost; the original post's link offers files with sound";
+
 /// Reddit posts: hosted videos, GIFs, pictures, galleries and link posts.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Reddit;
@@ -366,6 +370,8 @@ struct Post {
     thumbnails: Vec<Thumbnail>,
     /// The post's own page.
     page: Url,
+    /// Made from another post, which holds the media.
+    crosspost: bool,
 }
 
 impl Post {
@@ -426,7 +432,13 @@ impl Post {
             return Ok(self.picture(url));
         }
         if let Some(id) = hosted_video_id(&url) {
-            return Ok(self.single(None, manifests(&id, FormatKind::Muxed, patches)));
+            let mut formats = manifests(&id, FormatKind::Muxed, patches);
+            if self.crosspost {
+                for format in &mut formats {
+                    format.note = Some(ORIGINAL_HAS_FILES.into());
+                }
+            }
+            return Ok(self.single(None, formats));
         }
         let on_reddit = ["reddit.com", "redd.it", "redditmedia.com"]
             .iter()
@@ -525,6 +537,7 @@ fn from_embed(page: &str, patches: &PatchSet) -> Result<Extraction, ExtractError
             .collect(),
         id,
         page: permalink,
+        crosspost: kind == "crosspost",
     };
 
     let mut videos: Vec<_> = players
@@ -680,6 +693,7 @@ fn from_json(json: &Value, patches: &PatchSet) -> Result<Extraction, ExtractErro
         thumbnails: thumbnails(&source["preview"]["images"][0]),
         id,
         page,
+        crosspost: !std::ptr::eq(source, data),
     };
 
     if let Some(video) = ["secure_media", "media"]
@@ -995,6 +1009,14 @@ mod tests {
         );
         assert_eq!(ids(&info), ["fallback-720", "hls", "dash"]);
         assert_eq!(info.thumbnails.len(), 1);
+
+        // Where the original only names the video, the note says where the
+        // files are.
+        let json = reply(r#""crosspost_parent_list":[{"url":"https://v.redd.it/vid0example1"}]"#);
+        let info = media(parse(&json).expect("post"));
+        assert_eq!(ids(&info), ["hls", "dash"]);
+        let noted = |f: &Format| f.note.as_deref() == Some(ORIGINAL_HAS_FILES);
+        assert!(info.formats.iter().all(noted), "{:?}", info.formats);
     }
 
     #[test]
@@ -1154,10 +1176,11 @@ mod tests {
 
     #[test]
     fn embedded_links() {
-        // A crosspost shows no player, only the video's link.
         let info = media(embed(&embed_link("https://v.redd.it/vid0example2")).expect("post"));
         assert_eq!(ids(&info), ["hls", "dash"]);
         assert_eq!(info.formats[0].url.path(), "/vid0example2/HLSPlaylist.m3u8");
+        // Not a crosspost, so there is no other post to point to.
+        assert!(info.formats.iter().all(|f| f.note.is_none()));
 
         let Ok(Extraction::File(file)) = embed(&embed_link("https://i.redd.it/pic0.png")) else {
             panic!("expected a file");
@@ -1174,6 +1197,40 @@ mod tests {
             )),
             Err(ExtractError::NoMedia(_))
         ));
+    }
+
+    /// A crosspost shows no player, only the video's link.
+    #[test]
+    fn embedded_crosspost_points_to_the_original() {
+        let page = include_str!("../tests/fixtures/reddit-embed-crosspost.html");
+        let info = media(embed(page).expect("post"));
+        // The title and author are of the post the user asked for.
+        assert_eq!(info.id, "1cross1");
+        assert_eq!(info.title, "Look at this");
+        let author = info.uploader.as_ref().expect("author");
+        assert_eq!(author.name, "u/second_user");
+        assert_eq!(
+            info.webpage_url.path(),
+            "/r/otters/comments/1cross1/look_at_this/"
+        );
+        assert_eq!(ids(&info), ["hls", "dash"]);
+        for format in &info.formats {
+            assert_eq!(
+                format.note.as_deref(),
+                Some(ORIGINAL_HAS_FILES),
+                "{}",
+                format.id
+            );
+        }
+
+        // The media of any other kind is all there, so nothing is noted.
+        let picture = page.replace(
+            "https://v.redd.it/vid0example1",
+            "https://i.redd.it/pic0.png",
+        );
+        assert!(matches!(embed(&picture), Ok(Extraction::File(_))));
+        let elsewhere = page.replace("https://v.redd.it/vid0example1", "https://videos.example/1");
+        assert!(matches!(embed(&elsewhere), Ok(Extraction::Redirect(_))));
     }
 
     #[test]
