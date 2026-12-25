@@ -11,8 +11,9 @@ use std::{
 };
 
 use gpui::{
-    Animation, AnimationExt, App, ClickEvent, Context, Div, Hsla, IntoElement, Render,
-    SharedString, Task, Window, div, ease_out_quint, prelude::*, px, quadratic,
+    Animation, AnimationExt, App, ClickEvent, Context, DispatchPhase, Div, HitboxBehavior, Hsla,
+    IntoElement, MouseExitEvent, MouseMoveEvent, Render, SharedString, Task, WeakEntity, Window,
+    canvas, div, ease_out_quint, prelude::*, px, quadratic,
 };
 
 use super::{
@@ -22,8 +23,9 @@ use super::{
     tooltip::cut_text,
 };
 use crate::theme::{
-    MS_TOAST, MS_TOAST_ACTION, MS_TOAST_IN, MS_TOAST_OUT, PANEL_RISE, R_LG, ReduceMotion, SP_8,
-    SP_12, SP_16, STATUS_BAR_H, TEXT_MD, TOAST_MAX_LINES, TOAST_W, TOASTS_MAX, TextExt, Theme,
+    BORDER, MS_TOAST, MS_TOAST_ACTION, MS_TOAST_IN, MS_TOAST_OUT, PANEL_RISE, R_LG, ReduceMotion,
+    SP_8, SP_12, SP_16, STATUS_BAR_H, TEXT_MD, TOAST_MAX_LINES, TOAST_W, TOASTS_MAX, TextExt,
+    Theme,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,14 +184,18 @@ impl ToastQueue {
         id
     }
 
-    /// The pointer has come over a toast, or has left it.
-    fn pointer(&mut self, id: u64, over: bool, now: Instant) {
-        if let Some(Stage::Shown(Some(timer))) = self.stage(id) {
-            if over {
-                timer.stop(now);
-            } else {
-                timer.start(now);
+    /// The pointer is over a toast, or is not. Says whether that is news.
+    fn pointer(&mut self, id: u64, over: bool, now: Instant) -> bool {
+        match self.stage(id) {
+            Some(Stage::Shown(Some(timer))) if timer.running.is_some() == over => {
+                if over {
+                    timer.stop(now);
+                } else {
+                    timer.start(now);
+                }
+                true
             }
+            _ => false,
         }
     }
 
@@ -264,6 +270,12 @@ impl Toasts {
         self.changed(cx);
     }
 
+    fn pointer(&mut self, id: u64, over: bool, cx: &mut Context<Self>) {
+        if self.queue.pointer(id, over, Instant::now()) {
+            self.changed(cx);
+        }
+    }
+
     fn changed(&mut self, cx: &mut Context<Self>) {
         let now = Instant::now();
         self.queue.fade = if ReduceMotion::is_on(cx) {
@@ -297,11 +309,7 @@ impl Toasts {
         let card = toast_card(toast.kind, toast.text.clone(), action, t, {
             cx.listener(move |toasts, _: &ClickEvent, _, cx| toasts.close(id, cx))
         })
-        .id("card")
-        .on_hover(cx.listener(move |toasts, over: &bool, _, cx| {
-            toasts.queue.pointer(id, *over, Instant::now());
-            toasts.changed(cx);
-        }));
+        .child(watch_pointer(id, cx.weak_entity()));
         // The id keeps the parts of one toast apart from those of the next.
         let holder = div().id(("toast", id));
         if ReduceMotion::is_on(cx) {
@@ -320,6 +328,34 @@ impl Toasts {
             )),
         }
     }
+}
+
+/// An unseen child of a toast that tells `toasts` whether the pointer is over
+/// it. gpui's `on_hover` is not used: it only listens to moves inside the
+/// window, and a toast stands so close to the window's edge that the pointer
+/// often leaves both at once.
+fn watch_pointer(id: u64, toasts: WeakEntity<Toasts>) -> impl IntoElement {
+    canvas(
+        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        move |_, hitbox, window, _| {
+            let gone = toasts.clone();
+            window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+                if phase == DispatchPhase::Bubble {
+                    // Something that is dragged across does not hold it.
+                    let over = hitbox.is_hovered(window) && !cx.has_active_drag();
+                    let _ = toasts.update(cx, |toasts, cx| toasts.pointer(id, over, cx));
+                }
+            });
+            window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
+                if phase == DispatchPhase::Bubble {
+                    let _ = gone.update(cx, |toasts, cx| toasts.pointer(id, false, cx));
+                }
+            });
+        },
+    )
+    .absolute()
+    // To the outside of the toast's border.
+    .inset(px(-BORDER))
 }
 
 impl Render for Toasts {
@@ -459,11 +495,16 @@ mod tests {
     }
 
     #[test]
-    fn hearing_twice_that_the_pointer_left_changes_nothing() {
+    fn hearing_twice_where_the_pointer_is_changes_nothing() {
         let (mut queue, start) = (ToastQueue::default(), Instant::now());
         let id = queue.push(plain(), start);
-        queue.pointer(id, false, start + ms(2000));
+        assert!(!queue.pointer(id, false, start + ms(2000)));
         assert_eq!(queue.next_change(start + ms(2000)), Some(ms(2000)));
+        // The same for a pointer that moves about over it.
+        assert!(queue.pointer(id, true, start + ms(3000)));
+        assert!(!queue.pointer(id, true, start + ms(9000)));
+        assert!(queue.pointer(id, false, start + ms(9000)));
+        assert_eq!(queue.next_change(start + ms(9000)), Some(ms(1000)));
     }
 
     #[test]
