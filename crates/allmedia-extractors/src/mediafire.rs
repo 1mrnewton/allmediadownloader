@@ -87,11 +87,21 @@ impl Extractor for MediaFire {
             let base = cx.patches().str(ID, "base", BASE);
             let page_url = url_with(ID, base, &["file", &key])?;
             let response = cx.get_any(&page_url, &[]).await?;
-            let refused = response.status_error();
-            let (final_url, page) = cx.read_text(response).await?;
-            if let Some(error) = refused {
-                return Err(refusal(error.into(), &page, cx.patches()));
+            if let Some(error) = response.status_error() {
+                return Err(match refusal(error.into()) {
+                    Refusal::Known(error) => error,
+                    Refusal::OnThePage => {
+                        let page = cx.read_refusal(response).await;
+                        match blocked_reason(&page, cx.patches()) {
+                            Some(reason) => {
+                                ExtractError::Refused(format!("MediaFire says \"{reason}\""))
+                            }
+                            None => ExtractError::NotFound,
+                        }
+                    }
+                });
             }
+            let (final_url, page) = cx.read_text(response).await?;
             if classify(&final_url) == Some(Link::Folder) {
                 return Err(ExtractError::NotSupported("MediaFire folders"));
             }
@@ -101,28 +111,30 @@ impl Extractor for MediaFire {
     }
 }
 
+/// What the status and the address of a refusal say.
+#[derive(Debug)]
+enum Refusal {
+    Known(ExtractError),
+    /// Not enough: the page has to tell.
+    OnThePage,
+}
+
 /// A file that can't be had leads to `/error.php?errno=<n>`, which answers
 /// 404 whatever the reason. The number tells the reasons apart; for one not
 /// known here, the page says whether the file is gone or held back, and why.
-fn refusal(error: ExtractError, page: &str, patches: &PatchSet) -> ExtractError {
-    match error.http_status() {
+fn refusal(error: ExtractError) -> Refusal {
+    let refused = |why: &str| ExtractError::Refused(why.into());
+    Refusal::Known(match error.http_status() {
         Some(404) => match error.http_url().and_then(error_number) {
             Some(320) => ExtractError::NotFound,
-            Some(378) => {
-                ExtractError::Refused("MediaFire removed this file for breaking its rules".into())
-            }
-            Some(380) => {
-                ExtractError::Refused("MediaFire has blocked downloads of this file".into())
-            }
-            Some(382) => ExtractError::Refused("the owner's MediaFire account is suspended".into()),
-            _ => match blocked_reason(page, patches) {
-                Some(reason) => ExtractError::Refused(format!("MediaFire says \"{reason}\"")),
-                None => ExtractError::NotFound,
-            },
+            Some(378) => refused("MediaFire removed this file for breaking its rules"),
+            Some(380) => refused("MediaFire has blocked downloads of this file"),
+            Some(382) => refused("the owner's MediaFire account is suspended"),
+            _ => return Refusal::OnThePage,
         },
         Some(429) => ExtractError::RateLimited,
         _ => error,
-    }
+    })
 }
 
 /// The `errno` in the address of an error page.
@@ -344,44 +356,56 @@ mod tests {
     }
 
     #[test]
-    fn reasons_for_a_refusal() {
-        let failed = |status, link: &str, page: &str| {
+    fn reasons_in_the_address() {
+        use allmedia_net::StatusCode as S;
+        let failed = |status, link: &str| {
             let error = allmedia_net::NetError::Status {
                 status,
                 url: url(link),
             };
-            refusal(ExtractError::Net(error), page, &PatchSet::new())
+            refusal(ExtractError::Net(error))
         };
-        let gone = allmedia_net::StatusCode::NOT_FOUND;
         for number in [378, 380, 382] {
             let link = format!("https://www.mediafire.com/error.php?errno={number}&origin=x");
-            let got = failed(gone, &link, "");
-            assert!(matches!(got, ExtractError::Refused(_)), "{number}: {got:?}");
-        }
-        for link in [
-            "https://www.mediafire.com/error.php?errno=320",
-            "https://www.mediafire.com/file/abcde12345fghij",
-        ] {
-            let got = failed(gone, link, "");
-            assert!(matches!(got, ExtractError::NotFound), "{link}: {got:?}");
+            let got = failed(S::NOT_FOUND, &link);
+            assert!(
+                matches!(got, Refusal::Known(ExtractError::Refused(_))),
+                "{number}: {got:?}"
+            );
         }
         let got = failed(
-            allmedia_net::StatusCode::TOO_MANY_REQUESTS,
-            "https://www.mediafire.com/",
-            "",
+            S::NOT_FOUND,
+            "https://www.mediafire.com/error.php?errno=320",
         );
-        assert!(matches!(got, ExtractError::RateLimited), "{got:?}");
+        assert!(
+            matches!(got, Refusal::Known(ExtractError::NotFound)),
+            "{got:?}"
+        );
+        for link in [
+            "https://www.mediafire.com/error.php?errno=399",
+            "https://www.mediafire.com/file/abcde12345fghij",
+        ] {
+            let got = failed(S::NOT_FOUND, link);
+            assert!(matches!(got, Refusal::OnThePage), "{link}: {got:?}");
+        }
+        let got = failed(S::TOO_MANY_REQUESTS, "https://www.mediafire.com/");
+        assert!(
+            matches!(got, Refusal::Known(ExtractError::RateLimited)),
+            "{got:?}"
+        );
+        let got = failed(S::BAD_GATEWAY, "https://www.mediafire.com/");
+        assert!(
+            matches!(&got, Refusal::Known(e) if e.http_status() == Some(502)),
+            "{got:?}"
+        );
+    }
 
-        // A number not known here: the page tells.
-        let link = "https://www.mediafire.com/error.php?errno=399";
-        let got = failed(gone, link, BLOCKED);
-        assert_eq!(
-            got.to_string(),
-            "the site refused: MediaFire says \"File Held & Reviewed\""
-        );
-        let missing = BLOCKED.replace("errorFileBlocked\"", "errorFileMissing\"");
-        let got = failed(gone, link, &missing);
-        assert!(matches!(got, ExtractError::NotFound), "{got:?}");
+    #[test]
+    fn reasons_on_the_page() {
+        let read = |page: &str| blocked_reason(page, &PatchSet::new());
+        assert_eq!(read(BLOCKED).as_deref(), Some("File Held & Reviewed"));
+        assert_eq!(read(&BLOCKED.replace("errorFileBlocked", "x")), None);
+        assert_eq!(read(""), None);
     }
 
     #[test]
