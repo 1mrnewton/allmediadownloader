@@ -84,8 +84,8 @@ impl Run {
             ended = &mut ended => ended,
             () = self.shared.halted() => {
                 control.pause();
-                // In this order: a look for a fresh link that ends now must
-                // find the engine paused.
+                // In this order: an engine that gets its request now must
+                // find itself paused.
                 paused.send_replace(true);
                 ended.await
             }
@@ -237,42 +237,39 @@ async fn remove(path: &Path) -> std::io::Result<()> {
 
 /// A part's source, which does not keep a pause waiting.
 ///
-/// The engine waits for a request and for a fresh link without looking at a
-/// pause. After one it gets the request it had, and sees the pause before it
-/// sends anything.
+/// The engine starts by asking for the request, and that is the one wait in
+/// which it does not look at a pause. After a pause it gets the request the
+/// source gave before, and sees the pause before it sends anything.
 #[derive(Debug)]
 struct Stoppable {
     inner: Arc<dyn Source>,
-    /// The request the engine has.
+    /// The latest request of the source.
     last: Mutex<Option<SourceRequest>>,
     paused: watch::Receiver<bool>,
 }
 
 impl Stoppable {
-    async fn unless_paused(
-        &self,
-        ask: BoxFuture<'_, Result<SourceRequest, EngineError>>,
-    ) -> Result<SourceRequest, EngineError> {
-        let had = || {
-            let last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
-            last.clone().ok_or(EngineError::LinkExpired)
-        };
+    async fn request_or_last(&self) -> Result<SourceRequest, EngineError> {
+        let last = || self.last.lock().unwrap_or_else(PoisonError::into_inner);
         let request = tokio::select! {
             biased;
-            () = raised(self.paused.clone()) => return had(),
-            request = ask => request?,
+            () = raised(self.paused.clone()) => {
+                return last().clone().ok_or(EngineError::LinkExpired);
+            }
+            request = self.inner.request() => request?,
         };
-        *self.last.lock().unwrap_or_else(PoisonError::into_inner) = Some(request.clone());
+        *last() = Some(request.clone());
         Ok(request)
     }
 }
 
 impl Source for Stoppable {
     fn request(&self) -> BoxFuture<'_, Result<SourceRequest, EngineError>> {
-        Box::pin(self.unless_paused(self.inner.request()))
+        Box::pin(self.request_or_last())
     }
 
+    /// The engine stops waiting for this by itself.
     fn refresh(&self) -> BoxFuture<'_, Result<SourceRequest, EngineError>> {
-        Box::pin(self.unless_paused(self.inner.refresh()))
+        self.inner.refresh()
     }
 }

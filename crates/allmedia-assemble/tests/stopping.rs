@@ -2,10 +2,17 @@
 
 mod support;
 
-use std::{fs, sync::atomic::Ordering, time::Duration};
+use std::{
+    fs,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
-use allmedia_assemble::{Outcome, Part, ResumeRecord, discard};
-use allmedia_engine::UrlSource;
+use allmedia_assemble::{AssemblyHandle, Outcome, Part, ResumeRecord, discard};
+use allmedia_engine::{BoxFuture, EngineError, Source, SourceRequest, UrlSource};
 use allmedia_media::Container;
 use allmedia_net::Url;
 use serde_json::Value;
@@ -107,7 +114,7 @@ async fn after_a_pause_only_what_is_missing_is_asked_for() {
 }
 
 /// Runs an assembly up to a finish that hangs.
-async fn hanging(world: &World) -> allmedia_assemble::AssemblyHandle {
+async fn hanging(world: &World) -> AssemblyHandle {
     world.tape.hang.store(true, Ordering::SeqCst);
     let assembly = world.merge(vec![world.stream(h264()), world.sound()]);
     let handle = world.assembler.start(assembly, None);
@@ -221,6 +228,76 @@ async fn a_record_of_another_version_starts_over() {
     world.clean_up();
 }
 
+/// Pauses, and expects the answer without a wait for anything.
+async fn pauses_promptly(handle: AssemblyHandle) -> ResumeRecord {
+    handle.pause();
+    let ended = tokio::time::timeout(Duration::from_secs(2), handle.wait()).await;
+    paused(ended.expect("promptly").expect("paused"))
+}
+
+/// A source that never answers after its first few requests, nor when it is
+/// asked for a fresh link.
+#[derive(Debug)]
+struct Mute {
+    source: UrlSource,
+    answers: AtomicUsize,
+    /// How often it was asked without an answer.
+    unanswered: Arc<AtomicUsize>,
+}
+
+impl Mute {
+    fn new(link: Url, answers: usize) -> (Self, Arc<AtomicUsize>) {
+        let unanswered = Arc::new(AtomicUsize::new(0));
+        let mute = Self {
+            source: UrlSource::new(link),
+            answers: answers.into(),
+            unanswered: Arc::clone(&unanswered),
+        };
+        (mute, unanswered)
+    }
+}
+
+impl Source for Mute {
+    fn request(&self) -> BoxFuture<'_, Result<SourceRequest, EngineError>> {
+        if self.answers.load(Ordering::SeqCst) == 0 {
+            return self.refresh();
+        }
+        self.answers.fetch_sub(1, Ordering::SeqCst);
+        self.source.request()
+    }
+
+    fn refresh(&self) -> BoxFuture<'_, Result<SourceRequest, EngineError>> {
+        self.unanswered.fetch_add(1, Ordering::SeqCst);
+        Box::pin(std::future::pending())
+    }
+}
+
+#[tokio::test]
+async fn a_pause_does_not_wait_for_the_source() {
+    let world = World::new("mute", 600_000, Duration::from_millis(20)).await;
+    // Asked for what to request: here, then by the engine.
+    for answers in [0, 1] {
+        let (mute, unanswered) = Mute::new(world.server.url(), answers);
+        let video = Part::file(Arc::new(mute), vec![h264()]);
+        let handle = world.assembler.start(world.merge(vec![video]), None);
+        until(&handle.control(), |_| unanswered.load(Ordering::SeqCst) > 0).await;
+        pauses_promptly(handle).await;
+    }
+
+    // Asked for a fresh link in the middle of the file.
+    let (mute, unanswered) = Mute::new(world.server.url(), usize::MAX);
+    let video = Part::file(Arc::new(mute), vec![h264()]);
+    let handle = world.assembler.start(world.merge(vec![video]), None);
+    until_record(&handle.control(), |record| file_bytes(record, 0) > 0).await;
+    *world.server.state.valid_path.lock().expect("a path") = "/moved.bin".into();
+    until(&handle.control(), |_| unanswered.load(Ordering::SeqCst) > 0).await;
+    let record = pauses_promptly(handle).await;
+    assert!(file_bytes(&record, 0) > 0, "what was there is kept");
+
+    discard(&world.work()).await.expect("removed");
+    world.clean_up();
+}
+
 #[tokio::test]
 async fn a_pause_does_not_wait_for_a_server_that_says_nothing() {
     let world = World::new("silent", 10, Duration::ZERO).await;
@@ -228,7 +305,7 @@ async fn a_pause_does_not_wait_for_a_server_that_says_nothing() {
     let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
     let link = format!("http://{}/v.mp4", silent.local_addr().expect("an address"));
     let source = UrlSource::new(Url::parse(&link).expect("a url"));
-    let video = Part::file(std::sync::Arc::new(source), vec![h264()]);
+    let video = Part::file(Arc::new(source), vec![h264()]);
     let handle = world
         .assembler
         .start(world.merge(vec![video, world.sound()]), None);
@@ -238,9 +315,7 @@ async fn a_pause_does_not_wait_for_a_server_that_says_nothing() {
         saved(record, 1)["complete"].is_object()
     })
     .await;
-    handle.pause();
-    let ended = tokio::time::timeout(Duration::from_secs(2), handle.wait()).await;
-    paused(ended.expect("promptly").expect("paused"));
+    pauses_promptly(handle).await;
 
     discard(&world.work()).await.expect("removed");
     world.clean_up();
