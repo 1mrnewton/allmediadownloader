@@ -20,7 +20,16 @@ use tokio::{
 
 /// Deterministic test content: byte `i` is `(i * 31 + 7) % 251`.
 pub fn body(len: usize) -> Vec<u8> {
-    (0..len).map(|i| ((i * 31 + 7) % 251) as u8).collect()
+    body_salted(len, 0)
+}
+
+/// Like [`body`], shifted by `salt`: byte `i` is `(i * 31 + 7 + salt) % 251`.
+/// With a salt between 1 and 250 every byte differs from [`body`] at the
+/// same offset, so a test notices bytes that came from the wrong file.
+pub fn body_salted(len: usize, salt: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| ((i * 31 + 7 + salt) % 251) as u8)
+        .collect()
 }
 
 pub struct ServerConfig {
@@ -88,6 +97,21 @@ pub struct State {
     /// answered whatever `valid_path` says. Add one with
     /// [`Server::redirect`].
     pub redirects: Mutex<Vec<(String, String)>>,
+    /// Files besides the main one, each on its own path
+    /// ([`Server::add_file`]).
+    files: Mutex<Vec<Arc<ExtraFile>>>,
+    /// The main file's content after [`Server::replace_file`].
+    replacement: Mutex<Option<Arc<Vec<u8>>>>,
+    /// Goes up on [`Server::cut_connections`]; a transfer that started in an
+    /// earlier epoch is cut.
+    epoch: AtomicU64,
+}
+
+/// A file served besides the main one.
+struct ExtraFile {
+    path: String,
+    body: Arc<Vec<u8>>,
+    etag: String,
 }
 
 impl State {
@@ -145,6 +169,44 @@ impl Server {
         redirects.retain(|(from, _)| from != path);
         redirects.push((path.to_owned(), to.to_owned()));
         self.url_for(path)
+    }
+
+    /// Serves a second file on `path`, with its own length and ETag, and
+    /// returns its content. Its bytes differ from the main file's at every
+    /// offset ([`body_salted`] with salt 101). It is served whatever
+    /// `valid_path` says and sends no `Last-Modified`; the other knobs
+    /// (delays, drops, `max_conns`, `ranges`, `If-Range`) apply to it too.
+    /// Adding the same path again replaces that file.
+    pub fn add_file(&self, path: &str, len: usize, etag: &str) -> Arc<Vec<u8>> {
+        let body = Arc::new(body_salted(len, 101));
+        let mut files = self.state.files.lock().unwrap();
+        files.retain(|f| f.path != path);
+        files.push(Arc::new(ExtraFile {
+            path: path.to_owned(),
+            body: body.clone(),
+            etag: etag.to_owned(),
+        }));
+        body
+    }
+
+    /// Replaces the main file, as when a site publishes a new version on the
+    /// same link: from now on its path serves `len` other bytes
+    /// ([`body_salted`] with salt 53) under the new ETag. Transfers in flight
+    /// are cut, so the client has to ask again and meets the new file.
+    /// Returns the new content; [`Server::body`] stays the original.
+    pub fn replace_file(&self, len: usize, etag: &str) -> Arc<Vec<u8>> {
+        let body = Arc::new(body_salted(len, 53));
+        *self.state.replacement.lock().unwrap() = Some(body.clone());
+        *self.state.etag.lock().unwrap() = etag.to_owned();
+        self.cut_connections();
+        body
+    }
+
+    /// Cuts every transfer in flight at its next 16 KiB chunk. Later requests
+    /// are served normally. Use it after changing a knob such as `etag` or
+    /// `last_modified`, to make the client reconnect and see the change.
+    pub fn cut_connections(&self) {
+        self.state.epoch.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -260,13 +322,25 @@ async fn handle(
         );
         return socket.write_all(resp.as_bytes()).await;
     }
-    if req.path != *state.valid_path.lock().unwrap() {
+    let extra = {
+        let files = state.files.lock().unwrap();
+        files.iter().find(|f| f.path == req.path).cloned()
+    };
+    let is_main = extra.is_none();
+    if is_main && req.path != *state.valid_path.lock().unwrap() {
         let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         return socket.write_all(resp.as_bytes()).await;
     }
 
-    let etag = state.etag.lock().unwrap().clone();
-    let last_modified = state.last_modified.lock().unwrap().clone();
+    let (body, etag, last_modified) = match extra {
+        Some(file) => (file.body.clone(), file.etag.clone(), String::new()),
+        None => (
+            state.replacement.lock().unwrap().clone().unwrap_or(body),
+            state.etag.lock().unwrap().clone(),
+            state.last_modified.lock().unwrap().clone(),
+        ),
+    };
+    let epoch = state.epoch.load(Ordering::SeqCst);
     let len = body.len();
     let mut ranged = state.ranges.load(Ordering::SeqCst) && range.is_some();
     let cap = state.max_conns.load(Ordering::SeqCst);
@@ -324,7 +398,7 @@ async fn handle(
             "Content-Range: bytes {start}-{end}/{len}\r\nAccept-Ranges: bytes\r\n"
         ));
     }
-    if let Some(d) = disposition.as_ref() {
+    if let Some(d) = disposition.as_ref().as_ref().filter(|_| is_main) {
         head.push_str(&format!("Content-Disposition: {d}\r\n"));
     }
     head.push_str("\r\n");
@@ -333,19 +407,40 @@ async fn handle(
     let now = state.active.fetch_add(1, Ordering::SeqCst) + 1;
     state.max_active.fetch_max(now, Ordering::SeqCst);
     let slow = ranged && start == 0 && slice.len() > 1;
-    let result = stream_body(&mut socket, &state, &req.path, slice, ranged, slow).await;
+    let transfer = Transfer {
+        // Only the main file's link can expire.
+        expires_with: is_main.then_some(req.path.as_str()),
+        epoch,
+        ranged,
+        slow,
+    };
+    let result = stream_body(&mut socket, &state, slice, transfer).await;
     state.active.fetch_sub(1, Ordering::SeqCst);
     result
+}
+
+/// What `stream_body` needs to know about the response it is sending.
+struct Transfer<'a> {
+    /// The path this transfer dies with, once it is no longer `valid_path`.
+    expires_with: Option<&'a str>,
+    /// The server's epoch when the transfer started.
+    epoch: u64,
+    ranged: bool,
+    slow: bool,
 }
 
 async fn stream_body(
     socket: &mut TcpStream,
     state: &State,
-    path: &str,
     slice: &[u8],
-    ranged: bool,
-    slow: bool,
+    transfer: Transfer<'_>,
 ) -> std::io::Result<()> {
+    let Transfer {
+        expires_with,
+        epoch,
+        ranged,
+        slow,
+    } = transfer;
     let cut_at = if ranged && take_one(&state.drops_left) {
         Some(state.drop_after.load(Ordering::SeqCst))
     } else {
@@ -354,8 +449,11 @@ async fn stream_body(
 
     let mut sent = 0;
     for piece in slice.chunks(16 * 1024) {
-        if *state.valid_path.lock().unwrap() != path {
+        if expires_with.is_some_and(|path| *state.valid_path.lock().unwrap() != path) {
             return Ok(()); // link "expired": cut the connection
+        }
+        if state.epoch.load(Ordering::SeqCst) != epoch {
+            return Ok(()); // the test asked for open transfers to be cut
         }
         let piece = match cut_at {
             Some(cut) if sent + piece.len() > cut => {
