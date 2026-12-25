@@ -92,6 +92,58 @@ impl Extractor for X {
     }
 }
 
+/// The post's words as a reader sees them: links written out in full, the
+/// short link that only stands for the attachments dropped, `&amp;` and
+/// friends decoded. Long posts keep their whole text in a note.
+fn post_text(post: &Value) -> Option<String> {
+    let legacy = &post["legacy"];
+    let note = &post["note_tweet"]["note_tweet_results"]["result"];
+    let (raw, links) = match text(&note["text"]) {
+        Some(long) => (long, &note["entity_set"]["urls"]),
+        None => (text(&legacy["full_text"])?, &legacy["entities"]["urls"]),
+    };
+    let written_out = |short: &str| {
+        links
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|l| l["url"].as_str() == Some(short))
+            .and_then(|l| text(&l["expanded_url"]))
+            .map(str::to_owned)
+    };
+    let lines: Vec<String> = raw
+        .lines()
+        .map(|line| {
+            let words: Vec<String> = line
+                .split_whitespace()
+                .filter_map(|word| {
+                    if word.starts_with("https://t.co/") || word.starts_with("http://t.co/") {
+                        written_out(word)
+                    } else {
+                        Some(unescape(word))
+                    }
+                })
+                .collect();
+            words.join(" ")
+        })
+        .collect();
+    let out = lines.join("\n");
+    let out = out.trim();
+    (!out.is_empty()).then(|| out.to_owned())
+}
+
+/// The site escapes `&`, `<` and `>` in post text and nothing else.
+fn unescape(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_owned();
+    }
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
+}
+
 /// A string with something in it.
 fn text(v: &Value) -> Option<&str> {
     v.as_str().map(str::trim).filter(|s| !s.is_empty())
@@ -208,6 +260,42 @@ mod tests {
         ] {
             assert_eq!(classify(&url(link)), want, "{link}");
         }
+    }
+
+    #[test]
+    fn text_of_a_post() {
+        // The attachment's short link goes, other links are written out, and
+        // an `&amp;` next to emoji is decoded.
+        let post = json!({"legacy": {
+            "full_text": "Rock &amp; roll 🌅🌅 &lt;3\nsee https://t.co/AbCdEfGh99 https://t.co/AbCdEfGh01",
+            "entities": {"urls": [
+                {"url": "https://t.co/AbCdEfGh99", "expanded_url": "https://example.com/a?b=1&c=2"}
+            ]}
+        }});
+        assert_eq!(
+            post_text(&post).as_deref(),
+            Some("Rock & roll 🌅🌅 <3\nsee https://example.com/a?b=1&c=2")
+        );
+
+        // Only a short link: nothing to say.
+        let bare = json!({"legacy": {"full_text": "https://t.co/AbCdEfGh01"}});
+        assert_eq!(post_text(&bare), None);
+        assert_eq!(post_text(&json!({"legacy": {}})), None);
+
+        // A long post keeps its full text in a note; the short text is cut.
+        let long = json!({
+            "legacy": {"full_text": "The first words…"},
+            "note_tweet": {"note_tweet_results": {"result": {
+                "text": "The first words and all the rest https://t.co/AbCdEfGh98",
+                "entity_set": {"urls": [
+                    {"url": "https://t.co/AbCdEfGh98", "expanded_url": "https://example.com/more"}
+                ]}
+            }}}
+        });
+        assert_eq!(
+            post_text(&long).as_deref(),
+            Some("The first words and all the rest https://example.com/more")
+        );
     }
 
     #[test]
