@@ -1,8 +1,17 @@
 //! The peer wire protocol: the handshake and the messages two clients
 //! exchange (BEP 3, BEP 6, BEP 10). Bytes in, messages out, no I/O.
 
+/// The size of a block, the unit pieces are asked for in: 16 KiB. Only the
+/// last block of a piece may be smaller.
+///
+/// It is also the most a `piece` message may carry to us: we never ask for
+/// more, and what nobody asked for is refused anyway.
+pub const BLOCK_SIZE: u32 = 16 * 1024;
+
 mod bitfield;
 mod handshake;
+mod message;
 
 pub use bitfield::{Bitfield, BitfieldError};
 pub use handshake::{Handshake, HandshakeError, HandshakeReader, Reserved};
+pub use message::{Block, Message};
