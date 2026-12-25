@@ -52,6 +52,35 @@ pub struct Unsupported {
 }
 
 impl Unsupported {
+    /// One backend's own refusal, for a backend whose
+    /// [`run`](crate::MediaBackend::run) is handed an operation it says no
+    /// to: someone called it without asking
+    /// [`supports`](crate::MediaBackend::supports) first, or without going
+    /// through a router. It reads as a question limited to that backend,
+    /// which is what a direct call is.
+    ///
+    /// ```
+    /// use allmedia_media::{Container, OpKind, OpSpec, Unsupported};
+    ///
+    /// let spec = OpSpec::new(OpKind::Remux, vec![], Container::WebM);
+    /// let refused = Unsupported::by("cutlass", spec, "Can't write WebM yet");
+    /// assert_eq!(
+    ///     refused.to_string(),
+    ///     "the cutlass backend can't remux into WebM: Can't write WebM yet"
+    /// );
+    /// ```
+    pub fn by(backend: &'static str, spec: OpSpec, reason: impl Into<String>) -> Self {
+        Self {
+            spec,
+            refusals: vec![Refusal {
+                backend,
+                reason: reason.into(),
+            }],
+            forced: Some(backend.to_owned()),
+            backends: vec![backend],
+        }
+    }
+
     /// The name that was forced, when the router has no backend by that
     /// name.
     pub fn unknown_backend(&self) -> Option<&str> {
@@ -285,6 +314,23 @@ mod tests {
         assert_eq!(
             nothing.to_string(),
             "can't merge VP9 + Opus into WebM: there is no media backend named \"gstreamer\""
+        );
+    }
+
+    #[test]
+    fn a_backend_can_refuse_for_itself() {
+        let refused = Unsupported::by("cutlass", spec(), "Can't write WebM yet");
+        assert_eq!(refused.spec, spec());
+        assert_eq!(
+            refused.refusals,
+            [refusal("cutlass", "Can't write WebM yet")]
+        );
+        assert_eq!(refused.forced.as_deref(), Some("cutlass"));
+        assert_eq!(refused.backends, ["cutlass"]);
+        assert_eq!(refused.unknown_backend(), None);
+        assert_eq!(
+            MediaError::from(refused).to_string(),
+            "the cutlass backend can't merge VP9 + Opus into WebM: Can't write WebM yet"
         );
     }
 
