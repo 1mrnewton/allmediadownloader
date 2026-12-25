@@ -3,13 +3,15 @@
 // of it. Every function that changes something returns whether it did.
 
 import { isAd, isProtectedService, web } from "./hosts.js";
-import { MAX_URL, belongsTo, classify, describe, fileName, followsAsVariant, keyOf, namedAsPiece, placeKey } from "./media.js";
+import { MAX_URL, belongsTo, classify, describe, fileName, goesBefore, isLike, keyOf, namedAsPiece, placeKey } from "./media.js";
 
 export const MAX_ENTRIES = 50;
 /** So many different files fetched by the script of one player are pieces. */
 const PIECES = 3;
 /** So many addresses are remembered for one entry. */
 const MAX_KEYS = 20;
+/** And so many playlists that belong to one master. */
+const MAX_VARIANTS = 40;
 /** A page that changes its address by script may fetch the video first. */
 const HEAD_START = 3000;
 
@@ -117,7 +119,7 @@ export function answered(tab, request) {
     for (const one of [key, first]) if (!known.keys.includes(one) && known.keys.length < MAX_KEYS) known.keys.push(one);
     return known.id;
   }
-  if (found.kind === "hls" && familyOf(tab, request)) return null;
+  if (found.kind === "hls" && joinsFamily(tab, request, key)) return null;
   if (found.kind === "file" && !request.script && namedAsPiece(request.url) && tagPlaysManifest(tab, request.frame)) return null;
 
   const entry = add(tab, {
@@ -220,7 +222,7 @@ export function rowsOf(tab, pageTitle) {
 }
 
 function add(tab, entry) {
-  const whole = { id: tab.nextId++, format: null, size: null, height: null, script: false, ...entry };
+  const whole = { id: tab.nextId++, format: null, size: null, height: null, script: false, variants: [], ...entry };
   tab.entries.push(whole);
   if (tab.entries.length > MAX_ENTRIES) tab.entries.shift();
   return whole;
@@ -242,16 +244,32 @@ function sameSize(tab, request, { kind, size }) {
 const manifestsOf = (tab, frame) =>
   tab.entries.filter((entry) => entry.frame === frame && (entry.kind === "hls" || entry.kind === "dash"));
 
-/** The manifest asked for last, but not one that sounds like a quality of an earlier one. */
+/** The manifest asked for last, but not one that came as part of an earlier one. */
 function newestManifest(entries) {
-  const manifests = entries.filter((entry) => entry.kind === "hls" || entry.kind === "dash");
-  return manifests.findLast((one, i) => !manifests.slice(0, i).some((before) => followsAsVariant(before, one.url, one.at)));
+  const heads = [];
+  for (const one of entries) {
+    if (one.kind !== "hls" && one.kind !== "dash") continue;
+    if (one.kind === "hls" && heads.some((before) => before.kind === "hls" && goesBefore(before, one))) continue;
+    heads.push(one);
+  }
+  return heads.at(-1);
 }
 
 const isPieceOfStream = (tab, frame) => tab.pieces.includes(frame) || manifestsOf(tab, frame).length > 0;
 
-const familyOf = (tab, request) =>
-  manifestsOf(tab, request.frame).find((entry) => entry.kind === "hls" && belongsTo(entry, request.url, request.at));
+/**
+ * Whether a playlist belongs to a master of the same frame. It is remembered
+ * there: a live stream asks for it again and again, long after its master.
+ */
+function joinsFamily(tab, { url, frame, at }, key) {
+  const masters = manifestsOf(tab, frame).filter((entry) => entry.kind === "hls");
+  const master =
+    masters.find((entry) => entry.variants.includes(key)) ??
+    masters.findLast((entry) => belongsTo(entry, url, at) || entry.variants.some((one) => isLike(one, url)));
+  if (!master) return false;
+  if (!master.variants.includes(key)) master.variants = [...master.variants, key].slice(-MAX_VARIANTS);
+  return true;
+}
 
 /** Some browsers play a manifest in a tag. Its segments are then the tag's own requests. */
 const tagPlaysManifest = (tab, frame) => manifestsOf(tab, frame).some((entry) => !entry.script);

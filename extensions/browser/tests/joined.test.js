@@ -351,3 +351,68 @@ describe("streams and players", () => {
     expect(links()).toEqual(["https://cdn.test/lists/42.m3u8"]);
   });
 });
+
+describe("one player, and what it asks for", () => {
+  /** Requests `urls`, each `gap` ms after the one before; returns the number of entries and the button's link. */
+  async function play(urls, gap = 300) {
+    const { browser, page, point, press, links } = await open();
+    page.player("video", "blob:https://site.test/1");
+    for (const url of urls) await browser.request(1, new URL(url, "https://cdn.test").href, { ...HLS, later: gap });
+    const badge = browser.badges.get(1);
+    expect(await point(100, 100)).toBe(LABEL);
+    await press();
+    return [badge, new URL(links()[0]).pathname];
+  }
+  const LATER = 10 * 60_000;
+
+  test.each([
+    ["/live/master.m3u8", "/live/out_0.m3u8", "/live/out_1.m3u8"],
+    ["/live/master.m3u8", "/live/stream_0.m3u8", "/live/stream_1.m3u8"],
+    ["/live/master.m3u8", "/live/0.m3u8", "/live/1.m3u8"],
+    ["/live/master.m3u8", "/live/playlist.m3u8"],
+    ["/live/master.m3u8", "/live/9f8e7d6c5b4a39281706f5e4d3c2b1a0.m3u8"],
+    ["/live/manifest.m3u8", "/live/en.m3u8", "/live/1234.m3u8"],
+    ["/live/cats-master.m3u8", "/live/cats-1080p.m3u8", "/live/cats-audio.m3u8"],
+    ["/v/film.m3u8", "/v/film_1200.m3u8", "/v/film_2500.m3u8"],
+    ["/v/film.m3u8", "/v/film/720p/index.m3u8", "/v/film/1080p/index.m3u8"],
+    ["/v/playlist.m3u8", "/v/chunklist_w1234567_b1628000.m3u8", "/v/chunklist_w1234567_b2628000.m3u8"],
+    ["/v/index.m3u8", "/v/index-f1-v1-a1.m3u8", "/v/index-f2-v1-a1.m3u8"],
+    ["/v/index.m3u8", "/v/a81f/index.m3u8", "/v/b72e/index.m3u8"],
+    ["/v/master.m3u8", "/v/1080p/manifest.m3u8", "/v/720p/manifest.m3u8"],
+    ["/x.ism/manifest(format=m3u8-aapl)", "/x.ism/QualityLevels(1128472)/Manifest(video,format=m3u8-aapl)"],
+  ])("%s is one video with all its qualities, now and later", async (...urls) => {
+    expect(await play(urls)).toEqual(["1", urls[0]]);
+    expect(await play(urls, LATER)).toEqual(["1", urls[0]]);
+  });
+
+  test("a master on one host with its qualities on another, for as long as the stream lasts", async () => {
+    const token = (letter) => `https://edge.test/v1/playlist/${letter.repeat(60)}.m3u8`;
+    const urls = ["/channel/foo.m3u8", token("a")];
+    expect(await play(urls)).toEqual(["1", urls[0]]);
+    // The playlist is renewed every few seconds, and at some time the quality changes.
+    expect(await play([...urls, ...Array(10).fill(token("a")), token("b"), token("b")], 4000)).toEqual(["1", urls[0]]);
+  });
+
+  test.each([
+    ["/hls/cats-1080p.m3u8", "/hls/dogs-1080p.m3u8"],
+    ["/hls/cats-1042.m3u8", "/hls/dogs-2087.m3u8"],
+    ["/hls/trailer.m3u8", "/hls/movie-2024.m3u8"],
+    ["/hls/trailer.m3u8", "/hls/trailer-2024.m3u8"],
+    ["/hls/trailer.m3u8", "/hls/movie-1080p.m3u8"],
+    ["/hls/intro.m3u8", "/hls/48213.m3u8"],
+    ["/videos/intro.m3u8", "/videos/film/master.m3u8"],
+    ["/videos/intro.m3u8", "/videos/film/index.m3u8"],
+    ["/hls/cats-master.m3u8", "/hls/dogs-1080p.m3u8"],
+    ["/hls/cats.m3u8", "https://other.test/hls/dogs.m3u8"],
+    ["/hls/720p.m3u8", "/hls/1080p.m3u8"],
+  ])("%s and, minutes later, %s are two videos", async (one, other) => {
+    expect(await play([one, other], LATER)).toEqual(["2", new URL(other, "https://cdn.test").pathname]);
+  });
+
+  test("where neither place nor name tells, the first of two at once goes before", async () => {
+    expect(await play(["/lists/42.m3u8", "/streams/x9.m3u8"])).toEqual(["2", "/lists/42.m3u8"]);
+    expect(await play(["/v/1/index.m3u8", "/v/2/index.m3u8"])).toEqual(["2", "/v/2/index.m3u8"]);
+    // Three videos, each a while after the one before.
+    expect(await play(["/a.m3u8", "/b.m3u8", "/c.m3u8"], 11_000)).toEqual(["3", "/c.m3u8"]);
+  });
+});

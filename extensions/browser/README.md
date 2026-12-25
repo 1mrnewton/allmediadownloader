@@ -168,8 +168,11 @@ Worth a closer look, because the documentation leaves it open:
   while its player keeps the keys, even if the next video is free. Loading the
   page anew clears that.
 - Playlists are not read, only watched. Which one belongs to which master goes
-  by place and name, so a site that keeps the qualities of a video in another
-  folder than its master shows one video more than once.
+  by place, name and time (`belongsTo` in `lib/media.js`). So a site that keeps
+  the qualities of a video in another folder of the same server shows one
+  video more than once. And two videos can count as one where their playlists
+  lie beside a playlist called "master", or come from two servers within ten
+  seconds.
 - Playlists of one path that differ only in the query count as one, because
   players ask for the same one with an ever new query. Files are told apart by
   the query; the parameters that sign a link don't count, and neither does any
