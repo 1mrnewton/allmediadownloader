@@ -66,8 +66,9 @@ async fn until(what: &str, there: impl Fn() -> bool) {
     }
 }
 
-/// Pauses the download, which must take no longer than a person notices.
-async fn pause(handle: DownloadHandle) -> Result<Outcome, EngineError> {
+/// Pauses a download that is waiting, not writing to a disk that may be busy.
+/// That must take no longer than a person notices.
+async fn pause_a_wait(handle: DownloadHandle) -> Result<Outcome, EngineError> {
     let asked_at = Instant::now();
     handle.pause();
     let ended = handle.wait().await;
@@ -98,7 +99,7 @@ async fn a_pause_ends_the_wait_before_a_download_without_ranges_starts_again() {
         until("an attempt", || server.log().len() == asked + 2).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
 
-        assert_eq!(pause(handle).await.unwrap(), Outcome::Paused(None));
+        assert_eq!(pause_a_wait(handle).await.unwrap(), Outcome::Paused(None));
 
         // Nothing is left of what can't be resumed, but a reservation is.
         let left = std::fs::metadata(&part).map(|m| m.len()).ok();
@@ -130,7 +131,8 @@ async fn goes_on_after_a_pause(server: &Odd, dest: &Path) -> (bool, ResumeState)
         handle.progress().downloaded > 512 * 1024
     })
     .await;
-    let Outcome::Paused(Some(state)) = pause(handle).await.unwrap() else {
+    handle.pause();
+    let Outcome::Paused(Some(state)) = handle.wait().await.unwrap() else {
         panic!("expected a pause that can be resumed");
     };
     let before = server.log().len();
@@ -370,7 +372,10 @@ async fn a_pause_ends_the_wait_for_a_refused_probe_and_loses_nothing() {
     // In the second wait, which takes a whole second.
     until("a repeat", || server.log().len() == 2).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(pause(handle).await.unwrap(), Outcome::Paused(Some(state)));
+    assert_eq!(
+        pause_a_wait(handle).await.unwrap(),
+        Outcome::Paused(Some(state))
+    );
 }
 
 #[tokio::test]
@@ -510,7 +515,7 @@ async fn a_pause_ends_the_wait_of_the_one_that_asks_again_and_of_the_others() {
     until("eight refusals", || server.log().len() == 1 + 8).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    let ended = pause(handle).await.unwrap();
+    let ended = pause_a_wait(handle).await.unwrap();
     assert!(matches!(ended, Outcome::Paused(Some(_))), "{ended:?}");
     assert_eq!(server.log().len(), 1 + 8, "nobody asked again");
 }
