@@ -31,14 +31,15 @@ impl Row {
     }
 }
 
-/// The sidebar's sections.
+/// The sidebar's filters. Every state is in exactly one of the four below
+/// All, so a download can always be found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Filter {
     All,
     Active,
     Paused,
-    Completed,
-    Failed,
+    Done,
+    NeedsAttention,
 }
 
 impl Filter {
@@ -46,17 +47,17 @@ impl Filter {
         Self::All,
         Self::Active,
         Self::Paused,
-        Self::Completed,
-        Self::Failed,
+        Self::Done,
+        Self::NeedsAttention,
     ];
 
     pub(super) fn label(self) -> &'static str {
         match self {
-            Self::All => "All downloads",
-            Self::Active => "Downloading",
+            Self::All => "All",
+            Self::Active => "Active",
             Self::Paused => "Paused",
-            Self::Completed => "Completed",
-            Self::Failed => "Failed",
+            Self::Done => "Done",
+            Self::NeedsAttention => "Needs attention",
         }
     }
 
@@ -65,21 +66,22 @@ impl Filter {
             Self::All => "all",
             Self::Active => "active",
             Self::Paused => "paused",
-            Self::Completed => "done",
-            Self::Failed => "failed",
+            Self::Done => "done",
+            Self::NeedsAttention => "warning",
         }
     }
 
     pub(super) fn matches(self, state: &JobState) -> bool {
         match self {
             Self::All => true,
+            // Waiting for a slot counts as active: it will start by itself.
             Self::Active => matches!(
                 state,
                 JobState::Queued | JobState::Probing | JobState::Downloading | JobState::Finalizing
             ),
             Self::Paused => *state == JobState::Paused,
-            Self::Completed => *state == JobState::Completed,
-            Self::Failed => matches!(state, JobState::Failed { .. }),
+            Self::Done => *state == JobState::Completed,
+            Self::NeedsAttention => matches!(state, JobState::Failed { .. }),
         }
     }
 }
@@ -252,8 +254,17 @@ mod tests {
             assert!(Filter::Active.matches(&state), "{state:?}");
         }
         assert!(Filter::Paused.matches(&JobState::Paused));
-        assert!(Filter::Completed.matches(&JobState::Completed));
-        assert!(Filter::Failed.matches(&failed()));
+        assert!(Filter::Done.matches(&JobState::Completed));
+        assert!(Filter::NeedsAttention.matches(&failed()));
+    }
+
+    #[test]
+    fn filters_are_named_as_the_sidebar_names_them() {
+        let labels = Filter::EVERY.map(Filter::label);
+        assert_eq!(
+            labels,
+            ["All", "Active", "Paused", "Done", "Needs attention"]
+        );
     }
 
     fn progress(id: JobId, downloaded: u64) -> CoreEvent {
@@ -348,7 +359,7 @@ mod tests {
             job(JobState::Completed),
         ]);
         assert_eq!(list.visible(Filter::All), [2, 1, 0]);
-        assert_eq!(list.visible(Filter::Completed), [2, 0]);
+        assert_eq!(list.visible(Filter::Done), [2, 0]);
         assert_eq!(list.visible(Filter::Active), [1]);
         assert!(list.visible(Filter::Paused).is_empty());
     }

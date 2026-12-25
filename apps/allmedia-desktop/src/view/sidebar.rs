@@ -49,11 +49,8 @@ impl MainView {
             .filter(|r| filter.matches(&r.job.state))
             .count();
         let selected = self.filter == filter;
-        let label = match filter {
-            Filter::All => "All",
-            other => other.label(),
-        };
-        let attention = filter == Filter::Failed && count > 0;
+        let label = filter.label();
+        let attention = filter == Filter::NeedsAttention && count > 0;
         div()
             .id(SharedString::from(label))
             .flex()
