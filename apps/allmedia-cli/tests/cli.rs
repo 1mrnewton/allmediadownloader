@@ -141,9 +141,29 @@ impl Ran {
     /// Exit code 1 and an error that contains `text`.
     #[track_caller]
     fn fails_with(self, text: &str) -> Self {
+        self.refuses(1, text)
+    }
+
+    /// Exit code 2, for a command line that is wrong, and an error that
+    /// contains `text`.
+    #[track_caller]
+    fn is_wrong(self, text: &str) -> Self {
+        self.refuses(2, text)
+    }
+
+    /// Stopped by Ctrl-C, which is no error.
+    #[track_caller]
+    fn is_interrupted(self) -> Self {
+        assert_eq!(self.code, Some(130), "stderr: {}", self.err);
+        assert!(!self.err.contains("error: "), "{}", self.err);
+        self
+    }
+
+    #[track_caller]
+    fn refuses(self, code: i32, text: &str) -> Self {
         assert_eq!(
             self.code,
-            Some(1),
+            Some(code),
             "stdout: {}\nstderr: {}",
             self.out,
             self.err
@@ -254,7 +274,7 @@ async fn an_invalid_selector_fails_before_any_request() {
     let sandbox = Sandbox::new("bad-format");
     sandbox
         .run(&["get", server.url().as_str(), "-f", "b[height"])
-        .fails_with("invalid format selector");
+        .is_wrong("invalid format selector");
     assert_eq!(server.state.requests.load(Ordering::SeqCst), 0);
     assert!(sandbox.files("").is_empty());
 }
@@ -463,6 +483,28 @@ async fn a_failure_with_nothing_saved_leaves_nothing_and_can_be_retried() {
         *server.body
     );
     assert!(sandbox.files("data").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_can_go_by_the_exit_code() {
+    let server = serve(ServerConfig::new(20 * KIB)).await;
+    let nothing = serve_pages(Vec::new()).await;
+    let sandbox = Sandbox::new("codes");
+    let link = server.url();
+    assert_eq!(sandbox.run(&["get", link.as_str()]).code, Some(0));
+    let gone = format!("{nothing}/gone.zip");
+    sandbox.run(&["get", &gone]).fails_with("404");
+    sandbox.run(&["get", "--bogus", &gone]).is_wrong("--bogus");
+    sandbox.run(&["get"]).is_wrong("needs a URL");
+    // Ctrl-C is in `interrupted`. All of them are in the help.
+    let help = sandbox.run(&["--help"]).ok().out;
+    let (_, codes) = help.split_once("EXIT CODES:\n").unwrap();
+    let listed: Vec<&str> = codes
+        .lines()
+        .take_while(|line| !line.is_empty())
+        .map(|line| line.split_whitespace().next().unwrap())
+        .collect();
+    assert_eq!(listed, ["0", "1", "2", "130"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -787,7 +829,7 @@ async fn a_failure_tells_no_secrets() {
         "http://alice:hunter2@:x/v",
     ] {
         for command in ["get", "info"] {
-            let ran = sandbox.run(&[command, "-v", link]).fails_with("");
+            let ran = sandbox.run(&[command, "-v", link]).is_wrong("");
             for text in [&ran.err, &sandbox.log()] {
                 assert!(
                     !text.contains("alice") && !text.contains("hunter2"),
@@ -905,7 +947,9 @@ mod interrupted {
         let link = server.url();
         let args = ["get", link.as_str(), "-c", "2", "-l", "1G"];
 
-        let ran = stop_after(&sandbox, &server, &args, 2 * MIB).await.ok();
+        let ran = stop_after(&sandbox, &server, &args, 2 * MIB)
+            .await
+            .is_interrupted();
         assert!(ran.err.contains("Downloading "), "{}", ran.err);
         assert!(ran.err.contains("Paused at "), "{}", ran.err);
         assert_eq!(sandbox.databases().len(), 1);
@@ -939,7 +983,9 @@ mod interrupted {
         let sandbox = Sandbox::new("start-over");
         let link = server.url();
         let args = ["get", link.as_str(), "-c", "2"];
-        stop_after(&sandbox, &server, &args, 2 * MIB).await.ok();
+        stop_after(&sandbox, &server, &args, 2 * MIB)
+            .await
+            .is_interrupted();
         std::fs::remove_file(sandbox.path("out/file.bin.amdpart")).unwrap();
 
         let ran = sandbox.run(&args).ok();
@@ -959,7 +1005,9 @@ mod interrupted {
         let sandbox = Sandbox::new("small-start-over");
         let link = server.url();
         let slow = ["get", link.as_str(), "-c", "2", "-l", "300K"];
-        stop_after(&sandbox, &server, &slow, 600 * KIB).await.ok();
+        stop_after(&sandbox, &server, &slow, 600 * KIB)
+            .await
+            .is_interrupted();
         std::fs::remove_file(sandbox.path("out/file.bin.amdpart")).unwrap();
 
         let ran = sandbox.run(&slow[..4]).ok();
@@ -982,7 +1030,9 @@ mod interrupted {
         };
         let old = get(&["-H", "Cookie: s=old"]);
         let old: Vec<&str> = old.iter().map(String::as_str).collect();
-        stop_after(&sandbox, &server, &old, MIB).await.ok();
+        stop_after(&sandbox, &server, &old, MIB)
+            .await
+            .is_interrupted();
         assert_eq!(sandbox.databases().len(), 1);
 
         let from = server.state.requests_to("/file.bin").len();
@@ -1010,7 +1060,9 @@ mod interrupted {
         .await;
         let sandbox = Sandbox::new("other-format");
         let mp4 = ["get", &link, "-f", "b[ext=mp4]"];
-        stop_after(&sandbox, &server, &mp4, MIB).await.ok();
+        stop_after(&sandbox, &server, &mp4, MIB)
+            .await
+            .is_interrupted();
         assert_eq!(sandbox.files("out"), ["Two.mp4.amdpart"]);
 
         sandbox.run(&["get", &link, "-f", "b[ext=webm]"]).ok();
@@ -1047,7 +1099,9 @@ mod interrupted {
         std::fs::write(&out, b"old").unwrap();
         let link = server.url();
         let args = ["get", link.as_str(), "--force", "-o", out.to_str().unwrap()];
-        stop_after(&sandbox, &server, &args, MIB).await.ok();
+        stop_after(&sandbox, &server, &args, MIB)
+            .await
+            .is_interrupted();
         assert_eq!(std::fs::read(&out).unwrap(), b"old");
 
         // Without --force the download is finished, but nothing is replaced.
@@ -1070,7 +1124,9 @@ mod interrupted {
         let sandbox = Sandbox::new("fail-late");
         let link = server.url();
         let args = ["get", link.as_str(), "-c", "2"];
-        stop_after(&sandbox, &server, &args, 2 * MIB).await.ok();
+        stop_after(&sandbox, &server, &args, 2 * MIB)
+            .await
+            .is_interrupted();
         *server.state.valid_path.lock().unwrap() = "/elsewhere".into();
         let ran = sandbox.run(&args).fails_with("403");
         assert!(ran.err.contains("Progress kept ("), "{}", ran.err);
@@ -1088,7 +1144,7 @@ mod interrupted {
         let connection = tokio::task::spawn_blocking(move || listener.accept().unwrap());
         let _connection = connection.await.unwrap();
         interrupt(&child);
-        let ran = finish(child).ok();
+        let ran = finish(child).is_interrupted();
         assert!(
             ran.err.contains("Cancelled before the download started."),
             "{}",

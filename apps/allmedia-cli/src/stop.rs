@@ -1,0 +1,71 @@
+//! How a command ends that has not done all it was asked, and the exit code
+//! that tells a script. The codes are part of the tool: `args::USAGE` lists
+//! them, so change both or neither.
+
+use allmedia_core::CoreError;
+
+/// Why the command ends. Success is not here: it is `Ok`, with the code 0,
+/// and `amd get` answers it only when every file asked for is complete.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Stop {
+    /// The command line is wrong, whatever the site, the server and the disk
+    /// have to say.
+    Usage(Words),
+    /// It was tried and did not work. One file of several that is missing is
+    /// enough.
+    Failed(Words),
+    /// The user pressed Ctrl-C. What that means for the download has been
+    /// said by then.
+    Interrupted,
+}
+
+/// What the user reads.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Words {
+    /// What is wrong: goes behind `error: `, and into the log.
+    pub(crate) why: String,
+    /// What to do about it, or what happens next. On a line of its own.
+    pub(crate) next: Option<String>,
+}
+
+impl Stop {
+    pub(crate) fn usage(why: impl Into<String>) -> Self {
+        Self::Usage(Words::new(why))
+    }
+
+    pub(crate) fn failed(why: impl Into<String>) -> Self {
+        Self::Failed(Words::new(why))
+    }
+
+    pub(crate) fn code(&self) -> u8 {
+        match self {
+            Self::Failed(_) => 1,
+            Self::Usage(_) => 2,
+            // What a shell reports for a program that Ctrl-C ended.
+            Self::Interrupted => 130,
+        }
+    }
+
+    /// `None`: there is nothing left to say.
+    pub(crate) fn words(&self) -> Option<&Words> {
+        match self {
+            Self::Usage(words) | Self::Failed(words) => Some(words),
+            Self::Interrupted => None,
+        }
+    }
+}
+
+impl Words {
+    fn new(why: impl Into<String>) -> Self {
+        Self {
+            why: why.into(),
+            next: None,
+        }
+    }
+}
+
+impl From<CoreError> for Stop {
+    fn from(e: CoreError) -> Self {
+        Self::failed(e.to_string())
+    }
+}

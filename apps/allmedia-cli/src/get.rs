@@ -32,7 +32,9 @@ use crate::{
     Result,
     args::GetArgs,
     dest::{Dest, options_key},
-    parse_url, paths, ui,
+    parse_url, paths,
+    stop::Stop,
+    ui,
 };
 
 /// How often the status is drawn: in place on a terminal, and as a line of
@@ -45,18 +47,21 @@ const CLOSE_WAIT: Duration = Duration::from_secs(2);
 pub(crate) async fn get(args: GetArgs) -> Result<()> {
     let url = parse_url(&args.url)?;
     let format = args.format.as_deref().unwrap_or(DEFAULT_FORMAT);
-    Selector::parse(format).map_err(|e| format!("invalid format selector `{format}`: {e}"))?;
+    Selector::parse(format)
+        .map_err(|e| Stop::usage(format!("invalid format selector `{format}`: {e}")))?;
     let default = match paths::downloads() {
         Some(dir) => dir,
-        None => std::env::current_dir()?,
+        None => std::env::current_dir()
+            .map_err(|e| Stop::failed(format!("the current folder can't be used: {e}")))?,
     };
-    let dest = Dest::new(&args, &default)?;
+    let dest = Dest::new(&args, &default).map_err(Stop::failed)?;
     let key = dest.key(url.as_str());
-    let database = std::path::absolute(paths::data())?
+    let database = std::path::absolute(paths::data())
+        .map_err(|e| Stop::failed(format!("the data folder can't be used: {e}")))?
         .join("cli")
         .join(format!("{key}.sqlite3"));
     if !database.exists() {
-        dest.check_free()?;
+        dest.check_free().map_err(Stop::failed)?;
     }
 
     let options = Options {
@@ -75,7 +80,7 @@ pub(crate) async fn get(args: GetArgs) -> Result<()> {
         config.connections = n;
     }
 
-    let interrupts = interrupts();
+    let interrupts = interrupts()?;
     let core = Core::spawn(config).await?;
     let events = core.subscribe();
     let mut run = Run {
@@ -102,33 +107,42 @@ pub(crate) async fn get(args: GetArgs) -> Result<()> {
     let (keep, result) = match end {
         Ok(End::Nothing(result)) => (false, result),
         Ok(End::Kept(result)) => (true, result),
-        Err(e) => (true, Err(e.to_string())),
+        Err(e) => (true, Err(e.into())),
     };
     wal_is_gone(&database, Instant::now() + CLOSE_WAIT).await;
     if !keep {
         delete_database(&database).await;
     }
-    result.map_err(Into::into)
+    result
 }
 
-/// Every Ctrl-C from now on, as a message.
-fn interrupts() -> mpsc::UnboundedReceiver<()> {
+/// Every Ctrl-C from now on, as a message. It doesn't end the process any
+/// more, so there is always an exit code of our own.
+fn interrupts() -> Result<mpsc::UnboundedReceiver<()>> {
+    // Not `tokio::signal::ctrl_c`, which starts to listen at its first poll.
+    #[cfg(unix)]
+    let pressed = {
+        use tokio::signal::unix::{SignalKind, signal};
+        signal(SignalKind::interrupt())
+    };
+    #[cfg(windows)]
+    let pressed = tokio::signal::windows::ctrl_c();
+    let mut pressed =
+        pressed.map_err(|e| Stop::failed(format!("couldn't listen for Ctrl-C: {e}")))?;
     let (tx, rx) = mpsc::unbounded_channel();
-    tokio::spawn(
-        async move { while tokio::signal::ctrl_c().await.is_ok() && tx.send(()).is_ok() {} },
-    );
-    rx
+    tokio::spawn(async move { while pressed.recv().await.is_some() && tx.send(()).is_ok() {} });
+    Ok(rx)
 }
 
-/// How a run ended: what to tell the user, and whether there is anything in
-/// the database that the same command can use next time.
+/// How a run ended, and whether there is anything in the database that the
+/// same command can use next time.
 enum End {
-    Kept(std::result::Result<(), String>),
-    Nothing(std::result::Result<(), String>),
+    Kept(Result<()>),
+    Nothing(Result<()>),
 }
 
 impl End {
-    fn new(keep: bool, result: std::result::Result<(), String>) -> Self {
+    fn new(keep: bool, result: Result<()>) -> Self {
         if keep {
             Self::Kept(result)
         } else {
@@ -150,9 +164,9 @@ impl Options {
         std::fs::read_to_string(&self.file).is_ok_and(|saved| saved == self.key)
     }
 
-    fn save(&self) -> std::result::Result<(), String> {
+    fn save(&self) -> Result<()> {
         std::fs::write(&self.file, &self.key)
-            .map_err(|e| format!("couldn't write {}: {e}", self.file.display()))
+            .map_err(|e| Stop::failed(format!("couldn't write {}: {e}", self.file.display())))
     }
 }
 
@@ -197,7 +211,7 @@ impl Run {
             old => {
                 if let Err(e) = self.dest.check_free() {
                     let nothing = old.is_none_or(|job| job.downloaded == 0);
-                    return Ok(End::new(!nothing, Err(e)));
+                    return Ok(End::new(!nothing, Err(Stop::failed(e))));
                 }
                 if let Some(job) = old {
                     if !same && job.downloaded > 0 && !is_finished(&job) {
@@ -304,21 +318,22 @@ impl Run {
             );
         } else if job.dest.is_none() {
             eprintln!("Cancelled before the download started.");
-            return End::Nothing(Ok(()));
+            return End::Nothing(Err(Stop::Interrupted));
         } else if job.state == JobState::Downloading {
             // It didn't stop in time; the core saved what it had.
             eprintln!("Paused. Run the same command again to resume.");
         } else {
             eprintln!("Stopped. Nothing could be kept, so the next run starts over.");
         }
-        End::Kept(Ok(()))
+        End::Kept(Err(Stop::Interrupted))
     }
 
     /// The file is complete: put it in its place and forget the job.
     async fn finish(&mut self, job: &JobView) -> End {
         self.end_line();
         let Some(saved) = &job.dest else {
-            return End::Nothing(Err("the core didn't say where it saved the file".into()));
+            let why = "the core didn't say where it saved the file";
+            return End::Nothing(Err(Stop::failed(why)));
         };
         match self.dest.place(saved) {
             Ok(path) => {
@@ -329,7 +344,7 @@ impl Run {
             }
             // The record stays, so the same command (with `--force`, say)
             // finishes the move without downloading again.
-            Err(e) => End::Kept(Err(e)),
+            Err(e) => End::Kept(Err(Stop::failed(e))),
         }
     }
 
@@ -347,7 +362,7 @@ impl Run {
             // record that names it stays too.
             !self.forget(job.id).await
         };
-        End::new(keep, Err(reason))
+        End::new(keep, Err(Stop::failed(reason)))
     }
 
     /// Takes a job off the core's list, and says whether that worked.

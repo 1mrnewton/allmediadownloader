@@ -9,7 +9,7 @@ use allmedia_core::{
     Playlist, PlaylistEntry, Protocol, Url,
 };
 
-use crate::{Result, parse_url, ui};
+use crate::{Result, parse_url, stop::Stop, ui};
 
 /// How many entries of a playlist are printed.
 const MAX_ENTRIES: usize = 20;
@@ -36,7 +36,10 @@ pub(crate) async fn info(url: &str) -> Result<String> {
             url: last,
             ..
         } => plain_file(&url, &name, size, resumable, &last),
-        _ => return Err("this version of amd can't describe what is behind this link".into()),
+        _ => {
+            let why = "this version of amd can't describe what is behind this link";
+            return Err(Stop::failed(why));
+        }
     })
 }
 
