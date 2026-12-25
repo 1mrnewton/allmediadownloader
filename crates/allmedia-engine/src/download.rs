@@ -268,6 +268,11 @@ const UNKNOWN: u64 = u64::MAX;
 /// would look stalled and then jump.
 const FLUSH_EVERY: Duration = Duration::from_millis(250);
 
+/// How often a connection that is waiting (for its next chunk, or for the
+/// speed limit) looks whether another download on its host waits for its
+/// share. One that is not waiting looks after every chunk.
+const YIELD_CHECK: Duration = Duration::from_millis(250);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Signal {
     Run,
@@ -949,6 +954,8 @@ async fn fetch_segment(
     }
     let mut signal = ctx.shared.signal.subscribe();
     let mut refreshing = ctx.refreshing.subscribe();
+    let mut check = tokio::time::interval(YIELD_CHECK);
+    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // The link and a slot on its host, as one: the slot has to be from the
     // seat that belongs to the link the request goes to. A slot that was
     // waited for on a host the download has left since (a refresh can come
@@ -965,6 +972,25 @@ async fn fetch_segment(
                 None => return Ok(SegmentEnd::Stopped),
             },
         };
+        // A connection given up while its bytes waited for the speed limit
+        // left them unearned. The next one doesn't fetch more on top of
+        // that: with downloads taking turns the limit would not hold.
+        let earned = async { tokio::join!(ctx.global.consume(0), ctx.options.limit.consume(0)) };
+        tokio::pin!(earned);
+        loop {
+            tokio::select! {
+                biased;
+                _ = stopped(&mut signal) => return Ok(SegmentEnd::Stopped),
+                _ = &mut earned => break,
+                // See below.
+                _ = asking_for_a_link(&mut refreshing) => break,
+                _ = check.tick() => {
+                    if held.seat.should_yield() {
+                        return Ok(SegmentEnd::Shared);
+                    }
+                }
+            }
+        }
         let cur = tokio::select! {
             biased;
             _ = stopped(&mut signal) => return Ok(SegmentEnd::Stopped),
@@ -1021,14 +1047,25 @@ async fn fetch_segment(
     let active = ActiveGuard::new(&ctx.shared.active);
     let mut buf = Vec::with_capacity(ctx.options.write_buffer);
     let mut flushed = std::time::Instant::now();
-    loop {
-        let chunk = tokio::select! {
-            biased;
-            _ = stopped(&mut signal) => {
-                flush(ctx, idx, &mut buf).await?;
-                return Ok(SegmentEnd::Stopped);
+    // A connection is not given up before it has brought something: with a
+    // server that takes longer to start than a turn lasts, downloads that
+    // take turns would only ever open connections.
+    let mut delivered = false;
+    'transfer: loop {
+        let chunk = loop {
+            tokio::select! {
+                biased;
+                _ = stopped(&mut signal) => {
+                    flush(ctx, idx, &mut buf).await?;
+                    return Ok(SegmentEnd::Stopped);
+                }
+                chunk = res.chunk() => break chunk,
+                _ = check.tick(), if delivered => {
+                    if seat.should_yield() {
+                        break 'transfer;
+                    }
+                }
             }
-            chunk = res.chunk() => chunk,
         };
         let chunk = match chunk {
             Ok(chunk) => chunk,
@@ -1053,20 +1090,28 @@ async fn fetch_segment(
         };
 
         // The bytes are here. What is left is to wait until the speed
-        // limits allow them, and a pause doesn't have to sit that out.
+        // limits allow them, and neither a pause nor another download has
+        // to sit that out: both limits have the bytes on their books from
+        // the first moment, so whatever comes next waits for them.
         let n = chunk.len() as u64;
         buf.extend_from_slice(&chunk);
-        let limits = async {
-            ctx.global.consume(n).await;
-            ctx.options.limit.consume(n).await;
-        };
-        tokio::select! {
-            biased;
-            _ = stopped(&mut signal) => {
-                flush(ctx, idx, &mut buf).await?;
-                return Ok(SegmentEnd::Stopped);
+        delivered = true;
+        let limits = async { tokio::join!(ctx.global.consume(n), ctx.options.limit.consume(n)) };
+        tokio::pin!(limits);
+        loop {
+            tokio::select! {
+                biased;
+                _ = stopped(&mut signal) => {
+                    flush(ctx, idx, &mut buf).await?;
+                    return Ok(SegmentEnd::Stopped);
+                }
+                _ = &mut limits => break,
+                _ = check.tick() => {
+                    if seat.should_yield() {
+                        break 'transfer;
+                    }
+                }
             }
-            _ = limits => {}
         }
         if buf.len() >= ctx.options.write_buffer || flushed.elapsed() >= FLUSH_EVERY {
             if flush(ctx, idx, &mut buf).await? {
@@ -1075,20 +1120,21 @@ async fn fetch_segment(
             flushed = std::time::Instant::now();
         }
         if seat.should_yield() {
-            // Another download on this host waits for its share. Closing
-            // the connection first frees the slot without delay; what
-            // arrived is written, and the rest of the range stays
-            // claimable. The connection is no longer counted from the
-            // moment it is closed: by the time its last bytes are written
-            // another download may be using the slot.
-            drop(res);
-            drop(active);
-            if flush(ctx, idx, &mut buf).await? {
-                return Ok(SegmentEnd::Done);
-            }
-            return Ok(SegmentEnd::Shared);
+            break 'transfer;
         }
     }
+
+    // Another download on this host waits for its share. Closing the
+    // connection first frees the slot without delay; what arrived is
+    // written, and the rest of the range stays claimable. The connection is
+    // no longer counted from the moment it is closed: by the time its last
+    // bytes are written another download may be using the slot.
+    drop(res);
+    drop(active);
+    if flush(ctx, idx, &mut buf).await? {
+        return Ok(SegmentEnd::Done);
+    }
+    Ok(SegmentEnd::Shared)
 }
 
 /// Writes the buffer at the segment's cursor. Returns `true` when the

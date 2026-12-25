@@ -34,8 +34,8 @@ A multi-connection HTTP download engine ("download accelerator") for tokio apps.
   (`NetConfig::max_connections_per_host`) are divided evenly between the
   downloads on it. A download that starts gets a connection at once and its
   even part soon after: the others close connections they hold beyond theirs
-  at their next chunk, and those ranges stay open to their remaining
-  connections. When a download ends, the others grow back. With more
+  at their next chunk, or within a quarter second when none arrives, and
+  those ranges stay open to their remaining connections. When a download ends, the others grow back. With more
   downloads than connections they take turns, except one that cannot resume,
   which keeps its connection.
 - **Speed limits**: per download and engine-wide, adjustable live. The

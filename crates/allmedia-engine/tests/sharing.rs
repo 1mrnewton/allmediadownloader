@@ -963,6 +963,57 @@ async fn a_pause_does_not_wait_for_a_fresh_link() {
     assert!(matches!(outcome, Outcome::Paused(Some(_))), "{outcome:?}");
 }
 
+/// Runs one download on both slots of a host, as `setup` slows it down, and
+/// then a small second one. The first receives nothing for the next ten
+/// seconds and more, and still the second must get a connection.
+async fn a_second_download_gets_past(name: &str, setup: impl FnOnce(&Server, &DownloadOptions)) {
+    let server = three_files(8 * MIB, 256 * KIB, Duration::ZERO).await;
+    let dir = TempDir::new(name);
+    let engine = engine(2);
+    let mut first = request(server.url(), &dir.path("a.bin"));
+    setup(&server, &first.options);
+    first.options.write_buffer = 1;
+
+    let a = engine.start(first);
+    eventually(Duration::from_secs(20), "a on both slots", || {
+        (a.progress().connections == 2).then_some(())
+    })
+    .await;
+    // Both connections have what they get at first, and wait.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let b = engine.start(request(server.url_for("/b.bin"), &dir.path("b.bin")));
+    let outcome = tokio::time::timeout(Duration::from_secs(8), b.wait())
+        .await
+        .expect("the second download gets a connection")
+        .unwrap();
+    assert!(matches!(outcome, Outcome::Completed { .. }), "{outcome:?}");
+    assert!(!a.is_finished());
+
+    a.pause();
+    assert!(matches!(a.wait().await.unwrap(), Outcome::Paused(Some(_))));
+}
+
+#[tokio::test]
+async fn a_connection_that_receives_nothing_is_given_up_too() {
+    // The server sends 16 KiB on each connection and then nothing for 25
+    // seconds. There is no next chunk after which to look who is waiting.
+    a_second_download_gets_past("yield-stalled", |server, _| {
+        server.set_chunk_delay("/file.bin", Duration::from_secs(25));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_connection_that_waits_for_the_speed_limit_is_given_up_too() {
+    // The first download has a limit of its own of 1 KiB/s. What each
+    // connection received in one go takes it far longer than this test.
+    a_second_download_gets_past("yield-limited", |_, options| {
+        options.limit.set_rate(KIB as u64);
+    })
+    .await;
+}
+
 // ---------------------------------------------------------------------------
 // The engine-wide speed limit
 // ---------------------------------------------------------------------------
@@ -1042,6 +1093,89 @@ async fn a_speed_limit_is_shared_evenly_between_downloads() {
     live.pause();
     assert!(matches!(a.wait().await.unwrap(), Outcome::Paused(Some(_))));
     assert!(matches!(live.wait().await.unwrap(), Outcome::Paused(None)));
+}
+
+#[tokio::test]
+async fn one_connection_gets_as_much_of_the_limit_as_eight_on_another_host() {
+    let (many, one) = (
+        serve(ServerConfig::new(24 * MIB)).await,
+        serve(ServerConfig::new(24 * MIB)).await,
+    );
+    let dir = TempDir::new("limit-hosts");
+    let engine = engine(16);
+    engine.global_limit().set_rate(LIMIT);
+
+    let a = engine.start(request(many.url(), &dir.path("a.bin")));
+    let mut single = request(one.url(), &dir.path("b.bin"));
+    single.options.connections = 1;
+    let b = engine.start(single);
+    let both = [&a, &b];
+    eventually(Duration::from_secs(30), "both on all connections", || {
+        let now = both.map(|h| h.progress().connections);
+        (now == [8, 1] && received(&both).iter().all(|&n| n > 0)).then_some(())
+    })
+    .await;
+
+    // The same again after the limit was raised while they run.
+    for limit in [LIMIT, 2 * LIMIT] {
+        engine.global_limit().set_rate(limit);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let (gained, took) = gains(&both, Duration::from_secs(4)).await;
+        let total: u64 = gained.iter().sum();
+        for n in &gained {
+            let part = *n as f64 / total as f64;
+            assert!((0.40..=0.60).contains(&part), "{gained:?}");
+        }
+        let rate = total as f64 / took;
+        assert!(
+            (0.80..=1.20).contains(&(rate / limit as f64)),
+            "{rate:.0} B/s under a limit of {limit}"
+        );
+    }
+
+    for handle in [a, b] {
+        handle.pause();
+        assert!(matches!(
+            handle.wait().await.unwrap(),
+            Outcome::Paused(Some(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn the_limit_holds_while_downloads_take_turns() {
+    // One slot, two downloads, short turns, and a limit so low that every
+    // chunk has to wait for longer than a turn. A connection given up in the
+    // middle of that wait must not mean that the next one starts afresh.
+    let server = three_files(32 * MIB, 32 * MIB, Duration::ZERO).await;
+    let dir = TempDir::new("limit-turns");
+    let engine = engine_with_turns(1, Duration::from_millis(100));
+    let limit = 4 * KIB as u64;
+    engine.global_limit().set_rate(limit);
+
+    let a = engine.start(request(server.url(), &dir.path("a.bin")));
+    let b = engine.start(request(server.url_for("/b.bin"), &dir.path("b.bin")));
+    let both = [&a, &b];
+    eventually(Duration::from_secs(60), "both receive", || {
+        received(&both).iter().all(|&n| n > 0).then_some(())
+    })
+    .await;
+    let start = Instant::now();
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    let total: u64 = received(&both).iter().sum();
+    // Each may be a chunk or two ahead of what it has earned. The first
+    // chunk of a connection is about 8 KiB.
+    let allowed = limit as f64 * start.elapsed().as_secs_f64() + 96.0 * KIB as f64;
+    println!("{total} bytes, {allowed:.0} allowed");
+    assert!(
+        total as f64 <= allowed,
+        "{total} bytes, {allowed:.0} allowed"
+    );
+
+    for handle in [a, b] {
+        handle.pause();
+        handle.wait().await.unwrap();
+    }
 }
 
 #[tokio::test]
