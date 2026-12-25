@@ -308,16 +308,35 @@ async fn a_stream_link_with_headers_is_not_saved_as_the_video() {
     for path in ["/live.m3u8", "/text.m3u8", "/play", "/dash.mpd"] {
         let link = format!("{}{path}", site.base);
         let get = ["get", &link, "-H", "Referer: https://x.test/"];
-        sandbox.run(&get).fails_with("only offered as a stream");
-        sandbox
-            .run(&[&get[..], &["-o", video.to_str().unwrap()]].concat())
-            .fails_with("only offered as a stream");
-        // The same answer as without the header.
-        sandbox
-            .run(&["get", &link])
-            .fails_with("only offered as a stream");
+        let ways = [
+            &get[..],
+            &[&get[..], &["-o", video.to_str().unwrap()]].concat(),
+            // The same answer as without the header.
+            &["get", &link],
+        ];
+        // A missing segment is asked for again a few times, which takes a
+        // while: all the ways for one stream will do.
+        let ways = match path {
+            "/live.m3u8" | "/dash.mpd" => &ways[..],
+            _ => &ways[..1],
+        };
+        for &args in ways {
+            let ran = sandbox.run(args);
+            if path == "/dash.mpd" {
+                ran.fails_with("only offered as a DASH stream");
+            } else {
+                // Its only segment is missing, and where there is no ffmpeg
+                // nobody asks for it.
+                assert_eq!(ran.code, Some(1), "{args:?}: {}", ran.err);
+                assert!(
+                    ran.err.contains("segment") || ran.err.contains("ffmpeg"),
+                    "{args:?}: {}",
+                    ran.err
+                );
+            }
+            assert!(sandbox.files("out").is_empty(), "{args:?}");
+        }
     }
-    assert!(sandbox.files("out").is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -437,14 +456,18 @@ async fn help_and_refused_arguments() {
 #[tokio::test(flavor = "multi_thread")]
 async fn info_marks_only_what_can_be_downloaded() {
     let sandbox = Sandbox::new("info");
-    let link = page("<title>Live</title><video src=\"/live.m3u8\"></video>".into()).await;
+    let link = page("<title>Live</title><video src=\"/live.mpd\"></video>".into()).await;
     let ran = sandbox.run(&["info", &link]).ok();
-    assert!(ran.out.contains("hls"), "{}", ran.out);
+    assert!(ran.out.contains("dash"), "{}", ran.out);
     assert!(!ran.out.contains('*'), "{}", ran.out);
-    assert!(ran.out.contains("only offered as a stream"), "{}", ran.out);
+    assert!(
+        ran.out.contains("only offered as a DASH stream"),
+        "{}",
+        ran.out
+    );
     sandbox
         .run(&["get", &link])
-        .fails_with("only offered as a stream");
+        .fails_with("only offered as a DASH stream");
 
     let link =
         page("<title>Both</title><video><source src=\"/a.m3u8\"><source src=\"/a.mp4\">".into())
@@ -479,8 +502,8 @@ async fn info_lists_every_quality_of_a_stream() {
     let rows: Vec<Vec<&str>> = ran
         .out
         .lines()
-        .filter(|line| line.starts_with("  hls-"))
-        .map(|line| line.split_whitespace().take(4).collect())
+        .filter_map(|line| line.get(2..).filter(|row| row.starts_with("hls-")))
+        .map(|row| row.split_whitespace().take(4).collect())
         .collect();
     assert_eq!(
         rows,
@@ -493,6 +516,10 @@ async fn info_lists_every_quality_of_a_stream() {
         "{}",
         ran.out
     );
+    // The best picture, and the sound that goes with it.
+    let marked = ran.out.lines().filter(|line| line.starts_with("* hls-"));
+    let marked: Vec<_> = marked.filter_map(|line| line.split(' ').nth(1)).collect();
+    assert_eq!(marked, ["hls-1080p-5000", "hls-audio-en"]);
     assert!(
         ran.out.contains("~4.8 MiB"),
         "5 Mbit/s for 8 s: {}",

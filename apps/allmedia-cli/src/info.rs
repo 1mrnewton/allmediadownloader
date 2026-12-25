@@ -26,22 +26,30 @@ pub(crate) async fn info(url: &str) -> Result<String> {
     }
 }
 
-/// The format the app downloads by default. The same choice as the core
-/// makes: only single files count, until streams and merging are supported.
-fn default_pick(m: &MediaInfo) -> Option<String> {
-    let files: Vec<Format> = m
+/// The ids of what the app downloads by default: one format, or a video and
+/// the sound that is joined to it. As the core chooses, DASH does not count.
+/// The core also passes over what can't be put together on this machine,
+/// which is not looked into here.
+fn default_pick(m: &MediaInfo) -> Vec<String> {
+    let formats: Vec<Format> = m
         .formats
         .iter()
-        .filter(|f| f.protocol == Protocol::Http)
+        .filter(|f| is_offered(f))
         .cloned()
         .collect();
-    match Selector::parse(DEFAULT_FORMAT)
-        .ok()?
-        .select(&files, m.duration_ms)?
-    {
-        Selection::Single(f) => Some(f.id.clone()),
-        Selection::Merge { .. } => None,
+    let selection = Selector::parse(DEFAULT_FORMAT)
+        .ok()
+        .and_then(|selector| selector.select(&formats, m.duration_ms));
+    match selection {
+        Some(Selection::Single(f)) => vec![f.id.clone()],
+        Some(Selection::Merge { video, audio }) => vec![video.id.clone(), audio.id.clone()],
+        None => Vec::new(),
     }
+}
+
+/// Whether the app can download it, as far as the format tells.
+fn is_offered(f: &Format) -> bool {
+    f.protocol != Protocol::Dash && f.track.is_none()
 }
 
 fn media(m: &MediaInfo) -> String {
@@ -54,18 +62,14 @@ fn media(m: &MediaInfo) -> String {
     if m.drm {
         out.push_str("drm:         yes (can't be downloaded)\n");
     }
-    let pick = if m.drm { None } else { default_pick(m) };
+    let pick = if m.drm { Vec::new() } else { default_pick(m) };
     let _ = writeln!(
         out,
         "\n  {:<20} {:<5} {:<11} {:<6} {:>10}  note",
         "id", "ext", "resolution", "proto", "size"
     );
     for f in &m.formats {
-        let mark = if pick.as_ref() == Some(&f.id) {
-            "*"
-        } else {
-            " "
-        };
+        let mark = if pick.contains(&f.id) { "*" } else { " " };
         let res = match (f.width, f.height, f.kind) {
             (_, _, FormatKind::AudioOnly) => "audio only".to_owned(),
             (Some(w), Some(h), _) => format!("{w}x{h}"),
@@ -90,20 +94,18 @@ fn media(m: &MediaInfo) -> String {
         return out;
     }
     out.push('\n');
-    if pick.is_some() {
+    if !pick.is_empty() {
         let _ = writeln!(
             out,
             "* = what the app downloads by default ({DEFAULT_FORMAT})"
         );
-    } else if m.formats.iter().any(|f| f.protocol == Protocol::Http) {
+    } else if m.formats.iter().any(is_offered) {
         let _ = writeln!(
             out,
             "No format matches the default ({DEFAULT_FORMAT}); pick one with `amd get -f <id>`."
         );
     } else {
-        out.push_str(
-            "This media is only offered as a stream (HLS/DASH) and can't be downloaded yet.\n",
-        );
+        out.push_str("This media is only offered as a DASH stream and can't be downloaded yet.\n");
     }
     out
 }
@@ -303,22 +305,32 @@ mod tests {
     }
 
     #[test]
-    fn a_better_stream_does_not_take_the_mark() {
-        let mut stream = new_format("hls-1080", url("https://x.test/a.m3u8"), "m3u8");
+    fn only_what_can_be_downloaded_takes_the_mark() {
+        let mut stream = new_format("dash-1080", url("https://x.test/a.mpd"), "mpd");
         stream.height = Some(1080);
         let mut file = new_format("mp4-480", url("https://x.test/a.mp4"), "mp4");
         file.height = Some(480);
-        let text = media(&sample(vec![stream, file]));
+        let mut video = new_format("v720", url("https://x.test/v.mp4"), "mp4");
+        (video.kind, video.height) = (FormatKind::VideoOnly, Some(720));
+        let mut sound = new_format("a", url("https://x.test/a.m4a"), "m4a");
+        sound.kind = FormatKind::AudioOnly;
+        let text = media(&sample(vec![stream.clone(), file.clone()]));
         assert_eq!(marked(&text), ["mp4-480"]);
         assert!(text.contains("* = what the app downloads by default"));
+        // A video and its sound are both part of the download.
+        let text = media(&sample(vec![stream, file.clone(), video, sound]));
+        assert_eq!(marked(&text), ["v720", "a"]);
+        let mut hls = new_format("hls-1080", url("https://x.test/a.m3u8"), "m3u8");
+        hls.height = Some(1080);
+        assert_eq!(marked(&media(&sample(vec![file, hls]))), ["hls-1080"]);
     }
 
     #[test]
     fn nothing_to_mark_is_said() {
-        let stream = new_format("hls", url("https://x.test/a.m3u8"), "m3u8");
+        let stream = new_format("dash", url("https://x.test/a.mpd"), "mpd");
         let text = media(&sample(vec![stream]));
         assert!(marked(&text).is_empty());
-        assert!(text.contains("only offered as a stream"));
+        assert!(text.contains("only offered as a DASH stream"));
         assert!(!text.contains("* ="));
 
         let mut silent = new_format("v", url("https://x.test/a.mp4"), "mp4");
