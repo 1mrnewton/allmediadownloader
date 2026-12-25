@@ -13,8 +13,8 @@ use std::{
 };
 
 use allmedia_engine::{
-    DownloadHandle, DownloadRequest, Engine, MAX_FILENAME_BYTES, Outcome, ResumeState, Segment,
-    UrlSource,
+    DownloadHandle, DownloadRequest, Engine, EngineError, MAX_FILENAME_BYTES, Outcome, ResumeState,
+    Segment, UrlSource,
 };
 use allmedia_net::{Net, NetConfig, RetryPolicy, Url};
 use allmedia_testkit::{Server, ServerConfig, serve};
@@ -288,4 +288,60 @@ async fn a_crash_at_the_very_end_loses_nothing() {
         ["bytes=0-0"],
         "only the probe: nothing is downloaded again"
     );
+}
+
+/// Runs a download, calls `meanwhile` with the path of its partial file and
+/// returns the error it must end with.
+async fn fail_while(dir: &TempDir, ranges: bool, meanwhile: impl FnOnce(&Path)) -> EngineError {
+    let server = slow_server(ranges).await;
+    let dest = dir.path("sub/out.bin");
+    let handle = engine().start(request(server.url(), &dest));
+    running(&handle).await;
+    meanwhile(&dir.path("sub/out.bin.part"));
+    let error = handle.wait().await.unwrap_err();
+    assert!(!dest.exists(), "nothing took the name");
+    error
+}
+
+#[tokio::test]
+async fn a_partial_file_that_goes_away_is_named_as_the_reason() {
+    for ranges in [true, false] {
+        let dir = TempDir::new();
+        let error = fail_while(&dir, ranges, |part| std::fs::remove_file(part).unwrap()).await;
+        assert!(error.is_partial_file_gone(), "{error:?}");
+        assert!(error.to_string().contains("out.bin.part"), "{error}");
+
+        let dir = TempDir::new();
+        let sub = dir.path("sub");
+        let error = fail_while(&dir, ranges, |_| std::fs::remove_dir_all(&sub).unwrap()).await;
+        assert!(error.is_partial_file_gone(), "{error:?}");
+        assert!(!sub.exists(), "the folder is not made again for nothing");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn another_file_at_the_partial_path_is_not_taken_for_ours() {
+    for ranges in [true, false] {
+        let dir = TempDir::new();
+        let part = dir.path("sub/out.bin.part");
+        let error = fail_while(&dir, ranges, |part| {
+            // The first file is still open, so the second is another one.
+            std::fs::remove_file(part).unwrap();
+            std::fs::write(part, vec![9; LEN]).unwrap();
+        })
+        .await;
+        assert!(error.is_partial_file_gone(), "{error:?}");
+        assert!(std::fs::read(&part).unwrap() == vec![9; LEN], "left alone");
+    }
+}
+
+#[tokio::test]
+async fn a_server_error_is_not_blamed_on_the_partial_file() {
+    let server = slow_server(false).await;
+    let dir = TempDir::new();
+    let handle = engine().start(request(server.url(), &dir.path("out.bin")));
+    running(&handle).await;
+    *server.state.valid_path.lock().unwrap() = "/gone".into();
+    assert!(!handle.wait().await.unwrap_err().is_partial_file_gone());
 }

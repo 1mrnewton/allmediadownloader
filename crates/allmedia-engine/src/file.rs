@@ -8,7 +8,7 @@ use std::{
     sync::Arc,
 };
 
-use crate::MAX_FILENAME_BYTES;
+use crate::{MAX_FILENAME_BYTES, error::PartFileGone};
 
 /// A file opened once and shared by all connections. Writes go to explicit
 /// offsets (`pwrite` on Unix, `seek_write` on Windows), so connections never
@@ -51,19 +51,65 @@ impl PartFile {
         tokio::task::spawn_blocking(move || write_all_at(&file, &buf, offset))
             .await
             .map_err(io::Error::other)?
+            .map_err(|e| gone_or(e, &self.path))
     }
 
     /// Flushes data to disk and moves the file to its final name, which it
     /// returns: `dest`, or with `replace` off and something there already,
     /// the next free name after it ([`numbered`]).
+    ///
+    /// Fails with [`PartFileGone`] if the file is no longer where it was
+    /// opened.
     pub(crate) async fn finish(self, dest: PathBuf, replace: bool) -> io::Result<PathBuf> {
         tokio::task::spawn_blocking(move || {
-            self.file.sync_all()?;
-            drop(self.file);
-            place(&self.path, dest, replace)
+            let Self { file, path } = self;
+            file.sync_all().map_err(|e| gone_or(e, &path))?;
+            if is_another_file(&file, &path) {
+                return Err(PartFileGone::error(&path));
+            }
+            drop(file);
+            place(&path, dest, replace).map_err(|e| gone_or(e, &path))
         })
         .await
         .map_err(io::Error::other)?
+    }
+}
+
+/// `e`, or the reason behind it: the partial file is not at `path` any more.
+fn gone_or(e: io::Error, path: &Path) -> io::Error {
+    match std::fs::metadata(path) {
+        Err(m)
+            if matches!(
+                m.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            PartFileGone::error(path)
+        }
+        _ => e,
+    }
+}
+
+/// Whether the file at `path` is not the open one: ours was deleted, and
+/// something else (another download's partial file) has its name now. That
+/// must not become the finished file.
+#[cfg(unix)]
+fn is_another_file(open: &File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (open.metadata(), std::fs::metadata(path)) {
+        (Ok(ours), Ok(there)) => (ours.dev(), ours.ino()) != (there.dev(), there.ino()),
+        // Nothing is there, or the disk fails: the rename will say.
+        _ => false,
+    }
+}
+
+/// The standard library can't tell two files apart here yet. The length can,
+/// most of the time.
+#[cfg(not(unix))]
+fn is_another_file(open: &File, path: &Path) -> bool {
+    match (open.metadata(), std::fs::metadata(path)) {
+        (Ok(ours), Ok(there)) => ours.len() != there.len(),
+        _ => false,
     }
 }
 
@@ -196,7 +242,22 @@ fn write_all_at(file: &File, mut buf: &[u8], mut offset: u64) -> io::Result<()> 
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
+
+    #[test]
+    fn a_failed_move_gives_the_name_back() {
+        let dir =
+            std::env::temp_dir().join(format!("allmedia-engine-place-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (part, dest) = (dir.join("a.part"), dir.join("a.bin"));
+        let result = place(&part, dest.clone(), false);
+        let left = std::fs::symlink_metadata(&dest).is_ok();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(!left, "the empty file is gone again");
+    }
 
     #[test]
     fn the_counter_goes_before_the_extension() {
