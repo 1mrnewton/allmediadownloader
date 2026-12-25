@@ -6,19 +6,25 @@
 //! front of every key picture. An MP4 puts the length in front of every unit,
 //! and the sets once into the description of the track, `avcC` or `hvcC`.
 //!
-//! # Which kind of track is written
+//! # Where the sets go
 //!
-//! **`avc1` or `hvc1`, with the sets in the description only.** That is what
-//! every player reads, and Apple's need it for HEVC. A set with a number that
-//! was not there before is added to the description.
+//! **Into the description only,** as long as no set comes again under the
+//! same number with other contents. One with a number that was not there
+//! before is added to the description.
 //!
-//! **`avc3` or `hev1`, with the sets among the pictures,** when a set comes
-//! again under the same number with other contents. The description can't
-//! hold both, so the pictures bring their own. Every key picture then has all
-//! of them, so that a player can start there. This is known only when the
-//! change comes, and the copy starts over for it ([`Refused::Change`]).
+//! **Among the pictures as well,** when one does. The description can't hold
+//! both, so the pictures bring their own. Every key picture then has all of
+//! them, so that a player can start there, or go back. This is known only
+//! when the change comes, and the copy starts over for it
+//! ([`Refused::Change`]).
 //!
-//! What neither can hold is a picture that changes its size, its colour
+//! The track is `avc1` or `hvc1` in both cases. For the second one the
+//! standard has names of its own, `avc3` and `hev1`, but Apple's players don't
+//! open a file that has them. Under the usual names they play the same file
+//! and show every picture as ffmpeg does (tried with AVFoundation on macOS 27
+//! for both codecs).
+//!
+//! What neither way can hold is a picture that changes its size, its colour
 //! format or its bit depth: those belong to the track.
 
 use cutlass_codec::nal::{AvcConfig, write_avc_config, write_hevc_config};
@@ -44,7 +50,8 @@ pub(crate) enum Codec {
 pub(crate) enum Place {
     /// Into the description of the track.
     Description,
-    /// Among the pictures, as they come. The description has the first ones.
+    /// Among the pictures, and all of them at every key picture. The
+    /// description has the first ones.
     Pictures,
 }
 
@@ -295,13 +302,11 @@ impl Codec {
         }
     }
 
-    /// The kind of track that has its sets in this place.
-    pub(crate) fn entry(self, place: Place) -> [u8; 4] {
-        match (self, place) {
-            (Self::H264, Place::Description) => *b"avc1",
-            (Self::H264, Place::Pictures) => *b"avc3",
-            (Self::Hevc, Place::Description) => *b"hvc1",
-            (Self::Hevc, Place::Pictures) => *b"hev1",
+    /// The name of the kind of track.
+    pub(crate) fn entry(self) -> [u8; 4] {
+        match self {
+            Self::H264 => *b"avc1",
+            Self::Hevc => *b"hvc1",
         }
     }
 

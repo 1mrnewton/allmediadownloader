@@ -186,7 +186,7 @@ pub(crate) fn open<'a>(
                 };
                 let (width, height) = (description.width, description.height);
                 let mut params = StreamParams::video(id, Timescale(TIMESCALE), width, height);
-                params.sample_entry = codec.entry(place);
+                params.sample_entry = codec.entry();
                 params.extradata = description.record;
                 let media = Media::Picture(Box::new(Picture::new(codec, place)));
                 (params, Named::from(named), media)

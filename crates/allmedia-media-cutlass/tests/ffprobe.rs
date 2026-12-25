@@ -493,7 +493,7 @@ fn ffmpeg_decodes_a_stream_whose_parameter_sets_change() {
         (
             "same-number-h264",
             VideoCodec::H264,
-            "avc3",
+            "avc1",
             [
                 format!("{x264} bframes=2:ref=1"),
                 format!("{x264} bframes=2:ref=3:cabac=0"),
@@ -511,7 +511,7 @@ fn ffmpeg_decodes_a_stream_whose_parameter_sets_change() {
         (
             "same-number-hevc",
             VideoCodec::Hevc,
-            "hev1",
+            "hvc1",
             [
                 format!("{x265}:bframes=2:ref=1:qp=30"),
                 format!("{x265}:bframes=2:ref=3:qp=40:amp=1:rect=1"),

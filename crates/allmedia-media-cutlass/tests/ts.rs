@@ -402,7 +402,8 @@ fn parameter_sets_that_change_go_among_the_pictures() {
     let pieces = Pieces(vec![one.0[0].clone(), other.0[1].clone(), one.0[2].clone()]);
     let got = joined("ts-sets", &pieces);
     let video = got.video();
-    assert_eq!(&video.entry, b"avc3");
+    // Apple's players don't open a file that says avc3.
+    assert_eq!(&video.entry, b"avc1");
     let (one, other) = (origin("plain"), origin("h264"));
     let (one, other) = (one.video(), other.video());
     // The description has the first ones.
