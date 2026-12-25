@@ -290,12 +290,12 @@ async fn a_paused_stream_goes_on_under_a_fresh_link() {
         .set_chunk_delay(slow, std::time::Duration::from_millis(100));
     s.offer(vec![hls("hls-720", 720, old)]);
     let id = s.add().await;
-    let done_with: u64 = PIECES[..3]
-        .iter()
-        .map(|piece| fixture(&format!("segments/{piece}")).len() as u64)
-        .sum();
-    wait_for(&s.core, id, "the other pieces", |j| {
-        j.downloaded >= done_with
+    // A piece has its name once it is complete. Bytes would not tell: those
+    // of the slow one count from the start.
+    let pieces = s.dir.join(format!("downloads/.amd-{id}/part-0"));
+    let complete = ["init.mp4", "seg-000000.m4s", "seg-000001.m4s"];
+    wait_until("the other pieces", || {
+        complete.iter().all(|name| pieces.join(name).exists())
     })
     .await;
     s.core.pause(id).await.unwrap();
