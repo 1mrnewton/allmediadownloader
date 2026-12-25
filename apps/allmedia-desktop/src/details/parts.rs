@@ -111,32 +111,41 @@ fn shorten(whole: &str, fits: impl Fn(&str) -> bool) -> String {
     if fits(&short) {
         return short;
     }
-    let cuts = || short.char_indices().map(|(at, _)| at).skip(1);
-    let beginning = || {
-        let mut ends: Vec<_> = cuts().collect();
-        ends.reverse();
-        ends.into_iter()
-            .map(|end| format!("{}{LEFT_OUT}", short[..end].trim_end()))
-            .find(|line| fits(line))
-            .unwrap_or_else(|| LEFT_OUT.to_owned())
-    };
+    // Measuring a line is what costs here, and a link may have thousands of
+    // characters. A longer line is a wider one, so the place of the cut is
+    // found by halves.
+    let cuts: Vec<usize> = short.char_indices().map(|(at, _)| at).skip(1).collect();
     if short.starts_with("magnet:") {
-        return beginning();
+        let until = |end: usize| format!("{}{LEFT_OUT}", short[..end].trim_end());
+        let fitting = cuts.partition_point(|&end| fits(&until(end)));
+        return cuts[..fitting]
+            .last()
+            .map_or_else(|| LEFT_OUT.to_owned(), |&end| until(end));
     }
     let end_from = |at: usize| format!("{LEFT_OUT}{}", &short[at..]);
-    let at_strokes = cuts().filter(|&at| {
+    let longest_of = |cuts: &[usize]| {
+        let too_long = cuts.partition_point(|&at| !fits(&end_from(at)));
+        cuts.get(too_long).map(|&at| end_from(at))
+    };
+    let is_at_stroke = |at: usize| {
         short[at..].starts_with(['/', '\\'])
             // The mark of the first cut does not follow that of this one.
             && !short[at + 1..].starts_with(LEFT_OUT)
-    });
-    let mut ends = at_strokes.map(end_from);
-    ends.find(|line| fits(line))
-        .or_else(|| cuts().map(end_from).find(|line| fits(line)))
+    };
+    let strokes: Vec<usize> = cuts
+        .iter()
+        .copied()
+        .filter(|&at| is_at_stroke(at))
+        .collect();
+    longest_of(&strokes)
+        .or_else(|| longest_of(&cuts))
         .unwrap_or_else(|| LEFT_OUT.to_owned())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
 
     fn line(whole: &str, room: usize) -> String {
@@ -169,5 +178,40 @@ mod tests {
     fn a_magnet_link_keeps_its_beginning() {
         let magnet = "magnet:?xt=urn:btih:c9e15763f722f23e98a29decdfae341b98d53056";
         assert_eq!(line(magnet, 24), "magnet:?xt=urn:btih:c9e…");
+    }
+
+    #[test]
+    fn a_link_of_thousands_of_characters_is_measured_a_few_times() {
+        let tracker = |i| format!("&tr=udp%3A%2F%2Ftracker{i}.example.org%3A1337%2Fannounce");
+        let hash = "c9e15763f722f23e98a29decdfae341b98d53056";
+        let magnet =
+            format!("magnet:?xt=urn:btih:{hash}") + &(0..80).map(tracker).collect::<String>();
+        // Without a folder there is no middle to leave out.
+        let signed = format!(
+            "https://files.example.org/file.zip?Signature={}",
+            "aB3/x9~Q".repeat(500)
+        );
+        for link in [magnet, signed] {
+            assert!(link.len() > 4000);
+            for room in [0, 1, 2, 30, 200, 3000] {
+                let calls = Cell::new(0);
+                let shown = shorten(&link, |line| {
+                    calls.set(calls.get() + 1);
+                    line.chars().count() <= room
+                });
+                assert!(calls.get() <= 30, "{} for {room}", calls.get());
+                // As much of it as there is room for, or up to a stroke.
+                let length = shown.chars().count();
+                let least = if link.starts_with("magnet:") {
+                    room
+                } else {
+                    room.saturating_sub(8)
+                };
+                assert!(
+                    (least.max(1)..=room.max(1)).contains(&length),
+                    "{length} of {room}"
+                );
+            }
+        }
     }
 }
