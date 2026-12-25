@@ -290,7 +290,7 @@ impl From<AssembleError> for Failure {
                 // With the file it is about, which the message leaves out.
                 warn!("putting a download together failed: {cause}");
                 match **cause {
-                    MediaError::Io { .. } => FailureKind::Disk,
+                    MediaError::Io { .. } | MediaError::InputMissing { .. } => FailureKind::Disk,
                     MediaError::Unsupported(_) | MediaError::InputUnfit { .. } => {
                         FailureKind::Unsupported
                     }
