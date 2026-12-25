@@ -2,7 +2,7 @@
 
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url,
-    types::{Author, FileInfo, Format, MediaInfo, Protocol, Thumbnail},
+    types::{Author, FileInfo, Format, MediaInfo, Playlist, PlaylistEntry, Protocol, Thumbnail},
     util::{ext_from_url, link, new_format, new_media, text, title_from_text},
 };
 use serde_json::{Value, json};
@@ -142,6 +142,13 @@ fn refusal(status: u16) -> Option<ExtractError> {
     })
 }
 
+/// One thing to download on a pin.
+#[derive(Debug)]
+enum Item {
+    Video(Video),
+    Picture(Url),
+}
+
 #[derive(Debug)]
 struct Video {
     formats: Vec<Format>,
@@ -164,19 +171,85 @@ fn from_reply(reply: &Value, id: &str) -> Result<Extraction, ExtractError> {
     }
     let page = Url::parse(&format!("https://www.pinterest.com/pin/{id}/"))
         .map_err(|e| ExtractError::parse(ID, format!("pin id: {e}")))?;
+
+    let mut items = items(pin);
     let title = title(pin).unwrap_or_else(|| format!("Pinterest pin {id}"));
-    if let Some(video) = video(&pin["videos"]["video_list"]) {
-        let media = media(pin, id.to_owned(), title, page, video);
-        return Ok(Extraction::Media(Box::new(media)));
+    match items.len() {
+        0 => Err(ExtractError::NoMedia(page)),
+        1 => Ok(match items.remove(0) {
+            Item::Video(video) => {
+                Extraction::Media(Box::new(media(pin, id.to_owned(), title, page, video)))
+            }
+            Item::Picture(url) => {
+                let ext = ext_from_url(&url).unwrap_or_else(|| "jpg".into());
+                let name = format!("{title}.{ext}");
+                Extraction::File(Box::new(FileInfo::new(ID, name, url, page)))
+            }
+        }),
+        _ => Ok(Extraction::Playlist(Playlist {
+            extractor: ID.into(),
+            id: id.to_owned(),
+            title: Some(title.clone()),
+            webpage_url: page.clone(),
+            entries: items
+                .into_iter()
+                .enumerate()
+                .map(|(i, item)| match item {
+                    Item::Picture(url) => PlaylistEntry::Url { url },
+                    Item::Video(video) => {
+                        let n = i + 1;
+                        PlaylistEntry::Media(Box::new(media(
+                            pin,
+                            format!("{id}-{n}"),
+                            format!("{title} ({n})"),
+                            page.clone(),
+                            video,
+                        )))
+                    }
+                })
+                .collect(),
+        })),
     }
-    if let Some(url) = largest_picture(&pin["images"]) {
-        let ext = ext_from_url(&url).unwrap_or_else(|| "jpg".into());
-        let name = format!("{title}.{ext}");
-        return Ok(Extraction::File(Box::new(FileInfo::new(
-            ID, name, url, page,
-        ))));
+}
+
+/// What the pin holds: the pages of a story, or the
+/// one video or picture.
+fn items(pin: &Value) -> Vec<Item> {
+    let pages: Vec<Item> = pin["story_pin_data"]["pages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(story_page)
+        .collect();
+    if pages.len() > 1 {
+        return pages;
     }
-    Err(ExtractError::NoMedia(page))
+    // A single item is described best by the pin itself; its picture comes
+    // in the original size there.
+    video(&pin["videos"]["video_list"])
+        .map(Item::Video)
+        .or_else(|| pages.into_iter().find(|i| matches!(i, Item::Video(_))))
+        .or_else(|| largest_picture(&pin["images"]).map(Item::Picture))
+        .into_iter()
+        .collect()
+}
+
+/// The videos on a story page, or its picture if it has none.
+fn story_page(page: &Value) -> Vec<Item> {
+    let videos: Vec<Item> = page["blocks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|block| video(&block["video"]["video_list"]))
+        .map(Item::Video)
+        .collect();
+    if videos.is_empty() {
+        return largest_picture(&page["image"]["images"])
+            .map(Item::Picture)
+            .into_iter()
+            .collect();
+    }
+    videos
 }
 
 fn video(list: &Value) -> Option<Video> {
@@ -399,6 +472,7 @@ mod tests {
     }
 
     const VIDEO: &str = include_str!("../tests/fixtures/pinterest-video.json");
+    const STORY: &str = include_str!("../tests/fixtures/pinterest-story.json");
     const PICTURE: &str = include_str!("../tests/fixtures/pinterest-picture.json");
     const GONE: &str = include_str!("../tests/fixtures/pinterest-not-found.json");
     const PIN: &str = "1000000000000001";
@@ -442,6 +516,40 @@ mod tests {
         assert_eq!(file.kind, FormatKind::Muxed);
         assert_eq!(file.ext, "mp4");
         assert_eq!((file.width, file.height), (Some(1080), Some(1920)));
+    }
+
+    #[test]
+    fn a_story_with_several_pages_is_a_playlist() {
+        let mut story = reply(STORY);
+        let Ok(Extraction::Playlist(list)) = from_reply(&story, PIN) else {
+            panic!("expected a playlist");
+        };
+        assert_eq!(list.title.as_deref(), Some("Paper boat"));
+        let [
+            PlaylistEntry::Media(first),
+            PlaylistEntry::Url { url: picture },
+            PlaylistEntry::Media(last),
+        ] = list.entries.as_slice()
+        else {
+            panic!("{:?}", list.entries);
+        };
+        assert_eq!(first.id, "1000000000000001-1");
+        assert_eq!(first.title, "Paper boat (1)");
+        assert_eq!(ids(first), ["v_hlsv3_mobile", "v_exp3", "v_exp5", "v_exp7"]);
+        assert!(picture.path().starts_with("/originals/"), "{picture}");
+        assert_eq!(last.id, "1000000000000001-3");
+
+        // One page is just a video.
+        if let Some(pages) =
+            story["resource_response"]["data"]["story_pin_data"]["pages"].as_array_mut()
+        {
+            pages.truncate(1);
+        }
+        let Ok(Extraction::Media(info)) = from_reply(&story, PIN) else {
+            panic!("expected media");
+        };
+        assert_eq!(info.id, PIN);
+        assert_eq!(info.duration_ms, Some(14_900));
     }
 
     #[test]
