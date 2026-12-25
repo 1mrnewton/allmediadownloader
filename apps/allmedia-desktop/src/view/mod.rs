@@ -157,6 +157,7 @@ impl MainView {
 
     /// Takes the core's list, or that it could not be read.
     fn reset(&mut self, read: Result<ListRead, CoreError>, cx: &mut Context<Self>) {
+        let before = self.order();
         match read {
             Ok((jobs, settings)) => {
                 self.list.reset(jobs);
@@ -168,6 +169,7 @@ impl MainView {
                 self.list.set_unreadable();
             }
         }
+        self.selection.follow(&before, &self.order());
         let list = &self.list;
         self.selection.keep(|id| list.position(id).is_some());
         cx.notify();
@@ -179,13 +181,22 @@ impl MainView {
         if let Some((name, reason)) = self.list.newly_failed(&event) {
             eprintln!("{name}: failed: {reason}");
         }
-        if let CoreEvent::Removed(id) = event {
-            let order = self.order();
-            self.selection.removed(id, &order);
-        }
+        let removed = match event {
+            CoreEvent::Removed(id) => Some(id),
+            _ => None,
+        };
+        // Only these can take a row off the screen.
+        let before =
+            matches!(event, CoreEvent::Changed(_) | CoreEvent::Removed(_)).then(|| self.order());
         let done = self.list.newly_done(&event);
         if self.list.apply(event) {
             cx.notify();
+        }
+        if let Some(before) = before {
+            self.selection.follow(&before, &self.order());
+        }
+        if let Some(id) = removed {
+            self.selection.forget(id);
         }
         if let Some(id) = done {
             self.end_completion_later(id, cx);

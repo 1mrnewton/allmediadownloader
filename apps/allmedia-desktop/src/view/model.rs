@@ -530,8 +530,8 @@ impl Selection {
     }
 
     /// The keyboard arrives in the list: on the selected row it was on, else
-    /// on the first selected row, else it selects the first row. Returns the
-    /// row it is on.
+    /// on the first selected row. With none selected it selects the row at
+    /// its place, else the first. Returns the row it is on.
     pub(super) fn land(&mut self, order: &[JobId]) -> Option<JobId> {
         let shown = self.shown(order);
         let on = self.cursor.filter(|id| shown.contains(id));
@@ -539,15 +539,16 @@ impl Selection {
             self.cursor = Some(id);
             return Some(id);
         }
-        let first = *order.first()?;
-        self.select(first);
-        Some(first)
+        let place = self.cursor.filter(|id| order.contains(id));
+        let id = place.or(order.first().copied())?;
+        self.select(id);
+        Some(id)
     }
 
     /// An arrow key: the next row that way and no other, stopping at the
     /// ends. When the row the keyboard is on is not selected (its
-    /// neighbour was removed, or it was just taken out of the selection),
-    /// the first press selects it. Returns the row it is on.
+    /// neighbour left, or it was just taken out of the selection), the
+    /// first press selects it. Returns the row it is on.
     pub(super) fn step(&mut self, step: Step, order: &[JobId]) -> Option<JobId> {
         let at = self
             .cursor
@@ -567,20 +568,30 @@ impl Selection {
         Some(order[to])
     }
 
-    /// A row leaves the list. `order` still holds it. The keyboard goes to
-    /// the row that takes its place, which is not selected: a key pressed
-    /// twice must not act on a row nobody chose.
-    pub(super) fn removed(&mut self, id: JobId, order: &[JobId]) {
-        self.ids.remove(&id);
-        let neighbour = order.iter().position(|&other| other == id).and_then(|at| {
-            let after = order.get(at + 1);
-            after.or(at.checked_sub(1).and_then(|before| order.get(before)))
-        });
+    /// The rows on screen were `before` and are `after` now: one left the
+    /// list or the filter. The keyboard, and the start of a range, go from
+    /// it to the row that takes its place. That one is not selected: a key
+    /// pressed twice must not act on a row nobody chose.
+    pub(super) fn follow(&mut self, before: &[JobId], after: &[JobId]) {
         for place in [&mut self.anchor, &mut self.cursor] {
-            if *place == Some(id) {
-                *place = neighbour.copied();
+            let Some(at) = place.and_then(|id| before.iter().position(|&other| other == id)) else {
+                continue;
+            };
+            // The row itself, if it is still there.
+            let (above, below) = before.split_at(at);
+            let next = below.iter().chain(above.iter().rev());
+            if let Some(&id) = next.into_iter().find(|id| after.contains(id)) {
+                *place = Some(id);
             }
         }
+    }
+
+    /// A download is gone. Asked after [`Selection::follow`], so the
+    /// keyboard has left it if there is another row to be on.
+    pub(super) fn forget(&mut self, id: JobId) {
+        self.ids.remove(&id);
+        self.anchor = self.anchor.filter(|&other| other != id);
+        self.cursor = self.cursor.filter(|&other| other != id);
     }
 
     /// The list was read again: what is no longer in it is forgotten.
@@ -1950,6 +1961,18 @@ mod tests {
         assert_eq!(s.step(Step::Down, &filtered), Some(a));
     }
 
+    /// A row leaves the list, as the window sees it.
+    fn remove(s: &mut Selection, id: JobId, before: &[JobId]) -> Vec<JobId> {
+        let after: Vec<JobId> = before
+            .iter()
+            .copied()
+            .filter(|&other| other != id)
+            .collect();
+        s.follow(before, &after);
+        s.forget(id);
+        after
+    }
+
     #[test]
     fn removed_rows_leave_the_selection_and_the_keyboard_keeps_its_place() {
         let order = ids::<4>();
@@ -1957,24 +1980,57 @@ mod tests {
         let mut s = Selection::default();
         s.select(b);
         s.toggle(c, &order);
-        s.removed(c, &order);
+        let order = remove(&mut s, c, &order);
         assert_eq!(s.shown(&order), [b]);
         assert_eq!(s.cursor(), Some(d));
-        let order = [a, b, d];
-        s.removed(d, &order);
+        let order = remove(&mut s, d, &order);
         assert_eq!(s.cursor(), Some(b));
         // With the only selected row gone nothing is selected, so a second
         // press of the key does nothing; an arrow takes the next row.
-        let order = [a, b];
-        s.removed(b, &order);
+        let order = remove(&mut s, b, &order);
         assert!(s.shown(&order).is_empty());
-        assert_eq!(s.step(Step::Down, &[a]), Some(a));
-        s.removed(a, &[a]);
+        assert_eq!(s.step(Step::Down, &order), Some(a));
+        remove(&mut s, a, &order);
         assert_eq!(s, Selection::default());
         // A row that was not selected takes nothing with it.
         s.select(b);
-        s.removed(a, &[a, b]);
+        remove(&mut s, a, &[a, b]);
         assert_eq!((s.shown(&[b]), s.cursor()), (vec![b], Some(b)));
+    }
+
+    #[test]
+    fn a_row_that_leaves_the_filter_gives_its_place_to_the_next() {
+        let (mut list, jobs) = list_of(&[
+            JobState::Downloading,
+            JobState::Downloading,
+            JobState::Downloading,
+        ]);
+        let order = list.order(Filter::Active);
+        let mut s = Selection::default();
+        s.select(order[1]);
+        // Space pauses it under Active.
+        let mut pause = |id: JobId, s: &mut Selection| {
+            let before = list.order(Filter::Active);
+            let job = list.get(id).expect("the row").job.clone();
+            list.apply(changed(&job, JobState::Paused));
+            let after = list.order(Filter::Active);
+            s.follow(&before, &after);
+            after
+        };
+        let active = pause(order[1], &mut s);
+        assert!(s.shown(&active).is_empty());
+        let paused = s.clone();
+        assert_eq!(s.step(Step::Down, &active), Some(order[2]));
+        // Down from the link field finds the same row.
+        assert_eq!(paused.clone().land(&active), Some(order[2]));
+        // Paused, it is still selected where it can be seen.
+        assert_eq!(paused.shown(&jobs), [order[1]]);
+
+        // The last row passes the place up, and the only one keeps it.
+        let active = pause(order[2], &mut s);
+        assert_eq!((active.len(), s.cursor()), (1, Some(order[0])));
+        assert!(pause(order[0], &mut s).is_empty());
+        assert_eq!(s.cursor(), Some(order[0]));
     }
 
     #[test]
