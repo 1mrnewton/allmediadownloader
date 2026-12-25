@@ -127,12 +127,7 @@ enum Answer {
 /// wants saved, is an [`ExtractError::PlainFile`].
 async fn read_file(cx: &ExtractCx, response: NetResponse) -> Result<Answer, ExtractError> {
     let final_url = response.url().clone();
-    let mime = response
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_owned();
+    let mime = mime_of(&response).to_owned();
     let html_page = mime.contains("html");
     let ext_says_media = ext_from_url(&final_url).is_some_and(|e| is_media_ext(&e));
     if is_media_mime(&mime) || (!html_page && ext_says_media) {
@@ -145,11 +140,7 @@ async fn read_file(cx: &ExtractCx, response: NetResponse) -> Result<Answer, Extr
         // fetches the file itself.
         return Ok(Answer::File(Box::new(info)));
     }
-    let to_save = response
-        .headers()
-        .get(header::CONTENT_DISPOSITION)
-        .is_some_and(|v| is_attachment(v.as_bytes()));
-    if !html_page || to_save {
+    if !html_page || is_to_save(&response) {
         return Err(ExtractError::PlainFile(final_url));
     }
     Ok(Answer::Page(Box::new(response)))
@@ -159,7 +150,8 @@ async fn read_file(cx: &ExtractCx, response: NetResponse) -> Result<Answer, Extr
 /// brought a web page. Some servers show the file in a page of theirs to
 /// whoever takes pages, as a browser does, and send it to everyone else.
 ///
-/// `None` if there is only the page.
+/// `None` if there is only the page, or an answer that cannot be the file: a
+/// message about an error, or data for a script.
 async fn ask_for_file(cx: &ExtractCx, url: &Url) -> Result<Option<Box<MediaInfo>>, ExtractError> {
     let response = match cx.get(url, &[("Accept", "*/*")]).await {
         Ok(response) => response,
@@ -168,10 +160,38 @@ async fn ask_for_file(cx: &ExtractCx, url: &Url) -> Result<Option<Box<MediaInfo>
             return Ok(None);
         }
     };
+    if !is_to_save(&response) && !may_be_file(url, mime_of(&response)) {
+        debug!(%url, mime = mime_of(&response), "no file behind the page");
+        return Ok(None);
+    }
     Ok(match read_file(cx, response).await? {
         Answer::File(info) => Some(info),
         Answer::Page(_) => None,
     })
+}
+
+/// Whether an answer of this type can be the file that the link names.
+fn may_be_file(url: &Url, mime: &str) -> bool {
+    let essence = mime.split(';').next().unwrap_or_default().trim();
+    let essence = essence.to_ascii_lowercase();
+    // Said of a file whose type the server does not know: also `binary/...`.
+    let is_any = essence.is_empty() || essence.ends_with("/octet-stream");
+    is_any
+        || is_media_mime(&essence)
+        || matches!(essence.as_str(), "application/mp4" | "application/ogg")
+        // For a video it is only its poster.
+        || (essence.starts_with("image/") && media_ext(url).is_none())
+}
+
+fn mime_of(response: &NetResponse) -> &str {
+    let mime = response.headers().get(header::CONTENT_TYPE);
+    mime.and_then(|v| v.to_str().ok()).unwrap_or_default()
+}
+
+/// Whether the server wants the answer saved, and not shown.
+fn is_to_save(response: &NetResponse) -> bool {
+    let disposition = response.headers().get(header::CONTENT_DISPOSITION);
+    disposition.is_some_and(|v| is_attachment(v.as_bytes()))
 }
 
 /// Puts what the manifests of the videos offer in the place of the streams
@@ -467,6 +487,30 @@ mod tests {
         assert!(same("https://WWW.site.example/a", "https://site.example/a"));
         assert!(!same("https://sho.rt/x", "https://site.example/a"));
         assert!(!same("https://m.site.example/", "https://site.example/"));
+    }
+
+    #[test]
+    fn answers_that_can_be_the_file() {
+        for (link, mime, may_be) in [
+            ("a.mp4", "video/mp4", true),
+            ("a.mp4", "Video/MP4; codecs=avc1", true),
+            ("a.mp4", "application/mp4", true),
+            ("a.mp4", "application/octet-stream", true),
+            ("a.mp4", "binary/octet-stream", true),
+            ("a.mp4", "", true),
+            ("a.gif", "video/mp4", true),
+            ("a.png", "image/webp", true),
+            ("a.m3u8", "application/vnd.apple.mpegurl", true),
+            ("a.mpd", "application/dash+xml", true),
+            ("a.mp4", "image/jpeg", false),
+            ("a.mp4", "application/json", false),
+            ("a.webm", "text/plain; charset=utf-8", false),
+            ("a.png", "application/xml", false),
+            ("a.png", "text/html", false),
+        ] {
+            let url = Url::parse(&format!("https://x.test/{link}")).expect("url");
+            assert_eq!(may_be_file(&url, mime), may_be, "{link} {mime}");
+        }
     }
 
     #[test]

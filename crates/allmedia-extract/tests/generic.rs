@@ -352,6 +352,9 @@ async fn serve_viewer() -> (Url, Arc<Mutex<Vec<String>>>) {
                     "HTTP/1.1 500 Oh\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
                 }
                 _ if takes_pages || path.starts_with("/wiki") => reply("text/html", viewer),
+                "/api/clip.mp4" => reply("application/json", r#"{"e":1}"#),
+                "/txt/clip.webm" => reply("text/plain", "not acceptable"),
+                "/raw/clip.mp4" => reply("application/octet-stream", "film"),
                 _ if path.ends_with(".mp4") => reply("video/mp4", "film"),
                 _ => reply("image/png", "picture"),
             };
@@ -376,24 +379,32 @@ async fn files_that_a_server_shows_in_a_page() {
         assert_eq!(asked.first(), Some(&format!("{path} page")));
         assert_eq!(asked.last(), Some(&format!("{path} */*")));
     }
-    match registry().extract(&cx(), &url("/film.mp4")).await {
-        Ok(Extraction::Media(info)) => {
-            assert_eq!(info.formats[0].id, "direct");
-            assert_eq!(info.formats[0].url, url("/film.mp4"));
+    for path in ["/film.mp4", "/raw/clip.mp4"] {
+        match registry().extract(&cx(), &url(path)).await {
+            Ok(Extraction::Media(info)) => {
+                assert_eq!(info.formats[0].id, "direct");
+                assert_eq!(info.formats[0].url, url(path));
+            }
+            other => panic!("{path}: {other:?}"),
         }
-        other => panic!("{other:?}"),
     }
     // Where there is only a page, that is read, and asked for once more only
     // if the link ends like a file.
     for (path, requests) in [
         ("/wiki/File:Cat.webm", 2),
         ("/broken.png", 2),
+        // Neither an error nor data is the file.
+        ("/api/clip.mp4", 2),
+        ("/txt/clip.webm", 2),
         ("/watch", 1),
         ("/page.html", 1),
     ] {
         log.lock().expect("log").clear();
         match registry().extract(&cx(), &url(path)).await {
-            Ok(Extraction::Media(info)) => assert_eq!(info.title, "Viewer", "{path}"),
+            Ok(Extraction::Media(info)) => {
+                assert_eq!(info.title, "Viewer", "{path}");
+                assert_eq!(info.formats[0].url, url("/shown.mp4"), "{path}");
+            }
             other => panic!("{path}: {other:?}"),
         }
         assert_eq!(log.lock().expect("log").len(), requests, "{path}");
