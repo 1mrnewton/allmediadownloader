@@ -1,10 +1,16 @@
 //! The generic extractor over real HTTP, against a local server.
 
 use allmedia_extract::{
-    ExtractCx, ExtractError, Extraction, Generic, Registry, Selection, Selector, Url,
+    BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Generic, Registry, Selection,
+    Selector, Url,
+    types::{FileInfo, FormatKind},
 };
 use allmedia_net::{Net, NetConfig, RetryPolicy};
 use allmedia_testkit::{Page, serve_pages};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
 
 fn cx() -> ExtractCx {
     let config = NetConfig {
@@ -94,4 +100,106 @@ async fn pages_files_and_failures() {
             .await,
         Err(ExtractError::Unsupported(_))
     ));
+}
+
+/// Answers every request with a 302 to `to`. Returns its base URL on the host
+/// name `localhost`, so it counts as another host than `127.0.0.1`.
+async fn serve_redirect(to: String) -> Url {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                match socket.read(&mut chunk).await {
+                    Ok(n) if n > 0 => request.extend_from_slice(&chunk[..n]),
+                    _ => break,
+                }
+            }
+            let reply = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = socket.write_all(reply.as_bytes()).await;
+        }
+    });
+    Url::parse(&format!("http://localhost:{port}/abc")).expect("url")
+}
+
+/// Stands in for a site extractor: owns every link on `127.0.0.1`.
+struct Site;
+
+impl Extractor for Site {
+    fn id(&self) -> &'static str {
+        "site"
+    }
+    fn matches(&self, url: &Url) -> bool {
+        url.host_str() == Some("127.0.0.1")
+    }
+    fn extract<'a>(
+        &'a self,
+        _: &'a ExtractCx,
+        url: &'a Url,
+    ) -> BoxFuture<'a, Result<Extraction, ExtractError>> {
+        let file = FileInfo::new("site", "x", url.clone(), url.clone());
+        Box::pin(async move { Ok(Extraction::File(Box::new(file))) })
+    }
+}
+
+#[tokio::test]
+async fn short_links_go_back_to_the_registry() {
+    let base = serve_pages(vec![
+        Page::new(
+            "/watch",
+            "text/html",
+            r#"<title>Watch</title><video src="/clip.mp4"></video>"#,
+        ),
+        Page::new("/clip.mp4", "video/mp4", vec![0u8; 16]),
+    ])
+    .await;
+    let page = Url::parse(&format!("{base}/watch")).expect("url");
+    let short = serve_redirect(page.to_string()).await;
+    let cx = cx();
+
+    // Generic itself hands over the link it landed on.
+    assert_eq!(
+        Generic.extract(&cx, &short).await.expect("redirect"),
+        Extraction::Redirect(page.clone())
+    );
+
+    // With no site extractor, Generic gets the final link and reads the page.
+    let Extraction::Media(info) = registry().extract(&cx, &short).await.expect("page") else {
+        panic!("expected media");
+    };
+    assert_eq!(info.title, "Watch");
+    assert_eq!(info.webpage_url, page);
+    assert_eq!(
+        info.http_headers.get("Referer").map(String::as_str),
+        Some(page.as_str())
+    );
+
+    // With one, the site gets the final link.
+    let mut with_site = registry();
+    with_site.add(Site);
+    match with_site.extract(&cx, &short).await.expect("site") {
+        Extraction::File(file) => assert_eq!(file.url, page),
+        other => panic!("expected the site's answer, got {other:?}"),
+    }
+
+    // A short link to a file is the file: nothing to hand over.
+    let to_file = serve_redirect(format!("{base}/clip.mp4")).await;
+    match Generic.extract(&cx, &to_file).await.expect("file") {
+        Extraction::Media(info) => assert_eq!(info.formats[0].id, "direct"),
+        other => panic!("expected media, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn audio_webm_is_audio_only() {
+    let base = serve_pages(vec![Page::new("/a.webm", "audio/webm", vec![0u8; 16])]).await;
+    let url = Url::parse(&format!("{base}/a.webm")).expect("url");
+    let Extraction::Media(info) = registry().extract(&cx(), &url).await.expect("file") else {
+        panic!("expected media");
+    };
+    assert_eq!(info.formats[0].kind, FormatKind::AudioOnly);
 }

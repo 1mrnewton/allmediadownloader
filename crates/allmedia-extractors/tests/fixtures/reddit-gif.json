@@ -1,0 +1,47 @@
+[
+ {
+  "kind": "Listing",
+  "data": {
+   "children": [
+    {
+     "kind": "t3",
+     "data": {
+      "approved_by": null,
+      "subreddit": "aww",
+      "removed_by_category": null,
+      "over_18": false,
+      "is_self": false,
+      "created_utc": 1700000000.0,
+      "id": "1gif001",
+      "title": "A short loop",
+      "author": "sample_user",
+      "permalink": "/r/aww/comments/1gif001/a_short_loop/",
+      "is_video": true,
+      "url": "https://v.redd.it/gif0example1",
+      "media": {
+       "reddit_video": {
+        "bitrate_kbps": 2400,
+        "fallback_url": "https://v.redd.it/gif0example1/DASH_480.mp4?source=fallback",
+        "has_audio": false,
+        "height": 480,
+        "width": 600,
+        "dash_url": "https://v.redd.it/gif0example1/DASHPlaylist.mpd?a=1&amp;v=1",
+        "duration": 5,
+        "hls_url": "https://v.redd.it/gif0example1/HLSPlaylist.m3u8?a=1&v=1",
+        "is_gif": true,
+        "transcoding_status": "completed"
+       }
+      },
+      "secure_media": null
+     }
+    }
+   ]
+  }
+ },
+ {
+  "kind": "Listing",
+  "data": {
+   "children": []
+  }
+ }
+]

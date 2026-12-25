@@ -1,0 +1,42 @@
+{
+  "tag_name": "v1.80.0",
+  "name": "v1.80.0",
+  "upcoming_release": false,
+  "assets": {
+    "count": 6,
+    "sources": [
+      {
+        "format": "zip",
+        "url": "https://gitlab.com/gitlab-org/cli/-/archive/v1.80.0/cli-v1.80.0.zip"
+      },
+      {
+        "format": "tar.gz",
+        "url": "https://gitlab.com/gitlab-org/cli/-/archive/v1.80.0/cli-v1.80.0.tar.gz"
+      },
+      {
+        "format": "tar.bz2",
+        "url": "https://gitlab.com/gitlab-org/cli/-/archive/v1.80.0/cli-v1.80.0.tar.bz2"
+      },
+      {
+        "format": "tar",
+        "url": "https://gitlab.com/gitlab-org/cli/-/archive/v1.80.0/cli-v1.80.0.tar"
+      }
+    ],
+    "links": [
+      {
+        "id": 9168430,
+        "name": "glab_1.80.0_windows_386.zip",
+        "url": "https://gitlab.com/api/v4/projects/gitlab-org%2Fcli/packages/generic/glab/1%2E80%2E0/glab_1%2E80%2E0_windows_386%2Ezip",
+        "direct_asset_url": "https://gitlab.com/gitlab-org/cli/-/releases/v1.80.0/downloads/glab_1.80.0_windows_386.zip",
+        "link_type": "other"
+      },
+      {
+        "id": 9168429,
+        "name": "glab_1.80.0_linux_arm64.apk",
+        "url": "https://gitlab.com/api/v4/projects/gitlab-org%2Fcli/packages/generic/glab/1%2E80%2E0/glab_1%2E80%2E0_linux_arm64%2Eapk",
+        "direct_asset_url": "https://gitlab.com/gitlab-org/cli/-/releases/v1.80.0/downloads/glab_1.80.0_linux_arm64.apk",
+        "link_type": "other"
+      }
+    ]
+  }
+}

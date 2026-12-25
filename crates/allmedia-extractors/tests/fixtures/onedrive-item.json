@@ -1,0 +1,10 @@
+{
+  "@content.downloadUrl": "https://my.microsoftpersonalcontent.com/personal/0123456789abcdef/_layouts/15/download.aspx?UniqueId=00000000-0000-0000-0000-000000000105&Translate=false&tempauth=invented&ApiVersion=2.0",
+  "id": "0123456789ABCDEF!105",
+  "name": "Holiday plan.ts",
+  "file": {
+    "fileExtension": ".ts",
+    "mimeType": "application/octet-stream"
+  },
+  "size": 469857120
+}

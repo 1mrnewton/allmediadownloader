@@ -2,6 +2,7 @@
 
 use allmedia_net::header::{self, HeaderMap};
 use allmedia_types::{Format, FormatKind, Headers, MediaInfo, Protocol};
+use serde_json::Value;
 use url::Url;
 
 const AUDIO_EXTS: &[&str] = &["mp3", "m4a", "aac", "opus", "ogg", "oga", "flac", "wav"];
@@ -36,7 +37,10 @@ pub fn ext_from_mime(mime: &str) -> Option<&'static str> {
         "audio/webm" => "webm",
         "audio/flac" | "audio/x-flac" => "flac",
         "audio/wav" | "audio/x-wav" | "audio/wave" => "wav",
-        "application/vnd.apple.mpegurl" | "application/x-mpegurl" | "audio/mpegurl" => "m3u8",
+        "application/vnd.apple.mpegurl"
+        | "application/x-mpegurl"
+        | "audio/mpegurl"
+        | "audio/x-mpegurl" => "m3u8",
         "application/dash+xml" => "mpd",
         _ => return None,
     })
@@ -71,6 +75,23 @@ pub fn kind_from_ext(ext: &str) -> FormatKind {
         FormatKind::AudioOnly
     } else {
         FormatKind::Muxed
+    }
+}
+
+/// Like [`kind_from_ext`], but believes a MIME type that says audio: WebM and
+/// MP4 hold either, and an unknown extension says nothing. Stream manifests
+/// stay "video with audio" even under their `audio/...` MIME types.
+pub fn kind_from_mime(mime: &str, ext: &str) -> FormatKind {
+    let is_audio = mime
+        .trim_start()
+        .get(..6)
+        .is_some_and(|start| start.eq_ignore_ascii_case("audio/"));
+    let is_manifest =
+        protocol_from_ext(ext) != Protocol::Http || ext_from_mime(mime) == Some("m3u8");
+    if is_audio && !is_manifest {
+        FormatKind::AudioOnly
+    } else {
+        kind_from_ext(ext)
     }
 }
 
@@ -241,9 +262,37 @@ pub fn cookies_set_by(headers: &HeaderMap) -> Option<String> {
     (!pairs.is_empty()).then(|| pairs.join("; "))
 }
 
+/// A whole number from JSON, or a string holding one (sites use both, often
+/// for the same field). Fractions are cut off; negative numbers are `None`.
+pub fn number(v: &Value) -> Option<u64> {
+    match v {
+        Value::Number(n) => n
+            .as_u64()
+            .or_else(|| n.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64)),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// A non-empty string from JSON, trimmed, or a number written as one (ids).
+pub fn text(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// An absolute `http(s)` link from a JSON string.
+pub fn link(v: &Value) -> Option<Url> {
+    let url = Url::parse(v.as_str()?).ok()?;
+    matches!(url.scheme(), "http" | "https").then_some(url)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn url(s: &str) -> Url {
         Url::parse(s).expect("url")
@@ -263,6 +312,26 @@ mod tests {
         assert!(!is_media_mime("text/html; charset=utf-8"));
         assert_eq!(protocol_from_ext("m3u8"), Protocol::Hls);
         assert_eq!(kind_from_ext("m4a"), FormatKind::AudioOnly);
+    }
+
+    #[test]
+    fn kinds_from_mime() {
+        use FormatKind::{AudioOnly, Muxed};
+        for (mime, ext, want) in [
+            ("audio/webm", "webm", AudioOnly),
+            ("Audio/WebM; codecs=opus", "webm", AudioOnly),
+            ("audio/mp4", "mp4", AudioOnly),
+            ("audio/x-anything", "bin", AudioOnly),
+            ("video/webm", "webm", Muxed),
+            ("video/mp4", "m4a", AudioOnly), // the extension is clear enough
+            ("application/octet-stream", "mp3", AudioOnly),
+            ("", "webm", Muxed),
+            ("é", "webm", Muxed),
+            ("audio/mpegurl", "m3u8", Muxed),
+            ("audio/x-mpegurl", "bin", Muxed),
+        ] {
+            assert_eq!(kind_from_mime(mime, ext), want, "{mime} {ext}");
+        }
     }
 
     #[test]
@@ -290,6 +359,33 @@ mod tests {
             Some("one two…")
         );
         assert_eq!(title_from_text("   ", 80), None);
+    }
+
+    #[test]
+    fn json_values() {
+        assert_eq!(number(&json!(15)), Some(15));
+        assert_eq!(number(&json!(" 1700000000 ")), Some(1_700_000_000));
+        assert_eq!(number(&json!(29.97)), Some(29));
+        assert_eq!(number(&json!(u64::MAX)), Some(u64::MAX));
+        for none in [json!(-1), json!(-0.5), json!("1x"), json!(""), json!(null)] {
+            assert_eq!(number(&none), None, "{none}");
+        }
+
+        assert_eq!(text(&json!(" a b ")).as_deref(), Some("a b"));
+        assert_eq!(text(&json!(42)).as_deref(), Some("42"));
+        for none in [json!("  "), json!(null), json!(true), json!(["a"])] {
+            assert_eq!(text(&none), None, "{none}");
+        }
+
+        assert_eq!(
+            link(&json!("https://cdn.example/a?b=1")),
+            Some(url("https://cdn.example/a?b=1"))
+        );
+        for none in [json!(""), json!("/a"), json!("blob:https://x/1"), json!(3)] {
+            assert_eq!(link(&none), None, "{none}");
+        }
+        // Missing keys read as null.
+        assert_eq!(text(&json!({})["nope"]), None);
     }
 
     #[test]

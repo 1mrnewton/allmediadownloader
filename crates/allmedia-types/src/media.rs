@@ -45,8 +45,10 @@ pub struct MediaInfo {
 impl MediaInfo {
     /// Largest thumbnail by area, falling back to the first one listed.
     pub fn best_thumbnail(&self) -> Option<&Thumbnail> {
+        // `max_by_key` keeps the last of equals, so go backwards.
         self.thumbnails
             .iter()
+            .rev()
             .max_by_key(|t| t.width.unwrap_or(0) as u64 * t.height.unwrap_or(0) as u64)
     }
 }
@@ -304,6 +306,40 @@ mod tests {
             is_live: false,
         };
         assert_eq!(info.best_thumbnail().unwrap().url.path(), "/l.jpg");
+    }
+
+    #[test]
+    fn best_thumbnail_keeps_the_first_on_a_tie() {
+        let thumb = |path: &str, size: Option<u32>| Thumbnail {
+            url: url("https://i.example.com").join(path).unwrap(),
+            width: size,
+            height: size,
+        };
+        let mut info = MediaInfo {
+            extractor: "test".into(),
+            id: "1".into(),
+            title: "t".into(),
+            webpage_url: url("https://example.com/watch/1"),
+            uploader: None,
+            description: None,
+            timestamp: None,
+            duration_ms: None,
+            thumbnails: vec![thumb("/a", None), thumb("/b", None)],
+            formats: vec![],
+            subtitles: vec![],
+            http_headers: Headers::new(),
+            drm: false,
+            is_live: false,
+        };
+        assert_eq!(info.best_thumbnail().unwrap().url.path(), "/a");
+        info.thumbnails = vec![
+            thumb("/small", Some(10)),
+            thumb("/first", Some(90)),
+            thumb("/second", Some(90)),
+        ];
+        assert_eq!(info.best_thumbnail().unwrap().url.path(), "/first");
+        info.thumbnails.clear();
+        assert_eq!(info.best_thumbnail(), None);
     }
 
     #[test]
