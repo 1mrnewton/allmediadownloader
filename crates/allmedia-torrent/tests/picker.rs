@@ -932,6 +932,73 @@ fn a_piece_that_went_from_hand_to_hand_is_open_to_all_again() {
     assert_eq!(picker.failed(index).suspects, [A, B]);
 }
 
+/// The same, up to where A and B have shared the piece and it failed again.
+fn failed_twice_by_two() -> (Picker, u32) {
+    let (mut picker, index) = failed_by_two(1);
+    for number in 0..3 {
+        let peer = PeerKey(10 + number);
+        join(&mut picker, peer, Bitfield::all(5));
+        let blocks = picker.next(peer, 1, NOW);
+        deliver(&mut picker, peer, &blocks);
+        picker.leave(peer);
+    }
+    for (peer, blocks) in [A, B].map(|peer| (peer, picker.next(peer, 1, NOW))) {
+        deliver(&mut picker, peer, &blocks);
+    }
+    assert_eq!(picker.failed(index).suspects, [A, B]);
+    (picker, index)
+}
+
+#[test]
+fn an_open_piece_that_failed_is_shared_only_by_others() {
+    let (mut picker, index) = failed_twice_by_two();
+    // A and B do whole pieces only.
+    let a = picker.next(A, 1, NOW);
+    assert_eq!(indexes(&a), [index]);
+    assert_eq!(picker.next(B, 9, NOW), []);
+    picker.choked(A, &a);
+
+    // C and D are not under suspicion and send half of it each.
+    join(&mut picker, C, Bitfield::all(5));
+    join(&mut picker, D, Bitfield::all(5));
+    let c = picker.next(C, 1, NOW);
+    assert_eq!(indexes(&c), [index]);
+    assert_eq!(picker.next(B, 9, NOW), []);
+    deliver(&mut picker, C, &c);
+    picker.leave(C);
+    // What C has sent is not thrown away as soon as nobody is there.
+    picker.choked(D, &[]);
+    assert_eq!(picker.next(B, 9, NOW + s(9)), []);
+    picker.unchoked(D);
+    let d = picker.next(D, 9, NOW + s(9));
+    assert_eq!(indexes(&d), [index]);
+    deliver(&mut picker, D, &d);
+    picker.verified(index);
+    assert!(picker.is_complete());
+}
+
+#[test]
+fn an_open_piece_waits_longer_and_longer_for_a_peer_that_chokes() {
+    let (mut picker, _) = failed_twice_by_two();
+    let blocks = picker.next(A, 1, NOW);
+    deliver(&mut picker, A, &blocks);
+    picker.choked(A, &[]);
+    let mut now = NOW;
+    // Whoever has lost it once waits for twice as long as the piece is safe,
+    // which doubles from the third time on.
+    let turns = [(A, B, 10), (B, A, 20), (A, B, 20), (B, A, 40), (A, B, 80)];
+    for (has, wants, patience) in turns {
+        picker.unchoked(wants);
+        let before = now + s(patience - 1);
+        assert_eq!(picker.next(wants, 1, before), [], "{has} for {patience}");
+        now += s(patience);
+        let block = picker.next(wants, 1, now);
+        assert_eq!(block, blocks, "{wants} after {patience}");
+        assert_ne!(picker.received(wants, block[0], now), Received::Unwanted);
+        picker.choked(wants, &[]);
+    }
+}
+
 #[test]
 fn a_piece_that_came_from_elsewhere_ends_its_requests() {
     let info = even(8, 2);
@@ -1053,19 +1120,102 @@ fn a_bad_peer_is_named_within_the_bound() {
     assert!(worst > 1, "no piece was spoiled by several");
 }
 
+/// Somebody in a [`Race`].
+#[derive(Debug, Clone, Copy)]
+struct Racer {
+    /// In KiB a second.
+    speed: u64,
+    /// Every block it sends is wrong.
+    is_bad: bool,
+    turns: Turns,
+}
+
+/// When a [`Racer`] serves us.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Turns {
+    Always,
+    /// It chokes us for a time and serves us for a time, each of so many
+    /// seconds, the last number not included.
+    Choking(u64, u64),
+    /// The same, but it leaves and comes back as somebody new.
+    Leaving(u64, u64),
+}
+
+impl Racer {
+    fn good(speed: u64) -> Self {
+        Self {
+            speed,
+            is_bad: false,
+            turns: Turns::Always,
+        }
+    }
+
+    fn bad(speed: u64) -> Self {
+        Self {
+            is_bad: true,
+            ..Self::good(speed)
+        }
+    }
+
+    fn turns(self, turns: Turns) -> Self {
+        Self { turns, ..self }
+    }
+}
+
+/// What a peer tells us.
+#[derive(Clone, Copy)]
+enum Told {
+    Block(Block),
+    Choke,
+    Unchoke,
+}
+
+/// One connection to a [`Racer`].
+struct Link {
+    racer: Racer,
+    /// When its turn ends.
+    until: Option<Duration>,
+    is_choking: bool,
+    /// The blocks it still has to send, and when it hears of each.
+    queue: VecDeque<(Duration, Block)>,
+    /// How many bytes it could have sent of the first.
+    budget: u64,
+    /// What is on its way to us, and when it arrives.
+    wire: VecDeque<(Duration, Told)>,
+}
+
+/// What a bad peer has done.
+#[derive(Debug, Default, Clone, Copy)]
+struct Harm {
+    /// The failed pieces it had a part in.
+    failures: usize,
+    /// The other pieces it had a part in when the first of them failed.
+    involved: usize,
+}
+
 /// Peers with a speed each, and a torrent that comes in by a fake clock.
 struct Race {
     picker: Picker,
-    /// By [`PeerKey`]: the blocks each still has to send, and how many bytes
-    /// it could have sent of the first.
-    peers: BTreeMap<PeerKey, (VecDeque<Block>, u64)>,
+    links: BTreeMap<PeerKey, Link>,
+    next_key: u64,
+    /// Those that have left, and when they are back.
+    away: Vec<(Duration, Racer)>,
     /// When each request was made.
     asked: BTreeMap<(PeerKey, Block), Duration>,
-    /// Blocks that are wrong as they are on the disk now.
-    spoiled: BTreeSet<Block>,
+    /// Who sent each block that is on the disk, of pieces we do not have.
+    senders: BTreeMap<Block, PeerKey>,
+    /// How long a message is on its way.
+    latency: Duration,
+    /// Decides who is asked first and how long turns are. Without it, the
+    /// peers are asked in the order in which they came.
+    random: Option<Random>,
     now: Duration,
     /// All bytes that came, also those that were of no use.
     bytes: u64,
+    /// How many pieces failed.
+    failures: usize,
+    harm: BTreeMap<PeerKey, Harm>,
+    named: usize,
 }
 
 /// Peers that join a [`Race`] one after another for as long as it lasts.
@@ -1078,6 +1228,25 @@ struct Joiners {
 
 impl Race {
     const TICK: Duration = Duration::from_millis(100);
+
+    fn new(info: &Info, seed: u64) -> Self {
+        let count = info.piece_count() as u32;
+        Self {
+            picker: Picker::new(info, &Bitfield::none(count), seed).expect("a picker"),
+            links: BTreeMap::new(),
+            next_key: 0,
+            away: Vec::new(),
+            asked: BTreeMap::new(),
+            senders: BTreeMap::new(),
+            latency: Duration::ZERO,
+            random: None,
+            now: Duration::ZERO,
+            bytes: 0,
+            failures: 0,
+            harm: BTreeMap::new(),
+            named: 0,
+        }
+    }
 
     /// How long until every piece is here. Each peer has all pieces and sends
     /// so many KiB a second. With `bad`, the first one spoils every block and
@@ -1094,69 +1263,157 @@ impl Race {
         bad: bool,
         joiners: Option<Joiners>,
     ) -> Self {
-        let count = info.piece_count() as u32;
-        let mut race = Self {
-            picker: Picker::new(info, &Bitfield::none(count), seed).expect("a picker"),
-            peers: BTreeMap::new(),
-            asked: BTreeMap::new(),
-            spoiled: BTreeSet::new(),
-            now: Duration::ZERO,
-            bytes: 0,
-        };
-        let mut speeds = speeds.to_vec();
-        for number in 0..speeds.len() {
-            race.join(PeerKey(number as u64));
+        let mut race = Self::new(info, seed);
+        for (number, speed) in speeds.iter().enumerate() {
+            race.join(Racer {
+                is_bad: bad && number == 0,
+                ..Racer::good(*speed)
+            });
         }
-        let mut next_joins = joiners.map(|joiners| joiners.every);
-        while !race.picker.is_complete() {
-            assert!(race.now < s(20_000), "stuck");
-            if let Some(joiners) = joiners
-                && next_joins.is_some_and(|at| at <= race.now)
-            {
-                race.join(PeerKey(speeds.len() as u64));
-                speeds.push(joiners.speed);
-                next_joins = Some(race.now + joiners.every);
-            }
-            for (peer, speed) in (0..).map(PeerKey).zip(&speeds) {
-                race.ask(peer);
-                for block in race.sent(peer, speed * 1024) {
-                    race.receive(peer, block, bad && peer == PeerKey(0));
-                }
-            }
-            race.now += Self::TICK;
-        }
+        race.finish(joiners);
         race
     }
 
-    fn join(&mut self, peer: PeerKey) {
+    /// In random order, with some latency.
+    fn run_random(info: &Info, seed: u64, racers: &[Racer]) -> Self {
+        let mut race = Self::new(info, seed);
+        race.latency = Duration::from_millis(100);
+        race.random = Some(Random::new(seed));
+        for racer in racers {
+            race.join(*racer);
+        }
+        race.finish(None);
+        race
+    }
+
+    /// Goes on until every piece is here.
+    fn finish(&mut self, joiners: Option<Joiners>) {
+        let mut next_joins = joiners.map(|joiners| joiners.every);
+        while !self.picker.is_complete() {
+            assert!(self.now < s(20_000), "stuck: {:?}", self.harm);
+            if let Some(joiners) = joiners
+                && next_joins.is_some_and(|at| at <= self.now)
+            {
+                self.join(Racer::good(joiners.speed));
+                next_joins = Some(self.now + joiners.every);
+            }
+            self.take_turns();
+            let mut peers: Vec<PeerKey> = self.links.keys().copied().collect();
+            if let Some(random) = &mut self.random {
+                for last in (1..peers.len()).rev() {
+                    peers.swap(last, random.below(last + 1));
+                }
+            }
+            for peer in peers {
+                self.ask(peer);
+                self.serve(peer);
+                self.hear(peer);
+            }
+            self.now += Self::TICK;
+        }
+    }
+
+    /// When a turn that begins now ends.
+    fn turn_ends(&mut self, turns: Turns) -> Option<Duration> {
+        let (Turns::Choking(from, to) | Turns::Leaving(from, to)) = turns else {
+            return None;
+        };
+        let random = self.random.as_mut().expect("a random race");
+        Some(self.now + s(from + random.below((to - from) as usize) as u64))
+    }
+
+    fn join(&mut self, racer: Racer) -> PeerKey {
+        let peer = PeerKey(self.next_key);
+        self.next_key += 1;
         let count = self.picker.pieces().pieces();
-        join(&mut self.picker, peer, Bitfield::all(count));
-        self.peers.insert(peer, (VecDeque::new(), 0));
+        // Half of those that choke begin with that.
+        let is_choking = matches!(racer.turns, Turns::Choking(..))
+            && self.random.as_mut().is_some_and(|random| random.one_in(2));
+        self.picker.join(peer, Bitfield::all(count));
+        if !is_choking {
+            self.picker.unchoked(peer);
+        }
+        let link = Link {
+            racer,
+            until: self.turn_ends(racer.turns),
+            is_choking,
+            queue: VecDeque::new(),
+            budget: 0,
+            wire: VecDeque::new(),
+        };
+        self.links.insert(peer, link);
+        peer
+    }
+
+    fn leave(&mut self, peer: PeerKey) {
+        self.picker.leave(peer);
+        self.links.remove(&peer);
+        self.asked.retain(|(asked, _), _| *asked != peer);
+    }
+
+    /// Peers choke us, serve us, leave and come back.
+    fn take_turns(&mut self) {
+        let is_over = |link: &Link| link.until.is_some_and(|until| until <= self.now);
+        let over = self.links.iter().filter(|(_, link)| is_over(link));
+        for (peer, racer) in over
+            .map(|(peer, link)| (*peer, link.racer))
+            .collect::<Vec<_>>()
+        {
+            let until = self.turn_ends(racer.turns);
+            if let Turns::Leaving(..) = racer.turns {
+                self.leave(peer);
+                self.away.extend(until.map(|until| (until, racer)));
+            } else if let Some(link) = self.links.get_mut(&peer) {
+                link.until = until;
+                link.is_choking = !link.is_choking;
+                link.queue.clear();
+                let told = if link.is_choking {
+                    Told::Choke
+                } else {
+                    Told::Unchoke
+                };
+                link.wire.push_back((self.now + self.latency, told));
+            }
+        }
+        let now = self.now;
+        let back: Vec<_> = self.away.extract_if(.., |(at, _)| *at <= now).collect();
+        for (_, racer) in back {
+            self.join(racer);
+        }
     }
 
     fn cancel(&mut self, peer: PeerKey, block: Block) {
         self.asked.remove(&(peer, block));
-        if let Some((queue, _)) = self.peers.get_mut(&peer) {
-            queue.retain(|queued| *queued != block);
+        if let Some(link) = self.links.get_mut(&peer) {
+            link.queue.retain(|(_, queued)| *queued != block);
         }
     }
 
     fn ask(&mut self, peer: PeerKey) {
-        let late = self
-            .asked
-            .iter()
-            .filter(|((asked, _), since)| *asked == peer && self.now - **since >= s(60));
+        let first = Block {
+            index: 0,
+            begin: 0,
+            length: 0,
+        };
+        let open = self.asked.range((peer, first)..);
+        let late = open
+            .take_while(|((asked, _), _)| *asked == peer)
+            .filter(|(_, since)| self.now - **since >= s(60));
         for (peer, block) in late.map(|(request, _)| *request).collect::<Vec<_>>() {
             assert!(self.picker.timed_out(peer, block, self.now));
             self.cancel(peer, block);
         }
-        let Some((queue, _)) = self.peers.get_mut(&peer) else {
-            return;
-        };
         let room = self.picker.wanted_requests(peer, self.now);
         let room = room.saturating_sub(self.picker.requested(peer).len());
-        for block in self.picker.next(peer, room, self.now) {
-            queue.push_back(block);
+        let blocks = self.picker.next(peer, room, self.now);
+        let Some(link) = self.links.get_mut(&peer) else {
+            return;
+        };
+        for block in blocks {
+            // What it is asked while it chokes us is lost.
+            if !link.is_choking {
+                link.queue.push_back((self.now + self.latency, block));
+            }
             self.asked.insert((peer, block), self.now);
         }
         for (other, block) in self.picker.to_cancel() {
@@ -1164,30 +1421,47 @@ impl Race {
         }
     }
 
-    /// The blocks the peer gets done in this tick.
-    fn sent(&mut self, peer: PeerKey, speed: u64) -> Vec<Block> {
-        let mut blocks = Vec::new();
-        let Some((queue, budget)) = self.peers.get_mut(&peer) else {
-            return blocks;
+    /// The peer sends what it gets done in this tick.
+    fn serve(&mut self, peer: PeerKey) {
+        let Some(link) = self.links.get_mut(&peer) else {
+            return;
         };
-        *budget += speed * Self::TICK.as_millis() as u64 / 1000;
-        while let Some(block) = queue.front().copied()
-            && *budget >= u64::from(block.length)
+        let speed = link.racer.speed * 1024;
+        link.budget += speed * Self::TICK.as_millis() as u64 / 1000;
+        while let Some((heard, block)) = link.queue.front().copied()
+            && heard <= self.now
+            && link.budget >= u64::from(block.length)
         {
-            *budget -= u64::from(block.length);
-            queue.pop_front();
-            blocks.push(block);
+            link.budget -= u64::from(block.length);
+            link.queue.pop_front();
+            let arrives = self.now + self.latency;
+            link.wire.push_back((arrives, Told::Block(block)));
         }
-        if queue.is_empty() {
-            *budget = 0;
+        if link.queue.is_empty() {
+            link.budget = 0;
         }
-        blocks
     }
 
-    fn receive(&mut self, peer: PeerKey, block: Block, bad: bool) {
-        if !self.peers.contains_key(&peer) {
-            return;
+    /// What the peer has told us arrives.
+    fn hear(&mut self, peer: PeerKey) {
+        while let Some(link) = self.links.get_mut(&peer)
+            && let Some((arrives, told)) = link.wire.front().copied()
+            && arrives <= self.now
+        {
+            link.wire.pop_front();
+            match told {
+                Told::Block(block) => self.receive(peer, block),
+                Told::Unchoke => self.picker.unchoked(peer),
+                Told::Choke => {
+                    let dropped: Vec<Block> = self.picker.requested(peer).collect();
+                    self.picker.choked(peer, &dropped);
+                    self.asked.retain(|(asked, _), _| *asked != peer);
+                }
+            }
         }
+    }
+
+    fn receive(&mut self, peer: PeerKey, block: Block) {
         self.asked.remove(&(peer, block));
         self.bytes += u64::from(block.length);
         let received = self.picker.received(peer, block, self.now);
@@ -1197,23 +1471,46 @@ impl Race {
         for other in cancel {
             self.cancel(other, block);
         }
-        // A piece that is started over is written once more.
-        if bad {
-            self.spoiled.insert(block);
-        } else {
-            self.spoiled.remove(&block);
+        if self.links[&peer].racer.is_bad {
+            self.harm.entry(peer).or_default();
         }
-        if !complete {
+        // A piece that is started over is written once more.
+        self.senders.insert(block, peer);
+        if complete {
+            self.check(block.index);
+        }
+    }
+
+    /// The pieces that the peer has a part in.
+    fn involved(&self, peer: PeerKey) -> BTreeSet<u32> {
+        let sent = self.senders.iter().filter(|(_, sender)| **sender == peer);
+        let sent = sent.map(|(block, _)| block.index);
+        sent.chain(self.picker.requested(peer).map(|block| block.index))
+            .collect()
+    }
+
+    fn check(&mut self, index: u32) {
+        let here = self.senders.extract_if(.., |block, _| block.index == index);
+        let senders: BTreeSet<PeerKey> = here.map(|(_, sender)| sender).collect();
+        let is_bad = |peer: &&PeerKey| self.harm.contains_key(peer);
+        let bad: Vec<PeerKey> = senders.iter().filter(is_bad).copied().collect();
+        if bad.is_empty() {
+            self.picker.verified(index);
             return;
         }
-        let is_wrong = |spoiled: &Block| spoiled.index == block.index;
-        if !self.spoiled.iter().any(is_wrong) {
-            self.picker.verified(block.index);
-        } else if let Some(named) = self.picker.failed(block.index).bad {
-            assert_eq!(named, PeerKey(0));
-            self.picker.leave(named);
-            self.peers.remove(&named);
-            self.asked.retain(|(peer, _), _| *peer != named);
+        self.failures += 1;
+        for peer in &bad {
+            let involved = self.involved(*peer).len();
+            let harm = self.harm.entry(*peer).or_default();
+            harm.failures += 1;
+            if harm.failures == 1 {
+                harm.involved = involved;
+            }
+        }
+        if let Some(named) = self.picker.failed(index).bad {
+            assert_eq!(bad, [named], "a good peer is named");
+            self.named += 1;
+            self.leave(named);
         }
     }
 }
@@ -1323,6 +1620,159 @@ fn silent_peers_do_not_keep_a_piece_from_those_on_probation() {
             let race = Race::run_with(&info, seed, &speeds, true, Some(joiners));
             // One good peer after another could do all of it in this time.
             assert!(race.now < s(600), "seed {seed}: {:?}", race.now);
+        }
+    }
+}
+
+/// Runs `race` for each seed, on all cores.
+fn for_seeds<T: Send>(seeds: std::ops::Range<u64>, race: impl Fn(u64) -> T + Sync) -> Vec<T> {
+    let next = std::sync::atomic::AtomicU64::new(seeds.start);
+    let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
+    std::thread::scope(|scope| {
+        let work = || {
+            let mut done = Vec::new();
+            loop {
+                let seed = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if seed >= seeds.end {
+                    return done;
+                }
+                done.push(race(seed));
+            }
+        };
+        let threads: Vec<_> = (0..cores).map(|_| scope.spawn(work)).collect();
+        let results = threads.into_iter().map(|thread| thread.join());
+        results.flat_map(|done| done.expect("a race")).collect()
+    })
+}
+
+/// Good peers with 50 to 200 KiB a second that take turns, beside `bad` ones.
+fn crowd(seed: u64, good: usize, turns: Turns, bad: &[Racer]) -> Vec<Racer> {
+    let mut random = Random::new(seed ^ 0xc0de);
+    let mut speed = || 50 + random.below(151) as u64;
+    let good = (0..good).map(|_| Racer::good(speed()).turns(turns));
+    bad.iter().copied().chain(good).collect()
+}
+
+/// The middle one and the largest.
+fn middle_and_most(races: &[Race], number: impl Fn(&Race) -> u64) -> (u64, u64) {
+    let mut numbers: Vec<u64> = races.iter().map(number).collect();
+    numbers.sort_unstable();
+    (numbers[numbers.len() / 2], numbers[numbers.len() - 1])
+}
+
+/// Lets eight good peers and `bad` ones race for 160 MiB, and checks what the
+/// bad ones can do. [`Race::check`] sees to it that no good one is named.
+fn check_harm(seeds: std::ops::Range<u64>, turns: Turns, bad: &[Racer]) {
+    const MIB: u64 = 1 << 20;
+    let info = info(16 * MIB, &[160 * MIB]);
+    let races = for_seeds(seeds, |seed| {
+        Race::run_random(&info, seed, &crowd(seed, 8, turns, bad))
+    });
+    let most_involved = |race: &Race| race.harm.values().map(|harm| harm.involved).max();
+    let time = middle_and_most(&races, |race| race.now.as_secs());
+    let mib = middle_and_most(&races, |race| race.bytes / MIB);
+    let failures = middle_and_most(&races, |race| race.failures as u64);
+    let involved = middle_and_most(&races, |race| most_involved(race).unwrap_or(0) as u64);
+    println!(
+        "{turns:?}, {} bad: {time:?} s, {mib:?} MiB, {failures:?} failed, {involved:?} involved",
+        bad.len()
+    );
+    for race in &races {
+        for harm in race.harm.values() {
+            // The bound of the module's documentation. The count starts anew
+            // for each other one that is named.
+            let rounds = if bad.len() == 1 { 1 } else { 1 + race.named };
+            let bound = rounds * (3 + most_involved(race).unwrap_or(0));
+            assert!(harm.failures <= bound, "{harm:?}, {bound}");
+        }
+    }
+    // One good peer alone would need up to 6400 seconds.
+    assert!(time.1 < 3000, "{time:?} s");
+    assert!(mib.1 < 6 * 160, "{mib:?} MiB");
+}
+
+/// Longer than any good peer needs for a sixth of a piece, and shorter than
+/// all but the fastest need for a whole one.
+const SHORT: std::ops::Range<u64> = 20..80;
+
+/// One that chokes us like the others, and one that never does.
+fn two_kinds_of_bad() -> [Racer; 2] {
+    let choking = Turns::Choking(SHORT.start, SHORT.end);
+    [Racer::bad(40).turns(choking), Racer::bad(20)]
+}
+
+#[test]
+fn a_bad_peer_among_peers_that_choke_does_limited_harm() {
+    let [choking, steady] = two_kinds_of_bad();
+    for bad in [&[choking][..], &[steady], &[choking, steady]] {
+        check_harm(0..60, Turns::Choking(SHORT.start, SHORT.end), bad);
+    }
+}
+
+#[test]
+fn a_bad_peer_among_peers_that_come_and_go_does_limited_harm() {
+    // Whoever comes back is somebody new, so nobody sends a whole piece.
+    let [choking, steady] = two_kinds_of_bad();
+    for bad in [&[choking][..], &[steady], &[choking, steady]] {
+        check_harm(0..60, Turns::Leaving(SHORT.start, SHORT.end), bad);
+    }
+}
+
+#[test]
+fn several_bad_peers_do_limited_harm_and_no_good_one_is_named() {
+    let [choking, steady] = two_kinds_of_bad();
+    for third in [5, 100, 200] {
+        let bad = [choking, steady, Racer::bad(third)];
+        check_harm(0..20, Turns::Choking(SHORT.start, SHORT.end), &bad);
+        check_harm(0..20, Turns::Leaving(SHORT.start, SHORT.end), &bad);
+        check_harm(0..20, Turns::Always, &bad);
+    }
+}
+
+#[test]
+#[ignore = "takes minutes"]
+fn a_bad_peer_does_limited_harm_with_many_seeds() {
+    let [choking, steady] = two_kinds_of_bad();
+    for turns in [Turns::Choking, Turns::Leaving] {
+        let turns = turns(SHORT.start, SHORT.end);
+        for bad in [&[choking][..], &[steady], &[choking, steady]] {
+            check_harm(0..1000, turns, bad);
+        }
+    }
+}
+
+#[test]
+fn one_good_peer_that_comes_back_is_enough() {
+    // It never stays for long enough to send a whole piece.
+    let info = info(16 << 20, &[32 << 20]);
+    for turns in [Turns::Choking, Turns::Leaving] {
+        let turns = turns(SHORT.start, SHORT.end);
+        let races = for_seeds(0..60, |seed| {
+            Race::run_random(&info, seed, &crowd(seed, 1, turns, &[Racer::bad(20)]))
+        });
+        let time = middle_and_most(&races, |race| race.now.as_secs());
+        println!("{turns:?}: {time:?} s");
+        // Without the bad one, it takes up to 1300 seconds or so.
+        assert!(time.1 < 4000, "{time:?}");
+    }
+}
+
+#[test]
+fn silent_peers_do_not_keep_a_later_one_out_of_the_endgame() {
+    for blocks in [1, 4] {
+        let info = info(blocks * 16_384, &[blocks * 16_384]);
+        // Every one of the silent ones may let us wait once, three at a time.
+        for (silent, limits) in [(2, 0), (4, 1), (6, 2), (9, 3)] {
+            let mut speeds = vec![0; silent];
+            speeds.push(100);
+            let in_order = Race::run(&info, 1, &speeds, false);
+            println!("{blocks} blocks, {silent} silent: {in_order:?}");
+            assert!(in_order < s(limits * 60 + 5), "{in_order:?}");
+            let racers: Vec<Racer> = speeds.iter().copied().map(Racer::good).collect();
+            for seed in 0..60 {
+                let race = Race::run_random(&info, seed, &racers);
+                assert!(race.now < s(4 * 60), "{silent}, {seed}: {:?}", race.now);
+            }
         }
     }
 }

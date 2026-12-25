@@ -734,7 +734,7 @@ impl Picker {
                 self.looked += looked;
                 let guessed = known.best_speed == 0;
                 self.doubts.entry(index).or_default().guessed |= guessed;
-                self.take_from_slow(index, now);
+                self.take_from_slow(index, peer, now);
                 return found;
             }
         }
@@ -742,7 +742,7 @@ impl Picker {
         if let Some(index) = found
             && start_over
         {
-            self.take_from_stuck(index);
+            self.take_from_stuck(index, peer);
         }
         found
     }
@@ -1345,11 +1345,11 @@ impl Picker {
 
     /// Drops what there is of a begun piece because nobody who may go on with
     /// it can.
-    fn take_from_stuck(&mut self, index: u32) {
+    fn take_from_stuck(&mut self, index: u32, by: PeerKey) {
         let owner = self.forget(index).and_then(|begun| begun.owner);
         let doubt = self.doubts.entry(index).or_default();
         if doubt.is_open() {
-            doubt.take(owner);
+            doubt.take(owner, by);
         } else {
             doubt.pass();
         }
@@ -1358,9 +1358,9 @@ impl Picker {
 
     /// Drops what there is of a begun piece because somebody else is faster,
     /// and closes the requests for it.
-    fn take_from_slow(&mut self, index: u32, now: Duration) {
+    fn take_from_slow(&mut self, index: u32, by: PeerKey, now: Duration) {
         if let Some(begun) = self.forget(index) {
-            self.doubts.entry(index).or_default().take(begun.owner);
+            self.doubts.entry(index).or_default().take(begun.owner, by);
             for (peer, block) in begun.waiting() {
                 if let Some(known) = self.peers.get_mut(&peer) {
                     known.requests.remove(&block);

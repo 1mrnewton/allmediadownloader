@@ -35,8 +35,8 @@ pub(super) struct Doubt {
     taken: u8,
     /// One of those times it went to a peer of unknown speed.
     pub(super) guessed: bool,
-    /// The connected peers it was taken from, the one that lost it last at
-    /// the end.
+    /// The connected peers it was taken from and that did not get it back, the
+    /// one that lost it last at the end.
     lost: Vec<PeerKey>,
 }
 
@@ -56,16 +56,17 @@ impl Doubt {
         self.passed = self.passed.saturating_add(1);
     }
 
-    /// The piece was taken from its owner, if it had one.
-    pub(super) fn take(&mut self, owner: Option<PeerKey>) {
+    /// The piece was taken from its owner, if it had one, for `peer`.
+    pub(super) fn take(&mut self, owner: Option<PeerKey>, peer: PeerKey) {
         self.taken = self.taken.saturating_add(1);
+        self.forget(peer);
         if let Some(owner) = owner {
             self.forget(owner);
             self.lost.push(owner);
         }
     }
 
-    /// The peer has left.
+    /// The peer has left, or has the piece again.
     pub(super) fn forget(&mut self, peer: PeerKey) {
         self.lost.retain(|lost| *lost != peer);
     }
@@ -151,19 +152,20 @@ mod tests {
         let mut doubt = Doubt::default();
         let waits = |doubt: &Doubt| [A, B, C].map(|peer| doubt.wait(peer));
         assert_eq!(waits(&doubt), [s(10); 3]);
-        doubt.take(Some(A));
+        doubt.take(Some(A), B);
         assert_eq!(waits(&doubt), [s(20), s(10), s(10)]);
-        doubt.take(Some(B));
+        doubt.take(Some(B), C);
         assert_eq!(waits(&doubt), [s(20), s(30), s(10)]);
-        // From the third time on it takes twice as long each time.
-        doubt.take(Some(A));
-        assert_eq!(waits(&doubt), [s(60), s(40), s(20)]);
-        doubt.take(None);
-        assert_eq!(waits(&doubt), [s(120), s(80), s(40)]);
+        // From the third time on it takes twice as long each time. Whoever
+        // has the piece does not wait for it.
+        doubt.take(Some(C), A);
+        assert_eq!(waits(&doubt), [s(20), s(40), s(60)]);
+        doubt.take(None, A);
+        assert_eq!(waits(&doubt), [s(40), s(80), s(120)]);
         doubt.forget(B);
-        assert_eq!(waits(&doubt), [s(80), s(40), s(40)]);
+        assert_eq!(waits(&doubt), [s(40), s(40), s(80)]);
         for _ in 0..1000 {
-            doubt.take(Some(A));
+            doubt.take(Some(A), B);
         }
         assert!(doubt.wait(A) > doubt.wait(B));
     }
