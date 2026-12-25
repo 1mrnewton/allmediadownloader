@@ -20,11 +20,33 @@ use allmedia_testkit::{Page, ServerConfig, serve, serve_pages};
 
 const KIB: usize = 1024;
 
-fn temp_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("allmedia-core-{name}-{}", std::process::id()));
+/// A folder for one test, inside the build's `target/` folder so nothing is
+/// written elsewhere on the machine. It is deleted when the test passes and
+/// kept for a look when it fails.
+struct TestDir(PathBuf);
+
+impl std::ops::Deref for TestDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+fn temp_dir(name: &str) -> TestDir {
+    let dir =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("core-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    TestDir(dir)
 }
 
 fn config(dir: &Path) -> CoreConfig {
