@@ -1,27 +1,745 @@
-//! Pinterest pins (pinterest.com, pin.it).
-//!
-//! Not built yet: this placeholder claims no link, so nothing reaches it.
+//! Pinterest pins (pinterest.com, pin.it). See `docs/extractors/pinterest.md`.
 
-use allmedia_extract::{BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Url};
+use allmedia_extract::{
+    BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, host_matches,
+    types::{Author, FileInfo, Format, MediaInfo, Playlist, PlaylistEntry, Protocol, Thumbnail},
+    util::{ext_from_url, link, new_format, new_media, text, title_from_text},
+};
+use serde_json::{Value, json};
 
-/// Pinterest pins (pinterest.com, pin.it).
+const ID: &str = "pinterest";
+
+/// Defaults for values kept in the [`PatchSet`].
+const API_BASE: &str = "https://www.pinterest.com";
+const FIELD_SET: &str = "unauth_react_main_pin";
+/// The page of the site's own web app that the request claims to come from.
+/// Without one the site answers 403.
+const HANDLER: &str = "www/pin/[id].js";
+const HANDLER_HEADER: &str = "X-Pinterest-PWS-Handler";
+
+/// Longest title made from a description.
+const TITLE_CHARS: usize = 80;
+
+/// Pinterest pins (pinterest.com, pin.it): videos, pictures and players of
+/// other sites.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Pinterest;
 
+/// The pin exists, so "not found" would be wrong.
+const VEILED: ExtractError =
+    ExtractError::NotSupported("Pinterest links with an id that starts with e1_");
+
+/// What a Pinterest link points at.
+#[derive(Debug, PartialEq, Eq)]
+enum Link {
+    /// The pin with this id.
+    Pin(String),
+    /// A pin named by the kind of id that signed-out visitors see in search
+    /// results. The pin request doesn't know these.
+    Veiled,
+    /// A `pin.it` link, which redirects to a pin (or to something else).
+    Short,
+}
+
+fn classify(url: &Url) -> Option<Link> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = url.host_str()?;
+    let parts: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
+    if matches!(host, "pin.it" | "www.pin.it") {
+        return match parts.as_slice() {
+            [code] if code.bytes().all(|b| b.is_ascii_alphanumeric()) => Some(Link::Short),
+            _ => None,
+        };
+    }
+    if !is_pinterest(host) {
+        return None;
+    }
+    // Shared links go on after the id: `/pin/<id>/sent/`.
+    match parts.as_slice() {
+        ["pin", name, ..] if name.starts_with("e1_") => Some(Link::Veiled),
+        ["pin", name, ..] => pin_id(name).map(Link::Pin),
+        _ => None,
+    }
+}
+
+/// The id in `<id>` or `<words-of-the-title>--<id>`.
+fn pin_id(name: &str) -> Option<String> {
+    let id = name.rsplit_once("--").map_or(name, |(_, id)| id);
+    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then(|| id.to_owned())
+}
+
+/// `pinterest.<tld>` with any subdomain, where the TLD is `com`, `info`, a
+/// country (`de`) or a country's commercial zone (`co.uk`, `com.au`).
+fn is_pinterest(host: &str) -> bool {
+    let labels: Vec<&str> = host.split('.').collect();
+    let country = |s: &str| s.len() == 2 && s.bytes().all(|b| b.is_ascii_alphabetic());
+    match labels.as_slice() {
+        [.., "pinterest", "com" | "info"] => true,
+        [.., "pinterest", tld] => country(tld),
+        [.., "pinterest", "co" | "com", tld] => country(tld),
+        _ => false,
+    }
+}
+
 impl Extractor for Pinterest {
     fn id(&self) -> &'static str {
-        "pinterest"
+        ID
     }
 
-    fn matches(&self, _url: &Url) -> bool {
-        false
+    fn matches(&self, url: &Url) -> bool {
+        classify(url).is_some()
     }
 
     fn extract<'a>(
         &'a self,
-        _cx: &'a ExtractCx,
+        cx: &'a ExtractCx,
         url: &'a Url,
     ) -> BoxFuture<'a, Result<Extraction, ExtractError>> {
-        Box::pin(async move { Err(ExtractError::Unsupported(url.clone())) })
+        Box::pin(async move {
+            let id = match classify(url) {
+                Some(Link::Pin(id)) => id,
+                Some(Link::Short) => {
+                    // Only where it leads matters, not the page.
+                    let response = cx.get(url, &[]).await.map_err(explain)?;
+                    behind_short_link(response.url())?
+                }
+                Some(Link::Veiled) => return Err(VEILED),
+                None => return Err(ExtractError::Unsupported(url.clone())),
+            };
+            let request = pin_request(&id, cx.patches())?;
+            let headers = [(HANDLER_HEADER, cx.patches().str(ID, "handler", HANDLER))];
+            let reply: Value = cx.get_json(ID, &request, &headers).await.map_err(explain)?;
+            from_reply(&reply, &id)
+        })
+    }
+}
+
+/// The pin a short link led to. A code that doesn't exist leads to the
+/// site's front page.
+fn behind_short_link(target: &Url) -> Result<String, ExtractError> {
+    match classify(target) {
+        Some(Link::Pin(id)) => Ok(id),
+        Some(Link::Veiled) => Err(VEILED),
+        _ if target.path().len() > 1 => {
+            Err(ExtractError::NotSupported("Pinterest boards and profiles"))
+        }
+        _ => Err(ExtractError::NotFound),
+    }
+}
+
+fn pin_request(id: &str, patches: &PatchSet) -> Result<Url, ExtractError> {
+    let base = patches.str(ID, "api_base", API_BASE).trim_end_matches('/');
+    let mut url = Url::parse(&format!("{base}/resource/PinResource/get/"))
+        .map_err(|e| ExtractError::parse(ID, format!("api_base: {e}")))?;
+    let field_set = patches.str(ID, "field_set", FIELD_SET);
+    let data = json!({ "options": { "field_set_key": field_set, "id": id } });
+    url.query_pairs_mut().append_pair("data", &data.to_string());
+    Ok(url)
+}
+
+fn explain(e: ExtractError) -> ExtractError {
+    e.http_status().and_then(refusal).unwrap_or(e)
+}
+
+/// What a status means, whether it is the reply's own or stated inside it.
+fn refusal(status: u16) -> Option<ExtractError> {
+    Some(match status {
+        401 => ExtractError::LoginRequired,
+        // Also the answer when the site no longer likes how we ask.
+        403 => ExtractError::Refused(
+            "Pinterest turned the request down, the pin may need signing in".into(),
+        ),
+        404 => ExtractError::NotFound,
+        429 => ExtractError::RateLimited,
+        _ => return None,
+    })
+}
+
+/// One thing to download on a pin.
+#[derive(Debug)]
+enum Item {
+    Video(Video),
+    Picture(Url),
+}
+
+#[derive(Debug)]
+struct Video {
+    formats: Vec<Format>,
+    duration_ms: Option<u64>,
+    thumbnail: Option<Url>,
+}
+
+/// Reads the pin from the reply to a pin request. No I/O.
+fn from_reply(reply: &Value, id: &str) -> Result<Extraction, ExtractError> {
+    let response = &reply["resource_response"];
+    if let Some(status) = response["error"]["http_status"].as_u64() {
+        return Err(u16::try_from(status)
+            .ok()
+            .and_then(refusal)
+            .unwrap_or_else(|| ExtractError::parse(ID, format!("error {status}"))));
+    }
+    let pin = &response["data"];
+    if pin["id"].is_null() {
+        return Err(ExtractError::parse(ID, "no pin in the reply"));
+    }
+    let page = Url::parse(&format!("https://www.pinterest.com/pin/{id}/"))
+        .map_err(|e| ExtractError::parse(ID, format!("pin id: {e}")))?;
+
+    let mut items = items(pin);
+    if items.iter().all(|i| matches!(i, Item::Picture(_)))
+        && let Some(player) = other_sites_player(pin)
+    {
+        return Ok(Extraction::Redirect(player));
+    }
+    let title = title(pin).unwrap_or_else(|| format!("Pinterest pin {id}"));
+    match items.len() {
+        0 => Err(ExtractError::NoMedia(page)),
+        1 => Ok(match items.remove(0) {
+            Item::Video(video) => {
+                Extraction::Media(Box::new(media(pin, id.to_owned(), title, page, video)))
+            }
+            Item::Picture(url) => {
+                let ext = ext_from_url(&url).unwrap_or_else(|| "jpg".into());
+                let name = format!("{title}.{ext}");
+                Extraction::File(Box::new(FileInfo::new(ID, name, url, page)))
+            }
+        }),
+        _ => Ok(Extraction::Playlist(Playlist {
+            extractor: ID.into(),
+            id: id.to_owned(),
+            title: Some(title.clone()),
+            webpage_url: page.clone(),
+            entries: items
+                .into_iter()
+                .enumerate()
+                .map(|(i, item)| match item {
+                    Item::Picture(url) => PlaylistEntry::Url { url },
+                    Item::Video(video) => {
+                        let n = i + 1;
+                        PlaylistEntry::Media(Box::new(media(
+                            pin,
+                            format!("{id}-{n}"),
+                            format!("{title} ({n})"),
+                            page.clone(),
+                            video,
+                        )))
+                    }
+                })
+                .collect(),
+        })),
+    }
+}
+
+/// What the pin holds: the slots of a carousel, the pages of a story, or
+/// the one video or picture.
+fn items(pin: &Value) -> Vec<Item> {
+    let slots: Vec<Item> = pin["carousel_data"]["carousel_slots"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|slot| {
+            video(&slot["videos"]["video_list"])
+                .map(Item::Video)
+                .or_else(|| largest_picture(&slot["images"]).map(Item::Picture))
+        })
+        .collect();
+    if slots.len() > 1 {
+        return slots;
+    }
+    let pages: Vec<Item> = pin["story_pin_data"]["pages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(story_page)
+        .collect();
+    if pages.len() > 1 {
+        return pages;
+    }
+    // A single item is described best by the pin itself; its picture comes
+    // in the original size there.
+    video(&pin["videos"]["video_list"])
+        .map(Item::Video)
+        .or_else(|| {
+            pages
+                .into_iter()
+                .chain(slots)
+                .find(|i| matches!(i, Item::Video(_)))
+        })
+        .or_else(|| largest_picture(&pin["images"]).map(Item::Picture))
+        .into_iter()
+        .collect()
+}
+
+/// The videos on a story page, or its picture if it has none.
+fn story_page(page: &Value) -> Vec<Item> {
+    let videos: Vec<Item> = page["blocks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|block| video(&block["video"]["video_list"]))
+        .map(Item::Video)
+        .collect();
+    if videos.is_empty() {
+        return largest_picture(&page["image"]["images"])
+            .map(Item::Picture)
+            .into_iter()
+            .collect();
+    }
+    videos
+}
+
+fn video(list: &Value) -> Option<Video> {
+    let mut variants: Vec<(&String, &Value, Url)> = list
+        .as_object()?
+        .iter()
+        .filter_map(|(key, v)| Some((key, v, link(&v["url"])?)))
+        .collect();
+    // Worst to best. Streams come before files, which download today. The
+    // numbered V_EXP encodings get better with the number, and state the size
+    // of the upload whatever their own, so on a tie the full one goes last.
+    variants.sort_by_key(|(key, v, url)| {
+        (
+            !is_stream(key, url),
+            v["height"].as_u64(),
+            encoding(key).is_none(),
+            encoding(key),
+            key.as_str(),
+        )
+    });
+
+    let mut formats: Vec<Format> = Vec::new();
+    for (key, v, url) in &variants {
+        // Two names for one file: keep the later, better one.
+        formats.retain(|f| f.url != *url);
+        let id = key.to_ascii_lowercase();
+        formats.push(if is_stream(key, url) {
+            // The stream's own ladder has the sizes; the ones stated here are
+            // those of the upload.
+            Format {
+                ext: "mp4".into(),
+                protocol: if ext_from_url(url).as_deref() == Some("mpd") {
+                    Protocol::Dash
+                } else {
+                    Protocol::Hls
+                },
+                ..new_format(id, url.clone(), "mp4")
+            }
+        } else {
+            let ext = ext_from_url(url).unwrap_or_else(|| "mp4".into());
+            // The numbered encodings state the size of the upload, not theirs.
+            let stated = |side: &str| size(&v[side]).filter(|_| encoding(key).is_none());
+            Format {
+                width: stated("width"),
+                height: stated("height"),
+                ..new_format(id, url.clone(), &ext)
+            }
+        });
+    }
+    (!formats.is_empty()).then(|| Video {
+        formats,
+        duration_ms: variants
+            .iter()
+            .find_map(|(_, v, _)| v["duration"].as_f64())
+            .filter(|d| *d > 0.0)
+            .map(|d| d.round() as u64),
+        thumbnail: variants.iter().find_map(|(_, v, _)| link(&v["thumbnail"])),
+    })
+}
+
+/// The number of a `V_EXP<n>` encoding.
+fn encoding(key: &str) -> Option<u32> {
+    key.strip_prefix("V_EXP")?.parse().ok()
+}
+
+fn is_stream(key: &str, url: &Url) -> bool {
+    key.contains("HLS") || matches!(ext_from_url(url).as_deref(), Some("m3u8" | "mpd"))
+}
+
+/// The biggest of a set of copies of one picture.
+fn largest_picture(images: &Value) -> Option<Url> {
+    images
+        .as_object()?
+        .values()
+        .filter_map(|i| {
+            let area = i["width"].as_u64()?.saturating_mul(i["height"].as_u64()?);
+            Some((area, link(&i["url"])?))
+        })
+        .max_by_key(|(area, url)| (*area, url.path().starts_with("/originals/")))
+        .map(|(_, url)| url)
+}
+
+/// The player of another site, for a pin that only shows it.
+fn other_sites_player(pin: &Value) -> Option<Url> {
+    // GIF pins name their own file here.
+    link(&pin["embed"]["src"])
+        .filter(|url| !host_matches(url, "pinimg.com") && !url.host_str().is_some_and(is_pinterest))
+}
+
+fn title(pin: &Value) -> Option<String> {
+    ["title", "grid_title", "description"]
+        .iter()
+        .find_map(|k| text(&pin[*k]))
+        .and_then(|t| title_from_text(&t, TITLE_CHARS))
+        .or_else(|| Some(format!("{} on Pinterest", uploader(pin)?.name)))
+}
+
+fn uploader(pin: &Value) -> Option<Author> {
+    let pinner = &pin["pinner"];
+    let username = text(&pinner["username"]);
+    Some(Author {
+        name: text(&pinner["full_name"]).or_else(|| username.clone())?,
+        url: username
+            .as_deref()
+            .and_then(|u| Url::parse(&format!("https://www.pinterest.com/{u}/")).ok()),
+        id: username,
+    })
+}
+
+fn media(pin: &Value, id: String, title: String, page: Url, video: Video) -> MediaInfo {
+    let mut info = new_media(ID, id, title, page, video.formats);
+    info.description = text(&pin["description"]);
+    info.timestamp = pin["created_at"].as_str().and_then(unix_time);
+    info.duration_ms = video.duration_ms;
+    info.uploader = uploader(pin);
+    info.thumbnails = video
+        .thumbnail
+        .map(|url| Thumbnail {
+            url,
+            width: None,
+            height: None,
+        })
+        .into_iter()
+        .collect();
+    info
+}
+
+/// Unix seconds from a mail-style time: `Thu, 25 Jun 2020 08:27:02 +0000`.
+fn unix_time(s: &str) -> Option<i64> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let small = |s: &str, max: i64| s.parse::<i64>().ok().filter(|n| (0..=max).contains(n));
+    let (_, rest) = s.split_once(',')?;
+    let [day, month, year, clock, zone] = *rest.split_whitespace().collect::<Vec<_>>() else {
+        return None;
+    };
+    // The site always writes UTC.
+    if !matches!(zone, "+0000" | "GMT" | "UTC") {
+        return None;
+    }
+    let day = small(day, 31)?;
+    let month = MONTHS.iter().position(|m| *m == month)? as i64 + 1;
+    let year = small(year, 9999)?;
+    let mut clock = clock.splitn(3, ':').map(|n| small(n, 60));
+    let (hour, minute, second) = (clock.next()??, clock.next()??, clock.next()??);
+
+    // Days since 1970-01-01, counting years from March so that a leap day
+    // comes last.
+    let (y, m) = if month > 2 {
+        (year, month - 3)
+    } else {
+        (year - 1, month + 9)
+    };
+    let days =
+        365 * y + y.div_euclid(4) - y.div_euclid(100) + y.div_euclid(400) + (153 * m + 2) / 5 + day
+            - 1
+            - 719_468;
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second)
+}
+
+fn size(v: &Value) -> Option<u32> {
+    v.as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|n| *n > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use allmedia_extract::{Selection, Selector, types::FormatKind};
+
+    fn url(s: &str) -> Url {
+        Url::parse(s).expect("url")
+    }
+
+    #[test]
+    fn links() {
+        let pin = |id: &str| Some(Link::Pin(id.into()));
+        for (link, want) in [
+            (
+                "https://www.pinterest.com/pin/1000000000000001/",
+                pin("1000000000000001"),
+            ),
+            (
+                "https://pinterest.com/pin/1000000000000001",
+                pin("1000000000000001"),
+            ),
+            (
+                "https://co.pinterest.com/pin/1000000000000001/",
+                pin("1000000000000001"),
+            ),
+            (
+                "https://www.pinterest.de/pin/1000000000000001/",
+                pin("1000000000000001"),
+            ),
+            (
+                "https://pinterest.co.uk/pin/1000000000000001/",
+                pin("1000000000000001"),
+            ),
+            (
+                "https://www.pinterest.com.au/pin/1000000000000001/",
+                pin("1000000000000001"),
+            ),
+            (
+                "https://www.pinterest.com/pin/a-walk-by-the-sea--1000000000000001/",
+                pin("1000000000000001"),
+            ),
+            (
+                "https://www.pinterest.com/pin/1000000000000001/sent/?invite_code=abc",
+                pin("1000000000000001"),
+            ),
+            (
+                "https://www.pinterest.com/pin/e1_AbC-d--9_x/",
+                Some(Link::Veiled),
+            ),
+            ("https://pin.it/4AbCdEfGh", Some(Link::Short)),
+            ("https://pin.it/", None),
+            ("https://pin.it/a/b", None),
+            ("https://www.pinterest.com/", None),
+            ("https://www.pinterest.com/sample/", None),
+            ("https://www.pinterest.com/sample/a-board/", None),
+            ("https://www.pinterest.com/search/pins/?q=sea", None),
+            ("https://www.pinterest.com/pin/create/button/", None),
+            ("https://pinterest.com.example/pin/1/", None),
+            ("https://pinterest.com.evil.io/pin/1/", None),
+            ("https://notpinterest.com/pin/1/", None),
+            ("https://my-pinterest.com/pin/1/", None),
+            ("https://pinterest.example.com/pin/1/", None),
+            ("https://notpin.it/4AbCdEfGh", None),
+            ("ftp://www.pinterest.com/pin/1/", None),
+        ] {
+            assert_eq!(classify(&url(link)), want, "{link}");
+        }
+    }
+
+    const VIDEO: &str = include_str!("../tests/fixtures/pinterest-video.json");
+    const STORY: &str = include_str!("../tests/fixtures/pinterest-story.json");
+    const CAROUSEL: &str = include_str!("../tests/fixtures/pinterest-carousel.json");
+    const PICTURE: &str = include_str!("../tests/fixtures/pinterest-picture.json");
+    const EMBED: &str = include_str!("../tests/fixtures/pinterest-embed.json");
+    const GONE: &str = include_str!("../tests/fixtures/pinterest-not-found.json");
+    const PIN: &str = "1000000000000001";
+
+    fn reply(s: &str) -> Value {
+        serde_json::from_str(s).expect("json")
+    }
+
+    fn ids(info: &MediaInfo) -> Vec<&str> {
+        info.formats.iter().map(|f| f.id.as_str()).collect()
+    }
+
+    #[test]
+    fn short_links_lead_to_pins() {
+        let behind = |s: &str| behind_short_link(&url(s));
+        assert_eq!(
+            behind("https://www.pinterest.com/pin/1000000000000001/sent/?sfo=1").ok(),
+            Some(PIN.to_owned())
+        );
+        assert!(matches!(
+            behind("https://www.pinterest.com/"),
+            Err(ExtractError::NotFound)
+        ));
+        assert!(matches!(
+            behind("https://www.pinterest.com/sample/a-board/"),
+            Err(ExtractError::NotSupported(_))
+        ));
+        assert!(matches!(
+            behind("https://www.pinterest.com/pin/e1_AbC/"),
+            Err(ExtractError::NotSupported(what)) if what.contains("e1_")
+        ));
+    }
+
+    #[test]
+    fn reads_a_video_pin() {
+        let Ok(Extraction::Media(info)) = from_reply(&reply(VIDEO), PIN) else {
+            panic!("expected media");
+        };
+        assert_eq!(info.id, PIN);
+        assert_eq!(info.title, "Paper boat");
+        assert_eq!(
+            info.webpage_url.as_str(),
+            "https://www.pinterest.com/pin/1000000000000001/"
+        );
+        assert_eq!(
+            info.description.as_deref(),
+            Some("How to fold a paper boat.")
+        );
+        assert_eq!(info.duration_ms, Some(57_700));
+        assert_eq!(info.timestamp, Some(1_593_073_622));
+        let uploader = info.uploader.as_ref().expect("uploader");
+        assert_eq!(uploader.name, "Sample Pinner");
+        assert_eq!(uploader.id.as_deref(), Some("samplepinner"));
+        assert_eq!(info.thumbnails.len(), 1);
+
+        // Both HLS variants are the same stream, so it is listed once.
+        assert_eq!(ids(&info), ["v_hlsv4", "v_720p"]);
+        assert_eq!(info.formats[0].protocol, Protocol::Hls);
+        assert_eq!(info.formats[0].kind, FormatKind::Muxed);
+        let file = &info.formats[1];
+        assert_eq!(file.protocol, Protocol::Http);
+        assert_eq!(file.kind, FormatKind::Muxed);
+        assert_eq!(file.ext, "mp4");
+        assert_eq!((file.width, file.height), (Some(1080), Some(1920)));
+    }
+
+    #[test]
+    fn encodings_are_ordered_by_number() {
+        let entry = |name: &str| {
+            json!({
+                "url": format!("https://v1.pinimg.com/{name}.mp4"),
+                "width": 640,
+                "height": 1138,
+            })
+        };
+        let list = json!({
+            "V_720P": entry("full"),
+            "V_EXP10": entry("t10"),
+            "V_EXP3": entry("t3"),
+            "V_EXP9": entry("t9"),
+        });
+        let video = video(&list).expect("video");
+        let ids: Vec<&str> = video.formats.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, ["v_exp3", "v_exp9", "v_exp10", "v_720p"]);
+    }
+
+    #[test]
+    fn a_story_with_several_pages_is_a_playlist() {
+        let mut story = reply(STORY);
+        let Ok(Extraction::Playlist(list)) = from_reply(&story, PIN) else {
+            panic!("expected a playlist");
+        };
+        assert_eq!(list.title.as_deref(), Some("Paper boat"));
+        let [
+            PlaylistEntry::Media(first),
+            PlaylistEntry::Url { url: picture },
+            PlaylistEntry::Media(last),
+        ] = list.entries.as_slice()
+        else {
+            panic!("{:?}", list.entries);
+        };
+        assert_eq!(first.id, "1000000000000001-1");
+        assert_eq!(first.title, "Paper boat (1)");
+        assert_eq!(ids(first), ["v_hlsv3_mobile", "v_exp3", "v_exp5", "v_exp7"]);
+        assert!(
+            first
+                .formats
+                .iter()
+                .all(|f| (f.width, f.height) == (None, None))
+        );
+        let selector = Selector::parse("b").expect("selector");
+        assert!(matches!(
+            selector.select(&first.formats, first.duration_ms),
+            Some(Selection::Single(f)) if f.id == "v_exp7"
+        ));
+        assert!(picture.path().starts_with("/originals/"), "{picture}");
+        assert_eq!(last.id, "1000000000000001-3");
+
+        // One page is just a video.
+        if let Some(pages) =
+            story["resource_response"]["data"]["story_pin_data"]["pages"].as_array_mut()
+        {
+            pages.truncate(1);
+        }
+        let Ok(Extraction::Media(info)) = from_reply(&story, PIN) else {
+            panic!("expected media");
+        };
+        assert_eq!(info.id, PIN);
+        assert_eq!(info.duration_ms, Some(14_900));
+    }
+
+    #[test]
+    fn a_carousel_is_a_playlist() {
+        let Ok(Extraction::Playlist(list)) = from_reply(&reply(CAROUSEL), PIN) else {
+            panic!("expected a playlist");
+        };
+        assert!(matches!(
+            list.entries.as_slice(),
+            [PlaylistEntry::Media(v), PlaylistEntry::Url { url }]
+                if v.formats.len() == 1 && url.path().starts_with("/736x/")
+        ));
+    }
+
+    #[test]
+    fn a_picture_is_a_file() {
+        let mut picture = reply(PICTURE);
+        let Ok(Extraction::File(file)) = from_reply(&picture, PIN) else {
+            panic!("expected a file");
+        };
+        assert_eq!(file.name, "Paper boat.png");
+        assert!(file.url.path().starts_with("/originals/"), "{}", file.url);
+
+        // Without words the pin is named after who pinned it.
+        for field in ["title", "grid_title", "description"] {
+            picture["resource_response"]["data"][field] = " ".into();
+        }
+        let Ok(Extraction::File(file)) = from_reply(&picture, PIN) else {
+            panic!("expected a file");
+        };
+        assert_eq!(file.name, "Sample Pinner on Pinterest.png");
+    }
+
+    #[test]
+    fn another_sites_player_is_handed_over() {
+        let mut pin = reply(EMBED);
+        assert!(matches!(
+            from_reply(&pin, PIN),
+            Ok(Extraction::Redirect(to)) if to.host_str() == Some("player.video.example")
+        ));
+        // A GIF pin names its own file there.
+        pin["resource_response"]["data"]["embed"]["src"] =
+            "https://i.pinimg.com/originals/aa/00/01/aa0001.gif".into();
+        assert!(matches!(from_reply(&pin, PIN), Ok(Extraction::File(_))));
+    }
+
+    #[test]
+    fn failures() {
+        assert!(matches!(
+            from_reply(&reply(GONE), PIN),
+            Err(ExtractError::NotFound)
+        ));
+        let mut refused = reply(GONE);
+        let mut with = |status: u16| {
+            refused["resource_response"]["error"]["http_status"] = status.into();
+            from_reply(&refused, PIN).expect_err("refused")
+        };
+        assert!(matches!(with(401), ExtractError::LoginRequired));
+        assert!(matches!(with(403), ExtractError::Refused(_)));
+        assert!(matches!(with(429), ExtractError::RateLimited));
+        assert!(matches!(with(500), ExtractError::Parse { .. }));
+
+        let err = from_reply(&reply("{}"), PIN).expect_err("unknown shape");
+        assert!(err.to_string().contains("may need an update"), "{err}");
+
+        let mut empty = reply(PICTURE);
+        empty["resource_response"]["data"]["images"] = Value::Null;
+        assert!(matches!(
+            from_reply(&empty, PIN),
+            Err(ExtractError::NoMedia(_))
+        ));
+    }
+
+    #[test]
+    fn times() {
+        for (s, want) in [
+            ("Thu, 01 Jan 1970 00:00:00 +0000", Some(0)),
+            ("Thu, 29 Feb 2024 12:00:00 +0000", Some(1_709_208_000)),
+            ("Thu, 29 Feb 2024 12:00:00 +0100", None),
+            ("Thu, 29 Foo 2024 12:00:00 +0000", None),
+            ("2024-02-29T12:00:00Z", None),
+        ] {
+            assert_eq!(unix_time(s), want, "{s}");
+        }
     }
 }

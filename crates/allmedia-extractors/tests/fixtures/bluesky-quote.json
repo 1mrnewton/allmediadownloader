@@ -1,0 +1,53 @@
+{
+  "thread": {
+    "$type": "app.bsky.feed.defs#threadViewPost",
+    "post": {
+      "uri": "at://did:plc:samplequoter000000000001/app.bsky.feed.post/3kquoting0001",
+      "author": {
+        "did": "did:plc:samplequoter000000000001",
+        "handle": "quoter.example",
+        "displayName": "",
+        "labels": []
+      },
+      "record": { "$type": "app.bsky.feed.post", "createdAt": "2025-01-02T03:04:05Z", "text": "Look at this" },
+      "embed": {
+        "$type": "app.bsky.embed.record#view",
+        "record": {
+          "$type": "app.bsky.embed.record#viewRecord",
+          "uri": "at://did:plc:sampleauthor000000000001/app.bsky.feed.post/3kvideo000001",
+          "author": {
+            "did": "did:plc:sampleauthor000000000001",
+            "handle": "sample.example",
+            "displayName": "Sample Author",
+            "labels": []
+          },
+          "value": {
+            "$type": "app.bsky.feed.post",
+            "createdAt": "2024-10-24T01:00:42.262Z",
+            "text": "The quoted video",
+            "embed": {
+              "$type": "app.bsky.embed.recordWithMedia",
+              "media": {
+                "$type": "app.bsky.embed.video",
+                "video": { "$type": "blob", "ref": { "$link": "bafkreiquotedvideo" }, "mimeType": "video/quicktime", "size": 1000 }
+              }
+            }
+          },
+          "embeds": [
+            {
+              "$type": "app.bsky.embed.recordWithMedia#view",
+              "media": {
+                "$type": "app.bsky.embed.video#view",
+                "cid": "bafkreiquotedvideo",
+                "playlist": "https://video.bsky.app/watch/did%3Aplc%3Asampleauthor000000000001/bafkreiquotedvideo/playlist.m3u8",
+                "aspectRatio": { "width": 16, "height": 9 }
+              },
+              "record": { "record": { "$type": "app.bsky.embed.record#viewNotFound", "notFound": true } }
+            }
+          ]
+        }
+      },
+      "labels": []
+    }
+  }
+}
