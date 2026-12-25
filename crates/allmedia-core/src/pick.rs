@@ -674,13 +674,16 @@ mod tests {
         };
         let mp4 = Pieces::In(Some(Container::Mp4));
         let ts = Pieces::In(Some(Container::Ts));
+        let webm = Pieces::In(Some(Container::WebM));
         let protected = Pieces::No(ExtractError::Drm.into());
         for (pieces, ffmpeg, expected) in [
             (vec![(1, mp4)], false, "high"),
-            (vec![(1, ts.clone())], true, "high"),
-            // A transport stream is for ffmpeg.
-            (vec![(1, ts.clone())], false, "low"),
-            (vec![(1, ts.clone()), (0, ts.clone())], false, "240"),
+            (vec![(1, ts.clone())], false, "high"),
+            (vec![(1, ts)], true, "high"),
+            (vec![(1, webm.clone())], true, "high"),
+            // WebM is for ffmpeg.
+            (vec![(1, webm.clone())], false, "low"),
+            (vec![(1, webm.clone()), (0, webm.clone())], false, "240"),
             // What is not protected is there for everybody.
             (vec![(1, protected.clone()), (0, protected)], true, "240"),
         ] {
@@ -690,7 +693,7 @@ mod tests {
         }
 
         let only = info(vec![hls("high", FormatKind::Muxed, Some(720))]);
-        let playlists = read(&[(1, ts)]);
+        let playlists = read(&[(1, webm)]);
         let selector = Selector::parse(DEFAULT_FORMAT).unwrap();
         let offered = Offered::new(&only, &kit, &playlists);
         let failure = offered.pick(&selector).unwrap_err();
