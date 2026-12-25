@@ -327,8 +327,6 @@ async fn patches_change_the_request_and_the_reading() {
             ("watch_url", &moved_url),
             ("player_marker", "ytNewName"),
             ("language", "en-GB"),
-            ("user_agent", "PatchedAgent/2.0"),
-            ("cookie", "CHOICE=made"),
         ],
     );
     let err = extract(&patched, link).await.expect_err("no links");
@@ -336,15 +334,7 @@ async fn patches_change_the_request_and_the_reading() {
 
     let first = &server.requests_to("/watch?v=jNQXAC9IVRw")[0];
     assert_eq!(first.header("Accept-Language"), Some("en"));
-    assert_eq!(first.header("Cookie"), None);
-    assert!(
-        first
-            .header("User-Agent")
-            .is_some_and(|agent| agent != "PatchedAgent/2.0")
-    );
     let asked = server.requests_to("/v2/watch?v=jNQXAC9IVRw");
     assert_eq!(asked.len(), 2);
     assert_eq!(asked[1].header("Accept-Language"), Some("en-GB"));
-    assert_eq!(asked[1].header("User-Agent"), Some("PatchedAgent/2.0"));
-    assert_eq!(asked[1].header("Cookie"), Some("CHOICE=made"));
 }

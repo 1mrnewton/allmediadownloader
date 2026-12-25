@@ -133,16 +133,10 @@ fn watch_request(id: &str, patches: &PatchSet) -> Result<Url, ExtractError> {
     Ok(url)
 }
 
-fn request_headers(patches: &PatchSet) -> Vec<(&'static str, &str)> {
-    let mut headers = vec![("Accept-Language", patches.str(ID, "language", LANGUAGE))];
-    // Empty: the client's own user agent, and no cookie.
-    for (header, name) in [("User-Agent", "user_agent"), ("Cookie", "cookie")] {
-        let value = patches.str(ID, name, "");
-        if !value.is_empty() {
-            headers.push((header, value));
-        }
-    }
-    headers
+/// The language, and nothing about who asks: no cookie, and the client's own
+/// user agent.
+fn request_headers(patches: &PatchSet) -> [(&'static str, &str); 1] {
+    [("Accept-Language", patches.str(ID, "language", LANGUAGE))]
 }
 
 fn explain(e: ExtractError) -> ExtractError {
@@ -665,18 +659,9 @@ mod tests {
 
         patches.set(ID, "watch_url", "http://127.0.0.1:9/w".into());
         patches.set(ID, "language", "en-GB".into());
-        patches.set(ID, "user_agent", "Test/1".into());
-        patches.set(ID, "cookie", "a=b".into());
         let request = watch_request("jNQXAC9IVRw", &patches).expect("request");
         assert_eq!(request.as_str(), "http://127.0.0.1:9/w?v=jNQXAC9IVRw");
-        assert_eq!(
-            request_headers(&patches),
-            [
-                ("Accept-Language", "en-GB"),
-                ("User-Agent", "Test/1"),
-                ("Cookie", "a=b")
-            ]
-        );
+        assert_eq!(request_headers(&patches), [("Accept-Language", "en-GB")]);
 
         patches.set(ID, "watch_url", "not a link".into());
         assert!(matches!(
