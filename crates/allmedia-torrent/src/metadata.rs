@@ -90,7 +90,8 @@
 //!   come from it for 10 seconds, however many answers it owes, so a slow peer
 //!   that keeps sending is not. A silent one gets one more request and twice
 //!   as long, as it may have forgotten the others. After the third silence in
-//!   a row it is given up, until something comes from it after all.
+//!   a row it is given up, until something comes from it after all. Its copy
+//!   is kept until then, unless others need the memory.
 //! - It is not asked twice for the same piece while there is another. What it
 //!   owes is in its queue, and the same again would only make that longer.
 //! - Others are asked for a piece that was asked for 10 seconds ago, but

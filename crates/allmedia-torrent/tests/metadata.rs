@@ -392,6 +392,25 @@ struct Line {
     lies: bool,
     /// When the peer arrives, in seconds.
     from: u32,
+    /// It sends for 40 seconds, then nothing for 80, and so on.
+    pauses: bool,
+}
+
+impl Line {
+    /// When something is through that takes this many seconds, sent from `now`
+    /// on.
+    fn through(&self, now: Duration, mut takes: f64) -> Duration {
+        let mut now = now.as_secs_f64();
+        loop {
+            let left = (40.0 - now % 120.0).max(0.0);
+            if !self.pauses || takes <= left {
+                break;
+            }
+            takes -= left;
+            now = (now / 120.0).floor() * 120.0 + 120.0;
+        }
+        Duration::from_secs_f64(now + takes)
+    }
 }
 
 fn line(speed: u32) -> Line {
@@ -400,6 +419,7 @@ fn line(speed: u32) -> Line {
         forgets: 0,
         lies: false,
         from: 0,
+        pauses: false,
     }
 }
 
@@ -423,7 +443,7 @@ fn on_lines(raw: &[u8], lines: &[Line]) -> (f64, u32) {
     let sent_at = |peer: usize, piece, now| {
         let length = MetadataMessage::piece_len(size, piece).expect("it is one of them");
         let line: &Line = &lines[peer];
-        now + Duration::from_secs_f64(f64::from(length) / f64::from(line.speed))
+        line.through(now, f64::from(length) / f64::from(line.speed))
     };
     let mut coming: BTreeSet<(Duration, usize)> = lines
         .iter()
@@ -606,6 +626,33 @@ fn a_fast_peer_gets_the_memory_that_slow_ones_hold() {
         let (time, _) = on_lines(&raw, &lines);
         assert!(time < f64::from(from) + 12.0, "{from}: {time} s");
     }
+}
+
+/// A peer that says nothing for more than a minute is given up, but what it
+/// has sent is not lost when it goes on.
+#[test]
+fn peers_that_are_silent_for_long_get_through_beside_a_liar() {
+    let raw = info(20_000, 9);
+    for speed in [100, 150, 200, 240] {
+        let best = raw.len() as f64 / f64::from(speed);
+        for lines in [
+            &[line(speed), liar(speed)][..],
+            &[liar(speed), line(speed)],
+            &[line(speed), liar(50_000)],
+        ] {
+            let (time, _) = on_lines(&raw, lines);
+            // What both were asked for at the end counted only once, so the
+            // honest one has to send that again.
+            assert!(time < 1.35 * best, "{lines:?}: {time} s, not {best} s");
+        }
+    }
+    let pauses = Line {
+        pauses: true,
+        ..line(2_000)
+    };
+    let (time, _) = on_lines(&raw, &[pauses, liar(2_000)]);
+    let best = 3.0 * raw.len() as f64 / 2_000.0;
+    assert!(time < 1.1 * best, "{time} s, not {best} s");
 }
 
 /// Asks until there is nothing more to ask. Findings go into `faults`.

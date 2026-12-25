@@ -155,7 +155,8 @@ struct Sum<K> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
     Useful,
-    /// Not asked any more, but what it still sends is welcome.
+    /// Not asked any more, but what it still sends is welcome. Its copy is
+    /// kept for that, as long as nobody else needs the memory.
     GivenUp,
     /// Has been named. Nothing from it counts.
     Bad,
@@ -230,11 +231,6 @@ impl<K: Copy + Eq> Peer<K> {
     /// The most requests it ever gets.
     fn allowance(&self) -> u32 {
         4 * piece_count(self.size) + 16
-    }
-
-    fn give_up(&mut self) {
-        self.state = State::GivenUp;
-        self.own = Assembly::default();
     }
 
     /// The requests that are expected to be answered.
@@ -320,10 +316,11 @@ impl<K: Copy + Eq> Peer<K> {
     }
 }
 
-/// How much a copy deserves its memory: the smaller the more. Copies of a
-/// size that nobody claims now come last, then the larger sizes, and of one
-/// size those that will take the longest. Slow peers cannot keep the memory
-/// from a fast one that way, however much of it they have filled.
+/// How much a copy deserves its memory: the smaller the more. Copies of peers
+/// that were given up, and of a size that nobody claims now, come last, then
+/// the larger sizes, and of one size those that will take the longest. Slow
+/// peers cannot keep the memory from a fast one that way, however much of it
+/// they have filled.
 type Rank<K> = (bool, u32, Duration, Option<K>);
 
 impl<K: Copy + Ord> Fetch<K> {
@@ -452,7 +449,7 @@ impl<K: Copy + Ord> Fetch<K> {
             sender.rest_until = self.now + REST * (1 << sender.refusals.min(MAX_REFUSALS));
             sender.refusals += 1;
             if sender.refusals >= MAX_REFUSALS {
-                sender.give_up();
+                sender.state = State::GivenUp;
             }
         }
     }
@@ -563,7 +560,7 @@ impl<K: Copy + Ord> Fetch<K> {
                 hash: InfoHash::of(&data),
             });
             if let Some(sender) = self.peers.get_mut(&from)
-                && sender.state == State::Useful
+                && sender.state != State::Bad
             {
                 sender.own.add(piece, from, data);
             }
@@ -638,7 +635,7 @@ impl<K: Copy + Ord> Fetch<K> {
             peer.silent += u32::from(silent);
             let spent = peer.asked >= peer.allowance() && peer.open() == 0;
             if peer.silent >= MAX_SILENT || spent {
-                peer.give_up();
+                peer.state = State::GivenUp;
             }
         }
     }
@@ -782,7 +779,10 @@ impl<K: Copy + Ord> Fetch<K> {
         let peers = self.peers.iter();
         let own = peers
             .filter(|(_, peer)| peer.own.len() > 0)
-            .map(|(key, peer)| (false, peer.size, peer.needs(self.now), Some(*key)));
+            .map(|(key, peer)| {
+                let given_up = peer.state != State::Useful;
+                (given_up, peer.size, peer.needs(self.now), Some(*key))
+            });
         shared.chain(own).max()
     }
 
