@@ -1,8 +1,19 @@
 use std::time::Duration;
 
-use reqwest::{StatusCode, header::HeaderMap};
+use reqwest::{Method, StatusCode, header::HeaderMap};
 
 /// When and how long to wait before retrying a request.
+///
+/// What is retried depends on the method, because repeating a request that the
+/// server already acted on can do the action twice:
+///
+/// - `GET`, `HEAD` and `OPTIONS` change nothing on the server. They are
+///   retried after every temporary failure: the statuses of
+///   [`RetryPolicy::is_retryable_status`] and the errors of
+///   [`RetryPolicy::is_retryable_error`].
+/// - Any other method (`POST`, `PUT`, `DELETE`...) is retried only when the
+///   server cannot have acted on it: the connection could not be made, or the
+///   reply was 429 or 503, which turn a request away.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetryPolicy {
     /// Total tries including the first one. `1` disables retries.
@@ -49,6 +60,25 @@ impl RetryPolicy {
         err.is_timeout() || err.is_connect() || err.is_request() || err.is_body()
     }
 
+    /// Whether a `method` request may be sent again after a `status` reply.
+    pub(crate) fn repeats_after_status(method: &Method, status: StatusCode) -> bool {
+        if changes_nothing(method) {
+            return Self::is_retryable_status(status);
+        }
+        matches!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+        )
+    }
+
+    /// Whether a `method` request may be sent again after `err`.
+    pub(crate) fn repeats_after_error(method: &Method, err: &reqwest::Error) -> bool {
+        if changes_nothing(method) {
+            return Self::is_retryable_error(err);
+        }
+        err.is_connect()
+    }
+
     /// Wait before retry number `retry` (1 = first retry). Uses the server's
     /// `Retry-After` (in seconds) when present, capped at `max_delay`.
     pub fn delay(&self, retry: u32, headers: Option<&HeaderMap>) -> Duration {
@@ -58,6 +88,11 @@ impl RetryPolicy {
         let factor = 2u32.saturating_pow(retry.saturating_sub(1));
         self.base_delay.saturating_mul(factor).min(self.max_delay)
     }
+}
+
+/// Methods that only read, so sending one twice does no harm.
+fn changes_nothing(method: &Method) -> bool {
+    matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
 }
 
 /// Parses `Retry-After: <seconds>`. The HTTP-date form is rare for the sites
@@ -128,5 +163,22 @@ mod tests {
         ));
         assert!(!RetryPolicy::is_retryable_status(StatusCode::NOT_FOUND));
         assert!(!RetryPolicy::is_retryable_status(StatusCode::FORBIDDEN));
+    }
+    #[test]
+    fn only_reading_methods_are_repeated_after_any_temporary_status() {
+        let repeats = RetryPolicy::repeats_after_status;
+        for method in [Method::GET, Method::HEAD, Method::OPTIONS] {
+            assert!(repeats(&method, StatusCode::INTERNAL_SERVER_ERROR));
+            assert!(repeats(&method, StatusCode::TOO_MANY_REQUESTS));
+            assert!(!repeats(&method, StatusCode::NOT_FOUND));
+        }
+        for method in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
+            assert!(repeats(&method, StatusCode::TOO_MANY_REQUESTS));
+            assert!(repeats(&method, StatusCode::SERVICE_UNAVAILABLE));
+            assert!(!repeats(&method, StatusCode::REQUEST_TIMEOUT));
+            assert!(!repeats(&method, StatusCode::INTERNAL_SERVER_ERROR));
+            assert!(!repeats(&method, StatusCode::BAD_GATEWAY));
+            assert!(!repeats(&method, StatusCode::GATEWAY_TIMEOUT));
+        }
     }
 }

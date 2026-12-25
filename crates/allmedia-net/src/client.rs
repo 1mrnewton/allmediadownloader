@@ -68,6 +68,7 @@ impl Net {
     /// Returns only 2xx responses; anything else becomes [`NetError::Status`].
     /// Use [`Net::send_any`] to read what the server says when it refuses.
     /// Requests with a streaming body can't be cloned and are sent once.
+    /// [`RetryPolicy`] says which failures are retried for which method.
     pub async fn send(&self, request: Request) -> Result<NetResponse, NetError> {
         let response = self.send_any(request).await?;
         if response.status().is_success() {
@@ -91,6 +92,7 @@ impl Net {
     /// An `Err` means there was no reply at all.
     pub async fn send_any(&self, request: Request) -> Result<NetResponse, NetError> {
         let url = request.url().clone();
+        let method = request.method().clone();
         let permit = self.limiter.acquire(&url).await?;
 
         let mut current = request;
@@ -107,7 +109,7 @@ impl Net {
             let wait_headers: Option<HeaderMap> = match self.client.execute(current).await {
                 Ok(response) => {
                     let status = response.status();
-                    if next.is_none() || !RetryPolicy::is_retryable_status(status) {
+                    if next.is_none() || !RetryPolicy::repeats_after_status(&method, status) {
                         return Ok(NetResponse {
                             response,
                             _permit: permit,
@@ -117,7 +119,7 @@ impl Net {
                     Some(response.headers().clone())
                 }
                 Err(err) => {
-                    if next.is_none() || !RetryPolicy::is_retryable_error(&err) {
+                    if next.is_none() || !RetryPolicy::repeats_after_error(&method, &err) {
                         return Err(NetError::Transport(err));
                     }
                     warn!(%url, error = %err, attempt, "retryable transport error");

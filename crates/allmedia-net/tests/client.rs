@@ -14,7 +14,7 @@ use std::{
     time::Duration,
 };
 
-use allmedia_net::{Net, NetConfig, NetError, RetryPolicy, StatusCode, Url};
+use allmedia_net::{Method, Net, NetConfig, NetError, RetryPolicy, StatusCode, Url};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -39,6 +39,11 @@ impl Reply {
         }
     }
 
+    /// Closes the connection without an answer.
+    fn hang_up() -> Self {
+        Self::status("")
+    }
+
     fn status(status: &'static str) -> Self {
         Self {
             status,
@@ -56,6 +61,12 @@ struct Stats {
     max_active: AtomicUsize,
     /// Method of every request, in order.
     methods: Mutex<Vec<String>>,
+}
+
+impl Stats {
+    fn methods(&self) -> Vec<String> {
+        self.methods.lock().unwrap().clone()
+    }
 }
 
 /// Serves `script` in order (the last reply repeats once the script runs out).
@@ -101,7 +112,9 @@ fn serve_on(listener: TcpListener, script: Vec<Reply>) -> (Url, Arc<Stats>) {
                     reply.headers,
                     reply.body
                 );
-                socket.write_all(response.as_bytes()).await.unwrap();
+                if !reply.status.is_empty() {
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                }
                 socket.shutdown().await.ok();
                 stats.active.fetch_sub(1, Ordering::SeqCst);
             });
@@ -273,6 +286,83 @@ async fn send_any_holds_the_host_slot_until_the_reply_is_dropped() {
     assert_eq!(net.limiter().available(&url).unwrap(), all - 1);
     drop(res);
     assert_eq!(net.limiter().available(&url).unwrap(), all);
+}
+
+#[tokio::test]
+async fn post_is_sent_once_when_the_server_may_have_acted() {
+    for reply in [
+        Reply::status("500 Internal Server Error"),
+        Reply::status("502 Bad Gateway"),
+        Reply::hang_up(),
+    ] {
+        let (url, stats) = serve(vec![reply]).await;
+        let net = Net::new(&fast_retry_config()).unwrap();
+
+        let request = net.request(Method::POST, url).body("a=1");
+        net.send_builder(request).await.unwrap_err();
+        assert_eq!(stats.methods(), ["POST"]);
+    }
+}
+
+#[tokio::test]
+async fn post_is_repeated_when_the_server_turned_it_away() {
+    let (url, stats) = serve(vec![
+        Reply::status("503 Service Unavailable"),
+        Reply::status("429 Too Many Requests"),
+        Reply::ok("done"),
+    ])
+    .await;
+    let net = Net::new(&fast_retry_config()).unwrap();
+
+    let request = net.request(Method::POST, url).body("a=1");
+    let res = net.send_builder(request).await.unwrap();
+    assert_eq!(res.text().await.unwrap(), "done");
+    assert_eq!(stats.methods(), ["POST", "POST", "POST"]);
+}
+
+#[tokio::test]
+async fn post_is_repeated_when_the_connection_was_refused() {
+    // Reserve a port, close it, and open it again while the client waits.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let server = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        serve_on(
+            TcpListener::bind(addr).await.unwrap(),
+            vec![Reply::ok("up")],
+        )
+    });
+    let net = Net::new(&NetConfig {
+        retry: RetryPolicy {
+            max_attempts: 6,
+            base_delay: Duration::from_millis(50),
+            max_delay: Duration::from_secs(1),
+        },
+        ..NetConfig::default()
+    })
+    .unwrap();
+
+    let url = Url::parse(&format!("http://{addr}/file")).unwrap();
+    let request = net.request(Method::POST, url).body("a=1");
+    let res = net.send_builder(request).await.unwrap();
+    assert_eq!(res.text().await.unwrap(), "up");
+    assert_eq!(server.await.unwrap().1.methods(), ["POST"]);
+}
+
+#[tokio::test]
+async fn get_is_repeated_after_server_errors_and_lost_connections() {
+    let (url, stats) = serve(vec![
+        Reply::status("500 Internal Server Error"),
+        Reply::hang_up(),
+        Reply::ok("ok"),
+    ])
+    .await;
+    let net = Net::new(&fast_retry_config()).unwrap();
+
+    let res = net.send_builder(net.get(url)).await.unwrap();
+    assert_eq!(res.text().await.unwrap(), "ok");
+    assert_eq!(stats.methods(), ["GET", "GET", "GET"]);
 }
 
 #[tokio::test]
