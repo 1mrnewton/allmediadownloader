@@ -364,6 +364,52 @@ async fn a_password_in_a_link_appears_in_no_error_text() {
     );
 }
 
+#[tokio::test]
+async fn a_login_named_by_a_redirect_appears_in_no_error_text() {
+    // The link is plain. Where it leads names a user and a password of its
+    // own, as a redirect may, and that address fails. The HTTP client
+    // followed the redirect, so the error it reports names that address.
+    let site = serve(ServerConfig::new(16)).await;
+    let cdn = serve(ServerConfig::new(MIB)).await;
+    let dir = TempDir::new("login-redirect-errors");
+    let check = |text: String, names: &str| {
+        assert!(text.contains(names), "names the address: {text}");
+        assert!(!text.contains(PASSWORD), "{text}");
+        assert!(!text.contains("bob"), "{text}");
+    };
+
+    // Refused: the second server has nothing on that path.
+    let refused = with_login(&cdn.url_for("/nope"), "bob", PASSWORD);
+    let link = site.redirect("/refused", refused.as_str());
+    let err = engine(16)
+        .start(request(link, &dir.path("a.bin")))
+        .wait()
+        .await
+        .unwrap_err();
+    assert!(all_text(&err).contains("403"), "{}", all_text(&err));
+    check(all_text(&err), "/nope");
+    assert_eq!(cdn.state.requests_to("/nope").len(), 1);
+
+    // Never reached: nothing listens on the port.
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let dead = format!("http://bob:{PASSWORD}@127.0.0.1:{port}/f.bin");
+    let link = site.redirect("/dead", &dead);
+    let err = engine(16)
+        .start(request(link, &dir.path("b.bin")))
+        .wait()
+        .await
+        .unwrap_err();
+    check(all_text(&err), &port.to_string());
+
+    // The same through `Engine::probe`, which the app calls on its own.
+    let link = site.url_for("/refused");
+    let err = engine(16).probe(&UrlSource::new(link)).await.unwrap_err();
+    check(all_text(&err), "/nope");
+}
+
 // ---------------------------------------------------------------------------
 // A host's connections
 // ---------------------------------------------------------------------------

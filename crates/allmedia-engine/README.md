@@ -23,7 +23,9 @@ A multi-connection HTTP download engine ("download accelerator") for tokio apps.
   given for a link are not sent to another host it redirects to. A user name
   and password inside a link (`https://user:password@host/file`) go with
   every request for the file as `Authorization: Basic`, under the same rule,
-  and are kept out of addresses, errors and log lines.
+  and are kept out of addresses, errors and log lines. A login that a
+  redirect names is left out of errors and log lines too; it stays in
+  `ProbeInfo::url`, which is where the file is fetched from.
 - **Safe file names**: `sanitize_filename` gives a name that works on every
   OS, at most 240 bytes, with its extension kept.
 - **Adapts to connection caps**: when a server answers extra connections with

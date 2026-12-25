@@ -969,7 +969,7 @@ async fn fetch_segment(
     let mut res = match sent {
         Ok(res) => res,
         Err(e) if e.is_link_expired() => return Err(FetchError::Expired { generation }),
-        Err(e) => return Err(EngineError::Net(e).into()),
+        Err(e) => return Err(EngineError::from(e).into()),
     };
     // Before a single byte of the body is read: is this still our file?
     let answer = Answer::of(&res);
@@ -997,7 +997,7 @@ async fn fetch_segment(
                 if flush(ctx, idx, &mut buf).await? {
                     return Ok(SegmentEnd::Done);
                 }
-                return Err(EngineError::Net(e).into());
+                return Err(EngineError::from(e).into());
             }
         };
         let Some(chunk) = chunk else {
@@ -1240,7 +1240,7 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
         if e.is_link_expired() {
             EngineError::LinkExpired
         } else {
-            EngineError::Net(e)
+            EngineError::from(e)
         }
     })?;
     if let Some(total) = res.content_length() {
@@ -1260,7 +1260,7 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
                 let _ = std::fs::remove_file(part_path);
                 return Ok(Outcome::Paused(None));
             }
-            chunk = res.chunk() => chunk.map_err(EngineError::Net)?,
+            chunk = res.chunk() => chunk.map_err(EngineError::from)?,
         };
         match chunk {
             Some(chunk) => {

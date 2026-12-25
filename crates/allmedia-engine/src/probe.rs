@@ -14,6 +14,12 @@ pub struct ProbeInfo {
     /// `Proxy-Authorization` headers are not sent to it, and neither are a
     /// user name and password written into the source's link. Those two are
     /// never part of this address.
+    ///
+    /// A redirect can name a login of its own
+    /// (`Location: https://user:password@host/file`). That one is part of
+    /// this address, because the file is fetched with it; the engine's
+    /// errors and log lines leave it out. Do the same before showing the
+    /// address anywhere.
     pub url: Url,
     /// Size in bytes, if the server said.
     pub total: Option<u64>,

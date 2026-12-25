@@ -2,10 +2,14 @@ use std::{error::Error, fmt, io};
 
 use allmedia_net::NetError;
 
+use crate::probe::without_login;
+
 /// Why a download stopped. Pausing is not an error; see `Outcome::Paused`.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum EngineError {
+    /// The HTTP layer failed. An error the engine reports names the address
+    /// without a user name and password, also when a redirect named them.
     Net(NetError),
     Io(io::Error),
     /// The server broke the HTTP range contract (wrong `Content-Range`, a 200
@@ -84,8 +88,34 @@ impl Error for EngineError {
 }
 
 impl From<NetError> for EngineError {
+    /// Every network error of the engine comes through here, and leaves
+    /// without a login in the address it names.
     fn from(e: NetError) -> Self {
-        Self::Net(e)
+        Self::Net(nameless(e))
+    }
+}
+
+/// The same error, naming its address without a user name and password.
+///
+/// The engine never puts a login into an address it asks for (it sends an
+/// `Authorization` header instead), but a server can: a redirect to
+/// `https://user:password@host/file` is followed by the HTTP client, and
+/// the error for that request names the address as the server wrote it. An
+/// error ends up on screen and in logs, where a password has no business.
+fn nameless(e: NetError) -> NetError {
+    match e {
+        NetError::Status { status, url } => NetError::Status {
+            status,
+            url: without_login(&url),
+        },
+        NetError::NoHost(url) => NetError::NoHost(without_login(&url)),
+        NetError::Transport(mut e) => {
+            if let Some(url) = e.url_mut() {
+                *url = without_login(url);
+            }
+            NetError::Transport(e)
+        }
+        other => other,
     }
 }
 
@@ -98,6 +128,31 @@ impl From<io::Error> for EngineError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_network_error_names_its_address_without_the_login() {
+        let url = |s: &str| allmedia_net::Url::parse(s).unwrap();
+        let status = allmedia_net::StatusCode::FORBIDDEN;
+        let from_server = "https://bob:hunter2@cdn.example/f?sig=1";
+
+        let refused = EngineError::from(NetError::Status {
+            status,
+            url: url(from_server),
+        });
+        assert_eq!(
+            refused.to_string(),
+            "server returned 403 Forbidden for https://cdn.example/f?sig=1"
+        );
+        // Still the same error to the code that reacts to it.
+        assert!(matches!(&refused, EngineError::Net(e) if e.is_link_expired()));
+
+        let no_host = EngineError::from(NetError::NoHost(url(from_server)));
+        for e in [refused, no_host] {
+            let text = format!("{e} | {e:?}");
+            assert!(text.contains("cdn.example/f?sig=1"), "{text}");
+            assert!(!text.contains("hunter2") && !text.contains("bob"), "{text}");
+        }
+    }
 
     #[test]
     fn a_changed_file_is_not_retried_and_says_so() {
