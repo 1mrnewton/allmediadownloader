@@ -397,11 +397,25 @@ fn shorten(name: &str, max: usize) -> String {
     format!("{stem}{ext}")
 }
 
-/// Splits `name` into its stem and its extension with the dot (`"a.tar.gz"`
-/// gives `("a.tar", ".gz")`). What follows the last dot only counts as an
-/// extension if it is short and made of letters and digits; otherwise the
-/// extension is empty.
-fn split_extension(name: &str) -> (&str, &str) {
+/// What is packed with `tar` and then compressed. Without the `.tar`, a
+/// program that opens the file by its name would stop half way.
+const TWO_PART_EXTENSIONS: [&str; 4] = [".tar.gz", ".tar.xz", ".tar.zst", ".tar.bz2"];
+
+/// Splits `name` into its stem and its extension with the dot (`"a.mp4"`
+/// gives `("a", ".mp4")`, `"a.tar.gz"` gives `("a", ".tar.gz")`). What
+/// follows the last dot only counts as an extension if it is short and made
+/// of letters and digits; otherwise the extension is empty.
+pub(crate) fn split_extension(name: &str) -> (&str, &str) {
+    for ext in TWO_PART_EXTENSIONS {
+        let at = name.len().saturating_sub(ext.len());
+        if at > 0
+            && name
+                .get(at..)
+                .is_some_and(|end| end.eq_ignore_ascii_case(ext))
+        {
+            return name.split_at(at);
+        }
+    }
     let Some(dot) = name.rfind('.').filter(|&i| i > 0) else {
         return (name, "");
     };
@@ -694,6 +708,20 @@ mod tests {
     }
 
     #[test]
+    fn a_long_name_keeps_both_parts_of_a_packed_archive() {
+        for ext in [".tar.gz", ".tar.xz", ".tar.zst", ".tar.bz2", ".TAR.GZ"] {
+            let out = shortened(&format!("{}{ext}", "a".repeat(300)), ext);
+            assert_eq!(out, format!("{}{ext}", "a".repeat(240 - ext.len())));
+            // Also where the cut lands right behind a dot.
+            let dotted = format!("{}.{}{ext}", "a".repeat(239 - ext.len()), "b".repeat(50));
+            assert_eq!(
+                sanitize_filename(&dotted),
+                format!("{}{ext}", "a".repeat(239 - ext.len()))
+            );
+        }
+    }
+
+    #[test]
     fn long_names_are_never_cut_inside_a_character() {
         // Two bytes each: 235 bytes are free for the stem, 117 whole letters fit.
         let out = shortened(&format!("{}.webm", "é".repeat(200)), ".webm");
@@ -751,7 +779,13 @@ mod tests {
     #[test]
     fn extensions() {
         assert_eq!(split_extension("a.mp4"), ("a", ".mp4"));
-        assert_eq!(split_extension("a.tar.gz"), ("a.tar", ".gz"));
+        assert_eq!(split_extension("a.tar.gz"), ("a", ".tar.gz"));
+        assert_eq!(split_extension("a.b.TAR.Xz"), ("a.b", ".TAR.Xz"));
+        assert_eq!(split_extension("a.tar.lz"), ("a.tar", ".lz"));
+        assert_eq!(split_extension("tar.gz"), ("tar", ".gz"));
+        assert_eq!(split_extension(".tar.gz"), (".tar", ".gz"));
+        assert_eq!(split_extension("star.gz"), ("star", ".gz"));
+        assert_eq!(split_extension("\u{1F3B5}tar.gz"), ("\u{1F3B5}tar", ".gz"));
         assert_eq!(split_extension("a.7z"), ("a", ".7z"));
         assert_eq!(split_extension("no extension"), ("no extension", ""));
         assert_eq!(split_extension("ends with dot."), ("ends with dot.", ""));

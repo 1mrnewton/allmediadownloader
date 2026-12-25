@@ -11,6 +11,7 @@ use std::{
 use crate::{
     MAX_FILENAME_BYTES,
     error::{PartFileGone, ReserveError},
+    probe::split_extension,
 };
 
 /// A file opened once and shared by all connections. Writes go to explicit
@@ -305,25 +306,6 @@ fn numbered(name: &str, n: u32) -> String {
     format!("{}{tail}", stem[..end].trim_end())
 }
 
-/// Stem and extension (with its dot), by the rule `sanitize_filename`
-/// shortens names with: only something short made of letters and digits is
-/// an extension, not the end of a sentence with a dot in it.
-fn split_extension(name: &str) -> (&str, &str) {
-    let ext = |dot: usize| &name[dot + 1..];
-    match name.rfind('.') {
-        Some(dot)
-            if dot > 0
-                && (1..=16).contains(&ext(dot).len())
-                && ext(dot)
-                    .chars()
-                    .all(|c| c.is_alphanumeric() || c == '_' || c == '-') =>
-        {
-            name.split_at(dot)
-        }
-        _ => (name, ""),
-    }
-}
-
 #[cfg(unix)]
 fn write_all_at(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
     use std::os::unix::fs::FileExt;
@@ -370,7 +352,7 @@ mod tests {
     fn the_counter_goes_before_the_extension() {
         assert_eq!(numbered("a.zip", 1), "a (1).zip");
         assert_eq!(numbered("a.zip", 12), "a (12).zip");
-        assert_eq!(numbered("a.tar.gz", 2), "a.tar (2).gz");
+        assert_eq!(numbered("a.tar.gz", 2), "a (2).tar.gz");
         assert_eq!(numbered("README", 1), "README (1)");
         assert_eq!(numbered(".profile", 1), ".profile (1)");
         assert_eq!(
