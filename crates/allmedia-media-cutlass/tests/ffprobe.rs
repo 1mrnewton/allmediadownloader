@@ -24,7 +24,7 @@ use std::{
 
 use allmedia_media::{Container, Input, MediaOp, Output, StreamDesc, VideoCodec};
 
-use support::{INIT, SEGMENTS, aac, fixture, h264, place};
+use support::{INIT, PICTURE, PICTURE_SCALE, SEGMENTS, SOUND_SCALE, aac, fixture, h264, place};
 
 fn program(name: &str) -> PathBuf {
     if let Some(set) = std::env::var_os(name.to_uppercase()) {
@@ -337,5 +337,53 @@ fn ffprobe_and_ffmpeg_read_every_output_as_they_read_its_inputs() {
         &out,
         "ftypM4A ",
         &[audio("aac.frag.m4a")],
+    );
+}
+
+#[test]
+#[ignore = "needs ffprobe and ffmpeg"]
+fn ffprobe_and_ffmpeg_read_a_stream_whose_times_were_mended() {
+    // Pieces that start 5 ms early, and a clock that starts again half way.
+    let mut stream = support::stream(40, |_| true);
+    stream.retime(|piece, track, time| {
+        let scale = if track == PICTURE {
+            PICTURE_SCALE
+        } else {
+            SOUND_SCALE
+        };
+        let restart = if piece >= 20 { 20 * 480 } else { 0 };
+        time - (restart + 5 * (piece as i64 % 20)) * scale / 1000
+    });
+    let dir = support::scratch("ffprobe-mended");
+    let paths = stream.write(&dir);
+    let out = dir.join("joined.mp4");
+    let op = MediaOp::JoinSegments {
+        init: Some(paths[0].clone()),
+        segments: paths[1..].to_vec(),
+        streams: vec![h264(Container::Mp4), aac(Container::Mp4)],
+        out: Output::new(&out, Container::Mp4),
+    };
+    support::run(op).expect("joined");
+
+    // ffprobe finds the same moments the other tests read with Cutlass.
+    let movie = support::read(&out).expect("read back");
+    for (kind, track) in [("v", movie.video()), ("a", movie.audio())] {
+        let seen = packets(&out, kind);
+        assert_eq!(seen.len(), track.samples.len(), "{kind}");
+        for (number, ((at, _), shown)) in seen.iter().zip(track.shown()).enumerate() {
+            assert!(
+                (at - shown).abs() < 0.001,
+                "{kind} packet {number}: {at}, not {shown}"
+            );
+        }
+        // It decodes from end to end without a warning.
+        decoded(&out, kind);
+    }
+    let probed = probe(&out);
+    assert!(
+        (probed.duration - movie.ends()).abs() < 0.001,
+        "{} s, not {}",
+        probed.duration,
+        movie.ends()
     );
 }
