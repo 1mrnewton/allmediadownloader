@@ -1,0 +1,365 @@
+//! What may be in a report. The user can post it in public, so it holds less
+//! than the log, and a rule here would rather take too much.
+
+use std::{cmp::Reverse, env, fs, path::PathBuf};
+
+use crate::line::{Keep, one_line, without_link_secrets};
+
+/// Stands for what was taken out.
+const GONE: &str = "…";
+
+/// The text as a report may hold it. Line breaks stay.
+pub(super) fn clean(text: &str, home: &Home) -> String {
+    // The home folder first, while it is whole: with a space in its name a
+    // `file://` link would end inside it.
+    let text = home.hide(text);
+    let text = without_link_secrets(&text, Keep::Host);
+    let text = without_header_values(&text);
+    let text = without_loose_secrets(&text);
+    let lines: Vec<String> = text.lines().map(one_line).collect();
+    lines.join("\n")
+}
+
+/// The user's home folder, whose name is mostly the user's.
+#[derive(Debug, Default)]
+pub(super) struct Home {
+    /// Every way to write it, the longest first.
+    spellings: Vec<String>,
+}
+
+impl Home {
+    pub(super) fn detect() -> Self {
+        Self::at(env::home_dir())
+    }
+
+    fn at(folder: Option<PathBuf>) -> Self {
+        // The system names files by the real folder where this is a link.
+        let real = folder.as_deref().and_then(|f| fs::canonicalize(f).ok());
+        let mut spellings: Vec<String> = folder
+            .into_iter()
+            .chain(real)
+            // `/` would be found in every path.
+            .filter(|f| f.is_absolute() && f.parent().is_some())
+            .map(|f| f.to_string_lossy().trim_end_matches(is_slash).to_owned())
+            .collect();
+        spellings.sort_by_key(|s| Reverse(s.len()));
+        spellings.dedup();
+        Self { spellings }
+    }
+
+    /// The text with `~` for the home folder.
+    pub(super) fn hide(&self, text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(first) = rest.chars().next() {
+            let found = self.spellings.iter().find_map(|s| path_at(rest, s));
+            if let Some(len) = found {
+                out.push('~');
+                rest = &rest[len..];
+            } else {
+                out.push(first);
+                rest = &rest[first.len_utf8()..];
+            }
+        }
+        out
+    }
+}
+
+fn is_slash(c: char) -> bool {
+    matches!(c, '/' | '\\')
+}
+
+/// The length of `path` at the start of `text`. Any slashes stand for any
+/// others, because a quoted Windows path has two for one, and the case of
+/// letters does not count, as it does not for most file systems.
+fn path_at(text: &str, path: &str) -> Option<usize> {
+    // `C:` has no slash before it. A longer run of them, as in `file:///`,
+    // is not all the path's.
+    let mut rest = match path.strip_prefix(is_slash) {
+        Some(_) => text.strip_prefix(is_slash)?,
+        None => text,
+    };
+    for (n, part) in path.split(is_slash).filter(|p| !p.is_empty()).enumerate() {
+        if n > 0 {
+            let bare = rest.trim_start_matches(is_slash);
+            if bare.len() == rest.len() {
+                return None;
+            }
+            rest = bare;
+        }
+        if !rest.get(..part.len())?.eq_ignore_ascii_case(part) {
+            return None;
+        }
+        rest = &rest[part.len()..];
+    }
+    // `/home/ama` is no part of `/home/amanda`.
+    let ends = !rest.starts_with(char::is_alphanumeric);
+    ends.then(|| text.len() - rest.len())
+}
+
+/// Headers that say who the user is to a site.
+const HEADERS: [&str; 2] = ["cookie", "authorization"];
+
+/// The text without what follows the name of such a header, in any of the
+/// ways a request is written into a message: `Cookie: a=b`, `cookie="a=b"`,
+/// `("set-cookie", "a=b")`, `Cookie { value: "b" }`.
+fn without_header_values(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    // Up to where the text has been copied, and up to where it was read.
+    let (mut copied, mut read) = (0, 0);
+    while let Some(after) = after_header_name(&lower, read) {
+        read = after;
+        if let Some((start, end)) = header_value(&lower, after) {
+            out.push_str(&text[copied..start]);
+            out.push_str(GONE);
+            (copied, read) = (end, end);
+        }
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+/// The end of the next name of a header, its plural and the like included.
+fn after_header_name(lower: &str, from: usize) -> Option<usize> {
+    let bytes = lower.as_bytes();
+    let (start, name) = (from..bytes.len()).find_map(|at| {
+        let name = HEADERS
+            .iter()
+            .find(|n| bytes[at..].starts_with(n.as_bytes()));
+        Some((at, name?))
+    })?;
+    let end = start + name.len();
+    let in_name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
+    let more = lower[end..].find(|c| !in_name(c));
+    Some(more.map_or(lower.len(), |more| end + more))
+}
+
+/// Where the value of a header is, given what follows the header's name.
+fn header_value(lower: &str, after: usize) -> Option<(usize, usize)> {
+    let rest = &lower[after..];
+    // `cookie::Jar` is a name in code.
+    if rest.starts_with("::") {
+        return None;
+    }
+    let is_between = |c: char| c.is_whitespace() || "\"'`\\,:=>()[]{}".contains(c);
+    let between = &rest[..rest.find(|c| !is_between(c))?];
+    let value = &rest[between.len()..];
+    let signed = between.contains(['"', ':', '=', '(', '[', '{']);
+    // `Cookie a=b`. Without a sign it is a word in a sentence.
+    let pair = || {
+        !between.is_empty()
+            && value
+                .split_whitespace()
+                .next()
+                .is_some_and(|w| w.contains('='))
+    };
+    if !signed && !pair() {
+        return None;
+    }
+    let start = after + between.len();
+    // Inside brackets the value may take many lines, and may have brackets
+    // of its own: where it ends is anybody's guess.
+    let end = if between.contains(['(', '[', '{']) {
+        None
+    } else {
+        value.find('\n')
+    };
+    Some((start, end.map_or(lower.len(), |end| start + end)))
+}
+
+/// The text without what looks like a login, a query or a token, though it
+/// is in no link and no header that could be told.
+fn without_loose_secrets(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut token_next = false;
+    for piece in text.split_inclusive(char::is_whitespace) {
+        let word = piece.trim_end();
+        if word.is_empty() {
+            out.push_str(piece);
+            continue;
+        }
+        if token_next {
+            out.push_str(GONE);
+        } else {
+            push_word(word, &mut out);
+        }
+        out.push_str(&piece[word.len()..]);
+        token_next = !token_next && names_a_token(word);
+    }
+    out
+}
+
+/// Whether the next word is the token, as in `Bearer abc`.
+fn names_a_token(word: &str) -> bool {
+    let word = word.trim_end_matches(|c: char| !c.is_alphanumeric());
+    let last = word.rsplit(|c: char| !c.is_alphanumeric()).next();
+    last.is_some_and(|w| w.eq_ignore_ascii_case("bearer") || w.eq_ignore_ascii_case("basic"))
+}
+
+fn push_word(word: &str, out: &mut String) {
+    let lower = word.to_ascii_lowercase();
+    // A link that was encoded as a whole.
+    if let Some(at) = lower.find("%3a%2f%2f") {
+        out.push_str(&word[..at]);
+        out.push_str(GONE);
+        return;
+    }
+    // A login without a link, or the user's e-mail address.
+    let at = word.rfind('@').max(lower.rfind("%40"));
+    let mut word = word;
+    if let Some(at) = at.filter(|&at| word[..at].contains(char::is_alphanumeric)) {
+        out.push_str(GONE);
+        word = &word[at..];
+    }
+    // The query of a link without its scheme, or the end of a broken one.
+    let query = word
+        .find(['?', '#', '&'])
+        .filter(|&at| word[at..].contains('='));
+    match query {
+        Some(at) => {
+            out.push_str(&word[..=at]);
+            out.push_str(GONE);
+        }
+        None => out.push_str(word),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn home(path: &str) -> Home {
+        Home {
+            spellings: vec![path.to_owned()],
+        }
+    }
+
+    #[test]
+    fn the_home_folder_is_a_tilde() {
+        let ama = home("/home/ama");
+        for (given, kept) in [
+            (
+                "can't open /home/ama/Downloads/a.mp4",
+                "can't open ~/Downloads/a.mp4",
+            ),
+            ("in /home/ama. Try again", "in ~. Try again"),
+            ("\"/home/ama\"", "\"~\""),
+            ("/home/ama", "~"),
+            ("/home/AMA/x /home//ama/y", "~/x ~/y"),
+            ("/home/ama-old/x", "~-old/x"),
+            ("/mnt/home/ama/x", "/mnt~/x"),
+            // Somebody else.
+            ("/home/amanda/x", "/home/amanda/x"),
+            ("/home/amá/x", "/home/amá/x"),
+            ("/homes/ama", "/homes/ama"),
+            ("home/ama", "home/ama"),
+            ("/home/am", "/home/am"),
+        ] {
+            assert_eq!(ama.hide(given), kept, "{given}");
+        }
+        let windows = home(r"C:\Users\Ama Owusu");
+        for (given, kept) in [
+            (r"C:\Users\Ama Owusu\a.mp4", r"~\a.mp4"),
+            (r#""C:\\Users\\Ama Owusu\\a.mp4""#, r#""~\\a.mp4""#),
+            ("c:/users/ama owusu/a.mp4", "~/a.mp4"),
+            (r"\\?\C:\Users\Ama Owusu\a", r"\\?\~\a"),
+            (r"D:\Users\Ama Owusu", r"D:\Users\Ama Owusu"),
+        ] {
+            assert_eq!(windows.hide(given), kept, "{given}");
+        }
+        assert_eq!(home("/home/אמה").hide("in /home/אמה/x"), "in ~/x");
+    }
+
+    #[test]
+    fn a_home_that_is_no_folder_of_its_own_hides_nothing() {
+        for folder in [None, Some("/"), Some(""), Some(".")] {
+            let home = Home::at(folder.map(PathBuf::from));
+            assert_eq!(home.hide("/a/. b"), "/a/. b", "{folder:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_home_that_is_a_link_is_hidden_by_both_names() {
+        let folder = crate::testing::Folder::new("home-link");
+        let real = folder.path().join("disk").join("ama");
+        fs::create_dir_all(&real).unwrap();
+        let link = folder.path().join("home");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let home = Home::at(Some(link.clone()));
+        let real = real.canonicalize().unwrap();
+        let text = format!("{}/x {}/y", link.display(), real.display());
+        assert_eq!(home.hide(&text), "~/x ~/y");
+    }
+
+    #[test]
+    fn header_values_are_left_out() {
+        for (given, kept) in [
+            ("Cookie: sid=S; b=S", "Cookie: …"),
+            ("sent cookie=sid=S for a", "sent cookie=…"),
+            ("Set-Cookie:sid=S\nnext", "Set-Cookie:…\nnext"),
+            ("authorization: Bearer S", "authorization: …"),
+            ("Proxy-Authorization = Basic S", "Proxy-Authorization = …"),
+            (r#"{"cookie": "a=S", "x": 1}"#, r#"{"cookie": "…"#),
+            (r#"{\"Cookie\":\"a=S\"}"#, r#"{\"Cookie\":\"…"#),
+            (r#"[("cookie", "a=S")]"#, r#"[("cookie", "…"#),
+            (
+                "(\n    \"Cookie\",\n    \"a=S\",\n)",
+                "(\n    \"Cookie\",\n    \"…\n)",
+            ),
+            (
+                "Cookie {\n  name: \"sid\",\n  value: \"S\",\n}",
+                "Cookie {\n  …",
+            ),
+            ("cookies: [\n  \"a=S\",\n  \"b=S\"\n]", "cookies: [\n  \"…"),
+            ("Authorization(\"S\")", "Authorization(\"…"),
+            ("Cookie sid=S; b=S", "Cookie …"),
+            ("cookie_header=S", "cookie_header=…"),
+            ("COOKIE => S", "COOKIE => …"),
+            // Words and names in code.
+            ("the cookie file is damaged", "the cookie file is damaged"),
+            ("no cookies.", "no cookies."),
+            ("cookies", "cookies"),
+            ("allmedia_net::cookie::Jar", "allmedia_net::cookie::Jar"),
+            ("cookie: ", "cookie: "),
+        ] {
+            assert_eq!(without_header_values(given), kept, "{given}");
+        }
+    }
+
+    #[test]
+    fn logins_queries_and_tokens_are_found_without_a_link() {
+        for (given, kept) in [
+            ("a.test/v?token=S&b=1 failed", "a.test/v?… failed"),
+            ("a.test/v#access_token=S", "a.test/v#…"),
+            ("two words&sig=S", "two words&…"),
+            ("ftp:/u:S@h.test/x", "…@h.test/x"),
+            ("u%3AS%40h.test/x", "…%40h.test/x"),
+            ("mail ama@h.test now", "mail …@h.test now"),
+            ("https%3A%2F%2Fa.test%2Fv%3Ft%3DS n", "https… n"),
+            ("used Bearer S.S-S here", "used Bearer … here"),
+            ("scheme=\"Basic  S\"", "scheme=\"Basic  …"),
+            // Ordinary text.
+            ("what? a = b", "what? a = b"),
+            ("song #1 (@name) R&B", "song #1 (@name) R&B"),
+            ("  two  spaces ", "  two  spaces "),
+        ] {
+            assert_eq!(without_loose_secrets(given), kept, "{given}");
+        }
+    }
+
+    #[test]
+    fn a_cleaned_text_keeps_its_lines_and_nothing_hidden() {
+        let ama = home("/Users/ama kofi");
+        let text = "assertion failed\n  left: \"file:///Users/ama kofi/a b.mp4\"\r\n\
+                    right: https://u:S@a.test/v?t=S\nCookie: S\n\u{1b}[31m\u{202e}end";
+        assert_eq!(
+            clean(text, &ama),
+            "assertion failed\n  left: \"file://~ b.mp4\"\nright: https://a.test\nCookie: …\n\
+             \\u{1b}[31m\\u{202e}end"
+        );
+        // A quote ends a link: what is left of its password is found too.
+        assert!(!clean("https://u:p\"SECRET@a.test/v?t=SECRET", &ama).contains("SECRET"));
+    }
+}

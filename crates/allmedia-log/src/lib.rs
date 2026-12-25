@@ -5,6 +5,7 @@
 //! the callers: keep credentials and the queries of links out of events. See
 //! the README for the format and the promises.
 
+pub mod crash;
 mod file;
 mod line;
 mod subscriber;
