@@ -15,12 +15,16 @@ name = "amd"
 path = "src/main.rs"
 
 [dependencies]
-allmedia-engine.workspace = true
+allmedia-core.workspace = true
+# `amd info` still asks the extractors itself, until the core can look at a
+# link without adding a download.
 allmedia-extract.workspace = true
 allmedia-extractors.workspace = true
 allmedia-net.workspace = true
-serde_json.workspace = true
 tokio = { workspace = true, features = ["signal"] }
+
+[dev-dependencies]
+allmedia-testkit.workspace = true
 
 [lints]
 workspace = true

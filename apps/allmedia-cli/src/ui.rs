@@ -2,7 +2,7 @@
 
 use std::io::Write;
 
-use allmedia_engine::Progress;
+use allmedia_core::JobProgress;
 
 /// `1536` → `1.5 KiB`.
 pub(crate) fn bytes(n: u64) -> String {
@@ -30,20 +30,33 @@ pub(crate) fn duration(secs: u64) -> String {
     }
 }
 
+/// Text from a site on one line, without the control characters that could
+/// drive the terminal.
+pub(crate) fn one_line(text: &str) -> String {
+    text.split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// One status line. On a terminal it redraws in place; otherwise it prints
 /// a new line each time (for logs and CI).
-pub(crate) fn draw(p: &Progress, speed: u64, eta: Option<u64>, tty: bool) {
-    let percent = p
-        .fraction()
-        .map_or("   ?  ".into(), |f| format!("{:5.1}%", f * 100.0));
+pub(crate) fn draw(p: &JobProgress, tty: bool) {
+    let percent = match p.total {
+        None => "   ?  ".to_owned(),
+        Some(0) => "100.0%".to_owned(),
+        Some(t) => format!("{:5.1}%", (p.downloaded as f64 / t as f64).min(1.0) * 100.0),
+    };
     let size = match p.total {
         Some(t) => format!("{} / {}", bytes(p.downloaded), bytes(t)),
         None => bytes(p.downloaded),
     };
-    let eta = eta.map_or(String::new(), |s| format!("  ETA {}", duration(s)));
+    let eta = p
+        .eta_secs
+        .map_or(String::new(), |s| format!("  ETA {}", duration(s)));
     let line = format!(
         "{percent}  {size}  {}/s  {} conn{eta}",
-        bytes(speed),
+        bytes(p.speed),
         p.connections
     );
     let mut err = std::io::stderr().lock();
@@ -68,5 +81,6 @@ mod tests {
         assert_eq!(bytes(5 * 1024 * 1024 * 1024), "5.0 GiB");
         assert_eq!(duration(75), "1:15");
         assert_eq!(duration(3725), "1:02:05");
+        assert_eq!(one_line(" a\n b\u{1b}[2J\t"), "a b [2J");
     }
 }
