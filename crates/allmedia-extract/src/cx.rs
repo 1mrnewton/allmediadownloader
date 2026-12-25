@@ -1,6 +1,6 @@
 use std::{collections::HashMap, sync::Arc};
 
-use allmedia_net::{Net, NetResponse};
+use allmedia_net::{Method, Net, NetResponse};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use url::Url;
@@ -99,6 +99,40 @@ impl ExtractCx {
             builder = builder.header(*name, *value);
         }
         Ok(self.net.send_builder(builder).await?)
+    }
+
+    /// Sends a POST with extra headers and a body. The caller reads the
+    /// reply. Name the body's type in `headers` (`Content-Type`:
+    /// `application/json`, or `application/x-www-form-urlencoded` for a form).
+    pub async fn post(
+        &self,
+        url: &Url,
+        headers: &[(&str, &str)],
+        body: impl Into<String>,
+    ) -> Result<NetResponse, ExtractError> {
+        let mut builder = self
+            .net
+            .request(Method::POST, url.clone())
+            .body(body.into());
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        Ok(self.net.send_builder(builder).await?)
+    }
+
+    /// POSTs `body` as JSON and parses the JSON reply.
+    pub async fn post_json<T: DeserializeOwned>(
+        &self,
+        extractor: &'static str,
+        url: &Url,
+        headers: &[(&str, &str)],
+        body: &Value,
+    ) -> Result<T, ExtractError> {
+        let mut all = vec![("Content-Type", "application/json")];
+        all.extend_from_slice(headers);
+        let response = self.post(url, &all, body.to_string()).await?;
+        let (_, text) = self.read_text(response).await?;
+        serde_json::from_str(&text).map_err(|e| ExtractError::parse(extractor, e.to_string()))
     }
 
     /// Fetches a page as text. Returns the final URL (after redirects) too.
