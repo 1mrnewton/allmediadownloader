@@ -25,21 +25,11 @@ use std::{
 use allmedia_media::{Container, Input, MediaOp, Output, StreamDesc, VideoCodec};
 
 use support::{
-    INIT, PICTURE, PICTURE_SCALE, SEGMENTS, SOUND_SCALE, aac, fixture, h264, place,
+    INIT, PICTURE, PICTURE_SCALE, SEGMENTS, SOUND_SCALE, aac,
+    ffmpeg::{made, program},
+    fixture, h264, place,
     ts::{self, Pieces},
 };
-
-fn program(name: &str) -> PathBuf {
-    if let Some(set) = std::env::var_os(name.to_uppercase()) {
-        return PathBuf::from(set);
-    }
-    let brewed = Path::new("/opt/homebrew/bin").join(name);
-    if brewed.exists() {
-        brewed
-    } else {
-        PathBuf::from(name)
-    }
-}
 
 /// One stream as ffprobe reports it.
 #[derive(Debug, Clone, PartialEq)]
@@ -388,21 +378,6 @@ fn ffprobe_and_ffmpeg_read_a_stream_whose_times_were_mended() {
         "{} s, not {}",
         probed.duration,
         movie.ends()
-    );
-}
-
-/// Runs ffmpeg on test sources to make a file.
-fn made(arguments: &str, to: &Path) {
-    let output = Command::new(program("ffmpeg"))
-        .args(["-v", "error", "-nostdin", "-y"])
-        .args(arguments.split_whitespace())
-        .arg(to)
-        .output()
-        .expect("run ffmpeg");
-    assert!(
-        output.status.success(),
-        "{arguments}: {}",
-        String::from_utf8_lossy(&output.stderr)
     );
 }
 

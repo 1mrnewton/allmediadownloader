@@ -8,6 +8,7 @@
 
 #![allow(dead_code)] // each test file uses its own part
 
+pub(crate) mod ffmpeg;
 pub(crate) mod ts;
 
 use std::{
