@@ -1,9 +1,9 @@
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, fmt, sync::Arc, time::Duration};
 
 use allmedia_net::{Method, Net, NetResponse, RequestBuilder};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use url::Url;
+use url::{Origin, Url};
 
 use crate::ExtractError;
 
@@ -56,13 +56,58 @@ impl PatchSet {
     }
 }
 
-/// What an extractor gets to work with: the shared HTTP client and the patch
-/// set. Cheap to clone.
+/// Request headers that only mean something for the one request they were
+/// written for: those of its connection, its body, the part of the file it
+/// wanted and the copy its sender had already.
+const NOT_FORWARDED: &[&str] = &[
+    "accept-encoding",
+    "connection",
+    "content-length",
+    "expect",
+    "host",
+    "if-match",
+    "if-modified-since",
+    "if-none-match",
+    "if-range",
+    "if-unmodified-since",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "proxy-connection",
+    "range",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+];
+
+/// What an extractor gets to work with: the shared HTTP client, the patch
+/// set and the headers that came with the user's link. Cheap to clone.
+///
+/// `Debug` names those headers and leaves out their values: they can be the
+/// user's cookies.
 #[derive(Debug, Clone)]
 pub struct ExtractCx {
     net: Net,
     patches: Arc<PatchSet>,
     page_limit: usize,
+    link: Option<Arc<LinkHeaders>>,
+}
+
+/// The headers that came with a link, and the only origin they are for.
+struct LinkHeaders {
+    origin: Origin,
+    headers: Vec<(String, String)>,
+}
+
+impl fmt::Debug for LinkHeaders {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<&str> = self.headers.iter().map(|(name, _)| name.as_str()).collect();
+        f.debug_struct("LinkHeaders")
+            .field("origin", &self.origin.ascii_serialization())
+            .field("names", &names)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ExtractCx {
@@ -71,6 +116,7 @@ impl ExtractCx {
             net,
             patches: Arc::new(PatchSet::new()),
             page_limit: DEFAULT_PAGE_LIMIT,
+            link: None,
         }
     }
 
@@ -82,6 +128,47 @@ impl ExtractCx {
     pub fn with_page_limit(mut self, bytes: usize) -> Self {
         self.page_limit = bytes;
         self
+    }
+
+    /// A context for one link that came with headers of its own, such as the
+    /// `Cookie` and `Referer` a browser had for it. They replace those of an
+    /// earlier call.
+    ///
+    /// Every request made through the context to the origin of `link` (its
+    /// scheme, host and port) carries them. A header the request sets itself
+    /// wins, whatever its case. Requests to any other origin carry none of
+    /// them, and neither do requests made with [`ExtractCx::net`] directly.
+    /// Headers that [`ExtractCx::forwards`] refuses are dropped.
+    ///
+    /// When the link's own server redirects such a request to another
+    /// origin, the HTTP client takes `Cookie` and `Authorization` out and
+    /// writes a `Referer` of its own; other headers go along.
+    pub fn with_link_headers(&self, link: &Url, headers: &[(String, String)]) -> ExtractCx {
+        let headers: Vec<_> = headers
+            .iter()
+            .filter(|(name, _)| Self::forwards(name))
+            .cloned()
+            .collect();
+        let link = (!headers.is_empty()).then(|| {
+            Arc::new(LinkHeaders {
+                origin: link.origin(),
+                headers,
+            })
+        });
+        Self {
+            link,
+            ..self.clone()
+        }
+    }
+
+    /// Whether a header that came with a link may be sent again with other
+    /// requests. `false` for the ones that belong to a single request or its
+    /// connection: `Host`, `Content-Length`, `Range`, `Accept-Encoding`, the
+    /// conditions (`If-None-Match`), the hop-by-hop headers of HTTP and the
+    /// `:authority` kind of HTTP/2.
+    pub fn forwards(name: &str) -> bool {
+        let name = name.trim();
+        !name.starts_with(':') && !NOT_FORWARDED.iter().any(|n| name.eq_ignore_ascii_case(n))
     }
 
     pub fn net(&self) -> &Net {
@@ -98,7 +185,7 @@ impl ExtractCx {
         url: &Url,
         headers: &[(&str, &str)],
     ) -> Result<NetResponse, ExtractError> {
-        let request = with_headers(self.net.get(url.clone()), headers);
+        let request = self.with_headers(self.net.get(url.clone()), url, headers);
         Ok(self.net.send_builder(request).await?)
     }
 
@@ -112,7 +199,7 @@ impl ExtractCx {
         url: &Url,
         headers: &[(&str, &str)],
     ) -> Result<NetResponse, ExtractError> {
-        let request = with_headers(self.net.get(url.clone()), headers);
+        let request = self.with_headers(self.net.get(url.clone()), url, headers);
         Ok(self.net.send_builder_any(request).await?)
     }
 
@@ -129,7 +216,7 @@ impl ExtractCx {
             .net
             .request(Method::POST, url.clone())
             .body(body.into());
-        let request = with_headers(request, headers);
+        let request = self.with_headers(request, url, headers);
         Ok(self.net.send_builder(request).await?)
     }
 
@@ -145,7 +232,7 @@ impl ExtractCx {
             .net
             .request(Method::POST, url.clone())
             .body(body.into());
-        let request = with_headers(request, headers);
+        let request = self.with_headers(request, url, headers);
         Ok(self.net.send_builder_any(request).await?)
     }
 
@@ -208,18 +295,135 @@ impl ExtractCx {
     pub async fn read_refusal(&self, response: NetResponse) -> String {
         response.text_within(REFUSAL_WAIT, self.page_limit).await
     }
-}
 
-fn with_headers(mut request: RequestBuilder, headers: &[(&str, &str)]) -> RequestBuilder {
-    for (name, value) in headers {
-        request = request.header(*name, *value);
+    /// Adds a request's own headers, and those of the user's link if the
+    /// request goes to its origin.
+    fn with_headers(
+        &self,
+        mut request: RequestBuilder,
+        url: &Url,
+        headers: &[(&str, &str)],
+    ) -> RequestBuilder {
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let Some(link) = self.link.as_ref().filter(|l| l.origin == url.origin()) else {
+            return request;
+        };
+        for (name, value) in &link.headers {
+            let name = name.trim();
+            if !headers
+                .iter()
+                .any(|(own, _)| own.eq_ignore_ascii_case(name))
+            {
+                request = request.header(name, value);
+            }
+        }
+        request
     }
-    request
 }
 
 #[cfg(test)]
 mod tests {
-    use super::PatchSet;
+    use allmedia_net::{Net, NetConfig};
+    use url::Url;
+
+    use super::{ExtractCx, PatchSet};
+
+    fn url(s: &str) -> Url {
+        Url::parse(s).expect("url")
+    }
+
+    /// The headers of a GET for `to` that sets `own`, from a context for
+    /// `https://site.example/watch` and `given`.
+    fn sent(given: &[(&str, &str)], own: &[(&str, &str)], to: &str) -> Vec<(String, String)> {
+        let given: Vec<_> = given
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let cx = ExtractCx::new(Net::new(&NetConfig::default()).expect("net"))
+            .with_link_headers(&url("https://site.example/watch"), &given);
+        let to = url(to);
+        let request = cx
+            .with_headers(cx.net.get(to.clone()), &to, own)
+            .build()
+            .expect("request");
+        request
+            .headers()
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_str().expect("text").to_owned()))
+            .collect()
+    }
+
+    fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn link_headers_go_to_the_links_origin_only() {
+        let given = [("Cookie", "sid=1"), ("Referer", "https://site.example/")];
+        let all = pairs(&[("cookie", "sid=1"), ("referer", "https://site.example/")]);
+        for same in [
+            "https://site.example/api?x=1",
+            "https://site.example:443/",
+            "https://SITE.example/a",
+        ] {
+            assert_eq!(sent(&given, &[], same), all, "{same}");
+        }
+        for other in [
+            "http://site.example/watch",
+            "https://site.example:8443/watch",
+            "https://cdn.site.example/watch",
+            "https://other.example/watch",
+        ] {
+            assert_eq!(sent(&given, &[], other), pairs(&[]), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_requests_own_header_wins() {
+        let given = [("COOKIE", "sid=1"), ("User-Agent", "Browser/1")];
+        assert_eq!(
+            sent(&given, &[("cookie", "own=2")], "https://site.example/api"),
+            pairs(&[("cookie", "own=2"), ("user-agent", "Browser/1")])
+        );
+    }
+
+    #[test]
+    fn headers_of_a_single_request_are_dropped() {
+        let given = [
+            ("Host", "evil.example"),
+            ("Content-Length", "5"),
+            ("connection", "keep-alive"),
+            ("Range", "bytes=0-1"),
+            ("Accept-Encoding", "br"),
+            ("Transfer-Encoding", "chunked"),
+            (" TE ", "trailers"),
+            ("Upgrade", "h2c"),
+            ("If-None-Match", "\"v1\""),
+            (":authority", "site.example"),
+            ("X-Kept", "1"),
+        ];
+        assert_eq!(
+            sent(&given, &[], "https://site.example/"),
+            pairs(&[("x-kept", "1")])
+        );
+    }
+
+    #[test]
+    fn debug_names_the_link_headers_and_hides_their_values() {
+        let cx = ExtractCx::new(Net::new(&NetConfig::default()).expect("net")).with_link_headers(
+            &url("https://user:hunter2@site.example/watch?sig=s1g"),
+            &pairs(&[("Cookie", "sid=t0psecret"), ("X-Key", "k3y")]),
+        );
+        let printed = format!("{cx:?} {cx:#?}");
+        for secret in ["t0psecret", "k3y", "hunter2", "s1g"] {
+            assert!(!printed.contains(secret), "{printed}");
+        }
+        assert!(printed.contains("Cookie"), "{printed}");
+    }
 
     #[test]
     fn patch_lookup_with_defaults() {
