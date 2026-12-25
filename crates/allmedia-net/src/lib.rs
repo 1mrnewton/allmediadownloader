@@ -18,12 +18,14 @@ mod config;
 mod date;
 mod error;
 mod limiter;
+mod link;
 mod retry;
 
 pub use client::{Net, NetResponse};
 pub use config::{DEFAULT_USER_AGENT, NetConfig};
 pub use error::NetError;
 pub use limiter::{HostLimiter, HostPermit};
+pub use link::shown;
 pub use retry::RetryPolicy;
 
 // Re-exported so downstream crates don't need their own reqwest dependency.

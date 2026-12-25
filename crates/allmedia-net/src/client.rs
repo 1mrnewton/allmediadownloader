@@ -6,7 +6,7 @@ use tracing::{debug, warn};
 use url::Url;
 
 use crate::{
-    HostLimiter, HostPermit, NetConfig, NetError, RetryPolicy, error::ShortUrl, retry::retry_after,
+    HostLimiter, HostPermit, NetConfig, NetError, RetryPolicy, link::ShortUrl, retry::retry_after,
 };
 
 tokio::task_local! {

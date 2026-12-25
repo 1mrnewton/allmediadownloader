@@ -9,6 +9,8 @@ use rustls::CertificateError;
 use tower_service::Service;
 use url::Url;
 
+use crate::link::ShortUrl;
+
 /// How a proxy failed to open a connection to an `https` server. The type is
 /// not exported, but it can be named as what [`Tunnel`] returns.
 type TunnelError = <Tunnel<HttpConnector> as Service<http::Uri>>::Error;
@@ -87,15 +89,12 @@ impl fmt::Debug for NetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Config(msg) => f.debug_tuple("Config").field(msg).finish(),
-            Self::NoHost(url) => f
-                .debug_tuple("NoHost")
-                .field(&format_args!("{}", ShortUrl(url)))
-                .finish(),
+            Self::NoHost(url) => f.debug_tuple("NoHost").field(&ShortUrl(url)).finish(),
             Self::Transport(e) => f.debug_tuple("Transport").field(e).finish(),
             Self::Status { status, url } => f
                 .debug_struct("Status")
                 .field("status", status)
-                .field("url", &format_args!("{}", ShortUrl(url)))
+                .field("url", &ShortUrl(url))
                 .finish(),
         }
     }
@@ -232,44 +231,9 @@ fn chain<'a>(e: &'a reqwest::Error) -> impl Iterator<Item = &'a (dyn Error + 'st
     std::iter::successors(e.source(), |e| below(*e))
 }
 
-/// Prints a link as scheme, host and path: enough to recognise it, without
-/// the parts that can hold secrets (query, fragment, user name, password).
-pub(crate) struct ShortUrl<'a>(pub(crate) &'a Url);
-
-impl fmt::Display for ShortUrl<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self(url) = self;
-        write!(f, "{}:", url.scheme())?;
-        if let Some(host) = url.host_str() {
-            write!(f, "//{host}")?;
-        }
-        if let Some(port) = url.port() {
-            write!(f, ":{port}")?;
-        }
-        f.write_str(url.path())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn short(url: &str) -> String {
-        ShortUrl(&Url::parse(url).unwrap()).to_string()
-    }
-
-    #[test]
-    fn short_url_leaves_out_what_can_be_secret() {
-        assert_eq!(
-            short("https://me:pass@cdn.example.com:8443/a/b.mp4?sig=abc#t=1"),
-            "https://cdn.example.com:8443/a/b.mp4"
-        );
-        assert_eq!(short("http://[::1]:80/x?y"), "http://[::1]/x");
-        assert_eq!(
-            short("magnet:?xt=urn:btih:1&tr=http://t/?passkey=2"),
-            "magnet:"
-        );
-    }
 
     #[test]
     fn status_message_has_no_query_or_login_but_the_field_keeps_them() {
