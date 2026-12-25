@@ -6,6 +6,8 @@
 
 mod codec;
 mod container;
+mod stream;
 
 pub use codec::{AudioCodec, VideoCodec};
 pub use container::{Container, SubtitleFormat};
+pub use stream::{Codec, StreamDesc, StreamKind};
