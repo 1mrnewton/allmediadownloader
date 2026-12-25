@@ -1,8 +1,23 @@
 //! Public Instagram posts and reels. See `docs/extractors/instagram.md`.
 
-use allmedia_extract::{BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Url};
+use allmedia_extract::{
+    BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url,
+    types::{Author, Format, MediaInfo, Thumbnail},
+    util::{new_format, new_media, title_from_text},
+};
+use serde_json::Value;
 
 const ID: &str = "instagram";
+
+/// Where posts live for people, whatever address the requests go to.
+const SITE: &str = "https://www.instagram.com";
+
+/// Defaults for values kept in the [`PatchSet`].
+const MEDIA_KEY: &str = "xdt_shortcode_media";
+const REFERER: &str = "https://www.instagram.com/";
+
+/// Longest title made from a caption.
+const TITLE_CHARS: usize = 80;
 
 /// Public Instagram posts and reels.
 #[derive(Debug, Clone, Copy, Default)]
@@ -97,9 +112,153 @@ impl Extractor for Instagram {
     }
 }
 
+/// Reads the answer of the post query. No I/O. `asked` is the shortcode
+/// the query was sent for.
+fn from_json(reply: &Value, asked: &str, patches: &PatchSet) -> Result<Extraction, ExtractError> {
+    let key = patches.str(ID, "media_key", MEDIA_KEY);
+    let node = reply
+        .get("data")
+        .and_then(|data| data.get(key))
+        .filter(|node| node.is_object())
+        .ok_or_else(|| ExtractError::parse(ID, "no post in the answer of the post query"))?;
+    let post = Post::new(node, asked, patches);
+
+    let info = post
+        .video(
+            node,
+            post.code.clone(),
+            post.title.clone(),
+            post.page.clone(),
+        )
+        .ok_or_else(|| ExtractError::NoMedia(post.page.clone()))?;
+    Ok(Extraction::Media(Box::new(info)))
+}
+
+/// What every item of a post shares: a carousel's slides carry no caption,
+/// owner or date of their own.
+struct Post<'a> {
+    node: &'a Value,
+    code: String,
+    title: String,
+    caption: Option<String>,
+    /// The post's page on the site.
+    page: Url,
+    referer: &'a str,
+}
+
+impl<'a> Post<'a> {
+    fn new(node: &'a Value, asked: &str, patches: &'a PatchSet) -> Self {
+        let code = text(&node["shortcode"]).unwrap_or_else(|| asked.to_owned());
+        let caption = text(&node["edge_media_to_caption"]["edges"][0]["node"]["text"]);
+        let title = caption
+            .as_deref()
+            .and_then(|c| title_from_text(c, TITLE_CHARS))
+            .or_else(|| text(&node["owner"]["username"]).map(|u| format!("{u} on Instagram")))
+            .unwrap_or_else(|| format!("Instagram post {code}"));
+        // Reels have their own address; everything else is a plain post.
+        let kind = match node["product_type"].as_str() {
+            Some("clips") => "reel",
+            _ => "p",
+        };
+        let page = page_url(kind, &code);
+        Self {
+            node,
+            code,
+            title,
+            caption,
+            page,
+            referer: patches.str(ID, "referer", REFERER),
+        }
+    }
+
+    /// The video in `item` (the post itself or one slide), if it is one.
+    fn video(&self, item: &Value, id: String, title: String, page: Url) -> Option<MediaInfo> {
+        let url = link(&item["video_url"])?;
+        let size =
+            |name: &str| number(&item["dimensions"][name]).and_then(|n| u32::try_from(n).ok());
+        // One progressive file. The reply also carries a DASH manifest
+        // (`dash_info`), which is not read yet.
+        let format = Format {
+            width: size("width"),
+            height: size("height"),
+            note: (item["has_audio"] == false).then(|| "no sound".to_owned()),
+            ..new_format("video", url, "mp4")
+        };
+
+        let mut info = new_media(ID, id, title, page, vec![format]);
+        info.description = self.caption.clone();
+        info.timestamp =
+            number(&self.node["taken_at_timestamp"]).and_then(|t| i64::try_from(t).ok());
+        info.duration_ms = seconds(&item["video_duration"]).map(|s| (s * 1000.0).round() as u64);
+        info.uploader = self.owner();
+        info.thumbnails = link(&item["display_url"])
+            .map(|url| Thumbnail {
+                url,
+                width: None,
+                height: None,
+            })
+            .into_iter()
+            .collect();
+        info.http_headers
+            .insert("Referer".into(), self.referer.to_owned());
+        Some(info)
+    }
+
+    fn owner(&self) -> Option<Author> {
+        let owner = &self.node["owner"];
+        let username = text(&owner["username"])?;
+        Some(Author {
+            name: text(&owner["full_name"]).unwrap_or_else(|| username.clone()),
+            url: Url::parse(&format!("{SITE}/{username}/")).ok(),
+            id: Some(username),
+        })
+    }
+}
+
+/// The page of a post on the site: `kind` is `p` or `reel`.
+fn page_url(kind: &str, code: &str) -> Url {
+    Url::parse(&format!("{SITE}/{kind}/{code}/"))
+        .or_else(|_| Url::parse(SITE))
+        .unwrap_or_else(|_| unreachable!("the site address is a valid link"))
+}
+
+/// A whole number, or a string holding one (the site uses both).
+fn number(v: &Value) -> Option<u64> {
+    match v {
+        Value::Number(n) => n.as_u64().or_else(|| n.as_f64().map(|f| f as u64)),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// A length in seconds, which the site writes with fractions.
+fn seconds(v: &Value) -> Option<f64> {
+    let s = match v {
+        Value::Number(n) => n.as_f64()?,
+        Value::String(s) => s.trim().parse().ok()?,
+        _ => return None,
+    };
+    (s.is_finite() && s >= 0.0).then_some(s)
+}
+
+/// A non-empty string.
+fn text(v: &Value) -> Option<String> {
+    let s = v.as_str()?.trim();
+    (!s.is_empty()).then(|| s.to_owned())
+}
+
+fn link(v: &Value) -> Option<Url> {
+    let url = Url::parse(v.as_str()?).ok()?;
+    matches!(url.scheme(), "http" | "https").then_some(url)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use allmedia_extract::{
+        Selection, Selector,
+        types::{FormatKind, Protocol},
+    };
 
     fn url(s: &str) -> Url {
         Url::parse(s).expect("url")
@@ -107,6 +266,14 @@ mod tests {
 
     fn post(code: &str) -> Option<Link> {
         Some(Link::Post(code.to_owned()))
+    }
+
+    const VIDEO: &str = include_str!("../tests/fixtures/instagram-video.json");
+    const REEL: &str = include_str!("../tests/fixtures/instagram-reel.json");
+
+    fn parse(fixture: &str, asked: &str) -> Result<Extraction, ExtractError> {
+        let reply: Value = serde_json::from_str(fixture).expect("fixture");
+        from_json(&reply, asked, &PatchSet::new())
     }
 
     #[test]
@@ -198,5 +365,80 @@ mod tests {
             assert_eq!(classify(&url(link)), Some(Link::Story), "{link}");
         }
         assert_eq!(classify(&url("https://www.instagram.com/stories/")), None);
+    }
+
+    #[test]
+    fn a_video_post() {
+        let Extraction::Media(info) = parse(VIDEO, "CxAmPlE0001").expect("video") else {
+            panic!("expected media");
+        };
+        assert_eq!(info.extractor, "instagram");
+        assert_eq!(info.id, "CxAmPlE0001");
+        assert_eq!(info.title, "First light over the harbour ⛵");
+        assert_eq!(
+            info.webpage_url.as_str(),
+            "https://www.instagram.com/p/CxAmPlE0001/"
+        );
+        assert!(
+            info.description
+                .as_deref()
+                .is_some_and(|d| d.ends_with("#morning #harbour"))
+        );
+        assert_eq!(info.timestamp, Some(1_790_000_000));
+        assert_eq!(info.duration_ms, Some(12_345));
+        let uploader = info.uploader.as_ref().expect("uploader");
+        assert_eq!(uploader.name, "Sample Studio");
+        assert_eq!(uploader.id.as_deref(), Some("sample.studio"));
+        assert_eq!(
+            uploader.url.as_ref().map(Url::as_str),
+            Some("https://www.instagram.com/sample.studio/")
+        );
+        assert_eq!(info.thumbnails.len(), 1);
+        assert!(info.thumbnails[0].url.path().ends_with("/cover-0001.jpg"));
+        assert_eq!(info.http_headers["Referer"], "https://www.instagram.com/");
+
+        let [video] = info.formats.as_slice() else {
+            panic!("one format: {:?}", info.formats);
+        };
+        assert_eq!(video.id, "video");
+        assert_eq!(video.kind, FormatKind::Muxed);
+        assert_eq!(video.protocol, Protocol::Http);
+        assert_eq!(video.ext, "mp4");
+        assert_eq!((video.width, video.height), (Some(1080), Some(1350)));
+        assert!(video.url.path().ends_with("/clip-0001.mp4"));
+        assert_eq!(video.note, None);
+    }
+
+    #[test]
+    fn a_reel() {
+        let Extraction::Media(info) = parse(REEL, "CxAmPlE0002").expect("reel") else {
+            panic!("expected media");
+        };
+        assert_eq!(info.id, "CxAmPlE0002");
+        // No caption, so the title names the account.
+        assert_eq!(info.title, "sample.studio on Instagram");
+        assert_eq!(info.description, None);
+        assert_eq!(
+            info.webpage_url.as_str(),
+            "https://www.instagram.com/reel/CxAmPlE0002/"
+        );
+        // The date arrives as text here, the length as a whole number.
+        assert_eq!(info.timestamp, Some(1_790_000_100));
+        assert_eq!(info.duration_ms, Some(30_000));
+        // An empty full name falls back to the user name.
+        assert_eq!(
+            info.uploader.as_ref().expect("uploader").name,
+            "sample.studio"
+        );
+
+        let video = &info.formats[0];
+        assert_eq!((video.width, video.height), (Some(1080), Some(1920)));
+        assert_eq!(video.kind, FormatKind::Muxed);
+        assert_eq!(video.note.as_deref(), Some("no sound"));
+
+        let best = Selector::parse("b")
+            .expect("selector")
+            .select(&info.formats, info.duration_ms);
+        assert!(matches!(best, Some(Selection::Single(f)) if f.id == "video"));
     }
 }
