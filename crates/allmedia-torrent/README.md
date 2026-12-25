@@ -1,18 +1,30 @@
 # allmedia-torrent
 
-BitTorrent, written from scratch. This crate starts with the data formats:
+BitTorrent, written from scratch. So far:
 
 - **`bencode`**: the encoding every BitTorrent structure uses (BEP 3).
 - **`metainfo`**: `.torrent` files, single-file and multi-file, with tracker
   tiers (BEP 12) and web seeds (BEP 19).
 - **`magnet`**: magnet links (BEP 9), parsed and printed.
+- **`tracker`**: HTTP trackers (BEP 3, 7, 23, 48) and UDP trackers (BEP 15,
+  41), and the order in which they are asked (BEP 12).
 
-It does no I/O. Every function works on bytes or text you already hold:
-nothing opens a file, a socket or a clock, and nothing needs an async
-runtime, so it runs the same in sync code, under any runtime, or in WASM.
-Its only dependency is `ring`, for SHA-1.
+The peer protocol, pieces and storage are not here yet.
 
-Trackers, the peer protocol, pieces and storage are not here yet.
+## With and without a network
+
+| Feature | What it adds | Dependencies |
+|---|---|---|
+| none | Formats and messages as plain data | `ring`, for SHA-1 and random numbers |
+| `net` (on by default) | `tracker::Announcer`, which talks to trackers | `allmedia-net`, `tokio`, `tracing` |
+
+Without `net` the crate does no I/O. Every function works on bytes or text
+you already hold: nothing opens a file, a socket or a clock, and nothing needs
+an async runtime, so it runs the same in sync code and under any runtime.
+
+```toml
+allmedia-torrent = { version = "0.1", default-features = false }
+```
 
 ## bencode
 
@@ -120,13 +132,101 @@ fn main() -> Result<(), Error> {
 }
 ```
 
+## tracker
+
+`Announcer` keeps the trackers of one torrent informed and gets peers from
+them.
+
+```rust
+use std::time::Duration;
+
+use allmedia_net::{Net, NetConfig};
+use allmedia_torrent::tracker::{Announcer, Progress, Tiers};
+use allmedia_torrent::{Metainfo, PeerId};
+
+async fn peers(torrent: &Metainfo) -> Result<(), Box<dyn std::error::Error>> {
+    let net = Net::new(&NetConfig::default())?;
+    let tiers = Tiers::shuffled(torrent.tracker_tiers());
+    let mut announcer = Announcer::new(net, torrent.info_hash(), PeerId::random()?, 6881, tiers)?;
+
+    let mut progress = Progress { left: torrent.info().total_length(), ..Progress::default() };
+    let limit = Duration::from_secs(120);
+    let announced = announcer.announce(progress, limit).await?;
+    for peer in &announced.reply.peers {
+        println!("{}", peer.address);
+    }
+
+    // Again when the tracker wants to hear from us,
+    tokio::time::sleep(announcer.due_in()).await;
+    announcer.announce(progress, limit).await?;
+    // at once when the download is complete,
+    progress.left = 0;
+    announcer.announce(progress, limit).await?;
+    // and when we leave.
+    announcer.stop(progress, Duration::from_secs(5)).await?;
+    Ok(())
+}
+```
+
+- **Order.** Tiers are asked one after another. Within a tier the order is
+  shuffled once, and a tracker that answers moves to the front.
+- **Events.** `started`, `completed` and `stopped` are added where they
+  belong, for each tracker on its own. `stopped` goes only to trackers that
+  answered. A torrent that was complete from the start never sends
+  `completed`.
+- **Intervals.** `due_in` says when the next announce is due and `allowed_in`
+  when one just for more peers is allowed. One that comes too early is not
+  sent and gives `Error::TooSoon`; `completed` and `stopped` may go at any
+  time. After a round without an answer `due_in` is 30 seconds, and twice as
+  long each further time, up to half an hour.
+- **Time.** The caller's limit holds for the whole round and is shared among
+  the trackers that are left to ask. One tracker gets 45 seconds at most.
+- **UDP.** Lost packets are sent again after 15, 30, 60 ... seconds
+  (BEP 15), and a connection id is used again for a minute.
+- **HTTP.** Requests go through `allmedia-net`, with its proxy and connection
+  limits but without its retries: the next tracker is the retry.
+
+`scrape` asks for the counts of torrents without joining them.
+
+The parts are usable alone, without `net`: `tracker::http` builds links and
+reads replies, `tracker::udp` writes and reads packets, for a client and for a
+tracker.
+
+### Passkeys
+
+A private tracker knows its members by a key in the path or the query of its
+link. Errors, `Debug` output and log lines therefore name a tracker by scheme
+and host only (`TrackerName`), and what a tracker's own message repeats of
+its link is replaced by `***`. The links themselves come only from
+`Tiers::iter` and the functions that build a link.
+
+### Limits
+
+| What | Limit |
+|---|---|
+| Length of an HTTP reply, unpacked | 1 MiB |
+| Peers kept from one reply | 1 000, each address once |
+| Interval and least interval | 1 minute to 6 hours; 30 minutes if none is given |
+| A tracker's message | 300 characters |
+| Torrents in one scrape | 74 |
+
+Peers with port 0, or with an address nothing can connect to (unspecified,
+multicast, broadcast), are dropped. So are peers given by host name instead of
+address. A compact list that is not a whole number of entries is an error. UDP
+packets from another address, or with another transaction id, are ignored and
+the wait goes on.
+
+Not done yet: a tracker that has an IPv4 and an IPv6 address is asked over
+IPv4 only, unless there is no way to it.
+
 ## Input from strangers
 
 Torrent files and magnet links come from anyone, so everything here expects
 the worst of its input.
 
 - **No panics.** Every failure is an error value. The tests feed 23 000
-  random and damaged inputs through the decoder and the torrent reader.
+  random and damaged inputs through the decoder and the torrent reader, and
+  150 000 damaged replies and packets through the readers of `tracker`.
 - **Nesting is bounded.** Lists and dictionaries may sit 100 deep
   (`bencode::MAX_DEPTH`); a `.torrent` file needs five levels. A megabyte of
   `l` is refused after 101 bytes.
@@ -186,13 +286,20 @@ same for every padding file of one length) and may be missing.
 Left to the code that writes files, because it depends on the disk: names
 that differ only in letter case, and names too long for the file system.
 
-## Example
+## Examples
 
 `torrent-info` prints what a `.torrent` file or a magnet link says:
 
 ```text
 cargo run -p allmedia-torrent --example torrent-info -- some.torrent
 cargo run -p allmedia-torrent --example torrent-info -- "magnet:?xt=urn:btih:..."
+```
+
+`tracker-announce` announces it to its trackers, prints the peers they give,
+and leaves again:
+
+```text
+cargo run -p allmedia-torrent --example tracker-announce -- some.torrent
 ```
 
 Part of [All Media Downloader](https://github.com/1mrnewton/allmediadownloader).
