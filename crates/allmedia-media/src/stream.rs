@@ -206,3 +206,152 @@ impl fmt::Display for StreamDesc {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use allmedia_types::{FormatKind, Headers, Protocol};
+    use url::Url;
+
+    use super::*;
+
+    fn format(kind: FormatKind, ext: &str, vcodec: Option<&str>, acodec: Option<&str>) -> Format {
+        Format {
+            id: "f".into(),
+            kind,
+            protocol: Protocol::Http,
+            url: Url::parse("https://cdn.example.com/f").expect("url"),
+            ext: ext.into(),
+            vcodec: vcodec.map(str::to_owned),
+            acodec: acodec.map(str::to_owned),
+            width: None,
+            height: None,
+            fps: None,
+            tbr_kbps: None,
+            filesize: None,
+            language: None,
+            note: None,
+            http_headers: Headers::new(),
+        }
+    }
+
+    #[test]
+    fn a_format_with_both_gives_video_then_audio() {
+        let format = format(
+            FormatKind::Muxed,
+            "mp4",
+            Some("avc1.64001F"),
+            Some("mp4a.40.2"),
+        );
+        assert_eq!(
+            StreamDesc::from_format(&format),
+            [
+                StreamDesc::video(VideoCodec::H264).in_container(Container::Mp4),
+                StreamDesc::audio(AudioCodec::Aac).in_container(Container::Mp4),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_format_with_one_track_gives_one_stream() {
+        let video = format(FormatKind::VideoOnly, "webm", Some("vp09.00.40.08"), None);
+        assert_eq!(
+            StreamDesc::from_format(&video),
+            [StreamDesc::video(VideoCodec::Vp9).in_container(Container::WebM)]
+        );
+        let audio = format(FormatKind::AudioOnly, "webm", None, Some("opus"));
+        assert_eq!(
+            StreamDesc::from_format(&audio),
+            [StreamDesc::audio(AudioCodec::Opus).in_container(Container::WebM)]
+        );
+    }
+
+    #[test]
+    fn the_kind_decides_which_streams_there_are() {
+        // A codec string for a track the format does not have is ignored.
+        let audio = format(
+            FormatKind::AudioOnly,
+            "m4a",
+            Some("none"),
+            Some("mp4a.40.2"),
+        );
+        let streams = StreamDesc::from_format(&audio);
+        assert_eq!(streams.len(), 1);
+        assert_eq!(streams[0].kind(), StreamKind::Audio);
+    }
+
+    #[test]
+    fn what_the_extractor_did_not_say_stays_unknown() {
+        let silent = format(FormatKind::Muxed, "mp4", None, None);
+        assert_eq!(
+            StreamDesc::from_format(&silent),
+            [
+                StreamDesc::video(None).in_container(Container::Mp4),
+                StreamDesc::audio(None).in_container(Container::Mp4),
+            ]
+        );
+        let odd = format(FormatKind::Muxed, "flv", Some("vp8"), Some("ac-3"));
+        let streams = StreamDesc::from_format(&odd);
+        assert!(streams.iter().all(|s| !s.codec.is_known()));
+        assert!(streams.iter().all(|s| s.container.is_none()));
+        assert_eq!(streams[0].kind(), StreamKind::Video);
+        assert_eq!(streams[1].kind(), StreamKind::Audio);
+    }
+
+    #[test]
+    fn a_playlist_extension_names_no_container() {
+        let mut hls = format(FormatKind::Muxed, "m3u8", Some("h264"), Some("mp4a"));
+        hls.protocol = Protocol::Hls;
+        let streams = StreamDesc::from_format(&hls);
+        assert_eq!(streams[0].video_codec(), Some(VideoCodec::H264));
+        assert_eq!(streams[1].audio_codec(), Some(AudioCodec::Aac));
+        assert!(streams.iter().all(|s| s.container.is_none()));
+    }
+
+    #[test]
+    fn the_language_goes_to_the_audio() {
+        let mut both = format(FormatKind::Muxed, "mp4", Some("h265"), Some("aac"));
+        both.language = Some("pt-BR".into());
+        let streams = StreamDesc::from_format(&both);
+        assert_eq!(streams[0].language, None);
+        assert_eq!(streams[1].language.as_deref(), Some("pt-BR"));
+    }
+
+    #[test]
+    fn typed_getters_answer_only_for_their_kind() {
+        let video = StreamDesc::video(VideoCodec::Av1);
+        assert_eq!(video.kind(), StreamKind::Video);
+        assert_eq!(video.video_codec(), Some(VideoCodec::Av1));
+        assert_eq!(video.audio_codec(), None);
+        assert_eq!(video.subtitle_format(), None);
+
+        let text = StreamDesc::subtitle(SubtitleFormat::WebVtt).with_language("en");
+        assert_eq!(text.kind(), StreamKind::Subtitle);
+        assert_eq!(text.subtitle_format(), Some(SubtitleFormat::WebVtt));
+        assert_eq!(text.video_codec(), None);
+        assert_eq!(text.language.as_deref(), Some("en"));
+
+        assert_eq!(StreamDesc::audio(None).audio_codec(), None);
+        assert!(!StreamDesc::audio(None).codec.is_known());
+        assert!(StreamDesc::new(AudioCodec::Flac).codec.is_known());
+    }
+
+    #[test]
+    fn streams_read_as_words() {
+        let show = |s: StreamDesc| s.to_string();
+        assert_eq!(show(StreamDesc::video(VideoCodec::H264)), "H.264");
+        assert_eq!(
+            show(StreamDesc::audio(AudioCodec::Opus).in_container(Container::WebM)),
+            "Opus (WebM)"
+        );
+        assert_eq!(show(StreamDesc::video(None)), "unknown video");
+        assert_eq!(
+            show(StreamDesc::audio(None).in_container(Container::Ts)),
+            "unknown audio (MPEG-TS)"
+        );
+        assert_eq!(
+            show(StreamDesc::subtitle(SubtitleFormat::Srt)),
+            "SubRip subtitles"
+        );
+        assert_eq!(show(StreamDesc::subtitle(None)), "unknown subtitles");
+    }
+}

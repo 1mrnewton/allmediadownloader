@@ -139,6 +139,7 @@ name = "allmedia-media"
 version = "0.1.0"
 dependencies = [
  "allmedia-types",
+ "url",
 ]
 
 [[package]]
