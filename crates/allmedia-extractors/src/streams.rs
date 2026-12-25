@@ -89,9 +89,11 @@ pub(crate) async fn open_video(cx: &ExtractCx, info: &mut MediaInfo) -> Result<(
                     Some(429) => ExtractError::RateLimited,
                     _ => error,
                 };
-                let enough = matches!(error, ExtractError::RateLimited);
+                // Asked to wait, or told that the video is protected, we don't
+                // try another way to it.
+                let is_enough = matches!(error, ExtractError::RateLimited | ExtractError::Drm);
                 keep_worse(&mut refusal, error);
-                if enough {
+                if is_enough {
                     break;
                 }
             }

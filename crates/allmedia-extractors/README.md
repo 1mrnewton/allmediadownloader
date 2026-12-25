@@ -9,7 +9,7 @@ in".
 
 | Site | Extractor | What works | What is refused or not there yet |
 |---|---|---|---|
-| Bluesky | `bluesky` | Posts: videos (also the uploaded file), pictures, links to other sites, media in a quoted post | Posts of authors who only want signed-in viewers |
+| Bluesky | `bluesky` | Posts: videos (also the uploaded file), pictures, links to other sites, media in a quoted post | Profiles, feeds and lists, not yet; posts of authors who only want signed-in viewers |
 | Dropbox | `dropbox` | Shared files; shared folders, as one zip | Links with a password; links switched off for too much traffic |
 | Google Drive | `gdrive` | Shared files, also large ones behind the "can't scan for viruses" page; shared folders | Google documents, sheets and slides, which are no files; private files and folders; files over their download limit |
 | GitHub | `github` | Release files, whole releases, source archives | Private repositories |
@@ -40,6 +40,13 @@ list. A list ends at 1000 files, at five folders below the one that was
 shared, and after opening 200 folders. Where that leaves something out, or a
 folder inside is closed, or something in it is no file, the title of the list
 says so: "Recordings (first 1000 files)".
+
+## Streams
+
+A video on Bluesky, Pinterest, Reddit or X can be a stream, a plain file, or
+both. The stream's manifest is read, and each quality in it is a format of its
+own beside the files, with its size, codecs and bitrate. A quality that a file
+has in the same size is left out, because a file downloads better.
 
 ## Protected media
 

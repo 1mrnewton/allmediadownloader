@@ -325,9 +325,10 @@ async fn a_stream_that_cannot_be_read() {
         let (found, server) = from_pages_logged(crosspost, pages).await;
         let error = found.expect_err(name);
         assert!((case.is_reported)(&error), "{name}: {error:?}");
-        // Asked to wait, we don't ask for the other one.
+        // Asked to wait, or told it is protected, we leave the other one be.
+        let is_enough = matches!(error, ExtractError::RateLimited | ExtractError::Drm);
         let asked = server.requests_to(DASH).len();
-        assert_eq!(asked, usize::from(case.status != 429), "{name}");
+        assert_eq!(asked, usize::from(!is_enough), "{name}");
     }
 }
 
