@@ -430,6 +430,7 @@ export function goesBefore(entry, later) {
   const alike = (text) => text.replace(/\d+/g, "0");
   return saysVariant(other.name) || saysVariant(other.inside ?? "") || alike(first.name) !== alike(other.name);
 }
+  if (COUNT.test(other.name) && !COUNT.test(first.name)) return true;
 
 /**
  * Whether the playlist `variant`, taken for one of `master`, proves that this
