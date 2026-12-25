@@ -157,9 +157,14 @@ impl MediaPlaylist {
         !self.ended
     }
 
-    /// Seconds of media in the playlist: the sum of its segments.
+    /// Seconds of media in the playlist: the sum of its segments, and 0
+    /// when there are none.
     pub fn total_duration(&self) -> f64 {
-        self.segments.iter().map(|segment| segment.duration).sum()
+        // Counted up from zero. The sum of no floats at all is negative
+        // zero, which prints as "-0".
+        self.segments
+            .iter()
+            .fold(0.0, |total, segment| total + segment.duration)
     }
 
     /// What it takes to use this playlist: DRM if any key in it belongs to

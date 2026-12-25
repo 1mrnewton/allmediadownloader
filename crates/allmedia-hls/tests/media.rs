@@ -130,10 +130,15 @@ fn links_with_spaces_and_letters_outside_ascii_are_escaped() {
 fn total_duration_is_the_sum_of_the_segments() {
     let total = media(VOD).total_duration();
     assert!((total - 20.38).abs() < 1e-9, "{total}");
-    assert_eq!(
-        media("#EXTM3U\n#EXT-X-TARGETDURATION:4\n").total_duration(),
-        0.0
-    );
+}
+
+#[test]
+fn a_playlist_with_no_segments_lasts_zero_seconds_not_minus_zero() {
+    let total = media("#EXTM3U\n#EXT-X-TARGETDURATION:4\n").total_duration();
+    assert_eq!(total, 0.0);
+    // 0.0 and -0.0 compare equal and print differently.
+    assert!(total.is_sign_positive(), "{total}");
+    assert_eq!(format!("{total:.3}"), "0.000");
 }
 
 #[test]
