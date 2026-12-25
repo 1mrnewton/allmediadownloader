@@ -129,32 +129,69 @@ fn cases() -> Vec<(&'static str, usize, Vec<u8>)> {
     let mut binary = b"#EXTM3U\n".to_vec();
     for _ in 0..SEGMENTS {
         binary.extend_from_slice(b"#EXTINF:6,\n");
-        binary.extend_from_slice(&[0xff; 40]);
+        binary.extend_from_slice(&[0xff; 20]);
         binary.push(b'\n');
     }
     binary.extend_from_slice(b"#EXT-X-ENDLIST\n");
+    let mut binary_titles = b"#EXTM3U\n".to_vec();
+    for index in 0..SEGMENTS {
+        binary_titles.extend_from_slice(b"#EXTINF:6,");
+        binary_titles.extend_from_slice(&[0xff; 60]);
+        binary_titles.extend_from_slice(format!("\ns{index:05}\n").as_bytes());
+    }
+    binary_titles.extend_from_slice(b"#EXT-X-ENDLIST\n");
     let mut master = String::from("#EXTM3U\n");
     for index in 0..9_999 {
         master.push_str(&format!("#EXT-X-STREAM-INF:BANDWIDTH=1\nv{index:04}\n"));
     }
     let codecs = format!(
         "#EXTM3U\n#EXT-X-STREAM-INF:CODECS=\"{}\"\nv\n",
-        "a,".repeat(1_300_000)
+        "a,".repeat(1_250_000)
     );
+    // One byte more than the playlist's own file name: the link's text no
+    // longer fits where the address was, and grows to twice its size.
+    let longer = media(SEGMENTS, |i| format!("#EXTINF:6,\ns{i:010}\n"));
+    let longer_parts = media(SEGMENTS, |i| {
+        format!("#EXTINF:6,\n#EXT-X-BYTERANGE:9@0\ns{i:010}\n")
+    });
+    // Host names in signs that stand for several letters: four bytes of text
+    // are seventeen in the link. Once as many links as there may be, once as
+    // links as long as one may be. The first pieces are on the test's own
+    // server, and its refusal ends the fetch before any of these names is
+    // looked up.
+    let hosts = media(SEGMENTS, |i| {
+        if i < 100 {
+            return format!("#EXTINF:6,\ns{i:05}\n");
+        }
+        let (host, path) = ("\u{3316}.".repeat(2), "p".repeat(80));
+        format!("#EXTINF:6,\n//{host}/{path}\n")
+    });
+    let mut host_keys = String::from("#EXTM3U\n");
+    for _ in 0..1_170 {
+        let (host, path) = ("\u{3316}.".repeat(200), "p".repeat(7_380));
+        host_keys.push_str(&format!(
+            "#EXT-X-SESSION-KEY:METHOD=AES-128,URI=\"//{host}/{path}\"\n"
+        ));
+    }
     let attributes = format!(
         "#EXTM3U\n#EXT-X-MAP:URI=\"i\",{}\n#EXTINF:6,\ns\n#EXT-X-ENDLIST\n",
         "A=,".repeat(950_000)
     );
     vec![
-        ("whole files", 620, whole.into()),
-        ("parts of files", 300, parts.into()),
-        ("a key for every segment", 215, keys.into()),
-        ("eight keys for every segment", 144, many_keys.into()),
-        ("long titles", 500, titles.into()),
-        ("bytes that are no text", 175, binary),
-        ("a master playlist", 6_600, master.into()),
+        ("whole files", 300, whole.into()),
+        ("parts of files", 137, parts.into()),
+        ("a key for every segment", 95, keys.into()),
+        ("eight keys for every segment", 69, many_keys.into()),
+        ("long titles", 161, titles.into()),
+        ("bytes that are no text", 73, binary),
+        ("titles that are no text", 121, binary_titles),
+        ("a master playlist", 3_210, master.into()),
         ("a list of codecs", 100, codecs.into()),
         ("a list of attributes", 100, attributes.into()),
+        ("whole files with longer names", 290, longer.into()),
+        ("parts of files with longer names", 129, longer_parts.into()),
+        ("host names that grow", 100, hosts.into()),
+        ("keys at host names that grow", 100, host_keys.into()),
     ]
 }
 
@@ -211,5 +248,40 @@ async fn a_plan_and_a_fetch_at_the_default_limits_stay_below_200_mb() {
         println!("{name}: fetch {ended}, {} MB", size / MB);
         assert!(size < MOST, "{name}: a fetch took {size} bytes");
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+}
+
+/// One link as long as a playlist may be. Written out it would be four times
+/// as long, and turning such a name into letters takes more still.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_as_long_as_a_playlist_is_refused_before_it_is_written_out() {
+    const LENGTH: usize = 16_000_000;
+    let host = |label: &str, length: usize| format!("//{}", label.repeat(length / label.len()));
+    let line = |label: &str| media(1, |_| format!("#EXTINF:6,\n{}\n", host(label, LENGTH)));
+    let third = host("\u{3316}.", LENGTH / 3);
+    let cases = [
+        ("one line", line("\u{3316}.")),
+        ("one line of another sign", line("\u{337f}.")),
+        ("one line of umlauts", line("\u{fc}.")),
+        (
+            "three lines",
+            media(3, |_| format!("#EXTINF:6,\n{third}\n")),
+        ),
+        (
+            "a key",
+            format!(
+                "#EXTM3U\n#EXT-X-SESSION-KEY:METHOD=AES-128,URI=\"{}\"\n",
+                host("\u{3316}.", LENGTH)
+            ),
+        ),
+    ];
+    for (name, text) in cases {
+        let server = Server::start(move |_| playlist(&text)).await;
+        let link = server.url("/index.m3u8");
+        let planned = tokio::task::spawn_blocking(move || measure(&link, None));
+        let (ended, size) = planned.await.unwrap();
+        println!("{name}: {ended}, {} MB", size / MB);
+        assert!(ended.starts_with("the link on line "), "{name}: {ended}");
+        assert!(size < MOST / 2, "{name}: a plan took {size} bytes");
     }
 }
