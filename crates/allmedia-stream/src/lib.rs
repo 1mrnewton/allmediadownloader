@@ -6,10 +6,15 @@
 
 mod control;
 mod error;
+mod limits;
+mod plan;
+mod playlist;
 mod request;
 
 pub use control::{BoxFuture, Cancel, Decryptor, EncryptedPiece, Progress, ProgressFn, Throttle};
 pub use error::{PieceError, PieceId, StreamError};
+pub use limits::Limits;
+pub use plan::{AudioTrack, MasterPlan, MediaPlan, Plan, Resolution, Variant, plan};
 pub use request::StreamRequest;
 
 /// The URL type of this crate's API, from the `url` crate.
