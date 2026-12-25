@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError, RwLock, RwLockReadGuard};
 
 use super::handles::{Handle, Handles, Key, read_all_at, write_all_at};
@@ -81,6 +81,9 @@ struct Disk {
     /// Held for reading while a file is read or written, and for writing
     /// while bytes move from the side file to the real one.
     selection: RwLock<Selection>,
+    /// How often bytes moved out of the side file. Changes only while
+    /// `selection` is held for writing.
+    moves: AtomicU64,
 }
 
 impl DiskStorage {
@@ -121,6 +124,7 @@ impl DiskStorage {
             lengths: info.files().iter().map(|file| file.length()).collect(),
             parts,
             selection: RwLock::new(selection),
+            moves: AtomicU64::new(0),
         };
         files.unpark(pieces.layout(), &files.selection())?;
         Ok(Self {
@@ -155,27 +159,41 @@ impl DiskStorage {
     /// not one that is gone: of that one there is nothing left to flush, and
     /// [`check`](Storage::check) finds out what is missing.
     pub fn sync(&self) -> Result<(), Error> {
+        self.sync_telling(|| {})
+    }
+
+    /// `taken` is called whenever it is settled which files to flush next.
+    fn sync_telling(&self, mut taken: impl FnMut()) -> Result<(), Error> {
         // One at a time: what another call has taken to flush is not on the
         // disk before that call is done.
         let _syncing = self.syncing.lock().unwrap_or_else(PoisonError::into_inner);
         let handles = &self.files.folder.handles;
         let mut result = Ok(());
-        for key in handles.take_written() {
-            if let Err(error) = self.files.sync(key) {
-                let is_gone = matches!(
-                    error,
-                    Error::Missing(_)
-                        | Error::Symlink(_)
-                        | Error::NotAFile(_)
-                        | Error::NotAFolder(_)
-                );
-                if !is_gone {
-                    handles.put_back_written(key);
+        loop {
+            let moves = self.files.moves();
+            let keys = handles.take_written();
+            taken();
+            for key in keys {
+                if let Err(error) = self.files.sync(key) {
+                    let is_gone = matches!(
+                        error,
+                        Error::Missing(_)
+                            | Error::Symlink(_)
+                            | Error::NotAFile(_)
+                            | Error::NotAFolder(_)
+                    );
+                    if !is_gone {
+                        handles.put_back_written(key);
+                    }
+                    result = result.and(Err(error));
                 }
-                result = result.and(Err(error));
+            }
+            // Bytes that were in the side file when this was called can have
+            // moved to a file that was not among those.
+            if result.is_err() || self.files.moves() == moves {
+                return result;
             }
         }
-        result
     }
 
     /// What is known about the pieces now, for [`resume`](Self::resume) after
@@ -379,6 +397,7 @@ impl Disk {
                 .map(|(file, _)| file)
                 .collect();
             if !moving.is_empty() {
+                self.moves.fetch_add(1, Ordering::Relaxed);
                 parts.unpark(&self.folder, layout, &moving, |span, offset, data| {
                     self.write_real(span.file, offset, data)
                 })?;
@@ -387,14 +406,21 @@ impl Disk {
         Ok(())
     }
 
+    /// How often bytes have moved out of the side file. Waits for a move that
+    /// is under way.
+    fn moves(&self) -> u64 {
+        let _staying = self.selection();
+        self.moves.load(Ordering::Relaxed)
+    }
+
     fn sync(&self, key: Key) -> Result<(), Error> {
         let mut _staying = None;
         let path = match (key, &self.parts) {
             (Key::File(file), _) => self.path(file),
             (Key::Parts, Some(parts)) => {
                 // The side file goes when the selection changes. Until it is
-                // flushed it has to stay, and if it is gone already, so is
-                // the need to flush it.
+                // flushed it has to stay. If it is gone already, its bytes
+                // are in other files, and the caller flushes those next.
                 _staying = Some(self.selection());
                 match parts.path() {
                     Some(path) => path,
@@ -493,6 +519,67 @@ impl Files for Disk {
         match self.parked_in(at.file) {
             Some(parts) => parts.error_missing(&self.folder),
             None => Error::Missing(self.folder.root.full(self.path(at.file))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bencode::Item;
+
+    /// Three files of 24 zeros in pieces of 32: the middle one shares a piece
+    /// with each of the others.
+    fn three() -> Info {
+        let file = |name: &str| {
+            Item::dict([
+                ("length", Item::from(24)),
+                ("path", Item::list([Item::from(name)])),
+            ])
+        };
+        let hashes = [32, 32, 8].map(|length| *InfoHash::of(&vec![0; length]).as_bytes());
+        let info = Item::dict([
+            ("name", Item::from("t")),
+            ("piece length", Item::from(32)),
+            ("pieces", Item::from(hashes.concat())),
+            ("files", Item::list(["a", "b", "c"].map(file))),
+        ]);
+        Info::from_bytes(&info.encode()).unwrap()
+    }
+
+    #[test]
+    fn bytes_that_move_while_files_are_flushed_are_flushed_too() {
+        // Beside this program, in the folder of the build.
+        let root = std::env::current_exe().unwrap().with_file_name(format!(
+            "storage-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        // The side file goes, or it stays for the bytes of the last file.
+        for selected in [Selection::all(), Selection::only([0, 1])] {
+            let storage = DiskStorage::open(&root, &three(), Selection::only([1])).unwrap();
+            for index in 0..2 {
+                let (begin, length) = (0, 32);
+                let block = Block {
+                    index,
+                    begin,
+                    length,
+                };
+                storage.write_block(block, &[0; 32]).unwrap();
+            }
+            let mut rounds = 0;
+            let result = storage.sync_telling(|| {
+                if rounds == 0 {
+                    storage.set_selection(selected.clone()).unwrap();
+                }
+                rounds += 1;
+            });
+            let left = storage.files.folder.handles.take_written();
+            drop(storage);
+            std::fs::remove_dir_all(&root).unwrap();
+            result.unwrap();
+            assert_eq!(rounds, 2);
+            assert!(left.is_empty(), "{left:?}");
         }
     }
 }
