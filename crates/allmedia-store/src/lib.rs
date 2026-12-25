@@ -9,11 +9,12 @@ mod db;
 mod error;
 mod ids;
 mod job;
+mod lock;
 mod migrations;
 
 use std::path::{Path, PathBuf};
 
-use rusqlite::{OptionalExtension, Row, params};
+use rusqlite::{OptionalExtension, Row, params, types::ValueRef};
 
 pub use error::StoreError;
 pub use ids::JobId;
@@ -72,6 +73,16 @@ impl JobRecord {
     }
 }
 
+/// A stored job that can't be read, e.g. one written by a newer version of the
+/// app. It stays in the database as it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedRow {
+    /// The row's id as stored. It need not be a valid [`JobId`].
+    pub id: String,
+    /// What is wrong with the row, for the log. Never holds the job's headers.
+    pub reason: String,
+}
+
 /// Progress fields saved periodically while a job runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProgressUpdate {
@@ -81,6 +92,8 @@ pub struct ProgressUpdate {
 }
 
 /// The database. Cheap to clone; all clones share one connection thread.
+/// Dropping the last clone waits for writes already asked for and closes the
+/// file.
 #[derive(Debug, Clone)]
 pub struct Store {
     db: db::Db,
@@ -89,13 +102,18 @@ pub struct Store {
 impl Store {
     /// Opens (creating if needed) the database file and brings its schema
     /// up to date.
+    ///
+    /// Only one store may have a file open. While another one does, in this
+    /// process or any other, this fails with [`StoreError::InUse`]. The file
+    /// is free again when the last clone of that store is dropped, or when
+    /// its process ends in any way.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         Ok(Self {
             db: db::Db::open(Some(path))?,
         })
     }
 
-    /// A throwaway database, for tests and for the CLI.
+    /// A throwaway database, for tests and for the CLI. Takes no lock.
     pub fn in_memory() -> Result<Self, StoreError> {
         Ok(Self {
             db: db::Db::open(None)?,
@@ -149,19 +167,34 @@ impl Store {
             .await
     }
 
-    /// All jobs, oldest first (the queue order).
+    /// All jobs that can be read, oldest first (the queue order). Rows that
+    /// can't be are left out without a word; [`Store::load_jobs`] names them.
     pub async fn list_jobs(&self) -> Result<Vec<JobRecord>, StoreError> {
+        Ok(self.load_jobs().await?.0)
+    }
+
+    /// All jobs, oldest first (the queue order), and beside them the rows
+    /// that can't be read. An error means the database itself can't be read.
+    pub async fn load_jobs(&self) -> Result<(Vec<JobRecord>, Vec<SkippedRow>), StoreError> {
         self.db
             .call(|c| {
                 let mut stmt = c.prepare(&format!(
                     "SELECT {COLUMNS} FROM jobs ORDER BY created_at, id"
                 ))?;
-                let rows = stmt.query_map([], read_job)?;
-                let mut jobs = Vec::new();
-                for row in rows {
-                    jobs.push(row??);
+                let mut rows = stmt.query([])?;
+                let (mut jobs, mut skipped) = (Vec::new(), Vec::new());
+                // An error from `next` is about the file, one from `read_job`
+                // about this row only.
+                while let Some(row) = rows.next()? {
+                    match read_job(row).map_err(StoreError::from).flatten() {
+                        Ok(job) => jobs.push(job),
+                        Err(e) => skipped.push(SkippedRow {
+                            id: raw_id(row)?,
+                            reason: e.to_string(),
+                        }),
+                    }
                 }
-                Ok(jobs)
+                Ok((jobs, skipped))
             })
             .await
     }
@@ -314,13 +347,13 @@ fn read_job(r: &Row<'_>) -> rusqlite::Result<Result<JobRecord, StoreError>> {
             id: id
                 .parse()
                 .map_err(|_| StoreError::Corrupt(format!("bad job id {id}")))?,
-            kind: from_json(&kind)?,
+            kind: from_json("kind", &kind)?,
             url,
-            headers: from_json(&headers)?,
+            headers: read_headers(&headers)?,
             dir: dir.into(),
             filename,
             dest: dest.map(PathBuf::from),
-            state: from_json(&state)?,
+            state: from_json("state", &state)?,
             total: total.map(to_u64),
             downloaded: to_u64(downloaded),
             resume,
@@ -333,12 +366,34 @@ fn read_job(r: &Row<'_>) -> rusqlite::Result<Result<JobRecord, StoreError>> {
     })())
 }
 
+/// The id column as text, whatever is in it.
+fn raw_id(r: &Row<'_>) -> rusqlite::Result<String> {
+    Ok(match r.get_ref(0)? {
+        ValueRef::Text(t) | ValueRef::Blob(t) => String::from_utf8_lossy(t).into_owned(),
+        ValueRef::Integer(n) => n.to_string(),
+        ValueRef::Real(n) => n.to_string(),
+        ValueRef::Null => String::new(),
+    })
+}
+
 fn to_json<T: serde::Serialize>(v: &T) -> Result<String, StoreError> {
     serde_json::to_string(v).map_err(|e| StoreError::Corrupt(e.to_string()))
 }
 
-fn from_json<T: serde::de::DeserializeOwned>(s: &str) -> Result<T, StoreError> {
-    serde_json::from_str(s).map_err(|e| StoreError::Corrupt(format!("{e}: {s}")))
+fn from_json<T: serde::de::DeserializeOwned>(column: &str, s: &str) -> Result<T, StoreError> {
+    serde_json::from_str(s).map_err(|e| StoreError::Corrupt(format!("{column}: {e}")))
+}
+
+/// Headers can carry cookies and tokens, and errors end up in logs. The JSON
+/// error may quote what it found, so only its position is kept.
+fn read_headers(s: &str) -> Result<Vec<(String, String)>, StoreError> {
+    serde_json::from_str(s).map_err(|e| {
+        StoreError::Corrupt(format!(
+            "headers: not a list of names and values (line {}, column {})",
+            e.line(),
+            e.column()
+        ))
+    })
 }
 
 /// Paths are stored as UTF-8. Non-UTF-8 paths are rare and lossily converted.
