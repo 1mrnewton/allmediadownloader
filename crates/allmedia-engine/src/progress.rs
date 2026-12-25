@@ -1,5 +1,6 @@
 use std::{
     collections::VecDeque,
+    f64::consts::TAU,
     time::{Duration, Instant},
 };
 
@@ -28,9 +29,18 @@ impl Progress {
 /// usual transfer, and a stall still shows quickly.
 const SPEED_WINDOW: Duration = Duration::from_secs(5);
 
-/// The windows grow with the time between writes, up to this. Beyond it a
-/// transfer that has stopped would look alive for too long.
+/// A slow transfer needs a longer look back, up to this. Beyond it a transfer
+/// that has stopped would look alive for too long.
 const LONGEST_WINDOW: Duration = Duration::from_secs(30);
+
+/// In between, the window is the time the last 8 MiB took. That is four write
+/// buffers of 256 KiB from each of eight connections (the engine's defaults).
+/// With that many it hardly matters how the writes of different connections
+/// fall. Two of each leave the speed up to 30% off.
+const WINDOW_BYTES: u64 = 8 * 1024 * 1024;
+
+/// The time left looks back six times as far as the speed, up to this.
+const LONGEST_ETA_WINDOW: Duration = Duration::from_secs(60);
 
 /// No time left is given until bytes have been arriving for this long: two
 /// arrivals close together say nothing about the rest of the download.
@@ -38,15 +48,16 @@ const ETA_MIN: Duration = Duration::from_secs(1);
 
 /// The first burst counts as at least this much time. Alone it says nothing
 /// about how long it took to gather, and a short wait would make it a spike.
-const FIRST_ROUND: Duration = Duration::from_secs(1);
+const FIRST_BURST: Duration = Duration::from_secs(1);
 
 /// Points kept are at least this far apart, however often the meter is fed.
 const POINT_SPACING: Duration = Duration::from_millis(250);
 
-/// Enough points for [`LONGEST_WINDOW`] at [`POINT_SPACING`], and a few more.
-const MAX_POINTS: usize = 128;
+/// Enough points for [`LONGEST_ETA_WINDOW`] at [`POINT_SPACING`], and a few
+/// more.
+const MAX_POINTS: usize = 256;
 
-/// What had arrived when a round began, without that round's own bytes.
+/// What the counter had risen to, and when.
 #[derive(Debug, Clone, Copy, Default)]
 struct Point {
     /// Time since the first reading.
@@ -54,58 +65,49 @@ struct Point {
     bytes: u64,
 }
 
-/// A time in which the counter stood still.
-#[derive(Debug, Clone, Copy, Default)]
-struct Gap {
-    length: Duration,
-    ended: Duration,
-}
-
-/// How long a round took and what it brought.
-#[derive(Debug, Clone, Copy, Default)]
-struct Pace {
-    length: Duration,
-    bytes: u64,
-}
-
 /// Turns repeated `downloaded` readings into a speed and a time left. Call
-/// [`SpeedMeter::sample`] on a timer (e.g. every 100 ms to 1 s).
+/// [`SpeedMeter::sample`] on a timer, best every 100 ms. Readings further apart
+/// see a write later than it came: a transfer that writes every 2 s and is read
+/// once a second can show up to 20% off.
 ///
 /// The speed is the bytes that arrived in the last few seconds divided by that
 /// time, or by the time since they started arriving while that is shorter.
 ///
-/// Connections add to the counter one write buffer at a time, and those that
-/// started together write together. On a slow transfer the counter can stand
-/// still for ten seconds and then rise by eight buffers. So the meter works in
-/// rounds. A round begins with the first burst after a gap of the usual
-/// length, and lasts until the next one begins. Its bytes count as arriving
-/// evenly over it. The round still running is taken to be as long as the one
-/// before. A steady transfer then reads steady wherever the window's ends fall.
+/// Connections add to the counter one write buffer at a time, each at its own
+/// pace. On a slow transfer the counter can stand still for ten seconds, or
+/// rise twice in a tenth of one. Two things keep a steady transfer steady:
 ///
-/// The window is at least two rounds long. A silence that fills it is a stall,
-/// with a speed of 0.
+/// - The average is weighted: the middle of the window counts most and its ends
+///   hardly at all. A write then enters and leaves it gradually. In a plain
+///   average each write would step in at one end and out at the other.
+/// - While the window holds only two or three writes, at the start or with one
+///   very slow connection, the bytes of a rise count as arriving evenly since
+///   the rise before.
+///
+/// The window is 5 s from 1.6 MiB/s up, and grows to 30 s for slower transfers.
+/// A silence as long as the window is a stall, with a speed of 0. So is one of
+/// 5 s or more that is three times as long as any other in the window.
 #[derive(Debug, Clone)]
 pub struct SpeedMeter {
     /// When the first reading was taken.
     origin: Option<Instant>,
-    /// Starts of earlier rounds, oldest first. Never more than [`MAX_POINTS`].
+    /// The first reading and the rises after it, oldest first. Never more than
+    /// [`MAX_POINTS`].
     points: VecDeque<Point>,
-    /// The start of the round still running. `None` before the first burst.
-    round: Option<Point>,
     /// The last time the counter rose (or the first reading), and its value.
     latest: Point,
-    /// The longest gap between bursts lately.
-    usual_gap: Gap,
-    /// The round before the one still running. For the first one, a guess from
-    /// the wait before it, without bytes.
-    pace: Pace,
+    /// When the counter first rose, and by how much.
+    first: Option<Point>,
     /// Whether the last reading saw a stall.
     stalled: bool,
-    /// The last silence that was a stall, and the start of the round after it.
-    stall: Option<(Gap, Point)>,
+    /// When the last stall ended.
+    stall_ended: Option<Duration>,
     /// When bytes started arriving, at first or after a stall. The time left
     /// does not look further back.
     flowing_since: Duration,
+    /// How much of the silence since the last rise is a usual wait for the next
+    /// write, in which bytes still arrive.
+    waiting: Duration,
     /// The displayed speed, in bytes per second.
     speed: u64,
     /// The calmer average behind the time left. `None` if it is too early.
@@ -121,13 +123,12 @@ impl SpeedMeter {
         Self {
             origin: None,
             points,
-            round: None,
             latest: Point::default(),
-            usual_gap: Gap::default(),
-            pace: Pace::default(),
+            first: None,
             stalled: false,
-            stall: None,
+            stall_ended: None,
             flowing_since: Duration::ZERO,
+            waiting: Duration::ZERO,
             speed: 0,
             eta_speed: None,
         }
@@ -149,28 +150,38 @@ impl SpeedMeter {
         if downloaded > self.latest.bytes && now > self.latest.at {
             self.record(now, downloaded);
         }
-        let Some(round) = self.round else {
+        let Some(first) = self.first else {
             return 0;
         };
 
-        let window = (self.pace.length * 2).clamp(SPEED_WINDOW, LONGEST_WINDOW);
-        self.stalled = now.saturating_sub(self.latest.at) >= window;
+        let window = self.window();
+        let silence = now.saturating_sub(self.latest.at);
+        let start = now.saturating_sub(window);
+        let gap = self.longest_gap(start);
+        // The first few writes do not show the pace yet.
+        let patience = if start >= first.at {
+            (gap * 3).clamp(SPEED_WINDOW, window)
+        } else {
+            window
+        };
+        self.stalled = silence >= patience;
+        self.waiting = silence.min(gap);
         self.speed = if self.stalled {
             0
         } else {
-            // A round's bytes count until one round after they arrived. The
-            // average is shorter by that much, so it is 0 when the window ends.
-            let span = window.saturating_sub(self.pace.length).max(ETA_MIN);
-            self.average(round, now, now.saturating_sub(span)).round() as u64
+            self.average(first, now, start).round() as u64
         };
-        // Three times as long, so that one burst hardly moves the time left.
-        let window = (window * 3).min(LONGEST_WINDOW);
+        let window = (window * 6).min(LONGEST_ETA_WINDOW);
+        let start = now.saturating_sub(window);
         self.eta_speed = (now.saturating_sub(self.flowing_since) >= ETA_MIN).then(|| {
-            self.average(
-                round,
-                now,
-                now.saturating_sub(window).max(self.flowing_since),
-            )
+            let since = self.flowing_since;
+            if start <= since && self.latest.at > first.at {
+                // Stricter than for the speed, so that the switch to counting
+                // each write when it was seen does not show in the time left.
+                self.weighted_over(now, since, 6.0)
+            } else {
+                self.average(first, now, start)
+            }
         });
         self.speed
     }
@@ -185,9 +196,13 @@ impl SpeedMeter {
         }
         let speed = self.eta_speed.filter(|s| *s > 0.0)?;
         let left = total.saturating_sub(progress.downloaded);
+        if left == 0 {
+            return Some(0);
+        }
         // Rounds up, but a hair over a whole second is that second. Otherwise a
         // figure on the edge would flip back and forth.
-        Some((left as f64 / speed - 0.1).ceil().max(0.0) as u64)
+        let secs = left as f64 / speed;
+        Some((secs - 0.1).ceil().max(1.0) as u64)
     }
 
     fn restart(&mut self, now: Instant, downloaded: u64) {
@@ -197,121 +212,143 @@ impl SpeedMeter {
         *self = Self::with_points(points);
         self.origin = Some(now);
         self.latest.bytes = downloaded;
+        self.points.push_back(self.latest);
     }
 
     /// Notes that the counter rose to `bytes`.
     fn record(&mut self, now: Duration, bytes: u64) {
-        let gap = Gap {
-            length: now - self.latest.at,
-            ended: now,
-        };
-        let next = Point {
-            at: now,
-            bytes: self.latest.bytes,
-        };
-        // A silence no reading saw is one in which the meter was not fed.
-        let stalled = self.stalled && !self.join_second_stall(gap, next);
-        match self.round {
-            None => {
-                self.usual_gap = gap;
-                self.pace.length = gap.length.max(FIRST_ROUND);
+        let rise = Point { at: now, bytes };
+        if self.first.is_none() {
+            self.first = Some(Point {
+                at: now,
+                bytes: bytes - self.latest.bytes,
+            });
+            self.flowing_since = now;
+        } else if self.stalled {
+            // The time left starts afresh. Unless bytes flowed for less time
+            // than this silence since the one before: then silences are how
+            // the transfer runs now.
+            let silence = now - self.latest.at;
+            let paced = |ended: Duration| self.latest.at - ended < silence;
+            if !self.stall_ended.is_some_and(paced) {
                 self.flowing_since = now;
-                self.round = Some(next);
             }
-            Some(round) if stalled => {
-                // The round before the stall ended when it was due to, and the
-                // pace stays what it was. The time left starts afresh.
-                self.keep(round);
-                self.keep(Point {
-                    at: (round.at + self.pace.length).min(now),
-                    bytes: next.bytes,
-                });
-                self.flowing_since = now;
-                self.round = Some(next);
-            }
-            Some(round) if self.is_usual(gap) => {
-                self.usual_gap = gap;
-                self.pace = Pace {
-                    length: now - round.at,
-                    bytes: next.bytes - round.bytes,
-                };
-                let spaced = |p: &Point| round.at >= p.at + POINT_SPACING;
-                if self.points.back().is_none_or(spaced) {
-                    self.keep(round);
-                }
-                self.round = Some(next);
-            }
-            Some(_) => {}
+            self.stall_ended = Some(now);
         }
-        self.latest = Point { at: now, bytes };
+        // Keeps the first rise, and one that a silence follows.
+        let last = self.points.back().map_or(Duration::ZERO, |p| p.at);
+        let spaced =
+            self.latest.at >= last + POINT_SPACING || now >= self.latest.at + POINT_SPACING;
+        if self.latest.at > last && (spaced || self.points.len() == 1) {
+            if self.points.len() == MAX_POINTS {
+                self.points.pop_front();
+            }
+            self.points.push_back(self.latest);
+        }
+        self.latest = rise;
     }
 
-    /// Whether the silence that just ended followed another one so closely
-    /// that this is how the transfer runs now, and not a stall. If so, all
-    /// that arrived between the two was one round.
-    fn join_second_stall(&mut self, gap: Gap, next: Point) -> bool {
-        let Some((before, start)) = self.stall.replace((gap, next)) else {
-            return false;
-        };
-        if self.latest.at - before.ended > before.length {
-            return false;
+    /// How far the displayed speed looks back: the time [`WINDOW_BYTES`] took
+    /// to arrive, within bounds. A silence does not make it longer.
+    fn window(&self) -> Duration {
+        let mut taken = Duration::ZERO;
+        let mut arrived = 0;
+        for p in self.points.iter().rev() {
+            (taken, arrived) = (self.latest.at - p.at, self.latest.bytes - p.bytes);
+            if arrived >= WINDOW_BYTES {
+                break;
+            }
         }
-        while self.points.back().is_some_and(|p| p.at >= start.at) {
-            self.points.pop_back();
-        }
-        self.round = Some(start);
-        true
+        let secs = taken.as_secs_f64() * WINDOW_BYTES as f64 / arrived.max(1) as f64;
+        Duration::from_secs_f64(secs.min(LONGEST_WINDOW.as_secs_f64())).max(SPEED_WINDOW)
     }
 
-    /// Whether a gap is at least half the longest of late: readings a second
-    /// apart see a gap of two seconds as anything from one to three. Any gap
-    /// counts once bytes have arrived for twice the longest without another.
-    fn is_usual(&self, gap: Gap) -> bool {
-        let usual = self.usual_gap;
-        gap.length * 2 >= usual.length || gap.ended - usual.ended > usual.length * 2
-    }
-
-    fn keep(&mut self, point: Point) {
-        if self.points.len() == MAX_POINTS {
-            self.points.pop_front();
-        }
-        self.points.push_back(point);
+    /// The longest time between two rises since `start`.
+    fn longest_gap(&self, start: Duration) -> Duration {
+        self.rises()
+            .take_while(|(_, after)| after.at > start)
+            .map(|(before, after)| after.at - before.at)
+            .max()
+            .unwrap_or_default()
     }
 
     /// Bytes per second from `start` to `now`, or from when bytes started
-    /// arriving if that is later. A stall in between counts.
-    fn average(&self, round: Point, now: Duration, start: Duration) -> f64 {
-        let since_round = now.saturating_sub(round.at);
-        let Some(first) = self.points.front() else {
-            let bytes = (self.latest.bytes - round.bytes) as f64;
-            return bytes / self.pace.length.max(since_round).as_secs_f64();
-        };
-        let start = start.max(first.at);
-        let bytes = self.bytes_at(round, now) - self.bytes_at(round, start);
-        bytes / now.saturating_sub(start).as_secs_f64()
+    /// arriving if that is later.
+    fn average(&self, first: Point, now: Duration, start: Duration) -> f64 {
+        if self.latest.at <= first.at {
+            let burst = first.bytes as f64 / FIRST_BURST.as_secs_f64();
+            return self.weighted_evenly(now, Duration::ZERO).min(burst);
+        }
+        if start >= first.at {
+            return self.weighted_over(now, start, 2.5);
+        }
+        // How long the first burst took to gather is not known: it may have
+        // been waiting, or the server was slow to answer. So the lower average
+        // counts, with or without that burst and the time before it.
+        self.weighted_evenly(now, start)
+            .min(self.weighted_evenly(now, first.at))
     }
 
-    /// Bytes counted as arrived by `at`: on a straight line between the starts
-    /// of rounds, and at the pace of the last round in the one still running.
-    fn bytes_at(&self, round: Point, at: Duration) -> f64 {
-        if at >= round.at {
-            let into = (at - round.at).as_secs_f64();
-            let due = self.pace.length.as_secs_f64();
-            // It may already have run longer than the round before.
-            let length = due.max((self.latest.at - round.at).as_secs_f64());
-            let arrived = (self.latest.bytes - round.bytes) as f64;
-            let expected = (self.pace.bytes as f64 * into / due).min(arrived);
-            return round.bytes as f64 + expected.max(arrived * (into / length).min(1.0));
+    /// The weighted average speed between `start` and `now`. Bytes are spread
+    /// over the wait before them if that time is shorter than `waits` times the
+    /// longest wait in it.
+    fn weighted_over(&self, now: Duration, start: Duration, waits: f64) -> f64 {
+        if self.longest_gap(start).mul_f64(waits) > now.saturating_sub(start) {
+            self.weighted_evenly(now, start)
+        } else {
+            self.weighted(now, start)
         }
-        let mut after = round;
-        for before in self.points.iter().rev() {
-            if before.at <= at {
-                let part = (at - before.at).as_secs_f64() / (after.at - before.at).as_secs_f64();
-                return before.bytes as f64 + (after.bytes - before.bytes) as f64 * part;
-            }
-            after = *before;
+    }
+
+    /// The weighted average speed between `start` and `now`, each rise counted
+    /// when it was seen.
+    fn weighted(&self, now: Duration, start: Duration) -> f64 {
+        let length = now.saturating_sub(start).as_secs_f64();
+        self.rises()
+            .take_while(|(_, after)| after.at > start)
+            .map(|(before, after)| {
+                let x = (after.at - start).as_secs_f64() / length;
+                (after.bytes - before.bytes) as f64 * (1.0 - (TAU * x).cos()) / length
+            })
+            .sum()
+    }
+
+    /// The same, with the bytes of each rise spread over the time since the
+    /// one before.
+    fn weighted_evenly(&self, now: Duration, start: Duration) -> f64 {
+        let length = now.saturating_sub(start).as_secs_f64();
+        // The share of the weight that lies before `at`.
+        let share = |at: Duration| {
+            let x = (at.saturating_sub(start).as_secs_f64() / length).min(1.0);
+            x - (TAU * x).sin() / TAU
+        };
+        let speed: f64 = self
+            .rises()
+            .take_while(|(_, after)| after.at > start)
+            .map(|(before, after)| {
+                let secs = (after.at - before.at).as_secs_f64();
+                let weight = share(after.at) - share(before.at);
+                (after.bytes - before.bytes) as f64 / secs * weight
+            })
+            .sum();
+        // The usual wait for the next write says nothing about the speed.
+        let unknown = share(self.latest.at + self.waiting) - share(self.latest.at);
+        if unknown < 1.0 {
+            speed / (1.0 - unknown)
+        } else {
+            0.0
         }
-        after.bytes as f64
+    }
+
+    /// The rises kept, newest first, each with the point before it.
+    fn rises(&self) -> impl Iterator<Item = (Point, Point)> {
+        let after = std::iter::once(self.latest).chain(self.points.iter().rev().copied());
+        self.points
+            .iter()
+            .rev()
+            .copied()
+            .zip(after)
+            .filter(|(before, after)| after.at > before.at)
     }
 }
 
@@ -355,16 +392,17 @@ mod tests {
         let at = |secs| t0 + Duration::from_secs(secs);
         assert_eq!(m.sample(at(0), 0), 0);
         assert_eq!(m.sample(at(1), 1000), 1000);
-        // The 2000 new bytes count over the second that follows them.
-        assert_eq!(m.sample(at(2), 3000), 1000);
-        assert_eq!(m.sample(at(3), 5000), 1500);
+        // The lower of 3000 bytes in 2 s and, from the first rise on, 2000 in 1.
+        assert_eq!(m.sample(at(2), 3000), 1500);
+        // The middle of the 3 s counts most.
+        assert_eq!(m.sample(at(3), 5000), 1804);
 
         let p = Progress {
             downloaded: 5000,
             total: Some(20_000),
             connections: 1,
         };
-        assert_eq!(m.eta_secs(&p), Some(10));
+        assert_eq!(m.eta_secs(&p), Some(8));
         assert_eq!(m.eta_secs(&Progress { total: None, ..p }), None);
     }
 
@@ -378,8 +416,8 @@ mod tests {
             assert!(m.points.len() <= MAX_POINTS);
         }
         assert_eq!(m.points.capacity(), room);
-        assert_eq!(m.speed, 1_000_000);
+        assert!(m.speed.abs_diff(1_000_000) < 10);
         // The points still reach back over the longer window.
-        assert!(m.latest.at - m.points[0].at >= LONGEST_WINDOW);
+        assert!(m.latest.at - m.points[0].at >= LONGEST_ETA_WINDOW);
     }
 }
