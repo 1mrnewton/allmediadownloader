@@ -327,3 +327,68 @@ fn secondary_button(id: &'static str, label: &'static str, t: &Theme) -> Statefu
         .active(move |s| s.bg(pressed).border_color(strong))
         .child(label)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_cause_has_a_plain_sentence_of_its_own() {
+        let causes = [
+            Cause::DataFolder,
+            Cause::DownloadList,
+            Cause::NoAnswer,
+            Cause::OtherVersion,
+        ];
+        let failures = causes.map(|cause| Failure::new(cause, "/data".into(), "os error 13"));
+        for (at, failure) in failures.iter().enumerate() {
+            assert_eq!(failure.title, "All Media Downloader can’t start");
+            // The raw error stands apart from it, and under the folder.
+            assert!(!failure.sentence.contains("os error"));
+            assert_eq!(failure.error.as_deref(), Some("os error 13"));
+            assert_eq!(failure.folder.as_deref(), Some("/data".as_ref()));
+            check(failure);
+            assert!(
+                failures[..at]
+                    .iter()
+                    .all(|f| f.sentence != failure.sentence)
+            );
+        }
+    }
+
+    #[test]
+    fn links_that_were_not_handed_over_are_counted_right() {
+        let titles = |links| {
+            let failures = [
+                Failure::not_added(links, "The app is closing.", None),
+                Failure::not_answered(links),
+            ];
+            failures.iter().for_each(check);
+            // The folder is that of the running app, and it is in order.
+            assert!(failures.iter().all(|f| f.folder.is_none()));
+            failures.map(|f| f.title)
+        };
+        assert_eq!(
+            titles(1),
+            ["The link wasn’t added", "The link may not have been added"]
+        );
+        assert_eq!(
+            titles(2),
+            [
+                "The links weren’t added",
+                "The links may not have been added"
+            ]
+        );
+    }
+
+    /// The rules of the interface's words.
+    fn check(failure: &Failure) {
+        let (title, sentence) = (&failure.title, &failure.sentence);
+        assert!(!title.ends_with('.'), "{title}");
+        assert!(sentence.ends_with('.'), "{sentence}");
+        let text = format!("{title} {sentence}").to_lowercase();
+        for word in ["'", "!", "invalid", "error", "please", "unexpected"] {
+            assert!(!text.contains(word), "{word} is in {text}");
+        }
+    }
+}
