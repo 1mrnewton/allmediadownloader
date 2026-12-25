@@ -1,5 +1,5 @@
 {
-  "note": "Made by hand for the tests from video.json. No reply seen had links like these.",
+  "note": "Made by hand for the tests from video.json. No reply seen had links like these; every link leads nowhere.",
   "playabilityStatus": {"status": "OK"},
   "streamingData": {
     "formats": [
@@ -19,7 +19,9 @@
       {"itag": 250, "url": "https://media.example/videoplayback?itag=250&n=placeholder", "mimeType": "audio/webm; codecs=\"opus\"", "bitrate": 61101, "averageBitrate": 60478, "contentLength": "143795"},
       {"itag": 250, "signatureCipher": "s=placeholder&sp=sig&url=https%3A%2F%2Fmedia.example%2Fvideoplayback%3Fitag%3D250", "mimeType": "audio/webm; codecs=\"opus\"", "bitrate": 64072, "averageBitrate": 63755, "contentLength": "151586", "isDrc": true},
       {"itag": 251, "url": "https://media.example/videoplayback?itag=251", "mimeType": "audio/webm; codecs=\"opus\"", "bitrate": 106944, "averageBitrate": 106064, "contentLength": "252182"},
-      {"itag": 251, "url": "https://media.example/videoplayback?itag=251", "mimeType": "audio/webm; codecs=\"opus\"", "bitrate": 108013, "averageBitrate": 107429, "contentLength": "255427", "isDrc": true}
+      {"itag": 251, "url": "https://media.example/videoplayback?itag=251", "mimeType": "audio/webm; codecs=\"opus\"", "bitrate": 108013, "averageBitrate": 107429, "contentLength": "255427", "isDrc": true},
+      {"itag": 139, "url": "https://media.example/videoplayback?itag=139&track=en", "mimeType": "audio/mp4; codecs=\"mp4a.40.5\"", "bitrate": "49100", "averageBitrate": "48800", "contentLength": 115900, "audioTrack": {"id": "en-US.4", "displayName": "English (US) original", "audioIsDefault": true}},
+      {"itag": 139, "url": "https://media.example/videoplayback?itag=139&track=es", "mimeType": "audio/mp4; codecs=\"mp4a.40.5\"", "bitrate": "49000", "averageBitrate": "48700", "contentLength": 115800, "audioTrack": {"id": "es.3", "displayName": "Spanish", "audioIsDefault": false}}
     ],
     "hlsManifestUrl": "https://media.example/api/manifest/hls_variant/id/placeholder/file/index.m3u8",
     "dashManifestUrl": "https://media.example/api/manifest/dash/id/placeholder/n/placeholder"

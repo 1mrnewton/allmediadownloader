@@ -995,7 +995,18 @@ mod tests {
         assert_eq!(
             ids,
             [
-                "hls", "249-drc", "251-drc", "140-drc", "249", "251", "140", "160", "134", "133",
+                "hls",
+                "139-es.3",
+                "249-drc",
+                "251-drc",
+                "140-drc",
+                "249",
+                "139-en-US.4",
+                "251",
+                "140",
+                "160",
+                "134",
+                "133",
                 "18"
             ]
         );
@@ -1108,6 +1119,19 @@ mod tests {
         assert_eq!(by_id("137").note.as_deref(), Some("1080p"));
         assert_eq!(by_id("399").vcodec.as_deref(), Some("av01.0.08M.08"));
         assert_eq!(by_id("248").ext, "webm");
+
+        // The ids name the same encodings when the site lists them in
+        // another order.
+        let mut turned = dubbed.clone();
+        turned["streamingData"]["adaptiveFormats"]
+            .as_array_mut()
+            .expect("entries")
+            .reverse();
+        let turned = read(&turned, "0e3GPea1Tyg").expect("video").media;
+        assert_eq!(turned.formats.len(), media.formats.len());
+        for format in &turned.formats {
+            assert_eq!(by_id(&format.id).url, format.url, "{}", format.id);
+        }
 
         // The sound as uploaded is the last of the sound formats, the
         // largest picture the last of all.
