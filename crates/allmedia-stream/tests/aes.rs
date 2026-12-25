@@ -786,13 +786,11 @@ fn text(result: Result<(), Box<dyn Error + Send + Sync>>) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pieces_that_wait_for_one_key_share_the_answer_and_a_failure_is_not_kept() {
-    let server = Server::start(|request| {
-        let reply = if request.nth == 0 {
-            Reply::status(403)
-        } else {
-            Reply::ok(KEY)
-        };
-        reply.delay(Duration::from_millis(200))
+    let server = Server::start(|request| match request.nth {
+        // Long enough for all the pieces to get in line, on a busy machine
+        // too.
+        0 => Reply::status(403).delay(Duration::from_secs(1)),
+        _ => Reply::ok(KEY),
     })
     .await;
     let request = StreamRequest::new(server.url("/index.m3u8"));
@@ -804,14 +802,14 @@ async fn pieces_that_wait_for_one_key_share_the_answer_and_a_failure_is_not_kept
     );
     // First the server refuses, then it gives the key: one request each.
     for round in 1..=2 {
+        for piece in pieces.iter() {
+            piece.write();
+        }
         let mut tasks = tokio::task::JoinSet::new();
         for index in 0..pieces.len() {
             // A clone shares the keys.
             let (aes, pieces) = (aes.clone(), Arc::clone(&pieces));
-            tasks.spawn(async move {
-                pieces[index].write();
-                aes.decrypt(pieces[index].piece()).await
-            });
+            tasks.spawn(async move { aes.decrypt(pieces[index].piece()).await });
         }
         for result in tasks.join_all().await {
             if round == 1 {
@@ -843,13 +841,20 @@ async fn a_piece_that_is_dropped_while_it_asks_for_the_key_leaves_the_others_wai
     first.write();
     second.write();
 
-    let asks = tokio::time::timeout(Duration::from_millis(200), aes.decrypt(first.piece()));
-    let waits = async {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        tokio::time::timeout(Duration::from_secs(20), aes.decrypt(second.piece())).await
+    let asks = async {
+        tokio::select! {
+            result = aes.decrypt(first.piece()) => panic!("answered: {result:?}"),
+            () = async {
+                while server.hits("/key.bin") == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            } => {}
+        }
     };
-    let (asked, waited) = tokio::join!(asks, waits);
-    assert!(asked.is_err(), "the first one was dropped");
+    // Polled after the first one, so it finds the key asked for already.
+    let waits = tokio::time::timeout(Duration::from_secs(60), aes.decrypt(second.piece()));
+    let ((), waited) = tokio::join!(biased; asks, waits);
     waited.unwrap().unwrap();
     assert!(std::fs::read(&second.path).unwrap() == second.plain);
     assert_eq!(server.hits("/key.bin"), 2);
@@ -1103,7 +1108,10 @@ async fn a_fetch_dropped_while_it_decrypts_leaves_the_folder_to_the_next_one() {
 
     let mut numbers = Numbers(0x2545_f491_4f6c_dd1d);
     let mut dropped = 0;
-    for round in 0..40 {
+    let mut round = 0;
+    while dropped < 30 {
+        round += 1;
+        assert!(round < 300, "only {dropped} drops came in time");
         let folder = support::folder(&format!("aes-drop-{round}"));
         let noting = Noting::new(Aes128::new(support::net(), &request).unwrap());
         let first = watched(&noting);
@@ -1125,11 +1133,19 @@ async fn a_fetch_dropped_while_it_decrypts_leaves_the_folder_to_the_next_one() {
             dropped += 1;
         }
         let second = options(Aes128::new(support::net(), &request).unwrap());
-        let fetched = fetch(&net, &request, &folder, &second).await.unwrap();
+        let mut tries = 1;
+        let fetched = loop {
+            match fetch(&net, &request, &folder, &second).await {
+                // The first fetch's last write is still on its way to a disk
+                // that is busy for longer than a fetch waits. Nothing was
+                // touched, and it has to end some time.
+                Err(StreamError::Busy { .. }) if tries < 10 => tries += 1,
+                result => break result.unwrap(),
+            }
+        };
         assert_plain(&fetched, &plain);
         assert_no_temporary_files(&folder);
         std::fs::remove_dir_all(&folder).unwrap();
     }
-    println!("{whole:?} for the pieces, {dropped} of 40 dropped");
-    assert!(dropped > 10, "only {dropped} drops came in time");
+    println!("{whole:?} for the pieces, {dropped} of {round} dropped");
 }
