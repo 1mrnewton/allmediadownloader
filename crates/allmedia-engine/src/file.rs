@@ -67,8 +67,10 @@ impl PartFile {
     /// keeps the path for this download. If ours was deleted and another
     /// file has the path by now, that one is left alone.
     pub(crate) fn discard(self, reserved: bool) {
-        // If this fails, a few bytes stay on disk until the next run
-        // truncates the file. No reason to fail the pause.
+        // If this fails, what was written stays on disk until the next run
+        // truncates the file. No reason to fail the pause. It does fail on
+        // a full APFS disk, which has no room to note the new length. Only
+        // deleting works there, but that would give a reserved path away.
         let _ = if reserved {
             self.file.set_len(0)
         } else if is_another_file(&self.file, &self.path) {

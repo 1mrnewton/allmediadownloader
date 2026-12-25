@@ -887,7 +887,7 @@ async fn drive_segment(ctx: &Ctx, idx: SegmentIdx, slot: Slot) -> Result<Segment
                         doubts += 1;
                         debug!(segment = idx, doubts, "refused with nobody else at work");
                         let wait = retry_wait(ctx.options.retry_delay, doubts);
-                        if wait_or_stop(ctx, wait).await {
+                        if wait_or_stop(&ctx.shared, wait).await {
                             return Ok(SegmentEnd::Stopped);
                         }
                         continue;
@@ -930,7 +930,7 @@ async fn drive_segment(ctx: &Ctx, idx: SegmentIdx, slot: Slot) -> Result<Segment
                 failures += 1;
                 let wait = retry_wait(ctx.options.retry_delay, failures);
                 warn!(segment = idx, error = %e, failures, "connection failed, retrying");
-                if wait_or_stop(ctx, wait).await {
+                if wait_or_stop(&ctx.shared, wait).await {
                     return Ok(SegmentEnd::Stopped);
                 }
                 continue;
@@ -984,8 +984,8 @@ async fn asking_for_a_link(rx: &mut watch::Receiver<bool>) {
 }
 
 /// Sleeps, but wakes early on pause/abort. Returns `true` if stopped.
-async fn wait_or_stop(ctx: &Ctx, wait: Duration) -> bool {
-    let mut rx = ctx.shared.signal.subscribe();
+async fn wait_or_stop(shared: &Shared, wait: Duration) -> bool {
+    let mut rx = shared.signal.subscribe();
     tokio::select! {
         _ = tokio::time::sleep(wait) => false,
         _ = stopped(&mut rx) => true,
@@ -1391,6 +1391,9 @@ async fn run_single(
     // Every failure here counts, also one after many bytes: without ranges
     // a retry starts from zero, so no attempt builds on the one before.
     let mut failures = 0;
+    // The partial file of the last attempt. What is in it is of no use to
+    // the next one, which starts from zero.
+    let mut written = None;
     loop {
         let attempt = Attempt {
             engine,
@@ -1402,18 +1405,35 @@ async fn run_single(
             reserved,
             seat: &seat,
             global: &global,
+            written: &mut written,
         };
-        match single_attempt(attempt).await {
+        let error = match single_attempt(attempt).await {
             Ok(outcome) => return Ok(outcome),
-            Err(e) if e.is_transient() && failures < opts.max_retries => {
-                // No ranges: the only way to retry is from the start.
-                failures += 1;
-                warn!(error = %e, failures, "download failed, restarting from zero");
-                shared.downloaded.store(0, Ordering::Relaxed);
-                tokio::time::sleep(retry_wait(opts.retry_delay, failures)).await;
-            }
-            Err(e) => return Err(e),
+            Err(e) => e,
+        };
+        if matches!(error, EngineError::DiskFull { .. }) {
+            // It can't be resumed, and the disk needs the room.
+            discard(written, reserved);
+            return Err(error);
         }
+        if !error.is_transient() || failures >= opts.max_retries {
+            return Err(error);
+        }
+        // No ranges: the only way to retry is from the start.
+        failures += 1;
+        warn!(%error, failures, "download failed, restarting from zero");
+        shared.downloaded.store(0, Ordering::Relaxed);
+        if wait_or_stop(shared, retry_wait(opts.retry_delay, failures)).await {
+            discard(written, reserved);
+            return Ok(Outcome::Paused(None));
+        }
+    }
+}
+
+/// See [`PartFile::discard`].
+fn discard(file: Option<PartFile>, reserved: bool) {
+    if let Some(file) = file {
+        file.discard(reserved);
     }
 }
 
@@ -1431,6 +1451,8 @@ struct Attempt<'a> {
     seat: &'a Seat,
     /// This download's part of the engine-wide speed limit.
     global: &'a RateShare,
+    /// Gets the partial file as soon as it is open.
+    written: &'a mut Option<PartFile>,
 }
 
 async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
@@ -1444,6 +1466,7 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
         reserved,
         seat,
         global,
+        written,
     } = attempt;
     let net = &engine.net;
     let mut signal = shared.signal.subscribe();
@@ -1477,6 +1500,7 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
         room::check(part_path.to_owned(), expected, expected).await?;
     }
     let file = PartFile::open(part_path, true)?;
+    *written = Some(file.clone());
     let write = async |offset: u64, data: Vec<u8>| {
         let end = offset + data.len() as u64;
         let missing = match expected {

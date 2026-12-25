@@ -21,7 +21,11 @@ pub enum EngineError {
     /// The file doesn't fit on its disk. Noticed before the partial file is
     /// made, when the size is known, or by a write that failed because the
     /// disk filled up meanwhile. What was downloaded is kept, and a resume
-    /// needs room only for the rest.
+    /// needs room only for the rest. Except from a server without ranges: a
+    /// download from there can't be resumed, so its partial file is deleted.
+    /// A [reserved](crate::reserve) one stays, because it keeps the path. It
+    /// is emptied if the disk allows; a full APFS disk doesn't. Delete it
+    /// when the download is given up.
     DiskFull {
         /// Bytes that have to be free for the download to go on: what is
         /// missing of the file, and a few megabytes that stay free.

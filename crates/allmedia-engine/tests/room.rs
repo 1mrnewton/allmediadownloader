@@ -300,4 +300,38 @@ mod small_disk {
             assert!(std::fs::read(&dest).unwrap() == *server.body, "{fs}");
         }
     }
+
+    /// Without ranges there is no resume, so what was written goes: it would
+    /// only take up room on a disk that has none.
+    #[tokio::test]
+    #[ignore = "makes and mounts disk images"]
+    async fn a_disk_that_fills_up_is_not_left_with_a_file_that_cannot_be_resumed() {
+        for reserved in [false, true] {
+            let disk = Disk::new("fills-up-single", "APFS");
+            let server = serve(ServerConfig {
+                ranges: false,
+                chunk_delay: Duration::from_millis(5),
+                ..ServerConfig::new(24 * MIB)
+            })
+            .await;
+            let dest = disk.root().join("out.bin");
+            let part = disk.root().join("out.bin.part");
+            if reserved {
+                allmedia_engine::reserve(&part).unwrap().keep();
+            }
+            let handle = engine().start(request(server.url(), &dest));
+            wait_for_bytes(&handle, 2 * MIB).await;
+            let filling = tokio::task::spawn_blocking(move || {
+                disk.fill(0);
+                disk
+            });
+            let error = handle.wait().await.unwrap_err();
+            let _disk = filling.await.unwrap();
+
+            numbers(&error);
+            // A reservation holds. It may still have its bytes: a full APFS
+            // disk refuses to shorten a file.
+            assert_eq!(part.exists(), reserved);
+        }
+    }
 }
