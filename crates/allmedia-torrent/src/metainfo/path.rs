@@ -5,6 +5,78 @@ use std::collections::HashMap;
 
 use super::error::PathProblem;
 
+/// One name read from a torrent: the torrent's own, or one part of the path
+/// of a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Name {
+    /// The name for showing to people, and what [`check_part`] looks at.
+    pub(crate) shown: String,
+    /// The name to hand to [`safe_part`] instead of `shown`, if the bytes
+    /// were not UTF-8.
+    pub(crate) escaped: Option<String>,
+}
+
+impl Name {
+    /// Reads a name from the bytes a torrent holds.
+    ///
+    /// Bytes that are UTF-8, as BEP 3 asks, are the name. Others come from a
+    /// torrent made in an older encoding, which this crate has no tables to
+    /// read, and become two names.
+    ///
+    /// The one to show has U+FFFD for every byte that is not UTF-8, and for
+    /// every `\` as well: 0x5C is the second byte of many characters in
+    /// Shift-JIS, GBK and Big5, so next to undecodable bytes it is taken for
+    /// half a character and never for a separator. (`/` is not a byte of any
+    /// character in those encodings and stays what it is.)
+    ///
+    /// The one for the disk must not lose anything, or two files whose names
+    /// differ only in such bytes would become one. It keeps what is plain
+    /// and writes every other byte as `%XX`: the bytes that are not UTF-8,
+    /// the characters a disk cannot hold (the same ones [`safe_part`]
+    /// replaces) and `%` itself. Different bytes always give different
+    /// names.
+    pub(crate) fn read(bytes: &[u8]) -> Self {
+        match std::str::from_utf8(bytes) {
+            Ok(text) => Self {
+                shown: text.to_owned(),
+                escaped: None,
+            },
+            Err(_) => Self {
+                shown: String::from_utf8_lossy(bytes).replace('\\', "\u{fffd}"),
+                escaped: Some(escape(bytes)),
+            },
+        }
+    }
+}
+
+/// The disk form of a name that is not UTF-8: see [`Name::read`].
+fn escape(bytes: &[u8]) -> String {
+    fn push(name: &mut String, byte: u8) {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        name.push('%');
+        name.push(char::from(HEX[usize::from(byte >> 4)]));
+        name.push(char::from(HEX[usize::from(byte & 0xf)]));
+    }
+
+    let mut name = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        for character in chunk.valid().chars() {
+            if character == '%' || is_unsafe(character) {
+                let mut utf8 = [0; 4];
+                for byte in character.encode_utf8(&mut utf8).bytes() {
+                    push(&mut name, byte);
+                }
+            } else {
+                name.push(character);
+            }
+        }
+        for byte in chunk.invalid() {
+            push(&mut name, *byte);
+        }
+    }
+    name
+}
+
 /// Checks one part of a path (a folder or file name) as the torrent gives it.
 ///
 /// `first` and `last` say where the part stands in its path; they only pick
@@ -240,6 +312,98 @@ mod tests {
     fn nul_bytes_are_refused() {
         assert_eq!(middle("a\0b"), Err(PathProblem::Nul));
         assert_eq!(middle("\0"), Err(PathProblem::Nul));
+    }
+
+    #[test]
+    fn a_utf8_name_is_read_as_it_is() {
+        for text in ["file.txt", "", "Ünïcödé 文件", "100%", "a\\b", "a:b"] {
+            let name = Name::read(text.as_bytes());
+            assert_eq!(name.shown, text);
+            assert_eq!(name.escaped, None);
+        }
+    }
+
+    #[test]
+    fn bytes_that_are_not_utf8_are_shown_as_replacement_characters() {
+        assert_eq!(Name::read(b"caf\xe9.txt").shown, "caf\u{fffd}.txt");
+        assert_eq!(Name::read(b"\xff\xfe").shown, "\u{fffd}\u{fffd}");
+        // A sequence cut short is one character lost.
+        assert_eq!(Name::read(b"a\xe6\x96").shown, "a\u{fffd}");
+    }
+
+    #[test]
+    fn bytes_that_are_not_utf8_are_escaped_for_the_disk() {
+        let escaped = |bytes: &[u8]| Name::read(bytes).escaped.unwrap();
+        assert_eq!(escaped(b"caf\xe9.txt"), "caf%E9.txt");
+        assert_eq!(escaped(b"\xff\xfe"), "%FF%FE");
+        assert_eq!(escaped(b"\x00\x0a\xff"), "%00%0A%FF");
+        // What is UTF-8 around them stays readable.
+        assert_eq!(escaped(b"\xe6\x96\x87 \xe9 b"), "文 %E9 b");
+        // A sequence cut short is escaped byte by byte.
+        assert_eq!(escaped(b"a\xe6\x96"), "a%E6%96");
+    }
+
+    #[test]
+    fn a_name_that_is_not_utf8_keeps_nothing_a_disk_cannot_hold() {
+        let escaped = |bytes: &[u8]| Name::read(bytes).escaped.unwrap();
+        // The percent sign too, so that no two byte strings share a name.
+        assert_eq!(escaped(b"100%\xff"), "100%25%FF");
+        assert_eq!(escaped(b"%FF\xff"), "%25FF%FF");
+        assert_eq!(escaped(b"a:b*c?\xff"), "a%3Ab%2Ac%3F%FF");
+        assert_eq!(escaped(b"<\">|/\\\xff"), "%3C%22%3E%7C%2F%5C%FF");
+        assert_eq!(escaped(b"\xc2\x85\x7f\xff"), "%C2%85%7F%FF");
+        // Nothing is left for the last step to replace, bar the end of the
+        // name and the device names.
+        for bytes in [&b"a:b\xff"[..], b"\xff|\\", b"tab\t\xff"] {
+            let name = escaped(bytes);
+            assert_eq!(safe_part(&name), name);
+        }
+        assert_eq!(safe_part(&escaped(b"\xff.")), "%FF_");
+        assert_eq!(safe_part(&escaped(b"nul.\xff")), "_nul.%FF");
+    }
+
+    #[test]
+    fn a_backslash_next_to_bytes_that_are_not_utf8_is_half_a_character() {
+        // "表紙.jpg" in Shift-JIS: the second byte of the first character
+        // is 0x5C.
+        let name = Name::read(b"\x95\x5c\x8e\x86.jpg");
+        assert_eq!(name.shown, "\u{fffd}\u{fffd}\u{fffd}\u{fffd}.jpg");
+        assert_eq!(name.escaped.as_deref(), Some("%95%5C%8E%86.jpg"));
+        assert_eq!(check_part(&name.shown, true, true), Ok(()));
+        // No way around the rules: there is no separator left to climb with.
+        let name = Name::read(b"..\\..\\x\xff");
+        assert_eq!(name.shown, "..\u{fffd}..\u{fffd}x\u{fffd}");
+        assert_eq!(name.escaped.as_deref(), Some("..%5C..%5Cx%FF"));
+        // A slash is no part of a character in those encodings.
+        let name = Name::read(b"../x\xff");
+        assert_eq!(
+            check_part(&name.shown, false, false),
+            Err(PathProblem::Separator)
+        );
+        assert_eq!(
+            check_part(&Name::read(b"/etc/\xff").shown, false, false),
+            Err(PathProblem::Absolute)
+        );
+        assert_eq!(
+            check_part(&Name::read(b"a\0\xff").shown, false, false),
+            Err(PathProblem::Nul)
+        );
+    }
+
+    #[test]
+    fn different_bytes_never_escape_to_the_same_name() {
+        // Every pair of bytes after a byte that is not UTF-8.
+        let mut seen = std::collections::HashSet::new();
+        for first in 0..=255u8 {
+            for second in 0..=255u8 {
+                let name = Name::read(&[0xff, first, second]);
+                assert!(seen.insert(name.escaped.unwrap()), "{first:#x} {second:#x}");
+            }
+        }
+        // Names that are the same once shown stay apart on disk.
+        let (one, two) = (Name::read(b"\xcf\xe5.mp3"), Name::read(b"\xd1\xeb.mp3"));
+        assert_eq!(one.shown, two.shown);
+        assert_ne!(one.escaped, two.escaped);
     }
 
     #[test]

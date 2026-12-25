@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 
 use super::error::{Error, PathProblem, Unsupported};
-use super::path::{PathTree, check_part, safe_part};
+use super::path::{Name, PathTree, check_part, safe_part};
 use crate::InfoHash;
 use crate::bencode::{self, Dict, Value};
 
@@ -37,6 +37,9 @@ pub struct Info {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct File {
     path: Vec<String>,
+    /// The path that goes to the disk instead of `path`, if a part of it
+    /// was not UTF-8: see [`Name::read`].
+    escaped: Option<Vec<String>>,
     length: u64,
     offset: u64,
     padding: bool,
@@ -71,6 +74,12 @@ impl File {
     /// path.
     pub fn is_padding(&self) -> bool {
         self.padding
+    }
+
+    /// The parts of the path as they are on disk.
+    fn on_disk(&self) -> impl Iterator<Item = String> {
+        let parts = self.escaped.as_ref().unwrap_or(&self.path);
+        parts.iter().map(|part| safe_part(part))
     }
 }
 
@@ -121,6 +130,7 @@ impl Info {
             (Some(_), None) => {
                 let file = File {
                     path: vec![name.clone()],
+                    escaped: None,
                     length: file_length(dict)?,
                     offset: 0,
                     padding: false,
@@ -236,7 +246,7 @@ impl Info {
         let file = self.files.get(index).filter(|file| !file.padding)?;
         let mut path = PathBuf::from(safe_part(&self.name));
         if !self.single_file {
-            path.extend(file.path.iter().map(|part| safe_part(part)));
+            path.extend(file.on_disk());
         }
         Some(path)
     }
@@ -299,48 +309,61 @@ fn files(list: &Value<'_>) -> Result<Vec<File>, Error> {
             .get("attr")
             .and_then(Value::as_bytes)
             .is_some_and(|flags| flags.contains(&b'p'));
-        let path = file_path(dict, index, padding)?;
+        let (path, escaped) = file_path(dict, index, padding)?;
+        let file = File {
+            path,
+            escaped,
+            length,
+            offset: 0,
+            padding,
+        };
         // Padding is never written, so its path takes no place on disk and
         // cannot be in the way of anything. It usually is `.pad/<length>`,
         // the same for every padding file of one length.
         if !padding {
             // Compared as they will be on disk: two names that differ only
             // in characters a disk cannot hold would be one file.
-            let on_disk: Vec<String> = path.iter().map(|part| safe_part(part)).collect();
+            let on_disk: Vec<String> = file.on_disk().collect();
             if !tree.add_file(&on_disk) {
                 return Err(Error::PathConflict(index));
             }
         }
-        files.push(File {
-            path,
-            length,
-            offset: 0,
-            padding,
-        });
+        files.push(file);
     }
     Ok(files)
 }
 
-/// The path of file number `file`, each part checked.
+/// The path of file number `file`, each part checked: first as it is shown,
+/// then as it goes to the disk if that is not the same (a part was not
+/// UTF-8, see [`Name::read`]).
 ///
 /// A padding file may come without one (BEP 47 asks readers not to insist
 /// on it) and then has the empty path. One that is given is held to the
 /// same rules as any other.
-fn file_path(dict: &Dict<'_>, file: usize, padding: bool) -> Result<Vec<String>, Error> {
-    let path = match utf8_path(dict) {
-        Some(path) => path,
+fn file_path(
+    dict: &Dict<'_>,
+    file: usize,
+    padding: bool,
+) -> Result<(Vec<String>, Option<Vec<String>>), Error> {
+    let (path, escaped) = match utf8_path(dict) {
+        Some(path) => (path, None),
         None => {
             let parts = match dict.get("path") {
                 Some(parts) => parts.as_list().ok_or(Error::WrongType("path"))?,
-                None if padding => return Ok(Vec::new()),
+                None if padding => return Ok((Vec::new(), None)),
                 None => return Err(Error::Missing("path")),
             };
-            let mut path = Vec::new();
+            let mut names = Vec::new();
             for part in parts {
                 let bytes = part.as_bytes().ok_or(Error::WrongType("path"))?;
-                path.push(String::from_utf8_lossy(bytes).into_owned());
+                names.push(Name::read(bytes));
             }
-            path
+            // Kept only for the few torrents that need it.
+            let escaped = names.iter().any(|name| name.escaped.is_some()).then(|| {
+                let on_disk = |name: &Name| name.escaped.as_ref().unwrap_or(&name.shown).clone();
+                names.iter().map(on_disk).collect()
+            });
+            (names.into_iter().map(|name| name.shown).collect(), escaped)
         }
     };
     let unsafe_path = |problem| Error::UnsafePath { file, problem };
@@ -350,7 +373,7 @@ fn file_path(dict: &Dict<'_>, file: usize, padding: bool) -> Result<Vec<String>,
     for (index, part) in path.iter().enumerate() {
         check_part(part, index == 0, index == last).map_err(unsafe_path)?;
     }
-    Ok(path)
+    Ok((path, escaped))
 }
 
 /// The path under `path.utf-8`, if that key holds a usable one: a list with
@@ -732,6 +755,123 @@ mod tests {
             let info = parse(multi(vec![file_with_utf8_path(bad)])).unwrap();
             assert_eq!(info.files()[0].path(), ["d", "caf\u{fffd}"]);
         }
+    }
+
+    /// One entry of `files` whose path parts are bytes in any encoding.
+    fn file_at(length: i64, path: &[&[u8]]) -> Item {
+        Item::dict([
+            ("length", Item::from(length)),
+            (
+                "path",
+                Item::list(path.iter().map(|part| Item::from(*part))),
+            ),
+        ])
+    }
+
+    #[test]
+    fn names_that_are_not_utf8_stay_apart_on_disk() {
+        // "Песня.mp3" and "Слово.mp3" in Windows-1251: five bytes that are
+        // not UTF-8 each, so both are shown as the same five U+FFFD.
+        let info = parse(multi(vec![
+            file_at(3, &[b"\xcf\xe5\xf1\xed\xff.mp3"]),
+            file_at(5, &[b"\xd1\xeb\xee\xe2\xee.mp3"]),
+        ]))
+        .unwrap();
+        let shown = "\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}.mp3";
+        assert_eq!(info.files()[0].path(), [shown]);
+        assert_eq!(info.files()[1].path(), [shown]);
+        assert_eq!(
+            info.safe_path(0),
+            Some(PathBuf::from("folder/%CF%E5%F1%ED%FF.mp3"))
+        );
+        assert_eq!(
+            info.safe_path(1),
+            Some(PathBuf::from("folder/%D1%EB%EE%E2%EE.mp3"))
+        );
+    }
+
+    #[test]
+    fn folders_that_are_not_utf8_stay_apart_on_disk() {
+        // "Музыка" and "Фильмы" in Windows-1251, each with a `1.txt`.
+        let info = parse(multi(vec![
+            file_at(3, &[b"\xcc\xf3\xe7\xfb\xea\xe0", b"1.txt"]),
+            file_at(5, &[b"\xd4\xe8\xeb\xfc\xec\xfb", b"1.txt"]),
+            file_at(1, &[b"plain", b"1.txt"]),
+        ]))
+        .unwrap();
+        assert_eq!(info.files()[0].path(), info.files()[1].path());
+        let on_disk = |index| info.safe_path(index).unwrap();
+        assert_eq!(
+            on_disk(0),
+            ["folder", "%CC%F3%E7%FB%EA%E0", "1.txt"]
+                .iter()
+                .collect::<PathBuf>()
+        );
+        assert_eq!(
+            on_disk(1),
+            ["folder", "%D4%E8%EB%FC%EC%FB", "1.txt"]
+                .iter()
+                .collect::<PathBuf>()
+        );
+        // Parts that are UTF-8 are not touched, in the same path or another.
+        assert_eq!(
+            on_disk(2),
+            ["folder", "plain", "1.txt"].iter().collect::<PathBuf>()
+        );
+    }
+
+    #[test]
+    fn a_backslash_inside_a_name_that_is_not_utf8_is_no_separator() {
+        // "表紙.jpg" in Shift-JIS: the second byte of the first character is
+        // 0x5C, a backslash to anyone reading ASCII.
+        let info = parse(multi(vec![file_at(3, &[b"\x95\x5c\x8e\x86.jpg"])])).unwrap();
+        assert_eq!(
+            info.files()[0].path(),
+            ["\u{fffd}\u{fffd}\u{fffd}\u{fffd}.jpg"]
+        );
+        assert_eq!(
+            info.safe_path(0),
+            Some(PathBuf::from("folder/%95%5C%8E%86.jpg"))
+        );
+        // It is no way around the rules: the name it gives is one plain part.
+        let info = parse(multi(vec![file_at(3, &[b"..\\..\\up\xff"])])).unwrap();
+        assert_eq!(
+            info.safe_path(0),
+            Some(PathBuf::from("folder/..%5C..%5Cup%FF"))
+        );
+        // A slash is a separator in every encoding, and still refused.
+        for path in [&b"../up\xff"[..], b"a/b\xff"] {
+            assert_eq!(
+                parse(multi(vec![file_at(3, &[path])])),
+                Err(Error::UnsafePath {
+                    file: 0,
+                    problem: PathProblem::Separator
+                })
+            );
+        }
+        // In a name that is UTF-8 a backslash is one, as before.
+        assert_eq!(
+            parse(multi(vec![file_at(3, &[b"a\\b"])])),
+            Err(Error::UnsafePath {
+                file: 0,
+                problem: PathProblem::Separator
+            })
+        );
+    }
+
+    #[test]
+    fn names_that_are_not_utf8_cannot_be_given_twice_either() {
+        let twice = || file_at(1, &[b"caf\xe9"]);
+        assert_eq!(
+            parse(multi(vec![twice(), twice()])),
+            Err(Error::PathConflict(1))
+        );
+        // Nor can a name be taken that spells out an escaped one.
+        let spelled = file_at(1, &[b"caf%E9"]);
+        assert_eq!(
+            parse(multi(vec![twice(), spelled])),
+            Err(Error::PathConflict(1))
+        );
     }
 
     #[test]
