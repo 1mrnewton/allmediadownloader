@@ -11,6 +11,7 @@ mod pieces;
 mod plan;
 mod playlist;
 mod request;
+mod state;
 
 pub use control::{BoxFuture, Cancel, Decryptor, EncryptedPiece, Progress, ProgressFn, Throttle};
 pub use error::{PieceError, PieceId, StreamError};
