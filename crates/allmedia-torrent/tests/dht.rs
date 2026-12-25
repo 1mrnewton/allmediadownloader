@@ -872,6 +872,56 @@ fn damaged_state_gives_nothing_and_does_not_panic() {
     assert_eq!(changed(27, 0xff), None, "too many nodes");
 }
 
+#[test]
+fn bootstrap_nodes_that_come_later_reach_the_lookups_under_way() {
+    let bootstrap = Contact {
+        id: ALICE,
+        address: at("5.5.5.5:5"),
+    };
+    // They come while the saved nodes are being asked.
+    let (mut node, _) = restored(Vec::new());
+    let lookup = node.find_peers(TORRENT, START);
+    node.add_bootstrap([bootstrap.address], SECOND / 20);
+    let (asked, report) = run_alone(&mut node, lookup, &[bootstrap], PEER, START);
+    assert_eq!(report.peers, 1);
+    assert!(asked.contains(&(QUERY_TIMEOUT, bootstrap.address)));
+
+    // They come when there is nobody left to ask.
+    let mut node = quiet_node(1);
+    node.expect_bootstrap(true, START);
+    let lookup = node.find_peers(TORRENT, START);
+    for second in 0..60 {
+        node.tick(SECOND * second);
+        assert!(node.poll_send().is_none());
+        assert!(node.poll_event().is_none(), "it should wait");
+    }
+    node.add_bootstrap([bootstrap.address], MINUTE);
+    node.expect_bootstrap(false, MINUTE);
+    let (asked, report) = run_alone(&mut node, lookup, &[bootstrap], PEER, MINUTE);
+    assert_eq!(asked, [(MINUTE, bootstrap.address)]);
+    assert_eq!(report.peers, 1);
+}
+
+#[test]
+fn a_lookup_ends_when_no_bootstrap_node_is_to_come() {
+    let mut node = quiet_node(1);
+    node.expect_bootstrap(true, START);
+    let lookup = node.find_peers(TORRENT, START);
+    let cancelled = node.find_peers(TORRENT, START);
+    assert!(node.poll_event().is_none());
+    node.cancel(cancelled, START);
+    node.expect_bootstrap(false, SECOND);
+    let Some(Event::Finished {
+        lookup: ended,
+        report,
+    }) = node.poll_event()
+    else {
+        panic!("the lookup should be over");
+    };
+    assert_eq!((ended, report), (lookup, Report::default()));
+    assert!(node.poll_event().is_none());
+}
+
 // Hostile input
 
 /// Nodes with something to lose: a full table, lookups under way.

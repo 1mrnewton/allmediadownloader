@@ -213,6 +213,17 @@ impl Lookup {
         }
     }
 
+    /// Adds a node to ask for others.
+    pub(super) fn add_seed(&mut self, seed: SocketAddrV4) {
+        self.seeds.push_back(seed);
+    }
+
+    /// True if it did not get as far as it could have with more nodes to
+    /// start from.
+    pub(super) fn lacks_nodes(&self) -> bool {
+        self.queries < MAX_QUERIES && self.closest().len() < K
+    }
+
     /// True if it looks as if the nodes known were all gone, as they are
     /// some days after the last run. Going through the rest of them first
     /// would take long, and the seeds are there for this.

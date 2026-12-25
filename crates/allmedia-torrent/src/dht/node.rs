@@ -252,6 +252,8 @@ pub struct Node {
     store: PeerStore,
     limit: ReplyLimit,
     bootstrap: Vec<SocketAddrV4>,
+    /// More of them are being looked up.
+    expects_bootstrap: bool,
     /// Queries without an answer so far.
     pending: BTreeMap<Transaction, Pending>,
     running: BTreeMap<LookupId, Running>,
@@ -308,6 +310,7 @@ impl Node {
             store: PeerStore::new(rules),
             limit: ReplyLimit::default(),
             bootstrap: Vec::new(),
+            expects_bootstrap: false,
             pending: BTreeMap::new(),
             running: BTreeMap::new(),
             waiting: VecDeque::new(),
@@ -329,19 +332,38 @@ impl Node {
     }
 
     /// Adds nodes to ask for others, for example when their names have been
-    /// looked up. See [`NodeOptions::bootstrap`].
+    /// looked up. See [`NodeOptions::bootstrap`]. Lookups that are under way
+    /// ask them too if they need them.
     pub fn add_bootstrap(
         &mut self,
         addresses: impl IntoIterator<Item = SocketAddrV4>,
         now: Duration,
     ) {
+        let mut is_joining = false;
         for address in addresses {
             if self.rules.allow(address) && !self.bootstrap.contains(&address) {
                 self.bootstrap.push(address);
                 self.join_pause = FIRST_JOIN_PAUSE;
-                self.join_soon(now);
+                for running in self.running.values_mut() {
+                    running.lookup.add_seed(address);
+                    is_joining |= running.goal == Goal::Join;
+                }
+                if !is_joining {
+                    self.join_soon(now);
+                }
             }
         }
+        self.advance_all(now);
+    }
+
+    /// Says whether more bootstrap nodes will follow, because their names
+    /// are still being looked up. Until this is called with `false`, a
+    /// lookup that has run out of nodes to ask waits for
+    /// [`add_bootstrap`](Self::add_bootstrap) and does not end. A new node
+    /// expects none.
+    pub fn expect_bootstrap(&mut self, more: bool, now: Duration) {
+        self.expects_bootstrap = more;
+        self.advance_all(now);
     }
 
     /// Pings a node somebody named: a peer in its `port` message, or a
@@ -522,6 +544,14 @@ impl Node {
         }
     }
 
+    /// Lets all lookups go on, after something has changed for them.
+    fn advance_all(&mut self, now: Duration) {
+        let running: Vec<LookupId> = self.running.keys().copied().collect();
+        for id in running {
+            self.advance(id, now);
+        }
+    }
+
     /// Sends the queries a lookup wants sent, or ends it.
     fn advance(&mut self, id: LookupId, now: Duration) {
         while let Some(running) = self.running.get_mut(&id)
@@ -546,6 +576,7 @@ impl Node {
                     }
                 }
                 Step::Wait => return,
+                Step::Done if self.expects_bootstrap && running.lookup.lacks_nodes() => return,
                 Step::Done => self.found(id, now),
             }
         }
