@@ -1088,8 +1088,9 @@ fn off(name: &str, fixture: &str, ahead: f64, clips: &[Clip]) -> Vec<(f64, f64)>
             let due = heard[0] + number as f64 * ONE_PACKET;
             assert!((at - due).abs() < 0.1, "{name}: sound {number} at {at}");
         }
+        // A clock that jumps ahead by less than ten seconds leaves a hole.
         assert!(
-            (heard[0] - ended).abs() < 1.6,
+            (heard[0] - ended).abs() < 10.0 + 0.8,
             "{name}: {} at {ended}",
             heard[0]
         );
@@ -1158,6 +1159,65 @@ fn a_clock_that_goes_back_between_still_pictures_moves_none_of_them() {
         let first = clip(100.0);
         let second = clip(100.0 + first.end - back);
         for (at, off) in off(&name, fixture, *ahead, &[first, second]) {
+            assert!(
+                off.abs() < 0.1,
+                "{name}: the picture at {at} is off by {off}"
+            );
+        }
+    });
+}
+
+/// How long a clip on a clock of its own has to be, in seconds, for its place
+/// to be told from an overlap.
+const LEAST: f64 = 3.0;
+
+#[test]
+fn clips_of_any_pace_and_on_any_clock_stay_in_step() {
+    let mut random = Random::new();
+    let mut cases = Vec::new();
+    for number in 0..1500 {
+        let mut clock = random.next(0..=100_000) as f64 / 1000.0;
+        let clips: Vec<Clip> = (0..random.next(2..=4))
+            .map(|_| {
+                // Runs of moving pictures and some that stand, at most as long
+                // as this.
+                let longest = [40, 500, 3000, 12_000, 30_000][random.next(0..=4) as usize];
+                let (mut pictures, mut at) = (Vec::new(), 0);
+                for _ in 0..random.next(1..=8) {
+                    let count = [1, 2, 5, 30][random.next(0..=3) as usize];
+                    for _ in 0..count {
+                        pictures.push(at as f64 / 1000.0);
+                        at += 40;
+                    }
+                    at += random.next(0..=longest);
+                }
+                let end = (at as f64 / 1000.0 + 0.5).max(LEAST);
+                let clip = Clip {
+                    pictures,
+                    end,
+                    clock,
+                    long: [2.0, 6.0, 10.0, f64::MAX][random.next(0..=3) as usize],
+                };
+                // Back by a little or more, or to anywhere.
+                clock = match random.next(0..=2) {
+                    0 => clip.clock,
+                    1 => (clock + end - random.next(1500..=60_000) as f64 / 1000.0).max(0.0),
+                    _ => random.next(0..=4_000_000) as f64 / 1000.0,
+                };
+                clip
+            })
+            .collect();
+        let fixture = ["plain", "h264", "hevc"][number % 3];
+        cases.push((
+            number,
+            fixture,
+            random.next(-700..=700) as f64 / 1000.0,
+            clips,
+        ));
+    }
+    each(&cases, |(number, fixture, ahead, clips)| {
+        let name = format!("ts-any-{number}-{fixture}");
+        for (at, off) in off(&name, fixture, *ahead, clips) {
             assert!(
                 off.abs() < 0.1,
                 "{name}: the picture at {at} is off by {off}"
