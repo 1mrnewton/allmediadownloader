@@ -498,6 +498,17 @@ fn unsupported_proxy_schemes_are_refused_up_front() {
         assert!(text.contains(&format!("{scheme}://")), "{text}");
         assert!(!text.contains("hunter2"), "{text}");
     }
+    // Typed without `http://`: `user` would be the scheme.
+    for proxy in ["user:hunter2@127.0.0.1:1080", "localhost:1080"] {
+        let err = with_proxy(proxy).unwrap_err();
+        for text in [err.to_string(), format!("{err:?}")] {
+            assert!(text.contains("http://proxy.example:8080"), "{text}");
+            assert!(
+                !text.contains("user") && !text.contains("hunter2"),
+                "{text}"
+            );
+        }
+    }
     with_proxy("http://127.0.0.1:8080").unwrap();
     with_proxy("https://127.0.0.1:8080").unwrap();
 }

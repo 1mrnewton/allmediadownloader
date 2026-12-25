@@ -41,6 +41,12 @@ impl Net {
             builder = builder.http1_only();
         }
         if let Some(proxy) = &config.proxy {
+            // `user:password@host:port` is read as a link of the scheme `user`.
+            if proxy.cannot_be_a_base() {
+                return Err(NetError::Config(
+                    "the proxy must be a link such as http://proxy.example:8080".into(),
+                ));
+            }
             // reqwest accepts others here, then fails every request.
             if !matches!(proxy.scheme(), "http" | "https") {
                 return Err(NetError::Config(format!(
