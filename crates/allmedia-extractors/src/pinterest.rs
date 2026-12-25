@@ -274,6 +274,7 @@ fn uploader(pin: &Value) -> Option<Author> {
 fn media(pin: &Value, id: String, title: String, page: Url, video: Video) -> MediaInfo {
     let mut info = new_media(ID, id, title, page, video.formats);
     info.description = text(&pin["description"]);
+    info.timestamp = pin["created_at"].as_str().and_then(unix_time);
     info.duration_ms = video.duration_ms;
     info.uploader = uploader(pin);
     info.thumbnails = video
@@ -286,6 +287,40 @@ fn media(pin: &Value, id: String, title: String, page: Url, video: Video) -> Med
         .into_iter()
         .collect();
     info
+}
+
+/// Unix seconds from a mail-style time: `Thu, 25 Jun 2020 08:27:02 +0000`.
+fn unix_time(s: &str) -> Option<i64> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let small = |s: &str, max: i64| s.parse::<i64>().ok().filter(|n| (0..=max).contains(n));
+    let (_, rest) = s.split_once(',')?;
+    let [day, month, year, clock, zone] = *rest.split_whitespace().collect::<Vec<_>>() else {
+        return None;
+    };
+    // The site always writes UTC.
+    if !matches!(zone, "+0000" | "GMT" | "UTC") {
+        return None;
+    }
+    let day = small(day, 31)?;
+    let month = MONTHS.iter().position(|m| *m == month)? as i64 + 1;
+    let year = small(year, 9999)?;
+    let mut clock = clock.splitn(3, ':').map(|n| small(n, 60));
+    let (hour, minute, second) = (clock.next()??, clock.next()??, clock.next()??);
+
+    // Days since 1970-01-01, counting years from March so that a leap day
+    // comes last.
+    let (y, m) = if month > 2 {
+        (year, month - 3)
+    } else {
+        (year - 1, month + 9)
+    };
+    let days =
+        365 * y + y.div_euclid(4) - y.div_euclid(100) + y.div_euclid(400) + (153 * m + 2) / 5 + day
+            - 1
+            - 719_468;
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second)
 }
 
 fn size(v: &Value) -> Option<u32> {
@@ -392,6 +427,7 @@ mod tests {
             Some("How to fold a paper boat.")
         );
         assert_eq!(info.duration_ms, Some(57_700));
+        assert_eq!(info.timestamp, Some(1_593_073_622));
         let uploader = info.uploader.as_ref().expect("uploader");
         assert_eq!(uploader.name, "Sample Pinner");
         assert_eq!(uploader.id.as_deref(), Some("samplepinner"));
@@ -452,5 +488,18 @@ mod tests {
             from_reply(&empty, PIN),
             Err(ExtractError::NoMedia(_))
         ));
+    }
+
+    #[test]
+    fn times() {
+        for (s, want) in [
+            ("Thu, 01 Jan 1970 00:00:00 +0000", Some(0)),
+            ("Thu, 29 Feb 2024 12:00:00 +0000", Some(1_709_208_000)),
+            ("Thu, 29 Feb 2024 12:00:00 +0100", None),
+            ("Thu, 29 Foo 2024 12:00:00 +0000", None),
+            ("2024-02-29T12:00:00Z", None),
+        ] {
+            assert_eq!(unix_time(s), want, "{s}");
+        }
     }
 }
