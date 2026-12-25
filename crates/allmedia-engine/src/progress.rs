@@ -163,7 +163,7 @@ impl SpeedMeter {
         if self.speed == 0 {
             return None;
         }
-        let speed = self.eta_speed.filter(|speed| *speed > 0.0)?;
+        let speed = self.eta_speed?;
         let left = total.saturating_sub(progress.downloaded);
         if left == 0 {
             return Some(0);
@@ -190,7 +190,8 @@ impl SpeedMeter {
             self.flowing_since = now;
         }
         self.first.get_or_insert(rise);
-        // Keeps the first rise, and one that a silence follows.
+        // Keeps the first rise, and one that a silence follows: its bytes would
+        // otherwise count as arriving during the silence.
         let last = self.points.back().map_or(Duration::ZERO, |p| p.at);
         let spaced =
             self.latest.at >= last + POINT_SPACING || now >= self.latest.at + POINT_SPACING;
