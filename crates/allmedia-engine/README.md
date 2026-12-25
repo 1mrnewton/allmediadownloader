@@ -116,8 +116,10 @@ No global state, no AMD-specific types. Needs a tokio runtime and
   eight connections takes 11 requests and 3.5 seconds. Three fresh links that
   are all dead add two requests each and another 3.5 seconds.
 - **403, 429 or 503 to the first request.** The probe is repeated after 0.5, 1
-  and 2 seconds as well, on top of the repeats of `allmedia-net` for 429 and
-  503. A link that is dead with a 403 is reported after 3.5 seconds.
+  and 2 seconds as well: four requests in 3.5 seconds, then the error. For a
+  403 the engine does that. For 429 and 503 `allmedia-net` does, as
+  `NetConfig::retry` says; the figures are those of its default. If the server
+  sends a `Retry-After`, that wait counts instead, up to 30 seconds each time.
 - **A link that expires while old connections go on** looks like a cap at
   first, and refused connections step aside. With the fresh link the cap is
   forgotten and the full number of connections starts again. A server that

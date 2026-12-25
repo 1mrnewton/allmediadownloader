@@ -36,15 +36,6 @@ fn engine() -> Engine {
     Engine::new(Net::new(&config).unwrap())
 }
 
-/// With an HTTP layer that asks once, so each request is the engine's.
-fn engine_without_retries() -> Engine {
-    let config = NetConfig {
-        retry: RetryPolicy::NONE,
-        ..NetConfig::default()
-    };
-    Engine::new(Net::new(&config).unwrap())
-}
-
 fn request(url: Url, dest: &Path) -> DownloadRequest {
     let mut request = DownloadRequest::new(Arc::new(UrlSource::new(url)), dest);
     request.options = DownloadOptions {
@@ -368,7 +359,8 @@ async fn a_refused_probe_is_repeated_three_times_and_no_more() {
             ..Manners::default()
         };
         let server = Odd::serve(KIB, manners).await;
-        let engine = engine_without_retries();
+        // As the apps have it, with the repeats of the HTTP layer.
+        let engine = Engine::new(Net::new(&NetConfig::default()).unwrap());
         let started = Instant::now();
         let source = UrlSource::new(server.url("/gone.bin"));
 
@@ -376,7 +368,9 @@ async fn a_refused_probe_is_repeated_three_times_and_no_more() {
 
         assert!(matches!(error, EngineError::Net(_)), "{error:?}");
         assert_eq!(server.log().len(), requests, "{status}");
-        assert!(started.elapsed() < Duration::from_millis(4500), "{status}");
+        let took = started.elapsed().as_secs_f64();
+        println!("{status}: {requests} requests, {took:.2} s");
+        assert!(took < 5.0, "{status}: {took} s");
     }
 }
 

@@ -205,10 +205,14 @@ impl Engine {
 
     /// Size, range support and filename, without downloading the file.
     ///
-    /// If the server refuses (403, 429 or 503) it is asked again after 0.5,
-    /// 1 and 2 seconds, because it may allow one connection only and still
-    /// count the last one. So a link that is really dead takes 3.5 seconds.
-    /// Drop the future to stop waiting.
+    /// If the server refuses with a 403 it is asked again after 0.5, 1 and 2
+    /// seconds, because it may allow one connection only and still count the
+    /// last one. So a link that is really dead takes 3.5 seconds. A 429 or
+    /// 503 is repeated by [`Net`] as its [`RetryPolicy`] says: by default
+    /// with the same waits, or those the server asks for in `Retry-After`, up
+    /// to 30 seconds each. Drop the future to stop waiting.
+    ///
+    /// [`RetryPolicy`]: allmedia_net::RetryPolicy
     pub async fn probe(&self, source: &dyn Source) -> Result<ProbeInfo, EngineError> {
         let req = source.request().await?;
         probe::probe(&self.net, &req).await

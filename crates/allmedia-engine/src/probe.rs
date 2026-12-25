@@ -139,13 +139,17 @@ const PROBE_WAITS: [Duration; 3] = [
 ];
 
 /// Finds out what a file is ([`ask`]). A server that turns the request away
-/// is asked again up to three times: one that allows a single connection may
-/// still count the one that has just ended, from a look at the link or from
-/// the download before this one.
+/// with a `403` is asked again up to three times: one that allows a single
+/// connection may still count the one that has just ended, from a look at the
+/// link or from the download before this one.
+///
+/// Others say `429` or `503` to that. Those have been repeated already when
+/// they get here, by `allmedia-net` and with the same waits by default
+/// ([`allmedia_net::RetryPolicy`]). Repeats on top would multiply.
 pub(crate) async fn probe(net: &Net, req: &SourceRequest) -> Result<ProbeInfo, EngineError> {
     for wait in PROBE_WAITS {
         match ask(net, req).await {
-            Err(EngineError::Net(e)) if e.status().is_some_and(may_be_a_cap) => {
+            Err(EngineError::Net(e)) if e.status() == Some(StatusCode::FORBIDDEN) => {
                 debug!(error = %e, ?wait, "refused at first sight; asking again");
                 tokio::time::sleep(wait).await;
             }
@@ -153,14 +157,6 @@ pub(crate) async fn probe(net: &Net, req: &SourceRequest) -> Result<ProbeInfo, E
         }
     }
     ask(net, req).await
-}
-
-/// The statuses servers use for a connection beyond the number they allow.
-fn may_be_a_cap(status: StatusCode) -> bool {
-    matches!(
-        status,
-        StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
-    )
 }
 
 /// Asks for the first byte only (`Range: bytes=0-0`). A `206` reveals range
