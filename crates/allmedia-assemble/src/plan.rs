@@ -1,6 +1,9 @@
 //! Which media operations put the parts together.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+};
 
 use allmedia_media::{
     Container, Input, MediaOp, MediaRouter, Output, StreamDesc, StreamKind, Unsupported,
@@ -41,6 +44,10 @@ const FOR_SOUND: [Container; 7] = [
     Container::Mkv,
     Container::Ts,
 ];
+
+/// The most combinations of containers that are tried. That is every one for
+/// a video with up to three sounds, all of them streams.
+const MOST_COMBINATIONS: usize = 2000;
 
 /// The operations for an assembly of which nothing is on disk yet: what a
 /// backend is asked about before the download.
@@ -123,49 +130,86 @@ fn operations(
         .iter()
         .map(|part| joinable(router, part, container))
         .collect::<Result<_, _>>()?;
-    let ranks = choices.iter().map(Vec::len).max().unwrap_or(0).max(1);
     let mut refused = None;
-    // Each stream's first choice, then each one's second, and so on. What
-    // stands against a container hardly ever depends on the other parts, so
-    // there is no need to try every combination.
-    for rank in 0..ranks {
-        let mut ops = Vec::new();
-        let mut inputs = parts
-            .iter()
-            .zip(&choices)
-            .map(|(part, choices)| match part {
-                Ready::File { path, input } => Input::new(path, input.clone()),
-                Ready::Stream {
-                    pieces,
-                    joined,
-                    input,
-                } => {
-                    let between = choices[rank.min(choices.len() - 1)];
-                    ops.push(join(pieces, input, Output::new(joined, between)));
-                    let input = input.iter().cloned();
-                    Input::new(joined, input.map(|s| s.in_container(between)).collect())
-                }
-            });
+    for between in combinations(&choices).take(MOST_COMBINATIONS) {
+        let mut inputs = parts.iter().zip(&between).map(merged);
         let Some(video) = inputs.next() else {
             return Ok(Vec::new());
         };
-        let audio = inputs.collect();
         let merge = MediaOp::Merge {
             video,
-            audio,
+            audio: inputs.collect(),
             subtitles: Vec::new(),
             out: out.clone(),
         };
         match router.plan(&merge.spec()) {
             Ok(_) => {
-                ops.push(merge);
-                return Ok(ops);
+                let joins = parts.iter().zip(&between).filter_map(joined);
+                return Ok(joins.chain([merge]).collect());
             }
             // The first "no" is about the preferred way.
             Err(no) => refused = refused.or(Some(no)),
         }
     }
     refused.map_or(Ok(Vec::new()), Err)
+}
+
+/// One container for each part, `None` for a part that has no choice. The
+/// preferred ones come first, then every combination with one step down the
+/// lists, then with two, and so on. The last part steps down first, so the
+/// video keeps the container of the result for as long as it can.
+fn combinations(choices: &[Vec<Container>]) -> impl Iterator<Item = Vec<Option<Container>>> {
+    // With each combination, how many of the parts may still step down. Those
+    // after them had their turn, so none comes twice.
+    let first = (vec![0; choices.len()], choices.len());
+    let mut next = VecDeque::from([first]);
+    std::iter::from_fn(move || {
+        let (ranks, until) = next.pop_front()?;
+        for part in (0..until).rev() {
+            if ranks[part] + 1 < choices[part].len() {
+                let mut ranks = ranks.clone();
+                ranks[part] += 1;
+                next.push_back((ranks, part + 1));
+            }
+        }
+        let chosen = choices.iter().zip(&ranks);
+        Some(
+            chosen
+                .map(|(choices, rank)| choices.get(*rank).copied())
+                .collect(),
+        )
+    })
+}
+
+/// The part as an input of the merge, a stream joined into `between`.
+fn merged((part, between): (&Ready, &Option<Container>)) -> Input {
+    match (part, between) {
+        (Ready::Stream { joined, input, .. }, Some(between)) => {
+            let input = input.iter().cloned();
+            Input::new(joined, input.map(|s| s.in_container(*between)).collect())
+        }
+        (
+            Ready::File { path: from, input }
+            | Ready::Stream {
+                joined: from,
+                input,
+                ..
+            },
+            _,
+        ) => Input::new(from, input.clone()),
+    }
+}
+
+/// The operation that joins a stream into `between`.
+fn joined((part, between): (&Ready, &Option<Container>)) -> Option<MediaOp> {
+    match part {
+        Ready::Stream {
+            pieces,
+            joined,
+            input,
+        } => Some(join(pieces, input, Output::new(joined, (*between)?))),
+        Ready::File { .. } => None,
+    }
 }
 
 /// The containers this part can be joined into on its way into `end`, the
@@ -318,6 +362,61 @@ mod tests {
         let ops = operations(&odd, &parts, Path::new("out"), Container::Mp4).expect("planned");
         assert_eq!(ops.len(), 3);
         assert_eq!(ops[0].out().container, Container::Ts);
+    }
+
+    #[test]
+    fn streams_may_be_joined_into_different_containers() {
+        // Joins into anything, and merges an MP4 with a WebM alone: neither
+        // the first choice of both nor the second.
+        let mixed = router(|spec| {
+            let containers = spec.inputs.iter().map(|s| s.container);
+            spec.kind == OpKind::JoinSegments
+                || containers.eq([Some(Container::Mp4), Some(Container::WebM)])
+        });
+        let parts = [stream(vp9(), None), stream(opus(), None)];
+        let ops = operations(&mixed, &parts, Path::new("out"), Container::Mp4).expect("planned");
+        assert_eq!(
+            words(&ops),
+            [
+                "join segments of VP9 into MP4",
+                "join segments of Opus into WebM",
+                "merge VP9 (MP4) + Opus (WebM) into MP4",
+            ]
+        );
+    }
+
+    #[test]
+    fn every_combination_comes_once_and_the_preferred_first() {
+        use Container::{M4a, Mkv, Mp3, Mp4, Ts, WebM};
+        let two = [vec![Mp4, Mkv], vec![], vec![M4a, WebM, Mp3]];
+        let all: Vec<_> = combinations(&two)
+            .map(|chosen| (chosen[0].expect("video"), chosen[2].expect("sound")))
+            .collect();
+        assert_eq!(
+            all,
+            [
+                (Mp4, M4a),
+                (Mp4, WebM),
+                (Mkv, M4a),
+                (Mp4, Mp3),
+                (Mkv, WebM),
+                (Mkv, Mp3),
+            ]
+        );
+        assert!(combinations(&two).all(|chosen| chosen[1].is_none()));
+
+        // As many as there can be for three sounds.
+        let video = vec![Mp4, WebM, Mkv, Ts, M4a];
+        let four = [
+            video,
+            FOR_SOUND.to_vec(),
+            FOR_SOUND.to_vec(),
+            FOR_SOUND.to_vec(),
+        ];
+        let all: Vec<_> = combinations(&four).collect();
+        assert_eq!(all.len(), 5 * 7 * 7 * 7);
+        assert!(all.len() <= MOST_COMBINATIONS);
+        assert!((1..all.len()).all(|at| !all[..at].contains(&all[at])));
     }
 
     #[test]
