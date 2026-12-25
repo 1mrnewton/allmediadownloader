@@ -1,0 +1,147 @@
+//! What the user does to one job: add, pause, resume, remove.
+
+use std::path::Path;
+
+use allmedia_engine::{SpeedMeter, sanitize_filename};
+use allmedia_net::Url;
+use allmedia_store::{JobId, JobRecord, JobState};
+use tracing::warn;
+
+use super::{Actor, Entry, Phase, view};
+use crate::{AddRequest, CoreError, CoreEvent, naming::part_path};
+
+impl Actor {
+    pub(super) async fn add(&mut self, req: AddRequest) -> Result<JobId, CoreError> {
+        let url = Url::parse(req.url.trim()).map_err(|e| CoreError::InvalidUrl(e.to_string()))?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(CoreError::InvalidUrl(format!(
+                "{} links aren't supported yet",
+                url.scheme()
+            )));
+        }
+        let mut rec = JobRecord::new(
+            url.as_str(),
+            req.dir.unwrap_or_else(|| self.config.download_dir.clone()),
+        );
+        rec.headers = req.headers;
+        rec.filename = req
+            .filename
+            .map(|f| sanitize_filename(&f))
+            .filter(|f| !f.is_empty());
+        rec.connections = u16::try_from(self.config.connections).unwrap_or(u16::MAX);
+        if req.paused {
+            rec.state = JobState::Paused;
+        }
+        self.store.insert_job(rec.clone()).await?;
+
+        let id = rec.id;
+        self.emit(CoreEvent::Added(view(&rec)));
+        self.order.push(id);
+        self.jobs.insert(
+            id,
+            Entry {
+                rec,
+                run: None,
+                meter: SpeedMeter::new(),
+                removing: None,
+            },
+        );
+        self.schedule().await;
+        Ok(id)
+    }
+
+    /// Pausing a job that is still probing frees its queue slot. The caller
+    /// calls `schedule()` when it is done, not this function: `pause_all`
+    /// would otherwise start the next queued job only to pause it.
+    pub(super) async fn pause(&mut self, id: JobId) -> Result<(), CoreError> {
+        let entry = self.visible_mut(id)?;
+        if !entry.rec.state.can_pause() {
+            return Err(CoreError::NotAllowed("this download can't be paused now"));
+        }
+        match &mut entry.run {
+            None => self.set_state(id, JobState::Paused).await,
+            Some(run) => match &run.phase {
+                Phase::Probing => {
+                    run.task.abort();
+                    entry.run = None;
+                    self.set_state(id, JobState::Paused).await;
+                }
+                // The task reports `Finished` once the engine has stopped and
+                // flushed; the state changes then.
+                Phase::Starting => run.pause_requested = true,
+                Phase::Downloading(control) => {
+                    run.pause_requested = true;
+                    control.pause();
+                }
+            },
+        }
+        Ok(())
+    }
+
+    pub(super) async fn resume(&mut self, id: JobId) -> Result<(), CoreError> {
+        let entry = self.visible_mut(id)?;
+        if !entry.rec.state.can_resume() || entry.run.is_some() {
+            return Err(CoreError::NotAllowed("this download isn't paused"));
+        }
+        self.set_state(id, JobState::Queued).await;
+        Ok(())
+    }
+
+    pub(super) async fn remove(&mut self, id: JobId, delete_files: bool) -> Result<(), CoreError> {
+        let entry = self.visible_mut(id)?;
+        match &mut entry.run {
+            None => {}
+            Some(run) => match &run.phase {
+                Phase::Probing => {
+                    run.task.abort();
+                    entry.run = None;
+                }
+                Phase::Starting | Phase::Downloading(_) => {
+                    // Let the engine stop and close its files first; the rest
+                    // happens in `finished`.
+                    if let Phase::Downloading(control) = &run.phase {
+                        control.pause();
+                    }
+                    run.pause_requested = true;
+                    entry.removing = Some(delete_files);
+                    self.emit(CoreEvent::Removed(id));
+                    return Ok(());
+                }
+            },
+        }
+        self.emit(CoreEvent::Removed(id));
+        self.purge(id, delete_files, false).await;
+        Ok(())
+    }
+
+    /// Deletes a stopped job from memory, disk and the database.
+    ///
+    /// `just_completed`: the run that ended a moment ago finished the file.
+    /// The saved state doesn't say so, because a job that is being removed
+    /// gets no further state.
+    pub(super) async fn purge(&mut self, id: JobId, delete_files: bool, just_completed: bool) {
+        let Some(entry) = self.jobs.remove(&id) else {
+            return;
+        };
+        self.order.retain(|j| *j != id);
+        if let Some(dest) = &entry.rec.dest {
+            // Partial data is useless without its record, so it always goes.
+            remove_file_quietly(&part_path(dest));
+            let file_exists = just_completed || entry.rec.state == JobState::Completed;
+            if delete_files && file_exists {
+                remove_file_quietly(dest);
+            }
+        }
+        if let Err(e) = self.store.delete_job(id).await {
+            warn!(%id, "couldn't delete job from database: {e}");
+        }
+    }
+}
+
+fn remove_file_quietly(path: &Path) {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => warn!("couldn't delete {}: {e}", path.display()),
+    }
+}
