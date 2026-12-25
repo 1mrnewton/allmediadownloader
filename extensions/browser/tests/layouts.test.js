@@ -23,6 +23,7 @@ const IDS = {
   number: ["1001", "2002", "3003"],
   "short id": ["a81f22c", "b72e11d", "c63d00e"],
   "random name": ["aB3x9Kd2", "cD4y8Le3", "eF5z7Mf4"],
+  "word and short number": ["film-1", "film-2", "film-3"],
   "word and number": ["video-1001", "video-2002", "video-3003"],
   uuid: ["0b9a1c5e-7d3f-4a2b-8c6d-1e2f3a4b5c6d", "f1e2d3c4-b5a6-4978-8695-a4b3c2d1e0f9", "3c4d5e6f-1a2b-4c3d-9e8f-7a6b5c4d3e2f"],
   "long id": [token("9f8e"), token("7d6c"), token("5b4a")],
@@ -48,6 +49,7 @@ const NAMED = {
   "a language and a number": (n) => [`/${n}/live/manifest.m3u8`, `/${n}/live/en.m3u8`, `/${n}/live/1234.m3u8`],
   "the video's name in all": (n) => [`/live/cats${n}-master.m3u8`, `/live/cats${n}-1080p.m3u8`, `/live/cats${n}-audio.m3u8`],
   "bitrates behind the name": (n) => [`/v/film${n}.m3u8`, `/v/film${n}_1200.m3u8`, `/v/film${n}_2500.m3u8`],
+  "a size behind a master": (n) => [`/v/7${n}/master.m3u8`, `/v/7${n}/master_720p.m3u8`, `/v/7${n}/master_1080p.m3u8`],
   "a folder of the video's name": (n) => [`/v/film${n}.m3u8`, `/v/film${n}/720p/index.m3u8`, `/v/film${n}/1080p/index.m3u8`],
   "chunklists": (n) => [`/${n}/v/playlist.m3u8`, `/${n}/v/chunklist_w1234567_b1628000.m3u8`, `/${n}/v/chunklist_w1234567_b2628000.m3u8`],
   "index-f1": (n) => [`/${n}/v/index.m3u8`, `/${n}/v/index-f1-v1-a1.m3u8`, `/${n}/v/index-f2-v1-a1.m3u8`],
@@ -85,6 +87,9 @@ const TIMED = {
   "a master in a folder of a word": (n) => [`/x/12${n}/master.m3u8`, `${EDGE}/x/12${n}/720p/master.m3u8`, `${EDGE}/x/12${n}/source/master.m3u8`],
   "a token and a size for folders on another host": (n) => [`/m/8412${n}.m3u8`, `${EDGE}/${token(`a${n}`)}/720p/index.m3u8`, `${EDGE}/${token(`b${n}`)}/1080p/index.m3u8`],
   "numbered hosts": (n) => [`/m/8412${n}.m3u8`, `https://edge1.test/${n}/720p.m3u8`, `https://edge2.test/${n}/1080p.m3u8`],
+  "chunked beside a size on another host": (n) => [`/vod/20${n}.m3u8`, `${EDGE}/ab_${n}/chunked/index-dvr.m3u8`, `${EDGE}/ab_${n}/720p60/index-dvr.m3u8`],
+  "a word nobody knows beside a size on another host": (n) => [`/vod/20${n}.m3u8`, `${EDGE}/ab_${n}/finest/index-dvr.m3u8`, `${EDGE}/ab_${n}/720p60/index-dvr.m3u8`],
+  "only the sound on another host": (n) => [`/vod/20${n}.m3u8`, `${EDGE}/ab_${n}/720p60/index-dvr.m3u8`, `${EDGE}/ab_${n}/audio_only/index-dvr.m3u8`],
   "a master of a size on another host": (n) => [`/x/12${n}/master.m3u8`, `${EDGE}/x/12${n}/master_720.m3u8`, `${EDGE}/x/12${n}/master_1080.m3u8`],
   "a master in a folder of a size on another host": (n) => [`/x/12${n}/master.m3u8`, `${EDGE}/x/12${n}/720p/master.m3u8`, `${EDGE}/x/12${n}/1080p/master.m3u8`],
 };
@@ -205,6 +210,16 @@ describe("two videos on one page", () => {
   });
 });
 
+test("two players in one frame, with a word for a quality behind the names", async () => {
+  const browser = await tab();
+  const { page } = await open(browser);
+  for (const top of [0, 400]) page.player("video", `blob:https://site.test/${top}`, { top });
+  for (const [tail, later] of [["", 0], ["_720p", SOON], ["_source", 45_000]]) {
+    for (const name of ["film-1", "film-2"]) await browser.request(1, `${HOME}/v/${name}${tail}.m3u8`, { ...HLS, later: name === "film-1" ? later : 10 });
+  }
+  expect(await listed(browser)).toEqual(whole(["/v/film-1.m3u8", "/v/film-2.m3u8"]));
+});
+
 /** From the start of one video to the start of the next. */
 const NEXT = [4000, 10 * 60_000];
 const THREE = [...Object.entries(NAMED), ...Object.entries(TIMED)].flatMap(([name, make]) =>
@@ -262,6 +277,8 @@ describe("a second video beside a master with a known quality is one of its own"
     ["the next number, in folders of sizes", "/v/film1.m3u8", "/v/720p/film1.m3u8", "/v/720p/film2.m3u8"],
     ["the next number on the other host", "/m/film1.m3u8", `${EDGE}/v/film1/720p.m3u8`, `${EDGE}/v/film2/720p.m3u8`],
     ["a name without the known one's size", "/m/7.m3u8", `${EDGE}/v/film1_720p.m3u8`, `${EDGE}/v/film2.m3u8`],
+    ["the next short number, with a size", "/v/film-1.m3u8", "/v/film-1_720p.m3u8", "/v/film-2_720p.m3u8"],
+    ["the same name and a number with a size", "/v/film.m3u8", "/v/film_720p.m3u8", "/v/film-2_720p.m3u8"],
     ["another name", "/videos/intro.m3u8", "/videos/intro_720p.m3u8", "/videos/film_720p.m3u8"],
     ["another number", "/videos/film.m3u8", "/videos/film_720.m3u8", "/videos/film-2.m3u8"],
     ["a name where the known one has a size", "/v/film.m3u8", "/v/720p/index.m3u8", "/v/trailer/index.m3u8"],
@@ -281,11 +298,74 @@ describe("a second video beside a master with a known quality is one of its own"
   });
 });
 
-test("the button keeps to the master where its qualities are entries of their own", async () => {
-  const urls = ["/lists/42.m3u8", "/hls/42/720p.m3u8", "/hls/42/1080p.m3u8", "/hls/42/480p.m3u8"];
-  for (const gap of GAPS) expect((await play(urls, SOON, gap, gap))[1]).toBe(`${HOME}/lists/42.m3u8`);
-  // But the next video is the next video.
-  expect((await play([...urls, "/lists/43.m3u8"], SOON, 45_000, 45_000, 45_000))[1]).toBe(`${HOME}/lists/43.m3u8`);
+describe("the button keeps to the master where its qualities are entries of their own", () => {
+  test.each(["/lists/42", "/video/42", "/media/42", "/v2/42", "/api/v1/master", "/video/master"])("%s", async (name) => {
+    const urls = [`${name}.m3u8`, "/hls/42/720p.m3u8", "/hls/42/1080p.m3u8", "/hls/42/480p.m3u8"];
+    for (const gap of GAPS) expect((await play(urls, SOON, gap, gap))[1]).toBe(HOME + urls[0]);
+    // But the next video is the next video.
+    const next = name.endsWith("master") ? "/lists/43.m3u8" : name.replace("42", "43.m3u8");
+    expect((await play([...urls, next], SOON, 45_000, 45_000, 45_000))[1]).toBe(HOME + next);
+  });
+});
+
+/** Playlists of one video that name no size, in the order a player asks for them. */
+const PARTS = [
+  ["0", "1", "2"],
+  ["720p", "en", "1080p"],
+  ["720p", "english", "1080p"],
+  ["720p", "cc", "1080p"],
+  ["en", "720p", "1080p"],
+  ["en", "fr", "720p"],
+  ["source", "720p", "1080p"],
+  ["720p", "iframe", "1080p"],
+  ["720p", "720p_iframes", "1080p"],
+  ["chunked", "720p", "en"],
+  ["v5", "s1", "v3"],
+  ["stream_0", "stream_1", "audio_0"],
+];
+const MASTERS = ["film", "film-1", "1234", "aB3x9Kd2", "master", "index", "playlist"];
+const PLACES = {
+  "in one folder": ["/v/77/", "/v/77/"],
+  "in the root": ["/", "/"],
+  "in another folder": ["/play/42/", "/hls/42/"],
+};
+
+describe("the button sends the master, whatever sound tracks and subtitles come between the qualities", () => {
+  const all = Object.entries(PLACES).flatMap(([where, [above, below]]) => MASTERS.map((master) => [master, where, above, below]));
+  test.concurrent.each(all)("%s %s", async (master, _, above, below) => {
+    for (const parts of PARTS) {
+      const urls = [`${above}${master}.m3u8`, ...parts.map((part) => `${below}${part}.m3u8`)];
+      expect([parts, (await play(urls, SOON, SOON, SOON))[1]]).toEqual([parts, HOME + urls[0]]);
+    }
+  });
+
+  test.concurrent.each(GAPS)("a size after %d ms", async (gap) => {
+    for (const parts of [["720p", "en", "1080p"], ["720p", "english", "1080p"], ["source", "720p", "1080p"], ["720p", "iframe", "1080p"]]) {
+      for (const master of ["film", "1234", "master"]) {
+        const urls = [master, ...parts].map((name) => `/v/77/${name}.m3u8`);
+        expect((await play(urls, SOON, SOON, gap))[1]).toBe(HOME + urls[0]);
+      }
+    }
+  });
+
+  test("also where the qualities have folders and the sound track has none", async () => {
+    for (const part of ["en", "0", "source", "stream_1"]) {
+      const urls = ["/v/77/film.m3u8", "/v/77/720p/index.m3u8", `/v/77/${part}.m3u8`, "/v/77/1080p/index.m3u8"];
+      for (const gap of GAPS) expect((await play(urls, SOON, SOON, gap))[1]).toBe(HOME + urls[0]);
+    }
+  });
+});
+
+describe("the next video, which comes within ten seconds", () => {
+  test.each([
+    ["is the first one's name and a number", "/v/film.m3u8", "/v/film_720p.m3u8", "/v/film-2.m3u8", "/v/film-2_720p.m3u8"],
+    ["has a short name, as a language has", "/v/bbc.m3u8", "/v/bbc_720p.m3u8", "/v/cnn.m3u8", "/v/cnn_720p.m3u8"],
+    ["has a short name, with folders", "/v/bbc.m3u8", "/v/bbc/720p.m3u8", "/v/cnn.m3u8", "/v/cnn/720p.m3u8"],
+    ["has another name", "/v/cats.m3u8", "/v/cats_720p.m3u8", "/v/dogs.m3u8", "/v/dogs_720p.m3u8"],
+    ["has its qualities on another host", "/v/cats.m3u8", `${EDGE}/x/720p.m3u8`, "/v/dogs.m3u8", `${EDGE}/y/720p.m3u8`],
+  ])("%s", async (_, ...urls) => {
+    expect(await play(urls, SOON, 4000, SOON)).toEqual([2, whole(urls)[2]]);
+  });
 });
 
 describe("a page that never loads a master offers what it did", () => {
