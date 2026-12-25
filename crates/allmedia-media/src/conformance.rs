@@ -504,6 +504,57 @@ mod tests {
         assert_eq!(changes(&before, &replaced, None), ["in.ts was changed"]);
     }
 
+    #[test]
+    fn folders_count_between_snapshots() {
+        let entries = |list: &[(&str, Option<&str>)]| -> Snapshot {
+            list.iter()
+                .map(|(path, bytes)| {
+                    let entry = match bytes {
+                        Some(bytes) => Entry::File(bytes.as_bytes().to_vec()),
+                        None => Entry::Folder,
+                    };
+                    (PathBuf::from(path), entry)
+                })
+                .collect()
+        };
+        let before = entries(&[("parts", None), ("parts/1.ts", Some("one"))]);
+        assert!(changes(&before, &before, None).is_empty());
+
+        // An empty folder is a change, and so is one with a file in it.
+        let after = entries(&[
+            ("parts", None),
+            ("parts/1.ts", Some("one")),
+            ("out.mp4", Some("o")),
+            ("tmp", None),
+            ("work", None),
+            ("work/a.part", Some("a")),
+        ]);
+        assert_eq!(
+            changes(&before, &after, Some(Path::new("out.mp4"))),
+            [
+                "the folder tmp was left behind",
+                "the folder work was left behind",
+                "work/a.part was left behind",
+            ]
+        );
+
+        let gone = entries(&[]);
+        assert_eq!(
+            changes(&before, &gone, None),
+            ["the folder parts was removed", "parts/1.ts was removed"]
+        );
+
+        // A file where a folder was, and a folder where a file was.
+        let swapped = entries(&[("parts", Some("x"))]);
+        assert_eq!(
+            changes(&before, &swapped, None),
+            ["parts was changed", "parts/1.ts was removed"]
+        );
+        let file = entries(&[("clip.mp4", Some("movie"))]);
+        let folder = entries(&[("clip.mp4", None)]);
+        assert_eq!(changes(&file, &folder, None), ["clip.mp4 was changed"]);
+    }
+
     fn report() -> Report {
         Report {
             backends: vec!["cutlass", "ffmpeg"],
