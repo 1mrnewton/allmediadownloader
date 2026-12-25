@@ -3,9 +3,11 @@
 //! like any other: the limits hold while they run, and a limit hit there
 //! poisons the sandbox.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use allmedia_js::{JsError, Limits, Sandbox};
+
+const TIME: Duration = Duration::from_millis(300);
 
 fn sandbox(time_per_call: Duration) -> Sandbox {
     Sandbox::new(Limits {
@@ -63,4 +65,21 @@ fn a_getter_on_a_thrown_object_that_is_not_an_error_is_bound_the_same() {
         &JsError::MemoryLimit,
         "throw new Proxy({}, { get: function () { return new Uint8Array(1e9); } });",
     );
+}
+
+#[test]
+fn a_getter_that_never_returns_ends_the_call_at_the_time_limit() {
+    let mut js = sandbox(TIME);
+    let started = Instant::now();
+    let error = js
+        .eval(
+            "var error = new Error('x');
+             Object.defineProperty(error, 'message', { get: function () { for (;;) {} } });
+             throw error;",
+        )
+        .expect_err("never returns");
+    let took = started.elapsed();
+    assert_eq!(error, JsError::TimeLimit);
+    assert!(took < TIME * 2, "took {took:?}");
+    assert!(js.is_poisoned());
 }
