@@ -60,6 +60,32 @@ const TITLE_CHARS: usize = 80;
 
 /// What `NotSupported` says for the live kinds.
 const LIVE_KINDS: &str = "X broadcasts and Spaces";
+/// And for the page of an account.
+const PROFILES: &str = "X profiles";
+
+/// First path segments that are pages of the site, not accounts.
+const NOT_USERS: &[&str] = &[
+    "about",
+    "account",
+    "compose",
+    "download",
+    "explore",
+    "hashtag",
+    "home",
+    "i",
+    "intent",
+    "jobs",
+    "login",
+    "logout",
+    "messages",
+    "notifications",
+    "privacy",
+    "search",
+    "settings",
+    "share",
+    "signup",
+    "tos",
+];
 
 /// Posts on X (x.com, twitter.com).
 #[derive(Debug, Clone, Copy, Default)]
@@ -75,6 +101,8 @@ enum Link {
     Post { id: String, item: Option<usize> },
     /// A broadcast or a Space: recognised, not downloadable yet.
     Live,
+    /// The page of an account, or one of its tabs.
+    Profile,
 }
 
 fn classify(url: &Url) -> Option<Link> {
@@ -93,6 +121,11 @@ fn classify(url: &Url) -> Option<Link> {
     match parts.as_slice() {
         ["i", "broadcasts" | "spaces", id] if is_word(id) => Some(Link::Live),
         ["i", "status", id, rest @ ..] | ["i", "web", "status", id, rest @ ..] => post(id, rest),
+        [user]
+        | [
+            user,
+            "with_replies" | "media" | "likes" | "highlights" | "articles",
+        ] if is_handle(user) => Some(Link::Profile),
         [user, "status" | "statuses", id, rest @ ..] if is_word(user) => post(id, rest),
         _ => None,
     }
@@ -113,6 +146,11 @@ fn post(id: &str, rest: &[&str]) -> Option<Link> {
         id: id.to_owned(),
         item,
     })
+}
+
+/// An account's name in a link. The site allows 15 characters.
+fn is_handle(s: &str) -> bool {
+    is_word(s) && s.len() <= 15 && !NOT_USERS.contains(&s.to_ascii_lowercase().as_str())
 }
 
 /// A handle or an id as the site writes them: letters, digits, underscores.
@@ -141,6 +179,7 @@ impl Extractor for X {
                     from_json(&reply, item, cx.patches())
                 }
                 Some(Link::Live) => Err(ExtractError::NotSupported(LIVE_KINDS)),
+                Some(Link::Profile) => Err(ExtractError::NotSupported(PROFILES)),
                 None => Err(ExtractError::Unsupported(url.clone())),
             }
         })
@@ -846,9 +885,17 @@ mod tests {
                 "https://twitter.com/i/spaces/1AbCdEfGhIjKl",
                 Some(Link::Live),
             ),
-            // Profiles, lists of posts and pages about a post are not posts.
-            ("https://x.com/sample_user", None),
-            ("https://x.com/sample_user/media", None),
+            ("https://x.com/sample_user", Some(Link::Profile)),
+            (
+                "https://twitter.com/sample_user/?lang=en",
+                Some(Link::Profile),
+            ),
+            ("https://x.com/sample_user/media", Some(Link::Profile)),
+            // The site's own pages and pages about a post are neither.
+            ("https://x.com/sample_user/lists", None),
+            ("https://x.com/explore", None),
+            ("https://x.com/Settings", None),
+            ("https://x.com/a_name_too_long_for_x", None),
             (
                 "https://x.com/sample_user/status/1700000000000000001/likes",
                 None,
@@ -1196,6 +1243,26 @@ mod tests {
         assert_eq!(
             classify(&second.webpage_url),
             post_link("1700000000000000002", Some(2))
+        );
+
+        // A post without words still gives each video a title to print.
+        let mut wordless: Value = serde_json::from_str(VIDEOS).expect("json");
+        wordless["data"]["tweetResult"]["result"]["legacy"]["full_text"] = "".into();
+        let Extraction::Playlist(titled) = parse(&wordless.to_string(), None).expect("wordless")
+        else {
+            panic!("expected a playlist");
+        };
+        let titles: Vec<&str> = titled
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                PlaylistEntry::Media(info) => Some(info.title.as_str()),
+                PlaylistEntry::Url { .. } => None,
+            })
+            .collect();
+        assert_eq!(
+            titles,
+            ["Sample Creator on X (1)", "Sample Creator on X (2)"]
         );
 
         // A number past the end hands back the whole post.
