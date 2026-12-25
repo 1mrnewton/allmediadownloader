@@ -1,0 +1,141 @@
+{
+  "data": {
+    "tweetResult": {
+      "result": {
+        "__typename": "Tweet",
+        "rest_id": "1700000000000000006",
+        "core": {
+          "user_results": {
+            "result": {
+              "__typename": "User",
+              "rest_id": "1000001",
+              "legacy": {
+                "name": "Sample Creator",
+                "screen_name": "sample_creator"
+              }
+            }
+          }
+        },
+        "is_translatable": false,
+        "legacy": {
+          "created_at": "Wed May 15 06:53:20 +0000 2024",
+          "conversation_id_str": "1700000000000000006",
+          "full_text": "A still and the clip https://t.co/AbCdEfGh06",
+          "id_str": "1700000000000000006",
+          "is_quote_status": false,
+          "lang": "en",
+          "possibly_sensitive": false,
+          "user_id_str": "1000001",
+          "entities": {
+            "hashtags": [],
+            "symbols": [],
+            "urls": [],
+            "user_mentions": []
+          },
+          "extended_entities": {
+            "media": [
+              {
+                "display_url": "pic.x.com/AbCdEfGh06",
+                "expanded_url": "https://x.com/sample_creator/status/1700000000000000006/photo/1",
+                "ext_media_availability": {
+                  "status": "Available"
+                },
+                "id_str": "1700000000000000601",
+                "media_key": "3_1700000000000000601",
+                "media_url_https": "https://pbs.twimg.com/media/Pc0601iiiiJJJJ.jpg",
+                "original_info": {
+                  "height": 1920,
+                  "width": 1536
+                },
+                "sizes": {
+                  "large": {
+                    "h": 1920,
+                    "resize": "fit",
+                    "w": 1536
+                  },
+                  "medium": {
+                    "h": 1200,
+                    "resize": "fit",
+                    "w": 960
+                  },
+                  "small": {
+                    "h": 720,
+                    "resize": "fit",
+                    "w": 576
+                  }
+                },
+                "type": "photo",
+                "url": "https://t.co/AbCdEfGh06"
+              },
+              {
+                "display_url": "pic.x.com/AbCdEfGh06",
+                "expanded_url": "https://x.com/sample_creator/status/1700000000000000006/video/2",
+                "ext_media_availability": {
+                  "status": "Available"
+                },
+                "id_str": "1700000000000000602",
+                "media_key": "7_1700000000000000602",
+                "media_url_https": "https://pbs.twimg.com/ext_tw_video_thumb/1700000000000000602/pu/img/Th0602eeeeFFFF.jpg",
+                "original_info": {
+                  "height": 900,
+                  "width": 720
+                },
+                "sizes": {
+                  "large": {
+                    "h": 900,
+                    "resize": "fit",
+                    "w": 720
+                  },
+                  "medium": {
+                    "h": 900,
+                    "resize": "fit",
+                    "w": 720
+                  },
+                  "small": {
+                    "h": 450,
+                    "resize": "fit",
+                    "w": 360
+                  }
+                },
+                "type": "video",
+                "url": "https://t.co/AbCdEfGh06",
+                "video_info": {
+                  "aspect_ratio": [
+                    720,
+                    900
+                  ],
+                  "duration_millis": 30030,
+                  "variants": [
+                    {
+                      "content_type": "application/x-mpegURL",
+                      "url": "https://video.twimg.com/ext_tw_video/1700000000000000602/pu/pl/Pl0602aaaaBBBB.m3u8?tag=14&v=cfc"
+                    },
+                    {
+                      "bitrate": 2176000,
+                      "content_type": "video/mp4",
+                      "url": "https://video.twimg.com/ext_tw_video/1700000000000000602/pu/vid/720x900/Vd06020cccDDDD.mp4?tag=14"
+                    },
+                    {
+                      "bitrate": 632000,
+                      "content_type": "video/mp4",
+                      "url": "https://video.twimg.com/ext_tw_video/1700000000000000602/pu/vid/320x400/Vd06021cccDDDD.mp4?tag=14"
+                    },
+                    {
+                      "bitrate": 950000,
+                      "content_type": "video/mp4",
+                      "url": "https://video.twimg.com/ext_tw_video/1700000000000000602/pu/vid/480x600/Vd06022cccDDDD.mp4?tag=14"
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        },
+        "views": {
+          "count": "1234",
+          "state": "EnabledWithCount"
+        }
+      }
+    }
+  }
+}

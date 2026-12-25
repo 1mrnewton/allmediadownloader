@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used)]
 
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::atomic::Ordering,
     time::Duration,
@@ -16,15 +17,38 @@ use allmedia_extract::{
     types::FileInfo,
 };
 use allmedia_net::{NetConfig, RetryPolicy};
-use allmedia_testkit::{Page, ServerConfig, serve, serve_pages};
+use allmedia_store::Store;
+use allmedia_testkit::{Page, Server, ServerConfig, serve, serve_pages};
 
 const KIB: usize = 1024;
 
-fn temp_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("allmedia-core-{name}-{}", std::process::id()));
+/// A folder for one test, inside the build's `target/` folder so nothing is
+/// written elsewhere on the machine. It is deleted when the test passes and
+/// kept for a look when it fails.
+struct TestDir(PathBuf);
+
+impl std::ops::Deref for TestDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+fn temp_dir(name: &str) -> TestDir {
+    let dir =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("core-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    TestDir(dir)
 }
 
 fn config(dir: &Path) -> CoreConfig {
@@ -77,6 +101,55 @@ fn is(state: JobState) -> impl Fn(&JobView) -> bool {
     move |j| j.state == state
 }
 
+/// Polls until `f` holds, or panics after 10 s.
+async fn wait_until(what: &str, f: impl Fn() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !f() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Makes the server cut every download connection after 300 KiB. The engine
+/// tries a cut connection again five times, so a connection whose piece of
+/// the file is 2048 KiB or more saves some progress and never reaches the
+/// end; the download would fail after about 15 s, past a test's own time
+/// limit. A test can so catch a download part-way without depending on
+/// timing. The cut is above the engine's write buffer (256 KiB), so every
+/// try gets bytes to disk.
+fn hold_back(server: &Server) {
+    server.state.drop_after.store(300 * KIB, Ordering::SeqCst);
+    server.state.drops_left.store(usize::MAX, Ordering::SeqCst);
+}
+
+/// Ends [`hold_back`]: connections run to the end again.
+fn let_through(server: &Server) {
+    server.state.drops_left.store(0, Ordering::SeqCst);
+}
+
+/// The first byte of a `Range` header value such as `bytes=100-199`.
+fn range_start(range: &str) -> usize {
+    let (start, _) = range
+        .strip_prefix("bytes=")
+        .unwrap()
+        .split_once('-')
+        .unwrap();
+    start.parse().unwrap()
+}
+
+/// The ranges asked for since `from` (an earlier length of the server's
+/// range log), without the one-byte probes.
+fn ranges_since(server: &Server, from: usize) -> Vec<String> {
+    server.state.range_log.lock().unwrap()[from..]
+        .iter()
+        .filter(|r| *r != "bytes=0-0")
+        .cloned()
+        .collect()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn downloads_and_reports_events() {
     let server = serve(ServerConfig::new(600 * KIB)).await;
@@ -115,84 +188,138 @@ async fn downloads_and_reports_events() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn pause_and_resume_continue_the_same_file() {
-    let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(5),
-        ..ServerConfig::new(2048 * KIB)
-    })
-    .await;
+    let server = serve(ServerConfig::new(2048 * KIB)).await;
+    hold_back(&server);
     let dir = temp_dir("pause");
-    let core = Core::spawn(config(&dir)).await.unwrap();
+    let mut cfg = config(&dir);
+    cfg.connections = 1;
+    let core = Core::spawn(cfg).await.unwrap();
 
     let id = core
         .add(AddRequest::new(server.url().as_str()))
         .await
         .unwrap();
-    wait_for(&core, id, "some progress", |j| {
-        j.state == JobState::Downloading
-    })
-    .await;
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    wait_for(&core, id, "saved progress", |j| j.downloaded > 0).await;
     core.pause(id).await.unwrap();
     let paused = wait_for(&core, id, "pause", is(JobState::Paused)).await;
     assert!(paused.downloaded > 0, "paused with saved progress");
     assert!(paused.downloaded < 2048 * KIB as u64);
 
-    server.state.chunk_delay_ms.store(0, Ordering::Relaxed);
-    let first_run = server.state.range_log.lock().unwrap().len();
+    let_through(&server);
+    let before = server.state.range_log.lock().unwrap().len();
     core.resume(id).await.unwrap();
     let done = wait_for(&core, id, "completion", is(JobState::Completed)).await;
     assert_eq!(std::fs::read(done.dest.unwrap()).unwrap(), *server.body);
-    // A resume asks for the rest of each piece; starting over would ask for
-    // the file from byte 0 again. The check is on the ranges asked for, not
-    // on bytes served: looking at the link again before a resume opens a
-    // plain request whose body is dropped, and how much of it the server had
-    // already written by then differs from run to run.
-    let resumed: Vec<String> = server.state.range_log.lock().unwrap()[first_run..]
-        .iter()
-        .filter(|r| *r != "bytes=0-0")
-        .cloned()
-        .collect();
-    assert!(!resumed.is_empty());
+    // With one connection a resume is one request, from the first missing
+    // byte to the end; starting over would ask from byte 0. The check is on
+    // the ranges asked for, not on bytes served: looking at the link again
+    // before a resume opens a plain request whose body is dropped, and how
+    // much of it the server had already written differs from run to run.
+    assert_eq!(
+        ranges_since(&server, before),
+        [format!("bytes={}-{}", paused.downloaded, 2048 * KIB - 1)]
+    );
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failure_before_the_download_starts_keeps_saved_progress() {
+    let server = serve(ServerConfig::new(2048 * KIB)).await;
+    hold_back(&server);
+    let dir = temp_dir("early-failure");
+    let mut cfg = config(&dir);
+    cfg.database = Some(dir.join("amd.sqlite3"));
+    cfg.connections = 1;
+    let core = Core::spawn(cfg.clone()).await.unwrap();
+
+    let id = core
+        .add(AddRequest::new(server.url().as_str()))
+        .await
+        .unwrap();
+    wait_for(&core, id, "saved progress", |j| j.downloaded > 0).await;
+    core.pause(id).await.unwrap();
+    let paused = wait_for(&core, id, "pause", is(JobState::Paused)).await;
+    assert!(paused.downloaded > 0 && paused.downloaded < 2048 * KIB as u64);
+
+    // The server refuses the link, so the next attempt fails before any
+    // byte is asked for. What was saved must survive that.
+    *server.state.valid_path.lock().unwrap() = "/moved.bin".into();
+    core.resume(id).await.unwrap();
+    let failed = wait_for(&core, id, "failure", |j| {
+        matches!(j.state, JobState::Failed { .. })
+    })
+    .await;
+    assert_eq!(failed.downloaded, paused.downloaded);
+    assert_eq!(failed.total, paused.total);
+    core.shutdown().await.unwrap();
+    drop(core);
+
+    let store = Store::open(&dir.join("amd.sqlite3")).unwrap();
+    let saved = store.list_jobs().await.unwrap().remove(0);
+    assert_eq!(saved.downloaded, paused.downloaded);
+    assert!(saved.resume.is_some(), "the resume data is still stored");
+    drop(store);
+
+    // The link works again: the retry continues where the pause left off.
+    *server.state.valid_path.lock().unwrap() = "/file.bin".into();
+    let_through(&server);
+    let before = server.state.range_log.lock().unwrap().len();
+    let core = Core::spawn(cfg).await.unwrap();
+    core.resume(id).await.unwrap();
+    let done = wait_for(&core, id, "completion", is(JobState::Completed)).await;
+    assert_eq!(std::fs::read(done.dest.unwrap()).unwrap(), *server.body);
+    let asked = ranges_since(&server, before);
+    assert!(!asked.is_empty());
     assert!(
-        resumed.iter().all(|r| !r.starts_with("bytes=0-")),
-        "resume fetched only the rest ({resumed:?})"
+        asked.iter().all(|r| !r.starts_with("bytes=0-")),
+        "the retry fetched only the rest ({asked:?})"
     );
     core.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn queue_respects_max_active() {
-    let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(5),
-        ..ServerConfig::new(256 * KIB)
-    })
-    .await;
+    let server = serve(ServerConfig::new(256 * KIB)).await;
     let dir = temp_dir("queue");
     let mut cfg = config(&dir);
     cfg.max_active = 2;
     cfg.connections = 1;
     let core = Core::spawn(cfg).await.unwrap();
+    let mut events = core.subscribe();
 
+    // Added paused and released together: the queue then picks its two in
+    // one step, however fast the first download is.
     let mut ids = Vec::new();
     for _ in 0..4 {
         ids.push(
-            core.add(AddRequest::new(server.url().as_str()))
-                .await
-                .unwrap(),
+            core.add(AddRequest {
+                paused: true,
+                ..AddRequest::new(server.url().as_str())
+            })
+            .await
+            .unwrap(),
         );
     }
-    let mut most = 0;
-    loop {
-        let jobs = core.list().await.unwrap();
-        let active = jobs.iter().filter(|j| j.state.is_active()).count();
-        most = most.max(active);
-        assert!(active <= 2, "{active} running at once");
-        if jobs.iter().all(|j| j.state == JobState::Completed) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
+    core.resume_all().await.unwrap();
+    for id in &ids {
+        wait_for(&core, *id, "completion", is(JobState::Completed)).await;
     }
-    assert_eq!(most, 2);
+
+    // The events tell every state each job went through, in order, so they
+    // show how many were running at once at any moment.
+    let mut active = HashSet::new();
+    let mut most = 0;
+    while let Ok(event) = events.try_recv() {
+        if let CoreEvent::Changed(j) = event {
+            if j.state.is_active() {
+                active.insert(j.id);
+            } else {
+                active.remove(&j.id);
+            }
+            most = most.max(active.len());
+        }
+    }
+    assert_eq!(most, 2, "two at once, never more");
 
     // Same name four times: each got its own file.
     let mut names: Vec<_> = core
@@ -214,12 +341,100 @@ async fn queue_respects_max_active() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn restart_restores_jobs_and_finishes_them() {
-    let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(5),
-        ..ServerConfig::new(2048 * KIB)
+async fn pause_all_starts_no_job() {
+    let server = serve(ServerConfig::new(64 * KIB)).await;
+    // The server is slow to answer, so the first job is still finding out
+    // what its link is (and holds the only slot) when everything is paused.
+    server.state.header_delay_ms.store(30_000, Ordering::SeqCst);
+    let dir = temp_dir("pause-all");
+    let mut cfg = config(&dir);
+    cfg.max_active = 1;
+    let core = Core::spawn(cfg).await.unwrap();
+
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        ids.push(
+            core.add(AddRequest::new(server.url().as_str()))
+                .await
+                .unwrap(),
+        );
+    }
+    wait_until("the first job's request", || {
+        server.state.requests.load(Ordering::SeqCst) == 1
     })
     .await;
+    assert_eq!(job(&core, ids[0]).await.state, JobState::Probing);
+
+    let mut events = core.subscribe();
+    core.pause_all().await.unwrap();
+    for id in &ids {
+        assert_eq!(job(&core, *id).await.state, JobState::Paused);
+    }
+    // Pausing the first job frees the slot, but the jobs behind it are being
+    // paused too: none of them may be started just to be stopped again.
+    let mut started = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let CoreEvent::Changed(j) = event
+            && j.state.is_active()
+        {
+            started.push(j.id);
+        }
+    }
+    assert!(started.is_empty(), "pause_all started {started:?}");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        server.state.requests.load(Ordering::SeqCst),
+        1,
+        "only the job that was already running asked the server anything"
+    );
+
+    server.state.header_delay_ms.store(0, Ordering::SeqCst);
+    core.resume_all().await.unwrap();
+    for id in ids {
+        let done = wait_for(&core, id, "completion", is(JobState::Completed)).await;
+        assert_eq!(std::fs::read(done.dest.unwrap()).unwrap(), *server.body);
+    }
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pausing_a_probing_job_starts_the_next_one() {
+    let server = serve(ServerConfig::new(64 * KIB)).await;
+    server.state.header_delay_ms.store(30_000, Ordering::SeqCst);
+    let dir = temp_dir("pause-probing");
+    let mut cfg = config(&dir);
+    cfg.max_active = 1;
+    let core = Core::spawn(cfg).await.unwrap();
+
+    let first = core
+        .add(AddRequest::new(server.url().as_str()))
+        .await
+        .unwrap();
+    let second = core
+        .add(AddRequest::new(server.url().as_str()))
+        .await
+        .unwrap();
+    wait_until("the first job's request", || {
+        server.state.requests.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert_eq!(job(&core, second).await.state, JobState::Queued);
+
+    server.state.header_delay_ms.store(0, Ordering::SeqCst);
+    core.pause(first).await.unwrap();
+    assert_eq!(job(&core, first).await.state, JobState::Paused);
+    wait_for(&core, second, "completion", is(JobState::Completed)).await;
+    assert_eq!(job(&core, first).await.state, JobState::Paused);
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_restores_jobs_and_finishes_them() {
+    // Four connections, each with a 2048 KiB piece of the file: held back,
+    // none of them gets to the end of its piece.
+    const PIECE: usize = 2048 * KIB;
+    let server = serve(ServerConfig::new(4 * PIECE)).await;
+    hold_back(&server);
     let dir = temp_dir("restart");
     let mut cfg = config(&dir);
     cfg.database = Some(dir.join("amd.sqlite3"));
@@ -237,12 +452,12 @@ async fn restart_restores_jobs_and_finishes_them() {
         })
         .await
         .unwrap();
-    wait_for(&core, running, "download start", is(JobState::Downloading)).await;
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    wait_for(&core, running, "saved progress", |j| j.downloaded > 0).await;
     core.shutdown().await.unwrap();
     drop(core);
 
-    server.state.chunk_delay_ms.store(0, Ordering::Relaxed);
+    let_through(&server);
+    let before = server.state.range_log.lock().unwrap().len();
     let core = Core::spawn(cfg).await.unwrap();
     let jobs = core.list().await.unwrap();
     assert_eq!(
@@ -260,6 +475,13 @@ async fn restart_restores_jobs_and_finishes_them() {
     .await;
     assert_eq!(std::fs::read(done.dest.unwrap()).unwrap(), *server.body);
     assert_eq!(job(&core, parked).await.state, JobState::Paused);
+    // A download that starts over asks for whole pieces. One that continues
+    // asks for the rest of a piece, from somewhere inside it.
+    let asked = ranges_since(&server, before);
+    assert!(
+        asked.iter().any(|r| !range_start(r).is_multiple_of(PIECE)),
+        "the restart continued inside a piece ({asked:?})"
+    );
     core.shutdown().await.unwrap();
 }
 
@@ -300,13 +522,43 @@ async fn remove_deletes_files_when_asked() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn removing_a_running_download_cleans_up() {
-    let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(5),
-        ..ServerConfig::new(2048 * KIB)
-    })
-    .await;
+    let server = serve(ServerConfig::new(2048 * KIB)).await;
+    hold_back(&server);
     let dir = temp_dir("remove-running");
-    let core = Core::spawn(config(&dir)).await.unwrap();
+    let mut cfg = config(&dir);
+    cfg.connections = 1;
+    let core = Core::spawn(cfg).await.unwrap();
+
+    let id = core
+        .add(AddRequest::new(server.url().as_str()))
+        .await
+        .unwrap();
+    let dest = wait_for(&core, id, "saved progress", |j| j.downloaded > 0)
+        .await
+        .dest
+        .unwrap();
+    let part = dest.with_file_name("file.bin.amdpart");
+    assert!(part.exists(), "part-way: there is partial data to clean up");
+    core.remove(id, true).await.unwrap();
+    assert!(core.list().await.unwrap().is_empty());
+
+    wait_until("the partial file to be deleted", || !part.exists()).await;
+    assert!(!dest.exists());
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_with_files_deletes_a_file_that_finishes_meanwhile() {
+    // The file arrives in one read. With a speed limit of its own size per
+    // second, the engine then waits most of a second before it writes those
+    // bytes, and a pause in that time can no longer stop it from finishing.
+    // That is the moment the removal is sent.
+    let server = serve(ServerConfig::new(2 * KIB)).await;
+    let dir = temp_dir("remove-finishing");
+    let mut cfg = config(&dir);
+    cfg.connections = 1;
+    let core = Core::spawn(cfg).await.unwrap();
+    core.set_speed_limit(2 * KIB as u64).await.unwrap();
 
     let id = core
         .add(AddRequest::new(server.url().as_str()))
@@ -316,21 +568,24 @@ async fn removing_a_running_download_cleans_up() {
         .await
         .dest
         .unwrap();
+    let part = dest.with_file_name("file.bin.amdpart");
+    wait_until("the request for the file", || {
+        !ranges_since(&server, 0).is_empty()
+    })
+    .await;
+    // The server answers at once; give the bytes time to reach the engine.
     tokio::time::sleep(Duration::from_millis(100)).await;
     core.remove(id, true).await.unwrap();
     assert!(core.list().await.unwrap().is_empty());
 
-    let part = dest.with_file_name("file.bin.amdpart");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while part.exists() {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "partial file left behind"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(!dest.exists());
+    // Whether the download finished, as arranged, or was stopped in time
+    // after all: nothing of it may stay in the folder.
+    wait_until("the file and its partial data to be deleted", || {
+        !part.exists() && !dest.exists()
+    })
+    .await;
     core.shutdown().await.unwrap();
+    assert!(!part.exists() && !dest.exists());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -491,6 +746,70 @@ async fn files_found_by_an_extractor_download_under_their_own_name() {
     assert_eq!(done.total, Some(server.body.len() as u64));
     assert_eq!(std::fs::read(done.dest.unwrap()).unwrap(), *server.body);
     assert!(server.state.requests.load(Ordering::SeqCst) > before);
+    core.shutdown().await.unwrap();
+}
+
+/// Stands in for an extractor with a bug: it panics instead of answering.
+struct Broken;
+
+impl Extractor for Broken {
+    fn id(&self) -> &'static str {
+        "broken"
+    }
+
+    fn matches(&self, url: &Url) -> bool {
+        url.path().starts_with("/broken/")
+    }
+
+    fn extract<'a>(
+        &'a self,
+        _cx: &'a ExtractCx,
+        _url: &'a Url,
+    ) -> BoxFuture<'a, Result<Extraction, ExtractError>> {
+        Box::pin(async move { panic!("an extractor bug, made up for this test") })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crashing_job_fails_and_frees_its_queue_slot() {
+    let server = serve(ServerConfig::new(64 * KIB)).await;
+    let dir = temp_dir("crash");
+    let mut c = config(&dir);
+    c.max_active = 1;
+    let mut registry = Registry::new();
+    registry.add(Broken);
+    registry.set_fallback(Generic);
+    c.extractors = registry;
+    let core = Core::spawn(c).await.unwrap();
+
+    // One slot: the second job can only start once the first has let go.
+    let broken = core
+        .add(AddRequest::new(format!("{}/broken/1", server.base)))
+        .await
+        .unwrap();
+    let behind = core
+        .add(AddRequest::new(server.url().as_str()))
+        .await
+        .unwrap();
+
+    let failed = wait_for(&core, broken, "failure", |j| {
+        matches!(j.state, JobState::Failed { .. })
+    })
+    .await;
+    let JobState::Failed { reason } = failed.state else {
+        unreachable!()
+    };
+    assert!(reason.contains("internal error"), "{reason}");
+    let done = wait_for(&core, behind, "completion", is(JobState::Completed)).await;
+    assert_eq!(std::fs::read(done.dest.unwrap()).unwrap(), *server.body);
+
+    // It is an ordinary failed job: it can be tried again, and fails again
+    // without getting stuck.
+    core.resume(broken).await.unwrap();
+    wait_for(&core, broken, "second failure", |j| {
+        matches!(j.state, JobState::Failed { .. })
+    })
+    .await;
     core.shutdown().await.unwrap();
 }
 

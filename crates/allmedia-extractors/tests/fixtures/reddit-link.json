@@ -1,0 +1,49 @@
+[
+ {
+  "kind": "Listing",
+  "data": {
+   "children": [
+    {
+     "kind": "t3",
+     "data": {
+      "approved_by": null,
+      "subreddit": "aww",
+      "removed_by_category": null,
+      "over_18": false,
+      "is_self": false,
+      "created_utc": 1700000000.0,
+      "id": "1link01",
+      "title": "A video elsewhere",
+      "author": "sample_user",
+      "permalink": "/r/videos/comments/1link01/a_video_elsewhere/",
+      "post_hint": "rich:video",
+      "url_overridden_by_dest": "https://videos.example/watch?v=1&t=5",
+      "url": "https://videos.example/watch?v=1&t=5",
+      "media": {
+       "type": "videos.example",
+       "oembed": {
+        "type": "video"
+       }
+      },
+      "preview": {
+       "images": [],
+       "reddit_video_preview": {
+        "fallback_url": "https://v.redd.it/prev0example/DASH_480.mp4",
+        "height": 480,
+        "width": 600,
+        "duration": 9,
+        "is_gif": true
+       }
+      }
+     }
+    }
+   ]
+  }
+ },
+ {
+  "kind": "Listing",
+  "data": {
+   "children": []
+  }
+ }
+]

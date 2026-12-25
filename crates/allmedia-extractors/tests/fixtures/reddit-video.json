@@ -1,0 +1,82 @@
+[
+ {
+  "kind": "Listing",
+  "data": {
+   "children": [
+    {
+     "kind": "t3",
+     "data": {
+      "approved_by": null,
+      "subreddit": "aww",
+      "removed_by_category": null,
+      "over_18": false,
+      "is_self": false,
+      "created_utc": 1700000000.0,
+      "id": "1abc23",
+      "title": "Otter & friends learn to swim",
+      "author": "sample_user",
+      "permalink": "/r/aww/comments/1abc23/otter_friends_learn_to_swim/",
+      "post_hint": "hosted:video",
+      "is_video": true,
+      "url_overridden_by_dest": "https://v.redd.it/vid0example1",
+      "url": "https://v.redd.it/vid0example1",
+      "media": {
+       "reddit_video": {
+        "bitrate_kbps": 2400,
+        "fallback_url": "https://v.redd.it/vid0example1/DASH_1080.mp4?source=fallback",
+        "has_audio": true,
+        "height": 1920,
+        "width": 1080,
+        "dash_url": "https://v.redd.it/vid0example1/DASHPlaylist.mpd?a=1&amp;v=1",
+        "duration": 21,
+        "hls_url": "https://v.redd.it/vid0example1/HLSPlaylist.m3u8?a=1&v=1",
+        "is_gif": false,
+        "transcoding_status": "completed"
+       }
+      },
+      "secure_media": {
+       "reddit_video": {
+        "bitrate_kbps": 2400,
+        "fallback_url": "https://v.redd.it/vid0example1/DASH_1080.mp4?source=fallback",
+        "has_audio": true,
+        "height": 1920,
+        "width": 1080,
+        "dash_url": "https://v.redd.it/vid0example1/DASHPlaylist.mpd?a=1&amp;v=1",
+        "duration": 21,
+        "hls_url": "https://v.redd.it/vid0example1/HLSPlaylist.m3u8?a=1&v=1",
+        "is_gif": false,
+        "transcoding_status": "completed"
+       }
+      },
+      "preview": {
+       "images": [
+        {
+         "source": {
+          "url": "https://external-preview.redd.it/full.png?s=1",
+          "width": 1080,
+          "height": 1920
+         },
+         "resolutions": [
+          {
+           "url": "https://external-preview.redd.it/small.png?s=1",
+           "width": 108,
+           "height": 192
+          }
+         ],
+         "id": "p"
+        }
+       ],
+       "enabled": false
+      }
+     }
+    }
+   ]
+  }
+ },
+ {
+  "kind": "Listing",
+  "data": {
+   "children": []
+  }
+ }
+]

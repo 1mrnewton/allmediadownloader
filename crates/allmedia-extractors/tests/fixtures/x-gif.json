@@ -1,0 +1,93 @@
+{
+  "data": {
+    "tweetResult": {
+      "result": {
+        "__typename": "Tweet",
+        "rest_id": "1700000000000000003",
+        "core": {
+          "user_results": {
+            "result": {
+              "__typename": "User",
+              "rest_id": "1000001",
+              "legacy": {
+                "name": "Sample Creator",
+                "screen_name": "sample_creator"
+              }
+            }
+          }
+        },
+        "is_translatable": false,
+        "legacy": {
+          "created_at": "Wed May 15 06:53:20 +0000 2024",
+          "conversation_id_str": "1700000000000000003",
+          "full_text": "https://t.co/AbCdEfGh03",
+          "id_str": "1700000000000000003",
+          "is_quote_status": false,
+          "lang": "en",
+          "possibly_sensitive": false,
+          "user_id_str": "1000001",
+          "entities": {
+            "hashtags": [],
+            "symbols": [],
+            "urls": [],
+            "user_mentions": []
+          },
+          "extended_entities": {
+            "media": [
+              {
+                "display_url": "pic.x.com/AbCdEfGh03",
+                "expanded_url": "https://x.com/sample_creator/status/1700000000000000003/photo/1",
+                "ext_media_availability": {
+                  "status": "Available"
+                },
+                "id_str": "1700000000000000301",
+                "media_key": "16_1700000000000000301",
+                "media_url_https": "https://pbs.twimg.com/tweet_video_thumb/Gf0301ggggHHHH.jpg",
+                "original_info": {
+                  "height": 262,
+                  "width": 350
+                },
+                "sizes": {
+                  "large": {
+                    "h": 262,
+                    "resize": "fit",
+                    "w": 350
+                  },
+                  "medium": {
+                    "h": 262,
+                    "resize": "fit",
+                    "w": 350
+                  },
+                  "small": {
+                    "h": 131,
+                    "resize": "fit",
+                    "w": 175
+                  }
+                },
+                "type": "animated_gif",
+                "url": "https://t.co/AbCdEfGh03",
+                "video_info": {
+                  "aspect_ratio": [
+                    350,
+                    262
+                  ],
+                  "variants": [
+                    {
+                      "bitrate": 0,
+                      "content_type": "video/mp4",
+                      "url": "https://video.twimg.com/tweet_video/Gf0301ggggHHHH.mp4"
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        },
+        "views": {
+          "count": "1234",
+          "state": "EnabledWithCount"
+        }
+      }
+    }
+  }
+}
