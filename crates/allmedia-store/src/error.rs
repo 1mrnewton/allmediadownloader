@@ -1,4 +1,4 @@
-use std::{error::Error, fmt};
+use std::{error::Error, fmt, path::PathBuf};
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -13,6 +13,10 @@ pub enum StoreError {
         found: usize,
         supported: usize,
     },
+    /// The database is open already, nearly always in another copy of the app.
+    InUse {
+        path: PathBuf,
+    },
     /// The database thread is gone (the store was shut down).
     Closed,
 }
@@ -26,6 +30,11 @@ impl fmt::Display for StoreError {
             Self::TooNew { found, supported } => write!(
                 f,
                 "the database is from a newer version of the app (schema {found}, this version supports {supported})"
+            ),
+            Self::InUse { path } => write!(
+                f,
+                "another copy of the app is already using this download list ({})",
+                path.display()
             ),
             Self::Closed => f.write_str("the database was closed"),
         }

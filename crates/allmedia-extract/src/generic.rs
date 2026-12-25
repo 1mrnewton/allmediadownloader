@@ -2,12 +2,12 @@
 //! their media in standard markup (Open Graph, Twitter cards, JSON-LD,
 //! `<video>`/`<audio>` tags) or link an HLS/DASH manifest.
 
-use allmedia_types::{Format, FormatKind, MediaInfo, Thumbnail};
+use allmedia_types::{Format, FormatKind, MediaInfo, Protocol, Thumbnail};
 use serde_json::{Map, Value};
 use url::Url;
 
 use crate::{
-    BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, html,
+    BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, drm, html,
     util::{
         ext_from_mime, ext_from_url, is_media_ext, is_media_mime, kind_from_mime, name_from_url,
         new_format, new_media, parse_iso_duration, protocol_from_ext,
@@ -17,6 +17,14 @@ use crate::{
 const ID: &str = "generic";
 /// Deepest JSON-LD nesting we look into.
 const MAX_JSON_DEPTH: usize = 8;
+/// The most stream manifests read for one page, so that a page cannot send
+/// us off to fetch thousands. Real pages link one to three.
+const MAX_MANIFESTS: usize = 16;
+/// Extensions of links that lead to web pages.
+const PAGE_EXTS: &[&str] = &[
+    "html", "htm", "xhtml", "shtml", "phtml", "php", "php3", "php5", "asp", "aspx", "ashx", "jsp",
+    "jspx", "jsf", "do", "cgi", "cfm",
+];
 
 /// Handles any `http(s)` link. Register it as the registry's fallback.
 #[derive(Debug, Clone, Copy, Default)]
@@ -37,6 +45,9 @@ impl Extractor for Generic {
         url: &'a Url,
     ) -> BoxFuture<'a, Result<Extraction, ExtractError>> {
         Box::pin(async move {
+            if drm::is_listed_service(cx, url) {
+                return Err(ExtractError::Drm);
+            }
             let response = cx
                 .get(
                     url,
@@ -54,10 +65,20 @@ impl Extractor for Generic {
             let ext_says_media = ext_from_url(&final_url).is_some_and(|e| is_media_ext(&e));
             if is_media_mime(&mime) || (!html_page && ext_says_media) {
                 let size = response.content_length();
-                // Dropping the response stops the transfer; the accelerator
-                // fetches the file itself.
-                drop(response);
-                return Ok(Extraction::Media(Box::new(direct(&final_url, &mime, size))));
+                let info = direct(&final_url, &mime, size);
+                if drm::is_manifest_type(&info.formats[0].ext, &mime) {
+                    // Offered all the same if it can't be read to the end.
+                    if let Ok((_, text)) = cx.read_text(response).await
+                        && drm::is_protected(cx, &final_url, &text, &[]).await
+                    {
+                        return Err(ExtractError::Drm);
+                    }
+                } else {
+                    // Dropping the response stops the transfer; the
+                    // accelerator fetches the file itself.
+                    drop(response);
+                }
+                return Ok(Extraction::Media(Box::new(info)));
             }
             if !html_page {
                 return Err(ExtractError::PlainFile(final_url));
@@ -69,9 +90,67 @@ impl Extractor for Generic {
                 return Ok(Extraction::Redirect(final_url));
             }
             let (page_url, page) = cx.read_text(response).await?;
-            from_page(&page_url, &page)
+            let ext = ext_from_url(&page_url).unwrap_or_default();
+            if drm::is_manifest_type(&ext, "") && drm::is_manifest(&page) {
+                // A manifest the server calls a web page.
+                if drm::is_protected(cx, &page_url, &page, &[]).await {
+                    return Err(ExtractError::Drm);
+                }
+                return Ok(Extraction::Media(Box::new(direct(&page_url, "", None))));
+            }
+            match from_page(&page_url, &page) {
+                Ok(Extraction::Media(info)) => {
+                    let info = without_protected(cx, *info).await?;
+                    Ok(Extraction::Media(Box::new(info)))
+                }
+                // Some servers call every file a web page.
+                Err(ExtractError::NoMedia(link)) if names_a_file(&link) => {
+                    Err(ExtractError::PlainFile(link))
+                }
+                other => other,
+            }
         })
     }
+}
+
+/// Reads the manifest behind every stream of `info` and leaves out the
+/// streams under DRM. [`ExtractError::Drm`] if nothing else was offered.
+async fn without_protected(cx: &ExtractCx, mut info: MediaInfo) -> Result<MediaInfo, ExtractError> {
+    let mut clear = Vec::with_capacity(info.formats.len());
+    let mut manifests = 0;
+    for format in std::mem::take(&mut info.formats) {
+        if format.protocol != Protocol::Http {
+            manifests += 1;
+            if manifests > MAX_MANIFESTS {
+                // Not checked, so not offered.
+                continue;
+            }
+            // The headers the stream itself would be fetched with.
+            let headers: Vec<(&str, &str)> = info
+                .http_headers
+                .iter()
+                .chain(&format.http_headers)
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+                .collect();
+            if drm::is_protected_at(cx, &format.url, &headers).await {
+                continue;
+            }
+        }
+        clear.push(format);
+    }
+    if clear.is_empty() {
+        return Err(ExtractError::Drm);
+    }
+    info.formats = clear;
+    Ok(info)
+}
+
+/// Whether the link's last path segment has an extension, and not one of a
+/// web page. Digits alone are no extension: `/release-1.2` is a page.
+fn names_a_file(url: &Url) -> bool {
+    ext_from_url(url).is_some_and(|ext| {
+        ext.contains(|c: char| c.is_ascii_alphabetic()) && !PAGE_EXTS.contains(&ext.as_str())
+    })
 }
 
 /// Whether both are on one host, not counting a leading `www.`: moving
@@ -91,7 +170,7 @@ fn direct(url: &Url, mime: &str, size: Option<u64>) -> MediaInfo {
         .unwrap_or_else(|| fallback_ext(mime).to_owned());
     let protocol = protocol_from_ext(&ext);
     let format = Format {
-        filesize: size.filter(|_| protocol == allmedia_types::Protocol::Http),
+        filesize: size.filter(|_| protocol == Protocol::Http),
         ..format("direct", url.clone(), &ext, mime)
     };
     media(url, name_from_url(url), vec![format])
@@ -106,7 +185,8 @@ fn fallback_ext(mime: &str) -> &'static str {
 }
 
 /// Finds media described by a page's markup. No I/O; `page_url` resolves
-/// relative links.
+/// relative links. Streams are listed as found: only [`Generic`] reads their
+/// manifests and leaves out those under DRM.
 pub fn from_page(page_url: &Url, page: &str) -> Result<Extraction, ExtractError> {
     let meta = html::meta(page);
     let get = |key: &str| html::meta_value(&meta, key);
@@ -375,7 +455,6 @@ fn manifest_links(page: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use allmedia_types::Protocol;
 
     fn page_url() -> Url {
         Url::parse("https://site.example/watch/42").expect("url")

@@ -2,10 +2,11 @@
 
 use std::path::PathBuf;
 
-use allmedia_store::{JobRecord, JobState, ProgressUpdate, Store};
+use allmedia_store::{JobRecord, JobState, ProgressUpdate, Store, StoreError};
 
 fn temp_db(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("allmedia-store-{name}-{}", std::process::id()));
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("store-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     dir.join("amd.sqlite3")
 }
@@ -188,4 +189,99 @@ async fn a_database_from_before_meta_is_brought_up_to_date() {
     assert_eq!(jobs[0].state, JobState::Paused);
     assert_eq!(jobs[0].meta, None);
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+/// Three jobs in a file, the second one damaged by `sql` (`?1` is its id).
+async fn with_a_damaged_job(name: &str, sql: &str) -> (PathBuf, [JobRecord; 3]) {
+    let path = temp_db(name);
+    let mut jobs = ["a", "b", "c"].map(|n| JobRecord::new(format!("https://{n}.test/f"), "/dl"));
+    let store = Store::open(&path).unwrap();
+    for (i, job) in jobs.iter_mut().enumerate() {
+        job.created_at = i as i64;
+        store.insert_job(job.clone()).await.unwrap();
+    }
+    drop(store);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let changed = conn.execute(sql, [jobs[1].id.to_string()]).unwrap();
+    assert_eq!(changed, 1);
+    (path, jobs)
+}
+
+#[tokio::test]
+async fn an_unreadable_job_is_reported_beside_the_others() {
+    let (path, [a, b, c]) =
+        with_a_damaged_job("broken", "UPDATE jobs SET state = '{oops' WHERE id = ?1").await;
+    let store = Store::open(&path).unwrap();
+
+    let (jobs, skipped) = store.load_jobs().await.unwrap();
+    assert_eq!(jobs, [a.clone(), c.clone()]);
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0].id, b.id.to_string());
+    assert!(skipped[0].reason.contains("state"), "{skipped:?}");
+
+    assert_eq!(store.list_jobs().await.unwrap(), [a, c]);
+    assert!(matches!(
+        store.get_job(b.id).await,
+        Err(StoreError::Corrupt(_))
+    ));
+    drop(store);
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let state: String = conn
+        .query_row(
+            "SELECT state FROM jobs WHERE id = ?1",
+            [b.id.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "{oops", "the row is left as it was");
+    drop(conn);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+/// Every way a row can be unreadable costs that row only.
+#[tokio::test]
+async fn any_kind_of_damage_skips_only_that_job() {
+    for (name, sql, id) in [
+        (
+            "kind",
+            "UPDATE jobs SET kind = '\"hologram\"' WHERE id = ?1",
+            None,
+        ),
+        (
+            "headers",
+            "UPDATE jobs SET headers = '\"secret\"' WHERE id = ?1",
+            None,
+        ),
+        (
+            "id",
+            "UPDATE jobs SET id = 'not-an-id' WHERE id = ?1",
+            Some("not-an-id"),
+        ),
+        (
+            "null-id",
+            "UPDATE jobs SET id = NULL WHERE id = ?1",
+            Some(""),
+        ),
+        ("blob", "UPDATE jobs SET url = x'ff00' WHERE id = ?1", None),
+        (
+            "range",
+            "UPDATE jobs SET connections = 70000 WHERE id = ?1",
+            None,
+        ),
+    ] {
+        let (path, [a, b, c]) = with_a_damaged_job(&format!("damage-{name}"), sql).await;
+        let store = Store::open(&path).unwrap();
+        let (jobs, skipped) = store.load_jobs().await.unwrap();
+        assert_eq!(jobs, [a, c], "{name}");
+        assert_eq!(skipped.len(), 1, "{name}");
+        assert_eq!(skipped[0].id, id.map_or(b.id.to_string(), str::to_owned));
+        assert!(!skipped[0].reason.is_empty(), "{name}");
+        assert!(
+            !skipped[0].reason.contains("secret"),
+            "headers stay out of the reason: {skipped:?}"
+        );
+        drop(store);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
 }
