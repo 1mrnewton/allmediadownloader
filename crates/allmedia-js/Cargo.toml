@@ -1,6 +1,6 @@
 [package]
 name = "allmedia-js"
-description = "A sandboxed JavaScript runtime: runs untrusted scripts with no file, network or process access, and with bounded memory and time."
+description = "An in-process JavaScript sandbox for a site's own scripts: no file, network or process access, a time bound for the caller, bounded stack, and a memory bound for ordinary scripts. Two limits: a script written to exhaust memory can end the process, and some built-ins cannot be interrupted."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,8 +8,8 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 readme = "README.md"
-keywords = ["javascript", "sandbox", "quickjs", "interpreter"]
-categories = ["api-bindings", "virtualization"]
+keywords = ["javascript", "quickjs", "interpreter", "sandbox", "in-process"]
+categories = ["api-bindings"]
 
 [dependencies]
 # The JavaScript engine: QuickJS (the maintained quickjs-ng line) behind safe
