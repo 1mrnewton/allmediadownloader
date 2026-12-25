@@ -47,6 +47,7 @@ fn the_defaults() {
     assert_eq!(limits.max_elements, 500_000);
     assert_eq!(limits.max_depth, 64);
     assert_eq!(limits.max_attribute_bytes, 65_536);
+    assert_eq!(limits.max_resolved_bytes, 67_108_864);
     assert_eq!(Limits::MAX_ATTRIBUTES, 128);
     assert_eq!(Limits::MAX_LINK_BYTES, 8192);
 }
@@ -288,4 +289,94 @@ fn many_encodings_share_one_long_timeline() {
         assert!(start.elapsed() < Duration::from_secs(5));
         assert_eq!(count(&manifest), 100_000);
     }
+}
+
+/// A long text on the set, and as many encodings as may be: each keeps its
+/// own copy of what it describes itself with, so that must be short.
+#[test]
+fn what_every_encoding_repeats_is_dropped_when_it_is_long() {
+    let read = |set: &str| {
+        let text = format!(
+            "<MPD><Period><AdaptationSet {set}><Representation><BaseURL>v</BaseURL>\
+             </Representation></AdaptationSet></Period></MPD>"
+        );
+        let mut manifest = parse(&text, &address()).unwrap();
+        let mut set = manifest.periods.remove(0).adaptation_sets.remove(0);
+        set.representations.remove(0)
+    };
+    let codecs = |count: usize| read(&format!("codecs='{}'", vec!["a"; count].join(","))).codecs;
+    assert_eq!(codecs(16).len(), 16);
+    assert_eq!(codecs(17), Vec::<String>::new());
+    // Empty entries are none.
+    assert_eq!(read("codecs=',,,,,,,,,,,,,,,,,,,,vp9,'").codecs, ["vp9"]);
+
+    let long = "x".repeat(1025);
+    for set in [
+        format!("contentType='{long}'"),
+        format!("mimeType='{long}/{long}'"),
+        format!("mimeType='application/{long}'"),
+    ] {
+        let encoding = read(&set);
+        assert_eq!((encoding.content_type, encoding.mime_type), (None, None));
+    }
+}
+
+#[test]
+fn the_links_of_all_encodings_together() {
+    let text = |set: &str, encoding: &str, count: usize| {
+        format!(
+            "<MPD mediaPresentationDuration='PT8S'><Period><AdaptationSet>{set}{}\
+             </AdaptationSet></Period></MPD>",
+            format!("<Representation id='v'>{encoding}</Representation>").repeat(count)
+        )
+    };
+    let long = "x".repeat(8_000);
+    let refused = Err(DashError::LinksTooLarge { limit: 67_108_864 });
+    let folder = format!("<BaseURL>{long}/</BaseURL>");
+    for (set, encoding) in [
+        // An address above, and a short one of its own in each.
+        (folder.as_str(), "<BaseURL>v</BaseURL>"),
+        (
+            &format!("<SegmentTemplate duration='4' media='{long}$Number$'/>"),
+            "",
+        ),
+        // No long text, but many parts to keep apart.
+        (
+            &format!(
+                "<SegmentTemplate duration='4' media='{}'/>",
+                "$Number$a".repeat(350)
+            ),
+            "",
+        ),
+        (
+            &format!("<SegmentTemplate duration='4' media='$Number$' initialization='{long}'/>"),
+            "",
+        ),
+        (
+            &format!(
+                "{folder}<SegmentList><Initialization sourceURL='i'/><SegmentURL media='a'/>\
+                 </SegmentList>"
+            ),
+            "",
+        ),
+    ] {
+        let many = text(set, encoding, 9_900);
+        assert_eq!(parse(&many, &address()), refused);
+        assert!(parse(&text(set, encoding, 1_000), &address()).is_ok());
+    }
+
+    // An address that all share is there once.
+    let shared = format!("{folder}<SegmentTemplate duration='4' media='$Number$'/>");
+    assert!(parse(&text(&shared, "", 9_900), &address()).is_ok());
+
+    let limits = Limits {
+        max_resolved_bytes: 99,
+        ..Limits::default()
+    };
+    // Its address and its file, twice 25 bytes each.
+    let one = text("", "<BaseURL>v</BaseURL>", 1);
+    assert_eq!(
+        parse_with(&one, &address(), &limits),
+        Err(DashError::LinksTooLarge { limit: 99 })
+    );
 }

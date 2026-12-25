@@ -5,7 +5,8 @@
 /// A playlist is text from a server nobody vouches for, and every number in
 /// it decides how much is downloaded. These limits are checked before
 /// anything is trusted: the playlist's own size, what its links come to, how
-/// many segments it lists, and how many bytes a piece may bring.
+/// many segments it lists, and how many bytes a piece may bring. All of them
+/// hold for a DASH manifest too, which counts as a playlist here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Limits {
     /// The most bytes of playlist text that are read. The default is 16 MiB.

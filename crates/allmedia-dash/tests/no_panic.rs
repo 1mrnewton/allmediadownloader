@@ -345,6 +345,7 @@ fn exercise(input: &[u8], index: &SegmentIndex, random: &mut Random) -> Result<(
             max_elements: random.below(40),
             max_depth: random.below(8),
             max_attribute_bytes: random.below(80),
+            max_resolved_bytes: random.below(400) as u64,
         },
         // Nothing may depend on the limits for its arithmetic.
         1 => Limits {
@@ -353,6 +354,7 @@ fn exercise(input: &[u8], index: &SegmentIndex, random: &mut Random) -> Result<(
             max_elements: usize::MAX,
             max_depth: usize::MAX,
             max_attribute_bytes: usize::MAX,
+            max_resolved_bytes: u64::MAX,
         },
         _ => Limits::default(),
     };

@@ -48,6 +48,14 @@ pub enum DashError {
         /// Line of the element that carries the link.
         line: usize,
     },
+    /// The links of all representations take more memory than
+    /// [`Limits::max_resolved_bytes`].
+    ///
+    /// [`Limits::max_resolved_bytes`]: crate::Limits::max_resolved_bytes
+    LinksTooLarge {
+        /// The limit that was passed, in bytes.
+        limit: u64,
+    },
     /// An element is kept in another document (`xlink:href`), which this
     /// crate does not support. What it stands for would be missing.
     XlinkNotSupported {
@@ -121,6 +129,10 @@ impl fmt::Display for DashError {
             } => write!(f, "line {line}: {element}: {reason}"),
             Self::InvalidUrl { line } => write!(f, "line {line}: the link cannot be resolved"),
             Self::LinkTooLong { line } => write!(f, "line {line}: the link is too long"),
+            Self::LinksTooLarge { limit } => write!(
+                f,
+                "the manifest's links, written out in full, take more than {limit} bytes"
+            ),
             Self::XlinkNotSupported { line, element } => write!(
                 f,
                 "line {line}: {element} is kept in another document (xlink), which is not supported"

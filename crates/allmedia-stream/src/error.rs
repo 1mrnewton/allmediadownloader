@@ -2,15 +2,17 @@
 
 use std::{error::Error, fmt, io, path::PathBuf};
 
+use allmedia_dash::DashError;
 use allmedia_hls::HlsError;
 use allmedia_net::NetError;
 
 /// One piece of a stream: what a failure is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PieceId {
-    /// The initialization section (`EXT-X-MAP`).
+    /// The initialization section (`EXT-X-MAP`, or `Initialization` in a
+    /// DASH manifest).
     Init,
-    /// A segment, by its place in the playlist counted from 0: the same
+    /// A segment, by its place in the stream counted from 0: the same
     /// number as its index in [`Fetched::segments`](crate::Fetched::segments).
     Segment(usize),
 }
@@ -25,6 +27,9 @@ impl fmt::Display for PieceId {
 }
 
 /// Why a plan or a fetch ended without a result.
+///
+/// Where this speaks of a playlist, a DASH manifest is meant as well, unless
+/// it says otherwise.
 ///
 /// The messages never print a link: signed links are secrets, and messages
 /// end up in logs. The link is still there for a caller that wants it, in
@@ -44,6 +49,24 @@ pub enum StreamError {
     Net(NetError),
     /// The playlist was fetched and cannot be read.
     Playlist(HlsError),
+    /// The DASH manifest was fetched and cannot be read.
+    Manifest(DashError),
+    /// The DASH manifest has no track to fetch by this id.
+    Track {
+        /// The id that was asked for: at most 64 characters of it, and no
+        /// control characters.
+        track: String,
+        /// Why there is none.
+        reason: &'static str,
+    },
+    /// The DASH manifest gives a piece a link that cannot be used. No piece
+    /// was asked for.
+    PieceLink {
+        /// The piece whose link it is.
+        piece: PieceId,
+        /// What is wrong with it.
+        cause: DashError,
+    },
     /// The playlist is longer than [`Limits::max_playlist_bytes`].
     ///
     /// [`Limits::max_playlist_bytes`]: crate::Limits::max_playlist_bytes
@@ -94,14 +117,16 @@ pub enum StreamError {
     NotMediaPlaylist,
     /// The playlist is complete and lists no segment.
     NoSegments,
-    /// The stream is still running (the playlist has no `EXT-X-ENDLIST`).
+    /// The stream is still running: the playlist has no `EXT-X-ENDLIST`, or
+    /// the manifest is a live one or does not say where the stream ends.
     Live,
     /// The stream is encrypted the ordinary way (`METHOD=AES-128`) and no
     /// [`Decryptor`](crate::Decryptor) was given.
     Encrypted,
     /// A DRM system holds the key. Nothing is downloaded.
     Drm {
-        /// The system's name, or the key format or method that gave it away.
+        /// The system's name, or the key format or method that gave it away:
+        /// at most 64 characters, and no control characters.
         system: String,
     },
     /// The playlist is well formed and asks for something this crate does
@@ -124,6 +149,15 @@ pub enum StreamError {
     Piece {
         /// Which piece.
         piece: PieceId,
+        /// How many times it was asked for.
+        tries: u32,
+        /// What went wrong the last time.
+        cause: PieceError,
+    },
+    /// The index of a DASH file, which says where its segments are, could
+    /// not be downloaded. The pieces already complete stay in the folder for
+    /// the next fetch.
+    Index {
         /// How many times it was asked for.
         tries: u32,
         /// What went wrong the last time.
@@ -190,6 +224,9 @@ pub enum PieceError {
     /// The server did not answer the byte range that was asked for. The
     /// text says how.
     Range(&'static str),
+    /// A web page came where a manifest names a whole media file: the link
+    /// leads to a folder, or the server shows a page for what is gone.
+    WebPage,
     /// The [`Decryptor`](crate::Decryptor) failed on the piece.
     Decrypt(Box<dyn Error + Send + Sync>),
 }
@@ -204,12 +241,28 @@ impl StreamError {
     /// The piece the error is about, when it is about one.
     pub fn piece(&self) -> Option<PieceId> {
         match self {
-            Self::Piece { piece, .. } => Some(*piece),
+            Self::Piece { piece, .. } | Self::PieceLink { piece, .. } => Some(*piece),
             Self::BadLink { piece }
             | Self::LinkTooLong { piece, .. }
             | Self::Expired { piece, .. }
             | Self::TooLarge { piece, .. } => *piece,
             _ => None,
+        }
+    }
+
+    /// DRM, with what the playlist or manifest calls the system. That name is
+    /// text from a server and ends up in messages and logs.
+    pub(crate) fn drm(system: &impl fmt::Display) -> Self {
+        Self::Drm {
+            system: system_name(system),
+        }
+    }
+
+    /// `id` comes from the caller, who has it from a manifest.
+    pub(crate) fn track(id: &str, reason: &'static str) -> Self {
+        Self::Track {
+            track: plain(id),
+            reason,
         }
     }
 
@@ -219,6 +272,25 @@ impl StreamError {
             source,
         }
     }
+}
+
+/// The longest a name from a server may be in a message, in characters.
+const MAX_NAME_CHARS: usize = 64;
+
+/// What a DRM system is called in messages.
+pub(crate) fn system_name(system: &impl fmt::Display) -> String {
+    let name = plain(&system.to_string());
+    if name.trim().is_empty() {
+        return "a system not named".to_owned();
+    }
+    name
+}
+
+/// A name from a server, fit for a message: no control characters, and cut
+/// when it is long.
+fn plain(name: &str) -> String {
+    let signs = name.chars().filter(|sign| !sign.is_control());
+    signs.take(MAX_NAME_CHARS).collect()
 }
 
 impl fmt::Display for StreamError {
@@ -234,6 +306,13 @@ impl fmt::Display for StreamError {
                 None => f.write_str("the playlist could not be fetched: network error"),
             },
             Self::Playlist(error) => write!(f, "the playlist cannot be read: {error}"),
+            Self::Manifest(error) => write!(f, "the manifest cannot be read: {error}"),
+            Self::Track { track, reason } => {
+                write!(f, "track \"{track}\" cannot be downloaded: {reason}")
+            }
+            Self::PieceLink { piece, cause } => {
+                write!(f, "the link of {piece} cannot be used: {cause}")
+            }
             Self::PlaylistTooLarge { limit } => {
                 write!(f, "the playlist is larger than {limit} bytes")
             }
@@ -292,6 +371,13 @@ impl fmt::Display for StreamError {
                     "{piece} could not be downloaded after {tries} {times}: {cause}"
                 )
             }
+            Self::Index { tries, cause } => {
+                let times = if *tries == 1 { "try" } else { "tries" };
+                write!(
+                    f,
+                    "the segment index could not be downloaded after {tries} {times}: {cause}"
+                )
+            }
             Self::TooLarge {
                 piece: Some(piece),
                 limit,
@@ -313,7 +399,8 @@ impl Error for StreamError {
         match self {
             Self::Net(error) => Some(error),
             Self::Playlist(error) => Some(error),
-            Self::Piece { cause, .. } => Some(cause),
+            Self::Manifest(error) | Self::PieceLink { cause: error, .. } => Some(error),
+            Self::Piece { cause, .. } | Self::Index { cause, .. } => Some(cause),
             Self::Io { source, .. } => Some(source),
             _ => None,
         }
@@ -333,6 +420,7 @@ impl fmt::Display for PieceError {
                 write!(f, "the server sent more than the {limit} bytes it may have")
             }
             Self::Range(how) => write!(f, "the byte range was not answered: {how}"),
+            Self::WebPage => f.write_str("the server sent a web page, not a media file"),
             Self::Decrypt(error) => write!(f, "it could not be decrypted: {error}"),
         }
     }
@@ -369,6 +457,20 @@ mod tests {
             drm.to_string(),
             "the stream is protected by DRM (FairPlay) and cannot be downloaded"
         );
+    }
+
+    #[test]
+    fn a_drm_systems_name_is_short_and_plain() {
+        let name = |text: &str| match StreamError::drm(&text) {
+            StreamError::Drm { system } => system,
+            other => panic!("expected a DRM error, got {other:?}"),
+        };
+        assert_eq!(name("com.example.drm"), "com.example.drm");
+        assert_eq!(name("a\u{1b}[31m\r\nb\u{0}c\u{85}"), "a[31mbc");
+        // Counted in characters, and never cut inside one.
+        assert_eq!(name(&"\u{fc}".repeat(1000)), "\u{fc}".repeat(64));
+        assert_eq!(name(&format!("{}x", "\u{7}".repeat(100))), "x");
+        assert_eq!(name("\u{7} \u{7}"), "a system not named");
     }
 
     #[test]

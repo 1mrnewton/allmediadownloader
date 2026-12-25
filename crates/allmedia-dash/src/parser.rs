@@ -7,11 +7,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use url::{Position, Url};
+use url::Url;
 
 use crate::Limits;
 use crate::addressing::{
-    Addressing, ByteRange, ListEntry, Resource, Run, Schedule, SegmentBase, SegmentList,
+    Addressing, ByteRange, Links, ListEntry, Resource, Run, Schedule, SegmentBase, SegmentList,
     SegmentTemplate, SingleFile, TemplateParts, Timeline, Timing, join, whole,
 };
 use crate::duration;
@@ -25,6 +25,9 @@ use crate::xml::{self, Node};
 const RESOLVE_TO_ZERO: &str = "urn:mpeg:dash:resolve-to-zero:2013";
 /// The longest a descriptive value may be to be kept.
 const MAX_DESCRIPTION_BYTES: usize = 1024;
+/// The most entries a `codecs` list may have to be kept. Each is a string of
+/// its own in every representation, and a file holds two or three.
+const MAX_CODECS: usize = 16;
 const ROLE_SCHEME: &str = "urn:mpeg:dash:role:2011";
 const TRICK_MODE_SCHEME: &str = "http://dashif.org/guidelines/trickmode";
 
@@ -56,11 +59,18 @@ pub(crate) fn parse(text: &str, address: &Url, limits: &Limits) -> Result<Manife
         return Err(DashError::Empty);
     }
 
-    let mut parser = Parser { limits, entries: 0 };
+    let mut parser = Parser {
+        limits,
+        entries: 0,
+        link_bytes: 0,
+    };
+    let manifest = Arc::new(address.clone());
     let outer = Outer {
         base: Base {
-            url: Arc::new(address.clone()),
-            manifest: address,
+            links: Links {
+                base: Arc::clone(&manifest),
+                manifest,
+            },
             is_named: false,
         }
         .inside(root)?,
@@ -123,18 +133,20 @@ struct Parser<'l> {
     limits: &'l Limits,
     /// Periods, adaptation sets and representations so far.
     entries: usize,
+    /// What the links kept so far take: see [`Limits::max_resolved_bytes`].
+    link_bytes: u64,
 }
 
 /// What applies to an element from the ones around it.
-struct Outer<'m> {
-    base: Base<'m>,
+struct Outer {
+    base: Base,
     protection: Protection,
     segments: Option<SegmentInfo>,
     /// The length of the period.
     period: Option<Duration>,
 }
 
-impl Outer<'_> {
+impl Outer {
     /// What applies inside `node`: its own word first, then that from
     /// outside.
     fn inside(&self, node: Node<'_, '_>, limits: &Limits) -> Result<Self, DashError> {
@@ -158,13 +170,23 @@ impl Parser<'_> {
         Ok(())
     }
 
+    /// Counts what a representation keeps for itself in links.
+    fn count_links(&mut self, bytes: u64) -> Result<(), DashError> {
+        self.link_bytes = self.link_bytes.saturating_add(bytes);
+        let limit = self.limits.max_resolved_bytes;
+        if self.link_bytes > limit {
+            return Err(DashError::LinksTooLarge { limit });
+        }
+        Ok(())
+    }
+
     /// A period, and what applies to it as a whole in terms of protection.
     fn period(
         &mut self,
         node: Node<'_, '_>,
         start: Option<Duration>,
         duration: Option<Duration>,
-        outer: &Outer<'_>,
+        outer: &Outer,
     ) -> Result<(Period, Protection), DashError> {
         self.count_entry()?;
         let outer = Outer {
@@ -189,7 +211,7 @@ impl Parser<'_> {
     fn adaptation_set(
         &mut self,
         node: Node<'_, '_>,
-        outer: &Outer<'_>,
+        outer: &Outer,
     ) -> Result<AdaptationSet, DashError> {
         self.count_entry()?;
         let outer = outer.inside(node, self.limits)?;
@@ -234,14 +256,19 @@ impl Parser<'_> {
     }
 
     fn representation(
-        &self,
+        &mut self,
         node: Node<'_, '_>,
         set: Node<'_, '_>,
-        outer: &Outer<'_>,
+        outer: &Outer,
         stated: Option<&ContentType>,
         set_channels: Option<u32>,
     ) -> Result<Representation, DashError> {
+        let around = &outer.base;
         let outer = outer.inside(node, self.limits)?;
+        // An address of its own, not shared with the set.
+        if !Arc::ptr_eq(&around.links.base, &outer.base.links.base) {
+            self.count_links(2 * outer.base.links.base.as_str().len() as u64)?;
+        }
         let inherited = |name| node.attribute(name).or_else(|| set.attribute(name));
         let id = node.attribute("id");
         let bandwidth = node.attribute("bandwidth").and_then(whole);
@@ -259,18 +286,14 @@ impl Parser<'_> {
             .attribute("FBContentLength")
             .or_else(|| base_link(node)?.foreign_attribute("contentLength"));
 
+        let addressing = self.addressing(node, id, bandwidth, &outer)?;
+        self.count_links(addressing.link_bytes())?;
         Ok(Representation {
             id: id.map(str::to_owned),
             bandwidth,
             content_type: stated.cloned().or_else(|| content_type(mime_type, codecs)),
             mime_type: owned(mime_type),
-            codecs: owned(codecs)
-                .unwrap_or_default()
-                .split(',')
-                .map(str::trim)
-                .filter(|codec| !codec.is_empty())
-                .map(str::to_owned)
-                .collect(),
+            codecs: codec_list(codecs),
             width: number(inherited("width")),
             height: number(inherited("height")),
             frame_rate: inherited("frameRate").and_then(FrameRate::from_text),
@@ -283,7 +306,7 @@ impl Parser<'_> {
                 .split_ascii_whitespace()
                 .map(str::to_owned)
                 .collect(),
-            addressing: self.addressing(node, id, bandwidth, &outer)?,
+            addressing,
             protection: outer.protection.or(sub_protection),
         })
     }
@@ -295,7 +318,7 @@ impl Parser<'_> {
         node: Node<'_, '_>,
         id: Option<&str>,
         bandwidth: Option<u64>,
-        outer: &Outer<'_>,
+        outer: &Outer,
     ) -> Result<Addressing, DashError> {
         let base = &outer.base;
         let period = outer.period;
@@ -341,16 +364,23 @@ impl Parser<'_> {
                     base.file(line, "SegmentURL")?;
                 }
                 let entries = entries.list;
+                // The first is looked at here, to refuse the common mistake
+                // at once, and every one when the list is gone through: a
+                // set may share one long list among all its encodings.
+                let mut initialization = initialization;
                 if let (Some(section), Some(first)) = (&initialization, entries.first())
-                    && section.byte_range.is_none()
-                    && first.range.is_some()
-                    && first.url(&base.url).is_ok_and(|url| url == section.url)
+                    && let Ok(url) = first.url(&base.links)
+                    && let Some(reason) = section.overlaps(&url, first.range)
                 {
-                    return Err(DashError::InvalidElement {
-                        line,
-                        element: "SegmentList",
-                        reason: "the initialization section is the whole file the segments are in",
-                    });
+                    if entries.len() > 1 || first.range.is_some() {
+                        return Err(DashError::InvalidElement {
+                            line,
+                            element: "SegmentList",
+                            reason,
+                        });
+                    }
+                    // One segment that is the whole file holds the section.
+                    initialization = None;
                 }
                 start_number.checked_add(entries.len() as u64).ok_or(
                     DashError::InvalidElement {
@@ -362,7 +392,7 @@ impl Parser<'_> {
                 Addressing::SegmentList(SegmentList {
                     initialization,
                     start_number,
-                    base: base.url.clone(),
+                    links: base.links.clone(),
                     entries,
                     schedule,
                 })
@@ -375,7 +405,7 @@ impl Parser<'_> {
                 })?;
                 let parts = TemplateParts {
                     line,
-                    base: base.url.clone(),
+                    links: base.links.clone(),
                     media: Template::new(&media.text, id, bandwidth, Place { line: media.line })?,
                     initialization,
                     start_number,
@@ -390,23 +420,23 @@ impl Parser<'_> {
 
 /// The address links are resolved against.
 #[derive(Debug, Clone)]
-struct Base<'m> {
-    url: Arc<Url>,
-    /// Where the manifest itself is.
-    manifest: &'m Url,
+struct Base {
+    links: Links,
     /// Whether a `BaseURL` led here.
     is_named: bool,
 }
 
-impl Base<'_> {
+impl Base {
     /// The address inside `node`.
     fn inside(&self, node: Node<'_, '_>) -> Result<Self, DashError> {
         let Some(link) = base_link(node) else {
             return Ok(self.clone());
         };
         Ok(Self {
-            url: Arc::new(join(&self.url, link.text(), link.line())?),
-            manifest: self.manifest,
+            links: Links {
+                base: Arc::new(join(&self.links.base, link.text(), link.line())?),
+                manifest: Arc::clone(&self.links.manifest),
+            },
             is_named: true,
         })
     }
@@ -416,33 +446,16 @@ impl Base<'_> {
     fn file(&self, line: usize, element: &'static str) -> Result<&Url, DashError> {
         let reason = if !self.is_named {
             "no BaseURL and no segments say where the media is"
-        } else if self.is_manifest() {
+        } else if self.links.is_manifest(&self.links.base) {
             "BaseURL leads back to the manifest itself"
         } else {
-            return Ok(&self.url);
+            return Ok(&self.links.base);
         };
         Err(DashError::InvalidElement {
             line,
             element,
             reason,
         })
-    }
-
-    /// Whether the address is that of the manifest. Another query makes
-    /// another file of a script, but not of an `.mpd`.
-    fn is_manifest(&self) -> bool {
-        let (url, manifest) = (&*self.url, self.manifest);
-        let path = url.path().as_bytes();
-        let is_mpd = path
-            .last_chunk::<4>()
-            .is_some_and(|end| end.eq_ignore_ascii_case(b".mpd"));
-        let end = if is_mpd {
-            Position::AfterPath
-        } else {
-            // A fragment is never sent.
-            Position::AfterQuery
-        };
-        url[..end] == manifest[..end]
     }
 }
 
@@ -520,7 +533,7 @@ enum Initialization {
 impl Initialization {
     fn resolve(
         &self,
-        base: &Base<'_>,
+        base: &Base,
         id: Option<&str>,
         bandwidth: Option<u64>,
         element: &'static str,
@@ -537,7 +550,7 @@ impl Initialization {
                     });
                 }
                 Ok(Resource {
-                    url: join(&base.url, &template.fill(0, 0), line)?,
+                    url: base.links.file(&template.fill(0, 0), line, element)?,
                     byte_range: None,
                 })
             }
@@ -547,7 +560,7 @@ impl Initialization {
                 line,
             } => Ok(Resource {
                 url: match source {
-                    Some(source) => join(&base.url, &source.text, *line)?,
+                    Some(source) => base.links.file(&source.text, *line, "Initialization")?,
                     None => base.file(*line, "Initialization")?.clone(),
                 },
                 byte_range: *range,
@@ -865,18 +878,32 @@ fn has_scheme(node: Node<'_, '_>, scheme: &str) -> bool {
         .is_some_and(|written| written.eq_ignore_ascii_case(scheme))
 }
 
+/// The entries of a `codecs` attribute. A list that is far too long to mean
+/// anything is dropped.
+fn codec_list(text: Option<&str>) -> Vec<String> {
+    let text = text.filter(|text| text.len() <= MAX_DESCRIPTION_BYTES);
+    let codecs = text.unwrap_or_default().split(',').map(str::trim);
+    let codecs = codecs.filter(|codec| !codec.is_empty());
+    if codecs.clone().count() > MAX_CODECS {
+        return Vec::new();
+    }
+    codecs.map(str::to_owned).collect()
+}
+
 /// What the set itself calls its content.
 fn stated_content_type(set: Node<'_, '_>) -> Option<ContentType> {
     let mut components = set.all("ContentComponent");
     let component = components.next().filter(|_| components.next().is_none());
     set.attribute("contentType")
         .or_else(|| component?.attribute("contentType"))
+        .filter(|text| text.len() <= MAX_DESCRIPTION_BYTES)
         .map(ContentType::from_text)
 }
 
 /// What a MIME type and codecs say about the content.
 fn content_type(mime_type: Option<&str>, codecs: Option<&str>) -> Option<ContentType> {
-    let mime_type = mime_type?.to_ascii_lowercase();
+    let mime_type = mime_type.filter(|text| text.len() <= MAX_DESCRIPTION_BYTES)?;
+    let mime_type = mime_type.to_ascii_lowercase();
     let (top, sub) = mime_type.split_once('/')?;
     if top != "application" {
         return Some(ContentType::from_text(top));

@@ -1,7 +1,7 @@
-//! Fetching: every piece of a media playlist into a folder.
+//! Fetching: every piece of a stream into a folder.
 
 use std::{
-    io,
+    io::{self, BufRead},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -11,7 +11,7 @@ use std::{
 };
 
 use allmedia_hls::Playlist;
-use allmedia_net::{Net, NetError, NetResponse, ProxyFailure, header::CONTENT_RANGE};
+use allmedia_net::Net;
 use tokio::{
     fs::{self, File},
     io::AsyncReadExt,
@@ -21,8 +21,10 @@ use tokio::{
 };
 
 use crate::{
-    Cancel, Decryptor, EncryptedPiece, Limits, PieceError, PieceId, Progress, ProgressFn,
-    StreamError, StreamRequest, Throttle,
+    Cancel, Decryptor, EncryptedPiece, Limits, PieceError, Progress, ProgressFn, StreamError,
+    StreamRequest, Throttle,
+    answer::{Failure, expect, is_web_page, refused, transport, with_retries},
+    aside::aside,
     container::{self, Container},
     disk::{Disk, DiskIdle, FolderLock, PartFile},
     pieces::{self, Layout, Piece},
@@ -33,12 +35,12 @@ use crate::{
 
 /// How often progress is reported while bytes arrive and no piece ends.
 const PROGRESS_EVERY: Duration = Duration::from_millis(100);
-/// The longest wait before a piece is asked for again.
-const LONGEST_RETRY_DELAY: Duration = Duration::from_secs(10);
 /// How long a fetch waits for another one to leave the folder.
 const LONGEST_LOCK_WAIT: Duration = Duration::from_secs(2);
 /// How often it looks.
 const LOCK_RETRY: Duration = Duration::from_millis(20);
+/// How much of two files is compared at a time.
+const COMPARE_BUFFER: usize = 64 * 1024;
 
 /// How a fetch behaves. Start from [`FetchOptions::default`] and change
 /// what differs.
@@ -86,7 +88,8 @@ impl Default for FetchOptions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Fetched {
-    /// The initialization section, when the stream has one (`EXT-X-MAP`).
+    /// The initialization section, when the stream has one (`EXT-X-MAP`, or
+    /// `Initialization` in a DASH manifest).
     /// It goes before the first segment.
     pub init: Option<PathBuf>,
     /// Every segment, in the order the playlist lists them.
@@ -96,8 +99,8 @@ pub struct Fetched {
     /// How long the stream plays: the sum of its segments' durations.
     pub duration: Duration,
     /// Indexes into `segments`. Each names the first segment after an
-    /// `EXT-X-DISCONTINUITY`: its encoding or timestamps do not carry on
-    /// from the segment before.
+    /// `EXT-X-DISCONTINUITY`, or of a later period of a DASH manifest: its
+    /// encoding or timestamps do not carry on from the segment before.
     pub discontinuities: Vec<usize>,
     /// The size of all the pieces together.
     pub bytes: u64,
@@ -141,19 +144,29 @@ pub async fn fetch(
     options: &FetchOptions,
 ) -> Result<Fetched, StreamError> {
     let sender = Sender::new(net, request)?;
-    let loaded = tokio::select! {
+    let layout = tokio::select! {
         biased;
         () = options.cancel.cancelled() => return Err(StreamError::Cancelled),
-        loaded = playlist::load(&sender, &request.url, &options.limits) => loaded?,
+        layout = read_playlist(&sender, request, options) => layout?,
     };
+    download(sender, layout, folder, options).await
+}
+
+/// Fetches the playlist and lists its pieces.
+async fn read_playlist(
+    sender: &Sender,
+    request: &StreamRequest,
+    options: &FetchOptions,
+) -> Result<Layout, StreamError> {
+    let loaded = playlist::load(sender, &request.url, &options.limits).await?;
     let Playlist::Media(media) = loaded.playlist else {
         return Err(StreamError::NotMediaPlaylist);
     };
+    let limits = options.limits.clone();
     let can_decrypt = options.decryptor.is_some();
     // An empty text says nothing about the stream.
-    let stream = request.identity.as_deref().filter(|text| !text.is_empty());
-    let layout = pieces::layout(media, &options.limits, can_decrypt, stream)?;
-    download(sender, layout, folder, options).await
+    let stream = request.identity.clone().filter(|text| !text.is_empty());
+    aside(move |_| pieces::layout(media, &limits, can_decrypt, stream.as_deref())).await
 }
 
 /// What a worker tells the task that runs the fetch.
@@ -161,6 +174,9 @@ pub async fn fetch(
 enum Event {
     /// A piece is complete under its final name, with this size.
     Done { index: usize, size: u64 },
+    /// The last piece does not exist, and that is no fault: see
+    /// [`Layout::last_may_be_missing`].
+    Missing,
     /// The fetch cannot go on.
     Failed(StreamError),
 }
@@ -184,9 +200,13 @@ struct Job {
     retry_delay: Duration,
     throttle: Option<Arc<dyn Throttle>>,
     decryptor: Option<Arc<dyn Decryptor>>,
+    /// See [`Layout::last_may_be_missing`].
+    last_may_be_missing: bool,
 }
 
-async fn download(
+/// Brings the pieces of `layout` into `folder`: what [`fetch`] promises,
+/// from the moment it is known what to ask for.
+pub(crate) async fn download(
     sender: Sender,
     layout: Layout,
     folder: &Path,
@@ -194,9 +214,10 @@ async fn download(
 ) -> Result<Fetched, StreamError> {
     let Layout {
         pieces,
-        has_init,
-        duration,
+        inits,
+        mut duration,
         discontinuities,
+        last_may_be_missing,
     } = layout;
 
     let lock = tokio::select! {
@@ -225,6 +246,10 @@ async fn download(
         .filter(|index| sizes[*index].is_none())
         .collect();
     let mut left = todo.len();
+    let mut inits_left = todo.iter().take_while(|index| **index < inits).count();
+    if inits_left == 0 {
+        same_inits(&own_disk, folder, &pieces[..inits], &sizes, &options.cancel).await?;
+    }
     let job = Arc::new(Job {
         sender,
         folder: folder.to_owned(),
@@ -238,6 +263,7 @@ async fn download(
         retry_delay: options.retry_delay,
         throttle: options.throttle.clone(),
         decryptor: options.decryptor.clone(),
+        last_may_be_missing: last_may_be_missing.is_some(),
     });
 
     let (events, mut inbox) = mpsc::unbounded_channel();
@@ -278,6 +304,23 @@ async fn download(
                     sizes[index] = Some(size);
                     left -= 1;
                     report.done += 1;
+                    report.send(&job);
+                    if index < inits {
+                        inits_left -= 1;
+                        if inits_left == 0
+                            && let Err(error) =
+                                same_inits(&own_disk, folder, &job.pieces[..inits], &sizes, &options.cancel)
+                                    .await
+                        {
+                            outcome = Err(error);
+                            break;
+                        }
+                    }
+                }
+                Some(Event::Missing) => {
+                    left -= 1;
+                    report.total -= 1;
+                    duration = duration.saturating_sub(last_may_be_missing.unwrap_or_default());
                     report.send(&job);
                 }
                 Some(Event::Failed(error)) => {
@@ -347,26 +390,90 @@ async fn download(
     }
     outcome?;
 
-    let paths: Vec<PathBuf> = job
-        .pieces
-        .iter()
-        .map(|piece| folder.join(&piece.name))
-        .collect();
-    let Some(first) = paths.first() else {
+    // Without the last piece, if it turned out not to exist. Of several
+    // initialization sections, all the same, the first stands for all.
+    let on_disk = || {
+        job.pieces
+            .iter()
+            .zip(&sizes)
+            .filter(|(_, size)| size.is_some())
+    };
+    let path = |(piece, _): (&Piece, _)| folder.join(&piece.name);
+    let init = on_disk().take(inits.min(1)).map(path).next();
+    let segments: Vec<PathBuf> = on_disk().skip(inits).map(path).collect();
+    let (Some(first), false) = (init.as_ref().or(segments.first()), segments.is_empty()) else {
         return Err(StreamError::NoSegments);
     };
     let head = read_head(first)
         .await
         .map_err(|error| StreamError::io(first, error))?;
-    let mut paths = paths.into_iter();
+    let spare = inits.min(1)..inits;
     Ok(Fetched {
-        init: if has_init { paths.next() } else { None },
-        segments: paths.collect(),
         container: container::sniff(&head),
+        init,
+        segments,
         duration,
         discontinuities,
-        bytes: sizes.iter().flatten().sum(),
+        bytes: sizes[..spare.start]
+            .iter()
+            .chain(&sizes[spare.end..])
+            .flatten()
+            .sum(),
     })
+}
+
+/// Checks that initialization sections that came from different places are
+/// the same, byte for byte: only one of them can go before the segments.
+async fn same_inits(
+    disk: &Disk,
+    folder: &Path,
+    inits: &[Piece],
+    sizes: &[Option<u64>],
+    cancel: &Cancel,
+) -> Result<(), StreamError> {
+    let Some((first, others)) = inits.split_first().filter(|(_, others)| !others.is_empty()) else {
+        return Ok(());
+    };
+    const DIFFERENT: StreamError =
+        StreamError::Unsupported("a stream whose initialization section changes part way through");
+    if sizes[..inits.len()].iter().any(|size| *size != sizes[0]) {
+        return Err(DIFFERENT);
+    }
+    let path = |piece: &Piece| folder.join(&piece.name);
+    let (first, others) = (path(first), others.iter().map(path).collect::<Vec<_>>());
+    let cancel = cancel.clone();
+    let compared = disk
+        .run(move || {
+            for other in others {
+                if cancel.is_cancelled() {
+                    return Ok(Err(StreamError::Cancelled));
+                }
+                if !same_content(&first, &other)? {
+                    return Ok(Err(DIFFERENT));
+                }
+            }
+            Ok(Ok(()))
+        })
+        .await;
+    compared.map_err(|error| StreamError::io(folder, error))?
+}
+
+/// Whether two files of the same size hold the same bytes. Blocks.
+fn same_content(a: &Path, b: &Path) -> io::Result<bool> {
+    let mut a = io::BufReader::with_capacity(COMPARE_BUFFER, std::fs::File::open(a)?);
+    let mut b = io::BufReader::with_capacity(COMPARE_BUFFER, std::fs::File::open(b)?);
+    loop {
+        let (left, right) = (a.fill_buf()?, b.fill_buf()?);
+        let length = left.len().min(right.len());
+        if length == 0 {
+            return Ok(left.len() == right.len());
+        }
+        if left[..length] != right[..length] {
+            return Ok(false);
+        }
+        a.consume(length);
+        b.consume(length);
+    }
 }
 
 /// Creates the folder and takes its lock.
@@ -429,6 +536,25 @@ fn prepare(
     Ok((sizes, file))
 }
 
+/// Whether an earlier fetch left complete pieces in `folder` that are none of
+/// `pieces`: a fetch of these would drop them. Changes nothing.
+///
+/// Blocks.
+pub(crate) fn holds_others(folder: &Path, pieces: &[Piece]) -> Result<bool, StreamError> {
+    let failed = |error| StreamError::io(folder.join(state::FILE_NAME), error);
+    let mut saved = state::load(folder).map_err(failed)?;
+    for piece in pieces {
+        if saved
+            .get(&piece.name)
+            .is_some_and(|entry| entry.identity == piece.identity)
+        {
+            saved.remove(&piece.name);
+        }
+    }
+    let mut others = saved.iter();
+    Ok(others.any(|(name, entry)| file_size(&folder.join(name)) == Some(entry.size)))
+}
+
 /// Calls the caller's progress function, and only when something changed.
 struct Report<'a> {
     function: Option<&'a ProgressFn>,
@@ -469,16 +595,6 @@ async fn work(job: Arc<Job>, events: mpsc::UnboundedSender<Event>, disk: Disk) {
     }
 }
 
-/// How one try at a piece failed.
-enum Failure {
-    /// Worth another try.
-    Retry(PieceError),
-    /// This piece will not come, however often it is asked for.
-    Final(PieceError),
-    /// The whole fetch ends here.
-    Stop(StreamError),
-}
-
 /// Brings the piece at `index` to disk under its final name, trying again
 /// as often as the options allow. The piece is announced on `events` the
 /// moment it has its name.
@@ -488,27 +604,19 @@ async fn fetch_piece(
     events: &mpsc::UnboundedSender<Event>,
     disk: &Disk,
 ) -> Result<(), StreamError> {
-    let piece = &job.pieces[index];
-    let mut tries = 0;
-    loop {
-        tries += 1;
-        match try_piece(job, index, events, disk).await {
-            Ok(()) => return Ok(()),
-            Err(Failure::Stop(error)) => return Err(error),
-            // Asked for again below, after a wait.
-            Err(Failure::Retry(_)) if tries <= job.retries => {}
-            Err(Failure::Retry(cause) | Failure::Final(cause)) => {
-                return Err(StreamError::Piece {
-                    piece: piece.id,
-                    tries,
-                    cause,
-                });
-            }
+    let id = job.pieces[index].id;
+    let brought = with_retries(id, job.retries, job.retry_delay, || {
+        try_piece(job, index, events, disk)
+    });
+    match brought.await {
+        Err(StreamError::Piece {
+            cause: PieceError::Status(404),
+            ..
+        }) if job.last_may_be_missing && index + 1 == job.pieces.len() => {
+            let _ = events.send(Event::Missing);
+            Ok(())
         }
-        let doubled = job
-            .retry_delay
-            .saturating_mul(2u32.saturating_pow(tries - 1));
-        tokio::time::sleep(doubled.min(LONGEST_RETRY_DELAY)).await;
+        result => result,
     }
 }
 
@@ -531,7 +639,10 @@ async fn try_piece(
         Ok(response) => response,
         Err(error) => return Err(refused(piece.id, error)),
     };
-    let expected = expect(piece, &response, &job.limits)?;
+    if piece.refuse_page && is_web_page(&response) {
+        return Err(Failure::Final(PieceError::WebPage));
+    }
+    let expected = expect(piece.range, &response, job.limits.max_piece_bytes)?;
 
     let part = part_path(&job.folder, piece);
     let failed = |error: io::Error| Failure::Stop(StreamError::io(&part, error));
@@ -620,109 +731,6 @@ async fn try_piece(
         .map_err(failed)
 }
 
-/// How many bytes a piece's answer may and must bring.
-struct Expected {
-    /// The answer must be exactly this long, when that is known.
-    exact: Option<u64>,
-    /// The answer may never be longer than this.
-    most: u64,
-}
-
-/// Checks an answer's status and headers against what was asked for,
-/// before a byte of the body is read.
-fn expect(piece: &Piece, response: &NetResponse, limits: &Limits) -> Result<Expected, Failure> {
-    // The file comes with 200 and a part of it with 206. Any other answer
-    // the client lets through (204, say) brings no piece.
-    let status = response.status().as_u16();
-    if status != 200 && status != 206 {
-        return Err(Failure::Retry(PieceError::Status(status)));
-    }
-    let partial = status == 206;
-    let declared = response.content_length();
-    let Some(range) = piece.range else {
-        if partial {
-            return Err(Failure::Final(PieceError::Range(
-                "a part of the file came, and the whole was asked for",
-            )));
-        }
-        let most = limits.max_piece_bytes;
-        if declared.is_some_and(|length| length > most) {
-            return Err(Failure::Final(PieceError::TooLarge { limit: most }));
-        }
-        return Ok(Expected {
-            exact: declared,
-            most,
-        });
-    };
-
-    let length = range.length;
-    if partial {
-        let answered = response
-            .headers()
-            .get(CONTENT_RANGE)
-            .and_then(|value| value.to_str().ok())
-            .and_then(content_range);
-        if answered != Some((range.offset, range.end() - 1)) {
-            return Err(Failure::Final(PieceError::Range(
-                "the answer is not for the bytes that were asked for",
-            )));
-        }
-    } else if !(range.offset == 0 && declared == Some(length)) {
-        // A server without range support answers with the whole file. That
-        // is the piece only when the piece is the whole file.
-        return Err(Failure::Final(PieceError::Range(
-            "the server sent the whole file",
-        )));
-    }
-    match declared {
-        Some(more) if more > length => Err(Failure::Final(PieceError::TooLarge { limit: length })),
-        Some(less) if less < length => Err(Failure::Retry(PieceError::Short {
-            expected: length,
-            received: less,
-        })),
-        _ => Ok(Expected {
-            exact: Some(length),
-            most: length,
-        }),
-    }
-}
-
-/// The first and last byte of `Content-Range: bytes first-last/total`.
-fn content_range(value: &str) -> Option<(u64, u64)> {
-    let bytes = value.trim().strip_prefix("bytes")?.trim_start();
-    let (span, _total) = bytes.split_once('/')?;
-    let (first, last) = span.split_once('-')?;
-    Some((first.trim().parse().ok()?, last.trim().parse().ok()?))
-}
-
-/// A request that ended without a usable answer.
-fn refused(piece: PieceId, error: NetError) -> Failure {
-    if error.is_link_expired() {
-        return Failure::Stop(StreamError::Expired {
-            piece: Some(piece),
-            status: error.status().map_or(0, |status| status.as_u16()),
-        });
-    }
-    match error {
-        NetError::Status { status, .. } => Failure::Retry(PieceError::Status(status.as_u16())),
-        NetError::Transport(_) => Failure::Retry(transport(error)),
-        // It wants the same login the next time.
-        NetError::Proxy { failure, .. } if failure != ProxyFailure::LoginRequired => {
-            Failure::Retry(PieceError::Transport(error))
-        }
-        // The client cannot send this request at all.
-        other => Failure::Final(PieceError::Transport(other)),
-    }
-}
-
-/// A connection failure, with the link taken out of what it prints.
-fn transport(error: NetError) -> PieceError {
-    PieceError::Transport(match error {
-        NetError::Transport(inner) => NetError::Transport(inner.without_url()),
-        other => other,
-    })
-}
-
 /// The bytes of one try, counted into the fetch's total as they arrive and
 /// taken out again if the try does not end with a complete piece.
 struct Counted<'a> {
@@ -781,33 +789,6 @@ async fn read_head(path: &Path) -> io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn content_range_is_read_in_the_forms_servers_write() {
-        assert_eq!(content_range("bytes 800-1799/5000"), Some((800, 1799)));
-        assert_eq!(content_range("bytes 0-0/*"), Some((0, 0)));
-        assert_eq!(content_range(" bytes  5-9/10 "), Some((5, 9)));
-        assert_eq!(content_range("bytes */5000"), None);
-        assert_eq!(content_range("items 0-9/10"), None);
-        assert_eq!(content_range("bytes 0-9"), None);
-        assert_eq!(content_range("bytes a-b/10"), None);
-    }
-
-    #[test]
-    fn a_proxy_is_tried_again_unless_it_wants_another_login() {
-        for (failure, again) in [
-            (ProxyFailure::Unreachable, true),
-            (ProxyFailure::LoginRequired, false),
-        ] {
-            let error = NetError::Proxy {
-                failure,
-                proxy: Box::new("http://proxy.example:3128".parse().unwrap()),
-                source: None,
-            };
-            let refused = refused(PieceId::Init, error);
-            assert_eq!(matches!(refused, Failure::Retry(_)), again, "{failure:?}");
-        }
-    }
 
     #[test]
     fn a_failed_try_gives_its_bytes_back_and_a_complete_one_is_handed_over() {
