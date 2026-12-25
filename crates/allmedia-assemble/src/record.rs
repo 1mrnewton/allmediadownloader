@@ -142,7 +142,7 @@ mod tests {
                     last_modified: None,
                     segments: vec![Segment {
                         start: 0,
-                        end: 1000,
+                        end: 999,
                         downloaded: 300,
                     }],
                 }),

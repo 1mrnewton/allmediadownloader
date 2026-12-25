@@ -35,7 +35,8 @@ pub struct Progress {
     /// downloading, and when the media backend can't tell.
     pub finished: Option<f32>,
     /// What is there of each range, for a segment bar: the ranges of all
-    /// parts, laid end to end in the order of the parts. `None` when a part
+    /// parts, laid end to end in the order of the parts. As in the engine, a
+    /// range holds its `end`. `None` when a part
     /// is a stream, or while a part's size is not known.
     pub ranges: Option<Vec<Segment>>,
 }
@@ -75,12 +76,16 @@ impl PartProgress {
         ranges: Option<Vec<Segment>>,
         connections: u16,
     ) -> Self {
-        let whole = |total| {
-            vec![Segment {
+        // The last byte is a part of a range, so nothing has no range.
+        let whole = |total: u64| {
+            let end = total.checked_sub(1);
+            end.map(|end| Segment {
                 start: 0,
-                end: total,
+                end,
                 downloaded: downloaded.min(total),
-            }]
+            })
+            .into_iter()
+            .collect()
         };
         Self {
             downloaded,
@@ -178,7 +183,7 @@ mod tests {
 
     #[test]
     fn files_add_up_and_their_ranges_follow_each_other() {
-        let ranges = vec![range(0, 60, 20), range(60, 100, 5)];
+        let ranges = vec![range(0, 59, 20), range(60, 99, 5)];
         let parts = [
             PartProgress::file(25, Some(100), Some(ranges), 2),
             PartProgress::complete(40, false),
@@ -189,12 +194,25 @@ mod tests {
         assert_eq!(
             all.ranges,
             Some(vec![
-                range(0, 60, 20),
-                range(60, 100, 5),
-                range(100, 140, 40)
+                range(0, 59, 20),
+                range(60, 99, 5),
+                range(100, 139, 40)
             ])
         );
         assert!((all.fraction().expect("a total") - 65.0 / 140.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn an_empty_file_has_no_range() {
+        let parts = [
+            PartProgress::complete(0, false),
+            PartProgress::complete(5, false),
+        ];
+        let all = sum(&parts, Phase::Downloading, None);
+        assert_eq!(
+            (all.total, all.ranges),
+            (Some(5), Some(vec![range(0, 4, 5)]))
+        );
     }
 
     #[test]
