@@ -545,6 +545,38 @@ mod tests {
     }
 
     #[test]
+    fn programs_without_an_extension_are_kept() {
+        let base = "https://gitlab.com/api/v4/projects/12/jobs/34/artifacts";
+        let names = [
+            "build/darwin_amd64/release",
+            "build/windows_amd64/release.exe",
+            "release",
+        ];
+        let links: Vec<Value> = names
+            .iter()
+            .map(|n| {
+                let link = format!("{base}/{n}");
+                serde_json::json!({"name": "A binary", "url": link, "direct_asset_url": link,
+                                   "link_type": "other"})
+            })
+            .collect();
+        let release = serde_json::json!({"tag_name": "v1", "assets": {"links": links}});
+        let got = read(&release.to_string());
+        let Ok(Extraction::Playlist(list)) = got else {
+            panic!("expected a playlist: {got:?}");
+        };
+        let got: Vec<String> = list
+            .entries
+            .iter()
+            .map(|e| match e {
+                PlaylistEntry::Url { url } => url.to_string(),
+                other => panic!("expected a link: {other:?}"),
+            })
+            .collect();
+        assert_eq!(got, names.map(|n| format!("{base}/{n}")));
+    }
+
+    #[test]
     fn a_package_is_never_a_page() {
         let got = read(
             r#"{"tag_name": "v1", "assets": {
