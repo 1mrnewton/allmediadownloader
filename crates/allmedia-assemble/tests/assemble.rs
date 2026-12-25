@@ -8,8 +8,8 @@ use allmedia_assemble::{
     AssembleError, Assembler, Assembly, Finish, Outcome, Part, Phase, StreamFetch, discard,
 };
 use allmedia_media::{
-    BoxFuture as Boxed, CancelToken, Container, MediaBackend, MediaError, MediaOp, MediaOutput,
-    MediaRouter, OpSpec, ProgressSink, StreamDesc, Support, VideoCodec,
+    AudioCodec, BoxFuture as Boxed, CancelToken, Container, MediaBackend, MediaError, MediaOp,
+    MediaOutput, MediaRouter, OpSpec, ProgressSink, StreamDesc, Support, VideoCodec,
 };
 use allmedia_stream::{BoxFuture, FetchOptions, Fetched, StreamError};
 use support::*;
@@ -221,6 +221,158 @@ async fn a_part_that_is_something_else_goes_to_the_backend_that_takes_it() {
         assert!(world.work().exists(), "the parts are kept");
         discard(&world.work()).await.unwrap();
     }
+    world.clean_up();
+}
+
+/// A backend that knows what is in every file, and leaves out what a
+/// container can't hold.
+struct Knowing {
+    holds: Vec<StreamDesc>,
+    can_write: fn(&StreamDesc, Container) -> bool,
+    tape: Arc<Tape>,
+}
+
+impl MediaBackend for Knowing {
+    fn name(&self) -> &'static str {
+        "knowing"
+    }
+
+    fn supports(&self, spec: &OpSpec) -> Support {
+        let can = |stream| (self.can_write)(stream, spec.out);
+        match spec.inputs.iter().all(|s| s.codec.is_known() && can(s)) {
+            true => Support::Yes,
+            false => Support::no("not this"),
+        }
+    }
+
+    fn run<'a>(
+        &'a self,
+        op: MediaOp,
+        progress: &'a dyn ProgressSink,
+        cancel: CancelToken,
+    ) -> Boxed<'a, Result<MediaOutput, MediaError>> {
+        let spec = op.spec();
+        let there = |said: &StreamDesc| self.holds.iter().any(|held| held.codec == said.codec);
+        if !spec.inputs.iter().all(there) {
+            let path = op.input_paths()[0].to_path_buf();
+            let error = MediaError::unfit(path, "it is not what was said", self.holds.clone());
+            return Box::pin(async { Err(error) });
+        }
+        let kept = self.holds.iter().filter(|s| (self.can_write)(s, spec.out));
+        let streams = kept.cloned().collect();
+        Box::pin(async move {
+            let made = self.tape.run(op, progress, cancel).await?;
+            Ok(MediaOutput::new(made.path, made.container, streams))
+        })
+    }
+}
+
+#[tokio::test]
+async fn the_container_follows_what_the_parts_hold() {
+    const M4A: Container = Container::M4a;
+    const MP3: Container = Container::Mp3;
+    let world = World::new("other-container", 10, Duration::ZERO).await;
+    let backend = Knowing {
+        holds: vec![StreamDesc::audio(AudioCodec::Mp3)],
+        can_write: |stream, out| match out {
+            Container::M4a => stream.codec == aac().codec,
+            Container::Mp3 => stream.codec == StreamDesc::audio(AudioCodec::Mp3).codec,
+            _ => false,
+        },
+        tape: Arc::clone(&world.tape),
+    };
+    let (engine, net) = (world.engine.clone(), world.net.clone());
+    let router = MediaRouter::new(vec![Arc::new(backend)]);
+    let assembler = Assembler::new(engine, net, Arc::new(router));
+    let assembly = |others: &[Container]| {
+        let finish = Finish::Remux { container: M4A };
+        let dest = world.dest().with_file_name("Song no. 5.m4a");
+        let parts = vec![world.stream(aac())];
+        let mut assembly = world.tune(Assembly::new(parts, finish, dest, world.work()));
+        assembly.options.other_containers = others.to_vec();
+        assembly.options.keep_note = true;
+        assembly
+    };
+
+    // Not without having been told.
+    let handle = assembler.start(assembly(&[]), None);
+    let saved = handle.resume_record();
+    handle.wait().await.expect_err("M4A can't hold it");
+    assert!(world.results().is_empty());
+
+    // The name is taken, and stays with the file that has it.
+    let others = [M4A, MP3];
+    let song = world.dest().with_file_name("Song no. 5.mp3");
+    fs::write(&song, "another").unwrap();
+    let error = assembler.start(assembly(&others), Some(saved)).wait().await;
+    let Err(AssembleError::DestinationExists { path }) = error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(path, song);
+    fs::remove_file(&song).unwrap();
+
+    let handle = assembler.start(assembly(&others), None);
+    let control = handle.control();
+    let made = result(handle.wait().await.expect("finished"));
+    assert!(made == world.joined(MP3));
+    assert_eq!(world.results(), ["Song no. 5.mp3"]);
+
+    // The app is cut off before it has stored that, and starts it again.
+    let done = world.tape.done().len();
+    for record in [Some(control.resume_record()), None] {
+        let again = assembler.start(assembly(&others), record).wait().await;
+        let Outcome::Completed { path, .. } = again.expect("finished") else {
+            panic!("it was paused");
+        };
+        assert_eq!(path, song);
+    }
+    assert_eq!(world.tape.done().len(), done, "nothing is made again");
+    discard(&world.work()).await.unwrap();
+    world.clean_up();
+}
+
+#[tokio::test]
+async fn sound_without_a_name_is_never_lost_on_the_way() {
+    const MKV: Container = Container::Mkv;
+    let world = World::new("nameless", 10, Duration::ZERO).await;
+    let start = |can_write| {
+        let backend = Knowing {
+            holds: vec![h264(), StreamDesc::audio(None)],
+            can_write,
+            tape: Arc::clone(&world.tape),
+        };
+        let (engine, net) = (world.engine.clone(), world.net.clone());
+        let router = MediaRouter::new(vec![Arc::new(backend)]);
+        let assembler = Assembler::new(engine, net, Arc::new(router));
+        let mut part = world.stream(h264());
+        let Part::Stream { input, .. } = &mut part else {
+            unreachable!()
+        };
+        input.push(aac());
+        let finish = Finish::Remux { container: MP4 };
+        let mut assembly = Assembly::new(vec![part], finish, world.dest(), world.work());
+        assembly.options.guessed = true;
+        assembly.options.other_containers = vec![MKV];
+        assembler.start(assembly, None).wait()
+    };
+
+    let made = result(start(|_, _| true).await.expect("finished"));
+    assert!(made == world.joined(MP4));
+    fs::remove_file(world.dest()).unwrap();
+    // This one has no room for it, and the next has.
+    let made = result(
+        start(|s, out| s.codec.is_known() || out == MKV)
+            .await
+            .expect("finished"),
+    );
+    assert!(made == world.joined(MKV));
+    assert_eq!(world.results(), ["clip.mkv"]);
+    fs::remove_file(world.dest().with_extension("mkv")).unwrap();
+
+    let error = start(|s, _| s.codec.is_known()).await.expect_err("lost");
+    assert!(error.to_string().contains("not what was said"), "{error}");
+    assert!(world.results().is_empty(), "{:?}", world.results());
+    discard(&world.work()).await.unwrap();
     world.clean_up();
 }
 

@@ -1,7 +1,8 @@
 //! Starting an assembly, watching it, and its way from parts to one file.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
+    ffi::OsStr,
     fmt,
     future::Future,
     path::{Path, PathBuf},
@@ -9,7 +10,9 @@ use std::{
 };
 
 use allmedia_engine::Engine;
-use allmedia_media::{Container, MediaError, MediaOp, MediaRouter, Progress as Done, Unsupported};
+use allmedia_media::{
+    Container, MediaError, MediaOp, MediaRouter, Progress as Done, StreamDesc, Unsupported,
+};
 use allmedia_net::Net;
 use allmedia_stream::StreamRequest;
 use tokio::task::{JoinHandle, JoinSet};
@@ -19,7 +22,7 @@ use crate::{
     download::Run,
     folder::{self, Note, WorkFolder, blocking},
     pieces,
-    plan::{self, Ready},
+    plan::{self, Ready, Way},
     record::{PartRecord, Saved},
     shared::Shared,
 };
@@ -271,9 +274,9 @@ async fn run(
         }
     })
     .await?;
-    if let Some(bytes) = placed {
+    if let Some((path, bytes)) = placed {
         // An earlier run was cut off after its last step but one.
-        return Ok(complete(run, assembly.dest, bytes).await);
+        return Ok(complete(run, path, bytes).await);
     }
 
     let streams: Vec<bool> = assembly.parts.iter().map(Part::is_stream).collect();
@@ -301,10 +304,10 @@ async fn run(
         return paused();
     }
 
-    let Some(bytes) = finish(&run, &assembler.router, &assembly).await? else {
+    let Some((path, bytes)) = finish(&run, &assembler.router, &assembly).await? else {
         return paused();
     };
-    Ok(complete(run, assembly.dest, bytes).await)
+    Ok(complete(run, path, bytes).await)
 }
 
 /// Runs file work where it may block. `about` is named when it panics.
@@ -400,12 +403,12 @@ async fn download(run: &Arc<Run>, parts: &[Part]) -> Result<(), AssembleError> {
 }
 
 /// Puts the complete parts together and gives the result its name. Returns
-/// its size, or `None` when it was paused; the parts are there still.
+/// that and its size, or `None` when it was paused; the parts are there still.
 async fn finish(
     run: &Arc<Run>,
     router: &MediaRouter,
     assembly: &Assembly,
-) -> Result<Option<u64>, AssembleError> {
+) -> Result<Option<(PathBuf, u64)>, AssembleError> {
     run.shared.finishing(Some(0.0));
     let work = assembly.work.clone();
     let shapes = assembly.parts.iter().map(Part::shape).collect();
@@ -435,17 +438,18 @@ async fn finish(
     let written = files(&work, {
         let (run, work) = (Arc::clone(run), work.clone());
         let (dest, overwrite) = (assembly.dest.clone(), assembly.options.overwrite);
-        let count = assembly.parts.len();
+        let (count, asked) = (assembly.parts.len(), assembly.finish.container());
         move || {
-            let placed = ended.and_then(|()| {
+            let placed = ended.and_then(|made| {
+                let dest = named_after(dest, asked, made);
                 let bytes = folder::size_of(note.temporary()).ok_or_else(|| {
                     let none = std::io::ErrorKind::NotFound.into();
                     AssembleError::io(note.temporary(), none)
                 })?;
-                note.finished(bytes);
+                note.finished(bytes, &dest);
                 note.write(&work)?;
                 folder::place(note.temporary(), &dest, overwrite)?;
-                Ok(bytes)
+                Ok((dest, bytes))
             });
             if placed.is_err() {
                 // The parts stay. What was made of them is made again. If the
@@ -461,9 +465,9 @@ async fn finish(
     })
     .await;
     match written {
-        Ok(bytes) => {
+        Ok(placed) => {
             run.shared.finishing(Some(1.0));
-            Ok(Some(bytes))
+            Ok(Some(placed))
         }
         Err(AssembleError::Finish { cause, .. })
             if cause.is_cancelled() && run.shared.is_paused() =>
@@ -474,22 +478,31 @@ async fn finish(
     }
 }
 
-/// Has the backends make `out` of the parts.
+/// The destination of a result that was to be in `asked` and is in `made`.
+fn named_after(dest: PathBuf, asked: Container, made: Container) -> PathBuf {
+    let is_asked = |ext: &OsStr| ext.eq_ignore_ascii_case(asked.extension());
+    if made != asked && dest.extension().is_some_and(is_asked) {
+        dest.with_extension(made.extension())
+    } else {
+        dest
+    }
+}
+
+/// Has the backends make `out` of the parts. Returns the container it is in.
 ///
 /// What the parts hold was said by a site, or guessed, before a byte of them
 /// was here. A backend that finds something else says what, and then the
-/// operations are planned again with that. A backend that can't work with a
-/// part as it is makes room for the others. So does one that calls a part
-/// damaged, as some are stricter than others: the part is damaged when the
-/// last backend says so.
+/// operations are planned again with that, for another container where the
+/// first can't hold it. A backend that can't work with a part as it is makes
+/// room for the others. So does one that calls a part damaged, as some are
+/// stricter than others: the part is damaged when the last backend says so.
 async fn put_together(
     run: &Run,
     router: &MediaRouter,
     assembly: &Assembly,
     mut parts: Vec<Ready>,
     out: &Path,
-) -> Result<(), AssembleError> {
-    let container: Container = assembly.finish.container();
+) -> Result<Container, AssembleError> {
     let guessed = assembly.options.guessed && parts.len() == 1;
     let failed = |parts: &[Ready], cause: Box<MediaError>| {
         let index = about(parts, &cause);
@@ -498,13 +511,39 @@ async fn put_together(
             cause,
         }
     };
+    let container = assembly.finish.container();
+    let others = assembly.options.other_containers.iter().copied();
+    let all: Vec<Container> = std::iter::once(container)
+        .chain(others.filter(|other| *other != container))
+        .collect();
+    // As long as the parts are what they were to be, so is the result.
+    let mut containers = &all[..1];
+
     let mut left = router.clone();
-    let mut ops = plan::afterwards(&left, &parts, out, container)?;
+    let mut way = Way {
+        ops: plan::afterwards(&left, &parts, out, container)?,
+        container,
+        nameless: Vec::new(),
+    };
+    let mut more = VecDeque::new();
     let mut tried = vec![parts.clone()];
     let mut first = None;
     loop {
-        let Err((by, error)) = operate(run, &left, ops).await else {
-            return Ok(());
+        let (by, error) = match operate(run, &left, &way.ops).await {
+            Ok(made) if way.is_kept_in(&made) => return Ok(way.container),
+            Ok(_) => {
+                // Better no file than one without its sound.
+                let Some(next) = more.pop_front() else {
+                    let why = first.unwrap_or_else(|| {
+                        let reason = "a stream of it can't be copied";
+                        Box::new(MediaError::unfit(out, reason, Vec::new()))
+                    });
+                    return Err(failed(&parts, why));
+                };
+                way = next;
+                continue;
+            }
+            Err(failure) => failure,
         };
         let damaged = match *error {
             MediaError::InputUnfit { .. } => false,
@@ -522,20 +561,22 @@ async fn put_together(
 
         if let Some(right) = right {
             tried.push(right.clone());
-            if let Ok(again) = plan::afterwards(&left, &right, out, container) {
-                (parts, ops, first) = (right, again, Some(why));
+            let mut ways = plan::ways(&left, &right, out, &all);
+            if let Some(best) = ways.pop_front() {
+                (parts, containers) = (right, &all);
+                (way, more, first) = (best, ways, Some(why));
                 continue;
             }
         }
         let others = by.and_then(|by| without(&left, by));
         let again = others.and_then(|others| {
-            let ops = plan::afterwards(&others, &parts, out, container).ok()?;
-            Some((others, ops))
+            let mut ways = plan::ways(&others, &parts, out, containers);
+            Some((others, ways.pop_front()?, ways))
         });
-        let Some((others, again)) = again else {
+        let Some(again) = again else {
             return Err(failed(&parts, why));
         };
-        (left, ops) = (others, again);
+        (left, way, more) = again;
         if !damaged {
             first = Some(why);
         }
@@ -592,15 +633,17 @@ fn ready(folder: &WorkFolder, index: usize, part: Part) -> Result<Ready, Assembl
     })
 }
 
-/// Carries the operations out, one after the other. An error comes with the
-/// name of the backend that had it.
+/// Carries the operations out, one after the other. Returns the streams that
+/// the last of them wrote. An error comes with the name of the backend that
+/// had it.
 async fn operate(
     run: &Run,
     router: &MediaRouter,
-    ops: Vec<MediaOp>,
-) -> Result<(), (Option<&'static str>, Box<MediaError>)> {
+    ops: &[MediaOp],
+) -> Result<Vec<StreamDesc>, (Option<&'static str>, Box<MediaError>)> {
     let count = ops.len() as f32;
-    for (before, op) in ops.into_iter().enumerate() {
+    let mut made = Vec::new();
+    for (before, op) in ops.iter().enumerate() {
         let before = before as f32;
         let sink = |done: Done| {
             run.shared.finishing(match done {
@@ -610,11 +653,12 @@ async fn operate(
             });
         };
         let by = router.plan(&op.spec()).ok().map(|backend| backend.name());
-        router
-            .run(op, &sink, run.shared.cancel_token())
+        let output = router
+            .run(op.clone(), &sink, run.shared.cancel_token())
             .await
             .map_err(|error| (by, Box::new(error)))?;
+        made = output.streams;
         run.shared.finishing(Some((before + 1.0) / count));
     }
-    Ok(())
+    Ok(made)
 }

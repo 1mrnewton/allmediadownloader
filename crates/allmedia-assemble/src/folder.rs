@@ -316,6 +316,10 @@ pub(crate) struct Note {
     /// What the parts are that it is made of. Holds no link.
     #[serde(default)]
     parts: Vec<String>,
+    /// The final name that was asked for, if the result got another because
+    /// its container is another.
+    #[serde(default)]
+    asked: Option<PathBuf>,
 }
 
 impl Note {
@@ -335,6 +339,7 @@ impl Note {
             dest,
             bytes: None,
             parts,
+            asked: None,
         }
     }
 
@@ -363,19 +368,25 @@ impl Note {
         write_json(&path, self).map_err(|error| AssembleError::io(&path, error))
     }
 
-    /// Says how large the finished result is. From now on, a result under
-    /// its final name counts as this assembly's.
-    pub(crate) fn finished(&mut self, bytes: u64) {
+    /// Says how large the finished result is, and that `dest` is its final
+    /// name. From now on, a result under that name counts as this assembly's.
+    pub(crate) fn finished(&mut self, bytes: u64, dest: &Path) {
         self.bytes = Some(bytes);
+        let dest = absolute(dest);
+        if dest != self.dest {
+            self.asked = Some(std::mem::replace(&mut self.dest, dest));
+        }
     }
 
-    /// The size of the result, if an earlier run gave it its final name and
-    /// was cut off before it had removed the work folder. Blocks.
-    pub(crate) fn placed(&self, dest: &Path) -> Option<u64> {
+    /// The result's path and its size, if an earlier run gave it its final
+    /// name and was cut off before it had removed the work folder. `asked` is
+    /// the name the assembly was to give it. Blocks.
+    pub(crate) fn placed(&self, asked: &Path) -> Option<(PathBuf, u64)> {
         let bytes = self.bytes?;
-        let there =
-            self.dest == absolute(dest) && !self.temporary.exists() && size_of(dest) == Some(bytes);
-        there.then_some(bytes)
+        let there = self.asked.as_ref().unwrap_or(&self.dest) == &absolute(asked)
+            && !self.temporary.exists()
+            && size_of(&self.dest) == Some(bytes);
+        there.then(|| (self.dest.clone(), bytes))
     }
 
     /// The result did not get its final name. Takes back what
@@ -667,8 +678,8 @@ mod tests {
         // not while the temporary file is still there.
         fs::write(&dest, "12345").expect("write");
         assert_eq!(note.placed(&dest), None);
-        note.finished(5);
-        assert_eq!(note.placed(&dest), Some(5));
+        note.finished(5, &dest);
+        assert_eq!(note.placed(&dest), Some((absolute(&dest), 5)));
         assert_eq!(note.placed(&home.join("other.mp4")), None);
         fs::write(note.temporary(), "12").expect("write");
         assert_eq!(note.placed(&dest), None);
@@ -689,7 +700,7 @@ mod tests {
         let (work, dest) = (home.join("work"), home.join("clip.mp4"));
         fs::create_dir_all(&work).expect("a folder");
         let mut note = Note::new(&work, &dest, Vec::new());
-        note.finished(5);
+        note.finished(5, &dest);
         note.write(&work).expect("written");
         fs::write(note.temporary(), "12345").expect("write");
         // Somebody else's, of the same size.
@@ -722,6 +733,7 @@ mod tests {
                 dest: home.join("clip.mp4"),
                 bytes: None,
                 parts: Vec::new(),
+                asked: None,
             }
             .clean_up();
         }

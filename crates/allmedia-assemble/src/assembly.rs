@@ -176,6 +176,12 @@ pub struct AssemblyOptions {
     /// alone. Without this, and with several parts, a part that lacks a
     /// stream it was said to have is an error.
     pub guessed: bool,
+    /// Containers the result may be in when the parts turn out to hold what
+    /// the one of the [`Finish`] can't, the best first. The result has the
+    /// extension of its container then, if the destination has that of the
+    /// other, and [`Outcome::Completed`](crate::Outcome::Completed) says where
+    /// it is. `overwrite` counts for that name too.
+    pub other_containers: Vec<Container>,
     /// Leave the work folder after success, with nothing in it but a note
     /// that the file is at its place. If the app is cut off before it has
     /// stored that the assembly is complete, starting it again then ends with

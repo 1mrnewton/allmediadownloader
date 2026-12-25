@@ -63,8 +63,10 @@ async fn run(router: Arc<MediaRouter>) -> Result<(), Box<dyn std::error::Error>>
   single part is joined or remuxed straight into the result.
   What a part holds is what the caller said until a media backend has looked
   into it. If it holds something else, the operations are planned again with
-  that, and a backend that can't use the part leaves it to the next one, unless
-  the router is limited to one. When nobody could say what a single part holds,
+  that, and a backend that can't use the part, or calls it damaged, leaves it to
+  the next one, unless the router is limited to one. A codec the planned
+  container can't hold goes into one of `options.other_containers`, and the
+  result gets that one's extension. When nobody could say what a single part holds,
   `options.guessed` lets the finish take the pictures alone, or the sound alone,
   if that is all there is.
 - **Work folder.** Everything lies in the assembly's own work folder until the
@@ -102,7 +104,7 @@ async fn run(router: Arc<MediaRouter>) -> Result<(), Box<dyn std::error::Error>>
 - In a merge the first part is the video, and each one after it a sound track.
   The tests cover one video and one sound. Choosing formats, subtitles and
   tags are the caller's.
-- If a finish fails because a part is damaged, every new start fails the same
+- If a finish fails because every backend calls a part damaged, every new start fails the same
   way. `discard` the work folder to download it again.
 - A server that does not support ranges gives a file that starts over after a
   pause.
