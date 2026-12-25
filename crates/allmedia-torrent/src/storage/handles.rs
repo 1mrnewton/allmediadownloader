@@ -174,9 +174,9 @@ impl Handles {
         std::mem::take(&mut self.lock().written)
     }
 
-    /// Puts files back that [`take_written`](Self::take_written) gave.
-    pub(super) fn put_back_written(&self, keys: impl IntoIterator<Item = Key>) {
-        self.lock().written.extend(keys);
+    /// Puts a file back that [`take_written`](Self::take_written) gave.
+    pub(super) fn put_back_written(&self, key: Key) {
+        self.lock().written.insert(key);
     }
 }
 

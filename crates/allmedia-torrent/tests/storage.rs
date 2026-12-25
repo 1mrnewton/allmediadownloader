@@ -1137,6 +1137,59 @@ fn a_file_is_flushed_only_if_it_was_written_to() {
 }
 
 #[test]
+fn a_file_that_is_gone_does_not_keep_the_others_from_the_disk() {
+    let names: Vec<String> = (0..200).map(|number| format!("{number}.bin")).collect();
+    let files: Vec<(&str, usize)> = names.iter().map(|name| (name.as_str(), 16_384)).collect();
+    let torrent = Torrent::new("many", 16 * KIB, &files);
+    let folder = Folder::new();
+    let storage = DiskStorage::open(folder.root(), &torrent.info, Selection::all()).unwrap();
+    torrent.fetch_wanted(&storage);
+    // Nobody has the file open any more when it goes.
+    storage.save_state().unwrap();
+    let gone = storage.path(0).unwrap();
+    fs::remove_file(&gone).unwrap();
+    let result = storage.sync();
+    assert!(
+        matches!(&result, Err(Error::Missing(at)) if *at == gone),
+        "{result:?}"
+    );
+    // It is said once. The rest was flushed: were one of them still to be, it
+    // would be missed now.
+    fs::remove_dir_all(folder.root().join("many")).unwrap();
+    storage.save_state().unwrap();
+    storage.sync().unwrap();
+}
+
+/// Runs as an ordinary user only: nothing is forbidden to the root user.
+#[cfg(unix)]
+#[test]
+fn a_file_that_could_not_be_flushed_is_tried_again() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let torrent = three();
+    let folder = Folder::new();
+    let storage = DiskStorage::open(folder.root(), &torrent.info, Selection::all()).unwrap();
+    torrent.fetch_wanted(&storage);
+    storage.save_state().unwrap();
+    let path = storage.path(1).unwrap();
+    let set_mode = |mode| fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+    set_mode(0o444);
+    if OpenOptions::new().write(true).open(&path).is_ok() {
+        return;
+    }
+    for _ in 0..2 {
+        let result = storage.sync();
+        assert!(
+            matches!(&result, Err(Error::NoPermission(at)) if *at == path),
+            "{result:?}"
+        );
+        storage.save_state().unwrap();
+    }
+    set_mode(0o644);
+    storage.sync().unwrap();
+}
+
+#[test]
 fn a_state_covers_the_side_file() {
     let torrent = three();
     let folder = Folder::new();

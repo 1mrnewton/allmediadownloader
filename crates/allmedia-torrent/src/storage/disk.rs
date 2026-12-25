@@ -149,25 +149,33 @@ impl DiskStorage {
 
     /// Flushes the content of every file written to since the last call from
     /// the memory of the system to the disk itself.
+    ///
+    /// If that fails for some files, the others are flushed all the same, and
+    /// the first error is given. The next call tries those files again, but
+    /// not one that is gone: of that one there is nothing left to flush, and
+    /// [`check`](Storage::check) finds out what is missing.
     pub fn sync(&self) -> Result<(), Error> {
         // One at a time: what another call has taken to flush is not on the
         // disk before that call is done.
         let _syncing = self.syncing.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut keys: Vec<Key> = self
-            .files
-            .folder
-            .handles
-            .take_written()
-            .into_iter()
-            .collect();
-        while let Some(key) = keys.last() {
-            if let Err(error) = self.files.sync(*key) {
-                self.files.folder.handles.put_back_written(keys);
-                return Err(error);
+        let handles = &self.files.folder.handles;
+        let mut result = Ok(());
+        for key in handles.take_written() {
+            if let Err(error) = self.files.sync(key) {
+                let is_gone = matches!(
+                    error,
+                    Error::Missing(_)
+                        | Error::Symlink(_)
+                        | Error::NotAFile(_)
+                        | Error::NotAFolder(_)
+                );
+                if !is_gone {
+                    handles.put_back_written(key);
+                }
+                result = result.and(Err(error));
             }
-            keys.pop();
         }
-        Ok(())
+        result
     }
 
     /// What is known about the pieces now, for [`resume`](Self::resume) after
