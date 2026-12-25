@@ -1,8 +1,18 @@
 //! Videos on YouTube (youtube.com, youtu.be). See `docs/extractors/youtube.md`.
 
-use allmedia_extract::{BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Url};
+use allmedia_extract::{
+    BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, util::text,
+};
+use serde_json::Value;
 
 const ID: &str = "youtube";
+
+/// Defaults for values kept in the [`PatchSet`].
+const WATCH_URL: &str = "https://www.youtube.com/watch";
+/// Refusals are told apart by their English words.
+const LANGUAGE: &str = "en";
+/// The name the page's script assigns the player data to.
+const PLAYER_MARKER: &str = "ytInitialPlayerResponse";
 
 /// Lists of videos are a later step.
 const LISTS: ExtractError = ExtractError::NotSupported("YouTube playlists and channels");
@@ -88,26 +98,161 @@ impl Extractor for YouTube {
 
     fn extract<'a>(
         &'a self,
-        _cx: &'a ExtractCx,
+        cx: &'a ExtractCx,
         url: &'a Url,
     ) -> BoxFuture<'a, Result<Extraction, ExtractError>> {
         Box::pin(async move {
-            match classify(url) {
-                Some(Link::Video(_)) => Err(ExtractError::NotSupported("YouTube videos")),
-                Some(Link::List) => Err(LISTS),
-                None => Err(ExtractError::Unsupported(url.clone())),
-            }
+            let id = match classify(url) {
+                Some(Link::Video(id)) => id,
+                Some(Link::List) => return Err(LISTS),
+                None => return Err(ExtractError::Unsupported(url.clone())),
+            };
+            let patches = cx.patches();
+            let request = watch_request(&id, patches)?;
+            let (landed, page) = cx
+                .get_text(&request, &request_headers(patches))
+                .await
+                .map_err(explain)?;
+            let marker = patches.str(ID, "player_marker", PLAYER_MARKER);
+            let reply = player_data(&page, marker).ok_or_else(|| {
+                let host = landed.host_str().unwrap_or_default();
+                ExtractError::parse(ID, format!("no player data in the page from {host}"))
+            })?;
+            from_reply(&reply)
         })
     }
+}
+
+/// The watch page of a video. Whatever form the link had, this is asked.
+fn watch_request(id: &str, patches: &PatchSet) -> Result<Url, ExtractError> {
+    let mut url = Url::parse(patches.str(ID, "watch_url", WATCH_URL))
+        .map_err(|e| ExtractError::parse(ID, format!("watch_url: {e}")))?;
+    url.query_pairs_mut().append_pair("v", id);
+    Ok(url)
+}
+
+fn request_headers(patches: &PatchSet) -> Vec<(&'static str, &str)> {
+    let mut headers = vec![("Accept-Language", patches.str(ID, "language", LANGUAGE))];
+    // Empty: the client's own user agent, and no cookie.
+    for (header, name) in [("User-Agent", "user_agent"), ("Cookie", "cookie")] {
+        let value = patches.str(ID, name, "");
+        if !value.is_empty() {
+            headers.push((header, value));
+        }
+    }
+    headers
+}
+
+fn explain(e: ExtractError) -> ExtractError {
+    match e.http_status() {
+        Some(429) => ExtractError::RateLimited,
+        _ => e,
+    }
+}
+
+/// The player data in a watch page: the object a script assigns to `marker`.
+/// The name is used elsewhere in the page too, so only a place where `=` and
+/// an object follow counts.
+fn player_data(page: &str, marker: &str) -> Option<Value> {
+    if marker.is_empty() {
+        return None;
+    }
+    page.match_indices(marker).find_map(|(at, _)| {
+        let rest = page[at + marker.len()..].trim_start();
+        let object = rest.strip_prefix('=')?.trim_start();
+        if !object.starts_with('{') {
+            return None;
+        }
+        // The script goes on after the object; only the object is read.
+        let mut values = serde_json::Deserializer::from_str(object).into_iter::<Value>();
+        values.next()?.ok()
+    })
+}
+
+/// Reads a player reply. No I/O.
+fn from_reply(reply: &Value) -> Result<Extraction, ExtractError> {
+    refusal(&reply["playabilityStatus"])?;
+    Err(ExtractError::NotSupported("YouTube videos"))
+}
+
+/// Whether the site lets the video play, and if not, why not.
+fn refusal(status: &Value) -> Result<(), ExtractError> {
+    let Some(state) = status["status"].as_str() else {
+        return Err(ExtractError::parse(ID, "no playability status"));
+    };
+    let reason = text(&status["reason"]).unwrap_or_default();
+    let screen = &status["errorScreen"];
+    let detail =
+        text(
+            &screen["playerInterstitialRenderer"]["content"]["interstitialViewModel"]["description"]
+                ["content"],
+        )
+        .or_else(|| text(&screen["playerErrorMessageRenderer"]["subreason"]["simpleText"]))
+        .unwrap_or_default();
+    let said = |words: &str| {
+        [&reason, &detail]
+            .iter()
+            .any(|s| s.to_lowercase().contains(words))
+    };
+
+    let age_check = !status["desktopLegacyAgeGateReason"].is_null()
+        || matches!(state, "AGE_CHECK_REQUIRED" | "AGE_VERIFICATION_REQUIRED")
+        || said("confirm your age");
+    if age_check {
+        return Err(ExtractError::LoginRequired);
+    }
+    if state == "OK" {
+        return Ok(());
+    }
+    if state == "LOGIN_REQUIRED" {
+        return Err(if said("private video") {
+            ExtractError::NotFound
+        } else {
+            ExtractError::LoginRequired
+        });
+    }
+    // Not "in your country" alone: a removal notice ends on those words too.
+    if said("available in your country") {
+        return Err(ExtractError::GeoBlocked);
+    }
+    // The longer text is the one that says why.
+    let why = if detail.is_empty() { &reason } else { &detail };
+    let why = why.trim_end_matches('.');
+    let gone = matches!(
+        why.to_lowercase().as_str(),
+        "this video is unavailable" | "video unavailable"
+    ) || said("removed by the uploader");
+    Err(if state == "ERROR" && gone {
+        ExtractError::NotFound
+    } else if why.is_empty() {
+        ExtractError::Refused(format!("YouTube answered {state}"))
+    } else {
+        ExtractError::Refused(why.to_owned())
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn url(s: &str) -> Url {
         Url::parse(s).expect("url")
     }
+
+    fn reply(fixture: &str) -> Value {
+        serde_json::from_str(fixture).expect("fixture")
+    }
+
+    const PAGE: &str = include_str!("../tests/fixtures/youtube/watch-page.html");
+    const AGE: &str = include_str!("../tests/fixtures/youtube/age.json");
+    const COUNTRY: &str = include_str!("../tests/fixtures/youtube/country.json");
+    const GONE: &str = include_str!("../tests/fixtures/youtube/gone.json");
+    const LIVE_ENDED: &str = include_str!("../tests/fixtures/youtube/live-ended.json");
+    const PRIVATE: &str = include_str!("../tests/fixtures/youtube/private.json");
+    const REMOVED: &str = include_str!("../tests/fixtures/youtube/removed.json");
+    const SIGN_IN_CHECK: &str = include_str!("../tests/fixtures/youtube/sign-in-check.json");
+    const VIDEO: &str = include_str!("../tests/fixtures/youtube/video.json");
 
     #[test]
     fn links() {
@@ -175,5 +320,132 @@ mod tests {
         ] {
             assert_eq!(classify(&url(link)), None, "{link}");
         }
+    }
+
+    #[test]
+    fn the_page_request() {
+        let mut patches = PatchSet::new();
+        let request = watch_request("jNQXAC9IVRw", &patches).expect("request");
+        assert_eq!(
+            request.as_str(),
+            "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+        );
+        assert_eq!(request_headers(&patches), [("Accept-Language", "en")]);
+
+        patches.set(ID, "watch_url", "http://127.0.0.1:9/w".into());
+        patches.set(ID, "language", "en-GB".into());
+        patches.set(ID, "user_agent", "Test/1".into());
+        patches.set(ID, "cookie", "a=b".into());
+        let request = watch_request("jNQXAC9IVRw", &patches).expect("request");
+        assert_eq!(request.as_str(), "http://127.0.0.1:9/w?v=jNQXAC9IVRw");
+        assert_eq!(
+            request_headers(&patches),
+            [
+                ("Accept-Language", "en-GB"),
+                ("User-Agent", "Test/1"),
+                ("Cookie", "a=b")
+            ]
+        );
+
+        patches.set(ID, "watch_url", "not a link".into());
+        assert!(matches!(
+            watch_request("jNQXAC9IVRw", &patches),
+            Err(ExtractError::Parse { .. })
+        ));
+    }
+
+    #[test]
+    fn player_data_in_a_page() {
+        let data = player_data(PAGE, PLAYER_MARKER).expect("player data");
+        assert_eq!(data, reply(VIDEO));
+        assert_eq!(player_data(PAGE, "ytOtherName"), None);
+        assert_eq!(player_data(PAGE, ""), None);
+
+        // Other uses of the name come first; the script goes on after.
+        let page = r#"<script>window['data'] = window.data || {}; if (data == {}) {}
+            data  =
+            {"a": {"b": "};</script>"}}; var next = {"c": 1};</script>"#;
+        let found = player_data(page, "data").expect("object");
+        assert_eq!(found["a"]["b"], "};</script>");
+        // Cut off, as a page over the size limit would be.
+        assert_eq!(player_data(r#"var data = {"a": {"b": 1"#, "data"), None);
+        assert_eq!(player_data("var data = [1];", "data"), None);
+    }
+
+    #[test]
+    fn refusals() {
+        let refused = |fixture: &str| {
+            let reply = reply(fixture);
+            refusal(&reply["playabilityStatus"]).expect_err("refusal")
+        };
+        assert!(matches!(refused(AGE), ExtractError::LoginRequired));
+        assert!(matches!(
+            refused(SIGN_IN_CHECK),
+            ExtractError::LoginRequired
+        ));
+        assert!(matches!(refused(PRIVATE), ExtractError::NotFound));
+        assert!(matches!(refused(GONE), ExtractError::NotFound));
+        assert!(matches!(refused(COUNTRY), ExtractError::GeoBlocked));
+        // Its reason ends on "in your country", and is not about the country.
+        assert!(matches!(
+            refused(REMOVED),
+            ExtractError::Refused(why) if why.starts_with("This video has been removed for")
+                && !why.ends_with('.')
+        ));
+        assert!(matches!(
+            refused(LIVE_ENDED),
+            ExtractError::Refused(why) if why == "This live stream recording is not available"
+        ));
+
+        let reply = reply(VIDEO);
+        assert!(refusal(&reply["playabilityStatus"]).is_ok());
+    }
+
+    #[test]
+    fn refusals_in_other_shapes() {
+        let refused = |status: Value| refusal(&status).expect_err("refusal");
+        assert!(matches!(
+            refused(json!({})),
+            ExtractError::Parse { extractor: ID, .. }
+        ));
+        for state in ["AGE_CHECK_REQUIRED", "AGE_VERIFICATION_REQUIRED"] {
+            assert!(matches!(
+                refused(json!({ "status": state })),
+                ExtractError::LoginRequired
+            ));
+        }
+        assert!(matches!(
+            refused(json!({ "status": "LOGIN_REQUIRED", "reason": "Please sign in" })),
+            ExtractError::LoginRequired
+        ));
+        // The older place for the longer reason.
+        let screen = json!({ "playerErrorMessageRenderer": { "subreason": { "simpleText":
+            "The uploader has not made this video available in your country" } } });
+        assert!(matches!(
+            refused(
+                json!({ "status": "UNPLAYABLE", "reason": "Video unavailable",
+                "errorScreen": screen })
+            ),
+            ExtractError::GeoBlocked
+        ));
+        assert!(matches!(
+            refused(json!({ "status": "ERROR",
+                "reason": "This video has been removed by the uploader" })),
+            ExtractError::NotFound
+        ));
+        // "Unavailable" for a stated reason is not "gone".
+        assert!(matches!(
+            refused(json!({ "status": "UNPLAYABLE", "reason": "Video unavailable" })),
+            ExtractError::Refused(why) if why == "Video unavailable"
+        ));
+        assert!(matches!(
+            refused(json!({ "status": "LIVE_STREAM_OFFLINE",
+                "reason": "This live event will begin in 2 hours." })),
+            ExtractError::Refused(why) if why == "This live event will begin in 2 hours"
+        ));
+        assert!(matches!(
+            refused(json!({ "status": "UNPLAYABLE" })),
+            ExtractError::Refused(why) if why == "YouTube answered UNPLAYABLE"
+        ));
     }
 }
