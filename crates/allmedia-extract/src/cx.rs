@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use allmedia_net::{Method, Net, NetResponse, RequestBuilder};
 use serde::de::DeserializeOwned;
@@ -10,6 +10,10 @@ use crate::ExtractError;
 /// Largest page or API response an extractor reads (pages above this are
 /// almost certainly not something we want to parse).
 pub const DEFAULT_PAGE_LIMIT: usize = 8 * 1024 * 1024;
+
+/// Longest wait for the body of a refusal. It is short and follows its
+/// headers at once, or is not worth waiting for.
+const REFUSAL_WAIT: Duration = Duration::from_secs(5);
 
 /// Site constants that change over time, keyed by extractor id, then name.
 ///
@@ -100,8 +104,9 @@ impl ExtractCx {
 
     /// Like [`ExtractCx::get`], but returns the reply whatever its status, for
     /// sites that say why they refuse in the headers or the body. Check
-    /// `status()` before trusting the reply; [`ExtractCx::read_text`] reads it.
-    /// An `Err` means there was no reply at all.
+    /// `status()` before trusting the reply. [`ExtractCx::read_text`] reads it,
+    /// or [`ExtractCx::read_refusal`] if it is one. An `Err` means there was no
+    /// reply at all.
     pub async fn get_any(
         &self,
         url: &Url,
@@ -195,6 +200,13 @@ impl ExtractCx {
             }
         }
         Ok((url, String::from_utf8_lossy(&body).into_owned()))
+    }
+
+    /// Reads the body of a refused reply, where a site may say why. Never
+    /// fails: the status and the link already say what happened, so of a body
+    /// that breaks off or stalls this is what came, perhaps nothing.
+    pub async fn read_refusal(&self, response: NetResponse) -> String {
+        response.text_within(REFUSAL_WAIT, self.page_limit).await
     }
 }
 

@@ -137,3 +137,21 @@ async fn post_any_returns_a_refusal_that_can_be_read() {
     assert!(request.contains("x-client: web"), "{request}");
     assert!(request.ends_with("id=7"), "{request}");
 }
+
+/// A body that breaks off must not hide the status it came with.
+#[tokio::test]
+async fn read_refusal_takes_a_body_that_breaks_off() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        let _ = socket.read(&mut [0u8; 2048]).await;
+        let reply = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 99\r\n\r\nprivate, and";
+        let _ = socket.write_all(reply).await;
+    });
+    let url = Url::parse(&format!("http://{addr}/api")).expect("url");
+    let cx = cx();
+    let response = cx.get_any(&url, &[]).await.expect("a reply");
+    assert_eq!(response.status().as_u16(), 403);
+    assert_eq!(cx.read_refusal(response).await, "private, and");
+}
