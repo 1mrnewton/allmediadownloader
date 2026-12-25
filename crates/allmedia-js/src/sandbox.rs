@@ -64,6 +64,8 @@ impl Sandbox {
         // The built-in objects are created before the memory limit applies:
         // that code is the engine's own, and it does not expect to run out.
         let context = Context::custom::<Globals>(&runtime).map_err(|_| JsError::MemoryLimit)?;
+        runtime.set_memory_limit(limits.engine_memory_bytes());
+        runtime.set_max_stack_size(limits.engine_stack_bytes());
         Ok(Self {
             engine: Engine { context, runtime },
             limits,
