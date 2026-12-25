@@ -478,3 +478,111 @@ async fn a_third_download_on_a_host_gets_its_share_of_the_connections() {
         ));
     }
 }
+
+/// An engine on a host of `per_host` slots where a turn lasts `turn`.
+fn engine_with_turns(per_host: usize, turn: Duration) -> Engine {
+    let config = NetConfig {
+        max_connections_per_host: per_host,
+        ..NetConfig::default()
+    };
+    let net = Net::new(&config).unwrap();
+    net.limiter().set_turn(turn);
+    Engine::new(net)
+}
+
+/// Waits until every download has received `more` bytes beyond what it has
+/// now: one round of everybody making progress.
+async fn everyone_gains(handles: &[&allmedia_engine::DownloadHandle], more: u64) {
+    let from: Vec<u64> = handles.iter().map(|h| h.progress().downloaded).collect();
+    eventually(Duration::from_secs(60), "every download gains", || {
+        let connections: u16 = handles.iter().map(|h| h.progress().connections).sum();
+        assert!(connections <= 2, "{connections} connections on 2 slots");
+        handles
+            .iter()
+            .zip(&from)
+            .all(|(h, from)| h.progress().downloaded >= from + more)
+            .then_some(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn more_downloads_than_slots_take_turns() {
+    // Two slots, three downloads: nobody can have a connection all the
+    // time, and nobody may have to wait until another download is done.
+    let server = three_files(32 * MIB, 32 * MIB, Duration::from_millis(20)).await;
+    let dir = TempDir::new("turns");
+    let engine = engine_with_turns(2, Duration::from_millis(300));
+
+    let a = engine.start(request(server.url(), &dir.path("a.bin")));
+    let b = engine.start(request(server.url_for("/b.bin"), &dir.path("b.bin")));
+    let c = engine.start(request(server.url_for("/c.bin"), &dir.path("c.bin")));
+
+    // Round after round, each of the three moves on. With two slots that
+    // takes a change of hands every time.
+    for _ in 0..4 {
+        everyone_gains(&[&a, &b, &c], 128 * KIB as u64).await;
+    }
+    assert!(!a.is_finished() && !b.is_finished() && !c.is_finished());
+
+    // One is paused: the other two no longer have to take turns.
+    c.pause();
+    assert!(matches!(c.wait().await.unwrap(), Outcome::Paused(Some(_))));
+    eventually(Duration::from_secs(20), "a and b on one each", || {
+        let now = [&a, &b].map(|h| h.progress().connections);
+        (now == [1, 1]).then_some(())
+    })
+    .await;
+
+    a.pause();
+    b.pause();
+    for handle in [a, b] {
+        assert!(matches!(
+            handle.wait().await.unwrap(),
+            Outcome::Paused(Some(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn a_download_that_cannot_resume_keeps_its_connection_through_the_turns() {
+    // Two slots: a stream without ranges and two ordinary downloads. Taking
+    // the stream's connection away would throw its bytes away, so the other
+    // two take turns on the second slot.
+    let server = three_files(64 * KIB, 32 * MIB, Duration::from_millis(20)).await;
+    let stream = server.add_stream("/live", 2 * MIB);
+    let dir = TempDir::new("turns-stream");
+    let engine = engine_with_turns(2, Duration::from_millis(200));
+
+    let live = engine.start(request(server.url_for("/live"), &dir.path("live.bin")));
+    eventually(Duration::from_secs(20), "the stream is running", || {
+        (live.progress().downloaded > 0).then_some(())
+    })
+    .await;
+    let b = engine.start(request(server.url_for("/b.bin"), &dir.path("b.bin")));
+    let c = engine.start(request(server.url_for("/c.bin"), &dir.path("c.bin")));
+    for _ in 0..3 {
+        everyone_gains(&[&b, &c], 128 * KIB as u64).await;
+    }
+
+    let outcome = tokio::time::timeout(Duration::from_secs(120), live.wait())
+        .await
+        .expect("the stream finishes")
+        .unwrap();
+    assert!(matches!(outcome, Outcome::Completed { .. }), "{outcome:?}");
+    assert_file(&dir.path("live.bin"), &stream);
+    assert_eq!(
+        server.state.requests_to("/live").len(),
+        2,
+        "the probe and one download: it was never started again"
+    );
+
+    b.pause();
+    c.pause();
+    for handle in [b, c] {
+        assert!(matches!(
+            handle.wait().await.unwrap(),
+            Outcome::Paused(Some(_))
+        ));
+    }
+}
