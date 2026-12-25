@@ -2,17 +2,19 @@
 
 use allmedia_net::{Net, NetError, Url};
 
+use crate::tracker::reply::Wording;
 use crate::tracker::{Error, TrackerName, http};
 
 /// The longest reply that is read, unpacked if it came compressed. A
 /// thousand peers in the longest form are a tenth of this.
 pub(super) const MAX_REPLY: usize = 1024 * 1024;
 
-/// Asks `link`, a complete one, and gives the body of the reply.
+/// Asks `link`, a complete one, and gives the body of the reply. `wording` is
+/// for the reason of a tracker that refuses.
 ///
 /// The request goes out once. `Net::send` would repeat it, but whom to ask
 /// next is for the tiers to say, and it logs the path of a link that failed.
-pub(super) async fn get(net: &Net, link: &str) -> Result<Vec<u8>, Error> {
+pub(super) async fn get(net: &Net, link: &str, wording: &Wording<'_>) -> Result<Vec<u8>, Error> {
     let unusable = || Error::UnsupportedLink(TrackerName::of(link));
     let url = Url::parse(link).map_err(|_| unusable())?;
     let request = net.get(url.clone()).build().map_err(|_| unusable())?;
@@ -44,7 +46,7 @@ pub(super) async fn get(net: &Net, link: &str) -> Result<Vec<u8>, Error> {
         return read.map(|()| body);
     }
     // Some trackers refuse with a status and still say why.
-    match http::read_announce(&body) {
+    match http::read_announce_worded(&body, wording) {
         Err(refused @ Error::Failure(_)) => Err(refused),
         _ => Err(Error::Status(status.as_u16())),
     }

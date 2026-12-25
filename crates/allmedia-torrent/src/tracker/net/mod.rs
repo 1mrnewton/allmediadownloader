@@ -14,6 +14,7 @@ use tokio::time::{Instant, timeout};
 use tracing::debug;
 
 use super::link::{Link, without_secrets};
+use super::reply::message;
 use super::udp::{Request, Response, UrlData};
 use super::{
     Announce, Error, Event, MAX_SCRAPE_HASHES, MIN_INTERVAL, Reply, Swarm, Tiers, TrackerName,
@@ -369,11 +370,12 @@ impl Announcer {
     }
 
     async fn announce_to(&self, link: &str, announce: &Announce) -> Result<Reply, Error> {
-        let result = match Way::of(link)? {
+        let wording = |text: &[u8]| discreet(text, link);
+        match Way::of(link)? {
             Way::Http => {
                 let link = super::http::announce_url(link, announce)?;
-                let body = http::get(&self.net, &link).await;
-                body.and_then(|body| super::http::read_announce(&body))
+                let body = http::get(&self.net, &link, &wording).await?;
+                super::http::read_announce_worded(&body, &wording)
             }
             Way::Udp(host, port) => {
                 let url_data = UrlData::of_link(link);
@@ -383,13 +385,10 @@ impl Announcer {
                     announce: announce.clone(),
                     url_data: url_data.clone(),
                 };
-                let response = self.udp.ask(host, port, &request).await;
-                response.and_then(Response::into_reply)
+                let response = self.udp.ask(host, port, &request, &wording).await?;
+                response.into_reply()
             }
-        };
-        let mut reply = result.map_err(|error| discreet(error, link))?;
-        reply.warning = reply.warning.map(|text| without_secrets(&text, link));
-        Ok(reply)
+        }
     }
 
     async fn scrape_from(
@@ -397,15 +396,14 @@ impl Announcer {
         link: &str,
         info_hashes: &[InfoHash],
     ) -> Result<Vec<(InfoHash, Swarm)>, Error> {
-        let result = match Way::of(link)? {
+        let wording = |text: &[u8]| discreet(text, link);
+        match Way::of(link)? {
             Way::Http => {
                 let link = super::http::scrape_url(link, info_hashes)?;
-                let body = http::get(&self.net, &link).await;
-                body.and_then(|body| super::http::read_scrape(&body))
-                    .map(|mut swarms| {
-                        swarms.retain(|(info_hash, _)| info_hashes.contains(info_hash));
-                        swarms
-                    })
+                let body = http::get(&self.net, &link, &wording).await?;
+                let mut swarms = super::http::read_scrape_worded(&body, &wording)?;
+                swarms.retain(|(info_hash, _)| info_hashes.contains(info_hash));
+                Ok(swarms)
             }
             Way::Udp(host, port) => {
                 let request = |connection_id, transaction_id| Request::Scrape {
@@ -413,16 +411,14 @@ impl Announcer {
                     transaction_id,
                     info_hashes: info_hashes.to_vec(),
                 };
-                match self.udp.ask(host, port, &request).await {
-                    Ok(Response::Scrape { swarms, .. }) => {
+                match self.udp.ask(host, port, &request, &wording).await? {
+                    Response::Scrape { swarms, .. } => {
                         Ok(info_hashes.iter().copied().zip(swarms).collect())
                     }
-                    Ok(other) => Err(other.unexpected()),
-                    Err(error) => Err(error),
+                    other => Err(other.unexpected()),
                 }
             }
-        };
-        result.map_err(|error| discreet(error, link))
+        }
     }
 }
 
@@ -513,12 +509,11 @@ fn no_answer(link: &str, error: Error) -> (TrackerName, Error) {
     (tracker, error)
 }
 
-/// Takes what the tracker's own words repeat of its link out of an error.
-fn discreet(error: Error, link: &str) -> Error {
-    match error {
-        Error::Failure(reason) => Error::Failure(without_secrets(&reason, link)),
-        other => other,
-    }
+/// A tracker's own words, fit to be shown and without what they repeat of its
+/// link. They are shortened last: a key that is cut in two is not found.
+fn discreet(text: &[u8], link: &str) -> String {
+    let text = String::from_utf8_lossy(text);
+    message(without_secrets(&text, link).as_bytes())
 }
 
 type Boxed<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;

@@ -27,7 +27,7 @@ use std::fmt::Write;
 use std::net::IpAddr;
 
 use super::link::Link;
-use super::reply::{Peers, message, tracker_id};
+use super::reply::{Peers, Wording, message, tracker_id};
 use super::{Announce, Error, MAX_SCRAPE_HASHES, Reply, Swarm, TrackerName};
 use crate::bencode::{self, Kind, Value};
 use crate::magnet::percent;
@@ -128,7 +128,12 @@ fn push_bytes(url: &mut String, name: &str, bytes: &[u8]) {
 /// Everything but the peers may be missing or of the wrong type and then
 /// counts as not given.
 pub fn read_announce(body: &[u8]) -> Result<Reply, Error> {
-    let value = dictionary(body)?;
+    read_announce_worded(body, &message)
+}
+
+/// [`read_announce`] with another way to make the tracker's text presentable.
+pub(super) fn read_announce_worded(body: &[u8], wording: &Wording<'_>) -> Result<Reply, Error> {
+    let value = dictionary(body, wording)?;
     let mut peers = Peers::default();
     match value.get("peers").map(Value::kind) {
         None => {}
@@ -153,7 +158,7 @@ pub fn read_announce(body: &[u8]) -> Result<Reply, Error> {
     reply.complete = int("complete").and_then(count);
     reply.incomplete = int("incomplete").and_then(count);
     reply.warning = bytes("warning message")
-        .map(message)
+        .map(wording)
         .filter(|warning| !warning.is_empty());
     reply.tracker_id = bytes("tracker id").and_then(tracker_id);
     Ok(reply)
@@ -186,7 +191,15 @@ fn add_dictionaries(peers: &mut Peers, list: &[Value<'_>]) {
 /// counts, in the order of the reply. At most [`MAX_SCRAPE_HASHES`] are
 /// kept.
 pub fn read_scrape(body: &[u8]) -> Result<Vec<(InfoHash, Swarm)>, Error> {
-    let value = dictionary(body)?;
+    read_scrape_worded(body, &message)
+}
+
+/// [`read_scrape`] with another way to make the tracker's text presentable.
+pub(super) fn read_scrape_worded(
+    body: &[u8],
+    wording: &Wording<'_>,
+) -> Result<Vec<(InfoHash, Swarm)>, Error> {
+    let value = dictionary(body, wording)?;
     let files = value
         .get("files")
         .and_then(Value::as_dict)
@@ -207,7 +220,7 @@ pub fn read_scrape(body: &[u8]) -> Result<Vec<(InfoHash, Swarm)>, Error> {
 }
 
 /// The dictionary every reply is, unless it says that the request failed.
-fn dictionary(body: &[u8]) -> Result<Value<'_>, Error> {
+fn dictionary<'a>(body: &'a [u8], wording: &Wording<'_>) -> Result<Value<'a>, Error> {
     let value = bencode::decode(body)?;
     if value.as_dict().is_none() {
         return Err(Error::Malformed("the reply is not a dictionary"));
@@ -217,7 +230,7 @@ fn dictionary(body: &[u8]) -> Result<Value<'_>, Error> {
         .get("failure reason")
         .or_else(|| value.get("failure_reason"));
     if let Some(reason) = failure {
-        let reason = reason.as_bytes().map(message).unwrap_or_default();
+        let reason = reason.as_bytes().map(wording).unwrap_or_default();
         return Err(Error::Failure(if reason.is_empty() {
             "no reason given".to_owned()
         } else {

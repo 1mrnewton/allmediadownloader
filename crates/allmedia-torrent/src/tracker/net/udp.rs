@@ -11,6 +11,7 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::peer_id::random_bytes;
 use crate::tracker::Error;
+use crate::tracker::reply::Wording;
 use crate::tracker::udp::{Family, Request, Response};
 
 /// How long a connection id may be used after it came (BEP 15).
@@ -66,19 +67,21 @@ impl Client {
     /// can take more than two hours, so the caller sets a limit.
     ///
     /// Where the host has addresses of both kinds the IPv4 one is asked, and
-    /// the IPv6 one if there is no way to the first.
+    /// the IPv6 one if there is no way to the first. `wording` is for the
+    /// reason of a tracker that refuses.
     pub(super) async fn ask(
         &self,
         host: &str,
         port: u16,
         request: &Unsent<'_>,
+        wording: &Wording<'_>,
     ) -> Result<Response, Error> {
         let found: Vec<SocketAddr> = lookup_host((host, port)).await?.collect();
         let v4 = found.iter().find(|address| address.is_ipv4());
         let v6 = found.iter().find(|address| address.is_ipv6());
         let mut result = Err(io::Error::new(io::ErrorKind::NotFound, "host not found").into());
         for address in v4.into_iter().chain(v6) {
-            result = self.ask_address(*address, request).await;
+            result = self.ask_address(*address, request, wording).await;
             if !matches!(result, Err(Error::Io { .. })) {
                 break;
             }
@@ -90,12 +93,15 @@ impl Client {
         &self,
         address: SocketAddr,
         request: &Unsent<'_>,
+        wording: &Wording<'_>,
     ) -> Result<Response, Error> {
         if let Some(known) = self.take(address)
             // Another program can have the port by now.
             && let Ok(socket) = open(address, known.port).await
         {
-            let result = self.converse(&socket, address, Some(known), request).await;
+            let result = self
+                .converse(&socket, address, Some(known), request, wording)
+                .await;
             // A tracker that was restarted refuses the ids it gave before.
             if !matches!(result, Err(Error::Failure(_) | Error::Io { .. })) {
                 return result;
@@ -103,7 +109,8 @@ impl Client {
             self.take(address);
         }
         let socket = open(address, 0).await?;
-        self.converse(&socket, address, None, request).await
+        self.converse(&socket, address, None, request, wording)
+            .await
     }
 
     /// Connects if there is no connection id, sends the request, and repeats
@@ -114,11 +121,13 @@ impl Client {
         address: SocketAddr,
         mut connection: Option<Connection>,
         request: &Unsent<'_>,
+        wording: &Wording<'_>,
     ) -> Result<Response, Error> {
         let family = Family::of(&address);
         let mut line = Line {
             socket,
             family,
+            wording,
             buffer: vec![0; MAX_PACKET],
         };
         // A repeated request keeps its transaction id, so that an answer to
@@ -204,6 +213,7 @@ async fn open(address: SocketAddr, port: u16) -> io::Result<UdpSocket> {
 struct Line<'a> {
     socket: &'a UdpSocket,
     family: Family,
+    wording: &'a Wording<'a>,
     buffer: Vec<u8>,
 }
 
@@ -229,7 +239,7 @@ impl Line<'_> {
                 break;
             };
             let packet = &self.buffer[..length?];
-            match Response::read(packet, transaction_id, self.family) {
+            match Response::read_worded(packet, transaction_id, self.family, self.wording) {
                 Ok(response) if response.action() == action => return Ok(Some(response)),
                 Ok(refusal @ Response::Error { .. }) => return Err(refusal.unexpected()),
                 Ok(_)

@@ -23,7 +23,7 @@ use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 
 use super::link::Link;
-use super::reply::{Peers, message};
+use super::reply::{Peers, Wording, message};
 use super::{Announce, Error, Event, MAX_SCRAPE_HASHES, Peer, Reply, Swarm};
 use crate::{InfoHash, PeerId};
 
@@ -388,6 +388,17 @@ impl Response {
     /// The transaction id is looked at first: a packet with another one is
     /// [`Error::TransactionId`] whatever else it holds.
     pub fn read(packet: &[u8], transaction_id: u32, family: Family) -> Result<Self, Error> {
+        Self::read_worded(packet, transaction_id, family, &message)
+    }
+
+    /// [`Response::read`] with another way to make the tracker's text
+    /// presentable.
+    pub(super) fn read_worded(
+        packet: &[u8],
+        transaction_id: u32,
+        family: Family,
+        wording: &Wording<'_>,
+    ) -> Result<Self, Error> {
         let mut reader = Reader::new(packet, 8)?;
         let action = reader.u32();
         let found = reader.u32();
@@ -447,7 +458,7 @@ impl Response {
             }
             action::ERROR => Ok(Self::Error {
                 transaction_id,
-                message: message(reader.rest),
+                message: wording(reader.rest),
             }),
             other => Err(Error::Action(other)),
         }

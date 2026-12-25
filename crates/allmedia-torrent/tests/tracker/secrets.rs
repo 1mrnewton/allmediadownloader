@@ -16,6 +16,61 @@ use crate::{INFO_HASH, LIMIT, UNFINISHED, dead_link, quick};
 const PATH_KEY: &str = "0123456789abcdef";
 const QUERY_KEY: &str = "fedcba9876543210";
 
+/// A message is cut at 300 characters. The key begins shortly before that.
+#[tokio::test]
+async fn a_key_across_the_end_of_a_long_message_is_not_shown() {
+    let tail = format!("/{PATH_KEY}/announce");
+    for before in [270, 284, 290, 296, 299] {
+        let text = format!("{} {PATH_KEY} and more", "x".repeat(before - 1));
+        let shown = format!("{} ***", "x".repeat(before - 1));
+        let shown: String = shown.chars().take(300).collect();
+        let shown = shown.trim_end();
+
+        let body = format!("d14:failure reason{}:{text}e", text.len());
+        let refuses = HttpTracker::start(move |_| ok(body.as_bytes())).await;
+        let udp_text = text.clone();
+        let udp_refuses = UdpTracker::start(move |_, request| {
+            vec![refusal(request, udp_text.clone()).to_bytes()]
+        })
+        .await;
+        for link in [refuses.link(&tail), udp_refuses.link(&tail)] {
+            let mut announcer = quick(&[&[link]]);
+            for error in [
+                announcer.announce(UNFINISHED, LIMIT).await.unwrap_err(),
+                announcer.scrape(&[INFO_HASH], LIMIT).await.unwrap_err(),
+            ] {
+                let Error::AllFailed(errors) = &error else {
+                    panic!("{error:?}");
+                };
+                let Error::Failure(reason) = &errors[0].1 else {
+                    panic!("{error:?}");
+                };
+                assert!(reason.starts_with(shown), "{reason}");
+                assert!(!reason.contains(&PATH_KEY[..1]), "{reason}");
+            }
+        }
+
+        let body = format!("d15:warning message{}:{text}e", text.len());
+        let warns = HttpTracker::start(move |_| ok(body.as_bytes())).await;
+        let mut announcer = quick(&[&[warns.link(&tail)]]);
+        let announced = announcer.announce(UNFINISHED, LIMIT).await.unwrap();
+        let warning = announced.reply.warning.unwrap();
+        assert!(warning.starts_with(shown), "{warning}");
+        assert!(!warning.contains(&PATH_KEY[..1]), "{warning}");
+    }
+}
+
+/// The answer of a UDP tracker that refuses whatever it is asked.
+fn refusal(request: &Request, message: String) -> Response {
+    let (Request::Connect { transaction_id }
+    | Request::Announce { transaction_id, .. }
+    | Request::Scrape { transaction_id, .. }) = request;
+    Response::Error {
+        transaction_id: *transaction_id,
+        message,
+    }
+}
+
 /// Keeps every log line there is, of every crate and level.
 #[derive(Clone, Default)]
 struct Log(Arc<Mutex<String>>);
@@ -88,14 +143,8 @@ async fn no_failure_shows_the_path_or_the_query_of_a_link() {
     })
     .await;
     let udp_echo = UdpTracker::start(|_, request| {
-        let (Request::Connect { transaction_id }
-        | Request::Announce { transaction_id, .. }
-        | Request::Scrape { transaction_id, .. }) = request;
-        let refusal = Response::Error {
-            transaction_id: *transaction_id,
-            message: format!("unknown: {PATH_KEY} {QUERY_KEY}"),
-        };
-        vec![refusal.to_bytes()]
+        let text = format!("unknown: {PATH_KEY} {QUERY_KEY}");
+        vec![refusal(request, text).to_bytes()]
     })
     .await;
     let silent = UdpTracker::start(|_, _| Vec::new()).await;

@@ -169,6 +169,11 @@ impl Peers {
     }
 }
 
+/// Makes the text of a tracker fit to be shown. The readers are handed one of
+/// these, because what a text may repeat of the tracker's link has to come
+/// out while the text is whole: half a key would not be recognised.
+pub(super) type Wording<'a> = dyn Fn(&[u8]) -> String + Sync + 'a;
+
 /// A tracker's text, fit to be shown: of bounded length, on one line, with
 /// U+FFFD for what is not UTF-8.
 pub(super) fn message(bytes: &[u8]) -> String {
