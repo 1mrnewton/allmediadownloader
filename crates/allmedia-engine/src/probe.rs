@@ -250,6 +250,20 @@ fn extended_name(value: &str) -> Option<String> {
 
 /// Splits on `;` outside double quotes.
 fn split_params(value: &str) -> Vec<&str> {
+    let (parts, closed) = split_outside_quotes(value, |_| true);
+    if closed {
+        return parts;
+    }
+    // One quote too many, as in `"19" rack.pdf"; size=3`: a name with a quote
+    // in it that is not escaped. The one that ends it has a `;` or nothing
+    // behind it.
+    split_outside_quotes(value, |rest| rest.is_empty() || rest.starts_with(';')).0
+}
+
+/// Splits on `;` outside double quotes, and says whether the last quotes were
+/// closed. `closes` tells from the text behind a quote whether it can be a
+/// closing one.
+fn split_outside_quotes(value: &str, closes: impl Fn(&str) -> bool) -> (Vec<&str>, bool) {
     let mut parts = Vec::new();
     let mut start = 0;
     let mut quoted = false;
@@ -260,7 +274,7 @@ fn split_params(value: &str) -> Vec<&str> {
                 escaped = true;
                 continue;
             }
-            '"' if !escaped => quoted = !quoted,
+            '"' if !escaped => quoted = !quoted || !closes(value[i + 1..].trim_start()),
             ';' if !quoted => {
                 parts.push(&value[start..i]);
                 start = i + 1;
@@ -270,7 +284,7 @@ fn split_params(value: &str) -> Vec<&str> {
         escaped = false;
     }
     parts.push(&value[start..]);
-    parts
+    (parts, !quoted)
 }
 
 /// A value without the quotes around it, if it has them. The closing one may be

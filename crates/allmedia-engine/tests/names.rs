@@ -144,8 +144,19 @@ async fn quotes_pasted_into_a_quoted_name_do_not_end_it() {
             assert_eq!(from_header(&header).await, wanted, "{header}");
         }
     }
-    let header = "attachment; filename=\"19\" rack.pdf\"";
-    assert_eq!(from_header(header).await, "19_ rack.pdf");
+}
+
+#[tokio::test]
+async fn a_single_quote_pasted_into_a_quoted_name_leaves_the_rest_of_the_header_alone() {
+    for end in ["", ";", "; size=3", " ; size=\"3\""] {
+        let header = format!("attachment; filename=\"19\" rack.pdf\"{end}");
+        assert_eq!(from_header(&header).await, "19_ rack.pdf", "{header}");
+    }
+    let header = "attachment; filename=\"19\" rack.pdf\"; filename*=UTF-8''19%E2%80%B3%20rack.pdf";
+    assert_eq!(from_header(header).await, "19″ rack.pdf");
+    // Where the quotes pair up, a semicolon between two is part of the name.
+    let header = "attachment; filename=\"Say \"no\"; then \"yes\".mp3\"; size=3";
+    assert_eq!(from_header(header).await, "Say _no_; then _yes_.mp3");
 }
 
 #[tokio::test]
