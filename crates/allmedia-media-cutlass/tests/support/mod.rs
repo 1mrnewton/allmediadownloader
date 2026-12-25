@@ -385,6 +385,15 @@ impl Stream {
         }
     }
 
+    /// Reads the first pieces as the one file they were cut from.
+    pub(crate) fn read(&self, pieces: usize) -> Movie {
+        let mut bytes = self.init.clone();
+        for piece in &self.pieces[..pieces] {
+            bytes.extend_from_slice(piece);
+        }
+        read_bytes(&bytes).expect("read the stream")
+    }
+
     /// Writes the pieces into `dir` and returns their paths, the piece that
     /// describes the stream first.
     pub(crate) fn write(&self, dir: &Path) -> Vec<PathBuf> {

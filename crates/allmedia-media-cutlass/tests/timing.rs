@@ -12,7 +12,7 @@ use allmedia_media::{Container, MediaOp, Output};
 
 use support::{
     Movie, ONE_FRAME, PICTURE, PICTURE_SCALE, PIECE_SECONDS, SOUND_SCALE, Stream, aac, h264,
-    listing, read, read_pieces, stream,
+    listing, read, stream,
 };
 
 /// One packet of the fixtures' sound: 1024 samples at 44.1 kHz.
@@ -54,7 +54,7 @@ fn join(name: &str, stream: &Stream) -> Joined {
     support::plain_layout(&result.path, b"isom").expect("a plain file");
     assert_eq!(listing(&dir).len(), paths.len() + 1);
 
-    let input = read_pieces(&paths).expect("read the pieces");
+    let input = stream.read(stream.pieces.len());
     let output = read(&result.path).expect("read back");
     assert_eq!(output.tracks.len(), 2);
     for (got, want) in output.tracks.iter().zip(&input.tracks) {
@@ -120,9 +120,7 @@ impl Joined {
 
 /// The number of the first sample of piece `piece`, of each track.
 fn first_of(stream: &Stream, piece: usize) -> [usize; 2] {
-    let dir = support::scratch("first-of");
-    let paths = stream.write(&dir);
-    let movie = read_pieces(&paths[..=piece]).expect("read the pieces");
+    let movie = stream.read(piece);
     [movie.video().samples.len(), movie.audio().samples.len()]
 }
 
@@ -294,4 +292,53 @@ fn a_track_that_is_away_for_a_while_is_not_a_break() {
         }
     });
     join("away-start", &late).keeps_the_clock("start");
+}
+
+#[test]
+fn larger_overlaps_leave_picture_and_sound_in_step() {
+    const PIECES: usize = 60;
+    for back in [60, 200] {
+        // In both tracks the clock itself steps back. Every step is closed
+        // up, by the same amount in both, and every sample plays in full.
+        let mut both = stream(PIECES, everywhere);
+        both.retime(|piece, track, time| time - ticks(track, back * piece as i64));
+        let firsts: Vec<[usize; 2]> = (0..PIECES).map(|piece| first_of(&both, piece)).collect();
+        let joined = join(&format!("larger-both-{back}"), &both);
+        let [picture, sound] = joined.shifts();
+        for (piece, [first_picture, first_sound]) in firsts.iter().enumerate() {
+            let apart = picture[*first_picture] - sound[*first_sound];
+            assert!(apart.abs() < EXACT, "{back} ms, piece {piece}: {apart}");
+        }
+        let length = PIECES as f64 * PIECE_SECONDS;
+        let got = joined.output.ends();
+        assert!((got - length).abs() < 3.0 * ONE_FRAME, "{back} ms: {got}");
+
+        // In one track the other says that the clock went on. Where a piece
+        // ends, every sample is back at its own time.
+        for stepping in [PICTURE, support::SOUND] {
+            let mut one = stream(PIECES, everywhere);
+            one.retime(|piece, track, time| {
+                time + ticks(track, 100)
+                    - if track == stepping {
+                        ticks(track, back * piece as i64)
+                    } else {
+                        0
+                    }
+            });
+            let joined = join(&format!("larger-{stepping}-{back}"), &one);
+            let [picture, sound] = joined.shifts();
+            let start = picture[0];
+            for piece in 1..=PIECES {
+                let [pictures, sounds] = first_of(&one, piece);
+                for last in [picture[pictures - 1], sound[sounds - 1]] {
+                    assert!(
+                        (last - start).abs() < EXACT,
+                        "track {stepping} by {back} ms, piece {piece}: {last}"
+                    );
+                }
+            }
+            let (got, want) = (joined.output.ends(), joined.input.ends() + start);
+            assert!((got - want).abs() < EXACT, "ends at {got}, not {want}");
+        }
+    }
 }
