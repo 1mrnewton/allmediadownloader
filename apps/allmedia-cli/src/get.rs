@@ -186,10 +186,10 @@ impl Run {
                         continue;
                     };
                     if let Some(before) = saved
-                        && let Some(used) = saved_part_used(before, p)
+                        && let Some(lost) = started_over(before, p)
                     {
                         saved = None;
-                        self.say_resumed(&job, before, used);
+                        self.say_continuing(&job, before, lost);
                     }
                     if saved.is_none() {
                         self.draw(p);
@@ -318,14 +318,16 @@ impl Run {
         );
     }
 
-    fn say_resumed(&mut self, job: &JobView, saved: u64, used: bool) {
-        let total = job.total.map_or("?".into(), ui::bytes);
+    /// The core doesn't say whether the engine used the saved part, so
+    /// unless it is known to be lost, this says only what is known.
+    fn say_continuing(&mut self, job: &JobView, saved: u64, lost: bool) {
         let saved = ui::bytes(saved);
         let path = self.shown(job).display();
-        if used {
-            eprintln!("Resuming {path} ({saved} of {total} saved)");
-        } else {
+        if lost {
             eprintln!("The saved part of {path} ({saved}) can't be used any more; starting over.");
+        } else {
+            let total = job.total.map_or("size unknown".into(), ui::bytes);
+            eprintln!("Downloading {path} ({total}; {saved} saved by the last run)");
         }
     }
 
@@ -356,15 +358,17 @@ impl Run {
     }
 }
 
-/// Whether the download went on from the `saved` bytes, as far as this
-/// progress tells: less than that means the engine started over (the file
-/// changed on the server, or the partial file is gone). `None` while the
-/// engine is still getting ready and reports nothing at all.
-fn saved_part_used(saved: u64, p: &JobProgress) -> Option<bool> {
+/// Whether the engine started over instead of going on from the `saved`
+/// bytes (the file changed on the server, or the partial file is gone), as
+/// far as this first progress tells. Less than `saved` proves it. `false`
+/// means only that nothing shows it: a new start can bring more than a small
+/// saved part before the first report. `None` while the engine is still
+/// getting ready and reports nothing at all.
+fn started_over(saved: u64, p: &JobProgress) -> Option<bool> {
     if p.downloaded >= saved {
-        Some(true)
-    } else if p.downloaded > 0 || p.connections > 0 {
         Some(false)
+    } else if p.downloaded > 0 || p.connections > 0 {
+        Some(true)
     } else {
         None
     }
@@ -427,8 +431,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_first_progress_tells_whether_the_saved_part_was_used() {
-        let used = |downloaded, connections| {
+    fn the_first_progress_can_prove_a_new_start() {
+        let lost = |downloaded, connections| {
             let p = JobProgress {
                 id: allmedia_core::JobId::new(),
                 downloaded,
@@ -437,12 +441,12 @@ mod tests {
                 connections,
                 eta_secs: None,
             };
-            saved_part_used(400, &p)
+            started_over(400, &p)
         };
-        assert_eq!(used(0, 0), None, "the engine isn't ready yet");
-        assert_eq!(used(400, 0), Some(true));
-        assert_eq!(used(450, 2), Some(true));
-        assert_eq!(used(0, 2), Some(false));
-        assert_eq!(used(100, 0), Some(false));
+        assert_eq!(lost(0, 0), None, "the engine isn't ready yet");
+        assert_eq!(lost(400, 0), Some(false));
+        assert_eq!(lost(450, 2), Some(false));
+        assert_eq!(lost(0, 2), Some(true));
+        assert_eq!(lost(100, 0), Some(true));
     }
 }

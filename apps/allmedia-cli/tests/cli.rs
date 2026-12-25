@@ -546,8 +546,8 @@ mod interrupted {
 
         let from = server.state.range_log.lock().unwrap().len();
         let ran = sandbox.run(&args).ok();
-        assert!(ran.err.contains("Resuming "), "{}", ran.err);
-        assert!(ran.err.contains(" of 8.0 MiB saved)"), "{}", ran.err);
+        assert!(ran.err.contains("(8.0 MiB; "), "{}", ran.err);
+        assert!(ran.err.contains(" saved by the last run)"), "{}", ran.err);
         assert!(!ran.err.contains("starting over"), "{}", ran.err);
         let asked = range_starts(&server, from);
         assert!(!asked.is_empty());
@@ -573,6 +573,25 @@ mod interrupted {
 
         let ran = sandbox.run(&args).ok();
         assert!(ran.err.contains("starting over"), "{}", ran.err);
+        assert!(!ran.err.contains("saved by the last run"), "{}", ran.err);
+        assert_eq!(
+            std::fs::read(sandbox.path("out/file.bin")).unwrap(),
+            *server.body
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_small_saved_part_that_is_gone_is_not_claimed_to_be_used() {
+        // The new run is fast enough to pass the saved amount before the
+        // first progress report.
+        let server = serve(ServerConfig::new(64 * MIB)).await;
+        let sandbox = Sandbox::new("small-start-over");
+        let link = server.url();
+        let slow = ["get", link.as_str(), "-c", "2", "-l", "300K"];
+        stop_after(&sandbox, &server, &slow, 600 * KIB).await.ok();
+        std::fs::remove_file(sandbox.path("out/file.bin.amdpart")).unwrap();
+
+        let ran = sandbox.run(&slow[..4]).ok();
         assert!(!ran.err.contains("Resuming"), "{}", ran.err);
         assert_eq!(
             std::fs::read(sandbox.path("out/file.bin")).unwrap(),
@@ -594,7 +613,7 @@ mod interrupted {
         // Without --force the download is finished, but nothing is replaced.
         let without = ["get", link.as_str(), "-o", out.to_str().unwrap()];
         let ran = sandbox.run(&without).fails_with("--force");
-        assert!(ran.err.contains("Resuming "), "{}", ran.err);
+        assert!(ran.err.contains("saved by the last run"), "{}", ran.err);
         assert_eq!(std::fs::read(&out).unwrap(), b"old");
 
         // With it, the finished download only has to move into place.
@@ -615,7 +634,7 @@ mod interrupted {
         *server.state.valid_path.lock().unwrap() = "/elsewhere".into();
         let ran = sandbox.run(&args).fails_with("403");
         assert!(ran.err.contains("Progress kept ("), "{}", ran.err);
-        assert!(!ran.err.contains("Resuming"), "{}", ran.err);
+        assert!(!ran.err.contains("saved by the last run"), "{}", ran.err);
         assert_eq!(sandbox.databases().len(), 1);
     }
 
