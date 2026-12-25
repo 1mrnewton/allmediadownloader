@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  What macOS reads about the app. package.sh fills in the three values that
+  say "package.sh", and adds the parts of opens/ that the app can handle.
+-->
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>All Media Downloader</string>
+	<key>CFBundleExecutable</key>
+	<string>allmedia</string>
+	<key>CFBundleIconFile</key>
+	<string>AllMedia</string>
+	<key>CFBundleIdentifier</key>
+	<string>package.sh</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>All Media Downloader</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>package.sh</string>
+	<key>CFBundleVersion</key>
+	<string>package.sh</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.utilities</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>package.sh</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSHumanReadableCopyright</key>
+	<string>Copyright © 2026 1MrNewton and All Media Downloader contributors. MIT or Apache 2.0.</string>
+</dict>
+</plist>
