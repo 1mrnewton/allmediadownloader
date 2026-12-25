@@ -24,6 +24,9 @@ pub struct Info {
     raw: Vec<u8>,
     info_hash: InfoHash,
     name: String,
+    /// The name that goes to the disk instead of `name`, if `name` was not
+    /// UTF-8: see [`Name::read`].
+    name_escaped: Option<String>,
     piece_length: u64,
     /// Where the piece hashes are in `raw`.
     pieces: Range<usize>,
@@ -106,7 +109,10 @@ impl Info {
             return Err(Error::Unsupported(Unsupported::V2Only));
         }
 
-        let name = text(dict, "name", "name.utf-8")?;
+        let Name {
+            shown: name,
+            escaped: name_escaped,
+        } = name(dict)?;
         check_part(&name, true, true).map_err(Error::UnsafeName)?;
 
         let piece_length = integer(dict, "piece length")?;
@@ -130,6 +136,7 @@ impl Info {
             (Some(_), None) => {
                 let file = File {
                     path: vec![name.clone()],
+                    // On disk the file is the name of the torrent.
                     escaped: None,
                     length: file_length(dict)?,
                     offset: 0,
@@ -164,6 +171,7 @@ impl Info {
             raw: raw.to_vec(),
             info_hash: InfoHash::of(raw),
             name,
+            name_escaped,
             piece_length,
             pieces,
             files,
@@ -184,7 +192,8 @@ impl Info {
     }
 
     /// The name of the torrent: of its file if it has one file, of its folder
-    /// if it has several.
+    /// if it has several. For showing to people; the name to write to is in
+    /// [`safe_path`](Self::safe_path).
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -244,7 +253,8 @@ impl Info {
     /// onto. No two files of a torrent have the same safe path.
     pub fn safe_path(&self, index: usize) -> Option<PathBuf> {
         let file = self.files.get(index).filter(|file| !file.padding)?;
-        let mut path = PathBuf::from(safe_part(&self.name));
+        let name = self.name_escaped.as_ref().unwrap_or(&self.name);
+        let mut path = PathBuf::from(safe_part(name));
         if !self.single_file {
             path.extend(file.on_disk());
         }
@@ -389,22 +399,24 @@ fn utf8_path(dict: &Dict<'_>) -> Option<Vec<String>> {
         .collect()
 }
 
-/// The text under `key`, or under `utf8_key` if that is there and is UTF-8.
+/// The name of the torrent: what is under `name.utf-8` if that is there and
+/// is UTF-8, else what is under `name`.
 ///
 /// Torrents made before UTF-8 was the rule hold names in whatever encoding
 /// their maker used, and some add a second key with the UTF-8 form. Without
-/// one, bytes that are not UTF-8 become U+FFFD: the name is then only good
-/// for showing, but the hashes do not depend on it and the download works.
-fn text(dict: &Dict<'_>, key: &'static str, utf8_key: &str) -> Result<String, Error> {
-    if let Some(text) = dict.get(utf8_key).and_then(Value::as_str) {
-        return Ok(text.to_owned());
+/// one, the name is read as [`Name::read`] says: shown with U+FFFD for what
+/// is not UTF-8, and written to disk with those bytes escaped, so that two
+/// torrents whose names differ only there get a folder each.
+fn name(dict: &Dict<'_>) -> Result<Name, Error> {
+    if let Some(text) = dict.get("name.utf-8").and_then(Value::as_str) {
+        return Ok(Name::read(text.as_bytes()));
     }
     let bytes = dict
-        .get(key)
-        .ok_or(Error::Missing(key))?
+        .get("name")
+        .ok_or(Error::Missing("name"))?
         .as_bytes()
-        .ok_or(Error::WrongType(key))?;
-    Ok(String::from_utf8_lossy(bytes).into_owned())
+        .ok_or(Error::WrongType("name"))?;
+    Ok(Name::read(bytes))
 }
 
 /// Where `part`, a slice borrowed from `whole`, lies in it.
@@ -695,16 +707,54 @@ mod tests {
     }
 
     #[test]
-    fn a_name_that_is_not_utf8_is_read_with_replacement_characters() {
+    fn a_name_that_is_not_utf8_is_shown_with_replacement_characters() {
         // Latin-1 bytes, with no UTF-8 variant beside them.
         let entries = with(single(), "name", Some(Item::from(&b"caf\xe9.txt"[..])));
         let bytes = Item::dict(entries).encode();
         let info = Info::from_bytes(&bytes).unwrap();
         assert_eq!(info.name(), "caf\u{fffd}.txt");
-        assert_eq!(info.safe_path(0), Some(PathBuf::from("caf\u{fffd}.txt")));
+        assert_eq!(info.files()[0].path(), ["caf\u{fffd}.txt"]);
+        // On disk the byte is kept, escaped.
+        assert_eq!(info.safe_path(0), Some(PathBuf::from("caf%E9.txt")));
         // The identity of the torrent is still that of the original bytes.
         assert_eq!(info.info_hash(), InfoHash::of(&bytes));
         assert_eq!(info.as_bytes(), bytes);
+    }
+
+    #[test]
+    fn torrents_whose_names_are_not_utf8_get_a_folder_each() {
+        // "Песни" and "Стихи" in Windows-1251: the same five U+FFFD when
+        // shown, and both would be downloaded into one folder.
+        let named = |name: &[u8]| {
+            let entries = multi(vec![file(3, &["a.txt"])]);
+            parse(with(entries, "name", Some(Item::from(name)))).unwrap()
+        };
+        let one = named(b"\xcf\xe5\xf1\xed\xe8");
+        let two = named(b"\xd1\xf2\xe8\xf5\xe8");
+        assert_eq!(one.name(), two.name());
+        assert_eq!(
+            one.safe_path(0),
+            Some(PathBuf::from("%CF%E5%F1%ED%E8/a.txt"))
+        );
+        assert_eq!(
+            two.safe_path(0),
+            Some(PathBuf::from("%D1%F2%E8%F5%E8/a.txt"))
+        );
+    }
+
+    #[test]
+    fn a_backslash_inside_a_torrent_name_that_is_not_utf8_is_no_separator() {
+        // "表紙" in Shift-JIS.
+        let entries = with(single(), "name", Some(Item::from(&b"\x95\x5c\x8e\x86"[..])));
+        let info = parse(entries).unwrap();
+        assert_eq!(info.name(), "\u{fffd}\u{fffd}\u{fffd}\u{fffd}");
+        assert_eq!(info.safe_path(0), Some(PathBuf::from("%95%5C%8E%86")));
+        // A slash still is one.
+        let entries = with(single(), "name", Some(Item::from(&b"../up\xff"[..])));
+        assert_eq!(
+            parse(entries),
+            Err(Error::UnsafeName(PathProblem::Separator))
+        );
     }
 
     #[test]
