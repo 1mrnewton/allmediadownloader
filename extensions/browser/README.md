@@ -193,8 +193,8 @@ Worth a closer look, because the documentation leaves it open:
   *closed* shadow root of an ordinary element such as a `<div>` (those of the
   page's own elements, `<my-player>`, are opened). Such a player has no
   button, but its stream is listed in the popup and can be sent, unless the
-  site is one of the known services. The app then checks
-  the manifest for protection itself.
+  site is one of the known services. The app then checks the manifest for
+  protection itself.
 - There is no button over a video that fills the screen. The popup lists it.
 - The button on a player comes only with the pointer. The popup has the same
   videos for the keyboard.
