@@ -8,12 +8,16 @@
 //! The crate knows nothing about downloads or windows. See the README for the
 //! protocol, the limits and what is promised.
 
+mod endpoint;
 mod error;
 mod frame;
 mod link;
+mod lock;
 mod message;
 mod request;
+mod sys;
 
+pub use endpoint::Endpoint;
 pub use error::{ClientError, Error, FolderProblem};
 pub use frame::MAX_FRAME;
 pub use message::{Reason, Refusal, Reply, VERSION};
