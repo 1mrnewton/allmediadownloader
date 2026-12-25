@@ -1103,6 +1103,53 @@ fn off(name: &str, fixture: &str, ahead: f64, clips: &[Clip]) -> Vec<(f64, f64)>
     all
 }
 
+/// Joins pictures shown at these times, with no sound, and says when each is
+/// shown. The first is shown when the file starts, and none before it.
+fn alone(name: &str, fixture: &str, pictures: &[f64], long: f64) -> Vec<f64> {
+    let pieces = Pieces::paced(fixture, pictures, 0.0, 0.0, long);
+    let dir = support::scratch(name);
+    let output = pieces.join_silent(&dir);
+    let output = output.unwrap_or_else(|e| panic!("{name}: {e}"));
+    let got = read(&output.path).expect("read back");
+    std::fs::remove_dir_all(&dir).expect("clean up");
+    let shown = got.video().shown();
+    assert_eq!(shown.len(), pictures.len(), "{name}");
+    assert!(shown[0].abs() < EXACT, "{name}: {}", shown[0]);
+    assert!(shown.iter().all(|at| *at >= shown[0]), "{name}: {shown:?}");
+    shown
+}
+
+#[test]
+fn a_gap_between_pictures_alone_is_closed_up_and_leaves_them_in_order() {
+    let paces = [
+        vec![0.0, 0.04, 32.04],
+        vec![0.0, 12.0, 28.0, 37.6, 50.0, 62.0],
+        standing(12, 12.0),
+        [moving(0.0, 1.0), moving(20.0, 21.0), moving(50.0, 52.0)].concat(),
+    ];
+    for (number, pictures) in paces.iter().enumerate() {
+        for (long, each) in [(0.001, "one"), (5.0, "some"), (f64::MAX, "all")] {
+            for fixture in ["plain", "h264", "hevc"] {
+                let name = format!("ts-alone-{number}-{each}-{fixture}");
+                let shown = alone(&name, fixture, pictures, long);
+                let mut sorted = shown.clone();
+                sorted.sort_by(f64::total_cmp);
+                let steps = sorted.windows(2).zip(pictures.windows(2));
+                for (got, want) in steps {
+                    let (got, want) = (got[1] - got[0], want[1] - want[0]);
+                    assert!(got > EXACT, "{name}: {shown:?}");
+                    // In one file nothing is closed up, and where a picture is
+                    // still to be shown there is no gap.
+                    let is_held = (got - want).abs() < EXACT;
+                    let may_close = fixture == "plain" && long < 9.0 && want > 10.0;
+                    assert!(is_held || (may_close && got < 0.1), "{name}: {shown:?}");
+                    assert!(!(is_held && may_close), "{name}: {shown:?}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn a_clip_that_starts_with_a_still_picture_is_in_step() {
     let mut cases = Vec::new();

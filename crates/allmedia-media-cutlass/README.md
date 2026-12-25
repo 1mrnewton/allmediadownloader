@@ -150,11 +150,13 @@ file, in whatever order the tracks lie in it:
   goes on, moves nothing. There is no room for the samples of the overlap, so
   they pass by in an instant, and until they have that track is late.
 - **A hole** of up to ten seconds in which no track has a sample is held.
-  Everything after it plays at its own time.
+  Everything after it plays at its own time. While a picture that was decoded
+  early is still to be shown, there is no hole.
 - **A longer jump forwards, or any other jump back**, is a break in the
   clock. It is closed up by one amount for all tracks: the largest that puts
-  no track's new samples before the end of its old ones. A track that is not
-  in the file is moved with the others.
+  no track's new samples before the end of its old ones, and no new picture
+  before one that is still to be shown. A track that is not in the file is
+  moved with the others.
 
 **Inside a file the times are trusted as they are**, a jump forwards
 included. A file in which a track starts again (a fragment that starts more
@@ -226,8 +228,21 @@ back and forth all the time, the input is refused.
 
 **Pictures may stand for as long as they like.** Times that come in order are
 right, however far apart they are. Where they don't, the other stream is asked
-where it was when the picture started. So damage goes unnoticed, or an unusual
-stream is taken for a damaged one, in these cases:
+where it was when the picture started. At the start of a piece a time may lie
+anywhere when the other stream went there in the same piece, and the last time
+before a clock that goes back is not judged by the one after it. Inside a piece
+no time goes back, however near the other stream is.
+
+**In a stream of video alone** nothing says whether a picture stood for long
+between two pieces or the clock jumped. So the rule for holes holds there too:
+with more than ten seconds between the last picture of one piece and the first
+of the next, the gap is closed up, and the picture before it lasts as long as
+the one before that. Up to ten seconds, and inside a piece, every picture stands
+for as long as it did. Pictures stay in their order, and none lies before the
+start of the file.
+
+Damage goes unnoticed, or an unusual stream is taken for a damaged one, in these
+cases:
 
 | Case | What happens |
 |---|---|
@@ -235,7 +250,8 @@ stream is taken for a damaged one, in these cases:
 | Among pictures that stand long, a wrong time still lies between its neighbours | It is taken as it is |
 | There is no sound, and the last picture's time is wrong by up to a minute | It is taken as it is, and the file is longer by as much |
 | The first picture stands for more than a minute, and neither the sound nor the pictures after it say so | It is shown just before the second |
-| Pictures are stored in another order than they are shown in, the last one is shown long after it is decoded, and there is no sound until then | It is shown soon after the others |
+| Pictures are stored in another order than they are shown in, one more than the rest is shown over ten seconds after it is decoded, and the sound ends together with the pictures before it | That one picture, the last, is shown right after the others. Without any sound, or when the sound was over earlier, it is shown when it says if that is within a minute |
+| Two pieces with clocks of their own overlap by less than a second or so, as clips shorter than that can | One picture or sound at the border may be off by as much as the overlap |
 | The sound ends together with a moving picture, and one more picture comes more than a second after that | It is shown right after the others |
 
 **What is damaged or missing** is left out, and what follows keeps its time:
@@ -354,7 +370,9 @@ cargo test -p allmedia-media-cutlass --test ffprobe -- --ignored   # needs ffpro
   compared with the input's. Then several fragments in one file: exact with
   a steady clock, refused when it starts again. For transport streams: a
   clock that breaks between pieces or turns over, a missing piece, pictures
-  that stand for up to minutes while the sound goes on, and single bits
+  that stand for up to minutes while the sound goes on, clips that start with a
+  still picture on a clock of their own, 1500 mixtures of clips at any pace on
+  clocks that break anywhere, pictures without sound, and single bits
   changed in the times of pictures and sound.
 - `tests/edges.rs`: holes, pieces from the middle, bad and mislabelled
   inputs, protected and turned files, existing outputs, progress.

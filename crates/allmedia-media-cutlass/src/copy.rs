@@ -212,7 +212,7 @@ impl<'a> Reading<'a> {
             };
             let correction = self
                 .clock
-                .sample(track, packet.dts, packet.duration)
+                .sample(track, packet.dts, packet.pts, packet.duration)
                 .map_err(|StartsAgain| {
                     MediaError::unfit(
                         self.samples.path(),
@@ -488,7 +488,7 @@ mod tests {
             .filter_map(|packet| {
                 // Every sample as a file of its own.
                 clock.enter(&[Some(Head::At(packet.dts))]);
-                let correction = clock.sample(0, packet.dts, packet.duration);
+                let correction = clock.sample(0, packet.dts, packet.pts, packet.duration);
                 let correction = correction.expect("a file does not start again");
                 track.take(packet, correction)
             })

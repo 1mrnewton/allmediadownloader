@@ -29,6 +29,10 @@
 //!   tracks, those that are not in the file included. It is the largest that
 //!   puts no track's new samples before the end of its old ones.
 //!
+//! A picture may be decoded long before it is shown, when others are shown
+//! before it that stand for long. Until it is shown nothing has ended: the
+//! time up to there is no hole, and after a break nothing is shown before it.
+//!
 //! Only a track that was in the file before can say that the clock goes on.
 //! One that was away and comes back at the very time it left is no sign of
 //! anything: the clock may have been set back meanwhile.
@@ -99,6 +103,12 @@ struct Track {
     /// When its first sample in the file that is being read starts, on the
     /// output's clock.
     began: Option<Time>,
+    /// How long after its start its first sample is shown.
+    delay: Option<Time>,
+    /// When the sample that is shown last would start with that delay, on the
+    /// output's clock. This is after the track's end when a picture is still to
+    /// be shown long after all that were decoded.
+    waits: Option<Time>,
 }
 
 /// A track at the start of a file.
@@ -136,6 +146,8 @@ impl Clock {
                     place: None,
                     corrected: true,
                     began: None,
+                    delay: None,
+                    waits: None,
                 })
                 .collect(),
         }
@@ -149,8 +161,11 @@ impl Clock {
         if heads.iter().all(Option::is_none) {
             return;
         }
-        for place in self.tracks.iter_mut().filter_map(|t| t.place.as_mut()) {
-            place.furthest = place.furthest.max(place.end);
+        for track in &mut self.tracks {
+            if let Some(place) = track.place.as_mut() {
+                let end = track.waits.map_or(place.end, |waits| waits.max(place.end));
+                place.furthest = place.furthest.max(end);
+            }
         }
         let heads: Vec<Option<Time>> = self
             .tracks
@@ -170,7 +185,7 @@ impl Clock {
     }
 
     /// Takes the next sample of a track and says what to take off its decode
-    /// time, in the track's ticks.
+    /// time, in the track's ticks. `show` is when it is shown.
     ///
     /// The times inside a file may step back by [`ROUNDING`], and further
     /// when the length of the sample before was overstated: up to the whole
@@ -180,6 +195,7 @@ impl Clock {
         &mut self,
         track: usize,
         decode: i64,
+        show: i64,
         duration: u32,
     ) -> Result<i64, StartsAgain> {
         let track = &mut self.tracks[track];
@@ -192,7 +208,10 @@ impl Clock {
         {
             return Err(StartsAgain);
         }
+        let delay = on_output(show) - starts;
         track.began.get_or_insert(starts);
+        let waits = starts + delay - *track.delay.get_or_insert(delay);
+        track.waits = track.waits.max(Some(waits));
         track.place = Some(Place {
             first: match track.place {
                 Some(place) if !track.corrected => place.first,
@@ -382,7 +401,7 @@ mod tests {
     fn sample(clock: &mut Clock, track: usize, at: i64, length: i64) -> Result<i64, StartsAgain> {
         let scale = SCALES[track];
         let length = u32::try_from(length * scale).expect("a length");
-        let off = clock.sample(track, at * scale, length)?;
+        let off = clock.sample(track, at * scale, at * scale, length)?;
         Ok(off / scale)
     }
 
@@ -401,6 +420,30 @@ mod tests {
             let runs = [(PICTURE, start, start + 105), (SOUND, start, start + 95)];
             assert_eq!(file(&mut clock, &runs), [0; 2], "{number}");
         }
+    }
+
+    #[test]
+    fn a_picture_that_waits_to_be_shown_ends_no_file() {
+        // Pictures of 100 ms, each shown 100 ms after it is decoded, but for
+        // the last of the file. Then one that is decoded this late.
+        let enter = |last: i64, next: i64| {
+            let mut clock = Clock::new([1000]);
+            for (decode, show) in [(0, 100), (100, 200), (200, last)] {
+                assert_eq!(clock.sample(0, decode, show, 100), Ok(0));
+            }
+            clock.enter(&[Some(Head::At(next))]);
+            clock.sample(0, next, next + 100, 100)
+        };
+        // Nothing is shown for more than ten seconds.
+        assert_eq!(enter(300, 10_300), Ok(0));
+        assert_eq!(enter(300, 10_301), Ok(10_001));
+        // One is still to be shown shortly before that, or then.
+        for last in [500, 5000, 20_000] {
+            assert_eq!(enter(last, 10_301), Ok(0), "{last}");
+        }
+        // After a break none is shown before it.
+        assert_eq!(enter(20_000, -50_000), Ok(-50_000 - 19_900));
+        assert_eq!(enter(300, -50_000), Ok(-50_000 - 300));
     }
 
     #[test]
@@ -570,7 +613,7 @@ mod tests {
         let mut clock = Clock::new([1000]);
         for number in 0..5 {
             clock.enter(&[Some(Head::At(500))]);
-            assert_eq!(clock.sample(0, 500, 40), Ok(-40 * number));
+            assert_eq!(clock.sample(0, 500, 500, 40), Ok(-40 * number));
         }
     }
 
@@ -584,7 +627,7 @@ mod tests {
             (Head::FollowsOn, 40, -780),
         ] {
             clock.enter(&[Some(head)]);
-            assert_eq!(clock.sample(0, decode, 40), Ok(off), "{head:?}");
+            assert_eq!(clock.sample(0, decode, decode, 40), Ok(off), "{head:?}");
         }
     }
 

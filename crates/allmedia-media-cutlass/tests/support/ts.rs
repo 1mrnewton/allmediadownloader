@@ -326,6 +326,20 @@ impl Pieces {
         self.0[0].splice(0..0, packets.iter().copied());
     }
 
+    /// Joins the pictures alone, with no sound in the stream.
+    pub(crate) fn join_silent(&self, dir: &Path) -> Result<MediaOutput, MediaError> {
+        let silent = self.0.iter().map(|piece| {
+            let packets = packets_of(piece).iter();
+            let pictures = packets.filter(|packet| pid(packet.as_slice()) != SOUND);
+            pictures.flatten().copied().collect()
+        });
+        let mut op = join(Self(silent.collect()).write(dir), dir, Container::Mp4);
+        if let MediaOp::JoinSegments { streams, .. } = &mut op {
+            streams.truncate(1);
+        }
+        run(op)
+    }
+
     /// Joins the pieces with the picture and the sound of a fixture.
     pub(crate) fn join(&self, dir: &Path) -> Result<MediaOutput, MediaError> {
         run(join(self.write(dir), dir, Container::Mp4))
