@@ -24,6 +24,10 @@ pub enum JsError {
     /// The script threw and did not catch it. Running out of stack in a
     /// runaway recursion arrives here too, as the language's own
     /// `RangeError`.
+    ///
+    /// The script chooses all three texts. They are cut to 256 bytes for the
+    /// name and 8 KiB each for message and stack, and are read without
+    /// running any of the script's code.
     Exception {
         /// The error's `name`, such as `TypeError`. Empty when the thrown
         /// value was not an `Error` object.
@@ -54,8 +58,9 @@ pub enum JsError {
     /// [`call`](crate::Sandbox::call) was given a name that is not a plain
     /// identifier, or that does not name a function in the sandbox.
     NotAFunction(String),
-    /// An earlier call hit the time or memory limit. The engine is gone; this
-    /// sandbox will not run anything again. Create a new one.
+    /// An earlier call hit the time or memory limit, or the sandbox's thread
+    /// stopped unexpectedly. The engine is gone; this sandbox will not run
+    /// anything again. Create a new one.
     Poisoned,
 }
 
