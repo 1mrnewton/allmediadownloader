@@ -1,7 +1,9 @@
-//! BitTorrent data formats, with no I/O.
+//! BitTorrent: its data formats and messages, and a client for trackers.
 //!
-//! Everything here works on bytes the caller already holds: nothing opens a
-//! file, a socket or a clock, and nothing needs an async runtime.
+//! Everything but the tracker client works on bytes the caller already
+//! holds: it opens no file, socket or clock and needs no async runtime. The
+//! client is behind the cargo feature `net`, which is on by default. Without
+//! that feature the crate does no I/O at all and depends on `ring` only.
 //!
 //! - [`bencode`]: the encoding every BitTorrent structure uses. A decoder
 //!   that borrows from its input and keeps the exact bytes of every value,
@@ -9,8 +11,12 @@
 //! - [`metainfo`]: `.torrent` files, single-file and multi-file, with
 //!   tracker tiers and web seeds, and file paths that are safe to write to.
 //! - [`magnet`]: magnet links, parsed and printed.
+//! - [`tracker`]: what clients and trackers say to each other over HTTP and
+//!   UDP, the order trackers are asked in, and with the feature `net` the
+//!   `Announcer`, which does the asking.
 //!
-//! The three share [`InfoHash`], the 20-byte name of a torrent.
+//! They share [`InfoHash`], the 20-byte name of a torrent, and [`PeerId`],
+//! the 20-byte name of a client.
 //!
 //! ```
 //! use allmedia_torrent::{Magnet, Metainfo};
@@ -44,9 +50,10 @@ pub mod tracker;
 pub use info_hash::{InfoHash, ParseInfoHashError};
 pub use magnet::Magnet;
 pub use metainfo::{Info, Metainfo};
-pub use peer_id::PeerId;
+pub use peer_id::{NoRandomBytes, PeerId};
 
-/// Runs the examples of the README as tests, so they cannot go stale.
-#[cfg(doctest)]
+/// Runs the examples of the README as tests, so they cannot go stale. One of
+/// them needs the feature `net`.
+#[cfg(all(doctest, feature = "net"))]
 #[doc = include_str!("../README.md")]
 struct ReadmeExamples;
