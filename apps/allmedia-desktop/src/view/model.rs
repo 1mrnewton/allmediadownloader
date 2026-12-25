@@ -224,7 +224,8 @@ impl Row {
     }
 
     /// Whether the row only tells of something past: nothing is under way
-    /// or waiting, and taking the row away loses nothing.
+    /// or waiting, and taking the row away loses nothing. Every other row
+    /// leaves the list only after a question.
     pub(super) fn is_record(&self) -> bool {
         matches!(self.state(), State::Done | State::Failed) && !self.loses_data_when_removed()
     }
@@ -1037,30 +1038,31 @@ impl Downloads {
     }
 
     /// What is asked before these downloads leave the list, or `None` when
-    /// nothing would be lost and nothing is asked.
+    /// all of them are records and nothing is asked.
     pub(super) fn remove_question(&self, ids: &[JobId]) -> Option<Question> {
-        let losing = self.those(ids, Row::loses_data_when_removed);
+        let losing = self.those(ids, |row| !row.is_record());
+        if losing.is_empty() {
+            return None;
+        }
         let only = match self.those(ids, |_| true)[..] {
             [row] => Some(row.name()),
             _ => None,
         };
         let on_disk = losing.iter().map(|row| row.job.downloaded).sum();
-        // One that failed with nothing on disk isn't finished either. But it
-        // does not stop: it has.
+        // One that failed with nothing on disk isn't finished either, and is
+        // counted with those that are there with something.
         let unfinished = if on_disk > 0 {
             self.those(ids, |row| row.state() != State::Done).len()
         } else {
             losing.len()
         };
-        (!losing.is_empty()).then(|| {
-            words::remove_question(
-                ids.len(),
-                only.as_deref(),
-                unfinished,
-                on_disk,
-                self.with_file(ids).len(),
-            )
-        })
+        Some(words::remove_question(
+            ids.len(),
+            only.as_deref(),
+            unfinished,
+            on_disk,
+            self.with_file(ids).len(),
+        ))
     }
 
     /// What is asked before the files of these finished downloads are
@@ -2500,11 +2502,24 @@ mod tests {
         assert!(loses(failed(), 1));
         // Under way: bytes arrive before the window hears of them.
         assert!(loses(JobState::Downloading, 0));
+    }
 
-        // Each of these has 250 bytes on disk.
-        let (list, ids) = list_of(&[JobState::Completed, JobState::Paused]);
-        assert!(list.remove_question(&ids[..1]).is_none());
-        assert!(list.remove_question(&ids).is_some());
+    #[test]
+    fn no_unfinished_download_leaves_without_a_question() {
+        for state in every_state() {
+            for downloaded in [0, 250] {
+                let (mut list, ids) = list_of(&[state.clone(), JobState::Completed]);
+                list.rows[0].job.downloaded = downloaded;
+                // What failed with nothing on disk has nothing left to lose.
+                let is_over = state == JobState::Completed || state == failed() && downloaded == 0;
+                for ids in [&ids[..1], &ids] {
+                    let question = list.remove_question(ids);
+                    assert_eq!(question.is_none(), is_over, "{state:?} with {downloaded}");
+                }
+            }
+        }
+        let (list, ids) = list_of(&[JobState::Completed]);
+        assert!(list.remove_question(&ids).is_none());
         assert!(list.remove_question(&[]).is_none());
     }
 

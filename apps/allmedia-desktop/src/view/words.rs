@@ -45,7 +45,8 @@ pub(super) fn queue_place(place: usize) -> String {
 
 /// What is asked before `count` downloads leave the list, of which `losing`
 /// have not finished and take the `on_disk` bytes they have with them. `only`
-/// is the name of a single one. `files` of them are finished and keep their
+/// is the name of a single one. Those without a byte on disk take only their
+/// links with them. `files` of them are finished and keep their
 /// files unless the checkbox says otherwise.
 pub(super) fn remove_question(
     count: usize,
@@ -66,7 +67,12 @@ pub(super) fn remove_question(
         (None, false) => format!("{} of them aren’t", format::count(losing)),
     };
     let body = if on_disk == 0 {
-        format!("{who} finished and will stop.")
+        let (them, links) = if one {
+            ("it", "its link")
+        } else {
+            ("them", "their links")
+        };
+        format!("{who} finished. To get {them} later, add {links} again.")
     } else {
         let have = if one { "it has" } else { "they have" };
         let size = format::size(on_disk);
@@ -579,7 +585,10 @@ mod tests {
                 false
             )
         );
-        assert_eq!(one(0).1, "This download isn’t finished and will stop.");
+        assert_eq!(
+            one(0).1,
+            "This download isn’t finished. To get it later, add its link again."
+        );
         let several =
             |losing, on_disk, files| said(remove_question(3, None, losing, on_disk, files));
         assert_eq!(
@@ -601,7 +610,7 @@ mod tests {
         );
         assert_eq!(
             several(2, 0, 1).1,
-            "2 of them aren’t finished and will stop."
+            "2 of them aren’t finished. To get them later, add their links again."
         );
         assert_eq!(delete_question(1, Some("a.zip")).title, "Delete “a.zip”?");
         assert_eq!(delete_question(3, None).title, "Delete 3 files?");

@@ -407,8 +407,6 @@ struct Press {
     row: JobId,
     at: Instant,
     position: Point<Pixels>,
-    /// It took its row away.
-    removed: bool,
     /// It was Retry, or came after it on its spot, and the pointer has not
     /// left that spot since.
     retried: bool,
@@ -457,18 +455,14 @@ impl Presses {
     }
 
     /// A press of the button that takes this row away. Returns whether it
-    /// does.
+    /// was meant to.
     fn removes(&mut self, row: &Row, press: Press) -> bool {
         let press = self.after_retry(press);
-        let removed = self.is_meant(row, press);
+        let is_meant = self.is_meant(row, press);
         // One that does nothing counts as one more of the button before: a
-        // hand may go on pressing Retry. Only after a removal the time runs
-        // on, or a hand that clears the list would never get past this row.
-        let clears = self.last.is_some_and(|last| press.follows_removal(last));
-        if removed || !clears {
-            self.last = Some(Press { removed, ..press });
-        }
-        removed
+        // hand may go on pressing Retry.
+        self.note(press);
+        is_meant
     }
 
     fn is_meant(&self, row: &Row, press: Press) -> bool {
@@ -477,11 +471,6 @@ impl Presses {
         }
         let is_new = |then: Option<Instant>| then.is_some_and(|then| press.is_soon_after(then));
         match self.last.filter(|&last| press.is_on_spot_of(last)) {
-            // The row that stood here is gone and this one has its place.
-            // Clearing the list goes on up to a row with something to lose.
-            Some(last) if press.follows_removal(last) => {
-                last.row != press.row && !row.loses_data_when_removed()
-            }
             // Meant for the button that stood here: too soon after it, or
             // while the row still changes from it. A server can take its
             // time.
@@ -509,17 +498,12 @@ impl Press {
             row,
             at: Instant::now(),
             position: click.position(),
-            removed: false,
             retried: false,
         }
     }
 
     fn is_soon_after(self, then: Instant) -> bool {
         self.at.duration_since(then) < Self::SOON
-    }
-
-    fn follows_removal(self, last: Self) -> bool {
-        last.removed && self.is_soon_after(last.at) && self.is_on_spot_of(last)
     }
 
     fn follows_retry(self, last: Self) -> bool {
@@ -704,7 +688,6 @@ mod tests {
             row: row.job.id,
             at,
             position: point(px(1085.), px(110.)),
-            removed: false,
             retried: false,
         }
     }
@@ -907,31 +890,6 @@ mod tests {
             assert!(!removes(presses, ms), "{ms} ms");
         }
         assert!(removes(Presses::default(), 1000));
-    }
-
-    #[test]
-    fn a_steady_hand_clears_row_after_row() {
-        let start = Instant::now();
-        let mut presses = Presses::default();
-        let mut at = start;
-        // Whether the next press, 300 ms after the one before, takes the
-        // row away.
-        let mut next = |row: &Row| {
-            at += Duration::from_millis(300);
-            presses.removes(row, press(row, at))
-        };
-        for _ in 0..6 {
-            assert!(next(&row(JobState::Paused, 0)));
-        }
-        // The core has yet to take a row off: it is not asked twice.
-        let slow = row(JobState::Completed, 1000);
-        assert!(next(&slow) && !next(&slow));
-        assert!(next(&row(JobState::Queued, 0)));
-        // This one has something to lose, and came under a moving hand.
-        // Once it has been there for a second, a press is about it.
-        let started = row(JobState::Paused, 250);
-        let pressed = [(); 4].map(|()| next(&started));
-        assert_eq!(pressed, [false, false, false, true]);
     }
 
     #[test]

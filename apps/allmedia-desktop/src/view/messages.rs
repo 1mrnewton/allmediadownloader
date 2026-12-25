@@ -103,8 +103,8 @@ impl MainView {
         cx.notify();
     }
 
-    /// Takes these downloads off the list. It asks first when one of them is
-    /// running, or has data on disk that would go with it.
+    /// Takes these downloads off the list. It asks first when one of them has
+    /// not finished.
     pub(super) fn ask_to_remove(
         &mut self,
         ids: &[JobId],

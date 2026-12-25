@@ -7,7 +7,9 @@ use std::{path::PathBuf, thread, time::Instant};
 use allmedia_core::{Core, CoreConfig, FailureKind, JobDetails, JobProgress, JobState};
 use allmedia_ipc::Link;
 use allmedia_testkit::{Server, ServerConfig, serve};
-use gpui::{Entity, Modifiers, MouseButton, Pixels, TestAppContext, VisualTestContext, px, size};
+use gpui::{
+    Entity, Modifiers, MouseButton, Pixels, TestAppContext, VisualTestContext, point, px, size,
+};
 use tokio::runtime::Runtime;
 
 use super::{commands::Command, model::Area, *};
@@ -92,6 +94,11 @@ impl Screen<'_> {
 
     /// Puts a download in the list that the core knows nothing about.
     fn show(&mut self, name: &str, state: JobState) -> JobId {
+        self.show_with(name, state, 250)
+    }
+
+    /// The same, with this many bytes on disk.
+    fn show_with(&mut self, name: &str, state: JobState, downloaded: u64) -> JobId {
         let job = JobView {
             id: JobId::new(),
             url: format!("https://bob:hunter2@files.test/{name}?token=tok3n"),
@@ -99,7 +106,7 @@ impl Screen<'_> {
             dest: (state == JobState::Completed).then(|| PathBuf::from("/nowhere").join(name)),
             state,
             total: Some(1000),
-            downloaded: 250,
+            downloaded,
             created_at: 0,
             details: JobDetails::default(),
         };
@@ -479,6 +486,40 @@ fn removing_a_running_download_asks_first(cx: &mut TestAppContext) {
     screen.keys("tab enter");
     assert_eq!(screen.asks(), None);
     screen.until("the row to go", |view| view.list.get(id).is_none());
+}
+
+#[gpui::test]
+fn a_download_without_a_byte_is_not_dropped_without_a_question(cx: &mut TestAppContext) {
+    let mut screen = open("remove-empty", cx);
+    // Waiting its turn, stopped before it began, waiting for the server.
+    for (name, state) in [
+        ("a.zip", JobState::Queued),
+        ("b.zip", JobState::Paused),
+        ("c.zip", JobState::Probing),
+    ] {
+        let id = screen.show_with(name, state, 0);
+        screen.select(&[id]);
+        screen.focus_list();
+        screen.keys("delete");
+        let question = format!("Remove “{name}”?");
+        assert_eq!(screen.asks(), Some(question));
+        screen.keys("escape");
+        assert_eq!(screen.asks(), None);
+        assert!(screen.read(|view| view.list.get(id).is_some()));
+    }
+
+    // Cancel, the button before More, is the only one on a row that removes.
+    screen.point_at("row c.zip");
+    let more = screen.place("more c.zip");
+    let cancel = more.center() - point(more.size.width + px(4.), px(0.));
+    // A press on a button that has only just come there is ignored.
+    screen.until("the row to have stood for a second", |view| {
+        let moved = view.list.get(view.order()[0]).unwrap().remove_moved;
+        moved.is_none_or(|then| then.elapsed() > Duration::from_secs(1))
+    });
+    screen.cx.simulate_click(cancel, Modifiers::default());
+    screen.cx.run_until_parked();
+    assert_eq!(screen.asks().as_deref(), Some("Remove “c.zip”?"));
 }
 
 #[gpui::test]
