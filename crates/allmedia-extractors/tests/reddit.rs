@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use allmedia_extract::{
     ExtractCx, ExtractError, Extraction, PatchSet, Url,
-    types::{Format, FormatKind, MediaInfo, Protocol},
+    types::{Format, FormatKind, MediaInfo, PlaylistEntry, Protocol},
 };
 use allmedia_net::{Net, NetConfig};
 use allmedia_testkit::{Page, PageServer, serve_pages, serve_pages_logged};
@@ -17,6 +17,7 @@ const CROSSPOST: &str = include_str!("fixtures/reddit-embed-crosspost.html");
 const GONE: &str = include_str!("fixtures/reddit-embed-gone.html");
 const JSON: &str = include_str!("fixtures/reddit-video.json");
 const GIF: &str = include_str!("fixtures/reddit-gif.json");
+const GALLERY: &str = include_str!("fixtures/reddit-gallery.json");
 
 const LINK: &str = "https://www.reddit.com/r/aww/comments/1abc23/a_slug/";
 const EMBED_PATH: &str = "/embed/r/aww/comments/1abc23/";
@@ -48,6 +49,15 @@ async fn from_pages_logged(
     link: &str,
     pages: Vec<Page>,
 ) -> (Result<Extraction, ExtractError>, PageServer) {
+    from_pages_as(None, link, pages).await
+}
+
+/// [`from_pages_logged`] with this `user_agent` in the patch set.
+async fn from_pages_as(
+    agent: Option<&str>,
+    link: &str,
+    pages: Vec<Page>,
+) -> (Result<Extraction, ExtractError>, PageServer) {
     let pages = pages.into_iter().map(|mut page| {
         if page.path.starts_with('/') {
             page.path.insert_str(0, "http://site.test");
@@ -64,6 +74,9 @@ async fn from_pages_logged(
     patches.set("reddit", "embed_base", "http://site.test/embed".into());
     patches.set("reddit", "web_base", "http://site.test/web".into());
     patches.set("reddit", "video_base", "http://v.redd.it".into());
+    if let Some(agent) = agent {
+        patches.set("reddit", "user_agent", agent.into());
+    }
     let config = NetConfig {
         proxy: Some(Url::parse(&server.base).expect("url")),
         ..config()
@@ -438,6 +451,61 @@ async fn video_link_without_its_post() {
         assert_eq!(server.requests_to(HLS).len(), 1, "{status}");
         assert_eq!(server.requests_to(DASH).len(), 1, "{status}");
     }
+}
+
+/// Reddit gets one answer to who asks: for the post, the manifests, and the
+/// download, which goes by the headers of the media.
+#[tokio::test]
+async fn a_patched_user_agent_counts_for_every_request() {
+    let agent = "patched-agent/9";
+    let direct = "https://v.redd.it/vid0example1";
+    let clip = "http://v.redd.it/link/1gall01/asset/bclip4/HLSPlaylist.m3u8";
+    for (link, pages, is_refused) in [
+        (direct, vec![manifest(HLS, master("one"))], false),
+        (direct, vec![manifest(HLS, "").with_status(403)], true),
+        (
+            LINK,
+            vec![
+                Page::new(EMBED_PATH, "text/html", EMBED),
+                manifest(PLAYER_HLS, master("one")),
+            ],
+            false,
+        ),
+        (
+            LINK,
+            vec![
+                Page::new(JSON_PATH, "application/json", GALLERY),
+                manifest(clip, master("one")),
+            ],
+            false,
+        ),
+    ] {
+        let (found, server) = from_pages_as(Some(agent), link, pages).await;
+        let info = match found {
+            Ok(Extraction::Media(info)) => Some(info),
+            Ok(Extraction::Playlist(list)) => list.entries.into_iter().find_map(|e| match e {
+                PlaylistEntry::Media(info) => Some(info),
+                PlaylistEntry::Url { .. } => None,
+            }),
+            _ => None,
+        };
+        assert_eq!(info.is_none(), is_refused);
+        if let Some(info) = info {
+            assert_eq!(info.http_headers["User-Agent"], agent);
+        }
+        // The post or the lookup of it, the playlist, and once more: its first
+        // quality, or the reason of the refusal.
+        let log = server.request_log.lock().expect("log");
+        assert!(log.len() >= 3, "{log:?}");
+        for request in log.iter() {
+            let sent = request.header("user-agent");
+            assert_eq!(sent, Some(agent), "{}", request.path);
+        }
+    }
+    // The app's own needs no header.
+    let pages = vec![manifest(HLS, master("one"))];
+    let info = media(from_pages(direct, pages).await);
+    assert!(info.http_headers.is_empty());
 }
 
 /// Where Reddit says which post a video belongs to, both links to the video

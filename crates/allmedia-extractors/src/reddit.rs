@@ -146,7 +146,20 @@ async fn post(
     community: Option<&str>,
     id: &str,
 ) -> Result<Extraction, ExtractError> {
-    streams::open(cx, read_post(cx, community, id).await?).await
+    let mut found = read_post(cx, community, id).await?;
+    match &mut found {
+        Extraction::Media(info) => info.http_headers.extend(media_headers(cx)),
+        Extraction::File(file) => file.http_headers.extend(media_headers(cx)),
+        Extraction::Playlist(list) => {
+            for entry in &mut list.entries {
+                if let PlaylistEntry::Media(info) = entry {
+                    info.http_headers.extend(media_headers(cx));
+                }
+            }
+        }
+        _ => {}
+    }
+    streams::open(cx, found).await
 }
 
 /// Fetches a post: its embed page, then its JSON form if the embed page has
@@ -222,6 +235,7 @@ async fn video(cx: &ExtractCx, id: &str, link: &Url) -> Result<Extraction, Extra
     }
     let title = format!("Reddit video {id}");
     let mut info = new_media(ID, id, title, link.clone(), formats);
+    info.http_headers.extend(media_headers(cx));
     let manifest = info.formats.first().map(|f| f.url.clone());
     match (
         streams::open_video_until(cx, &mut info, is_turned_away).await,
@@ -352,6 +366,12 @@ fn headers(cx: &ExtractCx) -> Vec<(&str, &str)> {
         "" => Vec::new(),
         agent => vec![("User-Agent", agent)],
     }
+}
+
+/// [`headers`] for what a post holds: its manifests, and the download itself.
+fn media_headers(cx: &ExtractCx) -> impl Iterator<Item = (String, String)> {
+    let headers = headers(cx).into_iter();
+    headers.map(|(name, value)| (name.to_owned(), value.to_owned()))
 }
 
 /// Turns an error status into its own kind.
