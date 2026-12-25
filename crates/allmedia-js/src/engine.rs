@@ -202,6 +202,15 @@ impl Engine {
             if self.lost_failures.get() > 0 {
                 outcome = Err(JsError::MemoryLimit);
             }
+            // Where the engine queues a promise callback it does not check
+            // that there was memory for it: the callback is dropped and the
+            // error it raised stays behind in the context, belonging to
+            // nobody. Everything this call threw has been taken out by now,
+            // so whatever is still there is such a leftover.
+            let left_behind = ctx.catch();
+            if left_behind.type_of() != Type::Uninitialized && is_out_of_memory(&left_behind) {
+                outcome = Err(JsError::MemoryLimit);
+            }
             // An interrupted call is out of time whatever it seemed to
             // return: something in it was cut short.
             if watch.ran_out() {
