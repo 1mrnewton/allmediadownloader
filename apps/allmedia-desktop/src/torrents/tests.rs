@@ -538,6 +538,17 @@ fn rows_stay_under_the_pointer_when_a_message_comes_and_goes(cx: &mut TestAppCon
 }
 
 #[gpui::test]
+fn a_name_that_was_cut_is_part_of_its_row(cx: &mut TestAppContext) {
+    let long = "a name that goes on and on ".repeat(8) + "to its end.mkv";
+    let mut sheet = open(torrent(&[(&long, MB), ("short.mkv", MB)]), cx);
+    // Its tooltip lies over it and takes no press.
+    sheet.click("node 1");
+    assert_eq!(sheet.files(), Some(vec![1]));
+    let (row, below) = (sheet.bounds("node 1"), sheet.bounds("node 2"));
+    assert_eq!(row.size, below.size);
+}
+
+#[gpui::test]
 fn the_smallest_window_keeps_the_header_and_the_buttons(cx: &mut TestAppContext) {
     let mut sheet = open(many(50), cx);
     sheet.make_window_smallest();

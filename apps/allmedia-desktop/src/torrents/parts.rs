@@ -65,7 +65,6 @@ pub(super) fn message(danger: bool, text: String, t: &Theme) -> Div {
         .flex()
         .flex_none()
         .gap(px(SP_8))
-        .mb(px(SP_8))
         .px(px(SP_12))
         .py(px(SP_8))
         .rounded(px(R_MD))

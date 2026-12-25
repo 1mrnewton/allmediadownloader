@@ -4,9 +4,9 @@
 use std::{ops::Range, path::PathBuf, time::Duration};
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Context, DismissEvent, Div, EventEmitter,
-    FocusHandle, Focusable, IntoElement, KeyDownEvent, Pixels, Render, ScrollHandle, SharedString,
-    Stateful, Window, canvas, div, ease_out_quint, point, prelude::*, px, quadratic,
+    Animation, AnimationExt, AnyElement, App, AvailableSpace, Context, DismissEvent, Div,
+    EventEmitter, FocusHandle, Focusable, IntoElement, KeyDownEvent, Pixels, Render, ScrollHandle,
+    SharedString, Stateful, Window, div, ease_out_quint, point, prelude::*, px, quadratic, size,
 };
 
 use super::{
@@ -102,8 +102,8 @@ pub(crate) struct TorrentSheet {
     scroll: ScrollHandle,
     list_at: Place,
     order_at: Place,
-    /// Where the list was in the last frame.
-    list_was: Pixels,
+    /// The height that the message took in the last frame.
+    message_h: Pixels,
 }
 
 impl EventEmitter<TorrentEvent> for TorrentSheet {}
@@ -156,7 +156,7 @@ impl TorrentSheet {
             scroll: ScrollHandle::new(),
             list_at: Place::default(),
             order_at: Place::default(),
-            list_was: px(0.),
+            message_h: px(0.),
         };
         // When a mouse press opens it, the element under the pointer would
         // take the focus back.
@@ -466,17 +466,20 @@ impl TorrentSheet {
         self.scroll.set_offset(point(offset.x, y));
     }
 
-    /// Runs after a layout. A message comes and goes above the rows, by a
-    /// tick in one of them. Where the message is out of sight, the rows stay
-    /// under the pointer.
-    fn hold_still(&mut self, cx: &mut Context<Self>) {
-        let now = self.list_at.get();
-        let before = std::mem::replace(&mut self.list_was, now);
+    /// A message comes and goes above the rows, by a tick in one of them.
+    /// Where the message is out of sight, the rows stay under the pointer. This
+    /// comes before the layout, so that no frame shows them anywhere else.
+    fn hold_still(&mut self, t: &Theme, window: &mut Window, cx: &mut App) {
+        let now = self.message(t).map_or(px(0.), |message| {
+            let width = px(SHEET_W - 2. * (BORDER + SP_16));
+            let room = size(width.into(), AvailableSpace::MinContent);
+            let mut message = message.into_any_element();
+            message.layout_as_root(room, window, cx).height
+        });
+        let change = now - std::mem::replace(&mut self.message_h, now);
         let offset = self.scroll.offset();
-        if now != before && before + offset.y < px(0.) {
-            let y = offset.y - (now - before);
-            self.scroll.set_offset(point(offset.x, y));
-            cx.notify();
+        if change != px(0.) && self.list_at.get() + offset.y < px(0.) {
+            self.scroll.set_offset(point(offset.x, offset.y - change));
         }
     }
 
@@ -510,15 +513,12 @@ impl TorrentSheet {
     }
 
     fn body(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> Div {
-        let message = self
-            .message_text()
-            .map(|text| parts::message(!self.listed, text, t).debug_selector(|| "message".into()));
         let content = div()
             .flex()
             .flex_col()
             .px(px(SP_16))
             .py(px(SP_8))
-            .children(message)
+            .children(self.message(t))
             .child(parts::section(words::FILES, words::selected(&self.tree), t))
             .child(self.list(t, window, cx))
             .child(self.order(t, cx));
@@ -539,6 +539,14 @@ impl TorrentSheet {
                     .track_scroll(&self.scroll)
                     .child(content),
             )
+    }
+
+    /// The message with the room under it.
+    fn message(&self, t: &Theme) -> Option<Div> {
+        let text = self.message_text()?;
+        let message = parts::message(!self.listed, text, t);
+        let message = message.debug_selector(|| "message".into());
+        Some(div().flex_none().pb(px(SP_8)).child(message))
     }
 
     /// The box for all files, then the tree. Only the rows in sight are drawn:
@@ -748,15 +756,7 @@ impl Render for TorrentSheet {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::of(cx);
         let tallest = window.viewport_size().height - px(SHEET_WINDOW_MARGIN);
-        let sheet = cx.weak_entity();
-        let after_layout = canvas(
-            |_, _, _| (),
-            move |_, (), _, cx| {
-                cx.defer(move |cx| {
-                    let _ = sheet.update(cx, Self::hold_still);
-                });
-            },
-        );
+        self.hold_still(&t, window, cx);
         let panel = parts::panel(&t)
             .debug_selector(|| "sheet".into())
             .track_focus(&self.panel)
@@ -770,8 +770,7 @@ impl Render for TorrentSheet {
             .max_h(tallest)
             .child(self.header(&t))
             .child(self.body(&t, window, cx))
-            .child(self.footer(&t, cx))
-            .child(after_layout.absolute());
+            .child(self.footer(&t, cx));
 
         // The scrim takes every press, and a press on it does nothing.
         let scrim = div()
