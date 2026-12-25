@@ -147,3 +147,244 @@ async fn profiles_and_tags_are_left_to_others() {
         );
     }
 }
+
+/// One scripted answer: status line, extra header lines, content type, body.
+struct Answer {
+    status: &'static str,
+    headers: &'static str,
+    content_type: &'static str,
+    body: &'static str,
+}
+
+/// Answers one connection per entry of `script`, in order, and hands back
+/// each request as it arrived (head and body). Runs on its own thread, so
+/// it needs nothing of the async runtime.
+fn serve_script(script: Vec<Answer>) -> (String, std::sync::mpsc::Receiver<String>) {
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let base = format!("http://{}", listener.local_addr().expect("addr"));
+    let (seen, requests) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for answer in script {
+            let Ok((mut socket, _)) = listener.accept() else {
+                return;
+            };
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let request = loop {
+                let text = String::from_utf8_lossy(&buf).into_owned();
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let length = head
+                        .lines()
+                        .filter_map(|l| l.split_once(':'))
+                        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                        .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if body.len() >= length {
+                        break text;
+                    }
+                }
+                match socket.read(&mut chunk) {
+                    Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+                    _ => return,
+                }
+            };
+            let _ = seen.send(request);
+            let response = format!(
+                "HTTP/1.1 {}\r\n{}Content-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                answer.status,
+                answer.headers,
+                answer.content_type,
+                answer.body.len(),
+                answer.body
+            );
+            let _ = socket.write_all(response.as_bytes());
+        }
+    });
+    (base, requests)
+}
+
+const HTML: &str = "text/html; charset=utf-8";
+const JSON: &str = "application/json; charset=utf-8";
+
+/// The value of a request header, whatever the case of its name.
+fn header<'a>(request: &'a str, name: &str) -> Option<&'a str> {
+    let (head, _) = request.split_once("\r\n\r\n")?;
+    head.lines()
+        .filter_map(|l| l.split_once(':'))
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.trim())
+}
+
+#[tokio::test]
+async fn the_query_carries_what_the_page_handed_out() {
+    let (base, requests) = serve_script(vec![
+        Answer {
+            status: "200 OK",
+            headers: "Set-Cookie: sample_a=one; Path=/; Secure\r\nSet-Cookie: sample_b=two; Path=/\r\n",
+            content_type: HTML,
+            body: PAGE,
+        },
+        Answer {
+            status: "200 OK",
+            headers: "",
+            content_type: JSON,
+            body: VIDEO,
+        },
+    ]);
+    let link = "https://www.instagram.com/reel/CxAmPlE0001/";
+    let Extraction::Media(info) = extract(&cx(&base), link).await.expect("video") else {
+        panic!("expected media");
+    };
+    assert_eq!(info.id, "CxAmPlE0001");
+
+    let page = requests.recv().expect("page request");
+    assert!(page.starts_with("GET /p/CxAmPlE0001/ "), "{page}");
+    assert!(header(&page, "user-agent").is_some_and(|ua| ua.starts_with("Mozilla/5.0")));
+
+    let query = requests.recv().expect("query request");
+    assert!(query.starts_with("POST /graphql/query "), "{query}");
+    assert_eq!(
+        header(&query, "content-type"),
+        Some("application/x-www-form-urlencoded")
+    );
+    // The app id stated by the page, not the built-in one.
+    assert_eq!(header(&query, "x-ig-app-id"), Some("100000000000001"));
+    assert_eq!(
+        header(&query, "x-fb-lsd"),
+        Some("AdExampleTokenExample00001")
+    );
+    assert_eq!(
+        header(&query, "x-csrftoken"),
+        Some("ExampleCsrfValue000001")
+    );
+    assert_eq!(header(&query, "cookie"), Some("sample_a=one; sample_b=two"));
+    assert_eq!(header(&query, "origin"), Some("https://www.instagram.com"));
+    assert_eq!(
+        header(&query, "referer"),
+        Some("https://www.instagram.com/p/CxAmPlE0001/")
+    );
+    let (_, form) = query.split_once("\r\n\r\n").expect("body");
+    assert!(
+        form.starts_with("lsd=AdExampleTokenExample00001&"),
+        "{form}"
+    );
+    assert!(
+        form.contains("%22shortcode%22%3A%22CxAmPlE0001%22"),
+        "{form}"
+    );
+    assert!(form.contains("doc_id="), "{form}");
+}
+
+#[tokio::test]
+async fn a_share_link_is_followed_to_its_post() {
+    let (base, requests) = serve_script(vec![
+        Answer {
+            status: "302 Found",
+            headers: "Location: /reel/CxAmPlE0001/?igsh=example\r\n",
+            content_type: HTML,
+            body: "",
+        },
+        Answer {
+            status: "200 OK",
+            headers: "",
+            content_type: HTML,
+            body: PAGE,
+        },
+        Answer {
+            status: "200 OK",
+            headers: "",
+            content_type: JSON,
+            body: VIDEO,
+        },
+    ]);
+    let link = "https://www.instagram.com/share/reel/BAexampleToken/?igsh=example";
+    let Extraction::Media(info) = extract(&cx(&base), link).await.expect("video") else {
+        panic!("expected media");
+    };
+    assert_eq!(info.id, "CxAmPlE0001");
+
+    let share = requests.recv().expect("share request");
+    assert!(
+        share.starts_with("GET /share/reel/BAexampleToken/ "),
+        "{share}"
+    );
+    let page = requests.recv().expect("page request");
+    assert!(page.starts_with("GET /reel/CxAmPlE0001/"), "{page}");
+    let query = requests.recv().expect("query request");
+    assert!(
+        query.contains("%22shortcode%22%3A%22CxAmPlE0001%22"),
+        "{query}"
+    );
+}
+
+#[tokio::test]
+async fn a_share_link_that_ends_elsewhere() {
+    // On the sign-in page: the site wants a signed-in visitor.
+    let (base, _requests) = serve_script(vec![
+        Answer {
+            status: "302 Found",
+            headers: "Location: /accounts/login/?next=%2Fshare%2Freel%2FBAexampleToken%2F\r\n",
+            content_type: HTML,
+            body: "",
+        },
+        Answer {
+            status: "200 OK",
+            headers: "",
+            content_type: HTML,
+            body: PAGE,
+        },
+    ]);
+    let link = "https://www.instagram.com/share/reel/BAexampleToken/";
+    let err = extract(&cx(&base), link).await.expect_err("sign-in page");
+    assert!(matches!(err, ExtractError::LoginRequired), "{err}");
+
+    // On a profile: not something this extractor fetches.
+    let (base, _requests) = serve_script(vec![
+        Answer {
+            status: "302 Found",
+            headers: "Location: /sample.studio/\r\n",
+            content_type: HTML,
+            body: "",
+        },
+        Answer {
+            status: "200 OK",
+            headers: "",
+            content_type: HTML,
+            body: PAGE,
+        },
+    ]);
+    let err = extract(&cx(&base), link).await.expect_err("profile");
+    assert!(matches!(err, ExtractError::Unsupported(_)), "{err}");
+}
+
+#[tokio::test]
+async fn a_refused_query_is_final() {
+    // The answer seen on 2026-12-25: 401 with "Please wait a few minutes".
+    // Its body cannot be read, so the status alone decides.
+    let (base, requests) = serve_script(vec![
+        Answer {
+            status: "200 OK",
+            headers: "",
+            content_type: HTML,
+            body: PAGE,
+        },
+        Answer {
+            status: "401 Unauthorized",
+            headers: "",
+            content_type: JSON,
+            body: r#"{"message":"Please wait a few minutes before you try again.","require_login":true,"status":"fail"}"#,
+        },
+    ]);
+    let link = "https://www.instagram.com/reel/CxAmPlE0001/";
+    let err = extract(&cx(&base), link).await.expect_err("refused");
+    assert!(matches!(err, ExtractError::RateLimited), "{err}");
+    assert_eq!(
+        err.to_string(),
+        "the site is limiting requests right now; try again later"
+    );
+    // Two requests were made and no third: the script has no more answers
+    // and the channel holds exactly the two.
+    assert_eq!(requests.iter().count(), 2);
+}
