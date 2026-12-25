@@ -694,14 +694,14 @@ async fn media_without_padding_is_kept_whole_and_noise_is_refused() {
     assert_eq!(encrypted.len(), plain.len());
 
     for (name, key) in [("unpadded", KEY), ("unpadded-wrong", OTHER_KEY)] {
-        let mut files = one_key(&[plain.clone()], 0, Some(IV), "key.bin");
+        let mut files = one_key(std::slice::from_ref(&plain), 0, Some(IV), "key.bin");
         files[1].1 = key.to_vec();
         files[2].1 = encrypted.clone();
         let server = serve(files).await;
         let folder = support::folder(&format!("aes-{name}"));
         let result = fetch_v(&server, &folder).await;
         if key == KEY {
-            assert_plain(&result.unwrap(), &[plain.clone()]);
+            assert_plain(&result.unwrap(), std::slice::from_ref(&plain));
         } else {
             let error = result.unwrap_err();
             assert!(
@@ -719,10 +719,13 @@ async fn text_without_padding_is_refused_and_with_padding_is_fine() {
     // the key.
     let text = b"WEBVTT\n\n00:00.000 --> 00:01.000\nHello there!!!!!".to_vec();
     assert_eq!(text.len() % 16, 0);
-    let mut files = one_key(&[text.clone()], 0, Some(IV), "key.bin");
+    let mut files = one_key(std::slice::from_ref(&text), 0, Some(IV), "key.bin");
     let folder = support::folder("aes-text");
     let server = serve(files.clone()).await;
-    assert_plain(&fetch_v(&server, &folder).await.unwrap(), &[text.clone()]);
+    assert_plain(
+        &fetch_v(&server, &folder).await.unwrap(),
+        std::slice::from_ref(&text),
+    );
     std::fs::remove_dir_all(&folder).unwrap();
 
     files[2].1 = encrypt_blocks(&text, KEY, IV);
@@ -943,4 +946,185 @@ fn a_request_that_cannot_be_sent_is_refused_at_once() {
     let bad_header = link("https://media.example/index.m3u8").header("Bad Name", "x");
     let bad_header = Aes128::new(support::net(), &bad_header);
     assert!(matches!(bad_header, Err(StreamError::BadHeader(_))));
+}
+
+/// Numbers with no pattern to them, the same on every run.
+struct Numbers(u64);
+
+impl Numbers {
+    /// A number below `limit`.
+    fn below(&mut self, limit: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 16) % limit
+    }
+
+    /// A time below `limit`.
+    fn time(&mut self, limit: Duration) -> Duration {
+        Duration::from_micros(self.below(limit.as_micros() as u64 + 1))
+    }
+}
+
+/// What the next fetch might write under the names of the one before. The
+/// two differ, so that one moved over the other shows.
+const NEXT: [&[u8]; 2] = [b"the next fetch's piece", b"the next fetch's plain bytes"];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_in_the_folder_changes_once_the_decryption_is_dropped() {
+    let server = Server::start(|_| Reply::ok(KEY)).await;
+    let request = StreamRequest::new(server.url("/index.m3u8"));
+    let aes = Aes128::new(support::net(), &request).unwrap();
+    let piece = Alone::new("aes-dropped", server.url("/key.bin"), 4000);
+    let second_file = piece.folder.join("seg-000000.ts.part.plain");
+
+    // The key is there after this, so every drop below falls into the work
+    // on the files.
+    piece.write();
+    let started = std::time::Instant::now();
+    aes.decrypt(piece.piece()).await.unwrap();
+    let whole = started.elapsed();
+    assert!(std::fs::read(&piece.path).unwrap() == piece.plain);
+    assert!(!second_file.exists());
+
+    let mut numbers = Numbers(0x9e37_79b9_7f4a_7c15);
+    let (mut cut_short, mut renamed) = (0, 0);
+    for round in 0..150 {
+        piece.write();
+        // Every second drop comes close to the end, where the rename is.
+        let after = if round % 2 == 0 {
+            numbers.time(whole)
+        } else {
+            whole * 3 / 4 + numbers.time(whole / 2)
+        };
+        let ended = tokio::time::timeout(after, aes.decrypt(piece.piece())).await;
+        if let Ok(result) = &ended {
+            result.as_ref().unwrap();
+        } else {
+            cut_short += 1;
+        }
+
+        // In some rounds a look at what is left, in the others no pause at
+        // all before the next fetch.
+        if round % 4 < 2 {
+            // The piece is whole, one way or the other, and alone.
+            assert_eq!(names(&piece.folder), ["seg-000000.ts.part"]);
+            let left = std::fs::read(&piece.path).unwrap();
+            if left == piece.plain {
+                renamed += 1;
+            } else {
+                assert!(ended.is_err());
+                assert!(left == piece.encrypted, "round {round}: half a piece");
+            }
+        }
+
+        // The next fetch takes both names at once. They stay as it wrote
+        // them.
+        std::fs::write(&piece.path, NEXT[0]).unwrap();
+        std::fs::write(&second_file, NEXT[1]).unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert_eq!(
+            std::fs::read(&piece.path).unwrap(),
+            NEXT[0],
+            "round {round}"
+        );
+        assert_eq!(
+            std::fs::read(&second_file).unwrap(),
+            NEXT[1],
+            "round {round}"
+        );
+        std::fs::remove_file(&second_file).unwrap();
+    }
+    println!("{whole:?} for a piece, {cut_short} cut short, {renamed} seen plain");
+    assert!(cut_short > 20, "only {cut_short} drops came in time");
+    std::fs::remove_dir_all(&piece.folder).unwrap();
+}
+
+#[test]
+fn work_that_had_not_started_when_the_decryption_was_dropped_never_does() {
+    // One thread for blocking work, and it is taken.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let server = Server::start(|_| Reply::ok(KEY)).await;
+        let request = StreamRequest::new(server.url("/index.m3u8"));
+        let aes = Aes128::new(support::net(), &request).unwrap();
+        let piece = Alone::new("aes-queued", server.url("/key.bin"), 20);
+        piece.write();
+        aes.decrypt(piece.piece()).await.unwrap();
+
+        piece.write();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let taken = tokio::task::spawn_blocking(move || wait.recv());
+        let dropped = tokio::time::timeout(Duration::from_millis(50), aes.decrypt(piece.piece()));
+        assert!(dropped.await.is_err());
+
+        go.send(()).unwrap();
+        taken.await.unwrap().unwrap();
+        // Behind the dropped work in the queue: when this ran, so did that.
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+        assert_eq!(names(&piece.folder), ["seg-000000.ts.part"]);
+        assert!(std::fs::read(&piece.path).unwrap() == piece.encrypted);
+        std::fs::remove_dir_all(&piece.folder).unwrap();
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fetch_dropped_while_it_decrypts_leaves_the_folder_to_the_next_one() {
+    // Segments of more than one chunk, so there is a middle to stop in.
+    let plain: Vec<Vec<u8>> = (0..6).map(|i| ts_segment(i, 1800 + i * 50)).collect();
+    let server = serve(one_key(&plain, 0, None, "key.bin")).await;
+    let request = StreamRequest::new(server.url("/v/index.m3u8"));
+
+    // How long the decrypting takes, from the first piece handed over.
+    let folder = support::folder("aes-drop-measure");
+    let noting = Noting::new(Aes128::new(support::net(), &request).unwrap());
+    let watched = |noting: &Arc<Noting>| FetchOptions {
+        decryptor: Some(Arc::clone(noting) as Arc<dyn Decryptor>),
+        ..FetchOptions::default()
+    };
+    let measured = watched(&noting);
+    let net = support::net();
+    let started = async {
+        noting.started.notified().await;
+        std::time::Instant::now()
+    };
+    let (fetched, started) = tokio::join!(fetch(&net, &request, &folder, &measured), started);
+    let whole = started.elapsed();
+    assert_plain(&fetched.unwrap(), &plain);
+    std::fs::remove_dir_all(&folder).unwrap();
+
+    let mut numbers = Numbers(0x2545_f491_4f6c_dd1d);
+    let mut dropped = 0;
+    for round in 0..40 {
+        let folder = support::folder(&format!("aes-drop-{round}"));
+        let noting = Noting::new(Aes128::new(support::net(), &request).unwrap());
+        let first = watched(&noting);
+        let after = numbers.time(whole);
+        let ended = tokio::select! {
+            result = fetch(&net, &request, &folder, &first) => {
+                result.unwrap();
+                true
+            }
+            () = async {
+                noting.started.notified().await;
+                tokio::time::sleep(after).await;
+            } => false,
+        };
+        // The first future is gone. The second fetch starts at once.
+        if !ended {
+            dropped += 1;
+        }
+        let second = options(Aes128::new(support::net(), &request).unwrap());
+        let fetched = fetch(&net, &request, &folder, &second).await.unwrap();
+        assert_plain(&fetched, &plain);
+        assert_no_temporary_files(&folder);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+    println!("{whole:?} for the pieces, {dropped} of 40 dropped");
+    assert!(dropped > 10, "only {dropped} drops came in time");
 }
