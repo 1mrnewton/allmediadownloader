@@ -19,7 +19,7 @@ use cutlass_isobmff::{
     CodecId, IsoBmffMux, Mux, MuxOptions, Packet, SampleFormat, StreamParams, Timescale,
 };
 
-use support::{INIT, SEGMENTS, aac, fixture, h264, listing, place, read, read_pieces};
+use support::{INIT, SEGMENTS, aac, fixture, h264, listing, place, read, read_pieces, stream};
 
 const MP4: Container = Container::Mp4;
 const M4A: Container = Container::M4a;
@@ -192,13 +192,8 @@ fn a_piece_that_would_hide_the_next_one_is_named() {
     // Its last box is open-ended, or is an index after which nothing is read.
     // The demuxer would end there without a word.
     let bytes = fs::read(fixture(SEGMENTS[1])).expect("read");
-    let open_ended = {
-        let mdat = bytes.windows(4).position(|w| w == b"mdat").expect("media") - 4;
-        let mut bytes = bytes.clone();
-        bytes[mdat..mdat + 4].fill(0);
-        bytes
-    };
-    let indexed = [&bytes[..], b"\0\0\0\x08mfra"].concat();
+    let open_ended = open_ended(&bytes);
+    let indexed = [&bytes[..], INDEX].concat();
     for (name, bytes, wanted) in [
         (
             "open-ended",
@@ -217,6 +212,126 @@ fn a_piece_that_would_hide_the_next_one_is_named() {
         assert!(reason.contains(wanted), "{name}: {reason}");
         assert_eq!(path, middle, "{name}: {reason}");
         assert_eq!(listing(&dir), before, "{name}");
+    }
+}
+
+/// Joins these files, the first of them as the piece that describes the
+/// stream when `described` says so, and checks that file number `wrong` is
+/// refused by name, with nothing left in the folder. Returns the reason.
+fn refused(name: &str, files: &[Vec<u8>], described: bool, wrong: usize) -> String {
+    let dir = support::scratch(name);
+    let paths: Vec<PathBuf> = (0..files.len())
+        .map(|number| dir.join(format!("{number}.mp4")))
+        .collect();
+    for (path, bytes) in paths.iter().zip(files) {
+        fs::write(path, bytes).expect("write");
+    }
+    let before = listing(&dir);
+    let (init, segments) = paths.split_at(usize::from(described));
+    let op = MediaOp::JoinSegments {
+        init: init.first().cloned(),
+        segments: segments.to_vec(),
+        streams: vec![h264(MP4), aac(MP4)],
+        out: Output::new(dir.join("out.mp4"), MP4),
+    };
+    let error = match support::run(op) {
+        Err(error) => error,
+        Ok(output) => {
+            let got = read(&output.path).expect("read back");
+            panic!("{name}: joined, {} pictures", got.video().samples.len());
+        }
+    };
+    let (path, reason) = unreadable(&error);
+    assert_eq!(path, paths[wrong], "{name}: {reason}");
+    assert_eq!(listing(&dir), before, "{name}");
+    reason.to_owned()
+}
+
+/// An index of fragments, which a whole file ends with.
+const INDEX: &[u8] = b"\0\0\0\x08mfra";
+
+/// Makes the last box of a file one that goes on to the end.
+fn open_ended(file: &[u8]) -> Vec<u8> {
+    let mdat = file.windows(4).rposition(|w| w == b"mdat").expect("media") - 4;
+    let mut file = file.to_vec();
+    file[mdat..mdat + 4].fill(0);
+    file
+}
+
+#[test]
+fn a_file_that_hides_every_one_after_it_is_named() {
+    let stream = stream(4, |_| true);
+    let whole = |piece: &[u8]| [&stream.init[..], piece].concat();
+    let indexed = |file: &[u8]| [file, INDEX].concat();
+    let from_first = |first: Vec<u8>| [&[first][..], &stream.pieces[1..]].concat();
+    let with_middle = |middle: &[u8]| {
+        let (before, after) = stream.pieces.split_at(2);
+        let init = [stream.init.clone()];
+        [&init[..], before, &[middle.to_vec()], after].concat()
+    };
+    let border = "does not end where the file does";
+    let index = "\"mfra\"";
+
+    // The first file has media of its own, and nothing after it is come to.
+    let first = whole(&stream.pieces[0]);
+    let all: Vec<_> = stream.pieces.iter().map(|p| indexed(&whole(p))).collect();
+    let mut open_init = stream.pieces.clone();
+    open_init.insert(0, [&stream.init[..], b"\0\0\0\0free"].concat());
+    for (what, files, wrong, wanted) in [
+        ("first-indexed", from_first(indexed(&first)), 0, index),
+        ("first-open", from_first(open_ended(&first)), 0, border),
+        ("all-indexed", all, 0, index),
+        ("init-open", open_init, 0, border),
+        // A file in the middle without a fragment.
+        ("middle-index", with_middle(INDEX), 3, index),
+        ("middle-free", with_middle(b"\0\0\0\0free1234"), 3, border),
+        ("middle-mdat", with_middle(b"\0\0\0\0mdat1234"), 3, border),
+    ] {
+        for described in [false, true] {
+            let name = format!("hides-{what}-{described}");
+            let reason = refused(&name, &files, described, wrong);
+            assert!(reason.contains(wanted), "{name}: {reason}");
+        }
+    }
+}
+
+#[test]
+fn fragments_that_go_on_after_an_index_are_not_dropped() {
+    // Two downloads of one stream, end to end in one file.
+    let stream = stream(2, |_| true);
+    let dir = support::scratch("index-inside");
+    let input = dir.join("twice.mp4");
+    let [first, second] = [&stream.pieces[0][..], &stream.pieces[1]];
+    let whole = [&stream.init[..], first, INDEX];
+    fs::write(&input, [&whole.concat()[..], second].concat()).expect("write");
+    let error = support::run(remux(input.clone(), dir.join("out.mp4"))).expect_err("refused");
+    let (path, reason) = unreadable(&error);
+    assert_eq!(path, input);
+    assert!(reason.contains("\"mfra\""), "{reason}");
+    assert_eq!(listing(&dir), ["twice.mp4"]);
+
+    // At the end an index hides nothing.
+    fs::write(&input, [&whole.concat()[..], b"\0\0\0\x08free"].concat()).expect("write");
+    let output = support::run(remux(input, dir.join("out.mp4"))).expect("remuxed");
+    let got = read(&output.path).expect("read back");
+    assert_eq!(got.video().samples.len(), 12);
+}
+
+#[test]
+fn whole_files_that_are_not_in_fragments_are_not_joined_in_part() {
+    let plain = fs::read(fixture("av.mp4")).expect("read");
+    let stream = stream(2, |_| true);
+    let mixed = [&[plain.clone()][..], &stream.pieces].concat();
+    let whole = [&stream.init[..], &stream.pieces[0]].concat();
+    for (what, files) in [
+        ("fragments-after", mixed),
+        ("whole-after", vec![plain.clone(), whole]),
+        ("plain-after", vec![plain.clone(), plain]),
+    ] {
+        for described in [false, true] {
+            let reason = refused(&format!("plain-{what}-{described}"), &files, described, 0);
+            assert!(reason.contains("not in fragments"), "{what}: {reason}");
+        }
     }
 }
 

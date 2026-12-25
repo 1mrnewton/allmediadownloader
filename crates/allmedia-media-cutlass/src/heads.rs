@@ -7,9 +7,12 @@
 //! the headers of boxes and the descriptions of fragments (`moof`) are read,
 //! never the media.
 //!
-//! The demuxer reads the files of an input as if they were one. This looks
-//! at them one by one, so it is also where a file is noticed that does not
-//! end where its last box does, or that would end the reading early.
+//! The demuxer reads the files of an input as if they were one, and says
+//! nothing when it stops before the last of them. This looks at them one by
+//! one, so it is also where a file is noticed that does not end where its last
+//! box does, or whose own media or that of the files after it the demuxer
+//! would pass over. The copy has every file looked at before it calls an
+//! input finished.
 
 use std::ops::Range;
 
@@ -35,6 +38,10 @@ enum Trouble {
 
 const DAMAGED: Trouble = Trouble::Bad("it is damaged: the description of its media does not fit");
 
+const HIDDEN: Trouble = Trouble::Bad(
+    "it has an index of its own (\"mfra\") before the end of the media, and what follows one can't be read yet",
+);
+
 /// Reads when the tracks with these ids start in file number `file`. `None`
 /// for a track that has no sample in it.
 pub(crate) fn read(
@@ -59,25 +66,39 @@ fn walk(
     let mut heads = vec![None; tracks.len()];
     let whole = pieces.range(file);
     let last = file + 1 >= pieces.files();
+    // What the file has: a description of the stream, media, fragments, and
+    // an index of them.
+    let (mut described, mut media, mut fragments, mut indexed) = (false, false, false, false);
     let mut at = whole.start;
     while at < whole.end {
         let (kind, body) = header(pieces, at, whole.end)?;
         match &kind {
-            // Nothing after the first sample of every track matters.
-            b"moof" if heads.contains(&None) => {
-                let mut moof = vec![0; loadable(&body)?];
-                pieces.peek(body.start, &mut moof).map_err(Trouble::Read)?;
-                fragment(&moof, tracks, &mut heads).ok_or(DAMAGED)?;
+            b"moof" => {
+                if indexed {
+                    return Err(HIDDEN);
+                }
+                fragments = true;
+                // Nothing after the first sample of every track matters.
+                if heads.contains(&None) {
+                    let mut moof = vec![0; loadable(&body)?];
+                    pieces.peek(body.start, &mut moof).map_err(Trouble::Read)?;
+                    fragment(&moof, tracks, &mut heads).ok_or(DAMAGED)?;
+                }
             }
             // The demuxer takes it for the end of the input.
-            b"mfra" if !last => {
-                return Err(Trouble::Bad(
-                    "it ends with an index of its own (\"mfra\"), and a piece that follows one can't be read yet",
-                ));
-            }
+            b"mfra" if !last => return Err(HIDDEN),
+            b"mfra" => indexed = true,
+            b"moov" => described = true,
+            b"mdat" => media |= !body.is_empty(),
             _ => {}
         }
         at = body.end;
+    }
+    // The demuxer reads one description and what belongs to it.
+    if described && media && !fragments && pieces.files() > 1 {
+        return Err(Trouble::Bad(
+            "it is a whole file that is not in fragments, and can't be joined to others yet",
+        ));
     }
     Ok(heads)
 }
@@ -186,7 +207,10 @@ fn children(mut bytes: &[u8]) -> Option<Vec<([u8; 4], &[u8])>> {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::Path};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+    };
 
     use super::*;
     use crate::files::Watch;
@@ -216,13 +240,18 @@ mod tests {
         boxed(b"tfdt", &[&[1, 0, 0, 0][..], &time.to_be_bytes()].concat())
     }
 
-    /// Writes these files, and reads the heads of tracks 1 and 2 in the
-    /// second.
-    fn second(name: &str, files: [&[u8]; 3]) -> Result<Vec<Option<Head>>, String> {
+    fn scratch(name: &str) -> PathBuf {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/tmp/allmedia-media-cutlass-unit")
             .join(name);
         fs::create_dir_all(&dir).expect("make the folder");
+        dir
+    }
+
+    /// Writes these files, and reads the heads of tracks 1 and 2 in the
+    /// second.
+    fn second(name: &str, files: [&[u8]; 3]) -> Result<Vec<Option<Head>>, String> {
+        let dir = scratch(name);
         let paths = ["a", "b", "c"].map(|name| dir.join(name));
         for (path, bytes) in paths.iter().zip(files) {
             fs::write(path, bytes).expect("write");
@@ -301,6 +330,38 @@ mod tests {
         let file = boxed(b"mfra", &[]);
         let reason = second("heads-mfra", [&[], &file, &file]).expect_err("refused");
         assert!(reason.contains("mfra"), "{reason}");
+    }
+
+    #[test]
+    fn an_index_at_the_end_of_the_input_hides_nothing() {
+        let index = boxed(b"mfra", &[]);
+        let moof = boxed(b"moof", &traf(1, &short(1), 1));
+        // The file that is looked at is followed by nothing here.
+        let last = |name: &str, file: &[u8]| {
+            let (path, control) = (scratch(name).join("a"), Control::idle());
+            fs::write(&path, file).expect("write");
+            let watch = Watch::new(&control);
+            let mut pieces = Pieces::open(&[path], &watch).expect("open");
+            read(&mut pieces, &control, 0, &[1]).map_err(|error| error.to_string())
+        };
+        let ended = [&moof[..], &index].concat();
+        assert_eq!(last("heads-ended", &ended), Ok(vec![Some(Head::At(1))]));
+        let goes_on = [&moof[..], &index, &moof].concat();
+        let error = last("heads-goes-on", &goes_on).expect_err("refused");
+        assert!(error.contains("mfra"), "{error}");
+    }
+
+    #[test]
+    fn a_whole_file_that_is_not_in_fragments_is_refused_among_others() {
+        let (moov, media) = (boxed(b"moov", &[0; 8]), boxed(b"mdat", &[0; 8]));
+        let moof = boxed(b"moof", &traf(1, &short(1), 1));
+        let whole = [&moov[..], &media].concat();
+        let reason = second("heads-whole", [&[], &whole, &[]]).expect_err("refused");
+        assert!(reason.contains("not in fragments"), "{reason}");
+        // Only a description, only media, and a whole file in fragments.
+        for file in [&moov, &media, &[&moov[..], &moof, &media].concat()] {
+            second("heads-parts", [&[], file, &[]]).expect("taken");
+        }
     }
 
     #[test]

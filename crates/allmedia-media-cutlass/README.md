@@ -179,9 +179,12 @@ The two files of a merge have a clock each, and neither is corrected.
   track's times had to move; otherwise the input is refused.
 - **A track without decoder settings** is refused: the copy could not be
   played.
-- **A piece that would hide the ones after it** is refused by name: one whose
-  last box does not end where the file does, or that ends with an index of
-  its own (`mfra`). Cutlass reads the pieces as one file and would stop there.
+- **A piece that would hide others** is refused by name, wherever in the
+  stream it is: one whose last box does not end where the file does, one with
+  an index of its own (`mfra`) that more media follows, and one that is a
+  whole MP4 file not in fragments. Cutlass reads the pieces as one file and
+  would stop at the first two and pass over the third, without a word. So
+  every file's boxes are walked before a join counts as finished.
 
 ### What it leaves out without saying
 

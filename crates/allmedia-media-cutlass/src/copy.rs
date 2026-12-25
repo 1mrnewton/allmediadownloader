@@ -40,7 +40,7 @@ use crate::{
     clock::{Clock, StartsAgain},
     fault,
     files::{Pieces, Scratch, Sink, Watch, WriteFault},
-    heads,
+    heads::{self, Head},
     job::Control,
     language,
     timing::{self, Cut, Span},
@@ -197,7 +197,11 @@ impl Reading<'_> {
             }
             let packet = match self.demux.read_packet(&mut self.pieces) {
                 Ok(Some(packet)) => packet,
-                Ok(None) => break,
+                Ok(None) => {
+                    // It may have stopped before the end.
+                    self.look(self.pieces.files(), control)?;
+                    break;
+                }
                 Err(error) => return Err(fault::read_failed(&mut self.pieces, control, &error)),
             };
             if let Some(file) = self.pieces.passed_fragment()
@@ -232,15 +236,22 @@ impl Reading<'_> {
     /// it, and has the clock decide what happened between the two. The files
     /// in between hold no fragments, but have to end where they should.
     fn reach(&mut self, file: usize, control: &Control) -> Result<(), MediaError> {
-        let ids: Vec<u32> = self.tracks.iter().map(|track| track.from).collect();
-        let mut heads = Vec::new();
-        while self.looked_at <= file {
-            heads = heads::read(&mut self.pieces, control, self.looked_at, &ids)?;
-            self.looked_at += 1;
-        }
+        let heads = self.look(file + 1, control)?;
         self.clock.enter(&heads);
         self.file = file;
         Ok(())
+    }
+
+    /// Looks at the files before number `end` that have not been looked at.
+    /// Returns when each track starts in the last of them.
+    fn look(&mut self, end: usize, control: &Control) -> Result<Vec<Option<Head>>, MediaError> {
+        let ids: Vec<u32> = self.tracks.iter().map(|track| track.from).collect();
+        let mut heads = Vec::new();
+        while self.looked_at < end {
+            heads = heads::read(&mut self.pieces, control, self.looked_at, &ids)?;
+            self.looked_at += 1;
+        }
+        Ok(heads)
     }
 
     /// Hands the next sample to its track, and returns the one of that
@@ -682,7 +693,7 @@ mod tests {
             .into_iter()
             .filter_map(|packet| {
                 // Every sample as a file of its own.
-                clock.enter(&[Some(heads::Head::At(packet.dts))]);
+                clock.enter(&[Some(Head::At(packet.dts))]);
                 let correction = clock.sample(0, packet.dts, packet.duration);
                 let correction = correction.expect("a file does not start again");
                 track.take(packet, correction)
