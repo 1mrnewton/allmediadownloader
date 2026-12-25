@@ -10,7 +10,9 @@
 
 use std::process::ExitCode;
 
-use allmedia_hls::{MasterPlaylist, MediaPlaylist, Playlist, Protection, Rendition, parse};
+use allmedia_hls::{
+    ByteRange, MasterPlaylist, MediaPlaylist, Playlist, Protection, Rendition, parse,
+};
 use url::Url;
 
 fn main() -> ExitCode {
@@ -39,6 +41,15 @@ fn run(path: &str, base: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// "1 segment", "4 segments".
+fn count(number: usize, what: &str) -> String {
+    format!("{number} {what}{}", if number == 1 { "" } else { "s" })
+}
+
+fn bytes(range: ByteRange) -> String {
+    format!("{} bytes at {}", range.length, range.offset)
+}
+
 fn protection(protection: &Protection) -> String {
     match protection {
         Protection::Clear => "clear".to_owned(),
@@ -54,7 +65,7 @@ fn print_master(master: &MasterPlaylist) {
     }
     println!("  protection   {}", protection(&master.protection()));
 
-    println!("\n{} variants", master.variants.len());
+    println!("\n{}", count(master.variants.len(), "variant"));
     for (index, variant) in master.variants.iter().enumerate() {
         let mut facts = Vec::new();
         if let Some(resolution) = variant.resolution {
@@ -80,10 +91,8 @@ fn print_master(master: &MasterPlaylist) {
     }
 
     if !master.iframe_variants.is_empty() {
-        println!(
-            "\n{} I-frame variants (key frames only)",
-            master.iframe_variants.len()
-        );
+        let iframes = count(master.iframe_variants.len(), "I-frame variant");
+        println!("\n{iframes} (key frames only)");
         for variant in &master.iframe_variants {
             println!("      {}", variant.uri);
         }
@@ -124,7 +133,7 @@ fn print_media(media: &MediaPlaylist) {
     println!("  duration     {:.3} s", media.total_duration());
     println!("  protection   {}", protection(&media.protection()));
 
-    println!("\n{} segments", media.segments.len());
+    println!("\n{}", count(media.segments.len(), "segment"));
     let mut map_shown = None;
     for segment in &media.segments {
         // The map is printed where it starts to apply.
@@ -132,9 +141,7 @@ fn print_media(media: &MediaPlaylist) {
         if map != map_shown {
             if let Some(map) = map {
                 match map.byte_range {
-                    Some(range) => {
-                        println!("  map  {}  bytes {}-{}", map.uri, range.offset, range.end())
-                    }
+                    Some(range) => println!("  map  {}  {}", map.uri, bytes(range)),
                     None => println!("  map  {}", map.uri),
                 }
             }
@@ -149,7 +156,7 @@ fn print_media(media: &MediaPlaylist) {
             segment.sequence, segment.duration, segment.uri
         );
         if let Some(range) = segment.byte_range {
-            line.push_str(&format!("  bytes {}-{}", range.offset, range.end()));
+            line.push_str(&format!("  {}", bytes(range)));
         }
         if let Some(aes) = segment.aes128() {
             let iv: String = aes.iv.iter().map(|byte| format!("{byte:02x}")).collect();
