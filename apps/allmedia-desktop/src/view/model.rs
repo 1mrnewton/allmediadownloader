@@ -169,6 +169,40 @@ impl State {
     }
 }
 
+/// How many downloads each filter holds, counted in one pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Counts {
+    pub(super) all: usize,
+    pub(super) active: usize,
+    pub(super) paused: usize,
+    pub(super) done: usize,
+    pub(super) attention: usize,
+}
+
+impl Counts {
+    pub(super) fn of(self, filter: Filter) -> usize {
+        match filter {
+            Filter::All => self.all,
+            Filter::Active => self.active,
+            Filter::Paused => self.paused,
+            Filter::Done => self.done,
+            Filter::NeedsAttention => self.attention,
+        }
+    }
+
+    fn add(&mut self, state: &JobState) {
+        self.all += 1;
+        match state {
+            JobState::Queued | JobState::Probing | JobState::Downloading | JobState::Finalizing => {
+                self.active += 1
+            }
+            JobState::Paused => self.paused += 1,
+            JobState::Completed => self.done += 1,
+            JobState::Failed { .. } => self.attention += 1,
+        }
+    }
+}
+
 /// Every download the core knows, oldest first, kept current from its events.
 #[derive(Debug, Default)]
 pub(super) struct Downloads {
@@ -245,6 +279,14 @@ impl Downloads {
     /// Bytes per second over all downloads.
     pub(super) fn total_speed(&self) -> u64 {
         self.rows.iter().map(|r| r.speed).sum()
+    }
+
+    pub(super) fn counts(&self) -> Counts {
+        let mut counts = Counts::default();
+        for row in &self.rows {
+            counts.add(&row.job.state);
+        }
+        counts
     }
 
     /// Indices of the rows a filter holds, newest first.
@@ -502,5 +544,30 @@ mod tests {
         assert_eq!(Queued.tone(), Tone::Queued);
         assert_eq!(Done.tone(), Tone::Done);
         assert_eq!(Failed.tone(), Tone::Failed);
+    }
+
+    #[test]
+    fn counts_agree_with_the_filters() {
+        let mut list = Downloads::default();
+        assert_eq!(list.counts(), Counts::default());
+        let mut jobs: Vec<JobView> = every_state().into_iter().map(job).collect();
+        jobs.push(job(JobState::Completed));
+        jobs.push(job(failed()));
+        jobs.push(job(failed()));
+        list.reset(jobs);
+        let counts = list.counts();
+        assert_eq!(
+            counts,
+            Counts {
+                all: 10,
+                active: 4,
+                paused: 1,
+                done: 2,
+                attention: 3,
+            }
+        );
+        for filter in Filter::EVERY {
+            assert_eq!(counts.of(filter), list.visible(filter).len(), "{filter:?}");
+        }
     }
 }

@@ -42,12 +42,7 @@ impl MainView {
     }
 
     fn render_nav_item(&self, filter: Filter, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let count = self
-            .list
-            .rows()
-            .iter()
-            .filter(|r| filter.matches(&r.job.state))
-            .count();
+        let count = self.list.counts().of(filter);
         let selected = self.filter == filter;
         let label = filter.label();
         let attention = filter == Filter::NeedsAttention && count > 0;
