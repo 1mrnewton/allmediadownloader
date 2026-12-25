@@ -9,6 +9,10 @@
 //! - [`udp`] has the packets of the UDP protocol (BEP 15, 41).
 //! - [`Tiers`] is the order trackers are asked in (BEP 12).
 //!
+//! With the cargo feature `net`, which is on by default, `Announcer` does the
+//! asking: it goes through the tiers of a torrent over HTTP and UDP, keeps to
+//! the intervals and sends the events.
+//!
 //! # Links hold secrets
 //!
 //! A private tracker knows its members by a key in the path or the query of
@@ -19,6 +23,8 @@ mod announce;
 mod error;
 pub mod http;
 mod link;
+#[cfg(feature = "net")]
+mod net;
 mod reply;
 mod tiers;
 pub mod udp;
@@ -26,6 +32,8 @@ pub mod udp;
 pub use announce::{Announce, Event, random_key};
 pub use error::Error;
 pub use link::TrackerName;
+#[cfg(feature = "net")]
+pub use net::{Announced, Announcer, AnnouncerOptions, Progress};
 pub use reply::{DEFAULT_INTERVAL, MAX_INTERVAL, MAX_PEERS, MIN_INTERVAL, Peer, Reply, Swarm};
 pub use tiers::Tiers;
 

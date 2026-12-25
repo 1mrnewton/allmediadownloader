@@ -198,7 +198,10 @@ dependencies = [
 name = "allmedia-torrent"
 version = "0.1.0"
 dependencies = [
+ "allmedia-net",
  "ring",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

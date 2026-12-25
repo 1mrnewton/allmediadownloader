@@ -1,0 +1,156 @@
+//! A passkey in a tracker link must not reach an error, `Debug` output or
+//! the log.
+
+use std::fmt::{Debug, Write};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use allmedia_torrent::tracker::Error;
+use allmedia_torrent::tracker::udp::{Request, Response};
+use tracing::field::{Field, Visit};
+use tracing::{Event, Metadata, Subscriber, span};
+
+use crate::servers::{HttpTracker, UdpTracker, ok, response};
+use crate::{INFO_HASH, LIMIT, UNFINISHED, dead_link, quick};
+
+const PATH_KEY: &str = "0123456789abcdef";
+const QUERY_KEY: &str = "fedcba9876543210";
+
+/// Keeps every log line there is, of every crate and level.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<String>>);
+
+struct Fields<'a>(&'a mut String);
+
+impl Visit for Fields<'_> {
+    fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
+        let _ = write!(self.0, " {field}={value:?}");
+    }
+}
+
+impl Subscriber for Log {
+    fn enabled(&self, _: &Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, span: &span::Attributes<'_>) -> span::Id {
+        span.record(&mut Fields(&mut self.0.lock().unwrap()));
+        span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &span::Id, values: &span::Record<'_>) {
+        values.record(&mut Fields(&mut self.0.lock().unwrap()));
+    }
+
+    fn event(&self, event: &Event<'_>) {
+        let mut log = self.0.lock().unwrap();
+        let _ = write!(log, "\n{}", event.metadata().target());
+        event.record(&mut Fields(&mut log));
+    }
+
+    fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+    fn enter(&self, _: &span::Id) {}
+    fn exit(&self, _: &span::Id) {}
+}
+
+fn assert_discreet(text: &str) {
+    for secret in [PATH_KEY, QUERY_KEY, "/announce", "/scrape", "passkey="] {
+        assert!(!text.contains(secret), "{secret} is in: {text}");
+    }
+}
+
+#[tokio::test]
+async fn no_failure_shows_the_path_or_the_query_of_a_link() {
+    // For the whole process, so the lines of the other tests are in it too:
+    // they must be as discreet. Lines that had no listener until now are off
+    // for good unless they are looked at again.
+    let log = Log::default();
+    tracing::subscriber::set_global_default(log.clone()).unwrap();
+    tracing::callsite::rebuild_interest_cache();
+    let tail = format!("/{PATH_KEY}/announce?passkey={QUERY_KEY}");
+
+    // Everything that can go wrong with a tracker, one after another.
+    let status = HttpTracker::start(|_| response("404 Not Found", b"")).await;
+    let busy = HttpTracker::start(|_| response("503 Busy", b"")).await;
+    let page = HttpTracker::start(|_| ok(b"<html>")).await;
+    let cut =
+        HttpTracker::start(|_| b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nd".to_vec()).await;
+    let hangs_up = HttpTracker::start(|_| Vec::new()).await;
+    let nonsense = HttpTracker::start(|_| b"no HTTP at all\r\n\r\n".to_vec()).await;
+    let circle = HttpTracker::start(|target| {
+        format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\n\r\n").into()
+    })
+    .await;
+    // These two repeat what they were asked.
+    let echo = HttpTracker::start(|_| {
+        let reason = format!("passkey {QUERY_KEY} of {PATH_KEY} is unknown");
+        ok(format!("d14:failure reason{}:{reason}e", reason.len()).as_bytes())
+    })
+    .await;
+    let udp_echo = UdpTracker::start(|_, request| {
+        let (Request::Connect { transaction_id }
+        | Request::Announce { transaction_id, .. }
+        | Request::Scrape { transaction_id, .. }) = request;
+        let refusal = Response::Error {
+            transaction_id: *transaction_id,
+            message: format!("unknown: {PATH_KEY} {QUERY_KEY}"),
+        };
+        vec![refusal.to_bytes()]
+    })
+    .await;
+    let silent = UdpTracker::start(|_, _| Vec::new()).await;
+    let dead = |link: String| link.replace("/announce", &tail);
+
+    let links = [
+        status.link(&tail),
+        busy.link(&tail),
+        page.link(&tail),
+        cut.link(&tail),
+        hangs_up.link(&tail),
+        nonsense.link(&tail),
+        circle.link(&tail),
+        echo.link(&tail),
+        udp_echo.link(&tail),
+        dead(dead_link("http").await),
+        dead(dead_link("https").await),
+        dead(dead_link("udp").await),
+        format!("wss://t.example{tail}"),
+        format!("udp://t.example{tail}"),
+        format!("http://t.example:99999{tail}"),
+        tail.clone(),
+    ];
+    for link in links {
+        let mut announcer = quick(&[std::slice::from_ref(&link)]);
+        let error = announcer.announce(UNFINISHED, LIMIT).await.unwrap_err();
+        let Error::AllFailed(errors) = &error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(errors.len(), 1);
+        // Shown by `--nocapture`, to read the messages as a user would.
+        println!("{error}");
+        assert_discreet(&format!("{error} {error:?} {announcer:?}"));
+        let error = announcer.scrape(&[INFO_HASH], LIMIT).await.unwrap_err();
+        assert_discreet(&format!("{error} {error:?}"));
+    }
+
+    let mut announcer = quick(&[&[silent.link(&tail)]]);
+    let error = announcer
+        .announce(UNFINISHED, Duration::from_millis(100))
+        .await;
+    assert_discreet(&format!("{error:?} {announcer:?}"));
+
+    // One that answers, with a warning that repeats the key.
+    let warning = format!("{QUERY_KEY} expires soon");
+    let body = format!("d15:warning message{}:{warning}e", warning.len());
+    let working = HttpTracker::start(move |_| ok(body.as_bytes())).await;
+    let mut announcer = quick(&[&[working.link(&tail)]]);
+    let announced = announcer.announce(UNFINISHED, LIMIT).await.unwrap();
+    assert_eq!(announced.reply.warning.as_deref(), Some("*** expires soon"));
+    assert_discreet(&format!("{announced:?} {announcer:?}"));
+    // The tracker itself did get the key.
+    assert!(working.asked()[0].starts_with(&tail));
+
+    let log = log.0.lock().unwrap();
+    assert!(log.contains("no answer from a tracker"), "{log}");
+    assert_discreet(&log);
+}

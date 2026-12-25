@@ -189,6 +189,16 @@ impl Request {
         out
     }
 
+    /// The transaction id and the action of the packet that answers this one.
+    #[cfg(feature = "net")]
+    pub(super) fn expects(&self) -> (u32, u32) {
+        match self {
+            Self::Connect { transaction_id } => (*transaction_id, action::CONNECT),
+            Self::Announce { transaction_id, .. } => (*transaction_id, action::ANNOUNCE),
+            Self::Scrape { transaction_id, .. } => (*transaction_id, action::SCRAPE),
+        }
+    }
+
     /// Reads a packet the way a tracker does. Bytes after what is known are
     /// ignored, as BEP 15 asks.
     pub fn read(packet: &[u8]) -> Result<Self, Error> {
