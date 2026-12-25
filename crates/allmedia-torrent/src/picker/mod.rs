@@ -1,5 +1,6 @@
 //! Which block to ask which peer for next, and which peers to serve.
 
+mod begun;
 mod order;
 mod random;
 mod rate;
