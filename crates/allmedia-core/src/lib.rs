@@ -300,7 +300,7 @@ pub(crate) enum Command {
     SetMaxActive(usize, oneshot::Sender<Result<(), CoreError>>),
     PauseAll(oneshot::Sender<Result<(), CoreError>>),
     ResumeAll(oneshot::Sender<Result<(), CoreError>>),
-    Shutdown(oneshot::Sender<()>),
+    Shutdown(oneshot::Sender<Result<(), CoreError>>),
 }
 
 /// Starts the core.
@@ -499,7 +499,12 @@ impl CoreHandle {
 
     /// Pauses running downloads, saves their progress and stops the core.
     /// Call before the app quits so nothing is lost.
+    ///
+    /// Downloads get 5 seconds to stop. If one takes longer, or if the last
+    /// save fails, the core stops all the same and this answers
+    /// [`CoreError::NotSaved`]: the latest progress may be missing at the
+    /// next start. [`CoreError::Shutdown`]: the core had stopped before.
     pub async fn shutdown(&self) -> Result<(), CoreError> {
-        self.ask(Command::Shutdown).await
+        self.ask(Command::Shutdown).await?
     }
 }

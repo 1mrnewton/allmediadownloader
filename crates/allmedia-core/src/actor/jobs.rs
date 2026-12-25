@@ -185,6 +185,7 @@ impl Actor {
         }
         if let Err(e) = self.store.delete_job(id).await {
             warn!(%id, "couldn't delete job from database: {e}");
+            self.last_writes.failed(&e);
         }
     }
 }

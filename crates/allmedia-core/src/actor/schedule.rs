@@ -376,6 +376,7 @@ impl Actor {
                 entry.rec.resume.clone_from(&update.resume);
                 if let Err(e) = self.store.save_progress(vec![(id, update)]).await {
                     warn!(%id, "couldn't save progress: {e}");
+                    self.last_writes.failed(&e);
                 }
             }
             match end {

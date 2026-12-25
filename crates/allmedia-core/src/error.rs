@@ -32,6 +32,9 @@ pub enum CoreError {
     /// ([`crate::CoreHandle::choose`]): what kind of failure it is, and the
     /// words for the user.
     Failed(Failure),
+    /// The core has stopped, but not everything was saved
+    /// ([`crate::CoreHandle::shutdown`]). Says what went wrong.
+    NotSaved(String),
     /// The core has stopped.
     Shutdown,
 }
@@ -53,6 +56,9 @@ impl fmt::Display for CoreError {
                 of,
             } => write!(f, "{refused} of {of} downloads couldn't be {action}"),
             Self::Failed(e) => e.fmt(f),
+            Self::NotSaved(why) => {
+                write!(f, "the downloader stopped without saving everything: {why}")
+            }
             Self::Shutdown => f.write_str("the downloader has stopped"),
         }
     }

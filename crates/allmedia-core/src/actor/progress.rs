@@ -4,7 +4,7 @@
 use std::time::Instant;
 
 use allmedia_engine::ResumeState;
-use allmedia_store::ProgressUpdate;
+use allmedia_store::{ProgressUpdate, StoreError};
 use tracing::warn;
 
 use super::{Actor, Phase, Run};
@@ -45,8 +45,8 @@ impl Actor {
     }
 
     /// Writes running downloads' progress to the database so a crash loses
-    /// at most one save interval.
-    pub(super) async fn save_progress(&mut self) {
+    /// at most one save interval. A failure has been logged.
+    pub(super) async fn save_progress(&mut self) -> Result<(), StoreError> {
         let mut updates = Vec::new();
         for entry in self.jobs.values_mut() {
             let Some(Run {
@@ -66,11 +66,12 @@ impl Actor {
             updates.push((entry.rec.id, update));
         }
         if updates.is_empty() {
-            return;
+            return Ok(());
         }
-        if let Err(e) = self.store.save_progress(updates).await {
-            warn!("couldn't save progress: {e}");
-        }
+        self.store
+            .save_progress(updates)
+            .await
+            .inspect_err(|e| warn!("couldn't save progress: {e}"))
     }
 }
 

@@ -43,7 +43,7 @@ mod shutdown;
 
 use std::{
     collections::HashMap,
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use allmedia_engine::{Engine, SpeedMeter};
@@ -56,6 +56,8 @@ use tokio::{
     time::{MissedTickBehavior, interval},
 };
 use tracing::{debug, error, info, warn};
+
+use shutdown::{Closing, LastWrites, SHUTDOWN_GRACE};
 
 use crate::{
     Command, CoreConfig, CoreError, CoreEvent, Failure, FailureKind, Inspection, JobDetails,
@@ -155,8 +157,10 @@ pub(crate) struct Actor {
     next_generation: u64,
     itx: mpsc::UnboundedSender<Internal>,
     irx: mpsc::UnboundedReceiver<Internal>,
-    /// Waiting shutdown callers and the time we stop waiting for downloads.
-    shutdown: Option<(Vec<oneshot::Sender<()>>, Instant)>,
+    shutdown: Option<Closing>,
+    /// How long a shutdown waits: [`SHUTDOWN_GRACE`], less in tests.
+    grace: Duration,
+    last_writes: LastWrites,
     /// Raised when a shutdown begins, for the looks at links that belong to
     /// no job ([`Actor::inspect`]).
     closing: watch::Sender<bool>,
@@ -239,6 +243,8 @@ impl Actor {
             itx,
             irx,
             shutdown: None,
+            grace: SHUTDOWN_GRACE,
+            last_writes: LastWrites::default(),
             closing: watch::Sender::new(false),
             done: false,
         })
@@ -253,7 +259,7 @@ impl Actor {
 
         self.schedule().await;
         while !self.done {
-            let deadline = self.shutdown.as_ref().map(|(_, d)| *d);
+            let deadline = self.shutdown.as_ref().map(|closing| closing.deadline);
             tokio::select! {
                 cmd = commands.recv(), if commands_open => match cmd {
                     Some(cmd) => self.command(cmd).await,
@@ -268,12 +274,12 @@ impl Actor {
                     self.emit_progress();
                     self.announce_queue();
                 }
-                _ = save.tick() => self.save_progress().await,
+                _ = save.tick() => {
+                    // Tried again at the next tick.
+                    let _ = self.save_progress().await;
+                }
                 () = sleep_until(deadline), if deadline.is_some() => {
-                    warn!("shutdown: downloads didn't stop in time; saving what we have");
-                    self.save_progress().await;
-                    self.settle_unstopped().await;
-                    self.finish_shutdown();
+                    self.give_up_waiting().await;
                 }
             }
         }
@@ -578,7 +584,10 @@ impl Actor {
         match self.store.set_meta(id, text.clone()).await {
             Ok(()) => entry.rec.meta = text,
             // Left as it was, so the next change tries again.
-            Err(e) => warn!(%id, "couldn't save what is known about the download: {e}"),
+            Err(e) => {
+                warn!(%id, "couldn't save what is known about the download: {e}");
+                self.last_writes.failed(&e);
+            }
         }
     }
 
@@ -633,6 +642,7 @@ impl Actor {
         let completed = state == JobState::Completed;
         if let Err(e) = self.store.set_state(id, state).await {
             warn!(%id, "couldn't save state: {e}");
+            self.last_writes.failed(&e);
         }
         if completed {
             // The store stamps the time; read it back so the view shows
@@ -729,7 +739,7 @@ mod tests {
     use allmedia_extract::Registry;
 
     use super::*;
-    use crate::AddRequest;
+    use crate::{AddRequest, CoreHandle};
 
     /// An actor nobody runs: the test hands it commands one at a time. It
     /// knows no site and no link is fetched, so its jobs go nowhere.
@@ -922,6 +932,38 @@ mod tests {
             [JobState::Queued, JobState::Paused, JobState::Queued]
         );
         lingering.abort();
+    }
+
+    #[tokio::test]
+    async fn a_shutdown_that_runs_out_of_time_says_so_and_stops_the_core() {
+        let (mut actor, ids) = actor_with_paused_jobs(2).await;
+        let stuck = tokio::spawn(std::future::pending::<()>());
+        actor.set_state(ids[0], JobState::Downloading).await;
+        actor.jobs.get_mut(&ids[0]).unwrap().run = Some(Run {
+            generation: u64::MAX,
+            task: stuck.abort_handle(),
+            phase: Phase::Starting,
+            pause_requested: false,
+        });
+        actor.grace = Duration::from_millis(50);
+        let (tx, commands) = mpsc::unbounded_channel();
+        let handle = CoreHandle {
+            tx,
+            events: actor.events.clone(),
+            runtime: None,
+        };
+        let core = tokio::spawn(actor.run(commands));
+
+        // Everyone who asked is told.
+        let (first, second) = tokio::join!(handle.shutdown(), handle.shutdown());
+        for answer in [first, second] {
+            let Err(CoreError::NotSaved(why)) = answer else {
+                panic!("{answer:?}");
+            };
+            assert_eq!(why, "a download did not stop in time");
+        }
+        core.await.unwrap();
+        assert!(matches!(handle.shutdown().await, Err(CoreError::Shutdown)));
     }
 
     #[tokio::test]
