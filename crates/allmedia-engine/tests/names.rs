@@ -130,6 +130,25 @@ async fn quotes_in_the_wrong_places() {
 }
 
 #[tokio::test]
+async fn quotes_pasted_into_a_quoted_name_do_not_end_it() {
+    for (value, wanted) in [
+        (
+            "\"Bob \"The Man\" Smith - Live.mp3\"",
+            "Bob _The Man_ Smith - Live.mp3",
+        ),
+        ("\"The \"Best\".mp4\"", "The _Best_.mp4"),
+        ("\"\"Best\" of.mp4\"", "_Best_ of.mp4"),
+    ] {
+        for end in ["", ";", "; size=3", " ; size=\"3\""] {
+            let header = format!("attachment; filename={value}{end}");
+            assert_eq!(from_header(&header).await, wanted, "{header}");
+        }
+    }
+    let header = "attachment; filename=\"19\" rack.pdf\"";
+    assert_eq!(from_header(header).await, "19_ rack.pdf");
+}
+
+#[tokio::test]
 async fn header_without_a_usable_name_leaves_the_one_in_the_link() {
     for header in [
         "attachment; filename=\"\"",

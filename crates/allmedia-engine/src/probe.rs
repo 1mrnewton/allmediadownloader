@@ -274,16 +274,17 @@ fn split_params(value: &str) -> Vec<&str> {
 }
 
 /// A value without the quotes around it, if it has them. The closing one may be
-/// missing.
+/// missing. Quotes in between are part of the value, even unescaped: some
+/// servers put a title between two quotes as it is.
 fn unquote(val: &str) -> String {
     let Some(inner) = val.strip_prefix('"') else {
         return val.to_owned();
     };
+    let inner = inner.strip_suffix('"').unwrap_or(inner);
     let mut out = String::with_capacity(inner.len());
     let mut chars = inner.chars();
     while let Some(c) = chars.next() {
         match c {
-            '"' => break,
             '\\' => out.extend(chars.next()),
             _ => out.push(c),
         }
