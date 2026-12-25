@@ -438,6 +438,33 @@ fn a_neighbour_can_be_selected_across_a_restart() {
 }
 
 #[test]
+fn a_move_out_of_the_side_file_that_was_cut_off_is_done_again() {
+    let torrent = three();
+    let folder = Folder::new();
+    let side_file = folder.root().join(SIDE_FILE);
+    let open = |selection| DiskStorage::open(folder.root(), &torrent.info, selection).unwrap();
+    torrent.fetch_wanted(&open(Selection::only([1])));
+    let parked = fs::read(&side_file).unwrap();
+    // The bytes are in both places, and the side file still says they are its
+    // own: as after a crash just before it was deleted.
+    drop(open(Selection::all()));
+    assert!(!side_file.exists());
+    fs::write(&side_file, &parked).unwrap();
+    fs::write(folder.root().join("three/third"), b"half").unwrap();
+
+    let storage = open(Selection::only([1]));
+    assert_eq!(missing(&check(&storage).0), [0, 5, 6]);
+    let storage = open(Selection::all());
+    assert_eq!(missing(&check(&storage).0), [0, 5, 6]);
+    assert!(!side_file.exists());
+    torrent.fetch_wanted(&storage);
+    assert_eq!(
+        fs::read(storage.path(2).unwrap()).unwrap(),
+        torrent.files[2]
+    );
+}
+
+#[test]
 fn a_block_that_came_before_the_selection_changed_counts() {
     let torrent = three();
     let folder = Folder::new();
