@@ -50,6 +50,11 @@ async fn pages_files_and_failures() {
             "text/html",
             r#"<meta property="og:video" content="/watch"><meta property="og:video:type" content="text/html">"#,
         ),
+        Page::new(
+            "/embed-blog",
+            "text/html",
+            r#"<meta property="twitter:player" content="/blog">"#,
+        ),
     ])
     .await;
     let url = |p: &str| Url::parse(&format!("{base}{p}")).expect("url");
@@ -87,6 +92,22 @@ async fn pages_files_and_failures() {
         panic!("expected media");
     };
     assert_eq!(info.title, "Local clip");
+
+    // A player that has nothing: the page that was asked for is named, not the
+    // address of the player.
+    let got = registry.extract(&cx, &url("/embed-blog")).await;
+    let error = got.expect_err("no media");
+    assert!(
+        matches!(error.reason(), ExtractError::NoMedia(_)),
+        "{error:?}"
+    );
+    let words = format!("no video or audio found on {}", url("/embed-blog"));
+    assert_eq!(error.to_string(), words);
+    // On another host, that is named as well.
+    let elsewhere = serve_redirect(url("/blog").to_string()).await;
+    let error = registry.extract(&cx, &elsewhere).await.expect_err("blog");
+    let words = format!("no video or audio found on {elsewhere}, which leads to 127.0.0.1");
+    assert_eq!(error.to_string(), words);
 
     for (path, want) in [
         ("/blog", "no video or audio"),

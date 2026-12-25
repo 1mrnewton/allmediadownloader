@@ -208,7 +208,7 @@ impl Media {
                 refused: false,
             },
             Err(e) => {
-                let refused = matches!(&e, ExtractError::Net(e) if e.is_link_expired());
+                let refused = matches!(e.reason(), ExtractError::Net(e) if e.is_link_expired());
                 return Looked {
                     refused,
                     ..Failure::from(e).into()
