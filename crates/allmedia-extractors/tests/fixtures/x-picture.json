@@ -1,0 +1,80 @@
+{
+  "data": {
+    "tweetResult": {
+      "result": {
+        "__typename": "Tweet",
+        "rest_id": "1700000000000000004",
+        "core": {
+          "user_results": {
+            "result": {
+              "__typename": "User",
+              "rest_id": "1000001",
+              "legacy": {
+                "name": "Sample Creator",
+                "screen_name": "sample_creator"
+              }
+            }
+          }
+        },
+        "is_translatable": false,
+        "legacy": {
+          "created_at": "Wed May 15 06:53:20 +0000 2024",
+          "conversation_id_str": "1700000000000000004",
+          "full_text": "Sunset over the hills. #nature https://t.co/AbCdEfGh04",
+          "id_str": "1700000000000000004",
+          "is_quote_status": false,
+          "lang": "en",
+          "possibly_sensitive": false,
+          "user_id_str": "1000001",
+          "entities": {
+            "hashtags": [],
+            "symbols": [],
+            "urls": [],
+            "user_mentions": []
+          },
+          "extended_entities": {
+            "media": [
+              {
+                "display_url": "pic.x.com/AbCdEfGh04",
+                "expanded_url": "https://x.com/sample_creator/status/1700000000000000004/photo/1",
+                "ext_media_availability": {
+                  "status": "Available"
+                },
+                "id_str": "1700000000000000401",
+                "media_key": "3_1700000000000000401",
+                "media_url_https": "https://pbs.twimg.com/media/Pc0401iiiiJJJJ.jpg",
+                "original_info": {
+                  "height": 541,
+                  "width": 960
+                },
+                "sizes": {
+                  "large": {
+                    "h": 541,
+                    "resize": "fit",
+                    "w": 960
+                  },
+                  "medium": {
+                    "h": 338,
+                    "resize": "fit",
+                    "w": 600
+                  },
+                  "small": {
+                    "h": 202,
+                    "resize": "fit",
+                    "w": 360
+                  }
+                },
+                "type": "photo",
+                "url": "https://t.co/AbCdEfGh04"
+              }
+            ]
+          }
+        },
+        "views": {
+          "count": "1234",
+          "state": "EnabledWithCount"
+        }
+      }
+    }
+  }
+}
