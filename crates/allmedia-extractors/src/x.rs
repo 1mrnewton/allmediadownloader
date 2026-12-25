@@ -422,6 +422,10 @@ fn card_hand_off(post: &Value) -> Option<Result<Extraction, ExtractError>> {
             let player = Url::parse(card_value(values, "player_url")?).ok()?;
             matches!(player.scheme(), "http" | "https").then(|| Ok(Extraction::Redirect(player)))
         }
+        // A broadcast or a Space shown under the post.
+        "broadcast" | "periscope_broadcast" | "audiospace" => {
+            Some(Err(ExtractError::NotSupported(LIVE_KINDS)))
+        }
         _ => None,
     }
 }
@@ -654,6 +658,7 @@ mod tests {
     use allmedia_extract::types::Protocol;
     use serde_json::json;
 
+    const CARD_BROADCAST: &str = include_str!("../tests/fixtures/x-card-broadcast.json");
     const CARD_PLAYER: &str = include_str!("../tests/fixtures/x-card-player.json");
     const CARD_VIDEO: &str = include_str!("../tests/fixtures/x-card-video.json");
     const GIF: &str = include_str!("../tests/fixtures/x-gif.json");
@@ -1435,5 +1440,24 @@ mod tests {
             from_json(&reply, None, &PatchSet::new()),
             Err(ExtractError::NoMedia(_))
         ));
+    }
+
+    #[test]
+    fn a_card_for_a_broadcast_or_a_space() {
+        for kind in [None, Some("3691233323:audiospace"), Some("audiospace")] {
+            let mut reply: Value = serde_json::from_str(CARD_BROADCAST).expect("json");
+            if let Some(kind) = kind {
+                reply["data"]["tweetResult"]["result"]["card"]["legacy"]["name"] = json!(kind);
+            }
+            let err = from_json(&reply, None, &PatchSet::new()).expect_err("live");
+            assert!(
+                matches!(err, ExtractError::NotSupported(_)),
+                "{kind:?}: {err}"
+            );
+            assert_eq!(
+                err.to_string(),
+                "X broadcasts and Spaces aren't supported yet"
+            );
+        }
     }
 }
