@@ -17,6 +17,12 @@ impl Player {
     pub(super) fn tags(&self) -> impl Iterator<Item = &Tag> {
         self.tag.iter().chain(&self.sources)
     }
+
+    /// Whether a script has yet to give it something to play.
+    fn is_empty(&self) -> bool {
+        let mut links = self.tags().filter_map(|tag| tag.attr("src"));
+        links.all(|link| link.trim().is_empty())
+    }
 }
 
 /// The players in the markup of `page`, in document order. What is commented
@@ -37,6 +43,7 @@ fn scan(page: &str, scripts: bool) -> Vec<Player> {
     let mut players: Vec<Player> = Vec::new();
     // How many templates are open, one in the other.
     let mut templates = 0_usize;
+    let mut in_noscript = false;
     // Whether the last player is an element that is still open.
     let mut is_open = false;
     // Where the last `<source>` outside of an element ended, or what may stand
@@ -73,11 +80,18 @@ fn scan(page: &str, scripts: bool) -> Vec<Player> {
             templates = templates.saturating_sub(1);
         } else if !scripts && templates > 0 {
             // Not on the page.
+        } else if is_named(rest, "noscript") || is_named(rest, "/noscript") {
+            in_noscript = !rest.starts_with('/');
         } else if is_named(rest, "/video") || is_named(rest, "/audio") {
             is_open = false;
         } else if let Some(name) = ["video", "audio"].into_iter().find(|n| is_named(rest, n)) {
             // One that was never closed ends where the next begins.
             let (tag, end) = html::start_tag(page, at + name.len());
+            if in_noscript && players.last().is_some_and(Player::is_empty) {
+                // A player that loads late, and after it the same one for
+                // browsers without scripts.
+                players.pop();
+            }
             players.push(Player {
                 tag: Some(tag),
                 sources: Vec::new(),
@@ -195,6 +209,18 @@ mod tests {
         assert_eq!(links(&on_page(page)), ["a", "c d"]);
         let all = with_scripts(page);
         assert_eq!(links(&all), ["a", "' + link + '", "b", "c d"]);
+    }
+
+    #[test]
+    fn players_for_browsers_without_scripts() {
+        let page = r#"<video data-src="a"></video><noscript><video src="a"></video></noscript>
+            <video src=""><source data-src="b"></video>
+            <noscript><video><source src="b"></video></noscript>
+            <video id="c"></video><p>text</p><video src="d"></video>
+            <noscript><video src="e"></video></noscript><video></video><video src="f"></video>"#;
+        assert_eq!(links(&on_page(page)), ["a", "- b", "-", "d", "e", "-", "f"]);
+        let page = r#"<video data-src="a"><noscript><source src="a"></noscript></video>"#;
+        assert_eq!(links(&on_page(page)), ["- a"]);
     }
 
     #[test]

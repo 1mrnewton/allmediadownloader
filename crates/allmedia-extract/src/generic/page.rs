@@ -991,6 +991,14 @@ mod tests {
     }
 
     #[test]
+    fn a_player_that_loads_late_is_one_player() {
+        let page = r#"<meta property="og:video" content="/main.mp4">
+            <video class="lazy" data-src="/main.webm"></video>
+            <noscript><video src="/main.webm"></video></noscript>"#;
+        assert_eq!(paths(&media_of(page)), "/main.mp4 /main.webm");
+    }
+
+    #[test]
     fn an_object_without_a_link_is_one_more_video() {
         let og = r#"<meta property="og:title" content="Main &amp; more">
             <meta property="og:description" content="Page text">
