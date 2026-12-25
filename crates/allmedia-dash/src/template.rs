@@ -127,6 +127,16 @@ impl Template {
         Ok(Self { parts })
     }
 
+    /// The memory it takes, apart from room that was left over.
+    pub(crate) fn bytes(&self) -> usize {
+        let text = |part: &Part| match part {
+            Part::Text(text) => text.len(),
+            Part::Number(_) | Part::Time(_) => 0,
+        };
+        let parts = self.parts.len() * size_of::<Part>();
+        parts + self.parts.iter().map(text).sum::<usize>()
+    }
+
     pub(crate) fn uses_time(&self) -> bool {
         self.parts.iter().any(|part| matches!(part, Part::Time(_)))
     }

@@ -50,7 +50,8 @@
 //!   months.
 //! - **Links**: a `BaseURL`, an initialization section or a template's first
 //!   segment that cannot be resolved; a link longer than
-//!   [`Limits::MAX_LINK_BYTES`].
+//!   [`Limits::MAX_LINK_BYTES`]; an initialization section or a template's
+//!   first segment whose link leads back to the manifest itself.
 //! - **No place**: a representation, a `SegmentURL` or an `Initialization`
 //!   that has neither a link of its own nor a `BaseURL` anywhere above it,
 //!   or whose `BaseURL` leads back to the manifest itself.
@@ -62,8 +63,10 @@
 //! - **`Initialization` and `SegmentURL`**: a byte range that is not
 //!   `first-last`; a `SegmentURL` with neither `media` nor `mediaRange`
 //!   among others; outside a `SegmentBase`, an `Initialization` with neither
-//!   `sourceURL` nor `range`, or one that is the whole file the segments of a
-//!   `SegmentList` are parts of.
+//!   `sourceURL` nor `range`, or one that is the whole file the first segment
+//!   of a `SegmentList` is a part of, or the other way round. (A list of one
+//!   segment that is the whole file is let through: the file holds the
+//!   section, which is then not listed beside it.)
 //! - **`SegmentTemplate`**: no `media`; a placeholder that is not known, has
 //!   no partner `$`, or a format other than `%0Nd`; `$RepresentationID$` or
 //!   `$Bandwidth$` where the representation has none; `$Number$` or `$Time$`
@@ -75,12 +78,15 @@
 //!   next `S` has no `t` or does not start later.
 //! - **Size**: more than [`Limits::max_segments`] segments in one
 //!   representation; more than [`Limits::max_entries`] periods, adaptation
-//!   sets and representations together; more elements, deeper nesting or
-//!   longer attributes than [`Limits`] allows.
+//!   sets and representations together; links that come to more than
+//!   [`Limits::max_resolved_bytes`]; more elements, deeper nesting or longer
+//!   attributes than [`Limits`] allows.
 //!
 //! [`Representation::segments`] adds one: a list that goes on to the end of a
 //! period with no known end. An item of the list is an error when its link
-//! cannot be resolved or is too long.
+//! cannot be resolved, is too long or leads back to the manifest, and when
+//! the segment and the initialization section are the same file and not two
+//! parts of it.
 //!
 //! Everything else is let through:
 //!
@@ -88,7 +94,8 @@
 //!   or none; a bare `&` in a link; elements and attributes this crate does
 //!   not know; anything after the end of the `MPD` element.
 //! - **Read as absent**: descriptive values that are missing or malformed (a
-//!   `bandwidth` that is not a number); an empty `BaseURL`; an `indexRange`
+//!   `bandwidth` that is not a number) or far too long to mean anything
+//!   (more than 1024 bytes, more than 16 codecs); an empty `BaseURL`; an `indexRange`
 //!   that cannot be read: the file is then fetched whole.
 //! - **The first of several**: `BaseURL`s side by side, which are the same
 //!   files on other servers. A `SegmentTimeline` beside a `duration` is the
@@ -152,6 +159,11 @@ pub struct Limits {
     /// The longest an attribute's value may be, in bytes as written. The
     /// default is 65 536.
     pub max_attribute_bytes: usize,
+    /// The most memory the links of all representations together may take,
+    /// each written out in full, in bytes. The default is 64 MiB. One long
+    /// address or pattern above ten thousand representations is a short text
+    /// and is kept once for each of them. The count errs upwards.
+    pub max_resolved_bytes: u64,
 }
 
 impl Limits {
@@ -172,6 +184,7 @@ impl Default for Limits {
             max_elements: 500_000,
             max_depth: 64,
             max_attribute_bytes: 64 * 1024,
+            max_resolved_bytes: 64 * 1024 * 1024,
         }
     }
 }

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use url::Url;
+use url::{Position, Url};
 
 use crate::Limits;
 use crate::error::{DashError, IndexError};
@@ -63,6 +63,54 @@ pub(crate) fn join(base: &Url, link: &str, line: usize) -> Result<Url, DashError
     Ok(url)
 }
 
+/// What a link that leads to the manifest is refused with. The manifest's
+/// server answers it, and the XML would be saved as the media.
+const ITSELF: &str = "the link leads back to the manifest itself";
+
+/// What links are resolved against, and the one address none may lead to.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Links {
+    pub(crate) base: Arc<Url>,
+    /// Where the manifest itself is.
+    pub(crate) manifest: Arc<Url>,
+}
+
+impl Links {
+    /// Resolves the link of a media file in `element` on this line.
+    pub(crate) fn file(
+        &self,
+        link: &str,
+        line: usize,
+        element: &'static str,
+    ) -> Result<Url, DashError> {
+        let url = join(&self.base, link, line)?;
+        if self.is_manifest(&url) {
+            return Err(DashError::InvalidElement {
+                line,
+                element,
+                reason: ITSELF,
+            });
+        }
+        Ok(url)
+    }
+
+    /// Whether `url` is the manifest's address. Another query makes another
+    /// file of a script, but not of an `.mpd`.
+    pub(crate) fn is_manifest(&self, url: &Url) -> bool {
+        let path = url.path().as_bytes();
+        let is_mpd = path
+            .last_chunk::<4>()
+            .is_some_and(|end| end.eq_ignore_ascii_case(b".mpd"));
+        let end = if is_mpd {
+            Position::AfterPath
+        } else {
+            // A fragment is never sent.
+            Position::AfterQuery
+        };
+        url[..end] == self.manifest[..end]
+    }
+}
+
 /// A file, or a part of one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resource {
@@ -70,6 +118,19 @@ pub struct Resource {
     pub url: Url,
     /// The part of it that is meant, or `None` for the whole file.
     pub byte_range: Option<ByteRange>,
+}
+
+impl Resource {
+    /// Why this initialization section and the segment at `url` cannot both
+    /// be written to one file: one of them is the whole file the other is in.
+    pub(crate) fn overlaps(&self, url: &Url, range: Option<ByteRange>) -> Option<&'static str> {
+        match (self.byte_range, range) {
+            _ if self.url != *url => None,
+            (None, _) => Some("the initialization section is the whole file the segments are in"),
+            (_, None) => Some("a segment is the whole file the initialization section is in"),
+            _ => None,
+        }
+    }
 }
 
 /// The four ways a manifest says where a stream's bytes are.
@@ -134,6 +195,25 @@ impl Addressing {
                 }
             }
         })
+    }
+
+    /// The memory its links and link patterns take at most, not counting what
+    /// is shared with other representations. A text that grows while it is
+    /// put together ends up with room for up to twice its length.
+    pub(crate) fn link_bytes(&self) -> u64 {
+        let section = |section: &Option<Resource>| {
+            let section = section.as_ref();
+            section.map_or(0, |section| section.url.as_str().len())
+        };
+        let bytes = match self {
+            Self::SingleFile(file) => file.url.as_str().len(),
+            Self::SegmentBase(base) => base.url.as_str().len() + section(&base.initialization),
+            Self::SegmentList(list) => section(&list.initialization),
+            Self::SegmentTemplate(template) => {
+                section(&template.initialization) + template.media.bytes()
+            }
+        };
+        2 * bytes as u64
     }
 
     /// How many segments [`Addressing::segments`] lists. `None` when that
@@ -242,7 +322,7 @@ pub struct SegmentList {
     pub initialization: Option<Resource>,
     /// The number of the first segment.
     pub start_number: u64,
-    pub(crate) base: Arc<Url>,
+    pub(crate) links: Links,
     pub(crate) entries: Arc<[ListEntry]>,
     pub(crate) schedule: Schedule,
 }
@@ -257,10 +337,11 @@ pub(crate) struct ListEntry {
 }
 
 impl ListEntry {
-    pub(crate) fn url(&self, base: &Url) -> Result<Url, DashError> {
+    pub(crate) fn url(&self, links: &Links) -> Result<Url, DashError> {
         match &self.media {
-            Some(media) => join(base, media, self.line),
-            None => Ok(base.clone()),
+            Some(media) => links.file(media, self.line, "SegmentURL"),
+            // Checked where the list is read.
+            None => Ok(Url::clone(&links.base)),
         }
     }
 }
@@ -278,9 +359,11 @@ pub struct SegmentTemplate {
     /// The time on the media's own clock at which the period starts.
     pub presentation_time_offset: u64,
     pub(crate) line: usize,
-    pub(crate) base: Arc<Url>,
+    pub(crate) links: Links,
     pub(crate) media: Template,
     pub(crate) schedule: Schedule,
+    /// Whether an `endNumber` has a say in the count.
+    pub(crate) has_end_number: bool,
     /// How many segments. `None` when the period has no known end.
     pub(crate) count: Option<u64>,
 }
@@ -288,7 +371,7 @@ pub struct SegmentTemplate {
 /// What a [`SegmentTemplate`] is made from.
 pub(crate) struct TemplateParts {
     pub(crate) line: usize,
-    pub(crate) base: Arc<Url>,
+    pub(crate) links: Links,
     pub(crate) media: Template,
     pub(crate) initialization: Option<Resource>,
     pub(crate) start_number: u64,
@@ -302,7 +385,7 @@ impl SegmentTemplate {
     pub(crate) fn new(parts: TemplateParts, limits: &Limits) -> Result<Self, DashError> {
         let TemplateParts {
             line,
-            base,
+            links,
             media,
             initialization,
             start_number,
@@ -373,9 +456,10 @@ impl SegmentTemplate {
             timescale: schedule.timescale,
             presentation_time_offset: schedule.offset,
             line,
-            base,
+            links,
             media,
             schedule,
+            has_end_number: end_number.is_some(),
             count,
         };
         let first = Clock::new(&template.schedule, 1).next();
@@ -388,7 +472,18 @@ impl SegmentTemplate {
     }
 
     fn link(&self, number: u64, time: u64) -> Result<Url, DashError> {
-        join(&self.base, &self.media.fill(number, time), self.line)
+        let link = self.media.fill(number, time);
+        self.links.file(&link, self.line, "SegmentTemplate")
+    }
+
+    /// True when the segments are numbered and how many there are was worked
+    /// out from the length of the period and one fixed segment duration. If
+    /// the manifest rounds that length up, or the encoder cut a little longer
+    /// segments, the last one listed may not exist.
+    pub fn last_may_be_missing(&self) -> bool {
+        matches!(self.schedule.timing, Some(Timing::Duration(_)))
+            && !self.has_end_number
+            && !self.media.uses_time()
     }
 }
 
@@ -607,8 +702,10 @@ pub struct Segment {
 /// The pieces of one stream, in order: see [`Representation::segments`].
 ///
 /// An iterator that makes each link when it is asked for. An item is an
-/// error when its link cannot be resolved or is longer than
-/// [`Limits::MAX_LINK_BYTES`]; go through the whole list before the first
+/// error when its link cannot be resolved, is longer than
+/// [`Limits::MAX_LINK_BYTES`] or leads back to the manifest, and when it and
+/// the initialization section are the same file and not two parts of it. Go
+/// through the whole list before the first
 /// download to know that none is.
 ///
 /// [`Representation::segments`]: crate::Representation::segments
@@ -674,12 +771,22 @@ impl Iterator for Segments<'_> {
                 let index = clock.index;
                 let tick = clock.next();
                 let entry = list.entries.get(index as usize)?;
-                entry.url(&list.base).map(|url| Segment {
-                    number: list.start_number.saturating_add(index),
-                    url,
-                    byte_range: entry.range,
-                    start: tick.as_ref().map(|tick| tick.start),
-                    duration: tick.as_ref().and_then(|tick| tick.duration),
+                let section = self.initialization.as_ref();
+                entry.url(&list.links).and_then(|url| {
+                    if let Some(reason) = section.and_then(|it| it.overlaps(&url, entry.range)) {
+                        return Err(DashError::InvalidElement {
+                            line: entry.line,
+                            element: "SegmentURL",
+                            reason,
+                        });
+                    }
+                    Ok(Segment {
+                        number: list.start_number.saturating_add(index),
+                        url,
+                        byte_range: entry.range,
+                        start: tick.as_ref().map(|tick| tick.start),
+                        duration: tick.as_ref().and_then(|tick| tick.duration),
+                    })
                 })
             }
             Walk::Template {

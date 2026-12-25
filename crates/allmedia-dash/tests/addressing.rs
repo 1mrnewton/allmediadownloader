@@ -265,7 +265,47 @@ fn a_list_without_times_is_still_a_list() {
     assert_eq!(times(&open), [(0.0, 4.0), (4.0, 4.0)]);
 }
 
+#[test]
+fn a_list_of_one_whole_file_holds_its_own_section() {
+    for section in ["range='0-99'", "sourceURL='f.mp4'"] {
+        for segment in ["", "media='f.mp4'"] {
+            let whole = one(
+                "10",
+                "",
+                &format!(
+                    "<BaseURL>f.mp4</BaseURL><SegmentList><Initialization {section}/>\
+                     <SegmentURL {segment}/></SegmentList>"
+                ),
+            );
+            assert_eq!(names(&whole), ["f.mp4"]);
+            assert_eq!(init(&whole), None, "it would be fetched twice");
+        }
+    }
+}
+
 // SegmentTemplate by number
+
+#[test]
+fn whether_the_last_segment_may_be_missing() {
+    let missing = |description: &str| {
+        let encoding = one("10", "", description);
+        let Addressing::SegmentTemplate(template) = &encoding.addressing else {
+            panic!("expected a SegmentTemplate");
+        };
+        template.last_may_be_missing()
+    };
+    assert!(missing("<SegmentTemplate duration='4' media='$Number$'/>"));
+    // These say how many there are, or name each by its time.
+    for exact in [
+        "<SegmentTemplate duration='4' endNumber='3' media='$Number$'/>",
+        "<SegmentTemplate media='$Number$'><SegmentTimeline><S d='4' r='2'/></SegmentTimeline>\
+         </SegmentTemplate>",
+        "<SegmentTemplate duration='4' media='$Time$'/>",
+        "<SegmentTemplate media='a'/>",
+    ] {
+        assert!(!missing(exact), "{exact}");
+    }
+}
 
 #[test]
 fn a_template_by_number_with_padded_numbers() {

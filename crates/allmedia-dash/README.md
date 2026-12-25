@@ -125,7 +125,8 @@ end in wrong bytes on disk. This is every refusal of `parse`. Each is a
   `Period`, that is not an ISO 8601 duration, or counts years or months.
 - **Links**: a `BaseURL`, an initialization section or a template's first
   segment that cannot be resolved; a link longer than 8192 bytes
-  (`Limits::MAX_LINK_BYTES`).
+  (`Limits::MAX_LINK_BYTES`); an initialization section or a template's first
+  segment whose link leads back to the manifest itself.
 - **No place**: a representation, a `SegmentURL` or an `Initialization` that
   has neither a link of its own nor a `BaseURL` anywhere above it, or whose
   `BaseURL` leads back to the manifest itself.
@@ -136,8 +137,10 @@ end in wrong bytes on disk. This is every refusal of `parse`. Each is a
 - **`Initialization` and `SegmentURL`**: a byte range that is not
   `first-last`; a `SegmentURL` with neither `media` nor `mediaRange` among
   others; outside a `SegmentBase`, an `Initialization` with neither
-  `sourceURL` nor `range`, or one that is the whole file the segments of a
-  `SegmentList` are parts of.
+  `sourceURL` nor `range`, or one that is the whole file the first segment of a
+  `SegmentList` is a part of, or the other way round. (A list of one segment
+  that is the whole file is let through: the file holds the section, which is
+  then not listed beside it.)
 - **`SegmentTemplate`**: no `media`; a placeholder that is not known, has no
   partner `$`, or a format other than `%0Nd`; `$RepresentationID$` or
   `$Bandwidth$` where the representation has none; `$Number$` or `$Time$` in
@@ -149,14 +152,17 @@ end in wrong bytes on disk. This is every refusal of `parse`. Each is a
   `S` has no `t` or does not start later.
 - **Size**: more than `Limits::max_segments` segments in one representation
   (100 000 unless you say otherwise); more than `Limits::max_entries` periods,
-  adaptation sets and representations together (10 000); more than
+  adaptation sets and representations together (10 000); links of all
+  representations that take more than `Limits::max_resolved_bytes` of memory
+  (64 MiB); more than
   `Limits::max_elements` XML elements (500 000), nested deeper than
   `Limits::max_depth` (64); an attribute longer than
   `Limits::max_attribute_bytes` (65 536) or more than 128 on one element.
 
 `segments()` adds one: a list that goes on to the end of a period with no known
-end. An item of the list is an error when its link cannot be resolved or is too
-long.
+end. An item of the list is an error when its link cannot be resolved, is too
+long or leads back to the manifest, and when the segment and the initialization
+section are the same file and not two parts of it.
 
 Everything else is let through:
 
@@ -164,7 +170,8 @@ Everything else is let through:
   none; a bare `&` in a link; elements and attributes this crate does not
   know; anything after the end of the `MPD` element.
 - **Read as absent**: descriptive values that are missing or malformed (a
-  `bandwidth` that is not a number); an empty `BaseURL`; an `indexRange` that
+  `bandwidth` that is not a number) or far too long to mean anything (more than
+  1024 bytes, more than 16 codecs); an empty `BaseURL`; an `indexRange` that
   cannot be read: the file is then fetched whole.
 - **The first of several**: `BaseURL`s side by side, which are the same files
   on other servers. A `SegmentTimeline` beside a `duration` is the one that
@@ -173,6 +180,7 @@ Everything else is let through:
 With a fixed segment duration the number of segments is the length of the
 period divided by it, rounded up, as the standard says. A manifest that rounds
 its own length up can therefore announce one segment more than there is.
+`SegmentTemplate::last_may_be_missing` says when that is possible.
 
 ## Protection
 

@@ -565,3 +565,99 @@ fn a_bad_link_in_a_list_is_told_when_the_list_is_read() {
     );
     assert_eq!(segments.next(), None);
 }
+
+/// The manifest's own server would answer such a link, and the XML would be
+/// saved as a piece of the media.
+#[test]
+fn a_link_of_a_segment_or_a_section_that_leads_back_to_the_manifest() {
+    // The manifest is https://media.example/a/m.mpd.
+    let itself = "the link leads back to the manifest itself";
+    for link in [
+        "m.mpd",
+        "?n=1",
+        "/a/m.mpd#t",
+        "https://media.example/a/m.mpd",
+    ] {
+        let first = format!("<SegmentTemplate media='{link}'/>");
+        assert_eq!(reason("SegmentTemplate", 2, &first), itself, "{link}");
+        let section = format!("<SegmentTemplate media='a' initialization='{link}'/>");
+        assert_eq!(reason("SegmentTemplate", 2, &section), itself, "{link}");
+        let section = format!(
+            "<SegmentList>\n<Initialization sourceURL='{link}'/><SegmentURL media='a'/></SegmentList>"
+        );
+        assert_eq!(reason("Initialization", 3, &section), itself, "{link}");
+
+        // One of a list is told when the list is read.
+        let text = described(&format!(
+            "<SegmentList><SegmentURL media='a'/>\n<SegmentURL media='{link}'/></SegmentList>"
+        ));
+        let manifest = parse(&text, &Url::parse("https://media.example/a/m.mpd").unwrap());
+        let encoding = &manifest.unwrap().periods[0].adaptation_sets[0].representations[0];
+        let segments: Vec<_> = encoding.segments().unwrap().collect();
+        assert!(segments[0].is_ok());
+        assert_eq!(
+            segments[1],
+            Err(DashError::InvalidElement {
+                line: 3,
+                element: "SegmentURL",
+                reason: itself
+            })
+        );
+    }
+    accepted(&described("<SegmentTemplate media='n.mpd'/>"));
+}
+
+#[test]
+fn a_section_and_a_later_segment_that_are_one_file() {
+    let read = |section: &str, segments: &str| {
+        let text = described(&format!(
+            "<BaseURL>f.mp4</BaseURL><SegmentList><Initialization {section}/>{segments}</SegmentList>"
+        ));
+        let manifest = parse(&text, &Url::parse("https://media.example/a/m.mpd").unwrap());
+        let encoding = &manifest.unwrap().periods[0].adaptation_sets[0].representations[0];
+        let segments: Vec<_> = encoding.segments().unwrap().collect();
+        let refused = |segment: &Result<_, DashError>| match segment {
+            Ok(_) => None,
+            Err(DashError::InvalidElement {
+                element: "SegmentURL",
+                reason,
+                ..
+            }) => Some(*reason),
+            Err(other) => panic!("{other}"),
+        };
+        segments.iter().map(refused).collect::<Vec<_>>()
+    };
+    // Only the first segment is another file.
+    assert_eq!(
+        read(
+            "sourceURL='f.mp4'",
+            "<SegmentURL media='a.mp4'/><SegmentURL mediaRange='100-199'/><SegmentURL media='f.mp4'/>"
+        ),
+        [
+            None,
+            Some("the initialization section is the whole file the segments are in"),
+            Some("the initialization section is the whole file the segments are in"),
+        ]
+    );
+    assert_eq!(
+        read(
+            "range='0-99'",
+            "<SegmentURL mediaRange='100-199'/><SegmentURL media='f.mp4'/><SegmentURL media='b.mp4'/>"
+        ),
+        [
+            None,
+            Some("a segment is the whole file the initialization section is in"),
+            None,
+        ]
+    );
+    // In the first of several it is told at once.
+    assert_eq!(
+        reason(
+            "SegmentList",
+            2,
+            "<BaseURL>f.mp4</BaseURL><SegmentList><Initialization range='0-99'/>\
+             <SegmentURL media='f.mp4'/><SegmentURL media='b.mp4'/></SegmentList>"
+        ),
+        "a segment is the whole file the initialization section is in"
+    );
+}
