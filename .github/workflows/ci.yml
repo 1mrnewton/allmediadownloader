@@ -43,6 +43,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
+      # gpui links against these on Linux and the runner image doesn't ship
+      # the development packages.
+      - name: Install the Linux libraries gpui links against
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
       - run: cargo test --workspace --locked
 
   # Tests marked #[ignore] hit the real internet (and later, real sites).

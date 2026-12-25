@@ -33,6 +33,10 @@ the core from M2, and M6 is independent enough to start any time after M2.
 - [x] CI: fmt, clippy (`-D warnings`) and tests on Windows, macOS and Linux
 - [x] Dual license MIT OR Apache-2.0; dependency policy (§2.2)
 
+**Carried over** (parked, fix later):
+- [ ] CI green on all three systems. On its first run on GitHub (2026-12-25) fmt, clippy and the macOS tests passed. The Linux tests can't link the desktop app until the runner has `libxcb1-dev`, `libxkbcommon-dev` and `libxkbcommon-x11-dev`; the install step is in `ci.yml` but has not run yet. The Windows tests have not finished a run yet
+- [ ] Turn the nightly run back on when the repository goes public
+
 ## M1 Accelerator ✅
 
 - [x] `allmedia-engine`: probe, dynamic segmentation (IDM-style splitting), positional writes
