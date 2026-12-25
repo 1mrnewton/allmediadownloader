@@ -37,9 +37,10 @@
 //! A script sees the standard built-in objects of the language (`Object`,
 //! `Array`, `String`, `Math`, `JSON`, `RegExp`, `Map`, `Promise`, typed
 //! arrays and so on) and nothing a host would add: no `require`, no
-//! `import`, no `fetch`, no `console`, no timers, no `process`. The one way
-//! it can learn anything about the machine is the clock, through `Date`,
-//! which is part of the language; scripts commonly need it.
+//! `import`, no `fetch`, no `console`, no timers, no `process`. What it can
+//! learn about the machine is the clock and the time zone, through `Date`,
+//! which is part of the language and which scripts commonly need; the crate
+//! adds nothing to what the language itself shows.
 //!
 //! Three limits bound what a script can use. Memory and stack are enforced
 //! by the engine. Time is enforced for the caller without exception, and
