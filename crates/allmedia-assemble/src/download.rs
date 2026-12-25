@@ -27,7 +27,8 @@ use crate::{
 const MAX_REFRESHES: u32 = 3;
 
 /// How long a stream's folder may be held by a fetch that is ending. A fetch
-/// waits two seconds by itself before it says that the folder is busy.
+/// waits by itself (`FetchOptions::folder_wait`) before it says that the
+/// folder is busy.
 const LONGEST_BUSY: Duration = Duration::from_secs(5);
 const BUSY_AGAIN: Duration = Duration::from_millis(100);
 

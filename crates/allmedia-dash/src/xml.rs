@@ -774,6 +774,7 @@ mod tests {
             Err(DashError::TooManyElements { limit: 3 })
         );
     }
+
     #[test]
     fn attributes_are_limited_in_number_over_all_elements() {
         let limits = Limits {
