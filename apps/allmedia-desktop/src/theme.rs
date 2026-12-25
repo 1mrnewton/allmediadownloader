@@ -1,17 +1,248 @@
-//! Colours, and the small widgets every screen shares.
+//! The design tokens: every colour, size, type style, opacity and duration
+//! the app draws with. Views and widgets read from here and hold no values of
+//! their own; outside this file the only literal size is 0.
 //!
-//! A dark, layered palette: the window is near-black, surfaces step up in
-//! lightness, borders are faint white. One violet-to-blue gradient is the
-//! accent; status colours are used only for status.
+//! Colours are the fields of [`Theme`], which has a dark and a light
+//! constructor. The theme in force is a gpui global, so swapping it re-themes
+//! every surface on the next frame. Everything else is a constant.
+
+// The list is complete on purpose: it also names the values of surfaces that
+// are not built yet (sheets, settings, the details pane), so they are added
+// with tokens that already exist.
+#![allow(dead_code)]
 
 use gpui::{
-    AnyElement, BoxShadow, Div, ElementId, Hsla, Rgba, SharedString, Stateful, Svg, div,
-    linear_color_stop, linear_gradient, point, prelude::*, px, relative, rgb, rgba, svg,
+    AnyElement, BoxShadow, Div, ElementId, Global, Hsla, Rgba, SharedString, Stateful, Svg,
+    WindowAppearance, div, linear_color_stop, linear_gradient, point, prelude::*, px, relative,
+    rgb, rgba, svg,
 };
 
 use crate::assets::icon as icon_path;
 
-// ---- palette ---------------------------------------------------------------
+// ---- colour -----------------------------------------------------------------
+
+fn c(hex: u32) -> Hsla {
+    rgb(hex).into()
+}
+/// With alpha: 0xRRGGBBAA.
+fn ca(hex: u32) -> Hsla {
+    rgba(hex).into()
+}
+
+/// Every colour of one theme. Each field has one job; the jobs are listed in
+/// the design system, sections 2.1 to 2.6.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Theme {
+    // surfaces
+    pub(crate) bg_chrome: Hsla,
+    pub(crate) bg_sheet: Hsla,
+    pub(crate) bg_raised: Hsla,
+    pub(crate) bg_field: Hsla,
+    pub(crate) bg_selected: Hsla,
+    pub(crate) bg_selected_hover: Hsla,
+    pub(crate) fill_hover: Hsla,
+    pub(crate) fill_pressed: Hsla,
+    pub(crate) scrim: Hsla,
+    // borders
+    pub(crate) border_hairline: Hsla,
+    pub(crate) border_control: Hsla,
+    pub(crate) border_strong: Hsla,
+    pub(crate) border_raised: Hsla,
+    // text
+    pub(crate) text_primary: Hsla,
+    pub(crate) text_secondary: Hsla,
+    pub(crate) text_tertiary: Hsla,
+    pub(crate) text_disabled: Hsla,
+    pub(crate) text_on_accent: Hsla,
+    pub(crate) text_on_danger: Hsla,
+    pub(crate) text_selection: Hsla,
+    // accent
+    pub(crate) accent: Hsla,
+    pub(crate) accent_hover: Hsla,
+    pub(crate) accent_pressed: Hsla,
+    pub(crate) accent_text: Hsla,
+    pub(crate) focus_ring: Hsla,
+    // states
+    pub(crate) state_downloading: Hsla,
+    pub(crate) state_paused: Hsla,
+    pub(crate) state_queued: Hsla,
+    pub(crate) state_done: Hsla,
+    pub(crate) state_failed: Hsla,
+    pub(crate) state_warning: Hsla,
+    pub(crate) danger_fill: Hsla,
+    pub(crate) danger_fill_hover: Hsla,
+    pub(crate) danger_fill_pressed: Hsla,
+    pub(crate) danger_subtle: Hsla,
+    pub(crate) warning_subtle: Hsla,
+    pub(crate) info_subtle: Hsla,
+    // file types
+    pub(crate) type_video: Hsla,
+    pub(crate) type_audio: Hsla,
+    pub(crate) type_image: Hsla,
+    pub(crate) type_archive: Hsla,
+    pub(crate) type_document: Hsla,
+    pub(crate) type_app: Hsla,
+    pub(crate) type_other: Hsla,
+    // charts and bars
+    pub(crate) chart_down: Hsla,
+    pub(crate) chart_down_area: Hsla,
+    pub(crate) chart_up: Hsla,
+    pub(crate) chart_grid: Hsla,
+    pub(crate) chart_limit: Hsla,
+    pub(crate) seg_empty: Hsla,
+    pub(crate) seg_empty_selected: Hsla,
+    pub(crate) seg_done: Hsla,
+    pub(crate) seg_paused: Hsla,
+    pub(crate) seg_retry: Hsla,
+    pub(crate) seg_done_ok: Hsla,
+    pub(crate) seg_head: Hsla,
+    // misc (the scrollbar thumb uses border_control and border_strong)
+    pub(crate) shadow_menu: Hsla,
+    pub(crate) shadow_dialog: Hsla,
+}
+
+impl Global for Theme {}
+
+impl Theme {
+    /// The theme for a window appearance: the two dark appearances give the
+    /// dark theme, everything else the light one.
+    pub(crate) fn for_appearance(appearance: WindowAppearance) -> Self {
+        match appearance {
+            WindowAppearance::Dark | WindowAppearance::VibrantDark => Self::dark(),
+            WindowAppearance::Light | WindowAppearance::VibrantLight => Self::light(),
+        }
+    }
+
+    /// Graphite.
+    pub(crate) fn dark() -> Self {
+        Self {
+            bg_chrome: c(0x151413),
+            bg_sheet: c(0x1C1B19),
+            bg_raised: c(0x262422),
+            bg_field: c(0x121110),
+            bg_selected: c(0x15343A),
+            bg_selected_hover: c(0x183C43),
+            fill_hover: ca(0xF4EFE60F),
+            fill_pressed: ca(0xF4EFE61A),
+            scrim: ca(0x00000080),
+            border_hairline: c(0x2D2B28),
+            border_control: c(0x87837C),
+            border_strong: c(0xA5A199),
+            border_raised: c(0x3F3C38),
+            text_primary: c(0xEDEAE4),
+            text_secondary: c(0xBDB9B1),
+            text_tertiary: c(0xA5A199),
+            text_disabled: c(0x6F6B65),
+            text_on_accent: c(0x06262B),
+            text_on_danger: c(0x2B0B08),
+            text_selection: c(0x1F5560),
+            accent: c(0x35C2D6),
+            accent_hover: c(0x5CCFE0),
+            accent_pressed: c(0x27A8BA),
+            accent_text: c(0x5CCFE0),
+            focus_ring: c(0x35C2D6),
+            state_downloading: c(0x5CCFE0),
+            state_paused: c(0xBDB9B1),
+            state_queued: c(0xA5A199),
+            state_done: c(0x6FCB8B),
+            state_failed: c(0xF5857D),
+            state_warning: c(0xE3B341),
+            danger_fill: c(0xF5857D),
+            danger_fill_hover: c(0xF89D96),
+            danger_fill_pressed: c(0xE26D65),
+            danger_subtle: c(0x3B1F1C),
+            warning_subtle: c(0x382C12),
+            info_subtle: c(0x15343A),
+            type_video: c(0xD49A80),
+            type_audio: c(0xD494B4),
+            type_image: c(0x7FBDA6),
+            type_archive: c(0xC9B072),
+            type_document: c(0x8FAEDB),
+            type_app: c(0xA9BA72),
+            type_other: c(0xA5A199),
+            chart_down: c(0x35C2D6),
+            chart_down_area: ca(0x35C2D629),
+            chart_up: c(0xA5A199),
+            chart_grid: c(0x2D2B28),
+            chart_limit: c(0xE3B341),
+            seg_empty: c(0x3A3835),
+            seg_empty_selected: c(0x0A1D21),
+            seg_done: c(0x35C2D6),
+            seg_paused: c(0x8E8A82),
+            seg_retry: c(0xE3B341),
+            seg_done_ok: c(0x6FCB8B),
+            seg_head: c(0xEDEAE4),
+            shadow_menu: ca(0x00000052),
+            shadow_dialog: ca(0x00000073),
+        }
+    }
+
+    /// Paper.
+    pub(crate) fn light() -> Self {
+        Self {
+            bg_chrome: c(0xF1EFEA),
+            bg_sheet: c(0xFBFAF8),
+            bg_raised: c(0xFFFFFF),
+            bg_field: c(0xFFFFFF),
+            bg_selected: c(0xDCEFF2),
+            bg_selected_hover: c(0xD0E9EE),
+            fill_hover: ca(0x1C1A170D),
+            fill_pressed: ca(0x1C1A1717),
+            scrim: ca(0x1C1A1747),
+            border_hairline: c(0xE4E1DB),
+            border_control: c(0x858077),
+            border_strong: c(0x5F5A53),
+            border_raised: c(0xD2CEC6),
+            text_primary: c(0x1C1A17),
+            text_secondary: c(0x4D4942),
+            text_tertiary: c(0x5F5A53),
+            text_disabled: c(0x99948C),
+            text_on_accent: c(0xFFFFFF),
+            text_on_danger: c(0xFFFFFF),
+            text_selection: c(0xB9E0E8),
+            accent: c(0x0B7285),
+            accent_hover: c(0x095F70),
+            accent_pressed: c(0x074F5D),
+            accent_text: c(0x0A6779),
+            focus_ring: c(0x0B7285),
+            state_downloading: c(0x0A6779),
+            state_paused: c(0x4D4942),
+            state_queued: c(0x5F5A53),
+            state_done: c(0x1A6E36),
+            state_failed: c(0xB32D24),
+            state_warning: c(0x855600),
+            danger_fill: c(0xB32D24),
+            danger_fill_hover: c(0xA02A21),
+            danger_fill_pressed: c(0x88231B),
+            danger_subtle: c(0xFBE3E0),
+            warning_subtle: c(0xF8EBCB),
+            info_subtle: c(0xDCEFF2),
+            type_video: c(0xA65B3E),
+            type_audio: c(0xA3507E),
+            type_image: c(0x2C7A62),
+            type_archive: c(0x836812),
+            type_document: c(0x3D68A8),
+            type_app: c(0x5F7320),
+            type_other: c(0x5F5A53),
+            chart_down: c(0x0B7285),
+            chart_down_area: ca(0x0B728529),
+            chart_up: c(0x6E6961),
+            chart_grid: c(0xE4E1DB),
+            chart_limit: c(0x855600),
+            seg_empty: c(0xD8D5CE),
+            seg_empty_selected: c(0xC4D8DC),
+            seg_done: c(0x0B7285),
+            seg_paused: c(0x7B766E),
+            seg_retry: c(0x855600),
+            seg_done_ok: c(0x1A6E36),
+            seg_head: c(0x1C1A17),
+            shadow_menu: ca(0x1C1A1724),
+            shadow_dialog: ca(0x1C1A1733),
+        }
+    }
+}
+
+// ---- the old look: goes once the views are restyled -------------------------
 
 /// The main content area.
 pub(crate) fn bg() -> Rgba {
