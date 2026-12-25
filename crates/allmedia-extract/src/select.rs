@@ -13,6 +13,9 @@
 //!            | = != ^= $= *=    (text: equals, not, starts, ends, contains)
 //! ```
 //!
+//! `+` merges only when it has to: if the video picked already has sound, it
+//! is taken as it is.
+//!
 //! `b` is the best format with both video and audio, `bv` the best
 //! video-only one, `bv*` the best with any video, `ba`/`ba*` the same for
 //! audio. `height` is the frame's height; `res` is its short side, which is
@@ -92,6 +95,13 @@ pub struct Selector {
 struct Spec {
     base: Base,
     filters: Vec<Filter>,
+}
+
+impl Spec {
+    /// Asks for sound (`ba`, `wa*`, ...) rather than a picture or an id.
+    fn wants_audio(&self) -> bool {
+        matches!(self.base, Base::Rank { want, .. } if want.audio_first())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -220,6 +230,11 @@ impl Selector {
             [one] => pick(one, formats, duration_ms).map(Selection::Single),
             [video, audio] => {
                 let video = pick(video, formats, duration_ms)?;
+                // A file with its own sound needs no other track, and must
+                // not lose its sound to one (a post's music, a dub).
+                if video.kind == FormatKind::Muxed && audio.wants_audio() {
+                    return Some(Selection::Single(video));
+                }
                 let audio = pick(audio, formats, duration_ms)?;
                 // The same format twice (e.g. `b+b`) is just that format.
                 if std::ptr::eq(video, audio) {
@@ -689,7 +704,7 @@ mod tests {
         for (preset, want) in [
             (Preset::Best, "v2160+a128"),
             (Preset::MaxHeight(1080), "v1080+a128"),
-            (Preset::MaxHeight(240), "360+a128"), // nothing that small: smallest
+            (Preset::MaxHeight(240), "360"), // nothing that small: smallest, with its own sound
             (Preset::Compatible, "v1080+a64"),
             (Preset::Audio, "a128"),
         ] {
@@ -712,6 +727,24 @@ mod tests {
             let got = pick_from(&Preset::MaxHeight(cap).selector(), &fs);
             assert_eq!(got.as_deref(), Some(want), "{cap}");
         }
+    }
+
+    #[test]
+    fn a_video_with_sound_is_not_merged() {
+        use FormatKind::*;
+        // Like a short-video post: whole files, plus the music track alone.
+        let fs = [
+            f("540", Muxed, "mp4", Some(960), 900),
+            f("1080", Muxed, "mp4", Some(1920), 2700),
+            f("sound", AudioOnly, "mp3", None, 128),
+        ];
+        for sel in ["bv*+ba", "bv*+ba*", DEFAULT_SELECTOR] {
+            assert_eq!(pick_from(sel, &fs).as_deref(), Some("1080"), "{sel}");
+        }
+        // No separate audio needed either.
+        assert_eq!(pick_from("bv*+ba", &fs[..2]).as_deref(), Some("1080"));
+        // Silent video still gets its audio.
+        assert_eq!(pick("bv*+ba").as_deref(), Some("v2160+a128"));
     }
 
     #[test]
