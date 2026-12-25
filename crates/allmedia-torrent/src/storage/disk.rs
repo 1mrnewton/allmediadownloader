@@ -140,8 +140,8 @@ impl DiskStorage {
         self.files.create_empty_files(&self.files.selection())
     }
 
-    /// Makes sure that everything written so far is on the disk itself and
-    /// survives a power failure.
+    /// Flushes the content of every file written to so far from the memory of
+    /// the system to the disk itself.
     pub fn sync(&self) -> Result<(), Error> {
         let mut keys: Vec<Key> = self
             .files
@@ -164,8 +164,9 @@ impl DiskStorage {
     /// a restart. The caller keeps the bytes; they mean nothing to others.
     ///
     /// It can be taken at any time, and the last one is good after a crash
-    /// too: only files that were written to since are checked again. For it
-    /// to hold after a power failure, call [`sync`](Self::sync) first.
+    /// too: only files that were written to since are checked again. After a
+    /// power failure a file can lack what the system had not put on the disk
+    /// yet, so call [`sync`](Self::sync) first if the state has to hold then.
     pub fn save_state(&self) -> Result<Vec<u8>, Error> {
         // Windows brings the time of a file up to date when it is closed.
         self.files.folder.handles.close_idle();

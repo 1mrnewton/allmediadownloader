@@ -152,3 +152,40 @@ impl std::error::Error for Error {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_ways_a_disk_fails_are_told_apart() {
+        let sorted = |kind: io::ErrorKind| Error::io("folder/file", kind.into());
+        assert!(matches!(
+            sorted(io::ErrorKind::StorageFull),
+            Error::DiskFull(_)
+        ));
+        assert!(matches!(
+            sorted(io::ErrorKind::QuotaExceeded),
+            Error::DiskFull(_)
+        ));
+        assert!(matches!(
+            sorted(io::ErrorKind::PermissionDenied),
+            Error::NoPermission(_)
+        ));
+        assert!(matches!(
+            sorted(io::ErrorKind::ReadOnlyFilesystem),
+            Error::NoPermission(_)
+        ));
+        assert!(matches!(sorted(io::ErrorKind::NotFound), Error::Missing(_)));
+        let other = sorted(io::ErrorKind::FileTooLarge);
+        assert!(std::error::Error::source(&other).is_some());
+        for kind in [
+            io::ErrorKind::StorageFull,
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::NotFound,
+            io::ErrorKind::FileTooLarge,
+        ] {
+            assert!(sorted(kind).to_string().contains("\"folder/file\""));
+        }
+    }
+}
