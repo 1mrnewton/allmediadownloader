@@ -88,11 +88,13 @@ async fn a_cancelled_fetch_carries_on_with_only_the_missing_pieces() {
 
     // First fetch: cancelled from the progress function at the half.
     let cancel = Cancel::new();
+    let last: Arc<Mutex<Progress>> = Arc::default();
     let options = FetchOptions {
         cancel: cancel.clone(),
         progress: Some(ProgressFn::new({
-            let cancel = cancel.clone();
+            let (cancel, last) = (cancel.clone(), Arc::clone(&last));
             move |progress| {
+                *last.lock().unwrap() = progress;
                 if progress.pieces_done >= 20 {
                     cancel.cancel();
                 }
@@ -113,6 +115,30 @@ async fn a_cancelled_fetch_carries_on_with_only_the_missing_pieces() {
         assert_eq!(std::fs::read(path).unwrap(), vod.segments[*index]);
     }
     assert_eq!(part_files(&folder), Vec::<String>::new());
+    // And the other way round: the folder holds those pieces, the state
+    // file and nothing else, and the last progress report says the same.
+    let on_disk: BTreeSet<String> = std::fs::read_dir(&folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    let mut listed: BTreeSet<String> = complete
+        .iter()
+        .map(|index| format!("seg-{index:06}.ts"))
+        .collect();
+    listed.insert("stream.state".to_owned());
+    assert_eq!(on_disk, listed);
+    let size: usize = complete
+        .iter()
+        .map(|index| vod.segments[*index].len())
+        .sum();
+    assert_eq!(
+        *last.lock().unwrap(),
+        Progress {
+            pieces_done: complete.len(),
+            pieces_total: 40,
+            bytes: size as u64
+        }
+    );
 
     // In between, one complete piece is cut short by hand.
     let truncated = *complete.iter().next().unwrap();
