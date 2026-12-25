@@ -440,7 +440,7 @@ async fn try_piece(job: &Job, piece: &Piece) -> Result<u64, Failure> {
     let path = job.folder.join(&piece.name);
     let mut part = PartFile::new(job.folder.join(format!("{}.part", piece.name)));
     let disk = |error: io::Error| Failure::Stop(StreamError::io(&part.path, error));
-    let file = File::create(&part.path).await.map_err(disk)?;
+    let file = part.create().await.map_err(disk)?;
     let mut file = BufWriter::with_capacity(WRITE_BUFFER, file);
     let mut counted = Counted::new(&job.bytes);
 
@@ -608,6 +608,10 @@ fn transport(error: NetError) -> PieceError {
 struct PartFile {
     path: PathBuf,
     renamed: bool,
+    /// Set when this is dropped. A fetch can be dropped while the file is
+    /// still being created on another thread; that thread then removes what
+    /// it made, because nobody else will.
+    dropped: Arc<AtomicBool>,
 }
 
 impl PartFile {
@@ -615,12 +619,33 @@ impl PartFile {
         Self {
             path,
             renamed: false,
+            dropped: Arc::default(),
         }
+    }
+
+    /// Creates the file, empty.
+    async fn create(&self) -> io::Result<File> {
+        let path = self.path.clone();
+        let dropped = Arc::clone(&self.dropped);
+        let created = tokio::task::spawn_blocking(move || {
+            let file = std::fs::File::create(&path)?;
+            if dropped.load(Ordering::SeqCst) {
+                drop(file);
+                let _ = std::fs::remove_file(&path);
+                return Err(io::Error::other("the fetch was stopped"));
+            }
+            Ok(file)
+        });
+        let file = created.await.map_err(io::Error::other)??;
+        Ok(File::from_std(file))
     }
 }
 
 impl Drop for PartFile {
     fn drop(&mut self) {
+        // The flag first, then the removal: whichever side comes second
+        // finds the file and removes it.
+        self.dropped.store(true, Ordering::SeqCst);
         if !self.renamed {
             let _ = std::fs::remove_file(&self.path);
         }
