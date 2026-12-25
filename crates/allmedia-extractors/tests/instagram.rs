@@ -9,6 +9,8 @@ use allmedia_testkit::{Page, serve_pages};
 
 const PAGE: &str = include_str!("fixtures/instagram-post.html");
 const VIDEO_PAGE: &str = include_str!("fixtures/instagram-video.html");
+const GATED_PAGE: &str = include_str!("fixtures/instagram-gated.html");
+const MISSING_PAGE: &str = include_str!("fixtures/instagram-missing.html");
 const VIDEO: &str = include_str!("fixtures/instagram-video.json");
 const PICTURE: &str = include_str!("fixtures/instagram-picture.json");
 const CAROUSEL: &str = include_str!("fixtures/instagram-carousel.json");
@@ -95,6 +97,32 @@ async fn a_page_that_carries_the_post_is_all_it_takes() {
     let page = requests.recv().expect("page request");
     assert!(page.starts_with("GET /p/CxAmPlE0001/ "), "{page}");
     assert_eq!(requests.iter().count(), 0);
+}
+
+#[tokio::test]
+async fn what_the_page_says_is_final() {
+    // Each of these is settled by the page: one request, and no query
+    // after it (the script has no second answer to give).
+    for (body, want_login) in [(GATED_PAGE, true), (MISSING_PAGE, false)] {
+        let (base, requests) = serve_script(vec![Answer {
+            status: "200 OK",
+            headers: "",
+            content_type: HTML,
+            body,
+        }]);
+        let link = "https://www.instagram.com/p/CxAmPlE0005/";
+        let err = extract(&cx(&base), link).await.expect_err("no post");
+        if want_login {
+            assert!(matches!(err, ExtractError::LoginRequired), "{err}");
+        } else {
+            assert!(matches!(err, ExtractError::NotFound), "{err}");
+            assert_eq!(
+                err.to_string(),
+                "this media is private, deleted or doesn't exist"
+            );
+        }
+        assert_eq!(requests.iter().count(), 1);
+    }
 }
 
 #[tokio::test]

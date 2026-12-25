@@ -19,6 +19,8 @@ const SITE: &str = "https://www.instagram.com";
 /// signed in may see.
 const MEDIA_KEY: &str = "xig_polaris_media";
 const SHOWN_KEY: &str = "if_not_gated_logged_out";
+/// How the page names the view it shows when there is no such post.
+const MISSING_MARKER: &str = r#""tracePolicy":"polaris.httpErrorPage""#;
 const QUERY_MEDIA_KEY: &str = "xdt_shortcode_media";
 const REFERER: &str = "https://www.instagram.com/";
 const API_BASE: &str = "https://www.instagram.com";
@@ -160,6 +162,9 @@ impl Extractor for Instagram {
             if let Some(media) = page_media(&page.body, patches) {
                 return from_json(&media, &code, patches);
             }
+            if is_missing_view(&page.body, patches) {
+                return Err(ExtractError::NotFound);
+            }
             let reply = ask(cx, &code, &page).await?;
             from_reply(&reply, &code, patches)
         })
@@ -224,13 +229,25 @@ fn find_key(json: Value, key: &str) -> Option<Value> {
     }
 }
 
+/// Whether the page is the site's "Sorry, this page isn't available" view.
+/// It comes with HTTP 200 for a post that does not exist, and names no
+/// post at all.
+fn is_missing_view(page: &str, patches: &PatchSet) -> bool {
+    let marker = patches.str(ID, "missing_marker", MISSING_MARKER);
+    !marker.is_empty() && page.contains(marker)
+}
+
 /// Reads the post the page carries (see [`page_media`]). No I/O. `asked` is
 /// the shortcode of the link.
 fn from_json(media: &Value, asked: &str, patches: &PatchSet) -> Result<Extraction, ExtractError> {
-    let node = &media[patches.str(ID, "shown_key", SHOWN_KEY)];
-    if !node.is_object() {
-        return Err(ExtractError::parse(ID, "no post in the page's data"));
-    }
+    let node = match media.get(patches.str(ID, "shown_key", SHOWN_KEY)) {
+        Some(node) if node.is_object() => node,
+        // The site knows the post and holds it back from a visitor who is
+        // not signed in: it names the post and leaves out what it shows.
+        Some(Value::Null) => return Err(ExtractError::LoginRequired),
+        None if media.is_null() => return Err(ExtractError::LoginRequired),
+        _ => return Err(ExtractError::parse(ID, "no post in the page's data")),
+    };
     let post = Post::new(node, asked, patches);
 
     if let Some(slides) = node["carousel_media"].as_array().filter(|s| !s.is_empty()) {
@@ -792,6 +809,8 @@ mod tests {
     const REEL_PAGE: &str = include_str!("../tests/fixtures/instagram-reel.html");
     const PICTURE_PAGE: &str = include_str!("../tests/fixtures/instagram-picture.html");
     const CAROUSEL_PAGE: &str = include_str!("../tests/fixtures/instagram-carousel.html");
+    const GATED_PAGE: &str = include_str!("../tests/fixtures/instagram-gated.html");
+    const MISSING_PAGE: &str = include_str!("../tests/fixtures/instagram-missing.html");
     const VIDEO: &str = include_str!("../tests/fixtures/instagram-video.json");
     const REEL: &str = include_str!("../tests/fixtures/instagram-reel.json");
     const PICTURE: &str = include_str!("../tests/fixtures/instagram-picture.json");
@@ -1277,7 +1296,41 @@ mod tests {
     }
 
     #[test]
-    fn a_post_hidden_from_anonymous_visitors_needs_signing_in() {
+    fn a_post_held_back_from_anonymous_visitors_needs_signing_in() {
+        let err = read(GATED_PAGE, "CxAmPlE0005").expect_err("held back");
+        assert!(matches!(err, ExtractError::LoginRequired), "{err}");
+        // The same when the page names no post object at all.
+        let err = from_json(&Value::Null, "CxAmPlE0005", &PatchSet::new()).expect_err("null");
+        assert!(matches!(err, ExtractError::LoginRequired), "{err}");
+    }
+
+    #[test]
+    fn the_not_available_view_is_recognised() {
+        let none = PatchSet::new();
+        assert_eq!(page_media(MISSING_PAGE, &none), None);
+        assert!(is_missing_view(MISSING_PAGE, &none));
+        // The pages of posts name that view too, in a table of the web
+        // app's pages. That is not the view.
+        for page in [VIDEO_PAGE, GATED_PAGE] {
+            assert!(!is_missing_view(page, &none));
+        }
+        let listed = r#"{"553648129.polaris.httpErrorPage":20.5,"tracePolicy":"polaris.postPage"}"#;
+        assert!(!is_missing_view(listed, &none));
+
+        // A renamed view is a patch away; an empty marker matches nothing.
+        let mut patches = PatchSet::new();
+        patches.set(
+            ID,
+            "missing_marker",
+            r#""tracePolicy":"polaris.postPage""#.into(),
+        );
+        assert!(is_missing_view(VIDEO_PAGE, &patches));
+        patches.set(ID, "missing_marker", "".into());
+        assert!(!is_missing_view(MISSING_PAGE, &patches));
+    }
+
+    #[test]
+    fn a_post_hidden_by_the_query_needs_signing_in() {
         let err = parse(HIDDEN, "CxAmPlE0005").expect_err("hidden");
         assert!(matches!(err, ExtractError::LoginRequired), "{err}");
     }
