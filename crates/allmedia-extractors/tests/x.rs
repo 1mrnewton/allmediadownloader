@@ -470,6 +470,21 @@ async fn a_file_goes_before_a_stream_of_its_size() {
     assert_eq!(info.formats.iter().find(is_video_stream), None);
 }
 
+/// One file without a size says nothing about the others, or the stream.
+#[tokio::test]
+async fn a_file_whose_link_does_not_tell_its_size() {
+    let reply = VIDEO.replace("/avc1/272x270/", "/avc1/");
+    assert_ne!(reply, VIDEO);
+    let (info, videos) = video_post(&reply, vec![playlist(master("one"))]).await;
+    let info = info.expect("extract");
+    assert!(ids(&info).starts_with(&["hls-270p-192", "hls-1080p-1402"]));
+    assert!(ids(&info).ends_with(&["http-288", "http-832", "http-2176"]));
+    assert_eq!(default_choice(&info), "hls-1080p-1402+hls-audio-audio-3");
+    // It is not the best file, so it is not asked for its size.
+    let log = videos.request_log.lock().expect("log");
+    assert!(log.iter().all(|r| !r.path.contains(".mp4")), "{log:?}");
+}
+
 #[tokio::test]
 async fn a_stream_that_cannot_be_read() {
     let mut only_stream: serde_json::Value = serde_json::from_str(VIDEO).expect("json");

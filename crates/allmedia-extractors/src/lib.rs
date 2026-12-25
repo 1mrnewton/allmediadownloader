@@ -3,13 +3,14 @@
 //!
 //! One file per site. A site that is not built yet is a placeholder that
 //! claims no link; building it means filling in its own file, nothing here.
-//! `folder` and `streams` are no sites: the one turns shared folders into
-//! playlists for those that have them, the other turns a stream into the
-//! qualities inside it.
+//! `folder`, `streams` and `frame` are no sites: the first turns shared folders
+//! into playlists for those that have them, the second turns a stream into the
+//! qualities inside it, and the third tells how big the picture in a file is.
 
 mod bluesky;
 mod dropbox;
 mod folder;
+mod frame;
 mod gdrive;
 mod github;
 mod gitlab;

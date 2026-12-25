@@ -3,20 +3,21 @@
 use std::sync::Arc;
 
 use allmedia_extract::{
-    ExtractCx, ExtractError, Extraction, PatchSet, Url,
+    ExtractCx, ExtractError, Extraction, PatchSet, Preset, Url,
     types::{FormatKind, MediaInfo, PlaylistEntry, Protocol},
 };
 use allmedia_net::Net;
 use allmedia_testkit::{Page, PageServer, serve_pages_logged};
 
 mod common;
-use common::{UNREADABLE, default_choice, ids, no_retries};
+use common::{UNREADABLE, choice, default_choice, ids, no_retries};
 
 /// A pin whose file is known to be 720 by 1280.
 const SCALED: &str = include_str!("fixtures/pinterest-video-scaled.json");
 const SCALED_PLAYLIST: &str = "/videos/iht/hls/aa/00/02/aa0002.m3u8";
 /// A pin whose file may have any size.
 const VIDEO: &str = include_str!("fixtures/pinterest-video.json");
+const VIDEO_FILE: &str = "/videos/mc/720p/aa/00/01/aa0001.mp4";
 const VIDEO_PLAYLIST: &str = "/videos/mc/hls/aa/00/01/aa0001.m3u8";
 /// A video that is only a stream, and a picture.
 const CAROUSEL: &str = include_str!("fixtures/pinterest-carousel.json");
@@ -131,7 +132,14 @@ fn playlist(path: &str, body: impl Into<Vec<u8>>) -> Page {
 
 /// Extracts one pin with one page on the videos' server.
 async fn video_pin(reply: &str, page: Page) -> (Result<MediaInfo, ExtractError>, PageServer) {
-    let (cx, _, videos) = site(&[("1", reply)], vec![page]).await;
+    video_pin_with(reply, vec![page]).await
+}
+
+async fn video_pin_with(
+    reply: &str,
+    pages: Vec<Page>,
+) -> (Result<MediaInfo, ExtractError>, PageServer) {
+    let (cx, _, videos) = site(&[("1", reply)], pages).await;
     let found = extract(&cx, "https://www.pinterest.com/pin/1/").await;
     let info = found.map(|found| match found {
         Extraction::Media(info) => *info,
@@ -171,15 +179,91 @@ async fn the_qualities_inside_the_stream() {
     assert_ne!(again.formats[0].url.query(), info.formats[0].url.query());
 }
 
-/// Such a file is mostly the best there is, sometimes 1080 by 1920, and the
-/// stream ends at 720 by 1280. Beside sizes that are known the selector would
-/// never take it.
+/// The start of an MP4 file whose picture has this size.
+fn mp4_head(width: u32, height: u32) -> Vec<u8> {
+    let boxed = |kind: &[u8], body: &[u8]| {
+        let size = u32::try_from(body.len() + 8).expect("size");
+        [&size.to_be_bytes(), kind, body].concat()
+    };
+    let one = 1_u32 << 16;
+    // Not turned.
+    let turn = [one, 0, 0, 0, one, 0, 0, 0, 1 << 30];
+    let mut track = vec![0; 40];
+    for number in turn.into_iter().chain([width << 16, height << 16]) {
+        track.extend(number.to_be_bytes());
+    }
+    let index = boxed(b"trak", &boxed(b"tkhd", &track));
+    [boxed(b"ftyp", b"isom\0\0\x02\0"), boxed(b"moov", &index)].concat()
+}
+
+/// Such a file is mostly the best there is, sometimes 1080 by 1920 where the
+/// stream ends at 720 by 1280, and sometimes tiny. Its own index says which.
 #[tokio::test]
-async fn a_file_of_unknown_size_is_the_choice() {
-    let (info, _) = video_pin(VIDEO, playlist(VIDEO_PLAYLIST, master("one"))).await;
+async fn a_file_whose_size_the_site_does_not_tell() {
+    let pages = |file: Option<(u32, u32)>| {
+        let file = file.map(|(w, h)| Page::new(VIDEO_FILE, "video/mp4", mp4_head(w, h)));
+        let stream = playlist(VIDEO_PLAYLIST, master("one"));
+        std::iter::once(stream).chain(file).collect::<Vec<_>>()
+    };
+    let stream = "hls-720p-1553+hls-audio-eng";
+    for (size, takes_720p, want) in [
+        (Some((1080, 1920)), false, "v_720p"),
+        (Some((720, 1280)), true, "v_720p"),
+        (Some((120, 227)), false, stream),
+        // A file that is not there tells nothing, and stands for nothing.
+        (None, false, stream),
+    ] {
+        let (info, videos) = video_pin_with(VIDEO, pages(size)).await;
+        let info = info.expect("extract");
+        let mut all = vec!["hls-234p-388", "hls-540p-970", "hls-720p-1553"];
+        all.truncate(if takes_720p { 2 } else { 3 });
+        all.extend(["hls-audio-eng", "v_720p"]);
+        assert_eq!(ids(&info), all, "{size:?}");
+        assert_eq!(default_choice(&info), want, "{size:?}");
+        let file = info.formats.last().expect("file");
+        assert_eq!(file.width.zip(file.height), size);
+        // Someone who wants less gets less.
+        let small = Preset::MaxHeight(360).selector();
+        assert_eq!(choice(&info, &small), "hls-234p-388+hls-audio-eng");
+        // One small part of the file is enough.
+        let asked = videos.requests_to(VIDEO_FILE);
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].header("range"), Some("bytes=0-65535"));
+    }
+}
+
+/// The lesser files of a pin have no size, but the best one does.
+#[tokio::test]
+async fn files_of_known_and_unknown_size() {
+    let mut pin: serde_json::Value = serde_json::from_str(SCALED).expect("json");
+    let list = &mut pin["resource_response"]["data"]["videos"]["video_list"];
+    for n in 3..=6 {
+        let mut file = list["V_720P"].clone();
+        let t = n - 2;
+        let link = format!("https://v1.pinimg.com/videos/iht/expMp4/aa/00/02/aa0002_t{t}.mp4");
+        file["url"] = link.into();
+        list[format!("V_EXP{n}")] = file;
+    }
+    let stream = playlist(SCALED_PLAYLIST, master("one"));
+    let (info, videos) = video_pin(&pin.to_string(), stream).await;
     let info = info.expect("extract");
-    assert_eq!(ids(&info), ["hls-audio-eng", "v_720p"]);
+    assert_eq!(
+        ids(&info),
+        [
+            "hls-234p-388",
+            "hls-540p-970",
+            "hls-audio-eng",
+            "v_exp3",
+            "v_exp4",
+            "v_exp5",
+            "v_exp6",
+            "v_720p"
+        ]
+    );
     assert_eq!(default_choice(&info), "v_720p");
+    // No file has to be asked.
+    let log = videos.request_log.lock().expect("log");
+    assert!(log.iter().all(|r| !r.path.ends_with(".mp4")), "{log:?}");
 }
 
 #[tokio::test]

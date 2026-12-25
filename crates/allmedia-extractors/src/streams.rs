@@ -12,8 +12,11 @@
 //! - **A plain file goes before a stream of the same size.** It is one file,
 //!   and its download can be split and resumed. The selector would take the
 //!   stream if that states a frame rate or a higher bitrate, so a quality
-//!   that a file has as well is left out. A file whose size nobody knows
-//!   counts as the video in full.
+//!   that a file has as well is left out.
+//! - **The best file has a size.** Without one it would never be taken, and
+//!   nobody could tell which quality it stands for. Where the site doesn't
+//!   say, the file itself is asked. A file that doesn't tell either stands for
+//!   no quality, and the best of the stream is taken.
 //! - **Files do without the stream.** If it can't be read or is protected,
 //!   the files are offered and the log says why. When the stream is all there
 //!   is, that is the error.
@@ -24,6 +27,8 @@ use allmedia_extract::{
     types::{Format, FormatKind, MediaInfo, PlaylistEntry, Protocol},
 };
 use tracing::{debug, warn};
+
+use crate::frame;
 
 /// Opens the streams of every video in `found`.
 ///
@@ -80,7 +85,7 @@ pub(crate) async fn open_video(cx: &ExtractCx, info: &mut MediaInfo) -> Result<(
             Ok(offer) => {
                 info.duration_ms = info.duration_ms.or(offer.duration_ms);
                 info.is_live = offer.is_live;
-                info.formats = beside(files, stream, offer);
+                info.formats = beside(cx, files, stream, offer, &headers).await;
                 return Ok(());
             }
             Err(error) => {
@@ -115,7 +120,13 @@ pub(crate) async fn open_video(cx: &ExtractCx, info: &mut MediaInfo) -> Result<(
 }
 
 /// The qualities of a stream that no file has, and then the files.
-fn beside(files: Vec<Format>, stream: &Format, offer: Offer) -> Vec<Format> {
+async fn beside(
+    cx: &ExtractCx,
+    mut files: Vec<Format>,
+    stream: &Format,
+    offer: Offer,
+    headers: &[(String, String)],
+) -> Vec<Format> {
     let mut formats = offer.formats;
     let silent = !stream.kind.has_audio();
     for format in formats.iter_mut().filter(|f| f.kind.has_video()) {
@@ -128,30 +139,34 @@ fn beside(files: Vec<Format>, stream: &Format, offer: Offer) -> Vec<Format> {
         }
     }
     let has_sound = formats.iter().any(|f| f.kind.has_audio());
+    // Sites list the best file last.
+    if let Some(best) = files.iter_mut().rfind(|f| is_whole(f, has_sound))
+        && size(best).is_none()
+        && let Some((width, height)) = frame::of_file(cx, &best.url, headers).await
+    {
+        best.width = Some(width);
+        best.height = Some(height);
+    }
     formats.retain(|f| !files.iter().any(|file| replaces(file, f, has_sound)));
     formats.extend(files);
     manifest::unique_ids(&mut formats);
     formats
 }
 
-/// Whether `file` makes a quality of the stream needless. `has_sound` is
-/// whether the stream has any, in the quality or apart: a silent file does
-/// not replace that.
-fn replaces(file: &Format, quality: &Format, has_sound: bool) -> bool {
-    if !file.kind.has_video() || !quality.kind.has_video() {
-        return false;
-    }
-    if has_sound && !file.kind.has_audio() {
-        return false;
-    }
-    match (frame(file), frame(quality)) {
-        (Some(file), Some(quality)) => is_same_size(file, quality),
-        (None, _) => true,
-        (Some(_), None) => false,
-    }
+/// Whether `file` is a video with all the stream has. `has_sound` is whether
+/// that has any, in a quality or apart: a silent file does not replace it.
+fn is_whole(file: &Format, has_sound: bool) -> bool {
+    file.kind.has_video() && (file.kind.has_audio() || !has_sound)
 }
 
-fn frame(format: &Format) -> Option<(u32, u32)> {
+/// Whether `file` makes a quality of the stream needless.
+fn replaces(file: &Format, quality: &Format, has_sound: bool) -> bool {
+    is_whole(file, has_sound)
+        && quality.kind.has_video()
+        && matches!((size(file), size(quality)), (Some(a), Some(b)) if is_same_size(a, b))
+}
+
+fn size(format: &Format) -> Option<(u32, u32)> {
     format.width.zip(format.height)
 }
 
@@ -205,7 +220,8 @@ mod tests {
             (Muxed, Some((1080, 1920)), true, false),
             // Another shape: some other cut of the video.
             (Muxed, Some((720, 720)), true, false),
-            (Muxed, None, true, true),
+            // It may be any.
+            (Muxed, None, true, false),
             (VideoOnly, Some((720, 1280)), true, false),
             (VideoOnly, None, true, false),
             (VideoOnly, Some((720, 1280)), false, true),
@@ -215,7 +231,7 @@ mod tests {
             assert_eq!(got, want, "{file:?} {size:?} {has_sound}");
         }
         // The sound of a stream has no file to replace it, and a quality of
-        // unknown size may be any.
+        // unknown size may be any too.
         let sound = format(AudioOnly, None);
         assert!(!replaces(&format(Muxed, None), &sound, true));
         let unknown = format(Muxed, None);

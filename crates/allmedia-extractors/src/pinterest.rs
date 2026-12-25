@@ -465,7 +465,8 @@ fn video(list: &Value) -> Option<Video> {
 /// as an even whole number: otherwise the site picks another size nearby, as
 /// 736 by 414 for a `_720w` copy of 1920 by 1080. Files under `/mc/720p/` come
 /// in the upload's size, scaled to 720, or smaller still, and nothing in the
-/// reply tells which. A wrong size is worse than none, so these get none.
+/// reply tells which. A wrong size is worse than none, so these get none here;
+/// beside a stream, the best file is asked for its own.
 fn file_size(url: &Url, upload: (u32, u32)) -> Option<(u32, u32)> {
     let (width, height) = upload;
     let to = width_in_name(url).or_else(|| {

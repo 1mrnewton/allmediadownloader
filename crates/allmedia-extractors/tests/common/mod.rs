@@ -21,7 +21,11 @@ pub(crate) fn ids(info: &MediaInfo) -> Vec<&str> {
 /// What the app downloads when nobody chose: the id of a format, or of a
 /// picture and its sound.
 pub(crate) fn default_choice(info: &MediaInfo) -> String {
-    let selector = Selector::parse("bv*+ba/b/ba").expect("selector");
+    choice(info, "bv*+ba/b/ba")
+}
+
+pub(crate) fn choice(info: &MediaInfo, selector: &str) -> String {
+    let selector = Selector::parse(selector).expect("selector");
     match selector.select(&info.formats, info.duration_ms) {
         Some(Selection::Single(f)) => f.id.clone(),
         Some(Selection::Merge { video, audio }) => format!("{}+{}", video.id, audio.id),
