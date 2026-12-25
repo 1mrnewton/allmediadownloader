@@ -2,16 +2,28 @@
 //! eye and by hand: rest, hover, pressed, focus (Tab) and disabled.
 //!
 //! `ALLMEDIA_THEME=dark cargo run -p allmedia-desktop --example widgets`,
-//! and the same with `light`.
+//! and the same with `light`. The control "System, Light, Dark" in the window
+//! changes the theme as well.
+//!
+//! After `--` it takes keys and then stays open, so that a state can be looked
+//! at without a hand on the keyboard: `-- tab tab space down`.
+//!
+//! `-- --check` goes through the window by itself, like a user with the
+//! keyboard, and says what does not behave. Leave the mouse alone while it
+//! runs.
 
 use gpui::{
     App, AppContext, Application, Bounds, Context, DismissEvent, Div, Entity, FocusHandle,
     MouseButton, Pixels, Point, Render, SharedString, Subscription, Window, WindowBounds,
-    WindowOptions, div, prelude::*, px, size,
+    WindowOptions, div, prelude::*, px, relative, size,
 };
 
 #[path = "../src/assets.rs"]
 mod assets;
+#[path = "widgets/check.rs"]
+mod check;
+#[path = "widgets/drive.rs"]
+mod drive;
 #[path = "../src/fonts.rs"]
 mod fonts;
 #[path = "../src/theme.rs"]
@@ -21,16 +33,17 @@ mod theme;
 #[path = "../src/ui/mod.rs"]
 mod ui;
 
+use drive::{Driver, named};
 use theme::{
-    BORDER, BUTTON_MIN_W, FeaturesExt, ROW_H, ROW_H_COMPACT, SP_4, SP_8, SP_12, SP_16, SP_24,
-    SP_32, STATUS_BAR_H, TEXT_MD, TEXT_SM, TEXT_SM_STRONG, TextExt, Theme, ThemeChoice,
-    WINDOW_DEFAULT, features_ui,
+    BORDER, BUTTON_MIN_W, FeaturesExt, ROW_H, ROW_H_COMPACT, ReduceMotion, SP_4, SP_8, SP_12,
+    SP_16, SP_24, SP_32, STATUS_BAR_H, TEXT_MD, TEXT_SM, TEXT_SM_STRONG, TextExt, Theme,
+    ThemeChoice, WINDOW_DEFAULT, features_ui,
 };
 use ui::{
-    Banner, BannerKind, Button, ButtonKind, ButtonSize, Check, Checkbox, Dialog, DialogEvent,
-    DialogText, IconButton, Menu, MenuEntry, MenuItem, RadioGroup, Segmented, Select, Selected,
-    TagKind, Toast, ToastKind, Toasts, TooltipExt, count, cut_text, keyboard_root, menu_at,
-    menu_below, state_dot, tag,
+    Banner, BannerKind, BarFill, Button, ButtonKind, ButtonSize, Check, Checkbox, Dialog,
+    DialogEvent, DialogText, IconButton, Menu, MenuEntry, MenuItem, RadioGroup, Segmented, Select,
+    Selected, TagKind, Toast, ToastKind, Toasts, TooltipExt, count, cut_text, keyboard_root,
+    mark_bar, menu_at, menu_below, segment_bar, spinner, state_dot, tag,
 };
 
 const KINDS: [(&str, ButtonKind); 5] = [
@@ -41,19 +54,35 @@ const KINDS: [(&str, ButtonKind); 5] = [
     ("Link", ButtonKind::Link),
 ];
 
+/// Brings a button into the state it is shown in.
+type State = fn(Button) -> Button;
+
+/// What the open menu belongs to.
+#[derive(Clone, Copy, PartialEq)]
+enum Spot {
+    /// The button among the others.
+    More,
+    /// The button in the corner of the window, where the menu has to flip.
+    Corner,
+    Pointer(Point<Pixels>),
+}
+
 struct Gallery {
     focus: FocusHandle,
     font: &'static str,
     /// The last thing that happened, at the bottom of the window.
     last: SharedString,
+    /// How many things have happened.
+    acts: usize,
+    theme: ThemeChoice,
     check: Check,
     radio: Option<usize>,
-    segment: usize,
     toggled: bool,
     select: Entity<Select>,
     select_off: Entity<Select>,
-    /// The open menu, and where the pointer opened it, if it did.
-    menu: Option<(Entity<Menu>, Option<Point<Pixels>>, Subscription)>,
+    /// Its menu is taller than the window. The check drops it while it is open.
+    select_tall: Option<Entity<Select>>,
+    menu: Option<(Entity<Menu>, Spot, Subscription)>,
     dialog: Option<(Entity<Dialog>, [Subscription; 2])>,
     toasts: Entity<Toasts>,
 }
@@ -62,13 +91,24 @@ impl Gallery {
     fn new(font: &'static str, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe_window_activation(window, |_, _, cx| cx.notify())
             .detach();
-        let sizes = ["No limit", "512 KB/s", "1 MB/s", "2 MB/s"];
-        let select = cx.new(|cx| Select::new(sizes, 1, cx));
-        cx.subscribe(&select, |this, select, Selected(ix), cx| {
-            debug_assert_eq!(select.read(cx).chosen(), *ix);
-            this.say(format!("Select: {ix}"), cx);
+        cx.observe_window_appearance(window, |this, window, cx| {
+            this.set_theme(this.theme, window, cx);
         })
         .detach();
+        let theme = ThemeChoice::from_env();
+        cx.set_global(theme.theme(window.appearance()));
+
+        let sizes = ["No limit", "512 KB/s", "1 MB/s", "2 MB/s"];
+        let select = cx.new(|cx| Select::new(sizes, 1, cx));
+        let hours = (0..24).flat_map(|hour| [0, 30].map(|minute| format!("{hour:02}:{minute:02}")));
+        let select_tall = cx.new(|cx| Select::new(hours, 36, cx));
+        for select in [&select, &select_tall] {
+            cx.subscribe(select, |this, select, Selected(ix), cx| {
+                debug_assert_eq!(select.read(cx).chosen(), *ix);
+                this.say(format!("Select: {ix}"), cx);
+            })
+            .detach();
+        }
         let select_off = cx.new(|cx| {
             let mut select = Select::new(sizes, 0, cx);
             select.set_disabled(true, cx);
@@ -78,12 +118,14 @@ impl Gallery {
             focus: cx.focus_handle(),
             font,
             last: "Nothing pressed yet".into(),
+            acts: 0,
+            theme,
             check: Check::Mixed,
             radio: None,
-            segment: 0,
             toggled: true,
             select,
             select_off,
+            select_tall: Some(select_tall),
             menu: None,
             dialog: None,
             toasts: cx.new(|_| Toasts::new()),
@@ -92,7 +134,14 @@ impl Gallery {
 
     fn say(&mut self, what: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.last = what.into();
+        self.acts += 1;
         cx.notify();
+    }
+
+    fn set_theme(&mut self, choice: ThemeChoice, window: &mut Window, cx: &mut Context<Self>) {
+        self.theme = choice;
+        cx.set_global(choice.theme(window.appearance()));
+        window.refresh();
     }
 
     fn entries(cx: &Context<Self>) -> Vec<MenuEntry> {
@@ -127,23 +176,36 @@ impl Gallery {
         ]
     }
 
-    fn open_menu(
-        &mut self,
-        at: Option<Point<Pixels>>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn open_menu(&mut self, spot: Spot, window: &mut Window, cx: &mut Context<Self>) {
         let menu = Menu::open(Self::entries(cx), window, cx);
         let closed = cx.subscribe(&menu, |this, _, _: &DismissEvent, cx| {
             this.menu = None;
             cx.notify();
         });
-        self.menu = Some((menu, at, closed));
+        self.menu = Some((menu, spot, closed));
         cx.notify();
     }
 
-    fn open_dialog(&mut self, danger: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let text = if danger {
+    /// A button that opens the menu under itself.
+    fn more(&self, id: &'static str, spot: Spot, cx: &mut Context<Self>) -> Div {
+        let open = self.menu.as_ref().filter(|(_, at, _)| *at == spot);
+        let button = IconButton::new(id, "more", "More")
+            .on_press(cx.listener(move |this, _, window, cx| this.open_menu(spot, window, cx)));
+        div()
+            .relative()
+            .child(named(id, 1, button, cx))
+            .children(open.map(|(menu, _, _)| menu_below(menu)))
+    }
+
+    fn open_dialog(&mut self, which: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let danger = which == "delete";
+        let text = if which == "long" {
+            DialogText {
+                title: LONG.into(),
+                body: format!("{LONG} {LONG}").into(),
+                action: "Make room and go on".into(),
+            }
+        } else if danger {
             DialogText {
                 title: "Delete 3 files?".into(),
                 body: "The files are deleted from the disk. This can’t be undone.".into(),
@@ -173,35 +235,36 @@ impl Gallery {
         cx.notify();
     }
 
-    fn toast(&mut self, toast: Toast, cx: &mut Context<Self>) {
-        self.toasts.update(cx, |toasts, cx| toasts.show(toast, cx));
-    }
-
     /// Each kind of button in each size, busy and disabled.
     fn buttons(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
         let rows = KINDS.map(|(name, kind)| {
-            let button = |id: &'static str| {
-                Button::new((id, kind as usize), name)
-                    .kind(kind)
-                    .on_press(cx.listener(move |this, _, _, cx| {
-                        this.say(format!("{name} ({id})"), cx);
-                    }))
-            };
-            line()
-                .child(button("small").size(ButtonSize::Small))
-                .child(button("default"))
-                .child(
-                    button("large")
-                        .size(ButtonSize::Large)
-                        .min_width(BUTTON_MIN_W),
-                )
-                .child(button("icon").icon("folder"))
-                .child(button("busy").busy(true))
-                .child(button("busy-icon").icon("folder").busy(true))
-                .child(button("disabled").disabled(true))
+            // Quiet buttons and links that work can't be reached: they look
+            // and are disabled.
+            let busy = usize::from(!matches!(kind, ButtonKind::Quiet | ButtonKind::Link));
+            let states: [(&str, usize, State); 8] = [
+                ("small", 1, |b| b.size(ButtonSize::Small)),
+                ("default", 1, |b| b),
+                ("large", 1, |b| {
+                    b.size(ButtonSize::Large).min_width(BUTTON_MIN_W)
+                }),
+                ("icon", 1, |b| b.icon("folder")),
+                ("busy small", busy, |b| b.size(ButtonSize::Small).busy(true)),
+                ("busy", busy, |b| b.busy(true)),
+                ("busy icon", busy, |b| b.icon("folder").busy(true)),
+                ("disabled", 0, |b| b.disabled(true)),
+            ];
+            line().children(states.map(|(id, stops, state)| {
+                let button =
+                    Button::new((id, kind as usize), name)
+                        .kind(kind)
+                        .on_press(cx.listener(move |this, _, _, cx| {
+                            this.say(format!("{name} {id}"), cx);
+                        }));
+                named(format!("{name} {id}"), stops, state(button), cx)
+            }))
         });
         group(
-            "Buttons: small, default, large, icon, busy, busy, disabled",
+            "Buttons: small, default, large, icon, busy (3), disabled",
             t,
         )
         .children(rows)
@@ -209,85 +272,117 @@ impl Gallery {
 
     fn icon_buttons(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
         let toggled = self.toggled;
+        let pause = IconButton::new("pause", "pause", "Pause")
+            .shortcut("Space")
+            .on_press(cx.listener(|this, _, _, cx| this.say("Pause", cx)));
+        let close = IconButton::new("close", "close", "Close")
+            .small()
+            .on_press(cx.listener(|this, _, _, cx| this.say("Close", cx)));
+        let info = IconButton::new("info", "info", "Show details")
+            .shortcut("⌘I")
+            .on(toggled)
+            .on_press(cx.listener(move |this, _, _, cx| {
+                this.toggled = !toggled;
+                this.say("Details", cx);
+            }));
+        let retry = IconButton::new("retry", "retry", "Retry").disabled(true);
         group("Icon buttons: default, small, toggled, disabled", t).child(
             line()
-                .child(
-                    IconButton::new("pause", "pause", "Pause")
-                        .shortcut("Space")
-                        .on_press(cx.listener(|this, _, _, cx| this.say("Pause", cx))),
-                )
-                .child(
-                    IconButton::new("close", "close", "Close")
-                        .small()
-                        .on_press(cx.listener(|this, _, _, cx| this.say("Close", cx))),
-                )
-                .child(
-                    IconButton::new("info", "info", "Show details")
-                        .shortcut("⌘I")
-                        .on(toggled)
-                        .on_press(cx.listener(move |this, _, _, cx| {
-                            this.toggled = !toggled;
-                            cx.notify();
-                        })),
-                )
-                .child(IconButton::new("retry", "retry", "Retry").disabled(true)),
+                .child(named("pause", 1, pause, cx))
+                .child(named("close", 1, close, cx))
+                .child(named("info", 1, info, cx))
+                .child(named("retry", 0, retry, cx)),
         )
     }
 
-    fn choices(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
-        let themes = ["System", "Light", "Dark"];
-        let radios = ["Ask every time", "Best quality", "Sound only"];
-        group("Choices", t)
+    /// The two settings that change how all the widgets look.
+    fn looks(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
+        const THEMES: [(&str, ThemeChoice); 3] = [
+            ("System", ThemeChoice::System),
+            ("Light", ThemeChoice::Light),
+            ("Dark", ThemeChoice::Dark),
+        ];
+        let names = THEMES.map(|(name, _)| name);
+        let chosen = THEMES.iter().position(|(_, theme)| *theme == self.theme);
+        let theme = Segmented::new("theme", names, chosen.unwrap_or(0)).on_change(cx.listener(
+            |this, ix: &usize, window, cx| {
+                this.set_theme(THEMES[*ix].1, window, cx);
+                this.say(format!("Theme: {}", THEMES[*ix].0), cx);
+            },
+        ));
+        let theme_off = Segmented::new("theme-off", names, 1).disabled(true);
+        let motion = Checkbox::new("motion", "Reduce motion", ReduceMotion::is_on(cx)).on_change(
+            cx.listener(|this, on: &bool, window, cx| {
+                cx.set_global(ReduceMotion(*on));
+                window.refresh();
+                this.say(format!("Reduce motion: {on}"), cx);
+            }),
+        );
+        group("Segmented control, and what moves", t)
             .child(
                 line()
-                    .child(
-                        Checkbox::new("check", "Start with the system", self.check).on_change(
-                            cx.listener(|this, on: &bool, _, cx| {
-                                this.check = (*on).into();
-                                this.say(format!("Checkbox: {on}"), cx);
-                            }),
-                        ),
-                    )
-                    .child(Checkbox::new("check-off", "Off", false).disabled(true))
-                    .child(Checkbox::new("check-on", "On", true).disabled(true))
-                    .child(Checkbox::new("check-mixed", "Mixed", Check::Mixed).disabled(true)),
+                    .child(named("theme", 1, theme, cx))
+                    .child(named("theme off", 0, theme_off, cx))
+                    .child(named("motion", 1, motion, cx)),
+            )
+            .child(
+                line()
+                    .child(spinner("spinner", t.text_secondary))
+                    .child(bar(segment_bar("crossing", BarFill::Indeterminate, t)))
+                    // Its flash plays once, when the window opens.
+                    .child(bar(segment_bar("completed", BarFill::Completed, t)))
+                    .child(bar(segment_bar("live", LIVE, t)))
+                    .child(bar(segment_bar("paused", PAUSED, t)))
+                    .child(bar(mark_bar(t))),
+            )
+    }
+
+    fn choices(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
+        let radios = ["Ask every time", "Best quality", "Sound only"];
+        let check = Checkbox::new("check", "Start with the system", self.check).on_change(
+            cx.listener(|this, on: &bool, _, cx| {
+                this.check = (*on).into();
+                this.say(format!("Checkbox: {on}"), cx);
+            }),
+        );
+        let long = Checkbox::new("check-long", LONG, self.check).on_change(cx.listener(
+            |this, on: &bool, _, cx| {
+                this.check = (*on).into();
+                this.say(format!("Long checkbox: {on}"), cx);
+            },
+        ));
+        let radio = RadioGroup::new("radio", radios, self.radio).on_change(cx.listener(
+            |this, ix: &usize, _, cx| {
+                this.radio = Some(*ix);
+                this.say(format!("Radio: {ix}"), cx);
+            },
+        ));
+        let radio_off = RadioGroup::new("radio-off", radios, Some(1)).disabled(true);
+        let off = |id: &'static str, check| Checkbox::new(id, id, check).disabled(true);
+        group("Checkboxes, radio buttons, selects", t)
+            .child(
+                line()
+                    .child(named("check", 1, check, cx))
+                    .child(named("Off", 0, off("Off", Check::Off), cx))
+                    .child(named("On", 0, off("On", Check::On), cx))
+                    .child(named("Mixed", 0, off("Mixed", Check::Mixed), cx)),
             )
             .child(
                 line()
                     .items_start()
                     .gap(px(SP_32))
-                    .child(
-                        RadioGroup::new("radio", radios, self.radio).on_change(cx.listener(
-                            |this, ix: &usize, _, cx| {
-                                this.radio = Some(*ix);
-                                this.say(format!("Radio: {ix}"), cx);
-                            },
-                        )),
-                    )
-                    .child(RadioGroup::new("radio-off", radios, Some(1)).disabled(true)),
+                    .child(named("radio", 1, radio, cx).flex_none())
+                    .child(named("radio off", 0, radio_off, cx).flex_none())
+                    .child(named("check long", 1, long, cx)),
             )
             .child(
                 line()
-                    .child(
-                        Segmented::new("segments", themes, self.segment).on_change(cx.listener(
-                            |this, ix: &usize, _, cx| {
-                                this.segment = *ix;
-                                this.say(format!("Segment: {ix}"), cx);
-                            },
-                        )),
-                    )
-                    .child(Segmented::new("segments-off", themes, 1).disabled(true)),
-            )
-            .child(
-                line()
-                    .child(self.select.clone())
-                    .child(self.select_off.clone()),
+                    .child(named("select", 1, self.select.clone(), cx))
+                    .child(named("select off", 0, self.select_off.clone(), cx)),
             )
     }
 
     fn popups(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
-        let menu = self.menu.as_ref();
-        let below = menu.filter(|(_, at, _)| at.is_none());
         let toasts = [
             ("Done", Toast::new(ToastKind::Done, "Link copied.")),
             (
@@ -303,32 +398,39 @@ impl Gallery {
                 ),
             ),
         ];
-        group("Menu (also by a right-click), dialogs, toasts", t)
+        let toasts = toasts.map(|(label, toast)| {
+            let button = Button::new(label, label)
+                .size(ButtonSize::Small)
+                .on_press(cx.listener(move |this, _, _, cx| {
+                    this.toasts
+                        .update(cx, |toasts, cx| toasts.show(toast.clone(), cx));
+                    this.say(format!("Toast: {label}"), cx);
+                }));
+            named(label, 1, button, cx)
+        });
+        let dialogs = [
+            ("remove", "Remove…"),
+            ("delete", "Delete files…"),
+            ("long", "A long question…"),
+        ];
+        let dialogs = dialogs.map(|(id, label)| {
+            let button = Button::new(id, label)
+                .on_press(cx.listener(move |this, _, window, cx| this.open_dialog(id, window, cx)));
+            named(id, 1, button, cx)
+        });
+        let tall = self.select_tall.clone();
+        group("Menus (also by a right-click), dialogs, toasts", t)
             .child(
                 line()
-                    .child(
-                        div()
-                            .relative()
-                            .child(IconButton::new("more", "more", "More").on_press(
-                                cx.listener(|this, _, window, cx| this.open_menu(None, window, cx)),
-                            ))
-                            .children(below.map(|(menu, _, _)| menu_below(menu))),
-                    )
-                    .child(Button::new("remove", "Remove…").on_press(
-                        cx.listener(|this, _, window, cx| this.open_dialog(false, window, cx)),
-                    ))
-                    .child(Button::new("delete", "Delete files…").on_press(
-                        cx.listener(|this, _, window, cx| this.open_dialog(true, window, cx)),
-                    )),
+                    .child(self.more("more", Spot::More, cx))
+                    .children(tall.map(|tall| named("select tall", 1, tall, cx)))
+                    .children(dialogs),
             )
-            .child(line().children(toasts.into_iter().map(|(label, toast)| {
-                Button::new(label, label)
-                    .size(ButtonSize::Small)
-                    .on_press(cx.listener(move |this, _, _, cx| this.toast(toast.clone(), cx)))
-            })))
+            .child(line().children(toasts))
     }
 
-    fn badges(t: &Theme) -> Div {
+    fn badges(t: &Theme, cx: &mut Context<Self>) -> Div {
+        let any = div().id("tip").child("Any element").tip("One call");
         group("Tags, counts, state dots, text that was cut", t)
             .child(
                 line()
@@ -345,15 +447,25 @@ impl Gallery {
             .child(
                 line()
                     .text(TEXT_MD)
-                    .child(cut_text("cut", LONG, 1).flex_1())
-                    .child(cut_text("whole", "This one fits.", 1).flex_1())
-                    .child(div().id("tip").child("Any element").tip("One call")),
+                    .child(named("cut", 0, cut_text("cut", LONG, 1), cx).flex_1())
+                    .child(named(
+                        "whole",
+                        0,
+                        cut_text("whole", "This one fits.", 1),
+                        cx,
+                    ))
+                    .child(named("tip", 0, any, cx).flex_none()),
             )
     }
 
     /// The places where a ring outside its control could be cut off.
     fn tight_places(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
-        let row = |id: &'static str, height: f32| {
+        let row = |id: &'static str, height: f32, cx: &mut Context<Self>| {
+            let retry = Button::new((id, 0usize), "Retry")
+                .size(ButtonSize::Small)
+                .on_press(cx.listener(move |this, _, _, cx| this.say(id, cx)));
+            let more = IconButton::new((id, 1usize), "more", "More")
+                .on_press(cx.listener(move |this, _, _, cx| this.say(id, cx)));
             div()
                 .flex()
                 .flex_none()
@@ -366,23 +478,24 @@ impl Gallery {
                 .child(id)
                 .child(
                     line()
-                        .child(Button::new((id, 0usize), "Retry").size(ButtonSize::Small))
-                        .child(IconButton::new((id, 1usize), "more", "More")),
+                        .child(named(format!("{id}: retry"), 1, retry, cx))
+                        .child(named(format!("{id}: more"), 1, more, cx)),
                 )
         };
-        let edge = |id: &'static str, kind| {
-            Button::new(id, "At the edge")
+        let edge = |id: &'static str, kind, cx: &mut Context<Self>| {
+            let button = Button::new(id, "At the edge")
                 .kind(kind)
-                .on_press(cx.listener(move |this, _, _, cx| this.say(id, cx)))
+                .on_press(cx.listener(move |this, _, _, cx| this.say(id, cx)));
+            named(id, 1, button, cx)
         };
         group("Rows, and the edge of a scrolling area", t)
             .child(
                 div()
                     .border_t(px(BORDER))
                     .border_color(t.border_hairline)
-                    .child(row("Row, 52 px", ROW_H))
-                    .child(row("Compact row, 30 px", ROW_H_COMPACT))
-                    .child(row("Compact row below", ROW_H_COMPACT)),
+                    .child(row("Row", ROW_H, cx))
+                    .child(row("Compact row", ROW_H_COMPACT, cx))
+                    .child(row("Compact row below", ROW_H_COMPACT, cx)),
             )
             .child(
                 div()
@@ -396,8 +509,8 @@ impl Gallery {
                     .h(px(ROW_H + ROW_H_COMPACT))
                     .bg(t.bg_field)
                     .overflow_y_scroll()
-                    .child(edge("edge-1", ButtonKind::Secondary))
-                    .child(edge("edge-2", ButtonKind::Primary))
+                    .child(edge("edge 1", ButtonKind::Secondary, cx))
+                    .child(edge("edge 2", ButtonKind::Primary, cx))
                     .child(LONG),
             )
     }
@@ -405,6 +518,22 @@ impl Gallery {
 
 const LONG: &str = "The disk is almost full. The active downloads need 3.05 GB more, and \
                     two of them will stop before they are finished unless you make room.";
+
+const LIVE: BarFill = BarFill::Range {
+    fraction: 0.6,
+    live: true,
+    head: true,
+};
+const PAUSED: BarFill = BarFill::Range {
+    fraction: 0.3,
+    live: false,
+    head: false,
+};
+
+/// A bar at the width of a column.
+fn bar(bar: impl IntoElement) -> Div {
+    div().w(relative(1.)).max_w(px(BUTTON_MIN_W)).child(bar)
+}
 
 /// A heading with what belongs to it below.
 fn group(title: &'static str, t: &Theme) -> Div {
@@ -423,22 +552,22 @@ fn line() -> Div {
 impl Render for Gallery {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::of(cx);
+        let button = |id: &'static str, label: &'static str| {
+            Button::new(id, label).on_press(cx.listener(move |this, _, _, cx| this.say(id, cx)))
+        };
+        let error = Banner::new("error", BannerKind::Error, "Can’t write to ~/Downloads.")
+            .button(button("choose", "Choose folder…"));
+        let warning = Banner::new("warning", BannerKind::Warning, LONG);
+        let ready = "Version 1.1 is ready. Restart to install.";
+        let info = Banner::new("info", BannerKind::Info, ready)
+            .button(button("restart", "Restart"))
+            .button(button("new", "What’s new"))
+            .on_close(cx.listener(|this, _, _, cx| this.say("Banner closed", cx)));
+        let whole = |banner: Div| banner.flex_col();
         let banners = div()
-            .child(
-                Banner::new("error", BannerKind::Error, "Can’t write to ~/Downloads.")
-                    .button(Button::new("choose", "Choose folder…")),
-            )
-            .child(Banner::new("warning", BannerKind::Warning, LONG))
-            .child(
-                Banner::new(
-                    "info",
-                    BannerKind::Info,
-                    "Version 1.1 is ready. Restart to install.",
-                )
-                .button(Button::new("restart", "Restart"))
-                .button(Button::new("new", "What’s new"))
-                .on_close(cx.listener(|this, _, _, cx| this.say("Banner closed", cx))),
-            );
+            .child(whole(named("banner error", 1, error, cx)))
+            .child(whole(named("banner warning", 0, warning, cx)))
+            .child(whole(named("banner info", 3, info, cx)));
         let column = || div().flex().flex_col().min_w_0().gap(px(SP_16));
         let columns = div()
             .flex()
@@ -451,19 +580,20 @@ impl Render for Gallery {
                     .flex_none()
                     .child(self.buttons(&t, cx))
                     .child(self.icon_buttons(&t, cx))
+                    .child(self.looks(&t, cx))
                     .child(self.popups(&t, cx)),
             )
             .child(
                 column()
                     .flex_1()
                     .child(self.choices(&t, cx))
-                    .child(Self::badges(&t))
+                    .child(Self::badges(&t, cx))
                     .child(self.tight_places(&t, cx)),
             );
-        let at_pointer = self
-            .menu
-            .as_ref()
-            .and_then(|(menu, at, _)| at.map(|at| menu_at(menu, at)));
+        let at_pointer = self.menu.as_ref().and_then(|(menu, spot, _)| match spot {
+            Spot::Pointer(at) => Some(menu_at(menu, *at)),
+            Spot::More | Spot::Corner => None,
+        });
 
         keyboard_root(div().id("gallery"), &self.focus)
             .relative()
@@ -478,7 +608,7 @@ impl Render for Gallery {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
-                    this.open_menu(Some(event.position), window, cx);
+                    this.open_menu(Spot::Pointer(event.position), window, cx);
                 }),
             )
             .child(banners)
@@ -488,13 +618,14 @@ impl Render for Gallery {
                     .flex()
                     .flex_none()
                     .items_center()
+                    .justify_between()
                     .h(px(STATUS_BAR_H))
-                    .px(px(SP_16))
-                    .pt(px(SP_4))
+                    .pl(px(SP_16))
                     .bg(t.bg_chrome)
                     .text(TEXT_SM)
                     .text_color(t.text_secondary)
-                    .child(self.last.clone()),
+                    .child(self.last.clone())
+                    .child(self.more("corner", Spot::Corner, cx)),
             )
             .children(at_pointer)
             .child(self.toasts.clone())
@@ -508,7 +639,6 @@ fn main() {
         .run(|cx: &mut App| {
             cx.on_window_closed(|cx| cx.quit()).detach();
             let font = fonts::register(cx);
-            cx.set_global(ThemeChoice::from_env().theme(cx.window_appearance()));
 
             let (width, height) = WINDOW_DEFAULT;
             // Wider than the app's own window: every state stands in one row.
@@ -520,11 +650,27 @@ fn main() {
             let opened = cx.open_window(options, |window, cx| {
                 cx.new(|cx| Gallery::new(font, window, cx))
             });
-            if let Err(e) = opened {
-                eprintln!("can't open the window: {e}");
-                cx.quit();
-                return;
-            }
+            let mut driver = match opened.and_then(|window| Driver::new(window, cx)) {
+                Ok(driver) => driver,
+                Err(e) => {
+                    eprintln!("can't open the window: {e}");
+                    cx.quit();
+                    return;
+                }
+            };
             cx.activate(true);
+            let keys: Vec<String> = std::env::args().skip(1).collect();
+            cx.foreground_executor()
+                .spawn(async move {
+                    driver.settle().await;
+                    if keys == ["--check"] {
+                        check::run(driver).await;
+                        return;
+                    }
+                    for key in &keys {
+                        driver.key(key).await;
+                    }
+                })
+                .detach();
         });
 }
