@@ -46,7 +46,7 @@ impl MainView {
                 Filter::EVERY.map(|filter| self.render_nav_item(filter, counts, in_front, &t, cx)),
             )
             .child(div().flex_1())
-            .child(self.render_speed_card())
+            .child(self.render_meter(&t))
     }
 
     fn render_nav_item(

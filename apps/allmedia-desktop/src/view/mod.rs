@@ -12,7 +12,7 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crate::{
     input::{Submit, TextInput},
-    theme::{self, FeaturesExt, TEXT_MD, TextExt, Theme},
+    theme::{self, FeaturesExt, SPEED_SAMPLES_METER, TEXT_MD, TextExt, Theme},
 };
 
 mod empty;
@@ -29,8 +29,6 @@ use toast::Toast;
 
 /// Height of one list item, including the gap below it.
 const ROW_HEIGHT: f32 = 72.;
-/// Seconds of history in the sidebar's speed graph.
-const SPEED_SAMPLES: usize = 40;
 /// How long an error message stays up.
 const TOAST_SECS: u64 = 6;
 
@@ -94,7 +92,7 @@ impl MainView {
             list: Downloads::default(),
             filter: Filter::All,
             visible: Vec::new(),
-            speeds: VecDeque::from(vec![0; SPEED_SAMPLES]),
+            speeds: VecDeque::from(vec![0; SPEED_SAMPLES_METER]),
             toast: None,
             next_toast: 0,
             scroll: UniformListScrollHandle::new(),
@@ -124,7 +122,7 @@ impl MainView {
         if speed == 0 && self.speeds.iter().all(|&s| s == 0) {
             return;
         }
-        if self.speeds.len() == SPEED_SAMPLES {
+        if self.speeds.len() == SPEED_SAMPLES_METER {
             self.speeds.pop_front();
         }
         self.speeds.push_back(speed);
@@ -275,6 +273,14 @@ async fn pump_events(core: CoreHandle, this: WeakEntity<MainView>, cx: &mut Asyn
     };
     if this.update(cx, |v, cx| v.reset(jobs, cx)).is_err() {
         return;
+    }
+    // Later changes arrive as events.
+    if let Ok(settings) = core.settings().await {
+        let _ = this.update(cx, |v, cx| {
+            if v.list.set_settings(settings) {
+                cx.notify();
+            }
+        });
     }
     loop {
         let alive = match events.recv().await {

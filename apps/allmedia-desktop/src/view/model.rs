@@ -451,6 +451,13 @@ impl Downloads {
             .sum()
     }
 
+    /// Whether anything is transferring: the meter shows a speed, not "Idle".
+    pub(super) fn is_transferring(&self) -> bool {
+        self.rows
+            .iter()
+            .any(|r| r.job.state == JobState::Downloading)
+    }
+
     /// Whether "pause all" would do anything.
     pub(super) fn any_can_pause(&self) -> bool {
         self.rows.iter().any(|r| r.job.state.can_pause())
@@ -944,6 +951,17 @@ mod tests {
         assert!(list.any_can_pause() && !list.any_can_resume());
         list.reset(vec![job(JobState::Paused)]);
         assert!(!list.any_can_pause() && list.any_can_resume());
+    }
+
+    #[test]
+    fn only_a_download_under_way_is_a_transfer() {
+        let mut list = Downloads::default();
+        assert!(!list.is_transferring());
+        for state in every_state() {
+            let transfers = state == JobState::Downloading;
+            list.reset(vec![job(state)]);
+            assert_eq!(list.is_transferring(), transfers);
+        }
     }
 
     #[test]

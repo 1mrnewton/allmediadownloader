@@ -49,6 +49,18 @@ pub(crate) fn speed(bytes_per_sec: u64) -> String {
     format!("{}/s", size(bytes_per_sec))
 }
 
+/// A speed as its value and its unit, for the meter, which sets them in two
+/// sizes: (`5.38`, `MB/s`).
+pub(crate) fn speed_parts(bytes_per_sec: u64) -> (String, String) {
+    let (value, unit) = scaled(bytes_per_sec);
+    let value = if unit == 0 {
+        bytes_per_sec.to_string()
+    } else {
+        three_digits(value)
+    };
+    (value, format!("{}/s", UNITS[unit]))
+}
+
 /// Progress in bytes, each side with its own unit: `584 MB of 1.42 GB`.
 pub(crate) fn of_total(done: u64, total: u64) -> String {
     format!("{} of {}", size(done), size(total))
@@ -103,6 +115,28 @@ pub(crate) fn count(n: usize) -> String {
 pub(crate) fn items(n: usize) -> String {
     let noun = if n == 1 { "item" } else { "items" };
     format!("{} {noun}", count(n))
+}
+
+/// The least a speed graph's scale may be: under it, noise would look like
+/// activity.
+pub(crate) const GRAPH_FLOOR: u64 = 100 * 1024;
+
+/// The scale of a speed graph for its largest sample: the next 1, 2 or 5
+/// times a power of ten in the unit the sample is shown in, and never under
+/// `floor`, so noise does not look like activity.
+pub(crate) fn graph_ceiling(largest: u64, floor: u64) -> u64 {
+    let largest = largest.max(floor).max(1);
+    let (value, unit) = scaled(largest);
+    let mut step = 1.0;
+    while step * 10.0 < value {
+        step *= 10.0;
+    }
+    let nice = [1.0, 2.0, 5.0, 10.0]
+        .into_iter()
+        .map(|m| m * step)
+        .find(|&n| n >= value)
+        .unwrap_or(step * 10.0);
+    (nice * STEP.powi(unit as i32)).round() as u64
 }
 
 #[cfg(test)]
@@ -224,5 +258,40 @@ mod tests {
         assert_eq!(items(1), "1 item");
         assert_eq!(items(8), "8 items");
         assert_eq!(items(1204), "1,204 items");
+    }
+
+    #[test]
+    fn the_meter_gets_value_and_unit_apart() {
+        let pair = |n| {
+            let (value, unit) = speed_parts(n);
+            format!("{value}|{unit}")
+        };
+        assert_eq!(pair(5 * MB + 389 * KB), "5.38|MB/s");
+        assert_eq!(pair(310 * KB), "310|KB/s");
+        assert_eq!(pair(900), "900|B/s");
+        // The two parts are the speed.
+        for n in [900, 310 * KB, 5 * MB + 389 * KB, 3 * GB] {
+            let (value, unit) = speed_parts(n);
+            assert_eq!(speed(n), format!("{value} {unit}"));
+        }
+    }
+
+    #[test]
+    fn the_graph_scale_is_one_two_or_five_times_a_power_of_ten() {
+        let floor = 100 * KB;
+        // Nothing, or noise, still scales to the floor.
+        assert_eq!(graph_ceiling(0, floor), 100 * KB);
+        assert_eq!(graph_ceiling(3 * KB, floor), 100 * KB);
+        assert_eq!(graph_ceiling(100 * KB, floor), 100 * KB);
+        assert_eq!(graph_ceiling(101 * KB, floor), 200 * KB);
+        assert_eq!(graph_ceiling(310 * KB, floor), 500 * KB);
+        assert_eq!(graph_ceiling(700 * KB, floor), 1000 * KB);
+        assert_eq!(graph_ceiling(MB + 1, floor), 2 * MB);
+        assert_eq!(graph_ceiling(5 * MB + 389 * KB, floor), 10 * MB);
+        assert_eq!(graph_ceiling(62 * MB, floor), 100 * MB);
+        // The scale is never under the largest sample.
+        for n in [1, 999, 4097, 123_456_789, 9 * GB] {
+            assert!(graph_ceiling(n, floor) >= n);
+        }
     }
 }
