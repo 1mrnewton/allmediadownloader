@@ -451,6 +451,26 @@ fn writes_out_of_step_never_read_0_from_the_first_on() {
 }
 
 #[test]
+fn sampled_once_a_second_writes_2_1_s_apart_read_within_20_and_2_6_s_within_15_percent() {
+    // A reading a second late moves a write by half its period.
+    for (period, bound) in [(2100, 0.20), (2600, 0.15)] {
+        let counter = |ms: u64| ms / period * EIGHT;
+        let rate = EIGHT * 1000 / period;
+        for r in from(&feed(every(1000, 600_000), 900 * EIGHT, counter), 30_000) {
+            assert!(off_by(r.speed, rate) < bound, "{r:?}, wanted {rate}");
+        }
+    }
+}
+
+#[test]
+fn sampled_every_1_7_s_bursts_every_500_ms_read_within_15_percent_after_10_s() {
+    let readings = feed(every(1700, 300_000), 900 * RATE, bursts(500));
+    for r in from(&readings, 10_000) {
+        assert!(off_by(r.speed, RATE) < 0.15, "{r:?}");
+    }
+}
+
+#[test]
 fn a_stall_after_writes_13_s_apart_reads_0_within_30_s() {
     let last = 65_000;
     let counter = |ms: u64| ms.min(last) / 13_000 * WRITE;
