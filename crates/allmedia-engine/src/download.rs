@@ -285,16 +285,6 @@ struct Seen<'a> {
 }
 
 impl FileMeta {
-    /// The ETag, if it may be sent as `If-Range`: that header needs a strong
-    /// validator, so a weak ETag (`W/"..."`) doesn't qualify. Neither does
-    /// `Last-Modified`: with one-second resolution it only counts as strong
-    /// under conditions a client can't check.
-    fn strong_etag(&self) -> Option<&str> {
-        self.etag
-            .as_deref()
-            .filter(|tag| tag.len() >= 2 && tag.starts_with('"') && tag.ends_with('"'))
-    }
-
     /// Compares a range response with the file this download started with.
     /// `Some(what differs)` means the server now has another file. Only what
     /// both sides sent is compared: a missing header proves nothing.
@@ -326,6 +316,14 @@ impl FileMeta {
         }
         None
     }
+}
+
+/// The ETag, if it may be sent as `If-Range`: that header needs a strong
+/// validator, so a weak ETag (`W/"..."`) doesn't qualify. Neither does
+/// `Last-Modified`: with one-second resolution it only counts as strong
+/// under conditions a client can't check.
+fn strong_etag(tag: &str) -> Option<&str> {
+    (tag.len() >= 2 && tag.starts_with('"') && tag.ends_with('"')).then_some(tag)
 }
 
 /// Two ETags name the same content. The weakness prefix is ignored (HTTP's
@@ -431,9 +429,16 @@ struct Ctx {
     file: PartFile,
     shared: Arc<Shared>,
     options: DownloadOptions,
-    /// The file as the probe saw it. Every range response is checked
-    /// against it.
+    /// The file as the probe saw it (on a resume, with the validators saved
+    /// at the pause where the probe had none). Every range response is
+    /// checked against it.
     meta: FileMeta,
+    /// The `If-Range` value of every range request: the strong ETag this
+    /// run's probe returned, if it returned one. Never a tag saved at an
+    /// earlier pause: the server asked now may have no ETag for the file (a
+    /// fresh link can lead to another host), and it would answer a tag it
+    /// can't confirm with the whole file.
+    if_range: Option<String>,
 }
 
 /// The request connections use now. `generation` goes up on each refresh,
@@ -541,6 +546,11 @@ async fn run_segmented(
         shared: shared.clone(),
         options: opts.clone(),
         meta,
+        if_range: info
+            .etag
+            .as_deref()
+            .and_then(strong_etag)
+            .map(str::to_owned),
     });
 
     let workers: Vec<_> = (0..opts.connections.max(1))
@@ -703,7 +713,7 @@ async fn fetch_segment(ctx: &Ctx, idx: SegmentIdx) -> Result<SegmentEnd, FetchEr
     // `If-Range` tells the server which version we hold pieces of. If it has
     // another one it answers 200 with the whole file instead of a range from
     // the wrong file.
-    let if_range = ctx.meta.strong_etag();
+    let if_range = ctx.if_range.as_deref();
     let mut builder = probe::build(net, &req, &url, Some(&range));
     if let Some(tag) = if_range {
         builder = builder.header(header::IF_RANGE, tag);
@@ -1055,9 +1065,9 @@ mod tests {
 
     #[test]
     fn only_a_strong_etag_goes_into_if_range() {
-        assert_eq!(meta(Some("\"a\""), None).strong_etag(), Some("\"a\""));
-        assert_eq!(meta(Some("W/\"a\""), None).strong_etag(), None);
-        assert_eq!(meta(Some("a"), None).strong_etag(), None, "not a valid tag");
-        assert_eq!(meta(None, Some(OLD)).strong_etag(), None);
+        assert_eq!(strong_etag("\"a\""), Some("\"a\""));
+        assert_eq!(strong_etag("W/\"a\""), None);
+        assert_eq!(strong_etag("a"), None, "not a valid tag");
+        assert_eq!(strong_etag("\""), None, "one quote is not a tag");
     }
 }
