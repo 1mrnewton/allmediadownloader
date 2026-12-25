@@ -72,4 +72,12 @@ mod tests {
             assert!(!ids[..i].contains(id), "{id} is registered twice");
         }
     }
+
+    #[test]
+    fn the_readme_lists_every_site() {
+        let readme = include_str!("../README.md");
+        for id in registry().ids().iter().filter(|id| **id != "generic") {
+            assert!(readme.contains(&format!("| `{id}` |")), "{id}");
+        }
+    }
 }

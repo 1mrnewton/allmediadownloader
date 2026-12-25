@@ -131,6 +131,7 @@ dependencies = [
  "allmedia-net",
  "allmedia-testkit",
  "allmedia-types",
+ "percent-encoding",
  "serde",
  "serde_json",
  "tokio",

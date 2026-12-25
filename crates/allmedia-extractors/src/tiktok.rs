@@ -2,8 +2,11 @@
 
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, host_matches, html,
-    types::{Author, Format, FormatKind, MediaInfo, Thumbnail},
-    util::{cookies_set_by, link, new_format, new_media, number, text, title_from_text},
+    types::{Author, Format, FormatKind, MediaInfo},
+    util::{
+        TITLE_CHARS, cookies_set_by, link, new_format, new_media, new_thumbnail, number,
+        small_number, text, title_from_text,
+    },
 };
 use serde_json::Value;
 
@@ -19,9 +22,6 @@ const PHOTO_POSTS: &str = "TikTok photo posts";
 
 /// What it calls the page of an account.
 const PROFILES: &str = "TikTok profiles";
-
-/// Longest title made from a caption.
-const TITLE_CHARS: usize = 80;
 
 /// TikTok videos, short links and embeds.
 #[derive(Debug, Clone, Copy, Default)]
@@ -223,11 +223,7 @@ fn from_page(
     info.thumbnails = ["originCover", "cover", "dynamicCover"]
         .iter()
         .filter_map(|k| link(&item["video"][*k]))
-        .map(|url| Thumbnail {
-            url,
-            width: None,
-            height: None,
-        })
+        .map(new_thumbnail)
         .collect();
     info.http_headers.insert(
         "Referer".into(),
@@ -266,8 +262,8 @@ fn formats(item: &Value) -> Vec<Format> {
         let codec = text(&b["CodecType"]).map(|c| codec_name(&c).to_owned());
         encodings.push(Format {
             kind: FormatKind::Muxed,
-            width: number(&play["Width"]).and_then(|n| u32::try_from(n).ok()),
-            height: number(&play["Height"]).and_then(|n| u32::try_from(n).ok()),
+            width: small_number(&play["Width"]),
+            height: small_number(&play["Height"]),
             fps: number(&b["BitrateFPS"]).map(|n| n as f32),
             tbr_kbps: number(&b["Bitrate"]).and_then(|n| u32::try_from(n / 1000).ok()),
             filesize: number(&play["DataSize"]),
@@ -304,8 +300,8 @@ fn formats(item: &Value) -> Vec<Format> {
 /// carry their own.
 fn sized(format: Format, video: &Value) -> Format {
     Format {
-        width: number(&video["width"]).and_then(|n| u32::try_from(n).ok()),
-        height: number(&video["height"]).and_then(|n| u32::try_from(n).ok()),
+        width: small_number(&video["width"]),
+        height: small_number(&video["height"]),
         ..format
     }
 }

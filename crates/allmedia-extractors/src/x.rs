@@ -4,8 +4,8 @@ use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, host_matches,
     types::{Author, FileInfo, Format, FormatKind, MediaInfo, Playlist, PlaylistEntry, Thumbnail},
     util::{
-        ext_from_mime, ext_from_url, link, new_format, new_media, number, title_from_text,
-        unix_time,
+        TITLE_CHARS, ext_from_mime, ext_from_url, link, month_number, new_format, new_media,
+        number, small_number, title_from_text, unix_time,
     },
 };
 use serde_json::Value;
@@ -54,9 +54,6 @@ const PICTURE_SIZE: &str = "orig";
 
 /// Where posts and profiles live.
 const SITE: &str = "https://x.com";
-
-/// Longest title made from a post's text.
-const TITLE_CHARS: usize = 80;
 
 /// What `NotSupported` says for the live kinds.
 const LIVE_KINDS: &str = "X broadcasts and Spaces";
@@ -509,8 +506,8 @@ fn thumbnail(item: &Value) -> Option<Thumbnail> {
     let medium = &item["sizes"]["medium"];
     Some(Thumbnail {
         url: link(&item["media_url_https"])?,
-        width: number(&medium["w"]).and_then(|n| u32::try_from(n).ok()),
-        height: number(&medium["h"]).and_then(|n| u32::try_from(n).ok()),
+        width: small_number(&medium["w"]),
+        height: small_number(&medium["h"]),
     })
 }
 
@@ -705,8 +702,8 @@ fn formats(item: &Value) -> Vec<Format> {
         && only.width.is_none()
     {
         let original = &item["original_info"];
-        only.width = number(&original["width"]).and_then(|n| u32::try_from(n).ok());
-        only.height = number(&original["height"]).and_then(|n| u32::try_from(n).ok());
+        only.width = small_number(&original["width"]);
+        only.height = small_number(&original["height"]);
     }
     files.sort_by_key(|f| f.tbr_kbps.unwrap_or(0));
     streams.extend(files);
@@ -784,14 +781,11 @@ fn unescape(s: &str) -> String {
 /// `Wed May 15 06:53:20 +0000 2024`, the site's way of writing when a post
 /// was made, as Unix seconds. It is always in UTC.
 fn timestamp(created_at: &str) -> Option<i64> {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
     let parts: Vec<&str> = created_at.split_whitespace().collect();
     let [_weekday, month, day, clock, "+0000", year] = parts.as_slice() else {
         return None;
     };
-    let month = i64::try_from(MONTHS.iter().position(|m| m == month)?).ok()? + 1;
+    let month = month_number(month)?;
     let day = day.parse().ok()?;
     let year = year.parse().ok()?;
     let clock: Vec<i64> = clock.split(':').filter_map(|n| n.parse().ok()).collect();

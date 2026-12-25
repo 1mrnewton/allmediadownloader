@@ -7,6 +7,7 @@ use allmedia_net::{Net, NetConfig, RetryPolicy};
 use allmedia_testkit::{Page, ServerConfig, serve, serve_pages, serve_pages_logged};
 
 const EMBED: &str = include_str!("fixtures/reddit-embed-video.html");
+const CROSSPOST: &str = include_str!("fixtures/reddit-embed-crosspost.html");
 const GONE: &str = include_str!("fixtures/reddit-embed-gone.html");
 const JSON: &str = include_str!("fixtures/reddit-video.json");
 
@@ -101,6 +102,25 @@ async fn embed_page_is_asked_first() {
     );
 }
 
+/// The embed page of a crosspost only names the video, so what the original
+/// post offers beyond its streams is missing, and the note says so.
+#[tokio::test]
+async fn crosspost_says_where_its_files_are() {
+    let page = Page::new("/embed/r/otters/comments/1cross1/", "text/html", CROSSPOST);
+    let link = "https://www.reddit.com/r/otters/comments/1cross1/look_at_this/";
+    let info = media(from_pages(link, vec![page]).await);
+    assert_eq!(info.id, "1cross1");
+    assert_eq!(ids(&info), ["hls", "dash"]);
+    for format in &info.formats {
+        assert_eq!(
+            format.note.as_deref(),
+            Some("crosspost; the original post's link offers files with sound"),
+            "{}",
+            format.id
+        );
+    }
+}
+
 #[tokio::test]
 async fn links_without_a_community() {
     let page = Page::new("/embed/r/reddit/comments/1abc23/", "text/html", EMBED);
@@ -171,6 +191,21 @@ async fn video_link_without_its_post() {
         from_pages(link, Vec::new()).await,
         Err(ExtractError::NotFound)
     ));
+
+    // A plain 403 is the answer for a video that doesn't exist; the block page
+    // says nothing about the video.
+    let answer = async |body: &str| {
+        let manifest = "/video/vid0example1/HLSPlaylist.m3u8";
+        let page = Page::new(manifest, "text/html", body).with_status(403);
+        from_pages(link, vec![page]).await
+    };
+    let got = answer("<Error><Code>AccessDenied</Code></Error>").await;
+    assert!(matches!(got, Err(ExtractError::NotFound)), "{got:?}");
+    let got = answer(blocked).await;
+    assert!(
+        matches!(&got, Err(ExtractError::Refused(why)) if why.contains("this network")),
+        "{got:?}"
+    );
 }
 
 /// Where Reddit says which post a video belongs to, both links to the video

@@ -17,6 +17,8 @@ allmedia-dash = { path = "../allmedia-dash", version = "0.1.0" }
 allmedia-hls = { path = "../allmedia-hls", version = "0.1.0" }
 allmedia-net.workspace = true
 allmedia-types.workspace = true
+# Undoes `%XX` in links and names.
+percent-encoding = "2"
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
