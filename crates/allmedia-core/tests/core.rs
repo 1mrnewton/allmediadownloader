@@ -138,14 +138,24 @@ async fn pause_and_resume_continue_the_same_file() {
     assert!(paused.downloaded < 2048 * KIB as u64);
 
     server.state.chunk_delay_ms.store(0, Ordering::Relaxed);
-    let served_before = server.state.bytes_served.load(Ordering::Relaxed);
+    let first_run = server.state.range_log.lock().unwrap().len();
     core.resume(id).await.unwrap();
     let done = wait_for(&core, id, "completion", is(JobState::Completed)).await;
     assert_eq!(std::fs::read(done.dest.unwrap()).unwrap(), *server.body);
-    let served_after = server.state.bytes_served.load(Ordering::Relaxed) - served_before;
+    // A resume asks for the rest of each piece; starting over would ask for
+    // the file from byte 0 again. The check is on the ranges asked for, not
+    // on bytes served: looking at the link again before a resume opens a
+    // plain request whose body is dropped, and how much of it the server had
+    // already written by then differs from run to run.
+    let resumed: Vec<String> = server.state.range_log.lock().unwrap()[first_run..]
+        .iter()
+        .filter(|r| *r != "bytes=0-0")
+        .cloned()
+        .collect();
+    assert!(!resumed.is_empty());
     assert!(
-        served_after < 2048 * KIB as u64,
-        "resume fetched only the rest ({served_after} bytes)"
+        resumed.iter().all(|r| !r.starts_with("bytes=0-")),
+        "resume fetched only the rest ({resumed:?})"
     );
     core.shutdown().await.unwrap();
 }
