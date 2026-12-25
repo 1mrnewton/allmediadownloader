@@ -2,13 +2,16 @@
 //!
 //! No test reads a clock: every time is written down.
 
+mod common;
+
 use std::collections::BTreeSet;
 use std::time::Duration;
 
 use allmedia_torrent::Info;
 use allmedia_torrent::bencode::Item;
 use allmedia_torrent::peer::{BLOCK_SIZE, Bitfield, Block};
-use allmedia_torrent::picker::{PeerKey, Picker, PickerError, Priority, Received};
+use allmedia_torrent::picker::{Failed, PeerKey, Picker, PickerError, Priority, Received};
+use common::Random;
 
 const NOW: Duration = Duration::from_secs(100);
 
@@ -513,4 +516,241 @@ fn what_a_peer_leaves_behind_is_asked_from_the_next() {
     // The two that came are here for good.
     let rest = picker.next(B, 9, NOW);
     assert_eq!(rest, asked[2..]);
+}
+
+#[test]
+fn a_piece_from_one_peer_that_fails_names_it() {
+    let info = even(8, 2);
+    let mut picker = past_the_start(&info);
+    join(&mut picker, A, Bitfield::all(8));
+    let blocks = picker.next(A, 4, NOW);
+    deliver(&mut picker, A, &blocks[..2]);
+    let failed = picker.failed(blocks[0].index);
+    assert_eq!((failed.bad, failed.suspects), (Some(A), vec![]));
+    // Nothing is asked of it or taken from it any more, and its requests are
+    // free.
+    assert_eq!(picker.next(A, 9, NOW), []);
+    assert_eq!(picker.received(A, blocks[2], NOW), Received::Unwanted);
+    assert!(!picker.is_interesting(A));
+    join(&mut picker, B, Bitfield::all(8));
+    assert_eq!(picker.next(B, 9, NOW).len(), 8);
+    // A piece that is not complete cannot fail.
+    assert_eq!(picker.failed(blocks[0].index), Failed::default());
+}
+
+/// Pieces 0 to `free` are open; A and B have sent half of piece `index` each,
+/// and it is wrong.
+fn failed_by_two(free: u32) -> (Picker, u32) {
+    let info = even(free + 4, 2);
+    let mut picker = past_the_start(&info);
+    join(&mut picker, A, Bitfield::all(free + 4));
+    join(&mut picker, B, Bitfield::all(free + 4));
+    let first = picker.next(A, 1, NOW);
+    let second = picker.next(B, 1, NOW);
+    assert_eq!(first[0].index, second[0].index);
+    deliver(&mut picker, A, &first);
+    deliver(&mut picker, B, &second);
+    let failed = picker.failed(first[0].index);
+    assert_eq!((failed.bad, failed.suspects), (None, vec![A, B]));
+    (picker, first[0].index)
+}
+
+#[test]
+fn a_piece_that_several_spoiled_comes_from_one_peer_next() {
+    let (mut picker, index) = failed_by_two(1);
+    join(&mut picker, C, Bitfield::all(5));
+    let half = picker.next(C, 1, NOW);
+    assert_eq!(indexes(&half), [index]);
+    // The other half is only for C, even in what would be the endgame.
+    assert_eq!(picker.next(A, 9, NOW), []);
+    assert_eq!(picker.next(B, 9, NOW), []);
+    join(&mut picker, D, Bitfield::all(5));
+    assert_eq!(picker.next(D, 9, NOW), []);
+    let rest = picker.next(C, 9, NOW);
+    assert_eq!(rest.len(), 1);
+    assert_eq!(picker.next(D, 9, NOW), []);
+    deliver(&mut picker, C, &[half[0], rest[0]]);
+    assert_eq!(picker.failed(index).bad, Some(C));
+}
+
+#[test]
+fn those_who_spoiled_a_piece_get_whole_pieces_until_they_send_a_good_one() {
+    let (mut picker, _) = failed_by_two(5);
+    let a = picker.next(A, 1, NOW);
+    // Before, B would have been asked for the other half of that piece.
+    let b = picker.next(B, 2, NOW);
+    assert_ne!(a[0].index, b[0].index);
+    assert_eq!(b[0].index, b[1].index);
+    deliver(&mut picker, B, &b);
+    picker.verified(b[0].index);
+    // B is through with it. A is not, so what B begins is not for A.
+    let shared = picker.next(B, 1, NOW);
+    let a = picker.next(A, 3, NOW);
+    assert!(a.iter().all(|block| block.index != shared[0].index));
+}
+
+#[test]
+fn a_reserved_piece_goes_to_another_peer_if_its_own_cannot_go_on() {
+    type Trouble = fn(&mut Picker, Block);
+    let troubles: [Trouble; 4] = [
+        |picker, _| picker.leave(C),
+        |picker, open| picker.choked(C, &[open]),
+        |picker, open| assert!(picker.timed_out(C, open, NOW)),
+        |picker, open| picker.rejected(C, open, NOW),
+    ];
+    for (number, trouble) in troubles.into_iter().enumerate() {
+        let (mut picker, index) = failed_by_two(1);
+        join(&mut picker, C, Bitfield::all(5));
+        let blocks = picker.next(C, 2, NOW);
+        deliver(&mut picker, C, &blocks[..1]);
+        join(&mut picker, D, Bitfield::all(5));
+        assert_eq!(picker.next(D, 9, NOW), []);
+        trouble(&mut picker, blocks[1]);
+        // From the start, so that it is from one peer again.
+        assert_eq!(picker.next(D, 9, NOW), blocks, "trouble {number}");
+        assert_eq!(picker.received(C, blocks[1], NOW), Received::Unwanted);
+        deliver(&mut picker, D, &blocks);
+        assert_eq!(picker.failed(index).bad, Some(D));
+    }
+}
+
+#[test]
+fn a_piece_that_went_from_hand_to_hand_is_open_to_all_again() {
+    let (mut picker, index) = failed_by_two(1);
+    for number in 0..3 {
+        let peer = PeerKey(10 + number);
+        join(&mut picker, peer, Bitfield::all(5));
+        let blocks = picker.next(peer, 2, NOW);
+        assert_eq!(blocks.len(), 2);
+        deliver(&mut picker, peer, &blocks[..1]);
+        picker.leave(peer);
+    }
+    // A and B may share it, though they are on probation.
+    let a = picker.next(A, 1, NOW);
+    let b = picker.next(B, 1, NOW);
+    assert_eq!((indexes(&a), indexes(&b)), (vec![index], vec![index]));
+    deliver(&mut picker, A, &a);
+    deliver(&mut picker, B, &b);
+    assert_eq!(picker.failed(index).suspects, [A, B]);
+}
+
+#[test]
+fn a_piece_that_came_from_elsewhere_ends_its_requests() {
+    let info = even(8, 2);
+    let mut picker = past_the_start(&info);
+    join(&mut picker, A, some(8, [3]));
+    let blocks = picker.next(A, 2, NOW);
+    assert_eq!(picker.verified(3), [(A, blocks[0]), (A, blocks[1])]);
+    assert_eq!(picker.verified(3), []);
+    assert_eq!(picker.requested(A).len(), 0);
+    assert!(!picker.is_interesting(A));
+}
+
+#[test]
+fn unknown_peers_and_pieces_do_nothing() {
+    let info = even(8, 1);
+    let mut picker = past_the_start(&info);
+    let block = Block {
+        index: 99,
+        begin: 0,
+        length: BLOCK_SIZE,
+    };
+    picker.have(A, 0);
+    picker.leave(A);
+    picker.unchoked(A);
+    picker.choked(A, &[block]);
+    picker.set_pieces(A, Bitfield::all(8));
+    picker.rejected(A, block, NOW);
+    assert_eq!(picker.next(A, 5, NOW), []);
+    assert_eq!(picker.received(A, block, NOW), Received::Unwanted);
+    join(&mut picker, A, Bitfield::all(8));
+    picker.have(A, 99);
+    picker.allowed_fast(A, 99);
+    picker.suggested(A, 99);
+    assert_eq!(picker.verified(99), []);
+    assert_eq!(picker.failed(99), Failed::default());
+    assert_eq!(picker.holders(99), 0);
+    assert_eq!(picker.next(A, 50, NOW).len(), 4);
+}
+
+#[test]
+fn a_piece_too_long_for_the_protocol_is_refused() {
+    let info = info(1 << 33, &[1 << 33]);
+    let error = Picker::new(&info, &Bitfield::none(1), 1).expect_err("too long");
+    assert!(matches!(error, PickerError::TooLarge { .. }));
+    // A short torrent with such a piece length is fine.
+    let info = self::info(1 << 33, &[5]);
+    assert!(Picker::new(&info, &Bitfield::none(1), 1).is_ok());
+}
+
+/// What a swarm with one bad peer went through until that peer was named.
+struct Hunt {
+    /// Failed pieces, the last one included.
+    failures: usize,
+    /// Pieces that the bad peer had a part in when the first one failed,
+    /// apart from that one.
+    involved: usize,
+}
+
+/// Peer 0 sends nothing but bad blocks. All send one block after another, in
+/// an order the seed decides.
+fn hunt(seed: u64, good_peers: u64) -> Hunt {
+    let mut random = Random::new(seed);
+    let blocks_per_piece = 1 + random.below(8) as u32;
+    let info = even(400, blocks_per_piece);
+    let mut picker = Picker::new(&info, &Bitfield::none(400), seed).expect("a picker");
+    let bad = PeerKey(0);
+    for peer in 0..=good_peers {
+        join(&mut picker, PeerKey(peer), Bitfield::all(400));
+    }
+    let pipeline = 1 + random.below(20);
+    let mut spoiled = BTreeSet::new();
+    let mut hunt = Hunt {
+        failures: 0,
+        involved: 0,
+    };
+    loop {
+        let peer = PeerKey(random.below(good_peers as usize + 1) as u64);
+        let room = pipeline.saturating_sub(picker.requested(peer).len());
+        picker.next(peer, room, NOW);
+        let open: Vec<Block> = picker.requested(peer).collect();
+        let block = *random.pick(&open);
+        let received = picker.received(peer, block, NOW);
+        let Received::New { complete, .. } = received else {
+            panic!("seed {seed}: {received:?}");
+        };
+        if peer == bad {
+            spoiled.insert(block.index);
+        }
+        if !complete {
+            continue;
+        }
+        if !spoiled.remove(&block.index) {
+            picker.verified(block.index);
+            assert!(!picker.is_complete(), "seed {seed}: never named");
+            continue;
+        }
+        let failed = picker.failed(block.index);
+        hunt.failures += 1;
+        if hunt.failures == 1 {
+            let mut involved = spoiled.clone();
+            involved.extend(picker.requested(bad).map(|block| block.index));
+            hunt.involved = involved.len();
+        }
+        if let Some(named) = failed.bad {
+            assert_eq!(named, bad, "seed {seed}");
+            return hunt;
+        }
+    }
+}
+
+#[test]
+fn a_bad_peer_is_named_within_the_bound() {
+    let mut worst = 0;
+    for seed in 0..600 {
+        let hunt = hunt(seed, 1 + seed % 30);
+        assert!(hunt.failures <= 2 + hunt.involved, "seed {seed}");
+        worst = worst.max(hunt.failures);
+    }
+    assert!(worst > 1, "no piece was spoiled by several");
 }
