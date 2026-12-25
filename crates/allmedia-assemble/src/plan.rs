@@ -26,6 +26,19 @@ pub(crate) enum Ready {
     },
 }
 
+impl Ready {
+    /// Whether `path` is a file of this part.
+    pub(crate) fn has(&self, path: &Path) -> bool {
+        match self {
+            Self::File { path: file, .. } => file == path,
+            Self::Stream { pieces, joined, .. } => {
+                let mut files = pieces.init.iter().chain(&pieces.segments);
+                joined == path || files.any(|file| file == path)
+            }
+        }
+    }
+}
+
 /// The containers a joined stream may have on its way into a merge, the
 /// preferred one first. The first that can be written and then merged is
 /// taken. Pictures try the container of the result before these.

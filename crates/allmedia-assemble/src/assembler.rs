@@ -418,10 +418,7 @@ async fn finish(
     {
         for kind in [StreamKind::Video, StreamKind::Audio] {
             // The error to report is the one about the whole part.
-            if !matches!(
-                ended,
-                Err(AssembleError::Finish(MediaError::InputUnfit { .. }))
-            ) {
+            if !matches!(ended, Err(MediaError::InputUnfit { .. })) {
                 break;
             }
             let less = plan::only(part, kind).and_then(|part| {
@@ -429,11 +426,20 @@ async fn finish(
             });
             let Some(ops) = less else { continue };
             match operate(run, router, ops).await {
-                Err(AssembleError::Finish(MediaError::InputUnfit { .. })) => {}
+                Err(MediaError::InputUnfit { .. }) => {}
                 other => ended = other,
             }
         }
     }
+
+    let ended = ended.map_err(|cause| {
+        let about = cause.path();
+        let index = about.and_then(|path| ready.iter().position(|part| part.has(path)));
+        AssembleError::Finish {
+            part: index.map(|index| PartId::of(index, &assembly.parts[index])),
+            cause,
+        }
+    });
 
     let written = files(&work, {
         let (run, work) = (Arc::clone(run), work.clone());
@@ -468,7 +474,10 @@ async fn finish(
             run.shared.finishing(Some(1.0));
             Ok(Some(bytes))
         }
-        Err(AssembleError::Finish(MediaError::Cancelled)) if run.shared.is_paused() => Ok(None),
+        Err(AssembleError::Finish {
+            cause: MediaError::Cancelled,
+            ..
+        }) if run.shared.is_paused() => Ok(None),
         Err(error) => Err(error),
     }
 }
@@ -495,7 +504,7 @@ fn ready(folder: &WorkFolder, index: usize, part: Part) -> Result<Ready, Assembl
 }
 
 /// Carries the operations out, one after the other.
-async fn operate(run: &Run, router: &MediaRouter, ops: Vec<MediaOp>) -> Result<(), AssembleError> {
+async fn operate(run: &Run, router: &MediaRouter, ops: Vec<MediaOp>) -> Result<(), MediaError> {
     let count = ops.len() as f32;
     for (before, op) in ops.into_iter().enumerate() {
         let before = before as f32;
@@ -506,10 +515,7 @@ async fn operate(run: &Run, router: &MediaRouter, ops: Vec<MediaOp>) -> Result<(
                 Done::Bytes(_) => None,
             });
         };
-        router
-            .run(op, &sink, run.shared.cancel_token())
-            .await
-            .map_err(AssembleError::Finish)?;
+        router.run(op, &sink, run.shared.cancel_token()).await?;
         run.shared.finishing(Some((before + 1.0) / count));
     }
     Ok(())

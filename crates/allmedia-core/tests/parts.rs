@@ -419,6 +419,11 @@ async fn parts_that_only_cannot_be_copied_are_kept() {
     let id = s.add().await;
     let (_, reason) = wait_for_failure(&s.core, id).await;
     assert_eq!(s.files(), [format!(".amd-{id}")], "{reason}");
+    assert_eq!(
+        reason,
+        "the video can't be used: its video is stored turned on its side, and the turn \
+         can't be carried over yet"
+    );
 
     let bytes = s.server.state.bytes_served_on(VIDEO);
     s.core.resume(id).await.unwrap();

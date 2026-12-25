@@ -9,7 +9,7 @@ use allmedia_media::MediaError;
 use allmedia_net::{NetError, StatusCode, Url};
 use allmedia_stream::{PieceError, StreamError};
 use serde::{Deserialize, Serialize};
-use tracing::error;
+use tracing::{error, warn};
 
 /// What the user reads when a download crashed. The details are in the log.
 pub(crate) const CRASHED: &str = "the app hit an internal error with this download; try again";
@@ -286,27 +286,32 @@ impl From<AssembleError> for Failure {
                 PartError::Stream(e) => return e.into(),
                 e => return crashed(&e),
             },
+            AssembleError::Finish { ref cause, .. } => {
+                // With the file it is about, which the message leaves out.
+                warn!("putting a download together failed: {cause}");
+                match cause {
+                    MediaError::Io { .. } => FailureKind::Disk,
+                    MediaError::Unsupported(_) | MediaError::InputUnfit { .. } => {
+                        FailureKind::Unsupported
+                    }
+                    MediaError::Protected { .. } => return ExtractError::Drm.into(),
+                    // The words are the backend's own, for a bug report.
+                    MediaError::Backend { .. } => {
+                        return Self::new(
+                            FailureKind::Internal,
+                            "the video and its sound were downloaded but could not be put \
+                             together; the log has the details",
+                        );
+                    }
+                    // The site sent something that is damaged, mostly.
+                    _ => FailureKind::Server,
+                }
+            }
             AssembleError::DestinationExists { .. }
             | AssembleError::Busy { .. }
             | AssembleError::NotAWorkFolder { .. }
-            | AssembleError::Io { .. }
-            | AssembleError::Finish(MediaError::Io { .. }) => FailureKind::Disk,
-            AssembleError::Unsupported(_)
-            | AssembleError::Finish(MediaError::Unsupported(_) | MediaError::InputUnfit { .. }) => {
-                FailureKind::Unsupported
-            }
-            // The words are the backend's own, for a bug report.
-            AssembleError::Finish(MediaError::Backend { .. }) => {
-                error!("{e}");
-                return Self::new(
-                    FailureKind::Internal,
-                    "the video and its sound were downloaded but could not be put together; \
-                     the log has the details",
-                );
-            }
-            AssembleError::Finish(MediaError::Protected { .. }) => return ExtractError::Drm.into(),
-            // The site sent something that is damaged, mostly.
-            AssembleError::Finish(_) => FailureKind::Server,
+            | AssembleError::Io { .. } => FailureKind::Disk,
+            AssembleError::Unsupported(_) => FailureKind::Unsupported,
             AssembleError::Invalid(_) => FailureKind::Internal,
             _ => return crashed(&e),
         };
