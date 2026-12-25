@@ -7,6 +7,7 @@ use allmedia_extract::{ExtractCx, ExtractError, Extraction, PatchSet, Url, types
 use allmedia_net::{Net, NetConfig, RetryPolicy};
 use allmedia_testkit::{Page, serve_pages};
 
+const CARD_PLAYER: &str = include_str!("fixtures/x-card-player.json");
 const GONE: &str = include_str!("fixtures/x-gone.json");
 const MIXED: &str = include_str!("fixtures/x-mixed.json");
 const PICTURE: &str = include_str!("fixtures/x-picture.json");
@@ -180,4 +181,41 @@ async fn refusals_by_kind() {
             "X broadcasts and Spaces aren't supported yet"
         );
     }
+}
+
+#[tokio::test]
+async fn a_player_card_is_handed_to_the_site_it_plays() {
+    // The other site is a second local server. The card in the reply has to
+    // point at it, so the reply is rewritten for this run.
+    let other_site = serve_pages(vec![
+        Page::new(
+            "/video/551",
+            "text/html; charset=utf-8",
+            r#"<html><head><title>A short film</title>
+               <meta property="og:title" content="A short film">
+               <meta property="og:video" content="/files/551.mp4">
+               </head></html>"#,
+        ),
+        Page::new("/files/551.mp4", "video/mp4", vec![0u8; 1024]),
+    ])
+    .await;
+    let reply = CARD_PLAYER.replace(
+        "https://player.videos.example/video/551?h=abc",
+        &format!("{other_site}/video/551"),
+    );
+    assert_ne!(reply, CARD_PLAYER);
+    let base = api(&[("1700000000000000008", &reply)]).await;
+    let (cx, registry) = (cx(&base), allmedia_extractors::registry());
+
+    let link = url("https://x.com/sample_creator/status/1700000000000000008");
+    let Extraction::Media(info) = registry.extract(&cx, &link).await.expect("hand-off") else {
+        panic!("expected media");
+    };
+    // Found by the fallback extractor on the other site's page.
+    assert_eq!(info.extractor, "generic");
+    assert_eq!(info.title, "A short film");
+    assert_eq!(
+        info.formats[0].url.as_str(),
+        format!("{other_site}/files/551.mp4")
+    );
 }
