@@ -39,6 +39,8 @@ const SEEDS: &[&str] = &[
     include_str!("playlists/master.m3u8"),
     include_str!("playlists/vod.m3u8"),
     include_str!("playlists/live.m3u8"),
+    // An encrypted and a clear initialization section.
+    include_str!("playlists/encrypted.m3u8"),
     // Byte ranges, a map and key changes.
     "#EXTM3U\n\
      #EXT-X-VERSION:7\n\
@@ -95,7 +97,9 @@ const PIECES: &[&str] = &[
     "#EXT-X-PLAYLIST-TYPE:VOD\n",
     "#EXT-X-I-FRAMES-ONLY\n",
     "#EXT-X-BYTERANGE:",
+    "#EXT-X-BYTERANGE:100\n",
     "#EXT-X-MAP:URI=\"",
+    "#EXT-X-MAP:URI=\"i.mp4\"\n",
     "#EXT-X-MAP:BYTERANGE=\"",
     "#EXT-X-KEY:METHOD=",
     "#EXT-X-KEY:METHOD=AES-128,URI=\"k\",IV=",
