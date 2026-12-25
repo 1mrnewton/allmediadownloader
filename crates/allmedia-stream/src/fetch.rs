@@ -536,6 +536,25 @@ fn prepare(
     Ok((sizes, file))
 }
 
+/// Whether an earlier fetch left complete pieces in `folder` that are none of
+/// `pieces`: a fetch of these would drop them. Changes nothing.
+///
+/// Blocks.
+pub(crate) fn holds_others(folder: &Path, pieces: &[Piece]) -> Result<bool, StreamError> {
+    let failed = |error| StreamError::io(folder.join(state::FILE_NAME), error);
+    let mut saved = state::load(folder).map_err(failed)?;
+    for piece in pieces {
+        if saved
+            .get(&piece.name)
+            .is_some_and(|entry| entry.identity == piece.identity)
+        {
+            saved.remove(&piece.name);
+        }
+    }
+    let mut others = saved.iter();
+    Ok(others.any(|(name, entry)| file_size(&folder.join(name)) == Some(entry.size)))
+}
+
 /// Calls the caller's progress function, and only when something changed.
 struct Report<'a> {
     function: Option<&'a ProgressFn>,

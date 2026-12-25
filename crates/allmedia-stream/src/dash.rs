@@ -42,7 +42,7 @@ use url::Url;
 use crate::{
     Container, FetchOptions, Fetched, Limits, PieceId, Resolution, StreamError, StreamRequest,
     aside::aside,
-    fetch::download,
+    fetch::{download, holds_others},
     pieces::Layout,
     playlist::{self, Answer},
     request::Sender,
@@ -52,6 +52,7 @@ mod index;
 mod layout;
 mod tracks;
 
+use index::Index;
 use layout::Room;
 
 /// What a manifest offers.
@@ -153,7 +154,9 @@ pub async fn plan(
 /// - A file with an index in front (`SegmentBase`) is fetched in the pieces
 ///   the index lists, and the index itself is left out. When the index
 ///   cannot be used, the file is fetched whole, as one segment without an
-///   initialization section.
+///   initialization section. Only when the index did not come for a reason
+///   that may pass, and `folder` holds pieces of the file from an earlier
+///   fetch, is that an error: they would be lost.
 /// - Where the manifest gives no number of segments, only a duration for
 ///   them, the last one may be listed and not exist. A 404 for that one, and
 ///   no other, is the end of the stream.
@@ -165,6 +168,8 @@ pub async fn plan(
 /// - [`StreamError::Manifest`] when the manifest cannot be read.
 /// - [`StreamError::Track`] when `track` is not one [`plan`] would offer.
 ///   The text says why.
+/// - [`StreamError::Index`] when the index of a file did not come after all
+///   retries, and the whole file is no way out: see above.
 /// - [`StreamError::PieceLink`] when a segment has a link that cannot be
 ///   used. The whole list is looked at before the first piece is asked for.
 /// - [`StreamError::Unsupported`] when the periods have different
@@ -180,7 +185,7 @@ pub async fn fetch(
     let layout = tokio::select! {
         biased;
         () = options.cancel.cancelled() => return Err(StreamError::Cancelled),
-        layout = read_manifest(&sender, request, track, options) => layout?,
+        layout = read_manifest(&sender, request, track, folder, options) => layout?,
     };
     download(sender, layout, folder, options).await
 }
@@ -190,6 +195,7 @@ async fn read_manifest(
     sender: &Sender,
     request: &StreamRequest,
     track: &str,
+    folder: &Path,
     options: &FetchOptions,
 ) -> Result<Layout, StreamError> {
     let answer = playlist::read(sender, &request.url, &options.limits).await?;
@@ -205,16 +211,23 @@ async fn read_manifest(
     let mut sections = Vec::with_capacity(whole.len());
     let mut room = Room::new(&options.limits);
     let mut listed = 0;
+    let mut unreached = None;
     for section in whole {
         let first = PieceId::Segment(listed);
         let index = match &section.file {
             Some(file) => index::read(sender, file, first, options).await?,
-            None => None,
+            None => Index::None,
         };
-        let Some(index) = index else {
-            listed += section.len();
-            sections.push(section);
-            continue;
+        let index = match index {
+            Index::Read(index) => index,
+            other => {
+                if let Index::Unreached(error) = other {
+                    unreached = unreached.or(Some(error));
+                }
+                listed += section.len();
+                sections.push(section);
+                continue;
+            }
         };
         let (section, counted) = aside(move |wanted| {
             let section = layout::cut(section, &index, &mut room, wanted)?;
@@ -229,7 +242,21 @@ async fn read_manifest(
     let (limits, id) = (options.limits.clone(), track.to_owned());
     // An empty text says nothing about the stream.
     let stream = request.identity.clone().filter(|text| !text.is_empty());
-    aside(move |_| layout::layout(sections, &limits, stream.as_deref(), &id)).await
+    let folder = folder.to_owned();
+    aside(move |_| {
+        let layout = layout::layout(sections, &limits, stream.as_deref(), &id);
+        let Some(error) = unreached else {
+            return layout;
+        };
+        match layout {
+            // The files would do whole, and nothing is lost by that.
+            Ok(layout) if !holds_others(&folder, &layout.pieces)? => Ok(layout),
+            // Whole files cannot be joined, but their pieces could be.
+            Ok(_) | Err(StreamError::Unsupported(_)) => Err(error),
+            Err(other) => Err(other),
+        }
+    })
+    .await
 }
 
 fn parse(answer: Answer, limits: &Limits) -> Result<Manifest, StreamError> {

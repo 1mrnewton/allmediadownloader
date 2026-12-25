@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU16, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -338,30 +338,64 @@ async fn a_server_without_ranges_still_gives_the_whole_file() {
     std::fs::remove_dir_all(folder).unwrap();
 }
 
+/// A server that answers every range with `status` while that is not 0.
+async fn moody(manifest: String, file: Vec<u8>, status: &Arc<AtomicU16>) -> Server {
+    let status = Arc::clone(status);
+    Server::start(move |request| {
+        let status = status.load(Ordering::SeqCst);
+        match request.path() {
+            MANIFEST => Reply::ok(manifest.as_str()),
+            _ if status != 0 && request.range().is_some() => Reply::status(status),
+            _ => Reply::file(request, &file),
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn an_index_that_does_not_come_leads_to_the_whole_file() {
+    let media = Indexed::new(7, 3);
+    // How often the index is asked for: 501 is not worth another try.
+    for (refusal, tries) in [(500, 2), (503, 2), (429, 2), (501, 1), (404, 1)] {
+        let status = Arc::new(AtomicU16::new(refusal));
+        let manifest = one(12, &media.description());
+        let server = moody(manifest, media.file(), &status).await;
+        let folder = folder("dash-index-status");
+        // The second time that file is all there is, and is there already.
+        for asked in [1 + tries + 1, 1 + tries] {
+            server.forget();
+            let fetched = fetch(&server, "v", &folder).await.unwrap();
+            assert_eq!(joined(&fetched), media.file(), "{refusal}");
+            assert_eq!(fetched.init, None);
+            assert_eq!(server.requests().len(), asked, "{refusal}");
+        }
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+}
+
 /// Giving up on the index for a moment's trouble would throw away the
 /// pieces an earlier fetch left.
 #[tokio::test]
-async fn an_index_that_cannot_be_reached_is_an_error() {
+async fn an_index_that_does_not_come_is_an_error_where_pieces_would_be_lost() {
     let media = Indexed::new(7, 3);
-    let manifest = one(12, &media.description());
-    let status = Arc::new(Mutex::new(500));
-    let server = Server::start({
-        let status = Arc::clone(&status);
-        move |request| match request.path() {
-            MANIFEST => Reply::ok(manifest.as_str()),
-            _ => Reply::status(*status.lock().unwrap()),
-        }
-    })
-    .await;
+    let status = Arc::new(AtomicU16::new(0));
+    let server = moody(one(12, &media.description()), media.file(), &status).await;
+    let request = StreamRequest::new(server.url(MANIFEST));
     let folder = folder("dash-index-500");
+    let stopped = dash::fetch(&net(), &request, "v", &folder, &stop_after(2)).await;
+    assert!(matches!(stopped, Err(StreamError::Cancelled)));
+
+    server.forget();
+    status.store(500, Ordering::SeqCst);
     let error = fetch(&server, "v", &folder).await.unwrap_err();
+    assert!(matches!(error, StreamError::Index { tries: 2, .. }));
     assert_eq!(
         error.to_string(),
         "the segment index could not be downloaded after 2 tries: the server answered 500"
     );
     assert_eq!(server.requests().len(), 3);
 
-    *status.lock().unwrap() = 403;
+    status.store(403, Ordering::SeqCst);
     let error = fetch(&server, "v", &folder).await.unwrap_err();
     assert!(matches!(
         error,
@@ -370,6 +404,16 @@ async fn an_index_that_cannot_be_reached_is_an_error() {
             status: 403
         }
     ));
+
+    // The server is well again, and what was there is not asked for.
+    server.forget();
+    status.store(0, Ordering::SeqCst);
+    let fetched = fetch(&server, "v", &folder).await.unwrap();
+    assert_eq!(
+        joined(&fetched),
+        [&media.init[..], &media.segments.concat()].concat()
+    );
+    assert_eq!(server.requests().len(), 4);
     std::fs::remove_dir_all(folder).unwrap();
 }
 

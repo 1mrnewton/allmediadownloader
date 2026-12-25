@@ -138,8 +138,11 @@ link ends the fetch with the segment's number.
   the pieces it lists. The index itself is not among them: it means nothing
   outside the file. When it cannot be used (not there, damaged, or not for a
   file of this size), the file comes whole, as one segment without an
-  initialization section. A server that cannot be reached is an error instead,
-  because the pieces already on disk would be lost for nothing.
+  initialization section. If it did not come for a reason that may pass (the
+  connection, 408, 429, or 5xx other than 501), that is done after the last
+  retry, and only when the folder holds no pieces of the file: they would be
+  lost for nothing. When it does, the fetch ends in `StreamError::Index`, and
+  the next one carries on.
 - A `BaseURL` that leads to a folder brings a web page. That is refused by its
   content type.
 - Numbered segments with nothing but a duration are counted from the length of
@@ -224,6 +227,7 @@ missing.
 |---|---|
 | No answer, a timeout, 408, 429, 5xx | The client retries the request itself (`NetConfig::retry`) |
 | Any failure after that: a status such as 404, an answer that is not 200 or 206, a connection that breaks, a body that stops short or has no bytes at all | The whole piece is asked for again, `piece_retries` times (3 by default), waiting 250 ms, then twice as long each time |
+| The index of a DASH file still missing after the same retries | The file is fetched whole, or `StreamError::Index`: see [DASH](#dash) |
 | Still missing after the retries | `StreamError::Piece` with the piece's number, the number of tries and the last cause |
 | 401, 403 or 410, for the playlist or a piece | `StreamError::Expired` at once, with no retry. Look the stream up again and fetch into the same folder, with the same identity text as before |
 | A server that breaks the rules (see the limits) | `StreamError::Piece` after one try |

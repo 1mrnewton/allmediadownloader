@@ -13,27 +13,34 @@ use crate::{
 /// there can be 65 535 of them.
 const MAX_INDEX_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Reads the index of `file`. `None` means that there is none to go by, and
-/// that the file is to be fetched whole. `first` is the segment the file
-/// begins with: a link that has run out is told as that one's.
+/// What there is to go by when a file is to be cut up.
+#[derive(Debug)]
+pub(super) enum Index {
+    Read(SegmentIndex),
+    /// There is none, and the file is to be fetched whole.
+    None,
+    /// It did not come, for a reason that may pass. The file can be fetched
+    /// whole, but the pieces an earlier fetch left are worth nothing then.
+    Unreached(StreamError),
+}
+
+/// Reads the index of `file`. `first` is the segment the file begins with: a
+/// link that has run out is told as that one's.
 ///
 /// # Errors
 ///
-/// Only what would keep the whole file from coming as well: a link that has
-/// run out, and a server that cannot be reached. Pieces an earlier fetch
-/// left are worth nothing to a fetch of the whole file, so a connection that
-/// is down for a moment must not lead to one.
+/// Only when the link has run out: the whole file would not come either.
 pub(super) async fn read(
     sender: &Sender,
     file: &SegmentBase,
     first: PieceId,
     options: &FetchOptions,
-) -> Result<Option<SegmentIndex>, StreamError> {
+) -> Result<Index, StreamError> {
     let Some(range) = file.index_range else {
-        return Ok(None);
+        return Ok(Index::None);
     };
     if range.length == 0 || range.length > MAX_INDEX_BYTES {
-        return Ok(None);
+        return Ok(Index::None);
     }
     let range = ByteRange {
         length: range.length,
@@ -45,25 +52,30 @@ pub(super) async fn read(
     });
     let (bytes, size) = match part.await {
         Ok(part) => part,
-        Err(StreamError::Piece { cause, .. }) if !is_passing(&cause) => return Ok(None),
+        Err(StreamError::Piece { cause, .. }) if !is_passing(&cause) => return Ok(Index::None),
         Err(StreamError::Piece { tries, cause, .. }) => {
-            return Err(StreamError::Index { tries, cause });
+            return Ok(Index::Unreached(StreamError::Index { tries, cause }));
         }
         Err(error) => return Err(error),
     };
     let Ok(index) = read_sidx(&bytes, range.offset) else {
-        return Ok(None);
+        return Ok(Index::None);
     };
     // An index of some other version of the file ends somewhere else, and
     // going by it would leave out media without a word.
     let end = index.references.last().map(|piece| piece.range.end());
-    Ok((size.is_none() || size == end).then_some(index))
+    if size.is_some() && size != end {
+        return Ok(Index::None);
+    }
+    Ok(Index::Read(index))
 }
 
 /// A failure of the moment. Any other says that the index is not there.
 fn is_passing(cause: &PieceError) -> bool {
     match cause {
         PieceError::Transport(_) => true,
+        // 501: the server does not know how, and will not a moment later.
+        PieceError::Status(501) => false,
         PieceError::Status(status) => *status >= 500 || matches!(status, 408 | 429),
         _ => false,
     }
