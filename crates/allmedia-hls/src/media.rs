@@ -44,6 +44,44 @@ pub struct Map {
     pub keys: Vec<Arc<Key>>,
 }
 
+impl Map {
+    /// What the section's keys mean: DRM if one of them belongs to a DRM
+    /// system, else AES-128, else clear.
+    pub fn protection(&self) -> Protection {
+        protection_of(&self.keys)
+    }
+
+    /// The key link and IV to decrypt the section with, when its protection
+    /// is [`Protection::Aes128`]. `None` for a clear section and for one
+    /// under DRM.
+    ///
+    /// The IV is always the key tag's own. A section has no sequence number
+    /// to stand in for a missing one.
+    pub fn aes128(&self) -> Option<Aes128<'_>> {
+        let key = ordinary_key(&self.keys)?;
+        Some(Aes128 {
+            key_uri: key.uri.as_ref()?,
+            iv: key.iv?,
+        })
+    }
+}
+
+/// What the keys in force at one place mean together.
+fn protection_of(keys: &[Arc<Key>]) -> Protection {
+    keys.iter()
+        .fold(Protection::Clear, |found, key| found.or(key.protection()))
+}
+
+/// The key to decrypt with, when `keys` together mean ordinary AES-128
+/// encryption. `None` when they mean clear, and when they mean DRM.
+fn ordinary_key(keys: &[Arc<Key>]) -> Option<&Key> {
+    if protection_of(keys) != Protection::Aes128 {
+        return None;
+    }
+    let ordinary = |key: &&Arc<Key>| key.protection() == Protection::Aes128;
+    keys.iter().find(ordinary).map(Arc::as_ref)
+}
+
 /// `EXT-X-PLAYLIST-TYPE`
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -93,13 +131,15 @@ pub struct Segment {
     pub keys: Vec<Arc<Key>>,
 }
 
-/// What it takes to decrypt a segment under ordinary AES-128 encryption.
+/// What it takes to decrypt a segment or an initialization section under
+/// ordinary AES-128 encryption. Made by [`Segment::aes128`] and
+/// [`Map::aes128`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Aes128<'a> {
     /// Where the 16 key bytes are served.
     pub key_uri: &'a Url,
-    /// The initialization vector: the key tag's own, or the segment's
-    /// sequence number when the tag has none.
+    /// The initialization vector: the key tag's own. For a segment whose
+    /// key tag has none, the segment's sequence number.
     pub iv: [u8; 16],
 }
 
@@ -107,22 +147,17 @@ impl Segment {
     /// What this segment's keys mean: DRM if one of them belongs to a DRM
     /// system, else AES-128, else clear.
     pub fn protection(&self) -> Protection {
-        self.keys
-            .iter()
-            .fold(Protection::Clear, |found, key| found.or(key.protection()))
+        protection_of(&self.keys)
     }
 
     /// The key link and IV to decrypt this segment with, when its
     /// protection is [`Protection::Aes128`]. `None` for a clear segment and
     /// for one under DRM.
+    ///
+    /// This is for the segment alone. Its initialization section has keys
+    /// of its own: see [`Map::aes128`].
     pub fn aes128(&self) -> Option<Aes128<'_>> {
-        if self.protection() != Protection::Aes128 {
-            return None;
-        }
-        let key = self
-            .keys
-            .iter()
-            .find(|key| key.protection() == Protection::Aes128)?;
+        let key = ordinary_key(&self.keys)?;
         Some(Aes128 {
             key_uri: key.uri.as_ref()?,
             iv: key.iv.unwrap_or_else(|| default_iv(self.sequence)),
