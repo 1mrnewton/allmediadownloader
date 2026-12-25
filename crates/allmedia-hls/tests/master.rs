@@ -1,5 +1,7 @@
 //! Master playlists: variants, renditions and the join between them.
 
+#![allow(clippy::unwrap_used)]
+
 use allmedia_hls::{
     HlsError, MasterPlaylist, MediaType, Playlist, Protection, Rendition, Resolution, parse,
 };
