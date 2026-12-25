@@ -76,3 +76,19 @@ fn a_map_filled_with_arrays_ends_at_the_limit_wherever_it_falls() {
         "var map = new Map(); for (var i = 0; ; i++) { map.set('key' + i, [i]); }",
     );
 }
+
+#[test]
+fn values_of_many_kinds_end_at_the_limit_wherever_it_falls() {
+    assert_always_the_memory_limit(
+        "var all = [];
+         for (var i = 0; ; i++) {
+             all.push(
+                 new Uint8Array(i % 5000),
+                 10n ** BigInt(i % 300),
+                 new Proxy({}, {}),
+                 Symbol('symbol ' + i),
+                 new Date(i).toString()
+             );
+         }",
+    );
+}
