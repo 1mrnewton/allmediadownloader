@@ -3,12 +3,13 @@
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, ElementId, Hsla, Svg, Transformation, percentage, prelude::*, px, svg,
+    Animation, AnimationExt, App, ElementId, Hsla, Svg, Transformation, Window, percentage,
+    prelude::*, px, svg,
 };
 
 use crate::{
     assets,
-    theme::{ICON, MARK, MS_SPINNER},
+    theme::{ICON, MARK, MS_SPINNER, ReduceMotion},
 };
 
 /// A glyph from the icon set, tinted with `color`. A name the set does not
@@ -32,11 +33,32 @@ pub(crate) fn mark(name: &str, color: Hsla) -> Svg {
 }
 
 /// The turning mark of a state that works without a number to show. It
-/// turns at a steady rate, one turn in `MS_SPINNER`.
+/// turns at a steady rate, one turn in `MS_SPINNER`, and stands still when
+/// motion is reduced.
 pub(crate) fn spinner(id: impl Into<ElementId>, color: Hsla) -> impl IntoElement {
-    mark("mark-spinner", color).with_animation(
-        id,
-        Animation::new(Duration::from_millis(MS_SPINNER)).repeat(),
-        |mark, turn| mark.with_transformation(Transformation::rotate(percentage(turn))),
-    )
+    Spinner {
+        id: id.into(),
+        color,
+    }
+}
+
+#[derive(IntoElement)]
+struct Spinner {
+    id: ElementId,
+    color: Hsla,
+}
+
+impl RenderOnce for Spinner {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let mark = mark("mark-spinner", self.color);
+        if ReduceMotion::is_on(cx) {
+            return mark.into_any_element();
+        }
+        mark.with_animation(
+            self.id,
+            Animation::new(Duration::from_millis(MS_SPINNER)).repeat(),
+            |mark, turn| mark.with_transformation(Transformation::rotate(percentage(turn))),
+        )
+        .into_any_element()
+    }
 }
