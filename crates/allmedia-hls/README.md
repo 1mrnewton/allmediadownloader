@@ -104,9 +104,12 @@ end in wrong bytes on disk.
   a number reads as absent).
 
 Two choices are more forgiving than the letter of the RFC. An
-`EXT-X-BYTERANGE` with no offset, and no range of the same file before it,
-starts at byte 0 instead of failing the playlist. An `IV` with fewer than 32
-digits is read as the number it writes, with zeros in front.
+`EXT-X-BYTERANGE` with no offset starts at byte 0 instead of failing the
+playlist, when no earlier segment is a range of the same file. (When one is,
+and it is not the segment just before, the playlist is refused: the range
+could carry on from there or start at the top, and one of the two is the
+wrong bytes.) An `IV` with fewer than 32 digits is read as the number it
+writes, with zeros in front.
 
 ## Protection
 

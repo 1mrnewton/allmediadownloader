@@ -3,6 +3,7 @@
 //! One pass over the lines. A tag either applies to the whole playlist, or
 //! is held until the link it describes comes along.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use url::Url;
@@ -185,6 +186,8 @@ struct Reader<'a> {
     ended: bool,
     i_frames_only: bool,
     segments: Vec<Segment>,
+    /// The files some segment so far is a byte range of.
+    ranged_files: HashSet<Url>,
     open_segment: OpenSegment,
     /// The `EXT-X-MAP` in force: it applies to every segment after it,
     /// until the next one.
@@ -215,6 +218,7 @@ impl<'a> Reader<'a> {
             ended: false,
             i_frames_only: false,
             segments: Vec::new(),
+            ranged_files: HashSet::new(),
             open_segment: OpenSegment::default(),
             map: None,
             keys: Vec::new(),
@@ -423,21 +427,23 @@ impl<'a> Reader<'a> {
         let byte_range = match open.byte_range {
             None => None,
             Some((range_line, length, offset)) => {
-                // With no offset the range starts where the segment before
-                // ended, if that was a range of the same file. Otherwise it
-                // starts at the top of the file.
-                let offset = offset.unwrap_or_else(|| match self.segments.last() {
-                    Some(before) if before.uri == uri => {
-                        before.byte_range.map_or(0, |range| range.end())
-                    }
-                    _ => 0,
-                });
+                let offset = match offset {
+                    Some(offset) => offset,
+                    None => self.carried_offset(&uri).ok_or(HlsError::InvalidTag {
+                        line: range_line,
+                        tag: "EXT-X-BYTERANGE",
+                        reason: "no offset, and the last range of the same file is not the segment before",
+                    })?,
+                };
                 if offset.checked_add(length).is_none() {
                     return Err(HlsError::InvalidTag {
                         line: range_line,
                         tag: "EXT-X-BYTERANGE",
                         reason: "the range ends past what 64 bits can count",
                     });
+                }
+                if !self.ranged_files.contains(&uri) {
+                    self.ranged_files.insert(uri.clone());
                 }
                 Some(ByteRange { length, offset })
             }
@@ -457,6 +463,23 @@ impl<'a> Reader<'a> {
             keys: self.keys.clone(),
         });
         Ok(())
+    }
+
+    /// Where a byte range of `file` begins when its tag writes no offset.
+    ///
+    /// Right after the segment before, when that is a range of the same
+    /// file. At byte 0, when no segment so far is a range of that file: the
+    /// format does not allow it, and it can only mean the top. `None` when
+    /// an earlier segment is a range of the file and the one just before is
+    /// not: carrying on from that earlier range and starting at the top are
+    /// both guesses, and a wrong one is a segment of the wrong bytes.
+    fn carried_offset(&self, file: &Url) -> Option<u64> {
+        let before = self.segments.last().filter(|before| before.uri == *file);
+        match before.and_then(|before| before.byte_range) {
+            Some(range) => Some(range.end()),
+            None if self.ranged_files.contains(file) => None,
+            None => Some(0),
+        }
     }
 
     /// Gives every segment its sequence numbers. Done last, because a

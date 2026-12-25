@@ -270,6 +270,41 @@ fn a_range_with_no_offset_carries_on_after_one_with_an_offset() {
 }
 
 #[test]
+fn a_range_with_no_offset_starts_at_the_top_only_in_a_file_no_range_was_taken_from() {
+    // Other files come between, but neither range has one of its own file
+    // before it.
+    let text = "#EXTM3U\n\
+        #EXTINF:1,\n#EXT-X-BYTERANGE:100\na.ts\n\
+        #EXTINF:1,\nb.ts\n\
+        #EXTINF:1,\n#EXT-X-BYTERANGE:70\nb.ts\n\
+        #EXTINF:1,\n#EXT-X-BYTERANGE:30\nb.ts\n\
+        #EXTINF:1,\n#EXT-X-BYTERANGE:100\na.ts?part=2\n";
+    assert_eq!(
+        ranges(&media(text)),
+        [
+            Some((100, 0)),
+            None,
+            Some((70, 0)),
+            Some((30, 70)),
+            Some((100, 0)), // the query makes it another file
+        ]
+    );
+}
+
+#[test]
+fn a_file_may_be_come_back_to_when_the_offset_is_written() {
+    let text = "#EXTM3U\n\
+        #EXTINF:1,\n#EXT-X-BYTERANGE:100@0\na.ts\n\
+        #EXTINF:1,\nad.ts\n\
+        #EXTINF:1,\n#EXT-X-BYTERANGE:100@100\na.ts\n\
+        #EXTINF:1,\n#EXT-X-BYTERANGE:100\na.ts\n";
+    assert_eq!(
+        ranges(&media(text)),
+        [Some((100, 0)), None, Some((100, 100)), Some((100, 200))]
+    );
+}
+
+#[test]
 fn a_map_applies_to_the_segments_after_it_until_the_next_one() {
     let text = "#EXTM3U\n\
         #EXT-X-VERSION:7\n\

@@ -116,7 +116,10 @@ pub struct Segment {
     ///
     /// The offset is always filled in. When the tag writes none, the range
     /// starts where the segment before ended, if that was a range of the
-    /// same file, and at byte 0 otherwise.
+    /// same file. If no earlier segment is a range of that file, it starts
+    /// at byte 0. The parser refuses the playlist in the case between: an
+    /// earlier segment is a range of the file, and the segment just before
+    /// is not.
     pub byte_range: Option<ByteRange>,
     /// `EXT-X-DISCONTINUITY` stands before this segment: its encoding or
     /// timestamps do not continue those of the segment before.

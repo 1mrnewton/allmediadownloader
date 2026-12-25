@@ -150,6 +150,42 @@ fn a_byte_range_that_ends_past_64_bits() {
 }
 
 #[test]
+fn a_byte_range_with_no_offset_after_another_file_came_between() {
+    let reason = "no offset, and the last range of the same file is not the segment before";
+    // A range of a.ts, a whole other file, then a.ts again with no offset.
+    // Byte 0 would repeat the first segment's bytes.
+    let interleaved = "#EXTM3U\n\
+        #EXTINF:4,\n#EXT-X-BYTERANGE:100@0\na.ts\n\
+        #EXTINF:4,\nad.ts\n\
+        #EXTINF:4,\n#EXT-X-BYTERANGE:100\na.ts\n";
+    assert_eq!(refused(interleaved), invalid(8, "EXT-X-BYTERANGE", reason));
+
+    // The same with a range of the other file between.
+    let ranges_between = "#EXTM3U\n\
+        #EXTINF:4,\n#EXT-X-BYTERANGE:100@0\na.ts\n\
+        #EXTINF:4,\n#EXT-X-BYTERANGE:50@0\nad.ts\n\
+        #EXTINF:4,\n#EXT-X-BYTERANGE:50\nad.ts\n\
+        #EXT-X-BYTERANGE:100\n#EXTINF:4,\na.ts\n";
+    assert_eq!(
+        refused(ranges_between),
+        invalid(11, "EXT-X-BYTERANGE", reason)
+    );
+
+    // The segment before is the same file, but all of it.
+    let whole_between = "#EXTM3U\n\
+        #EXTINF:4,\n#EXT-X-BYTERANGE:100@0\na.ts\n\
+        #EXTINF:4,\na.ts\n\
+        #EXTINF:4,\n#EXT-X-BYTERANGE:100\na.ts\n";
+    assert_eq!(
+        refused(whole_between),
+        invalid(8, "EXT-X-BYTERANGE", reason)
+    );
+
+    // With the offset written there is nothing to guess.
+    assert!(read(&interleaved.replace(":100\na.ts", ":100@100\na.ts")).is_ok());
+}
+
+#[test]
 fn a_map_that_cannot_be_used() {
     let tag = "EXT-X-MAP";
     assert_eq!(
