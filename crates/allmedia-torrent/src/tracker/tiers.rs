@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::fmt;
 
 use super::TrackerName;
+use crate::peer_id::random_bytes;
 
 /// The trackers of a torrent, in tiers, in the order they are to be asked.
 ///
@@ -69,6 +70,20 @@ impl Tiers {
             .filter(|tier| !tier.is_empty())
             .collect();
         Self { tiers }
+    }
+
+    /// [`Tiers::new`] with the system's random numbers.
+    pub fn shuffled<T>(tiers: impl IntoIterator<Item = T>) -> Self
+    where
+        T: IntoIterator,
+        T::Item: AsRef<str>,
+    {
+        Self::new(tiers, |bound| {
+            // Without random numbers the order is a fixed one, which works
+            // as well for this client.
+            let number = random_bytes().map_or(0, u64::from_ne_bytes);
+            (number % bound as u64) as usize
+        })
     }
 
     /// The links in the order to ask them.
@@ -170,6 +185,17 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), 6);
+    }
+
+    #[test]
+    fn the_system_shuffles_too() {
+        let links: Vec<String> = (0..64).map(|number| number.to_string()).collect();
+        let tiers = Tiers::shuffled([&links]);
+        // The same order twice comes once in 64! runs.
+        assert_ne!(order(&tiers), links);
+        let mut sorted = order(&tiers);
+        sorted.sort_by_key(|link| link.parse::<u32>().ok());
+        assert_eq!(sorted, links);
     }
 
     #[test]
