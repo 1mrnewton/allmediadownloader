@@ -98,13 +98,9 @@ pub(super) fn read(url: &Url, html: &str) -> (Page, Vec<Video>) {
     let loose = manifest_links(html);
     let mut places = Vec::from_iter(page.main_video());
     let mut objects = described(url, html);
-    if let (Some(main), Some(title)) = (places.first_mut(), page.og_title()) {
-        // One that says nothing of where its video is, but has the title of
-        // the main one, is about that.
-        let is_main =
-            |object: &Found| object.links.is_empty() && name(object).as_ref() == Some(&title);
-        if let Some(i) = objects.iter().position(is_main) {
-            main.join(objects.remove(i));
+    if let Some(title) = page.og_title() {
+        for object in &mut objects {
+            object.about.is_titled = name(object).as_ref() == Some(&title);
         }
     }
     places.extend(objects);
@@ -1118,6 +1114,71 @@ mod tests {
             listed(&page),
             ["Main & more: /main.mp4", "Main & more (2): /v.m3u8"]
         );
+    }
+
+    #[test]
+    fn an_object_with_the_title_of_the_page_is_its_main_video() {
+        let og = r#"<meta property="og:title" content="Main">
+            <meta property="og:video" content="/main.mp4">"#;
+        let object = |name: &str, more: &str| {
+            json_ld(&format!(
+                r#"{{"@type":"VideoObject","name":"{name}","duration":"PT60S"{more}}}"#
+            ))
+        };
+        let link = |file: &str| format!(r#","contentUrl":"/{file}.mp4""#);
+        let main = object("Main", &link("main-hd"));
+        let related = object("Related", "");
+        let player = r#"<video src="/main-sd.mp4"></video>"#;
+        for (page, files) in [
+            ([og, &main, &related].concat(), "/main.mp4 /main-hd.mp4"),
+            ([og, &related, &main].concat(), "/main.mp4 /main-hd.mp4"),
+            (
+                [og, &main, &related, player].concat(),
+                "/main.mp4 /main-hd.mp4 /main-sd.mp4",
+            ),
+            // One that says where it is, under another name, and one that has
+            // the title.
+            (
+                [
+                    og,
+                    &object("Main | Site", &link("main")),
+                    &object("Main", ""),
+                ]
+                .concat(),
+                "/main.mp4",
+            ),
+            // A page about one that it has no link to, but a player.
+            (
+                [
+                    &og.replace("og:video", "og:other"),
+                    &object("Main", ""),
+                    &related,
+                    player,
+                ]
+                .concat(),
+                "/main-sd.mp4",
+            ),
+        ] {
+            let m = media_of(&page);
+            assert_eq!(paths(&m), files);
+            assert_eq!(m.title.split(" |").next(), Some("Main"));
+            assert_eq!(m.duration_ms, Some(60_000));
+        }
+
+        // The others with a link stay videos of their own.
+        let other = object("Other", &link("other"));
+        assert_eq!(
+            listed(&[og, &main, &other].concat()),
+            ["Main: /main.mp4 /main-hd.mp4", "Other: /other.mp4"]
+        );
+        // Two of that title: nobody says which.
+        let page = [og, &main, &object("Main", &link("b"))].concat();
+        assert_eq!(entries_of(&page).len(), 3);
+        // A link says more than a title, and so does a player for each.
+        let page = [og, &main, &object("Two", &link("main"))].concat();
+        assert_eq!(listed(&page), ["Two: /main.mp4", "Main: /main-hd.mp4"]);
+        let players = r#"<video src="/main.mp4"></video><video src="/main-hd.mp4"></video>"#;
+        assert_eq!(entries_of(&[og, &main, players].concat()).len(), 2);
     }
 
     #[test]

@@ -7,6 +7,8 @@
 //!   JSON-LD object, or the Open Graph and Twitter tags of the page, which
 //!   describe its main video.
 //! - Two places share a link.
+//! - A JSON-LD object has the title of the page: it is about the main video of
+//!   the page, or else about what its only player shows.
 //! - The page has one of each: its main video, its only JSON-LD object and
 //!   its only player are one video described in different ways. Objects
 //!   without a link and players that a script fills count as well: beside one,
@@ -106,6 +108,8 @@ fn is_same_page(a: &Url, b: &Url) -> bool {
 pub(super) struct About {
     /// The page's main video, which its Open Graph and Twitter tags describe.
     pub(super) is_main: bool,
+    /// Its JSON-LD object has the title of the page.
+    pub(super) is_titled: bool,
     /// The page has a player for it.
     pub(super) is_played: bool,
     /// Its JSON-LD objects.
@@ -122,6 +126,7 @@ pub(super) struct About {
 impl About {
     pub(super) fn join(&mut self, other: Self) {
         self.is_main |= other.is_main;
+        self.is_titled |= other.is_titled;
         self.is_played |= other.is_played;
         self.is_any_file &= other.is_any_file;
         self.objects.extend(other.objects);
@@ -282,22 +287,28 @@ impl Groups {
 /// Whether something holds for a video.
 type Is = fn(&About) -> bool;
 
-/// Joins the main video, the only JSON-LD object and the only player, unless
-/// they are known to be of different ones.
+/// Joins the main video, the object that has the title of the page, the only
+/// JSON-LD object and the only player, unless they are known to be of
+/// different ones.
 fn join_descriptions(videos: &mut Vec<Found>) {
     let is_main: Is = |about| about.is_main;
+    let is_titled: Is = |about| about.is_titled;
     let is_played: Is = |about| about.is_played;
     let is_described: Is = |about| !about.objects.is_empty();
     for (one, other) in [
+        (is_main, is_titled),
         (is_main, is_described),
         (is_main, is_played),
+        (is_titled, is_played),
         (is_described, is_played),
     ] {
         let (Some(a), Some(b)) = (only(videos, one), only(videos, other)) else {
             continue;
         };
         let both = |is: Is| is(&videos[a].about) && is(&videos[b].about);
-        if a == b || both(is_described) || both(is_played) {
+        // Without a link it may say the same as the other object.
+        let is_namesake = videos[b].about.is_titled && videos[b].links.is_empty();
+        if a == b || both(is_played) || (both(is_described) && !is_namesake) {
             continue;
         }
         let second = videos.remove(a.max(b));
