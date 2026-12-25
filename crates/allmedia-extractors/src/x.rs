@@ -2,6 +2,8 @@
 
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Url, host_matches,
+    types::{Format, FormatKind},
+    util::{ext_from_mime, ext_from_url, new_format},
 };
 use serde_json::Value;
 
@@ -90,6 +92,102 @@ impl Extractor for X {
             }
         })
     }
+}
+
+/// The formats of one video or GIF attachment, worst to best: the streams
+/// first (their quality is not known until the playlist is read), then the
+/// MP4 files by bitrate.
+fn formats(item: &Value) -> Vec<Format> {
+    // A GIF is delivered as an MP4 without sound.
+    let kind = if item["type"].as_str() == Some("animated_gif") {
+        FormatKind::VideoOnly
+    } else {
+        FormatKind::Muxed
+    };
+    let mut streams: Vec<Format> = Vec::new();
+    let mut files: Vec<Format> = Vec::new();
+    for variant in item["video_info"]["variants"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let Some(url) = link(&variant["url"]) else {
+            continue;
+        };
+        let ext = text(&variant["content_type"])
+            .and_then(ext_from_mime)
+            .map(str::to_owned)
+            .or_else(|| ext_from_url(&url))
+            .unwrap_or_else(|| "mp4".to_owned());
+        if matches!(ext.as_str(), "m3u8" | "mpd") {
+            let id = if ext == "m3u8" { "hls" } else { "dash" };
+            if !streams.iter().any(|f| f.id == id) {
+                streams.push(Format {
+                    kind,
+                    ..new_format(id, url, &ext)
+                });
+            }
+            continue;
+        }
+        // The id comes from the bitrate, which the site keeps to a fixed
+        // ladder, so it is the same every time the post is read.
+        let kbps = number(&variant["bitrate"])
+            .and_then(|b| u32::try_from(b / 1000).ok())
+            .filter(|k| *k > 0);
+        let frame = frame_in_link(&url);
+        let mut id = match kbps {
+            Some(k) => format!("http-{k}"),
+            None => "http".to_owned(),
+        };
+        if files.iter().any(|f| f.id == id) {
+            // Two encodings at one bitrate: tell them apart by frame size.
+            let Some((w, h)) = frame else {
+                continue;
+            };
+            id = format!("{id}-{w}x{h}");
+            if files.iter().any(|f| f.id == id) {
+                continue;
+            }
+        }
+        files.push(Format {
+            kind,
+            width: frame.map(|(w, _)| w),
+            height: frame.map(|(_, h)| h),
+            tbr_kbps: kbps,
+            vcodec: codec_in_link(&url).map(str::to_owned),
+            ..new_format(id, url, &ext)
+        });
+    }
+    // A lone file with no frame size in its link (a GIF) is the size the
+    // attachment says it is.
+    if let [only] = files.as_mut_slice()
+        && only.width.is_none()
+    {
+        let original = &item["original_info"];
+        only.width = number(&original["width"]).and_then(|n| u32::try_from(n).ok());
+        only.height = number(&original["height"]).and_then(|n| u32::try_from(n).ok());
+    }
+    files.sort_by_key(|f| f.tbr_kbps.unwrap_or(0));
+    streams.extend(files);
+    streams
+}
+
+/// Width and height as the file links carry them: `.../vid/avc1/728x720/...`.
+fn frame_in_link(url: &Url) -> Option<(u32, u32)> {
+    url.path_segments()?.find_map(|segment| {
+        let (w, h) = segment.split_once('x')?;
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        (digits(w) && digits(h)).then(|| Some((w.parse().ok()?, h.parse().ok()?)))?
+    })
+}
+
+/// The video codec, when the file link names it.
+fn codec_in_link(url: &Url) -> Option<&'static str> {
+    url.path_segments()?.find_map(|segment| match segment {
+        "avc1" => Some("h264"),
+        "hevc" | "hvc1" | "hev1" => Some("h265"),
+        _ => None,
+    })
 }
 
 /// The post's words as a reader sees them: links written out in full, the
@@ -197,7 +295,10 @@ fn link(v: &Value) -> Option<Url> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use allmedia_extract::types::Protocol;
     use serde_json::json;
+
+    const VIDEO: &str = include_str!("../tests/fixtures/x-video.json");
 
     fn url(s: &str) -> Url {
         Url::parse(s).expect("url")
@@ -358,5 +459,67 @@ mod tests {
         assert!(link(&json!("https://video.twimg.com/a.mp4")).is_some());
         assert!(link(&json!("card://1700000000000000900")).is_none());
         assert!(link(&json!(null)).is_none());
+    }
+
+    /// The first attachment of the post in a sample reply.
+    fn first_attachment(reply: &str) -> Value {
+        let reply: Value = serde_json::from_str(reply).expect("json");
+        reply["data"]["tweetResult"]["result"]["legacy"]["extended_entities"]["media"][0].clone()
+    }
+
+    #[test]
+    fn formats_of_a_video() {
+        let formats = formats(&first_attachment(VIDEO));
+        let ids: Vec<&str> = formats.iter().map(|f| f.id.as_str()).collect();
+        // The site lists the best file first; we list worst to best.
+        assert_eq!(ids, ["hls", "http-288", "http-832", "http-2176"]);
+
+        let hls = &formats[0];
+        assert_eq!(hls.protocol, Protocol::Hls);
+        assert_eq!(hls.ext, "m3u8");
+        assert_eq!((hls.width, hls.height, hls.tbr_kbps), (None, None, None));
+        assert!(hls.url.path().ends_with(".m3u8"));
+
+        let best = &formats[3];
+        assert_eq!(best.protocol, Protocol::Http);
+        assert_eq!(best.kind, FormatKind::Muxed);
+        assert_eq!(best.ext, "mp4");
+        assert_eq!((best.width, best.height), (Some(728), Some(720)));
+        assert_eq!(best.tbr_kbps, Some(2176));
+        assert_eq!(best.vcodec.as_deref(), Some("h264"));
+        assert!(best.url.path().contains("/728x720/"));
+        assert_eq!(
+            (formats[1].width, formats[1].height),
+            (Some(272), Some(270))
+        );
+    }
+
+    #[test]
+    fn formats_from_odd_variants() {
+        // Same bitrate twice: the second is told apart by its frame size; a
+        // variant without a link, a second playlist and an exact copy go.
+        let item = json!({"type": "video", "video_info": {"variants": [
+            {"bitrate": 832000, "content_type": "video/mp4",
+             "url": "https://video.twimg.com/ext_tw_video/1/pu/vid/640x360/a.mp4"},
+            {"bitrate": 832000, "content_type": "video/mp4",
+             "url": "https://video.twimg.com/ext_tw_video/1/pu/vid/hevc/480x270/b.mp4"},
+            {"bitrate": 832000, "content_type": "video/mp4",
+             "url": "https://video.twimg.com/ext_tw_video/1/pu/vid/hevc/480x270/c.mp4"},
+            {"bitrate": 256000, "content_type": "video/mp4"},
+            {"content_type": "application/x-mpegURL",
+             "url": "https://video.twimg.com/ext_tw_video/1/pu/pl/a.m3u8"},
+            {"content_type": "application/x-mpegURL",
+             "url": "https://video.twimg.com/ext_tw_video/1/pu/pl/b.m3u8"},
+            {"content_type": "application/dash+xml",
+             "url": "https://video.twimg.com/ext_tw_video/1/pu/pl/a.mpd"}
+        ]}});
+        let formats = formats(&item);
+        let ids: Vec<&str> = formats.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, ["hls", "dash", "http-832", "http-832-480x270"]);
+        assert_eq!(formats[1].protocol, Protocol::Dash);
+        assert_eq!(formats[3].vcodec.as_deref(), Some("h265"));
+        assert!(formats[0].url.path().ends_with("/a.m3u8"));
+
+        assert!(super::formats(&json!({"type": "video"})).is_empty());
     }
 }
