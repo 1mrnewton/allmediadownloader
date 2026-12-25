@@ -149,3 +149,16 @@ async fn empty_extended_name_leaves_the_plain_one() {
     let header = "attachment; filename*=UTF-8''..; filename=\"plain.zip\"";
     assert_eq!(from_header(header).await, "plain.zip");
 }
+
+#[tokio::test]
+async fn text_direction_characters_do_not_reach_the_name() {
+    // Shown as "exe.exe.jpg", for what is a program.
+    let header = "attachment; filename=\"exe.\u{202E}gpj.exe\"";
+    assert_eq!(from_header(header).await, "exe.gpj.exe");
+    let header = "attachment; filename*=UTF-8''exe.%E2%80%AEgpj.exe";
+    assert_eq!(from_header(header).await, "exe.gpj.exe");
+    assert_eq!(from_link("/exe.%E2%80%AEgpj.exe").await, "exe.gpj.exe");
+    // The joiner in an emoji stays.
+    let header = "attachment; filename=\"\u{1F469}\u{200D}\u{1F680}.png\"";
+    assert_eq!(from_header(header).await, "\u{1F469}\u{200D}\u{1F680}.png");
+}

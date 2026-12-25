@@ -315,10 +315,15 @@ const MAX_EXTENSION_BYTES: usize = 16;
 /// rejects, no control characters, no leading/trailing dots or spaces, not a
 /// reserved Windows device name, and at most [`MAX_FILENAME_BYTES`] long. A
 /// name that is too long loses the end of its stem, never its extension.
+///
+/// Characters that only set the direction of text are removed. They are not
+/// seen, and they can show a name in another order than it has: an `.exe` as
+/// something that ends in `.jpg`.
 pub fn sanitize_filename(name: &str) -> String {
     const BAD: &[char] = &['/', '\\', ':', '*', '?', '"', '<', '>', '|'];
     let cleaned: String = name
         .chars()
+        .filter(|&c| !sets_direction(c))
         .map(|c| {
             if c.is_control() || BAD.contains(&c) {
                 '_'
@@ -344,6 +349,16 @@ pub fn sanitize_filename(name: &str) -> String {
         trimmed.to_owned()
     };
     shorten(&out, MAX_FILENAME_BYTES)
+}
+
+/// The invisible characters that change the direction of the text around them:
+/// marks, embeddings, overrides and isolates. The joiners next to them in
+/// Unicode are not among them: emoji and several scripts are written with those.
+fn sets_direction(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
 }
 
 /// Cuts a name down to `max` bytes by shortening its stem. The extension
@@ -598,6 +613,35 @@ mod tests {
         assert_eq!(sanitize_filename("  .hidden. "), "hidden");
         assert_eq!(sanitize_filename("con.txt"), "_con.txt");
         assert_eq!(sanitize_filename("tab\there"), "tab_here");
+    }
+
+    #[test]
+    fn text_direction_characters_are_removed() {
+        // Shown as "exe.exe.jpg".
+        assert_eq!(sanitize_filename("exe.\u{202E}gpj.exe"), "exe.gpj.exe");
+        for c in [
+            '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}',
+            '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+        ] {
+            let got = sanitize_filename(&format!("{c}a{c}{c}b.{c}zip{c}"));
+            assert_eq!(got, "ab.zip", "{}", c.escape_unicode());
+            // Nothing hides behind them, and nothing is left of them.
+            assert_eq!(sanitize_filename(&format!("{c}..{c}x")), "x");
+            assert_eq!(sanitize_filename(&format!("co{c}n.txt")), "_con.txt");
+            assert_eq!(sanitize_filename(&c.to_string()), "");
+        }
+    }
+
+    #[test]
+    fn joiners_stay() {
+        // A family, and Persian with a non-joiner. Hebrew needs no marks.
+        for name in [
+            "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}.jpg",
+            "\u{0645}\u{06CC}\u{200C}\u{062E}\u{0648}\u{0627}\u{0647}\u{0645}.mp3",
+            "\u{05E9}\u{05DC}\u{05D5}\u{05DD}.pdf",
+        ] {
+            assert_eq!(sanitize_filename(name), name);
+        }
     }
 
     /// A name within the limit, valid UTF-8 by construction, that kept `ext`.
