@@ -1,0 +1,303 @@
+//! Files that don't fit on the disk, and disks that fill up.
+
+#![allow(clippy::unwrap_used)]
+
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
+
+use allmedia_engine::{
+    DownloadOptions, DownloadRequest, Engine, EngineError, UrlSource, free_space, reserve,
+};
+use allmedia_net::{Net, NetConfig, Url};
+use allmedia_testkit::{ServerConfig, serve};
+
+const KIB: usize = 1024;
+const MIB: usize = 1024 * KIB;
+const TIB: u64 = 1 << 40;
+
+fn engine() -> Engine {
+    Engine::new(Net::new(&NetConfig::default()).unwrap())
+}
+
+fn request(url: Url, dest: &Path) -> DownloadRequest {
+    let mut request = DownloadRequest::new(Arc::new(UrlSource::new(url)), dest);
+    request.options = DownloadOptions {
+        connections: 4,
+        min_split: 256 * KIB as u64,
+        write_buffer: 64 * KIB,
+        retry_delay: Duration::from_millis(10),
+        ..DownloadOptions::default()
+    };
+    request
+}
+
+/// A folder of its own per test, removed when dropped.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("room-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The two numbers of a [`EngineError::DiskFull`].
+#[track_caller]
+fn numbers(error: &EngineError) -> (u64, u64) {
+    match error {
+        EngineError::DiskFull { needed, free } => (*needed, *free),
+        other => panic!("expected a full disk, got {other:?}"),
+    }
+}
+
+/// A server whose file claims to have 1000 TiB.
+async fn huge(ranges: bool) -> allmedia_testkit::Server {
+    let server = serve(ServerConfig {
+        ranges,
+        ..ServerConfig::new(MIB)
+    })
+    .await;
+    let claimed = 1000 * TIB;
+    server.state.announced_len.store(claimed, Ordering::SeqCst);
+    server
+}
+
+#[tokio::test]
+async fn a_file_larger_than_the_disk_fails_before_anything_is_made() {
+    for ranges in [true, false] {
+        let server = huge(ranges).await;
+        let dir = TempDir::new(&format!("huge-{ranges}"));
+        let dest = dir.0.join("sub/out.bin");
+        let there = free_space(&dest).unwrap();
+
+        let handle = engine().start(request(server.url(), &dest));
+        let control = handle.control();
+        let error = handle.wait().await.unwrap_err();
+
+        let (needed, free) = numbers(&error);
+        assert!(needed >= 1000 * TIB, "{needed}");
+        // Other programs use the disk too.
+        assert!(free.abs_diff(there) < 1 << 30, "{free} and {there}");
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0);
+        // Nothing of an earlier run is contradicted.
+        assert_eq!(control.resume_state(), None);
+    }
+}
+
+#[tokio::test]
+async fn a_reserved_partial_file_stays_empty_when_the_file_does_not_fit() {
+    let server = huge(true).await;
+    let dir = TempDir::new("reserved");
+    let part = reserve(dir.0.join("out.part")).unwrap().keep();
+    let mut request = request(server.url(), &dir.0.join("out.bin"));
+    request.options.part_path = Some(part.clone());
+
+    let error = engine().start(request).wait().await.unwrap_err();
+
+    numbers(&error);
+    assert_eq!(std::fs::metadata(&part).unwrap().len(), 0);
+}
+
+/// Real small disks. They are images made with `hdiutil`, which needs no
+/// special rights, and are gone when the test is over.
+#[cfg(target_os = "macos")]
+mod small_disk {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+        time::Instant,
+    };
+
+    use allmedia_engine::{DownloadHandle, Outcome, ResumeState};
+
+    use super::*;
+
+    struct Disk {
+        dir: TempDir,
+    }
+
+    impl Disk {
+        /// 40 MiB with a file system `hdiutil` knows by this name, for one
+        /// test.
+        fn new(test: &str, fs: &str) -> Self {
+            let name = format!("{test}-{}", fs.trim_end_matches('+'));
+            let disk = Self {
+                dir: TempDir::new(&name),
+            };
+            let image = disk.dir.0.join("disk.dmg");
+            std::fs::create_dir(disk.root()).unwrap();
+            // ExFAT takes at most 11 characters.
+            let create = ["create", "-size", "40m", "-fs", fs, "-volname", "amd-test"];
+            hdiutil(Command::new("hdiutil").args(create).arg(&image));
+            hdiutil(
+                Command::new("hdiutil")
+                    .args(["attach", "-nobrowse", "-mountpoint"])
+                    .arg(disk.root())
+                    .arg(&image),
+            );
+            disk
+        }
+
+        fn root(&self) -> PathBuf {
+            self.dir.0.join("mnt")
+        }
+
+        /// Writes a file until `leave` bytes are free.
+        fn fill(&self, leave: u64) {
+            let mut file = std::fs::File::create(self.filler()).unwrap();
+            let piece = vec![1; MIB];
+            loop {
+                let free = free_space(self.root()).unwrap();
+                let much = free.saturating_sub(leave).min(MIB as u64) as usize;
+                if much == 0 || file.write_all(&piece[..much]).is_err() {
+                    break;
+                }
+                // Without this the disk still counts it as free.
+                if file.sync_data().is_err() {
+                    break;
+                }
+            }
+        }
+
+        fn filler(&self) -> PathBuf {
+            self.root().join("filler")
+        }
+    }
+
+    impl Drop for Disk {
+        fn drop(&mut self) {
+            let _ = Command::new("hdiutil")
+                .args(["detach", "-force", "-quiet"])
+                .arg(self.root())
+                .status();
+        }
+    }
+
+    fn hdiutil(command: &mut Command) {
+        let status = command.stdout(Stdio::null()).status().unwrap();
+        assert!(status.success(), "{command:?}");
+    }
+
+    async fn wait_for_bytes(handle: &DownloadHandle, bytes: usize) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while handle.progress().downloaded < bytes as u64 {
+            assert!(Instant::now() < deadline, "download stalled");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    /// The file systems, and whether a file with holes takes up less space.
+    const DISKS: [(&str, bool); 3] = [("APFS", true), ("HFS+", false), ("ExFAT", false)];
+
+    #[tokio::test]
+    #[ignore = "makes and mounts disk images"]
+    async fn a_file_larger_than_a_small_disk_fails_at_once() {
+        for (fs, _) in DISKS {
+            let disk = Disk::new("small", fs);
+            let server = serve(ServerConfig::new(60 * MIB)).await;
+            let dest = disk.root().join("out.bin");
+
+            let error = engine()
+                .start(request(server.url(), &dest))
+                .wait()
+                .await
+                .unwrap_err();
+
+            let (needed, free) = numbers(&error);
+            assert!(needed >= 60 * MIB as u64, "{fs}: {needed}");
+            assert!(free <= 40 * MIB as u64, "{fs}: {free}");
+            assert!(!disk.root().join("out.bin.part").exists(), "{fs}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "makes and mounts disk images"]
+    async fn a_resume_needs_room_only_for_the_rest() {
+        for (fs, _) in DISKS {
+            let disk = Disk::new("resume", fs);
+            let server = serve(ServerConfig {
+                chunk_delay: Duration::from_millis(2),
+                ..ServerConfig::new(24 * MIB)
+            })
+            .await;
+            let dest = disk.root().join("out.bin");
+            let handle = engine().start(request(server.url(), &dest));
+            wait_for_bytes(&handle, 16 * MIB).await;
+            handle.pause();
+            let Outcome::Paused(Some(state)) = handle.wait().await.unwrap() else {
+                panic!("{fs}: expected a resumable pause");
+            };
+            let missing = state.total - state.downloaded();
+            let resume = |state: &ResumeState| {
+                let mut request = request(server.url(), &dest);
+                request.resume = Some(state.clone());
+                engine().start(request).wait()
+            };
+
+            // Room for the rest, but not for the whole file.
+            disk.fill(missing + 9 * MIB as u64);
+            assert!(free_space(&dest).unwrap() < state.total, "{fs}");
+            let outcome = resume(&state).await.unwrap();
+
+            assert!(matches!(outcome, Outcome::Completed { .. }), "{fs}");
+            assert!(std::fs::read(&dest).unwrap() == *server.body, "{fs}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "makes and mounts disk images"]
+    async fn a_disk_that_fills_up_meanwhile_ends_the_download_until_there_is_room() {
+        for (fs, sparse) in DISKS {
+            let disk = Disk::new("fills-up", fs);
+            let server = serve(ServerConfig {
+                chunk_delay: Duration::from_millis(20),
+                ..ServerConfig::new(24 * MIB)
+            })
+            .await;
+            let dest = disk.root().join("out.bin");
+            let handle = engine().start(request(server.url(), &dest));
+            let control = handle.control();
+            wait_for_bytes(&handle, 2 * MIB).await;
+            let filling = tokio::task::spawn_blocking(move || {
+                disk.fill(0);
+                disk
+            });
+            let result = handle.wait().await;
+            let disk = filling.await.unwrap();
+
+            if !sparse && matches!(result, Ok(Outcome::Completed { .. })) {
+                // The whole space was the download's from the start. What
+                // can still fail on a full disk is giving the file its name.
+                continue;
+            }
+            let (needed, _) = numbers(&result.unwrap_err());
+            let state = control.resume_state().unwrap();
+            assert!(state.downloaded() >= 2 * MIB as u64, "{fs}");
+            assert!(needed > state.total - state.downloaded(), "{fs}");
+
+            // Still full: it says so again and keeps what is there.
+            let resume = || {
+                let mut request = request(server.url(), &dest);
+                request.resume = Some(state.clone());
+                engine().start(request).wait()
+            };
+            let (needed, free) = numbers(&resume().await.unwrap_err());
+            assert!(needed > free, "{fs}");
+            std::fs::remove_file(disk.filler()).unwrap();
+            resume().await.unwrap();
+            assert!(std::fs::read(&dest).unwrap() == *server.body, "{fs}");
+        }
+    }
+}

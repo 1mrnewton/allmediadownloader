@@ -725,7 +725,11 @@ async fn run_segmented(
     }
     drop(ctx);
 
-    let path = file.finish(request.dest.clone(), opts.replace).await?;
+    let path = file
+        .finish(request.dest.clone(), opts.replace)
+        .await
+        // Also a new name takes a little space.
+        .map_err(|e| room::write_error(e, &part_path, 0))?;
     info!(path = %path.display(), bytes = total, "download complete");
     Ok(Outcome::Completed { path, bytes: total })
 }
@@ -1542,7 +1546,8 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
     shared.total.store(offset, Ordering::Relaxed);
     let path = file
         .finish(request.dest.clone(), request.options.replace)
-        .await?;
+        .await
+        .map_err(|e| room::write_error(e, part_path, 0))?;
     info!(path = %path.display(), bytes = offset, "download complete");
     Ok(Outcome::Completed {
         path,
