@@ -364,3 +364,109 @@ async fn a_password_in_a_link_appears_in_no_error_text() {
         "{printed}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// A host's connections
+// ---------------------------------------------------------------------------
+
+/// Polls `check` until it returns `Some`, for at most `limit`.
+async fn eventually<T>(limit: Duration, what: &str, mut check: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(value) = check() {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "not within {limit:?}: {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A server with three files, each connection throttled on its own:
+/// `/file.bin` of `first` bytes, `/b.bin` and `/c.bin` of `others` bytes.
+async fn three_files(first: usize, others: usize, chunk_delay: Duration) -> Server {
+    let server = serve(ServerConfig {
+        chunk_delay,
+        ..ServerConfig::new(first)
+    })
+    .await;
+    server.add_file("/b.bin", others, "\"b\"");
+    server.add_file("/c.bin", others, "\"c\"");
+    server
+}
+
+#[tokio::test]
+#[ignore = "reproduces the fault; the fix follows"]
+async fn a_third_download_on_a_host_gets_its_share_of_the_connections() {
+    // The app's defaults: 16 connections per host, 8 per download. Each
+    // connection carries about 200 KiB/s, so nothing finishes too early.
+    let server = three_files(6 * MIB, 32 * MIB, Duration::from_millis(80)).await;
+    let dir = TempDir::new("third");
+    let engine = engine(16);
+    let on = |path: &str| server.state.active_on(path);
+
+    let a = engine.start(request(server.url(), &dir.path("a.bin")));
+    let b = engine.start(request(server.url_for("/b.bin"), &dir.path("b.bin")));
+    // Two downloads on the host: eight connections each, all sixteen taken.
+    eventually(Duration::from_secs(20), "a and b on 8 each", || {
+        (on("/file.bin") == 8 && on("/b.bin") == 8).then_some(())
+    })
+    .await;
+
+    // The third must not wait for one of them to finish.
+    let started = Instant::now();
+    let c = engine.start(request(server.url_for("/c.bin"), &dir.path("c.bin")));
+    eventually(Duration::from_secs(2), "the third gets data", || {
+        (c.progress().downloaded > 0).then_some(())
+    })
+    .await;
+    assert!(
+        !a.is_finished() && !b.is_finished(),
+        "{:?}",
+        started.elapsed()
+    );
+
+    // Soon the sixteen are shared evenly: five each and one to spare. It
+    // counts as settled when it holds for a while, as the server sees it.
+    let fair = |n: usize| (4..=6).contains(&n);
+    let mut held = 0;
+    eventually(Duration::from_secs(20), "4 to 6 connections each", || {
+        let now = [on("/file.bin"), on("/b.bin"), on("/c.bin")];
+        let total: usize = now.iter().sum();
+        held = if now.iter().all(|&n| fair(n)) && total <= 16 {
+            held + 1
+        } else {
+            0
+        };
+        (held >= 30).then_some(now)
+    })
+    .await;
+    assert!(!a.is_finished() && !b.is_finished() && !c.is_finished());
+    assert!(server.state.max_active.load(Ordering::SeqCst) <= 16);
+    for handle in [&a, &b, &c] {
+        let connections = usize::from(handle.progress().connections);
+        assert!(fair(connections), "{:?}", handle.progress());
+    }
+
+    // The first one finishes (it is the small file); the other two take
+    // over what it held.
+    let outcome = tokio::time::timeout(Duration::from_secs(120), a.wait())
+        .await
+        .expect("the first download finishes")
+        .unwrap();
+    assert!(matches!(outcome, Outcome::Completed { .. }), "{outcome:?}");
+    assert_file(&dir.path("a.bin"), &server.body);
+    eventually(Duration::from_secs(20), "b and c grow to 8 each", || {
+        (on("/b.bin") == 8 && on("/c.bin") == 8).then_some(())
+    })
+    .await;
+    assert!(!b.is_finished() && !c.is_finished());
+
+    b.pause();
+    c.pause();
+    for handle in [b, c] {
+        assert!(matches!(
+            handle.wait().await.unwrap(),
+            Outcome::Paused(Some(_))
+        ));
+    }
+}
