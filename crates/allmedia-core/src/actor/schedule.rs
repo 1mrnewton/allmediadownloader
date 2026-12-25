@@ -10,7 +10,7 @@ use allmedia_net::Url;
 use allmedia_store::{JobId, JobState, ProgressUpdate};
 use tracing::{info, warn};
 
-use super::{Actor, Phase, Run, failed, resume_update};
+use super::{Actor, Phase, Run, failed, progress::resume_update};
 use crate::{
     naming::unique_dest,
     task::{Internal, JobTask},
