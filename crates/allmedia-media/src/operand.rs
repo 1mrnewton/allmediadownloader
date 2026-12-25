@@ -172,6 +172,7 @@ mod tests {
             kind: FormatKind::Muxed,
             protocol: Protocol::Http,
             url: Url::parse("https://cdn.example.com/22.mp4").expect("url"),
+            track: None,
             ext: "mp4".into(),
             vcodec: Some("avc1.64001F".into()),
             acodec: Some("mp4a.40.2".into()),

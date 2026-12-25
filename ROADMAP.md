@@ -15,7 +15,7 @@ Status legend: ✅ done · 🚧 in progress · ⏳ next · ○ planned
 | 🚧 | [M3 Extractors I](#m3-extractors-i-) | Paste a TikTok/X/Reddit link, get the video |
 | 🚧 | [Design: the new look](#design-the-new-look-) | The window rebuilt to the design system: two themes, ruled rows, the segment bar |
 | 🚧 | [M4 Streams + YouTube](#m4-streams--youtube-) | HLS/DASH, merging on Cutlass, YouTube |
-| ○ | [M5 Browser](#m5-browser-) | Extension that catches videos on a page, native host, single instance, clipboard |
+| 🚧 | [M5 Browser](#m5-browser-) | Extension that catches videos on a page, native host, single instance, clipboard |
 | 🚧 | [M6 Torrents](#m6-torrents-) | BitTorrent engine written from scratch |
 | ○ | [M7 Polish & ship](#m7-polish--ship-) | Scheduler, tray, installers, signed releases, updates |
 | ○ | [M8 Live fixes](#m8-live-fixes-) | Fix broken sites without a new release |
@@ -56,10 +56,10 @@ the core from M2, and M6 is independent enough to start any time after M2.
 - [x] Long file names are shortened to fit the file system, keeping the extension
 
 **Found by the first end-to-end test** (2026-12-25; each with steps to repeat it):
-- [ ] A user name and password inside a link are sent with every request for the file, not only the first
-- [ ] Downloads from one host share its connections: a new download gets its share at once instead of waiting for the others to finish
-- [ ] A speed limit is shared evenly between downloads, including a download on a single connection
-- [ ] Speed and time left hold steady on a steady transfer
+- [x] A user name and password inside a link are sent with every request for the file, not only the first
+- [x] Downloads from one host share its connections: a new download gets its share at once instead of waiting for the others to finish
+- [x] A speed limit is shared evenly between downloads, including a download on a single connection
+- [x] Speed and time left hold steady on a steady transfer
 
 ## M2 Core + desktop window ✅
 
@@ -82,8 +82,8 @@ both SHA-256 sums matched the official ones.
 - [x] Removing a job with its files also deletes a file that finished at that moment
 - [x] One unreadable row in the database no longer stops the app from starting
 - [x] A second copy of the app cannot run the same downloads into the same files (until M5's single instance, the database is opened by one process only)
-- [ ] Warnings from the core and the engine reach a log file: the app and the CLI each install a log writer
-- [ ] Pause all and Resume all say when a download refused
+- [ ] Warnings from the core and the engine reach a log file: the app and the CLI each install a log writer. The app does (done); the CLI follows
+- [ ] Pause all and Resume all say when a download refused. The core says so (done); the window shows it once its list work is merged
 
 ## M3 Extractors I 🚧
 
@@ -99,7 +99,7 @@ projects are used only as a reference for how a site works.
 - [x] Offline tests (inline fixtures and a local page server)
 - [x] Live tests per site behind `--ignored` (`tests/<site>_live.rs`; nightly CI job still to add)
 - [x] An extractor can hand back a plain file (name, size, link, headers), so cloud links download through the accelerator
-- [ ] Requests beyond GET for API sites (POST, JSON bodies; done), and error replies whose body and headers can be read
+- [x] Requests beyond GET for API sites (POST, JSON bodies), and error replies whose body and headers can be read
 - [x] Selector fixes: a portrait video counts by its short side, a file that already has sound is not merged with a second audio track, silent video can be picked
 - [x] `html::unescape` no longer panics on text with multi-byte characters
 
@@ -119,15 +119,15 @@ projects are used only as a reference for how a site works.
 - [x] Clear failures for streams-only media and pages without media
 - [x] DRM is reported: a stream whose manifest names Widevine, FairPlay or PlayReady, and every link to a film and TV streaming service, answer "DRM-protected" and offer nothing to download
 - [ ] Add flow: a "Finding media" row appears at once (done), then a format sheet (presets first, full list on demand)
-- [ ] Remember the chosen format per job, so a resume can't switch formats if the site's list changes
+- [x] Remember the chosen format per job, so a resume can't switch formats if the site's list changes
 - [x] File names from the media's title
-- [ ] Titles and thumbnails in the list
+- [ ] Titles and thumbnails in the list. The core remembers both (done); the list shows them next
 - [ ] Playlists / folders expand into one job per entry
 - [x] `amd info <link>` lists formats and marks the default pick
 - [x] `amd get -f <selector>`
 - [ ] The headers that came with a link (Referer, cookies) reach the extractor and the download
-- [ ] A link that expires in the middle of a download is refreshed by extracting again
-- [ ] Failures carry a kind (sign-in needed, not found, blocked in this country, DRM, needs M4, no network), not only text
+- [x] A link that expires in the middle of a download is refreshed by extracting again
+- [x] Failures carry a kind (sign-in needed, not found, blocked in this country, DRM, needs M4, no network), not only text
 
 **Done when:** a link from each listed site downloads in the app and the
 CLI, and the formats offered match what the site actually serves.
@@ -148,11 +148,11 @@ and the details pane, settings and tray (M7) are built to the same design.
 - [x] The old look is gone everywhere: violet accent, gradients, glow, window blur, cards
 - [ ] Main window to the design: sidebar with filters and the speed meter, toolbar and link field, list header, two-line rows with the segment bar, status bar, empty states. Built; open are the source host in a row and the percentage of a queued or paused row
 - [x] Icons redrawn as one 16 px outline set, plus the 12 px state marks
-- [ ] Controls: buttons, inputs, menus, tooltips, toasts and banners, dialogs, one focus ring
+- [ ] Controls: buttons, inputs, menus, tooltips, toasts and banners, dialogs, one focus ring. Built, with a gallery (`cargo run -p allmedia-desktop --example widgets`); the window uses them next
 - [ ] Rows can be selected; row menu; removing asks first when it deletes data
 - [ ] Keyboard: every action reachable, the shortcuts, the macOS menu bar
-- [ ] Closing the window, quitting and a failed start behave as designed
-- [ ] The core supplies what the rows show: ranges on disk, source host, chosen format, queue position, times, error kinds, free disk space
+- [x] Closing the window, quitting and a failed start behave as designed
+- [ ] The core supplies what the rows show: ranges on disk, source host, chosen format, queue position, times, error kinds (done), free disk space
 
 **Done when:** the reviewer's checklist at the end of the design system
 passes on the running app, in both themes.
@@ -161,22 +161,22 @@ passes on the running app, in both themes.
 
 - [x] `allmedia-media`: operations as data, the backend trait and the router (§7.2–7.4)
 - [x] `allmedia-hls`: HLS playlist parser (master and media playlists, keys and protection), no I/O
-- [ ] `allmedia-dash`: DASH manifest parser, no I/O
-- [ ] HLS and DASH fetchers on the accelerator (parallel segments, AES-128 HLS)
+- [x] `allmedia-dash`: DASH manifest parser, no I/O
+- [ ] HLS and DASH fetchers (parallel segments, AES-128 HLS). HLS with plain segments and the AES-128 decryption itself are built; DASH and encrypted segments in the fetcher follow
 - [ ] `allmedia-media-cutlass`: MP4 + AAC paths (merge, fMP4 → MP4, audio to M4A/AAC)
 - [ ] `allmedia-media-ffmpeg`: everything Cutlass doesn't cover yet, using the user's installed ffmpeg; "Needs ffmpeg" when it's missing (§7.5.1)
 - [ ] Conformance suite: the same inputs through both backends, outputs compared (§7.5)
 - [x] `allmedia-js`: a JS sandbox for a site's own player code, with limits on time, stack and memory (what it cannot promise is in its README)
-- [ ] YouTube: fast innertube path, plus the full player-JS path and PO tokens
+- [ ] YouTube: fast innertube path, plus the full player-JS path and PO tokens. A watch page is read and every refusal is told apart (done). Asking for the video's links is on hold: the site answers with a sign-in demand
 - [ ] Sites from M3 that needed merging or streams switched on
 - [ ] DRM detected and reported, never bypassed: also inside the stream fetchers and for media files that turn out to be protected
 
 **Done when:** YouTube up to 4K and the HLS/DASH sites download and play,
 with MP4 output produced by Cutlass and no ffmpeg installed.
 
-## M5 Browser ○
+## M5 Browser 🚧
 
-- [ ] `allmedia-ipc`: single instance; a second launch forwards its links to the running app
+- [ ] `allmedia-ipc`: single instance; a second launch forwards its links to the running app. The library is built; the app adopts it next
 - [ ] `allmedia-native-host` + manifests for Chrome, Edge, Firefox
 - [ ] MV3 extension: take over browser downloads, "Download with AMD" menu
 - [ ] Install route for the extension, which is not published on the Chrome Web Store: Chrome on Windows and macOS installs self-hosted extensions only through enterprise policy, which leaves "Load unpacked" in developer mode; Firefox takes a self-hosted `.xpi` signed through AMO as unlisted (§15)
@@ -212,8 +212,8 @@ Written from scratch on tokio (§9). Likely split in two:
 
 **M6a: trackers + peers**
 - [x] `bencode` (keeps raw `info` bytes for the infohash), `metainfo`, `magnet`
-- [ ] HTTP and UDP trackers
-- [ ] Peer wire protocol, extension protocol, fast extension
+- [x] HTTP and UDP trackers
+- [x] Peer wire protocol, extension protocol, fast extension
 - [ ] Piece picker (rarest first, endgame, sequential), SHA-1 checks, multi-file storage
 - [ ] Choking and upload slots
 - [ ] Torrents as a job kind in the core; file selection in the UI

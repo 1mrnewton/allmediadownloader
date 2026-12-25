@@ -24,6 +24,7 @@ mod error;
 mod extractor;
 mod generic;
 pub mod html;
+pub mod manifest;
 mod registry;
 mod select;
 pub mod util;

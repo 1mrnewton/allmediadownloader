@@ -112,6 +112,11 @@ pub struct Format {
     pub protocol: Protocol,
     pub url: Url,
     /// Container extension without the dot, e.g. `"mp4"`, `"webm"`, `"m4a"`.
+    /// Which track of a manifest this is, for a format whose `url` is a
+    /// manifest that lists several: the `id` of a DASH `Representation`.
+    /// `None` when `url` leads to this format alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track: Option<String>,
     pub ext: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vcodec: Option<String>,
@@ -239,6 +244,7 @@ mod tests {
             kind: FormatKind::Muxed,
             protocol: Protocol::Http,
             url: url("https://cdn.example.com/v.mp4"),
+            track: None,
             ext: "mp4".into(),
             vcodec: Some("avc1.64001F".into()),
             acodec: Some("mp4a.40.2".into()),
