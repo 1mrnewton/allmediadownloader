@@ -224,9 +224,11 @@ async fn a_pause_does_not_wait_for_the_verdict_on_a_refusal() {
 /// the file is slow, so the others run out of work, and ask for more on the
 /// dead link, while that one still gets data (with `run_on`).
 async fn expire(name: &str, status: u16, run_on: bool, fresh: bool) -> (Arc<Link>, TempDir) {
+    // Slow enough that the link is dead long before anyone needs it again,
+    // also when the machine is busy.
     let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(3),
-        ..ServerConfig::new(3 * MIB + 77)
+        chunk_delay: Duration::from_millis(10),
+        ..ServerConfig::new(8 * MIB + 77)
     })
     .await;
     server.state.slow_first_ms.store(20, Ordering::SeqCst);
@@ -285,7 +287,7 @@ async fn a_401_or_410_is_an_expired_link_at_once() {
 #[tokio::test]
 async fn a_link_can_expire_on_a_server_that_caps_connections() {
     let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(3),
+        chunk_delay: Duration::from_millis(10),
         ..ServerConfig::new(3 * MIB)
     })
     .await;
