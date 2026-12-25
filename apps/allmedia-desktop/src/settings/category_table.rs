@@ -12,7 +12,7 @@ use super::{
     categories::{Category, OTHER, moved, standard},
     dialog::{CategoryDialog, Saved},
     fitted::{path_line, rules_line},
-    parts::{column_gap, note, shows_ring},
+    parts::{column_gap, note},
     values::{Change, Row},
     view::{Over, SettingsView},
 };
@@ -24,7 +24,7 @@ use crate::{
     },
     ui::{
         Button, ButtonKind, Dialog, DialogEvent, DialogText, IconButton, Menu, MenuEntry, MenuItem,
-        cut_text, icon, menu_below,
+        cut_text, icon, menu_below, shows_ring,
     },
 };
 

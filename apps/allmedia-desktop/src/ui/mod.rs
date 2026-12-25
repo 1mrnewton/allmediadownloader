@@ -26,7 +26,10 @@ pub(crate) use {
     bar::{BarFill, mark_bar, segment_bar, working_bar},
     button::{Button, ButtonKind, ButtonSize, IconButton, hover_label, primary_button},
     dialog::{Dialog, DialogEvent, DialogText},
-    focus::keyboard_root,
+    focus::{
+        DIALOG, MENU, cycle_focus, is_keyboard_nav, is_press, keyboard_root, shows_ring,
+        tab_direction,
+    },
     icon::{icon, mark},
     menu::{Menu, MenuEntry, MenuItem, menu_at, menu_below},
     motion::{Motion, Stage},

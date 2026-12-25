@@ -15,7 +15,7 @@ use super::{
     dialog::CategoryDialog,
     field::{Field, FieldEvent, Look},
     licences::Licences,
-    parts::{ReturnHeld, is_keyboard_nav, is_press, shows_ring},
+    parts::ReturnHeld,
     reveal::Reveal,
     schedule::Schedule,
     values::{
@@ -31,7 +31,10 @@ use crate::{
         SIDEBAR_TOP_MAC, SP_8, SP_12, SP_16, SP_24, TEXT_LG, TEXT_MD, TEXT_MD_STRONG,
         TRAFFIC_LIGHTS, TextExt, Theme, features_ui, focus_ring,
     },
-    ui::{Dialog, Scrollbar, Select, Selected, icon, keyboard_root},
+    ui::{
+        Dialog, Scrollbar, Select, Selected, icon, is_keyboard_nav, is_press, keyboard_root,
+        shows_ring,
+    },
 };
 
 /// The window as it opens. The id of the app is still to be added.

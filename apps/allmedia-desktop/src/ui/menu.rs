@@ -19,7 +19,7 @@ use gpui::{
 
 use super::{
     choice::step,
-    focus::{FocusBack, MENU, keyboard_nav},
+    focus::{FocusBack, MENU, is_keyboard_nav},
     mark,
     popup::{Place, Popup, tallest},
     surface::floating,
@@ -389,7 +389,7 @@ impl Menu {
     /// Opens a menu and gives it the keyboard. Opened with the keyboard, its
     /// first item is highlighted.
     pub(crate) fn open(entries: Vec<MenuEntry>, window: &mut Window, cx: &mut App) -> Entity<Self> {
-        let first = first_choice(&entries).filter(|_| keyboard_nav(cx));
+        let first = first_choice(&entries).filter(|_| is_keyboard_nav(cx));
         Self::open_on(entries, first, window, cx)
     }
 

@@ -3,16 +3,12 @@
 
 use std::{cell::Cell, path::Path, rc::Rc};
 
-use gpui::{
-    App, BoxShadow, Div, FocusHandle, Hsla, KeyDownEvent, KeyUpEvent, Keystroke, Window, div,
-    point, prelude::*, px,
-};
+use gpui::{BoxShadow, Div, Hsla, KeyDownEvent, KeyUpEvent, Window, div, point, prelude::*, px};
 
 use super::fitted::path_line;
 use crate::theme::{
-    BORDER, CONTROL_MD, FeaturesExt, KeyboardNav, SETTINGS_CONTENT_W, SETTINGS_NAV_W,
-    SHADOW_DIALOG, SHADOW_MENU, SP_4, SP_8, SP_12, SP_24, TEXT_MD, TEXT_SM, TextExt, Theme,
-    features_data,
+    BORDER, CONTROL_MD, FeaturesExt, SETTINGS_CONTENT_W, SETTINGS_NAV_W, SHADOW_DIALOG,
+    SHADOW_MENU, SP_4, SP_8, SP_12, SP_24, TEXT_MD, TEXT_SM, TextExt, Theme, features_data,
 };
 
 // ---- surfaces -------------------------------------------------------------------
@@ -57,32 +53,6 @@ pub(super) fn note(text: impl IntoElement, ink: Hsla) -> Div {
 
 // ---- keyboard -------------------------------------------------------------------
 
-/// The key contexts by which `ui` knows what holds the keyboard. While one of
-/// them is open the window leaves the focus alone.
-pub(super) const DIALOG: &str = "Dialog";
-pub(super) const MENU: &str = "Menu";
-
-/// Whether the last move was made with the keyboard.
-pub(super) fn is_keyboard_nav(cx: &App) -> bool {
-    cx.try_global::<KeyboardNav>().is_some_and(|nav| nav.0)
-}
-
-/// Whether the ring of what has this focus is drawn.
-pub(super) fn shows_ring(focus: &FocusHandle, window: &Window, cx: &App) -> bool {
-    focus.is_focused(window) && window.is_window_active() && is_keyboard_nav(cx)
-}
-
-/// Space or Return, alone.
-pub(super) fn is_press(stroke: &Keystroke) -> bool {
-    matches!(stroke.key.as_str(), "space" | "enter") && !stroke.modifiers.modified()
-}
-
-/// Tab without a shortcut modifier: `Some(true)` with Shift.
-pub(super) fn tab_direction(stroke: &Keystroke) -> Option<bool> {
-    let m = &stroke.modifiers;
-    (stroke.key == "tab" && !m.control && !m.alt && !m.platform && !m.function).then_some(m.shift)
-}
-
 /// Whether Return is down since before the field that has the focus got it.
 ///
 /// A field hears of Return as an action, which does not say that the key is
@@ -113,32 +83,6 @@ impl ReturnHeld {
 
     pub(super) fn is_on(&self) -> bool {
         self.0.get()
-    }
-}
-
-/// Moves the focus to the next control inside `panel`, or the one before.
-/// After the last comes the first.
-pub(super) fn cycle_focus(panel: &FocusHandle, back: bool, window: &mut Window, cx: &App) {
-    let before = window.focused(cx);
-    let mut first = None;
-    loop {
-        if back {
-            window.focus_prev();
-        } else {
-            window.focus_next();
-        }
-        let now = window.focused(cx);
-        if now.as_ref().is_some_and(|now| panel.contains(now, window)) {
-            return;
-        }
-        // All the way round without a stop inside.
-        if now.is_none() || now == first {
-            if let Some(before) = before {
-                window.focus(&before);
-            }
-            return;
-        }
-        first = first.or(now);
     }
 }
 

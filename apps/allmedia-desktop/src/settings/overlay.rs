@@ -9,8 +9,11 @@ use gpui::{
     FocusHandle, Stateful, Window, div, ease_out_quint, prelude::*, px, quadratic,
 };
 
-use super::parts::{DIALOG, panel};
-use crate::theme::{MS_PANEL_IN, MS_PANEL_OUT, PANEL_RISE, R_LG, ReduceMotion, SP_20, Theme};
+use super::parts::panel;
+use crate::{
+    theme::{MS_PANEL_IN, MS_PANEL_OUT, PANEL_RISE, R_LG, ReduceMotion, SP_20, Theme},
+    ui::DIALOG,
+};
 
 pub(super) struct Overlay {
     /// Holds the focus of everything in the panel.

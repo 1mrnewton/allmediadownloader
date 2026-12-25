@@ -12,14 +12,14 @@ use super::{
     categories::{Category, read_name, read_sites, read_types},
     field::{Field, FieldEvent, Look},
     overlay::Overlay,
-    parts::{ReturnHeld, cycle_focus, note, path_field, tab_direction},
+    parts::{ReturnHeld, note, path_field},
 };
 use crate::{
     theme::{
         BUTTON_MIN_W, CONTROL_MD, DIALOG_W, SHEET_LABEL_W, SP_8, SP_12, SP_20, TEXT_LG, TEXT_MD,
         TextExt, Theme,
     },
-    ui::{Button, ButtonKind, ButtonSize},
+    ui::{Button, ButtonKind, ButtonSize, cycle_focus, tab_direction},
 };
 
 const TYPES_HELP: &str = "Extensions separated by spaces, without the dot.";
