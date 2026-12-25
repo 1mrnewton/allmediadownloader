@@ -1,0 +1,153 @@
+//! A script that keeps allocating is stopped by the memory limit, and the
+//! process that hosts it carries on.
+
+use std::time::Duration;
+
+use allmedia_js::{JsError, Limits, Sandbox, Value};
+
+const MEMORY: usize = 8 * 1024 * 1024;
+
+fn sandbox() -> Sandbox {
+    Sandbox::new(Limits {
+        memory_bytes: MEMORY,
+        time_per_call: Duration::from_secs(20),
+        ..Limits::default()
+    })
+    .expect("a sandbox")
+}
+
+fn assert_out_of_memory(source: &str) {
+    let mut js = sandbox();
+    let error = js
+        .eval(source)
+        .expect_err("the script must run out of memory");
+    assert_eq!(error, JsError::MemoryLimit, "{source}");
+}
+
+#[test]
+fn growing_an_array_without_end_hits_the_limit() {
+    assert_out_of_memory("var all = []; for (;;) { all.push('item ' + all.length); }");
+}
+
+#[test]
+fn growing_an_array_inside_a_function_hits_the_limit() {
+    assert_out_of_memory(
+        "(function () { var all = []; for (;;) { all.push([all.length, 'x']); } })()",
+    );
+}
+
+#[test]
+fn doubling_a_string_without_end_hits_the_limit() {
+    assert_out_of_memory("var text = 'x'; for (;;) { text = [text, text].join(''); }");
+}
+
+#[test]
+fn a_limit_of_the_engine_itself_is_an_ordinary_exception() {
+    let mut js = sandbox();
+    // Joined with `+`, the engine only notes that the two halves belong
+    // together, so the length reaches the engine's own maximum long before
+    // any memory is used. That is the engine's rule, not ours.
+    let error = js
+        .eval("var text = 'x'; for (;;) { text += text; }")
+        .expect_err("too long");
+    assert!(
+        matches!(&error, JsError::Exception { name, message, .. }
+            if name == "InternalError" && message == "string too long"),
+        "{error:?}"
+    );
+    assert_eq!(
+        js.eval("text = null; 1 + 1").expect("eval"),
+        Value::Number(2.0)
+    );
+}
+
+#[test]
+fn filling_an_object_without_end_hits_the_limit() {
+    assert_out_of_memory("var bag = {}; for (var i = 0; ; i++) { bag['key' + i] = i; }");
+}
+
+#[test]
+fn one_huge_request_hits_the_limit() {
+    assert_out_of_memory("new Uint8Array(1e9)");
+    assert_out_of_memory("'x'.repeat(1e9)");
+    assert_out_of_memory("new Array(1e8).fill(0)");
+}
+
+#[test]
+fn a_script_cannot_catch_running_out_and_carry_on() {
+    assert_out_of_memory(
+        "var all = [];
+         for (;;) {
+             try { for (;;) { all.push(new Array(1000).fill(all.length)); } } catch (error) {}
+         }",
+    );
+}
+
+#[test]
+fn the_host_process_is_still_alive_and_well_afterwards() {
+    for _ in 0..5 {
+        assert_out_of_memory("var all = []; for (;;) { all.push('item ' + all.length); }");
+    }
+    // The memory the scripts took is the engine's to give back; the host can
+    // still allocate and a new sandbox works.
+    let host_side = vec![7u8; 4 * MEMORY];
+    assert_eq!(host_side.len(), 4 * MEMORY);
+    let mut fresh = sandbox();
+    assert_eq!(fresh.eval("6 * 7").expect("eval"), Value::Number(42.0));
+}
+
+#[test]
+fn a_script_that_stays_under_the_limit_is_not_touched() {
+    let mut js = sandbox();
+    let value = js
+        .eval("var all = []; for (var i = 0; i < 10000; i++) { all.push('item ' + i); } all.length")
+        .expect("eval");
+    assert_eq!(value, Value::Number(10000.0));
+}
+
+#[test]
+fn memory_is_given_back_between_calls() {
+    let mut js = sandbox();
+    // Each call builds about a megabyte and lets go of it; twenty of them
+    // only fit under an eight megabyte limit if the memory comes back.
+    for _ in 0..20 {
+        let value = js
+            .eval("(function () { var text = 'x'.repeat(1024 * 1024); return text.length; })()")
+            .expect("eval");
+        assert_eq!(value, Value::Number(1_048_576.0));
+    }
+}
+
+#[test]
+fn a_result_larger_than_the_limit_is_not_copied_out() {
+    let mut js = sandbox();
+    // Nothing is stored, so the engine is content; the copy would need a
+    // slot for each of the four billion holes.
+    let error = js
+        .eval("var holes = []; holes.length = 4294967295; holes")
+        .expect_err("too large");
+    assert_eq!(error, JsError::MemoryLimit);
+}
+
+#[test]
+fn one_string_listed_many_times_is_not_copied_out() {
+    let mut js = sandbox();
+    // A megabyte held once in the engine, wanted two thousand times over.
+    let error = js
+        .eval("var text = 'x'.repeat(1024 * 1024); new Array(2000).fill(text)")
+        .expect_err("too large");
+    assert_eq!(error, JsError::MemoryLimit);
+}
+
+#[test]
+fn zero_memory_runs_nothing() {
+    let mut js = Sandbox::new(Limits {
+        memory_bytes: 0,
+        ..Limits::default()
+    })
+    .expect("a sandbox");
+    assert_eq!(
+        js.eval("1 + 1").expect_err("no memory"),
+        JsError::MemoryLimit
+    );
+}
