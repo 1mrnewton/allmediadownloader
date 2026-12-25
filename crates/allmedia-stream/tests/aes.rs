@@ -983,7 +983,7 @@ async fn nothing_in_the_folder_changes_once_the_decryption_is_dropped() {
     piece.write();
     let started = std::time::Instant::now();
     aes.decrypt(piece.piece()).await.unwrap();
-    let whole = started.elapsed();
+    let mut whole = started.elapsed();
     assert!(std::fs::read(&piece.path).unwrap() == piece.plain);
     assert!(!second_file.exists());
 
@@ -1000,6 +1000,9 @@ async fn nothing_in_the_folder_changes_once_the_decryption_is_dropped() {
         let ended = tokio::time::timeout(after, aes.decrypt(piece.piece())).await;
         if let Ok(result) = &ended {
             result.as_ref().unwrap();
+            // How long it takes depends on what else runs: the next drops
+            // come earlier.
+            whole = whole * 9 / 10;
         } else {
             cut_short += 1;
         }
@@ -1094,7 +1097,7 @@ async fn a_fetch_dropped_while_it_decrypts_leaves_the_folder_to_the_next_one() {
         std::time::Instant::now()
     };
     let (fetched, started) = tokio::join!(fetch(&net, &request, &folder, &measured), started);
-    let whole = started.elapsed();
+    let mut whole = started.elapsed();
     assert_plain(&fetched.unwrap(), &plain);
     std::fs::remove_dir_all(&folder).unwrap();
 
@@ -1116,7 +1119,9 @@ async fn a_fetch_dropped_while_it_decrypts_leaves_the_folder_to_the_next_one() {
             } => false,
         };
         // The first future is gone. The second fetch starts at once.
-        if !ended {
+        if ended {
+            whole = whole * 9 / 10;
+        } else {
             dropped += 1;
         }
         let second = options(Aes128::new(support::net(), &request).unwrap());
