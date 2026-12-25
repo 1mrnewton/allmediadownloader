@@ -51,18 +51,25 @@ fn classify(url: &Url) -> Option<Link> {
         return (parts.len() == 1).then_some(Link::Page);
     }
     let is_id = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    // Help, sellers, news and developers have subdomains with pages of the
+    // same names.
+    let is_site = matches!(
+        host.as_str(),
+        "tiktok.com" | "www.tiktok.com" | "m.tiktok.com"
+    );
     match parts.as_slice() {
         [user, "video", id] if user.starts_with('@') && is_id(id) => Some(Link::Page),
         [user, "photo", id] if user.starts_with('@') && is_id(id) => {
             Some(Link::NoVideo(PHOTO_POSTS))
         }
         [user] if is_handle(user) => Some(Link::NoVideo(PROFILES)),
-        [user, "live"] if is_handle(user) => Some(Link::NoVideo(LIVE_ROOMS)),
-        // The overview of live rooms, and how the app shares one.
-        ["live", ..] | ["share", "live", _] => Some(Link::NoVideo(LIVE_ROOMS)),
-        ["tag", _name, ..] => Some(Link::NoVideo(TAGS)),
-        ["music", _name, ..] => Some(Link::NoVideo(MUSIC)),
-        ["search", ..] => Some(Link::NoVideo(SEARCHES)),
+        [user, "live"] if is_site && is_handle(user) => Some(Link::NoVideo(LIVE_ROOMS)),
+        // The overview of live rooms, and how the app shares one. Below the
+        // overview are pages for creators.
+        ["live"] | ["share", "live", _] if is_site => Some(Link::NoVideo(LIVE_ROOMS)),
+        ["tag", _name, ..] if is_site => Some(Link::NoVideo(TAGS)),
+        ["music", _name, ..] if is_site => Some(Link::NoVideo(MUSIC)),
+        ["search", ..] if is_site => Some(Link::NoVideo(SEARCHES)),
         ["t", _code] => Some(Link::Page),
         ["embed", "v2", id] | ["embed", id] if is_id(id) => Some(Link::VideoId((*id).to_owned())),
         ["v", file] => {
@@ -400,6 +407,13 @@ mod tests {
             ("https://www.tiktok.com/@", None),
             ("https://www.tiktok.com/@/live", None),
             ("https://www.tiktok.com/tag/", None),
+            ("https://www.tiktok.com/live/creators/en-US/", None),
+            ("https://support.tiktok.com/live/x", None),
+            ("https://seller.tiktok.com/live", None),
+            ("https://newsroom.tiktok.com/search/abc", None),
+            ("https://developers.tiktok.com/search?q=a", None),
+            ("https://ads.tiktok.com/music/abc", None),
+            ("https://ads.tiktok.com/tag/abc", None),
             ("https://www.tiktok.com/explore", None),
             ("https://www.tiktok.com/", None),
             ("https://www.tiktok.com/@a/video/notanid", None),
