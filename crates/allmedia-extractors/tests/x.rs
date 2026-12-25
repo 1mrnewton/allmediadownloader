@@ -3,12 +3,14 @@
 
 use std::sync::Arc;
 
-use allmedia_extract::{ExtractCx, Extraction, PatchSet, Url, types::PlaylistEntry};
+use allmedia_extract::{ExtractCx, ExtractError, Extraction, PatchSet, Url, types::PlaylistEntry};
 use allmedia_net::{Net, NetConfig, RetryPolicy};
 use allmedia_testkit::{Page, serve_pages};
 
+const GONE: &str = include_str!("fixtures/x-gone.json");
 const MIXED: &str = include_str!("fixtures/x-mixed.json");
 const PICTURE: &str = include_str!("fixtures/x-picture.json");
+const SIGN_IN: &str = include_str!("fixtures/x-sign-in.json");
 const VIDEO: &str = include_str!("fixtures/x-video.json");
 
 /// A context whose X requests go to `base` instead of the site, with a
@@ -135,4 +137,47 @@ async fn pictures_and_picked_attachments() {
         .await
         .expect("first");
     assert!(matches!(first, Extraction::File(_)), "{first:?}");
+}
+
+#[tokio::test]
+async fn refusals_by_kind() {
+    let base = api(&[
+        ("1700000000000000020", SIGN_IN),
+        ("1700000000000000021", GONE),
+    ])
+    .await;
+    let (cx, registry) = (cx(&base), allmedia_extractors::registry());
+    let extract = async |link: &str| {
+        registry
+            .extract(&cx, &url(link))
+            .await
+            .expect_err("refusal")
+    };
+
+    let err = extract("https://x.com/a/status/1700000000000000020").await;
+    assert!(matches!(err, ExtractError::LoginRequired), "{err}");
+    let err = extract("https://x.com/a/status/1700000000000000021").await;
+    assert!(matches!(err, ExtractError::NotFound), "{err}");
+
+    // A query the server does not know (here: a post it has no reply for)
+    // is a sign the extractor is out of date, not that the post is gone.
+    let err = extract("https://x.com/a/status/1700000000000000022").await;
+    assert!(matches!(err, ExtractError::Parse { .. }), "{err}");
+    assert!(err.to_string().contains("HTTP 404"), "{err}");
+
+    // Broadcasts and Spaces are turned down before any request is made.
+    let nowhere = self::cx("http://127.0.0.1:9");
+    for live in [
+        "https://x.com/i/broadcasts/1AbCdEfGhIjKl",
+        "https://x.com/i/spaces/1AbCdEfGhIjKl",
+    ] {
+        let err = registry
+            .extract(&nowhere, &url(live))
+            .await
+            .expect_err("live");
+        assert_eq!(
+            err.to_string(),
+            "X broadcasts and Spaces aren't supported yet"
+        );
+    }
 }
