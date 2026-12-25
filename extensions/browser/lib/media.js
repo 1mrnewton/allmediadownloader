@@ -255,6 +255,8 @@ function place(url) {
 
 /** Called "master" or "manifest", or named by nothing but its folder. */
 const isMaster = ({ name }) => !name || wordsOf(name).some((word) => MASTER.test(word));
+/** Called so by servers that name the master after nothing. */
+const isPlaylist = ({ name }) => /^(?:index|playlist)$/i.test(name);
 /** A master of one quality only, by its name or its folder: "master_720" or "720p/master". */
 const isPartial = (one) => isMaster(one) && (saysSize(one.name) || saysSize(one.inside ?? ""));
 /** Called like a quality itself, so nobody's master. */
@@ -308,7 +310,7 @@ export function belongsTo(entry, url, at) {
   const root = !!below && first.folder === "/";
   if (isMaster(first) && !ownPart(first.name) && !root) return true;
   // Such a name says nothing about the video, so its folder has to: it is the video's own.
-  if (/^(?:index|playlist)$/i.test(first.name) && !!below && !root) return true;
+  if (isPlaylist(first) && !!below && !root) return true;
   const [mine, theirs] = [ownPart(first.name), ownPart(rest)];
   if (saysVariant(rest) && (!theirs || theirs === mine)) return !root || soon;
   // Neither of the two names a video: "/master.m3u8" and "/stream_0/playlist.m3u8".
@@ -403,6 +405,18 @@ export function goesBefore(entry, later) {
   if (!soonAfter(entry, later.at) || isVariant(first) || isMaster(other)) return false;
   const alike = (text) => text.replace(/\d+/g, "0");
   return saysVariant(other.name) || saysVariant(other.inside ?? "") || alike(first.name) !== alike(other.name);
+}
+
+/**
+ * Whether the playlist `variant`, taken for one of `master`, proves that this
+ * is a master: it is named after it, or lies elsewhere. One that merely lies
+ * beside a language, a number or a word may have the same master as that.
+ */
+export function provesMaster(master, variant) {
+  const [first, other] = [place(master), place(variant)];
+  if (!first || !other) return false;
+  const elsewhere = other.origin !== first.origin || other.folder !== first.folder;
+  return elsewhere || isMaster(first) || isPlaylist(first) || startsWithName(first, other.name);
 }
 
 /** Whether a file lies in the folder of the manifest `manifest`, or below it. */
