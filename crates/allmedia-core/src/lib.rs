@@ -27,6 +27,7 @@ mod actor;
 mod error;
 mod media;
 mod naming;
+mod task;
 
 use std::{
     path::PathBuf,
