@@ -153,7 +153,12 @@ impl AssemblyHandle {
     }
 
     /// Waits until the assembly is finished, paused or has failed. By then
-    /// nothing touches the work folder any more.
+    /// every part has stopped. To remove the work folder after that, use
+    /// [`discard`](crate::discard): it copes with a file that a stopped
+    /// stream still creates in the next moment.
+    ///
+    /// A pause is answered at once, but for the last sync of a file that has
+    /// just arrived whole: that is waited for.
     ///
     /// After an error, a [`control`](Self::control) that was kept has the
     /// record to carry on from. A future that is dropped before it is ready
