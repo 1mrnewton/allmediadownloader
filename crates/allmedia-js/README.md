@@ -20,10 +20,10 @@ It has two limits, stated in full under "Where the guarantees end":
 - **Some built-ins cannot be interrupted**: the caller is released on time,
   but the sandbox's thread runs on.
 
-So it is for scripts whose source the caller has a reason to rely on. All
-Media Downloader runs a site's own player code in it, fetched from that site
-over TLS. It is not the place for a script from somebody who wants to harm
-the program around it.
+So it is for scripts whose source the caller has a reason to rely on. In All
+Media Downloader that is a site's own player code, fetched from that site
+over TLS, and later modules signed by the maintainer. It is not the place for
+a script from somebody who wants to harm the program around it.
 
 ```rust
 use allmedia_js::{Limits, Sandbox, Value};
@@ -67,9 +67,10 @@ async code, call it on a blocking thread (`spawn_blocking` or the like).
 
 ## What the sandbox guarantees
 
-**A script reaches nothing outside the engine.** Its global object holds the language's standard
-built-ins (`Object`, `Array`, `String`, `Math`, `JSON`, `RegExp`, `Map`,
-`Promise`, typed arrays and the rest) and nothing a host would add. There is
+**A script reaches nothing outside the engine.** Its global object holds the
+language's standard built-ins (`Object`, `Array`, `String`, `Math`, `JSON`,
+`RegExp`, `Map`, `Promise`, typed arrays and the rest) and nothing a host
+would add. There is
 no `require`, `import`, `fetch`, `XMLHttpRequest`, `process`, `console`, timer
 or module loader; `import(...)` is refused and `import` statements do not
 parse. The functions for files, processes and the operating system that the
@@ -225,10 +226,10 @@ loads:
 | Script | Source | Memory to load it | Times the source |
 |---|---|---|---|
 | Generated, many small functions (`tests/large_script.rs`) | 2.6 MB | 44.2 MiB | 17.8 |
-| Six real minified bundles from desktop applications | 1.1 to 5.7 MB | 4.0 to 62.1 MiB | 3.5 to 11.3 |
+| Six real minified bundles (application and library code) | 1.1 to 5.7 MB | 4.0 to 62.1 MiB | 3.5 to 11.3 |
 
 For the real bundles the figure is what compiling them takes; most of them
-stop at their first line for want of a browser or Node around them. The
+stop at their first lines for want of the host they were written for. The
 generated script is the harder case on purpose, and the default leaves it
 45 % of headroom. Real code at the measured rates needs 8 to 27 MiB for
 2.5 MB of source. Loading the generated script takes 0.1 s in a release build
