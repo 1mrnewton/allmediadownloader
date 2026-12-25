@@ -263,8 +263,16 @@ fn explain(ctx: &Ctx<'_>, failure: Failure, step: Step) -> JsError {
         Failure::Engine(rquickjs::Error::Exception) => explain_thrown(ctx, step),
         Failure::Engine(rquickjs::Error::Allocation) => JsError::MemoryLimit,
         Failure::Engine(other) => {
-            convert::clear_pending_exception(ctx);
-            JsError::Conversion(other.to_string())
+            // An error of the bindings' own can sit on top of something the
+            // engine threw. Copying a string out is the case that matters:
+            // the engine first writes it out as UTF-8 in its own memory, and
+            // when there is no room the bindings only say "unknown error".
+            let left_behind = ctx.catch();
+            if left_behind.type_of() != Type::Uninitialized && is_out_of_memory(&left_behind) {
+                JsError::MemoryLimit
+            } else {
+                JsError::Conversion(other.to_string())
+            }
         }
     }
 }
