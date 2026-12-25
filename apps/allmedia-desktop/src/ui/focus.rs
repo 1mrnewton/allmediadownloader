@@ -99,12 +99,7 @@ where
             canvas(
                 |_, _, _| (),
                 move |_, (), window, _| {
-                    // After this frame, which may draw what was just focused.
-                    window.on_next_frame(move |window, cx| {
-                        if !focus.contains_focused(window, cx) {
-                            window.focus(&focus);
-                        }
-                    });
+                    window.on_next_frame(move |window, cx| keep_focus(focus, window, cx));
                     window.on_mouse_event(|_: &MouseDownEvent, phase, window, cx| {
                         if phase == DispatchPhase::Capture {
                             set_keyboard_nav(false, window, cx);
@@ -114,6 +109,22 @@ where
             )
             .absolute(),
         )
+}
+
+/// Gives the focus to `root` when nothing drawn below it has the focus.
+fn keep_focus(root: FocusHandle, window: &mut Window, cx: &mut App) {
+    let lost = window.focused(cx);
+    if root.contains_focused(window, cx) {
+        return;
+    }
+    // A menu or a dialog that has just taken the focus is drawn only now:
+    // look once more after that.
+    window.on_next_frame(move |window, cx| {
+        if window.focused(cx) == lost && !root.contains_focused(window, cx) {
+            window.focus(&root);
+        }
+    });
+    window.refresh();
 }
 
 /// Moves the focus one stop on, or back, and stays inside `panel`.

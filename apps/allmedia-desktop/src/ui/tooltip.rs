@@ -130,15 +130,21 @@ fn line_count(lines: &[WrappedLine]) -> usize {
 }
 
 /// What a tooltip shows. Without a text it draws nothing: the text it stands
-/// for was not cut.
+/// for was not cut. It draws nothing while a menu is open either, which is
+/// what a press on the button under the pointer may just have done.
 struct Tooltip {
     text: Option<SharedString>,
 }
 
 impl Render for Tooltip {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::of(cx as &App);
-        div().children(self.text.clone().map(|text| {
+        let menu = window
+            .context_stack()
+            .iter()
+            .any(|context| context.contains("Menu"));
+        let text = self.text.clone().filter(|_| !menu);
+        div().children(text.map(|text| {
             // The space above clears the arrow of the pointer.
             div().pt(px(SP_16)).child(
                 floating(R_MD, &t)

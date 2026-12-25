@@ -391,12 +391,14 @@ impl Gallery {
                     .flex_col()
                     .items_start()
                     .gap(px(SP_12))
+                    // Room for the ring: the area cuts off what is outside.
+                    .p(px(SP_4))
                     .h(px(ROW_H + ROW_H_COMPACT))
                     .bg(t.bg_field)
                     .overflow_y_scroll()
                     .child(edge("edge-1", ButtonKind::Secondary))
                     .child(edge("edge-2", ButtonKind::Primary))
-                    .child(edge("edge-3", ButtonKind::Secondary)),
+                    .child(LONG),
             )
     }
 }
