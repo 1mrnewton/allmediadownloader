@@ -16,6 +16,10 @@
 //!   mid-download, or a fresh link to another file, ends with
 //!   [`EngineError::FileChanged`]. A server that sends no ETag for the
 //!   same file, on resume or after a link refresh, is not mistaken for one.
+//! - **Files stay whole**: a finished download never replaces what is at its
+//!   place by then, but takes the next free name
+//!   ([`DownloadOptions::replace`]). [`reserve`] keeps two downloads,
+//!   also of two processes, from writing into one partial file.
 //! - **Retries** count failures in a row: a connection that keeps breaking
 //!   but keeps delivering is retried until the file is complete.
 //! - **Credentials stay home**: cookies and `Authorization` given for a link
@@ -61,7 +65,8 @@ mod source;
 pub use download::{
     DownloadControl, DownloadHandle, DownloadOptions, DownloadRequest, Engine, Outcome, ResumeState,
 };
-pub use error::EngineError;
+pub use error::{EngineError, ReserveError};
+pub use file::{Reservation, reserve};
 pub use probe::{MAX_FILENAME_BYTES, ProbeInfo, sanitize_filename};
 pub use progress::{Progress, SpeedMeter};
 pub use rate::{RateLimiter, RateShare};

@@ -70,6 +70,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "allmedia-assemble"
+version = "0.1.0"
+dependencies = [
+ "allmedia-engine",
+ "allmedia-media",
+ "allmedia-net",
+ "allmedia-stream",
+ "allmedia-testkit",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "allmedia-cli"
 version = "0.1.0"
 dependencies = [
@@ -111,6 +125,7 @@ version = "0.1.0"
 dependencies = [
  "allmedia-core",
  "allmedia-extract",
+ "allmedia-ipc",
  "allmedia-log",
  "allmedia-testkit",
  "gpui",
@@ -140,6 +155,7 @@ dependencies = [
  "allmedia-net",
  "allmedia-testkit",
  "allmedia-types",
+ "percent-encoding",
  "serde",
  "serde_json",
  "tokio",
@@ -254,6 +270,7 @@ dependencies = [
 name = "allmedia-stream"
 version = "0.1.0"
 dependencies = [
+ "allmedia-dash",
  "allmedia-hls",
  "allmedia-net",
  "tokio",
@@ -273,6 +290,7 @@ name = "allmedia-torrent"
 version = "0.1.0"
 dependencies = [
  "allmedia-net",
+ "icu_normalizer",
  "ring",
  "tokio",
  "tracing",

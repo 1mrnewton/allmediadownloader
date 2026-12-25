@@ -21,10 +21,18 @@
 //! video-only one, `bv*` the best with any video, `ba`/`ba*` the same for
 //! audio. `height` is the frame's height; `res` is its short side, which is
 //! what people mean by "1080p" whichever way up the video is. Numbers accept `k`/`M`/`G` suffixes (`filesize<50M`).
+//!
+//! A video may come with several sound tracks. The original is taken before a
+//! dubbed one, and before a variant of it with levelled loudness, also if
+//! those have a higher bitrate: sites make them all a little different. The
+//! words in a format's note tell them apart ([`DUBBED`] and those after it).
+//! Any other track is there by its `language`, its `note` or its id.
 
 use std::{cmp::Ordering, fmt};
 
 use allmedia_types::{Format, FormatKind, Protocol};
+
+use crate::util::{DESCRIBED, DUBBED, LEVELLED, VOICE_BOOST, is_noted};
 
 /// The default: best video and audio merged, else the best single file, else
 /// the best silent video (a clip that never had sound).
@@ -294,23 +302,52 @@ fn pick<'a>(spec: &Spec, formats: &'a [Format], duration_ms: Option<u64>) -> Opt
                 candidates
                     .filter(|(_, f)| want.accepts(f.kind))
                     .max_by(|(ia, a), (ib, b)| {
-                        let order = quality(a, *want, duration_ms)
-                            .partial_cmp(&quality(b, *want, duration_ms))
-                            .unwrap_or(Ordering::Equal)
+                        let turned = |o: Ordering| if *best { o } else { o.reverse() };
+                        let coding = compare(&coding(a, duration_ms), &coding(b, duration_ms))
                             // Sites tend to list formats worst to best: on a tie,
                             // the later one wins.
                             .then(ia.cmp(ib));
-                        if *best { order } else { order.reverse() }
+                        turned(compare(&picture(a, *want), &picture(b, *want)))
+                            // The lowest quality wanted is still that of the
+                            // original.
+                            .then(sound(a).cmp(&sound(b)))
+                            .then(turned(coding))
                     });
             ranked.map(|(_, f)| f)
         }
     }
 }
 
-/// A sortable score. Video: size of the picture first; audio: bitrate first.
-fn quality(f: &Format, want: Want, duration_ms: Option<u64>) -> [f64; 5] {
+fn compare<const N: usize>(a: &[f64; N], b: &[f64; N]) -> Ordering {
+    a.partial_cmp(b).unwrap_or(Ordering::Equal)
+}
+
+/// How good the picture is: its size, then its frame rate. All the same where
+/// sound is asked for.
+fn picture(f: &Format, want: Want) -> [f64; 2] {
+    if want.audio_first() {
+        return [0.0; 2];
+    }
     let n = |v: Option<u32>| f64::from(v.unwrap_or(0));
-    let size = f.estimated_size(duration_ms).unwrap_or(0) as f64;
+    [
+        n(f.height).max((n(f.width) * n(f.height)).sqrt()),
+        f64::from(f.fps.unwrap_or(0.0)),
+    ]
+}
+
+/// How near the sound is to the original: whether it is the original's, then
+/// whether nothing was done to its loudness.
+fn sound(f: &Format) -> (bool, bool) {
+    let without = |words: [&str; 2]| !words.iter().any(|w| is_noted(f, w));
+    (
+        without([DUBBED, DESCRIBED]),
+        without([LEVELLED, VOICE_BOOST]),
+    )
+}
+
+/// What the picture and the sound were made into: the bitrate, the size, how
+/// the file comes.
+fn coding(f: &Format, duration_ms: Option<u64>) -> [f64; 3] {
     // Prefer plain HTTP files over streams, and MP4/M4A at equal quality.
     let delivery = match f.protocol {
         Protocol::Http => 2.0,
@@ -321,18 +358,11 @@ fn quality(f: &Format, want: Want, duration_ms: Option<u64>) -> [f64; 5] {
     } else {
         0.0
     };
-    if want.audio_first() {
-        [n(f.tbr_kbps), size, delivery, 0.0, 0.0]
-    } else {
-        let pixels = n(f.width) * n(f.height);
-        [
-            n(f.height).max(pixels.sqrt()),
-            f64::from(f.fps.unwrap_or(0.0)),
-            n(f.tbr_kbps),
-            size,
-            delivery,
-        ]
-    }
+    [
+        f64::from(f.tbr_kbps.unwrap_or(0)),
+        f.estimated_size(duration_ms).unwrap_or(0) as f64,
+        delivery,
+    ]
 }
 
 /// The short side of the frame, or the height when that is all we know.
@@ -843,6 +873,108 @@ mod tests {
         let fs = vec![b, a];
         let sel = Selector::parse("b").expect("parses");
         assert!(matches!(sel.select(&fs, None), Some(Selection::Single(f)) if f.id == "http"));
+    }
+
+    /// The sound tracks of one video, in every order a site may list them.
+    #[test]
+    fn the_original_sound_comes_first() {
+        use FormatKind::*;
+        let track = |id: &str, note: Option<&str>, language: &str, tbr| Format {
+            note: note.map(str::to_owned),
+            language: Some(language.to_owned()),
+            ..f(id, AudioOnly, "m4a", None, tbr)
+        };
+        let in_every_order = |formats: [Format; 5]| {
+            (0..5).flat_map(move |turn| {
+                let mut turned = formats.clone();
+                turned.rotate_left(turn);
+                let mut back = turned.clone();
+                back.reverse();
+                [turned, back]
+            })
+        };
+        let tracks = |[original, dubbed, levelled, boosted, described]: [u32; 5]| {
+            [
+                track("original", Some("English original"), "en", original),
+                track("dubbed", Some("Arabic, dubbed"), "ar", dubbed),
+                track("levelled", Some("English original, DRC"), "en", levelled),
+                track(
+                    "boosted",
+                    Some("English original, voice boost"),
+                    "en",
+                    boosted,
+                ),
+                track(
+                    "described",
+                    Some("English, audio description"),
+                    "en",
+                    described,
+                ),
+            ]
+        };
+        // Equal bitrates, and the others a little above, as sites have them.
+        for bitrates in [
+            [128; 5],
+            [125, 130, 126, 127, 131],
+            [131, 125, 125, 125, 125],
+        ] {
+            for tracks in in_every_order(tracks(bitrates)) {
+                let mut fs = vec![f("v1080", VideoOnly, "mp4", Some(1080), 4000)];
+                fs.extend(tracks);
+                for (selector, want) in [
+                    ("ba", "original"),
+                    ("ba*", "original"),
+                    ("wa", "original"),
+                    ("bv*+ba", "v1080+original"),
+                    (DEFAULT_SELECTOR, "v1080+original"),
+                    // Asked for, the others are there.
+                    ("ba[language=ar]", "dubbed"),
+                    ("ba[note*=drc]", "levelled"),
+                    ("ba[note$=voice boost]", "boosted"),
+                    ("described", "described"),
+                ] {
+                    let ids: Vec<&str> = fs.iter().map(|f| f.id.as_str()).collect();
+                    let got = pick_from(selector, &fs);
+                    assert_eq!(got.as_deref(), Some(want), "{selector} of {ids:?}");
+                }
+            }
+        }
+
+        // Levelled, the original is still nearer than a dub.
+        let two = tracks([128, 140, 120, 0, 0]);
+        assert_eq!(pick_from("ba", &two[1..3]).as_deref(), Some("levelled"));
+        // Among originals, and among dubs, the bitrate decides as ever.
+        let mut best = tracks([128; 5]).to_vec();
+        best.push(track("better", Some("English original"), "en", 160));
+        best.push(track("worse", None, "en", 48));
+        assert_eq!(pick_from("ba", &best).as_deref(), Some("better"));
+        assert_eq!(pick_from("wa", &best).as_deref(), Some("worse"));
+        let dubs = [
+            track("low", Some("Arabic, dubbed"), "ar", 48),
+            track("high", Some("German, dubbed"), "de", 130),
+            track("mid", Some("Arabic, dubbed"), "ar", 120),
+        ];
+        assert_eq!(pick_from("ba", &dubs).as_deref(), Some("high"));
+        assert_eq!(pick_from("wa", &dubs).as_deref(), Some("low"));
+    }
+
+    #[test]
+    fn a_file_with_the_original_sound_comes_first() {
+        use FormatKind::*;
+        let file = |id: &str, note: &str, height, tbr| Format {
+            note: Some(note.to_owned()),
+            ..f(id, Muxed, "mp4", Some(height), tbr)
+        };
+        let fs = [
+            file("360", "360p", 360, 500),
+            file("360-ar", "360p, dubbed", 360, 510),
+            file("240-ar", "240p, dubbed", 240, 300),
+            file("240", "240p", 240, 310),
+        ];
+        assert_eq!(pick_from("b", &fs).as_deref(), Some("360"));
+        assert_eq!(pick_from("w", &fs).as_deref(), Some("240"));
+        // But a larger picture is what `b` is about.
+        assert_eq!(pick_from("b", &fs[1..]).as_deref(), Some("360-ar"));
     }
 
     #[test]

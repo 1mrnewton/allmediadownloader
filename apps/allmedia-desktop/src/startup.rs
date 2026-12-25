@@ -1,12 +1,16 @@
 //! A start that failed: one small window in place of the main one that says
-//! why, laid out like a dialog.
+//! why, laid out like a dialog. A second start that could not give its links
+//! to the running app says so in the same window.
 
-use std::{fmt::Display, path::PathBuf, process};
+use std::{
+    fmt::{self, Display},
+    path::PathBuf,
+    process,
+};
 
 use gpui::{
-    App, Bounds, Context, Div, FocusHandle, KeyBinding, KeyDownEvent, SharedString, Stateful,
-    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowOptions, div,
-    prelude::*, px, size,
+    App, Bounds, Context, Div, FocusHandle, KeyBinding, KeyDownEvent, Stateful, TitlebarOptions,
+    Window, WindowBackgroundAppearance, WindowBounds, WindowOptions, div, prelude::*, px, size,
 };
 use tracing::error;
 
@@ -30,6 +34,10 @@ const ERROR_LINES: usize = 3;
 pub(crate) enum Cause {
     DataFolder,
     DownloadList,
+    /// Another copy of the app runs, and this one gets nothing out of it.
+    NoAnswer,
+    /// The copy that runs is a build that this one can't talk to.
+    OtherVersion,
 }
 
 impl Cause {
@@ -40,26 +48,78 @@ impl Cause {
                 "The download list can’t be opened. Another copy of the app may be running, \
                  or the file is damaged."
             }
+            Self::NoAnswer => {
+                "The app is already running, but it doesn’t answer. Quit it, then start it again."
+            }
+            Self::OtherVersion => {
+                "Another version of the app is running. Quit it, then start this one again."
+            }
         }
     }
 }
 
-/// A failed start, as the window tells it.
-#[derive(Clone, Debug)]
+/// What the window says.
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Failure {
-    cause: Cause,
-    /// The data folder.
-    folder: PathBuf,
-    /// The raw error.
-    error: String,
+    title: String,
+    sentence: String,
+    /// The data folder, where a look into it can help.
+    folder: Option<PathBuf>,
+    /// The raw error, where there is one.
+    error: Option<String>,
 }
 
 impl Failure {
+    /// The app can't start. `folder` is the data folder.
     pub(crate) fn new(cause: Cause, folder: PathBuf, error: impl Display) -> Self {
         Self {
-            cause,
-            folder,
-            error: error.to_string(),
+            title: format!("{APP_NAME} can’t start"),
+            sentence: cause.sentence().to_owned(),
+            folder: Some(folder),
+            error: Some(error.to_string()),
+        }
+    }
+
+    /// The running app has not taken the links. `why` is a sentence.
+    pub(crate) fn not_added(links: usize, why: impl Into<String>, error: Option<String>) -> Self {
+        let title = if links == 1 {
+            "The link wasn’t added"
+        } else {
+            "The links weren’t added"
+        };
+        Self {
+            title: title.to_owned(),
+            sentence: why.into(),
+            folder: None,
+            error,
+        }
+    }
+
+    /// The links were sent, and nobody knows what became of them.
+    pub(crate) fn not_answered(links: usize) -> Self {
+        let (title, them) = if links == 1 {
+            ("The link may not have been added", "it")
+        } else {
+            ("The links may not have been added", "them")
+        };
+        Self {
+            title: title.to_owned(),
+            sentence: format!(
+                "The running app didn’t answer. Look in its list before adding {them} again."
+            ),
+            folder: None,
+            error: None,
+        }
+    }
+}
+
+/// On one line, for a terminal.
+impl Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}. {}", self.title, self.sentence)?;
+        match &self.error {
+            Some(error) => write!(f, " ({error})"),
+            None => Ok(()),
         }
     }
 }
@@ -114,10 +174,7 @@ fn usual_height() -> f32 {
 }
 
 struct FailedStart {
-    sentence: &'static str,
-    folder: PathBuf,
-    folder_shown: SharedString,
-    error: SharedString,
+    failure: Failure,
     font: &'static str,
     open_folder: FocusHandle,
     quit: FocusHandle,
@@ -133,10 +190,7 @@ impl FailedStart {
         let quit = cx.focus_handle().tab_stop(true).tab_index(1);
         window.focus(&quit);
         Self {
-            sentence: failure.cause.sentence(),
-            folder_shown: paths::shown(&failure.folder).into(),
-            folder: failure.folder,
-            error: failure.error.into(),
+            failure,
             font,
             open_folder: cx.focus_handle().tab_stop(true).tab_index(0),
             quit,
@@ -149,19 +203,25 @@ impl FailedStart {
             (cx.global::<KeyboardNav>().0 && window.is_window_active() && handle.is_focused(window))
                 .then(|| theme::focus_ring(Ring::Outside, R_MD, cx))
         };
-        // Windows says "Exit" for leaving an app.
-        let leave = if cfg!(windows) { "Exit" } else { "Quit" };
+        let open_folder = self.failure.folder.clone().map(|folder| {
+            secondary_button("open-folder", "Open data folder", t)
+                .relative()
+                .track_focus(&self.open_folder)
+                .on_click(move |_, _, cx| log::show_folder(&folder, cx))
+                .children(ring(&self.open_folder, cx))
+        });
+        let leave = match open_folder {
+            // Not "Quit": that would read as quitting the app that runs.
+            None => "Close",
+            // Windows says "Exit" for leaving an app.
+            Some(_) if cfg!(windows) => "Exit",
+            Some(_) => "Quit",
+        };
         div()
             .flex()
             .justify_end()
             .gap(px(SP_8))
-            .child(
-                secondary_button("open-folder", "Open data folder", t)
-                    .relative()
-                    .track_focus(&self.open_folder)
-                    .on_click(cx.listener(|this, _, _, cx| log::show_folder(&this.folder, cx)))
-                    .children(ring(&self.open_folder, cx)),
-            )
+            .children(open_folder)
             .child(
                 ui::primary_button("quit", leave, true, t)
                     .min_w(px(BUTTON_MIN_W))
@@ -176,34 +236,35 @@ impl FailedStart {
 impl Render for FailedStart {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::of(cx);
+        let folder = self.failure.folder.as_deref().map(|folder| {
+            div()
+                .features(theme::features_data())
+                .text_color(t.text_secondary)
+                .child(paths::shown(folder))
+        });
+        let error = self.failure.error.clone().map(|error| {
+            div()
+                .text_color(t.text_tertiary)
+                .line_clamp(ERROR_LINES)
+                .child(error)
+        });
+        let details: Vec<Div> = folder.into_iter().chain(error).collect();
         let content = div()
             .flex_none()
             .w_full()
             .p(px(SP_20))
             .flex()
             .flex_col()
-            .child(div().text(TEXT_LG).child(format!("{APP_NAME} can’t start")))
+            .child(div().text(TEXT_LG).child(self.failure.title.clone()))
             .child(
                 div()
                     .mt(px(SP_8))
                     .text_color(t.text_secondary)
-                    .child(self.sentence),
+                    .child(self.failure.sentence.clone()),
             )
-            .child(
-                div()
-                    .mt(px(SP_12))
-                    .text(TEXT_SM)
-                    .features(theme::features_data())
-                    .text_color(t.text_secondary)
-                    .child(self.folder_shown.clone()),
-            )
-            .child(
-                div()
-                    .text(TEXT_SM)
-                    .text_color(t.text_tertiary)
-                    .line_clamp(ERROR_LINES)
-                    .child(self.error.clone()),
-            )
+            .when(!details.is_empty(), |content| {
+                content.child(div().mt(px(SP_12)).text(TEXT_SM).children(details))
+            })
             .child(self.render_buttons(&t, window, cx).mt(px(SP_20)));
 
         div()
@@ -265,4 +326,69 @@ fn secondary_button(id: &'static str, label: &'static str, t: &Theme) -> Statefu
         .hover(move |s| s.bg(hover).border_color(strong))
         .active(move |s| s.bg(pressed).border_color(strong))
         .child(label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_cause_has_a_plain_sentence_of_its_own() {
+        let causes = [
+            Cause::DataFolder,
+            Cause::DownloadList,
+            Cause::NoAnswer,
+            Cause::OtherVersion,
+        ];
+        let failures = causes.map(|cause| Failure::new(cause, "/data".into(), "os error 13"));
+        for (at, failure) in failures.iter().enumerate() {
+            assert_eq!(failure.title, "All Media Downloader can’t start");
+            // The raw error stands apart from it, and under the folder.
+            assert!(!failure.sentence.contains("os error"));
+            assert_eq!(failure.error.as_deref(), Some("os error 13"));
+            assert_eq!(failure.folder.as_deref(), Some("/data".as_ref()));
+            check(failure);
+            assert!(
+                failures[..at]
+                    .iter()
+                    .all(|f| f.sentence != failure.sentence)
+            );
+        }
+    }
+
+    #[test]
+    fn links_that_were_not_handed_over_are_counted_right() {
+        let titles = |links| {
+            let failures = [
+                Failure::not_added(links, "The app is closing.", None),
+                Failure::not_answered(links),
+            ];
+            failures.iter().for_each(check);
+            // The folder is that of the running app, and it is in order.
+            assert!(failures.iter().all(|f| f.folder.is_none()));
+            failures.map(|f| f.title)
+        };
+        assert_eq!(
+            titles(1),
+            ["The link wasn’t added", "The link may not have been added"]
+        );
+        assert_eq!(
+            titles(2),
+            [
+                "The links weren’t added",
+                "The links may not have been added"
+            ]
+        );
+    }
+
+    /// The rules of the interface's words.
+    fn check(failure: &Failure) {
+        let (title, sentence) = (&failure.title, &failure.sentence);
+        assert!(!title.ends_with('.'), "{title}");
+        assert!(sentence.ends_with('.'), "{sentence}");
+        let text = format!("{title} {sentence}").to_lowercase();
+        for word in ["'", "!", "invalid", "error", "please", "unexpected"] {
+            assert!(!text.contains(word), "{word} is in {text}");
+        }
+    }
 }

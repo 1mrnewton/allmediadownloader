@@ -1,9 +1,12 @@
-//! BitTorrent: its data formats and messages, and a client for trackers.
+//! BitTorrent: its data formats and messages, the pieces on disk, and a client
+//! for trackers.
 //!
-//! Everything but the tracker client works on bytes the caller already
-//! holds: it opens no file, socket or clock and needs no async runtime. The
-//! client is behind the cargo feature `net`, which is on by default. Without
-//! that feature the crate does no I/O at all and depends on `ring` only.
+//! Two parts do I/O. [`storage`] reads and writes files, with functions that
+//! block. The tracker client uses the network and tokio; it is behind the
+//! cargo feature `net`, which is on by default. Everything else works on
+//! bytes the caller already holds: it opens no file, socket or clock. Without
+//! `net` nothing needs an async runtime, and the crate depends only on `ring`,
+//! for SHA-1 and random numbers, and `icu_normalizer`, to compare file names.
 //!
 //! - [`bencode`]: the encoding every BitTorrent structure uses. A decoder
 //!   that borrows from its input and keeps the exact bytes of every value,
@@ -14,6 +17,13 @@
 //! - [`tracker`]: what clients and trackers say to each other over HTTP and
 //!   UDP, the order trackers are asked in, and with the feature `net` the
 //!   `Announcer`, which does the asking.
+//! - [`peer`]: the peer wire protocol (BEP 3) with the fast extension
+//!   (BEP 6), the extension protocol (BEP 10) and metadata exchange (BEP 9),
+//!   as messages and state without sockets.
+//! - [`picker`]: which block to ask which peer for.
+//! - [`storage`]: pieces on disk. Which part of which file a block belongs
+//!   to, writing and reading blocks, checking pieces, and finding out what is
+//!   there already.
 //!
 //! They share [`InfoHash`], the 20-byte name of a torrent, and [`PeerId`],
 //! the 20-byte name of a client.
@@ -36,8 +46,9 @@
 //! ```
 //!
 //! All input is treated as hostile: decoding never panics, nesting is
-//! bounded, lengths are checked before use, and a torrent whose paths try to
-//! leave its folder is refused. See each module for what is accepted.
+//! bounded, lengths are checked before use, a torrent whose paths try to
+//! leave its folder is refused, and no link in that folder is followed out of
+//! it. See each module for what is accepted.
 
 pub mod bencode;
 pub mod dht;

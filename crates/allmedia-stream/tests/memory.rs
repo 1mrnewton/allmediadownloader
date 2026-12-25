@@ -1,4 +1,4 @@
-//! How much memory a hostile playlist can make a plan or a fetch use at the
+//! How much memory a hostile playlist or manifest can make a plan or a fetch use at the
 //! default limits.
 //!
 //! Each case is a playlist built to take as much as the limits let through.
@@ -12,12 +12,16 @@ mod support;
 
 use std::{path::PathBuf, process::Command, sync::Arc};
 
-use allmedia_stream::{FetchOptions, Limits, StreamError, StreamRequest, Url, fetch, plan};
+use allmedia_stream::{FetchOptions, Limits, StreamError, StreamRequest, Url, dash, fetch, plan};
 use support::{Reply, Server, playlist};
 
 const MB: u64 = 1_000_000;
 /// The bound the README states.
 const MOST: u64 = 200 * MB;
+/// The one kind of manifest that takes more, and its bound: hundreds of
+/// thousands of elements with nothing but attributes, which are all kept
+/// until the manifest is read.
+const MOST_FOR_ATTRIBUTES: u64 = 350 * MB;
 /// The default of `Limits::max_resolved_bytes`.
 const BUDGET: usize = 64 * 1024 * 1024;
 
@@ -30,7 +34,17 @@ async fn measured() {
         return;
     };
     let request = StreamRequest::new(Url::parse(&link).unwrap());
+    let is_dash = link.ends_with(".mpd");
     let result = match std::env::var("MEMORY_TEST_FOLDER") {
+        Err(_) if is_dash => dash::plan(&support::net(), &request, &Limits::default())
+            .await
+            .map(|_| ()),
+        Ok(folder) if is_dash => {
+            let (net, folder) = (support::net(), PathBuf::from(folder));
+            dash::fetch(&net, &request, "v", &folder, &FetchOptions::default())
+                .await
+                .map(|_| ())
+        }
         Err(_) => plan(&support::net(), &request, &Limits::default())
             .await
             .map(|_| ()),
@@ -283,5 +297,120 @@ async fn a_link_as_long_as_a_playlist_is_refused_before_it_is_written_out() {
         println!("{name}: {ended}, {} MB", size / MB);
         assert!(ended.starts_with("the link on line "), "{name}: {ended}");
         assert!(size < MOST / 2, "{name}: a plan took {size} bytes");
+    }
+}
+
+/// DASH manifests that use the limits up, with the length of the address each
+/// is served at. All have the track `v`.
+fn manifests() -> Vec<(&'static str, usize, String)> {
+    const SEGMENTS: usize = 100_000;
+    let whole = |inside: &str| {
+        format!("<MPD mediaPresentationDuration='PT{SEGMENTS}S'><Period>{inside}</Period></MPD>")
+    };
+    let set = |inside: &str| {
+        whole(&format!(
+            "<AdaptationSet mimeType='video/mp4'>{inside}</AdaptationSet>"
+        ))
+    };
+    let track = |inside: &str| set(&format!("<Representation id='v'>{inside}</Representation>"));
+    let others = |count: usize, inside: &str| {
+        let others = (0..count)
+            .map(|index| format!("<Representation id='r{index}'>{inside}</Representation>"));
+        format!(
+            "<Representation id='v'>{inside}</Representation>{}",
+            others.collect::<String>()
+        )
+    };
+    let template = "<SegmentTemplate media='$Number%09d$' duration='1'/>";
+    let list = "<SegmentURL media='s' mediaRange='1-2'/>".repeat(SEGMENTS);
+    let runs = "<S d='1'/>".repeat(SEGMENTS);
+    let few_runs = "<S d='1'/>".repeat(46);
+    let codecs = vec!["a".repeat(60); 16].join(",");
+    vec![
+        ("a template", 330, track(template)),
+        (
+            "a list",
+            330,
+            track(&format!("<SegmentList>{list}</SegmentList>")),
+        ),
+        (
+            "a timeline",
+            330,
+            track(&format!(
+                "<SegmentTemplate media='$Time$'><SegmentTimeline>{runs}</SegmentTimeline></SegmentTemplate>"
+            )),
+        ),
+        (
+            "an address for every track",
+            1_600,
+            set(&others(9_990, "<BaseURL>v</BaseURL>")),
+        ),
+        (
+            "a timeline for every track",
+            300,
+            set(&others(
+                9_990,
+                &format!(
+                    "<SegmentTemplate media='$Time$'><SegmentTimeline>{few_runs}</SegmentTimeline></SegmentTemplate>"
+                ),
+            )),
+        ),
+        (
+            "codecs for every track",
+            300,
+            whole(&format!(
+                "<AdaptationSet mimeType='video/mp4' codecs='{codecs}'>{template}{}</AdaptationSet>",
+                others(9_990, "")
+            )),
+        ),
+        (
+            "attributes",
+            300,
+            track(&format!(
+                "{}{template}",
+                "<x a='' b='' c='' d='' e='' f='' g='' h='' i='' j='' k='' l='' m='' n='' o='' p=''/>".repeat(190_000)
+            )),
+        ),
+        (
+            "text",
+            300,
+            track(&format!("<x>{}</x>{template}", "&amp;".repeat(3_300_000))),
+        ),
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dash_manifest_at_the_default_limits_stays_in_bounds() {
+    for (name, address, text) in manifests() {
+        assert!(text.len() <= 16 * 1024 * 1024, "{name}: {}", text.len());
+        let server = Server::start(move |request| {
+            if request.path().ends_with(".mpd") {
+                Reply::ok(text.as_str())
+            } else {
+                Reply::status(403)
+            }
+        })
+        .await;
+        let around = server.url("/").as_str().len() + "/i.mpd".len();
+        let link = server.url(&format!("/{}/i.mpd", "d".repeat(address - around)));
+        let folder = support::folder("memory-dash");
+        for (what, folder, end) in [
+            ("plan", None, "planned"),
+            // Refused at the first piece, with all of the list made.
+            ("fetch", Some(folder.clone()), "expired"),
+        ] {
+            let link = link.clone();
+            let measured = tokio::task::spawn_blocking(move || measure(&link, folder.as_ref()));
+            let (ended, size) = measured.await.unwrap();
+            println!("{name}: {what} {ended}, {} MB", size / MB);
+            assert_eq!(ended, end, "{name}: a {what}");
+            let most = if name == "attributes" {
+                MOST_FOR_ATTRIBUTES
+            } else {
+                MOST
+            };
+            assert!(size < most, "{name}: a {what} took {size} bytes");
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }

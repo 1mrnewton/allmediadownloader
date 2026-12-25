@@ -286,6 +286,14 @@ fn only_what_is_in_every_period() {
 }
 
 #[test]
+fn a_clear_encoding_beside_a_protected_one_in_the_same_set() {
+    let protected =
+        representation("dark", "").replace("<BaseURL>", &format!("{WIDEVINE}<BaseURL>"));
+    let both = set("video/mp4", &(protected + &representation("clear", "")));
+    assert_eq!(ids(&dash(&mpd(&[both]))), ["dash-clear"]);
+}
+
+#[test]
 fn an_id_that_means_something_else_in_another_period() {
     let avc = r#"codecs="avc1.64001f""#;
     let first = set(

@@ -3,7 +3,10 @@
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url,
     types::{Author, Format, FormatKind, MediaInfo, Protocol, Thumbnail},
-    util::{ext_from_mime, link, new_format, new_media, number, text, unix_time},
+    util::{
+        DESCRIBED, DUBBED, LEVELLED, VOICE_BOOST, ext_from_mime, is_noted, link, new_format,
+        new_media, number, percent_decode, query_value, rfc3339, small_number, text,
+    },
 };
 use serde_json::Value;
 
@@ -37,7 +40,13 @@ fn classify(url: &Url) -> Option<Link> {
         return None;
     }
     let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
-    let parts: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
+    // The `@` of a channel's name may come escaped (`/%40name`).
+    let parts: Vec<String> = url
+        .path_segments()?
+        .filter(|s| !s.is_empty())
+        .map(percent_decode)
+        .collect();
+    let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
     if matches!(host.as_str(), "youtu.be" | "www.youtu.be") {
         return match parts.as_slice() {
             [id] => video(id),
@@ -47,20 +56,17 @@ fn classify(url: &Url) -> Option<Link> {
     if !is_site(&host) {
         return None;
     }
-    let param = |name: &str| {
-        url.query_pairs()
-            .find(|(key, value)| key == name && !value.is_empty())
-            .map(|(_, value)| value.into_owned())
-    };
     match parts.as_slice() {
         // A video that is part of a list is still the one video.
-        ["watch"] => match param("v") {
+        ["watch"] => match query_value(url, "v") {
             Some(id) => video(&id),
-            None => param("list").map(|_| Link::List),
+            None => query_value(url, "list").map(|_| Link::List),
         },
         ["embed", "videoseries" | "live_stream"] => Some(Link::List),
         ["shorts" | "embed" | "live" | "v" | "e", id] => video(id),
         ["playlist" | "results"] => Some(Link::List),
+        // The music site has a search page of its own.
+        ["search"] if host == "music.youtube.com" => Some(Link::List),
         [
             "channel" | "c" | "user" | "feed" | "hashtag" | "browse",
             _,
@@ -168,17 +174,17 @@ fn player_data(page: &str, marker: &str) -> Option<Value> {
 /// Reads a player reply. No I/O.
 fn from_reply(reply: &Value, id: &str) -> Result<Extraction, ExtractError> {
     let Reading { media, left_out } = read(reply, id)?;
+    // Before what is only not supported yet: protected videos never will be.
+    if media.formats.is_empty() && left_out.all_protected() {
+        return Err(ExtractError::Drm);
+    }
     if media.is_live {
         return Err(ExtractError::NotSupported("YouTube live streams"));
     }
     if media.formats.is_empty() {
         // Nothing is made up: a video without a link that can be fetched
         // is one we can't download yet.
-        return Err(if left_out.all_protected() {
-            ExtractError::Drm
-        } else {
-            ExtractError::NotSupported("YouTube videos")
-        });
+        return Err(ExtractError::NotSupported("YouTube videos"));
     }
     Ok(Extraction::Media(Box::new(media)))
 }
@@ -234,7 +240,7 @@ fn read(reply: &Value, id: &str) -> Result<Reading, ExtractError> {
     let page = Url::parse(&format!("https://www.youtube.com/watch?v={id}"))
         .map_err(|e| ExtractError::parse(ID, format!("video id: {e}")))?;
     let title = text(&details["title"])
-        .or_else(|| text(&micro["title"]["simpleText"]))
+        .or_else(|| shown_text(&micro["title"]))
         .unwrap_or_else(|| format!("YouTube video {id}"));
 
     let (formats, left_out) = formats(&reply["streamingData"]);
@@ -243,7 +249,7 @@ fn read(reply: &Value, id: &str) -> Result<Reading, ExtractError> {
     media.description = text(&details["shortDescription"]);
     media.timestamp = [&micro["uploadDate"], &micro["publishDate"]]
         .into_iter()
-        .find_map(|time| written_time(time.as_str()?));
+        .find_map(|time| rfc3339(time.as_str()?));
     // A running live stream says 0.
     media.duration_ms =
         positive(&details["lengthSeconds"]).and_then(|seconds| seconds.checked_mul(1000));
@@ -257,16 +263,28 @@ fn read(reply: &Value, id: &str) -> Result<Reading, ExtractError> {
 fn formats(streaming: &Value) -> (Vec<Format>, LeftOut) {
     let mut left_out = LeftOut::default();
     let mut found: Vec<(Rank, Format)> = Vec::new();
+    let entries = |list: &str| streaming[list].as_array().into_iter().flatten();
+    // Where the player gets licences for the video. Then all of it is
+    // protected, whether its entries say so or not.
+    if names_any(&streaming["licenseInfos"]) {
+        let listed = entries("adaptiveFormats").chain(entries("formats")).count();
+        left_out.protected = listed.max(1);
+        return (Vec::new(), left_out);
+    }
+    let names_original = entries("adaptiveFormats")
+        .chain(entries("formats"))
+        .any(|entry| track_name_has(entry, "original"));
     for (list, has_both) in [("adaptiveFormats", false), ("formats", true)] {
-        for entry in streaming[list].as_array().into_iter().flatten() {
+        for entry in entries(list) {
             match entry_link(entry) {
                 // The same id twice: the first stays, so the id keeps
                 // naming one encoding.
                 Ok(url) => {
-                    if let Some(format) = format(entry, url, has_both)
+                    let origin = origin(entry, names_original);
+                    if let Some(format) = format(entry, url, has_both, origin)
                         && !found.iter().any(|(_, f)| f.id == format.id)
                     {
-                        found.push((rank(entry, &format), format));
+                        found.push((rank(&format), format));
                     }
                 }
                 Err(why) => left_out.count(why),
@@ -296,13 +314,8 @@ fn formats(streaming: &Value) -> (Vec<Format>, LeftOut) {
 
 /// The link of one encoding, if it can be fetched as it is.
 fn entry_link(entry: &Value) -> Result<Url, Missing> {
-    // The DRM systems an encoding is under. Anything but "none" counts.
-    let protected = match &entry["drmFamilies"] {
-        Value::Null => false,
-        Value::Array(systems) => !systems.is_empty(),
-        _ => true,
-    };
-    if protected {
+    // The DRM systems an encoding is under.
+    if names_any(&entry["drmFamilies"]) {
         return Err(Missing::Protected);
     }
     if let Some(url) = link(&entry["url"]) {
@@ -319,6 +332,16 @@ fn entry_link(entry: &Value) -> Result<Url, Missing> {
         return Err(Missing::PlayerCode);
     }
     Err(Missing::NoLink)
+}
+
+/// Whether a field that lists DRM systems or licences names any. Whatever is
+/// not plainly "none" counts.
+fn names_any(listed: &Value) -> bool {
+    match listed {
+        Value::Null => false,
+        Value::Array(names) => !names.is_empty(),
+        _ => true,
+    }
 }
 
 /// Whether the link has a parameter `n`, which the site's player rewrites
@@ -344,9 +367,36 @@ fn manifest_link(value: &Value) -> Option<Result<Url, Missing>> {
     })
 }
 
+/// Whether the site's name for the sound track of an entry has this word, as
+/// in "English (US) original". The names are in the language asked for.
+fn track_name_has(entry: &Value, word: &str) -> bool {
+    text(&entry["audioTrack"]["displayName"]).is_some_and(|n| n.to_lowercase().contains(word))
+}
+
+/// The word for a sound track that is not the video's original. The site calls
+/// the original so in its name (`names_original`). Where no track is, all
+/// there is to go by is the track the site would play first; that may be a dub
+/// in the visitor's language, so the name counts for more.
+fn origin(entry: &Value, names_original: bool) -> Option<&'static str> {
+    let track = &entry["audioTrack"];
+    if !track.is_object() {
+        return None;
+    }
+    if track_name_has(entry, "descriptive") {
+        return Some(DESCRIBED);
+    }
+    let original = if names_original {
+        track_name_has(entry, "original")
+    } else {
+        track["audioIsDefault"] != false
+    };
+    (!original).then_some(DUBBED)
+}
+
 /// One entry of `formats` (`has_both`: sound and picture) or
-/// `adaptiveFormats`.
-fn format(entry: &Value, url: Url, has_both: bool) -> Option<Format> {
+/// `adaptiveFormats`. `origin` is the word for a track that is not the
+/// original.
+fn format(entry: &Value, url: Url, has_both: bool, origin: Option<&str>) -> Option<Format> {
     let itag = text(&entry["itag"])?;
     // `video/mp4; codecs="avc1.42001E, mp4a.40.2"`
     let mime = entry["mimeType"].as_str()?;
@@ -374,9 +424,9 @@ fn format(entry: &Value, url: Url, has_both: bool) -> Option<Format> {
     // the evened-out and the boosted-voice variant of a track.
     let track = text(&entry["audioTrack"]["id"]);
     let variant = if entry["isDrc"] == true {
-        Some(("drc", "DRC"))
+        Some(("drc", LEVELLED))
     } else if entry["isVb"] == true {
-        Some(("vb", "voice boost"))
+        Some(("vb", VOICE_BOOST))
     } else {
         None
     };
@@ -393,7 +443,7 @@ fn format(entry: &Value, url: Url, has_both: bool) -> Option<Format> {
     } else {
         text(&entry["qualityLabel"])
     };
-    let note: Vec<&str> = [label.as_deref(), variant.map(|(_, name)| name)]
+    let note: Vec<&str> = [label.as_deref(), origin, variant.map(|(_, word)| word)]
         .into_iter()
         .flatten()
         .collect();
@@ -441,25 +491,25 @@ fn positive(v: &Value) -> Option<u64> {
 }
 
 fn small(v: &Value) -> Option<u32> {
-    positive(v).and_then(|n| u32::try_from(n).ok())
+    small_number(v).filter(|n| *n > 0)
 }
 
 /// Where a format stands among the others, worst first.
-type Rank = (u8, bool, u32, u32, u32);
+type Rank = (u8, bool, bool, u32, u32, u32);
 
-fn rank(entry: &Value, format: &Format) -> Rank {
+fn rank(format: &Format) -> Rank {
     let kind = match format.kind {
         FormatKind::AudioOnly => 0,
         FormatKind::VideoOnly => 1,
         FormatKind::Muxed => 2,
     };
-    // The sound as uploaded comes after its variants and the dubbed tracks.
-    let as_uploaded = entry["isDrc"] != true
-        && entry["isVb"] != true
-        && entry["audioTrack"]["audioIsDefault"] != false;
+    // The sound as uploaded comes after its variants, and those after the
+    // other tracks, as the selector ranks them.
+    let without = |words: [&str; 2]| !words.iter().any(|w| is_noted(format, w));
     (
         kind,
-        as_uploaded,
+        without([DUBBED, DESCRIBED]),
+        without([LEVELLED, VOICE_BOOST]),
         format.height.unwrap_or(0),
         format.fps.map_or(0, |fps| fps as u32),
         format.tbr_kbps.unwrap_or(0),
@@ -502,35 +552,15 @@ fn thumbnails(lists: &[&Value]) -> Vec<Thumbnail> {
     found
 }
 
-/// Unix seconds from a time such as `2005-04-23T20:31:52-07:00`.
-fn written_time(s: &str) -> Option<i64> {
-    let (date, clock) = s.trim().split_once('T')?;
-    let (clock, zone) = clock.split_at(clock.find(['Z', '+', '-'])?);
-    // Fractions of a second are dropped.
-    let clock = clock.split('.').next()?;
-    let offset = match zone.split_at(1) {
-        ("Z", "") => 0,
-        (sign, zone) => {
-            let [hours, minutes] = whole_numbers(zone, ':')?;
-            let seconds = hours * 3600 + minutes * 60;
-            if sign == "-" { -seconds } else { seconds }
-        }
-    };
-    let [year, month, day] = whole_numbers(date, '-')?;
-    let [hour, minute, second] = whole_numbers(clock, ':')?;
-    Some(unix_time((year, month, day), (hour, minute, second))? - offset)
-}
-
-/// Exactly `N` numbers of one to four digits with `by` between them.
-fn whole_numbers<const N: usize>(s: &str, by: char) -> Option<[i64; N]> {
-    let numbers: Option<Vec<i64>> = s
-        .split(by)
-        .map(|n| {
-            let digits = (1..=4).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit());
-            digits.then(|| n.parse().ok()).flatten()
-        })
-        .collect();
-    numbers?.try_into().ok()
+/// A text the site shows, which it writes whole (`simpleText`) or, where a
+/// part is a link or stands out, in pieces (`runs`).
+fn shown_text(v: &Value) -> Option<String> {
+    text(&v["simpleText"]).or_else(|| {
+        let pieces = v["runs"].as_array()?.iter();
+        let whole: String = pieces.filter_map(|piece| piece["text"].as_str()).collect();
+        let whole = whole.trim();
+        (!whole.is_empty()).then(|| whole.to_owned())
+    })
 }
 
 /// Whether the site lets the video play, and if not, why not.
@@ -545,7 +575,7 @@ fn refusal(status: &Value) -> Result<(), ExtractError> {
             &screen["playerInterstitialRenderer"]["content"]["interstitialViewModel"]["description"]
                 ["content"],
         )
-        .or_else(|| text(&screen["playerErrorMessageRenderer"]["subreason"]["simpleText"]))
+        .or_else(|| shown_text(&screen["playerErrorMessageRenderer"]["subreason"]))
         .unwrap_or_default();
     let said = |words: &str| {
         [&reason, &detail]
@@ -594,6 +624,7 @@ fn refusal(status: &Value) -> Result<(), ExtractError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use allmedia_extract::{Selection, Selector};
     use serde_json::json;
 
     fn url(s: &str) -> Url {
@@ -607,7 +638,7 @@ mod tests {
     const PAGE: &str = include_str!("../tests/fixtures/youtube/watch-page.html");
     const AGE: &str = include_str!("../tests/fixtures/youtube/age.json");
     const COUNTRY: &str = include_str!("../tests/fixtures/youtube/country.json");
-    const DUBBED: &str = include_str!("../tests/fixtures/youtube/dubbed.json");
+    const WITH_DUBS: &str = include_str!("../tests/fixtures/youtube/dubbed.json");
     const GONE: &str = include_str!("../tests/fixtures/youtube/gone.json");
     const LIVE: &str = include_str!("../tests/fixtures/youtube/live.json");
     const LIVE_ENDED: &str = include_str!("../tests/fixtures/youtube/live-ended.json");
@@ -660,6 +691,14 @@ mod tests {
             "https://www.youtube.com/hashtag/zoo",
             "https://music.youtube.com/playlist?list=PL0123456789",
             "https://music.youtube.com/browse/MPREb_0123456789",
+            "https://music.youtube.com/search?q=zoo",
+            "https://music.youtube.com/search?q=zoo+sounds&params=abc",
+            "https://music.youtube.com/@jawed",
+            "https://www.youtube.com/%40jawed",
+            "https://www.youtube.com/%40jawed/videos",
+            "https://m.youtube.com/%40jawed?si=abc",
+            // A name in another script.
+            "https://www.youtube.com/%40%E3%81%82%E3%81%84",
         ] {
             assert_eq!(classify(&url(link)), Some(Link::List), "{link}");
         }
@@ -678,6 +717,12 @@ mod tests {
             "https://www.youtube.com/shorts/",
             "https://www.youtube.com/feed",
             "https://www.youtube.com/@",
+            "https://www.youtube.com/%40",
+            // Escaped twice, it names nobody.
+            "https://www.youtube.com/%2540jawed",
+            // Only the music site has this page.
+            "https://www.youtube.com/search?q=zoo",
+            "https://music.youtube.com/search/zoo",
             "https://www.youtube.com/clip/UgkxjNQXAC9IVRw",
             "https://notyoutube.com/watch?v=jNQXAC9IVRw",
             "https://youtube.com.example.org/watch?v=jNQXAC9IVRw",
@@ -793,16 +838,46 @@ mod tests {
             ),
             ExtractError::GeoBlocked
         ));
-        // The older place for the longer reason.
-        let screen = json!({ "playerErrorMessageRenderer": { "subreason": { "simpleText":
-            "The uploader has not made this video available in your country" } } });
-        assert!(matches!(
+        // The older place for the longer reason, whole and in pieces.
+        let with_subreason = |subreason: Value| {
             refused(
                 json!({ "status": "UNPLAYABLE", "reason": "Video unavailable",
-                "errorScreen": screen })
-            ),
-            ExtractError::GeoBlocked
+                "errorScreen": { "playerErrorMessageRenderer": { "subreason": subreason } } }),
+            )
+        };
+        for subreason in [
+            json!({ "simpleText":
+                "The uploader has not made this video available in your country" }),
+            json!({ "runs": [
+                { "text": "The uploader has not made this video " },
+                { "text": "available in your country", "bold": true },
+            ] }),
+        ] {
+            assert!(matches!(
+                with_subreason(subreason),
+                ExtractError::GeoBlocked
+            ));
+        }
+        assert!(matches!(
+            with_subreason(json!({ "runs": [
+                { "text": "This video requires payment to watch. " },
+                { "text": "Learn more", "navigationEndpoint": {} },
+                { "text": "." },
+            ] })),
+            ExtractError::Refused(why)
+                if why == "This video requires payment to watch. Learn more"
         ));
+        // Nothing in the pieces: the short reason is all there is.
+        for empty in [
+            json!({ "runs": [] }),
+            json!({ "runs": [{ "text": " " }, { "icon": 1 }] }),
+            json!({ "runs": "This" }),
+        ] {
+            assert!(matches!(
+                with_subreason(empty),
+                ExtractError::Refused(why) if why == "Video unavailable"
+            ));
+        }
         assert!(matches!(
             refused(json!({ "status": "ERROR",
                 "reason": "This video has been removed by the uploader" })),
@@ -923,41 +998,11 @@ mod tests {
     }
 
     #[test]
-    fn times() {
-        for (written, want) in [
-            ("1970-01-01T00:00:00Z", 0),
-            ("2005-04-23T20:31:52-07:00", 1_114_313_512),
-            ("2026-11-03T01:54:25-08:00", 1_793_699_665),
-            ("2024-03-01T05:30:00+05:30", 1_709_251_200),
-            ("2000-12-31T23:59:59.75Z", 978_307_199),
-        ] {
-            assert_eq!(written_time(written), Some(want), "{written}");
-        }
-        for bad in [
-            "",
-            "yesterday",
-            "2005-04-23",
-            "2005-04-23T20:31:52",
-            "2005-13-23T20:31:52Z",
-            "2005-02-29T20:31:52Z",
-            "2005-04-23T25:31:52Z",
-            "2005-04-23T20:31Z",
-            "2005-04-23T20:31:52+07",
-            "2005-04-23T20:31:52Z+",
-            "2005-04-23T20:31:52+9999999999999999:00",
-            "9999999999999999999-04-23T20:31:52Z",
-            "2005-04-23T20:31:52é",
-        ] {
-            assert_eq!(written_time(bad), None, "{bad}");
-        }
-    }
-
-    #[test]
     fn as_answered_no_encoding_has_a_link() {
         for (fixture, id, listed) in [
             (VIDEO, "jNQXAC9IVRw", 14),
             (SHORT, "BGQWPY4IigY", 24),
-            (DUBBED, "0e3GPea1Tyg", 19),
+            (WITH_DUBS, "0e3GPea1Tyg", 19),
         ] {
             let reading = read(&reply(fixture), id).expect("video");
             assert!(reading.media.formats.is_empty(), "{id}");
@@ -1088,7 +1133,7 @@ mod tests {
     #[test]
     fn sound_tracks_have_their_language() {
         // As answered the entries have no links; give each a plain one.
-        let mut dubbed = reply(DUBBED);
+        let mut dubbed = reply(WITH_DUBS);
         let entries = dubbed["streamingData"]["adaptiveFormats"]
             .as_array_mut()
             .expect("entries");
@@ -1105,7 +1150,7 @@ mod tests {
         let by_id = |id: &str| media.formats.iter().find(|f| f.id == id).expect("format");
         let arabic = by_id("140-ar.3");
         assert_eq!(arabic.language.as_deref(), Some("ar"));
-        assert_eq!(arabic.note.as_deref(), Some("Arabic"));
+        assert_eq!(arabic.note.as_deref(), Some("Arabic, dubbed"));
         assert_eq!(by_id("251-zh-Hans.3").language.as_deref(), Some("zh-Hans"));
         let original = by_id("251-en-US.4");
         assert_eq!(original.language.as_deref(), Some("en-US"));
@@ -1145,8 +1190,64 @@ mod tests {
             .map(|f| f.id.as_str())
             .collect();
         assert_eq!(sound.len(), 14);
+        assert!(sound[..8].iter().all(|id| id.ends_with(".3")));
+        assert!(sound[8..12].iter().all(|id| id.contains("-en-US.4-")));
         assert!(sound[12..].iter().all(|id| id.ends_with("-en-US.4")));
         assert_eq!(media.formats.last().map(|f| f.height), Some(Some(1080)));
+
+        // The original is picked, although a dub has the highest bitrate.
+        let sound = media
+            .formats
+            .iter()
+            .filter(|f| f.kind == FormatKind::AudioOnly);
+        let highest = sound.max_by_key(|f| f.tbr_kbps).expect("sound");
+        assert_eq!(highest.id, "251-ar.3");
+        let pick = |selector: &str| {
+            let selector = Selector::parse(selector).expect("selector");
+            match selector.select(&media.formats, media.duration_ms) {
+                Some(Selection::Single(f)) => f.id.clone(),
+                Some(Selection::Merge { video, audio }) => format!("{}+{}", video.id, audio.id),
+                None => panic!("nothing picked"),
+            }
+        };
+        assert_eq!(pick("ba"), "140-en-US.4");
+        assert_eq!(pick("ba[ext=webm]"), "251-en-US.4");
+        assert_eq!(pick("bv*+ba"), "137+140-en-US.4");
+        assert_eq!(pick("ba[ext=webm][language=ar]"), "251-ar.3");
+    }
+
+    #[test]
+    fn tracks_that_are_not_the_original() {
+        let entry = |name: Value, default: Value| {
+            json!({ "audioTrack":
+                { "id": "en.4", "displayName": name, "audioIsDefault": default } })
+        };
+        for (entry, names_original, want) in [
+            // The name decides, whichever track the site would play first.
+            (entry("Japanese original".into(), false.into()), true, None),
+            (entry("English".into(), true.into()), true, Some(DUBBED)),
+            (entry(Value::Null, true.into()), true, Some(DUBBED)),
+            // No track is called the original.
+            (entry("English".into(), true.into()), false, None),
+            (entry("Arabic".into(), false.into()), false, Some(DUBBED)),
+            (entry("English".into(), Value::Null), false, None),
+            // Its own kind, in the original's language or not.
+            (
+                entry("English descriptive".into(), false.into()),
+                true,
+                Some(DESCRIBED),
+            ),
+            (
+                entry("English (US) Descriptive".into(), true.into()),
+                false,
+                Some(DESCRIBED),
+            ),
+            // The only sound there is.
+            (json!({}), false, None),
+            (json!({}), true, None),
+        ] {
+            assert_eq!(origin(&entry, names_original), want, "{entry}");
+        }
     }
 
     #[test]
@@ -1169,6 +1270,50 @@ mod tests {
         streaming["dashManifestUrl"] = "https://media.example/manifest/dash/n/abc".into();
         assert!(matches!(
             from_reply(&with_links, "jNQXAC9IVRw"),
+            Err(ExtractError::Drm)
+        ));
+    }
+
+    /// The licences of a video stand beside its encodings. No reply seen had
+    /// them; this is `VIDEO` and the one with links, with the field added.
+    #[test]
+    fn a_video_that_takes_a_licence() {
+        let licences = json!([{ "drmFamily": "WIDEVINE",
+            "url": "https://media.example/licence" }]);
+        for (fixture, listed) in [(VIDEO, 14), (WITH_LINKS, 17)] {
+            let mut licensed = reply(fixture);
+            licensed["streamingData"]["licenseInfos"] = licences.clone();
+            let reading = read(&licensed, "jNQXAC9IVRw").expect("video");
+            // Links and manifests are there, and none of them is offered.
+            assert!(reading.media.formats.is_empty());
+            let all = LeftOut {
+                protected: listed,
+                ..LeftOut::default()
+            };
+            assert_eq!(reading.left_out, all);
+            assert!(matches!(
+                from_reply(&licensed, "jNQXAC9IVRw"),
+                Err(ExtractError::Drm)
+            ));
+            // A field that lists none says nothing.
+            licensed["streamingData"]["licenseInfos"] = json!([]);
+            let without = read(&reply(fixture), "jNQXAC9IVRw").expect("video");
+            let empty = read(&licensed, "jNQXAC9IVRw").expect("video");
+            assert_eq!(empty.left_out, without.left_out);
+            assert_eq!(empty.media.formats, without.media.formats);
+        }
+
+        // Also where nothing else is listed, and for a live stream.
+        let bare = json!({ "playabilityStatus": { "status": "OK" },
+            "streamingData": { "licenseInfos": licences } });
+        assert!(matches!(
+            from_reply(&bare, "jNQXAC9IVRw"),
+            Err(ExtractError::Drm)
+        ));
+        let mut live = reply(LIVE);
+        live["streamingData"]["licenseInfos"] = licences;
+        assert!(matches!(
+            from_reply(&live, "4t4AQ15yj1M"),
             Err(ExtractError::Drm)
         ));
     }
@@ -1267,7 +1412,7 @@ mod tests {
         // An entry under `formats` has sound and picture, however its
         // codecs are written.
         let entry = json!({ "itag": 18, "mimeType": "video/mp4", "bitrate": 499_600 });
-        let format = format(&entry, link(), true).expect("format");
+        let format = format(&entry, link(), true, None).expect("format");
         assert_eq!(format.kind, FormatKind::Muxed);
         assert_eq!((format.vcodec, format.acodec), (None, None));
         assert_eq!(format.tbr_kbps, Some(500));
@@ -1275,7 +1420,7 @@ mod tests {
 
         let entry =
             json!({ "itag": "36", "mimeType": "video/3gpp; codecs=\"mp4v.20.3, mp4a.40.2\"" });
-        let format = super::format(&entry, link(), false).expect("format");
+        let format = super::format(&entry, link(), false, None).expect("format");
         assert_eq!((format.id.as_str(), format.ext.as_str()), ("36", "3gp"));
         assert_eq!(format.kind, FormatKind::Muxed);
         assert_eq!(format.acodec.as_deref(), Some("mp4a.40.2"));
@@ -1287,7 +1432,7 @@ mod tests {
             json!({ "itag": 18 }),
             json!({ "itag": 18, "mimeType": "text/mp4; codecs=\"wvtt\"" }),
         ] {
-            assert_eq!(super::format(&entry, link(), true), None, "{entry}");
+            assert_eq!(super::format(&entry, link(), true, None), None, "{entry}");
         }
     }
 
@@ -1297,7 +1442,7 @@ mod tests {
             let mut entry = entry;
             entry["itag"] = 133.into();
             entry["mimeType"] = "video/mp4; codecs=\"avc1\"".into();
-            super::format(&entry, url("https://media.example/v"), false).expect("format")
+            super::format(&entry, url("https://media.example/v"), false, None).expect("format")
         };
         for entry in [
             json!({ "width": 1280, "height": 720, "fps": 30, "averageBitrate": 1_499_600,

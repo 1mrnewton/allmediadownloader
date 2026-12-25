@@ -1,12 +1,35 @@
 # allmedia-extractors
 
 Site extractors for [`allmedia-extract`](../allmedia-extract). Each one is
-written from scratch; how a site works is recorded in
-[`docs/extractors/<site>.md`](../../docs/extractors).
+written from scratch, in a file of its own under [`src`](src).
 
-| Site | Extractor | Notes |
-|---|---|---|
-| TikTok | `tiktok` | Videos and short links. Photo posts and profiles not yet. |
+Everything is read as a visitor who is not signed in. Where a site says that a
+post only opens after signing in, the answer is "this media requires signing
+in".
+
+| Site | Extractor | What works | What is refused or not there yet |
+|---|---|---|---|
+| Bluesky | `bluesky` | Posts: videos (also the uploaded file), pictures, links to other sites, media in a quoted post | Posts of authors who only want signed-in viewers |
+| Dropbox | `dropbox` | Shared files; shared folders, as one zip | Links with a password; links switched off for too much traffic |
+| Google Drive | `gdrive` | Shared files, also large ones behind the "can't scan for viruses" page | Folders, not yet; private files; files over their download limit |
+| GitHub | `github` | Release files, whole releases, source archives | Private repositories |
+| GitLab | `gitlab` | On gitlab.com: release files, whole releases, source archives, package files, files of CI jobs | GitLab on other servers; private projects |
+| Instagram | `instagram` | Public posts, reels and carousels, share links | Profiles, not yet; stories and highlights, which need signing in |
+| MediaFire | `mediafire` | Files | Folders, not yet; files with a password; files MediaFire holds back |
+| OneDrive | `onedrive` | Files anyone with the link can open, on OneDrive and SharePoint | Folders and OneNote notebooks, not yet; links for people who have access already |
+| Pinterest | `pinterest` | Pins: videos, pictures, stories and carousels; `pin.it` links | Boards and profiles, not yet; links whose id starts with `e1_` |
+| Reddit | `reddit` | Posts: videos, GIFs, pictures, galleries, links to other sites; `v.redd.it` and share links | Listings (communities, users, search), not yet; private, quarantined and banned communities |
+| TikTok | `tiktok` | Videos, short links and embeds | Photo posts and profiles, not yet; private and age-restricted videos |
+| X | `x` | Posts: videos, GIFs, pictures, one item of a post, media in a quoted post | Profiles, broadcasts and Spaces, not yet; age-restricted posts |
+| YouTube | `youtube` | Every link is recognised, and a video that can't be watched is answered with the reason | **No downloads yet.** Playlists, channels, searches and live streams, not yet; protected videos |
+| Streaming services | `streaming` | Nothing, on purpose | Services whose films and series are DRM-protected (Netflix, Disney+, Prime Video and others): answered with "DRM-protected", without a request |
+
+A link that belongs to none of them goes to the generic extractor of
+`allmedia-extract`, which takes direct media links, manifests, and pages that
+describe their media in standard markup.
+
+Protected media is never downloaded. Where a site or a stream says that it is
+under DRM, that is the answer.
 
 ```rust
 use allmedia_extractors::registry;

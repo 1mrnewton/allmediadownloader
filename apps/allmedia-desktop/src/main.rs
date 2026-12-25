@@ -21,16 +21,25 @@ mod theme;
 mod ui;
 mod view;
 
-use std::{fs, sync::Arc};
+use std::{
+    fs,
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
 
-use allmedia_core::{AddRequest, Core, CoreConfig, CoreHandle};
+use allmedia_core::{Core, CoreConfig, CoreHandle};
+use allmedia_ipc::{Answer, Link};
 use gpui::{
     App, AppContext, Application, Bounds, KeyBinding, TitlebarOptions, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowOptions, actions, point, px, size,
+    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowOptions, actions, point, px,
+    size,
 };
+use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
 use crate::{
+    instance::{Claimed, Place},
     paths::Paths,
     quit::{LastSave, QUIT_WAIT},
     startup::{Cause, Failure},
@@ -43,25 +52,40 @@ actions!(allmedia, [Quit]);
 pub(crate) const APP_NAME: &str = "All Media Downloader";
 pub(crate) const APP_ID: &str = "io.github.1mrnewton.allmediadownloader";
 
+/// How long a start waits for the download list. The app before this one
+/// makes room for the next before it has saved, and saving takes at most
+/// [`QUIT_WAIT`].
+const LIST_WAIT: Duration = QUIT_WAIT.saturating_add(Duration::from_secs(1));
+
 fn main() {
     let paths = Paths::detect();
-    let made = fs::create_dir_all(&paths.data);
-    let log_file = match &made {
-        Ok(()) => log::start(&paths.data),
-        Err(e) => {
-            // The log would be in this folder. The window says it as well.
-            eprintln!("can't create {}: {e}", paths.data.display());
-            None
+    let links = instance::links(std::env::args_os().skip(1));
+    // The log would be in this folder.
+    let made = fs::create_dir_all(&paths.data)
+        .map_err(|e| Failure::new(Cause::DataFolder, paths.data.clone(), e));
+    // Before the log and the download list, which belong to the app that
+    // runs: another process may be that.
+    let place = made.map(|()| instance::take_place(&paths.data, &links));
+    let (log_file, started) = match place {
+        Ok(Place::HandedOver) => return,
+        Ok(Place::Failed(failure)) | Err(failure) => {
+            // Without a log. The window says it as well.
+            eprintln!("{failure}");
+            (None, Err(failure))
+        }
+        Ok(Place::App(claimed)) => {
+            let log_file = log::start(&paths.data);
+            info!(
+                version = env!("CARGO_PKG_VERSION"),
+                system = std::env::consts::OS,
+                "app starting"
+            );
+            let claimed = claimed
+                .inspect_err(|e| warn!("other processes can't hand links to this one: {e}"))
+                .ok();
+            (log_file, Started::new(claimed, links, &paths))
         }
     };
-    info!(
-        version = env!("CARGO_PKG_VERSION"),
-        system = std::env::consts::OS,
-        "app starting"
-    );
-    let core = made
-        .map_err(|e| Failure::new(Cause::DataFolder, paths.data.clone(), e))
-        .and_then(|()| start_core(&paths));
 
     Application::new()
         .with_assets(assets::Assets)
@@ -73,32 +97,78 @@ fn main() {
             let choice = ThemeChoice::from_env();
             cx.set_global(choice.theme(cx.window_appearance()));
             cx.bind_keys([KeyBinding::new("secondary-q", Quit, None)]);
-            match core {
-                Ok(core) => open_main(core, &paths, font, choice, cx),
+            match started {
+                Ok(started) => open_main(started, &paths, font, choice, cx),
                 Err(failure) => startup::open(failure, font, choice, cx),
             }
         });
 }
 
-fn start_core(paths: &Paths) -> Result<CoreHandle, Failure> {
-    let mut config = CoreConfig::new(&paths.downloads);
-    config.database = Some(paths.data.join("downloads.sqlite3"));
-    Core::start(config).map_err(|e| {
-        error!("can't start: {e}");
-        Failure::new(Cause::DownloadList, paths.data.clone(), e)
-    })
+/// The app without its window.
+struct Started {
+    core: CoreHandle,
+    /// `None` if other processes can't reach this one.
+    claimed: Option<Claimed>,
+    /// What the app was started with.
+    links: Vec<Link>,
 }
 
-/// Opens the main window and adds the links the app was started with.
+impl Started {
+    fn new(claimed: Option<Claimed>, links: Vec<Link>, paths: &Paths) -> Result<Self, Failure> {
+        match start_core(paths) {
+            Ok(core) => Ok(Self {
+                core,
+                claimed,
+                links,
+            }),
+            Err(failure) => {
+                if let Some(claimed) = claimed {
+                    claimed.give_up();
+                }
+                Err(failure)
+            }
+        }
+    }
+}
+
+/// Starts the core, once an app that is still saving has let go of the
+/// download list.
+fn start_core(paths: &Paths) -> Result<CoreHandle, Failure> {
+    let until = Instant::now() + LIST_WAIT;
+    loop {
+        let mut config = CoreConfig::new(&paths.downloads);
+        config.database = Some(paths.data.join("downloads.sqlite3"));
+        match Core::start(config) {
+            Err(e) if e.is_in_use() && Instant::now() < until => {
+                thread::sleep(Duration::from_millis(50));
+            }
+            started => {
+                return started.map_err(|e| {
+                    error!("can't start: {e}");
+                    Failure::new(Cause::DownloadList, paths.data.clone(), e)
+                });
+            }
+        }
+    }
+}
+
+/// Opens the main window, adds the links the app was started with, and
+/// begins to serve other processes.
 fn open_main(
-    core: CoreHandle,
+    started: Started,
     paths: &Paths,
     font: &'static str,
     choice: ThemeChoice,
     cx: &mut App,
 ) {
     input::bind_keys(cx);
-    let last_save = Arc::new(LastSave::new(core.clone(), QUIT_WAIT));
+    let Started {
+        core,
+        claimed,
+        links,
+    } = started;
+    let (reception, shows) = claimed.map(|claimed| claimed.serve(core.clone())).unzip();
+    let last_save = Arc::new(LastSave::new(core.clone(), QUIT_WAIT).closing(reception));
     save_on_every_way_out(&last_save, cx);
 
     let (width, height) = WINDOW_DEFAULT;
@@ -135,8 +205,8 @@ fn open_main(
             cx.new(|cx| MainView::new(core, font, folder, window, cx))
         }
     });
-    let main = match opened {
-        Ok(main) => main,
+    let window = match opened {
+        Ok(window) => window,
         Err(e) => {
             error!("can't open the window: {e:#}");
             cx.quit();
@@ -144,22 +214,44 @@ fn open_main(
         }
     };
     cx.activate(true);
+    if let Some(shows) = shows {
+        show_when_asked(window, shows, cx);
+    }
 
     // Links passed on the command line (or by "Open with") are added.
-    let links: Vec<String> = std::env::args().skip(1).collect();
     if !links.is_empty() {
         cx.spawn(async move |cx| {
-            for link in links {
-                if let Err(e) = core.add(AddRequest::new(&link)).await {
-                    let why = log::refusal(&link, &e);
-                    let link = allmedia_log::bare_link(&link);
-                    warn!(link, "link from the command line refused: {why}");
-                    let _ = main.update(cx, |view, _, cx| view.opened_link_refused(&e, cx));
-                }
+            if let Some(refused) = instance::add_each(&core, links).await {
+                // Without the window there is nobody to tell.
+                let _ = window.update(cx, |view, _, cx| {
+                    view.opened_link_refused(&refused.why, cx);
+                });
             }
         })
         .detach();
     }
+}
+
+/// Brings the window to the front whenever the user starts the app again.
+fn show_when_asked(
+    window: WindowHandle<MainView>,
+    mut shows: mpsc::UnboundedReceiver<Answer>,
+    cx: &mut App,
+) {
+    cx.spawn(async move |cx| {
+        while let Some(answer) = shows.recv().await {
+            let shown = cx.update(|cx| {
+                cx.activate(true);
+                window.update(cx, |_, window, _| window.activate_window())
+            });
+            // Without a window the app is ending. The answer is dropped, and
+            // the other process starts in its place.
+            if matches!(shown, Ok(Ok(()))) {
+                answer.accept();
+            }
+        }
+    })
+    .detach();
 }
 
 /// Sets the theme from the window's appearance, now and whenever the system

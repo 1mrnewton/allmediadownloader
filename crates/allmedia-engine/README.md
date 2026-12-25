@@ -16,6 +16,17 @@ A multi-connection HTTP download engine ("download accelerator") for tokio apps.
   link that leads to another file, ends with `EngineError::FileChanged` rather
   than a mix of two files. A server that sends no ETag for the same file, on
   resume or after a link refresh, is not mistaken for one.
+- **Never replaces a file by accident**: if anything is at the destination when
+  the download is complete (a file, a folder, a link, also a broken one), it is
+  left alone and the download is saved as `name (1).ext`, `name (2).ext`, and so
+  on. `Outcome::Completed` says where. Checking the
+  name and taking it is one step for the system, so two programs never both get
+  it. `DownloadOptions::replace` turns this off; the old file is then replaced by the complete new one only.
+- **One partial file, one download**: `reserve(part_path)` creates the partial
+  file while you choose a name, and exactly one of any number of callers, also
+  in other processes, gets the path. It stays reserved through pauses, failures
+  and restarts. If the partial file is deleted during a download, the error says
+  so (`EngineError::is_partial_file_gone`).
 - **Retries count failures in a row**: a connection that keeps breaking but
   keeps delivering is retried until the file is complete; `max_retries`
   failures without a new byte end the download.

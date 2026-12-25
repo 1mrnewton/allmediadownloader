@@ -1,6 +1,6 @@
 [package]
 name = "allmedia-torrent"
-description = "BitTorrent: bencode, .torrent metainfo files, magnet links and tracker messages with no I/O, and a tracker client behind a feature."
+description = "BitTorrent: bencode, .torrent metainfo files, magnet links, tracker and peer messages, picking blocks and keeping pieces on disk, and a tracker client behind a feature."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,12 +13,16 @@ categories = ["parser-implementations", "encoding"]
 
 [features]
 default = ["net"]
-# The part that talks to trackers. Without it the crate does no I/O and needs
-# no async runtime.
+# The part that talks to trackers. Without it the crate opens no socket and
+# needs no async runtime.
 net = ["dep:allmedia-net", "dep:tokio", "dep:tracing"]
 
 [dependencies]
 ring.workspace = true
+# Two names that differ only in how Unicode spells them (`é` as one character
+# or as two) are one file on macOS. Finding them takes the Unicode tables;
+# this is the crate `url` brings into the app already.
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 # HTTP trackers: one client, with its proxy and connection limits, for the
 # whole app.
 allmedia-net = { workspace = true, optional = true }

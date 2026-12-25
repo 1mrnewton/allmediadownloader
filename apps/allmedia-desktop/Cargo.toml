@@ -23,11 +23,16 @@ harness = false
 
 [dependencies]
 allmedia-core.workspace = true
+# One running app, and links handed to it by a second start or the browser.
+# The one exception, beside the log, to "apps depend on the core only": it
+# decides whether this process is the app before there is a core.
+allmedia-ipc = { path = "../../crates/allmedia-ipc" }
 # The log file. By path: only the apps use it.
 allmedia-log = { path = "../../crates/allmedia-log" }
 gpui = "0.2.2"
-# Only for the broadcast receiver error type `CoreHandle::subscribe` returns.
-tokio = { workspace = true, features = ["sync"] }
+# The error type of the receiver `CoreHandle::subscribe` returns, and the
+# small runtime that serves other processes (`allmedia-ipc` needs one).
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
 # The app's own lines in the log.
 tracing.workspace = true
 
@@ -36,9 +41,10 @@ tracing.workspace = true
 allmedia-extract.workspace = true
 # A server to download from while the app quits.
 allmedia-testkit.workspace = true
-# A window without a screen, for the tests of keys, focus and presses.
+# Windows that are never on screen, with a keyboard and a mouse for the tests
+# of the views. Cargo builds the examples with it too, and it brings git2 and
+# with that some C to compile. The app itself is built without.
 gpui = { version = "0.2.2", features = ["test-support"] }
-tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 # Not used in code: this only caps libc. gpui pulls in xattr 0.2.3 (through
 # gpui_http_client and zed-async-tar), which needs libc's `ENOATTR` constant

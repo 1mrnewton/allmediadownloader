@@ -1,7 +1,7 @@
 //! Small helpers most extractors need.
 
 use allmedia_net::header::{self, HeaderMap};
-use allmedia_types::{Format, FormatKind, Headers, MediaInfo, Protocol};
+use allmedia_types::{Format, FormatKind, Headers, MediaInfo, Protocol, Thumbnail};
 use serde_json::Value;
 use url::Url;
 
@@ -135,12 +135,7 @@ pub fn parse_iso_duration(s: &str) -> Option<u64> {
 /// A readable name from a URL: the last path segment without its extension,
 /// percent-decoded, or the host.
 pub fn name_from_url(url: &Url) -> String {
-    let last = url
-        .path_segments()
-        .and_then(|mut s| s.next_back())
-        .filter(|s| !s.is_empty())
-        .map(percent_decode);
-    match last {
+    match last_segment(url) {
         Some(name) => match name.rsplit_once('.') {
             Some((stem, _)) if !stem.is_empty() => stem.to_owned(),
             _ => name,
@@ -149,26 +144,138 @@ pub fn name_from_url(url: &Url) -> String {
     }
 }
 
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let hex = |b: u8| (b as char).to_digit(16);
-        if bytes[i] == b'%'
-            && let (Some(h), Some(l)) = (
-                bytes.get(i + 1).and_then(|b| hex(*b)),
-                bytes.get(i + 2).and_then(|b| hex(*b)),
-            )
-        {
-            out.push((h * 16 + l) as u8);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
+/// The last segment of a URL's path, percent-decoded. `None` if the path ends
+/// in a slash.
+pub fn last_segment(url: &Url) -> Option<String> {
+    let last = url.path_segments()?.next_back()?;
+    (!last.is_empty()).then(|| percent_decode(last))
+}
+
+/// The first value of query parameter `name` that isn't empty.
+pub fn query_value(url: &Url, name: &str) -> Option<String> {
+    url.query_pairs()
+        .find(|(key, value)| key == name && !value.is_empty())
+        .map(|(_, value)| value.into_owned())
+}
+
+/// Decodes `%XX`. Anything else stays as it is, a `+` and a broken escape
+/// (`%zz`) included; bytes that aren't UTF-8 are replaced.
+pub fn percent_decode(s: &str) -> String {
+    percent_encoding::percent_decode_str(s)
+        .decode_utf8_lossy()
+        .into_owned()
+}
+
+/// The file name in a `Content-Disposition` header. `filename*=UTF-8''...`
+/// wins over `filename="..."`, which can't carry every character; some servers
+/// put raw UTF-8 there all the same.
+pub fn name_from_disposition(header: &[u8]) -> Option<String> {
+    let header = String::from_utf8_lossy(header);
+    let mut plain = None;
+    for param in header_params(&header) {
+        let Some((key, value)) = param.split_once('=') else {
+            continue;
+        };
+        let value = unquote(value.trim());
+        match key.trim().to_ascii_lowercase().as_str() {
+            "filename*" => {
+                let mut parts = value.splitn(3, '\'');
+                if let (Some(charset), Some(_language), Some(name)) =
+                    (parts.next(), parts.next(), parts.next())
+                    && charset.eq_ignore_ascii_case("utf-8")
+                    && !name.is_empty()
+                {
+                    return Some(percent_decode(name));
+                }
+            }
+            "filename" => plain = Some(value),
+            _ => {}
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    plain.filter(|name| !name.is_empty())
+}
+
+/// The `;`-separated parts of a header value; a `;` in quotes doesn't split.
+fn header_params(value: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut start, mut quoted, mut escaped) = (0, false, false);
+    for (i, c) in value.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            ';' if !quoted => {
+                out.push(&value[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&value[start..]);
+    out
+}
+
+/// A header value without the quotes around it, if it has them. The closing
+/// one may be missing.
+fn unquote(value: &str) -> String {
+    let Some(inner) = value.strip_prefix('"') else {
+        return value.to_owned();
+    };
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => break,
+            '\\' => out.extend(chars.next()),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Decodes base64 in either alphabet (`+/` or `-_`), padded or not. `None` if
+/// `s` is anything else.
+pub fn from_base64(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim_end_matches('=').as_bytes();
+    let mut out = Vec::with_capacity(s.len() / 4 * 3 + 2);
+    let (mut bits, mut held) = (0u32, 0u32);
+    for byte in s {
+        let six = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        bits = bits << 6 | u32::from(six);
+        held += 6;
+        if held >= 8 {
+            held -= 8;
+            out.push((bits >> held) as u8);
+            bits &= (1 << held) - 1;
+        }
+    }
+    Some(out)
+}
+
+/// Words for [`Format::note`] that say a sound track is not the original as it
+/// was made. A note may hold more, with commas between (`Arabic, dubbed`).
+/// Between tracks, the [`Selector`](crate::Selector) takes one without them.
+///
+/// Speech replaced by another language.
+pub const DUBBED: &str = "dubbed";
+/// The original with a voice that describes the picture.
+pub const DESCRIBED: &str = "audio description";
+/// Loud and quiet parts evened out (dynamic range compression).
+pub const LEVELLED: &str = "DRC";
+/// Voices made louder than the rest.
+pub const VOICE_BOOST: &str = "voice boost";
+
+/// Whether one of the comma-separated parts of a format's note is `word`.
+pub fn is_noted(format: &Format, word: &str) -> bool {
+    let note = format.note.as_deref().unwrap_or_default();
+    note.split(',').any(|part| part.trim() == word)
 }
 
 /// A format with only the essentials set; kind and protocol are guessed
@@ -219,6 +326,18 @@ pub fn new_media(
         is_live: false,
     }
 }
+
+/// A picture whose size the site doesn't say.
+pub fn new_thumbnail(url: Url) -> Thumbnail {
+    Thumbnail {
+        url,
+        width: None,
+        height: None,
+    }
+}
+
+/// How long a title made from a caption may be, for [`title_from_text`].
+pub const TITLE_CHARS: usize = 80;
 
 /// A short title from a caption or post text: the first non-empty line,
 /// without trailing hashtags, cut at a word boundary to about `max` chars.
@@ -275,6 +394,11 @@ pub fn number(v: &Value) -> Option<u64> {
     }
 }
 
+/// Like [`number`], for what fits in 32 bits: a width, a height, a bitrate.
+pub fn small_number(v: &Value) -> Option<u32> {
+    number(v)?.try_into().ok()
+}
+
 /// A non-empty string from JSON, trimmed, or a number written as one (ids).
 pub fn text(v: &Value) -> Option<String> {
     match v {
@@ -326,6 +450,59 @@ pub fn unix_time(date: (i64, i64, i64), clock: (i64, i64, i64)) -> Option<i64> {
     // 719468 days lie between 0000-03-01 and 1970-01-01.
     let days = 365 * y + leap_days + (153 * m + 2) / 5 + day - 1 - 719_468;
     Some(days * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+/// The number of a month from its short English name (`Jan` is 1), as mail and
+/// some sites write dates. For [`unix_time`].
+pub fn month_number(name: &str) -> Option<i64> {
+    let names = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    (1..).zip(names).find(|(_, n)| *n == name).map(|(i, _)| i)
+}
+
+/// Unix seconds of an RFC 3339 time such as `2024-10-21T15:06:12.244+02:00`.
+/// Fractions of a second are dropped. `None` for anything else, also for a
+/// time that doesn't say which zone it is in.
+pub fn rfc3339(s: &str) -> Option<i64> {
+    let (date, time) = s.trim().split_once(['T', 't', ' '])?;
+    let (clock, zone) = time.split_at(time.find(['Z', 'z', '+', '-'])?);
+    let clock = match clock.split_once('.') {
+        Some((clock, fraction)) if is_digits(fraction) => clock,
+        Some(_) => return None,
+        None => clock,
+    };
+    let offset = match zone.split_at(1) {
+        ("Z" | "z", "") => 0,
+        (sign @ ("+" | "-"), zone) => {
+            let [hours, minutes] = numbers(zone, ':', [2, 2])?;
+            if hours > 23 || minutes > 59 {
+                return None;
+            }
+            let seconds = hours * 3_600 + minutes * 60;
+            if sign == "-" { -seconds } else { seconds }
+        }
+        _ => return None,
+    };
+    let [year, month, day] = numbers(date, '-', [4, 2, 2])?;
+    let [hour, minute, second] = numbers(clock, ':', [2, 2, 2])?;
+    Some(unix_time((year, month, day), (hour, minute, second))? - offset)
+}
+
+/// Exactly the numbers in `s`, with `by` between them, each written with as
+/// many digits as `widths` says.
+fn numbers<const N: usize>(s: &str, by: char, widths: [usize; N]) -> Option<[i64; N]> {
+    let mut parts = s.split(by);
+    let mut found = [0; N];
+    for (number, width) in found.iter_mut().zip(widths) {
+        let part = parts.next().filter(|p| p.len() == width && is_digits(p))?;
+        *number = part.parse().ok()?;
+    }
+    parts.next().is_none().then_some(found)
+}
+
+fn is_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// One side of a frame that is scaled so that its side of `from` pixels
@@ -420,6 +597,12 @@ mod tests {
             assert_eq!(number(&none), None, "{none}");
         }
 
+        assert_eq!(small_number(&json!("1080")), Some(1080));
+        assert_eq!(small_number(&json!(u32::MAX)), Some(u32::MAX));
+        for none in [json!(4_294_967_296_u64), json!(-1), json!(null)] {
+            assert_eq!(small_number(&none), None, "{none}");
+        }
+
         assert_eq!(text(&json!(" a b ")).as_deref(), Some("a b"));
         assert_eq!(text(&json!(42)).as_deref(), Some("42"));
         for none in [json!("  "), json!(null), json!(true), json!(["a"])] {
@@ -482,6 +665,101 @@ mod tests {
     }
 
     #[test]
+    fn months() {
+        assert_eq!(month_number("Jan"), Some(1));
+        assert_eq!(month_number("Dec"), Some(12));
+        for none in ["", "jan", "January", "Foo"] {
+            assert_eq!(month_number(none), None, "{none}");
+        }
+    }
+
+    #[test]
+    fn written_times() {
+        for (written, want) in [
+            ("1970-01-01T00:00:00Z", 0),
+            ("  1970-01-01T00:00:01Z\n", 1),
+            ("1969-12-31T23:59:59.9Z", -1),
+            // The same moment in different zones.
+            ("2024-02-29T12:00:00Z", 1_709_208_000),
+            ("2024-02-29t12:00:00z", 1_709_208_000),
+            ("2024-02-29 12:00:00+00:00", 1_709_208_000),
+            ("2024-02-29T12:00:00-00:00", 1_709_208_000),
+            ("2024-02-29T14:00:00+02:00", 1_709_208_000),
+            ("2024-02-29T06:30:00-05:30", 1_709_208_000),
+            // An offset that leads into another day, month or year.
+            ("2024-03-01T05:30:00+05:30", 1_709_251_200),
+            ("2024-12-31T23:00:00-01:00", 1_735_689_600),
+            ("2025-01-01T00:30:00+00:30", 1_735_689_600),
+            ("2005-04-23T20:31:52-07:00", 1_114_313_512),
+            // Fractions are dropped, however long they are.
+            ("2024-02-29T12:00:00.5Z", 1_709_208_000),
+            ("2024-02-29T12:00:00.999999999999999999999Z", 1_709_208_000),
+            ("2024-02-29T14:00:00.244+02:00", 1_709_208_000),
+            ("2000-12-31T23:59:59.75Z", 978_307_199),
+            // Leap days, also in a year that ends a century.
+            ("2000-02-29T00:00:00Z", 951_782_400),
+            // A leap second is the next day's first.
+            ("2016-12-31T23:59:60Z", 1_483_228_800),
+        ] {
+            assert_eq!(rfc3339(written), Some(want), "{written}");
+        }
+        for bad in [
+            "",
+            " ",
+            "T",
+            "TZ",
+            "soon",
+            "yesterday at 12:00:00Z",
+            // Not every part is there.
+            "2024-02-29",
+            "2024-02-29T12:00:00",
+            "2024-02-29T12:00Z",
+            "2024-02T12:00:00Z",
+            "2024-02-29T12:00:00.Z",
+            "2024-02-29T12:00:00+07",
+            "2024-02-29T12:00:00+",
+            // More than there should be.
+            "2024-02-29-01T12:00:00Z",
+            "2024-02-29T12:00:00:00Z",
+            "2024-02-29T12:00:00Z+",
+            "2024-02-29T12:00:00Z07:00",
+            "2024-02-29T12:00:00+07:00:00",
+            "2024-02-29T12:00:00+07:00Z",
+            // Not in the calendar or on the clock.
+            "2023-02-29T00:00:00Z",
+            "1900-02-29T00:00:00Z",
+            "2024-02-30T00:00:00Z",
+            "2024-04-31T00:00:00Z",
+            "2024-13-01T00:00:00Z",
+            "2024-00-01T00:00:00Z",
+            "2024-01-00T00:00:00Z",
+            "2024-01-01T24:00:00Z",
+            "2024-01-01T00:60:00Z",
+            "2024-01-01T00:00:61Z",
+            "2024-01-01T00:00:00+24:00",
+            "2024-01-01T00:00:00+00:60",
+            // Not the digits they should be.
+            "2024-1-01T00:00:00Z",
+            "24-01-01T00:00:00Z",
+            "-2024-01-01T00:00:00Z",
+            "+024-01-01T00:00:00Z",
+            "2024-01-01T+1:00:00Z",
+            "2024-01-01T00:00:00+-1:00",
+            "2024-01-01T00:00:00.5sZ",
+            "2024-01-01T00:00:00,5Z",
+            "2024-01-01T00:00:00é",
+            "2024-01-01T00:00:0é+01:00",
+            "2024-01-01T00:00:00+é:00",
+            "٢٠٢٤-01-01T00:00:00Z",
+            "9999999999999999999-01-01T00:00:00Z",
+            "2024-01-01T9000000000000000000:00:00Z",
+            "2024-01-01T00:00:00+9000000000000000000:00",
+        ] {
+            assert_eq!(rfc3339(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
     fn scaled_frames() {
         assert_eq!(scaled_side(1280, 720, 480), 854);
         assert_eq!(scaled_side(1920, 1080, 720), 1280);
@@ -501,6 +779,142 @@ mod tests {
         h.append(header::SET_COOKIE, "junk".parse().unwrap());
         assert_eq!(cookies_set_by(&h).as_deref(), Some("a=1; tok=x=="));
         assert_eq!(cookies_set_by(&HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn percent_escapes() {
+        for (text, want) in [
+            ("", ""),
+            ("a+b c", "a+b c"),
+            ("a%2Fb%2fc", "a/b/c"),
+            ("caf%C3%A9", "café"),
+            // Decoded once, not until nothing is left.
+            ("%2541", "%41"),
+            ("100%25 é%zz%4", "100% é%zz%4"),
+            ("%", "%"),
+            ("%%41", "%A"),
+            ("%é1", "%é1"),
+            ("%+1", "%+1"),
+            ("x%FFy", "x\u{fffd}y"),
+        ] {
+            assert_eq!(percent_decode(text), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn base64() {
+        for (text, want) in [
+            ("", &b""[..]),
+            ("YQ==", b"a"),
+            ("YQ", b"a"),
+            ("YWI=", b"ab"),
+            ("YWI", b"ab"),
+            ("Zm9vYmE=", b"fooba"),
+            ("eyJhIjoxfQ", b"{\"a\":1}"),
+            ("+/8A", &[0xfb, 0xff, 0]),
+            ("-_8A", &[0xfb, 0xff, 0]),
+            ("+_8=", &[0xfb, 0xff]),
+        ] {
+            assert_eq!(from_base64(text).as_deref(), Some(want), "{text}");
+        }
+        // Longer than what the bits held back could overflow.
+        let long = "/".repeat(4_000);
+        assert_eq!(from_base64(&long), Some(vec![0xff; 3_000]));
+        for bad in ["a b", "{}", "YQ==YQ==", "YQ\n", "é"] {
+            assert_eq!(from_base64(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn names_in_headers() {
+        for (header, want) in [
+            ("attachment; filename=\"spam.txt\"", Some("spam.txt")),
+            ("attachment; filename=plain.bin", Some("plain.bin")),
+            ("attachment; FileName=a.zip; x=y", Some("a.zip")),
+            ("attachment; filename=\"a; b.zip\"", Some("a; b.zip")),
+            (
+                "attachment; filename=\"a; \\\"b\\\".zip\"",
+                Some("a; \"b\".zip"),
+            ),
+            ("attachment; filename=\"Übung 1.pdf\"", Some("Übung 1.pdf")),
+            // The quotes don't close.
+            ("attachment; filename=\"a b.zip", Some("a b.zip")),
+            // The encoded name is the exact one, wherever it stands.
+            (
+                "attachment; filename=\"caf?.txt\"; filename*=UTF-8''caf%C3%A9%20+1.txt",
+                Some("café +1.txt"),
+            ),
+            (
+                "attachment;filename*=utf-8''C%2Emp4;filename=\"D.mp4\"",
+                Some("C.mp4"),
+            ),
+            ("attachment; filename*=UTF-8'de'a%27b.txt", Some("a'b.txt")),
+            (
+                "attachment; filename*=\"UTF-8''a%20b.deb\"",
+                Some("a b.deb"),
+            ),
+            // An encoded name that can't be read doesn't cost the plain one.
+            (
+                "attachment; filename*=latin1''x%E9; filename=\"x.txt\"",
+                Some("x.txt"),
+            ),
+            (
+                "attachment; filename*=UTF-8''; filename=\"x.txt\"",
+                Some("x.txt"),
+            ),
+            ("attachment; filename*=x.txt", None),
+            ("attachment; filename=\"\"", None),
+            ("attachment", None),
+            ("inline", None),
+            ("", None),
+        ] {
+            let got = name_from_disposition(header.as_bytes());
+            assert_eq!(got.as_deref(), want, "{header}");
+        }
+        // Bytes that aren't UTF-8 don't cost the encoded name.
+        let header = b"attachment; filename=\"\xDCbung.pdf\"; filename*=UTF-8''%C3%9Cbung.pdf";
+        assert_eq!(name_from_disposition(header).as_deref(), Some("Übung.pdf"));
+    }
+
+    #[test]
+    fn parts_of_links() {
+        let last = |s: &str| last_segment(&url(s));
+        assert_eq!(
+            last("https://x/a/b%2Fc%20d.zip?e=f"),
+            Some("b/c d.zip".into())
+        );
+        assert_eq!(last("https://x/a/"), None);
+        assert_eq!(last("https://x"), None);
+        assert_eq!(last("data:text/plain,a"), None);
+
+        let link = url("https://x/a?id=&ID=1&id=b%26+c&id=d&e");
+        assert_eq!(query_value(&link, "id").as_deref(), Some("b& c"));
+        assert_eq!(query_value(&link, "e"), None);
+        assert_eq!(query_value(&link, "f"), None);
+    }
+
+    #[test]
+    fn words_in_a_note() {
+        let noted = |note: Option<&str>, word| {
+            let format = Format {
+                note: note.map(str::to_owned),
+                ..new_format("1", url("https://x/a.m4a"), "m4a")
+            };
+            is_noted(&format, word)
+        };
+        assert!(noted(Some("dubbed"), DUBBED));
+        assert!(noted(Some("Arabic, dubbed, DRC"), DUBBED));
+        assert!(noted(Some("Arabic, dubbed,DRC"), LEVELLED));
+        // Only a whole part counts: a note may hold a title.
+        for note in [
+            None,
+            Some(""),
+            Some("The dubbed one"),
+            Some("DRCs, un-dubbed"),
+        ] {
+            assert!(!noted(note, DUBBED), "{note:?}");
+            assert!(!noted(note, LEVELLED), "{note:?}");
+        }
     }
 
     #[test]

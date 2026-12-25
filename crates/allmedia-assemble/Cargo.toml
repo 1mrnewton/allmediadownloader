@@ -1,0 +1,31 @@
+[package]
+name = "allmedia-assemble"
+description = "One download made of several parts (files, HLS streams), finished by one media operation, with pause, resume and progress as a single thing."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["download", "hls", "merge", "video", "resume"]
+categories = ["multimedia", "network-programming"]
+
+[dependencies]
+# Parts that are one file each: connections, ranges, resume, the speed limit.
+allmedia-engine.workspace = true
+# Operations as data, and the router that picks who carries them out.
+allmedia-media = { path = "../allmedia-media", version = "0.1.0" }
+# The shared HTTP client, for the streams.
+allmedia-net.workspace = true
+# Parts that are streams: every piece into a folder.
+allmedia-stream = { path = "../allmedia-stream", version = "0.1.0" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+allmedia-testkit.workspace = true
+
+[lints]
+workspace = true

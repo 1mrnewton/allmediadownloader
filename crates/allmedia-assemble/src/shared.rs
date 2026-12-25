@@ -1,0 +1,217 @@
+//! What a running assembly and those who watch it have in common.
+
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use allmedia_engine::DownloadControl;
+use allmedia_media::CancelToken;
+use tokio::sync::watch;
+
+use crate::{
+    Phase, Progress, ResumeRecord,
+    progress::{self, PartProgress},
+    record::{PartRecord, Saved, StreamProgress},
+};
+
+#[derive(Debug)]
+pub(crate) struct Shared {
+    state: Mutex<State>,
+    /// Raised by a pause.
+    paused: watch::Sender<bool>,
+    /// Raised when the parts are to stop: by a pause, and by a part that
+    /// failed.
+    halted: watch::Sender<bool>,
+    /// Stops the media operation.
+    cancel: CancelToken,
+}
+
+#[derive(Debug)]
+struct State {
+    phase: Phase,
+    finished: Option<f32>,
+    parts: Vec<PartState>,
+}
+
+#[derive(Debug)]
+struct PartState {
+    shape: String,
+    is_stream: bool,
+    /// How far the part was when it last stood still.
+    saved: Saved,
+    /// Set while it moves.
+    live: Option<Live>,
+}
+
+/// Where the numbers of a part that is downloading come from.
+#[derive(Debug)]
+pub(crate) enum Live {
+    File(DownloadControl),
+    Stream {
+        now: StreamProgress,
+        /// The most pieces that are fetched at the same time.
+        parallel: usize,
+    },
+}
+
+impl PartState {
+    /// How far the part is, in the form that is stored.
+    fn record(&self) -> Saved {
+        match &self.live {
+            Some(Live::File(control)) => control
+                .resume_state()
+                // The engine is still asking the server what the file is.
+                // What was there before is there still.
+                .map_or_else(|| self.saved.clone(), Saved::File),
+            Some(Live::Stream { now, .. }) => Saved::Stream(*now),
+            None => self.saved.clone(),
+        }
+    }
+
+    fn progress(&self) -> PartProgress {
+        if let Some(Live::File(control)) = &self.live {
+            let now = control.progress();
+            let ranges = control.resume_state().map(|state| state.segments);
+            if ranges.is_some() || now.downloaded > 0 {
+                return PartProgress::file(now.downloaded, now.total, ranges, now.connections);
+            }
+        }
+        if let Some(Live::Stream { now, parallel }) = &self.live {
+            return PartProgress::stream(*now, *parallel);
+        }
+        match &self.saved {
+            Saved::Nothing => PartProgress::default(),
+            Saved::File(state) => PartProgress::file(
+                state.downloaded(),
+                Some(state.total),
+                Some(state.segments.clone()),
+                0,
+            ),
+            Saved::Stream(now) => PartProgress::stream(*now, 0),
+            Saved::Complete { bytes } => PartProgress::complete(*bytes, self.is_stream),
+        }
+    }
+}
+
+impl Shared {
+    /// Parts of these shapes, as the record left them or untouched.
+    pub(crate) fn new(parts: Vec<(PartRecord, bool)>) -> Self {
+        let parts = parts
+            .into_iter()
+            .map(|(PartRecord { shape, saved }, is_stream)| PartState {
+                shape,
+                is_stream,
+                saved,
+                live: None,
+            })
+            .collect();
+        Self {
+            state: Mutex::new(State {
+                phase: Phase::Downloading,
+                finished: None,
+                parts,
+            }),
+            paused: watch::Sender::new(false),
+            halted: watch::Sender::new(false),
+            cancel: CancelToken::new(),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn pause(&self) {
+        // Whoever sees the parts stop must find out that it was a pause.
+        self.paused.send_replace(true);
+        self.halt();
+        self.cancel.cancel();
+    }
+
+    /// Stops the parts.
+    pub(crate) fn halt(&self) {
+        self.halted.send_replace(true);
+    }
+
+    pub(crate) fn is_paused(&self) -> bool {
+        *self.paused.borrow()
+    }
+
+    pub(crate) async fn paused(&self) {
+        raised(self.paused.subscribe()).await;
+    }
+
+    /// Waits until the parts are to stop.
+    pub(crate) async fn halted(&self) {
+        raised(self.halted.subscribe()).await;
+    }
+
+    pub(crate) fn cancel_token(&self) -> CancelToken {
+        self.cancel.clone()
+    }
+
+    pub(crate) fn saved(&self, index: usize) -> Saved {
+        self.state().parts[index].saved.clone()
+    }
+
+    /// The part stands still, this far.
+    pub(crate) fn stand(&self, index: usize, saved: Saved) {
+        let part = &mut self.state().parts[index];
+        part.saved = saved;
+        part.live = None;
+    }
+
+    /// The part stands still, as far as it had come.
+    pub(crate) fn stand_here(&self, index: usize) {
+        let part = &mut self.state().parts[index];
+        part.saved = part.record();
+        part.live = None;
+    }
+
+    pub(crate) fn moves(&self, index: usize, live: Live) {
+        self.state().parts[index].live = Some(live);
+    }
+
+    /// The indexes of the parts that are not complete.
+    pub(crate) fn incomplete(&self) -> Vec<usize> {
+        let state = self.state();
+        let left =
+            |(index, part): (usize, &PartState)| (!part.saved.is_complete()).then_some(index);
+        state.parts.iter().enumerate().filter_map(left).collect()
+    }
+
+    /// How many pieces of a stream part are there, as far as was reported.
+    pub(crate) fn pieces(&self, index: usize) -> usize {
+        match self.state().parts[index].record() {
+            Saved::Stream(now) => now.pieces,
+            _ => 0,
+        }
+    }
+
+    pub(crate) fn finishing(&self, finished: Option<f32>) {
+        let mut state = self.state();
+        state.phase = Phase::Finishing;
+        state.finished = finished;
+    }
+
+    pub(crate) fn progress(&self) -> Progress {
+        let state = self.state();
+        let parts: Vec<PartProgress> = state.parts.iter().map(PartState::progress).collect();
+        progress::sum(&parts, state.phase, state.finished)
+    }
+
+    pub(crate) fn record(&self) -> ResumeRecord {
+        let state = self.state();
+        let record = |part: &PartState| PartRecord {
+            shape: part.shape.clone(),
+            saved: part.record(),
+        };
+        ResumeRecord::new(state.parts.iter().map(record).collect())
+    }
+}
+
+/// Resolves once the flag is raised, at once if it is.
+pub(crate) async fn raised(mut flag: watch::Receiver<bool>) {
+    if flag.wait_for(|raised| *raised).await.is_err() {
+        // Nobody is left who could raise it.
+        std::future::pending::<()>().await;
+    }
+}

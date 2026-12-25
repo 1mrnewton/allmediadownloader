@@ -265,7 +265,47 @@ fn a_list_without_times_is_still_a_list() {
     assert_eq!(times(&open), [(0.0, 4.0), (4.0, 4.0)]);
 }
 
+#[test]
+fn a_list_of_one_whole_file_holds_its_own_section() {
+    for section in ["range='0-99'", "sourceURL='f.mp4'"] {
+        for segment in ["", "media='f.mp4'"] {
+            let whole = one(
+                "10",
+                "",
+                &format!(
+                    "<BaseURL>f.mp4</BaseURL><SegmentList><Initialization {section}/>\
+                     <SegmentURL {segment}/></SegmentList>"
+                ),
+            );
+            assert_eq!(names(&whole), ["f.mp4"]);
+            assert_eq!(init(&whole), None, "it would be fetched twice");
+        }
+    }
+}
+
 // SegmentTemplate by number
+
+#[test]
+fn whether_the_last_segment_may_be_missing() {
+    let missing = |description: &str| {
+        let encoding = one("10", "", description);
+        let Addressing::SegmentTemplate(template) = &encoding.addressing else {
+            panic!("expected a SegmentTemplate");
+        };
+        template.last_may_be_missing()
+    };
+    assert!(missing("<SegmentTemplate duration='4' media='$Number$'/>"));
+    // These say how many there are, or name each by its time.
+    for exact in [
+        "<SegmentTemplate duration='4' endNumber='3' media='$Number$'/>",
+        "<SegmentTemplate media='$Number$'><SegmentTimeline><S d='4' r='2'/></SegmentTimeline>\
+         </SegmentTemplate>",
+        "<SegmentTemplate duration='4' media='$Time$'/>",
+        "<SegmentTemplate media='a'/>",
+    ] {
+        assert!(!missing(exact), "{exact}");
+    }
+}
 
 #[test]
 fn a_template_by_number_with_padded_numbers() {
@@ -348,6 +388,67 @@ fn a_template_without_times_is_one_segment() {
     );
     assert_eq!(names(&single), ["v-1.mp4"]);
     assert_eq!(times(&single), [(0.0, 10.0)]);
+}
+
+#[test]
+fn the_time_a_period_starts_at_in_the_media() {
+    for (inner, seconds) in [
+        ("<BaseURL>f</BaseURL>", 0.0),
+        (
+            "<BaseURL>f</BaseURL><SegmentBase timescale='1000' presentationTimeOffset='8500'/>",
+            8.5,
+        ),
+        (
+            "<SegmentList presentationTimeOffset='8'><SegmentURL media='a'/></SegmentList>",
+            8.0,
+        ),
+        (
+            "<SegmentTemplate timescale='10' presentationTimeOffset='25' duration='40' media='$Number$'/>",
+            2.5,
+        ),
+    ] {
+        assert_eq!(
+            one("8", "", inner).addressing.time_offset(),
+            seconds,
+            "{inner}"
+        );
+    }
+}
+
+#[test]
+fn a_template_for_one_file_lists_it_once() {
+    for template in [
+        "<SegmentTemplate initialization='all.mp4' media='all.mp4'/>",
+        "<SegmentTemplate duration='16' initialization='all.mp4' media='all.mp4'/>",
+        "<SegmentTemplate media='all.mp4'>\
+         <Initialization sourceURL='all.mp4' range='0-99'/></SegmentTemplate>",
+    ] {
+        let single = one("16", template, "");
+        assert_eq!(names(&single), ["all.mp4"], "{template}");
+        assert_eq!(init(&single), None, "{template}");
+    }
+    let by_id = "<SegmentTemplate duration='16' initialization='$RepresentationID$.mp4' \
+                 media='$RepresentationID$.mp4'/>";
+    let single = one("16", by_id, "");
+    assert_eq!(
+        (names(&single), init(&single)),
+        (vec!["v.mp4".into()], None)
+    );
+
+    // One of several segments cannot be the section as well.
+    let numbered = "<SegmentTemplate duration='4' initialization='2.mp4' media='$Number$.mp4'/>";
+    let several = one("12", numbered, "");
+    let segments: Vec<_> = several.segments().unwrap().collect();
+    let good: Vec<bool> = segments.iter().map(Result::is_ok).collect();
+    assert_eq!(good, [true, false, true]);
+    assert_eq!(
+        segments[1],
+        Err(DashError::InvalidElement {
+            line: 1,
+            element: "SegmentTemplate",
+            reason: "the initialization section is the whole file the segments are in",
+        })
+    );
 }
 
 #[test]
