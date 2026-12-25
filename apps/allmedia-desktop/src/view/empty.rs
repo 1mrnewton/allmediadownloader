@@ -51,13 +51,13 @@ impl MainView {
     fn no_downloads(&self, frame: Div, window: &Window, t: &Theme) -> Div {
         // A folder the line has no room for is shortened in the string,
         // not wrapped and not cut at the edge.
-        let (mut text, mut runs) = self.saved_to(&self.folder, t);
+        let (mut text, mut runs) = self.saved_to(&self.folder_name, t);
         let width = window
             .text_system()
             .shape_line(text.clone(), px(TEXT_SM.size), &runs, None)
             .width;
         if width > px(EMPTY_TEXT_W) {
-            (text, runs) = self.saved_to(&format::middle(&self.folder), t);
+            (text, runs) = self.saved_to(&format::middle(&self.folder_name), t);
         }
         frame
             .child(

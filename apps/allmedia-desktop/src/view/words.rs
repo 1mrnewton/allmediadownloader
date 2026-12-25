@@ -1,9 +1,187 @@
-//! What the window says when something asked of the core did not work. The
-//! core's own text is for the log and is never shown.
+//! What the window says beside the rows: names of actions and keys, the
+//! questions before something is lost, and what did not work. The core's own
+//! text is for the log and is never shown.
+
+use std::borrow::Cow;
 
 use allmedia_core::CoreError;
 
-use super::model::{NOT_A_LINK, looks_like_link};
+use super::model::{NOT_A_LINK, Question, looks_like_link};
+use crate::format;
+
+/// The file manager has a name of its own on each system.
+pub(super) const SHOW_IN_FOLDER: &str = if cfg!(target_os = "macos") {
+    "Show in Finder"
+} else if cfg!(windows) {
+    "Show in Explorer"
+} else {
+    "Show in folder"
+};
+
+/// The keys as tooltips and menus write them, in the system's own symbols.
+pub(super) mod key {
+    const fn on_mac(mac: &'static str, other: &'static str) -> &'static str {
+        if cfg!(target_os = "macos") {
+            mac
+        } else {
+            other
+        }
+    }
+
+    pub(in crate::view) const TOGGLE: &str = "Space";
+    pub(in crate::view) const OPEN: &str = on_mac("Return", "Enter");
+    pub(in crate::view) const REVEAL: &str = on_mac("⇧⌘R", "Ctrl+Shift+R");
+    pub(in crate::view) const COPY: &str = on_mac("⌘C", "Ctrl+C");
+    pub(in crate::view) const REMOVE: &str = on_mac("Delete", "Del");
+    pub(in crate::view) const PAUSE_ALL: &str = on_mac("⇧⌘P", "Ctrl+Shift+P");
+    pub(in crate::view) const ROW_MENU: &str = on_mac("⌥Return", "Alt+Enter");
+    pub(in crate::view) const CLEAR: &str = on_mac("Escape", "Esc");
+}
+
+/// What is asked before `count` downloads leave the list, of which `losing`
+/// have not finished and take the `on_disk` bytes they have with them. `only`
+/// is the name of a single one. `files` of them are finished and keep their
+/// files unless the checkbox says otherwise.
+pub(super) fn remove_question(
+    count: usize,
+    only: Option<&str>,
+    losing: usize,
+    on_disk: u64,
+    files: usize,
+) -> Question {
+    let title = match only {
+        Some(name) => format!("Remove “{name}”?"),
+        None => format!("Remove {} downloads?", format::count(count)),
+    };
+    let one = losing == 1;
+    let who = match (only, losing == count) {
+        (Some(_), _) => "This download isn’t".to_owned(),
+        (None, true) => "They aren’t".to_owned(),
+        (None, false) if one => "One of them isn’t".to_owned(),
+        (None, false) => format!("{} of them aren’t", format::count(losing)),
+    };
+    let body = if on_disk == 0 {
+        format!("{who} finished and will stop.")
+    } else {
+        let have = if one { "it has" } else { "they have" };
+        let size = format::size(on_disk);
+        format!("{who} finished. The {size} {have} on disk will be deleted.")
+    };
+    Question {
+        title,
+        body,
+        action: "Remove",
+        option: (files > 0).then_some("Also delete the finished files from disk"),
+    }
+}
+
+/// What is asked before the files of `count` finished downloads are deleted.
+pub(super) fn delete_question(count: usize, only: Option<&str>) -> Question {
+    let (title, body, action) = match only {
+        Some(name) => (
+            format!("Delete “{name}”?"),
+            "The file is deleted from disk, and the download leaves the list. This can’t be undone.",
+            "Delete file",
+        ),
+        None => (
+            format!("Delete {} files?", format::count(count)),
+            "The files are deleted from disk, and the downloads leave the list. This can’t be undone.",
+            "Delete files",
+        ),
+    };
+    Question {
+        title,
+        body: body.to_owned(),
+        action,
+        option: None,
+    }
+}
+
+/// Said when several downloads have left the list together.
+pub(super) fn removed(count: usize) -> String {
+    format!("Removed {} downloads.", format::count(count))
+}
+
+/// The banner over the list while the folder can't be written to.
+pub(super) fn folder_blocked(folder: &str) -> String {
+    format!("Can’t write to {folder}.")
+}
+
+/// Said when the core did not take a link the app was opened with. The text
+/// itself is not repeated: there is no telling what it was.
+pub(super) fn opened_with(error: &CoreError) -> String {
+    match error {
+        CoreError::InvalidUrl(_) => {
+            "The app was opened with something that isn’t a web or magnet link.".to_owned()
+        }
+        _ => error_text(error),
+    }
+}
+
+/// The name of the download of `link` as it may be shown. The core names a
+/// download by its link while there is nothing better, and a link has its
+/// login and its query with it. A link inside a longer name loses them as
+/// well.
+pub(super) fn shown_name<'a>(name: &'a str, link: &str) -> Cow<'a, str> {
+    let scheme = name.split_once(":?").map(|(scheme, _)| scheme.trim());
+    // Its query is all there is to a magnet link.
+    if scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case("magnet")) {
+        return Cow::Borrowed("Magnet link");
+    }
+    let is_link = name == link;
+    if !is_link && !looks_like_link(name) {
+        return Cow::Borrowed(name);
+    }
+    let is_scheme = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.');
+    let starts_as_link = name
+        .trim()
+        .split_once("://")
+        .is_some_and(|(scheme, _)| scheme.chars().all(is_scheme));
+    Cow::Owned(if is_link || starts_as_link {
+        // Taken whole: a query with a space in it goes on after that.
+        allmedia_log::bare_link(name)
+    } else {
+        without_secrets(name)
+    })
+}
+
+/// A technical text for a report: every link in it without its query and its
+/// login. The core leaves them out by itself since it knows how to; a reason
+/// it saved before that may still have them.
+pub(super) fn without_secrets(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for part in text.split_inclusive(char::is_whitespace) {
+        let word = part.trim_end();
+        out.push_str(&bare_word(word));
+        out.push_str(&part[word.len()..]);
+    }
+    out
+}
+
+/// One word of such a text. What stands around a link in it stays.
+fn bare_word(word: &str) -> String {
+    let is_scheme = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.');
+    let Some(at) = word.find("://").or_else(|| word.find(":?")) else {
+        // No link. A query or a login gives itself away all the same.
+        let cut = word.find('?').filter(|&at| at + 1 < word.len());
+        return match cut {
+            _ if word.contains('@') && word.contains(':') => "…".to_owned(),
+            Some(at) => word[..at].to_owned(),
+            None => word.to_owned(),
+        };
+    };
+    let start = word[..at].trim_end_matches(is_scheme).len();
+    let end = word
+        .trim_end_matches([')', ']', '"', '\'', ',', ';', ':', '.', '>'])
+        .len();
+    let link = &word[start..end.max(at)];
+    format!(
+        "{}{}{}",
+        &word[..start],
+        allmedia_log::bare_link(link),
+        &word[end.max(at)..]
+    )
+}
 
 /// Said in the list's place when the core can't give the list, in two parts:
 /// what happened, and what to do.
@@ -59,6 +237,9 @@ pub(super) fn error_text(error: &CoreError) -> String {
             refused,
             of,
         } => format!("{refused} of {of} downloads couldn’t be {action}."),
+        CoreError::NotSaved(_) => {
+            "Couldn’t save this change. It will be lost when the app closes.".to_owned()
+        }
         CoreError::Shutdown => "The app is closing, so the list can’t be changed.".to_owned(),
         // The core may grow errors this window does not know yet.
         _ => "Couldn’t do that. Open the log for details.".to_owned(),
@@ -86,6 +267,7 @@ fn error_kind(error: &CoreError) -> &'static str {
         CoreError::NotAllowed(_) => "not allowed",
         CoreError::SomeRefused { .. } => "partly refused",
         CoreError::Failed(_) => "failed look",
+        CoreError::NotSaved(_) => "not saved",
         CoreError::Shutdown => "stopped core",
         _ => "unnamed error",
     }
@@ -147,6 +329,7 @@ mod tests {
                 refused: 1,
                 of: 3,
             },
+            CoreError::NotSaved("database is locked".to_owned()),
             CoreError::Shutdown,
         ]
     }
@@ -311,6 +494,118 @@ mod tests {
         ] {
             check(text);
         }
+    }
+
+    #[test]
+    fn a_question_says_what_would_be_lost() {
+        let mb = 1024 * 1024;
+        let said = |question: Question| (question.title, question.body, question.option.is_some());
+        let one = |on_disk| said(remove_question(1, Some("film.mp4"), 1, on_disk, 0));
+        assert_eq!(
+            one(5 * mb),
+            (
+                "Remove “film.mp4”?".to_owned(),
+                "This download isn’t finished. The 5.00 MB it has on disk will be deleted."
+                    .to_owned(),
+                false
+            )
+        );
+        assert_eq!(one(0).1, "This download isn’t finished and will stop.");
+        let several =
+            |losing, on_disk, files| said(remove_question(3, None, losing, on_disk, files));
+        assert_eq!(
+            several(3, 5 * mb, 0),
+            (
+                "Remove 3 downloads?".to_owned(),
+                "They aren’t finished. The 5.00 MB they have on disk will be deleted.".to_owned(),
+                false
+            )
+        );
+        assert_eq!(
+            several(1, 5 * mb, 2),
+            (
+                "Remove 3 downloads?".to_owned(),
+                "One of them isn’t finished. The 5.00 MB it has on disk will be deleted."
+                    .to_owned(),
+                true
+            )
+        );
+        assert_eq!(
+            several(2, 0, 1).1,
+            "2 of them aren’t finished and will stop."
+        );
+        assert_eq!(delete_question(1, Some("a.zip")).title, "Delete “a.zip”?");
+        assert_eq!(delete_question(3, None).title, "Delete 3 files?");
+        // The button repeats the verb of the title.
+        for question in [
+            remove_question(3, None, 3, 1, 0),
+            delete_question(1, Some("a.zip")),
+            delete_question(3, None),
+        ] {
+            let verb = question.action.split(' ').next().unwrap();
+            assert!(question.title.starts_with(verb), "{question:?}");
+            assert!(question.body.ends_with('.') && !question.body.contains('\''));
+        }
+    }
+
+    #[test]
+    fn a_report_loses_what_a_link_must_not_show() {
+        let clean = |text| without_secrets(text);
+        assert_eq!(clean("connection refused"), "connection refused");
+        assert_eq!(
+            clean("server returned 503 for https://h.test/v?token=tok3n."),
+            "server returned 503 for https://h.test/v."
+        );
+        for text in [
+            "failed (https://bob:hunter2@h.test/v?token=tok3n#frag) twice",
+            "no answer from \"http://h.test/?token=tok3n\": bob:hunter2@h.test",
+            "bad magnet:?xt=urn:btih:tok3n&tr=hunter2",
+            "h.test/v?token=tok3n was refused",
+        ] {
+            let text = clean(text);
+            for secret in ["bob", "hunter2", "token", "tok3n", "frag"] {
+                assert!(!text.contains(secret), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_that_is_a_link_is_shown_without_its_secrets() {
+        for (name, shown) in [
+            (
+                "http://bob:hunter2@127.0.0.1:8080/?token=tok3n",
+                "http://127.0.0.1:8080/",
+            ),
+            ("https://h.test?token=tok3n", "https://h.test"),
+            ("https://h.test/?q=two tok3n", "https://h.test/"),
+            ("https://bob:hun/ter2@h.test/", "https://…"),
+            ("magnet:?xt=urn:btih:tok3n&tr=hunter2", "Magnet link"),
+            ("MAGNET:?xt=tok3n", "Magnet link"),
+            (
+                "Clip from https://bob:hunter2@h.test/v?token=tok3n",
+                "Clip from https://h.test/v",
+            ),
+            // Any other name is left alone.
+            ("film.mp4", "film.mp4"),
+            ("Who? Me@home: part 1?.mp4", "Who? Me@home: part 1?.mp4"),
+            ("  spaced  .zip", "  spaced  .zip"),
+        ] {
+            assert_eq!(shown_name(name, "https://h.test/a"), shown, "{name}");
+        }
+        // It is the link, and does not look like one.
+        let link = "https:bob:hunter2@h.test?token=tok3n";
+        assert_eq!(shown_name(link, link), "h.test");
+    }
+
+    #[test]
+    fn a_link_the_app_was_opened_with_is_not_repeated() {
+        for error in every_error() {
+            check(&opened_with(&error));
+        }
+        let error = CoreError::InvalidUrl("hunter2".to_owned());
+        assert!(!opened_with(&error).contains("hunter2"));
+        check(&folder_blocked("~/Downloads"));
+        check(&removed(3));
     }
 
     #[test]

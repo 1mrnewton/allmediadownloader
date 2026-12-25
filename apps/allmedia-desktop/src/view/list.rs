@@ -2,14 +2,29 @@
 
 use gpui::{Context, Div, Pixels, Window, div, prelude::*, px, uniform_list};
 
-use super::{MainView, model::Area};
+use super::{
+    MainView,
+    keys::{TabPlace, TabPlaceExt},
+    model::Area,
+};
 use crate::theme::{ROW_H, Theme};
 
 impl MainView {
     /// The list's place in the window. It is there with or without rows, so
     /// the keyboard focus never sits on something that is gone.
-    pub(super) fn render_list(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let place = div().flex_1().min_h_0().w_full().flex().flex_col();
+    pub(super) fn render_list(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
+        // A stop of Tab while there is a row to be on.
+        let focus = self.list_focus.clone();
+        let focus = focus.tab_stop(!self.visible.is_empty());
+        let place = div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .tab_place(TabPlace::List)
+            .track_focus(&focus.tab_index(TabPlace::List.index()))
+            .child(self.stage.begin());
         let place = self.list_actions(place, cx);
         let area = self.list.area(self.filter);
         if area != Area::Rows {

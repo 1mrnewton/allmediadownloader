@@ -1,10 +1,15 @@
 //! What the window shows, as plain data: no gpui types, so it can be tested
 //! without a window.
 
-use std::{collections::HashSet, time::Instant};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    time::Instant,
+};
 
 use allmedia_core::{CoreEvent, JobId, JobProgress, JobState, JobView, Settings};
 
+use super::{failures, words};
 use crate::{
     format,
     theme::{COL_PROGRESS_NARROW_W, COL_PROGRESS_W, ROW_BREAK_ACTIONS, ROW_BREAK_PROGRESS},
@@ -22,7 +27,7 @@ pub(super) struct Row {
     pub(super) completing: bool,
     /// When the state last changed, if the window saw that.
     pub(super) changed: Option<Instant>,
-    /// When the button that takes the row away last changed its place, in
+    /// When a button that can take the row away last came to its place, in
     /// the row or with it, if the window saw that. Until a hand can have
     /// seen it too, a press there was meant for what stood there before.
     pub(super) remove_moved: Option<Instant>,
@@ -43,13 +48,14 @@ impl Row {
 
     /// Takes what the core says of this download now.
     fn set_job(&mut self, job: JobView) {
-        let (state, was_last) = (self.state(), self.is_remove_last());
+        let (state, was_last) = (self.state(), self.is_more_last());
+        let was_cancel = self.has_cancel();
         self.job = job;
         let now = Instant::now();
         if self.state() != state {
             self.changed = Some(now);
         }
-        if self.is_remove_last() != was_last {
+        if self.is_more_last() != was_last || self.has_cancel() != was_cancel {
             self.remove_moved = Some(now);
         }
     }
@@ -60,6 +66,12 @@ impl Row {
             Some(t) => Some(self.job.downloaded as f32 / t as f32),
             None => None,
         }
+    }
+
+    /// The name to show, in the window and in a report. The core's own can
+    /// be a link with a login and a query.
+    pub(super) fn name(&self) -> Cow<'_, str> {
+        words::shown_name(&self.job.name, &self.job.url)
     }
 
     pub(super) fn state(&self) -> State {
@@ -104,7 +116,8 @@ impl Row {
     pub(super) fn facts(&self) -> Vec<String> {
         let mut facts = Vec::new();
         match self.state() {
-            State::Failed => return vec![FAILED_MESSAGE.to_owned()],
+            // A sentence stands there instead: `failure_message`.
+            State::Failed => return facts,
             // The fact here is what it is doing, which the core does not
             // say yet.
             State::Finishing => return facts,
@@ -119,6 +132,15 @@ impl Row {
             facts.push(format!("{} connections", self.connections));
         }
         facts
+    }
+
+    /// What a failed row says after its state word. `folder` is where files
+    /// are saved, as it is shown.
+    pub(super) fn failure_message(&self, folder: &str) -> Option<String> {
+        let reason = self.failure_detail()?;
+        let host = format::host(&self.job.url);
+        let kind = self.job.details.failure;
+        Some(failures::sentence(kind, reason, host.as_deref(), folder))
     }
 
     /// The technical text of a failure, as the core gave it. It is for a
@@ -208,17 +230,14 @@ impl Row {
         }
     }
 
-    /// Whether Remove stands beside the first action. Only Cancel is alone:
-    /// it is Remove by another name. Everywhere else both have their places,
-    /// so Pause stays under the pointer when a server answers and the
-    /// download starts.
-    pub(super) fn has_remove(&self) -> bool {
-        self.action() != Some(Action::Cancel)
+    /// Whether the first button takes the row away.
+    fn has_cancel(&self) -> bool {
+        self.action() == Some(Action::Cancel)
     }
 
-    /// Whether the button at the row's end takes the row away. On a failed
-    /// row that is Retry, and Remove stands before it.
-    pub(super) fn is_remove_last(&self) -> bool {
+    /// Whether More is the button at the row's end. On a failed row that is
+    /// Retry, and More stands before it.
+    pub(super) fn is_more_last(&self) -> bool {
         self.action() != Some(Action::Retry)
     }
 }
@@ -298,9 +317,6 @@ pub(super) fn looks_like_link(text: &str) -> bool {
 pub(super) const NOT_A_LINK: &str =
     "This isn’t a link. Links start with http://, https:// or magnet:";
 
-/// What a failed row says until the core tells kinds of failure apart.
-pub(super) const FAILED_MESSAGE: &str = "Couldn’t finish this download. Open the log for details.";
-
 /// What a row's bar shows.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Bar {
@@ -337,6 +353,17 @@ pub(super) enum Action {
 }
 
 impl Action {
+    /// What the button's tooltip says.
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Pause => "Pause",
+            Self::Resume => "Resume",
+            Self::Retry => "Retry",
+            Self::Cancel => "Cancel",
+            Self::Reveal => words::SHOW_IN_FOLDER,
+        }
+    }
+
     pub(super) fn icon(self) -> &'static str {
         match self {
             Self::Pause => "pause",
@@ -367,6 +394,15 @@ impl Filter {
         Self::Done,
         Self::NeedsAttention,
     ];
+
+    /// The filter under this one, or over it. The first and the last are the
+    /// ends.
+    pub(super) fn beside(self, down: bool) -> Self {
+        let at = Self::EVERY.iter().position(|&other| other == self);
+        let to = at.map(|at| if down { at + 1 } else { at.saturating_sub(1) });
+        to.and_then(|to| Self::EVERY.get(to).copied())
+            .unwrap_or(self)
+    }
 
     pub(super) fn label(self) -> &'static str {
         match self {
@@ -649,6 +685,17 @@ pub(super) enum Toggle {
     Resume(Vec<JobId>),
 }
 
+/// What a dialog asks before something is lost.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Question {
+    pub(super) title: String,
+    pub(super) body: String,
+    /// The verb of the title, on the button that does it.
+    pub(super) action: &'static str,
+    /// A checkbox that offers to delete finished files as well.
+    pub(super) option: Option<&'static str>,
+}
+
 /// How many downloads each filter holds, counted in one pass.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Counts {
@@ -807,9 +854,9 @@ impl Downloads {
     }
 
     /// The download an event reports as failed, if it had not failed
-    /// before: its name and the technical text of the failure. Asked before
-    /// the event is applied.
-    pub(super) fn newly_failed<'a>(&self, event: &'a CoreEvent) -> Option<(&'a str, &'a str)> {
+    /// before: its name as it is shown and the technical text of the failure.
+    /// Asked before the event is applied.
+    pub(super) fn newly_failed<'a>(&self, event: &'a CoreEvent) -> Option<(Cow<'a, str>, &'a str)> {
         let (CoreEvent::Added(job) | CoreEvent::Changed(job)) = event else {
             return None;
         };
@@ -817,7 +864,9 @@ impl Downloads {
             .position(job.id)
             .is_some_and(|i| self.rows[i].failure_detail().is_some());
         match &job.state {
-            JobState::Failed { reason } if !known => Some((&job.name, reason)),
+            JobState::Failed { reason } if !known => {
+                Some((words::shown_name(&job.name, &job.url), reason))
+            }
             _ => None,
         }
     }
@@ -921,40 +970,90 @@ impl Downloads {
     /// it pauses, otherwise it resumes, and tries a failed one again. None
     /// when neither would do anything.
     pub(super) fn toggle(&self, ids: &[JobId]) -> Option<Toggle> {
-        let mut pause = self.those(ids, |row| row.job.state.can_pause());
-        if !pause.is_empty() {
-            // Waiting ones first: pausing a running one frees its place,
-            // and one that waits would start just to be paused.
-            pause.sort_by_key(|row| row.job.state.is_active());
-            return Some(Toggle::Pause(ids_of(&pause)));
-        }
-        let resume = self.those(ids, |row| row.job.state.can_resume());
-        // Listed newest first; the oldest is first in the queue.
-        let oldest_first: Vec<&Row> = resume.into_iter().rev().collect();
-        (!oldest_first.is_empty()).then(|| Toggle::Resume(ids_of(&oldest_first)))
+        let some = |ids: Vec<JobId>| (!ids.is_empty()).then_some(ids);
+        some(self.pausable(ids))
+            .map(Toggle::Pause)
+            .or_else(|| some(self.resumable(ids)).map(Toggle::Resume))
     }
 
-    /// The failed ones of these downloads.
+    /// Those of these downloads that can be paused. Waiting ones first:
+    /// pausing a running one frees its place, and one that waits would start
+    /// just to be paused.
+    pub(super) fn pausable(&self, ids: &[JobId]) -> Vec<JobId> {
+        let mut pause = self.those(ids, |row| row.job.state.can_pause());
+        pause.sort_by_key(|row| row.job.state.is_active());
+        ids_of(&pause)
+    }
+
+    /// Those that can be resumed, or tried again. They are listed newest
+    /// first; the oldest is first in the queue.
+    pub(super) fn resumable(&self, ids: &[JobId]) -> Vec<JobId> {
+        let resume = self.those(ids, |row| row.job.state.can_resume());
+        ids_of(&resume.into_iter().rev().collect::<Vec<_>>())
+    }
+
+    /// Those of these downloads that are in the list.
+    pub(super) fn present(&self, ids: &[JobId]) -> Vec<JobId> {
+        ids_of(&self.those(ids, |_| true))
+    }
+
+    /// The failed ones of these downloads, the oldest first as they are tried
+    /// again.
     pub(super) fn failed(&self, ids: &[JobId]) -> Vec<JobId> {
-        ids_of(&self.those(ids, |row| row.state() == State::Failed))
+        let failed = self.those(ids, |row| row.state() == State::Failed);
+        ids_of(&failed.into_iter().rev().collect::<Vec<_>>())
     }
 
     /// The finished one to open or to show: the one the keyboard is on, or
     /// the first of them.
     pub(super) fn finished(&self, ids: &[JobId], cursor: Option<JobId>) -> Option<JobId> {
-        let done = ids_of(&self.those(ids, |row| {
-            row.state() == State::Done && row.job.dest.is_some()
-        }));
+        let done = self.with_file(ids);
         let on = cursor.filter(|id| done.contains(id));
         on.or(done.first().copied())
     }
 
-    /// These downloads, split into those that can leave the list with
-    /// nothing lost and how many cannot.
-    pub(super) fn removable(&self, ids: &[JobId]) -> (Vec<JobId>, usize) {
-        let safe = ids_of(&self.those(ids, |row| !row.loses_data_when_removed()));
-        let kept = ids.len() - safe.len();
-        (safe, kept)
+    /// The finished ones that have a file to delete.
+    pub(super) fn with_file(&self, ids: &[JobId]) -> Vec<JobId> {
+        ids_of(&self.those(ids, |row| {
+            row.state() == State::Done && row.job.dest.is_some()
+        }))
+    }
+
+    /// What is asked before these downloads leave the list, or `None` when
+    /// nothing would be lost and nothing is asked.
+    pub(super) fn remove_question(&self, ids: &[JobId]) -> Option<Question> {
+        let losing = self.those(ids, Row::loses_data_when_removed);
+        let only = match self.those(ids, |_| true)[..] {
+            [row] => Some(row.name()),
+            _ => None,
+        };
+        let on_disk = losing.iter().map(|row| row.job.downloaded).sum();
+        // One that failed with nothing on disk isn't finished either. But it
+        // does not stop: it has.
+        let unfinished = if on_disk > 0 {
+            self.those(ids, |row| row.state() != State::Done).len()
+        } else {
+            losing.len()
+        };
+        (!losing.is_empty()).then(|| {
+            words::remove_question(
+                ids.len(),
+                only.as_deref(),
+                unfinished,
+                on_disk,
+                self.with_file(ids).len(),
+            )
+        })
+    }
+
+    /// What is asked before the files of these finished downloads are
+    /// deleted.
+    pub(super) fn delete_question(&self, ids: &[JobId]) -> Question {
+        let only = match self.those(ids, |_| true)[..] {
+            [row] => Some(row.name()),
+            _ => None,
+        };
+        words::delete_question(ids.len(), only.as_deref())
     }
 
     /// The links of these downloads, one on a line.
@@ -965,22 +1064,27 @@ impl Downloads {
     }
 
     /// What a report about these downloads needs: for each failed one its
-    /// name, its link, the message and the technical text.
-    pub(super) fn failure_report(&self, ids: &[JobId]) -> String {
+    /// name, its link, the message and the technical text. A report is given
+    /// to others, so no link in it has its query or its login.
+    pub(super) fn failure_report(&self, ids: &[JobId], folder: &str) -> String {
         let rows = self.those(ids, |_| true);
         let reports: Vec<String> = rows
             .iter()
             .filter_map(|row| {
-                let detail = row.failure_detail()?;
-                let (name, url) = (&row.job.name, &row.job.url);
-                Some(format!("{name}\n{url}\n{FAILED_MESSAGE}\n{detail}"))
+                let message = row.failure_message(folder)?;
+                let detail = words::without_secrets(row.failure_detail()?);
+                let link = allmedia_log::bare_link(&row.job.url);
+                Some(format!("{}\n{link}\n{message}\n{detail}", row.name()))
             })
             .collect();
         reports.join("\n\n")
     }
 
     fn those(&self, ids: &[JobId], keep: impl Fn(&Row) -> bool) -> Vec<&Row> {
-        let rows = ids.iter().filter_map(|&id| self.get(id));
+        // Looked up one by one, a long list that is all selected would take
+        // long.
+        let places: HashMap<JobId, &Row> = self.rows.iter().map(|row| (row.job.id, row)).collect();
+        let rows = ids.iter().filter_map(|id| places.get(id).copied());
         rows.filter(|row| keep(row)).collect()
     }
 
@@ -1021,7 +1125,7 @@ impl Downloads {
 
 #[cfg(test)]
 mod tests {
-    use allmedia_core::JobDetails;
+    use allmedia_core::{FailureKind, JobDetails};
 
     use super::*;
 
@@ -1581,13 +1685,20 @@ mod tests {
     #[test]
     fn a_failed_row_says_the_message_and_keeps_the_detail_apart() {
         let r = row(failed(), 10, Some(1000));
-        assert_eq!(r.facts(), [FAILED_MESSAGE]);
+        assert!(r.facts().is_empty());
+        assert_eq!(r.failure_message("~").as_deref(), Some(failures::UNKNOWN));
         assert_eq!(r.failure_detail(), Some("the server said no"));
-        assert!(!r.facts()[0].contains("the server said no"));
-        assert_eq!(row(JobState::Paused, 0, None).failure_detail(), None);
-        // The message fits a failed row and uses the curved apostrophe.
-        assert!(FAILED_MESSAGE.chars().count() <= 100);
-        assert!(FAILED_MESSAGE.contains('’') && !FAILED_MESSAGE.contains('\''));
+        let paused = row(JobState::Paused, 0, None);
+        assert_eq!(paused.failure_detail(), None);
+        assert_eq!(paused.failure_message("~"), None);
+        // With a kind the message is about it, and names the link's host.
+        let mut r = row(failed(), 10, Some(1000));
+        r.job.url = "https://bob:hunter2@www.example.com/f?token=tok3n".to_owned();
+        r.job.details.failure = Some(FailureKind::Network);
+        assert_eq!(
+            r.failure_message("~").as_deref(),
+            Some("Can’t reach example.com. Check the connection, then retry.")
+        );
     }
 
     #[test]
@@ -1720,26 +1831,26 @@ mod tests {
             };
             list.apply(CoreEvent::Changed(job));
             let row = list.get(id).expect("the row");
-            (row.action(), row.has_remove(), row.is_record())
+            (row.action(), row.is_record())
         };
-        // Pause has its place beside Remove from the start and keeps it: a
-        // press meant for it never lands on Remove.
+        // Pause has its place from the start and keeps it: a press meant for
+        // it never lands on Cancel.
         for state in [JobState::Queued, JobState::Probing, JobState::Downloading] {
             let seen = change(state.clone());
-            assert_eq!(seen, (Some(Action::Pause), true, false), "{state:?}");
+            assert_eq!(seen, (Some(Action::Pause), false), "{state:?}");
         }
         // It fails again: what is on disk is still there to go on from.
         let again = change(failed.state.clone());
-        assert_eq!(again, (Some(Action::Retry), true, false));
+        assert_eq!(again, (Some(Action::Retry), false));
     }
 
     #[test]
-    fn only_cancel_stands_alone() {
+    fn only_the_search_for_media_offers_cancel() {
         for state in every_state() {
             for done in [0, 250] {
                 let row = row(state.clone(), done, Some(1000));
                 let is_cancel = state == JobState::Probing && done == 0;
-                assert_eq!(row.has_remove(), !is_cancel, "{state:?} with {done}");
+                assert_eq!(row.has_cancel(), is_cancel, "{state:?} with {done}");
             }
         }
     }
@@ -1855,7 +1966,7 @@ mod tests {
         let event = CoreEvent::Changed(download.clone());
         assert_eq!(
             list.newly_failed(&event),
-            Some(("file.zip", "the server said no"))
+            Some(("file.zip".into(), "the server said no"))
         );
         list.apply(event.clone());
         // The same failure again is not news.
@@ -2222,31 +2333,23 @@ mod tests {
                 list.toggle(&shown),
                 list.failed(&shown),
                 list.finished(&shown, s.cursor()),
-                list.removable(&shown).0,
                 list.links(&shown),
-                list.failure_report(&shown).is_empty(),
+                list.failure_report(&shown, "~").is_empty(),
             )
         };
         let link = |at| format!("https://example.com/{at}");
         let resume = |id| Some(Toggle::Resume(vec![id]));
         assert_eq!(
             taken(Filter::Paused),
-            (resume(paused), vec![], None, vec![paused], link(1), true)
+            (resume(paused), vec![], None, link(1), true)
         );
         assert_eq!(
             taken(Filter::Done),
-            (None, vec![], Some(done), vec![done], link(3), true)
+            (None, vec![], Some(done), link(3), true)
         );
         assert_eq!(
             taken(Filter::NeedsAttention),
-            (
-                resume(broken),
-                vec![broken],
-                None,
-                vec![broken],
-                link(2),
-                false
-            )
+            (resume(broken), vec![broken], None, link(2), false)
         );
         assert_eq!(
             taken(Filter::Active),
@@ -2254,7 +2357,6 @@ mod tests {
                 Some(Toggle::Pause(vec![queued])),
                 vec![],
                 None,
-                vec![queued],
                 link(0),
                 true
             )
@@ -2313,8 +2415,9 @@ mod tests {
 
         // Each of these has 250 bytes on disk.
         let (list, ids) = list_of(&[JobState::Completed, JobState::Paused]);
-        assert_eq!(list.removable(&ids), (vec![ids[0]], 1));
-        assert_eq!(list.removable(&[]), (Vec::new(), 0));
+        assert!(list.remove_question(&ids[..1]).is_none());
+        assert!(list.remove_question(&ids).is_some());
+        assert!(list.remove_question(&[]).is_none());
     }
 
     #[test]
@@ -2322,11 +2425,60 @@ mod tests {
         let (list, ids) = list_of(&[JobState::Paused, failed()]);
         let link = "https://example.com/file.zip";
         assert_eq!(list.links(&ids), format!("{link}\n{link}"));
-        let report = list.failure_report(&ids);
+        let report = list.failure_report(&ids, "~");
+        let message = failures::UNKNOWN;
         assert_eq!(
             report,
-            format!("file.zip\n{link}\n{FAILED_MESSAGE}\nthe server said no")
+            format!("file.zip\n{link}\n{message}\nthe server said no")
         );
-        assert_eq!(list.failure_report(&ids[..1]), "");
+        assert_eq!(list.failure_report(&ids[..1], "~"), "");
+    }
+
+    #[test]
+    fn a_name_that_is_a_link_is_clean_wherever_it_is_said() {
+        // The core has no better name for a link without a path.
+        let link = "http://bob:hunter2@h.test:8080/?token=tok3n";
+        let named = |state| JobView {
+            url: link.to_owned(),
+            name: link.to_owned(),
+            dest: Some("/nowhere/a".into()),
+            ..job(state)
+        };
+        let event = CoreEvent::Added(named(failed()));
+        let mut list = Downloads::default();
+        list.reset(vec![named(JobState::Completed), named(failed())]);
+        let ids: Vec<_> = list.rows().iter().map(|row| row.job.id).collect();
+        let (logged, _) = list.newly_failed(&event).unwrap();
+        for said in [
+            logged.into_owned(),
+            list.rows()[0].name().into_owned(),
+            list.remove_question(&ids[1..]).unwrap().title,
+            list.delete_question(&ids[..1]).title,
+            list.failure_report(&ids, "~"),
+        ] {
+            assert!(said.contains("http://h.test:8080/"), "{said}");
+            for secret in ["bob", "hunter2", "token", "tok3n"] {
+                assert!(!said.contains(secret), "{said}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_report_has_no_login_and_no_query() {
+        let link = "https://bob:hunter2@h.test/v?token=tok3n";
+        let mut broken = job(JobState::Failed {
+            reason: format!("no video or audio found on {link}, sorry"),
+        });
+        broken.url = link.to_owned();
+        let ids = [broken.id];
+        let mut list = Downloads::default();
+        list.reset(vec![broken]);
+        let report = list.failure_report(&ids, "~");
+        assert!(report.contains("h.test/v"), "{report}");
+        for secret in ["bob", "hunter2", "token", "tok3n"] {
+            assert!(!report.contains(secret), "{report}");
+        }
+        // The link itself is another matter: it is what was asked for.
+        assert_eq!(list.links(&ids), link);
     }
 }

@@ -1,49 +1,46 @@
 //! Small widgets every region of the window shares. They take every colour
 //! and size from the theme.
 
-// The window adopts the widgets marked `dead_code` in the next round; until
-// then only the gallery (`examples/widgets.rs`) uses them.
-#[allow(dead_code)]
+#[allow(dead_code)] // Tags and counts are for the format sheet and the details pane.
 mod badge;
-#[allow(dead_code)] // For the next round.
 mod banner;
 mod bar;
-#[allow(dead_code)] // `Button` and `IconButton`, for the next round.
 mod button;
-#[allow(dead_code)] // For the next round.
+#[allow(dead_code)] // The checkbox is in dialogs; the rest is for the format sheet and settings.
 mod choice;
-#[allow(dead_code)] // For the next round.
 mod dialog;
-#[allow(dead_code)] // For the next round.
 mod focus;
 mod icon;
-#[allow(dead_code)] // For the next round.
 mod menu;
-#[allow(dead_code)] // For the next round.
+mod motion;
 mod popup;
-#[allow(dead_code)] // For the next round.
+#[allow(dead_code)] // For the format sheet and the settings.
 mod select;
-#[allow(dead_code)] // For the next round.
 mod surface;
-#[allow(dead_code)] // For the next round.
 mod toast;
-#[allow(dead_code)] // For the next round.
 mod tooltip;
 
-pub(crate) use bar::{BarFill, mark_bar, segment_bar};
-pub(crate) use button::{icon_button, primary_button, small_button};
-pub(crate) use icon::{icon, mark, spinner};
-
-#[allow(unused_imports)] // For the next round.
 pub(crate) use {
-    badge::{TagKind, count, state_dot, tag},
     banner::{Banner, BannerKind},
-    button::{Button, ButtonKind, ButtonSize, IconButton},
-    choice::{Check, Checkbox, RadioGroup, Segmented},
+    bar::{BarFill, mark_bar, segment_bar, working_bar},
+    button::{Button, ButtonKind, ButtonSize, IconButton, hover_label, primary_button},
     dialog::{Dialog, DialogEvent, DialogText},
     focus::keyboard_root,
+    icon::{icon, mark},
     menu::{Menu, MenuEntry, MenuItem, menu_at, menu_below},
+    motion::{Motion, Stage},
+    surface::floating,
+    toast::{Toast, ToastKind, Toasts},
+    tooltip::{TooltipExt, cut_text},
+};
+
+// For the format sheet, the settings and the details pane; until then only the
+// gallery (`examples/widgets.rs`) shows them.
+#[allow(unused_imports)]
+pub(crate) use {
+    badge::{TagKind, count, state_dot, tag},
+    choice::{Check, Checkbox, RadioGroup, Segmented},
     select::{Select, Selected},
-    toast::{Toast, ToastKind, Toasts, toast_card},
-    tooltip::{TooltipExt, cut_text, tip_text},
+    toast::toast_card,
+    tooltip::tip_text,
 };

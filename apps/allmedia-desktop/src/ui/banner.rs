@@ -17,7 +17,9 @@ use crate::theme::{BANNER_H, BORDER, SP_8, SP_16, TEXT_MD, TextExt, Theme};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum BannerKind {
     Error,
+    #[allow(dead_code)] // For the format sheet's hints: ffmpeg is missing.
     Warning,
+    #[allow(dead_code)] // For the format sheet: rows that wait for a choice.
     Info,
 }
 
@@ -65,12 +67,14 @@ impl Banner {
     }
 
     /// Adds a button, drawn small. A banner has two at most.
+    #[allow(dead_code)] // For the settings: "Choose folder…".
     pub(crate) fn button(mut self, button: Button) -> Self {
         self.buttons.push(button.size(ButtonSize::Small));
         self
     }
 
     /// Makes it one that can be closed.
+    #[allow(dead_code)] // For the settings: the copied link.
     pub(crate) fn on_close(
         mut self,
         close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,

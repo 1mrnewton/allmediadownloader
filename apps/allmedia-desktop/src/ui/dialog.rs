@@ -5,12 +5,12 @@
 //! when it has faded out and is to be dropped. The window draws it as the last
 //! child of its root, which it covers.
 
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 use gpui::{
-    Animation, AnimationExt, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle,
-    Focusable, IntoElement, KeyDownEvent, Render, SharedString, Window, div, ease_out_quint,
-    prelude::*, px, quadratic,
+    Animation, AnimationExt, App, ClickEvent, Context, DismissEvent, Entity, EventEmitter,
+    FocusHandle, Focusable, Global, IntoElement, KeyDownEvent, Render, SharedString, WeakEntity,
+    Window, WindowId, div, ease_out_quint, prelude::*, px, quadratic,
 };
 
 use super::{
@@ -19,7 +19,7 @@ use super::{
     focus::{DIALOG, FocusBack, cycle_focus, focus_keeper, tab_direction},
     menu::close_open_menu,
     surface::panel,
-    tooltip::cut_text,
+    tooltip::{cut_text, whole_text},
 };
 use crate::theme::{
     BUTTON_MIN_W, DIALOG_TITLE_MAX_LINES, DIALOG_W, MS_PANEL_IN, MS_PANEL_OUT, PANEL_RISE, R_LG,
@@ -50,7 +50,7 @@ pub(crate) struct DialogText {
 pub(crate) struct Dialog {
     text: DialogText,
     /// The action deletes files or loses an unfinished download: its button
-    /// is red, and Return does not press it.
+    /// is red, and Return does not press it unless it has the focus.
     danger: bool,
     option: Option<(SharedString, bool)>,
     /// The panel, which holds the focus of everything in it.
@@ -60,6 +60,13 @@ pub(crate) struct Dialog {
     back: FocusBack,
     answered: bool,
 }
+
+/// The dialog that opened last in each window, for the next one to take its
+/// place. An entry goes with its dialog.
+#[derive(Default)]
+struct OpenDialogs(HashMap<WindowId, WeakEntity<Dialog>>);
+
+impl Global for OpenDialogs {}
 
 impl EventEmitter<DialogEvent> for Dialog {}
 impl EventEmitter<DismissEvent> for Dialog {}
@@ -72,7 +79,9 @@ impl Focusable for Dialog {
 
 impl Dialog {
     /// Opens a dialog. The focus goes to the action, or to Cancel when the
-    /// action is a dangerous one. A menu that is open closes.
+    /// action is a dangerous one. A menu that is open closes. A dialog that
+    /// is open is cancelled, and this one gives the focus back to where it
+    /// was before that one.
     pub(crate) fn open(
         text: DialogText,
         danger: bool,
@@ -81,10 +90,27 @@ impl Dialog {
     ) -> Entity<Self> {
         close_open_menu(window, cx);
         let (cancel, action) = (cx.focus_handle(), cx.focus_handle());
-        let back = FocusBack::take(if danger { &cancel } else { &action }, window, cx);
-        cx.new(|cx| {
+        let first = if danger { &cancel } else { &action };
+        let here = window.window_handle().window_id();
+        let before = cx
+            .try_global::<OpenDialogs>()
+            .and_then(|open| open.0.get(&here)?.upgrade())
+            .filter(|before| !before.read(cx).answered);
+        let back = match before {
+            Some(before) => before.update(cx, |before, cx| before.make_way(first, window, cx)),
+            None => FocusBack::take(first, window, cx),
+        };
+        let dialog = cx.new(|cx| {
             // The view that opened it may be dropped, and the dialog with it.
             cx.on_release_in(window, Self::give_back).detach();
+            let this = cx.entity_id();
+            cx.on_release(move |_, cx| {
+                let open = &mut cx.default_global::<OpenDialogs>().0;
+                if open.get(&here).is_some_and(|last| last.entity_id() == this) {
+                    open.remove(&here);
+                }
+            })
+            .detach();
             Self {
                 text,
                 danger,
@@ -95,7 +121,29 @@ impl Dialog {
                 back,
                 answered: false,
             }
-        })
+        });
+        let open = &mut cx.default_global::<OpenDialogs>().0;
+        open.insert(here, dialog.downgrade());
+        dialog
+    }
+
+    /// Another dialog takes the place of this one: it is cancelled and goes
+    /// at once, and `to` in the other one has the focus.
+    fn make_way(
+        &mut self,
+        to: &FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> FocusBack {
+        self.answered = true;
+        cx.emit(DialogEvent::Cancelled);
+        cx.emit(DismissEvent);
+        self.back.pass_on(to, window)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn title(&self) -> &str {
+        &self.text.title
     }
 
     fn give_back(&mut self, window: &mut Window, cx: &mut App) {
@@ -122,6 +170,14 @@ impl Dialog {
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let option = self.option.as_ref().is_some_and(|(_, on)| *on);
         self.answer(DialogEvent::Confirmed { option }, window, cx);
+    }
+
+    /// The action's button was clicked. The second half of a double click is
+    /// no answer when the first one opened the dialog under the pointer.
+    fn on_action(&mut self, click: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if click.click_count() < 2 {
+            self.confirm(window, cx);
+        }
     }
 
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -159,7 +215,8 @@ impl Dialog {
             "enter" => {
                 cx.stop_propagation();
                 // Held down since before the dialog opened, it is no answer.
-                if !self.danger && !event.is_held {
+                let meant = !self.danger || self.action.is_focused(window);
+                if meant && !event.is_held {
                     self.confirm(window, cx);
                 }
             }
@@ -206,7 +263,7 @@ impl Render for Dialog {
                     .size(ButtonSize::Large)
                     .min_width(BUTTON_MIN_W)
                     .focus_handle(&self.action)
-                    .on_press(cx.listener(|dialog, _, window, cx| dialog.confirm(window, cx))),
+                    .on_press(cx.listener(Self::on_action)),
             );
         let option =
             self.option.as_ref().map(|(label, on)| {
@@ -242,7 +299,7 @@ impl Render for Dialog {
                     .mt(px(SP_8))
                     .text(TEXT_MD)
                     .text_color(t.text_secondary)
-                    .child(self.text.body.clone()),
+                    .child(whole_text(self.text.body.clone())),
             )
             .children(option)
             .child(buttons)

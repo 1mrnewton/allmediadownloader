@@ -303,7 +303,23 @@ async fn add_for_another(core: &CoreHandle, links: Vec<Link>, answer: Answer) {
 
 /// Adds the links that the core takes. If it takes none of them, says why, in
 /// a sentence for the user that repeats nothing of the links.
-pub(crate) async fn add(core: &CoreHandle, links: Vec<Link>) -> Result<(), &'static str> {
+async fn add(core: &CoreHandle, links: Vec<Link>) -> Result<(), &'static str> {
+    match add_each(core, links).await {
+        Some(refused) if refused.all => Err(sentence(&refused.why)),
+        _ => Ok(()),
+    }
+}
+
+/// What the core did not take of several links.
+pub(crate) struct Refused {
+    /// The error that matters most.
+    pub(crate) why: CoreError,
+    /// It took none of them.
+    all: bool,
+}
+
+/// Adds the links that the core takes, and tells of the others.
+pub(crate) async fn add_each(core: &CoreHandle, links: Vec<Link>) -> Option<Refused> {
     let of = links.len();
     let mut errors = Vec::new();
     for link in links {
@@ -311,24 +327,23 @@ pub(crate) async fn add(core: &CoreHandle, links: Vec<Link>) -> Result<(), &'sta
             errors.push(e);
         }
     }
+    let refused = errors.len();
     let is_about_the_link = |e: &CoreError| matches!(e, CoreError::InvalidUrl(_));
     // A list that can't be saved matters more than a link that is none.
-    let worst = errors.iter().find(|e| !is_about_the_link(e));
-    let Some(worst) = worst.or(errors.first()) else {
-        return Ok(());
-    };
-    let kind = if is_about_the_link(worst) {
+    let worst = errors.iter().position(|e| !is_about_the_link(e));
+    let why = errors.into_iter().nth(worst.unwrap_or(0))?;
+    let kind = if is_about_the_link(&why) {
         // The core's text can repeat how the link starts, and that may be the
         // start of a password.
         "invalid link".to_owned()
     } else {
-        worst.to_string()
+        why.to_string()
     };
-    warn!(links = errors.len(), of, "links not added: {kind}");
-    if errors.len() < of {
-        return Ok(());
-    }
-    Err(sentence(worst))
+    warn!(links = refused, of, "links not added: {kind}");
+    Some(Refused {
+        why,
+        all: refused == of,
+    })
 }
 
 /// The title and the page of a link have no place in the core.

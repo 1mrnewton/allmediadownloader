@@ -4,55 +4,67 @@
 use std::{
     collections::VecDeque,
     path::PathBuf,
+    rc::Rc,
     time::{Duration, Instant},
 };
 
 use allmedia_core::{AddRequest, CoreError, CoreEvent, CoreHandle, JobId, JobView, Settings};
 use gpui::{
-    AsyncApp, ClipboardItem, Context, Entity, FocusHandle, Focusable, MouseMoveEvent, SharedString,
-    Subscription, Task, UniformListScrollHandle, WeakEntity, Window, div, prelude::*,
+    AnyView, AsyncApp, ClipboardItem, Context, Div, Entity, FocusHandle, Focusable, MouseMoveEvent,
+    SharedString, StyleRefinement, Subscription, Task, UniformListScrollHandle, WeakEntity, Window,
+    div, prelude::*,
 };
 use tokio::sync::broadcast::{Receiver, error::RecvError};
 use tracing::{error, info, warn};
 
 use crate::{
     input::{Submit, TextInput},
+    paths,
     theme::{
         self, FeaturesExt, KeyboardNav, MS_DONE_FADE, MS_DONE_HOLD, MS_SPEED_SAMPLE, SIDEBAR_W,
         SPEED_SAMPLES_METER, TEXT_MD, TextExt, Theme,
     },
+    ui::{Motion, Stage, Toasts, keyboard_root},
 };
 
+mod commands;
 mod empty;
+mod failures;
 mod header;
 mod keys;
 mod list;
+mod menu;
 mod menus;
+mod messages;
 mod meter;
 mod model;
 mod row;
 mod sidebar;
 mod status;
-mod toast;
+#[cfg(test)]
+mod tests;
 mod toolbar;
 mod words;
 
+use keys::TabPlace;
 use model::{Columns, Downloads, Filter, Selection, Toggle};
-use toast::Toasts;
 
 pub(crate) struct MainView {
     core: CoreHandle,
     /// The interface font's family: the bundled one, or the system's if it
     /// could not be registered.
     font: SharedString,
-    /// Where files are saved, as it is shown.
-    folder: String,
+    /// Where files are saved, and how that is shown.
+    folder: PathBuf,
+    folder_name: String,
     input: Entity<TextInput>,
     /// The text the core refused as a link. The field is marked for as long
     /// as it still holds exactly this.
     not_a_link: Option<String>,
     list: Downloads,
     filter: Filter,
+    /// The filter the keyboard is on, while the filters have it.
+    nav_at: Filter,
     selection: Selection,
     presses: row::Presses,
     /// Indices into `rows` that pass `filter`; rebuilt every render.
@@ -61,31 +73,51 @@ pub(crate) struct MainView {
     columns: Columns,
     /// Total speed, one sample per second, newest last.
     speeds: VecDeque<u64>,
-    toasts: Toasts,
+    toasts: Entity<Toasts>,
+    offers: Option<Rc<commands::Offers>>,
+    /// The row menu and the dialog, while there is one.
+    row_menu: Option<menu::RowMenu>,
+    asking: Option<messages::Asking>,
+    more_places: menu::MorePlaces,
+    /// Nothing can be saved to the folder: a banner says so. Whoever watches
+    /// it takes the banner away.
+    folder_blocked: bool,
+    folder_watch: Option<Task<()>>,
+    /// The regions of the window, which are drawn anew only when something
+    /// in them changes, and what moves over them on every frame.
+    content: Entity<Content>,
+    stage: Stage,
+    motion: Entity<Motion>,
     /// What the menu bar was last set with.
     menus: Option<menus::Labels>,
     scroll: UniformListScrollHandle,
+    /// Has the focus when nothing in the window does.
+    root_focus: FocusHandle,
+    nav_focus: FocusHandle,
     /// While the list has it, the arrows and the single keys are the
     /// list's. The link field has a focus of its own.
     list_focus: FocusHandle,
     _events: Task<()>,
     _sampler: Task<()>,
-    /// Enter in the link field, the field's edits, and the window coming to
-    /// the front or leaving it.
-    _subscriptions: [Subscription; 3],
+    /// Enter in the link field, the field's edits, the window coming to the
+    /// front or leaving it, and the keyboard leaving the filters and arriving
+    /// at the list; and any change of this view.
+    _subscriptions: [Subscription; 6],
 }
 
 impl MainView {
     pub(crate) fn new(
         core: CoreHandle,
         font: &'static str,
-        folder: String,
+        folder: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         keys::init(window.window_handle(), cx);
         cx.set_global(KeyboardNav::default());
-        let input = cx.new(|cx| TextInput::new("Paste a link", cx));
+        let input =
+            cx.new(|cx| TextInput::new("Paste a link", cx).tab_index(TabPlace::LinkField.index()));
+        let (nav_focus, list_focus) = (cx.focus_handle(), cx.focus_handle());
         let subscriptions = [
             cx.subscribe(&input, |this, _, _: &Submit, cx| this.add(cx)),
             // The Download button follows whether the field holds anything,
@@ -99,6 +131,15 @@ impl MainView {
             }),
             // The selection marker is neutral while another window is in front.
             cx.observe_window_activation(window, |_, _, cx| cx.notify()),
+            // gpui tells of the focus while it draws, and does not draw what
+            // changes then. So the filters are made ready for the next time
+            // when they are left, and the list waits for the end of the
+            // drawing.
+            cx.on_blur(&nav_focus, window, |this, _, _| this.nav_at = this.filter),
+            cx.on_focus(&list_focus, window, |_, window, cx| {
+                cx.defer_in(window, |this, window, cx| this.list_focused(window, cx));
+            }),
+            cx.observe_self(|this, _| this.offers = None),
         ];
         window.focus(&input.focus_handle(cx));
 
@@ -130,23 +171,38 @@ impl MainView {
             }
         });
 
+        let stage = Stage::default();
+        let main = cx.entity();
         let mut view = Self {
             core,
             font: font.into(),
+            folder_name: paths::shown(&folder),
             folder,
             input,
             not_a_link: None,
             list: Downloads::default(),
             filter: Filter::All,
+            nav_at: Filter::All,
             selection: Selection::default(),
             presses: row::Presses::default(),
             visible: Vec::new(),
             columns: Columns::default(),
             speeds: VecDeque::from(vec![0; SPEED_SAMPLES_METER]),
-            toasts: Toasts::default(),
+            toasts: cx.new(|cx| Toasts::new(window, cx)),
+            offers: None,
+            row_menu: None,
+            asking: None,
+            more_places: menu::MorePlaces::default(),
+            folder_blocked: false,
+            folder_watch: None,
+            content: cx.new(|cx| Content::new(&main, cx)),
+            motion: cx.new(|_| Motion::new(stage.clone())),
+            stage,
             menus: None,
             scroll: UniformListScrollHandle::new(),
-            list_focus: cx.focus_handle(),
+            root_focus: cx.focus_handle(),
+            nav_focus,
+            list_focus,
             _events: events,
             _sampler: sampler,
             _subscriptions: subscriptions,
@@ -183,7 +239,7 @@ impl MainView {
         // The row says a failure in plain words; the technical text goes
         // to the log. The core's own line there has no name to look for.
         if let Some((name, reason)) = self.list.newly_failed(&event) {
-            info!(name, "couldn't finish: {reason}");
+            info!(%name, "couldn't finish: {reason}");
         }
         let removed = match event {
             CoreEvent::Removed(id) => Some(id),
@@ -196,8 +252,15 @@ impl MainView {
         )
         .then(|| self.order());
         let done = self.list.newly_done(&event);
+        let failed = match &event {
+            CoreEvent::Changed(job) if self.list.newly_failed(&event).is_some() => Some(job.id),
+            _ => None,
+        };
         if self.list.apply(event) {
             cx.notify();
+        }
+        if let Some(id) = failed {
+            self.note_failure(id, cx);
         }
         if let Some(before) = before {
             let after = self.order();
@@ -272,8 +335,9 @@ impl MainView {
             let result = core.add(AddRequest::new(&link)).await;
             let _ = this.update(cx, |this, cx| match (result, typed) {
                 (Ok(_), typed) => {
-                    if typed.is_some() {
-                        this.input.update(cx, |input, cx| input.clear(cx));
+                    // What was typed since then is the next link.
+                    if typed.is_some_and(|typed| this.input.read(cx).text() == typed) {
+                        this.input.update(cx, |input, cx| input.reset(cx));
                         this.not_a_link = None;
                     }
                     // Show the new download even if a filter hides it.
@@ -308,23 +372,15 @@ impl MainView {
         }
     }
 
-    fn toggle_selected(&mut self, cx: &mut Context<Self>) {
-        match self.list.toggle(&self.selected()) {
-            Some(Toggle::Pause(ids)) => self.pause_each(ids, cx),
-            Some(Toggle::Resume(ids)) => self.resume_each(ids, cx),
-            None => {}
-        }
-    }
-
     fn pause_each(&mut self, ids: Vec<JobId>, cx: &mut Context<Self>) {
         self.run(cx, async move |core| {
-            each(ids, async |id| core.pause(id).await).await
+            each(ids, "paused", async |id| core.pause(id).await).await
         });
     }
 
     fn resume_each(&mut self, ids: Vec<JobId>, cx: &mut Context<Self>) {
         self.run(cx, async move |core| {
-            each(ids, async |id| core.resume(id).await).await
+            each(ids, "resumed", async |id| core.resume(id).await).await
         });
     }
 
@@ -334,25 +390,6 @@ impl MainView {
             self.run(cx, async |core| core.pause_all().await);
         } else if self.list.any_can_resume() {
             self.run(cx, async |core| core.resume_all().await);
-        }
-    }
-
-    fn remove(&mut self, id: JobId, cx: &mut Context<Self>) {
-        self.run(cx, async move |core| core.remove(id, false).await);
-    }
-
-    /// Takes the selected rows off the list. What an unfinished download
-    /// has on disk would go with its row, and one key press must not throw
-    /// that away unasked: those rows stay until there is a dialog to ask.
-    fn remove_selected(&mut self, cx: &mut Context<Self>) {
-        let (ids, kept) = self.list.removable(&self.selected());
-        if kept > 0 {
-            self.complain(KEPT_UNFINISHED, cx);
-        }
-        if !ids.is_empty() {
-            self.run(cx, async move |core| {
-                each(ids, async |id| core.remove(id, false).await).await
-            });
         }
     }
 
@@ -381,8 +418,10 @@ impl MainView {
     }
 
     fn copy(&mut self, text: String, said: &'static str, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.say(said, cx);
+        if !text.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.say(said, cx);
+        }
     }
 
     /// Runs a core call in the background; shows its error, if any.
@@ -412,17 +451,12 @@ impl MainView {
         self.selection.shown(&self.order())
     }
 
-    /// The finished download Return opens.
-    fn selected_file(&self) -> Option<JobId> {
-        self.list
-            .finished(&self.selected(), self.selection.cursor())
-    }
-
     /// Sets the menu bar when something in it has changed.
     fn update_menus(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let offers = self.offers();
         let labels = menus::Labels {
-            resumes: matches!(self.list.toggle(&self.selected()), Some(Toggle::Resume(_))),
-            resumes_all: !self.list.any_can_pause() && self.list.any_can_resume(),
+            toggle: offers.toggle,
+            resumes_all: !offers.can_pause_all && offers.can_resume_all,
             in_list: self.list_focus.is_focused(window),
         };
         if self.menus != Some(labels) {
@@ -433,19 +467,20 @@ impl MainView {
 
     fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
         self.filter = filter;
+        self.nav_at = filter;
         self.scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
         cx.notify();
     }
 }
 
-impl Render for MainView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl MainView {
+    /// The regions of the window, without what floats over them.
+    fn render_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let t = Theme::of(cx);
         self.visible = self.list.visible(self.filter);
-        self.update_menus(window, cx);
+        self.more_places.borrow_mut().clear();
         let main_column = f32::from(window.viewport_size().width) - SIDEBAR_W;
         self.columns = Columns::for_width(main_column);
-
         let main = div()
             .flex_1()
             .min_w_0()
@@ -453,50 +488,100 @@ impl Render for MainView {
             .flex()
             .flex_col()
             .child(self.render_toolbar(window, cx))
+            .children(self.render_banner())
             .child(self.render_list_header(&t))
             .child(self.render_list(window, cx))
             .child(self.render_status_bar(&t));
-
-        self.window_actions(div(), cx)
-            .on_mouse_move(cx.listener(|this, moved: &MouseMoveEvent, _, _| {
-                this.presses.pointer_at(moved.position);
-            }))
-            .relative()
+        div()
             .size_full()
             .flex()
+            // A press beside every control leaves the focus where it is.
+            .on_any_mouse_down(|_, window, _| window.prevent_default())
+            .child(self.render_sidebar(window, cx))
+            .child(main)
+    }
+}
+
+impl Render for MainView {
+    /// While something moves, this runs on every frame, so it is kept short:
+    /// the regions come from the frame before unless they have changed.
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = Theme::of(cx);
+        self.update_menus(window, cx);
+        let root = self
+            .window_actions(div(), cx)
+            .key_context(keys::WINDOW)
+            .on_mouse_move(cx.listener(|this, moved: &MouseMoveEvent, _, _| {
+                this.presses.pointer_at(moved.position);
+            }));
+        let content = AnyView::from(self.content.clone());
+        keyboard_root(root, &self.root_focus)
+            .relative()
+            .size_full()
             .font_family(self.font.clone())
             .features(theme::features_ui())
             .bg(t.bg_sheet)
             .text(TEXT_MD)
             .text_color(t.text_primary)
-            .child(self.render_sidebar(window, cx))
-            .child(main)
+            .child(content.cached(StyleRefinement::default().size_full()))
+            .child(self.motion.clone())
             .children(self.render_link_message(&t, cx))
-            .children(self.render_toasts(&t, cx))
+            .child(self.toasts.clone())
+            .children(self.render_row_menu())
+            .children(self.asking.as_ref().map(|asking| asking.dialog.clone()))
     }
 }
 
-/// Said when removing leaves unfinished downloads where they are.
-const KEPT_UNFINISHED: &str =
-    "Unfinished downloads stay in the list. Remove them with the button on their row.";
+/// The regions of the window as a view of their own. gpui keeps what a view
+/// has drawn until the view itself changes, so what moves over the regions
+/// does not draw them again.
+struct Content {
+    main: WeakEntity<MainView>,
+    _changes: Subscription,
+}
 
-/// Runs one call for each download, all of them even if one fails. Returns
-/// the first error; the others go to the log.
-async fn each(
-    ids: Vec<JobId>,
-    call: impl AsyncFn(JobId) -> Result<(), CoreError>,
-) -> Result<(), CoreError> {
-    let mut first = Ok(());
-    for id in ids {
-        if let Err(e) = call(id).await {
-            if first.is_ok() {
-                first = Err(e);
-            } else {
-                warn!("{e}");
-            }
+impl Content {
+    fn new(main: &Entity<MainView>, cx: &mut Context<Self>) -> Self {
+        Self {
+            main: main.downgrade(),
+            _changes: cx.observe(main, |_, _, cx| cx.notify()),
         }
     }
-    first
+}
+
+impl Render for Content {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The window holds the main view for as long as it draws this one.
+        self.main
+            .update(cx, |main, cx| main.render_content(window, cx))
+            .unwrap_or_else(|_| div())
+    }
+}
+
+/// Runs one call for each download, all of them even if one fails. `done` is
+/// what they are after it, for the error of several: how many are not.
+async fn each(
+    ids: Vec<JobId>,
+    done: &'static str,
+    call: impl AsyncFn(JobId) -> Result<(), CoreError>,
+) -> Result<(), CoreError> {
+    let (of, mut refused, mut last) = (ids.len(), 0, None);
+    for id in ids {
+        if let Err(e) = call(id).await {
+            warn!("a download was not {done}: {e}");
+            refused += 1;
+            last = Some(e);
+        }
+    }
+    match last {
+        None => Ok(()),
+        Some(e) if of == 1 => Err(e),
+        Some(_) => Err(CoreError::SomeRefused {
+            action: done,
+            refused,
+            of,
+        }),
+    }
 }
 
 /// How long the window may wait for the list before its first frame.
@@ -539,37 +624,5 @@ async fn pump_events(
             Err(RecvError::Lagged(_)) => {}
             Err(RecvError::Closed) => return,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use allmedia_core::{Core, CoreConfig};
-
-    use super::{model::Area, *};
-    use crate::{quit::wait_for, testing::PATIENCE};
-
-    fn wait<T>(future: impl Future<Output = T>) -> T {
-        wait_for(future, PATIENCE).expect("an answer in time")
-    }
-
-    /// The core without a database: nothing is written.
-    fn core() -> CoreHandle {
-        Core::start(CoreConfig::new(std::env::temp_dir())).expect("the core starts")
-    }
-
-    #[test]
-    fn a_new_list_is_read_as_empty() {
-        let (jobs, _) = wait(read_list(core())).expect("the list");
-        let mut list = Downloads::default();
-        list.reset(jobs);
-        assert_eq!(list.area(Filter::All), Area::NoDownloads);
-    }
-
-    #[test]
-    fn a_core_that_is_gone_gives_an_error_and_not_an_empty_list() {
-        let core = core();
-        wait(core.shutdown()).expect("it stops");
-        assert!(wait(read_list(core)).is_err());
     }
 }

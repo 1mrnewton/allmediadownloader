@@ -194,7 +194,7 @@ fn open_main(
     };
     let opened = cx.open_window(options, {
         let core = core.clone();
-        let folder = paths::shown(&paths.downloads);
+        let folder = paths.downloads.clone();
         move |window, cx| {
             follow_appearance(choice, window, cx);
             // Closing the main window quits, after saving.
@@ -218,11 +218,17 @@ fn open_main(
         show_when_asked(window, shows, cx);
     }
 
-    // Links passed on the command line (or by "Open with") are added. The
-    // log says which kind was refused; the window has no place for it yet.
+    // Links passed on the command line (or by "Open with") are added.
     if !links.is_empty() {
-        cx.spawn(async move |_| instance::add(&core, links).await)
-            .detach();
+        cx.spawn(async move |cx| {
+            if let Some(refused) = instance::add_each(&core, links).await {
+                // Without the window there is nobody to tell.
+                let _ = window.update(cx, |view, _, cx| {
+                    view.opened_link_refused(&refused.why, cx);
+                });
+            }
+        })
+        .detach();
     }
 }
 
