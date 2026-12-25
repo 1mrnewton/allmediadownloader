@@ -111,7 +111,7 @@ pub(crate) struct Kit {
     pub(crate) assembler: Assembler,
     pub(crate) net: Net,
     /// There is no ffmpeg that can be used. With one, more can be done.
-    lacks_ffmpeg: bool,
+    pub(crate) lacks_ffmpeg: bool,
 }
 
 /// One downloaded part as the media backends see it.

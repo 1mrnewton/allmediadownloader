@@ -1,11 +1,15 @@
 //! Starting an assembly, watching it, and its way from parts to one file.
 
-use std::{collections::HashMap, fmt, future::Future, path::PathBuf, sync::Arc};
+use std::{
+    collections::HashMap,
+    fmt,
+    future::Future,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use allmedia_engine::Engine;
-use allmedia_media::{
-    Container, MediaError, MediaOp, MediaRouter, Progress as Done, StreamKind, Unsupported,
-};
+use allmedia_media::{Container, MediaError, MediaOp, MediaRouter, Progress as Done, Unsupported};
 use allmedia_net::Net;
 use allmedia_stream::StreamRequest;
 use tokio::task::{JoinHandle, JoinSet};
@@ -298,7 +302,7 @@ async fn run(
 
 /// Runs file work where it may block. `about` is named when it panics.
 async fn files<T: Send + 'static>(
-    about: &std::path::Path,
+    about: &Path,
     work: impl FnOnce() -> Result<T, AssembleError> + Send + 'static,
 ) -> Result<T, AssembleError> {
     blocking(work)
@@ -410,36 +414,7 @@ async fn finish(
     })
     .await?;
 
-    let container: Container = assembly.finish.container();
-    let ops = plan::afterwards(router, &ready, note.temporary(), container)?;
-    let mut ended = operate(run, router, ops).await;
-    if assembly.options.guessed
-        && let [part] = ready.as_slice()
-    {
-        for kind in [StreamKind::Video, StreamKind::Audio] {
-            // The error to report is the one about the whole part.
-            if !matches!(ended, Err(MediaError::InputUnfit { .. })) {
-                break;
-            }
-            let less = plan::only(part, kind).and_then(|part| {
-                plan::afterwards(router, &[part], note.temporary(), container).ok()
-            });
-            let Some(ops) = less else { continue };
-            match operate(run, router, ops).await {
-                Err(MediaError::InputUnfit { .. }) => {}
-                other => ended = other,
-            }
-        }
-    }
-
-    let ended = ended.map_err(|cause| {
-        let about = cause.path();
-        let index = about.and_then(|path| ready.iter().position(|part| part.has(path)));
-        AssembleError::Finish {
-            part: index.map(|index| PartId::of(index, &assembly.parts[index])),
-            cause: Box::new(cause),
-        }
-    });
+    let ended = put_together(run, router, assembly, ready, note.temporary()).await;
 
     let written = files(&work, {
         let (run, work) = (Arc::clone(run), work.clone());
@@ -483,6 +458,91 @@ async fn finish(
     }
 }
 
+/// Has the backends make `out` of the parts.
+///
+/// What the parts hold was said by a site, or guessed, before a byte of them
+/// was here. A backend that finds something else says what, and then the
+/// operations are planned again with that. A backend that can't work with a
+/// part as it is makes room for the others.
+async fn put_together(
+    run: &Run,
+    router: &MediaRouter,
+    assembly: &Assembly,
+    mut parts: Vec<Ready>,
+    out: &Path,
+) -> Result<(), AssembleError> {
+    let container: Container = assembly.finish.container();
+    let guessed = assembly.options.guessed && parts.len() == 1;
+    let failed = |parts: &[Ready], cause: Box<MediaError>| {
+        let index = about(parts, &cause);
+        AssembleError::Finish {
+            part: index.map(|index| PartId::of(index, &assembly.parts[index])),
+            cause,
+        }
+    };
+    let mut left = router.clone();
+    let mut ops = plan::afterwards(&left, &parts, out, container)?;
+    let mut tried = vec![parts.clone()];
+    let mut first = None;
+    loop {
+        let Err((by, error)) = operate(run, &left, ops).await else {
+            return Ok(());
+        };
+        if !matches!(*error, MediaError::InputUnfit { .. }) {
+            return Err(failed(&parts, error));
+        }
+        let right = put_right(&parts, &error, guessed).filter(|right| !tried.contains(right));
+        // The first says most: it is about the parts as they were to be.
+        let why = first.take().unwrap_or(error);
+
+        if let Some(right) = right {
+            tried.push(right.clone());
+            if let Ok(again) = plan::afterwards(&left, &right, out, container) {
+                (parts, ops, first) = (right, again, Some(why));
+                continue;
+            }
+        }
+        let others = by.and_then(|by| without(&left, by));
+        let again = others.and_then(|others| {
+            let ops = plan::afterwards(&others, &parts, out, container).ok()?;
+            Some((others, ops))
+        });
+        let Some((others, again)) = again else {
+            return Err(failed(&parts, why));
+        };
+        (left, ops, first) = (others, again, Some(why));
+    }
+}
+
+/// Which part the error is about, if it names a file of one.
+fn about(parts: &[Ready], error: &MediaError) -> Option<usize> {
+    let path = error.path()?;
+    parts.iter().position(|part| part.has(path))
+}
+
+/// The parts with what `error` says one of them holds. `None` if that is
+/// nothing new.
+fn put_right(parts: &[Ready], error: &MediaError, guessed: bool) -> Option<Vec<Ready>> {
+    let MediaError::InputUnfit { holds, .. } = error else {
+        return None;
+    };
+    let index = about(parts, error)?;
+    let mut parts = parts.to_vec();
+    parts[index] = plan::corrected(&parts[index], holds, guessed)?;
+    Some(parts)
+}
+
+/// The router without this backend. `None` when that is not for this crate to
+/// decide: the user limited the router to one.
+fn without(router: &MediaRouter, backend: &str) -> Option<MediaRouter> {
+    if router.backend_override().is_some() {
+        return None;
+    }
+    let others = router.names().into_iter().filter(|name| *name != backend);
+    let others = others.filter_map(|name| router.backend(name).cloned());
+    Some(MediaRouter::new(others.collect()))
+}
+
 /// A complete part for the finish. Blocks.
 fn ready(folder: &WorkFolder, index: usize, part: Part) -> Result<Ready, AssembleError> {
     Ok(match part {
@@ -504,8 +564,13 @@ fn ready(folder: &WorkFolder, index: usize, part: Part) -> Result<Ready, Assembl
     })
 }
 
-/// Carries the operations out, one after the other.
-async fn operate(run: &Run, router: &MediaRouter, ops: Vec<MediaOp>) -> Result<(), MediaError> {
+/// Carries the operations out, one after the other. An error comes with the
+/// name of the backend that had it.
+async fn operate(
+    run: &Run,
+    router: &MediaRouter,
+    ops: Vec<MediaOp>,
+) -> Result<(), (Option<&'static str>, Box<MediaError>)> {
     let count = ops.len() as f32;
     for (before, op) in ops.into_iter().enumerate() {
         let before = before as f32;
@@ -516,7 +581,11 @@ async fn operate(run: &Run, router: &MediaRouter, ops: Vec<MediaOp>) -> Result<(
                 Done::Bytes(_) => None,
             });
         };
-        router.run(op, &sink, run.shared.cancel_token()).await?;
+        let by = router.plan(&op.spec()).ok().map(|backend| backend.name());
+        router
+            .run(op, &sink, run.shared.cancel_token())
+            .await
+            .map_err(|error| (by, Box::new(error)))?;
         run.shared.finishing(Some((before + 1.0) / count));
     }
     Ok(())

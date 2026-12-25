@@ -390,7 +390,7 @@ fn a_piece_that_is_cut_short_or_damaged_is_the_one_named() {
 }
 
 #[test]
-fn pieces_without_the_piece_that_describes_them_are_refused() {
+fn pieces_without_the_piece_that_describes_them_are_unreadable() {
     let dir = support::scratch("bare-pieces");
     let seg0 = place(SEGMENTS[0], &dir).expect("place");
     let seg1 = place(SEGMENTS[1], &dir).expect("place");
@@ -401,7 +401,7 @@ fn pieces_without_the_piece_that_describes_them_are_refused() {
         out: Output::new(dir.join("out.mp4"), MP4),
     };
     let error = support::run(op).expect_err("unreadable");
-    let (path, reason) = unfit(&error);
+    let (path, reason) = unreadable(&error);
     assert_eq!(path, seg0);
     assert_eq!(
         reason,

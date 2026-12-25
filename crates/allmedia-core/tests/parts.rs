@@ -71,6 +71,14 @@ impl Setup {
         ]);
     }
 
+    /// The same, with sound that is not what it is taken for: its codec is
+    /// not said, and it is MP3.
+    fn offer_odd_pair(&self) {
+        self.offer_pair(200 * KIB);
+        self.server.add_body(SOUND, mp3_in_mp4(), "\"mp3\"");
+        self.formats.lock().unwrap()[1].acodec = None;
+    }
+
     fn offer(&self, formats: Vec<Format>) {
         *self.formats.lock().unwrap() = formats;
     }
@@ -417,19 +425,80 @@ async fn parts_that_only_cannot_be_copied_are_kept() {
     s.server
         .add_body(VIDEO, fixture("rotated.mp4"), "\"turned\"");
     let id = s.add().await;
-    let (_, reason) = wait_for_failure(&s.core, id).await;
-    assert_eq!(s.files(), [format!(".amd-{id}")], "{reason}");
-    assert_eq!(
-        reason,
-        "the video can't be used: its video is stored turned on its side, and the turn \
-         can't be carried over yet"
-    );
+    expect_failure(&s.core, id, FailureKind::NeedsFfmpeg).await;
+    assert_eq!(s.files(), [format!(".amd-{id}")]);
 
     let bytes = s.server.state.bytes_served_on(VIDEO);
     s.core.resume(id).await.unwrap();
     wait_until("another look at the page", || s.site.extractions() == 2).await;
     wait_for_failure(&s.core, id).await;
     assert_eq!(s.server.state.bytes_served_on(VIDEO), bytes);
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wrong_guess_about_a_codec_goes_to_the_backend_that_can() {
+    let tape = Tape::default();
+    let router = tape.behind_cutlass();
+    let s = Setup::new("parts-guess", |cfg| cfg.media = Some(router)).await;
+    s.offer_odd_pair();
+    let id = s.add().await;
+    let done = s.completes(id).await;
+    assert_eq!(s.files(), [done.name.as_str()]);
+    assert_eq!(tape.done(), ["merge H.264 (MP4) + MP3 (M4A) into MP4"]);
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ffmpeg"]
+async fn a_wrong_guess_is_put_right_with_the_real_ffmpeg() {
+    let s = Setup::new("parts-guess-real", |cfg| cfg.media = None).await;
+    s.offer_pair(200 * KIB);
+    s.formats.lock().unwrap()[1].acodec = None;
+    for codec in ["libmp3lame", "libopus", "ac3"] {
+        let sound = s.dir.join(format!("{codec}.mp4"));
+        let made = std::process::Command::new("ffmpeg")
+            .args([
+                "-v", "error", "-f", "lavfi", "-i", "sine=d=2", "-c:a", codec,
+            ])
+            .arg(&sound)
+            .status();
+        assert!(made.unwrap().success());
+        let sound = std::fs::read(sound).unwrap();
+        s.server.add_body(SOUND, sound, &format!("\"{codec}\""));
+        let id = s.add().await;
+        let done = s.completes(id).await;
+        let made = movie(&std::fs::read(done.dest.unwrap()).unwrap());
+        assert_eq!((made.video.len(), made.sound.len()), (1, 1), "{codec}");
+        s.core.remove(id, true).await.unwrap();
+    }
+    // The picture turned on its side.
+    s.server
+        .add_body(VIDEO, fixture("rotated.mp4"), "\"turned\"");
+    let id = s.add().await;
+    s.completes(id).await;
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wrong_guess_that_needs_ffmpeg_says_so_and_costs_no_download() {
+    let mut s = Setup::new("parts-guess-alone", gated(&Gate::default())).await;
+    s.offer_odd_pair();
+    let id = s.add().await;
+    let reason = expect_failure(&s.core, id, FailureKind::NeedsFfmpeg).await;
+    assert!(reason.contains("needs ffmpeg"), "{reason}");
+    assert_eq!(s.files(), [format!(".amd-{id}")]);
+
+    // The user installs it, and nothing is downloaded a second time.
+    let tape = Tape::default();
+    s.cfg.media = Some(tape.behind_cutlass());
+    s.restart().await;
+    let bytes = [VIDEO, SOUND].map(|part| s.server.state.bytes_served_on(part));
+    s.core.resume(id).await.unwrap();
+    s.completes(id).await;
+    assert_eq!(tape.done().len(), 1);
+    let again = [VIDEO, SOUND].map(|part| s.server.state.bytes_served_on(part));
+    assert_eq!(again, bytes);
     s.core.shutdown().await.unwrap();
 }
 
@@ -441,7 +510,9 @@ async fn a_part_that_is_damaged_is_downloaded_anew() {
     let half = whole[..whole.len() / 2].to_vec();
     s.server.add_body(VIDEO, half, "\"half\"");
     let id = s.add().await;
-    expect_failure(&s.core, id, FailureKind::Server).await;
+    let reason = expect_failure(&s.core, id, FailureKind::Server).await;
+    assert!(reason.starts_with("the video can't be used: "), "{reason}");
+    assert!(!reason.contains(".amd"), "a hidden file is named: {reason}");
     assert_eq!(s.files(), [""; 0]);
 
     // The server has got over it.

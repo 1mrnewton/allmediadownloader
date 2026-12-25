@@ -9,7 +9,7 @@ use allmedia_engine::{
     UrlSource,
 };
 use allmedia_extract::types::MediaInfo;
-use allmedia_media::{Container, MediaError};
+use allmedia_media::{Container, MediaError, StreamDesc, StreamKind};
 use allmedia_store::JobId;
 use allmedia_stream::{BoxFuture, StreamError, StreamRequest, aes::Aes128};
 use tokio::{
@@ -375,6 +375,8 @@ impl JobTask {
         let merging = parts.len() > 1;
         let how = finish_as(parts.len(), container);
         let guessed = parts.iter().any(|part| part.shape.is_guess);
+        let kinds = |part: &Part| part.shape.streams.iter().map(StreamDesc::kind).collect();
+        let said: Vec<Vec<StreamKind>> = parts.iter().map(kinds).collect();
         let mut inputs = Vec::with_capacity(parts.len());
         for (index, part) in parts.into_iter().enumerate() {
             inputs.push(self.input(kit, &links, index, part)?);
@@ -400,6 +402,19 @@ impl JobTask {
                 let why = match &e {
                     e if e.is_expired() => links.take_failure(),
                     AssembleError::Unsupported(_) => Some(kit.cannot(merging)),
+                    // Found out only from the media: the site had not said,
+                    // or had said something else.
+                    AssembleError::Finish { part, cause }
+                        if kit.lacks_ffmpeg
+                            && is_for_another_tool(
+                                cause,
+                                part.map_or(&[], |part| &said[part.index]),
+                                guessed,
+                            ) =>
+                    {
+                        warn!(id = %self.id, "needs ffmpeg: {cause}");
+                        Some(kit.cannot(merging))
+                    }
                     AssembleError::Finish { cause, .. }
                         if matches!(**cause, MediaError::InputUnreadable { .. }) =>
                     {
@@ -450,5 +465,41 @@ impl JobTask {
             .refresh_with(refresh)
             .decrypt_with(Arc::new(aes));
         Ok(allmedia_assemble::Part::stream(Arc::new(stream), streams))
+    }
+}
+
+/// Whether a tool that knows more formats could do something with the part
+/// this error is about, which was `said` to have these streams. If one of them
+/// is not there at all, none can, unless it was `guessed`.
+fn is_for_another_tool(error: &MediaError, said: &[StreamKind], guessed: bool) -> bool {
+    let MediaError::InputUnfit { holds, .. } = error else {
+        return false;
+    };
+    let is_there = |kind: &StreamKind| holds.iter().any(|held| held.kind() == *kind);
+    holds.is_empty() || said.iter().all(is_there) || (guessed && said.iter().any(is_there))
+}
+
+#[cfg(test)]
+mod tests {
+    use allmedia_media::{AudioCodec, VideoCodec};
+
+    use super::*;
+
+    #[test]
+    fn another_tool_helps_only_when_there_is_something_to_work_with() {
+        let (video, sound) = (StreamKind::Video, StreamKind::Audio);
+        let vp9 = || StreamDesc::video(VideoCodec::Vp9);
+        let opus = || StreamDesc::audio(AudioCodec::Opus);
+        let helps = |holds: Vec<StreamDesc>, said: &[StreamKind], guessed| {
+            is_for_another_tool(&MediaError::unfit("/v", "odd", holds), said, guessed)
+        };
+        assert!(helps(vec![vp9(), opus()], &[video, sound], false));
+        assert!(helps(vec![], &[video], false), "nobody looked that far");
+        assert!(!helps(vec![vp9()], &[video, sound], false));
+        assert!(helps(vec![vp9()], &[video, sound], true));
+        assert!(helps(vec![opus()], &[video, sound], true));
+        assert!(!helps(vec![vp9()], &[sound], true));
+        let damaged = MediaError::unreadable("/v", "it is cut short");
+        assert!(!is_for_another_tool(&damaged, &[video], true));
     }
 }

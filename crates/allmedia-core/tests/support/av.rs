@@ -21,7 +21,10 @@ use allmedia_media::{
 };
 use allmedia_media_cutlass::CutlassBackend;
 use allmedia_testkit::Server;
-use cutlass_isobmff::{Demux, IsoBmff, MediaKind, SliceSource};
+use cutlass_isobmff::{
+    CodecId, Demux, IsoBmff, IsoBmffMux, MediaKind, Mux, MuxOptions, Packet, SampleFormat,
+    SliceSource, StreamParams, Timescale,
+};
 
 use super::mp4;
 
@@ -29,6 +32,32 @@ use super::mp4;
 pub(crate) fn fixture(name: &str) -> Vec<u8> {
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../allmedia-media-cutlass/tests");
     std::fs::read(folder.join("fixtures").join(name)).unwrap()
+}
+
+/// Sound that is MP3, in an MP4 file. Cutlass does not copy it.
+pub(crate) fn mp3_in_mp4() -> Vec<u8> {
+    let mut file = std::io::Cursor::new(Vec::new());
+    let mut mux = IsoBmffMux::new(&mut file, MuxOptions::default());
+    let rate = Timescale(44_100);
+    let (depth, format) = (16, SampleFormat::Unknown);
+    let mut track = StreamParams::audio(CodecId::Mp3, rate, 44_100, 2, depth, format);
+    // Without any settings it would not say that it is MP3.
+    track.extradata = vec![0];
+    let track_id = mux.add_stream(&track).unwrap();
+    for frame in 0..4 {
+        mux.write_packet(&Packet {
+            track_id,
+            payload: vec![0xff, 0xfb, 0x90, 0x00],
+            dts: frame * 1152,
+            pts: frame * 1152,
+            duration: 1152,
+            timescale: rate,
+            keyframe: true,
+        })
+        .unwrap();
+    }
+    mux.finish().unwrap();
+    file.into_inner()
 }
 
 /// The same MP4 file made `len` bytes long with an empty box at its end,
@@ -244,6 +273,50 @@ impl MediaBackend for Gate {
                 return Err(how(op.input_paths()[0]));
             }
             CutlassBackend::new().run(op, progress, cancel).await
+        })
+    }
+}
+
+/// Stands in for ffmpeg: takes everything, lays its inputs end to end, and
+/// remembers what it was asked to do.
+#[derive(Clone, Default)]
+pub(crate) struct Tape(Arc<Mutex<Vec<String>>>);
+
+impl Tape {
+    pub(crate) fn done(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+
+    /// Cutlass first, then this, as in the app.
+    pub(crate) fn behind_cutlass(&self) -> MediaRouter {
+        MediaRouter::new(vec![
+            Arc::new(CutlassBackend::new()),
+            Arc::new(self.clone()),
+        ])
+    }
+}
+
+impl MediaBackend for Tape {
+    fn name(&self) -> &'static str {
+        "ffmpeg"
+    }
+
+    fn supports(&self, _: &OpSpec) -> Support {
+        Support::Yes
+    }
+
+    fn run<'a>(
+        &'a self,
+        op: MediaOp,
+        _: &'a dyn ProgressSink,
+        _: CancelToken,
+    ) -> BoxFuture<'a, Result<MediaOutput, MediaError>> {
+        Box::pin(async move {
+            self.0.lock().unwrap().push(op.spec().to_string());
+            let read = |path: &&Path| std::fs::read(path).unwrap();
+            let whole: Vec<u8> = op.input_paths().iter().flat_map(read).collect();
+            std::fs::write(&op.out().path, whole).unwrap();
+            Ok(MediaOutput::of(op.out(), op.spec().inputs))
         })
     }
 }

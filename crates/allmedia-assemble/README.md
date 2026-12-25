@@ -61,8 +61,12 @@ async fn run(router: Arc<MediaRouter>) -> Result<(), Box<dyn std::error::Error>>
   global speed limit with every other download.
 - **Finish.** A stream's pieces are joined first, then the parts are merged. A
   single part is joined or remuxed straight into the result.
-  When nobody could say what a single part holds, `options.guessed` lets the
-  finish take the pictures alone, or the sound alone, if that is all there is.
+  What a part holds is what the caller said until a media backend has looked
+  into it. If it holds something else, the operations are planned again with
+  that, and a backend that can't use the part leaves it to the next one, unless
+  the router is limited to one. When nobody could say what a single part holds,
+  `options.guessed` lets the finish take the pictures alone, or the sound alone,
+  if that is all there is.
 - **Work folder.** Everything lies in the assembly's own work folder until the
   end, and the folder goes with success. `discard` removes it for a download
   that is given up.
@@ -95,8 +99,8 @@ async fn run(router: Arc<MediaRouter>) -> Result<(), Box<dyn std::error::Error>>
 - In a merge the first part is the video, and each one after it a sound track.
   The tests cover one video and one sound. Choosing formats, subtitles and
   tags are the caller's.
-- If a finish fails because a part can't be read, every new start fails the
-  same way. `discard` the work folder to download it again.
+- If a finish fails because a part is damaged, every new start fails the same
+  way. `discard` the work folder to download it again.
 - A server that does not support ranges gives a file that starts over after a
   pause.
 - Protected streams are refused, not unlocked.

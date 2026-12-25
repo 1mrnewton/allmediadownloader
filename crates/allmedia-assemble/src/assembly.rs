@@ -16,7 +16,8 @@ use crate::StreamFetch;
 ///
 /// `input` says which video and sound the part holds. It is what
 /// [`Assembler::check`](crate::Assembler::check) asks the media backends
-/// about, so name the codecs and the container wherever they are known.
+/// about, so name the codecs and the container wherever they are known. If the
+/// complete part turns out to hold other codecs, those count.
 #[derive(Clone)]
 pub enum Part {
     /// One file, downloaded by the accelerator.
@@ -171,9 +172,9 @@ pub struct AssemblyOptions {
     pub overwrite: bool,
     /// Nobody said what the only part holds, and that it has a picture and
     /// sound is a guess: a link to a playlist tells neither. When the
-    /// complete part turns out to have no such streams, the picture alone
-    /// is taken, or else the sound alone. Without this, and with several
-    /// parts, a part that lacks a stream it was said to have is an error.
+    /// complete part turns out to lack one of them, the other is taken
+    /// alone. Without this, and with several parts, a part that lacks a
+    /// stream it was said to have is an error.
     pub guessed: bool,
 }
 

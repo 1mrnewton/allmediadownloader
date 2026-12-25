@@ -472,10 +472,9 @@ fn open<'a>(input: &Input, watch: &'a Watch<'a>) -> Result<Reading<'a>, MediaErr
                         }
                 );
             if bare && let Some(path) = pieces.first_path() {
-                return Err(MediaError::unfit(
+                return Err(MediaError::unreadable(
                     path,
                     "it is a piece of a stream, and the piece that describes the stream is missing",
-                    Vec::new(),
                 ));
             }
             return Err(misread(&mut pieces, watch.control, 0, &error));
