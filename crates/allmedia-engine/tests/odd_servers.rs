@@ -7,13 +7,16 @@ mod odd;
 
 use std::{
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use allmedia_engine::{
-    DownloadHandle, DownloadOptions, DownloadRequest, Engine, EngineError, Outcome, ResumeState,
-    Segment, UrlSource,
+    BoxFuture, DownloadHandle, DownloadOptions, DownloadRequest, Engine, EngineError, Outcome,
+    ResumeState, Segment, Source, SourceRequest, UrlSource,
 };
 use allmedia_net::{Net, NetConfig, RetryPolicy, Url};
 use odd::{Asked, Etag, IfRange, Manners, Odd, TempDir};
@@ -240,7 +243,7 @@ async fn a_file_that_changed_is_refused_however_the_server_treats_if_range() {
                 let manners = Manners {
                     if_range,
                     chunk_delay: Duration::from_millis(5),
-                    first_delay: Duration::from_millis(20),
+                    slow_delay: Duration::from_millis(20),
                     ..Manners::default()
                 };
                 let server = Odd::serve(2 * MIB, manners).await;
@@ -298,11 +301,14 @@ async fn a_cap_of_one_that_also_counts_the_last_connection_is_kept_to() {
     let manners = Manners {
         cap: 1,
         linger: Duration::from_millis(300),
-        chunk_delay: Duration::from_millis(1),
         ..Manners::default()
     };
     let downloads = (0..10).map(|n| {
-        let manners = manners.clone();
+        // With no delay a range is over before the others ask for theirs.
+        let manners = Manners {
+            chunk_delay: Duration::from_millis(n % 2),
+            ..manners.clone()
+        };
         tokio::spawn(async move {
             let server = Odd::serve(MIB + 77, manners).await;
             let dir = TempDir::new(&format!("cap-of-one-{n}"));
@@ -365,4 +371,146 @@ async fn a_pause_ends_the_wait_for_a_refused_probe_and_loses_nothing() {
     until("a repeat", || server.log().len() == 2).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(pause(handle).await.unwrap(), Outcome::Paused(Some(state)));
+}
+
+#[tokio::test]
+async fn a_cap_of_one_is_kept_to_without_ranges_too() {
+    let manners = Manners {
+        ranges: false,
+        cap: 1,
+        linger: Duration::from_millis(300),
+        ..Manners::default()
+    };
+    let server = Odd::serve(MIB, manners).await;
+    let dir = TempDir::new("cap-of-one-single");
+    let dest = dir.path("out.bin");
+    let mut request = request(server.url("/file.bin"), &dest);
+    request.options.retry_delay = Duration::from_millis(500);
+
+    let ended = engine().start(request).wait().await;
+
+    assert_complete(ended, &dest, &server.content());
+    let statuses: Vec<u16> = server.log().iter().map(|asked| asked.status).collect();
+    assert_eq!(statuses, [200, 403, 200]);
+}
+
+/// A link that is always replaced by the same `fresh` one.
+#[derive(Debug)]
+struct Signed {
+    first: Url,
+    fresh: Url,
+    refreshes: AtomicUsize,
+}
+
+impl Signed {
+    fn new(server: &Odd) -> Arc<Self> {
+        Arc::new(Self {
+            first: server.url("/file.bin"),
+            fresh: server.url("/fresh.bin"),
+            refreshes: AtomicUsize::new(0),
+        })
+    }
+}
+
+impl Source for Signed {
+    fn request(&self) -> BoxFuture<'_, Result<SourceRequest, EngineError>> {
+        Box::pin(async { Ok(SourceRequest::new(self.first.clone())) })
+    }
+
+    fn refresh(&self) -> BoxFuture<'_, Result<SourceRequest, EngineError>> {
+        self.refreshes.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(SourceRequest::new(self.fresh.clone())) })
+    }
+}
+
+/// The link answers the probe and then nobody. So do the fresh ones. With
+/// eight connections and the default waits.
+#[tokio::test]
+async fn a_dead_link_is_given_up_after_a_few_requests() {
+    let dir = TempDir::new("dead");
+    for (status, most, longest) in [(403, 20, 5.0), (410, 20, 1.0), (401, 20, 1.0)] {
+        let server = Odd::serve(16 * MIB, Manners::default()).await;
+        let engine = engine();
+        let source = Signed::new(&server);
+        let mut request = DownloadRequest::new(source.clone(), dir.path("out.bin"));
+        request.probe = Some(engine.probe(&*source).await.unwrap());
+        assert_eq!(request.options.connections, 8);
+        server.change(|m| {
+            m.alive = "/nowhere";
+            m.dead_status = status;
+        });
+
+        let started = Instant::now();
+        let error = engine.start(request).wait().await.unwrap_err();
+        let took = started.elapsed().as_secs_f64();
+
+        assert!(matches!(error, EngineError::LinkExpired), "{error:?}");
+        let requests = server.log().len();
+        println!("{status}: {requests} requests with the probe, {took:.2} s");
+        assert!(requests <= most, "{status}: {requests} requests");
+        assert!(took < longest, "{status}: {took} s");
+        assert_eq!(source.refreshes.load(Ordering::SeqCst), 3);
+    }
+}
+
+/// A signed link expires in the middle of the file, and connections that
+/// are open by then go on. The ones that ask for more are refused while
+/// others still receive, which is how a server with a cap looks.
+#[tokio::test]
+async fn all_connections_come_back_with_a_fresh_link() {
+    for status in [403, 410] {
+        let manners = Manners {
+            dead_status: status,
+            chunk_delay: Duration::from_millis(5),
+            slow_delay: Duration::from_millis(40),
+            // Three of the eight. Enough is left for all when it expires.
+            slow_before: 5 * MIB,
+            ..Manners::default()
+        };
+        let server = Odd::serve(16 * MIB, manners).await;
+        let dir = TempDir::new(&format!("expires-{status}"));
+        let dest = dir.path("out.bin");
+        let source = Signed::new(&server);
+        let mut request = DownloadRequest::new(source.clone(), &dest);
+        assert_eq!(request.options.connections, 8);
+        request.options.min_split = 128 * KIB as u64;
+        request.options.retry_delay = Duration::from_millis(50);
+
+        let handle = engine().start(request);
+        until("a third of the file", || {
+            handle.progress().downloaded > 5 * MIB as u64
+        })
+        .await;
+        server.change(|m| m.alive = "/fresh.bin");
+        assert_complete(handle.wait().await, &dest, &server.content());
+
+        assert_eq!(source.refreshes.load(Ordering::SeqCst), 1);
+        let log = server.log();
+        let on_fresh: Vec<_> = log.iter().filter(|a| a.path == "/fresh.bin").collect();
+        let at_once = server.most_at_once("/fresh.bin");
+        println!("{status}: {} requests, {at_once} at once", on_fresh.len());
+        assert!(at_once >= 6, "{status}: only {at_once} came back");
+        // One goes first, and the others follow when it receives.
+        assert!(on_fresh[1].at > on_fresh[0].at);
+    }
+}
+
+#[tokio::test]
+async fn a_pause_ends_the_wait_of_the_one_that_asks_again_and_of_the_others() {
+    let server = Odd::serve(4 * MIB, Manners::default()).await;
+    let dir = TempDir::new("doubt-pause");
+    let engine = engine();
+    let url = server.url("/file.bin");
+    let mut request = request(url.clone(), &dir.path("out.bin"));
+    request.options.retry_delay = Duration::from_secs(30);
+    request.probe = Some(engine.probe(&UrlSource::new(url)).await.unwrap());
+    server.change(|m| m.alive = "/nowhere");
+
+    let handle = engine.start(request);
+    until("eight refusals", || server.log().len() == 1 + 8).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let ended = pause(handle).await.unwrap();
+    assert!(matches!(ended, Outcome::Paused(Some(_))), "{ended:?}");
+    assert_eq!(server.log().len(), 1 + 8, "nobody asked again");
 }

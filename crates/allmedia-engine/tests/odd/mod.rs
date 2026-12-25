@@ -2,6 +2,7 @@
 //! on a real one. `allmedia-testkit` has the ordinary server.
 
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -60,8 +61,9 @@ pub(crate) struct Manners {
     pub(crate) linger: Duration,
     /// Delay after each 16 KiB.
     pub(crate) chunk_delay: Duration,
-    /// The same for the transfer of the start of the file, on top.
-    pub(crate) first_delay: Duration,
+    /// The same on top, for transfers that start before `slow_before`.
+    pub(crate) slow_delay: Duration,
+    pub(crate) slow_before: usize,
     /// Bodies are cut after so many bytes. 0: never.
     pub(crate) cut_after: usize,
 }
@@ -80,7 +82,8 @@ impl Default for Manners {
             cap_status: 403,
             linger: Duration::ZERO,
             chunk_delay: Duration::ZERO,
-            first_delay: Duration::ZERO,
+            slow_delay: Duration::ZERO,
+            slow_before: 1,
             cut_after: 0,
         }
     }
@@ -106,6 +109,10 @@ struct State {
     len: usize,
     manners: Mutex<Manners>,
     log: Mutex<Vec<Asked>>,
+    /// The file, by version.
+    bodies: Mutex<HashMap<usize, Arc<Vec<u8>>>>,
+    /// The transfers that run now and the most there were, by path.
+    transfers: Mutex<HashMap<String, (usize, usize)>>,
     replies: AtomicUsize,
     /// Connections that count for the cap.
     counted: Arc<AtomicUsize>,
@@ -126,6 +133,8 @@ impl Odd {
             len,
             manners: Mutex::new(manners),
             log: Mutex::default(),
+            bodies: Mutex::default(),
+            transfers: Mutex::default(),
             replies: AtomicUsize::new(0),
             counted: Arc::default(),
         });
@@ -155,6 +164,12 @@ impl Odd {
         self.state.log.lock().unwrap().clone()
     }
 
+    /// The most transfers that ran at the same time on this path.
+    pub(crate) fn most_at_once(&self, path: &str) -> usize {
+        let transfers = self.state.transfers.lock().unwrap();
+        transfers.get(path).map_or(0, |(_, most)| *most)
+    }
+
     /// The file as it is served now.
     pub(crate) fn content(&self) -> Vec<u8> {
         content(self.state.manners.lock().unwrap().version, self.state.len)
@@ -175,6 +190,26 @@ impl Drop for Counted {
             tokio::time::sleep(linger).await;
             counted.fetch_sub(1, Ordering::SeqCst);
         });
+    }
+}
+
+/// A transfer that runs.
+struct Transfer<'a>(&'a State, String);
+
+impl<'a> Transfer<'a> {
+    fn start(state: &'a State, path: String) -> Self {
+        let mut transfers = state.transfers.lock().unwrap();
+        let (now, most) = transfers.entry(path.clone()).or_default();
+        *now += 1;
+        *most = (*most).max(*now);
+        Self(state, path)
+    }
+}
+
+impl Drop for Transfer<'_> {
+    fn drop(&mut self) {
+        let mut transfers = self.0.transfers.lock().unwrap();
+        transfers.get_mut(&self.1).unwrap().0 -= 1;
     }
 }
 
@@ -226,7 +261,7 @@ async fn handle(mut socket: TcpStream, state: &State) -> std::io::Result<()> {
     };
     state.log.lock().unwrap().push(Asked {
         at: Instant::now(),
-        path,
+        path: path.clone(),
         range,
         if_range,
         status,
@@ -249,9 +284,16 @@ async fn handle(mut socket: TcpStream, state: &State) -> std::io::Result<()> {
         head.push_str(&format!("Content-Range: bytes {start}-{end}/{len}\r\n"));
     }
     head.push_str("\r\n");
+    let _transfer = Transfer::start(state, path);
     socket.write_all(head.as_bytes()).await?;
 
-    let body = content(manners.version, state.len);
+    let body = {
+        let mut bodies = state.bodies.lock().unwrap();
+        let body = bodies
+            .entry(manners.version)
+            .or_insert_with(|| Arc::new(content(manners.version, state.len)));
+        body.clone()
+    };
     let mut body = &body[start..=end];
     if manners.cut_after > 0 {
         body = &body[..body.len().min(manners.cut_after)];
@@ -259,11 +301,16 @@ async fn handle(mut socket: TcpStream, state: &State) -> std::io::Result<()> {
     for piece in body.chunks(16 * 1024) {
         socket.write_all(piece).await?;
         // Looked up again each time: a test can speed the server up.
-        let (each, first) = {
+        let delay = {
             let manners = state.manners.lock().unwrap();
-            (manners.chunk_delay, manners.first_delay)
+            let slow = start < manners.slow_before;
+            manners.chunk_delay
+                + if slow {
+                    manners.slow_delay
+                } else {
+                    Duration::ZERO
+                }
         };
-        let delay = if start == 0 { each + first } else { each };
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }
