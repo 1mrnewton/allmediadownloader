@@ -5,6 +5,11 @@
 //! servers also answer it to a connection beyond the number they allow. The
 //! status is the same, so the difference is made by the other connections:
 //! while one of them gets data from the very same link, the link is good.
+//!
+//! When nobody gets data it takes another request or two to tell. One
+//! connection sends them, and the others wait for what it finds: this is a
+//! [`Trial`]. The first bytes that arrive end it. A fresh link starts with
+//! one, so a link that is dead costs one request and not one per connection.
 
 use tokio::sync::watch;
 
@@ -23,9 +28,26 @@ struct State {
     /// By the link's generation, which counts its refreshes.
     links: Vec<Link>,
     /// The server has refused a connection with `403` for being one too
-    /// many. Kept for as long as the download runs: it is about the server,
-    /// not about one link.
+    /// many. Forgotten when there is a fresh link: a link that expires while
+    /// old connections still deliver looks just the same.
     capped: bool,
+    /// On while it is open whether the server gives anything at all.
+    trial: Option<Trial>,
+}
+
+/// One connection finds out whether requests are answered; the others hold
+/// theirs back.
+#[derive(Debug, Clone, Copy)]
+struct Trial {
+    /// The worker that asks. `None`: it has left, and the next one that
+    /// would ask takes over.
+    holder: Option<usize>,
+    /// Requests repeated so far. They also count when the link was replaced
+    /// meanwhile: the time that has passed is what a server needs to forget
+    /// a closed connection, whatever the link.
+    repeats: u32,
+    /// The link of the last repeat.
+    generation: u64,
 }
 
 impl State {
@@ -49,19 +71,37 @@ impl State {
 #[derive(Debug, Default)]
 pub(crate) struct Traffic(watch::Sender<State>);
 
+/// How often a refused request is repeated before the link is given up, if
+/// the server is known to cap connections, or has not sent anything for this
+/// link yet, which was good a moment ago.
+pub(crate) const MAX_REPEATS: u32 = 3;
+
+/// The same for a link that has delivered, on a server that has not shown a
+/// cap. It has most likely expired. But one that allows a single connection
+/// can't show its cap to a download that uses only one.
+const REPEATS_AFTER_DATA: u32 = 1;
+
 /// What a `403` stands for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Refusal {
     /// The server allows no more connections. Others are at work.
     Cap,
     /// Nobody is at work, but that doesn't make the link a bad one: the
-    /// server is known to cap connections, or nothing has come from this
-    /// link yet, which was good a moment ago. It may still be counting a
-    /// connection that is closed on our side. Worth asking again before
-    /// the link is given up.
-    Doubtful,
-    /// The link has expired.
-    Expired,
+    /// server may still be counting a connection that is closed on our side.
+    /// Worth asking again, up to `repeats` times in all, before the link is
+    /// given up ([`Traffic::doubt`]).
+    Doubtful { repeats: u32 },
+}
+
+/// What a connection does after a [`Refusal::Doubtful`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Doubt {
+    /// Ask again after a wait. This is repeat number so many.
+    Repeat(u32),
+    /// Another connection is asking. Wait for it ([`Traffic::turn`]).
+    Wait,
+    /// Asked often enough: the link has expired.
+    Over,
 }
 
 /// A connection the server refused with `403`, for [`Traffic::judge`].
@@ -74,20 +114,111 @@ pub(crate) struct Refused {
 
 impl Traffic {
     /// Counts a connection from the moment its request is sent until the
-    /// returned value is dropped.
-    pub(crate) fn ask(&self, generation: u64) -> Connection<'_> {
-        let mut gone_before = 0;
-        self.0.send_modify(|state| {
+    /// returned value is dropped. `None`: `worker` must not send one now,
+    /// but wait for its [`turn`](Self::turn).
+    pub(crate) fn ask(&self, generation: u64, worker: usize) -> Option<Connection<'_>> {
+        let mut asked = None;
+        self.0.send_if_modified(|state| {
+            if state.trial.is_some_and(|t| t.holder != Some(worker)) {
+                return false;
+            }
             let link = state.link_mut(generation);
             link.asking += 1;
-            gone_before = link.delivered - u64::from(link.receiving);
+            asked = Some(link.delivered - u64::from(link.receiving));
+            true
         });
-        Connection {
+        asked.map(|gone_before| Connection {
             traffic: self,
             generation,
             gone_before,
             receiving: false,
+        })
+    }
+
+    /// Waits until `worker` may send a request: no trial is on, or it is its
+    /// own. One whose holder has left becomes its own.
+    pub(crate) async fn turn(&self, worker: usize) {
+        loop {
+            self.settled(|state| {
+                let theirs = state
+                    .trial
+                    .is_some_and(|t| t.holder.is_some_and(|holder| holder != worker));
+                (!theirs).then_some(())
+            })
+            .await;
+            if self.hold(worker) {
+                return;
+            }
         }
+    }
+
+    /// Takes over a trial without a holder. `false`: another worker has it.
+    fn hold(&self, worker: usize) -> bool {
+        let mut mine = true;
+        self.0.send_if_modified(|state| {
+            let Some(trial) = &mut state.trial else {
+                return false;
+            };
+            let free = trial.holder.is_none();
+            if free {
+                trial.holder = Some(worker);
+            }
+            mine = trial.holder == Some(worker);
+            free
+        });
+        mine
+    }
+
+    /// `worker` sends no more requests for now. If it had a trial, somebody
+    /// else goes on with it.
+    pub(crate) fn let_go(&self, worker: usize) {
+        self.0.send_if_modified(|state| match &mut state.trial {
+            Some(trial) if trial.holder == Some(worker) => {
+                trial.holder = None;
+                true
+            }
+            _ => false,
+        });
+    }
+
+    /// `worker` was refused by the link of this generation, and the verdict
+    /// was [`Refusal::Doubtful`]. The first one it happens to asks again, up
+    /// to `repeats` times.
+    pub(crate) fn doubt(&self, worker: usize, generation: u64, repeats: u32) -> Doubt {
+        let mut next = Doubt::Wait;
+        self.0.send_modify(|state| {
+            let trial = state.trial.get_or_insert(Trial {
+                holder: None,
+                repeats: 0,
+                generation,
+            });
+            if *trial.holder.get_or_insert(worker) != worker {
+                return;
+            }
+            next = if trial.repeats < repeats {
+                trial.repeats += 1;
+                trial.generation = generation;
+                Doubt::Repeat(trial.repeats)
+            } else {
+                Doubt::Over
+            };
+        });
+        next
+    }
+
+    /// `worker` got a fresh link. What the old one taught about the server
+    /// is forgotten, and the fresh one has to show that it is good before
+    /// all connections use it.
+    pub(crate) fn refreshed(&self, worker: usize, generation: u64) {
+        self.0.send_modify(|state| {
+            state.capped = false;
+            let trial = state.trial.get_or_insert(Trial {
+                holder: None,
+                repeats: 0,
+                generation,
+            });
+            trial.holder.get_or_insert(worker);
+        });
     }
 
     /// Connections that are open and have received data.
@@ -125,9 +256,13 @@ impl Traffic {
         if link.receiving > 0 {
             Refusal::Cap
         } else if link.delivered == 0 || self.0.borrow().capped {
-            Refusal::Doubtful
+            Refusal::Doubtful {
+                repeats: MAX_REPEATS,
+            }
         } else {
-            Refusal::Expired
+            Refusal::Doubtful {
+                repeats: REPEATS_AFTER_DATA,
+            }
         }
     }
 
@@ -156,7 +291,8 @@ pub(crate) struct Connection<'a> {
 
 impl Connection<'_> {
     /// Body bytes have arrived. A connection counts as receiving from here: a
-    /// server can send the headers of an answer and then nothing.
+    /// server can send the headers of an answer and then nothing. They end a
+    /// trial, too.
     pub(crate) fn received(&mut self) {
         if self.receiving {
             return;
@@ -167,6 +303,13 @@ impl Connection<'_> {
             link.asking -= 1;
             link.receiving += 1;
             link.delivered += 1;
+            if let Some(trial) = state.trial.take()
+                && trial.repeats > 0
+                && trial.generation == self.generation
+            {
+                // Refused, and let in a moment later: it was a cap.
+                state.capped = true;
+            }
         });
     }
 
@@ -210,12 +353,19 @@ mod tests {
         }
     }
 
+    fn ask(traffic: &Traffic, generation: u64) -> Connection<'_> {
+        traffic.ask(generation, 0).expect("no trial is on")
+    }
+
+    const DEAD: Option<Refusal> = Some(Refusal::Doubtful { repeats: 1 });
+    const UNSURE: Option<Refusal> = Some(Refusal::Doubtful { repeats: 3 });
+
     #[test]
     fn a_refusal_beside_a_receiving_connection_is_a_cap() {
         let traffic = Traffic::default();
-        let mut first = traffic.ask(0);
+        let mut first = ask(&traffic, 0);
         first.received();
-        let refused = traffic.ask(0).refused();
+        let refused = ask(&traffic, 0).refused();
         assert_eq!(now(traffic.judge(refused)), Some(Refusal::Cap));
         assert_eq!(traffic.receiving(), 1);
     }
@@ -223,8 +373,8 @@ mod tests {
     #[test]
     fn a_request_on_its_way_leaves_it_open() {
         let traffic = Traffic::default();
-        let mut first = traffic.ask(0);
-        let refused = traffic.ask(0).refused();
+        let mut first = ask(&traffic, 0);
+        let refused = ask(&traffic, 0).refused();
         // Sent, but nothing has come: it could be refused as well.
         assert_eq!(now(traffic.judge(refused)), None);
         assert_eq!(traffic.receiving(), 0);
@@ -233,61 +383,121 @@ mod tests {
     }
 
     #[test]
-    fn when_all_are_refused_the_link_has_expired() {
+    fn when_all_are_refused_the_link_has_most_likely_expired() {
         let traffic = Traffic::default();
-        let mut earlier = traffic.ask(0);
+        let mut earlier = ask(&traffic, 0);
         earlier.received();
         drop(earlier);
-        let (a, b) = (traffic.ask(0), traffic.ask(0));
+        let (a, b) = (ask(&traffic, 0), ask(&traffic, 0));
         let a = a.refused();
         assert_eq!(now(traffic.judge(a)), None);
         let b = b.refused();
         for refused in [a, b] {
-            assert_eq!(now(traffic.judge(refused)), Some(Refusal::Expired));
+            assert_eq!(now(traffic.judge(refused)), DEAD);
         }
     }
 
     #[test]
     fn data_from_another_link_says_nothing_about_this_one() {
         let traffic = Traffic::default();
-        let mut fresh = traffic.ask(1);
+        let mut fresh = ask(&traffic, 1);
         fresh.received();
         drop(fresh);
-        let mut old = traffic.ask(0);
+        let mut old = ask(&traffic, 0);
         old.received();
-        let refused = traffic.ask(1).refused();
-        assert_eq!(now(traffic.judge(refused)), Some(Refusal::Expired));
+        let refused = ask(&traffic, 1).refused();
+        assert_eq!(now(traffic.judge(refused)), DEAD);
         assert_eq!(now(traffic.others_receive()), Some(true));
     }
 
     #[test]
     fn a_link_nothing_has_come_from_is_asked_again() {
         let traffic = Traffic::default();
-        let refused = traffic.ask(0).refused();
-        assert_eq!(now(traffic.judge(refused)), Some(Refusal::Doubtful));
+        let refused = ask(&traffic, 0).refused();
+        assert_eq!(now(traffic.judge(refused)), UNSURE);
     }
 
     #[test]
-    fn a_cap_is_remembered_also_when_the_other_connection_is_done() {
+    fn a_cap_is_remembered_until_there_is_a_fresh_link() {
         let traffic = Traffic::default();
-        let asked = traffic.ask(0);
-        let mut other = traffic.ask(0);
+        let asked = ask(&traffic, 0);
+        let mut other = ask(&traffic, 0);
         other.received();
         drop(other);
-        assert_eq!(now(traffic.judge(asked.refused())), Some(Refusal::Doubtful));
-        // For the download's lifetime, so on the next link too.
-        let mut on_next = traffic.ask(1);
+        assert_eq!(now(traffic.judge(asked.refused())), UNSURE);
+        traffic.refreshed(0, 1);
+        let mut on_next = ask(&traffic, 1);
         on_next.received();
         drop(on_next);
-        let refused = traffic.ask(1).refused();
-        assert_eq!(now(traffic.judge(refused)), Some(Refusal::Doubtful));
+        let refused = ask(&traffic, 1).refused();
+        assert_eq!(now(traffic.judge(refused)), DEAD);
+    }
+
+    #[test]
+    fn one_connection_asks_again_and_the_others_wait() {
+        let traffic = Traffic::default();
+        assert_eq!(traffic.doubt(7, 0, 3), Doubt::Repeat(1));
+        assert_eq!(traffic.doubt(8, 0, 3), Doubt::Wait);
+        assert_eq!(now(traffic.turn(7)), Some(()));
+        assert_eq!(now(traffic.turn(8)), None);
+        assert!(traffic.ask(0, 8).is_none());
+        assert_eq!(traffic.doubt(7, 0, 3), Doubt::Repeat(2));
+
+        // The first bytes let everybody in.
+        let mut first = traffic.ask(0, 7).unwrap();
+        assert_eq!(now(traffic.turn(8)), None);
+        first.received();
+        assert_eq!(now(traffic.turn(8)), Some(()));
+        assert!(traffic.ask(0, 8).is_some());
+        // Refused and then let in: the server has a cap.
+        drop(first);
+        let refused = traffic.ask(0, 8).unwrap().refused();
+        assert_eq!(now(traffic.judge(refused)), UNSURE);
+    }
+
+    #[test]
+    fn a_trial_goes_on_where_its_holder_left_it() {
+        let traffic = Traffic::default();
+        assert_eq!(traffic.doubt(7, 0, 3), Doubt::Repeat(1));
+        assert_eq!(traffic.doubt(7, 0, 3), Doubt::Repeat(2));
+        traffic.let_go(8);
+        assert_eq!(now(traffic.turn(8)), None, "it was not theirs to give");
+        traffic.let_go(7);
+        assert!(traffic.ask(0, 8).is_none(), "not before it is theirs");
+        assert_eq!(now(traffic.turn(8)), Some(()));
+        assert_eq!(now(traffic.turn(9)), None);
+        assert_eq!(traffic.doubt(8, 0, 3), Doubt::Repeat(3));
+        assert_eq!(traffic.doubt(8, 0, 3), Doubt::Over);
+    }
+
+    #[test]
+    fn a_fresh_link_is_tried_by_one_and_not_doubted_all_over_again() {
+        let traffic = Traffic::default();
+        for n in 1..=3 {
+            assert_eq!(traffic.doubt(7, 0, 3), Doubt::Repeat(n));
+        }
+        assert_eq!(traffic.doubt(7, 0, 3), Doubt::Over);
+        traffic.refreshed(7, 1);
+        assert!(traffic.ask(1, 8).is_none());
+        assert_eq!(traffic.doubt(7, 1, 3), Doubt::Over);
+
+        // It works after all. That says nothing about a cap.
+        traffic.refreshed(7, 2);
+        let mut fresh = traffic.ask(2, 7).unwrap();
+        fresh.received();
+        drop(fresh);
+        let refused = traffic.ask(2, 8).unwrap().refused();
+        assert_eq!(now(traffic.judge(refused)), DEAD);
+        // And the next doubt starts anew.
+        assert_eq!(traffic.doubt(8, 2, 1), Doubt::Repeat(1));
+        assert_eq!(traffic.doubt(8, 2, 1), Doubt::Over);
     }
 
     #[test]
     fn nobody_receives_when_nobody_is_there() {
         let traffic = Traffic::default();
         assert_eq!(now(traffic.others_receive()), Some(false));
-        let asking = traffic.ask(0);
+        let asking = ask(&traffic, 0);
         assert_eq!(now(traffic.others_receive()), None);
         drop(asking);
         assert_eq!(now(traffic.others_receive()), Some(false));
