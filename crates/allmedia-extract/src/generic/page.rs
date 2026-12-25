@@ -119,7 +119,7 @@ pub(super) fn read(url: &Url, html: &str) -> (Page, Vec<Video>) {
     if loose.is_empty() && !places.iter().chain(&players).any(Found::has_media) {
         // Perhaps a script writes the player into the page. Without media it
         // is a pattern for players, and none of its own.
-        let mut patterns = players::with_scripts(html);
+        let mut patterns = players::with_scripts(&unescape_script(html));
         patterns.retain(has_media);
         fill(&mut players, patterns, &address);
     }
@@ -341,10 +341,16 @@ impl Page {
         let stream_type = self.get("twitter:player:stream:content_type");
         let stream = link(Source::Twitter, "twitter:player:stream", stream_type);
         let player = link(Source::Twitter, "twitter:player", Some("text/html"));
-        let sounds = ["og:audio:secure_url", "og:audio:url", "og:audio"]
+        let sounds: Vec<Link> = ["og:audio:secure_url", "og:audio:url", "og:audio"]
             .into_iter()
-            .filter_map(|key| link(Source::OpenGraph, key, self.get("og:audio:type")));
-        let links: Vec<Link> = videos.chain(stream).chain(player).chain(sounds).collect();
+            .filter_map(|key| link(Source::OpenGraph, key, self.get("og:audio:type")))
+            .collect();
+        let mut links: Vec<Link> = videos.chain(stream).chain(player).collect();
+        if self.has_preview() {
+            links.retain(|link| !sounds.iter().any(|sound| sound.is_same_file(link)));
+        } else {
+            links.extend(sounds);
+        }
         (!links.is_empty()).then(|| Found {
             links,
             about: About {
@@ -352,6 +358,18 @@ impl Page {
                 ..About::default()
             },
         })
+    }
+
+    /// Whether the sound that Open Graph links to is a preview: on the page of
+    /// a song, an album or a playlist it is a short clip, for other sites to
+    /// play beside their link to the page.
+    fn has_preview(&self) -> bool {
+        let is_music = |kind: &str| {
+            ["music.song", "music.album", "music.playlist"]
+                .iter()
+                .any(|music| kind.trim().eq_ignore_ascii_case(music))
+        };
+        self.get("og:type").is_some_and(is_music)
     }
 
     /// The page's media: one video, or a playlist of several. A video without
@@ -657,7 +675,7 @@ fn manifest_links(page: &str) -> Vec<String> {
             .find(|c: char| matches!(c, '"' | '\'' | '<' | '>' | '\\' | '`') || c.is_whitespace())
             .map_or(text.len(), |e| start + e);
         from = end.max(start + 4);
-        let candidate = &text[start..end];
+        let candidate = without_quote(&text[start..end]);
         if !(candidate.starts_with("http://") || candidate.starts_with("https://")) {
             continue;
         }
@@ -671,27 +689,37 @@ fn manifest_links(page: &str) -> Vec<String> {
     out
 }
 
-/// Undoes the escapes that JSON writers put into links: `\/`, and `\u0026`
-/// for `&` and its like. Others stay as they are.
+/// A link up to a quote written as a character reference: settings in an
+/// attribute have those around their links.
+fn without_quote(link: &str) -> &str {
+    let quotes = ["&quot;", "&#34;", "&#39;", "&#039;", "&apos;"];
+    let end = quotes.iter().filter_map(|quote| link.find(quote)).min();
+    &link[..end.unwrap_or(link.len())]
+}
+
+/// Undoes the escapes that scripts have in links and in markup: `\/`, `\"`
+/// and `\'`, and `\u0026` or `\x26` for `&` and its like. Text that was put
+/// into a string twice has more backslashes. Others stay as they are.
 fn unescape_script(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(i) = rest.find('\\') {
         out.push_str(&rest[..i]);
-        let escape = &rest[i + 1..];
-        let ascii = escape
-            .strip_prefix("u00")
-            .and_then(|hex| hex.get(..2))
-            .and_then(|hex| u8::from_str_radix(hex, 16).ok())
-            .filter(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\'' | b'\\'));
-        rest = if let Some(byte) = ascii {
-            out.push(char::from(byte));
-            &escape["u0026".len()..]
-        } else if let Some(after) = escape.strip_prefix('/') {
-            out.push('/');
-            after
+        let escape = rest[i..].trim_start_matches('\\');
+        let code = ["u00", "x"].into_iter().find_map(|start| {
+            let byte = u8::from_str_radix(escape.strip_prefix(start)?.get(..2)?, 16).ok()?;
+            let is_plain = byte.is_ascii_graphic() && byte != b'\\';
+            is_plain.then_some((char::from(byte), start.len() + 2))
+        });
+        let plain = escape
+            .chars()
+            .next()
+            .filter(|c| matches!(c, '/' | '"' | '\''));
+        rest = if let Some((c, len)) = code.or(plain.map(|c| (c, 1))) {
+            out.push(c);
+            &escape[len..]
         } else {
-            out.push('\\');
+            out.push_str(&rest[i..rest.len() - escape.len()]);
             escape
         };
     }
@@ -1701,8 +1729,17 @@ mod tests {
             (r"https:\/\/a.test\/b", "https://a.test/b"),
             (r"a?b=1\u0026c\u003d2\u002Fd", "a?b=1&c=2/d"),
             (
-                r"\n \\ \u00e9 \u0022 \u005c \u+026 \u002 \",
-                r"\n \\ \u00e9 \u0022 \u005c \u+026 \u002 \",
+                r"\n \\ \u00e9 \u005c \u+026 \u002 \x5c \x+2 \",
+                r"\n \\ \u00e9 \u005c \u+026 \u002 \x5c \x+2 \",
+            ),
+            (
+                r#"\"a\" \'b\' \u0022c\u0027 \x3cd\x3E"#,
+                r#""a" 'b' "c' <d>"#,
+            ),
+            // A string in a string.
+            (
+                r#"{\\\"a\\\":\"https:\\\/\\\/a.test\\u002fb"#,
+                r#"{"a":"https://a.test/b"#,
             ),
             (r"é\u00é \é", r"é\u00é \é"),
         ] {
@@ -1710,6 +1747,56 @@ mod tests {
         }
         let page = r#"<script>{"a":"https:\/\/x.test\/v.m3u8?a=1\u0026b=2"}</script>"#;
         assert_eq!(manifest_links(page), ["https://x.test/v.m3u8?a=1&b=2"]);
+        let link = "https://x.test/v.m3u8";
+        for page in [
+            r#"<script>x = "{\"a\":\"https:\\\/\\\/x.test\\\/v.m3u8\"}"</script>"#,
+            r#"<script>x = "{\u0022a\u0022:\u0022https:\/\/x.test\/v.m3u8\u0022}"</script>"#,
+            r#"<div data-setup="{&quot;src&quot;:&quot;https://x.test/v.m3u8&quot;}"></div>"#,
+            r#"<div data-setup='{&#34;src&#34;:&#34;https:\/\/x.test\/v.m3u8&#34;}'></div>"#,
+        ] {
+            assert_eq!(manifest_links(page), [link], "{page}");
+        }
+    }
+
+    #[test]
+    fn players_with_escaped_quotes() {
+        for script in [
+            r#"p.innerHTML = "<video poster=\"/p.jpg\"><source src=\"/a.mp4\" label=\"720p\"></video>""#,
+            r#"p.innerHTML = '<video poster=\'/p.jpg\'><source src=\'/a.mp4\' label=\'720p\'></video>'"#,
+            r#"x = {"html":"\u003cvideo poster=\u0022\/p.jpg\u0022\u003e\u003csource src=\u0022\/a.mp4\u0022 label=\u0022720p\u0022\u003e\u003c\/video\u003e"}"#,
+        ] {
+            let m = media_of(&format!("<title>T</title><script>{script}</script>"));
+            assert_eq!(paths(&m), "/a.mp4", "{script}");
+            assert_eq!(m.formats[0].height, Some(720), "{script}");
+            assert_eq!(m.thumbnails[0].url.path(), "/p.jpg", "{script}");
+        }
+    }
+
+    #[test]
+    fn a_preview_is_not_the_music() {
+        let page = |og_type: &str, more: &str| {
+            format!(
+                r#"<meta property="og:type" content="{og_type}"><meta property="og:title" content="T">
+                   <meta property="og:audio" content="https://cdn.example/clip.mp3">
+                   <meta property="og:audio:type" content="audio/mpeg">{more}"#
+            )
+        };
+        for og_type in ["music.song", "music.album", "music.playlist", "Music.Song "] {
+            let got = from_page(&page_url(), &page(og_type, ""));
+            assert!(matches!(got, Err(ExtractError::NoMedia(_))), "{got:?}");
+            // The same clip under another name.
+            let twitter =
+                r#"<meta name="twitter:player:stream" content="https://cdn.example/clip.mp3">"#;
+            let got = from_page(&page_url(), &page(og_type, twitter));
+            assert!(matches!(got, Err(ExtractError::NoMedia(_))), "{got:?}");
+            // What else the page has is offered.
+            let m = media_of(&page(og_type, r#"<audio src="/song.mp3"></audio>"#));
+            assert_eq!(paths(&m), "/song.mp3");
+        }
+        for og_type in ["music.radio_station", "website", "article", ""] {
+            let m = media_of(&page(og_type, ""));
+            assert_eq!(paths(&m), "/clip.mp3", "{og_type}");
+        }
     }
 
     #[test]

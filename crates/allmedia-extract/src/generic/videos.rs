@@ -138,6 +138,10 @@ impl Link {
         Self { quality, ..self }
     }
 
+    pub(super) fn is_same_file(&self, other: &Self) -> bool {
+        self.url == other.url
+    }
+
     /// Adds what another place says of the same file. `later` is as near to
     /// the file as this one or nearer: a player knows it better than the
     /// tags for other sites.
