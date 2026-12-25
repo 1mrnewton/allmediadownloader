@@ -391,6 +391,31 @@ fn a_template_without_times_is_one_segment() {
 }
 
 #[test]
+fn the_time_a_period_starts_at_in_the_media() {
+    for (inner, seconds) in [
+        ("<BaseURL>f</BaseURL>", 0.0),
+        (
+            "<BaseURL>f</BaseURL><SegmentBase timescale='1000' presentationTimeOffset='8500'/>",
+            8.5,
+        ),
+        (
+            "<SegmentList presentationTimeOffset='8'><SegmentURL media='a'/></SegmentList>",
+            8.0,
+        ),
+        (
+            "<SegmentTemplate timescale='10' presentationTimeOffset='25' duration='40' media='$Number$'/>",
+            2.5,
+        ),
+    ] {
+        assert_eq!(
+            one("8", "", inner).addressing.time_offset(),
+            seconds,
+            "{inner}"
+        );
+    }
+}
+
+#[test]
 fn a_template_for_one_file_lists_it_once() {
     for template in [
         "<SegmentTemplate initialization='all.mp4' media='all.mp4'/>",

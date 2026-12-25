@@ -216,6 +216,21 @@ impl Addressing {
         2 * bytes as u64
     }
 
+    /// `presentationTimeOffset` in seconds: the time on the media's own clock
+    /// at which the period starts. Added to [`Segment::start`] it gives the
+    /// segment's place in the media, whichever period lists it.
+    pub fn time_offset(&self) -> f64 {
+        let (offset, timescale) = match self {
+            Self::SingleFile(_) => return 0.0,
+            Self::SegmentBase(base) => (base.presentation_time_offset, base.timescale),
+            Self::SegmentList(list) => (list.schedule.offset, list.schedule.timescale),
+            Self::SegmentTemplate(template) => {
+                (template.presentation_time_offset, template.timescale)
+            }
+        };
+        offset as f64 / timescale as f64
+    }
+
     /// How many segments [`Addressing::segments`] lists. `None` when that
     /// is not known.
     pub fn segment_count(&self) -> Option<u64> {
