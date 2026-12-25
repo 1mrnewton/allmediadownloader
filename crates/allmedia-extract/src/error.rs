@@ -52,6 +52,16 @@ impl ExtractError {
             what: what.into(),
         }
     }
+
+    /// The HTTP status behind a network failure, if the server answered.
+    /// Sites use it to turn a refusal into its own kind: 404 is usually
+    /// [`ExtractError::NotFound`], 429 [`ExtractError::RateLimited`].
+    pub fn http_status(&self) -> Option<u16> {
+        match self {
+            Self::Net(e) => e.status().map(|s| s.as_u16()),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for ExtractError {
