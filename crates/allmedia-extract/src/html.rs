@@ -141,6 +141,41 @@ pub fn title(html: &str) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+/// What the relative links of a page start from: the `href` of its first
+/// `<base>` that has one, itself perhaps relative to the page. One in a
+/// comment, a script or a template is not on the page.
+pub(crate) fn base(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let mut at = 0;
+    loop {
+        at += lower[at..].find('<')? + 1;
+        let rest = &lower[at..];
+        if rest.starts_with("!--") {
+            // Looked for from the opening dashes on: `<!-->` is a comment.
+            at += 1 + rest[1..].find("-->")? + "-->".len();
+        } else if let Some(name) = ["script", "style", "template"]
+            .into_iter()
+            .find(|name| is_named(rest, name))
+        {
+            at += rest.find(&format!("</{name}"))?;
+        } else if is_named(rest, "base") {
+            let (tag, end) = start_tag(html, at + "base".len());
+            if let Some(href) = tag.attr("href") {
+                return Some(href.trim().to_owned());
+            }
+            at = end;
+        }
+    }
+}
+
+/// Whether the lowercase text after a `<` is a tag of this name:
+/// `<videos>` is no `<video>`.
+pub(crate) fn is_named(rest: &str, name: &str) -> bool {
+    rest.strip_prefix(name)
+        .and_then(|after| after.bytes().next())
+        .is_some_and(|b| b.is_ascii_whitespace() || b == b'>' || b == b'/')
+}
+
 /// Contents of every `<script>` whose `type` is `script_type` (for example
 /// `application/ld+json`).
 pub fn scripts(html: &str, script_type: &str) -> Vec<String> {
@@ -262,6 +297,34 @@ mod tests {
         assert_eq!(video.len(), 1);
         assert_eq!(video[0].attr("src"), Some("/clip.webm"));
         assert_eq!(video[0].attr("controls"), Some(""));
+    }
+
+    #[test]
+    fn the_base_of_relative_links() {
+        for (page, want) in [
+            (r#"<base href="/f/"><base href="/g/">"#, Some("/f/")),
+            (
+                r#"<BASE target=_blank /><Base HREF=" https://x.test/?a&amp;b ">"#,
+                Some("https://x.test/?a&b"),
+            ),
+            (r#"<basefont href="/f/"><p base href="/f/">"#, None),
+            (
+                r#"<!-- <base href="/a/"> --><script>x = '<base href="/b/">'</script>
+                   <template><base href="/c/"></template><base href="/d/">"#,
+                Some("/d/"),
+            ),
+            (r#"<!-- <base href="/a/">"#, None),
+            ("<base", None),
+            ("<base href", Some("")),
+            ("<", None),
+            ("", None),
+        ] {
+            assert_eq!(base(page).as_deref(), want, "{page}");
+        }
+        // Openings that never close.
+        for open in ["<", "<!--", "<script>", "<base>", "<style "] {
+            let _ = base(&open.repeat(1024 * 1024));
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! The `<video>` and `<audio>` elements of a page, each with its sources.
 
-use crate::html::{self, Tag};
+use crate::html::{self, Tag, is_named};
 
 /// One media element.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -124,14 +124,6 @@ fn scan(page: &str, scripts: bool) -> Vec<Player> {
         }
     }
     players
-}
-
-/// Whether the lowercase text after a `<` is a tag of this name:
-/// `<videos>` is no `<video>`.
-fn is_named(rest: &str, name: &str) -> bool {
-    rest.strip_prefix(name)
-        .and_then(|after| after.bytes().next())
-        .is_some_and(|b| b.is_ascii_whitespace() || b == b'>' || b == b'/')
 }
 
 #[cfg(test)]
