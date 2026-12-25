@@ -101,9 +101,8 @@ pub(super) fn read(url: &Url, html: &str) -> (Page, Vec<Video>) {
     if let (Some(main), Some(title)) = (places.first_mut(), page.og_title()) {
         // One that says nothing of where its video is, but has the title of
         // the main one, is about that.
-        let is_main = |object: &Found| {
-            object.links.is_empty() && text(&object.about.objects, "name").as_ref() == Some(&title)
-        };
+        let is_main =
+            |object: &Found| object.links.is_empty() && name(object).as_ref() == Some(&title);
         if let Some(i) = objects.iter().position(is_main) {
             main.join(objects.remove(i));
         }
@@ -185,7 +184,45 @@ fn described(page: &Url, html: &str) -> Vec<Found> {
             }
         }
     }
-    places
+    join_namesakes(places)
+}
+
+/// Joins the descriptions without a link to the one of the same name: sites
+/// describe a video once for each tool that they use. The others follow at
+/// the end, except those that say nothing.
+fn join_namesakes(places: Vec<Found>) -> Vec<Found> {
+    let (mut videos, unlinked): (Vec<_>, Vec<_>) = places
+        .into_iter()
+        .partition(|place| !place.links.is_empty());
+    let mut names: HashMap<String, usize> = HashMap::new();
+    for (i, video) in videos.iter().enumerate() {
+        if let Some(name) = name(video) {
+            names.entry(name).or_insert(i);
+        }
+    }
+    for place in unlinked {
+        if let Some(name) = name(&place) {
+            if let Some(first) = names.get(&name) {
+                videos[*first].join(place);
+                continue;
+            }
+            names.insert(name, videos.len());
+        } else if place.about.objects.iter().all(is_reference) {
+            continue;
+        }
+        videos.push(place);
+    }
+    videos
+}
+
+/// The name in the JSON-LD objects of a video.
+fn name(video: &Found) -> Option<String> {
+    text(&video.about.objects, "name")
+}
+
+/// An object that only mentions one that is described elsewhere.
+fn is_reference(object: &Map<String, Value>) -> bool {
+    object.keys().all(|key| key.starts_with('@'))
 }
 
 /// What an object is known by: its `@id`, or else all that it says.
@@ -201,7 +238,6 @@ fn node(page: &Url, object: &Map<String, Value>) -> String {
 /// Whether two objects with one `@id` are of one video. Some sites repeat the
 /// id of the first for all their videos, which have other names then.
 fn may_be_one(a: &Found, b: &Found) -> bool {
-    let name = |place: &Found| text(&place.about.objects, "name");
     match (name(a), name(b)) {
         (Some(a), Some(b)) => a == b,
         _ => true,
@@ -1061,6 +1097,17 @@ mod tests {
             (paths(&m).as_str(), m.duration_ms),
             ("/og.mp4", Some(9_000))
         );
+
+        // Nor is one without a link another video than its namesake, or one
+        // that is only mentioned.
+        let mention = r##"{"@type":"WebPage","video":{"@type":"VideoObject","@id":"#other"}}"##;
+        let linked = json_ld(&format!(r#"{{"@type":"VideoObject",{file}}}"#));
+        let m = media_of(&[og, &json_ld(mention), &twice, &linked].concat());
+        assert_eq!(
+            (m.title.as_str(), paths(&m).as_str()),
+            ("T", "/og.mp4 /a.mp4")
+        );
+        assert_eq!(m.duration_ms, Some(9_000));
     }
 
     #[test]
