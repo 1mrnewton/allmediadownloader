@@ -194,8 +194,8 @@ struct Reading {
 /// How many encodings the reply lists without a link that can be fetched.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct LeftOut {
-    /// The reply gives no link: the site serves the encoding only through
-    /// its own streaming requests.
+    /// The reply gives no link to a file: the site serves the encoding only
+    /// in pieces, through its own streaming requests.
     no_link: usize,
     /// The link has to be signed or rewritten by the site's player code.
     player_code: usize,
@@ -304,10 +304,10 @@ fn entry_link(entry: &Value) -> Result<Url, Missing> {
         return Err(Missing::Protected);
     }
     if let Some(url) = link(&entry["url"]) {
-        // The site's player rewrites `n` with its own code before it asks.
-        let rewritten = url.query_pairs().any(|(name, _)| name == "n");
-        return if rewritten {
+        return if player_rewrites(&url) {
             Err(Missing::PlayerCode)
+        } else if in_pieces(entry) {
+            Err(Missing::NoLink)
         } else {
             Ok(url)
         };
@@ -319,12 +319,23 @@ fn entry_link(entry: &Value) -> Result<Url, Missing> {
     Err(Missing::NoLink)
 }
 
-/// A manifest's link. Its parameters are path parts (`/name/value/...`), and
-/// `n` is the same rewrite there.
+/// Whether the link has a parameter `n`, which the site's player rewrites
+/// with its own code before it asks. Parameters are in the query, or parts of
+/// the path (`/name/value/...`), as in the links of manifests.
+fn player_rewrites(url: &Url) -> bool {
+    url.query_pairs().any(|(name, _)| name == "n")
+        || url.path_segments().is_some_and(|mut p| p.any(|s| s == "n"))
+}
+
+/// Whether the link of an encoding leads to one piece of it at a time, as for
+/// a live stream, and not to a file.
+fn in_pieces(entry: &Value) -> bool {
+    !entry["targetDurationSec"].is_null() || entry["type"] == "FORMAT_STREAM_TYPE_OTF"
+}
+
 fn manifest_link(value: &Value) -> Option<Result<Url, Missing>> {
     let url = link(value)?;
-    let rewritten = url.path_segments().is_some_and(|mut p| p.any(|s| s == "n"));
-    Some(if rewritten {
+    Some(if player_rewrites(&url) {
         Err(Missing::PlayerCode)
     } else {
         Ok(url)
@@ -1146,8 +1157,19 @@ mod tests {
             state(json!({ "url": "https://media.example/v?itag=18&n=abc" })),
             Err(Missing::PlayerCode)
         );
+        assert_eq!(
+            state(json!({ "url": "https://media.example/v/itag/18/n/abc/mt/1" })),
+            Err(Missing::PlayerCode)
+        );
         // Another parameter that only ends in `n`.
         assert!(state(json!({ "url": "https://media.example/v?mn=abc&min=1" })).is_ok());
+        // Not a file: a link to the pieces of a stream.
+        for pieces in [
+            json!({ "url": "https://media.example/v", "targetDurationSec": 5 }),
+            json!({ "url": "https://media.example/v", "type": "FORMAT_STREAM_TYPE_OTF" }),
+        ] {
+            assert_eq!(state(pieces), Err(Missing::NoLink));
+        }
         for signed in ["signatureCipher", "cipher"] {
             assert_eq!(
                 state(json!({ signed: "s=abc&sp=sig&url=https%3A%2F%2Fmedia.example%2Fv" })),
