@@ -277,29 +277,35 @@ mod tests {
         },
     };
 
-    /// Reads the pieces of the fixture `times` over as one stream, with these
-    /// packets for the sound. Returns the most that was held at a time, how
-    /// many files were started and how many samples there were.
-    fn read(times: usize, sound: u16) -> (usize, usize, usize) {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ts");
-        let paths: Vec<PathBuf> = (0..3 * times)
+    /// The pieces of the fixture, `times` over.
+    fn pieces(dir: &Path, times: usize) -> Vec<PathBuf> {
+        (0..3 * times)
             .map(|number| dir.join(format!("h264-{}.ts", number % 3)))
-            .collect();
+            .collect()
+    }
+
+    fn fixtures() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ts")
+    }
+
+    /// Reads pieces as one stream. Returns the most that was held at a time,
+    /// how many files were started and how many samples each track had.
+    fn read(paths: &[PathBuf]) -> (usize, usize, [usize; 2]) {
         let control = Control::idle();
         let watch = Watch::new(&control);
-        let pieces = Pieces::open(&paths, &watch).expect("open");
+        let pieces = Pieces::open(paths, &watch).expect("open");
         let picture = Picture::new(Codec::H264, Place::Description);
         let lanes = vec![
             Lane::new(Media::Picture(Box::new(picture)), Kind::H264, 0x100),
-            Lane::new(Media::Sound(Sound::new(None)), Kind::Adts, sound),
+            Lane::new(Media::Sound(Sound::new(None)), Kind::Adts, 0x101),
         ];
         let mut stream = Stream::new(pieces, true, 1, lanes);
-        let (mut most, mut files, mut samples) = (0, 0, 0);
+        let (mut most, mut files, mut samples) = (0, 0, [0, 0]);
         while let Some(step) = stream.next(&control).expect("read") {
             most = most.max(stream.held());
             match step {
                 Step::File(_) => files += 1,
-                Step::Sample { .. } => samples += 1,
+                Step::Sample { track, .. } => samples[track] += 1,
             }
         }
         (most, files, samples)
@@ -308,22 +314,34 @@ mod tests {
     #[test]
     fn what_is_held_does_not_grow_with_the_stream() {
         // The first file is not announced.
-        let short = read(1, 0x101);
-        assert_eq!((short.1, short.2), (2, 75 + 131));
-        let twice = read(2, 0x101);
-        let long = read(100, 0x101);
-        assert_eq!((long.1, long.2), (299, 100 * (75 + 131)));
+        let short = read(&pieces(&fixtures(), 1));
+        assert_eq!((short.1, short.2), (2, [75, 131]));
+        let twice = read(&pieces(&fixtures(), 2));
+        let long = read(&pieces(&fixtures(), 100));
+        assert_eq!((long.1, long.2), (299, [7500, 13_100]));
         assert_eq!(long.0, twice.0);
         assert!(long.0 < 64 * 1024, "{} bytes", long.0);
     }
 
     #[test]
     fn a_track_that_stays_away_does_not_hold_up_the_other() {
-        // Nothing has the number of the sound, and no table is asked for it:
-        // the first program's names another.
-        let few = read(2, 0x102);
-        let many = read(100, 0x102);
+        // Sound in the first three pieces, and none in those after.
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp/allmedia-media-cutlass-unit/silent");
+        std::fs::create_dir_all(&dir).expect("make the folder");
+        for path in pieces(&fixtures(), 1) {
+            let bytes = std::fs::read(&path).expect("read");
+            let packets = bytes.as_chunks::<188>().0.iter();
+            let silent = packets.filter(|p| (p[1] & 0x1F, p[2]) != (1, 1));
+            let silent: Vec<u8> = silent.flatten().copied().collect();
+            std::fs::write(dir.join(path.file_name().expect("a name")), silent).expect("write");
+        }
+        let read = |times| {
+            let first = pieces(&fixtures(), 1);
+            read(&[first, pieces(&dir, times)].concat())
+        };
+        let (few, many) = (read(1), read(100));
+        assert_eq!((many.1, many.2), (302, [101 * 75, 131]));
         assert_eq!(few.0, many.0);
-        assert!(many.2 >= 100 * 75);
     }
 }
