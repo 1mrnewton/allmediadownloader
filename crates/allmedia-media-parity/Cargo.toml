@@ -1,0 +1,20 @@
+[package]
+name = "allmedia-media-parity"
+description = "Runs one list of media jobs through every backend of allmedia-media and compares what comes out, sample by sample. Tests and their helpers only."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+# Tests of this workspace, of use to nobody outside it.
+publish = false
+
+[dependencies]
+allmedia-media = { path = "../allmedia-media", version = "0.1.0" }
+allmedia-media-cutlass = { path = "../allmedia-media-cutlass", version = "0.1.0" }
+allmedia-media-ffmpeg = { path = "../allmedia-media-ffmpeg", version = "0.1.0" }
+
+[lints]
+workspace = true
