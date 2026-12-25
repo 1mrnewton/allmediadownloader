@@ -124,15 +124,6 @@ fn assert_complete(result: Result<Outcome, EngineError>, dir: &TempDir, expected
     assert!(got == expected, "the bytes differ from the server's");
 }
 
-/// Waits until the download has written so much.
-async fn wait_for_bytes(handle: &DownloadHandle, bytes: usize) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while handle.progress().downloaded < bytes as u64 {
-        assert!(Instant::now() < deadline, "download stalled");
-        tokio::time::sleep(Duration::from_millis(2)).await;
-    }
-}
-
 async fn capped(status: u16, cap: usize) {
     let server = serve(ServerConfig {
         chunk_delay: Duration::from_millis(1),
@@ -220,25 +211,38 @@ async fn a_pause_does_not_wait_for_the_verdict_on_a_refusal() {
     assert!(paused_at.elapsed() < Duration::from_secs(3));
 }
 
+/// Waits until the server has sent so many bytes. Unlike the progress of the
+/// download, this doesn't lag behind when the disk is busy: the link has to
+/// expire while there is something left to ask for.
+async fn wait_for_sent(server: &Server, bytes: u64) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while server.state.bytes_served.load(Ordering::SeqCst) < bytes {
+        assert!(Instant::now() < deadline, "the server sends nothing");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 /// A download whose link dies on the way. The connection for the start of
 /// the file is slow, so the others run out of work, and ask for more on the
 /// dead link, while that one still gets data (with `run_on`).
 async fn expire(name: &str, status: u16, run_on: bool, fresh: bool) -> (Arc<Link>, TempDir) {
     // Slow enough that the link is dead long before anyone needs it again,
-    // also when the machine is busy.
+    // also when the machine is busy. The first connection is much slower
+    // still: timers that all fire late make the others slow, too, and there
+    // has to be something left when they are done.
     let server = serve(ServerConfig {
         chunk_delay: Duration::from_millis(10),
         ..ServerConfig::new(8 * MIB + 77)
     })
     .await;
-    server.state.slow_first_ms.store(20, Ordering::SeqCst);
+    server.state.slow_first_ms.store(60, Ordering::SeqCst);
     server.state.expired_status.store(status, Ordering::SeqCst);
     server.state.expired_run_on.store(run_on, Ordering::SeqCst);
     let dir = TempDir::new(name);
     let link = Link::new(&server, fresh.then_some("/fresh.bin"));
 
     let handle = start(&link, &dir);
-    wait_for_bytes(&handle, 512 * KIB).await;
+    wait_for_sent(&server, 512 * KIB as u64).await;
     *server.state.valid_path.lock().unwrap() = "/fresh.bin".into();
     let result = tokio::time::timeout(Duration::from_secs(20), handle.wait())
         .await
@@ -287,7 +291,7 @@ async fn a_401_or_410_is_an_expired_link_at_once() {
 #[tokio::test]
 async fn a_link_can_expire_on_a_server_that_caps_connections() {
     let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(10),
+        chunk_delay: Duration::from_millis(30),
         ..ServerConfig::new(3 * MIB)
     })
     .await;
@@ -297,7 +301,7 @@ async fn a_link_can_expire_on_a_server_that_caps_connections() {
     let link = Link::new(&server, Some("/fresh.bin"));
 
     let handle = start(&link, &dir);
-    wait_for_bytes(&handle, 512 * KIB).await;
+    wait_for_sent(&server, 512 * KIB as u64).await;
     *server.state.valid_path.lock().unwrap() = "/fresh.bin".into();
     let result = handle.wait().await;
 
