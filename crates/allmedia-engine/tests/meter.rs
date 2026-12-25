@@ -471,6 +471,28 @@ fn sampled_every_1_7_s_bursts_every_500_ms_read_within_15_percent_after_10_s() {
 }
 
 #[test]
+fn smooth_rate_with_uneven_first_readings_never_reads_too_high() {
+    for r in feed([0, 300, 450, 600, 700], 100 * RATE, |ms| ms * RATE / 1000) {
+        assert!(r.speed <= RATE + 1, "{r:?}");
+        assert!(r.ms <= 300 || off_by(r.speed, RATE) < 0.001, "{r:?}");
+    }
+}
+
+#[test]
+fn a_resumed_count_that_comes_one_reading_late_is_out_of_the_speed_at_the_next() {
+    let counter = |ms: u64| match ms {
+        0 => 0,
+        _ => 500 * MIB + (ms - 100) * RATE / 1000,
+    };
+    let readings = feed(every(100, 60_000), 1000 * MIB, counter);
+    for r in from(&readings, 200) {
+        assert!(off_by(r.speed, RATE) < 0.001, "{r:?}");
+        let truth = (1000 * MIB - r.downloaded) / RATE;
+        assert!(r.eta.is_none_or(|eta| off_by(eta, truth) < 0.02), "{r:?}");
+    }
+}
+
+#[test]
 fn a_stall_after_writes_13_s_apart_reads_0_within_30_s() {
     let last = 65_000;
     let counter = |ms: u64| ms.min(last) / 13_000 * WRITE;
