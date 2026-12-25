@@ -5,6 +5,7 @@ use std::sync::Arc;
 use allmedia_extract::{
     ExtractCx, ExtractError, Extraction, PatchSet, Selection, Selector, Url,
     types::{FormatKind, Protocol},
+    util::percent_decode,
 };
 use allmedia_net::{Net, NetConfig, RetryPolicy};
 use allmedia_testkit::{Page, serve_pages, serve_pages_logged};
@@ -415,39 +416,172 @@ fn fixtures_are_small_and_name_nobody() {
     for entry in std::fs::read_dir(folder).expect("folder") {
         let path = entry.expect("entry").path();
         let text = std::fs::read_to_string(&path).expect("text");
-        let name = path.display();
-        assert!(text.len() <= 40_000, "{name}: {} bytes", text.len());
-
-        // From here to the end of the string.
-        let rest = |at: usize| text[at..].split('"').next().unwrap_or_default();
-        for (at, _) in text.match_indices("signatureCipher\": \"") {
-            let signed = rest(at + "signatureCipher\": \"".len());
-            assert!(signed.starts_with("s=placeholder&sp=sig&url="), "{name}");
-            assert!(signed.contains("%2F%2Fmedia.example%2F"), "{name}");
-        }
-        let links = ["http://", "https://"].map(|scheme| text.match_indices(scheme));
-        for (at, _) in links.into_iter().flatten() {
-            let link = url(rest(at));
-            let host = link.host_str().unwrap_or_default();
-            assert!(
-                ["media.example", "i.ytimg.com", "www.youtube.com"].contains(&host),
-                "{name}: {link}"
-            );
-            for (parameter, value) in link.query_pairs() {
-                let harmless = match &*parameter {
-                    "itag" | "track" | "crop" => value.len() < 10,
-                    "n" => value == "placeholder",
-                    _ => false,
-                };
-                assert!(harmless, "{name}: {link}");
-            }
-        }
-        let numbers = text.split(|c: char| !c.is_ascii_hexdigit() && c != '.' && c != ':');
-        for number in numbers {
-            let address = number.trim_matches(':').parse::<std::net::IpAddr>();
-            assert!(address.is_err(), "{name}: {number}");
+        assert!(text.len() <= 40_000, "{path:?}: {} bytes", text.len());
+        if let Err(found) = names_nobody(&text) {
+            panic!("{path:?}: {found}");
         }
         seen += 1;
     }
     assert_eq!(seen, 14);
+}
+
+/// Checks a fixture as it is written, and again for every time it can be
+/// percent-decoded: a link inside a link is escaped, and so is what it says
+/// about who asked. `Err` with what should not be there.
+fn names_nobody(text: &str) -> Result<(), String> {
+    for (at, name) in text.match_indices("signatureCipher\": \"") {
+        let signed = to_quote(text, at + name.len());
+        if !signed.starts_with("s=placeholder&sp=sig&url=")
+            || !signed.contains("%2F%2Fmedia.example%2F")
+        {
+            return Err(format!("a signed link: {signed}"));
+        }
+    }
+    let mut layer = text.to_owned();
+    loop {
+        links_are_harmless(&layer)?;
+        no_address(&layer)?;
+        no_visitor(&layer)?;
+        let decoded = percent_decode(&layer);
+        if decoded == layer {
+            return Ok(());
+        }
+        layer = decoded;
+    }
+}
+
+/// From `at` to the end of the string.
+fn to_quote(text: &str, at: usize) -> &str {
+    text[at..].split('"').next().unwrap_or_default()
+}
+
+fn links_are_harmless(text: &str) -> Result<(), String> {
+    let links = ["http://", "https://"].map(|scheme| text.match_indices(scheme));
+    for (at, _) in links.into_iter().flatten() {
+        let written = to_quote(text, at);
+        let link = Url::parse(written).map_err(|e| format!("{e}: {written}"))?;
+        let host = link.host_str().unwrap_or_default();
+        if !["media.example", "i.ytimg.com", "www.youtube.com"].contains(&host) {
+            return Err(format!("a link to {host}: {link}"));
+        }
+        for (parameter, value) in link.query_pairs() {
+            let harmless = match &*parameter {
+                "itag" | "track" | "crop" => value.len() < 10,
+                "n" => value == "placeholder",
+                _ => false,
+            };
+            if !harmless {
+                return Err(format!("{parameter} in {link}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// No IP address, of either kind, with or without a port.
+fn no_address(text: &str) -> Result<(), String> {
+    let is_address = |s: &str| s.parse::<std::net::IpAddr>().is_ok();
+    for number in text.split(|c: char| !c.is_ascii_hexdigit() && c != '.' && c != ':') {
+        let number = number.trim_matches(['.', ':']);
+        if is_address(number) || number.split(':').any(is_address) {
+            return Err(format!("an address: {number}"));
+        }
+    }
+    Ok(())
+}
+
+/// Not the id the site gives a visitor: neither a field for it, whatever is in
+/// it, nor anything that looks like one. Those are long, mix small and capital
+/// letters, and have digits or end on `=`. A channel's id is like that too, but
+/// has 24 characters.
+fn no_visitor(text: &str) -> Result<(), String> {
+    let letters = text.to_ascii_lowercase().replace(['_', '-'], "");
+    for name in ["visitordata", "visitorid", "visitorinfo"] {
+        if letters.contains(name) {
+            return Err(format!("a field for the visitor: {name}"));
+        }
+    }
+    let words = text.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | '='));
+    for word in words.filter(|w| w.len() > 24) {
+        let has = |kind: fn(&u8) -> bool| word.as_bytes().iter().any(kind);
+        if has(u8::is_ascii_uppercase)
+            && has(u8::is_ascii_lowercase)
+            && (has(u8::is_ascii_digit) || word.ends_with('='))
+        {
+            return Err(format!("an id or a key: {word}"));
+        }
+    }
+    Ok(())
+}
+
+/// The guard itself. Everything planted here is invented; the addresses are
+/// from the ranges for documentation.
+#[test]
+fn a_fixture_that_names_someone_is_caught() {
+    let title = "\"title\": \"Me at the zoo\"";
+    assert!(WITH_LINKS.contains(title));
+    let plant = |what: &str| {
+        let text = WITH_LINKS.replacen(title, &format!("{title}, {what}"), 1);
+        names_nobody(&text)
+    };
+    // As it is, and with what a fixture may hold.
+    for fine in [
+        "\"a\": 1",
+        "\"channelId\": \"UC4QobU6STFB0P71PMvOGN5A\"",
+        "\"codecs\": \"av01.0.08M.08\"",
+        "\"at\": \"2005-04-23T20:31:52-07:00\"",
+        "\"url\": \"https://media.example/a%2520b?itag=18\"",
+        "\"sale\": \"100% off\"",
+    ] {
+        assert_eq!(plant(fine), Ok(()), "{fine}");
+    }
+
+    for (planted, found) in [
+        // The visitor's id: its field, also empty; its name in other places;
+        // the id alone, escaped or not.
+        (
+            "\"visitorData\": \"CgtBQkNERUZHSElKSyiAgICABg%3D%3D\"",
+            "a field for the visitor",
+        ),
+        ("\"visitorData\": \"\"", "a field for the visitor"),
+        ("\"VISITOR_DATA\": \"abc\"", "a field for the visitor"),
+        ("\"X-Goog-Visitor-Id\": \"abc\"", "a field for the visitor"),
+        ("\"a\": \"visitor%44ata%3Dabc\"", "a field for the visitor"),
+        (
+            "\"a\": \"CgtBQkNERUZHSElKSyiAgICABg%3D%3D\"",
+            "an id or a key",
+        ),
+        ("\"a\": \"CgtBQkNERUZHSElKSyiAgICABg==\"", "an id or a key"),
+        ("\"a\": \"CgtBYjNkRWY2aElqOSiV5bTKBg\"", "an id or a key"),
+        // Addresses, plain, escaped, escaped twice, with a port.
+        ("\"a\": \"203.0.113.7\"", "an address: 203.0.113.7"),
+        ("\"a\": \"203%2E0%2E113%2E7\"", "an address: 203.0.113.7"),
+        (
+            "\"a\": \"ip=203%2e0%2e113%2e7&b\"",
+            "an address: 203.0.113.7",
+        ),
+        (
+            "\"a\": \"203%252E0%252E113%252E7\"",
+            "an address: 203.0.113.7",
+        ),
+        ("\"a\": \"From 203.0.113.7.\"", "an address: 203.0.113.7"),
+        ("\"a\": \"203.0.113.7:443\"", "an address: 203.0.113.7:443"),
+        ("\"a\": \"2001:db8::7\"", "an address: 2001:db8::7"),
+        ("\"a\": \"2001%3Adb8%3A%3A7\"", "an address: 2001:db8::7"),
+        // Links to other places, or that say more than which file it is.
+        ("\"a\": \"https://cdn.example/v\"", "a link to cdn.example"),
+        (
+            "\"a\": \"https%3A%2F%2Fcdn.example%2Fv\"",
+            "a link to cdn.example",
+        ),
+        ("\"a\": \"https://media.example/v?ei=abc\"", "ei in https:"),
+        ("\"a\": \"https://media.example/v?n=abc\"", "n in https:"),
+        (
+            "\"signatureCipher\": \"s=abc&sp=sig&url=https%3A%2F%2Fmedia.example%2Fv\"",
+            "a signed link",
+        ),
+    ] {
+        let got = plant(planted).expect_err(planted);
+        assert!(got.starts_with(found), "{planted}: {got}");
+    }
 }
