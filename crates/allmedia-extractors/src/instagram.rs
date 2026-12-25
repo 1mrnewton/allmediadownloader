@@ -323,6 +323,7 @@ impl<'a> Post<'a> {
         info.timestamp = number(&self.node["taken_at"]).and_then(|t| i64::try_from(t).ok());
         info.duration_ms = manifest_duration(&item["video_dash_manifest"]);
         info.uploader = self.owner();
+        info.thumbnails = covers(item);
         info.http_headers
             .insert("Referer".into(), self.referer.to_owned());
         Some(info)
@@ -397,6 +398,35 @@ fn picture(item: &Value) -> Option<Url> {
         .flatten()
         .find_map(|candidate| link(&candidate["url"]))
         .or_else(|| link(&item["display_uri"]))
+}
+
+/// The cover pictures of a video. Unlike a picture's, their candidates
+/// carry sizes; whole frames and square cuts are listed together.
+fn covers(item: &Value) -> Vec<Thumbnail> {
+    let size = |v: &Value| number(v).and_then(|n| u32::try_from(n).ok());
+    let listed: Vec<Thumbnail> = item["image_versions2"]["candidates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|candidate| {
+            Some(Thumbnail {
+                url: link(&candidate["url"])?,
+                width: size(&candidate["width"]),
+                height: size(&candidate["height"]),
+            })
+        })
+        .collect();
+    if !listed.is_empty() {
+        return listed;
+    }
+    link(&item["display_uri"])
+        .map(|url| Thumbnail {
+            url,
+            width: None,
+            height: None,
+        })
+        .into_iter()
+        .collect()
 }
 
 /// The length of a video in milliseconds. The post does not state it. The
@@ -987,6 +1017,12 @@ mod tests {
         );
         assert_eq!(info.http_headers["Referer"], "https://www.instagram.com/");
 
+        // Every listed cover, and the whole frame is the best of them.
+        assert_eq!(info.thumbnails.len(), 3);
+        let cover = info.best_thumbnail().expect("cover");
+        assert_eq!((cover.width, cover.height), (Some(1080), Some(1350)));
+        assert!(cover.url.path().ends_with("/cover-0001.jpg"));
+
         let [video] = info.formats.as_slice() else {
             panic!("one format: {:?}", info.formats);
         };
@@ -996,6 +1032,22 @@ mod tests {
         assert_eq!(video.ext, "mp4");
         assert!(video.url.path().ends_with("/clip-0001.mp4"));
         assert_eq!(video.note, None);
+    }
+
+    #[test]
+    fn a_video_without_listed_covers_shows_its_display_picture() {
+        let mut media = page_media(VIDEO_PAGE, &PatchSet::new()).expect("the post");
+        media["if_not_gated_logged_out"]["image_versions2"] = Value::Null;
+        let Extraction::Media(info) =
+            from_json(&media, "CxAmPlE0001", &PatchSet::new()).expect("video")
+        else {
+            panic!("expected media");
+        };
+        let [cover] = info.thumbnails.as_slice() else {
+            panic!("one cover: {:?}", info.thumbnails);
+        };
+        assert!(cover.url.as_str().contains("s640x640"));
+        assert_eq!((cover.width, cover.height), (None, None));
     }
 
     #[test]
@@ -1235,6 +1287,12 @@ mod tests {
         );
         assert!(second.formats[0].url.path().ends_with("/slide-0004-2.mp4"));
         assert_eq!(second.duration_ms, Some(8_500));
+        assert!(
+            second.thumbnails[0]
+                .url
+                .path()
+                .ends_with("/slide-0004-2.jpg")
+        );
         // What a slide lacks comes from the post.
         assert_eq!(second.timestamp, Some(1_790_000_300));
         assert_eq!(
