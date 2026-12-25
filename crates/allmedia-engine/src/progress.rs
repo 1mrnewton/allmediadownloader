@@ -278,10 +278,13 @@ impl SpeedMeter {
     /// of rounds, and at the pace of the last round in the one still running.
     fn bytes_at(&self, round: Point, at: Duration) -> f64 {
         if at >= round.at {
-            let part = (at - round.at).as_secs_f64() / self.pace.length.as_secs_f64();
+            let into = (at - round.at).as_secs_f64();
+            let due = self.pace.length.as_secs_f64();
+            // It may already have run longer than the round before.
+            let length = due.max((self.latest.at - round.at).as_secs_f64());
             let arrived = (self.latest.bytes - round.bytes) as f64;
-            let expected = (self.pace.bytes as f64 * part).min(arrived);
-            return round.bytes as f64 + expected.max(arrived * part.min(1.0));
+            let expected = (self.pace.bytes as f64 * into / due).min(arrived);
+            return round.bytes as f64 + expected.max(arrived * (into / length).min(1.0));
         }
         let mut after = round;
         for before in self.points.iter().rev() {

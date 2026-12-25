@@ -250,3 +250,26 @@ fn limited_clumps_every_2_6_s_keep_speed_within_25_and_time_left_within_15_perce
         assert!(off_by(b, a) < 0.10, "{pair:?}");
     }
 }
+
+#[test]
+fn writes_that_come_sooner_than_before_never_read_as_a_stall() {
+    // A limit that starts up: two writes 5 s apart, then one every 1.5 s.
+    let write = 256 * KIB;
+    let counter = |ms: u64| match ms {
+        0..5000 => 0,
+        5000..10_000 => write,
+        _ => (2 + (ms - 10_000) / 1500) * write,
+    };
+    let rate = write * 1000 / 1500;
+    for r in feed(every(100, 60_000), 1000 * write, counter) {
+        if r.ms >= 5000 {
+            assert!(r.speed >= rate / 5, "{r:?}");
+        }
+        if r.ms >= 15_000 {
+            assert!(r.speed >= rate / 2, "{r:?}, wanted {rate}");
+        }
+        if r.ms >= 25_000 {
+            assert!(off_by(r.speed, rate) < 0.10, "{r:?}, wanted {rate}");
+        }
+    }
+}
