@@ -39,7 +39,7 @@ the holder of the lock removes a socket. The lock file is never deleted.
 - A process that finds the lock taken and nobody listening waits: the other
   one is just starting, or just quitting. After 5 seconds it gives up with
   `Error::Unresponsive`; it never takes the place of an app that hangs.
-- `Listener::close` removes the socket, refuses what nobody has answered,
+- `Listener::close` removes the socket and the note, refuses what nobody has answered,
   gives the replies under way a second, and lets go of the lock. Dropping the
   listener does the same without waiting for replies.
 
@@ -55,6 +55,13 @@ different ones.
 On Windows, a pipe whose name is a hash of the data folder and the user's
 name.
 
+Beside the lock the app leaves a note, `<data folder>/ipc/app`, for those who
+look for it. Every start writes a new one before it listens:
+
+```text
+{"token":"<32 hexadecimal digits>"}
+```
+
 ## Security
 
 Any program that runs as the same user may connect. Others may not:
@@ -62,11 +69,19 @@ Any program that runs as the same user may connect. Others may not:
 - The folder of the socket has mode 0700 and the socket 0600. A folder that
   is a symbolic link, is no folder or belongs to another user is refused, by
   clients too, so nobody else can put a socket there and collect cookies.
-- The listener asks the system who the client is, and drops other users.
+- A client sends its request only to an app that greets it with the token of
+  the note. The token is random and new with every start, and the note can be
+  read by the same user only. So a program that takes the name of the socket
+  or pipe gets no cookies, also while no app is running.
+- On Unix the listener asks the system who the client is, and drops other
+  users.
 - On Windows the pipe refuses clients from other machines, and is only opened
   if no pipe of that name exists. Its rights are the system's defaults: other
   users may open it for reading, which gets them nothing, because a client is
   told nothing before it has greeted.
+- On Windows the lock, the note and with them the token are as private as the
+  data folder: they inherit its rights. A data folder that other users can
+  read, such as one directly on a data disk, gives this protection away.
 - There is no TCP port.
 
 Headers can hold cookies, and links can hold logins and tokens. `Debug`
@@ -89,7 +104,7 @@ JSON, at most 1 MiB. One connection carries one request:
 
 ```text
 client  {"protocol":"allmedia-ipc","version":1}
-app     {"protocol":"allmedia-ipc","version":1}
+app     {"protocol":"allmedia-ipc","version":1,"token":"<that of the note>"}
 client  {"request":"add","links":[{"url":"https://…","page_url":"https://…",
          "page_title":"…","headers":[{"name":"Referer","value":"…"}],
          "file_name":"…"}]}
@@ -105,8 +120,8 @@ app     {"reply":"accepted"}
   `unknown` (a request that this build does not know) and `unanswered`.
 - Unknown fields are ignored, so new ones need no new version. The version
   changes only for what a partner can't skip. Then both sides get an error
-  that names the two versions, and no request is sent. The greeting itself
-  must never change.
+  that names the two versions, and no request is sent. The greeting itself,
+  and the note, must never change.
 
 `Client::send` fails with `Error::NoReply` when the request was sent and it is
 not known what became of it. With every other error the app did not get it.
@@ -140,6 +155,10 @@ header values line breaks.
   apps.
 - The data folder must be on a disk that supports file locks and, on Unix,
   sockets and modes. Otherwise `claim` fails with `Error::Io`.
+- On Windows another user of the machine can guess the name of the pipe and
+  open one of that name while no app is running. It gets no request, but the
+  app can't start with that data folder as long as that pipe is there:
+  `claim` fails with `Error::Io`.
 - The Windows code is compiled and has never been run.
 
 ## Try it

@@ -1,6 +1,6 @@
 //! The side that is asked: the app.
 
-use std::{fmt, time::Duration};
+use std::{fmt, fs, path::PathBuf, sync::Arc, time::Duration};
 
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite},
@@ -16,6 +16,7 @@ use crate::{
     link::Secrets,
     lock::Lock,
     message::{self, Hello},
+    note::{Note, Token},
     sys,
 };
 
@@ -91,6 +92,7 @@ pub struct Listener {
     stop: Option<oneshot::Sender<()>>,
     task: JoinHandle<()>,
     address: sys::Address,
+    note: PathBuf,
     /// Let go last, when the socket is gone.
     _lock: Lock,
 }
@@ -98,14 +100,17 @@ pub struct Listener {
 impl Listener {
     pub(crate) async fn start(endpoint: &Endpoint, lock: Lock) -> Result<Self, Error> {
         let address = endpoint.address().clone();
+        let note = Note::new()?;
+        note.write(&endpoint.note_path())?;
         let acceptor = sys::Acceptor::new(&address).await?;
         let (sender, events) = mpsc::channel(MAX_CLIENTS);
         let (stop, stopped) = oneshot::channel();
         Ok(Self {
             events,
             stop: Some(stop),
-            task: tokio::spawn(run(acceptor, sender, stopped)),
+            task: tokio::spawn(run(acceptor, note.token.into(), sender, stopped)),
             address,
+            note: endpoint.note_path(),
             _lock: lock,
         })
     }
@@ -120,23 +125,29 @@ impl Listener {
     /// process.
     pub async fn close(mut self) {
         // First, so that whoever starts now waits for the lock.
-        self.address.remove();
+        self.withdraw();
         self.stop.take();
         self.events.close();
         while self.events.try_recv().is_ok() {}
         let _ = (&mut self.task).await;
+    }
+
+    fn withdraw(&self) {
+        let _ = fs::remove_file(&self.note);
+        self.address.remove();
     }
 }
 
 impl Drop for Listener {
     fn drop(&mut self) {
         self.task.abort();
-        self.address.remove();
+        self.withdraw();
     }
 }
 
 async fn run(
     mut acceptor: sys::Acceptor,
+    token: Arc<Token>,
     events: mpsc::Sender<Event>,
     mut stopped: oneshot::Receiver<()>,
 ) {
@@ -147,7 +158,7 @@ async fn run(
             Some(_) = clients.join_next() => {}
             accepted = acceptor.accept(), if clients.len() < MAX_CLIENTS => match accepted {
                 Ok(stream) => {
-                    clients.spawn(serve(stream, acceptor.guard(), events.clone()));
+                    clients.spawn(serve(stream, acceptor.guard(), token.clone(), events.clone()));
                 }
                 Err(error) => {
                     tracing::warn!(%error, "couldn't accept a client");
@@ -161,9 +172,14 @@ async fn run(
     let _ = timeout(CLOSE_LIMIT, rest).await;
 }
 
-async fn serve(mut stream: sys::ServerStream, guard: sys::Guard, events: mpsc::Sender<Event>) {
+async fn serve(
+    mut stream: sys::ServerStream,
+    guard: sys::Guard,
+    token: Arc<Token>,
+    events: mpsc::Sender<Event>,
+) {
     let served = match guard.check(&stream) {
-        Ok(true) => talk(&mut stream, &events).await,
+        Ok(true) => talk(&mut stream, &token, &events).await,
         Ok(false) => Ok(()),
         Err(e) => Err(e),
     };
@@ -174,11 +190,15 @@ async fn serve(mut stream: sys::ServerStream, guard: sys::Guard, events: mpsc::S
 }
 
 /// One client: its greeting, ours, its request, our reply.
-async fn talk<S>(stream: &mut S, events: &mpsc::Sender<Event>) -> Result<(), ClientError>
+async fn talk<S>(
+    stream: &mut S,
+    token: &Token,
+    events: &mpsc::Sender<Event>,
+) -> Result<(), ClientError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let request = match timeout(READ_LIMIT, receive(stream)).await {
+    let request = match timeout(READ_LIMIT, receive(stream, token)).await {
         Ok(Ok(Some(request))) => request,
         // It only wanted to know whether somebody is here.
         Ok(Ok(None)) => return Ok(()),
@@ -213,7 +233,7 @@ type Received = Result<Request, Refusal>;
 
 /// The client's request, or why it must be refused. `None` if it left
 /// without one.
-async fn receive<S>(stream: &mut S) -> Result<Option<Received>, ClientError>
+async fn receive<S>(stream: &mut S, token: &Token) -> Result<Option<Received>, ClientError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -224,7 +244,7 @@ where
     if !hello.is_ours() {
         return Err(ClientError::Protocol);
     }
-    let ours = frame::encode(&Hello::ours()).map_err(|_| ClientError::Protocol)?;
+    let ours = frame::encode(&Hello::of_the_app(token)).map_err(|_| ClientError::Protocol)?;
     write(stream, &ours).await?;
     if hello.version != VERSION {
         return Err(ClientError::Version {

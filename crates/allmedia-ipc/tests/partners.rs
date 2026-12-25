@@ -177,12 +177,84 @@ async fn a_client_of_another_version_is_told_ours() {
     }
 }
 
-#[tokio::test]
-async fn an_app_of_another_version_is_a_clear_error() {
-    let folder = Folder::new();
+/// The lock of an app that is played by hand.
+fn lock(folder: &Folder) -> File {
     fs::create_dir(folder.path().join("ipc")).unwrap();
     let lock = File::create(folder.path().join("ipc").join("lock")).unwrap();
     lock.try_lock().unwrap();
+    lock
+}
+
+fn note(folder: &Folder, json: &str) {
+    fs::write(folder.path().join("ipc").join("app"), json).unwrap();
+}
+
+/// Somebody who took the name of the socket: greets as the app would, but
+/// does not know the token. Fails if it is sent a request.
+fn impostor(folder: &Folder, hello: &'static str) -> tokio::task::JoinHandle<()> {
+    let socket = UnixListener::bind(folder.socket()).unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = socket.accept().await.unwrap();
+            read_frame(&mut stream).await;
+            let _ = stream.write_all(&frame(hello)).await;
+            assert_eq!(stream.read(&mut [0; 16]).await.unwrap_or(0), 0);
+        }
+    })
+}
+
+#[tokio::test]
+async fn whoever_does_not_know_the_token_gets_no_request() {
+    for hello in [
+        r#"{"protocol":"allmedia-ipc","version":1}"#,
+        r#"{"protocol":"allmedia-ipc","version":1,"token":null}"#,
+        r#"{"protocol":"allmedia-ipc","version":1,"token":""}"#,
+        r#"{"protocol":"allmedia-ipc","version":1,"token":"guess"}"#,
+    ] {
+        // Without an app, after a crash of one, and while one is starting.
+        let folder = Folder::new();
+        fs::create_dir(folder.path().join("ipc")).unwrap();
+        let other = impostor(&folder, hello);
+        let client = Client::new(&folder.endpoint());
+        let request = Request::add(["https://a.example/f"]);
+        let sent = client.send(&request, LIMIT).await;
+        assert!(matches!(sent, Err(Error::NotRunning)), "{sent:?}");
+        note(&folder, r#"{"token":"0123"}"#);
+        let sent = client.send(&request, LIMIT).await;
+        assert!(matches!(sent, Err(Error::NotRunning)), "{sent:?}");
+        let lock = File::create(folder.path().join("ipc").join("lock")).unwrap();
+        lock.try_lock().unwrap();
+        let sent = client.send(&request, Duration::from_millis(200)).await;
+        assert!(matches!(sent, Err(Error::Unresponsive)), "{sent:?}");
+        assert!(!other.is_finished(), "it was sent something");
+        other.abort();
+    }
+}
+
+#[tokio::test]
+async fn every_start_has_its_own_token_and_takes_it_along() {
+    let folder = Folder::new();
+    let path = folder.path().join("ipc").join("app");
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        let listener = primary(&folder.endpoint()).await;
+        let note: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let mut stream = connect(&folder, &hello(VERSION)).await;
+        let token = read_frame(&mut stream).await["token"].clone();
+        assert!(token.is_string());
+        assert_eq!(token, note["token"]);
+        assert!(!seen.contains(&token));
+        seen.push(token);
+        listener.close().await;
+        assert!(!path.exists());
+    }
+}
+
+#[tokio::test]
+async fn an_app_of_another_version_is_a_clear_error() {
+    let folder = Folder::new();
+    let _lock = lock(&folder);
+    note(&folder, r#"{"token":"0123","later":1}"#);
     let other = UnixListener::bind(folder.socket()).unwrap();
     let app = tokio::spawn(async move {
         loop {
@@ -225,9 +297,7 @@ async fn requests_that_make_no_sense_are_refused_with_a_reason() {
 #[tokio::test]
 async fn an_app_that_hangs_is_not_replaced() {
     let folder = Folder::new();
-    fs::create_dir(folder.path().join("ipc")).unwrap();
-    let lock = File::create(folder.path().join("ipc").join("lock")).unwrap();
-    lock.try_lock().unwrap();
+    let _lock = lock(&folder);
     let client = Client::new(&folder.endpoint());
     let sent = client
         .send(&Request::Ping, Duration::from_millis(200))
@@ -241,9 +311,7 @@ async fn an_app_that_hangs_is_not_replaced() {
 #[tokio::test]
 async fn a_client_waits_for_an_app_that_is_starting() {
     let folder = Folder::new();
-    fs::create_dir(folder.path().join("ipc")).unwrap();
-    let lock = File::create(folder.path().join("ipc").join("lock")).unwrap();
-    lock.try_lock().unwrap();
+    let lock = lock(&folder);
     let endpoint = folder.endpoint();
     let second = tokio::spawn(async move { claim(&endpoint).await });
     let client = Client::new(&folder.endpoint());

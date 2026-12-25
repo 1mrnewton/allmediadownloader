@@ -248,6 +248,7 @@ mod tests {
         assert_eq!(mode(&folder.0.join("ipc")), 0o700);
         assert_eq!(mode(&folder.0.join("ipc").join("socket")), 0o600);
         assert_eq!(mode(&folder.0.join("ipc").join("lock")), 0o600);
+        assert_eq!(mode(&folder.0.join("ipc").join("app")), 0o600);
     }
 
     #[tokio::test]

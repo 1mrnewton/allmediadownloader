@@ -37,7 +37,12 @@ impl Endpoint {
         self.folder.join("lock")
     }
 
-    /// Holds the lock.
+    /// What the app that holds the lock says about itself.
+    pub(crate) fn note_path(&self) -> PathBuf {
+        self.folder.join("app")
+    }
+
+    /// Holds the lock and the note.
     pub(crate) fn folder(&self) -> &Path {
         &self.folder
     }

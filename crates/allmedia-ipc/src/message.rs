@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{frame, link::Secrets, request::Problem};
+use crate::{frame, link::Secrets, note::Token, request::Problem};
 
 /// The version of the protocol. Raised only for a change that a partner can't
 /// skip: new fields are ignored and new requests refused by those who don't
@@ -20,6 +20,9 @@ const MAX_REASON: usize = 500;
 pub(crate) struct Hello {
     protocol: String,
     pub(crate) version: u32,
+    /// Only in the app's: the one in its note, as proof that it is the app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) token: Option<Token>,
 }
 
 impl Hello {
@@ -27,6 +30,14 @@ impl Hello {
         Self {
             protocol: NAME.to_owned(),
             version: VERSION,
+            token: None,
+        }
+    }
+
+    pub(crate) fn of_the_app(token: &Token) -> Self {
+        Self {
+            token: Some(token.clone()),
+            ..Self::ours()
         }
     }
 

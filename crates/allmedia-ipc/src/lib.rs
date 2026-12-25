@@ -40,6 +40,7 @@ mod link;
 mod listener;
 mod lock;
 mod message;
+mod note;
 mod request;
 mod sys;
 

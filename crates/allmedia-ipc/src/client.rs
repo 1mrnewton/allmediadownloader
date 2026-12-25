@@ -5,7 +5,9 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::{sleep, timeout};
 
-use crate::{Endpoint, Error, Reply, Request, VERSION, frame, lock::Lock, message::Hello, sys};
+use crate::{
+    Endpoint, Error, Reply, Request, VERSION, frame, lock::Lock, message::Hello, note::Note, sys,
+};
 
 /// Hands requests to the app that is running. Every request makes its own
 /// connection, so a client can be kept for as long as one likes.
@@ -60,10 +62,12 @@ impl Client {
     }
 }
 
-/// A connection to the app, after both sides have said what they speak.
+/// A connection to the app, after both sides have said what they speak and
+/// the app has shown that it is the one that left the note.
 pub(crate) async fn greeted(
     endpoint: &Endpoint,
 ) -> Result<impl AsyncRead + AsyncWrite + Unpin + use<>, Error> {
+    let note = Note::read(&endpoint.note_path())?.ok_or(Error::NotRunning)?;
     let mut stream = sys::connect(endpoint.address()).await?;
     let hello = frame::encode(&Hello::ours()).map_err(Error::Request)?;
     // An app that is about to quit closes the connection at any point.
@@ -83,6 +87,9 @@ pub(crate) async fn greeted(
             ours: VERSION,
             theirs: hello.version,
         }),
+        // Somebody else took the name, or the app was started again since the
+        // note was read.
+        Ok(hello) if hello.token != Some(note.token) => Err(Error::NotRunning),
         Ok(_) => Ok(stream),
         Err(_) => Err(Error::Protocol),
     }
