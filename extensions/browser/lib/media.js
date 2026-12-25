@@ -254,6 +254,12 @@ export function isQuality(url) {
   return !!one && (saysVariant(one.name) || saysVariant(one.inside ?? ""));
 }
 
+/** Whether a playlist has a size or a bitrate in its name or its folder. */
+export function namesQuality(url) {
+  const one = place(url);
+  return !!one && (saysSize(one.name) || saysSize(one.inside ?? ""));
+}
+
 const soonAfter = (entry, at) => at >= entry.at && at - entry.at <= FAMILY_TIME;
 
 /**

@@ -3,7 +3,7 @@
 // of it. Every function that changes something returns whether it did.
 
 import { isAd, isProtectedService, web } from "./hosts.js";
-import { MAX_URL, belongsTo, classify, describe, fileName, goesBefore, isBeside, isLike, isQuality, keyOf, liesBy, namedAsPiece, placeKey } from "./media.js";
+import { MAX_URL, belongsTo, classify, describe, fileName, goesBefore, isBeside, isLike, isQuality, keyOf, liesBy, namedAsPiece, namesQuality, placeKey } from "./media.js";
 
 export const MAX_ENTRIES = 50;
 /** So many different files fetched by the script of one player are pieces. */
@@ -299,17 +299,18 @@ const manifestsOf = (tab, frame, entries = tab.entries) =>
 
 /**
  * The manifest asked for last, but not one that came as part of an earlier
- * one, nor one more of the kind of such a part.
+ * one, nor one more of the kind of such a part. Only a playlist that surely is
+ * a quality tells what the others of its kind are: one that came soon after
+ * may as well be the next video. And what has qualities is a video itself.
  */
 function newestManifest(entries) {
   const heads = [];
   for (const one of entries) {
     if (one.kind !== "hls" && one.kind !== "dash") continue;
-    const head = heads.find(
-      ({ entry, parts }) =>
-        entry.kind === "hls" && one.kind === "hls" && (goesBefore(entry, one) || parts.some((part) => isLike(entry.url, part, one.url))),
-    );
-    if (head && !isQuality(head.entry.url)) head.parts.push(one.url);
+    const isPartOf = ({ entry, parts }) =>
+      entry.kind === "hls" && one.kind === "hls" && (goesBefore(entry, one) || parts.some((part) => isLike(entry.url, part, one.url)));
+    const head = one.variants.length ? null : heads.find(isPartOf);
+    if (head && !isQuality(head.entry.url) && namesQuality(one.url)) head.parts.push(one.url);
     if (head) continue;
     heads.push({ entry: one, parts: [...one.variants] });
   }
