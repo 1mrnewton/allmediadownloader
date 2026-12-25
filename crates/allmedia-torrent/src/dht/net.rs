@@ -2,9 +2,9 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::future::pending;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::pin::pin;
 use std::time::Duration;
 
 use tokio::net::{UdpSocket, lookup_host};
@@ -149,18 +149,22 @@ impl Dht {
             bootstrap: Vec::new(),
             saved,
         };
-        let node = Node::new(options, SystemBytes, Duration::ZERO).map_err(io::Error::other)?;
+        let mut node = Node::new(options, SystemBytes, Duration::ZERO).map_err(io::Error::other)?;
+        let names = Names::new(config.bootstrap);
+        // Before any request: a search must not end before there is somebody
+        // to ask.
+        node.expect_bootstrap(names.is_busy(), Duration::ZERO);
         let socket = UdpSocket::bind(config.bind).await?;
         let address = socket.local_addr()?;
         let (commands, requests) = mpsc::channel(COMMANDS);
         let task = Task {
             socket,
             node,
+            names,
             started: Instant::now(),
-            waiting: Vec::new(),
             searches: BTreeMap::new(),
         };
-        tokio::spawn(task.run(requests, config.bootstrap));
+        tokio::spawn(task.run(requests));
         Ok(Self { commands, address })
     }
 
@@ -276,19 +280,15 @@ impl Search {
 struct Task {
     socket: UdpSocket,
     node: Node,
+    /// The bootstrap nodes.
+    names: Names,
     /// The node counts its time from here.
     started: Instant,
-    /// Searches that wait until the addresses of the bootstrap nodes have
-    /// been looked up. Before that there may be nobody to ask.
-    waiting: Vec<Wanted>,
     searches: BTreeMap<LookupId, mpsc::Sender<Found>>,
 }
 
 impl Task {
-    async fn run(mut self, mut requests: mpsc::Receiver<Command>, names: Vec<String>) {
-        let mut pause = FIRST_RESOLVE_PAUSE;
-        let mut resolving = pin!(resolve(&names, Duration::ZERO));
-        let (mut tried, mut resolved) = (false, false);
+    async fn run(mut self, mut requests: mpsc::Receiver<Command>) {
         // One byte more, to tell a packet that is too large from one that
         // just fits.
         let mut buffer = vec![0; MAX_PACKET + 1];
@@ -303,9 +303,6 @@ impl Task {
                         drop(self);
                         let _ = done.send(state);
                         return;
-                    }
-                    Some(Command::Search(wanted)) if !tried && self.knows_nobody() => {
-                        self.waiting.push(wanted);
                     }
                     Some(command) => self.command(command),
                     None => return,
@@ -324,19 +321,10 @@ impl Task {
                         sleep(Duration::from_millis(50)).await;
                     }
                 },
-                addresses = &mut resolving, if !resolved => {
-                    tried = true;
-                    if addresses.is_empty() && !names.is_empty() {
-                        // What a machine without a network sees.
-                        resolving.set(resolve(&names, pause));
-                        pause = (pause * 2).min(LAST_RESOLVE_PAUSE);
-                    } else {
-                        resolved = true;
-                    }
-                    self.node.add_bootstrap(addresses, self.started.elapsed());
-                    for wanted in std::mem::take(&mut self.waiting) {
-                        self.command(Command::Search(wanted));
-                    }
+                addresses = self.names.next() => {
+                    let now = self.started.elapsed();
+                    self.node.add_bootstrap(addresses, now);
+                    self.node.expect_bootstrap(self.names.is_busy(), now);
                 }
                 () = sleep_until(next_tick) => {}
             }
@@ -402,36 +390,134 @@ impl Task {
         }
     }
 
-    fn knows_nobody(&self) -> bool {
-        self.node.stats(self.started.elapsed()).nodes == 0
-    }
-
     fn state(&self) -> Vec<u8> {
         self.node.saved(self.started.elapsed()).to_bytes()
     }
 }
 
-/// The IPv4 addresses of these hosts, looked up after a pause, all at the
-/// same time.
-async fn resolve(names: &[String], pause: Duration) -> Vec<SocketAddrV4> {
-    sleep(pause).await;
-    let mut lookups = JoinSet::new();
-    for name in names {
-        let name = name.clone();
-        lookups.spawn(async move {
-            match timeout(RESOLVE_LIMIT, lookup_host(&name)).await {
-                Ok(Ok(found)) => return found.collect(),
-                Ok(Err(error)) => debug!(name, %error, "no address for a DHT bootstrap node"),
-                Err(_) => debug!(name, "no address for a DHT bootstrap node in time"),
-            }
-            Vec::new()
-        });
+/// The names of the bootstrap nodes, on their way to addresses.
+struct Names {
+    names: Vec<String>,
+    /// One for each name, all at the same time.
+    lookups: JoinSet<Vec<SocketAddrV4>>,
+    /// Some name had an address.
+    found: bool,
+    /// How long to wait before the next round.
+    pause: Duration,
+    /// When it begins, if there has to be one.
+    next_round: Option<Instant>,
+}
+
+impl Names {
+    /// Begins to look them up. Has to be called within a tokio runtime.
+    fn new(names: Vec<String>) -> Self {
+        let mut names = Self {
+            names,
+            lookups: JoinSet::new(),
+            found: false,
+            pause: FIRST_RESOLVE_PAUSE,
+            next_round: None,
+        };
+        names.look_up();
+        names
     }
-    let found = lookups.join_all().await.into_iter().flatten();
+
+    fn look_up(&mut self) {
+        for name in &self.names {
+            self.lookups.spawn(resolve(name.clone()));
+        }
+    }
+
+    /// True while names are being looked up. It is false between two rounds.
+    fn is_busy(&self) -> bool {
+        !self.lookups.is_empty()
+    }
+
+    /// The addresses of the next name that is done, so that one whose name
+    /// server is silent does not hold up the others. There are none for a
+    /// name without an address, and none when a new round begins. It never
+    /// ends when there is nothing left to do, and nothing is lost when it is
+    /// dropped before it ends.
+    async fn next(&mut self) -> Vec<SocketAddrV4> {
+        if let Some(result) = self.lookups.join_next().await {
+            let addresses = result.unwrap_or_default();
+            self.found |= !addresses.is_empty();
+            if !self.is_busy() && !self.found {
+                // What a machine without a network sees.
+                self.next_round = Some(Instant::now() + self.pause);
+                self.pause = (self.pause * 2).min(LAST_RESOLVE_PAUSE);
+            }
+            return addresses;
+        }
+        match self.next_round {
+            Some(at) => sleep_until(at).await,
+            None => pending().await,
+        }
+        self.next_round = None;
+        self.look_up();
+        Vec::new()
+    }
+}
+
+/// The IPv4 addresses of a host.
+async fn resolve(name: String) -> Vec<SocketAddrV4> {
+    let found = match timeout(RESOLVE_LIMIT, lookup_host(&name)).await {
+        Ok(Ok(found)) => found,
+        Ok(Err(error)) => {
+            debug!(name, %error, "no address for a DHT bootstrap node");
+            return Vec::new();
+        }
+        Err(_) => {
+            debug!(name, "no address for a DHT bootstrap node in time");
+            return Vec::new();
+        }
+    };
     found
         .filter_map(|address| match address {
             SocketAddr::V4(address) => Some(address),
             SocketAddr::V6(_) => None,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// More than anything here needs on a busy machine.
+    const LIMIT: Duration = Duration::from_secs(5);
+
+    #[tokio::test]
+    async fn a_name_server_that_is_silent_does_not_hold_up_the_others() {
+        let mut names = Names::new(vec!["127.0.0.1:6881".to_owned()]);
+        names.lookups.spawn(pending());
+        let addresses = timeout(LIMIT, names.next()).await.unwrap();
+        assert_eq!(addresses, ["127.0.0.1:6881".parse().unwrap()]);
+        assert!(names.is_busy());
+        assert_eq!(names.next_round, None);
+    }
+
+    #[tokio::test]
+    async fn names_are_looked_up_again_only_when_none_had_an_address() {
+        // No port, so this fails without asking anybody.
+        let without = || "127.0.0.1".to_owned();
+        let mut names = Names::new(vec![without(), without()]);
+        for is_last in [false, true] {
+            assert!(names.next().await.is_empty());
+            assert_eq!(names.is_busy(), !is_last);
+            assert_eq!(names.next_round.is_some(), is_last);
+        }
+        assert_eq!(names.pause, 2 * FIRST_RESOLVE_PAUSE);
+        // The pause is over.
+        names.next_round = Some(Instant::now());
+        assert!(timeout(LIMIT, names.next()).await.unwrap().is_empty());
+        assert!(names.is_busy());
+
+        let mut names = Names::new(vec![without(), "127.0.0.1:1".to_owned()]);
+        names.next().await;
+        names.next().await;
+        assert!(!names.is_busy());
+        assert_eq!(names.next_round, None);
+        assert!(timeout(LIMIT / 100, names.next()).await.is_err());
+    }
 }

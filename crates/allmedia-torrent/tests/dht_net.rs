@@ -15,7 +15,9 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::time::Duration;
 
 use allmedia_torrent::InfoHash;
-use allmedia_torrent::dht::{AddressRules, Dht, DhtConfig, Stopped, WELL_KNOWN_BOOTSTRAP};
+use allmedia_torrent::dht::{
+    AddressRules, Contact, Dht, DhtConfig, NodeId, Saved, Stopped, WELL_KNOWN_BOOTSTRAP,
+};
 use tokio::net::UdpSocket;
 use tokio::time::{Instant, sleep, timeout};
 
@@ -111,6 +113,47 @@ async fn a_node_comes_back_with_its_id_and_its_nodes() {
     let fresh = Dht::start(config).await.unwrap();
     assert_eq!(fresh.stats().await.unwrap().nodes, 0);
     assert_ne!(fresh.state().await.unwrap()[7..27], state[7..27]);
+}
+
+#[tokio::test]
+async fn the_first_search_finds_a_peer_though_all_saved_nodes_are_gone() {
+    let nodes = network(10).await;
+    settled(&nodes, 8).await;
+    let search = nodes[2].announce(TORRENT, 7002).await.unwrap();
+    search.finish().await.unwrap();
+
+    // Sockets that never answer, so nobody else can get their ports.
+    let own = [0x55; 20];
+    let mut silent = Vec::new();
+    let mut gone = Vec::new();
+    for n in 0..30_u8 {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let SocketAddr::V4(address) = socket.local_addr().unwrap() else {
+            panic!("not an IPv4 address");
+        };
+        // Four in each of the first buckets.
+        let mut id = own;
+        id[0] ^= 0x80 >> (n / 4);
+        id[19] = n;
+        silent.push(socket);
+        gone.push(Contact {
+            id: NodeId::new(id),
+            address,
+        });
+    }
+    let saved = Saved {
+        id: NodeId::new(own),
+        nodes: gone,
+    };
+    let mut config = local(nodes.first());
+    config.saved = Some(saved.to_bytes());
+    let started = Instant::now();
+    let back = Dht::start(config).await.unwrap();
+    assert!(back.stats().await.unwrap().nodes >= 30);
+    let mut search = back.peers(TORRENT).await.unwrap();
+    let peer = timeout(LIMIT, search.next()).await.unwrap();
+    assert_eq!(peer, Some("127.0.0.1:7002".parse().unwrap()));
+    println!("found after {:?}", started.elapsed());
 }
 
 #[tokio::test]
