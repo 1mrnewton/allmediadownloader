@@ -132,15 +132,28 @@ async fn a_file_is_asked_for_and_not_loaded() {
     let asked = server.state.requests_to("/storage/1");
     assert_eq!(asked.len(), 1);
     assert_eq!(asked[0].header("range"), Some("bytes=0-0"));
+}
 
-    // An archive is made on the way, and its server names no size.
+#[tokio::test]
+async fn an_archive_is_not_made_to_learn_that_it_is_there() {
     let link = "https://github.com/o/r/archive/refs/tags/v1.zip";
-    server.add_stream("/o/r/archive/refs/tags/v1.zip", 5000);
+    let server = serve(ServerConfig::new(1)).await;
+    server.redirect("/o/r/archive/refs/tags/v1.zip", "/o/r/zip/refs/tags/v1");
+    server.add_stream("/o/r/zip/refs/tags/v1", 5000);
     let got = ask(link, &server.base).await;
     let Ok(Extraction::File(file)) = got else {
         panic!("expected a file: {got:?}");
     };
-    assert_eq!((file.name.as_str(), file.size), ("r-v1.zip", None));
+    assert_eq!(
+        (file.name.as_str(), file.url.as_str(), file.size),
+        ("r-v1.zip", link, None)
+    );
+    let asked = server.state.requests_to("/o/r/zip/refs/tags/v1");
+    let methods: Vec<&str> = asked.iter().map(|r| r.method.as_str()).collect();
+    assert_eq!(methods, ["HEAD"]);
+
+    let got = ask(link, &serve_pages(vec![]).await).await;
+    assert!(matches!(got, Err(ExtractError::NotFound)), "{got:?}");
 }
 
 #[tokio::test]

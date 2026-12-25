@@ -96,6 +96,8 @@ pub struct GitHub;
 enum Link {
     /// The link is the file itself, with this name.
     File(String),
+    /// The same for the source of a tag or a branch.
+    Archive(String),
     Release(Release),
     /// A page we know but can't download from, and what it is called.
     Page(&'static str),
@@ -142,7 +144,7 @@ fn classify(url: &Url) -> Option<Link> {
         ["releases", "latest"] => release(None),
         ["releases", "tag", tag @ ..] if !tag.is_empty() => release(Some(tag.join("/"))),
         ["archive", "refs", "tags" | "heads", name @ ..] | ["archive", name @ ..] => {
-            archive_name(repo, &name.join("/")).map(Link::File)
+            archive_name(repo, &name.join("/")).map(Link::Archive)
         }
         _ if SITE_PAGES.contains(&owner.as_str()) => None,
         [] => Some(Link::Page(REPOSITORIES)),
@@ -228,6 +230,15 @@ impl Extractor for GitHub {
                     let head = probe_file(cx, &link).await.map_err(file_refusal)?;
                     let mut file = FileInfo::new(ID, name, url.clone(), url.clone());
                     file.size = head.size;
+                    return Ok(Extraction::File(Box::new(file)));
+                }
+                Some(Link::Archive(name)) => {
+                    // GitHub makes the archive before it sends the first byte
+                    // of it: half a minute for a large project. The headers
+                    // alone come at once, and name no size either way.
+                    let link = file_link(cx, ID, url)?;
+                    cx.head(&link, &[]).await.map_err(file_refusal)?;
+                    let file = FileInfo::new(ID, name, url.clone(), url.clone());
                     return Ok(Extraction::File(Box::new(file)));
                 }
                 Some(Link::Page(what)) => return Err(ExtractError::NotSupported(what)),
@@ -371,7 +382,7 @@ mod tests {
 
     fn file_name(link: &str) -> Option<String> {
         match classify(&url(link))? {
-            Link::File(name) => Some(name),
+            Link::File(name) | Link::Archive(name) => Some(name),
             Link::Release(_) | Link::Page(_) => None,
         }
     }
@@ -382,7 +393,7 @@ mod tests {
                 assert_eq!((r.owner.as_str(), r.repo.as_str()), ("o", "r"));
                 Some(r.tag)
             }
-            Link::File(_) | Link::Page(_) => None,
+            Link::File(_) | Link::Archive(_) | Link::Page(_) => None,
         }
     }
 
@@ -529,7 +540,7 @@ mod tests {
             .iter()
             .map(|e| match e {
                 PlaylistEntry::Url { url } => {
-                    assert!(matches!(classify(url), Some(Link::File(_))));
+                    assert!(matches!(classify(url), Some(Link::Archive(_))));
                     url.as_str()
                 }
                 PlaylistEntry::Media(_) => panic!("expected links"),

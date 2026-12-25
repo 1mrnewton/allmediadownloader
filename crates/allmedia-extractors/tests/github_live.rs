@@ -1,12 +1,13 @@
 //! Against the real site. Run with
 //! `cargo test -p allmedia-extractors --test github_live -- --ignored`.
-//! Five requests, one of them to the API; without a token GitHub allows 60
+//! Six requests, one of them to the API; without a token GitHub allows 60
 //! API requests an hour.
 
 use allmedia_extract::{ExtractCx, ExtractError, Extraction, Url, types::PlaylistEntry};
 use allmedia_net::{Net, NetConfig, StatusCode};
 
 const RELEASE: &str = "https://github.com/BurntSushi/ripgrep/releases/tag/14.1.1";
+const LARGE_ARCHIVE: &str = "https://github.com/torvalds/linux/archive/refs/tags/v6.1.tar.gz";
 
 #[tokio::test]
 #[ignore = "talks to github.com"]
@@ -36,6 +37,20 @@ async fn public_release_and_its_first_file() {
         .await
         .expect("file");
     assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+}
+
+/// GitHub takes half a minute to make this archive, and says at once that it
+/// can.
+#[tokio::test]
+#[ignore = "talks to github.com"]
+async fn a_large_source_archive() {
+    let cx = ExtractCx::new(Net::new(&NetConfig::default()).expect("net"));
+    let url = Url::parse(LARGE_ARCHIVE).expect("url");
+    let got = allmedia_extractors::registry().extract(&cx, &url).await;
+    let Ok(Extraction::File(file)) = got else {
+        panic!("expected a file: {got:?}");
+    };
+    assert_eq!(file.name, "linux-v6.1.tar.gz");
 }
 
 #[tokio::test]
