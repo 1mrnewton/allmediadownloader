@@ -10,7 +10,7 @@ use allmedia_net::Url;
 use allmedia_store::{JobId, JobState, ProgressUpdate};
 use tracing::{info, warn};
 
-use super::{Actor, Phase, Run, failed, progress::resume_update};
+use super::{Actor, Phase, Run, progress::resume_update};
 use crate::{
     Failure, FailureKind,
     naming::unique_dest,
@@ -39,6 +39,7 @@ impl Actor {
                 running += 1;
             }
         }
+        self.announce_queue();
     }
 
     async fn start(&mut self, id: JobId) {
@@ -48,8 +49,9 @@ impl Actor {
         let url = match Url::parse(&entry.rec.url) {
             Ok(u) => u,
             Err(e) => {
-                self.set_state(id, failed(format!("invalid link: {e}")))
-                    .await;
+                // `add` checks every link, so this one was not saved by it.
+                let failure = Failure::new(FailureKind::Internal, format!("invalid link: {e}"));
+                self.fail(id, failure).await;
                 return;
             }
         };
@@ -195,7 +197,7 @@ impl Actor {
             if let Some(entry) = self.jobs.get_mut(&id) {
                 entry.run = None;
             }
-            self.set_state(id, failed(reason)).await;
+            self.fail(id, Failure::new(FailureKind::Disk, reason)).await;
             self.schedule().await;
             return None;
         }
@@ -235,14 +237,14 @@ impl Actor {
             self.purge(id, delete_files, completed).await;
         } else {
             // `None` leaves the saved progress as it is.
-            let (update, state) = match result {
+            let (update, end) = match result {
                 Ok(Outcome::Completed { bytes, .. }) => (
                     Some(ProgressUpdate {
                         total: Some(bytes),
                         downloaded: bytes,
                         resume: None,
                     }),
-                    JobState::Completed,
+                    Ok(JobState::Completed),
                 ),
                 Ok(Outcome::Paused(state)) => {
                     // Paused by shutdown: pick it up again on next start.
@@ -251,7 +253,10 @@ impl Actor {
                     } else {
                         JobState::Paused
                     };
-                    (Some(resume_update(entry.rec.total, state.as_ref())), next)
+                    (
+                        Some(resume_update(entry.rec.total, state.as_ref())),
+                        Ok(next),
+                    )
                 }
                 Err(e) => {
                     info!(%id, kind = ?e.kind, "download failed: {e}");
@@ -267,7 +272,7 @@ impl Actor {
                         // the next attempt start from zero.
                         Phase::Probing | Phase::Starting => None,
                     };
-                    (update, failed(e.message))
+                    (update, Err(e))
                 }
             };
             if let Some(update) = update {
@@ -278,7 +283,10 @@ impl Actor {
                     warn!(%id, "couldn't save progress: {e}");
                 }
             }
-            self.set_state(id, state).await;
+            match end {
+                Ok(state) => self.set_state(id, state).await,
+                Err(failure) => self.fail(id, failure).await,
+            }
         }
 
         self.schedule().await;

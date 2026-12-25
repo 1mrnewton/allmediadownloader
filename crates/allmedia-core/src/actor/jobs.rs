@@ -2,13 +2,13 @@
 
 use std::path::Path;
 
-use allmedia_engine::{SpeedMeter, sanitize_filename};
+use allmedia_engine::sanitize_filename;
 use allmedia_net::Url;
 use allmedia_store::{JobId, JobRecord, JobState};
 use tracing::warn;
 
-use super::{Actor, Entry, Phase, view};
-use crate::{AddRequest, CoreError, CoreEvent, naming::part_path};
+use super::{Actor, Entry, Phase};
+use crate::{AddRequest, CoreError, CoreEvent, meta::JobMeta, naming::part_path};
 
 impl Actor {
     pub(super) async fn add(&mut self, req: AddRequest) -> Result<JobId, CoreError> {
@@ -35,17 +35,11 @@ impl Actor {
         self.store.insert_job(rec.clone()).await?;
 
         let id = rec.id;
-        self.emit(CoreEvent::Added(view(&rec)));
         self.order.push(id);
-        self.jobs.insert(
-            id,
-            Entry {
-                rec,
-                run: None,
-                meter: SpeedMeter::new(),
-                removing: None,
-            },
-        );
+        self.jobs.insert(id, Entry::new(rec, JobMeta::default()));
+        if let Some(v) = self.view_to_send(id) {
+            self.emit(CoreEvent::Added(v));
+        }
         self.schedule().await;
         Ok(id)
     }
@@ -83,6 +77,9 @@ impl Actor {
         if !entry.rec.state.can_resume() || entry.run.is_some() {
             return Err(CoreError::NotAllowed("this download isn't paused"));
         }
+        // A new try: the last failure is history.
+        entry.meta.failure = None;
+        self.save_meta(id).await;
         self.set_state(id, JobState::Queued).await;
         Ok(())
     }

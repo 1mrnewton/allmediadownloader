@@ -27,6 +27,7 @@ mod actor;
 mod error;
 mod failure;
 mod media;
+mod meta;
 mod naming;
 mod task;
 
@@ -41,6 +42,7 @@ use allmedia_net::NetConfig;
 pub use allmedia_store::{JobId, JobState};
 pub use error::CoreError;
 pub use failure::{Failure, FailureKind};
+pub use meta::FormatPick;
 use tokio::{
     runtime::Runtime,
     sync::{broadcast, mpsc, oneshot},
@@ -140,7 +142,29 @@ pub struct JobView {
 /// that builds a [`JobView`] (tests of a UI, mostly).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct JobDetails {}
+pub struct JobDetails {
+    /// The media's title, once an extractor has found it.
+    pub title: Option<String>,
+    /// Id of the extractor that handled the link, such as `tiktok` or
+    /// `generic`. `None` for a link straight to a file.
+    pub site: Option<String>,
+    /// Host of the job's link, without a leading `www.`.
+    pub host: Option<String>,
+    /// Link to the media's largest thumbnail.
+    pub thumbnail: Option<String>,
+    /// Length of the media in milliseconds.
+    pub duration_ms: Option<u64>,
+    /// The chosen format in a few words, such as `1080p mp4`.
+    pub format: Option<String>,
+    /// What kind of failure [`JobState::Failed`] is. Cleared when the job
+    /// is tried again.
+    pub failure: Option<FailureKind>,
+    /// The job's place among the queued jobs, 1 for the next to start.
+    /// `None` for a job that is not waiting in the queue.
+    pub queue_position: Option<usize>,
+    /// When the download completed, in Unix milliseconds.
+    pub completed_at: Option<i64>,
+}
 
 /// Live numbers for one running job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,7 +181,7 @@ pub struct JobProgress {
 #[derive(Debug, Clone, PartialEq)]
 pub enum CoreEvent {
     Added(JobView),
-    /// State, name, size or destination changed.
+    /// State, name, size, destination or details changed.
     Changed(JobView),
     Removed(JobId),
     /// Batched progress for every running job.

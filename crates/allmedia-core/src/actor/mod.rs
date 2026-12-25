@@ -27,17 +27,24 @@
 //!    may take it.
 //! 7. A job with `removing` set is gone as far as the user knows: use
 //!    `visible_mut` for anything a user asks for.
+//! 8. What the core learns about a job lives in `entry.meta`; whoever
+//!    changes it calls `save_meta`. Views are sent with `announce`, which
+//!    remembers the queue position it told, so `announce_queue` can tell
+//!    the UIs about the jobs whose place moved.
 
 mod jobs;
 mod progress;
 mod schedule;
 mod shutdown;
 
-use std::{collections::HashMap, time::Instant};
+use std::{
+    collections::HashMap,
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
 
 use allmedia_engine::{DownloadControl, Engine, SpeedMeter};
 use allmedia_extract::ExtractCx;
-use allmedia_net::Net;
+use allmedia_net::{Net, Url};
 use allmedia_store::{JobId, JobRecord, JobState, Store};
 use tokio::{
     sync::{broadcast, mpsc, oneshot},
@@ -47,8 +54,8 @@ use tokio::{
 use tracing::{debug, info, warn};
 
 use crate::{
-    Command, CoreConfig, CoreError, CoreEvent, JobDetails, JobView, Settings, media::Media,
-    naming::name_from_url, task::Internal,
+    Command, CoreConfig, CoreError, CoreEvent, Failure, JobDetails, JobView, Settings,
+    media::Media, meta::JobMeta, naming::name_from_url, task::Internal,
 };
 
 const SETTING_SPEED_LIMIT: &str = "speed_limit";
@@ -56,12 +63,35 @@ const SETTING_MAX_ACTIVE: &str = "max_active";
 
 struct Entry {
     rec: JobRecord,
+    /// What the core has learned about the job. `rec.meta` is its saved
+    /// form.
+    meta: JobMeta,
     run: Option<Run>,
     meter: SpeedMeter,
     /// The user removed this job while it was downloading; the removal
     /// completes once the download has stopped. `true` = delete files too.
     /// Such jobs are already gone as far as UIs know.
     removing: Option<bool>,
+    /// The queue position in the last view of this job the UIs were given.
+    told_position: Option<usize>,
+}
+
+impl Entry {
+    fn new(rec: JobRecord, meta: JobMeta) -> Self {
+        Self {
+            rec,
+            meta,
+            run: None,
+            meter: SpeedMeter::new(),
+            removing: None,
+            told_position: None,
+        }
+    }
+
+    /// Waiting in the queue for a free slot.
+    fn is_waiting(&self) -> bool {
+        self.removing.is_none() && self.rec.state == JobState::Queued
+    }
 }
 
 /// A job that currently has a task.
@@ -147,15 +177,18 @@ impl Actor {
                 }
             }
             order.push(rec.id);
-            jobs.insert(
-                rec.id,
-                Entry {
-                    rec,
-                    run: None,
-                    meter: SpeedMeter::new(),
-                    removing: None,
-                },
-            );
+            let meta = JobMeta::read(rec.id, rec.meta.as_deref());
+            jobs.insert(rec.id, Entry::new(rec, meta));
+        }
+        // The first `list` tells these places; only later moves are news.
+        let mut place = 0;
+        for id in &order {
+            if let Some(entry) = jobs.get_mut(id) {
+                entry.told_position = entry.is_waiting().then(|| {
+                    place += 1;
+                    place
+                });
+            }
         }
         info!(jobs = order.len(), "core loaded");
 
@@ -316,12 +349,99 @@ impl Actor {
     }
 
     fn views(&self) -> Vec<JobView> {
+        let mut place = 0;
         self.order
             .iter()
             .filter_map(|id| self.jobs.get(id))
             .filter(|e| e.removing.is_none())
-            .map(|e| view(&e.rec))
+            .map(|e| {
+                let position = e.is_waiting().then(|| {
+                    place += 1;
+                    place
+                });
+                view(e, position)
+            })
             .collect()
+    }
+
+    /// The job's place among the waiting jobs, 1 for the next to start.
+    fn queue_position(&self, id: JobId) -> Option<usize> {
+        if !self.jobs.get(&id)?.is_waiting() {
+            return None;
+        }
+        let ahead = self
+            .order
+            .iter()
+            .take_while(|j| **j != id)
+            .filter(|j| self.jobs.get(j).is_some_and(Entry::is_waiting))
+            .count();
+        Some(ahead + 1)
+    }
+
+    /// The job as the UIs see it now, and a note of the queue position they
+    /// are about to be told. `None` for a job they no longer know.
+    fn view_to_send(&mut self, id: JobId) -> Option<JobView> {
+        let position = self.queue_position(id);
+        let entry = self.jobs.get_mut(&id).filter(|e| e.removing.is_none())?;
+        entry.told_position = position;
+        Some(view(entry, position))
+    }
+
+    /// Tells the UIs how a job looks now.
+    fn announce(&mut self, id: JobId) {
+        if let Some(v) = self.view_to_send(id) {
+            self.emit(CoreEvent::Changed(v));
+        }
+    }
+
+    /// Tells the UIs about every job whose place in the queue is no longer
+    /// the one they were told. A job that starts, pauses or goes away moves
+    /// all the jobs behind it, and none of those changed state.
+    fn announce_queue(&mut self) {
+        let mut place = 0;
+        let mut moved = Vec::new();
+        for id in &self.order {
+            let Some(entry) = self.jobs.get_mut(id).filter(|e| e.removing.is_none()) else {
+                continue;
+            };
+            let position = entry.is_waiting().then(|| {
+                place += 1;
+                place
+            });
+            if entry.told_position != position {
+                entry.told_position = position;
+                moved.push(view(entry, position));
+            }
+        }
+        for v in moved {
+            self.emit(CoreEvent::Changed(v));
+        }
+    }
+
+    /// Saves `entry.meta` if it differs from what the database has.
+    async fn save_meta(&mut self, id: JobId) {
+        let Some(entry) = self.jobs.get_mut(&id) else {
+            return;
+        };
+        let text = entry.meta.to_json();
+        if entry.rec.meta == text {
+            return;
+        }
+        entry.rec.meta.clone_from(&text);
+        if let Err(e) = self.store.set_meta(id, text).await {
+            warn!(%id, "couldn't save what is known about the download: {e}");
+        }
+    }
+
+    /// Ends a job as failed: the kind goes into its details, the words into
+    /// its state.
+    async fn fail(&mut self, id: JobId, failure: Failure) {
+        if let Some(entry) = self.jobs.get_mut(&id) {
+            entry.meta.failure = Some(failure.kind);
+        }
+        self.save_meta(id).await;
+        let reason = failure.message;
+        self.set_state(id, JobState::Failed { reason }).await;
     }
 
     /// A job the user can see (not one being removed).
@@ -348,18 +468,25 @@ impl Actor {
             return;
         }
         entry.rec.state = state.clone();
-        let hidden = entry.removing.is_some();
-        let v = view(&entry.rec);
+        let completed = state == JobState::Completed;
         if let Err(e) = self.store.set_state(id, state).await {
             warn!(%id, "couldn't save state: {e}");
         }
-        if !hidden {
-            self.emit(CoreEvent::Changed(v));
+        if completed {
+            // The store stamps the time; read it back so the view shows
+            // the same moment now as after a restart.
+            let saved = match self.store.get_job(id).await {
+                Ok(job) => job.and_then(|j| j.completed_at),
+                Err(_) => None,
+            };
+            entry.rec.completed_at = saved.or_else(|| Some(now_ms()));
         }
+        self.announce(id);
     }
 }
 
-fn view(rec: &JobRecord) -> JobView {
+fn view(entry: &Entry, queue_position: Option<usize>) -> JobView {
+    let (rec, meta) = (&entry.rec, &entry.meta);
     JobView {
         id: rec.id,
         url: rec.url.clone(),
@@ -372,12 +499,31 @@ fn view(rec: &JobRecord) -> JobView {
         total: rec.total,
         downloaded: rec.downloaded,
         created_at: rec.created_at,
-        details: JobDetails::default(),
+        details: JobDetails {
+            title: meta.title.clone(),
+            site: meta.site.clone(),
+            host: host_of(&rec.url),
+            thumbnail: meta.thumbnail.clone(),
+            duration_ms: meta.duration_ms,
+            format: meta.format.as_ref().map(|f| f.label.clone()),
+            failure: meta.failure,
+            queue_position,
+            completed_at: rec.completed_at,
+        },
     }
 }
 
-fn failed(reason: String) -> JobState {
-    JobState::Failed { reason }
+/// The host of a link as a person names the site: no `www.` in front.
+fn host_of(url: &str) -> Option<String> {
+    let url = Url::parse(url).ok()?;
+    let host = url.host_str()?;
+    Some(host.strip_prefix("www.").unwrap_or(host).to_owned())
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
 async fn sleep_until(deadline: Option<Instant>) {
