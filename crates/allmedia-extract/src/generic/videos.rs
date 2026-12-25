@@ -85,6 +85,11 @@ impl Link {
             ext,
         })
     }
+
+    /// A file that is no media: a document, a picture, a Flash player.
+    fn is_other_file(&self) -> bool {
+        self.ext.is_none() && names_a_file(&self.url)
+    }
 }
 
 fn is_same_page(a: &Url, b: &Url) -> bool {
@@ -105,6 +110,9 @@ pub(super) struct About {
     pub(super) is_played: bool,
     /// Its JSON-LD objects.
     pub(super) objects: Vec<Map<String, Value>>,
+    /// Its description may be of any file (`MediaObject`): without a link to
+    /// media it is no video.
+    pub(super) is_any_file: bool,
     /// What its player is called.
     pub(super) label: Option<String>,
     /// The picture its player shows before it starts.
@@ -115,6 +123,7 @@ impl About {
     pub(super) fn join(&mut self, other: Self) {
         self.is_main |= other.is_main;
         self.is_played |= other.is_played;
+        self.is_any_file &= other.is_any_file;
         self.objects.extend(other.objects);
         self.label = self.label.take().or(other.label);
         self.poster = self.poster.take().or(other.poster);
@@ -133,12 +142,9 @@ impl Found {
         self.links.iter().any(|link| link.ext.is_some())
     }
 
-    /// Nothing but links to files that are no media: a document, a picture,
-    /// a Flash player.
-    fn is_other_file(&self) -> bool {
-        !self.links.is_empty()
-            && !self.has_media()
-            && self.links.iter().all(|link| names_a_file(&link.url))
+    /// A video, whether or not there is a link to it.
+    fn is_video(&self) -> bool {
+        !self.about.is_any_file || self.has_media()
     }
 
     pub(super) fn join(&mut self, other: Self) {
@@ -176,15 +182,27 @@ impl Found {
 ///
 /// Some may be without links: the page has a video there, but does not say
 /// where it is.
-pub(super) fn sort_out(places: Vec<Found>, loose: Vec<Link>) -> Vec<Found> {
+pub(super) fn sort_out(mut places: Vec<Found>, loose: Vec<Link>) -> Vec<Found> {
+    leave_out_other_files(&mut places, &loose);
     let mut videos = join_by_link(places);
     join_descriptions(&mut videos);
-    let has_better = |video: &Found| !video.links.is_empty() && !video.is_other_file();
-    if videos.iter().any(has_better) {
-        videos.retain(|video| !video.is_other_file());
-    }
     add_loose(&mut videos, loose);
     videos
+}
+
+/// Leaves out documents, subtitles and the like, so that none of them counts
+/// as a video, and the links of videos that lead to a Flash player. Unless
+/// they are all that the page has.
+fn leave_out_other_files(places: &mut Vec<Found>, loose: &[Link]) {
+    let videos = places.iter().filter(|place| place.is_video());
+    let mut links = videos.flat_map(|video| &video.links).chain(loose);
+    if links.all(Link::is_other_file) {
+        return;
+    }
+    for place in places.iter_mut() {
+        place.links.retain(|link| !link.is_other_file());
+    }
+    places.retain(Found::is_video);
 }
 
 /// Joins the places that share a link to a media file. A page that shows the

@@ -163,11 +163,12 @@ fn described(page: &Url, html: &str) -> Vec<Found> {
     let mut places = Vec::new();
     for object in json_ld_media(html) {
         let links = object_links(page, &object);
-        // A `MediaObject` may be any file: only a link tells.
-        if !links.is_empty() || has_type(&object, &["VideoObject", "AudioObject"]) {
+        let is_any_file = !has_type(&object, &["VideoObject", "AudioObject"]);
+        if !links.is_empty() || !is_any_file {
             places.push(Found {
                 links,
                 about: About {
+                    is_any_file,
                     objects: vec![object],
                     ..About::default()
                 },
@@ -1141,6 +1142,54 @@ mod tests {
         // Alone it is what the page has.
         let got = from_page(&page_url(), &pdf);
         assert!(matches!(&got, Ok(Extraction::Redirect(url)) if url.path() == "/handout.pdf"));
+
+        // Nor does it take the place of the only object, whether it stands
+        // beside that or inside.
+        let og = r#"<meta property="og:title" content="Main">
+            <meta property="og:video" content="/main.mp4">"#;
+        let ld = |more: &str| {
+            json_ld(&format!(
+                r#"{{"@type":"VideoObject","name":"Talk","duration":"PT9S",
+                    "contentUrl":"/main-hd.mp4"{more}}}"#
+            ))
+        };
+        let player = r#"<video src="/main-sd.mp4"></video>"#;
+        let caption = |more: &str| ld(&format!(r#","caption":{{"@type":"MediaObject"{more}}}"#));
+        for page in [
+            [og, &pdf, &ld(""), player].concat(),
+            [og, &ld(""), player, &pdf.repeat(2)].concat(),
+            [og, &caption(r#","contentUrl":"/en.vtt""#), player].concat(),
+            [
+                og,
+                &caption(r#","contentUrl":"/subs?id=3","encodingFormat":"text/vtt""#),
+                player,
+            ]
+            .concat(),
+            [og, &caption(r#","text":"Hello""#), player].concat(),
+            [
+                &flash.replace("og:video", "og:video:url"),
+                og,
+                &ld(""),
+                player,
+            ]
+            .concat(),
+        ] {
+            let m = media_of(&page);
+            let files = "/main.mp4 /main-hd.mp4 /main-sd.mp4";
+            assert_eq!((m.title.as_str(), paths(&m).as_str()), ("Main", files));
+            assert_eq!(m.duration_ms, Some(9_000));
+        }
+
+        // What is said of a video whose own link is of no use still holds.
+        let old = json_ld(
+            r#"{"@type":"VideoObject","name":"Talk","duration":"PT9S","contentUrl":"/talk.swf"}"#,
+        );
+        let script = r#"<script>x = "https://site.example/v.m3u8"</script>"#;
+        for (found, path) in [(video, "/a.mp4"), (script, "/v.m3u8")] {
+            let m = media_of(&[&pdf, &old, found].concat());
+            assert_eq!((m.title.as_str(), paths(&m).as_str()), ("Talk", path));
+            assert_eq!(m.duration_ms, Some(9_000));
+        }
         // Sources that a script has yet to fill in.
         let page = r##"<video src=""><source src="#" type="video/mp4"></video>"##;
         let got = from_page(&page_url(), page);
