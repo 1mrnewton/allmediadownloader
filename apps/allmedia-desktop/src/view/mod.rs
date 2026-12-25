@@ -37,6 +37,8 @@ pub(crate) struct MainView {
     /// The interface font's family: the bundled one, or the system's if it
     /// could not be registered.
     font: SharedString,
+    /// Where files are saved, as it is shown.
+    folder: String,
     input: Entity<TextInput>,
     list: Downloads,
     filter: Filter,
@@ -61,6 +63,7 @@ impl MainView {
     pub(crate) fn new(
         core: CoreHandle,
         font: &'static str,
+        folder: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -90,6 +93,7 @@ impl MainView {
         Self {
             core,
             font: font.into(),
+            folder,
             input,
             list: Downloads::default(),
             filter: Filter::All,

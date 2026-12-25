@@ -31,6 +31,7 @@ fn main() {
         eprintln!("can't create {}: {e}", paths.data.display());
         std::process::exit(1);
     }
+    let folder = paths::shown(&paths.downloads);
     let mut config = CoreConfig::new(&paths.downloads);
     config.database = Some(paths.data.join("downloads.sqlite3"));
     let core = match Core::start(config) {
@@ -92,6 +93,7 @@ fn main() {
             };
             let opened = cx.open_window(options, {
                 let core = core.clone();
+                let folder = folder.clone();
                 move |window, cx| {
                     follow_appearance(choice, window, cx);
                     // Closing the main window quits, after saving.
@@ -100,7 +102,7 @@ fn main() {
                         quit(on_close.clone(), cx);
                         false
                     });
-                    cx.new(|cx| MainView::new(core, font, window, cx))
+                    cx.new(|cx| MainView::new(core, font, folder, window, cx))
                 }
             });
             if let Err(e) = opened {

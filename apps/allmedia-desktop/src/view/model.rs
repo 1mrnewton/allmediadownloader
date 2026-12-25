@@ -291,6 +291,18 @@ impl Filter {
         }
     }
 
+    /// What the list says when this filter holds nothing. All has an empty
+    /// state of its own.
+    pub(super) fn empty_text(self) -> Option<&'static str> {
+        match self {
+            Self::All => None,
+            Self::Active => Some("Nothing is downloading."),
+            Self::Paused => Some("No paused downloads."),
+            Self::Done => Some("No finished downloads yet."),
+            Self::NeedsAttention => Some("Nothing needs attention."),
+        }
+    }
+
     pub(super) fn matches(self, state: &JobState) -> bool {
         match self {
             Self::All => true,
@@ -1021,6 +1033,15 @@ mod tests {
         assert!(list.any_can_pause() && !list.any_can_resume());
         list.reset(vec![job(JobState::Paused)]);
         assert!(!list.any_can_pause() && list.any_can_resume());
+    }
+
+    #[test]
+    fn every_filter_but_all_has_one_line_for_when_it_is_empty() {
+        assert_eq!(Filter::All.empty_text(), None);
+        for filter in &Filter::EVERY[1..] {
+            let text = filter.empty_text().expect("a line");
+            assert!(text.ends_with('.') && !text.contains('!'), "{text}");
+        }
     }
 
     #[test]
