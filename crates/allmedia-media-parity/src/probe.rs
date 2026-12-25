@@ -86,7 +86,8 @@ pub struct Reading {
     /// By name, in small letters.
     pub tags: BTreeMap<String, String>,
     pub tracks: Vec<Track>,
-    /// The track of every sample, in the order the file holds them.
+    /// The track of every sample, in the order their bytes lie in the file.
+    /// Empty when that is not known.
     pub order: Vec<usize>,
     /// The outermost boxes of an MP4, in order. Empty for other files.
     pub boxes: Vec<String>,
@@ -213,8 +214,15 @@ impl Reading {
         if !open.is_empty() {
             return Err("it is cut short".into());
         }
+        // ffprobe gives them in the order they are decoded in.
+        let places: Option<Vec<(usize, usize)>> = samples
+            .iter()
+            .map(|(track, sample)| Some((sample.place?, *track)))
+            .collect();
+        let mut places = places.unwrap_or_default();
+        places.sort_unstable();
+        reading.order = places.into_iter().map(|(_, track)| track).collect();
         for (track, sample) in samples {
-            reading.order.push(track);
             reading
                 .tracks
                 .get_mut(track)
@@ -437,7 +445,10 @@ TAG:Title=a = b
         assert_eq!(reading.format, "mov,mp4,m4a,3gp,3g2,mj2");
         assert_eq!(reading.length, Some(1.08));
         assert_eq!(reading.tags["title"], "a = b");
-        assert_eq!(reading.order, [0, 1, 0]);
+        // One of them does not say where it is.
+        assert!(reading.order.is_empty());
+        let placed = ANSWER.replace("pos=N/A", "pos=40");
+        assert_eq!(Reading::parse(&placed).expect("read").order, [0, 0, 1]);
         let [video, cover] = &reading.tracks[..] else {
             panic!("{reading:?}");
         };
