@@ -5,7 +5,7 @@
 
 mod support;
 
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::atomic::Ordering};
 
 use allmedia_core::{
     AddRequest, Core, CoreConfig, CoreHandle, FailureKind, JobId, JobState, JobView,
@@ -166,6 +166,31 @@ async fn the_same_for_a_download_made_of_parts() {
     let_through(&s.server);
     s.has_nothing(id, FailureKind::Disk).await;
     assert_eq!(movie(&s.completes(id).await), joined());
+    s.core.shutdown().await.unwrap();
+}
+
+/// The server says that its file is larger than any disk.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_without_room_says_how_much_is_missing() {
+    let mut s = Setup::new("lost-no-room").await;
+    let huge = 1 << 50;
+    s.server.state.announced_len.store(huge, Ordering::SeqCst);
+    let link = AddRequest::new(s.server.url());
+    let id = s.core.add(link).await.unwrap();
+    let reason = expect_failure(&s.core, id, FailureKind::Disk).await;
+    let words = "not enough space on the disk: 1.1 PB needed";
+    assert!(reason.starts_with(words), "{reason}");
+    for _ in 0..2 {
+        let full = job(&s.core, id).await.details.disk_full.unwrap();
+        assert!(full.needed >= huge && full.free > 0 && full.free < huge);
+        assert_eq!(full.missing(), full.needed - full.free);
+        assert_eq!(s.files(), [""; 0]);
+        s.restart().await;
+    }
+    // With room again it is history.
+    s.server.state.announced_len.store(0, Ordering::SeqCst);
+    assert!(s.completes(id).await == *s.server.body);
+    assert_eq!(job(&s.core, id).await.details.disk_full, None);
     s.core.shutdown().await.unwrap();
 }
 

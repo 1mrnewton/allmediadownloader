@@ -122,6 +122,7 @@ impl Actor {
         }
         // A new try: the last failure is history.
         entry.meta.failure = None;
+        entry.meta.disk_full = None;
         self.save_meta(id).await;
         self.set_state(id, JobState::Queued).await;
         Ok(())
@@ -282,6 +283,7 @@ impl Actor {
             };
             info!(%id, "it was complete already");
             entry.meta.failure = None;
+            entry.meta.disk_full = None;
             entry.rec.filename = file.file_name().map(|n| n.to_string_lossy().into_owned());
             // It kept the name while there was no file yet.
             if let Some(dest) = entry.rec.dest.replace(file)

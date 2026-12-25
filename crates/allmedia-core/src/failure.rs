@@ -51,7 +51,8 @@ pub enum FailureKind {
     Network,
     /// The server answered with an HTTP error, or broke the protocol.
     Server,
-    /// The file could not be written: no space, no permission, no folder.
+    /// The file could not be written: no space, no permission, no folder. For
+    /// no space, [`crate::JobDetails::disk_full`] has the numbers.
     Disk,
     /// The server now has another file behind the link than the one the
     /// download started with. What there was of the old one is gone; trying
@@ -89,12 +90,79 @@ impl Failure {
     }
 }
 
+/// How much room there was when a file did not fit on its disk
+/// ([`crate::JobDetails::disk_full`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskFull {
+    /// Bytes the rest of the download needs, with a few megabytes to spare.
+    pub needed: u64,
+    /// Bytes that were free.
+    pub free: u64,
+}
+
+impl DiskFull {
+    /// Bytes to free before another try can work. 0 if there seems to be
+    /// room again: something else had filled the disk for a moment.
+    pub fn missing(&self) -> u64 {
+        self.needed.saturating_sub(self.free)
+    }
+}
+
+/// The words for the user, as in [`Failure::message`].
+impl fmt::Display for DiskFull {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.missing() {
+            0 => write!(
+                f,
+                "the disk was full for a moment; {} are free now, so try again",
+                size(self.free, false)
+            ),
+            missing => write!(
+                f,
+                "not enough space on the disk: {} needed, {} free; free up {} and try again",
+                size(self.needed, true),
+                size(self.free, false),
+                size(missing, true)
+            ),
+        }
+    }
+}
+
+/// A number of bytes for people, in units of 1024 like the rest of the app.
+/// What is to be there is rounded up, and what there is, down: whoever frees
+/// as much as it says has done enough.
+fn size(bytes: u64, up: bool) -> String {
+    // In tenths of a unit.
+    let tenths = |unit: u128| {
+        let tenths = u128::from(bytes) * 10;
+        if up {
+            tenths.div_ceil(unit)
+        } else {
+            tenths / unit
+        }
+    };
+    let (mut unit, mut name) = (1, "B");
+    for larger in ["KB", "MB", "GB", "TB", "PB", "EB"] {
+        // What would read "1024.0" belongs to the next one.
+        if tenths(unit) < 10_240 {
+            break;
+        }
+        unit *= 1024;
+        name = larger;
+    }
+    match tenths(unit) {
+        _ if unit == 1 => format!("{bytes} B"),
+        tenths => format!("{}.{} {name}", tenths / 10, tenths % 10),
+    }
+}
+
 /// What a run that failed tells the actor.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct RunFailure {
     /// For the user.
     pub(crate) failure: Failure,
     pub(crate) data: Data,
+    pub(crate) disk_full: Option<DiskFull>,
 }
 
 /// What a failure means for the bytes that were downloaded.
@@ -114,6 +182,7 @@ impl From<Failure> for RunFailure {
         Self {
             failure,
             data: Data::Kept,
+            disk_full: None,
         }
     }
 }
@@ -122,6 +191,7 @@ impl From<EngineError> for RunFailure {
     fn from(e: EngineError) -> Self {
         Self {
             data: Data::after(&e),
+            disk_full: no_room(&e),
             failure: e.into(),
         }
     }
@@ -129,11 +199,16 @@ impl From<EngineError> for RunFailure {
 
 impl From<AssembleError> for RunFailure {
     fn from(e: AssembleError) -> Self {
-        let data = match &e {
+        let of_a_file = match &e {
             AssembleError::Part { cause, .. } => match &**cause {
-                PartError::File(e) => Data::after(e),
-                _ => Data::Kept,
+                PartError::File(e) => Some(e),
+                _ => None,
             },
+            _ => None,
+        };
+        let disk_full = of_a_file.and_then(no_room);
+        let data = match &e {
+            AssembleError::Part { .. } => of_a_file.map_or(Data::Kept, Data::after),
             // Every new try would end the same way.
             AssembleError::Finish { cause, .. }
                 if matches!(**cause, MediaError::InputUnreadable { .. }) =>
@@ -144,8 +219,16 @@ impl From<AssembleError> for RunFailure {
         };
         Self {
             data,
+            disk_full,
             failure: e.into(),
         }
+    }
+}
+
+fn no_room(e: &EngineError) -> Option<DiskFull> {
+    match *e {
+        EngineError::DiskFull { needed, free } => Some(DiskFull { needed, free }),
+        _ => None,
     }
 }
 
@@ -273,6 +356,9 @@ impl From<ExtractError> for Failure {
 
 impl From<EngineError> for Failure {
     fn from(e: EngineError) -> Self {
+        if let Some(full) = no_room(&e) {
+            return Self::new(FailureKind::Disk, full.to_string());
+        }
         let kind = match &e {
             EngineError::Net(e) => net_kind(e),
             // The engine reports a crash of its own task as an I/O error
@@ -407,6 +493,49 @@ mod tests {
 
     fn url() -> Url {
         Url::parse("https://site.example/watch/1").unwrap()
+    }
+
+    #[test]
+    fn no_room_says_how_much_to_free() {
+        let full = |needed, free| {
+            let e = EngineError::DiskFull { needed, free };
+            let file = RunFailure::from(e);
+            assert_eq!(file.failure.kind, FailureKind::Disk);
+            assert_eq!(file.data, Data::Kept);
+            assert_eq!(file.disk_full, Some(DiskFull { needed, free }));
+            (file.disk_full.unwrap().missing(), file.failure.message)
+        };
+        const MB: u64 = 1 << 20;
+        assert_eq!(
+            full(5000 * MB, 3800 * MB),
+            (
+                1200 * MB,
+                "not enough space on the disk: 4.9 GB needed, 3.7 GB free; \
+                 free up 1.2 GB and try again"
+                    .into()
+            )
+        );
+        let (missing, words) = full(5 * MB, 9 * MB);
+        assert_eq!(missing, 0);
+        assert!(words.contains("9.0 MB are free now"), "{words}");
+
+        let other = RunFailure::from(EngineError::LinkExpired);
+        assert_eq!(other.disk_full, None);
+    }
+
+    #[test]
+    fn sizes_are_rounded_to_the_safe_side() {
+        for (bytes, up, down) in [
+            (0, "0 B", "0 B"),
+            (1023, "1023 B", "1023 B"),
+            (1024, "1.0 KB", "1.0 KB"),
+            (1025, "1.1 KB", "1.0 KB"),
+            ((1 << 20) - 1, "1.0 MB", "1023.9 KB"),
+            (1 << 30, "1.0 GB", "1.0 GB"),
+            (u64::MAX, "16.0 EB", "15.9 EB"),
+        ] {
+            assert_eq!((&*size(bytes, true), &*size(bytes, false)), (up, down));
+        }
     }
 
     fn status(code: u16) -> NetError {

@@ -97,7 +97,7 @@ pub use allmedia_media::MediaRouter;
 use allmedia_net::NetConfig;
 pub use allmedia_store::{JobId, JobState, local_offset};
 pub use error::CoreError;
-pub use failure::{Failure, FailureKind};
+pub use failure::{DiskFull, Failure, FailureKind};
 pub use media::Inspection;
 pub use meta::FormatPick;
 use tokio::{
@@ -328,6 +328,10 @@ pub struct JobDetails {
     /// What kind of failure [`JobState::Failed`] is. Cleared when the job
     /// is tried again.
     pub failure: Option<FailureKind>,
+    /// For a [`FailureKind::Disk`] that is a lack of room: how much was
+    /// needed and how much there was, to say what to free
+    /// ([`DiskFull::missing`]). What was downloaded is kept.
+    pub disk_full: Option<DiskFull>,
     /// The job's place among the queued jobs, 1 for the next to start.
     /// `None` for a job that is not waiting in the queue.
     pub queue_position: Option<usize>,

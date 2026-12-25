@@ -550,8 +550,8 @@ impl Actor {
                     };
                     (Some(resume_update(total, saved.as_ref())), Ok(next))
                 }
-                Err(RunFailure { failure: e, .. }) => {
-                    info!(%id, kind = ?e.kind, "download failed: {e}");
+                Err(e) => {
+                    info!(%id, kind = ?e.failure.kind, "download failed: {}", e.failure);
                     let update = match &run.phase {
                         // The engine has no state when it could not even
                         // open the partial file (a disk that is read-only

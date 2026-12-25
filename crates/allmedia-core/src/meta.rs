@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 use tracing::warn;
 
 use crate::{
-    FailureKind,
+    DiskFull, FailureKind,
     list::{Item, Member},
 };
 
@@ -49,6 +49,9 @@ pub(crate) struct JobMeta {
     /// Why the job failed. Cleared when it is tried again.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) failure: Option<FailureKind>,
+    /// The numbers of a failure for lack of room.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) disk_full: Option<DiskFull>,
     /// The user wants to choose the format ([`crate::AddRequest::ask`]) and
     /// has not done so yet.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -113,6 +116,7 @@ impl JobMeta {
             format: field(id, &mut map, "format"),
             selector: field(id, &mut map, "selector"),
             failure: field(id, &mut map, "failure"),
+            disk_full: field(id, &mut map, "disk_full"),
             ask: field(id, &mut map, "ask").unwrap_or_default(),
             awaiting_choice: field(id, &mut map, "awaiting_choice").unwrap_or_default(),
             chosen: field(id, &mut map, "chosen").unwrap_or_default(),
@@ -168,6 +172,7 @@ mod tests {
             }),
             selector: Some("b[height<=720]".into()),
             failure: Some(FailureKind::FormatGone),
+            disk_full: Some(DiskFull { needed: 2, free: 1 }),
             ask: true,
             awaiting_choice: true,
             chosen: true,

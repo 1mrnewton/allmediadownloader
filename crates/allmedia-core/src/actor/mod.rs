@@ -81,6 +81,7 @@ use crate::{
     Command, CoreConfig, CoreError, CoreEvent, Failure, FailureKind, Inspection, JobDetails,
     JobView, PlaylistPlace, Settings,
     choice::Offer,
+    failure::RunFailure,
     media::{Media, link_request},
     meta::JobMeta,
     naming::name_from_url,
@@ -651,9 +652,13 @@ impl Actor {
 
     /// Ends a job as failed: the kind goes into its details, the words into
     /// its state.
-    async fn fail(&mut self, id: JobId, failure: Failure) {
+    async fn fail(&mut self, id: JobId, failure: impl Into<RunFailure>) {
+        let RunFailure {
+            failure, disk_full, ..
+        } = failure.into();
         if let Some(entry) = self.jobs.get_mut(&id) {
             entry.meta.failure = Some(failure.kind);
+            entry.meta.disk_full = disk_full;
         }
         self.save_meta(id).await;
         let reason = failure.message;
@@ -717,6 +722,9 @@ impl Actor {
 
 fn view(entry: &Entry, queue_position: Option<usize>) -> JobView {
     let (rec, meta) = (&entry.rec, &entry.meta);
+    // A job that was under way when the app was killed can have the facts of
+    // an earlier failure saved with it.
+    let has_failed = matches!(rec.state, JobState::Failed { .. });
     JobView {
         id: rec.id,
         url: rec.url.clone(),
@@ -740,11 +748,8 @@ fn view(entry: &Entry, queue_position: Option<usize>) -> JobView {
                 .as_ref()
                 .map(|f| f.label.clone())
                 .filter(|label| !label.is_empty()),
-            // A job that was under way when the app was killed can have the
-            // kind of an earlier failure saved with it.
-            failure: meta
-                .failure
-                .filter(|_| matches!(rec.state, JobState::Failed { .. })),
+            failure: meta.failure.filter(|_| has_failed),
+            disk_full: meta.disk_full.filter(|_| has_failed),
             queue_position,
             awaiting_choice: entry.awaits_choice(),
             playlist: meta.member.as_ref().map(|m| PlaylistPlace {
