@@ -1,46 +1,115 @@
-//! MPEG-TS packets, as far as two questions need them: is this MPEG-TS, and
-//! is it encrypted.
+//! MPEG-TS packets, as far as three questions need them: is this MPEG-TS, is
+//! it encrypted, is something missing in the middle.
+//!
+//! ffmpeg drops what it cannot read, scrambled packets and holes alike, and
+//! goes on after it without a word. So every packet's header is looked at,
+//! not only the first few.
+
+use std::io::{Read, Seek};
+
+use super::{Bytes, Fault, SCRAP};
 
 const PACKET: usize = 188;
 const SYNC: u8 = 0x47;
 
+/// How far apart packets are: as they are, with a time before each as on
+/// Blu-ray discs, and with check bytes after each.
+const STEPS: [usize; 3] = [PACKET, 192, 204];
+
+/// How many packets in a row prove that they are packets.
+const PROOF: usize = 5;
+
 /// Where the packets start, or `None` when this is not MPEG-TS. A few bytes
 /// of something else may come first.
 pub(super) fn start(head: &[u8]) -> Option<usize> {
-    (0..head.len().min(PACKET)).find(|&at| {
-        let packets = head[at..].chunks(PACKET);
-        // One match proves nothing; a short piece may hold no more than two.
-        let whole = packets.len().min(5);
-        whole >= 2 && head[at..].chunks(PACKET).take(whole).all(|p| p[0] == SYNC)
-    })
+    find(head, PACKET).map(|(at, _)| at)
 }
 
-/// How the packets say they are encrypted, if they do.
-///
-/// Broadcast scrambling is marked in every packet. HLS sample encryption
-/// leaves the packets alone and has stream types of its own.
-pub(super) fn protection(head: &[u8]) -> Option<&'static str> {
-    let (packets, _) = head.get(start(head)?..)?.as_chunks::<PACKET>();
-    let mut tables = Vec::new();
-    for packet in packets {
-        if packet[0] != SYNC {
+/// Where packets start among the first `within` bytes, and how far apart
+/// they are.
+fn find(bytes: &[u8], within: usize) -> Option<(usize, usize)> {
+    let all = |at: usize, step: usize| {
+        let mut packets = bytes[at..].chunks(step);
+        // One match proves nothing; a short piece may hold no more than two.
+        let whole = packets.len().min(PROOF);
+        whole >= 2 && packets.by_ref().take(whole).all(|p| p[0] == SYNC)
+    };
+    (0..bytes.len().min(within))
+        .filter(|at| bytes[*at] == SYNC)
+        .find_map(|at| {
+            let step = STEPS.into_iter().find(|step| all(at, *step))?;
+            Some((at, step))
+        })
+}
+
+/// What the packets so far have said. The pieces of a stream share one: not
+/// every piece says again which streams there are.
+#[derive(Debug, Default)]
+pub(super) struct Stream {
+    /// Where the programmes' own tables are.
+    tables: Vec<u16>,
+}
+
+/// Goes through a file, or a piece of a stream, packet by packet.
+pub(super) fn look(
+    bytes: &mut Bytes<'_, impl Read + Seek>,
+    stream: &mut Stream,
+) -> Result<(), Fault> {
+    let scrap = usize::try_from(SCRAP).unwrap_or(usize::MAX);
+    let (mut at, mut step) = (0, 0);
+    while at < bytes.len() {
+        let packet = bytes.at(at, PACKET)?;
+        if step > 0 && packet[0] == SYNC {
+            if let Some(mark) = packet.first_chunk().and_then(|p| stream.protection(p)) {
+                return Err(Fault::Protected(mark.into()));
+            }
+            at += step as u64;
             continue;
+        }
+        // A recording may have lost some bytes somewhere, or have a few too
+        // many at its end. More than that is a hole.
+        let Some((skip, found)) = find(bytes.at(at, scrap + PROOF * STEPS[2])?, scrap) else {
+            if step > 0 && bytes.len() - at <= SCRAP {
+                break;
+            }
+            return Err(Fault::Damaged(at));
+        };
+        at += skip as u64;
+        step = found;
+    }
+    Ok(())
+}
+
+impl Stream {
+    /// How a packet says that it is encrypted, if it does.
+    ///
+    /// Broadcast scrambling is marked in every packet. HLS sample encryption
+    /// leaves the packets alone and has stream types of its own.
+    fn protection(&mut self, packet: &[u8; PACKET]) -> Option<&'static str> {
+        // Marked as damaged by whoever received it: nothing in it counts.
+        if packet[1] & 0x80 != 0 {
+            return None;
         }
         let pid = u16::from_be_bytes([packet[1] & 0x1f, packet[2]]);
         if pid != 0x1fff && packet[3] & 0xc0 != 0 {
             return Some("scrambled");
         }
         let starts_here = packet[1] & 0x40 != 0;
-        let Some(section) = section(packet).filter(|_| starts_here) else {
-            continue;
-        };
+        if !starts_here || (pid != 0 && !self.tables.contains(&pid)) {
+            return None;
+        }
+        let section = section(packet)?;
         if pid == 0 {
-            tables.extend(programmes(section));
-        } else if tables.contains(&pid) && stream_types(section).any(is_encrypted) {
+            for table in programmes(section) {
+                if !self.tables.contains(&table) {
+                    self.tables.push(table);
+                }
+            }
+        } else if stream_types(section).any(is_encrypted) {
             return Some("SAMPLE-AES");
         }
+        None
     }
-    None
 }
 
 fn is_encrypted(stream_type: u8) -> bool {
@@ -49,7 +118,7 @@ fn is_encrypted(stream_type: u8) -> bool {
 }
 
 /// The table a packet carries, without what comes before it.
-fn section(packet: &[u8]) -> Option<&[u8]> {
+fn section(packet: &[u8; PACKET]) -> Option<&[u8]> {
     let payload = match packet[3] & 0x30 {
         0x10 => 4,
         0x30 => 5 + usize::from(packet[4]),
@@ -95,7 +164,7 @@ fn stream_types(section: &[u8]) -> impl Iterator<Item = u8> {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::*;
+    use super::{super::bytes::tests::bytes, *};
 
     fn packet(pid: u16, first: bool, payload: &[u8]) -> Vec<u8> {
         let [high, low] = pid.to_be_bytes();
@@ -144,32 +213,134 @@ pub(super) mod tests {
         assert_eq!(start(b"GIF89a, which begins with the same letter"), None);
     }
 
+    fn look_at(file: &[u8]) -> Result<(), Fault> {
+        look(&mut bytes(file), &mut Stream::default())
+    }
+
+    #[track_caller]
+    fn protected(file: &[u8], by: &str) {
+        match look_at(file) {
+            Err(Fault::Protected(mark)) => assert_eq!(mark, by),
+            other => panic!("not protected: {other:?}"),
+        }
+    }
+
+    /// Packets with something before or after each.
+    fn spread(packets: &[u8], before: usize, after: usize) -> Vec<u8> {
+        packets
+            .chunks(PACKET)
+            .flat_map(|packet| [&vec![9; before][..], packet, &vec![9; after]].concat())
+            .collect()
+    }
+
     #[test]
     fn a_clear_stream_is_clear() {
-        assert_eq!(protection(&stream(&[0x1b, 0x0f, 0x15])), None);
-        assert_eq!(protection(&stream(&[])), None);
-        assert_eq!(protection(b""), None);
+        assert!(look_at(&stream(&[0x1b, 0x0f, 0x15])).is_ok());
+        assert!(look_at(&stream(&[])).is_ok());
+        assert!(look_at(b"").is_ok());
     }
 
     #[test]
     fn encrypted_streams_are_noticed() {
-        assert_eq!(protection(&stream(&[0x1b, 0xcf])), Some("SAMPLE-AES"));
-        assert_eq!(protection(&stream(&[0xdb])), Some("SAMPLE-AES"));
+        protected(&stream(&[0x1b, 0xcf]), "SAMPLE-AES");
+        protected(&stream(&[0xdb]), "SAMPLE-AES");
         let mut scrambled = stream(&[0x1b]);
         scrambled[4 * PACKET + 3] |= 0x80;
-        assert_eq!(protection(&scrambled), Some("scrambled"));
+        protected(&scrambled, "scrambled");
+        // A packet that arrived damaged says nothing about the stream.
+        scrambled[4 * PACKET + 1] |= 0x80;
+        assert!(look_at(&scrambled).is_ok());
+    }
+
+    #[test]
+    fn protection_that_starts_late_is_noticed() {
+        let mut long = stream(&[0x1b]);
+        for _ in 0..4000 {
+            long.extend(packet(0x101, false, &[1; 184]));
+        }
+        assert!(look_at(&long).is_ok());
+        let mut scrambled = long.clone();
+        scrambled[3900 * PACKET + 3] |= 0xc0;
+        protected(&scrambled, "scrambled");
+        long.extend(stream(&[0xdb]));
+        protected(&long, "SAMPLE-AES");
+    }
+
+    #[test]
+    fn a_later_piece_need_not_say_which_streams_there_are() {
+        let mut seen = Stream::default();
+        look(&mut bytes(&stream(&[0x1b])), &mut seen).expect("clear");
+        // The programme's own table, and not the list of programmes.
+        let later = &stream(&[0xdb])[PACKET..];
+        assert!(look_at(later).is_ok(), "nothing says what that packet is");
+        assert!(matches!(
+            look(&mut bytes(later), &mut seen),
+            Err(Fault::Protected(_))
+        ));
+    }
+
+    #[test]
+    fn packets_with_something_between_them() {
+        for (before, after) in [(4, 0), (0, 16)] {
+            let clear = spread(&stream(&[0x1b]), before, after);
+            assert_eq!(start(&clear), Some(before));
+            assert!(look_at(&clear).is_ok());
+            let encrypted = spread(&stream(&[0xdb]), before, after);
+            protected(&encrypted, "SAMPLE-AES");
+        }
+    }
+
+    #[test]
+    fn holes_and_scraps() {
+        let mut long = Vec::new();
+        for _ in 0..100 {
+            long.extend(stream(&[0x1b]));
+        }
+        // Some bytes lost, some too many, a packet that is cut off.
+        let lost = [&long[..5000], &long[5100..]].concat();
+        assert!(look_at(&lost).is_ok());
+        let more = [&long[..5000], &[0; 700][..], &long[5000..]].concat();
+        assert!(look_at(&more).is_ok());
+        assert!(look_at(&long[..long.len() - 50]).is_ok());
+        let tail = [&long[..], &[7; 128]].concat();
+        assert!(look_at(&tail).is_ok());
+
+        let whole = 188 * 200;
+        let mut hole = long.clone();
+        hole[whole..whole + 20_000].fill(0);
+        let blank_end = [&long[..], &[0; 5000]].concat();
+        for (file, at) in [(&hole, whole), (&blank_end, long.len())] {
+            match look_at(file) {
+                Err(Fault::Damaged(found)) => assert_eq!(found, at as u64),
+                other => panic!("not noticed: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_no_packets_at_all() {
+        let noise: Vec<u8> = (0..50_000_u32).map(|n| ((n * n) >> 7) as u8).collect();
+        for file in [
+            &noise[..],
+            b"Not Found",
+            b"{\"error\":\"token expired\"}",
+            &[0; 5000],
+            &[SYNC],
+        ] {
+            assert!(matches!(look_at(file), Err(Fault::Damaged(0))), "{file:?}");
+        }
     }
 
     #[test]
     fn nonsense_does_no_harm() {
-        let mut bytes = stream(&[0x1b, 0x0f]);
+        let mut file = stream(&[0x1b, 0x0f]);
         for at in 0..2 * PACKET {
-            let was = bytes[at];
+            let was = file[at];
             for value in [0, 0x30, 0x7f, 0xff] {
-                bytes[at] = value;
-                let _ = protection(&bytes);
+                file[at] = value;
+                let _ = look_at(&file);
             }
-            bytes[at] = was;
+            file[at] = was;
         }
     }
 }

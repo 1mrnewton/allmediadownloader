@@ -108,6 +108,8 @@ impl<'a> Job<'a> {
             tags: None,
             cover: None,
         };
+        let stopped = || control.stopper.is_stopped();
+        let media = |input: &Input| media(input, &stopped);
         match op {
             MediaOp::Merge {
                 video,
@@ -145,10 +147,7 @@ impl<'a> Job<'a> {
                 let Some(first) = pieces.first().cloned() else {
                     return Err(MediaError::backend(NAME, "there are no pieces to join"));
                 };
-                let stopped = || control.stopper.is_stopped();
-                let Some((kind, all)) = check::pieces(&pieces, container(streams), stopped)? else {
-                    return Err(MediaError::Cancelled);
-                };
+                let (kind, all) = check::pieces(&pieces, container(streams), &stopped)?;
                 job.fed = all;
                 job.feed = Feed::Files(pieces);
                 job.sources.push(Source {
@@ -187,8 +186,8 @@ impl<'a> Job<'a> {
     }
 }
 
-fn media(input: &Input) -> Result<Source, MediaError> {
-    let kind = check::media(&input.path, container(&input.streams))?;
+fn media(input: &Input, stopped: &dyn Fn() -> bool) -> Result<Source, MediaError> {
+    let kind = check::media(&input.path, container(&input.streams), stopped)?;
     Ok(Source {
         path: input.path.clone(),
         kind: Reader::Media(kind),

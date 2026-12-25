@@ -1,27 +1,39 @@
 //! A look at each input before ffmpeg gets it.
 //!
 //! ffmpeg is forgiving: it copies what there is of a file that was cut
-//! short and calls that a success, and it copies encrypted samples as if
-//! they were media. So the backend looks first. It asks whether the file is
-//! there, whether it is what the operation says it is, whether it is whole,
-//! and whether it is protected. Protected media is refused, always.
+//! short or has a hole in it and calls that a success, and it copies
+//! encrypted samples as if they were media. So the backend looks first. It
+//! asks whether the file is there, whether it is what the operation says it
+//! is, whether it is whole, and whether it is protected. Protected media is
+//! refused, always.
 //!
-//! This also says which demuxer reads the file. ffmpeg is told, and never
-//! left to guess: a text file with a playlist in it stays a damaged video.
+//! Of the pieces of a stream each has to prove that it is one. A server's
+//! "Not Found" in the middle of five hundred pieces is easily missed, and
+//! ffmpeg does miss it.
+//!
+//! This also says which demuxer reads the file. ffmpeg is told, and left to
+//! guess only among those of [`OTHERS`](crate::kind::OTHERS): a text file
+//! with a playlist in it stays a damaged video.
 
+mod bytes;
+mod frames;
 mod matroska;
 mod mp4;
+mod ogg;
 mod ts;
 
 use std::{
     fs::File,
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, Read},
     path::{Path, PathBuf},
 };
 
 use allmedia_media::{Container, MediaError, SubtitleFormat};
 
-use crate::kind::Kind;
+use bytes::{Bytes, Laid};
+use frames::Frames;
+
+use crate::{NAME, kind::Kind};
 
 /// How much of a file's beginning is read.
 const HEAD: u64 = 64 * 1024;
@@ -29,30 +41,69 @@ const HEAD: u64 = 64 * 1024;
 /// More than any subtitle file, and little enough to read whole.
 const LONGEST_SUBTITLES: u64 = 64 * 1024 * 1024;
 
+/// As much of something else as a file may have between two parts or at its
+/// end, and still be whole: some program's tag, a few bytes a recorder lost.
+const SCRAP: u64 = 1024;
+
 /// What is wrong with a file.
 #[derive(Debug)]
 enum Fault {
+    /// It ends before it says it does.
     CutShort,
+    /// From this byte on it is not what it was, or never was.
+    Damaged(u64),
+    /// Anything else, in the words for it.
+    Wrong(&'static str),
     /// With the mark it was known by.
     Protected(String),
-    Io(io::Error),
-}
-
-impl From<io::Error> for Fault {
-    fn from(error: io::Error) -> Self {
-        Self::Io(error)
-    }
+    /// Reading failed at about this byte.
+    Io(u64, io::Error),
+    /// Nobody waits for the answer any more.
+    Stopped,
 }
 
 impl Fault {
-    fn of(self, path: &Path) -> MediaError {
+    fn of(self, path: &Path, kind: Kind) -> MediaError {
+        let reason = match self {
+            Self::CutShort => "it is cut short".into(),
+            Self::Damaged(0) => format!("it is not {kind}"),
+            Self::Damaged(at) => format!("it is damaged from byte {at} on"),
+            Self::Wrong(reason) => reason.into(),
+            Self::Protected(mark) => {
+                format!("it is protected (DRM, \"{mark}\"), and protected media can't be copied")
+            }
+            Self::Io(_, error) => return MediaError::input(path, &error),
+            Self::Stopped => return MediaError::Cancelled,
+        };
+        MediaError::unreadable(path, reason)
+    }
+
+    /// The same for files laid end to end: names the one that is to blame,
+    /// and counts its bytes alone. `begins` says which of them start with a
+    /// part of their own.
+    fn of_one(self, files: &[(&Path, u64)], begins: &[bool], kind: Kind) -> MediaError {
+        let place = match self {
+            Self::Damaged(at) | Self::Io(at, _) => at,
+            Self::CutShort => u64::MAX,
+            _ => 0,
+        };
+        let last = files.len().saturating_sub(1);
+        let (mut n, mut start) = (0, 0);
+        while n < last && place >= start + files[n].1 {
+            start += files[n].1;
+            n += 1;
+        }
+        let Some((path, _)) = files.get(n) else {
+            return MediaError::backend(NAME, "there are no pieces to join");
+        };
         match self {
-            Self::CutShort => MediaError::unreadable(path, "it is cut short"),
-            Self::Protected(mark) => MediaError::unreadable(
-                path,
-                format!("it is protected (DRM, \"{mark}\"), and protected media can't be copied"),
-            ),
-            Self::Io(error) => MediaError::input(path, &error),
+            // It is sound where it starts, and the walk came upon it in the
+            // middle of something: the one before it ended too early.
+            Self::Damaged(at) if at > start && n > 0 && begins.get(n) == Some(&true) => {
+                Self::CutShort.of(files[n - 1].0, kind)
+            }
+            Self::Damaged(at) => Self::Damaged(at - start).of(path, kind),
+            other => other.of(path, kind),
         }
     }
 }
@@ -128,49 +179,36 @@ impl Opened {
     }
 
     fn read_at(&mut self, at: u64) -> Option<Vec<u8>> {
-        let mut bytes = Vec::new();
-        self.file.seek(SeekFrom::Start(at)).ok()?;
-        self.file.by_ref().take(16).read_to_end(&mut bytes).ok()?;
-        Some(bytes)
+        let mut bytes = Bytes::new(&mut self.file, self.len, &|| false);
+        Some(bytes.at(at, 16).ok()?.to_vec())
     }
 }
 
-/// Checks a media file. Returns how to read it.
-pub(crate) fn media(path: &Path, said: Option<Container>) -> Result<Kind, MediaError> {
+/// Checks a media file. Returns how to read it. A long one takes a while,
+/// and `stopped` is asked now and then whether to go on.
+pub(crate) fn media(
+    path: &Path,
+    said: Option<Container>,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Kind, MediaError> {
     let mut opened = open(path)?;
-    let kind = opened
+    let mut kind = opened
         .found(said)
         .map_err(|reason| MediaError::unreadable(path, reason))?;
-    let len = opened.len;
-    let fault = |fault: Fault| fault.of(path);
+    let Opened { file, len, head } = opened;
+    let mut bytes = Bytes::new(file, len, stopped);
+    if kind == Kind::Other && mp4::starts_late(&mut bytes).map_err(|fault| fault.of(path, kind))? {
+        kind = Kind::Mp4;
+    }
     match kind {
-        Kind::Mp4 => {
-            let boxes = mp4::look(&mut opened.file, len).map_err(fault)?;
-            if !boxes.describes_streams {
-                return Err(MediaError::unreadable(path, no_description(&boxes)));
-            }
-        }
-        Kind::Matroska => matroska::look(&mut opened.file, len).map_err(fault)?,
-        Kind::Ts => scrambled(&opened.head).map_err(fault)?,
-        Kind::Aac | Kind::Mp3 => announced(&opened.head).map_err(fault)?,
-        Kind::Ogg | Kind::Other => {}
+        Kind::Mp4 => mp4::file(&mut bytes),
+        Kind::Matroska => matroska::look(&mut bytes, false),
+        Kind::Ts => ts::look(&mut bytes, &mut ts::Stream::default()),
+        Kind::Ogg => ogg::look(&mut bytes, id3_length(&head).unwrap_or(0), false),
+        Kind::Aac | Kind::Mp3 | Kind::Other => announced(&head),
     }
+    .map_err(|fault| fault.of(path, kind))?;
     Ok(kind)
-}
-
-fn no_description(boxes: &mp4::Boxes) -> &'static str {
-    if boxes.fragments {
-        "it is a piece of a stream, and the piece that describes the stream is missing"
-    } else {
-        "it is not complete: the part that describes its streams is missing"
-    }
-}
-
-fn scrambled(head: &[u8]) -> Result<(), Fault> {
-    match ts::protection(head) {
-        Some(mark) => Err(Fault::Protected(mark.into())),
-        None => Ok(()),
-    }
 }
 
 /// HLS sample encryption of raw audio says so in the tag before the audio.
@@ -183,30 +221,34 @@ fn announced(head: &[u8]) -> Result<(), Fault> {
 }
 
 /// Checks the pieces of a stream. Returns how to read them once they are
-/// laid end to end, and how many bytes they are together. `None` when
-/// `stopped` said to stop.
+/// laid end to end, and how many bytes they are together.
+///
+/// MP4, MPEG-TS and raw audio are cut where something begins, and each piece
+/// is looked at for itself. The pieces of Matroska and Ogg can be any ranges
+/// of one file, so those are gone through as one.
 pub(crate) fn pieces(
     pieces: &[PathBuf],
     said: Option<Container>,
-    stopped: impl Fn() -> bool,
-) -> Result<Option<(Kind, u64)>, MediaError> {
-    let mut all = 0;
+    stopped: &dyn Fn() -> bool,
+) -> Result<(Kind, u64), MediaError> {
+    let mut files: Vec<(&Path, u64)> = Vec::with_capacity(pieces.len());
     let mut stream = None;
+    let mut packets = ts::Stream::default();
+    let mut begins = Vec::new();
     for path in pieces {
         if stopped() {
-            return Ok(None);
+            return Err(MediaError::Cancelled);
         }
         let mut opened = open(path)?;
         let unreadable = |reason: String| MediaError::unreadable(path, reason);
-        let first = stream.is_none();
         let kind = match stream {
             None => opened.found(said).map_err(unreadable)?,
-            // Pieces after the first can start in the middle of things, so
-            // only what is clearly something else is turned away.
             Some(kind) => match detect(&opened.head) {
                 Found::Foreign(what) | Found::Unnamed(what) => {
                     return Err(unreadable(format!("it is {what}")));
                 }
+                // One that starts anywhere can look like anything.
+                _ if in_ranges(kind) => kind,
                 Found::Media(found) if found != kind => {
                     return Err(unreadable(format!(
                         "it is {found}, and the pieces before it are {kind}"
@@ -215,33 +257,47 @@ pub(crate) fn pieces(
                 _ => kind,
             },
         };
-        let len = opened.len;
-        let checked = match kind {
-            Kind::Mp4 => mp4::look(&mut opened.file, len)
-                .map(|boxes| (first && !boxes.describes_streams).then(|| no_description(&boxes))),
-            // The first piece carries the length of the whole stream when
-            // the pieces are ranges of one file, so "too short" says
-            // nothing here.
-            Kind::Matroska => match matroska::look(&mut opened.file, len) {
-                Err(Fault::CutShort) => matroska::look(&mut opened.file, u64::MAX),
-                other => other,
+        let (first, last) = (files.is_empty(), files.len() + 1 == pieces.len());
+        let Opened { file, len, head } = opened;
+        let mut bytes = Bytes::new(file, len, stopped);
+        match kind {
+            Kind::Mp4 => mp4::piece(&mut bytes, first, last),
+            Kind::Ts => ts::look(&mut bytes, &mut packets),
+            Kind::Aac => announced(&head).and_then(|()| frames::piece(&mut bytes, Frames::Aac)),
+            Kind::Mp3 => announced(&head).and_then(|()| frames::piece(&mut bytes, Frames::Mp3)),
+            Kind::Matroska | Kind::Ogg => {
+                begins.push(has_a_beginning(&head));
+                Ok(())
             }
-            .map(|()| None),
-            Kind::Ts => scrambled(&opened.head).map(|()| None),
-            Kind::Aac | Kind::Mp3 => announced(&opened.head).map(|()| None),
-            Kind::Ogg => Ok(None),
-            Kind::Other => Ok(Some("pieces of this kind can't be joined")),
-        };
-        if let Some(reason) = checked.map_err(|fault| fault.of(path))? {
-            return Err(unreadable(reason.into()));
+            Kind::Other => Err(Fault::Wrong("pieces of this kind can't be joined")),
         }
+        .map_err(|fault| fault.of(path, kind))?;
         stream = Some(kind);
-        all += len;
+        files.push((path, len));
     }
-    match stream {
-        Some(kind) => Ok(Some((kind, all))),
-        None => Ok(None),
+    let Some(kind) = stream else {
+        return Err(MediaError::backend(NAME, "there are no pieces to join"));
+    };
+    let laid = Laid::new(&files);
+    let all = laid.len();
+    let mut bytes = Bytes::new(laid, all, stopped);
+    match kind {
+        Kind::Matroska => matroska::look(&mut bytes, true),
+        Kind::Ogg => ogg::look(&mut bytes, 0, true),
+        _ => Ok(()),
     }
+    .map_err(|fault| fault.of_one(&files, &begins, kind))?;
+    Ok((kind, all))
+}
+
+/// Whether the pieces of a stream like this can be any ranges of one file.
+fn in_ranges(kind: Kind) -> bool {
+    matches!(kind, Kind::Matroska | Kind::Ogg)
+}
+
+/// Whether some part of Matroska or Ogg begins with these bytes.
+fn has_a_beginning(head: &[u8]) -> bool {
+    matroska::starts(head) || matroska::starts_with_a_cluster(head) || ogg::starts(head)
 }
 
 /// Checks a subtitle file.
@@ -317,8 +373,10 @@ fn detect(head: &[u8]) -> Found {
     if ts::start(head).is_some() {
         return Found::Media(Kind::Ts);
     }
+    if ogg::starts(head) {
+        return Found::Media(Kind::Ogg);
+    }
     match head {
-        [b'O', b'g', b'g', b'S', ..] => return Found::Media(Kind::Ogg),
         [b'F', b'L', b'V', ..] => return Found::Unnamed("Flash video (FLV)"),
         [b'f', b'L', b'a', b'C', ..] => return Found::Unnamed("a FLAC file"),
         [
@@ -374,8 +432,8 @@ fn detect(head: &[u8]) -> Found {
 }
 
 /// Text that downloaders are often served in place of media.
-fn text(head: &[u8]) -> Option<&'static str> {
-    let head = head.strip_prefix(b"\xef\xbb\xbf").unwrap_or(head);
+fn text(whole: &[u8]) -> Option<&'static str> {
+    let head = whole.strip_prefix(b"\xef\xbb\xbf").unwrap_or(whole);
     let head = head.trim_ascii_start();
     let begins = |with: &str| {
         head.get(..with.len())
@@ -389,9 +447,29 @@ fn text(head: &[u8]) -> Option<&'static str> {
         Some("an XML file, not media")
     } else if begins("ffconcat version") {
         Some("a list of files, not media")
+    } else if is_text(whole) {
+        // An error message of a server's, or of the site's own.
+        Some("text, not media")
     } else {
         None
     }
+}
+
+/// Whether there is nothing here but text. A few bytes can look like it by
+/// chance, as those of a very short piece at the end of a stream.
+fn is_text(bytes: &[u8]) -> bool {
+    let text = match str::from_utf8(bytes) {
+        Ok(text) => text,
+        // A character that was cut in two where the reading stopped.
+        Err(error) if error.error_len().is_none() => {
+            str::from_utf8(&bytes[..error.valid_up_to()]).unwrap_or_default()
+        }
+        Err(_) => return false,
+    };
+    bytes.len() >= 8
+        && text
+            .chars()
+            .all(|c| !c.is_control() || c.is_ascii_whitespace())
 }
 
 /// How long the ID3 tag at the start is, when there is one.
@@ -430,6 +508,10 @@ mod tests {
 
     use super::*;
     use crate::scratch::tests::folder;
+
+    fn go_on() -> bool {
+        false
+    }
 
     /// The reason a check gives for a file, or "fine".
     fn verdict<T>(result: Result<T, MediaError>) -> String {
@@ -494,7 +576,11 @@ mod tests {
                 Found::Foreign("a playlist, not media"),
             ),
             (b"\xff\xd8\xff\xe0".to_vec(), Found::Foreign("a picture")),
-            (b"something else".to_vec(), Found::Unknown),
+            (
+                b"something else".to_vec(),
+                Found::Foreign("text, not media"),
+            ),
+            (b"some\0thing else".to_vec(), Found::Unknown),
             (vec![0xff; 20], Found::Unknown),
             (vec![], Found::Unknown),
         ] {
@@ -509,7 +595,7 @@ mod tests {
         let check = |bytes: &[u8], said| {
             let path = folder.join("file");
             fs::write(&path, bytes).expect("write");
-            verdict(media(&path, said))
+            verdict(media(&path, said, &go_on))
         };
         let mp4 = whole_mp4();
         assert_eq!(check(&mp4, Some(Container::Mp4)), "fine");
@@ -536,9 +622,9 @@ mod tests {
             check(&id3(&vec![0; 200_000], MP3), Some(Container::Aac)),
             "it is MP3, not AAC"
         );
-        assert_eq!(verdict(media(&folder, None)), "it is not a file");
+        assert_eq!(verdict(media(&folder, None, &go_on)), "it is not a file");
         assert!(matches!(
-            media(&folder.join("none"), None),
+            media(&folder.join("none"), None, &go_on),
             Err(MediaError::InputMissing { .. })
         ));
     }
@@ -555,9 +641,9 @@ mod tests {
         ] {
             let path = folder.join("file");
             fs::write(&path, bytes).expect("write");
-            let reason = verdict(media(&path, None));
+            let reason = verdict(media(&path, None, &go_on));
             assert!(reason.starts_with("it is protected (DRM, "), "{reason}");
-            let reason = verdict(pieces(std::slice::from_ref(&path), None, || false));
+            let reason = verdict(pieces(std::slice::from_ref(&path), None, &go_on));
             assert!(reason.starts_with("it is protected (DRM, "), "{reason}");
         }
     }
@@ -579,30 +665,202 @@ mod tests {
         let init = mp4::tests::moov(&[b"avc1"]);
         let all = (init.len() + 2 * piece().len()) as u64;
         let good = write(&[init.clone(), piece(), piece()]);
-        let found = pieces(&good, Some(Container::Mp4), || false).expect("sound");
-        assert_eq!(found, Some((Kind::Mp4, all)));
-        assert_eq!(pieces(&good, None, || true).expect("sound"), None);
+        let found = pieces(&good, Some(Container::Mp4), &go_on).expect("sound");
+        assert_eq!(found, (Kind::Mp4, all));
+        assert!(matches!(
+            pieces(&good, None, &|| true),
+            Err(MediaError::Cancelled)
+        ));
 
-        let reason = verdict(pieces(&good[1..], None, || false));
+        let reason = verdict(pieces(&good[1..], None, &go_on));
         assert!(reason.starts_with("it is a piece of a stream"), "{reason}");
 
         let page = write(&[init.clone(), piece(), b"<html>Not found</html>".to_vec()]);
-        let error = pieces(&page, None, || false).expect_err("a web page");
+        let error = pieces(&page, None, &go_on).expect_err("a web page");
         assert_eq!(error.path(), Some(page[2].as_path()));
         assert_eq!(verdict::<()>(Err(error)), "it is a web page, not media");
 
         let mixed = write(&[ts::tests::stream(&[0x1b]), piece()]);
         assert_eq!(
-            verdict(pieces(&mixed, None, || false)),
+            verdict(pieces(&mixed, None, &go_on)),
             "it is MP4, and the pieces before it are MPEG-TS"
         );
         let short = write(&[init, piece()[..40].to_vec()]);
-        assert_eq!(verdict(pieces(&short, None, || false)), "it is cut short");
+        assert_eq!(verdict(pieces(&short, None, &go_on)), "it is cut short");
         let flash = write(&[b"FLV\x01\x05".to_vec()]);
         assert_eq!(
-            verdict(pieces(&flash, None, || false)),
+            verdict(pieces(&flash, None, &go_on)),
             "pieces of this kind can't be joined"
         );
+    }
+
+    /// Each kind of stream, in four pieces.
+    fn streams() -> Vec<(&'static str, Container, Vec<Vec<u8>>)> {
+        let cut = |whole: Vec<u8>| -> Vec<Vec<u8>> {
+            whole
+                .chunks(whole.len() / 4 + 1)
+                .map(<[u8]>::to_vec)
+                .collect()
+        };
+        let packets = ts::tests::stream(&[0x1b]).repeat(4);
+        let webm = matroska::tests::live(matroska::tests::file(&[]));
+        let clusters = matroska::tests::cluster(5);
+        vec![
+            (
+                "MP4",
+                Container::Mp4,
+                vec![mp4::tests::moov(&[b"avc1"]), piece(), piece(), piece()],
+            ),
+            ("TS", Container::Ts, vec![packets; 4]),
+            (
+                "AAC",
+                Container::Aac,
+                vec![frames::tests::aac_frames(30); 4],
+            ),
+            (
+                "MP3",
+                Container::Mp3,
+                vec![frames::tests::mp3_frames(20); 4],
+            ),
+            (
+                "WebM, cut between clusters",
+                Container::WebM,
+                vec![
+                    webm.clone(),
+                    clusters.clone(),
+                    clusters.clone(),
+                    clusters.clone(),
+                ],
+            ),
+            (
+                "WebM, cut anywhere",
+                Container::WebM,
+                cut([webm, clusters.repeat(3)].concat()),
+            ),
+            ("Ogg", Container::Ogg, cut(ogg::tests::pages(30))),
+        ]
+    }
+
+    #[test]
+    fn a_piece_that_is_something_else() {
+        let folder = folder("check-something-else");
+        let paths: Vec<PathBuf> = (0..4).map(|n| folder.join(n.to_string())).collect();
+        let noise: Vec<u8> = (0..20_000_u32)
+            .map(|n| (n.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        for (name, container, stream) in streams() {
+            let write = |n: usize, bytes: &[u8]| fs::write(&paths[n], bytes).expect("write");
+            for (n, piece) in stream.iter().enumerate() {
+                write(n, piece);
+            }
+            let check = || pieces(&paths, Some(container), &go_on);
+            assert_eq!(verdict(check()), "fine", "{name}");
+            for n in 0..4 {
+                let len = stream[n].len();
+                for bad in [
+                    &noise[..],
+                    &noise[..len.min(noise.len())],
+                    &vec![0; len],
+                    b"Not Found",
+                    b"Gone",
+                    b"{\"error\":\"token expired\"}",
+                    b"<Error><Code>AccessDenied</Code></Error>",
+                ] {
+                    write(n, bad);
+                    let error = check().expect_err(name);
+                    let what = &bad[..bad.len().min(12)];
+                    assert!(
+                        matches!(error, MediaError::InputUnreadable { .. }),
+                        "{name}, piece {n}, {what:?}: {error}"
+                    );
+                    // A few bytes in the middle of a block look like part of
+                    // it, so the next piece is the first that makes no sense.
+                    if !(name.ends_with("anywhere") || name == "Ogg") {
+                        assert_eq!(
+                            error.path(),
+                            Some(paths[n].as_path()),
+                            "{name}, piece {n}, {what:?}: {error}"
+                        );
+                    }
+                }
+                write(n, &stream[n]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_piece_that_ends_early_is_the_one_to_blame() {
+        let folder = folder("check-ends-early");
+        let paths: Vec<PathBuf> = (0..4).map(|n| folder.join(n.to_string())).collect();
+        for (name, container, stream) in streams() {
+            if !["MP4", "WebM, cut between clusters"].contains(&name) {
+                continue;
+            }
+            for n in 1..4 {
+                for (path, piece) in paths.iter().zip(&stream) {
+                    fs::write(path, piece).expect("write");
+                }
+                let half = &stream[n][..stream[n].len() - 15];
+                fs::write(&paths[n], half).expect("write");
+                let error = pieces(&paths, Some(container), &go_on).expect_err(name);
+                assert_eq!(error.path(), Some(paths[n].as_path()), "{name}: {error}");
+                assert_eq!(verdict::<()>(Err(error)), "it is cut short", "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn protection_is_looked_for_in_every_piece() {
+        let folder = folder("check-late-protection");
+        let paths = ["a", "b", "c"].map(|name| folder.join(name));
+        let clear = ts::tests::stream(&[0x1b]);
+        let mut scrambled = clear.clone();
+        scrambled[6 * 188 + 3] |= 0xc0;
+        let mark = b"PRIV\0\0\0\x40\0\0com.apple.streaming.audioDescription\0zaac";
+        let aac = frames::tests::aac_frames(5);
+        for (clear, bad) in [
+            (&clear, scrambled),
+            (&clear, ts::tests::stream(&[0xdb])),
+            (&aac, id3(mark, &aac)),
+            (
+                &matroska::tests::live(matroska::tests::file(&[])),
+                matroska::tests::live(matroska::tests::encrypted()),
+            ),
+        ] {
+            for (path, bytes) in paths.iter().zip([clear, clear, &bad]) {
+                fs::write(path, bytes).expect("write");
+            }
+            let reason = verdict(pieces(&paths, None, &go_on));
+            assert!(reason.starts_with("it is protected (DRM, "), "{reason}");
+        }
+    }
+
+    #[test]
+    fn protection_behind_a_box_nobody_knows() {
+        let folder = folder("check-odd-box");
+        let path = folder.join("file");
+        for name in [b"thum", b"junk", b"PICT"] {
+            let mut file = mp4::tests::boxed(name, &[]);
+            file.extend(mp4::tests::boxed(b"ftyp", b"isom"));
+            file.extend(mp4::tests::moov(&[b"encv"]));
+            file.extend(mp4::tests::boxed(b"mdat", &[7; 50]));
+            fs::write(&path, &file).expect("write");
+            for said in [None, Some(Container::Mp4)] {
+                let reason = verdict(media(&path, said, &go_on));
+                assert!(reason.starts_with("it is protected (DRM, "), "{reason}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_file_can_be_given_up() {
+        let path = folder("check-given-up").join("file");
+        fs::write(&path, ts::tests::stream(&[0x1b]).repeat(2000)).expect("write");
+        assert_eq!(verdict(media(&path, None, &go_on)), "fine");
+        assert!(matches!(
+            media(&path, None, &|| true),
+            Err(MediaError::Cancelled)
+        ));
     }
 
     #[test]
@@ -614,13 +872,13 @@ mod tests {
         fs::write(&paths[0], first).expect("write");
         fs::write(&paths[1], rest).expect("write");
         assert_eq!(
-            verdict(pieces(&paths, Some(Container::WebM), || false)),
+            verdict(pieces(&paths, Some(Container::WebM), &go_on)),
             "fine"
         );
 
         let file = matroska::tests::encrypted();
         fs::write(&paths[0], &file[..file.len() - 300]).expect("write");
-        let reason = verdict(pieces(&paths, Some(Container::WebM), || false));
+        let reason = verdict(pieces(&paths, Some(Container::WebM), &go_on));
         assert!(reason.starts_with("it is protected"), "{reason}");
     }
 
@@ -658,7 +916,7 @@ mod tests {
         fs::write(&path, [0xa5; 5000]).expect("write");
         for container in [Container::Mp4, Container::M4a] {
             assert_eq!(
-                verdict(media(&path, Some(container))),
+                verdict(media(&path, Some(container), &go_on)),
                 format!("it is not {container}")
             );
         }
@@ -684,7 +942,7 @@ mod tests {
     #[test]
     fn a_device_is_not_a_file() {
         assert_eq!(
-            verdict(media(Path::new("/dev/null"), None)),
+            verdict(media(Path::new("/dev/null"), None, &go_on)),
             "it is not a file"
         );
     }

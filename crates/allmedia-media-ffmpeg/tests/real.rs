@@ -234,6 +234,125 @@ fn five_hundred_pieces() {
     assert_eq!(probe(&out).stream(0, "nb_frames"), Some("500"));
 }
 
+/// Cuts a file into pieces of the same length.
+fn cut(folder: &Path, file: &Path, count: usize) -> Vec<PathBuf> {
+    let bytes = fs::read(file).expect("read");
+    let name = file.file_name().expect("a name").to_string_lossy();
+    bytes
+        .chunks(bytes.len().div_ceil(count))
+        .enumerate()
+        .map(|(n, piece)| {
+            let path = folder.join(format!("{n}-{name}"));
+            fs::write(&path, piece).expect("write");
+            path
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn a_piece_that_is_something_else() {
+    let folder = scratch("join-something-else");
+    for (kind, options) in [
+        ("ts", ""),
+        (
+            "m4s",
+            "-hls_segment_type fmp4 -hls_fmp4_init_filename init.mp4",
+        ),
+    ] {
+        let hls = format!(
+            "-f hls -hls_time 0.4 -hls_list_size 0 {options} -hls_segment_filename p%d.{kind}"
+        );
+        mux(&folder, "h264+aac", &format!("{kind}.m3u8"), &hls);
+    }
+    let init = folder.join("init.mp4");
+    let sound = |codec, container, file: &str| {
+        let file = mux(
+            &folder,
+            &AudioCodec::to_string(&codec).to_lowercase(),
+            file,
+            "",
+        );
+        (cut(&folder, &file, 5), vec![stream(codec, container)])
+    };
+    let numbered = |kind: &str| -> Vec<PathBuf> {
+        (0..5)
+            .map(|n| folder.join(format!("p{n}.{kind}")))
+            .collect()
+    };
+    let films = |container| {
+        vec![
+            stream(VideoCodec::H264, container),
+            stream(AudioCodec::Aac, container),
+        ]
+    };
+    let webm = mux(&folder, "vp9+opus", "whole.webm", "-cluster_time_limit 200");
+    let vp9 = vec![
+        stream(VideoCodec::Vp9, Container::WebM),
+        stream(AudioCodec::Opus, Container::WebM),
+    ];
+    let noise: Vec<u8> = (0..20_000_u32)
+        .map(|n| n.wrapping_mul(2_654_435_761).to_be_bytes()[1])
+        .collect();
+
+    for (init, (segments, streams), container) in [
+        (None, (numbered("ts"), films(Container::Ts)), Container::Mp4),
+        (
+            Some(init),
+            (numbered("m4s"), films(Container::Mp4)),
+            Container::Mp4,
+        ),
+        (
+            None,
+            sound(AudioCodec::Aac, Container::Aac, "s.aac"),
+            Container::M4a,
+        ),
+        (
+            None,
+            sound(AudioCodec::Mp3, Container::Mp3, "s.mp3"),
+            Container::Mp3,
+        ),
+        (
+            None,
+            sound(AudioCodec::Opus, Container::Ogg, "s.ogg"),
+            Container::Ogg,
+        ),
+        (None, (cut(&folder, &webm, 5), vp9), Container::WebM),
+    ] {
+        let from = streams[0].container.expect("said");
+        let out = folder.join(format!("{from}.out"));
+        let join = || MediaOp::JoinSegments {
+            init: init.clone(),
+            segments: segments.clone(),
+            streams: streams.clone(),
+            out: Output::new(&out, container),
+        };
+        run(join()).unwrap_or_else(|error| panic!("{from}: {error}"));
+        let duration = probe(&out).duration();
+        assert!((duration - SECONDS).abs() < 0.15, "{from}: {duration} s");
+        plays(&out);
+        fs::remove_file(&out).expect("removed");
+
+        for n in [0, 2, 4] {
+            let good = fs::read(&segments[n]).expect("read");
+            for bad in [
+                &noise[..],
+                &noise[..good.len().min(noise.len())],
+                &vec![0; good.len()],
+                b"Not Found",
+                b"{\"error\":\"token expired\"}",
+                b"<Error><Code>AccessDenied</Code></Error>",
+            ] {
+                fs::write(&segments[n], bad).expect("write");
+                let (path, reason) = refused(join());
+                let what = String::from_utf8_lossy(&bad[..bad.len().min(9)]);
+                assert_eq!(path, segments[n], "{from}, {what:?}: {reason}");
+            }
+            fs::write(&segments[n], good).expect("write");
+        }
+    }
+}
+
 #[test]
 #[ignore = "needs ffmpeg"]
 fn raw_aac_pieces_with_tags_between() {
@@ -942,6 +1061,124 @@ fn protected_media_is_refused() {
         let (path, reason) = refused(op);
         assert_eq!(path, input.path);
         assert!(reason.starts_with("it is protected (DRM, "), "{reason}");
+    }
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn protection_that_is_easily_missed() {
+    let folder = scratch("protected-late");
+    let clear = mux(&folder, "h264+aac", "clear.mp4", "");
+    let encryption = "-encryption_scheme cenc-aes-ctr \
+                      -encryption_key 00112233445566778899aabbccddeeff \
+                      -encryption_kid 112233445566778899aabbccddeeff00";
+    ffmpeg(
+        &folder,
+        &format!("-i clear.mp4 -c copy {encryption} cenc.mp4"),
+    );
+    let out = Output::new(folder.join("out.mkv"), Container::Mkv);
+    let remux = |path: &Path, container| MediaOp::Remux {
+        input: Input::new(
+            path,
+            [VideoCodec::H264.into(), AudioCodec::Aac.into()]
+                .map(|codec: Codec| match container {
+                    Some(container) => stream(codec, container),
+                    None => StreamDesc::new(codec),
+                })
+                .to_vec(),
+        ),
+        out: out.clone(),
+    };
+
+    // A box that says nothing before the one that says MP4. ffmpeg reads
+    // such a file, so a clear one is fine.
+    for name in [b"thum", b"junk", b"PICT"] {
+        let odd = |file: &str| {
+            let bytes = fs::read(folder.join(file)).expect("read");
+            let path = folder.join(format!("odd-{file}"));
+            let first = [&[0, 0, 0, 8], &name[..]].concat();
+            fs::write(&path, [first, bytes].concat()).expect("write");
+            path
+        };
+        for container in [None, Some(Container::Mp4)] {
+            let (_, reason) = refused(remux(&odd("cenc.mp4"), container));
+            assert!(reason.starts_with("it is protected (DRM, "), "{reason}");
+            if container.is_none() {
+                run(remux(&odd("clear.mp4"), container)).expect("nothing wrong with it");
+                fs::remove_file(&out.path).expect("removed");
+            }
+        }
+    }
+    drop(clear);
+
+    let ts = mux(&folder, "h264+aac", "clear.ts", "-muxrate 2000k");
+    let bytes = fs::read(&ts).expect("read");
+    assert!(bytes.len() > 250_000, "{}", bytes.len());
+    let scrambled = folder.join("scrambled.ts");
+    for from in [0, 70_000, 200_000] {
+        let mut bytes = bytes.clone();
+        for packet in bytes.chunks_mut(188).skip(from / 188 + 1) {
+            let filling = packet[1] & 0x1f == 0x1f && packet[2] == 0xff;
+            if !filling {
+                packet[3] |= 0x80;
+            }
+        }
+        fs::write(&scrambled, bytes).expect("write");
+        for container in [None, Some(Container::Ts)] {
+            let (_, reason) = refused(remux(&scrambled, container));
+            assert_eq!(
+                reason,
+                "it is protected (DRM, \"scrambled\"), and protected media can't be copied"
+            );
+        }
+    }
+    run(remux(&ts, None)).expect("nothing wrong with it");
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn holes_and_scraps() {
+    let folder = scratch("holes");
+    let out = Output::new(folder.join("out.mkv"), Container::Mkv);
+    let remux = |path: &Path, container| MediaOp::Remux {
+        input: Input::new(
+            path,
+            vec![
+                stream(VideoCodec::H264, container),
+                stream(AudioCodec::Aac, container),
+            ],
+        ),
+        out: out.clone(),
+    };
+    let fragments = "-movflags +frag_keyframe+empty_moov";
+    for (name, container, options) in [
+        ("a.mkv", Container::Mkv, "-cluster_time_limit 200"),
+        ("a.ts", Container::Ts, ""),
+        ("a.mp4", Container::Mp4, fragments),
+    ] {
+        let file = mux(&folder, "h264+aac", name, options);
+        let mut bytes = fs::read(&file).expect("read");
+        let third = bytes.len() / 3;
+        bytes[third..2 * third].fill(0);
+        fs::write(&file, bytes).expect("write");
+        let (path, reason) = refused(remux(&file, container));
+        assert_eq!(path, file);
+        assert!(
+            reason.starts_with("it is damaged from byte "),
+            "{name}: {reason}"
+        );
+    }
+
+    // Behind the last box there may be a tag, or whatever someone put there.
+    let file = mux(&folder, "h264+aac", "tagged.mp4", "");
+    let bytes = fs::read(&file).expect("read");
+    let mut tag = b"TAGSome song".to_vec();
+    tag.resize(128, 0);
+    for rest in [&tag[..], b"\nadded by hand\n"] {
+        fs::write(&file, [&bytes[..], rest].concat()).expect("write");
+        run(remux(&file, Container::Mp4)).expect("nothing is missing");
+        holds(&out.path, &["h264", "aac"], SECONDS);
+        fs::remove_file(&out.path).expect("removed");
     }
 }
 

@@ -1,0 +1,243 @@
+//! Raw AAC and MP3: a piece of such a stream is one frame after another.
+//!
+//! ffmpeg passes over whatever is between two frames. That is right for a
+//! file, where any program may have left a tag, so a file is not gone
+//! through here. In a stream it means that a whole piece can be something
+//! else and nobody hears of it.
+
+use std::io::{Read, Seek};
+
+use super::{Bytes, Fault, id3_length};
+
+/// Which of the two it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Frames {
+    Aac,
+    Mp3,
+}
+
+/// More than any frame is long: 13 bits say how long one of AAC is. So
+/// wherever a piece was cut, the next frame starts before this.
+const LONGEST: usize = 8 * 1024;
+
+/// How many frames in a row prove that they are frames.
+const PROOF: usize = 3;
+
+/// The longest beginning of a frame that is looked at.
+const HEADER: usize = 6;
+
+/// Goes through a piece of a stream, which has a tag with the time before
+/// its first frame, or none.
+pub(super) fn piece(bytes: &mut Bytes<'_, impl Read + Seek>, kind: Frames) -> Result<(), Fault> {
+    let len = bytes.len();
+    let (mut at, mut found) = (0, false);
+    while at < len {
+        let header = bytes.at(at, 10)?;
+        if let Some(tag) = id3_length(header) {
+            at = at.saturating_add(tag);
+            continue;
+        }
+        if found && let Some(frame) = kind.length(header) {
+            at += frame as u64;
+            continue;
+        }
+        let near = bytes.at(at, LONGEST + PROOF * LONGEST)?;
+        let rest = usize::try_from(len - at).unwrap_or(usize::MAX);
+        let next = (0..near.len().min(LONGEST)).find(|from| kind.is_proven(near, *from, rest));
+        match next {
+            Some(skip) => (at, found) = (at + skip as u64, true),
+            // The beginning of a frame that the next piece goes on with, or
+            // a tag at the end.
+            None if found && rest <= LONGEST => break,
+            None => return Err(Fault::Damaged(at)),
+        }
+    }
+    if found {
+        Ok(())
+    } else {
+        Err(Fault::Wrong("there is no sound in it"))
+    }
+}
+
+impl Frames {
+    /// How long the frame is that starts with these bytes, if one does.
+    pub(super) fn length(self, header: &[u8]) -> Option<usize> {
+        match self {
+            Self::Aac => aac(header),
+            Self::Mp3 => mp3(header),
+        }
+    }
+
+    /// Whether frames start at `at`: some in a row, or fewer up to exactly
+    /// the end of the piece, `rest` bytes from the start of `near`.
+    fn is_proven(self, near: &[u8], mut at: usize, rest: usize) -> bool {
+        for count in 0..PROOF {
+            if at == rest {
+                return count > 0;
+            }
+            if at > rest {
+                return count > 1;
+            }
+            let Some(length) = near.get(at..).and_then(|header| self.length(header)) else {
+                return false;
+            };
+            at += length;
+        }
+        true
+    }
+}
+
+/// An ADTS header: twelve set bits, a layer that is always 0, a sample rate
+/// out of thirteen, and the length of the frame with its header.
+fn aac(header: &[u8]) -> Option<usize> {
+    let [a, b, c, d, e, f] = *header.first_chunk::<HEADER>()?;
+    if a != 0xff || b & 0xf6 != 0xf0 || (c >> 2) & 0xf > 12 {
+        return None;
+    }
+    let length = usize::from(d & 3) << 11 | usize::from(e) << 3 | usize::from(f) >> 5;
+    (length > 7).then_some(length)
+}
+
+/// An MPEG audio header, of any of its three layers.
+fn mp3(header: &[u8]) -> Option<usize> {
+    /// In kbit/s, for each layer of MPEG-1, then for MPEG-2, where the last
+    /// two are the same.
+    const RATES: [[usize; 14]; 5] = [
+        [
+            32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448,
+        ],
+        [
+            32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384,
+        ],
+        [
+            32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
+        ],
+        [
+            32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256,
+        ],
+        [8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
+    ];
+    let [a, b, c, _] = *header.first_chunk::<4>()?;
+    if a != 0xff || b & 0xe0 != 0xe0 {
+        return None;
+    }
+    // How often the sample rates of MPEG-1 are halved.
+    let halved = match (b >> 3) & 3 {
+        3 => 0,
+        2 => 1,
+        0 => 2,
+        _ => return None,
+    };
+    let layer = match (b >> 1) & 3 {
+        3 => 1,
+        2 => 2,
+        1 => 3,
+        _ => return None,
+    };
+    let row = match (halved, layer) {
+        (0, layer) => layer - 1,
+        (_, 1) => 3,
+        _ => 4,
+    };
+    // 0 leaves the rate open, and 15 is none.
+    let rate = usize::from(c >> 4).checked_sub(1)?;
+    let bits = RATES[row].get(rate)? * 1000;
+    let samples_a_second = [44100, 48000, 32000].get(usize::from((c >> 2) & 3))? >> halved;
+    let padding = usize::from((c >> 1) & 1);
+    Some(match (layer, halved) {
+        (1, _) => (12 * bits / samples_a_second + padding) * 4,
+        (3, 1 | 2) => 72 * bits / samples_a_second + padding,
+        _ => 144 * bits / samples_a_second + padding,
+    })
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::{super::bytes::tests::bytes, *};
+
+    /// Frames of 200 bytes.
+    pub(crate) fn aac_frames(count: usize) -> Vec<u8> {
+        let mut one = vec![0xff, 0xf1, 0x50, 0x80, 200 >> 3, 0x1f, 0xfc];
+        one.resize(200, 0x21);
+        one.repeat(count)
+    }
+
+    /// Frames of 128 kbit/s at 44.1 kHz, 417 bytes each.
+    pub(crate) fn mp3_frames(count: usize) -> Vec<u8> {
+        let mut one = vec![0xff, 0xfb, 0x90, 0x64];
+        one.resize(417, 0x55);
+        one.repeat(count)
+    }
+
+    #[test]
+    fn lengths_of_frames() {
+        assert_eq!(aac(&aac_frames(1)), Some(200));
+        for (header, length) in [
+            // MPEG-1 layer 3: 128 kbit/s at 44.1 kHz, without and with
+            // padding, and 320 at 48.
+            ([0xff, 0xfb, 0x90, 0x64], Some(417)),
+            ([0xff, 0xfb, 0x92, 0x64], Some(418)),
+            ([0xff, 0xfb, 0xe4, 0x64], Some(960)),
+            // MPEG-2 at 22.05 kHz and MPEG-2.5 at 8 kHz.
+            ([0xff, 0xf3, 0x80, 0xc4], Some(208)),
+            ([0xff, 0xe3, 0x48, 0xc4], Some(288)),
+            // Layer 2: 192 kbit/s at 48 kHz. Layer 1: 384 at 44.1.
+            ([0xff, 0xfd, 0xa4, 0], Some(576)),
+            ([0xff, 0xff, 0xc0, 0], Some(416)),
+            // No such rate, no such sample rate, no such layer or version.
+            ([0xff, 0xfb, 0xf0, 0x64], None),
+            ([0xff, 0xfb, 0x00, 0x64], None),
+            ([0xff, 0xfb, 0x9c, 0x64], None),
+            ([0xff, 0xf9, 0x90, 0x64], None),
+            ([0xff, 0xeb, 0x90, 0x64], None),
+            ([0xfe, 0xfb, 0x90, 0x64], None),
+        ] {
+            assert_eq!(mp3(&header), length, "{header:x?}");
+        }
+        assert_eq!(aac(&[0xff, 0xf1, 0x50]), None);
+        assert_eq!(mp3(&[0xff]), None);
+    }
+
+    #[test]
+    fn frames_with_a_tag_before_them_or_cut_anywhere() {
+        for (kind, frames) in [(Frames::Aac, aac_frames(40)), (Frames::Mp3, mp3_frames(40))] {
+            let tag = b"ID3\x04\0\0\0\0\0\x0aPRIV\0\0\0\0\0\0";
+            let check = |piece: &[u8]| super::piece(&mut bytes(piece), kind);
+            assert!(check(&frames).is_ok());
+            assert!(check(&[tag, &frames[..]].concat()).is_ok());
+            assert!(check(&[tag, &frames[..], tag, &frames[..]].concat()).is_ok());
+            assert!(check(&frames[100..frames.len() - 30]).is_ok());
+            // One frame is a piece as well.
+            let one = frames.len() / 40;
+            assert!(check(&frames[..one]).is_ok());
+            assert!(check(&[tag, &frames[..one]].concat()).is_ok());
+            assert!(check(tag).is_err());
+        }
+    }
+
+    #[test]
+    fn what_is_no_frames_at_all() {
+        let noise: Vec<u8> = (0..50_000_u32)
+            .map(|n| (n.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        for kind in [Frames::Aac, Frames::Mp3] {
+            for piece in [
+                &noise[..],
+                b"Not Found",
+                b"{\"error\":\"token expired\"}",
+                &[0; 5000],
+                &[0xff; 5000],
+            ] {
+                let found = super::piece(&mut bytes(piece), kind);
+                assert!(matches!(found, Err(Fault::Damaged(0))), "{found:?}");
+            }
+            let mut hole = match kind {
+                Frames::Aac => aac_frames(200),
+                Frames::Mp3 => mp3_frames(100),
+            };
+            hole[10_000..30_000].fill(0);
+            let found = super::piece(&mut bytes(&hole), kind);
+            assert!(matches!(found, Err(Fault::Damaged(_))), "{found:?}");
+        }
+    }
+}
