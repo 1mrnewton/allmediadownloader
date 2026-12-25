@@ -615,9 +615,12 @@ async fn connection_refused_is_a_transport_error() {
     assert!(matches!(err, NetError::Transport(_)), "got {err:?}");
 }
 
-/// The message of a failed GET of `url` (with a secret in its query), tried once.
+/// The message of a failed GET of `url` (with a login and a secret in its
+/// query), tried once.
 async fn failure(mut url: Url, config: NetConfig) -> String {
     url.set_query(Some("sig=s3cr3t"));
+    url.set_username("someone").unwrap();
+    url.set_password(Some("hunter2")).unwrap();
     let net = Net::new(&NetConfig {
         retry: RetryPolicy::NONE,
         ..config
@@ -627,9 +630,12 @@ async fn failure(mut url: Url, config: NetConfig) -> String {
         Ok(res) => res.bytes().await.unwrap_err(),
         Err(err) => err,
     };
-    let text = err.to_string();
-    assert!(!text.contains("sig") && !text.contains("s3cr3t"), "{text}");
-    text
+    for text in [err.to_string(), format!("{err:?}")] {
+        for secret in ["sig", "s3cr3t", "someone", "hunter2"] {
+            assert!(!text.contains(secret), "{secret} in {text}");
+        }
+    }
+    err.to_string()
 }
 
 /// Accepts connections and writes `reply` after the request, then closes.

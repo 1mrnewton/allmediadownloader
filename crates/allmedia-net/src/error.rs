@@ -228,8 +228,9 @@ mod tests {
     }
 
     #[test]
-    fn status_message_has_no_query_but_the_field_keeps_it() {
-        let url = Url::parse("https://cdn.example.com/v.mp4?Expires=99&Signature=s3cr3t").unwrap();
+    fn status_message_has_no_query_or_login_but_the_field_keeps_them() {
+        let url =
+            Url::parse("https://me:hunter2@cdn.example.com/v.mp4?Signature=s3cr3t#t=1").unwrap();
         let err = NetError::Status {
             status: StatusCode::FORBIDDEN,
             url: url.clone(),
@@ -243,10 +244,10 @@ mod tests {
     }
 
     #[test]
-    fn debug_output_has_no_query() {
+    fn debug_output_has_no_query_or_login() {
         let status = NetError::Status {
             status: StatusCode::FORBIDDEN,
-            url: Url::parse("https://cdn.example.com/v.mp4?Signature=s3cr3t").unwrap(),
+            url: Url::parse("https://me:hunter2@cdn.example.com/v.mp4?Signature=s3cr3t").unwrap(),
         };
         assert_eq!(
             format!("{status:?}"),

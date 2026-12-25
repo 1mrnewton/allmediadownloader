@@ -208,6 +208,7 @@ mod tests {
         assert!(!RetryPolicy::is_retryable_status(StatusCode::NOT_FOUND));
         assert!(!RetryPolicy::is_retryable_status(StatusCode::FORBIDDEN));
     }
+
     #[test]
     fn only_reading_methods_are_repeated_after_any_temporary_status() {
         let repeats = RetryPolicy::repeats_after_status;
