@@ -16,7 +16,7 @@
 pub(super) const MAX_LINK: usize = if cfg!(windows) { 2000 } else { 3500 };
 
 /// The longest title, encoded.
-const MAX_TITLE: usize = 300;
+const MAX_TITLE: usize = 500;
 
 /// A link of at most `max` characters. A report that does not fit is cut at
 /// its end; `file` is where the rest of it can be found.
