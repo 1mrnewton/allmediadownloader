@@ -16,10 +16,17 @@ pub(crate) enum Kind {
     Ogg,
     Ts,
     Aac,
-    /// Flash video. It has no name among the pipeline's containers, but
-    /// some sites still serve it, as a file whose container is "not known".
-    Flv,
+    /// Something the pipeline has no name for, such as FLV or WAV. Such a
+    /// file comes with its container "not known", and ffmpeg finds out what
+    /// it is, among [`OTHERS`] only.
+    Other,
 }
+
+/// The demuxers a file of a kind that is not known may be read with. All of
+/// them read one file and nothing else: no playlist is among them, no list
+/// of files, and no script.
+pub(crate) const OTHERS: &str = "mov,matroska,mp3,ogg,mpegts,aac,flv,flac,wav,avi,asf,mpeg,\
+                                 aiff,caf,ac3,eac3,amr";
 
 impl Kind {
     /// The family a container belongs to; `None` for a container added to
@@ -36,17 +43,17 @@ impl Kind {
         })
     }
 
-    /// ffmpeg's name for the demuxer.
-    pub(crate) fn demuxer(self) -> &'static str {
-        match self {
+    /// ffmpeg's name for the demuxer; `None` when it has to find out.
+    pub(crate) fn demuxer(self) -> Option<&'static str> {
+        Some(match self {
             Self::Mp4 => "mp4",
             Self::Matroska => "matroska",
             Self::Mp3 => "mp3",
             Self::Ogg => "ogg",
             Self::Ts => "mpegts",
             Self::Aac => "aac",
-            Self::Flv => "flv",
-        }
+            Self::Other => return None,
+        })
     }
 }
 
@@ -59,7 +66,7 @@ impl fmt::Display for Kind {
             Self::Ogg => "Ogg",
             Self::Ts => "MPEG-TS",
             Self::Aac => "raw AAC",
-            Self::Flv => "Flash video (FLV)",
+            Self::Other => "of another kind",
         })
     }
 }

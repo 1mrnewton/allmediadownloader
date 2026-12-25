@@ -2,6 +2,7 @@
 
 #![allow(dead_code)] // while the parts are put together
 
+mod check;
 mod encoders;
 mod kind;
 mod language;
