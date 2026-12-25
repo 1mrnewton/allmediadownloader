@@ -191,13 +191,13 @@ impl SpeedMeter {
         let before = self.eta.take();
         if flowing >= SETTLED {
             let window = (window * 6).min(LONGEST_ETA_WINDOW);
-            // The wait for the first write is left out: with a slow server it
-            // would weigh on the time left for a minute.
-            let since = if self.latest.at > first.at {
-                self.since(SETTLED).max(first.at)
-            } else {
-                Duration::ZERO
-            };
+            // The wait for the first write says little about the rest: the
+            // server may have been slow to answer. It is left out as soon as
+            // there is enough without it.
+            let mut since = self.since(SETTLED);
+            if self.latest.at - first.at >= first.at * 2 {
+                since = since.max(first.at);
+            }
             let (speed, pending) = self.average(now, window, since);
             let counted = self.latest.bytes as f64 + pending;
             let arrived = before.map_or(counted, |before| {

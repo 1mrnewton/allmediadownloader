@@ -820,6 +820,20 @@ fn steady_transfers_read_within_15_percent_and_time_left_moves_under_20_percent_
 }
 
 #[test]
+fn time_left_on_slow_transfers_is_within_40_percent_of_the_truth_from_15_s_on() {
+    each_seed(60, |start, seed| {
+        let seen = simulate(seed, (200e3, 2e6), start, f64::INFINITY, |_, rate| rate);
+        let end = seen.last().unwrap().at;
+        for s in after(&seen, 15.0).iter().take_while(|s| s.at < 45.0) {
+            // The last connection is done a little later than this.
+            let truth = end - s.at;
+            let off = (s.eta.unwrap() as f64 - truth).abs() / truth;
+            assert!(off < 0.40, "{start:?} {seed}: {s:?}, wanted {truth}");
+        }
+    });
+}
+
+#[test]
 fn transfers_of_100_to_200_kb_s_read_within_50_percent_after_30_s_and_never_0() {
     // Eight connections take up to 20 s for a write each: the window holds one
     // and a half.
