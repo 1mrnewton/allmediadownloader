@@ -109,7 +109,9 @@ pub(super) fn folder_blocked(folder: &str) -> String {
 /// itself is not repeated: there is no telling what it was.
 pub(super) fn opened_with(error: &CoreError) -> String {
     match error {
-        CoreError::InvalidUrl(_) => "The app was opened with a text that isn’t a link.".to_owned(),
+        CoreError::InvalidUrl(_) => {
+            "The app was opened with something that isn’t a web or magnet link.".to_owned()
+        }
         _ => error_text(error),
     }
 }
