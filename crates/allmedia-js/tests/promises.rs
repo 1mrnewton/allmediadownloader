@@ -135,3 +135,18 @@ fn an_async_function_that_fills_the_memory_ends_the_call_at_the_memory_limit() {
 fn a_promise_whose_function_asks_for_too_much_ends_the_call_at_the_memory_limit() {
     assert_out_of_memory("new Promise(function () { new Uint8Array(1e9); }); 'returned'");
 }
+
+#[test]
+fn a_chain_of_callbacks_that_fills_the_memory_ends_the_call_at_the_memory_limit() {
+    // Each callback keeps a little and queues the next. When the memory is
+    // gone the engine cannot even queue a callback, and the chain just
+    // stops; the call must still say why.
+    assert_out_of_memory(
+        "var all = [];
+         (function next() {
+             all.push({ index: all.length });
+             Promise.resolve().then(next);
+         })();
+         'returned'",
+    );
+}
