@@ -70,6 +70,11 @@ both SHA-256 sums matched the official ones.
 - [x] Redesigned window: sidebar with filters and a live speed graph, card rows with file-type icons, "…" on long names, pop-up errors
 - [ ] Move `allmedia-cli` onto `allmedia-core` so the CLI and the app share one path
 - [x] Update the README status and layout table for M2
+- [ ] A failure before the download starts (extraction or probe) keeps the saved progress
+- [ ] A job task that crashes fails its job and frees its queue slot
+- [ ] Removing a job with its files also deletes a file that finished at that moment
+- [ ] One unreadable row in the database no longer stops the app from starting
+- [ ] A second copy of the app cannot run the same downloads into the same files (until M5's single instance, the database is opened by one process only)
 
 ## M3 Extractors I 🚧
 
