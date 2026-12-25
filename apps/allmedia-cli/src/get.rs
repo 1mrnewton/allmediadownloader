@@ -19,8 +19,8 @@ use std::{
 };
 
 use allmedia_core::{
-    AddRequest, Core, CoreConfig, CoreError, CoreEvent, CoreHandle, DEFAULT_FORMAT, JobProgress,
-    JobState, JobView,
+    AddRequest, Core, CoreConfig, CoreError, CoreEvent, CoreHandle, DEFAULT_FORMAT, JobId,
+    JobProgress, JobState, JobView,
 };
 use allmedia_extract::Selector;
 use tokio::sync::{
@@ -87,6 +87,7 @@ pub(crate) async fn get(args: GetArgs) -> Result<()> {
     let events = core.subscribe();
     let mut run = Run {
         core,
+        stopped: false,
         events,
         interrupts,
         dest,
@@ -108,7 +109,7 @@ pub(crate) async fn get(args: GetArgs) -> Result<()> {
         Ok(End::Kept(result)) => (true, result),
         Err(e) => (true, Err(e.to_string())),
     };
-    log_is_gone(&database, Instant::now() + CLOSE_WAIT).await;
+    wal_is_gone(&database, Instant::now() + CLOSE_WAIT).await;
     if !keep {
         delete_database(&database).await;
     }
@@ -162,6 +163,9 @@ impl Options {
 
 struct Run {
     core: CoreHandle,
+    /// The core has stopped. Nothing may be asked of it from then on: a
+    /// question that arrives while it goes away may never be answered.
+    stopped: bool,
     events: broadcast::Receiver<CoreEvent>,
     interrupts: mpsc::UnboundedReceiver<()>,
     dest: Dest,
@@ -263,7 +267,7 @@ impl Run {
         }
     }
 
-    async fn find(&self, id: allmedia_core::JobId) -> std::result::Result<JobView, CoreError> {
+    async fn find(&self, id: JobId) -> std::result::Result<JobView, CoreError> {
         let jobs = self.core.list().await?;
         jobs.into_iter()
             .find(|j| j.id == id)
@@ -276,7 +280,7 @@ impl Run {
         self.end_line();
         eprintln!("Pausing… (press Ctrl-C again to stop immediately)");
         tokio::select! {
-            _ = self.core.shutdown() => {}
+            _ = self.core.shutdown() => self.stopped = true,
             Some(()) = self.interrupts.recv() => {
                 eprintln!("Stopped immediately. Run the same command again to resume from the last save.");
                 std::process::exit(130);
@@ -325,7 +329,7 @@ impl Run {
             Ok(path) => {
                 eprintln!("Saved {} ({})", path.display(), ui::bytes(job.downloaded));
                 // The database is deleted next; this is for when it can't be.
-                let _ = self.core.remove(job.id, false).await;
+                self.forget(job.id).await;
                 End::Nothing(Ok(()))
             }
             // The record stays, so the same command (with `--force`, say)
@@ -346,18 +350,27 @@ impl Run {
             // Nothing to continue, so nothing to keep. After Ctrl-C the core
             // has stopped and can't take the partial file away; then the
             // record that names it stays too.
-            self.core.remove(job.id, false).await.is_err()
+            !self.forget(job.id).await
         };
         End::new(keep, Err(reason))
+    }
+
+    /// Takes a job off the core's list, and says whether that worked.
+    async fn forget(&self, id: JobId) -> bool {
+        !self.stopped && self.core.remove(id, false).await.is_ok()
     }
 
     /// Stops the core and waits until it has let go of its database.
     async fn close(self) {
         let Self {
-            core, mut events, ..
+            core,
+            stopped,
+            mut events,
+            ..
         } = self;
-        // An error means it has stopped already.
-        let _ = core.shutdown().await;
+        if !stopped {
+            let _ = core.shutdown().await;
+        }
         drop(core);
         // The core holds the other end of the events for as long as it lives.
         let closed = async { while !matches!(events.recv().await, Err(RecvError::Closed)) {} };
@@ -443,10 +456,10 @@ fn of_total(job: &JobView) -> String {
 
 /// Waits until SQLite has removed its write-ahead log, the last step of
 /// closing the database. A process that ends before that leaves the log.
-async fn log_is_gone(database: &Path, deadline: Instant) {
-    let mut log = database.as_os_str().to_owned();
-    log.push("-wal");
-    while Path::new(&log).exists() && Instant::now() < deadline {
+async fn wal_is_gone(database: &Path, deadline: Instant) {
+    let mut wal = database.as_os_str().to_owned();
+    wal.push("-wal");
+    while Path::new(&wal).exists() && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
