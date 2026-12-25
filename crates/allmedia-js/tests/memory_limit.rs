@@ -183,6 +183,26 @@ fn memory_is_given_back_between_calls() {
 }
 
 #[test]
+fn large_strings_stored_in_the_stack_trace_limit_one_over_the_other_are_given_back() {
+    let mut js = sandbox();
+    // The engine's own `Error.stackTraceLimit` never lets go of the value it
+    // is given, so each of these megabytes would stay taken, inside the
+    // engine and after it. The sandbox removes that accessor: the name is an
+    // ordinary property, and two hundred megabytes pass through a limit of
+    // eight.
+    let value = js
+        .eval(
+            "for (var i = 0; i < 200; i++) {
+                 Error.stackTraceLimit = 'x'.repeat(1024 * 1024) + i;
+             }
+             Error.stackTraceLimit.length",
+        )
+        .expect("each string replaces the one before");
+    assert_eq!(value, Value::Number(1_048_579.0));
+    assert!(!js.is_poisoned());
+}
+
+#[test]
 fn a_result_larger_than_the_limit_is_not_copied_out() {
     let mut js = sandbox();
     // Nothing is stored, so the engine is content; the copy would need a
