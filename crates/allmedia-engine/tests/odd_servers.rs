@@ -107,6 +107,34 @@ async fn a_pause_ends_the_wait_before_a_download_without_ranges_starts_again() {
     }
 }
 
+#[tokio::test]
+async fn a_pause_before_the_second_attempt_is_answered_leaves_nothing_behind() {
+    let manners = Manners {
+        ranges: false,
+        cut_after: 100 * KIB,
+        // The probe and the first attempt.
+        answers: 2,
+        ..Manners::default()
+    };
+    let dir = TempDir::new("single-unanswered");
+    let part = dir.path("out.bin.part");
+    for reserved in [false, true] {
+        let server = Odd::serve(300 * KIB, manners.clone()).await;
+        if reserved {
+            allmedia_engine::reserve(&part).unwrap().keep();
+        }
+        let request = request(server.url("/file.bin"), &dir.path("out.bin"));
+        let handle = engine().start(request);
+        until("the second attempt", || server.log().len() == 3).await;
+        assert!(part.exists(), "the first attempt wrote something");
+
+        assert_eq!(pause_a_wait(handle).await.unwrap(), Outcome::Paused(None));
+
+        let left = std::fs::metadata(&part).map(|m| m.len()).ok();
+        assert_eq!(left, reserved.then_some(0));
+    }
+}
+
 #[track_caller]
 fn assert_complete(ended: Result<Outcome, EngineError>, dest: &Path, expected: &[u8]) {
     let outcome = ended.unwrap();

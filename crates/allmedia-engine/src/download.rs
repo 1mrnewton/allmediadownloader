@@ -1640,13 +1640,19 @@ async fn run_single(
             info,
             shared,
             part_path: &part_path,
-            reserved,
             seat: &seat,
             global: &global,
             written: &mut written,
         };
         let error = match single_attempt(attempt).await {
-            Ok(outcome) => return Ok(outcome),
+            Ok(outcome) => {
+                // Wherever the pause met the attempt, also before it had an
+                // answer: what an earlier one left can't be resumed.
+                if matches!(outcome, Outcome::Paused(_)) {
+                    discard(written, reserved);
+                }
+                return Ok(outcome);
+            }
             Err(e) => e,
         };
         let refused = matches!(
@@ -1700,13 +1706,11 @@ struct Attempt<'a> {
     info: &'a ProbeInfo,
     shared: &'a Arc<Shared>,
     part_path: &'a std::path::Path,
-    /// The partial file was there when the download started: a pause
-    /// empties it instead of deleting it.
-    reserved: bool,
     seat: &'a Seat,
     /// This download's part of the engine-wide speed limit.
     global: &'a RateShare,
-    /// Gets the partial file as soon as it is open.
+    /// Gets the partial file as soon as it is open. The caller discards it
+    /// when the attempt ends with a pause.
     written: &'a mut Option<PartFile>,
 }
 
@@ -1718,7 +1722,6 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
         info,
         shared,
         part_path,
-        reserved,
         seat,
         global,
         written,
@@ -1773,10 +1776,7 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
     loop {
         let chunk = tokio::select! {
             biased;
-            _ = stopped(&mut signal) => {
-                file.discard(reserved);
-                return Ok(Outcome::Paused(None));
-            }
+            _ = stopped(&mut signal) => return Ok(Outcome::Paused(None)),
             chunk = res.chunk() => chunk.map_err(EngineError::from)?,
         };
         match chunk {
@@ -1790,10 +1790,7 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
                         async { tokio::join!(global.consume(n), request.options.limit.consume(n)) };
                     tokio::select! {
                         biased;
-                        _ = stopped(&mut signal) => {
-                            file.discard(reserved);
-                            return Ok(Outcome::Paused(None));
-                        }
+                        _ = stopped(&mut signal) => return Ok(Outcome::Paused(None)),
                         _ = limits => {}
                     }
                     if buf.len() >= request.options.write_buffer || flushed.elapsed() >= FLUSH_EVERY

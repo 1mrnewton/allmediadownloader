@@ -66,6 +66,8 @@ pub(crate) struct Manners {
     pub(crate) slow_before: usize,
     /// Bodies are cut after so many bytes. 0: never.
     pub(crate) cut_after: usize,
+    /// So many requests are answered. The others are read and left open.
+    pub(crate) answers: usize,
 }
 
 impl Default for Manners {
@@ -85,6 +87,7 @@ impl Default for Manners {
             slow_delay: Duration::ZERO,
             slow_before: 1,
             cut_after: 0,
+            answers: usize::MAX,
         }
     }
 }
@@ -96,7 +99,7 @@ pub(crate) struct Asked {
     pub(crate) path: String,
     pub(crate) range: Option<String>,
     pub(crate) if_range: Option<String>,
-    /// The status of the answer.
+    /// The status of the answer, or of the one it would have got.
     pub(crate) status: u16,
 }
 
@@ -265,6 +268,10 @@ async fn handle(mut socket: TcpStream, state: &State) -> std::io::Result<()> {
         if_range,
         status,
     });
+    if number >= manners.answers {
+        // Until the client hangs up.
+        return socket.read_buf(&mut Vec::new()).await.map(|_| ());
+    }
 
     let mut head = format!("HTTP/1.1 {status} Whatever\r\nConnection: close\r\n");
     if status >= 400 {
