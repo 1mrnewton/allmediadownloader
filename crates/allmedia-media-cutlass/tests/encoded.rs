@@ -28,8 +28,7 @@ use support::{
 
 const ONE_PACKET: f64 = 1024.0 / 44_100.0;
 
-/// The encoders: a name, the fixture with the same codec, and what ffmpeg is
-/// told.
+/// The encoders: a name, and what ffmpeg is told.
 const ENCODERS: [(&str, &str); 4] = [
     ("x264-0", "-c:v libx264 -bf 0"),
     ("x264-2", "-c:v libx264 -bf 2"),

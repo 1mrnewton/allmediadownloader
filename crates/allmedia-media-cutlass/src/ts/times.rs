@@ -16,21 +16,29 @@
 //!
 //! # Far apart
 //!
-//! A picture may stand for minutes while the sound goes on. So times that are
-//! far apart are no sign of damage as long as they come in order. Where they
-//! don't, the other stream is asked: a time holds when it is near to what the
-//! other had when the PES packet *started* ([`Sign`]). When the next one of a
-//! still picture comes, the sound has long gone on.
+//! A picture may stand for minutes while the sound goes on, and an encoder may
+//! write the sound of a whole clip before the first picture. So how far apart
+//! two times are is no sign of damage, and neither is where the sound was when
+//! a picture was written. Inside a file times only go forward: one that is in
+//! order with those before and after it is right.
 //!
 //! # Between two files
 //!
-//! A clock breaks only between two pieces, and each is a file of its own. So
-//! the first time in a file may lie anywhere when the other stream has one
-//! near it *in the same file*, and the last in a file is not judged by the
-//! next when the clock went back there. Inside a file neither is allowed.
+//! A clock breaks only between two pieces, and each is a file of its own.
+//! Whether it did is told by the sound, which has no gaps: it goes on from one
+//! file to the next, or it does not ([`Link`]). A picture beside a break has a
+//! neighbour on one side only. It is right when it lies among the times the
+//! sound has in the same file, or in those around it for as long as the sound
+//! goes on ([`Span`]). The first sound of a clip is told by the next one and by
+//! how long it lasts itself.
+//!
+//! Where that says nothing, as in a stream with no sound, a time is compared
+//! with those around it and with what the other stream had when its PES packet
+//! *started* ([`Sign`]).
 //!
 //! A time that is wrong by less than [`ROUNDING`] is not noticed. The copy
-//! evens that out.
+//! evens that out, and one that is then before the first of its file is moved
+//! behind it.
 
 use std::collections::VecDeque;
 
@@ -603,9 +611,7 @@ impl Times {
         Ok(())
     }
 
-    /// Whether a time is right, by those before and after it in the same
-    /// stream, and where they say nothing, by the other stream. `None` when
-    /// one more is needed to tell.
+    /// Whether a time is right. `None` when more has to come to tell.
     fn holds(&self, around: &Around, line: &Line) -> Option<bool> {
         let told = match self.which {
             Which::Picture => self.holds_in_its_file(around, line),
@@ -796,9 +802,9 @@ impl Times {
         (self.at.is_none() || around.is_new_file) && !due.is_some_and(|due| fits(due, time))
     }
 
-    /// Whether a time is right, by those before and after it in the same
-    /// stream, and where they say nothing, by the other stream. `None` when
-    /// one more is needed to tell.
+    /// The same where the files say nothing: by those before and after it in
+    /// the same stream, and then by where the other stream was when it
+    /// started.
     fn holds_by_others(&self, around: &Around, line: &Line) -> Option<bool> {
         let Around {
             time, next, after, ..
