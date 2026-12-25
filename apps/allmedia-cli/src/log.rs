@@ -5,7 +5,7 @@
 //! same time share one file, which `allmedia-log` allows: no line lands
 //! inside another. One thing it cannot promise is said in the help: when two
 //! runs find the file full at the same moment, both move it aside, and the
-//! second move takes the place of the older lines.
+//! second move overwrites what the first one kept.
 //!
 //! Nothing secret goes in: links without login and query
 //! ([`allmedia_log::bare_link`]), and never the value of a header.

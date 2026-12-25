@@ -39,8 +39,8 @@ Press Ctrl-C to pause. Run the same command again to resume.
 
 What happened, and why a download failed, is in the log file. It holds no
 logins, no header values and no queries of links. At 1 MiB it is renamed to
-amd.log.1 and a new one starts; if several commands reach that size at the
-same moment, older lines can be lost. ALLMEDIA_LOG sets how much is written:
+amd.log.1 and a new one starts; if several commands do that at the same
+moment, all that was in it can be lost. ALLMEDIA_LOG sets how much is written:
 error, warn, info (the default) or debug.";
 
 #[derive(Debug, PartialEq, Eq)]
