@@ -1,0 +1,622 @@
+//! Downloads made of several parts: a video and its sound in two files, and
+//! HLS streams. The parts are real, and the results are read back.
+
+#![allow(clippy::unwrap_used)]
+
+mod support;
+
+use std::sync::{Arc, Mutex};
+
+use allmedia_core::{
+    AddRequest, Core, CoreConfig, CoreEvent, CoreHandle, DEFAULT_FORMAT, FailureKind, JobId,
+    JobState, JobView,
+};
+use allmedia_extract::types::Format;
+use allmedia_store::{JobRecord, Store};
+use allmedia_testkit::{Page, Server, ServerConfig, serve, serve_pages_logged};
+use support::{av::*, *};
+
+const VIDEO: &str = "/v.mp4?sig=1";
+const SOUND: &str = "/a.m4a?sig=1";
+
+/// Long enough to be stopped on the way: see [`hold_back`].
+const LONG: usize = 9 * 1024 * KIB;
+
+/// One site with one page, and the core that downloads from it.
+struct Setup {
+    server: Server,
+    site: Site,
+    /// What the page offers.
+    formats: Arc<Mutex<Vec<Format>>>,
+    cfg: CoreConfig,
+    core: CoreHandle,
+    dir: TestDir,
+}
+
+impl Setup {
+    /// The core starts with what `change` makes of the config.
+    async fn new(name: &str, change: impl FnOnce(&mut CoreConfig)) -> Self {
+        let server = serve(ServerConfig::new(KIB)).await;
+        let formats = Arc::new(Mutex::new(Vec::new()));
+        let site = Site::new({
+            let formats = formats.clone();
+            move |url| page(url, "Sunset", formats.lock().unwrap().clone())
+        });
+        let dir = temp_dir(name);
+        let mut cfg = config(&dir);
+        assert_eq!(cfg.format, DEFAULT_FORMAT);
+        cfg.database = Some(dir.join("amd.sqlite3"));
+        cfg.extractors = site.registry();
+        change(&mut cfg);
+        let core = Core::spawn(cfg.clone()).await.unwrap();
+        Self {
+            server,
+            site,
+            formats,
+            cfg,
+            core,
+            dir,
+        }
+    }
+
+    /// The page offers a video of `len` bytes and its sound.
+    fn offer_pair(&self, len: usize) {
+        let video = padded(fixture("h264.mp4"), len);
+        self.server.add_body(VIDEO, video, "\"v\"");
+        self.server.add_body(SOUND, fixture("aac.m4a"), "\"a\"");
+        self.offer(vec![
+            h264("v1080", 1080, self.server.url_for(VIDEO)),
+            aac("sound", self.server.url_for(SOUND)),
+        ]);
+    }
+
+    fn offer(&self, formats: Vec<Format>) {
+        *self.formats.lock().unwrap() = formats;
+    }
+
+    async fn add(&self) -> JobId {
+        let page = format!("{}/watch/1", self.server.base);
+        self.core.add(AddRequest::new(page)).await.unwrap()
+    }
+
+    /// A job for a pair whose sound is there and whose video is held back
+    /// part of the way.
+    async fn half_way(&self) -> JobId {
+        self.offer_pair(LONG);
+        hold_back(&self.server);
+        let id = self.add().await;
+        let sound = fixture("aac.m4a").len() as u64;
+        wait_for(&self.core, id, "some of the video", |j| {
+            j.downloaded > sound + 256 * KIB as u64
+        })
+        .await;
+        id
+    }
+
+    /// The core stops and another one starts with the same database.
+    async fn restart(&mut self) {
+        self.core.shutdown().await.unwrap();
+        self.core = Core::spawn(self.cfg.clone()).await.unwrap();
+    }
+
+    async fn completes(&self, id: JobId) -> JobView {
+        wait_for(&self.core, id, "completion", is(JobState::Completed)).await
+    }
+
+    /// The finished file is this movie, and it is the only thing there.
+    async fn is_all_there_is(&self, id: JobId, expected: &Movie) -> JobView {
+        let done = self.completes(id).await;
+        let bytes = std::fs::read(done.dest.as_ref().unwrap()).unwrap();
+        assert_eq!(movie(&bytes), *expected);
+        assert_eq!(bytes.len() as u64, done.downloaded);
+        assert_eq!(done.total, Some(done.downloaded));
+        assert_eq!(self.files(), [done.name.as_str()]);
+        done
+    }
+
+    fn files(&self) -> Vec<String> {
+        files_in(&self.dir.join("downloads"))
+    }
+
+    fn requests_to(&self, path: &str) -> usize {
+        self.server.state.requests_to(path).len()
+    }
+}
+
+fn gated(gate: &Gate) -> impl FnOnce(&mut CoreConfig) {
+    let router = gate.router();
+    move |cfg| cfg.media = Some(router)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_video_and_its_sound_become_one_file() {
+    let s = Setup::new("parts-pair", |_| {}).await;
+    let mut events = s.core.subscribe();
+    s.offer_pair(200 * KIB);
+    let id = s.add().await;
+    let done = s.is_all_there_is(id, &joined()).await;
+    assert_eq!(done.name, "Sunset.mp4");
+    assert_eq!(done.details.format.as_deref(), Some("1080p mp4"));
+
+    // On the way it was one download: what it told adds up over both parts.
+    let whole = (200 * KIB + fixture("aac.m4a").len()) as u64;
+    while let Ok(event) = events.try_recv() {
+        if let CoreEvent::Progress(batch) = event {
+            for progress in batch {
+                assert!(progress.downloaded <= whole, "{progress:?}");
+                assert!(progress.total.is_none_or(|total| total == whole));
+            }
+        }
+    }
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_becomes_one_file() {
+    let s = Setup::new("parts-hls", |_| {}).await;
+    let stream = serve_stream(&s.server, "/hls/", "");
+    s.offer(vec![hls("hls-720", 720, stream)]);
+    let id = s.add().await;
+    let done = s.is_all_there_is(id, &streamed()).await;
+    assert_eq!(done.name, "Sunset.mp4");
+    assert_eq!(done.details.format.as_deref(), Some("720p mp4"));
+    assert_eq!(
+        movie(&std::fs::read(done.dest.unwrap()).unwrap())
+            .sound
+            .len(),
+        1
+    );
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_playlist_of_a_plain_link_becomes_one_file() {
+    // As a user pastes it, with nothing said about codecs.
+    let mut pages = vec![Page::new(
+        "/live/show.m3u8",
+        "application/vnd.apple.mpegurl",
+        playlist("", ""),
+    )];
+    for piece in PIECES {
+        let body = fixture(&format!("segments/{piece}"));
+        pages.push(Page::new(&format!("/live/{piece}"), "video/mp4", body));
+    }
+    let server = serve_pages_logged(pages).await;
+    let s = Setup::new("parts-link", |_| {}).await;
+    let link = format!("{}/live/show.m3u8", server.base);
+    let id = s.core.add(AddRequest::new(link)).await.unwrap();
+    let done = s.is_all_there_is(id, &streamed()).await;
+    assert!(done.name.ends_with(".mp4"), "{}", done.name);
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_pair_goes_on_after_a_restart() {
+    let mut s = Setup::new("parts-resume", |_| {}).await;
+    let id = s.half_way().await;
+    s.core.pause(id).await.unwrap();
+    let paused = wait_for(&s.core, id, "pause", is(JobState::Paused)).await;
+    let sound = fixture("aac.m4a").len();
+    assert_eq!(paused.total, Some((LONG + sound) as u64));
+    assert_eq!(s.files(), [format!(".amd-{id}")]);
+
+    s.restart().await;
+    let still = job(&s.core, id).await;
+    assert_eq!(
+        (still.state, still.downloaded),
+        (JobState::Paused, paused.downloaded)
+    );
+    let_through(&s.server);
+    let from = s.server.state.range_log.lock().unwrap().len();
+    let sound_before = s.requests_to(SOUND);
+    let video_before = s.server.state.bytes_served_on(VIDEO);
+    s.core.resume(id).await.unwrap();
+    s.is_all_there_is(id, &joined()).await;
+
+    // The sound was complete, and of the video only the rest came.
+    assert_eq!(s.requests_to(SOUND), sound_before);
+    let rest = LONG as u64 - (paused.downloaded - sound as u64);
+    let asked: u64 = ranges_since(&s.server, from)
+        .iter()
+        .map(|range| {
+            let (_, end) = range.split_once('-').unwrap();
+            end.parse::<u64>().unwrap() + 1 - range_start(range) as u64
+        })
+        .sum();
+    assert_eq!(asked, rest);
+    // One byte more: the probe.
+    let served = s.server.state.bytes_served_on(VIDEO) - video_before;
+    assert!((rest..=rest + 1).contains(&served), "{served} of {rest}");
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_stream_goes_on_under_a_fresh_link() {
+    let mut s = Setup::new("parts-hls-resume", |_| {}).await;
+    let old = serve_stream(&s.server, "/hls/", "?sig=1");
+    // The last segment is not to be had before the pause.
+    let body = padded(fixture("segments/seg2.m4s"), 4 * 1024 * KIB);
+    let slow = "/hls/seg2.m4s?sig=1";
+    s.server.add_body(slow, body.clone(), "\"piece\"");
+    s.server
+        .set_chunk_delay(slow, std::time::Duration::from_millis(100));
+    s.offer(vec![hls("hls-720", 720, old)]);
+    let id = s.add().await;
+    let done_with: u64 = PIECES[..3]
+        .iter()
+        .map(|piece| fixture(&format!("segments/{piece}")).len() as u64)
+        .sum();
+    wait_for(&s.core, id, "the other pieces", |j| {
+        j.downloaded >= done_with
+    })
+    .await;
+    s.core.pause(id).await.unwrap();
+    wait_for(&s.core, id, "pause", is(JobState::Paused)).await;
+
+    s.restart().await;
+    let fresh = serve_stream(&s.server, "/hls/", "?sig=2");
+    s.server.add_body("/hls/seg2.m4s?sig=2", body, "\"piece\"");
+    s.offer(vec![hls("hls-720", 720, fresh)]);
+    s.core.resume(id).await.unwrap();
+    s.is_all_there_is(id, &streamed()).await;
+    for piece in &PIECES[..3] {
+        assert_eq!(s.requests_to(&format!("/hls/{piece}?sig=2")), 0, "{piece}");
+    }
+    assert!(s.requests_to("/hls/seg2.m4s?sig=2") > 0);
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_with_files_leaves_nothing() {
+    let gate = Gate::shut();
+    let s = Setup::new("parts-remove", gated(&gate)).await;
+    let gone = async |id| {
+        s.core.remove(id, true).await.unwrap();
+        wait_until("an empty folder", || s.files().is_empty()).await;
+        assert!(s.core.list().await.unwrap().is_empty());
+    };
+    // During the download.
+    let id = s.half_way().await;
+    gone(id).await;
+
+    // Paused, with nothing running.
+    let id = s.half_way().await;
+    s.core.pause(id).await.unwrap();
+    wait_for(&s.core, id, "pause", is(JobState::Paused)).await;
+    assert!(!s.files().is_empty());
+    gone(id).await;
+
+    // While the file is being made.
+    let_through(&s.server);
+    s.offer_pair(200 * KIB);
+    let id = s.add().await;
+    wait_for(&s.core, id, "the finish", is(JobState::Finalizing)).await;
+    wait_until("the finish has begun", || gate.begun() == 1).await;
+    assert!(!s.files().is_empty());
+    gone(id).await;
+
+    // Finished.
+    gate.open();
+    let id = s.add().await;
+    s.completes(id).await;
+    gone(id).await;
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shutdown_during_the_finish_ends_in_time_and_the_job_completes_later() {
+    let gate = Gate::shut();
+    let mut s = Setup::new("parts-shutdown", gated(&gate)).await;
+    s.offer_pair(200 * KIB);
+    let id = s.add().await;
+    let finishing = wait_for(&s.core, id, "the finish", is(JobState::Finalizing)).await;
+    let whole = (200 * KIB + fixture("aac.m4a").len()) as u64;
+    assert_eq!(
+        (finishing.downloaded, finishing.total),
+        (whole, Some(whole))
+    );
+    wait_until("the finish has begun", || gate.begun() == 1).await;
+    // It cannot be paused any more, only stopped.
+    assert!(s.core.pause(id).await.is_err());
+
+    let from = std::time::Instant::now();
+    s.core.shutdown().await.unwrap();
+    assert!(from.elapsed() < std::time::Duration::from_secs(4));
+
+    gate.open();
+    let requests = (s.requests_to(VIDEO), s.requests_to(SOUND));
+    s.core = Core::spawn(s.cfg.clone()).await.unwrap();
+    s.is_all_there_is(id, &joined()).await;
+    assert_eq!((s.requests_to(VIDEO), s.requests_to(SOUND)), requests);
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crash_during_the_finish_costs_only_the_finish() {
+    let gate = Gate::shut();
+    let s = Setup::new("parts-crash", gated(&gate)).await;
+    s.offer_pair(200 * KIB);
+    let id = s.add().await;
+    wait_for(&s.core, id, "the finish", is(JobState::Finalizing)).await;
+    wait_until("the finish has begun", || gate.begun() == 1).await;
+    // What is on disk at this moment is what a crash leaves.
+    let after = temp_dir("parts-crash-after");
+    copy(&s.dir, &after);
+    s.core.shutdown().await.unwrap();
+
+    let store = Store::open(&after.join("amd.sqlite3")).unwrap();
+    let saved = store.get_job(id).await.unwrap().unwrap();
+    assert_eq!(saved.state, JobState::Finalizing);
+    drop(store);
+    // The copy is the same folder to the job: it is put where it was.
+    std::fs::remove_dir_all(s.dir.join("downloads")).unwrap();
+    copy(&after, &s.dir);
+    gate.open();
+    let requests = s.requests_to(VIDEO);
+    let s = Setup {
+        core: Core::spawn(s.cfg.clone()).await.unwrap(),
+        ..s
+    };
+    s.is_all_there_is(id, &joined()).await;
+    assert_eq!(s.requests_to(VIDEO), requests);
+    s.core.shutdown().await.unwrap();
+}
+
+/// Copies a folder with everything in it, over what is there.
+fn copy(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let to = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy(&entry.path(), &to);
+        } else {
+            std::fs::copy(entry.path(), to).unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_only_ffmpeg_can_join_is_passed_over_without_it() {
+    let s = Setup::new("parts-vp9", |_| {}).await;
+    s.offer_pair(20 * KIB);
+    let webm = |mut format: Format, codec: &str| {
+        format.ext = "webm".into();
+        if format.vcodec.is_some() {
+            format.vcodec = Some(codec.into());
+        } else {
+            format.acodec = Some(codec.into());
+        }
+        format
+    };
+    let vp9 = webm(h264("vp9", 2160, s.server.url_for("/v.webm")), "vp9");
+    let opus = webm(aac("opus", s.server.url_for("/a.webm")), "opus");
+    let mut offered = s.formats.lock().unwrap().clone();
+    offered.extend([vp9.clone(), opus.clone()]);
+    s.offer(offered);
+    let id = s.add().await;
+    let done = s.is_all_there_is(id, &joined()).await;
+    assert_eq!(done.details.format.as_deref(), Some("1080p mp4"));
+
+    s.offer(vec![vp9, opus]);
+    let id = s.add().await;
+    let reason = expect_failure(&s.core, id, FailureKind::NeedsFfmpeg).await;
+    assert!(reason.contains("ffmpeg"), "{reason}");
+    assert_eq!(s.requests_to("/v.webm") + s.requests_to("/a.webm"), 0);
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn links_that_expire_together_are_looked_up_once() {
+    let s = Setup::new("parts-expired", |_| {}).await;
+    let video = padded(fixture("h264.mp4"), LONG);
+    let sound = padded(fixture("aac.m4a"), LONG);
+    s.server.add_body(VIDEO, video.clone(), "\"v\"");
+    s.server.add_body(SOUND, sound.clone(), "\"a\"");
+    s.offer(vec![
+        h264("v1080", 1080, s.server.url_for(VIDEO)),
+        aac("sound", s.server.url_for(SOUND)),
+    ]);
+    hold_back(&s.server);
+    let id = s.add().await;
+    wait_until("some of both", || {
+        [VIDEO, SOUND]
+            .iter()
+            .all(|path| s.server.state.bytes_served_on(path) > 600 * KIB as u64)
+    })
+    .await;
+
+    // A better video has come up meanwhile. This job keeps to its own.
+    s.server.add_body("/v.mp4?sig=2", video, "\"v\"");
+    s.server.add_body("/a.m4a?sig=2", sound, "\"a\"");
+    s.offer(vec![
+        h264("v2160", 2160, s.server.url_for("/v4k.mp4")),
+        aac("sound", s.server.url_for("/a.m4a?sig=2")),
+        h264("v1080", 1080, s.server.url_for("/v.mp4?sig=2")),
+    ]);
+    let_through(&s.server);
+    s.server.expire(VIDEO);
+    s.server.expire(SOUND);
+    let done = s.is_all_there_is(id, &joined()).await;
+    assert_eq!(done.details.format.as_deref(), Some("1080p mp4"));
+    assert_eq!(s.site.extractions(), 2, "one look to start, one for both");
+    for path in ["/v.mp4?sig=2", "/a.m4a?sig=2"] {
+        assert!(s.requests_to(path) > 0, "{path}");
+    }
+    assert_eq!(s.requests_to("/v4k.mp4"), 0);
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_format_that_left_the_page_is_gone_for_a_pair_too() {
+    let s = Setup::new("parts-gone", |_| {}).await;
+    let id = s.half_way().await;
+    s.core.pause(id).await.unwrap();
+    wait_for(&s.core, id, "pause", is(JobState::Paused)).await;
+    let video = s.formats.lock().unwrap()[0].clone();
+    s.offer(vec![video, aac("other", s.server.url_for(SOUND))]);
+    s.core.resume(id).await.unwrap();
+    let reason = expect_failure(&s.core, id, FailureKind::FormatGone).await;
+    assert!(reason.contains("1080p mp4"), "{reason}");
+    assert!(job(&s.core, id).await.downloaded > 0, "it is kept");
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_cookie_of_the_page_stays_with_its_host() {
+    let s = Setup::new("parts-cookie", |_| {}).await;
+    // The media is on another server: two files, and then a stream whose
+    // playlist is on the page's server and whose pieces are not.
+    let cdn = serve(ServerConfig::new(KIB)).await;
+    cdn.add_body(VIDEO, fixture("h264.mp4"), "\"v\"");
+    cdn.add_body(SOUND, fixture("aac.m4a"), "\"a\"");
+    serve_stream(&cdn, "/hls/", "");
+    let elsewhere = playlist("", "")
+        .replace("URI=\"", &format!("URI=\"{}/hls/", cdn.base))
+        .replace("\nseg", &format!("\n{}/hls/seg", cdn.base));
+    s.server
+        .add_body("/own/index.m3u8", elsewhere.into_bytes(), "\"l\"");
+
+    let with_cookie = |s: &Setup| AddRequest {
+        headers: vec![
+            ("Cookie".into(), "session=secret".into()),
+            ("Authorization".into(), "Bearer secret".into()),
+        ],
+        ..AddRequest::new(format!("{}/watch/1", s.server.base))
+    };
+    s.offer(vec![
+        h264("v", 1080, cdn.url_for(VIDEO)),
+        aac("a", cdn.url_for(SOUND)),
+    ]);
+    let id = s.core.add(with_cookie(&s)).await.unwrap();
+    s.completes(id).await;
+    for stream in [
+        cdn.url_for("/hls/index.m3u8"),
+        s.server.url_for("/own/index.m3u8"),
+    ] {
+        s.offer(vec![hls("hls", 720, stream)]);
+        let id = s.core.add(with_cookie(&s)).await.unwrap();
+        s.completes(id).await;
+    }
+
+    let log = cdn.state.request_log.lock().unwrap();
+    assert!(log.len() >= 2 + 1 + 4 + 4, "{}", log.len());
+    for request in log.iter() {
+        for name in ["Cookie", "Authorization"] {
+            assert_eq!(request.header(name), None, "{}", request.path);
+        }
+    }
+    drop(log);
+    let own = s.server.state.requests_to("/own/index.m3u8");
+    assert!(!own.is_empty());
+    for request in own {
+        assert_eq!(request.header("Cookie"), Some("session=secret"));
+    }
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_with_a_plain_aes_key_becomes_one_file() {
+    // The segments of the other tests under the key in `key.bin`, each with
+    // its number as the initialization vector, which is what a playlist
+    // that names none means:
+    //   openssl enc -aes-128-cbc -K <key> -iv <number> -in seg0.m4s
+    let s = Setup::new("parts-aes", |_| {}).await;
+    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/aes");
+    for name in ["key.bin", "seg0.m4s", "seg1.m4s", "seg2.m4s"] {
+        let body = std::fs::read(folder.join(name)).unwrap();
+        s.server.add_body(&format!("/aes/{name}"), body, "\"e\"");
+    }
+    let init = fixture("segments/init.mp4");
+    s.server.add_body("/aes/init.mp4", init, "\"i\"");
+    let list = playlist("", "").replacen(
+        "#EXTINF",
+        "#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n#EXTINF",
+        1,
+    );
+    s.server
+        .add_body("/aes/index.m3u8", list.into_bytes(), "\"l\"");
+    s.offer(vec![hls("hls", 720, s.server.url_for("/aes/index.m3u8"))]);
+    let id = s.add().await;
+    s.is_all_there_is(id, &streamed()).await;
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_protected_stream_is_named_as_one() {
+    let s = Setup::new("parts-drm", |_| {}).await;
+    let head = "#EXT-X-KEY:METHOD=SAMPLE-AES-CTR,URI=\"data:text/plain;base64,AAAA\",\
+                KEYFORMAT=\"urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed\"\n";
+    s.server
+        .add_body("/drm/index.m3u8", playlist(head, "").into_bytes(), "\"l\"");
+    let stream = hls("hls", 720, s.server.url_for("/drm/index.m3u8"));
+    s.offer(vec![stream.clone()]);
+    let id = s.add().await;
+    expect_failure(&s.core, id, FailureKind::Drm).await;
+    assert_eq!(s.requests_to("/drm/init.mp4"), 0);
+    assert_eq!(s.files(), [""; 0]);
+
+    // What the site gives without protection is there for everybody.
+    let body = s.server.add_file("/360.mp4", 10 * KIB, "\"f\"");
+    s.offer(vec![stream, mp4("360", 360, s.server.url_for("/360.mp4"))]);
+    let id = s.add().await;
+    let done = s.completes(id).await;
+    assert_eq!(std::fs::read(done.dest.unwrap()).unwrap(), *body);
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_saved_before_there_were_parts_finishes() {
+    let server = serve(ServerConfig::new(300 * KIB)).await;
+    let dir = temp_dir("parts-old-job");
+    let downloads = dir.join("downloads");
+    std::fs::create_dir_all(&downloads).unwrap();
+    // The text is what the app wrote when it could only take single files:
+    // a job for a page, paused after 100 KiB.
+    let mut old = JobRecord::new(format!("{}/watch/1", server.base), &downloads);
+    old.state = JobState::Paused;
+    old.filename = Some("Sunset.mp4".into());
+    old.dest = Some(downloads.join("Sunset.mp4"));
+    old.total = Some(300 * KIB as u64);
+    old.downloaded = 100 * KIB as u64;
+    old.meta = Some(
+        r#"{"title":"Sunset","site":"testsite","format":{"ids":["720"],"label":"720p mp4"}}"#
+            .into(),
+    );
+    old.resume = Some(
+        r#"{"total":307200,"etag":"\"v1\"","last_modified":null,"segments":[{"start":0,"end":307199,"downloaded":102400}]}"#
+            .into(),
+    );
+    let mut part = server.body[..100 * KIB].to_vec();
+    part.resize(300 * KIB, 0);
+    std::fs::write(downloads.join("Sunset.mp4.amdpart"), part).unwrap();
+    let store = Store::open(&dir.join("amd.sqlite3")).unwrap();
+    store.insert_job(old.clone()).await.unwrap();
+    drop(store);
+
+    let file = server.url();
+    let site = Site::new(move |url| {
+        // What would be taken today.
+        let better = [
+            h264("v", 1080, url.join("/v.mp4").unwrap()),
+            aac("a", url.join("/a.m4a").unwrap()),
+        ];
+        let formats = better.into_iter().chain([mp4("720", 720, file.clone())]);
+        page(url, "Sunset", formats.collect())
+    });
+    let mut cfg = config(&dir);
+    cfg.database = Some(dir.join("amd.sqlite3"));
+    cfg.extractors = site.registry();
+    let core = Core::spawn(cfg).await.unwrap();
+    assert!(is(JobState::Paused)(&job(&core, old.id).await));
+    core.resume(old.id).await.unwrap();
+    let done = wait_for(&core, old.id, "completion", is(JobState::Completed)).await;
+    assert_eq!(std::fs::read(done.dest.unwrap()).unwrap(), *server.body);
+    let asked = ranges_since(&server, 0);
+    assert!(
+        !asked.is_empty() && asked.iter().all(|r| range_start(r) >= 100 * KIB),
+        "{asked:?}"
+    );
+    assert_eq!(files_in(&downloads), ["Sunset.mp4"]);
+    core.shutdown().await.unwrap();
+}

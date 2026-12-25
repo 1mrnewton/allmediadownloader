@@ -65,7 +65,7 @@ mod tests {
     fn a_file_and_parts_are_told_apart_and_read_back() {
         // As the app wrote it before it could join parts.
         let file = r#"{"total":100,"etag":"\"a\"","last_modified":null,
-            "segments":[{"start":0,"end":100,"downloaded":40}]}"#;
+            "segments":[{"start":0,"end":99,"downloaded":40}]}"#;
         let saved = Saved::read(file).unwrap();
         assert!(matches!(saved, Saved::File(_)), "{saved:?}");
         assert_eq!((saved.downloaded(), saved.total()), (40, Some(100)));

@@ -3,6 +3,8 @@
 
 #![allow(dead_code, clippy::unwrap_used)]
 
+pub(crate) mod av;
+
 use std::{
     path::{Path, PathBuf},
     sync::{
