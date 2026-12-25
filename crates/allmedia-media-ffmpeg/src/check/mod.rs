@@ -888,6 +888,41 @@ mod tests {
     }
 
     #[test]
+    fn a_file_that_gets_shorter_on_the_way() {
+        type Look = fn(&mut Bytes<'_, io::Cursor<Vec<u8>>>) -> Result<(), Fault>;
+        let films: [(&str, Vec<u8>, Look); 6] = [
+            ("MP4", whole_mp4(), mp4::file),
+            ("fragments", piece().repeat(50), |bytes| {
+                mp4::piece(bytes, false, true)
+            }),
+            ("WebM", matroska::tests::file(&[]), |bytes| {
+                matroska::look(bytes, true)
+            }),
+            ("TS", ts::tests::stream(&[0x1b]).repeat(50), |bytes| {
+                ts::look(bytes, &mut ts::Stream::default())
+            }),
+            ("Ogg", ogg::tests::pages(50), |bytes| {
+                ogg::look(bytes, 0, false)
+            }),
+            ("AAC", frames::tests::aac_frames(50), |bytes| {
+                frames::piece(bytes, Frames::Aac)
+            }),
+        ];
+        for (name, file, look) in films {
+            let whole = file.len() as u64;
+            // As long as it was when it was opened.
+            for more in [1, 100, 188, 5000, 5_000_000] {
+                let file = io::Cursor::new(file.clone());
+                let found = look(&mut Bytes::new(file, whole + more, &|| false));
+                assert!(
+                    matches!(&found, Err(Fault::Io(_, error)) if error.kind() == io::ErrorKind::UnexpectedEof),
+                    "{name}, {more}: {found:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_long_file_can_be_given_up() {
         let path = folder("check-given-up").join("file");
         fs::write(&path, ts::tests::stream(&[0x1b]).repeat(2000)).expect("write");

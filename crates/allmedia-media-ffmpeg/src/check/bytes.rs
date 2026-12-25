@@ -44,6 +44,8 @@ impl<'a, F: Read + Seek> Bytes<'a, F> {
     }
 
     /// `len` bytes from `at` on, or what there is of them before the end.
+    /// Fewer than that, because the file is not as long as it was, is a
+    /// fault: no walk has to reckon with it.
     pub(super) fn at(&mut self, at: u64, len: usize) -> Result<&[u8], Fault> {
         let end = at.saturating_add(len as u64).min(self.len);
         if at >= end {
@@ -51,6 +53,10 @@ impl<'a, F: Read + Seek> Bytes<'a, F> {
         }
         if at < self.start || end > self.start + self.kept.len() as u64 {
             self.fetch(at, len)?;
+            let read = self.kept.len() as u64;
+            if read < end - at {
+                return Err(Fault::Io(at + read, shorter()));
+            }
         }
         let from = usize::try_from(at - self.start).unwrap_or(usize::MAX);
         let kept = self.kept.get(from..).unwrap_or(&[]);
@@ -65,13 +71,15 @@ impl<'a, F: Read + Seek> Bytes<'a, F> {
         let want = len.max(if goes_on { AHEAD } else { NEAR });
         self.kept.clear();
         self.start = at;
-        let failed = |error| Fault::Io(at, error);
-        self.file.seek(SeekFrom::Start(at)).map_err(failed)?;
         self.file
-            .by_ref()
-            .take(want as u64)
-            .read_to_end(&mut self.kept)
-            .map_err(failed)?;
+            .seek(SeekFrom::Start(at))
+            .and_then(|_| {
+                let mut some = self.file.by_ref().take(want as u64);
+                some.read_to_end(&mut self.kept)
+            })
+            // What was read before it failed is there, and may be from other
+            // files than the one that is to blame.
+            .map_err(|error| Fault::Io(at + self.kept.len() as u64, error))?;
         Ok(())
     }
 
@@ -89,6 +97,14 @@ impl<'a, F: Read + Seek> Bytes<'a, F> {
         }
         Ok(true)
     }
+}
+
+/// The error for a file that was longer a moment ago.
+fn shorter() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        "it got shorter while it was read",
+    )
 }
 
 /// Files laid end to end, read as one. Only one of them is open at a time,
@@ -145,8 +161,7 @@ impl Read for Laid<'_> {
         let most = most.min(buffer.len());
         let read = file.read(&mut buffer[..most])?;
         if read == 0 {
-            // It was longer a moment ago.
-            return Err(io::ErrorKind::UnexpectedEof.into());
+            return Err(shorter());
         }
         self.at += read as u64;
         Ok(read)
@@ -251,6 +266,17 @@ pub(super) mod tests {
         // One of them is shorter than it was.
         fs::write(&paths[3], "short").expect("write");
         let mut bytes = Bytes::new(Laid::new(&files), 10_000, &|| false);
-        assert!(matches!(bytes.at(0, 10_000), Err(Fault::Io(0, _))));
+        assert!(matches!(bytes.at(0, 10_000), Err(Fault::Io(4008, _))));
+    }
+
+    #[test]
+    fn a_file_that_gets_shorter() {
+        let mut bytes = Bytes::new(Cursor::new(sample(1000)), 5000, &|| false);
+        assert_eq!(bytes.at(0, 1000).expect("still there").len(), 1000);
+        for at in [900, 1000, 3000] {
+            let place = at.max(1000);
+            let found = bytes.at(at, 200);
+            assert!(matches!(found, Err(Fault::Io(found, _)) if found == place));
+        }
     }
 }

@@ -78,7 +78,7 @@ pub(super) fn look(
     let (mut at, mut step) = (0, 0);
     while at < bytes.len() {
         let packet = bytes.at(at, PACKET)?;
-        if step > 0 && packet[0] == SYNC {
+        if step > 0 && packet.first() == Some(&SYNC) {
             if let Some(mark) = packet.first_chunk().and_then(|p| stream.protection(p)) {
                 return Err(Fault::Protected(mark.into()));
             }
