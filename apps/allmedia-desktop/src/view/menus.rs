@@ -9,7 +9,7 @@
 use gpui::{App, Menu, MenuItem, OsAction};
 
 use super::keys;
-use crate::input;
+use crate::{input, log::OpenLog};
 
 /// What in the menus follows the window. The menu bar is set again only when
 /// a part of it changes.
@@ -139,6 +139,7 @@ fn menus(labels: Labels) -> Vec<Menu> {
                 MenuItem::action(format!("{APP} help"), keys::OpenHelp),
                 MenuItem::action("Report a problem…", keys::ReportProblem),
                 line(),
+                MenuItem::action("Open log", OpenLog),
                 MenuItem::action("Open data folder", keys::OpenDataFolder),
             ],
         ),
@@ -195,7 +196,7 @@ mod tests {
             ),
             (
                 "Help",
-                "All Media Downloader help · Report a problem… · Open data folder",
+                "All Media Downloader help · Report a problem… · Open log · Open data folder",
             ),
         ];
         for ((name, items), (expected_name, expected_items)) in held.iter().zip(expected) {
