@@ -35,8 +35,8 @@ mod ui;
 
 use drive::{Driver, named};
 use theme::{
-    BORDER, BUTTON_MIN_W, FeaturesExt, ROW_H, ROW_H_COMPACT, ReduceMotion, SP_4, SP_8, SP_12,
-    SP_16, SP_24, SP_32, STATUS_BAR_H, TEXT_MD, TEXT_SM, TEXT_SM_STRONG, TextExt, Theme,
+    BORDER, BUTTON_MIN_W, FeaturesExt, ROW_H, ROW_H_COMPACT, ReduceMotion, SIDEBAR_W, SP_4, SP_8,
+    SP_12, SP_16, SP_24, SP_32, STATUS_BAR_H, TEXT_MD, TEXT_SM, TEXT_SM_STRONG, TextExt, Theme,
     ThemeChoice, WINDOW_DEFAULT, features_ui,
 };
 use ui::{
@@ -653,8 +653,10 @@ fn main() {
             let font = fonts::register(cx);
 
             let (width, height) = WINDOW_DEFAULT;
-            // Wider than the app's own window: every state stands in one row.
-            let bounds = Bounds::centered(None, size(px(width * 1.25), px(height)), cx);
+            // Wider than the app's own window by a sidebar and one more button:
+            // every state of a button stands in one row.
+            let width = width + SIDEBAR_W + BUTTON_MIN_W;
+            let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
