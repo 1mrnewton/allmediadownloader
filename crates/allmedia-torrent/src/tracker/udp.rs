@@ -211,7 +211,8 @@ impl Request {
                     .ok_or(Error::Malformed("the event has a number above 3"))?;
                 let _address = reader.u32();
                 announce.key = reader.u32();
-                announce.num_want = Some(reader.u32()).filter(|number| *number != ANY_NUMBER);
+                // Any negative number means the same as -1.
+                announce.num_want = Some(reader.u32()).filter(|number| *number <= i32::MAX as u32);
                 announce.port = u16::from_be_bytes(reader.array());
                 Ok(Self::Announce {
                     connection_id,
