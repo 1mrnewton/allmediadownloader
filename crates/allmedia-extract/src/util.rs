@@ -179,6 +179,7 @@ pub fn new_format(id: impl Into<String>, url: Url, ext: &str) -> Format {
         kind: kind_from_ext(ext),
         protocol: protocol_from_ext(ext),
         url,
+        track: None,
         ext: ext.to_owned(),
         vcodec: None,
         acodec: None,

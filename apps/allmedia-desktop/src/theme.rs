@@ -307,6 +307,9 @@ pub(crate) const TEXT_MD_STRONG: TextToken = t(13., 20., FontWeight::MEDIUM);
 pub(crate) const TEXT_MD_HEAVY: TextToken = t(13., 20., FontWeight::SEMIBOLD);
 pub(crate) const TEXT_LG: TextToken = t(15., 22., FontWeight::SEMIBOLD);
 pub(crate) const TEXT_XL: TextToken = t(22., 28., FontWeight::SEMIBOLD);
+/// How much wider than its box a text may be before it is cut (§3.5): layout
+/// rounds sizes, and no text is cut for that.
+pub(crate) const TEXT_FIT_SLACK: f32 = 1.001;
 
 /// The only way text is sized: `.text(TEXT_MD)` sets size, line height and weight.
 pub(crate) trait TextExt: Styled + Sized {
@@ -482,16 +485,15 @@ pub(crate) const MENU_GUTTER: f32 = 20.;
 pub(crate) const MENU_MIN_W: f32 = 180.;
 pub(crate) const MENU_MAX_W: f32 = 320.;
 pub(crate) const TOOLTIP_MAX_W: f32 = 280.;
+pub(crate) const TOOLTIP_MAX_LINES: usize = 4; // §5.0
 pub(crate) const SCROLLBAR_LANE: f32 = 10.;
 pub(crate) const SCROLLBAR_THUMB_W: f32 = 6.;
 pub(crate) const SCROLLBAR_THUMB_MIN: f32 = 24.;
 
 // ---- bars and charts (§5.5, §5.6) -------------------------------------------
 pub(crate) const BAR_H: f32 = 4.;
+pub(crate) const BAR_RANGE_MIN: f32 = 1.; // the least width of a range that holds anything (§5.5)
 pub(crate) const BAR_HEAD: (f32, f32) = (2., 8.);
-// The least width of a range that is not empty (§5.5, rule 2). Not in the
-// design's token list.
-pub(crate) const BAR_RANGE_MIN: f32 = 1.;
 pub(crate) const DETAILS_BAR_H: f32 = 12.;
 pub(crate) const DETAILS_BAR_HEAD: (f32, f32) = (2., 18.);
 pub(crate) const BAR_TICK_H: f32 = 4.;
@@ -510,7 +512,10 @@ pub(crate) const SHEET_TOP: f32 = 48.; // below the window's top edge
 /// A sheet is at most the window's height minus this.
 pub(crate) const SHEET_WINDOW_MARGIN: f32 = 96.;
 pub(crate) const DIALOG_W: f32 = 420.; // also the failed-start window
+pub(crate) const DIALOG_TITLE_MAX_LINES: usize = 2; // §3.5
 pub(crate) const TOAST_W: f32 = 360.;
+pub(crate) const TOAST_MAX_LINES: usize = 2; // §5.14
+pub(crate) const TOASTS_MAX: usize = 3; // §5.14
 pub(crate) const THUMB: (f32, f32) = (96., 54.);
 pub(crate) const PRESET_ROW_H: f32 = 36.; // also Sound, Subtitles and editor table rows
 pub(crate) const TABLE_HEADER_H: f32 = 24.;
@@ -533,8 +538,7 @@ pub(crate) const TRACKER_COL_NEXT: f32 = 84.;
 pub(crate) const LOG_COL_TIME: f32 = 64.;
 pub(crate) const REPORT_BOX_H: f32 = 160.;
 pub(crate) const EMPTY_TEXT_W: f32 = 360.;
-// How far down the list area an empty state stands, as a share of its height:
-// a little above the middle (§5.15). Not in the design's token list.
+/// An empty state stands this share of the list area down (§5.15).
 pub(crate) const EMPTY_FROM_TOP: f32 = 0.4;
 
 // ---- browser extension (§5.24); exported to its CSS with the rest ------------
@@ -567,14 +571,29 @@ pub(crate) const MS_TOAST_IN: u64 = 160;
 pub(crate) const MS_TOAST_OUT: u64 = 120;
 pub(crate) const MS_TOOLTIP_DELAY: u64 = 500;
 pub(crate) const MS_SCROLLBAR_HIDE: u64 = 800;
+/// Letters typed in a menu within this time of one another are one word, and
+/// go to the item whose name begins with it (§5.9).
+pub(crate) const MS_TYPE_SELECT: u64 = 1000;
 pub(crate) const MS_TOAST: u64 = 4000;
 pub(crate) const MS_TOAST_ACTION: u64 = 8000;
 /// How far a sheet, dialog or toast rises as it appears, in px.
 pub(crate) const PANEL_RISE: f32 = 8.;
-// One speed sample a second for the graphs (§5.6). Not in the design's token
-// list.
-pub(crate) const MS_SPEED_SAMPLE: u64 = 1000;
+
+/// "Reduce motion" (§7): panels and toasts come and go at once, and nothing
+/// turns, crosses or fades. Off until something sets it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct ReduceMotion(pub(crate) bool);
+impl Global for ReduceMotion {}
+
+impl ReduceMotion {
+    pub(crate) fn is_on(cx: &App) -> bool {
+        cx.try_global::<Self>().is_some_and(|reduce| reduce.0)
+    }
+}
+
 pub(crate) const SPEED_SAMPLES_METER: usize = 60;
+/// One speed sample a second for the meter and the graph (§5.6).
+pub(crate) const MS_SPEED_SAMPLE: u64 = 1000;
 pub(crate) const SPEED_SAMPLES_GRAPH: usize = 300;
 
 // ---- file kinds ------------------------------------------------------------
@@ -949,6 +968,37 @@ mod tests {
                 TEXT,
                 &[],
             );
+
+            // A banner's small buttons sit on its tint: their labels and
+            // glyphs under the pointer, and their edges.
+            let on_tint = three(t, ["tint", "tint+hover", "tint+pressed"], tint);
+            check(
+                &mut gaps,
+                tint_name,
+                &[("text_primary", t.text_primary)],
+                &on_tint,
+                TEXT,
+                &[],
+            );
+            check(
+                &mut gaps,
+                tint_name,
+                &[
+                    ("border_strong", t.border_strong),
+                    ("focus_ring", t.focus_ring),
+                ],
+                &on_tint,
+                EDGE,
+                &[],
+            );
+            check(
+                &mut gaps,
+                tint_name,
+                &[("border_control", t.border_control)],
+                &on_tint[..1],
+                EDGE,
+                &[],
+            );
         }
 
         // Selected text in a field.
@@ -981,6 +1031,16 @@ mod tests {
             name,
             &[("text_disabled", t.text_disabled)],
             &[chrome[0], sheet[0], raised[0], field],
+            DISABLED,
+            &[],
+        );
+        // The one exception: the chosen segment of a disabled segmented
+        // control keeps its fill. Those controls are in settings, on the sheet.
+        check(
+            &mut gaps,
+            name,
+            &[("text_disabled", t.text_disabled)],
+            &[sheet[2]],
             DISABLED,
             &[],
         );

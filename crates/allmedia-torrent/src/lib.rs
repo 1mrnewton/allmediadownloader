@@ -45,6 +45,8 @@ pub mod magnet;
 pub mod metainfo;
 pub mod peer;
 mod peer_id;
+pub mod picker;
+pub mod storage;
 pub mod tracker;
 
 pub use info_hash::{InfoHash, ParseInfoHashError};

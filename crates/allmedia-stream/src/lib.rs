@@ -37,8 +37,10 @@
 //! The crate needs a tokio runtime. It keeps no global state and installs
 //! no logger.
 
+pub mod aes;
 mod container;
 mod control;
+pub mod dash;
 mod disk;
 mod error;
 mod estimate;

@@ -1,6 +1,6 @@
 [package]
 name = "allmedia-hls"
-description = "HLS playlist parser (RFC 8216): master and media playlists as typed data, links resolved, protection reported. No I/O."
+description = "HLS playlist parser (RFC 8216): master and media playlists as typed data, links resolved, protection reported, AES-128 segments decrypted. No I/O."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

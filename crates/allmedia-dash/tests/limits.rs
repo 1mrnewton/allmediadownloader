@@ -1,0 +1,291 @@
+//! The limits that keep a hostile or broken manifest small.
+
+#![allow(clippy::unwrap_used)]
+
+use std::time::{Duration, Instant};
+
+use allmedia_dash::{DashError, Limits, Manifest, Url, parse, parse_with};
+
+fn address() -> Url {
+    Url::parse("https://media.example/a/m.mpd").unwrap()
+}
+
+/// A manifest of ten thousand million seconds with this description.
+fn long(description: &str) -> String {
+    format!(
+        "<MPD mediaPresentationDuration='PT10000000000S'><Period><AdaptationSet>{description}\
+         <Representation id='v'/></AdaptationSet></Period></MPD>"
+    )
+}
+
+fn timeline(entries: &str) -> String {
+    format!(
+        "<SegmentTemplate timescale='100' media='$Time$'><SegmentTimeline>{entries}\
+         </SegmentTimeline></SegmentTemplate>"
+    )
+}
+
+fn count(manifest: &Manifest) -> usize {
+    let encoding = &manifest.periods[0].adaptation_sets[0].representations[0];
+    encoding.segments().unwrap().len()
+}
+
+/// Every refusal for size must come at once.
+fn quickly<T>(work: impl FnOnce() -> T) -> T {
+    let start = Instant::now();
+    let result = work();
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(1), "took {took:?}");
+    result
+}
+
+#[test]
+fn the_defaults() {
+    let limits = Limits::default();
+    assert_eq!(limits.max_segments, 100_000);
+    assert_eq!(limits.max_entries, 10_000);
+    assert_eq!(limits.max_elements, 500_000);
+    assert_eq!(limits.max_depth, 64);
+    assert_eq!(limits.max_attribute_bytes, 65_536);
+    assert_eq!(Limits::MAX_ATTRIBUTES, 128);
+    assert_eq!(Limits::MAX_LINK_BYTES, 8192);
+}
+
+#[test]
+fn a_million_million_segments_from_one_attribute() {
+    let refused = Err(DashError::TooManySegments { limit: 100_000 });
+    for description in [
+        // 10^10 seconds in hundredths.
+        "<SegmentTemplate timescale='100' duration='1' media='$Number$'/>".to_owned(),
+        "<SegmentTemplate media='$Number$' endNumber='1000000000000'/>".to_owned(),
+        timeline("<S d='1' r='999999999999'/>"),
+        timeline("<S d='1' r='18446744073709551615'/>"),
+        timeline("<S d='1' r='-1'/>"),
+        timeline("<S t='0' d='1' r='-1'/><S t='1000000000000' d='1'/>"),
+    ] {
+        let text = long(&description);
+        assert_eq!(
+            quickly(|| parse(&text, &address())),
+            refused,
+            "{description}"
+        );
+    }
+}
+
+#[test]
+fn a_limit_as_high_as_it_goes_still_builds_nothing() {
+    // What is counted is not made: the list of a million million segments
+    // takes no more room than that of one.
+    let limits = Limits {
+        max_segments: usize::MAX,
+        ..Limits::default()
+    };
+    let text = long("<SegmentTemplate timescale='100' duration='1' media='$Number$'/>");
+    let manifest = quickly(|| parse_with(&text, &address(), &limits)).unwrap();
+    assert_eq!(count(&manifest), 1_000_000_000_000);
+    let encoding = &manifest.periods[0].adaptation_sets[0].representations[0];
+    let first = encoding.segments().unwrap().next().unwrap().unwrap();
+    assert_eq!(first.url.as_str(), "https://media.example/a/1");
+}
+
+#[test]
+fn the_segment_limit_is_exact_and_the_callers_to_set() {
+    let limits = Limits {
+        max_segments: 4,
+        ..Limits::default()
+    };
+    let read = |description: &str| {
+        let text = format!(
+            "<MPD mediaPresentationDuration='PT10S'><Period><AdaptationSet>{description}\
+             <Representation id='v'/></AdaptationSet></Period></MPD>"
+        );
+        parse_with(&text, &address(), &limits).map(|manifest| count(&manifest))
+    };
+    let refused = Err(DashError::TooManySegments { limit: 4 });
+    let list = |entries: usize| {
+        let entries = "<SegmentURL media='a'/>".repeat(entries);
+        format!("<SegmentList>{entries}</SegmentList>")
+    };
+    assert_eq!(read(&list(4)), Ok(4));
+    assert_eq!(read(&list(5)), refused);
+    let by_time = |r: usize| timeline(&format!("<S d='1' r='{r}'/>"));
+    assert_eq!(read(&by_time(3)), Ok(4));
+    assert_eq!(read(&by_time(4)), refused);
+    let by_number = |timescale: usize| {
+        format!("<SegmentTemplate timescale='{timescale}' duration='10' media='$Number$'/>")
+    };
+    assert_eq!(read(&by_number(4)), Ok(4));
+    assert_eq!(read(&by_number(5)), refused);
+}
+
+#[test]
+fn periods_sets_and_encodings_are_counted_together() {
+    let text = |sets: usize, encodings: usize| {
+        let set = format!(
+            "<AdaptationSet>{}</AdaptationSet>",
+            "<Representation/>".repeat(encodings)
+        );
+        format!(
+            "<MPD><BaseURL>v</BaseURL><Period>{}</Period></MPD>",
+            set.repeat(sets)
+        )
+    };
+    let limits = Limits {
+        max_entries: 7,
+        ..Limits::default()
+    };
+    assert!(parse_with(&text(2, 2), &address(), &limits).is_ok());
+    let refused = Err(DashError::TooManyEntries { limit: 7 });
+    assert_eq!(parse_with(&text(2, 3), &address(), &limits), refused);
+    assert_eq!(parse_with(&text(7, 0), &address(), &limits), refused);
+    let periods = format!("<MPD>{}</MPD>", "<Period/>".repeat(8));
+    assert_eq!(parse_with(&periods, &address(), &limits), refused);
+
+    assert!(parse(&text(1, 9_998), &address()).is_ok());
+    assert_eq!(
+        parse(&text(1, 9_999), &address()),
+        Err(DashError::TooManyEntries { limit: 10_000 })
+    );
+}
+
+#[test]
+fn links_are_measured_after_they_are_resolved() {
+    let too_long = DashError::LinkTooLong { line: 2 };
+    let described = |description: &str| {
+        format!(
+            "<MPD mediaPresentationDuration='PT40S'><Period><AdaptationSet><Representation>\n\
+             {description}</Representation></AdaptationSet></Period></MPD>"
+        )
+    };
+    let read = |description: &str| {
+        let manifest = parse(&described(description), &address())?;
+        let encoding = &manifest.periods[0].adaptation_sets[0].representations[0];
+        let segments = encoding.segments()?;
+        segments.collect::<Result<Vec<_>, _>>()
+    };
+    let half = "x".repeat(Limits::MAX_LINK_BYTES / 2);
+    let folder = format!("<BaseURL>{half}/</BaseURL>");
+    // Four bytes that become twelve in a link.
+    let wide = "\u{1f600}".repeat(1000);
+    for link in [half.as_str(), wide.as_str()] {
+        for outer in ["", folder.as_str()] {
+            let expected = outer.is_empty() && link == half;
+            for description in [
+                format!("{outer}<SegmentTemplate media='{link}$Number$' duration='4'/>"),
+                format!("{outer}<SegmentList><SegmentURL media='{link}'/></SegmentList>"),
+            ] {
+                match read(&description) {
+                    Ok(_) => assert!(expected),
+                    Err(error) => assert!(!expected && error == too_long, "{error}"),
+                }
+            }
+        }
+    }
+
+    // The limit is exact.
+    let room = Limits::MAX_LINK_BYTES - "https://media.example/a/".len();
+    let numbered = |length: usize| {
+        let name = "x".repeat(length);
+        format!("<SegmentTemplate media='{name}$Number$' duration='4'/>")
+    };
+    // Ten segments, and the last has a number of two digits.
+    assert_eq!(read(&numbered(room - 2)).unwrap().len(), 10);
+    let manifest = parse(&described(&numbered(room - 1)), &address()).unwrap();
+    let encoding = &manifest.periods[0].adaptation_sets[0].representations[0];
+    let segments: Vec<_> = encoding.segments().unwrap().collect();
+    assert!(segments[..9].iter().all(Result::is_ok));
+    assert_eq!(segments[9..], [Err(too_long.clone())]);
+    let list = |length: usize| {
+        let name = "x".repeat(length);
+        format!("<SegmentList><SegmentURL media='{name}'/></SegmentList>")
+    };
+    let longest = read(&list(room)).unwrap().remove(0);
+    assert_eq!(longest.url.as_str().len(), Limits::MAX_LINK_BYTES);
+    assert_eq!(read(&list(room + 1)), Err(too_long));
+}
+
+#[test]
+fn a_doctype_with_nested_entities_is_refused() {
+    let mut text = String::from("<?xml version='1.0'?>\n<!DOCTYPE MPD [\n<!ENTITY a0 'ha'>\n");
+    for level in 1..60 {
+        let inner = format!("&a{};", level - 1).repeat(10);
+        text.push_str(&format!("<!ENTITY a{level} '{inner}'>\n"));
+    }
+    text.push_str("]>\n<MPD><Period id='&a59;'/></MPD>");
+    assert_eq!(
+        quickly(|| parse(&text, &address())),
+        Err(DashError::Doctype { line: 2 })
+    );
+}
+
+#[test]
+fn elements_nested_very_deep() {
+    let deep = |depth: usize, name: &str| {
+        format!(
+            "<MPD><Period>{}{}</Period></MPD>",
+            format!("<{name}>").repeat(depth),
+            format!("</{name}>").repeat(depth)
+        )
+    };
+    for name in ["a", "Period", "AdaptationSet"] {
+        let text = deep(100_000, name);
+        assert_eq!(
+            quickly(|| parse(&text, &address())),
+            Err(DashError::TooDeep { limit: 64 })
+        );
+        // The depth itself is harmless: nothing here calls itself.
+        let limits = Limits {
+            max_depth: usize::MAX,
+            ..Limits::default()
+        };
+        assert!(parse_with(&text, &address(), &limits).is_ok());
+    }
+    let unclosed = "<MPD>".repeat(100_000);
+    assert_eq!(
+        parse(&unclosed, &address()),
+        Err(DashError::TooDeep { limit: 64 })
+    );
+}
+
+#[test]
+fn elements_and_attributes() {
+    let text = format!("<MPD><Period>{}</Period></MPD>", "<S/>".repeat(499_999));
+    assert_eq!(
+        parse(&text, &address()),
+        Err(DashError::TooManyElements { limit: 500_000 })
+    );
+    let text = format!("<MPD><Period id='{}'/></MPD>", "x".repeat(65_537));
+    assert_eq!(
+        parse(&text, &address()),
+        Err(DashError::AttributesTooLarge { line: 1 })
+    );
+}
+
+/// A long timeline on a set, and as many encodings as may be: what they
+/// share is neither copied nor gone through again for each.
+#[test]
+fn many_encodings_share_one_long_timeline() {
+    let entries = "<S d='1'/>".repeat(100_000);
+    let list = "<SegmentURL media='a' mediaRange='0-1'/>".repeat(100_000);
+    let encodings = "<Representation id='v'/>".repeat(9_000);
+    let several = "<SegmentTemplate timescale='7'/>";
+    for (description, inner) in [
+        (timeline(&entries), String::new()),
+        (timeline(&entries), several.to_owned()),
+        (format!("<SegmentList>{list}</SegmentList>"), String::new()),
+    ] {
+        let encodings = if inner.is_empty() {
+            encodings.clone()
+        } else {
+            format!("<Representation id='v'>{inner}</Representation>").repeat(9_000)
+        };
+        let text = format!(
+            "<MPD><Period><AdaptationSet>{description}{encodings}</AdaptationSet></Period></MPD>"
+        );
+        let start = Instant::now();
+        let manifest = parse(&text, &address()).unwrap();
+        // Going through 900 million entries would take far longer.
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert_eq!(count(&manifest), 100_000);
+    }
+}

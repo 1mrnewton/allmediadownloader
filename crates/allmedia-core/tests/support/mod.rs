@@ -284,6 +284,7 @@ pub(crate) fn mp4(id: &str, height: u32, url: Url) -> Format {
         kind: FormatKind::Muxed,
         protocol: Protocol::Http,
         url,
+        track: None,
         ext: "mp4".into(),
         vcodec: None,
         acodec: None,
