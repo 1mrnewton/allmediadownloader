@@ -29,10 +29,21 @@ fn depth(value: &Value<'_>) -> usize {
     }
 }
 
+/// What one input turned out to be.
+struct Outcome {
+    /// It is bencode.
+    decoded: bool,
+    /// It is a torrent.
+    torrent: bool,
+    /// It is a torrent with more than one file to write.
+    several_files: bool,
+    /// It is a torrent with padding in it.
+    padding: bool,
+}
+
 /// Runs one input through everything that reads bytes and checks what comes
-/// back. Returns whether it decoded as bencode and whether it read as a
-/// torrent.
-fn check(input: &[u8]) -> (bool, bool) {
+/// back.
+fn check(input: &[u8]) -> Outcome {
     let decoded = bencode::decode(input);
     if let Ok(value) = &decoded {
         assert!(depth(value) <= MAX_DEPTH);
@@ -73,7 +84,16 @@ fn check(input: &[u8]) -> (bool, bool) {
         check_info(&info);
         assert_eq!(info.as_bytes(), input);
     }
-    (decoded.is_ok(), torrent.is_ok())
+    let files = torrent
+        .as_ref()
+        .map_or(&[][..], |torrent| torrent.info().files());
+    let padding = files.iter().filter(|file| file.is_padding()).count();
+    Outcome {
+        decoded: decoded.is_ok(),
+        torrent: torrent.is_ok(),
+        several_files: files.len() - padding > 1,
+        padding: padding > 0,
+    }
 }
 
 /// The promises an accepted info dictionary makes.
@@ -190,7 +210,7 @@ fn hashes(count: u64) -> Vec<u8> {
 fn torrent(random: &mut Random) -> Vec<u8> {
     const NAMES: &[&[u8]] = &[
         b"name", b"a b.iso", b"", b".", b"..", b"/abs", b"a/b", b"a\\b", b"C:", b"nul", b"x.",
-        b"caf\xe9", b"\0",
+        b"caf\xe9", b"\0", b"\x95\\",
     ];
     const PARTS: &[&[u8]] = &[
         b"a",
@@ -212,6 +232,10 @@ fn torrent(random: &mut Random) -> Vec<u8> {
         b"a_b",
         b"x ",
         b"\xff",
+        b"\xfe",
+        b"%FF",
+        b"\x95\\",
+        b"\x95/",
         b"a\0",
         b"README",
         b"readme",
@@ -315,17 +339,84 @@ fn torrent(random: &mut Random) -> Vec<u8> {
     Item::dict(top).encode()
 }
 
+/// A torrent of several files that is right in everything but, now and then,
+/// its paths: names in older encodings, some of them the same once shown,
+/// names that are one name on disk, and padding with and without a path.
+fn file_list(random: &mut Random) -> Vec<u8> {
+    const NAMES: &[&[u8]] = &[b"name", b"caf\xe9", b"\x95\\\x8e\x86"];
+    const PARTS: &[&[u8]] = &[
+        b"a",
+        b"b",
+        b"dir",
+        b"file.txt",
+        b"con",
+        b"a:b",
+        b"a_b",
+        b"x ",
+        b"%FF",
+        // Not UTF-8: Latin-1, Windows-1251 and Shift-JIS.
+        b"\xff",
+        b"\xfe",
+        b"caf\xe9",
+        b"\xcf\xe5",
+        b"\xd1\xeb",
+        b"\x95\\",
+        b"\x95|",
+        b"\x95_",
+    ];
+    const LENGTHS: &[u64] = &[0, 1, 5, 100, 16384, 40000];
+    const PIECE_LENGTH: u64 = 16384;
+
+    let mut files = Vec::new();
+    let mut total = 0;
+    for _ in 0..2 + random.below(5) {
+        // Padding runs up to the next piece, as in a hybrid torrent.
+        let short = total % PIECE_LENGTH;
+        let padding = short != 0 && random.one_in(3);
+        let length = if padding {
+            PIECE_LENGTH - short
+        } else {
+            *random.pick(LENGTHS)
+        };
+        total += length;
+        let mut file = vec![("length", Item::from(length as i64))];
+        if padding {
+            file.push(("attr", Item::from("p")));
+            if !random.one_in(3) {
+                let path = [Item::from(".pad"), Item::from(length.to_string())];
+                file.push(("path", Item::list(path)));
+            }
+        } else {
+            let parts = 1 + usize::from(random.one_in(3));
+            let path = (0..parts).map(|_| Item::from(*random.pick(PARTS)));
+            file.push(("path", Item::list(path)));
+        }
+        files.push(Item::dict(file));
+    }
+    let info = Item::dict([
+        ("name", Item::from(*random.pick(NAMES))),
+        ("piece length", Item::from(PIECE_LENGTH as i64)),
+        ("pieces", Item::from(hashes(total.div_ceil(PIECE_LENGTH)))),
+        ("files", Item::list(files)),
+    ]);
+    Item::dict([("info", info)]).encode()
+}
+
 #[test]
 fn random_and_damaged_input_never_panics() {
     let mut random = Random::new(0x0068_6f73_7469_6c65);
     let mut inputs = 0;
     let mut decoded = 0;
     let mut torrents = 0;
+    let mut several_files = 0;
+    let mut padded = 0;
     let mut run = |input: &[u8]| {
-        let (as_bencode, as_torrent) = check(input);
+        let outcome = check(input);
         inputs += 1;
-        decoded += usize::from(as_bencode);
-        torrents += usize::from(as_torrent);
+        decoded += usize::from(outcome.decoded);
+        torrents += usize::from(outcome.torrent);
+        several_files += usize::from(outcome.several_files);
+        padded += usize::from(outcome.padding);
     };
 
     for _ in 0..3000 {
@@ -339,8 +430,14 @@ fn random_and_damaged_input_never_panics() {
         damage(&mut random, &mut bytes);
         run(&bytes);
     }
-    for _ in 0..4000 {
+    for _ in 0..3000 {
         let mut bytes = torrent(&mut random);
+        run(&bytes);
+        damage(&mut random, &mut bytes);
+        run(&bytes);
+    }
+    for _ in 0..1000 {
+        let mut bytes = file_list(&mut random);
         run(&bytes);
         damage(&mut random, &mut bytes);
         run(&bytes);
@@ -351,6 +448,8 @@ fn random_and_damaged_input_never_panics() {
     assert!(decoded > 5000, "{decoded} inputs decoded");
     assert!(decoded < inputs - 5000, "{decoded} inputs decoded");
     assert!(torrents > 300, "{torrents} torrents accepted");
+    assert!(several_files > 300, "{several_files} with several files");
+    assert!(padded > 100, "{padded} with padding");
 }
 
 #[test]
