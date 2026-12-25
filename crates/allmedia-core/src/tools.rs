@@ -266,6 +266,19 @@ fn wanted(parts: &[PartShape]) -> &'static [Container] {
     }
 }
 
+/// The containers for a result that turns out to hold something else than
+/// these parts were to bring, the best first. With a picture they are the
+/// ones that were asked about; sound has more homes.
+pub(crate) fn containers_instead(parts: &[PartShape]) -> Vec<Container> {
+    use Container as C;
+    let mut streams = parts.iter().flat_map(|part| &part.streams);
+    if streams.any(|stream| stream.kind() == StreamKind::Video) {
+        wanted(parts).to_vec()
+    } else {
+        vec![C::M4a, C::Mp3, C::Ogg, C::Mkv]
+    }
+}
+
 /// Stands in for where a part comes from while it is only talked about.
 #[derive(Debug)]
 struct Nowhere;

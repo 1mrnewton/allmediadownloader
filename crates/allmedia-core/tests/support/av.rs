@@ -16,8 +16,8 @@ use allmedia_extract::{
     types::{Format, FormatKind, Protocol},
 };
 use allmedia_media::{
-    BoxFuture, CancelToken, MediaBackend, MediaError, MediaOp, MediaOutput, OpSpec, ProgressSink,
-    Support,
+    AudioCodec, BoxFuture, CancelToken, Container, MediaBackend, MediaError, MediaOp, MediaOutput,
+    OpSpec, ProgressSink, StreamDesc, Support,
 };
 use allmedia_media_cutlass::CutlassBackend;
 use allmedia_testkit::Server;
@@ -280,11 +280,16 @@ impl MediaBackend for Gate {
 /// Stands in for ffmpeg: takes everything, lays its inputs end to end, and
 /// remembers what it was asked to do.
 #[derive(Clone, Default)]
-pub(crate) struct Tape(Arc<Mutex<Vec<String>>>);
+pub(crate) struct Tape(Arc<Mutex<Vec<String>>>, Option<AudioCodec>);
 
 impl Tape {
     pub(crate) fn done(&self) -> Vec<String> {
         self.0.lock().unwrap().clone()
+    }
+
+    /// One that finds sound alone in every file, in this codec.
+    pub(crate) fn finds_only(codec: AudioCodec) -> Self {
+        Self(Arc::default(), Some(codec))
     }
 
     /// Cutlass first, then this, as in the app.
@@ -301,8 +306,14 @@ impl MediaBackend for Tape {
         "ffmpeg"
     }
 
-    fn supports(&self, _: &OpSpec) -> Support {
-        Support::Yes
+    fn supports(&self, spec: &OpSpec) -> Support {
+        let aac = StreamDesc::audio(AudioCodec::Aac).codec;
+        match spec.out {
+            Container::M4a if spec.inputs.iter().any(|s| s.codec != aac) => {
+                Support::no("M4A files hold AAC")
+            }
+            _ => Support::Yes,
+        }
     }
 
     fn run<'a>(
@@ -313,6 +324,13 @@ impl MediaBackend for Tape {
     ) -> BoxFuture<'a, Result<MediaOutput, MediaError>> {
         Box::pin(async move {
             self.0.lock().unwrap().push(op.spec().to_string());
+            if let Some(codec) = self.1 {
+                let found = StreamDesc::audio(codec);
+                if op.spec().inputs.iter().any(|s| s.codec != found.codec) {
+                    let path = op.input_paths()[0];
+                    return Err(MediaError::unfit(path, "it is something else", vec![found]));
+                }
+            }
             let read = |path: &&Path| std::fs::read(path).unwrap();
             let whole: Vec<u8> = op.input_paths().iter().flat_map(read).collect();
             std::fs::write(&op.out().path, whole).unwrap();

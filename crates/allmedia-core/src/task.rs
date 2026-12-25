@@ -25,7 +25,7 @@ use crate::{
     pick::choice_gone,
     saved::Saved,
     source::{NoFreshLink, PageLinks, PageSource},
-    tools::{Kit, finish as finish_as},
+    tools::{Kit, PartShape, containers_instead, finish as finish_as},
 };
 
 /// How many names one run tries for its file. Each one but the last was free
@@ -406,6 +406,7 @@ impl JobTask {
         let merging = parts.len() > 1;
         let how = finish_as(parts.len(), container);
         let guessed = parts.iter().any(|part| part.shape.is_guess);
+        let shapes: Vec<PartShape> = parts.iter().map(|part| part.shape.clone()).collect();
         let kinds = |part: &Part| part.shape.streams.iter().map(StreamDesc::kind).collect();
         let said: Vec<Vec<StreamKind>> = parts.iter().map(kinds).collect();
         let mut inputs = Vec::with_capacity(parts.len());
@@ -416,6 +417,7 @@ impl JobTask {
         let mut assembly = Assembly::new(inputs, how, dest, work.clone());
         assembly.options.files.connections = self.connections;
         assembly.options.guessed = guessed;
+        assembly.options.other_containers = containers_instead(&shapes);
         // The actor removes the folder once it has stored the success.
         assembly.options.keep_note = true;
         let mut resume = match &self.resume {

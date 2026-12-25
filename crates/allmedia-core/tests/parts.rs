@@ -12,7 +12,7 @@ use allmedia_core::{
     JobState, JobView,
 };
 use allmedia_extract::types::Format;
-use allmedia_media::MediaError;
+use allmedia_media::{AudioCodec, MediaError};
 use allmedia_store::{JobRecord, ProgressUpdate, Store};
 use allmedia_testkit::{Page, Server, ServerConfig, serve, serve_pages_logged};
 use support::{av::*, *};
@@ -604,6 +604,160 @@ async fn a_wrong_guess_is_put_right_with_the_real_ffmpeg() {
         .add_body(VIDEO, fixture("rotated.mp4"), "\"turned\"");
     let id = s.add().await;
     s.completes(id).await;
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_without_a_description_is_what_its_pieces_say() {
+    let list = "#EXTM3U\n#EXT-X-TARGETDURATION:9\n#EXTINF:9,\n0.mp3\n#EXT-X-ENDLIST\n";
+    let segment = [b"\xff\xfb\x90\x64".to_vec(), vec![0x55; 413]].concat();
+    let segment = segment.repeat(20);
+    let tape = Tape::finds_only(AudioCodec::Mp3);
+    let mut s = Setup::new("parts-bare", gated(&Gate::default())).await;
+    s.server.add_body("/0.mp3", segment.clone(), "\"s\"");
+    s.server.add_body("/index.m3u8", list.into(), "\"l\"");
+    let link = s.server.url_for("/index.m3u8");
+
+    // Cutlass has no use for it, whatever it is.
+    let id = s.core.add(AddRequest::new(link.clone())).await.unwrap();
+    expect_failure(&s.core, id, FailureKind::NeedsFfmpeg).await;
+    assert_eq!(s.requests_to("/0.mp3"), 0);
+    s.core.remove(id, true).await.unwrap();
+    s.cfg.media = Some(tape.behind_cutlass());
+    s.restart().await;
+
+    // The bare link is taken for a video, and for no container.
+    let id = s.core.add(AddRequest::new(link.clone())).await.unwrap();
+    let done = s.completes(id).await;
+    assert_eq!(std::fs::read(done.dest.unwrap()).unwrap(), segment);
+    assert_eq!(done.name, "index.mp4");
+    assert_eq!(
+        tape.done(),
+        [
+            "join segments of H.264 + AAC into MP4",
+            "join segments of MP3 into MP4"
+        ]
+    );
+    s.core.remove(id, true).await.unwrap();
+
+    // Sound that nobody said the codec of. M4A can't hold it.
+    s.offer(vec![Format {
+        protocol: allmedia_extract::types::Protocol::Hls,
+        acodec: None,
+        ..aac("sound", link)
+    }]);
+    let id = s.add().await;
+    let done = s.completes(id).await;
+    assert_eq!(done.name, "Sunset.mp3");
+    assert_eq!(s.files(), ["Sunset.mp3"]);
+    s.core.remove(id, true).await.unwrap();
+    assert_eq!(s.files(), [""; 0]);
+    s.core.shutdown().await.unwrap();
+}
+
+/// Has ffmpeg make a stream, and gives the playlist's text and the segments,
+/// which it names after their numbers.
+fn made_stream(dir: &std::path::Path, args: &[&str], ext: &str) -> (String, Vec<Vec<u8>>) {
+    std::fs::create_dir_all(dir).unwrap();
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-v", "error"])
+        .args(args)
+        .args([
+            "-f",
+            "segment",
+            "-segment_time",
+            "1",
+            "-segment_list",
+            "index.m3u8",
+        ])
+        .arg(format!("%d.{ext}"))
+        .current_dir(dir)
+        .status();
+    assert!(made.unwrap().success());
+    let list = std::fs::read_to_string(dir.join("index.m3u8")).unwrap();
+    let count = list.matches("#EXTINF").count();
+    let segments = (0..count).map(|n| std::fs::read(dir.join(format!("{n}.{ext}"))).unwrap());
+    (list, segments.collect())
+}
+
+/// The codecs of a file's streams, by ffprobe.
+fn codecs(file: &std::path::Path) -> Vec<String> {
+    let found = std::process::Command::new("ffprobe")
+        .args(["-v", "error", "-show_entries", "stream=codec_name"])
+        .args(["-of", "csv=p=0"])
+        .arg(file)
+        .output()
+        .unwrap();
+    let mut found: Vec<_> = (String::from_utf8(found.stdout).unwrap())
+        .split_whitespace()
+        .map(|codec| codec.trim_end_matches(',').to_owned())
+        .collect();
+    found.sort();
+    found
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ffmpeg"]
+async fn a_stream_without_a_description_becomes_one_file_with_the_real_ffmpeg() {
+    const SINE: [&str; 4] = ["-f", "lavfi", "-i", "sine=d=4"];
+    const PICTURE: [&str; 8] = [
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=d=4:s=160x120:r=25",
+        "-c:v",
+        "libx264",
+        "-g",
+        "25",
+    ];
+    let s = Setup::new("parts-bare-real", |cfg| cfg.media = None).await;
+    let sound = |codec| [&SINE[..], &["-c:a", codec]].concat();
+    let both = |codec| [&SINE[..], &PICTURE, &["-c:a", codec]].concat();
+    let streams = [
+        ("aac", sound("aac"), "aac", &["aac"][..]),
+        ("mp3", sound("libmp3lame"), "mp3", &["mp3"]),
+        ("ts-aac", both("aac"), "ts", &["aac", "h264"]),
+        ("ts-ac3", both("ac3"), "ts", &["ac3", "h264"]),
+        ("ts-mp2", both("mp2"), "ts", &["h264", "mp2"]),
+    ];
+    for (name, args, ext, wanted) in streams {
+        let (list, segments) = made_stream(&s.dir.join(name), &args, ext);
+        assert!(segments.len() > 2, "{list}");
+        for (n, segment) in segments.into_iter().enumerate() {
+            let path = format!("/{name}/{n}.{ext}");
+            s.server.add_body(&path, segment, "\"s\"");
+        }
+        let path = format!("/{name}/index.m3u8");
+        s.server.add_body(&path, list.into(), "\"l\"");
+        let link = s.server.url_for(&path);
+
+        // The bare link.
+        let id = s.core.add(AddRequest::new(link.clone())).await.unwrap();
+        let done = s.completes(id).await;
+        let file = done.dest.unwrap();
+        assert_eq!(codecs(&file), wanted, "{name}");
+        let made = if name == "ts-mp2" { "mkv" } else { "mp4" };
+        assert_eq!(file.extension().unwrap(), made, "{name}");
+        assert_eq!(s.files(), [done.name], "{name}");
+        s.core.remove(id, true).await.unwrap();
+        assert_eq!(s.files(), [""; 0], "{name}");
+
+        // As a sound of a page, which does not say its codec.
+        if let [codec] = wanted {
+            s.offer(vec![Format {
+                protocol: allmedia_extract::types::Protocol::Hls,
+                acodec: None,
+                ..aac("sound", link)
+            }]);
+            let page = format!("{}/watch/{name}", s.server.base);
+            let id = s.core.add(AddRequest::new(page)).await.unwrap();
+            let done = s.completes(id).await;
+            let ext = if *codec == "mp3" { "mp3" } else { "m4a" };
+            assert_eq!(done.name, format!("Sunset.{ext}"));
+            assert_eq!(codecs(&done.dest.unwrap()), wanted);
+            s.core.remove(id, true).await.unwrap();
+        }
+    }
     s.core.shutdown().await.unwrap();
 }
 

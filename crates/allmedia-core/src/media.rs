@@ -349,26 +349,22 @@ async fn settle(
             return Err(StreamError::Live.into());
         }
         let request = stream_request(format_request(info, format, link));
-        let pieces = read_playlist(kit, request, format.kind.has_video()).await?;
+        let pieces = read_playlist(kit, request).await?;
         playlists.add(format, pieces);
     }
 }
 
 /// What the playlist of a stream says about its pieces, before one of them
 /// is downloaded.
-async fn read_playlist(
-    kit: &Kit,
-    request: StreamRequest,
-    has_video: bool,
-) -> Result<Pieces, StreamError> {
+async fn read_playlist(kit: &Kit, request: StreamRequest) -> Result<Pieces, StreamError> {
     use allmedia_stream::Plan;
     match allmedia_stream::plan(&kit.net, &request, &Limits::default()).await {
         Ok(Plan::Master(_)) => Ok(Pieces::No(unlisted_stream())),
         // Not every page says that it is live.
         Ok(Plan::Media(media)) if media.is_live => Ok(Pieces::No(StreamError::Live.into())),
         Ok(Plan::Media(media)) if media.has_init => Ok(Pieces::In(Some(Container::Mp4))),
-        Ok(Plan::Media(_)) if has_video => Ok(Pieces::In(Some(Container::Ts))),
-        // A transport stream, or bare AAC or MP3.
+        // A transport stream, or bare AAC or MP3. A format that is taken to
+        // have a picture may be sound alone: nobody may have said.
         Ok(Plan::Media(_)) => Ok(Pieces::In(None)),
         // This can be otherwise in a minute. Another format is for good, so
         // it is not taken because of this.
