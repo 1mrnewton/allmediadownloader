@@ -31,6 +31,8 @@ enum Fault {
     WritesBeforeCancel,
     /// Leaves its temporary file next to the output.
     LeavesTemp,
+    /// Makes a folder to work in next to the output and never removes it.
+    LeavesTempFolder,
     /// Says the output is somewhere else.
     WrongPath,
     /// Says the output is another container.
@@ -114,6 +116,11 @@ impl Toy {
                 }
             }
             _ => {}
+        }
+
+        if fault == Fault::LeavesTempFolder {
+            let folder = out.path.with_file_name("work");
+            fs::create_dir(&folder).map_err(|e| MediaError::io(&folder, e))?;
         }
 
         // The contract: write under another name, then rename.
@@ -382,6 +389,15 @@ fn a_temporary_file_left_behind_fails() {
     assert_eq!(
         verdict(Fault::LeavesTemp, "leaves-temp"),
         ".clip.mp4.part was left behind"
+    );
+}
+
+#[test]
+fn a_temporary_folder_left_behind_fails() {
+    // The folder is empty: there is no file in it to give it away.
+    assert_eq!(
+        verdict(Fault::LeavesTempFolder, "leaves-temp-folder"),
+        "the folder work was left behind"
     );
 }
 
