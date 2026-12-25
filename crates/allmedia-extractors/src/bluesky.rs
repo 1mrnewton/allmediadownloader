@@ -1,6 +1,8 @@
 //! Bluesky posts (bsky.app). See `docs/extractors/bluesky.md`.
 
-use allmedia_extract::{BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url};
+use allmedia_extract::{
+    BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, util::link,
+};
 use serde_json::Value;
 
 const ID: &str = "bluesky";
@@ -104,6 +106,9 @@ fn from_thread(thread: &Value, asked: &Url) -> Result<Extraction, ExtractError> 
     if !post["record"].is_object() {
         return Err(ExtractError::parse(ID, "no post in the thread"));
     }
+    if let Some(to) = link(&post["embed"]["external"]["uri"]) {
+        return Ok(Extraction::Redirect(to));
+    }
     Err(ExtractError::NoMedia(asked.clone()))
 }
 
@@ -156,6 +161,8 @@ mod tests {
         }
     }
 
+    const LINK: &str = include_str!("../tests/fixtures/bluesky-link.json");
+
     fn json(s: &str) -> Value {
         serde_json::from_str(s).expect("json")
     }
@@ -166,6 +173,14 @@ mod tests {
     }
 
     #[test]
+    fn a_link_to_another_site_is_handed_over() {
+        assert!(matches!(
+            parse(&json(LINK)),
+            Ok(Extraction::Redirect(to)) if to.as_str() == "https://video.example/watch/42"
+        ));
+    }
+
+    #[test]
     fn failures() {
         for kind in ["notFoundPost", "blockedPost"] {
             let thread = serde_json::json!({
@@ -173,6 +188,10 @@ mod tests {
             });
             assert!(matches!(parse(&thread), Err(ExtractError::NotFound)));
         }
+
+        let mut words_only = json(LINK);
+        words_only["thread"]["post"]["embed"] = Value::Null;
+        assert!(matches!(parse(&words_only), Err(ExtractError::NoMedia(_))));
 
         let err = parse(&json("{}")).expect_err("unknown shape");
         assert!(err.to_string().contains("may need an update"), "{err}");
