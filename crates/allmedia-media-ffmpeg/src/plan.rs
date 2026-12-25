@@ -183,6 +183,13 @@ pub(crate) struct Track {
     work: Work,
 }
 
+impl Track {
+    /// The number of the input it comes from.
+    pub(crate) fn input(&self) -> usize {
+        self.input
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Work {
     Copy,

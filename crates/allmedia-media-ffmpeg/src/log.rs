@@ -14,7 +14,7 @@
 //! description, for one. So it may be shown, but nothing is concluded from
 //! it.
 
-use std::{collections::VecDeque, io::Read};
+use std::{collections::VecDeque, io::Read, path::Path};
 
 /// How many lines are kept, and how much of each. A program can write
 /// without end, and what matters is said last.
@@ -65,6 +65,10 @@ pub(crate) struct Log {
     lines: VecDeque<(Level, String)>,
     /// Set when ffmpeg said that an input ended before it should.
     cut_short: bool,
+    /// Set when ffmpeg said that it can't make sense of a packet it was to
+    /// copy, with the output's stream the packet was for, when it said that.
+    damaged: bool,
+    damaged_stream: Option<usize>,
     /// Whether the last line was chatter, which a line without a level goes
     /// on with.
     in_chatter: bool,
@@ -83,6 +87,9 @@ impl Log {
             && (text.ends_with(": partial file")
                 || text.starts_with("File ended prematurely")
                 || text.starts_with("Truncating packet"));
+        if level == Level::Error {
+            self.look_for_damage(text);
+        }
         if self.lines.len() == KEPT_LINES {
             self.lines.pop_front();
         }
@@ -91,6 +98,39 @@ impl Log {
 
     pub(crate) fn cut_short(&self) -> bool {
         self.cut_short
+    }
+
+    /// ```text
+    /// [aac_adtstoasc @ 0x7] [error] Error parsing ADTS frame header!
+    /// [mp4 @ 0x7] [error] Error applying bitstream filters to an output packet for stream #1: Invalid data found when processing input
+    /// ```
+    fn look_for_damage(&mut self, text: &str) {
+        if text.starts_with("Error parsing ADTS frame header") {
+            self.damaged = true;
+        } else if let Some(about) = text.strip_prefix("Error applying bitstream filters") {
+            // Neither of these is the fault of what it was given.
+            if ["Not yet implemented", "Cannot allocate memory"]
+                .iter()
+                .any(|reason| about.contains(reason))
+            {
+                return;
+            }
+            self.damaged = true;
+            if let Some((_, number)) = about.split_once("stream #") {
+                let digits = number.bytes().take_while(u8::is_ascii_digit).count();
+                self.damaged_stream = number[..digits].parse().ok();
+            }
+        }
+    }
+
+    /// Whether ffmpeg came upon damage in what it was to copy.
+    pub(crate) fn damaged(&self) -> bool {
+        self.damaged
+    }
+
+    /// The stream of the output that the damage would have gone into.
+    pub(crate) fn damaged_stream(&self) -> Option<usize> {
+        self.damaged_stream
     }
 
     /// The last lines, the errors alone when there are any: what a bug
@@ -144,6 +184,11 @@ impl Log {
                     .iter()
                     .any(|start| text.starts_with(start))
         })
+    }
+
+    /// Whether a warning or an error is about this file.
+    pub(crate) fn names(&self, file: &Path) -> bool {
+        self.says(&format!("file:{}", file.display()))
     }
 
     /// Whether ffmpeg used these words in a warning or an error.
@@ -298,6 +343,37 @@ mod tests {
             assert!(log(&[line]).cut_short(), "{line}");
         }
         assert!(!log(&["[error] something else"]).cut_short());
+    }
+
+    #[test]
+    fn damage_met_on_the_way_is_noticed() {
+        let adts = "[aac_adtstoasc @ 0x1] [error] Error parsing ADTS frame header!";
+        let filters = "[mp4 @ 0x2] [error] Error applying bitstream filters to an output packet \
+                       for stream #12: Invalid data found when processing input";
+        let found = log(&[adts]);
+        assert!(found.damaged());
+        assert_eq!(found.damaged_stream(), None);
+        let found = log(&[adts, filters]);
+        assert!(found.damaged());
+        assert_eq!(found.damaged_stream(), Some(12));
+        // However much is said after it.
+        let mut lines = vec![filters];
+        lines.extend(["[error] Error muxing a packet"; 100]);
+        assert_eq!(log(&lines).damaged_stream(), Some(12));
+
+        for line in [
+            "[mp4 @ 0x2] [error] Error applying bitstream filters to an output packet for \
+             stream #0: Not yet implemented in FFmpeg, patches welcome",
+            "[mp4 @ 0x2] [error] Error applying bitstream filters to an output packet for \
+             stream #0: Cannot allocate memory",
+            "[error] Could not write header",
+            "[info]     comment         : Error parsing ADTS frame header!",
+            "Error parsing ADTS frame header!",
+        ] {
+            let found = log(&[line]);
+            assert!(!found.damaged(), "{line}");
+            assert_eq!(found.damaged_stream(), None, "{line}");
+        }
     }
 
     #[test]

@@ -111,6 +111,13 @@ fn work(how: &str, program: &Path, folder: &Path, out: &Path) -> ExitCode {
             eprintln!("[fatal] Conversion failed!");
             ExitCode::from(234)
         }
+        // Says what is in the file `said`, and fails.
+        "say" => {
+            write("half of it");
+            let said = fs::read_to_string(folder.join("said")).expect("something to say");
+            eprint!("{said}");
+            ExitCode::from(183)
+        }
         "full-disk" => {
             write("half of it");
             eprintln!("[error] Error writing trailer: No space left on device");

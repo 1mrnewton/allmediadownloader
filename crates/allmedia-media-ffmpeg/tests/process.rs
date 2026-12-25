@@ -223,6 +223,90 @@ fn a_full_disk_is_the_file_systems_error() {
     }
 }
 
+/// What ffmpeg 8.1 says when it stops at a damaged header of an AAC frame.
+fn damage(stream: usize) -> String {
+    let invalid = "Invalid data found when processing input";
+    format!(
+        "[aac_adtstoasc @ 0x1] [error] Error parsing ADTS frame header!\n\
+         [mp4 @ 0x2] [error] Error applying bitstream filters to an output packet for stream \
+         #{stream}: {invalid}\n\
+         [aost#0:{stream}/copy @ 0x3] [error] Error submitting a packet to the muxer: {invalid}\n\
+         [out#0/mp4 @ 0x4] [error] Error muxing a packet\n\
+         [out#0/mp4 @ 0x4] [error] Task finished with error code: -1094995529 ({invalid})\n"
+    )
+}
+
+#[track_caller]
+fn is_damaged(error: &MediaError, input: &Path) {
+    match error {
+        MediaError::InputUnreadable { path, reason } => {
+            assert_eq!(path, input);
+            assert_eq!(reason, "it is damaged");
+        }
+        other => panic!("another error: {other}"),
+    }
+}
+
+#[test]
+fn a_single_input_that_is_damaged_is_named() {
+    let scene = Scene::new("damaged", "say", "00:00:03.00");
+    let said = scene.stand_in.folder.join("said");
+    let all = damage(0);
+    // Both lines, and each alone.
+    let lines: Vec<&str> = all.lines().collect();
+    for text in [&all, lines[0], lines[1]] {
+        fs::write(&said, format!("{text}\n")).expect("write");
+        is_damaged(&scene.fails(), &scene.input);
+    }
+    // A full disk is the reason when there is one.
+    fs::write(&said, all + "[error] No space left on device\n").expect("write");
+    let error = scene.fails();
+    assert!(matches!(error, MediaError::Io { .. }), "{error}");
+}
+
+#[test]
+fn the_damaged_one_of_two_inputs_is_named() {
+    let scene = Scene::new("damaged-of-two", "say", "00:00:03.00");
+    let look = scene.stand_in.folder.join("look");
+    let mut text = fs::read_to_string(&look).expect("read");
+    text.push_str(
+        "[info] Input #1, mov,mp4, from 'file:y':\n\
+         [info]   Duration: 00:00:03.00, start: 0.000000, bitrate: 1 kb/s\n\
+         [info]   Stream #1:0: Audio: aac (LC), 44100 Hz, mono, fltp\n",
+    );
+    fs::write(&look, text).expect("write");
+    let second = scene.input.with_file_name("a.m4a");
+    fs::write(&second, mp4()).expect("write");
+    let fails = |said: &str| {
+        fs::write(scene.stand_in.folder.join("said"), said).expect("write");
+        let aac = StreamDesc::audio(AudioCodec::Aac).in_container(Container::M4a);
+        let op = MediaOp::Merge {
+            video: Input::new(&scene.input, vec![h264()]),
+            audio: vec![Input::new(&second, vec![aac])],
+            subtitles: vec![],
+            out: Output::new(scene.output(), Container::Mkv),
+        };
+        let error = scene.run(op, &NoProgress).expect_err("the stand-in fails");
+        assert_eq!(names(&scene.out), [""; 0], "after {error}");
+        error
+    };
+    is_damaged(&fails(&damage(0)), &scene.input);
+    is_damaged(&fails(&damage(1)), &second);
+    // No stream is named, but a file is.
+    let adts = "[aac_adtstoasc @ 0x1] [error] Error parsing ADTS frame header!\n";
+    let named = format!(
+        "[warning] file:{}: corrupt input packet in stream 0\n{adts}",
+        second.display()
+    );
+    is_damaged(&fails(&named), &second);
+    // Nothing says which of them it is.
+    let error = fails(adts);
+    assert_eq!(
+        error.to_string(),
+        "ffmpeg failed: Error parsing ADTS frame header!"
+    );
+}
+
 #[test]
 fn success_is_not_taken_on_trust() {
     // Half a file with exit status 0, and none at all.
@@ -361,6 +445,20 @@ fn pieces_nobody_read_are_an_error() {
         error.to_string().contains("before the end of its input"),
         "{error}"
     );
+    assert_eq!(names(&scene.out), [""; 0]);
+}
+
+#[test]
+fn damage_among_pieces_is_not_put_on_one_of_them() {
+    let scene = Scene::new("damaged-piece", "say", "N/A");
+    fs::write(scene.stand_in.folder.join("said"), damage(0)).expect("write");
+    let (init, segments) = pieces(scene.input.parent().expect("a folder"), 3);
+    let error = scene
+        .run(join(&scene, init, segments), &NoProgress)
+        .expect_err("the stand-in fails");
+    assert_eq!(error.path(), None);
+    let text = error.to_string();
+    assert!(text.contains("Error parsing ADTS frame header!"), "{text}");
     assert_eq!(names(&scene.out), [""; 0]);
 }
 

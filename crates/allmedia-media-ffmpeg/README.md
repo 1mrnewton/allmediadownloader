@@ -92,10 +92,15 @@ the other, so five hundred of them make no longer a command than two.
   the sound. Only Ogg has a checksum for all it holds. Elsewhere a few wrong
   bytes go unnoticed. So does any number of them inside one block of WebM or
   MKV, or one box of media in MP4, in fragments or not.
-- A little that makes no sense is passed over and not called a hole: up to
-  1 KB in one place in MPEG-TS and between the pages of an Ogg file, up to
-  1.5 KB in a piece of raw AAC or MP3. Whole packets of MPEG-TS and whole
-  frames of raw audio that were left out leave no trace that is looked for.
+- A little that makes no sense is not called a hole: up to 1 KB in one place
+  in MPEG-TS and between the pages of an Ogg file, up to 1.5 KB in a piece of
+  raw AAC or MP3. Whole packets of MPEG-TS and whole frames of raw audio that
+  were left out leave no trace that is looked for.
+- ffmpeg passes over much of the damage that is not found beforehand, and
+  the output has it or goes without that part. At some it stops: at a broken
+  header of an AAC frame on its way into MP4 or MKV, for one. Then nothing is
+  written, and the damaged input is refused by name. Of the pieces of a
+  stream nobody can say which one it was, and the error is ffmpeg's own.
 - MPEG-TS and raw AAC and MP3 do not say how long they are. A single file of
   these that is cut short is taken as it is. So is a piece of a stream when
   the cut is exactly between two packets or two frames. A piece of MPEG-TS
@@ -103,8 +108,8 @@ the other, so five hundred of them make no longer a command than two.
   inside a frame's header too, when the piece after it begins with a frame:
   after the last piece nothing comes that would show it.
 - A single raw AAC or MP3 file has to begin with a few sound frames, and the
-  rest of it is not looked at. Nor are the kinds of files that have no name
-  here, such as FLV and WAV.
+  rest of it is not looked at beforehand. Nor are the kinds of files that
+  have no name here, such as FLV and WAV.
 - The pieces of WebM, Ogg and raw audio may be cut anywhere. When one of them
   is something else, the error can name a piece next to it, or one near it
   when they are very short.

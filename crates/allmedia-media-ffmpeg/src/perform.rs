@@ -19,7 +19,7 @@ use crate::{
     log::Log,
     look::{Look, Seen},
     names::Names,
-    plan::{self, Cover, Reader, Source, Wish},
+    plan::{self, Cover, Reader, Source, Track, Wish},
     process::{self, Ended, Fed, Feed, Listeners},
     scratch::Scratch,
 };
@@ -68,7 +68,8 @@ pub(crate) fn perform(
     let (args, text) = plan::work(&wish, &job.sources, &seen, &tracks, scratch.path());
     let measure = Measure::of(&job, &seen);
     let feed = text.map_or_else(|| job.feed.clone(), Feed::Text);
-    let log = run.work(&args, feed, measure, &out.path)?;
+    let blame = |log: &Log| job.damaged(log, &tracks);
+    let log = run.work(&args, feed, measure, &out.path, &blame)?;
     drop(kept);
 
     if log.cut_short() || log.says("Output file is empty") {
@@ -190,6 +191,33 @@ impl<'a> Job<'a> {
             }
         }
         Ok(job)
+    }
+
+    /// The input that ffmpeg found damaged on the way, when it did and it is
+    /// known which one that is.
+    fn damaged(&self, log: &Log, tracks: &[Track]) -> Option<&Path> {
+        if !log.damaged() {
+            return None;
+        }
+        if let Feed::Files(pieces) = &self.feed {
+            // They were one input to ffmpeg.
+            let [only] = pieces.as_slice() else {
+                return None;
+            };
+            return Some(only);
+        }
+        if let [only] = self.sources.as_slice() {
+            return Some(&only.path);
+        }
+        if let Some(track) = log.damaged_stream().and_then(|n| tracks.get(n)) {
+            return self.sources.get(track.input()).map(|it| it.path.as_path());
+        }
+        let mut named = self.sources.iter().filter(|it| log.names(&it.path));
+        match (named.next(), named.next()) {
+            (Some(only), None) => Some(&only.path),
+            // None, or one whose name another one's begins with.
+            _ => None,
+        }
     }
 }
 
@@ -340,13 +368,15 @@ impl Run<'_> {
         }
     }
 
-    /// The work itself. Returns what ffmpeg had to say about it.
-    fn work(
+    /// The work itself. Returns what ffmpeg had to say about it. `damaged`
+    /// tells from that which input stopped it.
+    fn work<'a>(
         &self,
         args: &[OsString],
         feed: Feed,
         measure: Measure,
         out: &Path,
+        damaged: &dyn Fn(&Log) -> Option<&'a Path>,
     ) -> Result<Log, MediaError> {
         let heard = Heard::of(args);
         let (told, fed) = (Arc::clone(self.control), Arc::clone(self.control));
@@ -369,9 +399,10 @@ impl Run<'_> {
             return Err(MediaError::input(path, &error));
         }
         if !status.success() {
-            return Err(match no_room(&log) {
-                Some(kind) => MediaError::io(out, kind.into()),
-                None => MediaError::backend(NAME, account(&log, status)),
+            return Err(match (no_room(&log), damaged(&log)) {
+                (Some(kind), _) => MediaError::io(out, kind.into()),
+                (None, Some(input)) => MediaError::unreadable(input, "it is damaged"),
+                (None, None) => MediaError::backend(NAME, account(&log, status)),
             });
         }
         if matches!(fed, Fed::Unread) {
@@ -406,7 +437,8 @@ impl Run<'_> {
         };
         let scratch = Scratch::beside(out).map_err(|error| MediaError::io(out, error))?;
         let args = plan::picture_out(&job.sources[0], stream, scratch.path());
-        self.work(&args, Feed::Nothing, Measure::Fed(0), out)?;
+        let blame = |log: &Log| job.damaged(log, &[]);
+        self.work(&args, Feed::Nothing, Measure::Fed(0), out, &blame)?;
         if wish.out == Container::Ogg && !fits_ogg(scratch.path()) {
             return Ok(None);
         }
