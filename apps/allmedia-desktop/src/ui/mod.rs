@@ -34,7 +34,7 @@ pub(crate) use {
     menu::{Menu, MenuEntry, MenuItem, menu_at, menu_below},
     motion::{Motion, Stage},
     scrollbar::Scrollbar,
-    surface::floating,
+    surface::{floating, panel},
     toast::{Toast, ToastKind, Toasts},
     tooltip::{TooltipExt, cut_text},
 };

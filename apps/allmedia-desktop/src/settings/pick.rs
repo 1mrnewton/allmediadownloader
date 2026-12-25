@@ -14,13 +14,12 @@ use gpui::{
     anchored, canvas, deferred, div, point, prelude::*, px,
 };
 
-use super::parts::floating;
 use crate::{
     theme::{
         BORDER, CONTROL_MD, MENU_GUTTER, MENU_ITEM_H, MENU_MAX_W, MENU_MIN_W, MS_TYPE_SELECT, R_LG,
         R_MD, Ring, SP_4, SP_8, SP_12, TEXT_MD, TEXT_MD_STRONG, TextExt, Theme, focus_ring,
     },
-    ui::{MENU, cut_text, is_keyboard_nav, is_press, mark, shows_ring},
+    ui::{MENU, cut_text, floating, is_keyboard_nav, is_press, mark, shows_ring},
 };
 
 /// A line of the menu was chosen: its place among the lines.

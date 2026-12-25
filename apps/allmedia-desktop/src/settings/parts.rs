@@ -3,39 +3,15 @@
 
 use std::{cell::Cell, path::Path, rc::Rc};
 
-use gpui::{BoxShadow, Div, Hsla, KeyDownEvent, KeyUpEvent, Window, div, point, prelude::*, px};
+use gpui::{Div, Hsla, KeyDownEvent, KeyUpEvent, Window, div, prelude::*, px};
 
 use super::fitted::path_line;
 use crate::theme::{
-    BORDER, CONTROL_MD, FeaturesExt, SETTINGS_CONTENT_W, SETTINGS_NAV_W, SHADOW_DIALOG,
-    SHADOW_MENU, SP_4, SP_8, SP_12, SP_24, TEXT_MD, TEXT_SM, TextExt, Theme, features_data,
+    BORDER, CONTROL_MD, FeaturesExt, SETTINGS_CONTENT_W, SETTINGS_NAV_W, SP_4, SP_8, SP_12, SP_24,
+    TEXT_MD, TEXT_SM, TextExt, Theme, features_data,
 };
 
-// ---- surfaces -------------------------------------------------------------------
-
-/// The surface of a menu (§4.4, level 1).
-pub(super) fn floating(radius: f32, t: &Theme) -> Div {
-    surface(radius, SHADOW_MENU, t.shadow_menu, t)
-}
-
-/// The surface of a dialog (§4.4, level 2).
-pub(super) fn panel(radius: f32, t: &Theme) -> Div {
-    surface(radius, SHADOW_DIALOG, t.shadow_dialog, t)
-}
-
-fn surface(radius: f32, (down, softness): (f32, f32), shadow: Hsla, t: &Theme) -> Div {
-    div()
-        .rounded(px(radius))
-        .bg(t.bg_raised)
-        .border(px(BORDER))
-        .border_color(t.border_raised)
-        .shadow(vec![BoxShadow {
-            color: shadow,
-            offset: point(px(0.), px(down)),
-            blur_radius: px(softness),
-            spread_radius: px(0.),
-        }])
-}
+// ---- text and lines --------------------------------------------------------------
 
 /// The line between two groups of rows.
 pub(super) fn divider(t: &Theme) -> Div {

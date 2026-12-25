@@ -9,10 +9,9 @@ use gpui::{
     FocusHandle, Stateful, Window, div, ease_out_quint, prelude::*, px, quadratic,
 };
 
-use super::parts::panel;
 use crate::{
     theme::{MS_PANEL_IN, MS_PANEL_OUT, PANEL_RISE, R_LG, ReduceMotion, SP_20, Theme},
-    ui::DIALOG,
+    ui::{DIALOG, panel},
 };
 
 pub(super) struct Overlay {
