@@ -138,4 +138,45 @@ mod tests {
         assert_eq!(files, listed());
         assert_eq!(ICONS.len(), listed().len(), "a name is listed twice");
     }
+
+    /// The values of every `name="value"` attribute called `name`.
+    fn attributes<'a>(svg: &'a str, name: &str) -> Vec<&'a str> {
+        svg.split(&format!(" {name}=\""))
+            .skip(1)
+            .map(|rest| rest.split('"').next().unwrap())
+            .collect()
+    }
+
+    /// Checks the rules both sets share and returns the stroke widths used.
+    fn check_drawing<'a>(path: &str, svg: &'a str, view_box: &str) -> Vec<&'a str> {
+        assert_eq!(attributes(svg, "viewBox"), [view_box], "{path}");
+        assert!(!svg.contains("round\""), "{path}: round caps or joins");
+        // These could hide a width or a colour from the checks below.
+        for banned in ["style", "transform", "class", "opacity"] {
+            assert!(attributes(svg, banned).is_empty(), "{path}: {banned}");
+        }
+        for paint in ["fill", "stroke"] {
+            for color in attributes(svg, paint) {
+                assert!(matches!(color, "#000" | "none"), "{path}: {paint} {color}");
+            }
+        }
+        attributes(svg, "stroke-width")
+    }
+
+    #[test]
+    fn drawings_follow_the_style() {
+        for (path, bytes) in ICONS {
+            let svg = std::str::from_utf8(bytes).unwrap();
+            if path.starts_with("icons/mark-") {
+                let widths = check_drawing(path, svg, "0 0 12 12");
+                assert!(
+                    widths.iter().all(|w| matches!(*w, "1.5" | "2")),
+                    "{path}: {widths:?}"
+                );
+            } else {
+                let widths = check_drawing(path, svg, "0 0 16 16");
+                assert_eq!(widths, ["1.5"], "{path}: one width, set once");
+            }
+        }
+    }
 }
