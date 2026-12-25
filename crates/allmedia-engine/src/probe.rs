@@ -197,9 +197,9 @@ pub(crate) fn content_range_start(value: &str) -> Option<u64> {
     rest.split_once('-')?.0.trim().parse().ok()
 }
 
-/// The text of a header value. Servers put names beyond ASCII into headers as
-/// they are, in UTF-8 or in the older ISO-8859-1. Text in the latter is
-/// almost never valid UTF-8 by accident.
+/// The text of a name that doesn't say what charset it is in: one in a header
+/// or a link. It is UTF-8 or, on older servers, ISO-8859-1. Text in the latter
+/// is almost never valid UTF-8 by accident.
 fn text_from_bytes(bytes: &[u8]) -> String {
     match std::str::from_utf8(bytes) {
         Ok(text) => text.to_owned(),
@@ -293,7 +293,9 @@ fn unquote(val: &str) -> String {
 
 fn filename_from_url(url: &Url) -> Option<String> {
     let last = url.path_segments()?.rev().find(|s| !s.is_empty())?;
-    percent_decode(last)
+    Some(text_from_bytes(
+        &percent_decode_str(last).collect::<Vec<u8>>(),
+    ))
 }
 
 /// Decodes `%XX` escapes as UTF-8. A `%` that starts no escape stays. `None`

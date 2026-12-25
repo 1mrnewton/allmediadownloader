@@ -170,3 +170,8 @@ async fn text_direction_characters_do_not_reach_the_name() {
     let header = "attachment; filename=\"\u{1F469}\u{200D}\u{1F680}.png\"";
     assert_eq!(from_header(header).await, "\u{1F469}\u{200D}\u{1F680}.png");
 }
+
+#[tokio::test]
+async fn link_with_escapes_in_latin1() {
+    assert_eq!(from_link("/na%EFve.zip").await, "naïve.zip");
+}
