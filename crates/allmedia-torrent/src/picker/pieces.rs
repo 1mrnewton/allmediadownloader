@@ -126,8 +126,10 @@ struct Peer {
     /// The most it has sent in a second, which is what it can be expected to
     /// do again after it had nothing to do. 0 if it has not sent anything.
     best_speed: u64,
-    /// It has sent a block, and since then every one in time.
-    answers: bool,
+    /// False if it let a request run out and has sent nothing since, true if
+    /// it has sent something since. `None` if neither has happened yet:
+    /// nobody knows what it will do.
+    answers: Option<bool>,
     /// How many requests it keeps in its queue.
     queue_limit: Option<u32>,
     /// It had a part in so many failed pieces that came from several peers,
@@ -156,7 +158,7 @@ impl Peer {
             walk: Walk::new(),
             speed: Rate::new(),
             best_speed: 0,
-            answers: false,
+            answers: None,
             queue_limit: None,
             failures: 0,
             probation: 0,
@@ -186,17 +188,6 @@ impl Peer {
         };
         let next = self.requests.range(first..).next();
         next.is_some_and(|block| block.index == index)
-    }
-
-    /// From how many peers a block may be asked in the endgame, this one
-    /// included. The last place is kept for those that answer. Otherwise peers
-    /// that never do could take all of them again and again.
-    fn most_asked(&self) -> usize {
-        if self.answers {
-            MOST_ASKED
-        } else {
-            MOST_ASKED - 1
-        }
     }
 
     /// What it may be asked for together with others, going by the pieces in
@@ -547,8 +538,8 @@ impl Picker {
             let before = blocks.len();
             if let Some(index) = self.choose(peer, now) {
                 self.ask_free(peer, index, how_many, now, &mut blocks);
-            } else if let Some(index) = self.choose_again(peer, now) {
-                self.ask_again(peer, index, how_many, &mut blocks);
+            } else if let Some((index, most)) = self.choose_again(peer, now) {
+                self.ask_again(peer, index, most, how_many, &mut blocks);
             }
             if blocks.len() == before {
                 break;
@@ -757,24 +748,41 @@ impl Picker {
     }
 
     /// In the endgame, the best piece of which a block can be asked from
-    /// this peer as well. One on probation may share only what is open.
-    fn choose_again(&mut self, peer: PeerKey, now: Duration) -> Option<u32> {
+    /// this peer as well, and from how many peers at most, this one included.
+    /// One on probation may share only what is open.
+    fn choose_again(&mut self, peer: PeerKey, now: Duration) -> Option<(u32, usize)> {
         if !self.is_endgame() {
             return None;
         }
-        let (table, begun, looked) = (&self.table, &self.begun, &mut self.looked);
         let known = self.peers.get_mut(&peer)?;
         if !known.is_usable(now) {
             return None;
         }
-        let sharing = known.sharing(begun);
-        let most = known.most_asked();
-        let doubts = &self.doubts;
+        let mut walk = std::mem::replace(&mut known.walk, Walk::new());
+        let mut looked = 0;
+        let found = self.find_again(peer, now, &mut walk, &mut looked);
+        self.looked += looked;
+        if let Some(known) = self.peers.get_mut(&peer) {
+            known.walk = walk;
+        }
+        found
+    }
+
+    fn find_again(
+        &self,
+        peer: PeerKey,
+        now: Duration,
+        walk: &mut Walk,
+        looked: &mut u64,
+    ) -> Option<(u32, usize)> {
+        let known = self.peers.get(&peer)?;
+        let sharing = known.sharing(&self.begun);
+        let most = |index: u32| self.most_asked(known, index, now);
         let can_ask = |index: u32| {
-            sharing.allows(index, doubts.get(&index))
-                && begun
-                    .get(&index)
-                    .is_some_and(|begun| begun.can_ask_again(peer, most))
+            sharing.allows(index, self.doubts.get(&index))
+                && self.begun.get(&index).is_some_and(|begun| {
+                    begun.can_ask_again(peer, MOST_ASKED) && begun.can_ask_again(peer, most(index))
+                })
         };
         if known.choking {
             *looked += known.allowed.len() as u64;
@@ -782,26 +790,41 @@ impl Picker {
                 .allowed
                 .iter()
                 .filter(|index| known.pieces.get(**index) && known.may_ask(**index, now))
-                .filter_map(|index| table.key(*index))
+                .filter_map(|index| self.table.key(*index))
                 .filter(|key| can_ask(key.index));
-            return keys.min().map(|key| key.index);
+            return keys.min().map(|key| (key.index, most(key.index)));
         }
-        let Peer {
-            pieces,
-            avoid,
-            walk,
-            ..
-        } = known;
         let found = walk.find(&self.order, None, looked, |index| {
-            if !pieces.get(index) {
+            if !known.pieces.get(index) {
                 Fit::Lacks
-            } else if avoid.contains_key(&index) || !can_ask(index) {
+            } else if known.avoid.contains_key(&index) || !can_ask(index) {
                 Fit::NotNow
             } else {
                 Fit::Yes
             }
         });
-        found.map(|key| key.index)
+        found.map(|key| (key.index, most(key.index)))
+    }
+
+    /// From how many peers a block of the piece may be asked, `known`
+    /// included. The last place is not for one that let a request run out, or
+    /// peers that never answer could take all places again and again. One of
+    /// which nobody knows yet whether it answers leaves the place to those
+    /// that do, if there are any.
+    fn most_asked(&self, known: &Peer, index: u32, now: Duration) -> usize {
+        let doubt = self.doubts.get(&index);
+        let has_better = || {
+            self.peers.values().any(|other| {
+                other.answers == Some(true)
+                    && other.can_send(index, now)
+                    && other.sharing(&self.begun).allows(index, doubt)
+            })
+        };
+        match known.answers {
+            Some(true) => MOST_ASKED,
+            None if !has_better() => MOST_ASKED,
+            _ => MOST_ASKED - 1,
+        }
     }
 
     /// Asks the peer for free blocks of piece `index`, until there are
@@ -841,8 +864,15 @@ impl Picker {
     }
 
     /// Asks the peer for blocks of piece `index` that others are asked for,
-    /// until there are `how_many` in `blocks`.
-    fn ask_again(&mut self, peer: PeerKey, index: u32, how_many: usize, blocks: &mut Vec<Block>) {
+    /// but fewer than `most`, until there are `how_many` in `blocks`.
+    fn ask_again(
+        &mut self,
+        peer: PeerKey,
+        index: u32,
+        most: usize,
+        how_many: usize,
+        blocks: &mut Vec<Block>,
+    ) {
         let known = self.peers.get_mut(&peer);
         let (Some(known), Some(begun)) = (known, self.begun.get_mut(&index)) else {
             return;
@@ -850,7 +880,6 @@ impl Picker {
         if known.probation > 0 {
             known.shared = Some(index);
         }
-        let most = known.most_asked();
         while blocks.len() < how_many
             && let Some(block) = begun.ask_again(peer, most)
         {
@@ -873,7 +902,7 @@ impl Picker {
         };
         known.speed.add(u64::from(block.length), now);
         known.best_speed = known.best_speed.max(known.speed.per_second(now));
-        known.answers = true;
+        known.answers = Some(true);
         let was_open = known.requests.remove(&block);
         let on_probation = known.probation > 0;
         if known.banned || !self.is_missing(index) {
@@ -939,7 +968,7 @@ impl Picker {
     pub fn timed_out(&mut self, peer: PeerKey, block: Block, now: Duration) -> bool {
         let was_open = self.release(peer, block);
         if was_open && let Some(known) = self.peers.get_mut(&peer) {
-            known.answers = false;
+            known.answers = Some(false);
             known.avoid.insert(block.index, now + AVOID_FOR);
         }
         was_open
