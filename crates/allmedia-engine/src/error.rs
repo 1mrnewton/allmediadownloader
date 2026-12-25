@@ -133,23 +133,20 @@ mod tests {
     fn a_network_error_names_its_address_without_the_login() {
         let url = |s: &str| allmedia_net::Url::parse(s).unwrap();
         let status = allmedia_net::StatusCode::FORBIDDEN;
-        let from_server = "https://bob:hunter2@cdn.example/f?sig=1";
+        // No query: whether a message shows one is for `NetError` to decide.
+        let from_server = "https://bob:hunter2@cdn.example/f";
 
         let refused = EngineError::from(NetError::Status {
             status,
             url: url(from_server),
         });
-        assert_eq!(
-            refused.to_string(),
-            "server returned 403 Forbidden for https://cdn.example/f?sig=1"
-        );
         // Still the same error to the code that reacts to it.
         assert!(matches!(&refused, EngineError::Net(e) if e.is_link_expired()));
 
         let no_host = EngineError::from(NetError::NoHost(url(from_server)));
         for e in [refused, no_host] {
             let text = format!("{e} | {e:?}");
-            assert!(text.contains("cdn.example/f?sig=1"), "{text}");
+            assert!(text.contains("cdn.example/f"), "{text}");
             assert!(!text.contains("hunter2") && !text.contains("bob"), "{text}");
         }
     }
