@@ -3,7 +3,9 @@
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url,
     types::{Author, FileInfo, Format, MediaInfo, Playlist, PlaylistEntry, Thumbnail},
-    util::{cookies_set_by, ext_from_url, new_format, new_media, title_from_text},
+    util::{
+        cookies_set_by, ext_from_url, link, new_format, new_media, number, text, title_from_text,
+    },
 };
 use serde_json::Value;
 
@@ -552,15 +554,6 @@ fn page_url(kind: &str, code: &str) -> Url {
         .unwrap_or_else(|_| unreachable!("the site address is a valid link"))
 }
 
-/// A whole number, or a string holding one (the site uses both).
-fn number(v: &Value) -> Option<u64> {
-    match v {
-        Value::Number(n) => n.as_u64().or_else(|| n.as_f64().map(|f| f as u64)),
-        Value::String(s) => s.trim().parse().ok(),
-        _ => None,
-    }
-}
-
 /// A length in seconds, which the site writes with fractions.
 fn seconds(v: &Value) -> Option<f64> {
     let s = match v {
@@ -569,17 +562,6 @@ fn seconds(v: &Value) -> Option<f64> {
         _ => return None,
     };
     (s.is_finite() && s >= 0.0).then_some(s)
-}
-
-/// A non-empty string.
-fn text(v: &Value) -> Option<String> {
-    let s = v.as_str()?.trim();
-    (!s.is_empty()).then(|| s.to_owned())
-}
-
-fn link(v: &Value) -> Option<Url> {
-    let url = Url::parse(v.as_str()?).ok()?;
-    matches!(url.scheme(), "http" | "https").then_some(url)
 }
 
 #[cfg(test)]
