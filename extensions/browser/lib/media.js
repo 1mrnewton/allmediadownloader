@@ -84,7 +84,7 @@ export function extension(url) {
 
 /** Query parameters by which servers sign a link, or let it run out. */
 const SIGNATURE =
-  /^(?:x-(?:amz|goog|oss|cos)-.+|(?:aws|google|oss)accesskeyid|key-pair-id|policy|(?:.*[-_])?(?:token|sign|sig|signature)|auth|auth_key|hdnts|hdntl|hdnea|hash|hmac|md5|expires?|expiry|exp|nonce|(?:ws|tx)(?:secret|time)|valid(?:from|to)|timestamp|ex|is|hm)$/i;
+  /^(?:x-(?:amz|goog|oss|cos)-.+|(?:aws|google|oss)accesskeyid|key-pair-id|policy|(?:.*[-_])?(?:token|sign|sig|signature)|auth|auth_key|hdnts|hdntl|hdnea|hmac|expires?|expiry|exp|nonce|(?:ws|tx)(?:secret|time)|valid(?:from|to)|timestamp|ex|is|hm)$/i;
 /** These are signatures only with a time in them: "e" may also be an episode. */
 const CLOCK = /^(?:e|t|ts|_)$/i;
 

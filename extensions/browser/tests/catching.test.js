@@ -186,6 +186,16 @@ test("two files under one path are two entries, and each player has its own", as
   expect(browser.messages("add").map((message) => message.links[0].url)).toEqual([one, two]);
 });
 
+test("a hash can be the name of the file", async () => {
+  const browser = await on();
+  for (const [name, size] of [["hash=aa", 9 * MB], ["hash=bb", 8 * MB], ["md5=cc", 7 * MB]]) {
+    await browser.request(1, `https://cdn.test/get.mp4?${name}`, { type: "media", mime: "video/mp4", size });
+  }
+  // One that signs the link is seen by the size.
+  await browser.request(1, "https://cdn.test/get.mp4?md5=dd&expires=1", { type: "media", mime: "video/mp4", size: 7 * MB });
+  expect((await facts(browser)).map(({ size }) => size)).toEqual([9 * MB, 8 * MB, 7 * MB]);
+});
+
 test("a signature that nobody knows is seen by the size of the file", async () => {
   const browser = await on();
   for (let i = 0; i < 30; i++) {
