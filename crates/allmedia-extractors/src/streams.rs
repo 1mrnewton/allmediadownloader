@@ -1,0 +1,231 @@
+//! Not a site: turns the streams a site lists into the qualities inside them.
+//!
+//! A site's own code reads what the site says and does no more requests: it
+//! lists a stream as one format whose link is the manifest. [`open`] and
+//! [`open_video`] then read the manifest and put its qualities in the place
+//! of that format, beside the plain files the site offers.
+//!
+//! - **One manifest per video.** Where a site has several (HLS and DASH, or
+//!   two names for a stream), they hold the same video, so the first is
+//!   enough. The next is asked for only if that one can't be read. A site
+//!   lists the one to use first.
+//! - **A plain file goes before a stream of the same size.** It is one file,
+//!   and its download can be split and resumed. The selector would take the
+//!   stream if that states a frame rate or a higher bitrate, so a quality
+//!   that a file has as well is left out. A file whose size nobody knows
+//!   counts as the video in full.
+//! - **Files do without the stream.** If it can't be read or is protected,
+//!   the files are offered and the log says why. When the stream is all there
+//!   is, that is the error.
+
+use allmedia_extract::{
+    ExtractCx, ExtractError, Extraction,
+    manifest::{self, Offer},
+    types::{Format, FormatKind, MediaInfo, PlaylistEntry, Protocol},
+};
+use tracing::{debug, warn};
+
+/// Opens the streams of every video in `found`.
+///
+/// A video in a playlist that turns out to have nothing to download is left
+/// out, unless it is the last one or asking again later may help.
+pub(crate) async fn open(
+    cx: &ExtractCx,
+    mut found: Extraction,
+) -> Result<Extraction, ExtractError> {
+    match &mut found {
+        Extraction::Media(info) => open_video(cx, info).await?,
+        Extraction::Playlist(list) => {
+            let mut refusal = None;
+            let mut entries = Vec::with_capacity(list.entries.len());
+            for mut entry in std::mem::take(&mut list.entries) {
+                if let PlaylistEntry::Media(info) = &mut entry
+                    && let Err(error) = open_video(cx, info).await
+                {
+                    if !is_final(&error) {
+                        return Err(error);
+                    }
+                    warn!(extractor = %info.extractor, id = %info.id, %error, "video left out");
+                    keep_worse(&mut refusal, error);
+                    continue;
+                }
+                entries.push(entry);
+            }
+            if let (true, Some(error)) = (entries.is_empty(), refusal) {
+                return Err(error);
+            }
+            list.entries = entries;
+        }
+        _ => {}
+    }
+    Ok(found)
+}
+
+/// Puts the qualities inside the streams of `info` in the place of the
+/// streams. Every format that is no plain file is taken for a manifest of the
+/// whole video. What the site says of it counts for its qualities too: that
+/// the video has no sound, and the note.
+pub(crate) async fn open_video(cx: &ExtractCx, info: &mut MediaInfo) -> Result<(), ExtractError> {
+    let (files, streams): (Vec<Format>, Vec<Format>) = std::mem::take(&mut info.formats)
+        .into_iter()
+        .partition(|f| f.protocol == Protocol::Http);
+    if streams.is_empty() {
+        info.formats = files;
+        return Ok(());
+    }
+    let headers: Vec<(String, String)> = info.http_headers.clone().into_iter().collect();
+    let mut refusal = None;
+    for stream in &streams {
+        match manifest::read(cx, &stream.url, &headers).await {
+            Ok(offer) => {
+                info.duration_ms = info.duration_ms.or(offer.duration_ms);
+                info.is_live = offer.is_live;
+                info.formats = beside(files, stream, offer);
+                return Ok(());
+            }
+            Err(error) => {
+                debug!(extractor = %info.extractor, url = %stream.url, %error, "stream not read");
+                let error = match error.http_status() {
+                    Some(429) => ExtractError::RateLimited,
+                    _ => error,
+                };
+                let enough = matches!(error, ExtractError::RateLimited);
+                keep_worse(&mut refusal, error);
+                if enough {
+                    break;
+                }
+            }
+        }
+    }
+    match refusal {
+        Some(error) if files.is_empty() => Err(error),
+        error => {
+            if let Some(error) = error {
+                warn!(
+                    extractor = %info.extractor, id = %info.id, %error,
+                    "only the files are offered, not the stream"
+                );
+            }
+            info.formats = files;
+            Ok(())
+        }
+    }
+}
+
+/// The qualities of a stream that no file has, and then the files.
+fn beside(files: Vec<Format>, stream: &Format, offer: Offer) -> Vec<Format> {
+    let mut formats = offer.formats;
+    let silent = !stream.kind.has_audio();
+    for format in formats.iter_mut().filter(|f| f.kind.has_video()) {
+        // A playlist that names no codecs doesn't say that there is no sound.
+        if silent && format.acodec.is_none() {
+            format.kind = FormatKind::VideoOnly;
+        }
+        if stream.note.is_some() {
+            format.note.clone_from(&stream.note);
+        }
+    }
+    let has_sound = formats.iter().any(|f| f.kind.has_audio());
+    formats.retain(|f| !files.iter().any(|file| replaces(file, f, has_sound)));
+    formats.extend(files);
+    manifest::unique_ids(&mut formats);
+    formats
+}
+
+/// Whether `file` makes a quality of the stream needless. `has_sound` is
+/// whether the stream has any, in the quality or apart: a silent file does
+/// not replace that.
+fn replaces(file: &Format, quality: &Format, has_sound: bool) -> bool {
+    if !file.kind.has_video() || !quality.kind.has_video() {
+        return false;
+    }
+    if has_sound && !file.kind.has_audio() {
+        return false;
+    }
+    match (frame(file), frame(quality)) {
+        (Some(file), Some(quality)) => is_same_size(file, quality),
+        (None, _) => true,
+        (Some(_), None) => false,
+    }
+}
+
+fn frame(format: &Format) -> Option<(u32, u32)> {
+    format.width.zip(format.height)
+}
+
+/// Whether two frames are one size of a video. Encoders round a side to a
+/// multiple of 2 or more, each in its own way: 480 by 852 and 480 by 854.
+fn is_same_size(a: (u32, u32), b: (u32, u32)) -> bool {
+    let near = |a: u32, b: u32| u64::from(a.abs_diff(b)) * 50 <= u64::from(a.max(b));
+    near(a.0, b.0) && near(a.1, b.1)
+}
+
+/// Asking again would bring the same answer.
+fn is_final(error: &ExtractError) -> bool {
+    match error {
+        ExtractError::RateLimited => false,
+        ExtractError::Net(_) => error.http_status().is_some_and(|s| (400..500).contains(&s)),
+        _ => true,
+    }
+}
+
+/// Of two reasons why there is nothing to download, the one to tell: DRM, or
+/// else the first.
+fn keep_worse(kept: &mut Option<ExtractError>, error: ExtractError) {
+    if kept.is_none() || matches!(error, ExtractError::Drm) {
+        *kept = Some(error);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use allmedia_extract::{Url, util::new_format};
+
+    fn format(kind: FormatKind, size: Option<(u32, u32)>) -> Format {
+        let url = Url::parse("https://cdn.example/a").expect("url");
+        Format {
+            kind,
+            width: size.map(|s| s.0),
+            height: size.map(|s| s.1),
+            ..new_format("a", url, "mp4")
+        }
+    }
+
+    #[test]
+    fn which_files_replace_a_quality() {
+        use FormatKind::{AudioOnly, Muxed, VideoOnly};
+        let quality = format(VideoOnly, Some((720, 1280)));
+        for (file, size, has_sound, want) in [
+            (Muxed, Some((720, 1280)), true, true),
+            (Muxed, Some((720, 1278)), true, true),
+            (Muxed, Some((640, 1138)), true, false),
+            (Muxed, Some((1080, 1920)), true, false),
+            // Another shape: some other cut of the video.
+            (Muxed, Some((720, 720)), true, false),
+            (Muxed, None, true, true),
+            (VideoOnly, Some((720, 1280)), true, false),
+            (VideoOnly, None, true, false),
+            (VideoOnly, Some((720, 1280)), false, true),
+            (AudioOnly, None, true, false),
+        ] {
+            let got = replaces(&format(file, size), &quality, has_sound);
+            assert_eq!(got, want, "{file:?} {size:?} {has_sound}");
+        }
+        // The sound of a stream has no file to replace it, and a quality of
+        // unknown size may be any.
+        let sound = format(AudioOnly, None);
+        assert!(!replaces(&format(Muxed, None), &sound, true));
+        let unknown = format(Muxed, None);
+        assert!(!replaces(&format(Muxed, Some((720, 1280))), &unknown, true));
+    }
+
+    #[test]
+    fn sizes_that_are_rounded_differently() {
+        assert!(is_same_size((480, 852), (480, 854)));
+        assert!(is_same_size((720, 1042), (720, 1042)));
+        assert!(!is_same_size((264, 480), (238, 432)));
+        assert!(!is_same_size((720, 1280), (736, 1308)));
+        assert!(is_same_size((u32::MAX, 1), (u32::MAX, 1)));
+    }
+}

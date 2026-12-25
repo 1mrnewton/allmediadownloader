@@ -3,8 +3,9 @@
 //!
 //! One file per site. A site that is not built yet is a placeholder that
 //! claims no link; building it means filling in its own file, nothing here.
-//! `folder` is no site: it turns shared folders into playlists for those that
-//! have them.
+//! `folder` and `streams` are no sites: the one turns shared folders into
+//! playlists for those that have them, the other turns a stream into the
+//! qualities inside it.
 
 mod bluesky;
 mod dropbox;
@@ -18,6 +19,7 @@ mod onedrive;
 mod pinterest;
 mod reddit;
 mod streaming;
+mod streams;
 mod tiktok;
 mod x;
 mod youtube;
