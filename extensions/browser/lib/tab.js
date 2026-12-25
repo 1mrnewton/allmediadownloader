@@ -209,6 +209,15 @@ export function isProtected(tab, entry) {
   return entry.keys.some((key) => tab.protectedKeys.includes(placeKey(key)));
 }
 
+/** Whether a link, wherever it comes from, leads to something the tab knows as protected. */
+export function isProtectedLink(tab, url) {
+  const key = keyOf(url);
+  if (isProtectedService(url) || tab.protectedKeys.includes(placeKey(url))) return true;
+  return [...tab.entries, ...tab.aside].some(
+    (entry) => (entry.keys.includes(key) || entry.variants.includes(key) || keyOf(entry.url) === key) && isProtected(tab, entry),
+  );
+}
+
 /**
  * What the player with this `src`, or with a script behind it, stands for:
  * `{ protected: true }`, `{ entry }` or `null`. Nothing tells which script's

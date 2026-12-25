@@ -95,6 +95,30 @@ describe("protected", () => {
     expect(browser.badges.get(1)).toBe("1");
   });
 
+  test("by a link to it, too, and by a download of the browser", async () => {
+    const browser = await on();
+    await browser.popup(1, { type: "set", name: "takeOver", on: true });
+    const urls = ["https://cdn.test/film.mp4", "https://cdn.test/v/master.m3u8", "https://cdn.test/v/720p.m3u8"];
+    await browser.request(1, urls[0], file);
+    await browser.page(1, { type: "protected", src: urls[0] });
+    for (const url of urls.slice(1)) await browser.request(1, url, HLS);
+    await browser.page(1, { type: "protected", stream: true });
+    await browser.visit(2, "https://other.test/");
+    let id = 0;
+    for (const url of urls) {
+      await browser.choose(1, { linkUrl: url });
+      expect(browser.told.at(-1)).toEqual([1, { type: "notice", state: "protected" }]);
+      await browser.download({ id: ++id, url, finalUrl: url });
+      await browser.download({ id: ++id, url: "https://site.test/get", finalUrl: url });
+    }
+    expect(browser.sent).toEqual([]);
+    expect(browser.cancelled).toEqual([]);
+    // Everything else on that page is still taken.
+    await browser.choose(1, { linkUrl: "https://cdn.test/notes.pdf" });
+    await browser.download({ id: ++id, url: "https://cdn.test/a.zip" });
+    expect(browser.messages("add")).toHaveLength(2);
+  });
+
   test("by the host, before any key is asked for", async () => {
     const browser = await on("https://www.netflix.com/watch/1");
     await browser.request(1, "https://cdn.test/trailer.mp4", file);

@@ -5,7 +5,7 @@ import { isProtectedService, web } from "./hosts.js";
 import { link } from "./host.js";
 import { fileName, keyOf, MAX_URL } from "./media.js";
 import { pick } from "./headers.js";
-import { isProtected, playerOf } from "./tab.js";
+import { isProtected, isProtectedLink, playerOf } from "./tab.js";
 
 /** A download that began longer ago is one of the browser's list, not a new one. */
 const FRESH = 60_000;
@@ -69,7 +69,7 @@ export class Sender {
 
   async #link(tabId, tab, url) {
     if (!web(url) || url.length > MAX_URL) return { state: "bad_request" };
-    if (isProtectedService(url)) return { state: "protected" };
+    if (isProtectedLink(tab, url)) return { state: "protected" };
     return this.#once([linkKey(url)], async () => link({ url, ...(await this.#page(tabId, tab)) }));
   }
 
@@ -137,6 +137,9 @@ export class Sender {
     if (!web(item.url) || (item.finalUrl && !web(item.finalUrl))) return false;
     if ((item.finalUrl || item.url).length > MAX_URL) return false;
     if (isProtectedService(item.referrer) || isProtectedService(item.url)) return false;
+    // Nothing says which tab a download is of.
+    const links = [item.url, item.finalUrl || item.url];
+    if (this.#store.entries().some(([, tab]) => links.some((url) => isProtectedLink(tab, url)))) return false;
     if (item.incognito && !(await this.#api.extension.isAllowedIncognitoAccess())) return false;
     return true;
   }
