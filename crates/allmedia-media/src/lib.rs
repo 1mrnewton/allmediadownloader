@@ -8,4 +8,4 @@ mod codec;
 mod container;
 
 pub use codec::{AudioCodec, VideoCodec};
-pub use container::Container;
+pub use container::{Container, SubtitleFormat};
