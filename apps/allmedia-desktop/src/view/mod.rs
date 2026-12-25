@@ -6,7 +6,7 @@ use std::{collections::VecDeque, time::Duration};
 use allmedia_core::{AddRequest, CoreEvent, CoreHandle, JobId, JobView};
 use gpui::{
     AsyncApp, Context, Entity, FocusHandle, Focusable, SharedString, Subscription, Task,
-    UniformListScrollHandle, WeakEntity, Window, div, prelude::*, px,
+    UniformListScrollHandle, WeakEntity, Window, div, prelude::*,
 };
 use tokio::sync::broadcast::error::RecvError;
 
@@ -20,9 +20,11 @@ mod list;
 mod model;
 mod row;
 mod sidebar;
+mod toast;
 mod toolbar;
 
 use model::{Downloads, Filter};
+use toast::Toast;
 
 /// Height of one list item, including the gap below it.
 const ROW_HEIGHT: f32 = 72.;
@@ -31,12 +33,6 @@ const SIDEBAR_WIDTH: f32 = 236.;
 const SPEED_SAMPLES: usize = 40;
 /// How long an error message stays up.
 const TOAST_SECS: u64 = 6;
-
-/// An error from the last action, shown in the corner for a few seconds.
-struct Toast {
-    text: SharedString,
-    id: u64,
-}
 
 pub(crate) struct MainView {
     core: CoreHandle,
@@ -221,44 +217,6 @@ impl MainView {
         self.filter = filter;
         self.scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
         cx.notify();
-    }
-
-    fn render_toast(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let toast = self.toast.as_ref()?;
-        Some(
-            div()
-                .absolute()
-                .bottom_6()
-                .right_6()
-                .max_w(px(440.))
-                .flex()
-                .items_center()
-                .gap_3()
-                .pl_4()
-                .pr_2()
-                .py_2()
-                .rounded_xl()
-                .bg(theme::surface_hover())
-                .border_1()
-                .border_color(theme::border_strong())
-                .shadow_lg()
-                .child(theme::icon("failed", 16., theme::danger()))
-                .child(
-                    div()
-                        .flex_1()
-                        .text_sm()
-                        .text_color(theme::text())
-                        .child(toast.text.clone()),
-                )
-                .child(
-                    theme::icon_button("dismiss", "close", theme::text_tertiary()).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.toast = None;
-                            cx.notify();
-                        }),
-                    ),
-                ),
-        )
     }
 }
 
