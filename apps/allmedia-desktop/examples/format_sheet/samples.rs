@@ -7,7 +7,7 @@ use allmedia_core::{
 };
 use gpui::{Image, ImageFormat};
 
-use crate::sheet::{Answers, Message, Offer, Picture, Preset, Reason, Take};
+use crate::sheet::{Answers, Message, Offer, Picture, Preset, Reason, Size, Take};
 
 /// A state of the sheet to look at.
 pub(crate) struct Sample {
@@ -55,11 +55,15 @@ pub(crate) const SAMPLES: &[Sample] = &[
             })
         },
     },
-    // The best has no size. The others have, and it is told how much is
-    // missing.
+    // The best was refused and has no size. For the others it is told how
+    // much is missing.
     Sample {
         name: "no-space-unknown",
-        offer: sizes,
+        offer: || {
+            let mut offer = formats();
+            offer.presets[0].size = Size::Unknown;
+            offer
+        },
         message: || {
             Some(Message::NoSpace {
                 disk: "Macintosh HD".into(),
@@ -110,7 +114,14 @@ fn languages() -> Offer {
     let mut info = talk();
     info.formats
         .retain(|format| format.kind == FormatKind::VideoOnly);
-    for (lang, note) in [("en", "original"), ("fr", ""), ("pt-BR", ""), ("tw", "")] {
+    for (lang, note) in [
+        ("en", "original"),
+        ("fr", ""),
+        ("pt-BR", ""),
+        ("tw", ""),
+        ("zh-Hant-HK", ""),
+        ("zh-Hant-TW", ""),
+    ] {
         let mut format = sound(lang, "m4a", "mp4a.40.2", 128);
         format.language = Some(lang.into());
         format.note = Some(note.into());
