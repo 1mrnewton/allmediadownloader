@@ -88,6 +88,9 @@ impl Extractor for TikTok {
             let response = cx.get(&page, &[]).await?;
             let cookies = cookies_set_by(response.headers());
             let (final_url, body) = cx.read_text(response).await?;
+            if final_url.path() == "/login" {
+                return Err(ExtractError::LoginRequired);
+            }
             // A short link may lead to a photo post.
             if classify(&final_url) == Some(Link::Photo) {
                 return Err(ExtractError::NotSupported(PHOTO_POSTS));
@@ -159,6 +162,10 @@ fn from_page(
 
     let formats = formats(item);
     if formats.is_empty() {
+        // Posts marked as sensitive come without their files.
+        if item["isContentClassified"] == Value::Bool(true) {
+            return Err(ExtractError::LoginRequired);
+        }
         return Err(ExtractError::NoMedia(page_url.clone()));
     }
 
@@ -446,6 +453,15 @@ mod tests {
         assert!(matches!(
             from_page(&page, &photo, None, &none),
             Err(ExtractError::NotSupported(_))
+        ));
+
+        let classified = state(
+            r#"{"__DEFAULT_SCOPE__":{"webapp.video-detail":{"statusCode":0,
+                "itemInfo":{"itemStruct":{"id":"1","isContentClassified":true}}}}}"#,
+        );
+        assert!(matches!(
+            from_page(&page, &classified, None, &none),
+            Err(ExtractError::LoginRequired)
         ));
 
         let layout_changed = "<html><body>new layout</body></html>";
