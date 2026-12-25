@@ -3,7 +3,10 @@
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, host_matches,
     types::{Author, FileInfo, Format, FormatKind, MediaInfo, Playlist, PlaylistEntry, Thumbnail},
-    util::{ext_from_mime, ext_from_url, new_format, new_media, title_from_text},
+    util::{
+        ext_from_mime, ext_from_url, link, new_format, new_media, number, title_from_text,
+        unix_time,
+    },
 };
 use serde_json::Value;
 
@@ -57,6 +60,35 @@ const TITLE_CHARS: usize = 80;
 
 /// What `NotSupported` says for the live kinds.
 const LIVE_KINDS: &str = "X broadcasts and Spaces";
+/// And for the page of an account.
+const PROFILES: &str = "X profiles";
+
+/// First path segments that are pages of the site, not accounts.
+const NOT_USERS: &[&str] = &[
+    "about",
+    "account",
+    "bookmarks",
+    "communities",
+    "compose",
+    "download",
+    "explore",
+    "hashtag",
+    "home",
+    "i",
+    "intent",
+    "jobs",
+    "login",
+    "logout",
+    "messages",
+    "notifications",
+    "premium",
+    "privacy",
+    "search",
+    "settings",
+    "share",
+    "signup",
+    "tos",
+];
 
 /// Posts on X (x.com, twitter.com).
 #[derive(Debug, Clone, Copy, Default)]
@@ -72,6 +104,8 @@ enum Link {
     Post { id: String, item: Option<usize> },
     /// A broadcast or a Space: recognised, not downloadable yet.
     Live,
+    /// The page of an account, or one of its tabs.
+    Profile,
 }
 
 fn classify(url: &Url) -> Option<Link> {
@@ -90,6 +124,11 @@ fn classify(url: &Url) -> Option<Link> {
     match parts.as_slice() {
         ["i", "broadcasts" | "spaces", id] if is_word(id) => Some(Link::Live),
         ["i", "status", id, rest @ ..] | ["i", "web", "status", id, rest @ ..] => post(id, rest),
+        [user]
+        | [
+            user,
+            "with_replies" | "media" | "likes" | "highlights" | "articles",
+        ] if is_handle(user) => Some(Link::Profile),
         [user, "status" | "statuses", id, rest @ ..] if is_word(user) => post(id, rest),
         _ => None,
     }
@@ -110,6 +149,11 @@ fn post(id: &str, rest: &[&str]) -> Option<Link> {
         id: id.to_owned(),
         item,
     })
+}
+
+/// An account's name in a link. The site allows 15 characters.
+fn is_handle(s: &str) -> bool {
+    is_word(s) && s.len() <= 15 && !NOT_USERS.contains(&s.to_ascii_lowercase().as_str())
 }
 
 /// A handle or an id as the site writes them: letters, digits, underscores.
@@ -138,6 +182,7 @@ impl Extractor for X {
                     from_json(&reply, item, cx.patches())
                 }
                 Some(Link::Live) => Err(ExtractError::NotSupported(LIVE_KINDS)),
+                Some(Link::Profile) => Err(ExtractError::NotSupported(PROFILES)),
                 None => Err(ExtractError::Unsupported(url.clone())),
             }
         })
@@ -747,43 +792,18 @@ fn timestamp(created_at: &str) -> Option<i64> {
         return None;
     };
     let month = i64::try_from(MONTHS.iter().position(|m| m == month)?).ok()? + 1;
-    let day: i64 = day.parse().ok().filter(|d| (1..=31).contains(d))?;
-    let year: i64 = year.parse().ok().filter(|y| (1970..=9999).contains(y))?;
+    let day = day.parse().ok()?;
+    let year = year.parse().ok()?;
     let clock: Vec<i64> = clock.split(':').filter_map(|n| n.parse().ok()).collect();
-    let [hour @ 0..=23, minute @ 0..=59, second @ 0..=60] = clock.as_slice() else {
+    let [hour, minute, second] = *clock.as_slice() else {
         return None;
     };
-    // Days since 1970-01-01, counting years from March so that the leap day
-    // comes last.
-    let (y, m) = if month > 2 {
-        (year, month - 3)
-    } else {
-        (year - 1, month + 9)
-    };
-    let (era, year_of_era) = (y.div_euclid(400), y.rem_euclid(400));
-    let day_of_year = (153 * m + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    let days = era * 146_097 + day_of_era - 719_468;
-    Some(days * 86_400 + hour * 3_600 + minute * 60 + second)
+    unix_time((year, month, day), (hour, minute, second))
 }
 
 /// A string with something in it.
 fn text(v: &Value) -> Option<&str> {
     v.as_str().map(str::trim).filter(|s| !s.is_empty())
-}
-
-/// A whole number, or a string holding one (the site writes both).
-fn number(v: &Value) -> Option<u64> {
-    match v {
-        Value::Number(n) => n.as_u64(),
-        Value::String(s) => s.trim().parse().ok(),
-        _ => None,
-    }
-}
-
-fn link(v: &Value) -> Option<Url> {
-    let url = Url::parse(v.as_str()?).ok()?;
-    matches!(url.scheme(), "http" | "https").then_some(url)
 }
 
 #[cfg(test)]
@@ -868,9 +888,19 @@ mod tests {
                 "https://twitter.com/i/spaces/1AbCdEfGhIjKl",
                 Some(Link::Live),
             ),
-            // Profiles, lists of posts and pages about a post are not posts.
-            ("https://x.com/sample_user", None),
-            ("https://x.com/sample_user/media", None),
+            ("https://x.com/sample_user", Some(Link::Profile)),
+            (
+                "https://twitter.com/sample_user/?lang=en",
+                Some(Link::Profile),
+            ),
+            ("https://x.com/sample_user/media", Some(Link::Profile)),
+            // The site's own pages and pages about a post are neither.
+            ("https://x.com/sample_user/lists", None),
+            ("https://x.com/explore", None),
+            ("https://x.com/Settings", None),
+            ("https://x.com/premium", None),
+            ("https://x.com/favicon.ico", None),
+            ("https://x.com/a_name_too_long_for_x", None),
             (
                 "https://x.com/sample_user/status/1700000000000000001/likes",
                 None,
@@ -1218,6 +1248,26 @@ mod tests {
         assert_eq!(
             classify(&second.webpage_url),
             post_link("1700000000000000002", Some(2))
+        );
+
+        // A post without words still gives each video a title to print.
+        let mut wordless: Value = serde_json::from_str(VIDEOS).expect("json");
+        wordless["data"]["tweetResult"]["result"]["legacy"]["full_text"] = "".into();
+        let Extraction::Playlist(titled) = parse(&wordless.to_string(), None).expect("wordless")
+        else {
+            panic!("expected a playlist");
+        };
+        let titles: Vec<&str> = titled
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                PlaylistEntry::Media(info) => Some(info.title.as_str()),
+                PlaylistEntry::Url { .. } => None,
+            })
+            .collect();
+        assert_eq!(
+            titles,
+            ["Sample Creator on X (1)", "Sample Creator on X (2)"]
         );
 
         // A number past the end hands back the whole post.

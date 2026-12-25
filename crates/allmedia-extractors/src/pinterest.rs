@@ -3,7 +3,7 @@
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, host_matches,
     types::{Author, FileInfo, Format, MediaInfo, Playlist, PlaylistEntry, Protocol, Thumbnail},
-    util::{ext_from_url, link, new_format, new_media, text, title_from_text},
+    util::{ext_from_url, link, new_format, new_media, text, title_from_text, unix_time},
 };
 use serde_json::{Value, json};
 
@@ -328,11 +328,14 @@ fn video(list: &Value) -> Option<Video> {
             }
         } else {
             let ext = ext_from_url(url).unwrap_or_else(|| "mp4".into());
-            // The numbered encodings state the size of the upload, not theirs.
-            let stated = |side: &str| size(&v[side]).filter(|_| encoding(key).is_none());
+            // The size stated is that of the upload, not of this file.
+            let (width, height) = size(&v["width"])
+                .zip(size(&v["height"]))
+                .and_then(|upload| file_size(url, upload))
+                .unzip();
             Format {
-                width: stated("width"),
-                height: stated("height"),
+                width,
+                height,
                 ..new_format(id, url.clone(), &ext)
             }
         });
@@ -346,6 +349,38 @@ fn video(list: &Value) -> Option<Video> {
             .map(|d| d.round() as u64),
         thumbnail: variants.iter().find_map(|(_, v, _)| link(&v["thumbnail"])),
     })
+}
+
+/// The pixel size of the file behind `url`, where its address tells.
+/// `upload` is the size the site states, which is that of what was uploaded.
+///
+/// Two kinds of address give the width of a copy: `<hash>_720w.mp4`, and
+/// `/iht/720p/<hash>.mp4`, which is 720 wide for an upright video (no wide
+/// one was seen). The height follows from the shape, but only if it comes out
+/// as an even whole number: otherwise the site picks another size nearby, as
+/// 736 by 414 for a `_720w` copy of 1920 by 1080. Files under `/mc/720p/` come
+/// in the upload's size, scaled to 720, or smaller still, and nothing in the
+/// reply tells which. A wrong size is worse than none, so these get none.
+fn file_size(url: &Url, upload: (u32, u32)) -> Option<(u32, u32)> {
+    let (width, height) = upload;
+    let to = width_in_name(url).or_else(|| {
+        let scaled = url.path().contains("/iht/720p/") && width <= height;
+        scaled.then_some(720)
+    })?;
+    if to == 0 || to > width {
+        return None;
+    }
+    let area = u64::from(height) * u64::from(to);
+    let scaled = area / u64::from(width);
+    let exact = area.is_multiple_of(u64::from(width)) && scaled.is_multiple_of(2);
+    exact.then_some((to, u32::try_from(scaled).ok()?))
+}
+
+/// The number in `<name>_<number>w.<ext>`.
+fn width_in_name(url: &Url) -> Option<u32> {
+    let (stem, _) = url.path_segments()?.next_back()?.rsplit_once('.')?;
+    let (_, tag) = stem.rsplit_once('_')?;
+    tag.strip_suffix('w')?.parse().ok()
 }
 
 /// The number of a `V_EXP<n>` encoding.
@@ -400,7 +435,7 @@ fn uploader(pin: &Value) -> Option<Author> {
 fn media(pin: &Value, id: String, title: String, page: Url, video: Video) -> MediaInfo {
     let mut info = new_media(ID, id, title, page, video.formats);
     info.description = text(&pin["description"]);
-    info.timestamp = pin["created_at"].as_str().and_then(unix_time);
+    info.timestamp = pin["created_at"].as_str().and_then(mail_time);
     info.duration_ms = video.duration_ms;
     info.uploader = uploader(pin);
     info.thumbnails = video
@@ -416,11 +451,10 @@ fn media(pin: &Value, id: String, title: String, page: Url, video: Video) -> Med
 }
 
 /// Unix seconds from a mail-style time: `Thu, 25 Jun 2020 08:27:02 +0000`.
-fn unix_time(s: &str) -> Option<i64> {
+fn mail_time(s: &str) -> Option<i64> {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
-    let small = |s: &str, max: i64| s.parse::<i64>().ok().filter(|n| (0..=max).contains(n));
     let (_, rest) = s.split_once(',')?;
     let [day, month, year, clock, zone] = *rest.split_whitespace().collect::<Vec<_>>() else {
         return None;
@@ -429,24 +463,12 @@ fn unix_time(s: &str) -> Option<i64> {
     if !matches!(zone, "+0000" | "GMT" | "UTC") {
         return None;
     }
-    let day = small(day, 31)?;
+    let day = day.parse().ok()?;
     let month = MONTHS.iter().position(|m| *m == month)? as i64 + 1;
-    let year = small(year, 9999)?;
-    let mut clock = clock.splitn(3, ':').map(|n| small(n, 60));
+    let year = year.parse().ok()?;
+    let mut clock = clock.splitn(3, ':').map(|n| n.parse().ok());
     let (hour, minute, second) = (clock.next()??, clock.next()??, clock.next()??);
-
-    // Days since 1970-01-01, counting years from March so that a leap day
-    // comes last.
-    let (y, m) = if month > 2 {
-        (year, month - 3)
-    } else {
-        (year - 1, month + 9)
-    };
-    let days =
-        365 * y + y.div_euclid(4) - y.div_euclid(100) + y.div_euclid(400) + (153 * m + 2) / 5 + day
-            - 1
-            - 719_468;
-    Some(days * 86_400 + hour * 3600 + minute * 60 + second)
+    unix_time((year, month, day), (hour, minute, second))
 }
 
 fn size(v: &Value) -> Option<u32> {
@@ -525,6 +547,9 @@ mod tests {
     }
 
     const VIDEO: &str = include_str!("../tests/fixtures/pinterest-video.json");
+    const SCALED: &str = include_str!("../tests/fixtures/pinterest-video-scaled.json");
+    const SCALED_FOLDER: &str =
+        include_str!("../tests/fixtures/pinterest-video-scaled-folder.json");
     const STORY: &str = include_str!("../tests/fixtures/pinterest-story.json");
     const CAROUSEL: &str = include_str!("../tests/fixtures/pinterest-carousel.json");
     const PICTURE: &str = include_str!("../tests/fixtures/pinterest-picture.json");
@@ -591,7 +616,76 @@ mod tests {
         assert_eq!(file.protocol, Protocol::Http);
         assert_eq!(file.kind, FormatKind::Muxed);
         assert_eq!(file.ext, "mp4");
-        assert_eq!((file.width, file.height), (Some(1080), Some(1920)));
+        // The site states 1080 by 1920, which this kind of file may not be.
+        assert_eq!((file.width, file.height), (None, None));
+    }
+
+    #[test]
+    fn scaled_files_are_listed_in_their_own_size() {
+        // The site states 1080 by 1920 for every entry of both. The files'
+        // own headers say 720 by 1280.
+        for fixture in [SCALED, SCALED_FOLDER] {
+            let Ok(Extraction::Media(info)) = from_reply(&reply(fixture), PIN) else {
+                panic!("expected media");
+            };
+            assert_eq!(ids(&info), ["v_hlsv4", "v_720p"]);
+            let file = &info.formats[1];
+            assert_eq!((file.width, file.height), (Some(720), Some(1280)));
+        }
+    }
+
+    /// Uploads, addresses, and what the files' headers said on the live site.
+    #[test]
+    fn sizes_from_addresses() {
+        let size = |path: &str, upload| {
+            let url = url(&format!("https://v1.pinimg.com/videos/{path}"));
+            file_size(&url, upload)
+        };
+        let named = "iht/expMp4/aa/00/02/aa0002_720w.mp4";
+        assert_eq!(size(named, (1080, 1920)), Some((720, 1280)));
+        assert_eq!(size(named, (1000, 1500)), Some((720, 1080)));
+        assert_eq!(size(named, (1080, 1080)), Some((720, 720)));
+        assert_eq!(size(named, (720, 1280)), Some((720, 1280)));
+        assert_eq!(size(named, (1080, 720)), Some((720, 480)));
+        let small = "iht/expMp4/aa/00/02/aa0002_540w.mp4";
+        assert_eq!(size(small, (540, 960)), Some((540, 960)));
+        // These were 736 by 414 (twice) and 598 by 1066.
+        assert_eq!(size(named, (1920, 1080)), None);
+        assert_eq!(size(named, (1280, 720)), None);
+        assert_eq!(size(named, (606, 1080)), None);
+
+        let folder = "iht/720p/aa/00/03/aa0003.mp4";
+        assert_eq!(size(folder, (1080, 1920)), Some((720, 1280)));
+        assert_eq!(size(folder, (1000, 1500)), Some((720, 1080)));
+        // Not seen, so not claimed.
+        assert_eq!(size(folder, (1080, 720)), None);
+
+        // 1080 by 1920 came as itself and as 720 by 1280, and 1280 by 674 as
+        // 227 by 120.
+        let other = "mc/720p/aa/00/01/aa0001.mp4";
+        assert_eq!(size(other, (1080, 1920)), None);
+        assert_eq!(size(other, (1280, 674)), None);
+    }
+
+    #[test]
+    fn odd_file_names_have_no_size() {
+        for name in [
+            "a_t4.mp4",
+            "a_w.mp4",
+            "a_0w.mp4",
+            "a_1081w.mp4",
+            "a_9999999999w.mp4",
+            "_é.mp4",
+            "",
+        ] {
+            let url = url(&format!("https://v1.pinimg.com/videos/{name}"));
+            assert_eq!(file_size(&url, (1080, 1920)), None, "{name}");
+        }
+        let widest = url("https://v1.pinimg.com/a_4294967295w.mp4");
+        assert_eq!(
+            file_size(&widest, (u32::MAX, u32::MAX - 1)),
+            Some((u32::MAX, u32::MAX - 1))
+        );
     }
 
     #[test]
@@ -739,7 +833,7 @@ mod tests {
             ("Thu, 29 Foo 2024 12:00:00 +0000", None),
             ("2024-02-29T12:00:00Z", None),
         ] {
-            assert_eq!(unix_time(s), want, "{s}");
+            assert_eq!(mail_time(s), want, "{s}");
         }
     }
 }
