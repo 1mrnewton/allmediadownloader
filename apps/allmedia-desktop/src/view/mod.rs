@@ -544,7 +544,7 @@ mod tests {
 
     /// Waits for a call to the core, as the window does before its first
     /// frame.
-    fn wait<T>(future: impl Future<Output = T>) -> T {
+    pub(super) fn wait<T>(future: impl Future<Output = T>) -> T {
         let waker = Waker::from(Arc::new(Unpark(thread::current())));
         let mut future = pin!(future);
         loop {
