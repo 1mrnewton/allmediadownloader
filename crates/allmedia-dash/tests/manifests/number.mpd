@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Numbered segments of a fixed length, described once for each set. -->
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+     xsi:schemaLocation="urn:mpeg:dash:schema:mpd:2011 DASH-MPD.xsd"
+     profiles="urn:mpeg:dash:profile:isoff-live:2011" type="static"
+     mediaPresentationDuration="PT0H1M3.5S" minBufferTime="PT2.0S">
+  <ProgramInformation><Title>Market day &amp; more</Title></ProgramInformation>
+  <BaseURL>https://cdn.media.example/vod/market-day/</BaseURL>
+  <Period id="main">
+    <AdaptationSet id="1" contentType="video" mimeType="video/mp4" segmentAlignment="true" startWithSAP="1">
+      <Role schemeIdUri="urn:mpeg:dash:role:2011" value="main"/>
+      <SegmentTemplate timescale="30" duration="120" startNumber="1"
+          initialization="$RepresentationID$/init.mp4" media="$RepresentationID$/seg-$Number%05d$.m4s"/>
+      <Representation id="v1080" bandwidth="5200000" width="1920" height="1080" frameRate="30000/1001" codecs="avc1.640028"/>
+      <Representation id="v720" bandwidth="2600000" width="1280" height="720" frameRate="30000/1001" codecs="avc1.64001f"/>
+      <Representation id="v360" bandwidth="700000" width="640" height="360" frameRate="30000/1001" codecs="avc1.4d401e"/>
+    </AdaptationSet>
+    <AdaptationSet id="2" contentType="audio" mimeType="audio/mp4" lang="ak" segmentAlignment="true">
+      <Label>Akan</Label>
+      <Role schemeIdUri="urn:mpeg:dash:role:2011" value="main"/>
+      <SegmentTemplate timescale="48000" duration="192000" startNumber="1"
+          initialization="$RepresentationID$/init.mp4" media="$RepresentationID$/seg-$Number%05d$.m4s"/>
+      <Representation id="a128" bandwidth="128000" audioSamplingRate="48000" codecs="mp4a.40.2">
+        <AudioChannelConfiguration schemeIdUri="urn:mpeg:dash:23003:3:audio_channel_configuration:2011" value="2"/>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>

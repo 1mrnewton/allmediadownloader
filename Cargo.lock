@@ -90,6 +90,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "allmedia-dash"
+version = "0.1.0"
+dependencies = [
+ "url",
+]
+
+[[package]]
 name = "allmedia-desktop"
 version = "0.1.0"
 dependencies = [
