@@ -2,7 +2,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicU16, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -17,7 +17,9 @@ use crate::{
     SourceRequest,
     file::PartFile,
     probe::{self, content_range_start, content_range_total},
+    room,
     segments::SegmentIdx,
+    traffic::{Refusal, Refused, Traffic},
 };
 
 /// Tuning for one download.
@@ -199,7 +201,7 @@ impl Engine {
             meta: Mutex::new(None),
             downloaded: AtomicU64::new(0),
             total: AtomicU64::new(UNKNOWN),
-            active: AtomicU16::new(0),
+            traffic: Traffic::default(),
             signal: stop_tx,
             claimable: watch::Sender::new(true),
         });
@@ -262,7 +264,7 @@ impl DownloadControl {
         Progress {
             downloaded: self.shared.downloaded.load(Ordering::Relaxed),
             total: (total != UNKNOWN).then_some(total),
-            connections: self.shared.active.load(Ordering::Relaxed),
+            connections: self.shared.traffic.receiving(),
         }
     }
 
@@ -388,7 +390,7 @@ struct Shared {
     /// Bytes written to disk.
     downloaded: AtomicU64,
     total: AtomicU64,
-    active: AtomicU16,
+    traffic: Traffic,
     signal: watch::Sender<Signal>,
     /// Whether the table has a range another connection could take
     /// ([`SegmentTable::claimable`]), kept current by [`Shared::with_table`].
@@ -433,22 +435,6 @@ impl Shared {
 
     fn signal(&self) -> Signal {
         *self.signal.borrow()
-    }
-}
-
-/// Counts a connection as active for as long as it's alive.
-struct ActiveGuard<'a>(&'a AtomicU16);
-
-impl<'a> ActiveGuard<'a> {
-    fn new(counter: &'a AtomicU16) -> Self {
-        counter.fetch_add(1, Ordering::Relaxed);
-        Self(counter)
-    }
-}
-
-impl Drop for ActiveGuard<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -524,7 +510,7 @@ async fn run(
     }
     info!(
         url = %probe::without_login(&info.url),
-        total = ?info.total,
+        total = info.total,
         ranges = info.ranges,
         "download starting"
     );
@@ -583,14 +569,20 @@ struct Current {
 
 const MAX_REFRESHES: u32 = 3;
 
+/// How often a refused request is repeated when it is not clear that the
+/// link has expired ([`Refusal::Doubtful`]). A server that caps connections
+/// takes a moment to notice that one was closed, and until then refuses the
+/// one that follows it.
+const MAX_DOUBTS: u32 = 3;
+
 enum SegmentEnd {
     /// This segment has nothing left (finished, or its end moved by a steal).
     Done,
     /// Paused or aborted.
     Stopped,
-    /// The server refused another connection (429/503) while others are
-    /// still downloading. This connection steps aside; the rest carry on and
-    /// take over its range.
+    /// The server refused another connection (429, 503, or 403 for the link
+    /// the others use) while others are still downloading. This connection
+    /// steps aside for good; the rest carry on and take over its range.
     Yield,
     /// The connection was given to another download on the same host, which
     /// was waiting for its share. The range stays claimable; this
@@ -600,9 +592,12 @@ enum SegmentEnd {
 
 #[derive(Debug)]
 enum FetchError {
+    /// The server says that the link is no good any more (401, 410).
     Expired {
         generation: u64,
     },
+    /// The server answered 403: an expired link, or one connection too many.
+    Refused(Refused),
     /// The server answered `If-Range` with the whole file, but named no
     /// ETag and nothing else that differs from our file: it has no ETag for
     /// it, so it couldn't confirm ours. Not a changed file; ask again
@@ -656,8 +651,20 @@ async fn run_segmented(
         Some(r) => SegmentTable::from_segments(&r.segments, opts.min_split),
         None => SegmentTable::plan(total, opts.connections, opts.min_split),
     };
+    let missing = total.saturating_sub(table.downloaded());
+    room::check(part_path.clone(), total, missing).await?;
+    // One that is there already was reserved for this download, or is its
+    // own from an earlier run.
+    let reserved = std::fs::symlink_metadata(&part_path).is_ok();
     let file = PartFile::open(&part_path, resumed.is_none())?;
-    file.set_len(total)?;
+    if let Err(e) = file.set_len(total) {
+        // A disk without sparse files can turn out to be full here.
+        let e = room::write_error(e, &part_path, missing);
+        if resumed.is_none() {
+            file.discard(reserved);
+        }
+        return Err(e);
+    }
 
     shared
         .downloaded
@@ -718,7 +725,11 @@ async fn run_segmented(
     }
     drop(ctx);
 
-    let path = file.finish(request.dest.clone(), opts.replace).await?;
+    let path = file
+        .finish(request.dest.clone(), opts.replace)
+        .await
+        // Also a new name takes a little space.
+        .map_err(|e| room::write_error(e, &part_path, 0))?;
     info!(path = %path.display(), bytes = total, "download complete");
     Ok(Outcome::Completed { path, bytes: total })
 }
@@ -850,16 +861,41 @@ async fn drive_segment(ctx: &Ctx, idx: SegmentIdx, slot: Slot) -> Result<Segment
     // still gets the whole file, however long it is.
     let mut failures = 0;
     let mut cursor_at_failure = cursor();
+    // Refusals in a row that may or may not mean that the link has expired.
+    let mut doubts = 0;
+    let mut cursor_at_doubt = cursor();
+    let mut signal = ctx.shared.signal.subscribe();
     loop {
-        match fetch_segment(ctx, idx, slot.take()).await {
+        let expired = match fetch_segment(ctx, idx, slot.take()).await {
             Ok(end) => return Ok(end),
-            Err(FetchError::Expired { generation }) => {
-                // Asking the source can take a while. A pause ends it.
-                let mut signal = ctx.shared.signal.subscribe();
-                tokio::select! {
+            Err(FetchError::Expired { generation }) => generation,
+            Err(FetchError::Refused(refused)) => {
+                // Can wait for the answers to other requests. A pause
+                // doesn't sit that out.
+                let refusal = tokio::select! {
                     biased;
                     _ = stopped(&mut signal) => return Ok(SegmentEnd::Stopped),
-                    refreshed = refresh(ctx, generation) => refreshed?,
+                    refusal = ctx.shared.traffic.judge(refused) => refusal,
+                };
+                if cursor() > cursor_at_doubt {
+                    doubts = 0;
+                    cursor_at_doubt = cursor();
+                }
+                match refusal {
+                    Refusal::Cap => return Ok(SegmentEnd::Yield),
+                    Refusal::Doubtful if doubts < MAX_DOUBTS => {
+                        doubts += 1;
+                        debug!(segment = idx, doubts, "refused with nobody else at work");
+                        let wait = retry_wait(ctx.options.retry_delay, doubts);
+                        if wait_or_stop(ctx, wait).await {
+                            return Ok(SegmentEnd::Stopped);
+                        }
+                        continue;
+                    }
+                    Refusal::Doubtful | Refusal::Expired => {
+                        doubts = 0;
+                        refused.generation
+                    }
                 }
             }
             // Can't loop: the next request goes out without `If-Range`, and
@@ -867,16 +903,22 @@ async fn drive_segment(ctx: &Ctx, idx: SegmentIdx, slot: Slot) -> Result<Segment
             Err(FetchError::Unconfirmed) => {
                 info!("server has no ETag for the file; range requests go on without If-Range");
                 ctx.current.lock().await.if_range = None;
-            }
-            // Like IDM: if the server caps connections per client, use fewer
-            // instead of failing. Only when another connection is making
-            // progress; otherwise this is the only way forward, so retry.
-            Err(FetchError::Other(e))
-                if e.is_overloaded() && ctx.shared.active.load(Ordering::Relaxed) > 0 =>
-            {
-                return Ok(SegmentEnd::Yield);
+                continue;
             }
             Err(FetchError::Other(e)) if e.is_transient() => {
+                // If the server caps connections per client, use fewer
+                // instead of failing. Only when another connection is making
+                // progress; otherwise this is the only way forward, so retry.
+                if e.is_overloaded() {
+                    let others = tokio::select! {
+                        biased;
+                        _ = stopped(&mut signal) => return Ok(SegmentEnd::Stopped),
+                        others = ctx.shared.traffic.others_receive() => others,
+                    };
+                    if others {
+                        return Ok(SegmentEnd::Yield);
+                    }
+                }
                 let now = cursor();
                 if now > cursor_at_failure {
                     failures = 0;
@@ -891,8 +933,15 @@ async fn drive_segment(ctx: &Ctx, idx: SegmentIdx, slot: Slot) -> Result<Segment
                 if wait_or_stop(ctx, wait).await {
                     return Ok(SegmentEnd::Stopped);
                 }
+                continue;
             }
             Err(FetchError::Other(e)) => return Err(e),
+        };
+        // Asking the source can take a while. A pause ends it.
+        tokio::select! {
+            biased;
+            _ = stopped(&mut signal) => return Ok(SegmentEnd::Stopped),
+            refreshed = refresh(ctx, expired) => refreshed?,
         }
     }
 }
@@ -1067,6 +1116,7 @@ async fn fetch_segment(
     }
     // Connecting, TLS and the HTTP layer's own retries can take a while, so
     // pause must be able to interrupt them, not only the body transfer.
+    let mut connection = ctx.shared.traffic.ask(generation);
     let sent = tokio::select! {
         biased;
         _ = stopped(&mut signal) => return Ok(SegmentEnd::Stopped),
@@ -1074,6 +1124,9 @@ async fn fetch_segment(
     };
     let mut res = match sent {
         Ok(res) => res,
+        Err(e) if e.status() == Some(StatusCode::FORBIDDEN) => {
+            return Err(FetchError::Refused(connection.refused()));
+        }
         Err(e) if e.is_link_expired() => return Err(FetchError::Expired { generation }),
         Err(e) => return Err(EngineError::from(e).into()),
     };
@@ -1082,7 +1135,6 @@ async fn fetch_segment(
     check_partial(&answer, seg.cursor(), &ctx.meta, if_range.is_some())?;
     debug!(segment = idx, %range, "connection open");
 
-    let active = ActiveGuard::new(&ctx.shared.active);
     let mut buf = Vec::with_capacity(ctx.options.write_buffer);
     let mut flushed = std::time::Instant::now();
     // A connection is not given up before it has brought something: with a
@@ -1138,6 +1190,7 @@ async fn fetch_segment(
         // to sit that out: everything received is kept and goes on the
         // books of both limits, so whatever comes next waits for it.
         delivered = true;
+        connection.received();
         let book = |bytes: usize| {
             ctx.global.book(bytes as u64);
             ctx.options.limit.book(bytes as u64);
@@ -1198,7 +1251,7 @@ async fn fetch_segment(
     // no longer counted from the moment it is closed: by the time its last
     // bytes are written another download may be using the slot.
     drop(res);
-    drop(active);
+    drop(connection);
     if flush(ctx, idx, &mut buf).await? {
         return Ok(SegmentEnd::Done);
     }
@@ -1218,7 +1271,9 @@ async fn flush(ctx: &Ctx, idx: SegmentIdx, buf: &mut Vec<u8>) -> Result<bool, En
         let data = buf[..len as usize].to_vec();
         if let Err(e) = ctx.file.write_at(offset, data).await {
             ctx.shared.with_table(|t| t.release(idx));
-            return Err(e.into());
+            let written = ctx.shared.downloaded.load(Ordering::Relaxed);
+            let missing = ctx.meta.total.saturating_sub(written);
+            return Err(room::write_error(e, ctx.file.path(), missing));
         }
         ctx.shared.with_table(|t| t.commit(idx, len));
         ctx.shared.downloaded.fetch_add(len, Ordering::Relaxed);
@@ -1300,9 +1355,14 @@ fn check_partial(
     }
     let start = answer.content_range.and_then(content_range_start);
     if start != Some(expected_start) {
-        return Err(EngineError::protocol(format!(
-            "server sent range starting at {start:?}, asked for {expected_start}"
-        ))
+        return Err(EngineError::protocol(match start {
+            Some(start) => format!(
+                "it sent the file from byte {start} on, but was asked for byte {expected_start}"
+            ),
+            None => format!(
+                "it didn't say which part of the file it sent when asked for byte {expected_start}"
+            ),
+        })
         .into());
     }
     Ok(())
@@ -1393,6 +1453,7 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
         permit = seat.connection() => permit?,
     };
     let builder = probe::build(net, req, &info.url, None);
+    let mut connection = shared.traffic.ask(0);
     let sent = tokio::select! {
         biased;
         _ = stopped(&mut signal) => return Ok(Outcome::Paused(None)),
@@ -1411,8 +1472,21 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
         shared.total.store(total, Ordering::Relaxed);
     }
 
+    let expected = shared.total.load(Ordering::Relaxed);
+    if expected != UNKNOWN {
+        room::check(part_path.to_owned(), expected, expected).await?;
+    }
     let file = PartFile::open(part_path, true)?;
-    let _active = ActiveGuard::new(&shared.active);
+    let write = async |offset: u64, data: Vec<u8>| {
+        let end = offset + data.len() as u64;
+        let missing = match expected {
+            UNKNOWN => end,
+            total => total.max(end),
+        } - offset;
+        file.write_at(offset, data)
+            .await
+            .map_err(|e| room::write_error(e, part_path, missing))
+    };
     let mut offset = 0u64;
     let mut buf = Vec::with_capacity(request.options.write_buffer);
     let mut flushed = std::time::Instant::now();
@@ -1427,6 +1501,7 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
         };
         match chunk {
             Some(mut chunk) => {
+                connection.received();
                 while !chunk.is_empty() {
                     let piece = chunk.split_to(chunk.len().min(PIECE));
                     let n = piece.len() as u64;
@@ -1444,7 +1519,7 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
                     if buf.len() >= request.options.write_buffer || flushed.elapsed() >= FLUSH_EVERY
                     {
                         let len = buf.len() as u64;
-                        file.write_at(offset, std::mem::take(&mut buf)).await?;
+                        write(offset, std::mem::take(&mut buf)).await?;
                         offset += len;
                         shared.downloaded.store(offset, Ordering::Relaxed);
                         flushed = std::time::Instant::now();
@@ -1454,7 +1529,7 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
             None => {
                 if !buf.is_empty() {
                     let len = buf.len() as u64;
-                    file.write_at(offset, std::mem::take(&mut buf)).await?;
+                    write(offset, std::mem::take(&mut buf)).await?;
                     offset += len;
                     shared.downloaded.store(offset, Ordering::Relaxed);
                 }
@@ -1463,7 +1538,6 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
         }
     }
 
-    let expected = shared.total.load(Ordering::Relaxed);
     if expected != UNKNOWN && offset != expected {
         return Err(EngineError::protocol(format!(
             "got {offset} bytes, server promised {expected}"
@@ -1472,7 +1546,8 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
     shared.total.store(offset, Ordering::Relaxed);
     let path = file
         .finish(request.dest.clone(), request.options.replace)
-        .await?;
+        .await
+        .map_err(|e| room::write_error(e, part_path, 0))?;
     info!(path = %path.display(), bytes = offset, "download complete");
     Ok(Outcome::Completed {
         path,
@@ -1667,6 +1742,23 @@ mod tests {
             check_partial(&range, 200, &m, true),
             Err(FetchError::Other(EngineError::Protocol(_)))
         ));
+        // The words are read by users.
+        let words = |answer: Answer<'_>| match check_partial(&answer, 200, &m, true) {
+            Err(FetchError::Other(e)) => e.to_string(),
+            other => panic!("expected an error, got {other:?}"),
+        };
+        assert_eq!(
+            words(range),
+            "server error: it sent the file from byte 100 on, but was asked for byte 200"
+        );
+        let nowhere = Answer {
+            content_range: None,
+            ..range
+        };
+        assert_eq!(
+            words(nowhere),
+            "server error: it didn't say which part of the file it sent when asked for byte 200"
+        );
         let other = Answer {
             etag: Some("\"b\""),
             ..range

@@ -16,7 +16,8 @@ use crate::StreamFetch;
 ///
 /// `input` says which video and sound the part holds. It is what
 /// [`Assembler::check`](crate::Assembler::check) asks the media backends
-/// about, so name the codecs and the container wherever they are known.
+/// about, so name the codecs and the container wherever they are known. If the
+/// complete part turns out to hold other codecs, those count.
 #[derive(Clone)]
 pub enum Part {
     /// One file, downloaded by the accelerator.
@@ -169,6 +170,24 @@ pub struct AssemblyOptions {
     /// [`AssembleError::DestinationExists`](crate::AssembleError::DestinationExists)
     /// and the file stays as it is.
     pub overwrite: bool,
+    /// Nobody said what the only part holds, and that it has a picture and
+    /// sound is a guess: a link to a playlist tells neither. When the
+    /// complete part turns out to lack one of them, the other is taken
+    /// alone. Without this, and with several parts, a part that lacks a
+    /// stream it was said to have is an error.
+    pub guessed: bool,
+    /// Containers the result may be in when the parts turn out to hold what
+    /// the one of the [`Finish`] can't, the best first. The result has the
+    /// extension of its container then, if the destination has that of the
+    /// other, and [`Outcome::Completed`](crate::Outcome::Completed) says where
+    /// it is. `overwrite` counts for that name too.
+    pub other_containers: Vec<Container>,
+    /// Leave the work folder after success, with nothing in it but a note
+    /// that the file is at its place. If the app is cut off before it has
+    /// stored that the assembly is complete, starting it again then ends with
+    /// the file that is there, and not with an error or a second file. Call
+    /// [`discard`](crate::discard) once it is stored.
+    pub keep_note: bool,
 }
 
 /// One download made of several parts.
@@ -181,8 +200,9 @@ pub struct Assembly {
     /// The finished file.
     pub dest: PathBuf,
     /// A folder for this assembly alone. It is created when it is missing
-    /// and removed, with everything in it, after success. A folder that
-    /// holds other files already is refused.
+    /// and removed, with everything in it, after success (see
+    /// [`AssemblyOptions::keep_note`]). A folder that holds other files
+    /// already is refused.
     pub work: PathBuf,
     /// What can be tuned.
     pub options: AssemblyOptions,

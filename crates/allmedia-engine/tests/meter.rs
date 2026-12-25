@@ -725,3 +725,133 @@ fn a_limit_that_changes_half_way_reads_right_within_5_s_and_never_0() {
         }
     });
 }
+
+/// How far the time left is from what the shown speed would need, as a share
+/// of the latter. A time left that isn't shown counts as far off.
+fn contradiction(speed: u64, eta: Option<u64>, left: u64) -> f64 {
+    let wanted = left as f64 / speed as f64;
+    eta.map_or(f64::INFINITY, |eta| (eta as f64 - wanted).abs() / wanted)
+}
+
+/// `RATE` that turns into `rate` at `turn`.
+fn turning(turn: u64, rate: u64) -> impl Fn(u64) -> u64 {
+    move |ms| (ms.min(turn) * RATE + ms.saturating_sub(turn) * rate) / 1000
+}
+
+#[test]
+fn time_left_agrees_with_the_speed_10_s_after_a_change_by_a_factor_of_8() {
+    let turn = 60_000;
+    for rate in [RATE * 8, RATE / 8] {
+        for step in [100, 250, 1000] {
+            let total = turn / 1000 * RATE + 300 * rate;
+            let readings = feed(every(step, 180_000), total, turning(turn, rate));
+            for r in from(&readings, turn + 10_000) {
+                let off = contradiction(r.speed, r.eta, total - r.downloaded);
+                assert!(
+                    off < 0.25,
+                    "every {step} ms, to {rate}: {r:?}, off by {off}"
+                );
+                let truth = (total - r.downloaded) / rate;
+                assert!(
+                    off_by(r.eta.unwrap(), truth) < 0.25,
+                    "{r:?}, wanted {truth}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn time_left_on_simulated_transfers_agrees_with_the_speed_10_s_after_a_change() {
+    let turn = 45.0;
+    for factor in [8.0, 0.125] {
+        each_seed(200, |seed| {
+            let mut random = Random(seed);
+            let rate = random.scale(1e6, 50e6);
+            let count = random.between(1.0, 9.0) as usize;
+            let total = rate * turn + rate * factor * 120.0;
+            let transfer = Transfer::new(rate, count, total, random);
+            let seen = watch(transfer, total, seed, 100.0, |at, rate| {
+                if at < turn { rate } else { rate * factor }
+            });
+            for s in after(&seen, turn + 10.0) {
+                let left = (s.rate * (turn + 120.0 - s.at)) as u64;
+                let off = contradiction(s.speed, s.eta, left);
+                assert!(off < 0.25, "{seed}, x{factor}: {s:?}, off by {off}");
+            }
+        });
+    }
+}
+
+#[test]
+fn a_change_back_is_followed_as_soon() {
+    // Eight times as fast for 15 s.
+    let (up, down) = (60_000, 75_000);
+    let total = 400 * RATE;
+    let counter = |ms: u64| (ms + 7 * (ms.clamp(up, down) - up)) * RATE / 1000;
+    let readings = feed(every(100, 200_000), total, counter);
+    let agree = |readings: &[Reading]| {
+        for r in readings {
+            let off = contradiction(r.speed, r.eta, total - r.downloaded);
+            assert!(off < 0.25, "{r:?}, off by {off}");
+        }
+    };
+    let fast = from(&readings, up + 10_000);
+    agree(&fast[..fast.partition_point(|r| r.ms <= down)]);
+    agree(from(&readings, down + 10_000));
+}
+
+#[test]
+fn a_few_seconds_at_another_speed_do_not_count_as_a_change() {
+    let start = 60_000;
+    let total = 400 * RATE;
+    // 0, an eighth, a half, and three times the speed.
+    for eighths in [0, 1, 4, 24] {
+        for lasts in [1000, 2000, 3000, 4000] {
+            let counter = |ms: u64| {
+                let odd = ms.clamp(start, start + lasts) - start;
+                ((ms - odd) * 8 + odd * eighths) * RATE / 8000
+            };
+            for r in from(&feed(every(100, 90_000), total, counter), start) {
+                let truth = (total - r.downloaded) / RATE;
+                let off = off_by(r.eta.unwrap(), truth);
+                assert!(
+                    off < 0.26,
+                    "{eighths}/8 for {lasts} ms: {r:?}, wanted {truth}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn time_left_on_an_uneven_link_moves_under_25_percent_a_reading() {
+    each_seed(200, |seed| {
+        // Another rate every second, up to 40% above or below the usual one.
+        let seen = simulate(seed, USUAL, 1..=8, 85.0, |at, rate| {
+            rate * Random(seed ^ (at as u64 * 7919)).between(0.6, 1.4)
+        });
+        for pair in after(&seen, 15.0).windows(2) {
+            let (a, b) = (pair[0].eta.unwrap(), pair[1].eta.unwrap());
+            assert!(off_by(b, a) < 0.25, "{seed}: {pair:?}");
+        }
+    });
+}
+
+#[test]
+fn a_reading_from_a_little_earlier_than_the_one_before_is_taken_too() {
+    // Nothing new for 3 s, which is when the speed starts to count as another
+    // one, and then each reading is 100 ms before the last.
+    let last = 20_000;
+    let back = (last + 100..=last + 3000).rev().step_by(100);
+    let counter = |ms: u64| ms.min(last) * RATE / 1000;
+    let readings = feed(every(100, last).chain(back), 100 * RATE, counter);
+    let back = from(&readings, last + 1);
+    assert_eq!(back.len(), 30);
+    for r in back {
+        assert!(r.speed > 0 && r.eta.is_some(), "{r:?}");
+    }
+    for pair in back.windows(2) {
+        assert!(pair[1].speed >= pair[0].speed, "{pair:?}");
+    }
+}

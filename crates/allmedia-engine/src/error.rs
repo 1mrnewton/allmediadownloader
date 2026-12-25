@@ -15,9 +15,23 @@ pub enum EngineError {
     /// The HTTP layer failed. An error the engine reports names the address
     /// without a user name and password, also when a redirect named them.
     Net(NetError),
-    /// The disk failed: it is full, a file can't be opened, and so on. See
-    /// also [`EngineError::is_partial_file_gone`].
+    /// The disk failed: a file can't be opened, a disk was unplugged, and so
+    /// on. See also [`EngineError::is_partial_file_gone`].
     Io(io::Error),
+    /// The file doesn't fit on its disk. Noticed before the partial file is
+    /// made, when the size is known, or by a write that failed because the
+    /// disk filled up meanwhile. What was downloaded is kept, and a resume
+    /// needs room only for the rest.
+    DiskFull {
+        /// Bytes that have to be free for the download to go on: what is
+        /// missing of the file, and a few megabytes that stay free.
+        /// `needed - free` is what there is to clear, but use
+        /// `saturating_sub`: after a failed write, `free` is looked up a
+        /// moment later and can be the larger one.
+        needed: u64,
+        /// Bytes that are free ([`free_space`](crate::free_space)).
+        free: u64,
+    },
     /// The server broke the HTTP range contract (wrong `Content-Range`, a 200
     /// to a range request mid-download, a body shorter than promised, ...).
     Protocol(String),
@@ -88,7 +102,7 @@ impl EngineError {
                 .is_some_and(allmedia_net::RetryPolicy::is_retryable_status),
             Self::Protocol(_) => true, // usually a dropped connection mid-body
             // Asking again can't bring the old file back.
-            Self::Io(_) | Self::LinkExpired | Self::FileChanged(_) => false,
+            Self::Io(_) | Self::DiskFull { .. } | Self::LinkExpired | Self::FileChanged(_) => false,
         }
     }
 }
@@ -121,6 +135,15 @@ impl fmt::Display for EngineError {
         match self {
             Self::Net(e) => e.fmt(f),
             Self::Io(e) => write!(f, "disk error: {e}"),
+            Self::DiskFull { needed, free } if free >= needed => {
+                write!(f, "the disk says it is full, but has {} free", size(*free))
+            }
+            Self::DiskFull { needed, free } => write!(
+                f,
+                "not enough space on the disk: {} needed, {} free",
+                size(*needed),
+                size(*free)
+            ),
             Self::Protocol(msg) => write!(f, "server error: {msg}"),
             Self::LinkExpired => f.write_str("the download link expired and couldn't be refreshed"),
             Self::FileChanged(what) => {
@@ -130,6 +153,24 @@ impl fmt::Display for EngineError {
                 )
             }
         }
+    }
+}
+
+/// A number of bytes for people, in units of 1024: `512 B`, `23.8 MB`.
+fn size(bytes: u64) -> String {
+    let mut value = bytes as f64;
+    let mut unit = "B";
+    for larger in ["KB", "MB", "GB", "TB", "PB", "EB"] {
+        // What would be written as "1024.0" belongs to the next unit.
+        if value < 1023.95 {
+            break;
+        }
+        value /= 1024.0;
+        unit = larger;
+    }
+    match unit {
+        "B" => format!("{bytes} B"),
+        _ => format!("{value:.1} {unit}"),
     }
 }
 
@@ -266,6 +307,42 @@ mod tests {
                 source: None,
             });
             assert_eq!(e.is_transient(), again, "{e}");
+        }
+    }
+
+    #[test]
+    fn a_full_disk_names_both_numbers() {
+        let e = EngineError::DiskFull {
+            needed: 10 << 40,
+            free: 117 << 30,
+        };
+        assert!(!e.is_transient());
+        assert_eq!(
+            e.to_string(),
+            "not enough space on the disk: 10.0 TB needed, 117.0 GB free"
+        );
+        let freed_since = EngineError::DiskFull {
+            needed: 5 << 20,
+            free: 9 << 20,
+        };
+        assert_eq!(
+            freed_since.to_string(),
+            "the disk says it is full, but has 9.0 MB free"
+        );
+    }
+
+    #[test]
+    fn sizes_move_to_the_next_unit_in_time() {
+        let cases = [
+            (0, "0 B"),
+            (1023, "1023 B"),
+            (1024, "1.0 KB"),
+            ((1 << 20) - 1, "1.0 MB"),
+            (62_914_560, "60.0 MB"),
+            (u64::MAX, "16.0 EB"),
+        ];
+        for (bytes, text) in cases {
+            assert_eq!(size(bytes), text);
         }
     }
 

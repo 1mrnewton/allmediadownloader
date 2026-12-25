@@ -1,12 +1,17 @@
 //! What the window shows, as plain data: no gpui types, so it can be tested
 //! without a window.
 
-use std::{collections::HashSet, time::Instant};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    time::Instant,
+};
 
 use allmedia_core::{CoreEvent, JobId, JobProgress, JobState, JobView, Settings};
 
+use super::{failures, words};
 use crate::{
-    format,
+    format::{self, Day},
     theme::{COL_PROGRESS_NARROW_W, COL_PROGRESS_W, ROW_BREAK_ACTIONS, ROW_BREAK_PROGRESS},
 };
 
@@ -22,7 +27,7 @@ pub(super) struct Row {
     pub(super) completing: bool,
     /// When the state last changed, if the window saw that.
     pub(super) changed: Option<Instant>,
-    /// When the button that takes the row away last changed its place, in
+    /// When a button that can take the row away last came to its place, in
     /// the row or with it, if the window saw that. Until a hand can have
     /// seen it too, a press there was meant for what stood there before.
     pub(super) remove_moved: Option<Instant>,
@@ -43,13 +48,14 @@ impl Row {
 
     /// Takes what the core says of this download now.
     fn set_job(&mut self, job: JobView) {
-        let (state, was_last) = (self.state(), self.is_remove_last());
+        let (state, was_last) = (self.state(), self.is_more_last());
+        let was_cancel = self.has_cancel();
         self.job = job;
         let now = Instant::now();
         if self.state() != state {
             self.changed = Some(now);
         }
-        if self.is_remove_last() != was_last {
+        if self.is_more_last() != was_last || self.has_cancel() != was_cancel {
             self.remove_moved = Some(now);
         }
     }
@@ -60,6 +66,12 @@ impl Row {
             Some(t) => Some(self.job.downloaded as f32 / t as f32),
             None => None,
         }
+    }
+
+    /// The name to show, in the window and in a report. The core's own can
+    /// be a link with a login and a query.
+    pub(super) fn name(&self) -> Cow<'_, str> {
+        words::shown_name(&self.job.name, &self.job.url)
     }
 
     pub(super) fn state(&self) -> State {
@@ -101,24 +113,47 @@ impl Row {
     }
 
     /// The facts after the state word, in order. The last one may be cut.
+    /// What the core does not know is left out.
     pub(super) fn facts(&self) -> Vec<String> {
-        let mut facts = Vec::new();
-        match self.state() {
-            State::Failed => return vec![FAILED_MESSAGE.to_owned()],
+        let details = &self.job.details;
+        let host = || self.host();
+        let format = || details.format.as_deref().map(format::chosen_format);
+        let facts = match self.state() {
+            State::Queued => {
+                let place = details.queue_position;
+                [place.map(words::queue_place), host(), None]
+            }
+            State::FindingMedia | State::Paused => [host(), None, None],
+            // Without a size there is no split into connections to speak of,
+            // and the row names only its host.
+            State::Downloading if self.job.total.is_none() => [host(), None, None],
+            State::Downloading => {
+                let several = (self.connections > 1).then_some(self.connections);
+                let connections = several.map(|n| format!("{n} connections"));
+                [host(), format(), connections]
+            }
+            State::Done => [host(), format(), None],
             // The fact here is what it is doing, which the core does not
             // say yet.
-            State::Finishing => return facts,
-            State::Queued
-            | State::FindingMedia
-            | State::Downloading
-            | State::Paused
-            | State::Done => facts.extend(format::host(&self.job.url)),
-        }
-        // Without a size there is no split into connections to speak of.
-        if self.state() == State::Downloading && self.job.total.is_some() && self.connections > 1 {
-            facts.push(format!("{} connections", self.connections));
-        }
-        facts
+            State::Finishing => [None, None, None],
+            // A sentence stands there instead: `failure_message`.
+            State::Failed => [None, None, None],
+        };
+        facts.into_iter().flatten().collect()
+    }
+
+    /// The server the link names.
+    fn host(&self) -> Option<String> {
+        let known = self.job.details.host.clone();
+        known.or_else(|| format::host(&self.job.url))
+    }
+
+    /// What a failed row says after its state word. `folder` is where files
+    /// are saved, as it is shown.
+    pub(super) fn failure_message(&self, folder: &str) -> Option<String> {
+        let reason = self.failure_detail()?;
+        let (kind, host) = (self.job.details.failure, self.host());
+        Some(failures::sentence(kind, reason, host.as_deref(), folder))
     }
 
     /// The technical text of a failure, as the core gave it. It is for a
@@ -156,34 +191,31 @@ impl Row {
         }
     }
 
-    /// The speed, and the time left when it is known. Only a transfer has
-    /// them; every other state leaves the column empty.
-    pub(super) fn rate_text(&self) -> (Option<String>, Option<String>) {
-        if self.state() != State::Downloading {
-            return (None, None);
-        }
-        (
-            Some(format::speed(self.speed)),
-            self.eta.map(format::time_left),
-        )
-    }
-
-    /// Whether taking this row off the list throws away work: what an
-    /// unfinished download has on disk goes with its row.
-    pub(super) fn loses_data_when_removed(&self) -> bool {
+    /// The two lines of the last column. A transfer has its speed and, when
+    /// it is known, the time left. A done row has only the second line: when
+    /// it finished. Every other state leaves the column empty.
+    pub(super) fn rate_text(&self, today: Option<Day>) -> (Option<String>, Option<String>) {
         match self.state() {
-            State::Done => false,
-            State::Downloading | State::Finishing => true,
-            State::Queued | State::FindingMedia | State::Paused | State::Failed => {
-                self.job.downloaded > 0
+            State::Downloading => (
+                Some(format::speed(self.speed)),
+                self.eta.map(format::time_left),
+            ),
+            State::Done => {
+                let finished = self.job.details.completed_at.zip(today);
+                (
+                    None,
+                    finished.and_then(|(at, today)| format::when(at, today)),
+                )
             }
+            _ => (None, None),
         }
     }
 
-    /// Whether the row only tells of something past: nothing is under way
-    /// or waiting, and taking the row away loses nothing.
-    pub(super) fn is_record(&self) -> bool {
-        matches!(self.state(), State::Done | State::Failed) && !self.loses_data_when_removed()
+    /// Whether the download has arrived. Only then nothing is lost with its
+    /// row: any other takes at least its link with it, and leaves the list
+    /// only after a question.
+    pub(super) fn is_done(&self) -> bool {
+        self.state() == State::Done
     }
 
     /// Whether the download has been asked for and nothing has come of it
@@ -199,7 +231,7 @@ impl Row {
             // Cancelling takes the row off the list. A download that is being
             // tried again has kept what it had on disk, and must not lose it
             // that way.
-            State::FindingMedia if self.loses_data_when_removed() => Some(Action::Pause),
+            State::FindingMedia if self.job.downloaded > 0 => Some(Action::Pause),
             State::FindingMedia => Some(Action::Cancel),
             State::Paused => Some(Action::Resume),
             State::Finishing => None,
@@ -208,17 +240,14 @@ impl Row {
         }
     }
 
-    /// Whether Remove stands beside the first action. Only Cancel is alone:
-    /// it is Remove by another name. Everywhere else both have their places,
-    /// so Pause stays under the pointer when a server answers and the
-    /// download starts.
-    pub(super) fn has_remove(&self) -> bool {
-        self.action() != Some(Action::Cancel)
+    /// Whether the first button takes the row away.
+    fn has_cancel(&self) -> bool {
+        self.action() == Some(Action::Cancel)
     }
 
-    /// Whether the button at the row's end takes the row away. On a failed
-    /// row that is Retry, and Remove stands before it.
-    pub(super) fn is_remove_last(&self) -> bool {
+    /// Whether More is the button at the row's end. On a failed row that is
+    /// Retry, and More stands before it.
+    pub(super) fn is_more_last(&self) -> bool {
         self.action() != Some(Action::Retry)
     }
 }
@@ -294,13 +323,6 @@ pub(super) fn looks_like_link(text: &str) -> bool {
     text.contains("://") || text.starts_with("magnet:")
 }
 
-/// What the link field says under text the core does not take for a link.
-pub(super) const NOT_A_LINK: &str =
-    "This isn’t a link. Links start with http://, https:// or magnet:";
-
-/// What a failed row says until the core tells kinds of failure apart.
-pub(super) const FAILED_MESSAGE: &str = "Couldn’t finish this download. Open the log for details.";
-
 /// What a row's bar shows.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Bar {
@@ -337,6 +359,17 @@ pub(super) enum Action {
 }
 
 impl Action {
+    /// What the button's tooltip says.
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Pause => "Pause",
+            Self::Resume => "Resume",
+            Self::Retry => "Retry",
+            Self::Cancel => "Cancel",
+            Self::Reveal => words::SHOW_IN_FOLDER,
+        }
+    }
+
     pub(super) fn icon(self) -> &'static str {
         match self {
             Self::Pause => "pause",
@@ -367,6 +400,15 @@ impl Filter {
         Self::Done,
         Self::NeedsAttention,
     ];
+
+    /// The filter under this one, or over it. The first and the last are the
+    /// ends.
+    pub(super) fn beside(self, down: bool) -> Self {
+        let at = Self::EVERY.iter().position(|&other| other == self);
+        let to = at.map(|at| if down { at + 1 } else { at.saturating_sub(1) });
+        to.and_then(|to| Self::EVERY.get(to).copied())
+            .unwrap_or(self)
+    }
 
     pub(super) fn label(self) -> &'static str {
         match self {
@@ -649,6 +691,17 @@ pub(super) enum Toggle {
     Resume(Vec<JobId>),
 }
 
+/// What a dialog asks before something is lost.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Question {
+    pub(super) title: String,
+    pub(super) body: String,
+    /// The verb of the title, on the button that does it.
+    pub(super) action: &'static str,
+    /// A checkbox that offers to delete finished files as well.
+    pub(super) option: Option<&'static str>,
+}
+
 /// How many downloads each filter holds, counted in one pass.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Counts {
@@ -807,9 +860,9 @@ impl Downloads {
     }
 
     /// The download an event reports as failed, if it had not failed
-    /// before: its name and the technical text of the failure. Asked before
-    /// the event is applied.
-    pub(super) fn newly_failed<'a>(&self, event: &'a CoreEvent) -> Option<(&'a str, &'a str)> {
+    /// before: its name as it is shown and the technical text of the failure.
+    /// Asked before the event is applied.
+    pub(super) fn newly_failed<'a>(&self, event: &'a CoreEvent) -> Option<(Cow<'a, str>, &'a str)> {
         let (CoreEvent::Added(job) | CoreEvent::Changed(job)) = event else {
             return None;
         };
@@ -817,7 +870,9 @@ impl Downloads {
             .position(job.id)
             .is_some_and(|i| self.rows[i].failure_detail().is_some());
         match &job.state {
-            JobState::Failed { reason } if !known => Some((&job.name, reason)),
+            JobState::Failed { reason } if !known => {
+                Some((words::shown_name(&job.name, &job.url), reason))
+            }
             _ => None,
         }
     }
@@ -921,40 +976,84 @@ impl Downloads {
     /// it pauses, otherwise it resumes, and tries a failed one again. None
     /// when neither would do anything.
     pub(super) fn toggle(&self, ids: &[JobId]) -> Option<Toggle> {
-        let mut pause = self.those(ids, |row| row.job.state.can_pause());
-        if !pause.is_empty() {
-            // Waiting ones first: pausing a running one frees its place,
-            // and one that waits would start just to be paused.
-            pause.sort_by_key(|row| row.job.state.is_active());
-            return Some(Toggle::Pause(ids_of(&pause)));
-        }
-        let resume = self.those(ids, |row| row.job.state.can_resume());
-        // Listed newest first; the oldest is first in the queue.
-        let oldest_first: Vec<&Row> = resume.into_iter().rev().collect();
-        (!oldest_first.is_empty()).then(|| Toggle::Resume(ids_of(&oldest_first)))
+        let some = |ids: Vec<JobId>| (!ids.is_empty()).then_some(ids);
+        some(self.pausable(ids))
+            .map(Toggle::Pause)
+            .or_else(|| some(self.resumable(ids)).map(Toggle::Resume))
     }
 
-    /// The failed ones of these downloads.
+    /// Those of these downloads that can be paused. Waiting ones first:
+    /// pausing a running one frees its place, and one that waits would start
+    /// just to be paused.
+    pub(super) fn pausable(&self, ids: &[JobId]) -> Vec<JobId> {
+        let mut pause = self.those(ids, |row| row.job.state.can_pause());
+        pause.sort_by_key(|row| row.job.state.is_active());
+        ids_of(&pause)
+    }
+
+    /// Those that can be resumed, or tried again. They are listed newest
+    /// first; the oldest is first in the queue.
+    pub(super) fn resumable(&self, ids: &[JobId]) -> Vec<JobId> {
+        let resume = self.those(ids, |row| row.job.state.can_resume());
+        ids_of(&resume.into_iter().rev().collect::<Vec<_>>())
+    }
+
+    /// Those of these downloads that are in the list.
+    pub(super) fn present(&self, ids: &[JobId]) -> Vec<JobId> {
+        ids_of(&self.those(ids, |_| true))
+    }
+
+    /// The failed ones of these downloads, the oldest first as they are tried
+    /// again.
     pub(super) fn failed(&self, ids: &[JobId]) -> Vec<JobId> {
-        ids_of(&self.those(ids, |row| row.state() == State::Failed))
+        let failed = self.those(ids, |row| row.state() == State::Failed);
+        ids_of(&failed.into_iter().rev().collect::<Vec<_>>())
     }
 
     /// The finished one to open or to show: the one the keyboard is on, or
     /// the first of them.
     pub(super) fn finished(&self, ids: &[JobId], cursor: Option<JobId>) -> Option<JobId> {
-        let done = ids_of(&self.those(ids, |row| {
-            row.state() == State::Done && row.job.dest.is_some()
-        }));
+        let done = self.with_file(ids);
         let on = cursor.filter(|id| done.contains(id));
         on.or(done.first().copied())
     }
 
-    /// These downloads, split into those that can leave the list with
-    /// nothing lost and how many cannot.
-    pub(super) fn removable(&self, ids: &[JobId]) -> (Vec<JobId>, usize) {
-        let safe = ids_of(&self.those(ids, |row| !row.loses_data_when_removed()));
-        let kept = ids.len() - safe.len();
-        (safe, kept)
+    /// The finished ones that have a file to delete.
+    pub(super) fn with_file(&self, ids: &[JobId]) -> Vec<JobId> {
+        ids_of(&self.those(ids, |row| {
+            row.state() == State::Done && row.job.dest.is_some()
+        }))
+    }
+
+    /// What is asked before these downloads leave the list, or `None` when
+    /// all of them are done and nothing is asked.
+    pub(super) fn remove_question(&self, ids: &[JobId]) -> Option<Question> {
+        let unfinished = self.those(ids, |row| !row.is_done());
+        if unfinished.is_empty() {
+            return None;
+        }
+        let only = match self.those(ids, |_| true)[..] {
+            [row] => Some(row.name()),
+            _ => None,
+        };
+        let on_disk = unfinished.iter().map(|row| row.job.downloaded).sum();
+        Some(words::remove_question(
+            ids.len(),
+            only.as_deref(),
+            unfinished.len(),
+            on_disk,
+            self.with_file(ids).len(),
+        ))
+    }
+
+    /// What is asked before the files of these finished downloads are
+    /// deleted.
+    pub(super) fn delete_question(&self, ids: &[JobId]) -> Question {
+        let only = match self.those(ids, |_| true)[..] {
+            [row] => Some(row.name()),
+            _ => None,
+        };
+        words::delete_question(ids.len(), only.as_deref())
     }
 
     /// The links of these downloads, one on a line.
@@ -965,22 +1064,27 @@ impl Downloads {
     }
 
     /// What a report about these downloads needs: for each failed one its
-    /// name, its link, the message and the technical text.
-    pub(super) fn failure_report(&self, ids: &[JobId]) -> String {
+    /// name, its link, the message and the technical text. A report is given
+    /// to others, so no link in it has its query or its login.
+    pub(super) fn failure_report(&self, ids: &[JobId], folder: &str) -> String {
         let rows = self.those(ids, |_| true);
         let reports: Vec<String> = rows
             .iter()
             .filter_map(|row| {
-                let detail = row.failure_detail()?;
-                let (name, url) = (&row.job.name, &row.job.url);
-                Some(format!("{name}\n{url}\n{FAILED_MESSAGE}\n{detail}"))
+                let message = row.failure_message(folder)?;
+                let detail = words::without_secrets(row.failure_detail()?);
+                let link = allmedia_log::bare_link(&row.job.url);
+                Some(format!("{}\n{link}\n{message}\n{detail}", row.name()))
             })
             .collect();
         reports.join("\n\n")
     }
 
     fn those(&self, ids: &[JobId], keep: impl Fn(&Row) -> bool) -> Vec<&Row> {
-        let rows = ids.iter().filter_map(|&id| self.get(id));
+        // Looked up one by one, a long list that is all selected would take
+        // long.
+        let places: HashMap<JobId, &Row> = self.rows.iter().map(|row| (row.job.id, row)).collect();
+        let rows = ids.iter().filter_map(|id| places.get(id).copied());
         rows.filter(|row| keep(row)).collect()
     }
 
@@ -1021,7 +1125,9 @@ impl Downloads {
 
 #[cfg(test)]
 mod tests {
-    use allmedia_core::JobDetails;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use allmedia_core::{FailureKind, JobDetails};
 
     use super::*;
 
@@ -1560,6 +1666,54 @@ mod tests {
     }
 
     #[test]
+    fn a_queued_row_says_its_place_in_the_queue_first() {
+        let mut r = row(JobState::Queued, 0, None);
+        r.job.details.queue_position = Some(2);
+        // The format waits until there is a transfer it says something about.
+        r.job.details.format = Some("1080p mp4".to_owned());
+        assert_eq!(r.facts(), ["2nd in queue", "example.com"]);
+        r.job.details.queue_position = Some(1);
+        assert_eq!(r.facts(), ["1st in queue", "example.com"]);
+        // The place is only told while there is one.
+        for state in every_state() {
+            if state != JobState::Queued {
+                r.job.state = state;
+                assert!(!r.facts().iter().any(|fact| fact.contains("queue")));
+            }
+        }
+    }
+
+    #[test]
+    fn a_media_row_names_the_chosen_format() {
+        let mut r = row(JobState::Downloading, 250, Some(1000));
+        r.connections = 8;
+        r.job.details.format = Some("1080p mp4".to_owned());
+        assert_eq!(r.facts(), ["example.com", "1080p MP4", "8 connections"]);
+        r.job.total = None;
+        assert_eq!(r.facts(), ["example.com"]);
+        r.job.state = JobState::Paused;
+        assert_eq!(r.facts(), ["example.com"]);
+        r.job.state = JobState::Completed;
+        assert_eq!(r.facts(), ["example.com", "1080p MP4"]);
+        r.job.details.format = Some("audio m4a".to_owned());
+        assert_eq!(r.facts(), ["example.com", "audio M4A"]);
+        // A plain file has none.
+        r.job.details.format = None;
+        assert_eq!(r.facts(), ["example.com"]);
+    }
+
+    #[test]
+    fn the_host_is_the_one_the_core_names() {
+        let mut r = row(JobState::Paused, 0, None);
+        r.job.details.host = Some("media.example.org".to_owned());
+        assert_eq!(r.facts(), ["media.example.org"]);
+        r.job.state = failed();
+        r.job.details.failure = Some(FailureKind::RateLimited);
+        let message = r.failure_message("Downloads").unwrap();
+        assert!(message.contains("media.example.org"), "{message}");
+    }
+
+    #[test]
     fn the_source_host_is_a_fact_of_the_states_that_name_it() {
         for state in [
             JobState::Queued,
@@ -1581,13 +1735,20 @@ mod tests {
     #[test]
     fn a_failed_row_says_the_message_and_keeps_the_detail_apart() {
         let r = row(failed(), 10, Some(1000));
-        assert_eq!(r.facts(), [FAILED_MESSAGE]);
+        assert!(r.facts().is_empty());
+        assert_eq!(r.failure_message("~").as_deref(), Some(failures::UNKNOWN));
         assert_eq!(r.failure_detail(), Some("the server said no"));
-        assert!(!r.facts()[0].contains("the server said no"));
-        assert_eq!(row(JobState::Paused, 0, None).failure_detail(), None);
-        // The message fits a failed row and uses the curved apostrophe.
-        assert!(FAILED_MESSAGE.chars().count() <= 100);
-        assert!(FAILED_MESSAGE.contains('’') && !FAILED_MESSAGE.contains('\''));
+        let paused = row(JobState::Paused, 0, None);
+        assert_eq!(paused.failure_detail(), None);
+        assert_eq!(paused.failure_message("~"), None);
+        // With a kind the message is about it, and names the link's host.
+        let mut r = row(failed(), 10, Some(1000));
+        r.job.url = "https://bob:hunter2@www.example.com/f?token=tok3n".to_owned();
+        r.job.details.failure = Some(FailureKind::Network);
+        assert_eq!(
+            r.failure_message("~").as_deref(),
+            Some("Can’t reach example.com. Check the connection, then retry.")
+        );
     }
 
     #[test]
@@ -1614,16 +1775,6 @@ mod tests {
             row(JobState::Downloading, 0, Some(0)).progress_text().0,
             some("99%")
         );
-    }
-
-    #[test]
-    fn the_link_field_says_what_a_link_is_in_plain_words() {
-        assert!(NOT_A_LINK.starts_with("This isn’t a link."));
-        // No blame and no straight apostrophe.
-        assert!(!NOT_A_LINK.to_lowercase().contains("invalid"));
-        assert!(!NOT_A_LINK.contains('\''));
-        // One line of small text under the field at the least window width.
-        assert!(NOT_A_LINK.chars().count() <= 100);
     }
 
     #[test]
@@ -1670,19 +1821,50 @@ mod tests {
 
     #[test]
     fn only_a_transfer_has_a_rate() {
+        let today = Day::today();
         let mut r = row(JobState::Downloading, 250, Some(1000));
         // The speed is always written, so the column does not blink.
-        assert_eq!(r.rate_text(), (Some("0 B/s".to_owned()), None));
+        assert_eq!(r.rate_text(today), (Some("0 B/s".to_owned()), None));
         r.speed = 3 * MB;
         r.eta = Some(292);
         assert_eq!(
-            r.rate_text(),
+            r.rate_text(today),
             (Some("3.00 MB/s".to_owned()), Some("4m 52s left".to_owned()))
         );
         for state in every_state() {
             if state != JobState::Downloading {
                 r.job.state = state;
-                assert_eq!(r.rate_text(), (None, None));
+                assert_eq!(r.rate_text(today), (None, None));
+            }
+        }
+    }
+
+    #[test]
+    fn a_done_row_says_when_it_finished() {
+        let today = Day::today();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let now = i64::try_from(now.as_millis()).unwrap();
+        let mut r = row(JobState::Completed, 1000, Some(1000));
+        r.job.details.completed_at = Some(now);
+        let (speed, time) = r.rate_text(today);
+        assert_eq!(speed, None);
+        let time = time.unwrap();
+        assert_eq!(Some(&time), format::when(now, today.unwrap()).as_ref());
+        // Long ago it is a date.
+        r.job.details.completed_at = Some(1_765_540_800_000);
+        let time = r.rate_text(today).1.unwrap();
+        assert!(time.ends_with(" Dec 2025"), "{time}");
+
+        // Nothing is made up: no time, or no calendar to tell it by.
+        assert_eq!(r.rate_text(None), (None, None));
+        r.job.details.completed_at = None;
+        assert_eq!(r.rate_text(today), (None, None));
+        // A time left over from before says nothing of another state.
+        r.job.details.completed_at = Some(now);
+        for state in every_state() {
+            if state != JobState::Completed {
+                r.job.state = state;
+                assert_ne!(r.rate_text(today).1.as_deref(), Some(time.as_str()));
             }
         }
     }
@@ -1720,26 +1902,24 @@ mod tests {
             };
             list.apply(CoreEvent::Changed(job));
             let row = list.get(id).expect("the row");
-            (row.action(), row.has_remove(), row.is_record())
+            row.action()
         };
-        // Pause has its place beside Remove from the start and keeps it: a
-        // press meant for it never lands on Remove.
+        // Pause has its place from the start and keeps it: a press meant for
+        // it never lands on Cancel.
         for state in [JobState::Queued, JobState::Probing, JobState::Downloading] {
-            let seen = change(state.clone());
-            assert_eq!(seen, (Some(Action::Pause), true, false), "{state:?}");
+            assert_eq!(change(state.clone()), Some(Action::Pause), "{state:?}");
         }
         // It fails again: what is on disk is still there to go on from.
-        let again = change(failed.state.clone());
-        assert_eq!(again, (Some(Action::Retry), true, false));
+        assert_eq!(change(failed.state.clone()), Some(Action::Retry));
     }
 
     #[test]
-    fn only_cancel_stands_alone() {
+    fn only_the_search_for_media_offers_cancel() {
         for state in every_state() {
             for done in [0, 250] {
                 let row = row(state.clone(), done, Some(1000));
                 let is_cancel = state == JobState::Probing && done == 0;
-                assert_eq!(row.has_remove(), !is_cancel, "{state:?} with {done}");
+                assert_eq!(row.has_cancel(), is_cancel, "{state:?} with {done}");
             }
         }
     }
@@ -1790,16 +1970,6 @@ mod tests {
         // The last leaves, or nothing does.
         assert_eq!(moved(&[a, b, c, d], &[a, b, c]), [false; 4]);
         assert_eq!(moved(&[a, b, c, d], &[a, b, c, d]), [false; 4]);
-    }
-
-    #[test]
-    fn a_record_is_at_rest_and_has_nothing_to_lose() {
-        let is_record = |state, done| row(state, done, None).is_record();
-        assert!(is_record(JobState::Completed, 1000));
-        assert!(is_record(failed(), 0));
-        assert!(!is_record(failed(), 1));
-        assert!(!is_record(JobState::Probing, 0));
-        assert!(!is_record(JobState::Paused, 0));
     }
 
     #[test]
@@ -1855,7 +2025,7 @@ mod tests {
         let event = CoreEvent::Changed(download.clone());
         assert_eq!(
             list.newly_failed(&event),
-            Some(("file.zip", "the server said no"))
+            Some(("file.zip".into(), "the server said no"))
         );
         list.apply(event.clone());
         // The same failure again is not news.
@@ -2222,31 +2392,23 @@ mod tests {
                 list.toggle(&shown),
                 list.failed(&shown),
                 list.finished(&shown, s.cursor()),
-                list.removable(&shown).0,
                 list.links(&shown),
-                list.failure_report(&shown).is_empty(),
+                list.failure_report(&shown, "~").is_empty(),
             )
         };
         let link = |at| format!("https://example.com/{at}");
         let resume = |id| Some(Toggle::Resume(vec![id]));
         assert_eq!(
             taken(Filter::Paused),
-            (resume(paused), vec![], None, vec![paused], link(1), true)
+            (resume(paused), vec![], None, link(1), true)
         );
         assert_eq!(
             taken(Filter::Done),
-            (None, vec![], Some(done), vec![done], link(3), true)
+            (None, vec![], Some(done), link(3), true)
         );
         assert_eq!(
             taken(Filter::NeedsAttention),
-            (
-                resume(broken),
-                vec![broken],
-                None,
-                vec![broken],
-                link(2),
-                false
-            )
+            (resume(broken), vec![broken], None, link(2), false)
         );
         assert_eq!(
             taken(Filter::Active),
@@ -2254,7 +2416,6 @@ mod tests {
                 Some(Toggle::Pause(vec![queued])),
                 vec![],
                 None,
-                vec![queued],
                 link(0),
                 true
             )
@@ -2301,20 +2462,47 @@ mod tests {
     }
 
     #[test]
-    fn a_row_whose_removal_loses_data_is_kept() {
-        let loses = |state, done| row(state, done, None).loses_data_when_removed();
-        assert!(!loses(JobState::Completed, 1000));
-        assert!(!loses(JobState::Queued, 0) && !loses(JobState::Paused, 0));
-        assert!(!loses(JobState::Probing, 0) && !loses(failed(), 0));
-        assert!(loses(JobState::Paused, 1) && loses(JobState::Queued, 1));
-        assert!(loses(failed(), 1));
-        // Under way: bytes arrive before the window hears of them.
-        assert!(loses(JobState::Downloading, 0));
+    fn no_unfinished_download_leaves_without_a_question() {
+        for state in every_state() {
+            for downloaded in [0, 250] {
+                let (mut list, ids) = list_of(&[state.clone(), JobState::Completed]);
+                list.rows[0].job.downloaded = downloaded;
+                let is_done = state == JobState::Completed;
+                for ids in [&ids[..1], &ids] {
+                    let question = list.remove_question(ids);
+                    assert_eq!(question.is_none(), is_done, "{state:?} with {downloaded}");
+                }
+            }
+        }
+        let (list, ids) = list_of(&[JobState::Completed]);
+        assert!(list.remove_question(&ids).is_none());
+        assert!(list.remove_question(&[]).is_none());
+    }
 
-        // Each of these has 250 bytes on disk.
-        let (list, ids) = list_of(&[JobState::Completed, JobState::Paused]);
-        assert_eq!(list.removable(&ids), (vec![ids[0]], 1));
-        assert_eq!(list.removable(&[]), (Vec::new(), 0));
+    #[test]
+    fn a_question_counts_every_download_that_is_not_done() {
+        let body = |states: &[JobState], on_disk: &[u64]| {
+            let (mut list, ids) = list_of(states);
+            for (row, &on_disk) in list.rows.iter_mut().zip(on_disk) {
+                row.job.downloaded = on_disk;
+            }
+            list.remove_question(&ids).unwrap().body
+        };
+        let [queued, done] = [JobState::Queued, JobState::Completed];
+        assert_eq!(
+            body(&[queued.clone(), failed(), failed()], &[0, 0, 0]),
+            "They aren’t finished. To get them later, add their links again."
+        );
+        let mixed = [queued, failed(), done];
+        assert_eq!(
+            body(&mixed, &[0, 0, 1000]),
+            "2 of them aren’t finished. To get them later, add their links again."
+        );
+        // What the finished one has on disk is not counted: it stays.
+        assert_eq!(
+            body(&mixed, &[0, 5 << 20, 1000]),
+            "2 of them aren’t finished. The 5.00 MB they have on disk will be deleted."
+        );
     }
 
     #[test]
@@ -2322,11 +2510,60 @@ mod tests {
         let (list, ids) = list_of(&[JobState::Paused, failed()]);
         let link = "https://example.com/file.zip";
         assert_eq!(list.links(&ids), format!("{link}\n{link}"));
-        let report = list.failure_report(&ids);
+        let report = list.failure_report(&ids, "~");
+        let message = failures::UNKNOWN;
         assert_eq!(
             report,
-            format!("file.zip\n{link}\n{FAILED_MESSAGE}\nthe server said no")
+            format!("file.zip\n{link}\n{message}\nthe server said no")
         );
-        assert_eq!(list.failure_report(&ids[..1]), "");
+        assert_eq!(list.failure_report(&ids[..1], "~"), "");
+    }
+
+    #[test]
+    fn a_name_that_is_a_link_is_clean_wherever_it_is_said() {
+        // The core has no better name for a link without a path.
+        let link = "http://bob:hunter2@h.test:8080/?token=tok3n";
+        let named = |state| JobView {
+            url: link.to_owned(),
+            name: link.to_owned(),
+            dest: Some("/nowhere/a".into()),
+            ..job(state)
+        };
+        let event = CoreEvent::Added(named(failed()));
+        let mut list = Downloads::default();
+        list.reset(vec![named(JobState::Completed), named(failed())]);
+        let ids: Vec<_> = list.rows().iter().map(|row| row.job.id).collect();
+        let (logged, _) = list.newly_failed(&event).unwrap();
+        for said in [
+            logged.into_owned(),
+            list.rows()[0].name().into_owned(),
+            list.remove_question(&ids[1..]).unwrap().title,
+            list.delete_question(&ids[..1]).title,
+            list.failure_report(&ids, "~"),
+        ] {
+            assert!(said.contains("http://h.test:8080/"), "{said}");
+            for secret in ["bob", "hunter2", "token", "tok3n"] {
+                assert!(!said.contains(secret), "{said}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_report_has_no_login_and_no_query() {
+        let link = "https://bob:hunter2@h.test/v?token=tok3n";
+        let mut broken = job(JobState::Failed {
+            reason: format!("no video or audio found on {link}, sorry"),
+        });
+        broken.url = link.to_owned();
+        let ids = [broken.id];
+        let mut list = Downloads::default();
+        list.reset(vec![broken]);
+        let report = list.failure_report(&ids, "~");
+        assert!(report.contains("h.test/v"), "{report}");
+        for secret in ["bob", "hunter2", "token", "tok3n"] {
+            assert!(!report.contains(secret), "{report}");
+        }
+        // The link itself is another matter: it is what was asked for.
+        assert_eq!(list.links(&ids), link);
     }
 }

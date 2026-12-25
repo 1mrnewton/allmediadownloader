@@ -3,9 +3,12 @@
 //!
 //! One file per site. A site that is not built yet is a placeholder that
 //! claims no link; building it means filling in its own file, nothing here.
+//! `folder` is no site: it turns shared folders into playlists for those that
+//! have them.
 
 mod bluesky;
 mod dropbox;
+mod folder;
 mod gdrive;
 mod github;
 mod gitlab;

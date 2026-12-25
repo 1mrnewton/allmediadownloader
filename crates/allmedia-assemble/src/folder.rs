@@ -93,8 +93,19 @@ impl WorkFolder {
 
     /// Removes everything but the claim on the folder. Blocks.
     pub(crate) fn clear(&self) -> Result<(), AssembleError> {
+        self.clear_but(&[LOCK_FILE])
+    }
+
+    /// Removes everything but the claim and the note, which goes on telling
+    /// that the result has its place. Blocks.
+    pub(crate) fn clear_but_the_note(&self) -> Result<(), AssembleError> {
+        self.clear_but(&[LOCK_FILE, NOTE_FILE])
+    }
+
+    fn clear_but(&self, kept: &[&str]) -> Result<(), AssembleError> {
         for entry in entries(&self.path)? {
-            if entry.file_name().is_some_and(|name| name == LOCK_FILE) {
+            let stays = |name: &std::ffi::OsStr| kept.iter().any(|kept| name == *kept);
+            if entry.file_name().is_some_and(stays) {
                 continue;
             }
             let removed = match fs::symlink_metadata(&entry) {
@@ -302,6 +313,13 @@ pub(crate) struct Note {
     dest: PathBuf,
     /// The size of the result, once it is written.
     bytes: Option<u64>,
+    /// What the parts are that it is made of. Holds no link.
+    #[serde(default)]
+    parts: Vec<String>,
+    /// The final name that was asked for, if the result got another because
+    /// its container is another.
+    #[serde(default)]
+    asked: Option<PathBuf>,
 }
 
 impl Note {
@@ -310,7 +328,7 @@ impl Note {
     /// The temporary name is made from the folder's path. So it is the same
     /// at the next start, no other assembly uses it, and it is short however
     /// long the destination's name is. Media backends add to it.
-    pub(crate) fn new(work: &Path, dest: &Path) -> Self {
+    pub(crate) fn new(work: &Path, dest: &Path, parts: Vec<String>) -> Self {
         let dest = absolute(dest);
         let name = format!(
             ".amd-{:016x}.part",
@@ -320,7 +338,14 @@ impl Note {
             temporary: dest.with_file_name(name),
             dest,
             bytes: None,
+            parts,
+            asked: None,
         }
+    }
+
+    /// Whether the finish was one of parts like these.
+    pub(crate) fn is_of(&self, parts: &[String]) -> bool {
+        self.parts == parts
     }
 
     pub(crate) fn temporary(&self) -> &Path {
@@ -343,19 +368,29 @@ impl Note {
         write_json(&path, self).map_err(|error| AssembleError::io(&path, error))
     }
 
-    /// Says how large the finished result is. From now on, a result under
-    /// its final name counts as this assembly's.
-    pub(crate) fn finished(&mut self, bytes: u64) {
+    /// Says how large the finished result is, and that `dest` is its final
+    /// name. From now on, a result under that name counts as this assembly's.
+    pub(crate) fn finished(&mut self, bytes: u64, dest: &Path) {
         self.bytes = Some(bytes);
+        let dest = absolute(dest);
+        if dest != self.dest {
+            self.asked = Some(std::mem::replace(&mut self.dest, dest));
+        }
     }
 
-    /// The size of the result, if an earlier run gave it its final name and
-    /// was cut off before it had removed the work folder. Blocks.
-    pub(crate) fn placed(&self, dest: &Path) -> Option<u64> {
+    /// The result's path and its size, if an earlier run gave it its final
+    /// name and was cut off before it had removed the work folder. `dest` is
+    /// the name the assembly was to give it, or the one it has. Blocks.
+    pub(crate) fn placed(&self, dest: &Path) -> Option<(PathBuf, u64)> {
         let bytes = self.bytes?;
-        let there =
-            self.dest == absolute(dest) && !self.temporary.exists() && size_of(dest) == Some(bytes);
-        there.then_some(bytes)
+        let dest = absolute(dest);
+        // The note is a file somebody can have changed. The other name differs
+        // in its extension and in nothing else.
+        let is_it = self.dest == dest
+            || self.asked.as_ref() == Some(&dest)
+                && self.dest.with_extension("") == dest.with_extension("");
+        let there = is_it && !self.temporary.exists() && size_of(&self.dest) == Some(bytes);
+        there.then(|| (self.dest.clone(), bytes))
     }
 
     /// The result did not get its final name. Takes back what
@@ -442,6 +477,19 @@ pub(crate) fn place(from: &Path, dest: &Path, overwrite: bool) -> Result<(), Ass
 /// Blocks.
 pub(crate) fn exists(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
+}
+
+/// The finished file of an assembly that was cut off after its last step,
+/// before anybody had stored that it is complete, and its size. `dest` is the
+/// destination the assembly had. `None` when it did not get that far, or when
+/// the file is not there any more.
+///
+/// Starting the assembly again ends with the same file. This tells without
+/// one, when there is nothing to make it from any more.
+pub async fn placed(work: &Path, dest: &Path) -> Option<(PathBuf, u64)> {
+    let (work, dest) = (work.to_owned(), dest.to_owned());
+    let found = blocking(move || Note::read(&work)?.placed(&dest));
+    found.await.ok().flatten()
 }
 
 /// Removes the work folder of an assembly that is given up, with every part
@@ -638,7 +686,7 @@ mod tests {
         let home = folder("note");
         let (work, dest) = (home.join("work"), home.join("clip.mp4"));
         fs::create_dir_all(&work).expect("a folder");
-        let mut note = Note::new(&work, &dest);
+        let mut note = Note::new(&work, &dest, Vec::new());
         note.write(&work).expect("written");
         assert_eq!(Note::read(&work), Some(note.clone()));
         assert_eq!(note.temporary().parent(), absolute(&dest).parent());
@@ -647,9 +695,10 @@ mod tests {
         // not while the temporary file is still there.
         fs::write(&dest, "12345").expect("write");
         assert_eq!(note.placed(&dest), None);
-        note.finished(5);
-        assert_eq!(note.placed(&dest), Some(5));
+        note.finished(5, &dest);
+        assert_eq!(note.placed(&dest), Some((absolute(&dest), 5)));
         assert_eq!(note.placed(&home.join("other.mp4")), None);
+        assert_eq!(note.placed(&home.join("clip.mkv")), None);
         fs::write(note.temporary(), "12").expect("write");
         assert_eq!(note.placed(&dest), None);
 
@@ -668,8 +717,8 @@ mod tests {
         let home = folder("withdrawn");
         let (work, dest) = (home.join("work"), home.join("clip.mp4"));
         fs::create_dir_all(&work).expect("a folder");
-        let mut note = Note::new(&work, &dest);
-        note.finished(5);
+        let mut note = Note::new(&work, &dest, Vec::new());
+        note.finished(5, &dest);
         note.write(&work).expect("written");
         fs::write(note.temporary(), "12345").expect("write");
         // Somebody else's, of the same size.
@@ -691,6 +740,30 @@ mod tests {
         fs::remove_dir_all(home).expect("clean up");
     }
 
+    #[tokio::test]
+    async fn a_result_with_another_extension_is_found_by_either_name() {
+        let home = folder("renamed");
+        let (asked, dest) = (home.join("clip.m4a"), home.join("clip.mp3"));
+        fs::write(&dest, "sound").expect("write");
+        let mut note = Note::new(&home, &asked, Vec::new());
+        note.finished(5, &dest);
+        note.write(&home).expect("written");
+        let found = Some((absolute(&dest), 5));
+        assert_eq!(placed(&home, &asked).await, found);
+        assert_eq!(placed(&home, &dest).await, found);
+        assert_eq!(placed(&home, &home.join("clip.mkv")).await, None);
+
+        // Somebody has written another file into the note.
+        let other = home.join("other.mp3");
+        fs::write(&other, "music").expect("write");
+        note.finished(5, &other);
+        note.asked = Some(absolute(&asked));
+        note.write(&home).expect("written");
+        assert_eq!(placed(&home, &asked).await, None);
+        assert_eq!(placed(&home.join("none"), &asked).await, None);
+        fs::remove_dir_all(home).expect("clean up");
+    }
+
     #[test]
     fn a_note_that_was_tampered_with_removes_nothing() {
         let home = folder("tampered");
@@ -701,6 +774,8 @@ mod tests {
                 temporary: home.join(name),
                 dest: home.join("clip.mp4"),
                 bytes: None,
+                parts: Vec::new(),
+                asked: None,
             }
             .clean_up();
         }

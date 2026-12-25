@@ -2,6 +2,7 @@
 //! ranges, what is it called, and has it changed since last time.
 
 use allmedia_net::{Net, NetError, NetResponse, StatusCode, Url, header};
+use percent_encoding::percent_decode_str;
 
 use crate::{EngineError, SourceRequest, source::is_credential};
 
@@ -161,11 +162,18 @@ fn info_from_response(res: &NetResponse) -> ProbeInfo {
         (false, res.content_length())
     };
 
-    let filename = text(header::CONTENT_DISPOSITION)
-        .and_then(|v| filename_from_disposition(&v))
-        .or_else(|| filename_from_url(res.url()))
+    let disposition = headers
+        .get(header::CONTENT_DISPOSITION)
+        .map(|v| text_from_bytes(v.as_bytes()))
+        .unwrap_or_default();
+    let [extended, plain] = names_from_disposition(&disposition);
+    // The first with anything left once it is safe: a server may well send
+    // `filename=""`.
+    let filename = [extended, plain, filename_from_url(res.url())]
+        .into_iter()
+        .flatten()
         .map(|n| sanitize_filename(&n))
-        .filter(|n| !n.is_empty())
+        .find(|n| !n.is_empty())
         .unwrap_or_else(|| "download".to_owned());
 
     ProbeInfo {
@@ -189,35 +197,73 @@ pub(crate) fn content_range_start(value: &str) -> Option<u64> {
     rest.split_once('-')?.0.trim().parse().ok()
 }
 
-/// Reads the filename from a `Content-Disposition` header. Prefers the
-/// RFC 6266 `filename*=UTF-8''...` form, which carries non-ASCII names.
-pub(crate) fn filename_from_disposition(value: &str) -> Option<String> {
-    let mut plain = None;
+/// The text of a name that doesn't say what charset it is in: one in a header
+/// or a link. It is UTF-8 or, on older servers, ISO-8859-1. Text in the latter
+/// is almost never valid UTF-8 by accident.
+fn text_from_bytes(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_owned(),
+        Err(_) => latin1(bytes),
+    }
+}
+
+/// Decodes ISO-8859-1, in which every byte is the character of that number.
+fn latin1(bytes: &[u8]) -> String {
+    bytes.iter().copied().map(char::from).collect()
+}
+
+/// The names in a `Content-Disposition` header, the better one first: that of
+/// `filename*` (RFC 6266), which says what charset it is in, then that of the
+/// plain `filename`.
+fn names_from_disposition(value: &str) -> [Option<String>; 2] {
+    let (mut extended, mut plain) = (None, None);
     for part in split_params(value) {
         let Some((key, val)) = part.split_once('=') else {
             continue;
         };
-        let key = key.trim().to_ascii_lowercase();
-        let val = val.trim();
-        if key == "filename*" {
-            // charset'lang'percent-encoded
-            let mut pieces = val.splitn(3, '\'');
-            let charset = pieces.next()?.to_ascii_lowercase();
-            let encoded = pieces.nth(1)?;
-            if charset == "utf-8"
-                && let Some(name) = percent_decode(encoded)
-            {
-                return Some(name);
-            }
-        } else if key == "filename" {
+        let (key, val) = (key.trim(), val.trim());
+        if key.eq_ignore_ascii_case("filename*") {
+            extended = extended.or_else(|| extended_name(val));
+        } else if key.eq_ignore_ascii_case("filename") {
             plain = Some(unquote(val));
         }
     }
-    plain
+    [extended, plain]
+}
+
+/// The name in the value of a `filename*`: a charset, a language and the
+/// percent-encoded name, with a `'` between them (RFC 8187). `None` if it is
+/// anything else, or in a charset other than the two the standards name.
+fn extended_name(value: &str) -> Option<String> {
+    // Quotes don't belong here, but some servers put them.
+    let value = unquote(value);
+    let mut parts = value.splitn(3, '\'');
+    let (charset, _language, name) = (parts.next()?, parts.next()?, parts.next()?);
+    if charset.eq_ignore_ascii_case("utf-8") {
+        percent_decode(name)
+    } else if charset.eq_ignore_ascii_case("iso-8859-1") {
+        Some(latin1(&percent_decode_str(name).collect::<Vec<u8>>()))
+    } else {
+        None
+    }
 }
 
 /// Splits on `;` outside double quotes.
 fn split_params(value: &str) -> Vec<&str> {
+    let (parts, closed) = split_outside_quotes(value, |_| true);
+    if closed {
+        return parts;
+    }
+    // One quote too many, as in `"19" rack.pdf"; size=3`: a name with a quote
+    // in it that is not escaped. The one that ends it has a `;` or nothing
+    // behind it.
+    split_outside_quotes(value, |rest| rest.is_empty() || rest.starts_with(';')).0
+}
+
+/// Splits on `;` outside double quotes, and says whether the last quotes were
+/// closed. `closes` tells from the text behind a quote whether it can be a
+/// closing one.
+fn split_outside_quotes(value: &str, closes: impl Fn(&str) -> bool) -> (Vec<&str>, bool) {
     let mut parts = Vec::new();
     let mut start = 0;
     let mut quoted = false;
@@ -228,7 +274,7 @@ fn split_params(value: &str) -> Vec<&str> {
                 escaped = true;
                 continue;
             }
-            '"' if !escaped => quoted = !quoted,
+            '"' if !escaped => quoted = !quoted || !closes(value[i + 1..].trim_start()),
             ';' if !quoted => {
                 parts.push(&value[start..i]);
                 start = i + 1;
@@ -238,22 +284,23 @@ fn split_params(value: &str) -> Vec<&str> {
         escaped = false;
     }
     parts.push(&value[start..]);
-    parts
+    (parts, !quoted)
 }
 
+/// A value without the quotes around it, if it has them. The closing one may be
+/// missing. Quotes in between are part of the value, even unescaped: some
+/// servers put a title between two quotes as it is.
 fn unquote(val: &str) -> String {
-    let Some(inner) = val.strip_prefix('"').and_then(|v| v.strip_suffix('"')) else {
+    let Some(inner) = val.strip_prefix('"') else {
         return val.to_owned();
     };
+    let inner = inner.strip_suffix('"').unwrap_or(inner);
     let mut out = String::with_capacity(inner.len());
     let mut chars = inner.chars();
     while let Some(c) = chars.next() {
-        if c == '\\' {
-            if let Some(next) = chars.next() {
-                out.push(next);
-            }
-        } else {
-            out.push(c);
+        match c {
+            '\\' => out.extend(chars.next()),
+            _ => out.push(c),
         }
     }
     out
@@ -261,27 +308,16 @@ fn unquote(val: &str) -> String {
 
 fn filename_from_url(url: &Url) -> Option<String> {
     let last = url.path_segments()?.rev().find(|s| !s.is_empty())?;
-    percent_decode(last)
+    Some(text_from_bytes(
+        &percent_decode_str(last).collect::<Vec<u8>>(),
+    ))
 }
 
-/// Decodes `%XX` escapes as UTF-8. `None` if the result isn't valid UTF-8.
-pub(crate) fn percent_decode(input: &str) -> Option<String> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
-            if let Some(b) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
-                out.push(b);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).ok()
+/// Decodes `%XX` escapes as UTF-8. A `%` that starts no escape stays. `None`
+/// if the result isn't valid UTF-8.
+fn percent_decode(input: &str) -> Option<String> {
+    let text = percent_decode_str(input).decode_utf8().ok()?;
+    Some(text.into_owned())
 }
 
 /// The longest name [`sanitize_filename`] returns, in bytes. Filesystems
@@ -298,10 +334,15 @@ const MAX_EXTENSION_BYTES: usize = 16;
 /// rejects, no control characters, no leading/trailing dots or spaces, not a
 /// reserved Windows device name, and at most [`MAX_FILENAME_BYTES`] long. A
 /// name that is too long loses the end of its stem, never its extension.
+///
+/// Characters that only set the direction of text are removed. They are not
+/// seen, and they can show a name in another order than it has: an `.exe` as
+/// something that ends in `.jpg`.
 pub fn sanitize_filename(name: &str) -> String {
     const BAD: &[char] = &['/', '\\', ':', '*', '?', '"', '<', '>', '|'];
     let cleaned: String = name
         .chars()
+        .filter(|&c| !sets_direction(c))
         .map(|c| {
             if c.is_control() || BAD.contains(&c) {
                 '_'
@@ -327,6 +368,16 @@ pub fn sanitize_filename(name: &str) -> String {
         trimmed.to_owned()
     };
     shorten(&out, MAX_FILENAME_BYTES)
+}
+
+/// The invisible characters that change the direction of the text around them:
+/// marks, embeddings, overrides and isolates. The joiners next to them in
+/// Unicode are not among them: emoji and several scripts are written with those.
+fn sets_direction(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
 }
 
 /// Cuts a name down to `max` bytes by shortening its stem. The extension
@@ -380,28 +431,33 @@ mod tests {
         assert_eq!(content_range_start("items 1-2/3"), None);
     }
 
+    /// The name taken from a header, before it is made safe.
+    fn disposition_name(value: &str) -> Option<String> {
+        names_from_disposition(value).into_iter().flatten().next()
+    }
+
     #[test]
     fn disposition_prefers_utf8_name() {
         let v = "attachment; filename=\"fallback.mp4\"; filename*=UTF-8''%E2%82%AC%20rates.mp4";
-        assert_eq!(filename_from_disposition(v).as_deref(), Some("€ rates.mp4"));
+        assert_eq!(disposition_name(v).as_deref(), Some("€ rates.mp4"));
     }
 
     #[test]
     fn disposition_plain_forms() {
         assert_eq!(
-            filename_from_disposition("attachment; filename=\"a; b.zip\"").as_deref(),
+            disposition_name("attachment; filename=\"a; b.zip\"").as_deref(),
             Some("a; b.zip"),
             "semicolon inside quotes is part of the name"
         );
         assert_eq!(
-            filename_from_disposition("attachment; filename=plain.bin").as_deref(),
+            disposition_name("attachment; filename=plain.bin").as_deref(),
             Some("plain.bin")
         );
         assert_eq!(
-            filename_from_disposition(r#"inline; filename="say \"hi\".txt""#).as_deref(),
+            disposition_name(r#"inline; filename="say \"hi\".txt""#).as_deref(),
             Some(r#"say "hi".txt"#)
         );
-        assert_eq!(filename_from_disposition("inline"), None);
+        assert_eq!(disposition_name("inline"), None);
     }
 
     #[test]
@@ -419,6 +475,7 @@ mod tests {
         assert_eq!(percent_decode("a%20b").as_deref(), Some("a b"));
         assert_eq!(percent_decode("100%").as_deref(), Some("100%"));
         assert_eq!(percent_decode("%zz").as_deref(), Some("%zz"));
+        assert_eq!(percent_decode("%+5%-5").as_deref(), Some("%+5%-5"));
         assert_eq!(percent_decode("%ff"), None, "invalid UTF-8");
     }
 
@@ -537,6 +594,19 @@ mod tests {
     }
 
     #[test]
+    fn a_login_that_does_not_decode_goes_out_as_it_is_written() {
+        for (login, basic) in [
+            // Not UTF-8. base64("us%FFer:p%ss")
+            ("us%FFer:p%ss", "Basic dXMlRkZlcjpwJXNz"),
+            // A sign is not a hex digit. base64("user:5%+5")
+            ("user:5%+5", "Basic dXNlcjo1JSs1"),
+        ] {
+            let from = format!("https://{login}@site.example/get");
+            assert_eq!(login_sent(source(&from), &from).1, [basic], "{login}");
+        }
+    }
+
+    #[test]
     fn one_authorization_header_at_most() {
         // A header from the source outranks the login in its link.
         let from = "https://user:pw@site.example/get";
@@ -562,6 +632,35 @@ mod tests {
         assert_eq!(sanitize_filename("  .hidden. "), "hidden");
         assert_eq!(sanitize_filename("con.txt"), "_con.txt");
         assert_eq!(sanitize_filename("tab\there"), "tab_here");
+    }
+
+    #[test]
+    fn text_direction_characters_are_removed() {
+        // Shown as "exe.exe.jpg".
+        assert_eq!(sanitize_filename("exe.\u{202E}gpj.exe"), "exe.gpj.exe");
+        for c in [
+            '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}',
+            '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+        ] {
+            let got = sanitize_filename(&format!("{c}a{c}{c}b.{c}zip{c}"));
+            assert_eq!(got, "ab.zip", "{}", c.escape_unicode());
+            // Nothing hides behind them, and nothing is left of them.
+            assert_eq!(sanitize_filename(&format!("{c}..{c}x")), "x");
+            assert_eq!(sanitize_filename(&format!("co{c}n.txt")), "_con.txt");
+            assert_eq!(sanitize_filename(&c.to_string()), "");
+        }
+    }
+
+    #[test]
+    fn joiners_stay() {
+        // A family, and Persian with a non-joiner. Hebrew needs no marks.
+        for name in [
+            "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}.jpg",
+            "\u{0645}\u{06CC}\u{200C}\u{062E}\u{0648}\u{0627}\u{0647}\u{0645}.mp3",
+            "\u{05E9}\u{05DC}\u{05D5}\u{05DD}.pdf",
+        ] {
+            assert_eq!(sanitize_filename(name), name);
+        }
     }
 
     /// A name within the limit, valid UTF-8 by construction, that kept `ext`.

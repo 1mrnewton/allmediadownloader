@@ -10,11 +10,13 @@
 //!   exponential backoff and honours `Retry-After`.
 //! - [`NetError`] says what went wrong in words for the user, tells a proxy's
 //!   failure from the site's, and never prints the secret parts of a link.
+//! - [`decode_text`] reads a page as text in the encoding it is in.
 //!
 //! A [`NetResponse`] keeps its host permit until it is dropped, so a slot stays
 //! taken for the whole time a body is being downloaded, not only while headers
 //! arrive.
 
+mod charset;
 mod client;
 mod config;
 mod date;
@@ -25,6 +27,7 @@ mod proxy;
 mod redirect;
 mod retry;
 
+pub use charset::decode_text;
 pub use client::{Net, NetResponse};
 pub use config::{DEFAULT_USER_AGENT, NetConfig};
 pub use error::NetError;

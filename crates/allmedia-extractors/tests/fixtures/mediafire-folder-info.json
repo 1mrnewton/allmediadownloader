@@ -1,0 +1,26 @@
+{
+  "response": {
+    "action": "folder\/get_info",
+    "folder_info": {
+      "folderkey": "abcde12345fgh",
+      "name": "Notes & drafts",
+      "description": "",
+      "created": "2017-01-29 09:02:11",
+      "privacy": "public",
+      "file_count": "2",
+      "folder_count": "1",
+      "revision": "1",
+      "owner_name": "Sample",
+      "flag": "0",
+      "permissions": {
+        "value": "1",
+        "explicit": "0",
+        "read": "1",
+        "write": "0"
+      },
+      "created_utc": "2017-01-29T15:02:11Z"
+    },
+    "result": "Success",
+    "current_api_version": "1.5"
+  }
+}

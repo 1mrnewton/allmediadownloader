@@ -150,8 +150,8 @@ file, in whatever order the tracks lie in it:
 included. A file in which a track starts again (a fragment that starts more
 than 50 ms before the start of the track's last sample, or no later than the
 track's first in that file) could only be copied out of step. It is refused
-as unreadable, by name, and nothing is written. That holds for the single
-files of a merge, a remux and an audio extraction too.
+by name, and nothing is written. That holds for the single files of a
+merge, a remux and an audio extraction too.
 
 The limits of this:
 

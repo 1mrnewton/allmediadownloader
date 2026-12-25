@@ -151,6 +151,21 @@ async fn a_second_file_has_its_own_length_etag_and_bytes() {
 }
 
 #[tokio::test]
+async fn a_file_of_the_tests_own_is_served_until_its_link_expires() {
+    let server = serve(ServerConfig::new(100)).await;
+    let body = server.add_body("/own?sig=1", b"0123456789".to_vec(), "\"own\"");
+    let net = net();
+    let url = server.url_for("/own?sig=1");
+    let res = ranged(&net, url.clone(), None).await;
+    assert_eq!(res.bytes().await.unwrap(), body[5..10]);
+
+    server.expire("/own?sig=1");
+    let error = net.send_builder(net.get(url)).await.unwrap_err();
+    assert_eq!(error.status(), Some(StatusCode::FORBIDDEN));
+    ranged(&net, server.url(), None).await;
+}
+
+#[tokio::test]
 async fn a_protected_path_wants_its_password_on_every_request() {
     let server = serve(ServerConfig::new(1000)).await;
     let url = server.require_basic_auth("/file.bin", "user", "p@ss:word");
@@ -244,6 +259,77 @@ async fn connections_and_bytes_are_counted_per_path() {
     }
     assert_eq!(server.state.max_active_on("/file.bin"), 3);
     assert_eq!(server.state.active_on("/other.bin"), 1);
+}
+
+#[tokio::test]
+async fn connections_beyond_the_cap_get_the_chosen_status() {
+    let server = serve(ServerConfig {
+        chunk_delay: Duration::from_millis(5),
+        ..ServerConfig::new(256 * 1024)
+    })
+    .await;
+    server.state.max_conns.store(1, Ordering::SeqCst);
+    let net = net();
+    let whole = || net.get(server.url()).header("Range", "bytes=0-");
+    let mut first = net.send_builder(whole()).await.unwrap();
+    first.chunk().await.unwrap();
+
+    // 429 unless told otherwise.
+    let refused = net.send_builder(whole()).await.unwrap_err();
+    assert_eq!(refused.status(), Some(StatusCode::TOO_MANY_REQUESTS));
+    for status in [403, 503] {
+        server.state.cap_status.store(status, Ordering::SeqCst);
+        let refused = net.send_builder(whole()).await.unwrap_err();
+        assert_eq!(refused.status().unwrap(), status);
+    }
+    // The probe is let in.
+    let probe = net.get(server.url()).header("Range", "bytes=0-0");
+    net.send_builder(probe).await.unwrap();
+    assert_eq!(server.state.rejected.load(Ordering::SeqCst), 3);
+
+    // A closed connection frees its place.
+    drop(first);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while net.send_builder(whole()).await.is_err() {
+        assert!(std::time::Instant::now() < deadline, "still refused");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn an_expired_link_can_let_open_transfers_run_on() {
+    let server = serve(ServerConfig {
+        chunk_delay: Duration::from_millis(2),
+        ..ServerConfig::new(512 * 1024)
+    })
+    .await;
+    let net = net();
+    let old = server.url();
+    for (run_on, status) in [(true, 410), (false, 403)] {
+        *server.state.valid_path.lock().unwrap() = old.path().into();
+        server.state.expired_run_on.store(run_on, Ordering::SeqCst);
+        server.state.expired_status.store(status, Ordering::SeqCst);
+        let mut open = net.send_builder(net.get(old.clone())).await.unwrap();
+        open.chunk().await.unwrap();
+        *server.state.valid_path.lock().unwrap() = "/fresh.bin".into();
+
+        let refused = net.send_builder(net.get(old.clone())).await.unwrap_err();
+        assert_eq!(refused.status().unwrap(), status);
+        assert_eq!(open.bytes().await.is_ok(), run_on);
+    }
+}
+
+#[tokio::test]
+async fn a_file_can_claim_to_be_larger_than_it_is() {
+    let server = serve(ServerConfig::new(100)).await;
+    server.state.announced_len.store(1 << 43, Ordering::SeqCst);
+    let net = net();
+    let part = ranged(&net, server.url(), None).await;
+    let claimed = part.headers().get(header::CONTENT_RANGE).unwrap().clone();
+    assert_eq!(claimed, "bytes 5-9/8796093022208");
+    assert_eq!(part.bytes().await.unwrap(), server.body[5..10]);
+    let whole = net.send_builder(net.get(server.url())).await.unwrap();
+    assert_eq!(whole.content_length(), Some(1 << 43));
 }
 
 #[tokio::test]

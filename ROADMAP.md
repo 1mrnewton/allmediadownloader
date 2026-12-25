@@ -63,10 +63,16 @@ the core from M2, and M6 is independent enough to start any time after M2.
 
 **Found by the second end-to-end test** (2026-12-25):
 - [ ] A finished download never replaces a file that appeared at its place meanwhile, and two downloads started together never share a partial file
-- [ ] A server that refuses extra connections with 403 is treated like one that says 429 or 503, not as an expired link
-- [ ] A download that cannot fit on the disk says so before it starts
-- [ ] File names from the server are read in every usual form, and a name cannot hide its real extension with text-direction characters
-- [ ] The time left follows a change of speed within seconds
+- [ ] A server that refuses extra connections with 403 is treated like one that says 429 or 503, not as an expired link. Done for two and more; a server that allows a single one is still given up at the first request
+- [x] A download that cannot fit on the disk says so before it starts
+- [ ] File names from the server are read in every usual form, and a name cannot hide its real extension with text-direction characters. Done in the accelerator; names encoded inside a plain `filename=` and the second reader the cloud links use are open
+- [x] The time left follows a change of speed within seconds
+
+**Found by the third and fourth end-to-end tests** (2026-12-25):
+- [ ] A server that answers `If-Range` with the whole file although nothing changed (GitLab's release files), or that sends another ETag with every reply, can be downloaded from
+- [ ] After an expired link is refreshed, the download goes on with all its connections
+- [ ] Every header given with a link stays with the link's own site when a redirect leads elsewhere
+- [ ] Each part of a file travels over a connection of its own, also where the server speaks HTTP/2
 
 ## M2 Core + desktop window ✅
 
@@ -82,14 +88,14 @@ both SHA-256 sums matched the official ones.
 **Carried over** (small, do alongside M3):
 - [ ] Check Cmd-Q / window close end to end in the real app (covered by tests only so far)
 - [x] Redesigned window: sidebar with filters and a live speed graph, card rows with file-type icons, "…" on long names, pop-up errors
-- [ ] Move `allmedia-cli` onto `allmedia-core` so the CLI and the app share one path. `amd get` runs through the core and a page link downloads its media (done); `amd info` follows
+- [x] Move `allmedia-cli` onto `allmedia-core` so the CLI and the app share one path: `amd get` and `amd info`
 - [x] Update the README status and layout table for M2
 - [x] A failure before the download starts (extraction or probe) keeps the saved progress
 - [x] A job task that crashes fails its job and frees its queue slot
 - [x] Removing a job with its files also deletes a file that finished at that moment
 - [x] One unreadable row in the database no longer stops the app from starting
 - [x] A second copy of the app cannot run the same downloads into the same files (until M5's single instance, the database is opened by one process only)
-- [ ] Warnings from the core and the engine reach a log file: the app and the CLI each install a log writer. The app does (done); the CLI follows
+- [x] Warnings from the core and the engine reach a log file: the app and the CLI each install a log writer
 - [x] Pause all and Resume all say when a download refused
 
 **Found by the second end-to-end test** (2026-12-25):
@@ -133,12 +139,14 @@ projects are used only as a reference for how a site works.
 - [x] File names from the media's title
 - [ ] Titles and thumbnails in the list. The core remembers both (done); the list shows them next
 - [ ] Playlists / folders expand into one job per entry
-- [ ] A page with several videos offers each of them, not one video in several qualities
-- [ ] Pages in other encodings than UTF-8 give readable titles
-- [ ] A page the server sends as an attachment is saved as the file it is
+- [ ] A page with several videos offers each of them, not one video in several qualities. The page is read that way (done); downloading each of them comes with playlists
+- [x] Pages in other encodings than UTF-8 give readable titles
+- [x] A page the server sends as an attachment is saved as the file it is
 - [x] `amd info <link>` lists formats and marks the default pick
 - [x] `amd get -f <selector>`
-- [ ] The headers that came with a link (Referer, cookies) reach the extractor and the download
+- [x] The headers that came with a link (Referer, cookies) reach the extractor and the download
+- [ ] The best file of a page is the default: sizes, codecs and labels a page states about its files are read, and the first of several equal files wins
+- [ ] A page of a kind that isn't supported (a profile, a tag, a repository), a paid service and a preview clip are named as what they are
 - [x] A link that expires in the middle of a download is refreshed by extracting again
 - [x] Failures carry a kind (sign-in needed, not found, blocked in this country, DRM, needs M4, no network), not only text
 
@@ -159,11 +167,11 @@ and the details pane, settings and tray (M7) are built to the same design.
 
 - [x] Tokens for a dark and a light theme that follow the system setting; the bundled typeface; a test that recomputes every contrast pair
 - [x] The old look is gone everywhere: violet accent, gradients, glow, window blur, cards
-- [ ] Main window to the design: sidebar with filters and the speed meter, toolbar and link field, list header, two-line rows with the segment bar, status bar, empty states. Built; open are the place in the queue, the finish time and the reason of a failure in a row
+- [ ] Main window to the design: sidebar with filters and the speed meter, toolbar and link field, list header, two-line rows with the segment bar, status bar, empty states. Built, with the reason of a failure in a row; open are the place in the queue, the finish time, a scrollbar and the real ranges in the segment bar
 - [x] Icons redrawn as one 16 px outline set, plus the 12 px state marks
-- [ ] Controls: buttons, inputs, menus, tooltips, toasts and banners, dialogs, one focus ring. Built, with a gallery (`cargo run -p allmedia-desktop --example widgets`); the window uses them next
-- [ ] Rows can be selected (done); row menu; removing asks first when it deletes data
-- [ ] Keyboard: every action reachable, the shortcuts, the macOS menu bar. The list, its shortcuts and the menu bar work; the sheet and the dialogs follow
+- [x] Controls: buttons, inputs, menus, tooltips, toasts and banners, dialogs, one focus ring, with a gallery (`cargo run -p allmedia-desktop --example widgets`)
+- [ ] Rows can be selected and have a menu (done); removing asks first when it deletes data, in every case
+- [ ] Keyboard: every action reachable, the shortcuts, the macOS menu bar. The list, the sidebar, the toolbar, the dialogs and the menu bar work; the sheets follow
 - [x] Closing the window, quitting and a failed start behave as designed
 - [ ] The core supplies what the rows show: ranges on disk, source host, chosen format, queue position, times, error kinds (done), free disk space
 
@@ -175,10 +183,12 @@ passes on the running app, in both themes.
 - [x] `allmedia-media`: operations as data, the backend trait and the router (§7.2–7.4)
 - [x] `allmedia-hls`: HLS playlist parser (master and media playlists, keys and protection), no I/O
 - [x] `allmedia-dash`: DASH manifest parser, no I/O
-- [ ] HLS and DASH fetchers (parallel segments, AES-128 HLS). HLS is built, with AES-128; DASH follows
+- [x] HLS and DASH fetchers (parallel segments, AES-128 HLS)
+- [ ] HLS, DASH and separate picture and sound download as one file through the core. HLS and separate files do (done); DASH follows
 - [x] `allmedia-media-cutlass`: MP4 + AAC paths (merge, fMP4 → MP4, audio to M4A)
-- [ ] `allmedia-media-ffmpeg`: everything Cutlass doesn't cover yet, using the user's installed ffmpeg; "Needs ffmpeg" when it's missing (§7.5.1)
-- [ ] Conformance suite: the same inputs through both backends, outputs compared (§7.5)
+- [ ] `allmedia-media-ffmpeg`: everything Cutlass doesn't cover yet, using the user's installed ffmpeg (done); "Needs ffmpeg" when it's missing (§7.5.1): the failure says so, the help for installing it follows
+- [x] Conformance suite: the same inputs through both backends, outputs compared (§7.5)
+- [ ] What the suite found in the Cutlass backend: HEVC named so that Apple's players open it, the shape of the pixels, a picture stored on its side, titles
 - [x] `allmedia-js`: a JS sandbox for a site's own player code, with limits on time, stack and memory (what it cannot promise is in its README)
 - [ ] YouTube: fast innertube path, plus the full player-JS path and PO tokens. A watch page is read and every refusal is told apart (done). Asking for the video's links is on hold: the site answers with a sign-in demand
 - [ ] Sites from M3 that needed merging or streams switched on
@@ -189,8 +199,8 @@ with MP4 output produced by Cutlass and no ffmpeg installed.
 
 ## M5 Browser 🚧
 
-- [ ] `allmedia-ipc`: single instance; a second launch forwards its links to the running app. The library is built; the app adopts it next
-- [ ] `allmedia-native-host` + manifests for Chrome, Edge, Firefox
+- [x] `allmedia-ipc`: single instance; a second launch forwards its links to the running app
+- [ ] `allmedia-native-host` + manifests for Chrome, Edge, Firefox. The program is built and puts its manifests in place itself; the app and the installers call it next
 - [ ] MV3 extension: take over browser downloads, "Download with AMD" menu
 - [ ] Install route for the extension, which is not published on the Chrome Web Store: Chrome on Windows and macOS installs self-hosted extensions only through enterprise policy, which leaves "Load unpacked" in developer mode; Firefox takes a self-hosted `.xpi` signed through AMO as unlisted (§15)
 - [ ] Link refresh through the browser for expired, session-bound links
@@ -227,7 +237,7 @@ Written from scratch on tokio (§9). Likely split in two:
 - [x] `bencode` (keeps raw `info` bytes for the infohash), `metainfo`, `magnet`
 - [x] HTTP and UDP trackers
 - [x] Peer wire protocol, extension protocol, fast extension
-- [ ] Piece picker (rarest first, endgame, sequential), SHA-1 checks, multi-file storage
+- [ ] Piece picker (rarest first, endgame, sequential); SHA-1 checks and multi-file storage (done)
 - [ ] Choking and upload slots
 - [ ] Torrents as a job kind in the core; file selection in the UI
 
@@ -245,20 +255,20 @@ downloads a public Linux ISO by magnet alongside a real client (interop test).
 ## M7 Polish & ship 🚧
 
 - [ ] Sidebar (All / Downloading / Completed / Queues / Categories / Torrents) and a details pane with the segment bar and speed graph
-- [ ] Settings window; scheduler; categories (rules → folder); post-download actions
+- [ ] Settings window (built, not joined to the app yet); scheduler; categories (rules → folder); post-download actions
 - [ ] Tray / menu bar and notifications
 - [ ] Installers: signed and notarized `.dmg`, signed `.msi` (SignPath), AppImage and `.deb`
 - [ ] Installers register the native host, `magnet:`, `.torrent` and `amd://`
 - [ ] Self-update from GitHub Releases with a signed manifest
-- [ ] Local crash reports → prefilled GitHub issue
+- [ ] Local crash reports → prefilled GitHub issue. Reports are written; the app installs them and shows the dialog next
 - [ ] Publish the reusable `allmedia-*` crates to crates.io
 
 **Done when:** a 1.0 release a non-developer can install and use on all three OSes.
 
 ## M8 Live fixes 🚧
 
-- [ ] `allmedia-patches`: fetch `patches.json` from GitHub, check its ed25519 signature, cache it (§6)
-- [ ] Offline signing tool for the maintainer
+- [ ] `allmedia-patches`: fetch the signed patch file from GitHub, check its ed25519 signature, cache it (§6). The library is built; the core uses it next
+- [x] Offline signing tool for the maintainer
 - [ ] If constants aren't enough: signed JS extractors running in `allmedia-js`
 
 **Done when:** a broken site's `doc_id` or client version can be fixed by

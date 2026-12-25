@@ -13,9 +13,23 @@ categories = ["network-programming", "web-programming::http-client"]
 
 [dependencies]
 allmedia-net.workspace = true
+# Undoes the %XX in the names and logins of links and in `filename*`. Already
+# in the tree through `url`.
+percent-encoding = "2"
 serde.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+
+# The free space of a disk. The standard library doesn't tell it, and this
+# workspace has no `unsafe` to ask the system with.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+fs4 = { version = "1.1.1", default-features = false }
+
+# The same on macOS, where the call behind `fs4` counts blocks in 32 bits and
+# is wrong for disks with more than 16 TiB free. `fs4` is built on `rustix`,
+# so there is no more code in the tree than with it.
+[target.'cfg(target_os = "macos")'.dependencies]
+rustix = { version = "1", default-features = false, features = ["std", "fs"] }
 
 [dev-dependencies]
 allmedia-testkit.workspace = true

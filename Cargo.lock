@@ -96,15 +96,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "allmedia-cookies"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "url",
+]
+
+[[package]]
 name = "allmedia-core"
 version = "0.1.0"
 dependencies = [
+ "allmedia-assemble",
  "allmedia-engine",
  "allmedia-extract",
  "allmedia-extractors",
+ "allmedia-media",
+ "allmedia-media-cutlass",
+ "allmedia-media-ffmpeg",
  "allmedia-net",
  "allmedia-store",
+ "allmedia-stream",
  "allmedia-testkit",
+ "cutlass-isobmff",
  "percent-encoding",
  "serde",
  "serde_json",
@@ -140,6 +155,9 @@ version = "0.1.0"
 dependencies = [
  "allmedia-net",
  "allmedia-testkit",
+ "fs4",
+ "percent-encoding",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "tokio",
@@ -172,6 +190,7 @@ dependencies = [
  "allmedia-testkit",
  "serde_json",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -204,6 +223,7 @@ name = "allmedia-log"
 version = "0.1.0"
 dependencies = [
  "tracing",
+ "url",
 ]
 
 [[package]]
@@ -230,6 +250,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "allmedia-media-parity"
+version = "0.1.0"
+dependencies = [
+ "allmedia-media",
+ "allmedia-media-cutlass",
+ "allmedia-media-ffmpeg",
+]
+
+[[package]]
 name = "allmedia-native-host"
 version = "0.1.0"
 dependencies = [
@@ -244,6 +273,7 @@ name = "allmedia-net"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "encoding_rs",
  "http",
  "hyper",
  "hyper-util",
@@ -253,6 +283,34 @@ dependencies = [
  "tower-service",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "allmedia-patches"
+version = "0.1.0"
+dependencies = [
+ "allmedia-extract",
+ "allmedia-net",
+ "allmedia-signed",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "allmedia-sign"
+version = "0.1.0"
+dependencies = [
+ "allmedia-patches",
+ "allmedia-signed",
+]
+
+[[package]]
+name = "allmedia-signed"
+version = "0.1.0"
+dependencies = [
+ "ring",
 ]
 
 [[package]]
@@ -2115,6 +2173,16 @@ dependencies = [
  "cc",
  "libc",
  "pkg-config",
+]
+
+[[package]]
+name = "fs4"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77ef21c1191fc66f6f0b6d38ce4b22d589e42980abb4e27bb6c94e4ff4076d5a"
+dependencies = [
+ "rustix 1.1.6",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -4169,9 +4237,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pin-utils"
@@ -5239,9 +5307,9 @@ checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -5249,18 +5317,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -6953,6 +7021,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
 
 [[package]]
+name = "windows-link"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
+
+[[package]]
 name = "windows-numerics"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7045,6 +7119,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
  "windows-link 0.2.1",
+]
+
+[[package]]
+name = "windows-sys"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eed2df9f5f458664c87437f6758f0d93085b06433bf66b2b84c23c19f3d2012c"
+dependencies = [
+ "windows-link 0.101.0",
 ]
 
 [[package]]

@@ -40,7 +40,16 @@ A multi-connection HTTP download engine ("download accelerator") for tokio apps.
 - **Safe file names**: `sanitize_filename` gives a name that works on every
   OS, at most 240 bytes, with its extension kept.
 - **Adapts to connection caps**: when a server answers extra connections with
-  429/503, it carries on with fewer instead of failing.
+  429 or 503, it carries on with fewer instead of failing. A 403 is taken for
+  the same while another connection gets data from the very same link. With no
+  other at work it is an expired link; if the server has shown that it caps
+  connections, or nothing has come from the link yet, the request is first
+  repeated up to three times, because a server can still count a connection
+  that was just closed.
+- **Checks for room on the disk** as soon as the size is known, before the
+  partial file is made. `EngineError::DiskFull` holds the bytes needed and the
+  bytes free, also when the disk fills up in mid-download. A resume needs room
+  only for what is missing. `free_space(path)` tells how much there is.
 - **Downloads share a host's connections**: the connections one host allows
   (`NetConfig::max_connections_per_host`) are divided evenly between the
   downloads on it. A download that starts gets a connection at once and its

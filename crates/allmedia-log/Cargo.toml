@@ -1,6 +1,6 @@
 [package]
 name = "allmedia-log"
-description = "The apps' log file: a small tracing subscriber that writes one line per event, with a size cap."
+description = "The apps' log file: a small tracing subscriber that writes one line per event, with a size cap, and crash reports that stay on the computer."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,10 +10,21 @@ repository.workspace = true
 readme = "README.md"
 publish = false
 
+# Panics on its main thread, which a test harness keeps for itself: its `main`
+# is the test.
+[[test]]
+name = "crash"
+path = "tests/crash.rs"
+harness = false
+
 [dependencies]
 # The events come through it. Writing lines to a file is little enough to do
 # here, so there is no subscriber crate behind this.
 tracing.workspace = true
+
+[dev-dependencies]
+# Reads the link to a GitHub issue back. In the tree already.
+url.workspace = true
 
 [lints]
 workspace = true

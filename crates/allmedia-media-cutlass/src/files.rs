@@ -140,6 +140,17 @@ impl<'a> Pieces<'a> {
         Some(&self.parts[index].path)
     }
 
+    /// Leaves out what the last file has from `end` on, a place in the whole.
+    /// The file itself stays as it is.
+    pub(crate) fn end_at(&mut self, end: u64) {
+        if let Some(last) = self.parts.last_mut()
+            && (last.start..=self.len).contains(&end)
+        {
+            last.len = end - last.start;
+            self.len = end;
+        }
+    }
+
     /// How many files the input has.
     pub(crate) fn files(&self) -> usize {
         self.parts.len()

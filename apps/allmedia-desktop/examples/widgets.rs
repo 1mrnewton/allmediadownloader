@@ -41,9 +41,9 @@ use theme::{
 };
 use ui::{
     Banner, BannerKind, BarFill, Button, ButtonKind, ButtonSize, Check, Checkbox, Dialog,
-    DialogEvent, DialogText, IconButton, Menu, MenuEntry, MenuItem, RadioGroup, Segmented, Select,
-    Selected, TagKind, Toast, ToastKind, Toasts, TooltipExt, count, cut_text, keyboard_root,
-    mark_bar, menu_at, menu_below, segment_bar, spinner, state_dot, tag,
+    DialogEvent, DialogText, IconButton, Menu, MenuEntry, MenuItem, Motion, RadioGroup, Segmented,
+    Select, Selected, Stage, TagKind, Toast, ToastKind, Toasts, TooltipExt, count, cut_text,
+    keyboard_root, mark_bar, menu_at, menu_below, segment_bar, state_dot, tag, working_bar,
 };
 
 const KINDS: [(&str, ButtonKind); 5] = [
@@ -88,6 +88,8 @@ struct Gallery {
     menu: Option<(Entity<Menu>, Spot, Subscription)>,
     dialog: Option<(Entity<Dialog>, [Subscription; 2])>,
     toasts: Entity<Toasts>,
+    stage: Stage,
+    motion: Entity<Motion>,
 }
 
 impl Gallery {
@@ -113,6 +115,7 @@ impl Gallery {
             })
             .detach();
         }
+        let stage = Stage::default();
         let select_off = cx.new(|cx| {
             let mut select = Select::new(sizes, 0, cx);
             select.set_disabled(true, cx);
@@ -135,6 +138,8 @@ impl Gallery {
             menu: None,
             dialog: None,
             toasts: cx.new(|cx| Toasts::new(window, cx)),
+            motion: cx.new(|_| Motion::new(stage.clone())),
+            stage,
         }
     }
 
@@ -333,8 +338,8 @@ impl Gallery {
             )
             .child(
                 line()
-                    .child(spinner("spinner", t.text_secondary))
-                    .child(bar(segment_bar("crossing", BarFill::Indeterminate, t)))
+                    .child(self.stage.spinner(t.text_secondary))
+                    .child(bar(working_bar(&self.stage, t)))
                     // Its flash plays once, when the window opens.
                     .child(bar(segment_bar("completed", BarFill::Completed, t)))
                     .child(bar(segment_bar("live", LIVE, t)))
@@ -623,8 +628,10 @@ impl Render for Gallery {
                     this.open_menu(Spot::Pointer(event.position), window, cx);
                 }),
             )
+            .child(self.stage.begin())
             .child(banners)
             .child(columns)
+            .child(self.motion.clone())
             .child(
                 div()
                     .flex()

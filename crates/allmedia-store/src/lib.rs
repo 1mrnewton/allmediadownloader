@@ -9,6 +9,7 @@ mod db;
 mod error;
 mod ids;
 mod job;
+mod local_time;
 mod lock;
 mod migrations;
 
@@ -19,6 +20,7 @@ use rusqlite::{OptionalExtension, Row, params, types::ValueRef};
 pub use error::StoreError;
 pub use ids::JobId;
 pub use job::{JobKind, JobState};
+pub use local_time::local_offset;
 
 /// One download as stored on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]

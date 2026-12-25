@@ -42,6 +42,8 @@ pub struct Tape {
     /// Stop half-way through a merge, the last operation, and wait for the
     /// cancel. Its temporary file is beside the destination then.
     pub hang: AtomicBool,
+    /// The media has no sound in it, whatever is said about it.
+    pub silent: AtomicBool,
     /// Operations that are waiting like that.
     pub hanging: AtomicUsize,
     /// Every operation that was started, in words.
@@ -93,7 +95,17 @@ impl MediaBackend for Tape {
         cancel: CancelToken,
     ) -> BoxFuture<'a, Result<MediaOutput, MediaError>> {
         Box::pin(async move {
-            self.log.lock().unwrap().push(op.spec().to_string());
+            let spec = op.spec().to_string();
+            let wants_sound = spec.contains("AAC");
+            self.log.lock().unwrap().push(spec);
+            if wants_sound && self.silent.load(Ordering::SeqCst) {
+                let path = op.input_paths().first().unwrap().to_path_buf();
+                return Err(MediaError::unfit(
+                    path,
+                    "it has no audio track",
+                    vec![h264()],
+                ));
+            }
             let out = op.out().clone();
             let mut inputs = Vec::new();
             for path in op.input_paths() {

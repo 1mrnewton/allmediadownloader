@@ -104,6 +104,9 @@ impl Actor {
         if let Err(e) = self.save_the_rest().await {
             lost.push(e.to_string());
         }
+        for id in self.order.clone() {
+            self.drop_work(id).await;
+        }
         let lost = lost.join("; ");
         if let Some(closing) = self.shutdown.take() {
             for r in closing.replies {

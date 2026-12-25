@@ -31,17 +31,25 @@ From the creator of the All Media Downloader iOS Shortcut (1MrNewton on RoutineH
 | `crates/allmedia-hls` | HLS playlist parser and AES-128 for openly keyed streams, no I/O |
 | `crates/allmedia-dash` | DASH manifest parser, no I/O |
 | `crates/allmedia-stream` | Fetches a stream's segments in parallel, with resume |
+| `crates/allmedia-assemble` | One download made of several parts, put together at the end |
+| `crates/allmedia-signed` | One envelope for signed files, checked with ed25519, no I/O |
+| `crates/allmedia-patches` | Fetches, checks and caches signed values that fix a site without a release |
 | `crates/allmedia-js` | Small JavaScript sandbox for a site's own player code |
 | `crates/allmedia-media` | Media operations as data, the backend trait and the router |
 | `crates/allmedia-media-cutlass` | Media backend in pure Rust: MP4 merge, join and audio extraction |
-| `crates/allmedia-torrent` | BitTorrent: `.torrent` files, magnet links, trackers, the peer protocol |
+| `crates/allmedia-media-ffmpeg` | Media backend that runs the ffmpeg you have installed, for what the other can't do yet |
+| `crates/allmedia-media-parity` | Test suite: the same jobs through both media backends, outputs compared |
+| `crates/allmedia-torrent` | BitTorrent: `.torrent` files, magnet links, trackers, the peer protocol, pieces on disk |
 | `crates/allmedia-store` | SQLite storage for jobs and settings |
 | `crates/allmedia-core` | The download queue: one actor, events, persistence, crash recovery |
 | `crates/allmedia-ipc` | One running app: a lock and a local socket that hands links to it |
-| `crates/allmedia-log` | The log file of the apps |
+| `crates/allmedia-cookies` | Cookies you hand over, per site: `cookies.txt` files and a small jar |
+| `crates/allmedia-log` | The log file of the apps, and crash reports kept on this computer |
 | `crates/allmedia-testkit` | Local test server used by the tests |
 | `apps/allmedia-desktop` | The gpui desktop app (`allmedia`) |
 | `apps/allmedia-cli` | The `amd` command-line tool |
+| `apps/allmedia-native-host` | The small program a browser starts to hand links to the app |
+| `apps/allmedia-sign` | The maintainer's tool that signs patch files; not shipped |
 | `ROADMAP.md` | Milestones and what's next |
 
 More crates arrive milestone by milestone; see [ROADMAP.md](ROADMAP.md).
@@ -56,7 +64,8 @@ cargo run --release -p allmedia-cli -- info https://example.com/big.iso
 
 Ctrl-C pauses and saves progress; run the same command again to resume.
 Options: `-o FILE`, `-d DIR`, `-f FORMAT` (which quality of a page's media, such as
-`-f 'b[res<=?720]'`), `-c CONNECTIONS`, `-l 2M` (speed limit), `-H 'Name: value'`.
+`-f 'b[res<=?720]'`), `-c CONNECTIONS`, `-l 2M` (speed limit), `-H 'Name: value'`,
+`-v` (more in the log).
 `amd --help` lists them all.
 
 ## Develop
@@ -82,5 +91,6 @@ few of them need `ffmpeg` and `ffprobe` installed instead of the internet.
 ## License
 
 Licensed under either of [Apache License 2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT),
-at your option. Every crate in `crates/` is published separately and can be used
-in any project.
+at your option. The crates in `crates/` that are of use elsewhere are meant to be
+published one by one and can be used in any project. The ones marked
+`publish = false` belong to this app.

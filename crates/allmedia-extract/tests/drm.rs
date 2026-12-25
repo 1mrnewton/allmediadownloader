@@ -2,7 +2,7 @@
 
 use allmedia_extract::{
     ExtractCx, ExtractError, Extraction, Extractor, Generic, Url,
-    types::{MediaInfo, Protocol},
+    types::{MediaInfo, PlaylistEntry, Protocol},
 };
 use allmedia_net::{Net, NetConfig, RetryPolicy};
 use allmedia_testkit::{Page, PageServer, serve_pages_logged};
@@ -187,9 +187,8 @@ async fn links_straight_to_a_manifest() {
 
 #[tokio::test]
 async fn only_a_network_fault_leaves_a_stream_as_it_was_found() {
-    let page = r#"<video src="/gone.m3u8"></video><video src="/junk.m3u8"></video>
-                  <video src="/junk.mpd"></video><video src="/broken.mpd"></video>
-                  <video src="/master.m3u8"></video>"#;
+    let page = r#"<video src="/gone.m3u8"><source src="/junk.m3u8"><source src="/junk.mpd">
+                  <source src="/broken.mpd"><source src="/master.m3u8"></video>"#;
     let junk = || {
         vec![
             Page::new("/junk.m3u8", HLS, "sorry"),
@@ -236,10 +235,10 @@ async fn reading_stops_at_the_page_limit() {
 
 #[tokio::test]
 async fn a_page_cannot_ask_for_endless_requests() {
-    let page: String = (0..100)
-        .map(|n| format!(r#"<video src="/{n}.m3u8"></video>"#))
+    let sources: String = (0..100)
+        .map(|n| format!(r#"<source src="/{n}.m3u8">"#))
         .collect();
-    let server = site(&page, vec![]).await;
+    let server = site(&format!("<video>{sources}</video>"), vec![]).await;
     let info = extract(&cx(), &server, "/watch").await.expect("offered");
     assert_eq!(
         info.formats.len(),
@@ -247,4 +246,73 @@ async fn a_page_cannot_ask_for_endless_requests() {
         "what was not checked is not offered"
     );
     assert_eq!(paths(&server).len(), 17);
+
+    // The limit is for the page, not for each of its videos.
+    let players = sources.replace("source", "video");
+    let server = site(&players, vec![]).await;
+    let list = several(&server).await;
+    assert_eq!(list.len(), 16);
+    assert_eq!(paths(&server).len(), 17);
+}
+
+/// The videos of `/watch`, which has more than one.
+async fn several(server: &PageServer) -> Vec<MediaInfo> {
+    let url = Url::parse(&format!("{}/watch", server.base)).expect("url");
+    let Ok(Extraction::Playlist(list)) = Generic.extract(&cx(), &url).await else {
+        panic!("expected a playlist");
+    };
+    let media = |entry| match entry {
+        PlaylistEntry::Media(info) => *info,
+        PlaylistEntry::Url { url } => panic!("expected media, got {url}"),
+    };
+    list.entries.into_iter().map(media).collect()
+}
+
+#[tokio::test]
+async fn protected_videos_among_others() {
+    let pages = || {
+        vec![
+            Page::new("/film.m3u8", HLS, playlist(FAIRPLAY)),
+            Page::new("/film.mpd", DASH, mpd(WIDEVINE_DASH)),
+            Page::new("/trailer.m3u8", HLS, playlist(AES)),
+            Page::new("/junk.m3u8", HLS, "sorry"),
+        ]
+    };
+    let film = r#"<title>Film</title>
+        <video title="The film"><source src="/film.m3u8"><source src="/film.mpd"></video>"#;
+
+    // One protected, one free: the free one, under its own name.
+    let trailer = r#"<video title="Trailer" src="/trailer.m3u8"></video>"#;
+    let server = site(&format!("{film}{trailer}"), pages()).await;
+    let info = extract(&cx(), &server, "/watch").await.expect("free");
+    assert_eq!(info.title, "Trailer");
+    let urls: Vec<_> = info.formats.iter().map(|f| f.url.path()).collect();
+    assert_eq!(urls, ["/trailer.m3u8"]);
+    let referer = info.http_headers.get("Referer").map(String::as_str);
+    assert_eq!(referer, Some(format!("{}/watch", server.base).as_str()));
+
+    // Those that stay keep their numbers.
+    let server = site(
+        &format!("{film}{trailer}<video src=/a.mp4></video>"),
+        pages(),
+    )
+    .await;
+    let list = several(&server).await;
+    let names: Vec<_> = list
+        .iter()
+        .map(|m| (m.id.as_str(), m.title.as_str()))
+        .collect();
+    assert_eq!(names, [("watch-2", "Trailer"), ("watch-3", "Film (3)")]);
+
+    // Nothing but protected ones, and one that is no video at all.
+    let dash = r#"<video src="/film.mpd"></video><video src="/film.m3u8"></video>"#;
+    for markup in [
+        dash.to_owned(),
+        format!(r#"<video src="/junk.m3u8"></video>{dash}"#),
+        format!(r#"{dash}<video src="/junk.m3u8"></video>"#),
+    ] {
+        let server = site(&markup, pages()).await;
+        let got = extract(&cx(), &server, "/watch").await;
+        assert!(matches!(got, Err(ExtractError::Drm)), "{markup}: {got:?}");
+    }
 }

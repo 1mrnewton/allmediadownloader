@@ -1,0 +1,153 @@
+//! Adding, replacing, removing and listing.
+
+#![allow(clippy::unwrap_used)]
+
+mod common;
+
+use allmedia_cookies::{Cookie, CookieJar, Error};
+use common::{NOW, at, cookies, header, jar, now};
+
+#[test]
+fn a_cookie_replaces_one_with_its_name_domain_and_path() {
+    let mut jar = jar("
+        .example.com TRUE / FALSE 0 sid old
+        .example.com TRUE /a FALSE 0 sid path
+        www.example.com FALSE / FALSE 0 sid domain
+        .example.com TRUE / FALSE 0 SID name");
+    assert_eq!(jar.len(), 4);
+    for cookie in cookies(".example.com TRUE / TRUE 1893456000 sid new") {
+        jar.add(cookie, now()).unwrap();
+    }
+    assert_eq!(jar.len(), 4);
+    assert_eq!(header(&jar, "https://example.com/"), "sid=new; SID=name");
+    // The new one is secure, and nothing of the old one is left.
+    assert_eq!(header(&jar, "http://example.com/"), "SID=name");
+}
+
+/// Browsers keep both and send both.
+#[test]
+fn a_cookie_for_one_host_and_one_for_all_are_two() {
+    let jar = jar("
+        .example.com TRUE / FALSE 0 sid all
+        example.com FALSE / FALSE 0 sid host");
+    assert_eq!(header(&jar, "http://example.com/"), "sid=all; sid=host");
+    assert_eq!(header(&jar, "http://www.example.com/"), "sid=all");
+}
+
+const SITES: &str = "
+    .example.com TRUE / FALSE 0 a 1
+    www.example.com FALSE / FALSE 0 b 1
+    notexample.com FALSE / FALSE 0 c 1
+    .example.co.uk TRUE / FALSE 0 d 1
+    other.co.uk FALSE / FALSE 1893456000 e 1
+    127.0.0.1 FALSE / FALSE 0 f 1
+    127.0.0.2 FALSE / FALSE 0 g 1
+    localhost FALSE / FALSE 0 h 1";
+
+fn listed(jar: &CookieJar) -> Vec<(String, usize)> {
+    jar.sites()
+        .into_iter()
+        .map(|site| (site.name, site.cookies))
+        .collect()
+}
+
+#[test]
+fn sites_are_listed_with_what_they_have() {
+    let all = [
+        ("127.0.0.1", 1),
+        ("127.0.0.2", 1),
+        ("example.co.uk", 1),
+        ("example.com", 2),
+        ("localhost", 1),
+        ("notexample.com", 1),
+        ("other.co.uk", 1),
+    ];
+    assert_eq!(
+        listed(&jar(SITES)),
+        all.map(|(name, cookies)| (name.to_owned(), cookies))
+    );
+    assert!(CookieJar::new().sites().is_empty());
+}
+
+#[test]
+fn a_site_says_when_it_was_added_last() {
+    let mut jar = jar(".example.com TRUE / FALSE 0 a 1");
+    let add = |jar: &mut CookieJar, line, seconds| {
+        for cookie in cookies(line) {
+            jar.add(cookie, at(seconds)).unwrap();
+        }
+    };
+    assert_eq!(jar.sites()[0].added, now());
+    add(&mut jar, "www.example.com FALSE / FALSE 0 b 1", NOW + 60);
+    assert_eq!(jar.sites()[0].added, at(NOW + 60));
+    // Replacing is adding, too.
+    add(&mut jar, ".example.com TRUE / FALSE 0 a 2", NOW + 120);
+    assert_eq!(jar.sites()[0].added, at(NOW + 120));
+    // A clock that was set back does not make the site older.
+    add(&mut jar, "www.example.com FALSE / FALSE 0 c 1", NOW - 60);
+    assert_eq!(jar.sites()[0].added, at(NOW + 120));
+}
+
+#[test]
+fn removing_a_site_removes_all_of_it_and_nothing_else() {
+    let mut jar = jar(SITES);
+    assert_eq!(jar.remove_site("example.com"), 2);
+    assert_eq!(header(&jar, "http://www.example.com/"), "");
+    assert_eq!(header(&jar, "http://notexample.com/"), "c=1");
+    assert_eq!(jar.remove_site("example.com"), 0);
+    assert_eq!(jar.remove_site("example.co.uk"), 1);
+    assert_eq!(header(&jar, "http://other.co.uk/"), "e=1");
+    assert_eq!(jar.remove_site("127.0.0.1"), 1);
+    assert_eq!(jar.len(), 4);
+    // Every name in the list can be removed.
+    for site in jar.sites() {
+        assert_eq!(jar.remove_site(&site.name), site.cookies, "{site:?}");
+    }
+    assert!(jar.is_empty());
+}
+
+/// Otherwise what the user calls the site and what it is called here would
+/// leave the cookies in, and nobody would know.
+#[test]
+fn a_site_can_be_removed_by_any_of_its_names() {
+    for name in [
+        "www.example.com",
+        "https://www.example.com/a",
+        "mail.example.com",
+    ] {
+        assert_eq!(jar(SITES).remove_site(name), 2, "{name}");
+    }
+    for name in ["", "com", "co.uk", "not a site"] {
+        assert_eq!(jar(SITES).remove_site(name), 0, "{name}");
+    }
+}
+
+#[test]
+fn expired_cookies_are_dropped() {
+    let mut jar = jar(SITES);
+    assert_eq!(jar.drop_expired(now()), 0);
+    assert_eq!(jar.drop_expired(at(1_893_456_000)), 1);
+    assert!(listed(&jar).iter().all(|(name, _)| name != "other.co.uk"));
+}
+
+#[test]
+fn a_full_jar_takes_no_new_cookie_but_a_newer_one() {
+    let mut jar = CookieJar::new();
+    let mut lines = String::new();
+    for number in 0..CookieJar::MAX_COOKIES {
+        lines.push_str(&format!(".example.com TRUE / FALSE 0 n{number} old\n"));
+    }
+    let all: Vec<Cookie> = cookies(&lines);
+    for cookie in all {
+        jar.add(cookie, now()).unwrap();
+    }
+    let one = |line| cookies(line).remove(0);
+    assert!(matches!(
+        jar.add(one(".example.com TRUE / FALSE 0 new 1"), now()),
+        Err(Error::TooManyCookies { limit: 10_000 })
+    ));
+    assert_eq!(jar.len(), CookieJar::MAX_COOKIES);
+    jar.add(one(".example.com TRUE / FALSE 0 n0 new"), now())
+        .unwrap();
+    assert!(header(&jar, "http://example.com/").starts_with("n0=new; n1=old; "));
+}

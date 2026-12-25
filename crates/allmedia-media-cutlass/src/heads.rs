@@ -34,11 +34,13 @@ pub(crate) enum Head {
 enum Trouble {
     Read(Error),
     Bad(&'static str),
+    /// Nothing is wrong with it, but the demuxer would pass over a part.
+    Unfit(&'static str),
 }
 
 const DAMAGED: Trouble = Trouble::Bad("it is damaged: the description of its media does not fit");
 
-const HIDDEN: Trouble = Trouble::Bad(
+const HIDDEN: Trouble = Trouble::Unfit(
     "it has an index of its own (\"mfra\") before the end of the media, and what follows one can't be read yet",
 );
 
@@ -54,6 +56,10 @@ pub(crate) fn read(
         Trouble::Read(error) => fault::read_failed(pieces, control, file, &error),
         Trouble::Bad(reason) => {
             MediaError::unreadable(pieces.path(file).unwrap_or("".as_ref()), reason)
+        }
+        Trouble::Unfit(reason) => {
+            let path = pieces.path(file).unwrap_or("".as_ref());
+            MediaError::unfit(path, reason, Vec::new())
         }
     })
 }
@@ -96,7 +102,7 @@ fn walk(
     }
     // The demuxer reads one description and what belongs to it.
     if described && media && !fragments && pieces.files() > 1 {
-        return Err(Trouble::Bad(
+        return Err(Trouble::Unfit(
             "it is a whole file that is not in fragments, and can't be joined to others yet",
         ));
     }
@@ -137,6 +143,74 @@ fn header(
         Some(end) if end <= file_end => Ok((kind, start..end)),
         _ => Err(TOO_LONG),
     }
+}
+
+/// The most that may come after the last box of a file in fragments. More
+/// could be fragments behind something that is no box.
+const SCRAP: u64 = 1024;
+
+/// Boxes at the top of a file that lose something when they are cut off.
+const BOXES: &[&[u8; 4]] = &[
+    b"ftyp", b"styp", b"moov", b"moof", b"mdat", b"mfra", b"sidx", b"ssix", b"emsg", b"prft",
+    b"pssh", b"uuid", b"meta",
+];
+
+/// Leaves out what comes after the last box of an input that is whole
+/// without it.
+///
+/// Some servers and programs leave a few bytes there: zeros, a tag, a line of
+/// text. Players never get to them, and a demuxer that wants a box there
+/// would call a sound file cut short. What may be the start of a box that
+/// was cut off is left for the demuxer to complain about.
+pub(crate) fn pass_over_scrap(pieces: &mut Pieces<'_>) {
+    let Some(last) = pieces.files().checked_sub(1) else {
+        return;
+    };
+    match scrap(pieces, pieces.range(last), last == 0) {
+        Ok(Some(at)) => pieces.end_at(at),
+        Ok(None) => {}
+        // The demuxer will have the same trouble, and say so.
+        Err(_) => drop(pieces.take_fault()),
+    }
+}
+
+/// Where the scrap at the end of this file starts, if there is any. `whole`
+/// is for a file that is all of an input.
+fn scrap(pieces: &mut Pieces<'_>, file: Range<u64>, whole: bool) -> Result<Option<u64>, Error> {
+    let (mut described, mut media, mut fragments) = (false, false, false);
+    let mut at = file.start;
+    // What a fragment describes comes right after it.
+    let mut awaited = false;
+    while at < file.end {
+        match header(pieces, at, file.end) {
+            Ok((kind, body)) => {
+                described |= &kind == b"moov";
+                fragments |= &kind == b"moof";
+                media |= &kind == b"mdat";
+                awaited = &kind == b"moof";
+                at = body.end;
+            }
+            Err(Trouble::Read(error)) => return Err(error),
+            Err(_) => break,
+        }
+    }
+    let rest = file.end - at;
+    if rest == 0 {
+        return Ok(None);
+    }
+    let mut start = vec![0; usize::try_from(rest.min(8)).unwrap_or(8)];
+    pieces.peek(at, &mut start)?;
+    let is_scrap = if whole {
+        let name = start.get(4..).unwrap_or_default();
+        let is_box = !name.is_empty() && BOXES.iter().any(|known| known.starts_with(name));
+        // With one description of the whole file, nothing in it is looked for
+        // behind the last box.
+        described && media && !awaited && !is_box && (!fragments || rest <= SCRAP)
+    } else {
+        // Nobody else checks that the last piece of a stream came whole.
+        rest < 8 && start.iter().all(|byte| *byte == 0)
+    };
+    Ok(is_scrap.then_some(at))
 }
 
 fn loadable(body: &Range<u64>) -> Result<usize, Trouble> {
@@ -262,7 +336,8 @@ mod tests {
         let heads = read(&mut pieces, &control, 1, &[1, 2]);
         assert_eq!(pieces.passed_fragment(), None, "it is not noticed");
         heads.map_err(|error| match error {
-            MediaError::InputUnreadable { path, reason } => {
+            MediaError::InputUnreadable { path, reason }
+            | MediaError::InputUnfit { path, reason, .. } => {
                 assert_eq!(path, paths[1]);
                 reason
             }

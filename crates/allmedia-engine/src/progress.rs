@@ -1,4 +1,5 @@
 use std::{
+    cmp::Ordering,
     collections::VecDeque,
     time::{Duration, Instant},
 };
@@ -30,6 +31,11 @@ const SPEED_WINDOW: Duration = Duration::from_secs(5);
 
 /// The time left looks back further, to be calm.
 const ETA_WINDOW: Duration = Duration::from_secs(30);
+
+/// The displayed speed counts as another than the one behind the time left when
+/// one is more than this many times the other. Less is the usual unevenness of a
+/// link.
+const OTHER_SPEED: f64 = 4.0 / 3.0;
 
 /// The share of a window over which the weight rises at one end, and falls at
 /// the other.
@@ -89,6 +95,14 @@ impl Rise {
 /// second after the last byte came in, and the 5 s start there. After a stall
 /// the averages start afresh. A transfer so slow that its writes are further
 /// apart than that (16 KiB at under 3 KB/s) reads 0 between them.
+///
+/// The time left goes by an average over the last 30 s. That keeps it calm, but
+/// after a change of speed the two would contradict each other for most of that
+/// time. So once the displayed speed has been over a third above that average,
+/// or over a quarter below it, for 5 s, and still is in the last second, the
+/// change is taken to last: the average drops all but the last 5 s, and grows to
+/// 30 s again from there. A pause or a burst of a few seconds is over by then
+/// and changes little.
 #[derive(Debug, Clone)]
 pub struct SpeedMeter {
     /// When the first reading was taken.
@@ -103,6 +117,13 @@ pub struct SpeedMeter {
     /// When bytes began to flow: the first rise, or the one that ended the last
     /// stall.
     flowing_since: Duration,
+    /// What came before this was at another speed, and says nothing about the
+    /// time left.
+    changed_since: Duration,
+    /// Whether the displayed speed is above or below the one behind the time
+    /// left, by [`OTHER_SPEED`], and since when.
+    side: Ordering,
+    side_since: Duration,
     /// The displayed speed, in bytes per second. 0 in a stall.
     speed: u64,
     /// The speed behind the time left. `None` while it is too early for one.
@@ -121,6 +142,9 @@ impl SpeedMeter {
             latest: Point::default(),
             first: None,
             flowing_since: Duration::ZERO,
+            changed_since: Duration::ZERO,
+            side: Ordering::Equal,
+            side_since: Duration::ZERO,
             speed: 0,
             eta_speed: None,
         }
@@ -148,16 +172,17 @@ impl SpeedMeter {
         self.speed = if now - self.latest.at >= SPEED_WINDOW {
             0
         } else {
-            self.average(now, SPEED_WINDOW).round() as u64
+            self.average(now, SPEED_WINDOW, self.flowing_since).round() as u64
         };
-        self.eta_speed =
-            (now - self.flowing_since >= SETTLED).then(|| self.average(now, ETA_WINDOW));
+        self.notice_change(now);
+        self.eta_speed = (now - self.flowing_since >= SETTLED).then(|| self.long_average(now));
         self.speed
     }
 
     /// Seconds left at the average speed of a longer stretch than the one
-    /// [`SpeedMeter::sample`] reports. `None` while nothing arrives, while the
-    /// total is unknown, and in the first moments of a download.
+    /// [`SpeedMeter::sample`] reports, or of the same one soon after a lasting
+    /// change of speed. `None` while nothing arrives, while the total is
+    /// unknown, and in the first moments of a download.
     pub fn eta_secs(&self, progress: &Progress) -> Option<u64> {
         let total = progress.total?;
         if self.speed == 0 {
@@ -204,13 +229,46 @@ impl SpeedMeter {
         self.latest = rise;
     }
 
-    /// The weighted average speed over the last `window`.
-    fn average(&self, now: Duration, window: Duration) -> f64 {
-        // Not from before the bytes began to flow, but over a second of rises at
-        // least.
-        let since = self
-            .flowing_since
-            .min(self.latest.at.saturating_sub(SETTLED));
+    /// Makes the time left forget the speed before a change that has lasted.
+    fn notice_change(&mut self, now: Duration) {
+        let average = self.long_average(now);
+        let side = |speed: f64| {
+            if speed > average * OTHER_SPEED {
+                Ordering::Greater
+            } else if speed * OTHER_SPEED < average {
+                Ordering::Less
+            } else {
+                Ordering::Equal
+            }
+        };
+        let shown = side(self.speed as f64);
+        if shown != self.side {
+            self.side = shown;
+            self.side_since = now;
+        }
+        // A reading may come from before the one that set `side_since`.
+        if shown.is_eq() || now.saturating_sub(self.side_since) < SPEED_WINDOW {
+            return;
+        }
+        // A pause or burst of 4 s is in the displayed speed for over 5 s, but
+        // no longer in the last second.
+        if side(self.average(now, SETTLED, self.flowing_since)) == shown {
+            // From here the two are averages over the same time.
+            self.changed_since = now - SPEED_WINDOW;
+        }
+    }
+
+    /// The speed behind the time left.
+    fn long_average(&self, now: Duration) -> f64 {
+        let since = self.flowing_since.max(self.changed_since);
+        self.average(now, ETA_WINDOW, since)
+    }
+
+    /// The weighted average speed over the last `window`, or since `since` if
+    /// that is later.
+    fn average(&self, now: Duration, window: Duration, since: Duration) -> f64 {
+        // Over a second of rises at least.
+        let since = since.min(self.latest.at.saturating_sub(SETTLED));
         let start = now.saturating_sub(window).max(since);
         let length = (now - start).as_secs_f64();
         let rises = || self.rises().take_while(|rise| rise.to > start);

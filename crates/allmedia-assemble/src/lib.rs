@@ -39,7 +39,7 @@ mod throttle;
 pub use assembler::{Assembler, AssemblyControl, AssemblyHandle, Outcome};
 pub use assembly::{Assembly, AssemblyOptions, Finish, Part, PartId, PartRole};
 pub use error::{AssembleError, PartError};
-pub use folder::discard;
+pub use folder::{discard, placed};
 pub use progress::{Phase, Progress};
 pub use record::ResumeRecord;
 pub use stream::{HlsStream, StreamFetch};

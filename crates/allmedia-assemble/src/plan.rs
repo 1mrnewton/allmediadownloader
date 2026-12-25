@@ -12,7 +12,7 @@ use allmedia_media::{
 use crate::{Assembly, Part, folder, pieces::Pieces};
 
 /// One part as the finish sees it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Ready {
     File {
         path: PathBuf,
@@ -24,6 +24,31 @@ pub(crate) enum Ready {
         joined: PathBuf,
         input: Vec<StreamDesc>,
     },
+}
+
+impl Ready {
+    pub(crate) fn input(&self) -> &[StreamDesc] {
+        match self {
+            Self::File { input, .. } | Self::Stream { input, .. } => input,
+        }
+    }
+
+    fn input_mut(&mut self) -> &mut Vec<StreamDesc> {
+        match self {
+            Self::File { input, .. } | Self::Stream { input, .. } => input,
+        }
+    }
+
+    /// Whether `path` is a file of this part.
+    pub(crate) fn has(&self, path: &Path) -> bool {
+        match self {
+            Self::File { path: file, .. } => file == path,
+            Self::Stream { pieces, joined, .. } => {
+                let mut files = pieces.init.iter().chain(&pieces.segments);
+                joined == path || files.any(|file| file == path)
+            }
+        }
+    }
 }
 
 /// The containers a joined stream may have on its way into a merge, the
@@ -89,6 +114,131 @@ pub(crate) fn afterwards(
     operations(router, &seen, out, container).or_else(|_| operations(router, parts, out, container))
 }
 
+/// One way to put the parts together.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Way {
+    pub(crate) ops: Vec<MediaOp>,
+    /// What the result is.
+    pub(crate) container: Container,
+    /// Streams that have to be in the result without being asked for: their
+    /// codecs have no name in the pipeline, so no backend can be asked to
+    /// copy them. One that copies what it finds may bring them along.
+    pub(crate) nameless: Vec<StreamKind>,
+}
+
+impl Way {
+    /// Whether `made`, the streams of the result, has all that belongs there.
+    pub(crate) fn is_kept_in(&self, made: &[StreamDesc]) -> bool {
+        let asked = self.ops.last().map(|op| op.spec().inputs);
+        let asked = asked.iter().flatten().map(StreamDesc::kind);
+        let all: Vec<StreamKind> = asked.chain(self.nameless.iter().copied()).collect();
+        self.nameless.iter().all(|kind| {
+            let there = made.iter().filter(|stream| stream.kind() == *kind);
+            there.count() >= all.iter().filter(|other| *other == kind).count()
+        })
+    }
+}
+
+/// Every way to put complete parts together into one of these containers, the
+/// best first.
+pub(crate) fn ways(
+    router: &MediaRouter,
+    parts: &[Ready],
+    out: &Path,
+    containers: &[Container],
+) -> VecDeque<Way> {
+    let named = without_nameless(parts);
+    let mut ways = VecDeque::new();
+    for &container in containers {
+        let mut add = |parts: &[Ready], nameless: &[StreamKind]| {
+            if let Ok(ops) = afterwards(router, parts, out, container) {
+                let nameless = nameless.to_vec();
+                ways.push_back(Way {
+                    ops,
+                    container,
+                    nameless,
+                });
+            }
+        };
+        add(parts, &[]);
+        if let Some((parts, nameless)) = &named {
+            add(parts, nameless);
+        }
+    }
+    ways
+}
+
+/// The parts without the streams whose codecs have no name, and what those
+/// are. `None` when there are none, or when nothing would be left of a part.
+fn without_nameless(parts: &[Ready]) -> Option<(Vec<Ready>, Vec<StreamKind>)> {
+    let mut parts = parts.to_vec();
+    let mut nameless = Vec::new();
+    for part in &mut parts {
+        let input = part.input_mut();
+        input.retain(|stream| {
+            if !stream.codec.is_known() {
+                nameless.push(stream.kind());
+            }
+            stream.codec.is_known()
+        });
+        if input.is_empty() {
+            return None;
+        }
+    }
+    (!nameless.is_empty()).then_some((parts, nameless))
+}
+
+/// The part as a media backend found it: `holds` is what is in it. `None`
+/// when that says nothing new, or when a stream the part was said to have is
+/// not there and `guessed` does not say that it was only a guess.
+///
+/// What the caller said counts for which streams are wanted: the first video
+/// it named is the first video that is there, and so on.
+pub(crate) fn corrected(part: &Ready, holds: &[StreamDesc], guessed: bool) -> Option<Ready> {
+    let mut right = part.clone();
+    let input = right.input_mut();
+    if holds.is_empty() {
+        // It is not in the container that was said, and in which one was not
+        // told. The pieces of a stream have been looked at, but not every
+        // kind is known by its looks.
+        let is_known = matches!(part, Ready::Stream { pieces, .. } if pieces.container.is_some());
+        if !is_known {
+            input.iter_mut().for_each(|stream| stream.container = None);
+        }
+    } else {
+        let mut seen: Vec<StreamKind> = Vec::new();
+        let mut all_there = true;
+        input.retain_mut(|stream| {
+            let kind = stream.kind();
+            let before = seen.iter().filter(|other| **other == kind).count();
+            seen.push(kind);
+            let Some(held) = holds.iter().filter(|held| held.kind() == kind).nth(before) else {
+                all_there = false;
+                return false;
+            };
+            stream.codec = held.codec;
+            // The pieces of a stream say themselves what they are in.
+            if let (Ready::File { .. }, Some(found)) = (part, held.container) {
+                stream.container = Some(found_in(stream.container, found));
+            }
+            true
+        });
+        if input.is_empty() || !(all_there || guessed) {
+            return None;
+        }
+    }
+    (right.input() != part.input()).then_some(right)
+}
+
+/// The container something is in, by what was said and what was found.
+fn found_in(said: Option<Container>, found: Container) -> Container {
+    match (said, found) {
+        // M4A is MP4 under another name.
+        (Some(Container::M4a), Container::Mp4) => Container::M4a,
+        _ => found,
+    }
+}
+
 /// The part with the container its pieces were found to be in.
 fn as_found(part: &Ready) -> Ready {
     let mut part = part.clone();
@@ -96,11 +246,7 @@ fn as_found(part: &Ready) -> Ready {
         && let Some(found) = pieces.container
     {
         for stream in input {
-            // M4A is MP4 under another name.
-            let same = found == Container::Mp4 && stream.container == Some(Container::M4a);
-            if !same {
-                stream.container = Some(found);
-            }
+            stream.container = Some(found_in(stream.container, found));
         }
     }
     part
@@ -439,6 +585,56 @@ mod tests {
         let no_merge = router(|spec| spec.kind == OpKind::JoinSegments);
         let no = operations(&no_merge, &parts, Path::new("out"), Container::WebM).unwrap_err();
         assert_eq!(no.spec.to_string(), "merge VP9 (WebM) + Opus into WebM");
+    }
+
+    #[test]
+    fn a_part_is_put_right_by_what_it_holds() {
+        let h264 = || StreamDesc::video(VideoCodec::H264).in_container(Container::Mp4);
+        let aac = || StreamDesc::audio(AudioCodec::Aac).in_container(Container::Mp4);
+        let said = |input: Vec<StreamDesc>| Ready::File {
+            path: "file".into(),
+            input,
+        };
+        let put_right = |part: &Ready, holds: &[StreamDesc], guessed| {
+            corrected(part, holds, guessed).map(|part| part.input().to_vec())
+        };
+
+        let both = said(vec![h264(), aac()]);
+        let real = [opus().in_container(Container::Mp4), h264()];
+        let right = vec![h264(), opus().in_container(Container::Mp4)];
+        assert_eq!(put_right(&both, &real, false), Some(right));
+        // A codec nobody has a name for.
+        let odd = [h264(), StreamDesc::audio(None)];
+        let right = vec![h264(), StreamDesc::audio(None).in_container(Container::Mp4)];
+        assert_eq!(put_right(&both, &odd, false), Some(right));
+        // Nothing new.
+        assert_eq!(put_right(&both, &[h264(), aac(), aac()], true), None);
+
+        // A stream that is not there is only left out when it was a guess.
+        assert_eq!(put_right(&both, &[h264()], false), None);
+        assert_eq!(put_right(&both, &[h264()], true), Some(vec![h264()]));
+        assert_eq!(put_right(&said(vec![aac()]), &[h264()], true), None);
+
+        // Another container, named or not. M4A is no other one.
+        let webm = [h264().in_container(Container::WebM), aac()];
+        let right = vec![h264().in_container(Container::WebM), aac()];
+        assert_eq!(put_right(&both, &webm, false), Some(right));
+        let m4a = said(vec![aac().in_container(Container::M4a)]);
+        assert_eq!(put_right(&m4a, &[aac()], false), None);
+        let mp4 = [opus().in_container(Container::Mp4)];
+        let right = vec![opus().in_container(Container::M4a)];
+        assert_eq!(put_right(&m4a, &mp4, false), Some(right));
+        let unknown = put_right(&m4a, &[], false).expect("no container");
+        assert_eq!(unknown, [StreamDesc::audio(AudioCodec::Aac)]);
+        // Pieces were looked at when they were fetched.
+        let pieces = stream(vp9(), Some(Container::Ts));
+        assert_eq!(put_right(&pieces, &[], true), None);
+        // But not every kind is known by its looks.
+        let assumed = stream(vp9().in_container(Container::Ts), None);
+        assert_eq!(put_right(&assumed, &[], true), Some(vec![vp9()]));
+        let real = [h264()];
+        let right = vec![StreamDesc::video(VideoCodec::H264)];
+        assert_eq!(put_right(&pieces, &real, true), Some(right));
     }
 
     #[test]

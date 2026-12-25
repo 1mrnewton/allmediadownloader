@@ -220,9 +220,10 @@ impl Reading<'_> {
                 .clock
                 .sample(track, packet.dts, packet.duration)
                 .map_err(|StartsAgain| {
-                    MediaError::unreadable(
+                    MediaError::unfit(
                         self.pieces.path(self.file).unwrap_or(Path::new("")),
                         "the times inside it start again part-way, so its picture and sound can't be kept together",
+                        Vec::new(),
                     )
                 })?;
             self.next = Some(Next {
@@ -360,9 +361,10 @@ pub(crate) fn run(job: &Job, control: &Control) -> Result<MediaOutput, MediaErro
     }
     if tracks(&readings).all(|track| track.samples == 0) {
         let path = job.inputs.first().and_then(|input| input.paths.first());
-        return Err(MediaError::unreadable(
+        return Err(MediaError::unfit(
             path.cloned().unwrap_or_default(),
             "it holds no media",
+            Vec::new(),
         ));
     }
 
@@ -379,9 +381,10 @@ pub(crate) fn run(job: &Job, control: &Control) -> Result<MediaOutput, MediaErro
         .collect();
     let edits = timing::plan(&shapes, movie_timescale).map_err(|_| {
         let path = job.inputs.first().and_then(|input| input.paths.first());
-        MediaError::unreadable(
+        MediaError::unfit(
             path.cloned().unwrap_or_default(),
             "it plays its media in several cuts or at a changed speed, which can't be carried over yet",
+            Vec::new(),
         )
     })?;
     for (track, cuts) in tracks(&readings).zip(edits) {
@@ -456,6 +459,7 @@ fn misread(pieces: &mut Pieces<'_>, control: &Control, from: usize, error: &Erro
 /// Opens one input and picks the tracks to copy from it.
 fn open<'a>(input: &Input, watch: &'a Watch<'a>) -> Result<Reading<'a>, MediaError> {
     let mut pieces = Pieces::open(&input.paths, watch)?;
+    heads::pass_over_scrap(&mut pieces);
     let demux = match IsoBmff::open(&mut pieces) {
         Ok(demux) => demux,
         Err(error) => {
@@ -481,13 +485,14 @@ fn open<'a>(input: &Input, watch: &'a Watch<'a>) -> Result<Reading<'a>, MediaErr
         .first_path()
         .map(Path::to_path_buf)
         .unwrap_or_default();
-    let unreadable = |reason: String| MediaError::unreadable(&path, reason);
+    let unfit = |reason: String| {
+        let holds = demux.streams().iter().filter_map(described).collect();
+        MediaError::unfit(&path, reason, holds)
+    };
 
     if let Some(stream) = demux.streams().iter().find(|stream| protected(stream)) {
-        return Err(unreadable(format!(
-            "it is protected (DRM, \"{}\"), and protected media can't be copied",
-            String::from_utf8_lossy(&stream.params.sample_entry)
-        )));
+        let mark = String::from_utf8_lossy(&stream.params.sample_entry);
+        return Err(MediaError::protected(&path, mark));
     }
 
     let mut tracks = Vec::new();
@@ -507,14 +512,11 @@ fn open<'a>(input: &Input, watch: &'a Watch<'a>) -> Result<Reading<'a>, MediaErr
             Take::FirstAudio if kind == StreamKind::Audio && ordinal == 0 => {}
             Take::FirstAudio => continue,
         }
-        let codec = copyable(stream).map_err(&unreadable)?;
+        let codec = copyable(stream).map_err(&unfit)?;
         if stream.display != Default::default() {
-            return Err(MediaError::backend(
-                NAME,
-                format!(
-                    "the video in {} is stored turned on its side, and the turn can't be carried over yet",
-                    path.display()
-                ),
+            return Err(unfit(
+                "its video is stored turned on its side, and the turn can't be carried over yet"
+                    .into(),
             ));
         }
         // The operation's own word on the track's language comes first,
@@ -561,14 +563,14 @@ fn open<'a>(input: &Input, watch: &'a Watch<'a>) -> Result<Reading<'a>, MediaErr
         let promised =
             input.take == Take::FirstAudio || input.streams.iter().any(|desc| desc.kind() == *kind);
         if promised && !tracks.iter().any(|track| track.kind == *kind) {
-            return Err(unreadable(match kind {
+            return Err(unfit(match kind {
                 StreamKind::Video => "it has no video track".into(),
                 _ => "it has no audio track".into(),
             }));
         }
     }
     if tracks.is_empty() {
-        return Err(unreadable("it has no video or audio track".into()));
+        return Err(unfit("it has no video or audio track".into()));
     }
 
     let movie_timescale = demux.movie_timescale().get();
@@ -631,6 +633,33 @@ fn copyable(stream: &Stream) -> Result<allmedia_media::Codec, String> {
             Err(format!("its {what} is {name}, which can't be copied yet"))
         }
     }
+}
+
+/// A track as the pipeline describes it, whether or not it can be copied.
+/// `None` for one that is neither video nor audio.
+fn described(stream: &Stream) -> Option<StreamDesc> {
+    let codec = stream.params.codec;
+    // Without its settings an "mp4a" track may be anything.
+    let sure = codec != CodecId::Aac || !stream.params.extradata.is_empty();
+    let desc = match stream.params.kind {
+        MediaKind::Video(_) => StreamDesc::video(match codec {
+            CodecId::H264 => Some(VideoCodec::H264),
+            CodecId::Hevc => Some(VideoCodec::Hevc),
+            CodecId::Av1 => Some(VideoCodec::Av1),
+            CodecId::Vp9 => Some(VideoCodec::Vp9),
+            _ => None,
+        }),
+        MediaKind::Audio(_) => StreamDesc::audio(match codec {
+            CodecId::Aac if sure => Some(AudioCodec::Aac),
+            CodecId::Mp3 => Some(AudioCodec::Mp3),
+            CodecId::Opus => Some(AudioCodec::Opus),
+            CodecId::Vorbis => Some(AudioCodec::Vorbis),
+            CodecId::Flac => Some(AudioCodec::Flac),
+            _ => None,
+        }),
+        MediaKind::Data => return None,
+    };
+    Some(desc.in_container(Container::Mp4))
 }
 
 /// A codec's name as people write it, for the ones a site may serve.

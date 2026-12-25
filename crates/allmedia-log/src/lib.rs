@@ -5,6 +5,7 @@
 //! the callers: keep credentials and the queries of links out of events. See
 //! the README for the format and the promises.
 
+pub mod crash;
 mod file;
 mod line;
 mod subscriber;
@@ -16,7 +17,7 @@ use std::{
     error::Error,
     fmt, io,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 pub use line::bare_link;
@@ -98,6 +99,9 @@ impl Error for InitError {
     }
 }
 
+/// The file of the installed log, for the end of a crash report.
+static FILE: OnceLock<PathBuf> = OnceLock::new();
+
 /// Opens the file and installs the log for the whole process. This works
 /// once; after an error nothing is installed.
 pub fn init(config: Config) -> Result<Log, InitError> {
@@ -112,6 +116,7 @@ pub fn init(config: Config) -> Result<Log, InitError> {
         source,
     })?;
     tracing::subscriber::set_global_default(log).map_err(|_| InitError::AlreadyInstalled)?;
+    let _ = FILE.set(config.file.clone());
     if named == Some(None) {
         tracing::warn!(
             value = wanted,

@@ -183,6 +183,14 @@ impl FocusBack {
         Self(back)
     }
 
+    /// Gives the focus to `to` instead, and what had it at first is still
+    /// what gets it back: one panel has taken the place of another.
+    pub(super) fn pass_on(&mut self, to: &FocusHandle, window: &mut Window) -> Self {
+        window.prevent_default();
+        window.focus(to);
+        Self(self.0.take())
+    }
+
     /// Gives the focus back. The caller has made sure that it is still there
     /// to be given: when it has gone somewhere else, it stays there.
     pub(super) fn give_back(&mut self, window: &mut Window) {

@@ -9,12 +9,12 @@ use tracing::warn;
 
 use crate::FailureKind;
 
-/// The format a download takes.
+/// The format a download takes, or the two.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct FormatPick {
-    /// Ids of the formats, as in `Format::id`. One today; a video and its
-    /// sound will be two once they can be merged.
+    /// Ids of the formats, as in `Format::id`: one, or a video and then the
+    /// sound that is joined to it.
     pub ids: Vec<String>,
     /// A few words for a list row, such as `1080p mp4` or `audio m4a`.
     #[serde(default)]

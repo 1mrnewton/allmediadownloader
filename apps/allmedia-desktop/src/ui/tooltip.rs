@@ -15,7 +15,7 @@ use std::{
 use gpui::{
     AnyElement, App, Bounds, Context, Div, Element, ElementId, GlobalElementId, HitboxBehavior,
     HitboxId, InspectorElementId, LayoutId, Pixels, SharedString, Stateful, TextAlign, Window,
-    WrappedLine, canvas, div, prelude::*, px,
+    WrapBoundary, WrappedLine, canvas, div, prelude::*, px,
 };
 
 use super::surface::floating;
@@ -88,6 +88,11 @@ pub(crate) fn cut_text(
     with_tooltip(line, move || cut.get().then(|| text.clone()))
 }
 
+/// All of a text, on as many lines as it takes.
+pub(crate) fn whole_text(text: impl Into<SharedString>) -> Div {
+    fitted(text.into(), usize::MAX, Rc::default())
+}
+
 /// Text of at most `lines` lines, ended by "…" where it does not fit. `cut`
 /// is set to whether that was needed.
 ///
@@ -108,8 +113,18 @@ fn fitted(text: SharedString, lines: usize, cut: Rc<Cell<bool>>) -> Div {
             // that they were clamped, so at the same width the line count
             // would never be over `lines`.
             let width = bounds.size.width.ceil() * TEXT_FIT_SLACK;
-            let fits = |text| line_count(&shape(text, width, window)) <= lines;
-            let shown = fit(&text, fits);
+            let count = |text| line_count(&shape(text, width, window));
+            let mut text = text.clone();
+            if lines > 1 {
+                let joined = with_whole_words(&text, |text| {
+                    line_starts(&shape(text.clone(), width, window))
+                });
+                // Room was made for the text as gpui wraps it.
+                if count(joined.clone()) <= count(text.clone()) {
+                    text = joined;
+                }
+            }
+            let shown = fit(&text, |text| count(text) <= lines);
             cut.set(shown != text);
             let line_height = window.line_height();
             let mut origin = bounds.origin;
@@ -155,6 +170,53 @@ fn line_count(lines: &[WrappedLine]) -> usize {
         .iter()
         .map(|line| line.wrap_boundaries().len() + 1)
         .sum()
+}
+
+/// Where in the text each line begins that gpui made by wrapping.
+fn line_starts(lines: &[WrappedLine]) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let mut before = 0;
+    for line in lines {
+        let glyph = |at: &WrapBoundary| line.runs().get(at.run_ix)?.glyphs.get(at.glyph_ix);
+        let wraps = line.wrap_boundaries().iter().filter_map(glyph);
+        starts.extend(wraps.map(|glyph| before + glyph.index));
+        // The line break itself is in neither line.
+        before += line.text.len() + 1;
+    }
+    starts
+}
+
+/// The text with a line break before each word that would be torn apart.
+/// `starts` gives where the lines of a text begin.
+///
+/// To gpui the curved apostrophe and the closing marks are no part of a word,
+/// so it takes "isn" for a word and begins a line with "’t". A character that
+/// joins words is none to it either, and would be torn off in the same way.
+fn with_whole_words(
+    text: &SharedString,
+    starts: impl Fn(&SharedString) -> Vec<usize>,
+) -> SharedString {
+    let mut text = text.clone();
+    // Each round takes one space away, so there is an end to it.
+    while let Some(space) = starts(&text)
+        .into_iter()
+        .find_map(|at| space_before_torn(&text, at))
+    {
+        text = format!("{}\n{}", &text[..space], &text[space + 1..]).into();
+    }
+    text
+}
+
+/// The space before the word that a line beginning at `at` tears apart, if it
+/// does. A word that has a line to itself has none.
+fn space_before_torn(text: &str, at: usize) -> Option<usize> {
+    const NEVER_FIRST: [char; 7] = ['’', '”', ')', ';', '!', '?', '…'];
+    let (before, after) = text.split_at(at);
+    if !after.starts_with(NEVER_FIRST) || before.ends_with(char::is_whitespace) {
+        return None;
+    }
+    let space = before.rfind(char::is_whitespace)?;
+    text[space..].starts_with(' ').then_some(space)
 }
 
 /// What a tooltip shows. Without a text it draws nothing: the text it stands
@@ -257,7 +319,9 @@ impl Element for Uncovered {
 
 #[cfg(test)]
 mod tests {
-    use super::{fit, tip_text};
+    use gpui::{SharedString, TestAppContext, px};
+
+    use super::{fit, line_count, line_starts, shape, tip_text, with_whole_words};
 
     #[test]
     fn a_text_is_cut_only_when_it_does_not_fit() {
@@ -269,6 +333,48 @@ mod tests {
         assert_eq!(fit(&text, room(3)), "Dé…");
         assert_eq!(fit(&text, room(1)), "…");
         assert_eq!(fit(&text, room(0)), "…");
+    }
+
+    #[gpui::test]
+    fn no_line_begins_inside_a_word(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        for text in [
+            "The app was opened with something that isn’t a web or magnet link.",
+            "Remove “a long name of a film.mp4”? The file isn’t at this link any more (404).",
+            "They’re gone; it’s over!",
+        ] {
+            let text = SharedString::from(text);
+            // From less than any word has to all in one line.
+            for width in 10..800 {
+                cx.update(|window, _| {
+                    let shape = |text: &SharedString| shape(text.clone(), px(width as f32), window);
+                    let joined = with_whole_words(&text, |text| line_starts(&shape(text)));
+                    // The words are the same, and so is their order.
+                    assert_eq!(joined.replace('\n', " "), text.as_ref());
+                    let lines = shape(&joined);
+                    let starts = line_starts(&lines);
+                    assert_eq!(starts.len() + lines.len(), line_count(&lines));
+                    for at in starts {
+                        let (before, after) = joined.split_at(at);
+                        let word = before.rsplit([' ', '\n']).next().unwrap();
+                        let is_alone = before.len() == word.len()
+                            || before[..before.len() - word.len()].ends_with('\n');
+                        assert!(
+                            word.is_empty() || is_alone || !after.starts_with(['’', '”', ')']),
+                            "{before}|{after}"
+                        );
+                    }
+                });
+            }
+        }
+        // The case that was seen: the break is put before the whole word.
+        let text = SharedString::from("something that isn’t a link");
+        let at_the_apostrophe = |text: &SharedString| match text.find('\n') {
+            None => vec![text.find('’').unwrap()],
+            Some(_) => Vec::new(),
+        };
+        let joined = with_whole_words(&text, at_the_apostrophe);
+        assert_eq!(joined, "something that\nisn’t a link");
     }
 
     #[test]

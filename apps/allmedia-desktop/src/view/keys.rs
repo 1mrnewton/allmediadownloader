@@ -7,12 +7,14 @@
 use std::{cell::Cell, rc::Rc};
 
 use gpui::{
-    AnyWindowHandle, App, Context, Div, Focusable, KeyBinding, PromptLevel, Window, actions,
-    prelude::*,
+    Action, AnyWindowHandle, App, Context, Div, Focusable, KeyBinding, PromptLevel, Window,
+    actions, prelude::*,
 };
 
 use super::{
-    MainView, menus,
+    MainView,
+    commands::Command,
+    menus,
     model::{Filter, Step},
 };
 use crate::{input, paths::Paths, theme::KeyboardNav};
@@ -42,6 +44,8 @@ actions!(
         RetrySelected,
         RevealSelected,
         CopyDetails,
+        DeleteFiles,
+        OpenRowMenu,
         TogglePauseAll,
         // The filters.
         FilterAll,
@@ -65,23 +69,29 @@ actions!(
         OpenDataFolder,
         // Nothing runs these yet, so their menu items are disabled. Whatever
         // brings one to life puts its handler on the window.
-        Undo,
-        Redo,
         OpenSettings,
         StartSelectedNow,
         ChooseQuality,
-        DeleteFiles,
     ]
 );
 
 const PROJECT_PAGE: &str = env!("CARGO_PKG_REPOSITORY");
 const NEW_ISSUE: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/issues/new");
 
-/// Where a key counts: anywhere in the main window, in the link field, or
-/// while the list has the focus.
+/// The parts of the window that keys are bound in: all of it, the link
+/// field, the list, and the buttons of a row in the list.
 pub(super) const WINDOW: &str = "MainWindow";
-pub(super) const LINK_FIELD: &str = "LinkField";
-pub(super) const LIST: &str = "DownloadList";
+const LINK_FIELD: &str = "LinkField";
+const LIST: &str = "DownloadList";
+pub(super) const ROW_BUTTONS: &str = "RowButtons";
+
+/// Where a key counts. An open menu or dialog holds the keyboard, and it is
+/// inside the window: a key bound out here would come before it.
+const IN_WINDOW: &str = "MainWindow && !Menu && !Dialog";
+const IN_LINK_FIELD: &str = "LinkField && !Menu && !Dialog";
+const IN_LIST: &str = "DownloadList && !Menu && !Dialog";
+/// The keys that press a button, while no button of a row has the focus.
+const ON_ROW: &str = "DownloadList && !RowButtons && !Menu && !Dialog";
 
 /// Binds the keys and the actions that work from anywhere, a minimised
 /// window included. Called once, when the main window is made and before
@@ -133,8 +143,9 @@ fn on_window(main: AnyWindowHandle, cx: &mut App, f: impl FnOnce(&mut Window, &m
 const VERSION: &str = concat!("Version ", env!("CARGO_PKG_VERSION"));
 
 fn bindings() -> Vec<KeyBinding> {
-    let (window, field, list) = (Some(WINDOW), Some(LINK_FIELD), Some(LIST));
-    vec![
+    let (window, field, list) = (Some(IN_WINDOW), Some(IN_LINK_FIELD), Some(IN_LIST));
+    let on_row = Some(ON_ROW);
+    let mut all = vec![
         KeyBinding::new("secondary-l", FocusLink, window),
         KeyBinding::new("secondary-shift-v", AddFromClipboard, window),
         // The field has its own binding for this; here it is for a link
@@ -153,28 +164,32 @@ fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new("down", FocusList, field),
         KeyBinding::new("up", SelectPrevious, list),
         KeyBinding::new("down", SelectNext, list),
-        KeyBinding::new("space", ToggleSelected, list),
-        KeyBinding::new("enter", OpenSelected, list),
+        KeyBinding::new("space", ToggleSelected, on_row),
+        KeyBinding::new("enter", OpenSelected, on_row),
         // The key marked Delete on a Mac, then the other one. The menu
         // shows the first.
         KeyBinding::new("backspace", RemoveSelected, list),
         KeyBinding::new("delete", RemoveSelected, list),
+        KeyBinding::new("alt-enter", OpenRowMenu, list),
         KeyBinding::new("secondary-c", input::Copy, list),
         KeyBinding::new("secondary-a", input::SelectAll, list),
-    ]
+    ];
+    if !cfg!(target_os = "macos") {
+        // The key between Alt and Ctrl on many keyboards.
+        all.push(KeyBinding::new("menu", OpenRowMenu, list));
+    }
+    all
 }
 
 /// Keys the system's own menus have on a Mac.
 fn mac_bindings() -> Vec<KeyBinding> {
-    let window = Some(WINDOW);
+    let window = Some(IN_WINDOW);
     vec![
         KeyBinding::new("cmd-h", HideApp, window),
         KeyBinding::new("alt-cmd-h", HideOtherApps, window),
         KeyBinding::new("cmd-m", MinimiseWindow, window),
         KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, window),
         KeyBinding::new("cmd-0", ShowWindow, window),
-        KeyBinding::new("cmd-z", Undo, window),
-        KeyBinding::new("shift-cmd-z", Redo, window),
     ]
 }
 
@@ -185,89 +200,100 @@ pub(super) fn all_bindings() -> Vec<KeyBinding> {
     all
 }
 
+/// The regions of the window in the order Tab goes through them (§5.25).
+/// They are drawn in another order: the sidebar is a column of its own.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum TabPlace {
+    LinkField = 1,
+    Toolbar,
+    Banner,
+    Nav,
+    List,
+}
+
+impl TabPlace {
+    pub(super) fn index(self) -> isize {
+        self as isize
+    }
+}
+
+pub(super) trait TabPlaceExt: InteractiveElement {
+    /// Puts the controls inside this element at their place in that order.
+    /// The element is no stop itself, unless it has a focus handle that is.
+    fn tab_place(self, place: TabPlace) -> Self {
+        self.tab_group().tab_index(place.index()).tab_stop(false)
+    }
+}
+impl<E: InteractiveElement> TabPlaceExt for E {}
+
 impl MainView {
-    /// What works anywhere in the window.
-    pub(super) fn window_actions(&self, root: Div, cx: &mut Context<Self>) -> Div {
-        let selected = self.selected();
-        let can_toggle = self.list.toggle(&selected).is_some();
-        let any_failed = !self.list.failed(&selected).is_empty();
-        let has_file = self.selected_file().is_some();
-        let can_pause_all = self.list.any_can_pause() || self.list.any_can_resume();
-        root.key_context(WINDOW)
-            // The ring shows while the keyboard is used and goes with the
-            // first press of the mouse.
-            .capture_any_mouse_down(cx.listener(|_, _, _, cx| {
-                if cx.global::<KeyboardNav>().0 {
-                    cx.set_global(KeyboardNav(false));
-                    cx.notify();
-                }
-            }))
-            .on_action(cx.listener(|this, _: &FocusLink, window, cx| {
-                this.focus_link(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &AddFromClipboard, _, cx| {
-                this.add_from_clipboard(cx);
-            }))
-            // The field takes this itself while it has the focus.
-            .on_action(cx.listener(|this, paste: &input::Paste, window, cx| {
-                this.focus_link(window, cx);
-                this.input
-                    .update(cx, |input, cx| input.paste(paste, window, cx));
-            }))
-            .on_action(cx.listener(|this, _: &FilterAll, _, cx| this.set_filter(Filter::All, cx)))
-            .on_action(
-                cx.listener(|this, _: &FilterActive, _, cx| this.set_filter(Filter::Active, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &FilterPaused, _, cx| this.set_filter(Filter::Paused, cx)),
-            )
-            .on_action(cx.listener(|this, _: &FilterDone, _, cx| this.set_filter(Filter::Done, cx)))
-            .on_action(cx.listener(|this, _: &FilterNeedsAttention, _, cx| {
-                this.set_filter(Filter::NeedsAttention, cx);
-            }))
-            // Closing the window quits, after saving, until there is a tray
-            // to stay in.
+    /// What works anywhere in the window. While a menu or a dialog has the
+    /// keyboard, only what is about the window itself is left: the menu bar
+    /// of the system can still be reached with the mouse.
+    pub(super) fn window_actions(&mut self, root: Div, cx: &mut Context<Self>) -> Div {
+        // Closing the window quits, after saving, until there is a tray to
+        // stay in.
+        let root = root
             .on_action(|_: &CloseWindow, window, cx| {
                 window.dispatch_action(Box::new(crate::Quit), cx);
             })
             .on_action(|_: &MinimiseWindow, window, _| window.minimize_window())
             .on_action(|_: &ZoomWindow, window, _| window.zoom_window())
-            .on_action(|_: &ToggleFullScreen, window, _| window.toggle_fullscreen())
-            .when(can_pause_all, |root| {
-                root.on_action(cx.listener(|this, _: &TogglePauseAll, _, cx| {
-                    this.toggle_all(cx);
-                }))
-            })
-            .when(can_toggle, |root| {
-                root.on_action(cx.listener(|this, _: &ToggleFromMenu, _, cx| {
-                    this.toggle_selected(cx);
-                }))
-            })
-            .when(!selected.is_empty(), |root| {
-                root.on_action(cx.listener(|this, _: &RemoveFromMenu, _, cx| {
-                    this.remove_selected(cx);
-                }))
-            })
-            .when(any_failed, |root| {
-                root.on_action(cx.listener(|this, _: &RetrySelected, _, cx| {
-                    let failed = this.list.failed(&this.selected());
-                    this.resume_each(failed, cx);
-                }))
-                .on_action(cx.listener(|this, _: &CopyDetails, _, cx| {
-                    let report = this.list.failure_report(&this.selected());
-                    this.copy(report, "Details copied", cx);
-                }))
-            })
-            .when(has_file, |root| {
-                root.on_action(cx.listener(|this, _: &OpenFromMenu, _, cx| {
-                    this.open_selected(cx);
-                }))
-                .on_action(cx.listener(|this, _: &RevealSelected, _, cx| {
-                    if let Some(id) = this.selected_file() {
-                        this.reveal(id, cx);
-                    }
-                }))
-            })
+            .on_action(|_: &ToggleFullScreen, window, _| window.toggle_fullscreen());
+        if self.row_menu.is_some() || self.asking.is_some() {
+            return root;
+        }
+        let offers = self.offers();
+        let allows = |command| offers.allow(command);
+        let can_toggle = allows(offers.toggle);
+        let can_pause_all = offers.can_pause_all || offers.can_resume_all;
+        root.on_action(cx.listener(|this, _: &FocusLink, window, cx| {
+            this.focus_link(window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &AddFromClipboard, _, cx| {
+            this.add_from_clipboard(cx);
+        }))
+        // The field takes this itself while it has the focus.
+        .on_action(cx.listener(|this, paste: &input::Paste, window, cx| {
+            this.focus_link(window, cx);
+            this.input
+                .update(cx, |input, cx| input.paste(paste, window, cx));
+        }))
+        .on_action(cx.listener(|this, _: &FilterAll, _, cx| this.set_filter(Filter::All, cx)))
+        .on_action(cx.listener(|this, _: &FilterActive, _, cx| this.set_filter(Filter::Active, cx)))
+        .on_action(cx.listener(|this, _: &FilterPaused, _, cx| this.set_filter(Filter::Paused, cx)))
+        .on_action(cx.listener(|this, _: &FilterDone, _, cx| this.set_filter(Filter::Done, cx)))
+        .on_action(cx.listener(|this, _: &FilterNeedsAttention, _, cx| {
+            this.set_filter(Filter::NeedsAttention, cx);
+        }))
+        .when(can_pause_all, |root| {
+            root.on_action(cx.listener(|this, _: &TogglePauseAll, _, cx| {
+                this.toggle_all(cx);
+            }))
+        })
+        .when(can_toggle, |root| {
+            root.on_action(cx.listener(|this, _: &ToggleFromMenu, window, cx| {
+                this.toggle_selected(window, cx);
+            }))
+        })
+        .when(allows(Command::Retry), |root| {
+            root.on_action(runs::<RetrySelected>(Command::Retry, cx))
+        })
+        .when(allows(Command::CopyDetails), |root| {
+            root.on_action(runs::<CopyDetails>(Command::CopyDetails, cx))
+        })
+        .when(allows(Command::Open), |root| {
+            root.on_action(runs::<OpenFromMenu>(Command::Open, cx))
+        })
+        .when(allows(Command::Reveal), |root| {
+            root.on_action(runs::<RevealSelected>(Command::Reveal, cx))
+        })
+        .when(allows(Command::Remove), |root| {
+            root.on_action(runs::<RemoveFromMenu>(Command::Remove, cx))
+        })
+        .when(allows(Command::DeleteFiles), |root| {
+            root.on_action(runs::<DeleteFiles>(Command::DeleteFiles, cx))
+        })
     }
 
     /// What works in the link field, beside typing.
@@ -291,14 +317,17 @@ impl MainView {
     /// What works while the list has the focus. The single keys are here
     /// and nowhere above: a menu item answers to its key wherever its
     /// action is on offer, and in the link field Space is a space.
-    pub(super) fn list_actions(&self, list: Div, cx: &mut Context<Self>) -> Div {
-        let selected = self.selected();
-        let can_toggle = self.list.toggle(&selected).is_some();
-        let has_file = self.selected_file().is_some();
+    pub(super) fn list_actions(&mut self, list: Div, cx: &mut Context<Self>) -> Div {
+        let offers = self.offers();
+        let allows = |command| offers.allow(command);
+        let can_toggle = allows(offers.toggle);
         list.key_context(LIST)
-            .track_focus(&self.list_focus)
-            .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| this.step(Step::Up, cx)))
-            .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.step(Step::Down, cx)))
+            .on_action(cx.listener(|this, _: &SelectPrevious, window, cx| {
+                this.step(Step::Up, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectNext, window, cx| {
+                this.step(Step::Down, window, cx);
+            }))
             .when(!self.visible.is_empty(), |list| {
                 list.on_action(cx.listener(|this, _: &input::SelectAll, _, cx| {
                     let order = this.order();
@@ -307,38 +336,23 @@ impl MainView {
                 }))
             })
             .when(can_toggle, |list| {
-                list.on_action(cx.listener(|this, _: &ToggleSelected, _, cx| {
-                    this.toggle_selected(cx);
+                list.on_action(cx.listener(|this, _: &ToggleSelected, window, cx| {
+                    this.toggle_selected(window, cx);
                 }))
             })
-            .when(has_file, |list| {
-                list.on_action(cx.listener(|this, _: &OpenSelected, _, cx| {
-                    this.open_selected(cx);
-                }))
+            .when(allows(Command::Open), |list| {
+                list.on_action(runs::<OpenSelected>(Command::Open, cx))
             })
-            .when(!selected.is_empty(), |list| {
-                list.on_action(cx.listener(|this, _: &RemoveSelected, _, cx| {
-                    this.remove_selected(cx);
-                }))
-                .on_action(cx.listener(|this, _: &input::Copy, _, cx| {
-                    let selected = this.selected();
-                    let said = if selected.len() == 1 {
-                        "Link copied"
-                    } else {
-                        "Links copied"
-                    };
-                    this.copy(this.list.links(&selected), said, cx);
-                }))
+            .when(allows(Command::Remove), |list| {
+                list.on_action(runs::<RemoveSelected>(Command::Remove, cx))
+                    .on_action(runs::<input::Copy>(Command::CopyLink, cx))
+                    .on_action(cx.listener(|this, _: &OpenRowMenu, window, cx| {
+                        this.open_row_menu_by_key(window, cx);
+                    }))
             })
     }
 
-    fn open_selected(&mut self, cx: &mut Context<Self>) {
-        if let Some(id) = self.selected_file() {
-            self.open(id, cx);
-        }
-    }
-
-    fn focus_link(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn focus_link(&self, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.input.focus_handle(cx));
     }
 
@@ -351,7 +365,26 @@ impl MainView {
         }
     }
 
-    fn step(&mut self, step: Step, cx: &mut Context<Self>) {
+    /// The list has the focus now, by Tab or because a menu gave it back.
+    pub(super) fn list_focused(&mut self, window: &Window, cx: &mut Context<Self>) {
+        // It may have gone on since.
+        if !self.list_focus.is_focused(window) {
+            return;
+        }
+        let order = self.order();
+        let on = self.selection.cursor();
+        let is_on_row = on.is_some_and(|id| self.selection.shown(&order).contains(&id));
+        if cx.global::<KeyboardNav>().0
+            && !is_on_row
+            && let Some(id) = self.selection.land(&order)
+        {
+            self.keyboard_on(id, gpui::ScrollStrategy::Center, cx);
+        }
+    }
+
+    fn step(&mut self, step: Step, window: &mut Window, cx: &mut Context<Self>) {
+        // A button of the row before may have it.
+        window.focus(&self.list_focus);
         let order = self.order();
         if let Some(id) = self.selection.step(step, &order) {
             // The shortest way that shows the row.
@@ -364,7 +397,7 @@ impl MainView {
     }
 
     /// The keyboard is on this row now: it has the ring and is in view.
-    fn keyboard_on(
+    pub(super) fn keyboard_on(
         &mut self,
         id: allmedia_core::JobId,
         strategy: gpui::ScrollStrategy,
@@ -376,6 +409,14 @@ impl MainView {
         }
         cx.notify();
     }
+}
+
+/// A handler that runs `command` on the selected rows.
+fn runs<A: Action>(
+    command: Command,
+    cx: &mut Context<MainView>,
+) -> impl Fn(&A, &mut Window, &mut App) + 'static {
+    cx.listener(move |this, _: &A, window, cx| this.perform_on_selected(command, window, cx))
 }
 
 #[cfg(test)]

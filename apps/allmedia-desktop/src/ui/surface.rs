@@ -6,7 +6,7 @@ use gpui::{BoxShadow, Div, Hsla, div, point, prelude::*, px};
 use crate::theme::{BORDER, SHADOW_DIALOG, SHADOW_MENU, Theme};
 
 /// Level 1: menus, popovers, tooltips, toasts.
-pub(super) fn floating(radius: f32, t: &Theme) -> Div {
+pub(crate) fn floating(radius: f32, t: &Theme) -> Div {
     surface(radius, SHADOW_MENU, t.shadow_menu, t)
 }
 

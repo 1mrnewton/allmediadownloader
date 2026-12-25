@@ -31,7 +31,9 @@ use crate::theme::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ToastKind {
     Done,
+    #[allow(dead_code)] // For the settings: a limit that was changed.
     Info,
+    #[allow(dead_code)] // For the format sheet: another quality was taken.
     Warning,
     /// Stays until it is closed.
     Error,
@@ -77,6 +79,7 @@ impl Toast {
     }
 
     /// One thing to do about it: "Undo", "Show". It closes the toast.
+    #[allow(dead_code)] // For the format sheet: "Show" the new downloads.
     pub(crate) fn action(
         mut self,
         label: impl Into<SharedString>,
@@ -167,7 +170,11 @@ impl ToastQueue {
     /// Adds a toast. One too many takes the oldest away: first one that is
     /// fading out already, so that no toast goes unread for one that has been
     /// closed. "Undo" closes its toast and shows the next in the same moment.
+    ///
+    /// The same words never stand there twice: the new toast takes the place
+    /// of the old one.
     fn push(&mut self, toast: Toast, now: Instant) -> u64 {
+        self.entries.retain(|entry| entry.toast.text != toast.text);
         let id = self.next_id;
         self.next_id += 1;
         let timer = toast.life().map(|life| ToastTimer::new(life, now));
@@ -282,6 +289,12 @@ impl Toasts {
             queue: ToastQueue::default(),
             wake: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn texts(&self) -> Vec<SharedString> {
+        let entries = self.queue.entries.iter();
+        entries.map(|entry| entry.toast.text.clone()).collect()
     }
 
     pub(crate) fn show(&mut self, toast: Toast, cx: &mut Context<Self>) {
@@ -412,6 +425,12 @@ impl Render for Toasts {
             .flex()
             .flex_col()
             .gap(px(SP_8))
+            // The last stops of the window. A press on a toast leaves the
+            // focus where it is: the toast will be gone in a moment.
+            .tab_group()
+            .tab_index(isize::MAX)
+            .tab_stop(false)
+            .capture_any_mouse_down(|_, window, _| window.prevent_default())
             .children(cards)
     }
 }
@@ -453,14 +472,19 @@ pub(crate) fn toast_card(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
 
     fn ms(millis: u64) -> Duration {
         Duration::from_millis(millis)
     }
 
+    /// Each says something of its own.
     fn plain() -> Toast {
-        Toast::new(ToastKind::Done, "Link copied.")
+        static MADE: AtomicUsize = AtomicUsize::new(0);
+        let n = MADE.fetch_add(1, Ordering::Relaxed);
+        Toast::new(ToastKind::Done, format!("Removed {n} downloads."))
     }
 
     fn ids(queue: &ToastQueue) -> Vec<u64> {
@@ -624,5 +648,21 @@ mod tests {
         let late = queue.push(undo(), start);
         queue.tick(start + ms(MS_TOAST_ACTION));
         assert!(!queue.close(late, start + ms(MS_TOAST_ACTION + 80)));
+    }
+
+    #[test]
+    fn the_same_words_do_not_stand_there_twice() {
+        let (mut queue, start) = (ToastQueue::default(), Instant::now());
+        let copied = || Toast::new(ToastKind::Done, "Link copied.");
+        let first = queue.push(copied(), start);
+        let other = queue.push(plain(), start);
+        let again = queue.push(copied(), start + ms(3000));
+        assert_eq!(ids(&queue), [other, again]);
+        // It has its four seconds anew.
+        queue.tick(start + ms(4000));
+        queue.tick(start + ms(4000) + FADE);
+        assert_eq!(ids(&queue), [again]);
+        assert!(!leaving(&queue, again));
+        assert_ne!(first, again);
     }
 }

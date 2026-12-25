@@ -1,6 +1,9 @@
 use std::{collections::HashMap, fmt, sync::Arc, time::Duration};
 
-use allmedia_net::{Method, Net, NetResponse, RequestBuilder};
+use allmedia_net::{
+    Method, Net, NetResponse, RequestBuilder, decode_text,
+    header::{CONTENT_TYPE, HeaderValue},
+};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use url::{Origin, Url};
@@ -247,8 +250,7 @@ impl ExtractCx {
         let mut all = vec![("Content-Type", "application/json")];
         all.extend_from_slice(headers);
         let response = self.post(url, &all, body.to_string()).await?;
-        let (_, text) = self.read_text(response).await?;
-        serde_json::from_str(&text).map_err(|e| ExtractError::parse(extractor, e.to_string()))
+        self.read_json(extractor, response).await
     }
 
     /// Fetches a page as text. Returns the final URL (after redirects) too.
@@ -268,16 +270,37 @@ impl ExtractCx {
         url: &Url,
         headers: &[(&str, &str)],
     ) -> Result<T, ExtractError> {
-        let (_, text) = self.get_text(url, headers).await?;
-        serde_json::from_str(&text).map_err(|e| ExtractError::parse(extractor, e.to_string()))
+        let response = self.get(url, headers).await?;
+        self.read_json(extractor, response).await
     }
 
-    /// Reads a response body as UTF-8 (lossy), up to the page limit.
-    pub async fn read_text(
-        &self,
-        mut response: NetResponse,
-    ) -> Result<(Url, String), ExtractError> {
+    /// Reads a response body as text, up to the page limit, in the encoding
+    /// its header or the page itself names (see [`decode_text`]).
+    ///
+    /// The limit is on the bytes received. Text in another encoding than
+    /// UTF-8 can be longer, up to three times.
+    pub async fn read_text(&self, response: NetResponse) -> Result<(Url, String), ExtractError> {
         let url = response.url().clone();
+        let content_type = response.headers().get(CONTENT_TYPE).cloned();
+        let body = self.read_body(response).await?;
+        Ok((url, decode_text(body, content_type.as_ref())))
+    }
+
+    /// Reads and parses a JSON reply. That is UTF-8 whatever its header says,
+    /// also when it is served as a page.
+    async fn read_json<T: DeserializeOwned>(
+        &self,
+        extractor: &'static str,
+        response: NetResponse,
+    ) -> Result<T, ExtractError> {
+        let body = self.read_body(response).await?;
+        let json = HeaderValue::from_static("application/json");
+        serde_json::from_str(&decode_text(body, Some(&json)))
+            .map_err(|e| ExtractError::parse(extractor, e.to_string()))
+    }
+
+    /// The bytes of a response body, up to the page limit.
+    async fn read_body(&self, mut response: NetResponse) -> Result<Vec<u8>, ExtractError> {
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await? {
             let room = self.page_limit.saturating_sub(body.len());
@@ -286,7 +309,7 @@ impl ExtractCx {
                 break;
             }
         }
-        Ok((url, String::from_utf8_lossy(&body).into_owned()))
+        Ok(body)
     }
 
     /// Reads the body of a refused reply, where a site may say why. Never

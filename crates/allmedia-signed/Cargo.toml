@@ -1,0 +1,24 @@
+[package]
+name = "allmedia-signed"
+description = "One envelope for signed files: kind, serial number, key id and payload under an ed25519 signature. No I/O."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["signature", "ed25519", "update", "envelope"]
+categories = ["cryptography", "parser-implementations"]
+
+[features]
+# Making keys and signing files, for the maintainer's tool. An app that only
+# checks files leaves it off.
+sign = []
+
+[dependencies]
+# ed25519, and SHA-256 for the key ids. In the tree already, as the TLS provider.
+ring.workspace = true
+
+[lints]
+workspace = true

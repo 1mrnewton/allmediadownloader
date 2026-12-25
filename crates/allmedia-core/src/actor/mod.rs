@@ -23,10 +23,12 @@
 //!    clears `run` is followed by `schedule()` (by the command dispatcher,
 //!    for commands) and, during shutdown, by `check_shutdown()`.
 //! 5. A job's task may be aborted only in [`Phase::Probing`]. Once the
-//!    engine has started it runs in a task of its own; stop it through its
+//!    download has started it runs in tasks of its own; stop it through its
 //!    control.
-//! 6. Once `rec.dest` is set it is never worked out again, and no other job
-//!    may take it.
+//! 6. Once `rec.dest` is set it stays, and no other job may take it. It
+//!    changes only when a file that is not the job's turns up there before
+//!    the job's own is complete (`other_dest`, and the engine's numbering).
+//!    The folder never changes, because the parts are in it.
 //! 7. A job with `removing` set is gone as far as the user knows: use
 //!    `visible_mut` for anything a user asks for.
 //! 8. What the core learns about a job lives in `entry.meta`; whoever
@@ -70,8 +72,10 @@ use crate::{
     media::{Media, link_request},
     meta::JobMeta,
     naming::name_from_url,
+    pick::Playlists,
     source::raised,
     task::{Internal, RunControl},
+    tools::Tools,
 };
 
 const SETTING_SPEED_LIMIT: &str = "speed_limit";
@@ -120,6 +124,11 @@ impl Entry {
         self.meta.awaiting_choice && self.rec.state == JobState::Paused
     }
 
+    /// Complete, and what it was made with is there still.
+    fn has_leftovers(&self) -> bool {
+        self.rec.state == JobState::Completed && self.rec.resume.is_some()
+    }
+
     /// Told to pause, and its download has not stopped yet.
     fn is_stopping(&self) -> bool {
         self.run.as_ref().is_some_and(|r| r.pause_requested)
@@ -131,8 +140,8 @@ struct Run {
     /// Distinguishes this run from earlier ones of the same job, so a late
     /// message from a cancelled run can't touch the new one.
     generation: u64,
-    /// Stops the job's task. Only for [`Phase::Probing`]: later the engine
-    /// runs in a task of its own and is stopped through its control.
+    /// Stops the job's task. Only for [`Phase::Probing`]: later the
+    /// download runs in tasks of its own and is stopped through its control.
     task: AbortHandle,
     phase: Phase,
     pause_requested: bool,
@@ -142,7 +151,7 @@ enum Phase {
     /// Finding the media and probing; nothing written yet, so the task can
     /// simply be aborted.
     Probing,
-    /// Destination handed out; the engine is about to start.
+    /// Destination handed out; the download is about to start.
     Starting,
     Downloading(RunControl),
 }
@@ -182,12 +191,17 @@ impl Actor {
             None => Store::in_memory()?,
         };
         let net = Net::new(&config.net)?;
+        let engine = Engine::new(net.clone());
+        let tools = Tools::new(engine.clone(), net.clone(), &config);
         let media = Media::new(
-            ExtractCx::new(net.clone()),
+            ExtractCx::new(net),
             config.extractors.clone(),
             &config.format,
+            tools.clone(),
         )?;
-        let engine = Engine::new(net);
+        // Looking for ffmpeg takes a moment, and nobody waits for it here:
+        // by the time a page has been read it is done, as a rule.
+        tokio::spawn(async move { tools.kit().await.assembler.clone() });
 
         let speed_limit = parse_setting(store.setting(SETTING_SPEED_LIMIT).await?).unwrap_or(0);
         engine.global_limit().set_rate(speed_limit);
@@ -221,20 +235,10 @@ impl Actor {
             order.push(rec.id);
             jobs.insert(rec.id, Entry::new(rec, meta));
         }
-        // The first `list` tells these places; only later moves are news.
-        let mut place = 0;
-        for id in &order {
-            if let Some(entry) = jobs.get_mut(id) {
-                entry.told_position = entry.is_waiting().then(|| {
-                    place += 1;
-                    place
-                });
-            }
-        }
         info!(jobs = order.len(), "core loaded");
 
         let (itx, irx) = mpsc::unbounded_channel();
-        Ok(Self {
+        let mut actor = Self {
             config,
             store,
             engine,
@@ -252,7 +256,24 @@ impl Actor {
             unsaved: Unsaved::default(),
             closing: watch::Sender::new(false),
             done: false,
-        })
+        };
+        // The app was cut off right after these were complete, with that
+        // stored or not.
+        actor.complete_placed().await;
+        for id in actor.order.clone() {
+            actor.drop_work(id).await;
+        }
+        // The first `list` tells these places; only later moves are news.
+        let mut place = 0;
+        for id in &actor.order {
+            if let Some(entry) = actor.jobs.get_mut(id) {
+                entry.told_position = entry.is_waiting().then(|| {
+                    place += 1;
+                    place
+                });
+            }
+        }
+        Ok(actor)
     }
 
     pub(crate) async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>) {
@@ -276,6 +297,7 @@ impl Actor {
                 },
                 Some(msg) = self.irx.recv() => self.internal(msg).await,
                 _ = progress.tick() => {
+                    self.note_finishing().await;
                     self.emit_progress();
                     self.announce_queue();
                 }
@@ -419,7 +441,10 @@ impl Actor {
         let (media, engine) = (self.media.clone(), self.engine.clone());
         let selector = media.default_selector();
         self.look(reply, async move {
-            media.inspect(&engine, link, &selector).await
+            let mut playlists = Playlists::default();
+            media
+                .inspect(&engine, link, &mut playlists, &selector)
+                .await
         });
     }
 
@@ -647,6 +672,7 @@ impl Actor {
             if let Some(entry) = self.jobs.get_mut(&id) {
                 entry.rec.completed_at = saved.or_else(|| Some(now_ms()));
             }
+            self.drop_work(id).await;
         }
         self.announce(id);
     }

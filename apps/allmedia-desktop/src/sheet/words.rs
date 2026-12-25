@@ -7,6 +7,7 @@ use gpui::SharedString;
 
 use super::offer::{Contents, Offer, Preset, Size, SoundOffer, SubtitleOffer};
 use crate::format;
+pub(super) use crate::format::container;
 
 /// Facts on one line.
 pub(super) fn joined(facts: impl IntoIterator<Item = impl AsRef<str>>) -> String {
@@ -141,18 +142,6 @@ pub(super) fn format_facts(format: &Format, with_language: bool) -> String {
         .into_iter()
         .flatten(),
     )
-}
-
-/// A container by its extension, in its own spelling.
-pub(super) fn container(ext: &str) -> Option<String> {
-    let ext = ext.trim().trim_start_matches('.');
-    match ext.to_ascii_lowercase().as_str() {
-        "" => None,
-        "webm" => Some("WebM".to_owned()),
-        "opus" => Some("Opus".to_owned()),
-        "ogg" => Some("Ogg".to_owned()),
-        other => Some(other.to_ascii_uppercase()),
-    }
 }
 
 /// A codec as people write it, from the way manifests write it.

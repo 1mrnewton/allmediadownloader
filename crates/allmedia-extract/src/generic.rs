@@ -1,24 +1,32 @@
 //! The last-resort extractor: direct media links, and pages that describe
 //! their media in standard markup (Open Graph, Twitter cards, JSON-LD,
 //! `<video>`/`<audio>` tags) or link an HLS/DASH manifest.
+//!
+//! `players` finds the media elements of a page, `videos` decides which links
+//! are of the same video, and `page` puts names and formats to them. The
+//! requests are made here.
 
-use allmedia_types::{Format, FormatKind, MediaInfo, Protocol, Thumbnail};
-use serde_json::{Map, Value};
+mod page;
+mod players;
+mod videos;
+
+use allmedia_types::{Format, FormatKind, MediaInfo, Protocol};
 use tracing::debug;
 use url::Url;
 
 use crate::{
-    BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, drm, html,
+    BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, drm,
     manifest::{self, Offer, Seen},
     util::{
         ext_from_mime, ext_from_url, is_media_ext, is_media_mime, kind_from_mime, name_from_url,
-        new_format, new_media, parse_iso_duration, protocol_from_ext,
+        new_format, new_media, protocol_from_ext,
     },
 };
 
+use page::Video;
+pub use page::from_page;
+
 const ID: &str = "generic";
-/// Deepest JSON-LD nesting we look into.
-const MAX_JSON_DEPTH: usize = 8;
 /// The most stream manifests read for one page, so that a page cannot send
 /// us off to fetch thousands. Real pages link one to three.
 const MAX_MANIFESTS: usize = 16;
@@ -78,7 +86,11 @@ impl Extractor for Generic {
                 drop(response);
                 return Ok(Extraction::Media(Box::new(info)));
             }
-            if !html_page {
+            let to_save = response
+                .headers()
+                .get(allmedia_net::header::CONTENT_DISPOSITION)
+                .is_some_and(|v| is_attachment(v.as_bytes()));
+            if !html_page || to_save {
                 return Err(ExtractError::PlainFile(final_url));
             }
             if !same_host(url, &final_url) {
@@ -95,52 +107,76 @@ impl Extractor for Generic {
                 let info = direct_stream(cx, info, Ok((page_url, page))).await?;
                 return Ok(Extraction::Media(Box::new(info)));
             }
-            match from_page(&page_url, &page) {
-                Ok(Extraction::Media(info)) => {
-                    let info = read_streams(cx, *info).await?;
-                    Ok(Extraction::Media(Box::new(info)))
-                }
+            let (page, videos) = page::read(&page_url, &page);
+            if videos.is_empty() && names_a_file(&page_url) {
                 // Some servers call every file a web page.
-                Err(ExtractError::NoMedia(link)) if names_a_file(&link) => {
-                    Err(ExtractError::PlainFile(link))
-                }
-                other => other,
+                return Err(ExtractError::PlainFile(page_url));
             }
+            let videos = read_streams(cx, &page_url, videos).await;
+            page.describe(videos)
         })
     }
 }
 
-/// Puts what the manifests of `info` offer in the place of the streams that
-/// stand for them. [`ExtractError::Drm`] if nothing but protected streams
-/// was found.
-async fn read_streams(cx: &ExtractCx, mut info: MediaInfo) -> Result<MediaInfo, ExtractError> {
-    let mut list = Listing::default();
+/// Puts what the manifests of the videos offer in the place of the streams
+/// that stand for them. A video left without formats says why.
+///
+/// Manifests can show that several videos are one: when the players of some
+/// have a quality that the manifest of another lists.
+async fn read_streams(cx: &ExtractCx, page: &Url, videos: Vec<Video>) -> Vec<Video> {
+    // The headers the streams themselves would be fetched with.
+    let headers = [("Referer".to_owned(), page::referer(page))];
     let mut seen = Seen::default();
     let mut manifests = 0;
-    // The headers the streams themselves would be fetched with.
-    let headers: Vec<(String, String)> = info
-        .http_headers
-        .iter()
-        .map(|(name, value)| (name.clone(), value.clone()))
-        .collect();
-    for found in std::mem::take(&mut info.formats) {
-        if found.protocol == Protocol::Http {
-            list.add_file(found);
-            continue;
+    let mut read: Vec<(Video, Listing)> = Vec::new();
+    for mut video in videos {
+        let mut list = Listing::default();
+        let mut named = Vec::new();
+        for found in std::mem::take(&mut video.formats) {
+            if found.protocol == Protocol::Http {
+                list.add_file(found);
+                continue;
+            }
+            if list.has(&found.url) {
+                // One quality of a stream that is listed already.
+                continue;
+            }
+            if let Some(i) = read.iter().position(|(_, other)| other.has(&found.url)) {
+                named.push(i);
+                continue;
+            }
+            manifests += 1;
+            if manifests > MAX_MANIFESTS {
+                debug!(url = %found.url, "not checked, so not offered");
+                continue;
+            }
+            let offer = manifest::read_once(cx, &found.url, &headers, &mut seen).await;
+            list.add_stream(found, offer);
         }
-        if list.has(&found.url) {
-            // One quality of a stream that is listed already.
+        let mut same = (0..read.len())
+            .filter(|i| named.contains(i) || read[*i].1.shares_a_stream(&list))
+            .collect::<Vec<_>>()
+            .into_iter();
+        let Some(first) = same.next() else {
+            read.push((video, list));
             continue;
+        };
+        // From the last on, so that the others keep their places.
+        let mut later: Vec<_> = same.rev().map(|i| read.remove(i)).collect();
+        later.reverse();
+        later.push((video, list));
+        let (video, list) = &mut read[first];
+        for (same_video, more) in later {
+            video.join(same_video);
+            list.join(more);
         }
-        manifests += 1;
-        if manifests > MAX_MANIFESTS {
-            // Not checked, so not offered.
-            continue;
-        }
-        let offer = manifest::read_once(cx, &found.url, &headers, &mut seen).await;
-        list.add_stream(found, offer);
     }
-    list.into_media(info)
+    read.into_iter()
+        .map(|(mut video, list)| {
+            list.put_into(&mut video);
+            video
+        })
+        .collect()
 }
 
 /// [`read_streams`] for a link straight to a manifest, whose reply is here.
@@ -202,10 +238,7 @@ impl Listing {
             }
             Err(error) => {
                 debug!(url = %found.url, %error, "stream not offered");
-                if self.refusal.is_none() || matches!(error, ExtractError::Drm) {
-                    self.refusal = Some(error);
-                }
-                return;
+                return page::keep_worse(&mut self.refusal, error);
             }
         };
         self.any_recorded |= !offer.is_live;
@@ -225,6 +258,32 @@ impl Listing {
         }
     }
 
+    /// Whether a stream that `other` lists is listed here.
+    fn shares_a_stream(&self, other: &Self) -> bool {
+        let mut streams = other.formats.iter();
+        streams.any(|f| f.protocol != Protocol::Http && f.kind.has_video() && self.has(&f.url))
+    }
+
+    /// Adds what another link to the same video offers.
+    fn join(&mut self, other: Self) {
+        self.formats.retain(|f| !other.has(&f.url));
+        self.formats.extend(other.formats);
+        self.duration_ms = self.duration_ms.or(other.duration_ms);
+        self.any_recorded |= other.any_recorded;
+        if let Some(error) = other.refusal {
+            page::keep_worse(&mut self.refusal, error);
+        }
+    }
+
+    fn put_into(self, video: &mut Video) {
+        video.formats = self.formats;
+        // Two manifests of a video may use the same ids.
+        manifest::unique_ids(&mut video.formats);
+        video.duration_ms = self.duration_ms;
+        video.is_live = !self.any_recorded;
+        video.refusal = self.refusal;
+    }
+
     fn into_media(self, mut info: MediaInfo) -> Result<MediaInfo, ExtractError> {
         if self.formats.is_empty() {
             return Err(match self.refusal {
@@ -233,8 +292,6 @@ impl Listing {
             });
         }
         info.formats = self.formats;
-        // Two manifests on a page may use the same ids.
-        manifest::unique_ids(&mut info.formats);
         info.duration_ms = info.duration_ms.or(self.duration_ms);
         info.is_live = !self.any_recorded;
         Ok(info)
@@ -247,6 +304,17 @@ fn names_a_file(url: &Url) -> bool {
     ext_from_url(url).is_some_and(|ext| {
         ext.contains(|c: char| c.is_ascii_alphabetic()) && !PAGE_EXTS.contains(&ext.as_str())
     })
+}
+
+/// Whether a `Content-Disposition` says that the reply is a file to save and
+/// not something to show: its type is `attachment`, in any case. Some servers
+/// leave out the `;` after it.
+fn is_attachment(disposition: &[u8]) -> bool {
+    disposition
+        .trim_ascii()
+        .split(|b| *b == b';' || b.is_ascii_whitespace())
+        .next()
+        .is_some_and(|kind| kind.eq_ignore_ascii_case(b"attachment"))
 }
 
 /// Whether both are on one host, not counting a leading `www.`: moving
@@ -280,195 +348,6 @@ fn fallback_ext(mime: &str) -> &'static str {
     }
 }
 
-/// Finds media described by a page's markup. No I/O; `page_url` resolves
-/// relative links. A stream is listed as found, as one format: only
-/// [`Generic`] reads its manifest, lists what is in it and leaves out what is
-/// under DRM.
-pub fn from_page(page_url: &Url, page: &str) -> Result<Extraction, ExtractError> {
-    let meta = html::meta(page);
-    let get = |key: &str| html::meta_value(&meta, key);
-    let ld = json_ld_media(page);
-
-    let mut found = Found::new(page_url);
-
-    // Open Graph and Twitter cards.
-    let og_type = get("og:video:type");
-    for key in ["og:video:secure_url", "og:video:url", "og:video"] {
-        if let Some(link) = get(key) {
-            found.add("og", link, og_type);
-        }
-    }
-    if let Some(link) = get("twitter:player:stream") {
-        found.add("twitter", link, get("twitter:player:stream:content_type"));
-    }
-    if let Some(link) = get("twitter:player") {
-        found.add("twitter", link, Some("text/html"));
-    }
-    for key in ["og:audio:secure_url", "og:audio:url", "og:audio"] {
-        if let Some(link) = get(key) {
-            found.add("og", link, get("og:audio:type"));
-        }
-    }
-    // JSON-LD VideoObject / AudioObject.
-    for object in &ld {
-        if let Some(link) = object.get("contentUrl").and_then(Value::as_str) {
-            found.add(
-                "ld",
-                link,
-                object.get("encodingFormat").and_then(Value::as_str),
-            );
-        }
-        if let Some(link) = object.get("embedUrl").and_then(Value::as_str) {
-            found.add("ld", link, Some("text/html"));
-        }
-    }
-    // Plain HTML5 players.
-    for name in ["video", "audio", "source"] {
-        for tag in html::tags(page, name) {
-            if let Some(link) = tag.attr("src") {
-                found.add("html", link, tag.attr("type"));
-            }
-        }
-    }
-    // Manifests mentioned anywhere (inline player configs).
-    for link in manifest_links(page) {
-        found.add("manifest", &link, None);
-    }
-
-    if found.formats.is_empty() {
-        // Only an embedded player: let whichever extractor knows that site
-        // take it.
-        return match found.embed {
-            Some(embed) if embed != *page_url => Ok(Extraction::Redirect(embed)),
-            _ => Err(ExtractError::NoMedia(page_url.clone())),
-        };
-    }
-
-    // Size hints from Open Graph apply to the Open Graph video.
-    let og_w = get("og:video:width").and_then(|v| v.parse().ok());
-    let og_h = get("og:video:height").and_then(|v| v.parse().ok());
-    for f in found.formats.iter_mut().filter(|f| f.id.starts_with("og-")) {
-        if f.kind.has_video() {
-            f.width = f.width.or(og_w);
-            f.height = f.height.or(og_h);
-        }
-    }
-
-    let ld_str = |key: &str| {
-        ld.iter()
-            .find_map(|o| o.get(key).and_then(Value::as_str))
-            .map(|s| html::unescape(s).into_owned())
-    };
-    let title = get("og:title")
-        .or_else(|| get("twitter:title"))
-        .map(str::to_owned)
-        .or_else(|| ld_str("name"))
-        .or_else(|| html::title(page))
-        .unwrap_or_else(|| name_from_url(page_url));
-
-    let mut info = media(page_url, title, found.formats);
-    // Many hosts serve a file only to visitors of the page it is on.
-    info.http_headers
-        .insert("Referer".into(), referer(page_url));
-    info.description = get("og:description")
-        .or_else(|| get("description"))
-        .map(str::to_owned)
-        .or_else(|| ld_str("description"));
-    info.duration_ms = ld_str("duration")
-        .and_then(|d| parse_iso_duration(&d))
-        .or_else(|| {
-            get("og:video:duration")
-                .or_else(|| get("video:duration"))
-                .and_then(|s| s.parse::<u64>().ok())
-                .and_then(|secs| secs.checked_mul(1000))
-        })
-        .and_then(manifest::real_duration);
-    let thumbs = get("og:image")
-        .or_else(|| get("twitter:image"))
-        .map(str::to_owned)
-        .into_iter()
-        .chain(ld.iter().flat_map(|o| strings(o.get("thumbnailUrl"))));
-    for thumb in thumbs {
-        if let Ok(url) = page_url.join(&thumb)
-            && !info.thumbnails.iter().any(|t| t.url == url)
-        {
-            info.thumbnails.push(Thumbnail {
-                url,
-                width: None,
-                height: None,
-            });
-        }
-    }
-    Ok(Extraction::Media(Box::new(info)))
-}
-
-/// The page as a `Referer`: without the parts a browser never sends.
-fn referer(page: &Url) -> String {
-    let mut page = page.clone();
-    page.set_fragment(None);
-    // These fail only for URLs without a host, which have no login either.
-    let _ = page.set_username("");
-    let _ = page.set_password(None);
-    page.into()
-}
-
-/// Candidate links, de-duplicated, in the order found.
-struct Found<'a> {
-    page: &'a Url,
-    formats: Vec<Format>,
-    counts: Vec<(&'static str, usize)>,
-    embed: Option<Url>,
-}
-
-impl<'a> Found<'a> {
-    fn new(page: &'a Url) -> Self {
-        Self {
-            page,
-            formats: Vec::new(),
-            counts: Vec::new(),
-            embed: None,
-        }
-    }
-
-    fn add(&mut self, source: &'static str, link: &str, mime: Option<&str>) {
-        let Ok(url) = self.page.join(link.trim()) else {
-            return;
-        };
-        if !matches!(url.scheme(), "http" | "https") {
-            return; // blob:, data:, javascript:
-        }
-        if self.formats.iter().any(|f| f.url == url) {
-            return;
-        }
-        let ext = ext_from_url(&url)
-            .filter(|e| is_media_ext(e))
-            .or_else(|| mime.and_then(ext_from_mime).map(str::to_owned));
-        let Some(ext) = ext else {
-            // Not a media file: an HTML player page, or unknown.
-            if mime.is_some_and(|m| m.contains("html")) || source != "html" {
-                self.embed.get_or_insert(url);
-            }
-            return;
-        };
-        let n = match self.counts.iter_mut().find(|(s, _)| *s == source) {
-            Some((_, n)) => {
-                *n += 1;
-                *n
-            }
-            None => {
-                self.counts.push((source, 0));
-                0
-            }
-        };
-        self.formats.push(format(
-            &format!("{source}-{n}"),
-            url,
-            &ext,
-            mime.unwrap_or(""),
-        ));
-    }
-}
-
 fn format(id: &str, url: Url, ext: &str, mime: &str) -> Format {
     Format {
         kind: kind_from_mime(mime, ext),
@@ -480,187 +359,9 @@ fn media(url: &Url, title: String, formats: Vec<Format>) -> MediaInfo {
     new_media(ID, name_from_url(url), title, url.clone(), formats)
 }
 
-/// Every `VideoObject`, `AudioObject` or `MediaObject` in the page's JSON-LD,
-/// however deeply nested (`@graph`, `video`, `mainEntity`, ...).
-fn json_ld_media(page: &str) -> Vec<Map<String, Value>> {
-    fn walk(value: &Value, depth: usize, out: &mut Vec<Map<String, Value>>) {
-        if depth > MAX_JSON_DEPTH {
-            return;
-        }
-        match value {
-            Value::Object(object) => {
-                let is_media = strings(object.get("@type"))
-                    .iter()
-                    .any(|t| matches!(t.as_str(), "VideoObject" | "AudioObject" | "MediaObject"));
-                if is_media {
-                    out.push(object.clone());
-                }
-                for v in object.values() {
-                    walk(v, depth + 1, out);
-                }
-            }
-            Value::Array(items) => items.iter().for_each(|v| walk(v, depth + 1, out)),
-            _ => {}
-        }
-    }
-    let mut out = Vec::new();
-    for script in html::scripts(page, "application/ld+json") {
-        if let Ok(value) = serde_json::from_str::<Value>(script.trim()) {
-            walk(&value, 0, &mut out);
-        }
-    }
-    out
-}
-
-/// A JSON string, or the strings in a JSON array.
-fn strings(value: Option<&Value>) -> Vec<String> {
-    match value {
-        Some(Value::String(s)) => vec![s.clone()],
-        Some(Value::Array(items)) => items
-            .iter()
-            .filter_map(|v| v.as_str().map(str::to_owned))
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
-/// Absolute `.m3u8`/`.mpd` links anywhere in the page, including inside
-/// scripts where `/` is often escaped as `\/`.
-fn manifest_links(page: &str) -> Vec<String> {
-    let text = page.replace("\\/", "/");
-    let mut out: Vec<String> = Vec::new();
-    let mut from = 0;
-    while let Some(i) = text[from..].find("http") {
-        let start = from + i;
-        let end = text[start..]
-            .find(|c: char| matches!(c, '"' | '\'' | '<' | '>' | '\\' | '`') || c.is_whitespace())
-            .map_or(text.len(), |e| start + e);
-        from = end.max(start + 4);
-        let candidate = &text[start..end];
-        if !(candidate.starts_with("http://") || candidate.starts_with("https://")) {
-            continue;
-        }
-        let path = candidate.split(['?', '#']).next().unwrap_or("");
-        let is_manifest = path.ends_with(".m3u8") || path.ends_with(".mpd");
-        let candidate = html::unescape(candidate).into_owned();
-        if is_manifest && !out.contains(&candidate) {
-            out.push(candidate);
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn page_url() -> Url {
-        Url::parse("https://site.example/watch/42").expect("url")
-    }
-
-    fn media_of(page: &str) -> MediaInfo {
-        match from_page(&page_url(), page) {
-            Ok(Extraction::Media(m)) => *m,
-            other => panic!("expected media, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn open_graph_video() {
-        let m = media_of(
-            r#"<meta property="og:title" content="Sunset">
-               <meta property="og:video" content="https://cdn.example/v/42.mp4">
-               <meta property="og:video:secure_url" content="https://cdn.example/v/42.mp4">
-               <meta property="og:video:width" content="1280">
-               <meta property="og:video:height" content="720">
-               <meta property="og:image" content="/thumbs/42.jpg">"#,
-        );
-        assert_eq!(m.title, "Sunset");
-        assert_eq!(m.formats.len(), 1, "duplicates are merged");
-        let f = &m.formats[0];
-        assert_eq!((f.id.as_str(), f.ext.as_str()), ("og-0", "mp4"));
-        assert_eq!((f.width, f.height), (Some(1280), Some(720)));
-        assert_eq!(f.kind, FormatKind::Muxed);
-        assert_eq!(
-            m.thumbnails[0].url.as_str(),
-            "https://site.example/thumbs/42.jpg"
-        );
-    }
-
-    #[test]
-    fn json_ld_in_a_graph() {
-        let m = media_of(
-            r#"<title>Fallback</title>
-               <script type="application/ld+json">
-               {"@context":"https://schema.org","@graph":[
-                 {"@type":"WebPage","name":"page"},
-                 {"@type":["VideoObject"],"name":"Talk &amp; demo",
-                  "contentUrl":"https://cdn.example/talk.webm",
-                  "thumbnailUrl":["https://cdn.example/t1.jpg","https://cdn.example/t2.jpg"],
-                  "duration":"PT12M5S"}]}
-               </script>"#,
-        );
-        assert_eq!(m.title, "Talk & demo");
-        assert_eq!(m.duration_ms, Some(725_000));
-        assert_eq!(m.formats[0].ext, "webm");
-        assert_eq!(m.thumbnails.len(), 2);
-    }
-
-    #[test]
-    fn html5_tags_and_manifests() {
-        let m = media_of(
-            r#"<title>Radio</title>
-               <audio src="/stream/show.mp3"></audio>
-               <video><source src="clip.mp4" type="video/mp4"><source src="blob:x"></video>
-               <script>player.setup({"hls":"https:\/\/cdn.example\/live\/master.m3u8?token=a&amp;b=1"})</script>"#,
-        );
-        assert_eq!(m.title, "Radio");
-        let ids: Vec<_> = m.formats.iter().map(|f| f.id.as_str()).collect();
-        assert_eq!(ids, ["html-0", "html-1", "manifest-0"]);
-        assert_eq!(m.formats[0].kind, FormatKind::AudioOnly);
-        assert_eq!(
-            m.formats[1].url.as_str(),
-            "https://site.example/watch/clip.mp4"
-        );
-        assert_eq!(m.formats[2].protocol, Protocol::Hls);
-        assert_eq!(
-            m.formats[2].url.as_str(),
-            "https://cdn.example/live/master.m3u8?token=a&b=1"
-        );
-    }
-
-    #[test]
-    fn embedded_player_redirects() {
-        let page = r#"<meta property="og:video" content="https://player.example/embed/9">
-                      <meta property="og:video:type" content="text/html">"#;
-        match from_page(&page_url(), page) {
-            Ok(Extraction::Redirect(u)) => assert_eq!(u.as_str(), "https://player.example/embed/9"),
-            other => panic!("expected redirect, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn page_media_carries_a_referer() {
-        let page = Url::parse("https://me:pw@site.example/watch?v=42#t=9").expect("url");
-        let Ok(Extraction::Media(m)) = from_page(&page, r#"<video src="/a.mp4">"#) else {
-            panic!("expected media");
-        };
-        assert_eq!(
-            m.http_headers.get("Referer").map(String::as_str),
-            Some("https://site.example/watch?v=42")
-        );
-        // A direct link was not found on a page.
-        let file = Url::parse("https://cdn.example/a.mp4").expect("url");
-        assert!(direct(&file, "video/mp4", None).http_headers.is_empty());
-    }
-
-    #[test]
-    fn no_media() {
-        assert!(matches!(
-            from_page(&page_url(), "<html><title>Blog</title><p>text</p></html>"),
-            Err(ExtractError::NoMedia(_))
-        ));
-    }
 
     #[test]
     fn hosts_that_count_as_one() {
@@ -674,11 +375,35 @@ mod tests {
     }
 
     #[test]
+    fn dispositions_that_say_save_me() {
+        for (header, attachment) in [
+            ("attachment", true),
+            ("attachment; filename=\"report.html\"", true),
+            ("  ATTACHMENT ;filename=report.html", true),
+            ("Attachment\t; filename*=UTF-8''r%C3%A9sum%C3%A9.html", true),
+            ("attachment filename=report.html", true),
+            ("inline", false),
+            ("inline; filename=\"attachment\"", false),
+            ("inline; filename=\"a; attachment\"", false),
+            ("filename=\"attachment\"", false),
+            ("attachments", false),
+            ("form-data; name=attachment", false),
+            ("; attachment", false),
+            ("", false),
+        ] {
+            assert_eq!(is_attachment(header.as_bytes()), attachment, "{header:?}");
+        }
+        // A name that isn't ASCII must not hide the type.
+        assert!(is_attachment(b"attachment; filename=\"r\xe9sum\xe9.html\""));
+    }
+
+    #[test]
     fn direct_links() {
         let url = Url::parse("https://cdn.example/files/clip.mp4").expect("url");
         let m = direct(&url, "application/octet-stream", Some(1234));
         assert_eq!(m.title, "clip");
         assert_eq!(m.formats[0].filesize, Some(1234));
+        assert!(m.http_headers.is_empty(), "it was not found on a page");
         let url = Url::parse("https://cdn.example/play").expect("url");
         let m = direct(&url, "application/vnd.apple.mpegurl", Some(99));
         assert_eq!(m.formats[0].protocol, Protocol::Hls);
@@ -699,11 +424,5 @@ mod tests {
             let f = &direct(&Url::parse(link).expect("url"), mime, None).formats[0];
             assert_eq!((f.kind, f.ext.as_str()), (FormatKind::AudioOnly, ext));
         }
-        let m = media_of(
-            r#"<audio><source src="/a.webm" type="audio/webm"></audio>
-               <video><source src="/v.webm" type="video/webm"></video>"#,
-        );
-        assert_eq!(m.formats[0].kind, FormatKind::AudioOnly);
-        assert_eq!(m.formats[1].kind, FormatKind::Muxed);
     }
 }
