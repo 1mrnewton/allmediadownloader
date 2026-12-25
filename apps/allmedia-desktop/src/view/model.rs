@@ -1972,6 +1972,70 @@ mod tests {
     }
 
     #[test]
+    fn no_action_touches_a_selected_row_the_filter_hides() {
+        let (mut list, ids) = list_of(&[
+            JobState::Queued,
+            JobState::Paused,
+            failed(),
+            JobState::Completed,
+        ]);
+        for (at, row) in list.rows.iter_mut().enumerate() {
+            row.job.downloaded = 0;
+            row.job.dest = Some("/tmp/file.zip".into());
+            row.job.url = format!("https://example.com/{at}");
+        }
+        let [queued, paused, broken, done] = ids[..] else {
+            panic!("four downloads");
+        };
+        let mut s = Selection::default();
+        s.select_all(&list.order(Filter::All));
+        // What each action would take while this filter is on.
+        let taken = |filter| {
+            let shown = s.shown(&list.order(filter));
+            (
+                list.toggle(&shown),
+                list.failed(&shown),
+                list.finished(&shown, s.cursor()),
+                list.removable(&shown).0,
+                list.links(&shown),
+                list.failure_report(&shown).is_empty(),
+            )
+        };
+        let link = |at| format!("https://example.com/{at}");
+        let resume = |id| Some(Toggle::Resume(vec![id]));
+        assert_eq!(
+            taken(Filter::Paused),
+            (resume(paused), vec![], None, vec![paused], link(1), true)
+        );
+        assert_eq!(
+            taken(Filter::Done),
+            (None, vec![], Some(done), vec![done], link(3), true)
+        );
+        assert_eq!(
+            taken(Filter::NeedsAttention),
+            (
+                resume(broken),
+                vec![broken],
+                None,
+                vec![broken],
+                link(2),
+                false
+            )
+        );
+        assert_eq!(
+            taken(Filter::Active),
+            (
+                Some(Toggle::Pause(vec![queued])),
+                vec![],
+                None,
+                vec![queued],
+                link(0),
+                true
+            )
+        );
+    }
+
+    #[test]
     fn space_goes_one_way_for_the_whole_selection() {
         let (list, ids) = list_of(&[
             JobState::Downloading,
