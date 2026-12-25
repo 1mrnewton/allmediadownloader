@@ -163,7 +163,7 @@ mod tests {
         ] {
             let e = EngineError::from(NetError::Proxy {
                 failure,
-                proxy: allmedia_net::Url::parse("http://proxy.example:3128").unwrap(),
+                proxy: Box::new("http://proxy.example:3128".parse().unwrap()),
                 source: None,
             });
             assert_eq!(e.is_transient(), again, "{e}");

@@ -801,7 +801,7 @@ mod tests {
         ] {
             let error = NetError::Proxy {
                 failure,
-                proxy: "http://proxy.example:3128".parse().unwrap(),
+                proxy: Box::new("http://proxy.example:3128".parse().unwrap()),
                 source: None,
             };
             let refused = refused(PieceId::Init, error);

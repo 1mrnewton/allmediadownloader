@@ -234,7 +234,7 @@ impl Net {
         }
         Some(NetError::Proxy {
             failure: ProxyFailure::LoginRequired,
-            proxy: self.proxies.of(response.url())?,
+            proxy: Box::new(self.proxies.of(response.url())?),
             source: None,
         })
     }

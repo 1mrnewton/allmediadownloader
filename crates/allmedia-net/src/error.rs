@@ -34,8 +34,9 @@ pub enum NetError {
     /// The proxy failed, not the site: that one was never reached.
     Proxy {
         failure: ProxyFailure,
-        /// The proxy's address, without its login.
-        proxy: Url,
+        /// The proxy's address, without its login. Boxed to keep the error,
+        /// and with it every `Result` around it, small.
+        proxy: Box<Url>,
         /// What went wrong below, if there is more to say. Without a link.
         source: Option<reqwest::Error>,
     },
@@ -72,7 +73,7 @@ impl NetError {
         };
         Self::Proxy {
             failure,
-            proxy,
+            proxy: Box::new(proxy),
             source: Some(e.without_url()),
         }
     }
@@ -472,7 +473,7 @@ mod tests {
             },
             NetError::Proxy {
                 failure: ProxyFailure::Refused,
-                proxy: link.clone(),
+                proxy: Box::new(link.clone()),
                 source: Some(ours()),
             },
             NetError::BadRedirect { to: headless },

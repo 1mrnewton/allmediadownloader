@@ -231,7 +231,7 @@ mod tests {
             (
                 EngineError::Net(NetError::Proxy {
                     failure: allmedia_net::ProxyFailure::LoginRequired,
-                    proxy: url(),
+                    proxy: Box::new(url()),
                     source: None,
                 }),
                 K::Network,
