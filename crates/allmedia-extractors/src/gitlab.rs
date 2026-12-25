@@ -217,7 +217,10 @@ pub(crate) struct Head {
 pub(crate) async fn probe(cx: &ExtractCx, url: &Url) -> Result<Head, ExtractError> {
     let response = cx.get(url, &[("Range", "bytes=0-0")]).await?;
     let header = |name: &str| response.headers().get(name).and_then(|v| v.to_str().ok());
-    let name = header("content-disposition").and_then(attachment_name);
+    let name = response
+        .headers()
+        .get("content-disposition")
+        .and_then(|v| attachment_name(v.as_bytes()));
     Ok(Head {
         is_page: name.is_none()
             && header("content-type").is_some_and(|t| t.trim_start().starts_with("text/html")),
@@ -230,8 +233,10 @@ pub(crate) async fn probe(cx: &ExtractCx, url: &Url) -> Result<Head, ExtractErro
 }
 
 /// The file name in a `Content-Disposition` header. The encoded form
-/// (`filename*=UTF-8''...`) is the exact one when both are there.
-fn attachment_name(header: &str) -> Option<String> {
+/// (`filename*=UTF-8''...`) is the exact one when both are there. Some servers
+/// put a name in the plain form as raw UTF-8.
+fn attachment_name(header: &[u8]) -> Option<String> {
+    let header = String::from_utf8_lossy(header);
     let lower = header.to_ascii_lowercase();
     let value = |key: &str| lower.find(key).map(|at| header[at + key.len()..].trim());
     let encoded = value("filename*=").and_then(|v| {
@@ -500,11 +505,19 @@ mod tests {
             ),
             ("attachment; filename=\"a; b.zip\"", Some("a; b.zip")),
             ("attachment; FileName=a.zip; x=y", Some("a.zip")),
+            ("attachment; filename=\"Übung 1.pdf\"", Some("Übung 1.pdf")),
             ("attachment; filename=\"\"", None),
             ("inline", None),
         ] {
-            assert_eq!(attachment_name(header).as_deref(), name, "{header}");
+            assert_eq!(
+                attachment_name(header.as_bytes()).as_deref(),
+                name,
+                "{header}"
+            );
         }
+        // Bytes that aren't UTF-8 don't cost the encoded name.
+        let header = b"attachment; filename=\"\xDCbung.pdf\"; filename*=UTF-8''%C3%9Cbung.pdf";
+        assert_eq!(attachment_name(header).as_deref(), Some("Übung.pdf"));
     }
 
     fn read(json: &str) -> Result<Extraction, ExtractError> {
