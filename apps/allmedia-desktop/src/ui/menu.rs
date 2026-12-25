@@ -8,8 +8,9 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, Context, DismissEvent, Div, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
-    KeyDownEvent, Pixels, Point, Render, SharedString, Stateful, Window, div, prelude::*, px,
+    App, Context, DismissEvent, Div, Entity, EventEmitter, FocusHandle, Focusable, Global,
+    IntoElement, KeyDownEvent, Pixels, Point, Render, SharedString, Stateful, WeakEntity, Window,
+    WindowId, div, prelude::*, px,
 };
 
 use super::{
@@ -242,6 +243,16 @@ pub(crate) struct Menu {
     closed: bool,
 }
 
+/// The menu opened last. A window never has two: one that is still open
+/// closes when another opens, so the focus always goes back to a control and
+/// not to a menu that is gone.
+struct OpenMenu {
+    menu: WeakEntity<Menu>,
+    window: WindowId,
+}
+
+impl Global for OpenMenu {}
+
 impl EventEmitter<DismissEvent> for Menu {}
 
 impl Focusable for Menu {
@@ -265,9 +276,17 @@ impl Menu {
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<Self> {
+        let window_id = window.window_handle().window_id();
+        let open = cx
+            .try_global::<OpenMenu>()
+            .filter(|open| open.window == window_id)
+            .and_then(|open| open.menu.upgrade());
+        if let Some(open) = open {
+            open.update(cx, |menu, cx| menu.close(window, cx));
+        }
         let focus = cx.focus_handle();
         let back = FocusBack::take(&focus, window, cx);
-        cx.new(|cx| {
+        let menu = cx.new(|cx| {
             // The view that opened it may be dropped, and the menu with it.
             cx.on_release_in(window, |menu: &mut Self, window, _| menu.give_back(window))
                 .detach();
@@ -278,7 +297,12 @@ impl Menu {
                 back,
                 closed: false,
             }
-        })
+        });
+        cx.set_global(OpenMenu {
+            menu: menu.downgrade(),
+            window: window_id,
+        });
+        menu
     }
 
     fn give_back(&mut self, window: &mut Window) {
