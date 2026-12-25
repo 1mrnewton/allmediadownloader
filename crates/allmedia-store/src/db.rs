@@ -2,20 +2,47 @@
 //! await the result, so the async API never blocks a runtime thread on disk
 //! I/O, and no async database crate is needed.
 
-use std::{fmt, path::Path, sync::mpsc, thread};
+use std::{
+    fmt,
+    path::Path,
+    sync::{Arc, mpsc},
+    thread::{self, JoinHandle},
+};
 
 use rusqlite::Connection;
 use tokio::sync::oneshot;
 
-use crate::StoreError;
+use crate::{StoreError, lock::DbLock};
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
 
-/// Handle to the database thread. Cheap to clone. The thread exits when the
-/// last clone is dropped.
+/// Handle to the database thread. Cheap to clone. Dropping the last clone
+/// ends the thread and waits for it, so by then the file is closed and
+/// unlocked.
 #[derive(Clone)]
 pub(crate) struct Db {
-    tx: mpsc::Sender<Job>,
+    worker: Arc<Worker>,
+}
+
+struct Worker {
+    /// Both are `Some` until the drop.
+    tx: Option<mpsc::Sender<Job>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        // Without a sender the thread runs what is queued, then ends.
+        drop(self.tx.take());
+        // A reply can wake a caller whose executor then drops it, and its
+        // store, right on the database thread. That thread can't wait for
+        // itself; it ends on its own.
+        if let Some(thread) = self.thread.take()
+            && thread.thread().id() != thread::current().id()
+        {
+            let _ = thread.join();
+        }
+    }
 }
 
 impl fmt::Debug for Db {
@@ -26,13 +53,19 @@ impl fmt::Debug for Db {
 
 impl Db {
     pub(crate) fn open(path: Option<&Path>) -> Result<Self, StoreError> {
-        let mut conn = match path {
+        // Declared before the connection, so that it is released after it.
+        let lock = match path {
             Some(path) => {
                 if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-                    std::fs::create_dir_all(dir).map_err(|e| StoreError::Io(e.to_string()))?;
+                    std::fs::create_dir_all(dir)
+                        .map_err(|e| StoreError::Io(format!("{}: {e}", dir.display())))?;
                 }
-                Connection::open(path)?
+                Some(DbLock::take(path)?)
             }
+            None => None,
+        };
+        let mut conn = match path {
+            Some(path) => Connection::open(path)?,
             None => Connection::open_in_memory()?,
         };
         // WAL: readers never block the writer, and a crash mid-write can't
@@ -43,15 +76,24 @@ impl Db {
         crate::migrations::run(&mut conn)?;
 
         let (tx, rx) = mpsc::channel::<Job>();
-        thread::Builder::new()
+        let thread = thread::Builder::new()
             .name("allmedia-store".into())
             .spawn(move || {
+                // Locals drop in reverse order: the connection closes first,
+                // then the lock goes, also if a job panics.
+                let _lock = lock;
+                let mut conn = conn;
                 for job in rx {
                     job(&mut conn);
                 }
             })
             .map_err(|e| StoreError::Io(e.to_string()))?;
-        Ok(Self { tx })
+        Ok(Self {
+            worker: Arc::new(Worker {
+                tx: Some(tx),
+                thread: Some(thread),
+            }),
+        })
     }
 
     /// Runs `f` on the database thread and returns its result.
@@ -61,7 +103,10 @@ impl Db {
         F: FnOnce(&mut Connection) -> Result<T, StoreError> + Send + 'static,
     {
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
+        self.worker
+            .tx
+            .as_ref()
+            .ok_or(StoreError::Closed)?
             .send(Box::new(move |conn| {
                 let _ = reply_tx.send(f(conn));
             }))
