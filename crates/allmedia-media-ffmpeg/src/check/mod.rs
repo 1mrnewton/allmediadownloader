@@ -214,12 +214,8 @@ pub(crate) fn pieces(
         };
         let len = opened.len;
         let checked = match kind {
-            Kind::Mp4 => mp4::look(&mut opened.file, len).and_then(|boxes| {
-                if first && !boxes.describes_streams {
-                    return Ok(Some(no_description(&boxes)));
-                }
-                Ok(None)
-            }),
+            Kind::Mp4 => mp4::look(&mut opened.file, len)
+                .map(|boxes| (first && !boxes.describes_streams).then(|| no_description(&boxes))),
             // The first piece carries the length of the whole stream when
             // the pieces are ranges of one file, so "too short" says
             // nothing here.

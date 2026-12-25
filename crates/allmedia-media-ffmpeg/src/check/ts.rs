@@ -20,7 +20,7 @@ pub(super) fn start(head: &[u8]) -> Option<usize> {
 /// Broadcast scrambling is marked in every packet. HLS sample encryption
 /// leaves the packets alone and has stream types of its own.
 pub(super) fn protection(head: &[u8]) -> Option<&'static str> {
-    let packets = head.get(start(head)?..)?.chunks_exact(PACKET);
+    let (packets, _) = head.get(start(head)?..)?.as_chunks::<PACKET>();
     let mut tables = Vec::new();
     for packet in packets {
         if packet[0] != SYNC {
@@ -71,8 +71,9 @@ fn body(section: &[u8], header: usize) -> &[u8] {
 
 /// Where the list of programmes says each programme's own table is.
 fn programmes(section: &[u8]) -> impl Iterator<Item = u16> {
-    body(section, 8)
-        .chunks_exact(4)
+    let (entries, _) = body(section, 8).as_chunks::<4>();
+    entries
+        .iter()
         .filter(|entry| entry[..2] != [0, 0])
         .map(|entry| u16::from_be_bytes([entry[2] & 0x1f, entry[3]]))
 }

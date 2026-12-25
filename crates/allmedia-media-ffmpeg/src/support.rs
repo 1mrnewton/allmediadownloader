@@ -206,20 +206,22 @@ fn what(codec: Codec) -> String {
 /// What this backend writes into each container.
 pub(crate) fn holds(container: Container, codec: Codec) -> bool {
     use AudioCodec::{Aac, Flac, Mp3, Opus, Vorbis};
+    use Codec::{Audio, Video};
     use VideoCodec::{Av1, H264, Hevc, Vp9};
-    match (container, codec) {
-        (Container::Mp4, Codec::Video(Some(H264 | Hevc | Av1 | Vp9))) => true,
-        (Container::Mp4, Codec::Audio(Some(Aac | Mp3 | Opus))) => true,
-        (Container::M4a, Codec::Audio(Some(Aac))) => true,
-        (Container::WebM, Codec::Video(Some(Vp9 | Av1))) => true,
-        (Container::WebM, Codec::Audio(Some(Opus | Vorbis))) => true,
-        (Container::Mkv, Codec::Video(Some(H264 | Hevc | Av1 | Vp9))) => true,
-        (Container::Mkv, Codec::Audio(Some(Aac | Mp3 | Opus | Vorbis | Flac))) => true,
-        (Container::Mp3, Codec::Audio(Some(Mp3))) => true,
-        (Container::Ogg, Codec::Audio(Some(Opus | Vorbis | Flac))) => true,
-        (Container::Ts, Codec::Video(Some(H264 | Hevc))) => true,
-        (Container::Ts, Codec::Audio(Some(Aac | Mp3))) => true,
-        (Container::Aac, Codec::Audio(Some(Aac))) => true,
+    match container {
+        Container::Mp4 => matches!(
+            codec,
+            Video(Some(H264 | Hevc | Av1 | Vp9)) | Audio(Some(Aac | Mp3 | Opus))
+        ),
+        Container::M4a | Container::Aac => codec == Audio(Some(Aac)),
+        Container::WebM => matches!(codec, Video(Some(Vp9 | Av1)) | Audio(Some(Opus | Vorbis))),
+        Container::Mkv => matches!(
+            codec,
+            Video(Some(H264 | Hevc | Av1 | Vp9)) | Audio(Some(Aac | Mp3 | Opus | Vorbis | Flac))
+        ),
+        Container::Mp3 => codec == Audio(Some(Mp3)),
+        Container::Ogg => matches!(codec, Audio(Some(Opus | Vorbis | Flac))),
+        Container::Ts => matches!(codec, Video(Some(H264 | Hevc)) | Audio(Some(Aac | Mp3))),
         _ => false,
     }
 }
