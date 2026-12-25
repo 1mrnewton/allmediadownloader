@@ -2,11 +2,14 @@
 
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, host_matches, html,
+    types::FileInfo,
 };
 
 const ID: &str = "gdrive";
 
 /// Defaults for values kept in the [`PatchSet`].
+const DOWNLOAD_URL: &str = "https://drive.usercontent.google.com/download";
+const SIGN_IN_HOST: &str = "accounts.google.com";
 const FORM_ID: &str = "download-form";
 const QUOTA_TITLE: &str = "Quota exceeded";
 const QUOTA_TEXT: &str = "Too many users have viewed or downloaded this file";
@@ -262,15 +265,107 @@ impl Extractor for GoogleDrive {
 
     fn extract<'a>(
         &'a self,
-        _cx: &'a ExtractCx,
+        cx: &'a ExtractCx,
         url: &'a Url,
     ) -> BoxFuture<'a, Result<Extraction, ExtractError>> {
         Box::pin(async move {
-            match classify(url) {
-                Some(Link::Folder) => Err(ExtractError::NotSupported("Google Drive folders")),
-                _ => Err(ExtractError::Unsupported(url.clone())),
-            }
+            let (id, resource_key) = match classify(url) {
+                Some(Link::File { id, resource_key }) => (id, resource_key),
+                Some(Link::Folder) => {
+                    return Err(ExtractError::NotSupported("Google Drive folders"));
+                }
+                None => return Err(ExtractError::Unsupported(url.clone())),
+            };
+            let link = download_link(&id, resource_key.as_deref(), cx.patches())?;
+            let file = match ask(cx, &link).await? {
+                Reply::File(file) => file,
+                // Too large for Google's virus scan: the page has a link that
+                // skips it. That link is checked too, because it can still
+                // end at the quota page, which must not be saved as the file.
+                Reply::Page(page_url, page) => {
+                    let (link, shown_name) = from_page(&page_url, &page, cx.patches())?;
+                    match ask(cx, &link).await? {
+                        Reply::File(file) => Found {
+                            name: file.name.or(shown_name),
+                            ..file
+                        },
+                        Reply::Page(page_url, page) => {
+                            from_page(&page_url, &page, cx.patches())?;
+                            return Err(ExtractError::parse(ID, "asked to confirm twice"));
+                        }
+                    }
+                }
+            };
+            let name = file.name.unwrap_or(id);
+            let mut info = FileInfo::new(ID, name, file.link, url.clone());
+            info.size = file.size;
+            Ok(Extraction::File(Box::new(info)))
         })
+    }
+}
+
+/// The link that downloads the file, or leads to a page saying why not.
+fn download_link(
+    id: &str,
+    resource_key: Option<&str>,
+    patches: &PatchSet,
+) -> Result<Url, ExtractError> {
+    let mut link = Url::parse(patches.str(ID, "download_url", DOWNLOAD_URL))
+        .map_err(|e| ExtractError::parse(ID, format!("download address: {e}")))?;
+    link.query_pairs_mut()
+        .append_pair("id", id)
+        .append_pair("export", "download")
+        .extend_pairs(resource_key.map(|key| ("resourcekey", key)));
+    Ok(link)
+}
+
+/// A file found behind a link.
+struct Found {
+    link: Url,
+    name: Option<String>,
+    size: Option<u64>,
+}
+
+enum Reply {
+    File(Found),
+    /// A page, and the address it came from.
+    Page(Url, String),
+}
+
+/// Asks for a download link. When a file comes back, only its headers are
+/// used: the reply is dropped unread.
+async fn ask(cx: &ExtractCx, link: &Url) -> Result<Reply, ExtractError> {
+    // The pages are recognised by their English text.
+    let response = cx
+        .get(link, &[("Accept-Language", "en")])
+        .await
+        .map_err(refusal)?;
+    let host = response.url().host_str();
+    if host == Some(cx.patches().str(ID, "sign_in_host", SIGN_IN_HOST)) {
+        return Err(ExtractError::LoginRequired);
+    }
+    // A shared .html file is HTML as well; only a file has this header.
+    if let Some(value) = response.headers().get("content-disposition") {
+        return Ok(Reply::File(Found {
+            link: link.clone(),
+            name: name_from_disposition(&String::from_utf8_lossy(value.as_bytes())),
+            size: response.content_length(),
+        }));
+    }
+    let (page_url, page) = cx.read_text(response).await?;
+    Ok(Reply::Page(page_url, page))
+}
+
+/// Gives a refused request its own kind of error where the status says why.
+fn refusal(error: ExtractError) -> ExtractError {
+    match error.http_status() {
+        Some(401) => ExtractError::LoginRequired,
+        Some(403) => {
+            ExtractError::Refused("Google Drive doesn't let this file be downloaded".into())
+        }
+        Some(404 | 410) => ExtractError::NotFound,
+        Some(429) => ExtractError::RateLimited,
+        _ => error,
     }
 }
 
@@ -426,5 +521,19 @@ mod tests {
 
         let err = read("<title>Something new</title>", &none).expect_err("parse");
         assert!(err.to_string().contains("may need an update"), "{err}");
+    }
+
+    #[test]
+    fn download_links() {
+        let none = PatchSet::new();
+        let link = |key| download_link("1a", key, &none).expect("link").to_string();
+        assert_eq!(
+            link(None),
+            "https://drive.usercontent.google.com/download?id=1a&export=download"
+        );
+        assert_eq!(
+            link(Some("0-k")),
+            "https://drive.usercontent.google.com/download?id=1a&export=download&resourcekey=0-k"
+        );
     }
 }
