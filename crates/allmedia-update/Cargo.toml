@@ -25,6 +25,7 @@ tracing.workspace = true
 [dev-dependencies]
 allmedia-signed = { path = "../allmedia-signed", features = ["sign"] }
 allmedia-testkit.workspace = true
+tokio = { workspace = true, features = ["net", "io-util"] }
 
 [lints]
 workspace = true
