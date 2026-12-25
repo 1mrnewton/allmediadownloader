@@ -7,7 +7,7 @@
 
 use std::{collections::BTreeSet, fmt, io};
 
-use crate::probe::{Kind, Reading, Track};
+use crate::probe::{Kind, Reading, Sample, Track};
 
 /// How far apart, in seconds, two times of the same sample may be.
 ///
@@ -101,6 +101,8 @@ pub enum About {
     Count,
     /// The bytes of a sample.
     Bytes,
+    /// What the subtitles say.
+    Words,
     /// Where playing can begin.
     Keys,
     /// Which samples are decoded and not shown.
@@ -269,7 +271,7 @@ fn name(track: &Track, index: usize) -> String {
     match track.kind {
         Kind::Video => "the picture".into(),
         Kind::Audio => "the sound".into(),
-        Kind::Subtitle => "the subtitles".into(),
+        Kind::Subtitle => "the subtitle track".into(),
         Kind::Cover => "the cover".into(),
         Kind::Other => format!("track {index}"),
     }
@@ -347,6 +349,9 @@ impl Pair<'_> {
         let (Some(left), Some(right)) = (&track.samples, &other.samples) else {
             return Ok(None);
         };
+        if track.kind == Kind::Subtitle {
+            return Ok(self.cues(found));
+        }
         // A cover is copied whatever is done to the sound.
         if rule == Samples::Encoded && track.kind != Kind::Cover {
             return Ok(None);
@@ -359,8 +364,8 @@ impl Pair<'_> {
         };
         let all_same = |steps: &[Step]| steps.iter().all(|step| matches!(step, Step::Same(..)));
         if rule == Samples::Wrapped && !all_same(&steps) {
-            let (ours, one) = content(self.a.reading, track)?;
-            let (theirs, two) = content(self.b.reading, other)?;
+            let (ours, one) = content(self.a.reading, track, left)?;
+            let (theirs, two) = content(self.b.reading, other, right)?;
             steps = line_up(&ours, &theirs);
             if (one || two) && all_same(&steps) {
                 let some = |yes| if yes { "some" } else { "none" };
@@ -439,7 +444,7 @@ impl Pair<'_> {
             (
                 About::Keys,
                 "where playing can begin",
-                (|sample| sample.key) as fn(&crate::probe::Sample) -> bool,
+                (|sample| sample.key) as fn(&Sample) -> bool,
             ),
             (About::Hidden, "hidden", |sample| sample.hidden),
         ] {
@@ -501,6 +506,62 @@ impl Pair<'_> {
         }
         Ok(Some(start))
     }
+
+    /// Every cue of a subtitle track: what it says, when it is shown and for
+    /// how long. Each container wraps the words in its own way, so the bytes
+    /// are no measure. Returns how much later the first is on the left.
+    fn cues(&self, found: &mut Comparison) -> Option<f64> {
+        let (left, right) = (cues(self.tracks.0), cues(self.tracks.1));
+        let words =
+            |cues: &[Cue]| -> Vec<String> { cues.iter().map(|cue| cue.words.clone()).collect() };
+        let (ours, theirs) = (words(&left), words(&right));
+        if ours != theirs {
+            let text = format!(
+                "{}: it says {ours:?} in {}, {theirs:?} in {}",
+                self.name, self.a.name, self.b.name
+            );
+            found.differ(About::Words, text);
+        }
+        let start = left.first()?.at - right.first()?.at;
+        let off = left.iter().zip(&right).enumerate().find(|(_, (a, b))| {
+            (a.at - b.at - start).abs() > NEAR || (a.lasts - b.lasts).abs() > NEAR
+        });
+        if let Some((n, (a, b))) = off {
+            let text = format!(
+                "{}: cue {} is shown at {:.3} s for {:.3} s in {}, at {:.3} s for {:.3} s in {}",
+                self.name,
+                n + 1,
+                a.at,
+                a.lasts,
+                self.a.name,
+                b.at,
+                b.lasts,
+                self.b.name
+            );
+            found.differ(About::Times, text);
+        }
+        Some(start)
+    }
+}
+
+/// One subtitle, and when it is shown.
+struct Cue {
+    words: String,
+    at: f64,
+    lasts: f64,
+}
+
+/// The subtitles of a track. An MP4 has a sample without words for the time
+/// between two cues. A cue without a time is never shown, and so it is none.
+fn cues(track: &Track) -> Vec<Cue> {
+    let samples = track.samples.iter().flatten();
+    samples
+        .filter_map(|sample| {
+            let words = String::from_utf8_lossy(&sample.data).trim().to_owned();
+            let (at, lasts) = (sample.at?, sample.lasts?);
+            (!words.is_empty()).then_some(Cue { words, at, lasts })
+        })
+        .collect()
 }
 
 /// More than printing millionths of a second can make, and the least that
@@ -690,8 +751,12 @@ fn line_up<T: PartialEq>(a: &[T], b: &[T]) -> Vec<Step> {
 /// - H.264 and HEVC come out of a broadcast with parameter sets and access
 ///   unit delimiters among the pictures. MP4 keeps the first in its header
 ///   and has no use for the second, so a writer may take them out or not.
-fn content(reading: &Reading, track: &Track) -> io::Result<(Vec<Vec<u8>>, bool)> {
-    let mut samples = reading.bytes(track)?;
+fn content(
+    reading: &Reading,
+    track: &Track,
+    samples: &[Sample],
+) -> io::Result<(Vec<Vec<u8>>, bool)> {
+    let mut samples: Vec<Vec<u8>> = samples.iter().map(|sample| sample.data.clone()).collect();
     let mut settings = false;
     for sample in &mut samples {
         match track.codec.as_str() {
@@ -743,7 +808,6 @@ fn pictures(sample: &[u8], hevc: bool) -> io::Result<(Vec<u8>, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::probe::Sample;
 
     const FRAME: f64 = 0.04;
     const PACKET: f64 = 0.02;
@@ -751,6 +815,7 @@ mod tests {
     /// Samples one after the other, each with bytes of its own.
     fn samples(name: &str, count: usize, lasts: f64) -> Option<Vec<Sample>> {
         let sample = |n: usize| Sample {
+            data: vec![],
             hash: format!("{name}{n}"),
             size: 100,
             place: None,
@@ -1080,6 +1145,76 @@ mod tests {
         }
         assert!(against(&encoded, Samples::Encoded).same());
         assert!(!against(&encoded, Samples::Same).same());
+    }
+
+    /// The movie with cues, each with its words, a time and for how long.
+    fn subtitled(cues: &[(&str, f64, f64)]) -> Reading {
+        let cue = |(words, at, lasts): &(&str, f64, f64)| Sample {
+            data: words.as_bytes().to_vec(),
+            hash: String::new(),
+            size: words.len(),
+            place: None,
+            at: Some(*at),
+            lasts: Some(*lasts),
+            key: true,
+            hidden: false,
+        };
+        let mut track = Track::made(Kind::Subtitle, "mov_text");
+        track.samples = Some(cues.iter().map(cue).collect());
+        let mut reading = movie();
+        reading.tracks.push(track);
+        reading
+    }
+
+    #[test]
+    fn subtitles_are_compared_by_their_words_and_times() {
+        // One writer fills the time between two cues and another does not.
+        let gaps = [
+            ("", 0.0, 0.2),
+            ("Hello", 0.2, 0.3),
+            ("", 0.5, 0.1),
+            ("there", 0.6, 0.2),
+        ];
+        let against = |cues: &[(&str, f64, f64)]| {
+            let (one, two) = (subtitled(&gaps), subtitled(cues));
+            let sides = (Side::new("one", &one), Side::new("two", &two));
+            let found = compare(sides.0, sides.1, Samples::Same).expect("compared");
+            let found = found.differences.into_iter();
+            found.map(|d| (d.about, d.text)).collect::<Vec<_>>()
+        };
+        let hello = ("Hello", 0.2, 0.3);
+        assert_eq!(against(&[("Hello\n", 0.2, 0.3), ("there", 0.6, 0.2)]), []);
+
+        for (cues, says) in [
+            (&[hello, ("here", 0.6, 0.2)][..], r#"["Hello", "here"]"#),
+            (&[hello], r#"["Hello"]"#),
+            (&[], "[]"),
+        ] {
+            let text =
+                format!(r#"the subtitle track: it says ["Hello", "there"] in one, {says} in two"#);
+            assert_eq!(against(cues), [(About::Words, text)]);
+        }
+        for (at, lasts) in [(0.7, 0.2), (0.6, 0.1)] {
+            let text = format!(
+                "the subtitle track: cue 2 is shown at 0.600 s for 0.200 s in one, \
+                 at {at:.3} s for {lasts:.3} s in two"
+            );
+            let cues = [hello, ("there", at, lasts)];
+            assert_eq!(against(&cues), [(About::Times, text)]);
+        }
+        // All of them late, against the picture.
+        let text = "the subtitle track is 0.1000 s earlier against the picture in one than in two";
+        assert_eq!(
+            against(&[("Hello", 0.3, 0.3), ("there", 0.7, 0.2)]),
+            [(About::Sync, text.into())]
+        );
+        // One that is never shown.
+        let mut two = subtitled(&[hello, ("there", 0.6, 0.2)]);
+        of(&mut two, 2)[1].at = None;
+        let one = subtitled(&gaps);
+        let sides = (Side::new("one", &one), Side::new("two", &two));
+        let found = compare(sides.0, sides.1, Samples::Same).expect("compared");
+        assert_eq!(found.differences[0].about, About::Words);
     }
 
     #[test]

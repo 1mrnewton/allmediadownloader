@@ -473,9 +473,6 @@ fn expected(job: &Job, sources: &Sources, probe: &Ffprobe) -> Result<Reading, St
     };
     for wanted in &job.tracks {
         let source = probe.read(&sources.file(wanted.file))?;
-        // One file is enough to find samples in; those that need it are of
-        // jobs with one.
-        expected.path.clone_from(&source.path);
         expected.format.clone_from(&source.format);
         expected.tracks.push(track(wanted, &source)?);
     }
@@ -484,11 +481,14 @@ fn expected(job: &Job, sources: &Sources, probe: &Ffprobe) -> Result<Reading, St
     }
     expected.length = expected.plays();
     // The length of a track that is made anew is that of its source, and
-    // that is all its samples are good for.
+    // that is all its samples are good for. Subtitles say the same words in
+    // any form.
     for (track, wanted) in expected.tracks.iter_mut().zip(&job.tracks) {
         if wanted.becomes.is_some() {
-            track.samples = None;
             track.settings = None;
+            if track.kind != Kind::Subtitle {
+                track.samples = None;
+            }
         }
     }
     Ok(expected)

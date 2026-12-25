@@ -15,7 +15,7 @@ use std::{
     collections::BTreeMap,
     env,
     ffi::OsString,
-    fs, io,
+    fs, mem,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -26,7 +26,7 @@ const ENTRIES: &str = "format=format_name,duration:format_tags\
      width,height,sample_aspect_ratio,color_range,color_space,color_transfer,color_primaries,\
      sample_rate,channels\
      :stream_tags=language,handler_name:stream_disposition=attached_pic\
-     :packet=stream_index,pts_time,duration_time,size,pos,flags,data_hash";
+     :packet=stream_index,pts_time,duration_time,size,pos,flags,data,data_hash";
 
 /// Those of a stream that say what is to be shown, whatever the samples are.
 const LOOKS: [&str; 9] = [
@@ -62,7 +62,7 @@ impl Ffprobe {
         let mut url = OsString::from("file:");
         url.push(file);
         let output = Command::new(&self.program)
-            .args(["-v", "error", "-show_data_hash", "md5"])
+            .args(["-v", "error", "-show_data", "-show_data_hash", "md5"])
             .args(["-show_entries", ENTRIES, "-of", "default"])
             .arg(&url)
             .stdin(Stdio::null())
@@ -75,7 +75,6 @@ impl Ffprobe {
         let mut reading = Reading::parse(&String::from_utf8_lossy(&output.stdout))
             .map_err(|what| fault(format!("ffprobe's answer: {what}")))?;
         reading.boxes = boxes(&fs::read(file).map_err(|e| fault(e.to_string()))?);
-        reading.path = file.to_owned();
         Ok(reading)
     }
 }
@@ -83,7 +82,6 @@ impl Ffprobe {
 /// What a file holds.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Reading {
-    pub path: PathBuf,
     /// ffprobe's name for the container.
     pub format: String,
     /// How long the file says it plays, in seconds.
@@ -134,6 +132,9 @@ pub struct Track {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sample {
+    /// Its bytes. Of a subtitle in an MP4 the words alone, without the length
+    /// that is written before them.
+    pub data: Vec<u8>,
     /// Of its bytes.
     pub hash: String,
     pub size: usize,
@@ -193,13 +194,20 @@ impl Track {
 
 impl Reading {
     /// Reads what ffprobe prints: sections in square brackets, a `key=value`
-    /// on each line between.
+    /// on each line between, and the bytes of a sample on lines of their own.
     fn parse(text: &str) -> Result<Self, String> {
         let mut reading = Self::default();
         let mut samples: Vec<(usize, Sample)> = Vec::new();
         let mut open: Vec<&str> = Vec::new();
         let mut section: BTreeMap<&str, &str> = BTreeMap::new();
+        let mut data = Vec::new();
         for line in text.lines() {
+            if open == ["PACKET"]
+                && let Some(bytes) = dumped(line)
+            {
+                data.extend(bytes);
+                continue;
+            }
             let mark = line.strip_prefix('[').and_then(|l| l.strip_suffix(']'));
             if let Some(name) = mark.and_then(|mark| mark.strip_prefix('/')) {
                 if open.pop() != Some(name) {
@@ -207,7 +215,7 @@ impl Reading {
                 }
                 // MPEG-TS has its streams once more inside its programs.
                 if open.is_empty() {
-                    reading.take(name, &section, &mut samples)?;
+                    reading.take(name, &section, mem::take(&mut data), &mut samples)?;
                     section.clear();
                 }
             } else if let Some(name) = mark {
@@ -235,6 +243,10 @@ impl Reading {
                 .ok_or(format!("a sample of a stream {track} that is not there"))?
                 .push(sample);
         }
+        let texts = reading.tracks.iter_mut().filter(|t| t.codec == "mov_text");
+        for sample in texts.flat_map(|track| &mut track.samples).flatten() {
+            sample.data = words(&sample.data).ok_or("a subtitle that is cut short")?;
+        }
         Ok(reading)
     }
 
@@ -242,6 +254,7 @@ impl Reading {
         &mut self,
         name: &str,
         section: &BTreeMap<&str, &str>,
+        data: Vec<u8>,
         samples: &mut Vec<(usize, Sample)>,
     ) -> Result<(), String> {
         let text = |key: &str| {
@@ -297,11 +310,16 @@ impl Reading {
                 let (at, lasts) = (seconds("pts_time"), seconds("duration_time"));
                 // ffprobe marks these in a plain MP4, and not in fragments.
                 let over = at.is_some_and(|at| at < 0.0 && at + lasts.unwrap_or(0.0) <= 0.0);
+                let size = whole("size").ok_or("a sample with no size")?;
+                if data.len() != size {
+                    return Err(format!("{} bytes of a sample of {size}", data.len()));
+                }
                 samples.push((
                     track,
                     Sample {
+                        data,
                         hash: text("data_hash").ok_or("a sample with no hash")?.to_owned(),
-                        size: whole("size").ok_or("a sample with no size")?,
+                        size,
                         place: whole("pos"),
                         at,
                         lasts,
@@ -340,21 +358,33 @@ impl Reading {
     pub fn plays(&self) -> Option<f64> {
         self.shown().map(|(from, to)| to - from)
     }
+}
 
-    /// The bytes of a track's samples, out of the file. This works where a
-    /// sample lies in one piece: in MP4, and in raw audio.
-    pub fn bytes(&self, track: &Track) -> io::Result<Vec<Vec<u8>>> {
-        let file = fs::read(&self.path)?;
-        let samples = track.samples.iter().flatten();
-        samples
-            .map(|sample| {
-                let place = sample.place.unwrap_or(usize::MAX);
-                file.get(place..place.saturating_add(sample.size))
-                    .map(<[u8]>::to_vec)
-                    .ok_or_else(|| io::Error::other("a sample that is not in one piece"))
-            })
-            .collect()
+/// The words of a subtitle in an MP4. Their length stands before them, and how
+/// they are to look may come after.
+fn words(sample: &[u8]) -> Option<Vec<u8>> {
+    let (length, rest) = sample.split_first_chunk::<2>()?;
+    let length = usize::from(u16::from_be_bytes(*length));
+    rest.get(..length).map(<[u8]>::to_vec)
+}
+
+/// The bytes on a line of a dump, up to sixteen of them: where the line begins,
+/// a colon, two digits for each byte in groups of four, and then the same as
+/// text.
+fn dumped(line: &str) -> Option<Vec<u8>> {
+    let (place, rest) = line.split_once(": ")?;
+    if place.len() != 8 || usize::from_str_radix(place, 16).is_err() {
+        return None;
     }
+    let groups = rest.get(..40)?.split_whitespace();
+    groups
+        .flat_map(|group| {
+            (0..group.len())
+                .step_by(2)
+                .map(move |n| group.get(n..n + 2))
+        })
+        .map(|digits| u8::from_str_radix(digits?, 16).ok())
+        .collect()
 }
 
 /// The names of the outermost boxes, when this is an MP4.
@@ -393,27 +423,36 @@ mod tests {
 stream_index=0
 pts_time=0.040000
 duration_time=0.040000
-size=948
+size=18
 pos=48
 flags=K__
+data=
+00000000: 0000 000e 3d41 5b2f 5041 434b 4554 5d0a  ....=A[/PACKET].
+00000010: 3dff                                     =.
+
 data_hash=MD5:aa
 [/PACKET]
 [PACKET]
 stream_index=1
 pts_time=-0.023220
 duration_time=0.023220
-size=133
+size=1
 pos=1013
 flags=KD_
+data=
+00000000: 07                                       .
+
 data_hash=MD5:bb
 [/PACKET]
 [PACKET]
 stream_index=0
 pts_time=N/A
 duration_time=N/A
-size=17
+size=0
 pos=N/A
 flags=___
+data=
+
 data_hash=MD5:cc
 [/PACKET]
 [PROGRAM]
@@ -477,12 +516,14 @@ TAG:Title=a = b
         assert_eq!(cover.settings, None);
 
         let first = &video.samples.as_ref().expect("samples")[0];
-        assert_eq!((first.size, first.place), (948, Some(48)));
+        assert_eq!((first.size, first.place), (18, Some(48)));
+        assert_eq!(first.data, b"\0\0\0\x0e=A[/PACKET]\n=\xff");
         assert_eq!((first.at, first.lasts), (Some(0.04), Some(0.04)));
         assert!(first.key && !first.hidden);
         let second = &video.samples.as_ref().expect("samples")[1];
         assert_eq!((second.at, second.lasts, second.place), (None, None, None));
-        assert!(!second.key);
+        assert!(!second.key && second.data.is_empty());
+        assert_eq!(cover.samples.as_ref().expect("samples")[0].data, [7]);
         assert!(cover.samples.as_ref().expect("samples")[0].hidden);
     }
 
@@ -498,10 +539,20 @@ TAG:Title=a = b
     }
 
     #[test]
+    fn a_subtitle_in_an_mp4_is_read_without_its_length() {
+        assert_eq!(words(b"\0\x05Hello"), Some(b"Hello".to_vec()));
+        assert_eq!(words(b"\0\x05Hello\0\0\0\x0cstyl"), Some(b"Hello".to_vec()));
+        assert_eq!(words(b"\0\0"), Some(vec![]));
+        assert_eq!(words(b"\0\x05Hell"), None);
+        assert_eq!(words(b"\0"), None);
+    }
+
+    #[test]
     fn half_an_answer_is_refused() {
         let half = &ANSWER[..ANSWER.len() / 2];
         assert!(Reading::parse(half).is_err());
         // One without the streams, and with them left out of order.
+        assert!(Reading::parse(&ANSWER.replace("00000010: 3dff", "00000010: 3d  ")).is_err());
         let (packets, _) = ANSWER.split_once("[PROGRAM]").expect("packets first");
         assert!(Reading::parse(packets).is_err());
         assert!(Reading::parse("[STREAM]\nindex=1\n[/STREAM]\n").is_err());

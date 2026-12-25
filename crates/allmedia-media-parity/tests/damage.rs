@@ -65,11 +65,15 @@ enum Damage {
     Moved,
     /// Everything comes ten seconds late.
     Late,
+    /// The subtitles say something else.
+    Reworded,
+    /// The subtitles say the same at another time.
+    Retimed,
 }
 
-/// Cutlass, and then the damage.
+/// Another backend, and then the damage.
 struct Spoiler {
-    inner: CutlassBackend,
+    inner: Arc<dyn MediaBackend>,
     damage: Damage,
     program: PathBuf,
     probe: Ffprobe,
@@ -78,7 +82,8 @@ struct Spoiler {
 impl Spoiler {
     fn spoil(&self, file: &Path) {
         // Gone again before the harness looks at the folder.
-        let spoiled = file.with_extension("spoiled.mp4");
+        let kind = file.extension().and_then(|kind| kind.to_str());
+        let spoiled = file.with_extension(format!("spoiled.{}", kind.expect("a kind")));
         let ffmpeg = |args: &[&str]| {
             ffmpeg(&self.program, args, file, &spoiled);
             fs::rename(&spoiled, file).expect("put it in its place");
@@ -110,7 +115,41 @@ impl Spoiler {
                 "copy",
             ]),
             Damage::Late => ffmpeg(&["-itsoffset", "10", "-i", "IN", "-map", "0", "-c", "copy"]),
+            Damage::Reworded => self.subtitle(file, "00:00:00,200 --> 00:00:00,800\nWRONG WORDS\n"),
+            Damage::Retimed => self.subtitle(file, "00:00:00,200 --> 00:00:00,300\nHello\n"),
         }
+    }
+
+    /// Puts this one cue in the place of the subtitles.
+    fn subtitle(&self, file: &Path, cue: &str) {
+        let (words, spoiled) = (
+            file.with_extension("words.srt"),
+            file.with_file_name("spoiled"),
+        );
+        fs::write(&words, format!("1\n{cue}")).expect("write");
+        let (codec, format) = match file.extension().and_then(|kind| kind.to_str()) {
+            Some("mp4") => ("mov_text", "mp4"),
+            _ => ("srt", "matroska"),
+        };
+        let words_in = words.to_str().expect("a plain path");
+        let args = [
+            &[
+                "-i", "IN", "-i", words_in, "-map", "0:v", "-map", "0:a", "-map", "1",
+            ][..],
+            &[
+                "-c",
+                "copy",
+                "-c:s",
+                codec,
+                "-metadata:s:s:0",
+                "language=eng",
+                "-f",
+                format,
+            ],
+        ];
+        ffmpeg(&self.program, &args.concat(), file, &spoiled);
+        fs::rename(&spoiled, file).expect("put it in its place");
+        fs::remove_file(&words).expect("clean up");
     }
 }
 
@@ -153,7 +192,7 @@ fn run_job(name: &str, damage: Damage, known: Vec<Known>) -> Option<Row> {
     let backends: [Arc<dyn MediaBackend>; 2] = [
         Arc::new(CutlassBackend::new()),
         Arc::new(Spoiler {
-            inner: CutlassBackend::new(),
+            inner: Arc::new(CutlassBackend::new()),
             damage,
             program,
             probe: probe.clone(),
@@ -245,6 +284,50 @@ fn a_file_that_begins_with_nothing_is_found() {
         why.starts_with("all of it is ") && why.ends_with(" s earlier in cutlass than in spoiler"),
         "{why}"
     );
+}
+
+/// Only ffmpeg puts subtitles into a file, so these are held against the
+/// inputs alone.
+#[test]
+fn subtitles_with_other_words_or_times_are_found() {
+    let Some((program, probe)) = tools() else {
+        return;
+    };
+    let folder = Folder::new("damage-subtitles");
+    let sources = Sources::prepare(folder.0.join("sources"), Some(&program)).expect("prepared");
+    let sources = Arc::new(sources);
+    let mut jobs = jobs::all();
+    jobs.retain(|job| sources.missing(&job.needs).is_none());
+    jobs.retain(|job| job.name.contains("WebVTT") || job.name.contains("SRT"));
+    assert!(!jobs.is_empty());
+    for (damage, words) in [
+        (Damage::None, None),
+        (
+            Damage::Reworded,
+            Some("it says [\"WRONG WORDS\"] in it, [\"Hello\"] in the inputs"),
+        ),
+        (
+            Damage::Retimed,
+            Some("cue 1 is shown at 0.200 s for 0.100 s in it, at 0.200 s for 0.600 s in"),
+        ),
+    ] {
+        let spoiler: Arc<dyn MediaBackend> = Arc::new(Spoiler {
+            inner: Arc::new(support::ffmpeg()),
+            damage,
+            program: program.clone(),
+            probe: probe.clone(),
+        });
+        let jobs: Vec<&Job> = jobs.iter().collect();
+        let work = folder.0.join(format!("{damage:?}"));
+        let parity = suite::check(&[spoiler], &jobs, &sources, Some(&probe), &work);
+        for row in parity.rows() {
+            match (&row.cells[0], words) {
+                (Cell::Pass { .. }, None) => {}
+                (Cell::Fail { why }, Some(words)) => assert!(why.contains(words), "{why}"),
+                _ => panic!("{damage:?}: {row:?}"),
+            }
+        }
+    }
 }
 
 /// All that is wrong when the sound is late: its first packet is no longer

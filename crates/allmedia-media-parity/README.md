@@ -73,6 +73,7 @@ date, and passes.
 - the distance between picture and sound
 - where the file begins: within two frames of zero, wherever its inputs begin
 - how long the file plays, within one frame
+- what each subtitle says, when it is shown and for how long
 - tags and the cover
 
 Times may be 2 ms apart, because an edit list counts in thousandths of a second
