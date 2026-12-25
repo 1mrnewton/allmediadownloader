@@ -373,6 +373,11 @@ fn detect(head: &[u8]) -> Found {
     if matroska::starts(head) {
         return Found::Media(Kind::Matroska);
     }
+    // Packets of MPEG-TS are known by a letter here and there, which a text
+    // has as well. They are never text themselves.
+    if let Some(what) = text(head) {
+        return Found::Foreign(what);
+    }
     if ts::start(head).is_some() {
         return Found::Media(Kind::Ts);
     }
@@ -421,9 +426,6 @@ fn detect(head: &[u8]) -> Found {
         }
         [b'%', b'P', b'D', b'F', ..] => return Found::Foreign("a document"),
         _ => {}
-    }
-    if let Some(what) = text(head) {
-        return Found::Foreign(what);
     }
     match id3_length(head) {
         Some(len) => match usize::try_from(len).ok().and_then(|len| head.get(len..)) {
@@ -787,6 +789,36 @@ mod tests {
                     }
                 }
                 write(n, &stream[n]);
+            }
+        }
+    }
+
+    #[test]
+    fn an_error_with_a_token_is_not_mpeg_ts() {
+        let folder = folder("check-token");
+        let paths = ["a", "b", "c"].map(|name| folder.join(name));
+        for path in &paths {
+            fs::write(path, ts::tests::stream(&[0x1b])).expect("write");
+        }
+        // All the letters there are, so some are where packets would start.
+        for len in 150..700 {
+            let letters = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            for at in [0, 6, 40] {
+                let mut token: Vec<u8> = (0..len).map(|n| letters[(n * 37 + at) % 64]).collect();
+                token
+                    .iter_mut()
+                    .skip(at)
+                    .step_by(188)
+                    .for_each(|c| *c = b'G');
+                let error = [
+                    b"{\"error\":\"token expired\",\"token\":\"",
+                    &token[..],
+                    b"\"}",
+                ];
+                fs::write(&paths[1], error.concat()).expect("write");
+                let error = pieces(&paths, Some(Container::Ts), &go_on).expect_err("text");
+                assert_eq!(error.path(), Some(paths[1].as_path()));
+                assert_eq!(verdict::<()>(Err(error)), "it is text, not media", "{len}");
             }
         }
     }

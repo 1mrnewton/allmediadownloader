@@ -32,10 +32,12 @@ pub(super) fn start(head: &[u8]) -> Option<usize> {
 /// they are.
 fn find(bytes: &[u8], within: usize) -> Option<(usize, usize)> {
     let all = |at: usize, step: usize| {
-        let mut packets = bytes[at..].chunks(step);
-        // One match proves nothing; a short piece may hold no more than two.
-        let whole = packets.len().min(PROOF);
-        whole >= 2 && packets.by_ref().take(whole).all(|p| p[0] == SYNC)
+        let packets = bytes[at..].chunks(step);
+        // A short piece may hold no more than two, and any text can have the
+        // same letter in two places. There the last one has to be whole.
+        let left = (bytes.len() - at) % step;
+        let proven = packets.len() >= PROOF || packets.len() >= 2 && [0, PACKET].contains(&left);
+        proven && packets.take(PROOF).all(|packet| packet[0] == SYNC)
     };
     (0..bytes.len().min(within))
         .filter(|at| bytes[*at] == SYNC)
@@ -406,6 +408,12 @@ pub(super) mod tests {
         assert_eq!(start(&[SYNC]), None);
         assert_eq!(start(b""), None);
         assert_eq!(start(b"GIF89a, which begins with the same letter"), None);
+        // Two letters at the distance of two packets.
+        for len in [200, 376, 385, 600] {
+            let mut text = vec![b'a'; len];
+            (text[10], text[198]) = (SYNC, SYNC);
+            assert_eq!(start(&text), None, "{len}");
+        }
     }
 
     fn look_at(file: &[u8]) -> Result<(), Fault> {
