@@ -58,7 +58,8 @@ pub enum FailureKind {
     /// download started with. What there was of the old one is gone; trying
     /// again downloads the new one from its start.
     FileChanged,
-    /// The download link stopped working and no fresh one could be had.
+    /// The download link stopped working and no fresh one could be had, or it
+    /// was one that works only once.
     LinkExpired,
     /// The format this download started with is no longer offered.
     FormatGone,
@@ -380,6 +381,24 @@ impl From<EngineError> for Failure {
     }
 }
 
+/// The failure of the first request for a file whose link has just been
+/// looked at, and answered. A link that is refused right after that was good
+/// for one request, as some download pages make them, and the look used it.
+pub(crate) fn after_a_look(e: EngineError) -> Failure {
+    let status = match &e {
+        EngineError::Net(e) => e.status(),
+        _ => None,
+    };
+    if matches!(status, Some(StatusCode::FORBIDDEN | StatusCode::GONE)) {
+        return Failure::new(
+            FailureKind::LinkExpired,
+            "this link seems to work only once, and checking it used it up; \
+             get a fresh link where this one came from",
+        );
+    }
+    e.into()
+}
+
 impl From<StreamError> for Failure {
     fn from(e: StreamError) -> Self {
         let kind = match &e {
@@ -535,6 +554,22 @@ mod tests {
             (u64::MAX, "16.0 EB", "15.9 EB"),
         ] {
             assert_eq!((&*size(bytes, true), &*size(bytes, false)), (up, down));
+        }
+    }
+
+    #[test]
+    fn a_link_that_is_refused_after_a_look_works_once() {
+        for (code, kind) in [
+            (403, FailureKind::LinkExpired),
+            (410, FailureKind::LinkExpired),
+            (401, FailureKind::Server),
+            (404, FailureKind::Server),
+            (429, FailureKind::RateLimited),
+        ] {
+            let failure = after_a_look(status(code).into());
+            assert_eq!(failure.kind, kind, "{code}");
+            let is_once = kind == FailureKind::LinkExpired;
+            assert_eq!(failure.message.contains("only once"), is_once);
         }
     }
 

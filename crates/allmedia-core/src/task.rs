@@ -8,7 +8,7 @@ use allmedia_engine::{
     DownloadControl, DownloadRequest, Engine, EngineError, Progress, Source, SourceRequest,
     UrlSource,
 };
-use allmedia_extract::types::Playlist;
+use allmedia_extract::{Extractor, Generic, types::Playlist};
 use allmedia_media::{Container, MediaError, StreamDesc, StreamKind};
 use allmedia_store::JobId;
 use allmedia_stream::{BoxFuture, StreamError, StreamRequest, aes::Aes128};
@@ -21,7 +21,7 @@ use tracing::{error, info, warn};
 use crate::{
     Failure, FailureKind,
     choice::Offer,
-    failure::{Data, RunFailure},
+    failure::{Data, RunFailure, after_a_look},
     list::{became_list, choose_again, empty},
     media::{Download, Facts, Looked, Media, Part, Plan, stream_request},
     naming::{Place, part_path, work_path},
@@ -281,6 +281,11 @@ impl JobTask {
             remembered: facts.format.clone(),
             item: self.plan.item.clone(),
         });
+        // Of every other site the look asks for a page, or for something
+        // else that is not the file.
+        let was_asked = facts
+            .as_ref()
+            .is_none_or(|facts| facts.site == Generic.id());
         if let Some(facts) = facts {
             let _ = self.itx.send(Internal::Learned {
                 id,
@@ -313,7 +318,10 @@ impl JobTask {
             Err(e) => return finish(Err(e.into())),
         };
         let ended = match download {
-            Download::File { request, name } => self.run_file(request, name, again).await,
+            Download::File { request, name } => {
+                let is_seen = was_asked && request.url == self.link.url;
+                self.run_file(request, name, again, is_seen).await
+            }
             Download::Parts {
                 parts,
                 container,
@@ -417,13 +425,15 @@ impl JobTask {
         Arc::new(PageLinks::new(media, link, plan, first, stopped))
     }
 
-    /// Downloads one file and leaves it as it is. `Ok(None)`: the actor has
+    /// Downloads one file and leaves it as it is. `is_seen`: the look at the
+    /// job's link asked for this file, and got it. `Ok(None)`: the actor has
     /// already dealt with the job.
     async fn run_file(
         &self,
         request: SourceRequest,
         name: Option<String>,
         again: Option<Plan>,
+        is_seen: bool,
     ) -> Result<Option<Ended>, RunFailure> {
         let (stop, stopped) = watch::channel(false);
         let links = again.map(|plan| self.page_links(plan, vec![request.clone()], stopped));
@@ -431,7 +441,11 @@ impl JobTask {
             None => Arc::new(UrlSource(request)),
             Some(links) => Arc::new(PageSource::new(links.clone(), 0)),
         };
-        let probe = self.engine.probe(&*source).await?;
+        let probe = match self.engine.probe(&*source).await {
+            Ok(probe) => probe,
+            Err(e) if is_seen => return Err(after_a_look(e).into()),
+            Err(e) => return Err(e.into()),
+        };
         let names = name.into_iter().chain([probe.filename.clone()]).collect();
         let Some(Place { dest, replace }) = self.destination(names, probe.total).await else {
             return Ok(None);

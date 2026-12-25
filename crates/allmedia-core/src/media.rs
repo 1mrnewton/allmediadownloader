@@ -14,6 +14,7 @@ use allmedia_stream::{Limits, StreamError, StreamRequest};
 
 use crate::{
     CoreError, Failure, FormatPick,
+    failure::after_a_look,
     list::{Item, item_gone, not_expanded},
     naming::name_from_url,
     pick::{Offered, Pick, Pieces, Playlists, format_gone, unlisted_stream},
@@ -340,7 +341,8 @@ impl Media {
             Ok(Extraction::Playlist(list)) => Ok(Inspection::Playlist(list)),
             Ok(Extraction::Redirect(url)) => Err(ExtractError::RedirectLoop(url).into()),
             Err(ExtractError::PlainFile(_)) => {
-                let probe = engine.probe(&UrlSource(link)).await?;
+                let probe = engine.probe(&UrlSource(link)).await;
+                let probe = probe.map_err(after_a_look)?;
                 Ok(Inspection::Plain {
                     name: probe.filename,
                     size: probe.total,
