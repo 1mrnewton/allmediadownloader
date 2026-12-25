@@ -112,6 +112,10 @@ names and nothing else, and it fails the test on the day the backend gets it
 right, so it cannot outlive its reason. The marks are in
 [`src/jobs.rs`](src/jobs.rs).
 
+A mark on ffmpeg is about the release it was seen in, 8.1.1, and not about code
+of this repository. When another release gets it right, that is printed under
+the table and the test passes.
+
 | Job | Wrong in | What happens |
 | --- | --- | --- |
 | merge HEVC named `hev1` | Cutlass | It keeps the name, and Apple's players do not open the file. |

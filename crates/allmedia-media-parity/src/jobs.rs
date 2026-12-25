@@ -65,6 +65,11 @@ pub struct Known {
     pub backend: &'static str,
     pub wrong: Wrong,
     pub reason: &'static str,
+    /// The release this was seen in, when it is a program of others that gets
+    /// it wrong. Another release may get it right, and that is no fault of
+    /// ours: the suite says so and passes. `None` for our own code, where an
+    /// entry that is out of date has to go.
+    pub seen_in: Option<&'static str>,
 }
 
 /// What a backend gets wrong.
@@ -177,8 +182,18 @@ impl Job {
             backend,
             wrong: Wrong::Output(about),
             reason,
+            seen_in: None,
         });
         self
+    }
+
+    /// The same of the installed ffmpeg, which is not ours to mend.
+    fn known_of_ffmpeg(self, about: &'static [About], reason: &'static str) -> Self {
+        let mut job = self.known("ffmpeg", about, reason);
+        if let Some(known) = job.known.last_mut() {
+            known.seen_in = Some("8.1.1");
+        }
+        job
     }
 
     /// The run is known to fail, with these words.
@@ -187,6 +202,7 @@ impl Job {
             backend,
             wrong: Wrong::Run(words),
             reason,
+            seen_in: None,
         });
         self
     }
@@ -386,8 +402,7 @@ pub fn all() -> Vec<Job> {
         .needs(&[Made::Cmaf])
         .picture("h264.mp4")
         .sound("aac.m4a")
-        .known(
-            "ffmpeg",
+        .known_of_ffmpeg(
             &[About::Sync],
             "it reads offsets below zero as if they began at zero, so the picture comes late by \
              the frames that are held back for reordering",
@@ -430,8 +445,7 @@ pub fn all() -> Vec<Job> {
             Mp4,
         )
         .needs(&[Made::Dash])
-        .known(
-            "ffmpeg",
+        .known_of_ffmpeg(
             &[About::Hidden],
             "it takes the first packet of sound for the silence an encoder begins with, though \
              this one is from the middle, and hides it",
@@ -474,8 +488,7 @@ pub fn all() -> Vec<Job> {
             )
             .picture("stream.mp4")
             .sound("stream.mp4")
-            .known(
-                "ffmpeg",
+            .known_of_ffmpeg(
                 &[About::Times, About::Length],
                 "it does not mend a clock that starts again in fragmented MP4, and squeezes all \
                  that follows into an instant",

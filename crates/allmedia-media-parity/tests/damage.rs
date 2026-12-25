@@ -373,6 +373,7 @@ fn knows(about: &'static [About]) -> Vec<Known> {
         backend: "spoiler",
         wrong: Wrong::Output(about),
         reason: "it is late",
+        seen_in: None,
     }]
 }
 
@@ -410,6 +411,45 @@ fn a_mark_covers_what_it_names_and_goes_when_it_is_out_of_date() {
     );
 }
 
+/// What was seen of a program that is not ours may be true of one release and
+/// not of the next. That is said, and it fails nothing.
+#[test]
+fn a_mark_on_a_program_of_others_may_be_out_of_date() {
+    let seen = |about| {
+        let mut known = knows(about);
+        known[0].seen_in = Some("1.0");
+        known
+    };
+    let Some(row) = run(Damage::None, seen(LATE)) else {
+        return;
+    };
+    assert!(matches!(row.cells[1], Cell::Pass { .. }), "{row:?}");
+    assert!(
+        matches!(row.compared, Some(Compared::Same { .. })),
+        "{row:?}"
+    );
+    let [note] = &row.outdated[..] else {
+        panic!("{row:?}");
+    };
+    assert!(
+        note.contains("on spoiler: 1.0 was seen to get Hidden wrong (\"it is late\")"),
+        "{note}"
+    );
+
+    // Some of it is still true.
+    const MORE: &[About] = &[About::Hidden, About::Sync, About::Length, About::Tags];
+    let row = run(Damage::Moved, seen(MORE)).expect("ffmpeg was there");
+    assert!(matches!(row.cells[1], Cell::Known { .. }), "{row:?}");
+    assert_eq!(row.outdated.len(), 1, "{row:?}");
+
+    // What is still true needs no word, and what is not known still fails.
+    let row = run(Damage::Moved, seen(LATE)).expect("ffmpeg was there");
+    assert!(matches!(row.cells[1], Cell::Known { .. }), "{row:?}");
+    assert!(row.outdated.is_empty(), "{row:?}");
+    let row = run(Damage::Changed, seen(LATE)).expect("ffmpeg was there");
+    assert!(matches!(row.cells[1], Cell::Fail { .. }), "{row:?}");
+}
+
 /// A backend can say that it does a job and then fail in it. The mark for that
 /// has some of the words of the failure, and holds for no other.
 #[test]
@@ -419,6 +459,7 @@ fn a_run_that_is_known_to_fail_is_marked_and_does_not_fail_the_suite() {
             backend: "spoiler",
             wrong: Wrong::Run(words),
             reason: "it can't turn pictures",
+            seen_in: None,
         }]
     };
     let Some(row) = run(Damage::Refused, fails("on its side")) else {

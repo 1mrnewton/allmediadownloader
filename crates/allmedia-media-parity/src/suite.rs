@@ -47,6 +47,9 @@ pub struct Row {
     pub cells: Vec<Cell>,
     /// The outputs against each other, when there are two.
     pub compared: Option<Compared>,
+    /// Marks on a program that is not ours which are not true of this release
+    /// of it.
+    pub outdated: Vec<String>,
 }
 
 /// The differences that were let pass, each kind once with an example.
@@ -182,6 +185,12 @@ impl fmt::Display for Parity {
             _ => None,
         });
         section(f, "known to be wrong", known)?;
+        let outdated = self.rows.iter().flat_map(|row| &row.outdated);
+        section(
+            f,
+            "known to be wrong, and right here",
+            outdated.cloned().collect(),
+        )?;
         let unsupported = each(&|cell| match cell {
             Cell::Unsupported { reason } => Some(reason.clone()),
             _ => None,
@@ -323,6 +332,7 @@ fn row(job: &Job, report: &Report, sources: &Sources, probe: Option<&Ffprobe>) -
     let mut read: Vec<Read<'_>> = Vec::new();
     // Those that are known to write nothing.
     let mut absent = Vec::new();
+    let mut outdated = Vec::new();
     let mut cells = Vec::new();
     for backend in report.backends() {
         let cell = match (
@@ -351,7 +361,8 @@ fn row(job: &Job, report: &Report, sources: &Sources, probe: Option<&Ffprobe>) -
                 Some(probe) => match probe.read(&output.path) {
                     Err(why) => Cell::Fail { why },
                     Ok(reading) => {
-                        let cell = against_inputs(job, backend, &reading, sources, probe);
+                        let cell =
+                            against_inputs(job, backend, &reading, sources, probe, &mut outdated);
                         read.push(Read {
                             backend,
                             output,
@@ -379,6 +390,7 @@ fn row(job: &Job, report: &Report, sources: &Sources, probe: Option<&Ffprobe>) -
         job: job.name,
         cells,
         compared,
+        outdated,
     }
 }
 
@@ -389,6 +401,7 @@ fn against_inputs(
     got: &Reading,
     sources: &Sources,
     probe: &Ffprobe,
+    outdated: &mut Vec<String>,
 ) -> Cell {
     let found = expected(job, sources, probe).and_then(|expected| {
         let (inputs, output) = (Side::wanted("the inputs", &expected), Side::new("it", got));
@@ -406,17 +419,28 @@ fn against_inputs(
         };
     }
     for entry in &known {
-        if let Some(gone) = outdated(entry, &found) {
-            return Cell::Fail {
-                why: format!(
-                    "it is said to {gone} (\"{}\"), and it does not any more: take that out of \
-                     the job",
-                    entry.reason
-                ),
-            };
+        let Some(gone) = no_longer(entry, &found) else {
+            continue;
+        };
+        let reason = entry.reason;
+        match entry.seen_in {
+            None => {
+                return Cell::Fail {
+                    why: format!(
+                        "it is said to {gone} (\"{reason}\"), and it does not any more: take \
+                         that out of the job"
+                    ),
+                };
+            }
+            Some(release) => outdated.push(format!(
+                "{} on {backend}: {release} was seen to {gone} (\"{reason}\"), and this one does \
+                 not. That can go from the job when {release} is no longer in use",
+                job.name
+            )),
         }
     }
-    match known.first() {
+    let wrong = |entry: &&&Known| found.differences.iter().any(|d| entry.covers(d.about));
+    match known.iter().find(wrong) {
         Some(entry) => Cell::Known {
             reason: entry.reason,
             seen: found.to_string(),
@@ -429,7 +453,7 @@ fn against_inputs(
 }
 
 /// What a mark says of a backend that is no longer true of this output.
-fn outdated(entry: &Known, found: &Comparison) -> Option<String> {
+fn no_longer(entry: &Known, found: &Comparison) -> Option<String> {
     match entry.wrong {
         Wrong::Run(words) => Some(format!("fail with {words:?}")),
         Wrong::Output(all) => all
