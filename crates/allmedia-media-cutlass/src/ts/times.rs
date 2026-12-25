@@ -348,6 +348,22 @@ impl Line {
         at
     }
 
+    /// When one of the streams ends that goes on in this file, in the times of
+    /// a picture that was decoded at `near`.
+    pub(crate) fn ends(&self, which: Which, file: u64, near: i64) -> Option<i64> {
+        let first = self.spans_near(which, file).into_iter().flatten().next()?;
+        let spans = self.spans[which as usize].iter();
+        let after = spans.filter(|span| span.file > first.file);
+        let mut last = first;
+        for span in after {
+            if last.link(span) != Link::On {
+                break;
+            }
+            last = span;
+        }
+        Some(time::unwrap(last.last, near))
+    }
+
     /// The last time that one of the streams had.
     pub(crate) fn reached(&self, which: Which) -> Option<i64> {
         Some(time::unwrap(self.heard[which as usize]?.time, self.at?))
@@ -514,6 +530,11 @@ impl Times {
                     Part::Pes { .. } => Some(sum?.saturating_add((*lasts)?)),
                     Part::Break => sum,
                 }),
+                next_lasts: self
+                    .waiting
+                    .iter()
+                    .find(|(part, _)| stated(part).is_some())
+                    .and_then(|(_, lasts)| *lasts),
             };
             let Some(holds) = self.holds(&around, line) else {
                 self.waiting.push_front((part, lasts));
@@ -635,10 +656,13 @@ impl Times {
         let may_come = heard.is_some()
             && self.waiting.len() < LINE
             && (is_due(sign.file) || next_file.is_some_and(is_due));
+        let goes_on = line.link(Which::Sound, self.file, sign.file) == Link::On;
         let is_among =
             |slack| line.covers(Which::Sound, sign.file, |sound| sign.is_among(sound, slack));
         match (before, after) {
+            _ if self.is_shown_between(around) => Told::Is(false),
             (Order::Yes, Order::Yes) => Told::Is(true),
+            (Order::Free, _) if self.shown_before(around, line).is_some() => Told::Is(false),
             (Order::Free, Order::Yes | Order::Free) if is_among(NEAR) => Told::Is(true),
             (Order::Yes, Order::Free) if next.is_some() => match (self.at, sound) {
                 (Some(at), Some(sound)) => {
@@ -661,6 +685,12 @@ impl Times {
                 _ => Told::Nothing,
             },
             (Order::No, Order::Free) => Told::Is(false),
+            // The first of a file may be wrong where the clock starts anew.
+            (Order::Yes, Order::No) if around.is_new_file && !goes_on => match around.next_sign {
+                _ if may_come => Told::Later,
+                Some(next) => is_the_right_first(sign, &next, sound, around.after),
+                None => Told::Nothing,
+            },
             (Order::Yes, Order::No) => match self.at.zip(next) {
                 Some((at, next)) => self.is_the_right_one(at, next, around),
                 None => Told::Nothing,
@@ -681,6 +711,32 @@ impl Times {
             }
             _ => Told::Nothing,
         }
+    }
+
+    /// Whether a picture would be decoded after it is shown and after the next
+    /// one, and is shown between its neighbours. Then only the time it is
+    /// decoded at is wrong.
+    fn is_shown_between(&self, around: &Around) -> bool {
+        let Some(((at, next), show)) = self.at.zip(around.next).zip(around.sign.show) else {
+            return false;
+        };
+        let is_late = |than: u64| distance(than, around.time) > ROUNDING;
+        is_late(show)
+            && is_late(next)
+            && distance(at, show) >= -ROUNDING
+            && distance(show, next) >= -SECOND
+    }
+
+    /// When the first picture of a clock is shown, if that is before it is
+    /// decoded and nearer to where the sound starts. Then the other is wrong.
+    fn shown_before(&self, around: &Around, line: &Line) -> Option<u64> {
+        let sound = line.span(Which::Sound, around.sign.file)?.first;
+        let is_first = self.at.is_none() || around.is_new_file;
+        let show = around.sign.show.filter(|_| is_first)?;
+        let is_before = distance(show, around.time) > ROUNDING;
+        let is_nearer = distance(sound, show).abs() < around.sign.is_off(sound);
+        let is_in_order = around.next.is_none_or(|next| distance(show, next) >= 0);
+        (is_before && is_nearer && is_in_order).then_some(show)
     }
 
     /// Which of two times in one file is right that are the wrong way round,
@@ -707,25 +763,37 @@ impl Times {
     }
 
     /// Whether the time of sound is right, as far as the lengths of the sound
-    /// say. That is asked only at the start of a stream.
+    /// say. That is asked only at the start of a stream, and of a file whose
+    /// sound does not go on from the last.
     fn holds_by_lengths(&self, around: &Around) -> Told {
-        let (None, Some(lasts), Some(next)) = (self.at, around.lasts, around.next) else {
+        let (Some(lasts), Some(next)) = (around.lasts, around.next) else {
             return Told::Nothing;
         };
-        let fits = |from, to, lasts: i64| (distance(from, to) - lasts).abs() <= ROUNDING;
-        if fits(around.time, next, lasts) {
+        let begins = moved(next, -lasts);
+        if !self.may_start(around, begins) || !self.may_start(around, around.time) {
+            return Told::Nothing;
+        }
+        if fits(begins, around.time) {
             return Told::Is(true);
         }
         match around.after {
             None => Told::Later,
-            // Most have the same length.
             Some(after)
-                if fits(next, after, lasts) && distance(around.time, next).abs() <= NEAR =>
+                if around
+                    .next_lasts
+                    .is_some_and(|l| fits(moved(next, l), after)) =>
             {
                 Told::Is(false)
             }
             Some(_) => Told::Nothing,
         }
+    }
+
+    /// Whether sound with this time does not go on from the last, and need
+    /// not.
+    fn may_start(&self, around: &Around, time: u64) -> bool {
+        let due = self.at.zip(self.step).map(|(at, step)| moved(at, step));
+        (self.at.is_none() || around.is_new_file) && !due.is_some_and(|due| fits(due, time))
     }
 
     /// Whether a time is right, by those before and after it in the same
@@ -902,14 +970,34 @@ impl Times {
     /// A PES packet whose time is wrong, with the one it may have had.
     fn mended(&mut self, pes: RawPes, short: bool, around: &Around, line: &mut Line) -> Part<Pes> {
         let step = self.step.unwrap_or(USUAL);
+        if let (Which::Sound, Some(next), Some(lasts)) = (self.which, around.next, around.lasts) {
+            // The next one says when this one was, if a clock starts here.
+            let begins = moved(next, -lasts);
+            if self.may_start(around, begins) {
+                self.goes_to(begins, pes.position);
+                self.step = Some(lasts);
+                let at = Some(line.place(begins));
+                let pes = with(pes, at, at);
+                return Part::Pes { pes, short };
+            }
+        }
         let far = self
             .at
             .zip(around.next)
             .filter(|(at, next)| self.which == Which::Picture && !follows(*at, *next))
             .and_then(|(at, next)| self.far_from_both(at, next, around));
+        let shown = self.shown_before(around, line);
+        // The next one may have a clock of its own, and this one the last's.
+        let file = around.sign.file;
+        let link = |from, to| line.link(Which::Sound, from, to);
+        let is_last = self.which == Which::Picture
+            && link(self.file, file) == Link::On
+            && (around.next_sign).is_some_and(|next| link(file, next.file) == Link::Back);
         let time = match (self.at, around.next) {
+            _ if self.which == Which::Picture && shown.is_some() => shown.unwrap_or(around.time),
             (Some(at), Some(_)) if far.is_some() => far.unwrap_or(at),
             (Some(at), None) => moved(at, step),
+            (Some(at), _) if is_last => moved(at, step),
             (Some(at), Some(next)) if follows(at, next) => {
                 let between = distance(at, next);
                 let step = if step < between { step } else { between / 2 };
@@ -1036,6 +1124,8 @@ struct Around {
     is_new_file: bool,
     /// How long what has this time lasts, where that is known.
     lasts: Option<i64>,
+    /// The same of the next, when that is here.
+    next_lasts: Option<i64>,
 }
 
 /// The time by which PES packets are in order: when their contents are
@@ -1045,6 +1135,11 @@ fn stated(part: &Part<RawPes>) -> Option<u64> {
         Part::Pes { pes, .. } => pes.dts.or(pes.pts),
         Part::Break => None,
     }
+}
+
+/// Whether two times of sound are the same but for their rounding.
+fn fits(a: u64, b: u64) -> bool {
+    distance(a, b).abs() <= ROUNDING
 }
 
 /// Whether one time may come next after another.
@@ -1131,8 +1226,6 @@ mod tests {
                     let got = placed(which, &times);
                     for (number, at) in got.iter().enumerate() {
                         let off = match at {
-                            // Nothing says when the first sound was.
-                            -2 if number == 0 && wrong == 0 => 0,
                             // Sound goes on from the sound before it.
                             -1 => {
                                 assert_eq!(which, Which::Sound);
@@ -1178,7 +1271,7 @@ mod tests {
             let got = placed(Which::Picture, &[far, 3000, 6000, 9000]);
             assert_eq!(got, [0, 3000, 6000, 9000]);
             let got = placed(Which::Sound, &[far, 3000, 6000, 9000]);
-            assert_eq!(got, [-2, 3000, 6000, 9000]);
+            assert_eq!(got, [0, 3000, 6000, 9000]);
         }
     }
 

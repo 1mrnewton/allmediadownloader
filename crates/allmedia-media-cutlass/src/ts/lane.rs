@@ -266,6 +266,10 @@ impl Lane {
             }
             match (&mut self.media, part) {
                 (Media::Picture(picture), Part::Pes { pes, short: false }) => {
+                    if let Some((file, decode)) = picture.last() {
+                        let sound = common.line.ends(Which::Sound, file as u64, decode);
+                        picture.sound_ends(sound);
+                    }
                     picture.push(pes, out)?;
                 }
                 (Media::Picture(picture), Part::Pes { pes, .. }) => {

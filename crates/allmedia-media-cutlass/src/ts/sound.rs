@@ -139,12 +139,14 @@ impl Sound {
     }
 
     /// How long the frames last that start in a PES packet, in ticks of the
-    /// stream's clock, as far as its settings are known.
+    /// stream's clock, as far as its settings are known. Before anything is,
+    /// they are those of the first frame that another one, or the end, follows.
     pub(crate) fn lasts(&self, payload: &[u8]) -> Option<i64> {
-        let rate = i64::from(self.settings?.rate);
+        let settings = self.settings.or_else(|| first(payload))?;
+        let rate = i64::from(settings.rate);
         let like = |at: usize| {
             let header = payload.get(at..).and_then(adts::header);
-            header.filter(|header| self.is_like(header))
+            header.filter(|header| alike(header) == settings.header)
         };
         // The first that another one, or the end, follows.
         let mut at = 0;
@@ -323,6 +325,25 @@ fn alike(header: &adts::Header) -> adts::Header {
     }
 }
 
+/// The settings of the first frame in a PES packet.
+fn first(payload: &[u8]) -> Option<Settings> {
+    let mut at = next(payload, 0);
+    while at < payload.len() {
+        let settings = adts::header(&payload[at..]).and_then(|header| {
+            let settings = Settings::of(&header).ok()?;
+            let rest = payload.get(at + header.frame_len..)?;
+            let is_one = rest.is_empty()
+                || adts::header(rest).is_some_and(|next| alike(&next) == settings.header);
+            is_one.then_some(settings)
+        });
+        if settings.is_some() {
+            return settings;
+        }
+        at = next(payload, at + 1);
+    }
+    None
+}
+
 /// Whether the first thing in a PES packet is a whole frame of this sound,
 /// and the end of the packet or another frame comes after it.
 fn starts_frame(payload: &[u8], settings: Option<Settings>) -> bool {
@@ -435,7 +456,10 @@ mod tests {
         assert_eq!(sound.lasts(&whole[20..140]), Some(2 * 1920));
         assert_eq!(sound.lasts(&whole[..127]), Some(3 * 1920));
         assert_eq!(sound.lasts(&[]), Some(0));
-        assert_eq!(Sound::new(None).lasts(&whole), None);
+        // The settings are not known yet.
+        assert_eq!(Sound::new(None).lasts(&whole), Some(3 * 1920));
+        assert_eq!(Sound::new(None).lasts(&whole[20..]), Some(2 * 1920));
+        assert_eq!(Sound::new(None).lasts(&[0xFF, 0, 0xFF]), None);
     }
 
     #[test]

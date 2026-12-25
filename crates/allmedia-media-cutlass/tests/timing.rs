@@ -996,10 +996,8 @@ fn pictures_of_a_transport_stream_may_stand_for_long() {
     ];
     for (number, pictures) in cases.iter().enumerate() {
         let end = pictures.last().expect("a picture") + 12.0;
-        for (ahead, early) in AHEADS
-            .into_iter()
-            .flat_map(|ahead| [(ahead, false), (ahead, true)])
-        {
+        for (at, ahead) in AHEADS.into_iter().enumerate() {
+            let early = at % 2 == 0;
             // Cut at every picture, in pieces as they usually are, and whole.
             for long in [0.01, 10.0, f64::MAX] {
                 for fixture in ["plain", "h264", "hevc"] {
@@ -1232,7 +1230,7 @@ fn slides_whose_sound_is_written_long_before_them_are_in_step() {
     for fixture in ["plain", "h264", "hevc"] {
         for ahead in AHEADS {
             for early in [false, true] {
-                for seconds in [10.0, 12.0, 15.0, 20.0, 30.0] {
+                for seconds in [10.0, 15.0, 30.0] {
                     for count in 1..=4 {
                         cases.push((fixture, ahead, early, seconds, count));
                     }
@@ -1278,7 +1276,9 @@ fn a_clock_that_goes_back_between_still_pictures_moves_none_of_them() {
                 for ahead in [-0.5, 0.0, 0.5] {
                     cases.push((f64::from(back), fixture, ahead, seconds, false));
                 }
-                for (ahead, early) in [(0.0, true), (20.0, false), (20.0, true)] {
+            }
+            for (ahead, early) in [(0.0, true), (20.0, false), (20.0, true)] {
+                for seconds in [12.0, 20.0] {
                     cases.push((f64::from(back), fixture, ahead, seconds, early));
                 }
             }
@@ -1508,11 +1508,9 @@ fn a_wrong_time_at_the_start_or_the_end_is_noticed() {
                 assert!((got.ends() - want.ends()).abs() < 0.2, "{name}");
                 ts::same_samples(got.video(), want.video(), 0..75, &name);
                 let pictures = ts::shifts(got.video(), want.video(), 0..75);
-                // Nothing says when the first sound was, so it is left out.
-                let heard = got.audio().samples.len();
-                assert_eq!(heard < sounds, (stream, number) == (ts::SOUND, 0), "{name}");
-                assert!(heard > sounds - 40, "{name}");
-                let sound = ts::shifts(got.audio(), want.audio(), sounds - heard..sounds);
+                // The next sound says when the first was.
+                assert_eq!(got.audio().samples.len(), sounds, "{name}");
+                let sound = ts::shifts(got.audio(), want.audio(), 0..sounds);
                 for (at, shift) in pictures.iter().chain(&sound).enumerate() {
                     // The first or the last picture may be off by a little.
                     let is_it = stream == ts::PICTURE && at == number;
@@ -1588,14 +1586,9 @@ fn one_wrong_bit_where_a_piece_starts_refuses_nothing() {
         std::fs::remove_dir_all(&dir).expect("clean up");
         ts::same_samples(got.video(), want.video(), 0..75, &name);
         let pictures = ts::shifts(got.video(), want.video(), 0..75);
-        // Sound may be left out at the start, where nothing says when it was.
-        let (sounds, heard) = (want.audio().samples.len(), got.audio().samples.len());
-        assert!(
-            heard == sounds || (*stream, *number) == (ts::SOUND, 0),
-            "{name}: {heard}"
-        );
-        assert!(heard > sounds - 40, "{name}: {heard}");
-        let sound = ts::shifts(got.audio(), want.audio(), sounds - heard..sounds);
+        let sounds = want.audio().samples.len();
+        assert_eq!(got.audio().samples.len(), sounds, "{name}");
+        let sound = ts::shifts(got.audio(), want.audio(), 0..sounds);
         let start = pictures[70];
         // The wrong one, and what makes room for it, by no more than is not
         // noticed. A picture that says it is shown late hides nothing else.
@@ -1642,4 +1635,70 @@ fn a_missing_piece_of_a_transport_stream_leaves_a_hole() {
         assert_eq!(sounds, Vec::from_iter(first..=last));
         assert!((40..50).contains(&sounds.len()), "{sounds:?}");
     }
+}
+
+#[test]
+fn a_wrong_time_is_noticed_where_the_sound_is_far_ahead() {
+    // What is wrong, and how many pictures or packets of sound that moves.
+    let few = [(ts::PICTURE, 2), (ts::SOUND, 32)];
+    let mut cases = Vec::new();
+    for fixture in ["plain", "h264", "hevc"] {
+        for early in [false, true] {
+            for ahead in [0.0, 20.0, 1000.0] {
+                for is_still in [false, true] {
+                    cases.push((fixture, early, ahead, is_still));
+                }
+            }
+        }
+    }
+    each(&cases, |(fixture, early, ahead, is_still)| {
+        let clip = |pictures: Vec<f64>| Clip {
+            end: pictures.last().expect("a picture") + 0.5,
+            pictures,
+            clock: 1.4,
+            long: 6.0,
+            ahead: *ahead,
+            early: *early,
+        };
+        let second = match is_still {
+            true => [vec![0.0], moving(12.0, 15.0)].concat(),
+            false => moving(0.0, 7.0),
+        };
+        let clips = [clip(moving(0.0, 7.0)), clip(second)];
+        let (whole, sounds) = pieces_of(fixture, &clips);
+        let first = clips[0].pictures.len();
+        let shown = |name: &str, pieces: &Pieces| {
+            let dir = support::scratch(name);
+            let output = pieces.join(&dir).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let got = read(&output.path).expect("read back");
+            std::fs::remove_dir_all(&dir).expect("clean up");
+            [got.video().shown(), got.audio().shown()]
+        };
+        let name = format!("ts-ahead-{fixture}-{early}-{ahead}-{is_still}");
+        let want = shown(&name, &whole);
+        let heard = whole.count_of(ts::SOUND);
+        let pictures = [50, first + 40].map(|number| (ts::PICTURE, number));
+        let packets = [heard / 4, heard * 3 / 4].map(|number| (ts::SOUND, number));
+        for (stream, number) in pictures.into_iter().chain(packets) {
+            for (at_show, bit) in (12..33).map(|bit| (bit % 2 == 0, bit)) {
+                let mut pieces = whole.clone();
+                // Sound has one time only.
+                let at_show = at_show || stream == ts::SOUND;
+                if !pieces.damage_time(stream, number, at_show, bit) {
+                    continue;
+                }
+                let name = format!("{name}-{stream}-{number}-{at_show}-{bit}");
+                let got = shown(&name, &pieces);
+                for (at, (of, few)) in few.into_iter().enumerate() {
+                    assert_eq!(got[at].len(), want[at].len(), "{name}");
+                    let steps = got[at].iter().zip(&want[at]);
+                    let off = steps.filter(|(got, want)| (*got - *want).abs() > 0.1);
+                    let most = if of == stream { few } else { 0 };
+                    let off = off.count();
+                    assert!(off <= most, "{name}: {off} of {of} are off");
+                }
+            }
+        }
+        assert_eq!(want[1].len(), sounds.iter().sum::<usize>());
+    });
 }

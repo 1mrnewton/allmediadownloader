@@ -103,6 +103,9 @@ pub(crate) struct Picture {
     /// The latest time that is right and that a picture is shown at, since
     /// the clock last started anew.
     shown: Option<i64>,
+    /// When the sound ends that goes with the last picture, as far as it is
+    /// here.
+    sound: Option<i64>,
 }
 
 impl Picture {
@@ -122,7 +125,19 @@ impl Picture {
             delay: None,
             reordered: false,
             shown: None,
+            sound: None,
         }
+    }
+
+    /// The file of the last picture, and when it is decoded.
+    pub(crate) fn last(&self) -> Option<(usize, i64)> {
+        let last = self.last.as_ref()?;
+        Some((last.frame.file, last.frame.packet.dts))
+    }
+
+    /// Says when the sound ends that goes with that one.
+    pub(crate) fn sound_ends(&mut self, at: Option<i64>) {
+        self.sound = at;
     }
 
     /// Whether a key picture was there with all a player needs for it.
@@ -349,7 +364,7 @@ impl Picture {
             if step < -ROUNDING || (is_new && !is_due && is_before) {
                 // The clock starts anew, and this one says nothing of those
                 // before it.
-                self.close(None);
+                self.close(self.sound);
                 self.shown = None;
             }
             self.pass(decode, out);
