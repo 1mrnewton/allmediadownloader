@@ -170,6 +170,61 @@ async fn a_failure_does_not_wait_until_another_part_is_tried_again() {
     world.clean_up();
 }
 
+/// A stream whose fetcher panics in the middle, when it is told to.
+#[derive(Debug)]
+struct Panics {
+    stream: Arc<dyn StreamFetch>,
+    now: Notify,
+}
+
+impl StreamFetch for Panics {
+    fn fetch<'a>(
+        &'a self,
+        folder: &'a Path,
+        options: FetchOptions,
+    ) -> BoxFuture<'a, Result<Fetched, StreamError>> {
+        Box::pin(async move {
+            tokio::select! {
+                fetched = self.stream.fetch(folder, options) => fetched,
+                () = self.now.notified() => panic!("a fault in the fetcher"),
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_part_that_panics_is_named() {
+    let world = World::new("panics", 3_000_000, Duration::from_millis(40)).await;
+    let panics = Arc::new(Panics {
+        stream: Arc::new(world.assembler.hls(world.request())),
+        now: Notify::new(),
+    });
+    let stream = Part::stream(panics.clone(), vec![aac()]);
+    let assembly = world.merge(vec![world.video(), stream]);
+    let handle = world.assembler.start(assembly, None);
+    let control = handle.control();
+    until_record(&control, |record| stream_pieces(record, 1) > 0).await;
+    panics.now.notify_one();
+    let error = handle.wait().await.expect_err("it panicked");
+    let part = error.part().expect("it is about a part");
+    assert_eq!((part.index, part.role), (1, PartRole::Sound));
+    let AssembleError::Part { cause, .. } = &error else {
+        panic!("{error}");
+    };
+    assert!(matches!(&**cause, PartError::Crashed(crash) if crash.is_panic()));
+    assert_eq!(
+        error.to_string(),
+        "the sound could not be downloaded: the download stopped unexpectedly"
+    );
+    assert_eq!(control.progress().connections, 0, "nothing moves");
+    assert!(stream_pieces(&control.resume_record(), 1) > 0);
+
+    allmedia_assemble::discard(&world.work())
+        .await
+        .expect("removed");
+    world.clean_up();
+}
+
 #[tokio::test]
 async fn a_finish_that_fails_keeps_the_parts() {
     let world = World::new("finish-fails", 1000, Duration::ZERO).await;

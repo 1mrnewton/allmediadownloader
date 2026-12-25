@@ -1,6 +1,6 @@
 //! Starting an assembly, watching it, and its way from parts to one file.
 
-use std::{fmt, future::Future, path::PathBuf, sync::Arc};
+use std::{collections::HashMap, fmt, future::Future, path::PathBuf, sync::Arc};
 
 use allmedia_engine::Engine;
 use allmedia_media::{Container, MediaError, MediaOp, MediaRouter, Progress as Done, Unsupported};
@@ -344,29 +344,36 @@ fn on_disk(folder: &WorkFolder, index: usize, is_stream: bool, saved: Saved) -> 
 /// first that fails stops the others.
 async fn download(run: &Arc<Run>, parts: &[Part]) -> Result<(), AssembleError> {
     let mut running = JoinSet::new();
+    // Which part a task is for: one that panics can't tell.
+    let mut ids = HashMap::new();
     for index in run.shared.incomplete() {
         let part = parts[index].clone();
         let id = PartId::of(index, &part);
         let run = Arc::clone(run);
-        running.spawn(async move {
-            let ended: Result<(), PartError> = match part {
+        let task = running.spawn(async move {
+            match part {
                 Part::File { source, .. } => run.file(index, source).await,
                 Part::Stream { stream, .. } => run.stream(index, stream).await,
-            };
-            ended.map_err(|cause| AssembleError::Part {
-                part: id,
-                cause: Box::new(cause),
-            })
+            }
         });
+        ids.insert(task.id(), id);
     }
     let mut failed = None;
-    while let Some(ended) = running.join_next().await {
-        let ended = ended.map_err(AssembleError::Crashed);
-        if let Err(error) = ended.and_then(|ended| ended) {
-            // What fails after the first was told to stop by then.
-            failed.get_or_insert(error);
-            run.shared.halt();
-        }
+    while let Some(ended) = running.join_next_with_id().await {
+        let (task, cause) = match ended {
+            Ok((_, Ok(()))) => continue,
+            Ok((task, Err(cause))) => (task, cause),
+            Err(crash) => (crash.id(), PartError::Crashed(crash)),
+        };
+        run.shared.halt();
+        let part = ids[&task];
+        // One that crashed did not say that it stands still.
+        run.shared.stand_here(part.index);
+        // What fails after the first was told to stop by then.
+        failed.get_or_insert(AssembleError::Part {
+            part,
+            cause: Box::new(cause),
+        });
     }
     failed.map_or(Ok(()), Err)
 }

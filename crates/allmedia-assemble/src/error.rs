@@ -69,7 +69,8 @@ pub enum AssembleError {
         /// What the system said.
         source: io::Error,
     },
-    /// The task that ran the assembly panicked, or its runtime is gone.
+    /// The task that ran the assembly panicked, or its runtime is gone. A
+    /// part whose task panicked is [`PartError::Crashed`].
     Crashed(JoinError),
 }
 
@@ -81,6 +82,8 @@ pub enum PartError {
     File(EngineError),
     /// The fetcher's error, for a part that is a stream.
     Stream(StreamError),
+    /// The task that downloaded the part panicked.
+    Crashed(JoinError),
 }
 
 impl PartError {
@@ -92,7 +95,7 @@ impl PartError {
             Self::File(EngineError::Net(error)) | Self::Stream(StreamError::Net(error)) => {
                 NetError::is_link_expired(error)
             }
-            Self::File(_) => false,
+            Self::File(_) | Self::Crashed(_) => false,
             Self::Stream(error) => error.is_expired(),
         }
     }
@@ -162,6 +165,8 @@ impl fmt::Display for PartError {
         match self {
             Self::File(error) => error.fmt(f),
             Self::Stream(error) => error.fmt(f),
+            // What a panic says is for a developer, and can hold anything.
+            Self::Crashed(_) => f.write_str("the download stopped unexpectedly"),
         }
     }
 }
@@ -171,6 +176,7 @@ impl Error for PartError {
         match self {
             Self::File(error) => Some(error),
             Self::Stream(error) => Some(error),
+            Self::Crashed(error) => Some(error),
         }
     }
 }
