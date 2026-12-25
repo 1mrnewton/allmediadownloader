@@ -1,13 +1,58 @@
-//! The sandbox the rest of the program sees.
+//! The sandbox the rest of the program sees: an engine on a thread of its own.
 
 use std::fmt;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::thread;
+use std::time::Duration;
 
-use crate::engine::Engine;
+use crate::engine::{Engine, LONGEST_CALL};
 use crate::{JsError, Limits, Value};
 
+/// Stack the sandbox's thread gets on top of [`Limits::stack_bytes`]: room
+/// for the engine's own functions below the point where it stops a script.
+const STACK_HEADROOM: usize = 512 * 1024;
+
+/// One thing the sandbox's thread is asked to do.
+enum Request {
+    Eval(String),
+    Run(String),
+    Call { name: String, arguments: Vec<Value> },
+}
+
+type Reply = Result<Value, JsError>;
+
+/// The two ends of the conversation with the sandbox's thread. Dropping
+/// them is how the thread is told to finish.
+struct Worker {
+    requests: Sender<Request>,
+    replies: Receiver<Reply>,
+}
+
 /// An isolated JavaScript engine for running untrusted scripts.
+///
+/// Each sandbox has its own engine, its own globals and its own thread;
+/// two sandboxes share nothing. A script gets the JavaScript language and
+/// nothing else: there is no way from inside to open a file, reach the
+/// network, start a process or load a module.
+///
+/// # Calls block
+///
+/// [`eval`](Self::eval), [`run`](Self::run) and [`call`](Self::call) wait
+/// for the script, for as long as [`Limits::time_per_call`]. From async code,
+/// call them on a blocking thread (`spawn_blocking` or the like), not on the
+/// executor. The sandbox can be sent to another thread between calls.
+///
+/// # After a limit
+///
+/// Once a call returns [`JsError::TimeLimit`] or [`JsError::MemoryLimit`]
+/// the sandbox is poisoned: the script was cut off somewhere in the middle
+/// and its state means nothing any more, so the engine is thrown away and
+/// every later call returns [`JsError::Poisoned`]. Create a new sandbox; it
+/// is cheap. Any other error, including a script's own exception and a stack
+/// overflow, leaves the sandbox usable.
 pub struct Sandbox {
-    engine: Engine,
+    /// `None` once the sandbox is poisoned.
+    worker: Option<Worker>,
     limits: Limits,
 }
 
@@ -15,28 +60,50 @@ impl fmt::Debug for Sandbox {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Sandbox")
             .field("limits", &self.limits)
-            .finish_non_exhaustive()
+            .field("poisoned", &self.is_poisoned())
+            .finish()
     }
 }
 
 impl Sandbox {
-    /// Creates a sandbox with its own engine and its own globals.
+    /// Creates a sandbox with its own engine, its own globals and its own
+    /// thread.
     ///
     /// # Errors
     ///
-    /// [`JsError::MemoryLimit`] when the engine itself cannot be allocated,
-    /// which only happens when the whole process is out of memory.
+    /// [`JsError::MemoryLimit`] when the engine or its thread cannot be
+    /// created, which only happens when the whole process is out of memory
+    /// or threads.
     pub fn new(limits: Limits) -> Result<Self, JsError> {
-        Ok(Self {
-            engine: Engine::new(limits)?,
-            limits,
-        })
+        let (requests, inbox) = mpsc::channel();
+        let (outbox, replies) = mpsc::channel();
+        thread::Builder::new()
+            .name("allmedia-js".to_owned())
+            .stack_size(limits.engine_stack_bytes() + STACK_HEADROOM)
+            .spawn(move || serve(limits, &inbox, &outbox))
+            .map_err(|_| JsError::MemoryLimit)?;
+        // The thread's first word says whether the engine came up.
+        match replies.recv() {
+            Ok(Ok(_)) => Ok(Self {
+                worker: Some(Worker { requests, replies }),
+                limits,
+            }),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(JsError::MemoryLimit),
+        }
     }
 
     /// The limits this sandbox was created with.
     #[must_use]
     pub fn limits(&self) -> Limits {
         self.limits
+    }
+
+    /// True once a call has hit the time or memory limit. A poisoned sandbox
+    /// answers every call with [`JsError::Poisoned`].
+    #[must_use]
+    pub fn is_poisoned(&self) -> bool {
+        self.worker.is_none()
     }
 
     /// Runs `source` as a script and returns its last value, the way a
@@ -48,9 +115,10 @@ impl Sandbox {
     /// # Errors
     ///
     /// Any [`JsError`]. A script whose last value cannot be copied out (a
-    /// function, say) fails with [`JsError::Conversion`] even though it ran.
+    /// function, say) fails with [`JsError::Conversion`] even though it ran;
+    /// use [`run`](Self::run) when the value does not matter.
     pub fn eval(&mut self, source: &str) -> Result<Value, JsError> {
-        self.engine.eval(source)
+        self.ask(Request::Eval(source.to_owned()))
     }
 
     /// Runs `source` as a script and ignores its last value. This is the way
@@ -61,7 +129,7 @@ impl Sandbox {
     ///
     /// Any [`JsError`] except [`JsError::Conversion`].
     pub fn run(&mut self, source: &str) -> Result<(), JsError> {
-        self.engine.run(source)
+        self.ask(Request::Run(source.to_owned())).map(drop)
     }
 
     /// Calls a function an earlier [`eval`](Self::eval) or
@@ -82,6 +150,101 @@ impl Sandbox {
     /// not refer to a function, and otherwise any [`JsError`] except
     /// [`JsError::Syntax`].
     pub fn call(&mut self, function_name: &str, arguments: &[Value]) -> Result<Value, JsError> {
-        self.engine.call(function_name, arguments)
+        self.ask(Request::Call {
+            name: function_name.to_owned(),
+            arguments: arguments.to_vec(),
+        })
+    }
+
+    /// Hands a request to the sandbox's thread and waits for the answer,
+    /// but not for ever.
+    fn ask(&mut self, request: Request) -> Reply {
+        let Some(worker) = &self.worker else {
+            return Err(JsError::Poisoned);
+        };
+        let reply = if worker.requests.send(request).is_ok() {
+            worker
+                .replies
+                .recv_timeout(patience(self.limits.time_per_call))
+        } else {
+            Err(RecvTimeoutError::Disconnected)
+        };
+        let reply = match reply {
+            Ok(reply) => reply,
+            // The engine did not stop the script in time. That happens when
+            // the script sits inside a single built-in operation that never
+            // looks at the clock. Nothing can stop a thread from outside, so
+            // the thread is left to finish on its own and frees the engine
+            // then; the caller gets its answer now.
+            Err(RecvTimeoutError::Timeout) => Err(JsError::TimeLimit),
+            // The thread is gone without an answer: it panicked.
+            Err(RecvTimeoutError::Disconnected) => Err(JsError::Poisoned),
+        };
+        if reply
+            .as_ref()
+            .is_err_and(|error| error.is_limit() || *error == JsError::Poisoned)
+        {
+            // Dropping the channel ends tells the thread to finish.
+            self.worker = None;
+        }
+        reply
+    }
+}
+
+/// How long a caller waits for an answer: the script's own time, plus a
+/// margin for the engine to notice, unwind and reply.
+fn patience(time_per_call: Duration) -> Duration {
+    let time = time_per_call.min(LONGEST_CALL);
+    time + (time / 2).clamp(Duration::from_millis(50), Duration::from_secs(1))
+}
+
+/// The life of a sandbox's thread: build the engine, say so, then answer
+/// requests until the sandbox is dropped or a limit is hit.
+fn serve(limits: Limits, requests: &Receiver<Request>, replies: &Sender<Reply>) {
+    let engine = match Engine::new(limits) {
+        Ok(engine) => engine,
+        Err(error) => {
+            let _ = replies.send(Err(error));
+            return;
+        }
+    };
+    if replies.send(Ok(Value::Undefined)).is_err() {
+        return;
+    }
+    while let Ok(request) = requests.recv() {
+        let reply = match request {
+            Request::Eval(source) => engine.eval(&source),
+            Request::Run(source) => engine.run(&source).map(|()| Value::Undefined),
+            Request::Call { name, arguments } => engine.call(&name, &arguments),
+        };
+        let hit_a_limit = reply.as_ref().is_err_and(JsError::is_limit);
+        if replies.send(reply).is_err() || hit_a_limit {
+            break;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sandbox_can_be_sent_to_another_thread() {
+        fn assert_send<T: Send>() {}
+        assert_send::<Sandbox>();
+    }
+
+    #[test]
+    fn patience_is_the_time_limit_plus_a_bounded_margin() {
+        let ms = Duration::from_millis;
+        assert_eq!(patience(Duration::ZERO), ms(50));
+        assert_eq!(patience(ms(10)), ms(60));
+        assert_eq!(patience(ms(200)), ms(300));
+        assert_eq!(patience(Duration::from_secs(2)), Duration::from_secs(3));
+        assert_eq!(patience(Duration::from_secs(60)), Duration::from_secs(61));
+        assert_eq!(
+            patience(Duration::MAX),
+            LONGEST_CALL + Duration::from_secs(1)
+        );
     }
 }

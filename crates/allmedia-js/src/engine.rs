@@ -32,7 +32,7 @@ type Globals = (
 
 /// The longest time a call is ever given, whatever the limits say. It only
 /// matters for a `time_per_call` too large to add to the clock.
-const LONGEST_CALL: Duration = Duration::from_secs(24 * 60 * 60);
+pub(crate) const LONGEST_CALL: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// The clock a running call is measured against. The engine asks it,
 /// through its interrupt hook, whether to go on.
