@@ -3,10 +3,8 @@
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, html,
     types::FileInfo,
-    util::{from_base64, percent_decode},
+    util::{from_base64, name_from_disposition, percent_decode},
 };
-
-use crate::gdrive::name_from_disposition;
 
 const ID: &str = "dropbox";
 
@@ -163,7 +161,7 @@ impl Extractor for Dropbox {
                 return Err(page_error(&page_url, &page, cx.patches()));
             }
             let name = disposition
-                .and_then(|d| name_from_disposition(&d))
+                .and_then(|d| name_from_disposition(d.as_bytes()))
                 .unwrap_or(link.name);
             // Not the address the reply came from: that one soon expires.
             let mut file = FileInfo::new(ID, name, download, url.clone());

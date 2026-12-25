@@ -2,7 +2,7 @@
 
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, host_matches, html,
-    types::FileInfo, util::percent_decode,
+    types::FileInfo, util::name_from_disposition,
 };
 
 const ID: &str = "gdrive";
@@ -89,65 +89,6 @@ fn query(url: &Url, name: &str) -> Option<String> {
     url.query_pairs()
         .find(|(k, v)| k == name && !v.is_empty())
         .map(|(_, v)| v.into_owned())
-}
-
-/// The file name in a `Content-Disposition` value. `filename*=UTF-8''...`
-/// wins over `filename="..."`, which can't carry every character.
-pub(crate) fn name_from_disposition(value: &str) -> Option<String> {
-    let mut plain = None;
-    for param in params(value) {
-        let Some((key, value)) = param.split_once('=') else {
-            continue;
-        };
-        let value = value.trim();
-        match key.trim().to_ascii_lowercase().as_str() {
-            "filename*" => {
-                let mut parts = value.splitn(3, '\'');
-                if let (Some(charset), Some(_language), Some(name)) =
-                    (parts.next(), parts.next(), parts.next())
-                    && charset.eq_ignore_ascii_case("utf-8")
-                    && !name.is_empty()
-                {
-                    return Some(percent_decode(name));
-                }
-            }
-            "filename" => plain = Some(unquote(value)),
-            _ => {}
-        }
-    }
-    plain.filter(|name| !name.is_empty())
-}
-
-/// The `;`-separated parts of a header value; a `;` in quotes doesn't split.
-fn params(value: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let (mut start, mut quoted, mut escaped) = (0, false, false);
-    for (i, c) in value.char_indices() {
-        match c {
-            _ if escaped => escaped = false,
-            '\\' if quoted => escaped = true,
-            '"' => quoted = !quoted,
-            ';' if !quoted => {
-                out.push(&value[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    out.push(&value[start..]);
-    out
-}
-
-fn unquote(value: &str) -> String {
-    let Some(inner) = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) else {
-        return value.to_owned();
-    };
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
-    while let Some(c) = chars.next() {
-        out.extend(if c == '\\' { chars.next() } else { Some(c) });
-    }
-    out
 }
 
 /// Reads the page Google Drive sends instead of a file. For the "can't scan
@@ -328,7 +269,7 @@ async fn ask(cx: &ExtractCx, link: &Url) -> Result<Reply, ExtractError> {
     if let Some(value) = response.headers().get("content-disposition") {
         return Ok(Reply::File(Found {
             link: link.clone(),
-            name: name_from_disposition(&String::from_utf8_lossy(value.as_bytes())),
+            name: name_from_disposition(value.as_bytes()),
             size: response.content_length(),
         }));
     }
@@ -432,30 +373,6 @@ mod tests {
         ] {
             let link = link.replace("{id}", FILE_ID);
             assert_eq!(classify(&url(&link)), None, "{link}");
-        }
-    }
-
-    #[test]
-    fn names_in_headers() {
-        for (value, want) in [
-            ("attachment; filename=\"spam.txt\"", Some("spam.txt")),
-            ("attachment; filename=plain.bin", Some("plain.bin")),
-            (
-                "attachment; filename=\"a; \\\"b\\\".zip\"",
-                Some("a; \"b\".zip"),
-            ),
-            (
-                "attachment; filename=\"caf?.txt\"; filename*=UTF-8''caf%C3%A9%20+1.txt",
-                Some("café +1.txt"),
-            ),
-            (
-                "attachment; filename*=latin1''x%E9; filename=\"x.txt\"",
-                Some("x.txt"),
-            ),
-            ("attachment", None),
-            ("attachment; filename=\"\"", None),
-        ] {
-            assert_eq!(name_from_disposition(value).as_deref(), want, "{value}");
         }
     }
 

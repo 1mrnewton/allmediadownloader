@@ -3,7 +3,7 @@
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Url,
     types::{FileInfo, Playlist, PlaylistEntry},
-    util::{ext_from_url, link, percent_decode},
+    util::{ext_from_url, link, name_from_disposition, percent_decode},
 };
 use serde_json::Value;
 
@@ -225,7 +225,7 @@ pub(crate) async fn probe(cx: &ExtractCx, url: &Url) -> Result<Head, ExtractErro
     let name = response
         .headers()
         .get("content-disposition")
-        .and_then(|v| attachment_name(v.as_bytes()));
+        .and_then(|v| name_from_disposition(v.as_bytes()));
     Ok(Head {
         is_page: name.is_none()
             && header("content-type").is_some_and(|t| t.trim_start().starts_with("text/html")),
@@ -235,31 +235,6 @@ pub(crate) async fn probe(cx: &ExtractCx, url: &Url) -> Result<Head, ExtractErro
         },
         name,
     })
-}
-
-/// The file name in a `Content-Disposition` header. The encoded form
-/// (`filename*=UTF-8''...`) is the exact one when both are there. Some servers
-/// put a name in the plain form as raw UTF-8.
-fn attachment_name(header: &[u8]) -> Option<String> {
-    let header = String::from_utf8_lossy(header);
-    let lower = header.to_ascii_lowercase();
-    let value = |key: &str| lower.find(key).map(|at| header[at + key.len()..].trim());
-    let encoded = value("filename*=").and_then(|v| {
-        let v = v.split(';').next()?.trim().trim_matches('"');
-        Some(percent_decode(v.splitn(3, '\'').nth(2)?))
-    });
-    let plain = || {
-        let v = value("filename=")?;
-        let name = match v.strip_prefix('"') {
-            Some(quoted) => quoted.split('"').next()?,
-            None => v.split(';').next()?.trim(),
-        };
-        Some(name.to_owned())
-    };
-    encoded
-        .filter(|n| !n.is_empty())
-        .or_else(plain)
-        .filter(|n| !n.is_empty())
 }
 
 /// Reads the API's description of a release. No I/O.
@@ -503,34 +478,6 @@ mod tests {
         ] {
             assert_eq!(classify(&url(link)), None, "{link}");
         }
-    }
-
-    #[test]
-    fn names_from_headers() {
-        for (header, name) in [
-            (
-                "attachment; filename=\"a.deb\"; filename*=UTF-8''a%20b.deb",
-                Some("a b.deb"),
-            ),
-            (
-                "attachment;filename*=utf-8''C%2Emp4;filename=\"C.mp4\"",
-                Some("C.mp4"),
-            ),
-            ("attachment; filename=\"a; b.zip\"", Some("a; b.zip")),
-            ("attachment; FileName=a.zip; x=y", Some("a.zip")),
-            ("attachment; filename=\"Übung 1.pdf\"", Some("Übung 1.pdf")),
-            ("attachment; filename=\"\"", None),
-            ("inline", None),
-        ] {
-            assert_eq!(
-                attachment_name(header.as_bytes()).as_deref(),
-                name,
-                "{header}"
-            );
-        }
-        // Bytes that aren't UTF-8 don't cost the encoded name.
-        let header = b"attachment; filename=\"\xDCbung.pdf\"; filename*=UTF-8''%C3%9Cbung.pdf";
-        assert_eq!(attachment_name(header).as_deref(), Some("Übung.pdf"));
     }
 
     fn read(json: &str) -> Result<Extraction, ExtractError> {
