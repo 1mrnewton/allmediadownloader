@@ -161,7 +161,8 @@ impl Handles {
     }
 
     /// Closes one file and forgets that it was written to, because it is
-    /// about to be deleted. Nobody may be using it.
+    /// about to be deleted. A handle somebody still has is of no account any
+    /// more, also if a new file gets the same key.
     pub(super) fn forget(&self, key: Key) {
         let mut state = self.lock();
         state.open.remove(&key);
@@ -190,13 +191,15 @@ impl Deref for Handle<'_> {
 impl Drop for Handle<'_> {
     fn drop(&mut self) {
         let mut state = self.handles.lock();
-        if self.writes {
-            // Now and not when it was got: a flush in between may have come
-            // before the bytes.
-            state.written.insert(self.key);
-        }
-        if let Some(open) = state.open.get_mut(&self.key) {
+        let open = state.open.get_mut(&self.key);
+        // Another file, or none, if this one was forgotten meanwhile.
+        if let Some(open) = open.filter(|open| Arc::ptr_eq(&open.file, &self.file)) {
             open.users -= 1;
+            if self.writes {
+                // Now and not when it was got: a flush in between may have
+                // come before the bytes.
+                state.written.insert(self.key);
+            }
         }
         drop(state);
         self.handles.released.notify_all();
@@ -346,6 +349,21 @@ mod tests {
         handles.close_idle();
         drop(handles.get_to_sync(Key::Parts, some_file).unwrap());
         assert!(handles.take_written().is_empty());
+    }
+
+    #[test]
+    fn a_handle_of_a_forgotten_file_does_not_touch_the_next_one() {
+        let handles = Handles::new(4);
+        let get = |write| handles.get(Key::Parts, write, some_file).unwrap().unwrap();
+        let users = || handles.lock().open.get(&Key::Parts).map(|open| open.users);
+        let old = get(true);
+        handles.forget(Key::Parts);
+        let new = get(false);
+        drop(old);
+        assert_eq!(users(), Some(1));
+        assert!(handles.take_written().is_empty());
+        drop(new);
+        assert_eq!(users(), Some(0));
     }
 
     #[test]

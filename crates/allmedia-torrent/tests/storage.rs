@@ -508,6 +508,45 @@ fn the_selection_can_change_while_blocks_are_written() {
 }
 
 #[test]
+fn files_can_be_flushed_while_the_selection_changes() {
+    /// Ends the other threads, also when this one fails.
+    struct Done<'a>(&'a AtomicBool);
+    impl Drop for Done<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    // Each file shares a piece with the next. Selecting them one after the
+    // other deletes the side file and makes a new one, every time.
+    let names: Vec<String> = (0..60).map(|number| format!("{number:02}")).collect();
+    let files: Vec<(&str, usize)> = names.iter().map(|name| (name.as_str(), 20_000)).collect();
+    let torrent = Torrent::new("row", 16 * KIB, &files);
+    let folder = Folder::new();
+    let mut selection = Selection::only([]);
+    let storage = DiskStorage::open(folder.root(), &torrent.info, selection.clone()).unwrap();
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let _done = Done(&done);
+        for _ in 0..3 {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    storage.sync().unwrap();
+                }
+            });
+        }
+        for file in 0..names.len() {
+            selection.set(file, true);
+            storage.set_selection(selection.clone()).unwrap();
+            torrent.fetch_wanted(&storage);
+        }
+    });
+    storage.sync().unwrap();
+    assert!(check(&storage).0.is_all());
+    assert_eq!(folder.files().len(), names.len());
+}
+
+#[test]
 fn a_file_taken_out_keeps_what_it_has() {
     let torrent = three();
     let folder = Folder::new();

@@ -205,6 +205,11 @@ impl Parts {
             .ok_or_else(|| Error::Missing(self.full_path(folder)))
     }
 
+    /// True if the side file is there, as far as is known, and is ours.
+    pub(super) fn is_in_use(&self) -> bool {
+        self.lock().state == State::Ours
+    }
+
     /// True if the bytes of a file are here.
     pub(super) fn is_parked(&self, file: usize) -> bool {
         self.lock().parked.get(file).is_some_and(|parked| *parked)

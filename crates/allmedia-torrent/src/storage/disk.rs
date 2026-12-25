@@ -5,7 +5,7 @@ use std::ffi::OsStr;
 use std::fs::File;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::sync::{PoisonError, RwLock, RwLockReadGuard};
+use std::sync::{Mutex, PoisonError, RwLock, RwLockReadGuard};
 
 use super::handles::{Handle, Handles, Key, read_all_at, write_all_at};
 use super::parts::{Folder, Parts};
@@ -64,6 +64,8 @@ pub struct DiskStorage {
     info_hash: InfoHash,
     pieces: Pieces,
     files: Disk,
+    /// Held while files are flushed.
+    syncing: Mutex<()>,
 }
 
 /// The files, seen as the place where bytes are.
@@ -121,6 +123,7 @@ impl DiskStorage {
             info_hash: info.info_hash(),
             pieces,
             files,
+            syncing: Mutex::new(()),
         })
     }
 
@@ -143,6 +146,9 @@ impl DiskStorage {
     /// Flushes the content of every file written to since the last call from
     /// the memory of the system to the disk itself.
     pub fn sync(&self) -> Result<(), Error> {
+        // One at a time: what another call has taken to flush is not on the
+        // disk before that call is done.
+        let _syncing = self.syncing.lock().unwrap_or_else(PoisonError::into_inner);
         let mut keys: Vec<Key> = self
             .files
             .folder
@@ -361,9 +367,19 @@ impl Disk {
     }
 
     fn sync(&self, key: Key) -> Result<(), Error> {
+        let mut _staying = None;
         let path = match (key, &self.parts) {
             (Key::File(file), _) => self.path(file),
-            (Key::Parts, Some(parts)) => parts.path(),
+            (Key::Parts, Some(parts)) => {
+                // The side file goes when the selection changes. Until it is
+                // flushed it has to stay, and if it is gone already, so is
+                // the need to flush it.
+                _staying = Some(self.selection());
+                if !parts.is_in_use() {
+                    return Ok(());
+                }
+                parts.path()
+            }
             (Key::Parts, None) => return Ok(()),
         };
         let open = || self.folder.root.open_to_write(path);
