@@ -793,6 +793,23 @@ fn run_alone(
     lookup: LookupId,
     alive: &[Contact],
     peer: SocketAddrV4,
+    now: Duration,
+) -> (Vec<(Duration, SocketAddrV4)>, Report) {
+    let answer = |to| {
+        let contact = alive.iter().find(|contact| contact.address == to)?;
+        Some(Reply {
+            values: Some(vec![peer]),
+            ..Reply::new(contact.id)
+        })
+    };
+    run_with(node, lookup, answer, now)
+}
+
+/// The same with whatever `answer` gives for the address that was asked.
+fn run_with(
+    node: &mut Node,
+    lookup: LookupId,
+    answer: impl Fn(SocketAddrV4) -> Option<Reply>,
     mut now: Duration,
 ) -> (Vec<(Duration, SocketAddrV4)>, Report) {
     let mut asked = Vec::new();
@@ -807,11 +824,7 @@ fn run_alone(
                 continue;
             }
             asked.push((now, to));
-            if let Some(contact) = alive.iter().find(|contact| contact.address == to) {
-                let reply = Reply {
-                    values: Some(vec![peer]),
-                    ..Reply::new(contact.id)
-                };
+            if let Some(reply) = answer(to) {
                 let reply = message(&ask.transaction, Body::Reply(reply));
                 node.handle(to, &reply, now);
                 packets.extend(sent(node));
