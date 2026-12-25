@@ -155,9 +155,9 @@ async fn a_playlist_that_never_ends_is_read_up_to_the_limit_and_no_further() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_playlist_that_redirects_to_a_very_long_address_is_refused_unread() {
     // The link is short. The server sends it on to a path of 20 000 bytes,
-    // where a playlist of 2000 relative links waits: resolved, each of them
+    // where a playlist of 1000 relative links waits: resolved, each of them
     // would be as long as that path.
-    let vod = Arc::new(Vod::ts(2000));
+    let vod = Arc::new(Vod::ts(1000));
     let long = format!("/{}/index.m3u8", "d".repeat(20_000));
     let server = Server::start({
         let (vod, long) = (Arc::clone(&vod), long.clone());
@@ -202,7 +202,7 @@ async fn a_playlist_that_redirects_to_a_very_long_address_is_refused_unread() {
         ..Limits::default()
     };
     let fetched = fetch_from(&server, &folder, limits).await.unwrap();
-    assert_eq!(fetched.segments.len(), 2000);
+    assert_eq!(fetched.segments.len(), 1000);
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
@@ -630,7 +630,7 @@ async fn links_that_come_to_too_much_are_refused_before_parsing() {
             assert_eq!(limit, 64 * 1024 * 1024);
             assert_eq!(
                 error.to_string(),
-                "the playlist's links, written out in full, come to more than 67108864 bytes"
+                "the playlist's links, written out in full, take more than 67108864 bytes"
             );
         }
         other => panic!("expected the links to be refused, got {other:?}"),

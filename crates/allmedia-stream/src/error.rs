@@ -62,8 +62,19 @@ pub enum StreamError {
         /// The limit that was passed, in bytes.
         limit: usize,
     },
-    /// The playlist's text and its links, each written out in full, come to
-    /// more than [`Limits::max_resolved_bytes`]. The playlist was not
+    /// A link in the playlist's text is longer than
+    /// [`Limits::max_link_bytes`] as it stands there. The playlist was not
+    /// parsed.
+    ///
+    /// [`Limits::max_link_bytes`]: crate::Limits::max_link_bytes
+    PlaylistLinkTooLong {
+        /// The line the link is on, counted from 1.
+        line: usize,
+        /// The limit that was passed, in bytes.
+        limit: usize,
+    },
+    /// The playlist's text and its links, each written out in full, would
+    /// take more memory than [`Limits::max_resolved_bytes`]. The playlist was not
     /// parsed.
     ///
     /// [`Limits::max_resolved_bytes`]: crate::Limits::max_resolved_bytes
@@ -236,9 +247,13 @@ impl fmt::Display for StreamError {
                 f,
                 "the link of {piece} or of its key is longer than {limit} bytes"
             ),
+            Self::PlaylistLinkTooLong { line, limit } => write!(
+                f,
+                "the link on line {line} of the playlist is longer than {limit} bytes"
+            ),
             Self::LinksTooLarge { limit } => write!(
                 f,
-                "the playlist's links, written out in full, come to more than {limit} bytes"
+                "the playlist's links, written out in full, take more than {limit} bytes"
             ),
             Self::TooManySegments { limit } => {
                 write!(f, "the playlist has more than {limit} segments")

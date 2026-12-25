@@ -15,17 +15,19 @@ pub struct Limits {
     /// and as it is after redirects, and the link of every piece. The
     /// default is 8 KiB. A server decides where a playlist redirects to,
     /// and every relative link in the playlist is resolved against that
-    /// address. The link of a piece's key has the same limit.
+    /// address. The link of a piece's key has the same limit, and so has
+    /// every link in the playlist's text, before the playlist is parsed.
     pub max_link_bytes: usize,
-    /// The most bytes a playlist may come to once every link in it is
-    /// written out in full: its text, and for each line that holds a link
-    /// the playlist's address and the link. The default is 64 MiB.
+    /// The most memory a playlist may take once every link in it is written
+    /// out in full, in bytes: twice its text, and for each line that holds a
+    /// link twice the playlist's address and the link, because a text that
+    /// grows gets up to twice the room it needs. The default is 64 MiB.
     ///
-    /// This is the bound on memory. A short relative link takes as much of
-    /// it as the address it is resolved against, so a playlist at a long
-    /// address may list fewer segments: at the default, 100 000 with an
-    /// address of up to about 600 bytes. It is counted from the text, before
-    /// the playlist is parsed, and errs upwards.
+    /// A short relative link takes as much of it as the address it is
+    /// resolved against, so a playlist at a long address may list fewer
+    /// segments: at the default, 100 000 with an address of up to about 300
+    /// bytes, its query not counted. It is counted from the text, before the
+    /// playlist is parsed, and errs upwards.
     pub max_resolved_bytes: u64,
     /// The most segments a media playlist may list. The default is 100 000:
     /// almost a week of six-second segments.
