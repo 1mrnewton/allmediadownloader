@@ -53,15 +53,19 @@
 //! - Pieces from different files of the input are never taken together.
 //! - Inside a file, a piece goes with the one before it or with the one after
 //!   it, whichever starts nearer to it in time, and with the one before it
-//!   when there is little between them. Both can look the same only when a
-//!   file has a track missing at its start and its clock steps back by just
-//!   the length of a piece. Then the wrong one may be taken, until a step of
-//!   another length tells them apart.
+//!   when there is little between them. Both look the same where a piece
+//!   lacks a track and the clock steps back by just the length of a piece
+//!   ([`ROUNDING`] more or less) at the next. Then the wrong one may be
+//!   taken, until the clock goes on or steps by another length.
 //!
-//! If the tracks are not cut at the same moment,
-//! samples from before a break can be taken together with samples from after
-//! it. A break of one to ten seconds is then closed up in two steps, which
-//! keeps picture and sound in step and costs a pause as long as the break.
+//! If the tracks are not cut at the same moment, samples from before a break
+//! can be taken together with samples from after it, and get one correction
+//! although they need two. A break of one to ten seconds is then closed up
+//! in two steps. **The pieces around it are out of step** by up to the
+//! length of the break, the output gets a pause as long, and from the next
+//! piece that starts after the break in both tracks on they are in step
+//! again. To do better, the copy would have to read on to where the other
+//! track breaks.
 //!
 //! The first sample of every track in a piece has to be known, so the copy
 //! keeps samples in memory until it is, or until the piece is over. When it
@@ -885,24 +889,37 @@ mod tests {
     }
 
     #[test]
-    fn pieces_of_one_track_cut_apart_keep_one_correction_over_a_break() {
+    fn pieces_of_one_track_cut_apart_are_out_of_step_around_a_break() {
         // The clock steps back by 5 s. The sound that follows the first
         // picture after it is still from before.
-        let mut clock = clock();
-        for (track, from) in [
-            (PICTURE, 10_000),
-            (SOUND, 9500),
-            (PICTURE, 5500),
-            (SOUND, 10_000),
-            (PICTURE, 6000),
-            (SOUND, 5500),
-        ] {
-            piece(&mut clock, &[(track, from, from + 500)]);
-        }
-        let found: Vec<_> = (0..6).map(|number| off(&mut clock, number, true)).collect();
+        let pieces = [
+            (0, PICTURE, 10_000),
+            (0, SOUND, 9500),
+            (0, PICTURE, 5500),
+            (0, SOUND, 10_000),
+            (0, PICTURE, 6000),
+            (0, SOUND, 5500),
+            (0, PICTURE, 6500),
+            (0, SOUND, 6000),
+            (0, PICTURE, 7000),
+            (0, SOUND, 6500),
+        ];
+        let found = one_by_one(&pieces);
         // Closed up in two steps, ten seconds in all.
-        let wanted = [0, 0, -5000, -5000, -10_000, -10_000];
-        assert_eq!(found, wanted.map(Some));
+        let [before, between, after] = [0, -5000, -10_000];
+        assert_eq!(found[..2], [before; 2]);
+        assert_eq!(found[2..4], [between; 2]);
+        assert_eq!(found[4..], [after; 6]);
+
+        // How much later the sound of a moment is placed than its picture.
+        let apart = |picture: usize, sound: usize| {
+            assert_eq!(pieces[picture].2, pieces[sound].2, "the same moment");
+            found[picture] - found[sound]
+        };
+        assert_eq!(apart(0, 3), 5000, "the last before the break");
+        assert_eq!(apart(2, 5), 5000, "the first after it");
+        assert_eq!(apart(4, 7), 0);
+        assert_eq!(apart(6, 9), 0);
     }
 
     #[test]
