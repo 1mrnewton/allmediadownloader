@@ -23,19 +23,13 @@ impl MainView {
         // "45%  ·  120 MB of 270 MB  ·  8 connections"
         let mut meta: Vec<String> = Vec::new();
         match (&job.state, job.total) {
-            (JobState::Completed, Some(total)) => meta.push(format::bytes(total)),
+            (JobState::Completed, Some(total)) => meta.push(format::size(total)),
             (JobState::Failed { reason }, _) => meta.push(reason.clone()),
             (_, Some(total)) => {
-                if let Some(f) = fraction {
-                    meta.push(format!("{:.0}%", f * 100.0));
-                }
-                meta.push(format!(
-                    "{} of {}",
-                    format::bytes(job.downloaded),
-                    format::bytes(total)
-                ));
+                meta.push(format::percent(job.downloaded, total));
+                meta.push(format::of_total(job.downloaded, total));
             }
-            (_, None) if job.downloaded > 0 => meta.push(format::bytes(job.downloaded)),
+            (_, None) if job.downloaded > 0 => meta.push(format::size(job.downloaded)),
             _ => {}
         }
         if row.connections > 1 && job.state == JobState::Downloading {
@@ -136,7 +130,7 @@ impl MainView {
                                         div()
                                             .text_xs()
                                             .text_color(theme::text_tertiary())
-                                            .child(format!("{} left", format::eta(eta))),
+                                            .child(format::time_left(eta)),
                                     )
                                 },
                             ),

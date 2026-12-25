@@ -1,33 +1,78 @@
-//! Human-readable sizes, speeds and times.
+//! How numbers are written: sizes, speeds, percentages, times and counts.
+//! One place, so the same value reads the same everywhere in the window.
+//!
+//! A value and its unit are separated by one ordinary space. The cells that
+//! show them do not wrap, so the two never part.
 
-pub(crate) fn bytes(n: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    if n < 1024 {
-        return format!("{n} B");
+const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+const STEP: f64 = 1024.0;
+
+/// A size in units of 1024: whole numbers under 1 KB, three significant
+/// digits from there up. `512 B`, `1.50 KB`, `23.8 MB`, `700 MB`, `1.42 GB`.
+pub(crate) fn size(bytes: u64) -> String {
+    let (value, unit) = scaled(bytes);
+    if unit == 0 {
+        return format!("{bytes} B");
     }
-    let mut value = n as f64;
+    format!("{} {}", three_digits(value), UNITS[unit])
+}
+
+/// `bytes` as a value below 1024 and the index of its unit. A value that
+/// would round up to 1024 moves to the next unit, so "1024 KB" is never
+/// written.
+fn scaled(bytes: u64) -> (f64, usize) {
+    let mut value = bytes as f64;
     let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
-        value /= 1024.0;
+    while unit < UNITS.len() - 1 && value.round() >= STEP {
+        value /= STEP;
         unit += 1;
     }
-    let digits = if value < 10.0 {
-        2
-    } else if value < 100.0 {
-        1
+    (value, unit)
+}
+
+/// Three significant digits: `1.50`, `23.8`, `700`. From 1000 to 1023 a
+/// whole number has four.
+fn three_digits(value: f64) -> String {
+    // The thresholds are where rounding to the shorter form carries over:
+    // 9.996 is "10.0", not "10.00".
+    if value < 9.995 {
+        format!("{value:.2}")
+    } else if value < 99.95 {
+        format!("{value:.1}")
     } else {
-        0
-    };
-    format!("{value:.digits$} {}", UNITS[unit])
+        format!("{value:.0}")
+    }
 }
 
+/// A size per second: `2.86 MB/s`, `310 KB/s`.
 pub(crate) fn speed(bytes_per_sec: u64) -> String {
-    format!("{}/s", bytes(bytes_per_sec))
+    format!("{}/s", size(bytes_per_sec))
 }
 
-pub(crate) fn eta(secs: u64) -> String {
-    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
-    if h > 0 {
+/// Progress in bytes, each side with its own unit: `584 MB of 1.42 GB`.
+pub(crate) fn of_total(done: u64, total: u64) -> String {
+    format!("{} of {}", size(done), size(total))
+}
+
+/// A whole percentage with no space: `41%`. `<1%` when something has arrived
+/// but less than one percent, and never `100%` before the last byte.
+pub(crate) fn percent(done: u64, total: u64) -> String {
+    if done >= total {
+        return "100%".to_owned();
+    }
+    match u128::from(done) * 100 / u128::from(total) {
+        0 if done > 0 => "<1%".to_owned(),
+        whole => format!("{whole}%"),
+    }
+}
+
+/// A length of time in two units at most, the second padded to two digits:
+/// `45s`, `4m 52s`, `1h 02m`, `2d 03h`.
+pub(crate) fn duration(secs: u64) -> String {
+    let (d, h, m, s) = (secs / 86_400, secs / 3600 % 24, secs / 60 % 60, secs % 60);
+    if d > 0 {
+        format!("{d}d {h:02}h")
+    } else if h > 0 {
         format!("{h}h {m:02}m")
     } else if m > 0 {
         format!("{m}m {s:02}s")
@@ -36,24 +81,148 @@ pub(crate) fn eta(secs: u64) -> String {
     }
 }
 
+/// Time left, as a row writes it: `4m 52s left`.
+pub(crate) fn time_left(secs: u64) -> String {
+    format!("{} left", duration(secs))
+}
+
+/// A whole number with a comma between thousands: `1,204`.
+pub(crate) fn count(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// A count with its noun, singular or plural: `1 item`, `1,204 items`.
+pub(crate) fn items(n: usize) -> String {
+    let noun = if n == 1 { "item" } else { "items" };
+    format!("{} {noun}", count(n))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * KB;
+    const GB: u64 = 1024 * MB;
+    const TB: u64 = 1024 * GB;
+
     #[test]
-    fn sizes() {
-        assert_eq!(bytes(0), "0 B");
-        assert_eq!(bytes(1023), "1023 B");
-        assert_eq!(bytes(1536), "1.50 KB");
-        assert_eq!(bytes(70 * 1024 * 1024), "70.0 MB");
-        assert_eq!(bytes(300 * 1024 * 1024 * 1024), "300 GB");
-        assert_eq!(speed(2048), "2.00 KB/s");
+    fn sizes_under_one_kilobyte_are_whole_bytes() {
+        assert_eq!(size(0), "0 B");
+        assert_eq!(size(512), "512 B");
+        assert_eq!(size(1023), "1023 B");
     }
 
     #[test]
-    fn times() {
-        assert_eq!(eta(5), "5s");
-        assert_eq!(eta(65), "1m 05s");
-        assert_eq!(eta(3 * 3600 + 120), "3h 02m");
+    fn sizes_have_three_significant_digits() {
+        assert_eq!(size(KB), "1.00 KB");
+        assert_eq!(size(1536), "1.50 KB");
+        assert_eq!(size(23 * MB + 819 * KB), "23.8 MB");
+        assert_eq!(size(700 * MB), "700 MB");
+        assert_eq!(size(GB + 430 * MB), "1.42 GB");
+        assert_eq!(size(5 * TB + 512 * GB), "5.50 TB");
+    }
+
+    #[test]
+    fn rounding_carries_into_the_next_form_and_the_next_unit() {
+        // 9.999 KB is "10.0 KB", not "10.00 KB".
+        assert_eq!(size(10 * KB - 1), "10.0 KB");
+        // 99.99 MB is "100 MB", not "100.0 MB".
+        assert_eq!(size(100 * MB - 10 * KB), "100 MB");
+        // From 1000 to 1023 of a unit the whole number has four digits.
+        assert_eq!(size(1010 * KB), "1010 KB");
+        // 1023.9 KB is "1.00 MB", not "1024 KB".
+        assert_eq!(size(MB - 100), "1.00 MB");
+        // The largest unit keeps counting.
+        assert_eq!(size(2048 * TB), "2048 TB");
+    }
+
+    #[test]
+    fn one_ordinary_space_stands_before_the_unit() {
+        for (text, unit) in [
+            (size(512), "B"),
+            (size(3 * GB), "GB"),
+            (speed(2 * MB), "MB/s"),
+            (time_left(45), "left"),
+            (items(1204), "items"),
+        ] {
+            let (value, found) = text.rsplit_once(' ').expect("a space");
+            assert_eq!(found, unit, "{text:?}");
+            assert!(!value.ends_with(' '), "{text:?} has two spaces");
+        }
+        // A percentage has none.
+        assert!(!percent(1, 3).contains(' '));
+    }
+
+    #[test]
+    fn speeds_are_sizes_per_second() {
+        assert_eq!(speed(0), "0 B/s");
+        assert_eq!(speed(310 * KB), "310 KB/s");
+        assert_eq!(speed(2 * MB + 880 * KB), "2.86 MB/s");
+    }
+
+    #[test]
+    fn progress_in_bytes_gives_each_side_its_unit() {
+        assert_eq!(of_total(584 * MB, GB + 430 * MB), "584 MB of 1.42 GB");
+        assert_eq!(of_total(0, 300 * KB), "0 B of 300 KB");
+    }
+
+    #[test]
+    fn percentages_are_whole_and_never_early() {
+        assert_eq!(percent(0, 1000), "0%");
+        assert_eq!(percent(1, 1000), "<1%");
+        assert_eq!(percent(9, 1000), "<1%");
+        assert_eq!(percent(10, 1000), "1%");
+        assert_eq!(percent(415, 1000), "41%");
+        // 99.6% is still 99%: 100% means complete.
+        assert_eq!(percent(996, 1000), "99%");
+        assert_eq!(percent(999, 1000), "99%");
+        assert_eq!(percent(1000, 1000), "100%");
+        // An empty file is complete, and huge sizes do not overflow.
+        assert_eq!(percent(0, 0), "100%");
+        assert_eq!(percent(u64::MAX / 2, u64::MAX), "49%");
+    }
+
+    #[test]
+    fn times_have_two_units_and_a_padded_second() {
+        assert_eq!(duration(0), "0s");
+        assert_eq!(duration(45), "45s");
+        assert_eq!(duration(65), "1m 05s");
+        assert_eq!(duration(4 * 60 + 52), "4m 52s");
+        assert_eq!(duration(3600 + 2 * 60 + 59), "1h 02m");
+        assert_eq!(duration(2 * 86_400 + 3 * 3600 + 59 * 60), "2d 03h");
+    }
+
+    #[test]
+    fn time_left_ends_in_the_word() {
+        assert_eq!(time_left(45), "45s left");
+        assert_eq!(time_left(4 * 60 + 52), "4m 52s left");
+        assert_eq!(time_left(3600 + 120), "1h 02m left");
+        assert_eq!(time_left(2 * 86_400 + 3 * 3600), "2d 03h left");
+    }
+
+    #[test]
+    fn counts_separate_thousands() {
+        assert_eq!(count(0), "0");
+        assert_eq!(count(999), "999");
+        assert_eq!(count(1000), "1,000");
+        assert_eq!(count(1204), "1,204");
+        assert_eq!(count(1_234_567), "1,234,567");
+    }
+
+    #[test]
+    fn items_are_singular_or_plural() {
+        assert_eq!(items(0), "0 items");
+        assert_eq!(items(1), "1 item");
+        assert_eq!(items(8), "8 items");
+        assert_eq!(items(1204), "1,204 items");
     }
 }

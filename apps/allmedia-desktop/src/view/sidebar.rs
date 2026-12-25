@@ -103,7 +103,7 @@ impl MainView {
                             d.bg(theme::alpha(gpui::white().into(), 0.06))
                                 .text_color(theme::text_secondary())
                         })
-                        .child(count.to_string()),
+                        .child(format::count(count)),
                 )
             })
     }

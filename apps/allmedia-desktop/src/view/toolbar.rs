@@ -3,7 +3,7 @@
 use gpui::{Context, Focusable, FontWeight, Window, div, prelude::*, px};
 
 use super::{MainView, model::Filter};
-use crate::{theme, ui};
+use crate::{format, theme, ui};
 
 impl MainView {
     pub(super) fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -14,11 +14,7 @@ impl MainView {
             .filter(|r| r.job.state.is_active())
             .count();
         let shown = self.visible.len();
-        let mut subtitle = if shown == 1 {
-            "1 item".to_owned()
-        } else {
-            format!("{shown} items")
-        };
+        let mut subtitle = format::items(shown);
         if active > 0 && self.filter == Filter::All {
             subtitle.push_str(&format!(" · {active} active"));
         }
