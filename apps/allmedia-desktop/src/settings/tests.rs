@@ -189,6 +189,15 @@ impl Harness<'_> {
         })
     }
 
+    /// The first time of the schedule, as its field has it.
+    fn start(&mut self) -> (String, Option<String>) {
+        self.view.read_with(self.cx, |view, cx| {
+            let field = view.start_field(0).read(cx);
+            let error = field.error().map(ToString::to_string);
+            (field.text(cx).to_owned(), error)
+        })
+    }
+
     fn names(&mut self) -> Vec<String> {
         let list = self.values().categories;
         list.into_iter().map(|category| category.name).collect()
@@ -789,6 +798,22 @@ fn the_table_is_off_with_its_checkbox(cx: &mut TestAppContext) {
     window.keys("tab tab");
     assert_eq!(window.focused(), nav);
     assert!(!window.has_open_days());
+}
+
+#[gpui::test]
+fn a_wrong_time_goes_when_the_table_is_switched_off(cx: &mut TestAppContext) {
+    let mut window = open_with(Row::Times, with_times(vec![Slot::NEW]), Vec::new(), cx);
+    window.click("start");
+    window.keys("secondary-a 9 9 tab");
+    let wrong = Some("Enter a time from 00:00 to 23:59.".into());
+    assert_eq!(window.start(), ("99".into(), wrong));
+    // Back to the checkbox, past the days.
+    window.keys("shift-tab shift-tab shift-tab space");
+    assert_eq!(window.changes(), [Change::Scheduled(false)]);
+    assert_eq!(window.start(), ("00:00".into(), None));
+    window.keys("space");
+    assert_eq!(window.changes(), [Change::Scheduled(true)]);
+    assert_eq!(window.start(), ("00:00".into(), None));
 }
 
 #[gpui::test]

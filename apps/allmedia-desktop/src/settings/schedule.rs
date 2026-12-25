@@ -174,7 +174,8 @@ impl SettingsView {
     }
 
     /// Makes the table show the times that are in force. What is being typed
-    /// in a field whose own value is still the same stays there.
+    /// in a field whose own value is still the same stays there, unless the
+    /// table is off: nobody can put it right then.
     pub(super) fn sync_times(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let disabled = !self.values.scheduled;
         self.schedule.rows.truncate(self.values.times.len());
@@ -194,7 +195,7 @@ impl SettingsView {
             for (field, time) in [(&row.start, slot.start), (&row.stop, slot.stop)] {
                 field.update(cx, |field, cx| {
                     let text = time.to_string();
-                    if field.settled() != text {
+                    if disabled || field.settled() != text {
                         field.set_text(&text, window, cx);
                     }
                     field.set_disabled(disabled, cx);
@@ -353,6 +354,11 @@ impl SettingsView {
     #[cfg(test)]
     pub(super) fn has_open_days(&self, ix: usize, cx: &App) -> bool {
         self.schedule.rows[ix].days.read(cx).is_open()
+    }
+
+    #[cfg(test)]
+    pub(super) fn start_field(&self, ix: usize) -> &Entity<Field> {
+        &self.schedule.rows[ix].start
     }
 
     /// The controls of one time, and under them what is wrong with it.
