@@ -66,8 +66,11 @@ impl fmt::Display for VideoCodec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum AudioCodec {
-    /// AAC of the kinds players handle everywhere: LC, HE and HE v2, and the
-    /// older Main, SSR and LTP.
+    /// AAC of the kinds players handle everywhere: LC, and HE and HE v2,
+    /// which are LC with extensions on top. The other kinds that carry the
+    /// name (Main, SSR, LTP, low-delay, xHE-AAC) are not meant: a decoder
+    /// for LC does not play them, so one name for all would promise too
+    /// much.
     Aac,
     Opus,
     Mp3,
@@ -82,11 +85,13 @@ impl AudioCodec {
     /// in any letter case, and the `mp4a` family:
     ///
     /// - `mp4a.40.N` by its audio object type `N`, a number written in
-    ///   digits and nothing else: 1 to 5 and 29 are AAC,
-    ///   34 is MP3. Other types (low-delay AAC, xHE-AAC, ...) are `None`,
-    ///   because a plain AAC decoder cannot play them.
-    /// - `mp4a.66`, `mp4a.67` and `mp4a.68` are AAC as MPEG-2 defines it;
-    ///   `mp4a.69` and `mp4a.6B` are MP3.
+    ///   digits and nothing else: 2 (LC), 5 (HE) and 29 (HE v2) are AAC, 34
+    ///   is MP3. Every other type is `None`, the ones that are AAC by name
+    ///   included: Main, SSR and LTP (1, 3 and 4), low-delay AAC, xHE-AAC.
+    ///   See [`AudioCodec::Aac`] for why.
+    /// - `mp4a.67` is AAC LC as MPEG-2 defines it; `mp4a.69` and `mp4a.6B`
+    ///   are MP3. `mp4a.66` and `mp4a.68` are MPEG-2's Main and SSR, and
+    ///   `None` like their MPEG-4 counterparts.
     /// - `mp4a` and `mp4a.40` with nothing after are read as AAC. Sites
     ///   write them for their AAC tracks, and nothing else is in use under
     ///   that name without its number.
@@ -115,12 +120,12 @@ impl AudioCodec {
                     return None;
                 }
                 match object_type.parse::<u8>().ok()? {
-                    1..=5 | 29 => Self::Aac,
+                    2 | 5 | 29 => Self::Aac,
                     34 => Self::Mp3,
                     _ => return None,
                 }
             }
-            (Some("66" | "67" | "68"), None) => Self::Aac,
+            (Some("67"), None) => Self::Aac,
             (Some("69" | "6b"), None) => Self::Mp3,
             _ => return None,
         };
@@ -169,7 +174,6 @@ mod tests {
             ("mp4a.40.02", AudioCodec::Aac),
             ("mp4a.40.5", AudioCodec::Aac),
             ("mp4a.40.29", AudioCodec::Aac),
-            ("mp4a.40.1", AudioCodec::Aac),
             ("MP4A.40.2", AudioCodec::Aac),
             ("mp4a.67", AudioCodec::Aac),
             ("mp4a", AudioCodec::Aac),
@@ -191,8 +195,16 @@ mod tests {
             "ec-3",
             "mp4a.a5",
             "mp4a.a6",
-            "mp4a.40.42",
+            // AAC by name, but not the AAC every player handles.
+            "mp4a.40.1",
+            "mp4a.40.3",
+            "mp4a.40.4",
+            "mp4a.66",
+            "mp4a.68",
+            "mp4a.40.17",
             "mp4a.40.23",
+            "mp4a.40.39",
+            "mp4a.40.42",
             "mp4a.40.x",
             "mp4a.40.+2",
             "mp4a.40.-2",
