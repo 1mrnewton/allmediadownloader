@@ -8,9 +8,9 @@
 //!   describe its main video.
 //! - Two places share a link.
 //! - The page has one of each: its main video, its only JSON-LD object and
-//!   its only player are one video described in different ways. A player that
-//!   a script fills counts as well: beside one, a second player is not the
-//!   only one, though it may be the only one with a link.
+//!   its only player are one video described in different ways. Objects
+//!   without a link and players that a script fills count as well: beside one,
+//!   a second is not the only one, though it may be the only one with a link.
 //!
 //! In doubt they stay apart. A video that is listed twice does less harm than
 //! the wrong file.
@@ -141,7 +141,7 @@ impl Found {
             && self.links.iter().all(|link| names_a_file(&link.url))
     }
 
-    fn join(&mut self, other: Self) {
+    pub(super) fn join(&mut self, other: Self) {
         self.links.extend(other.links);
         self.about.join(other.about);
     }
