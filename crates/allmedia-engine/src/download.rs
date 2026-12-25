@@ -433,12 +433,6 @@ struct Ctx {
     /// at the pause where the probe had none). Every range response is
     /// checked against it.
     meta: FileMeta,
-    /// The `If-Range` value of every range request: the strong ETag this
-    /// run's probe returned, if it returned one. Never a tag saved at an
-    /// earlier pause: the server asked now may have no ETag for the file (a
-    /// fresh link can lead to another host), and it would answer a tag it
-    /// can't confirm with the whole file.
-    if_range: Option<String>,
 }
 
 /// The request connections use now. `generation` goes up on each refresh,
@@ -448,6 +442,13 @@ struct Current {
     url: Url,
     generation: u64,
     refreshes: u32,
+    /// The `If-Range` value of range requests: the strong ETag this run's
+    /// probe returned, if it returned one. Never a tag saved at an earlier
+    /// pause: the server asked now may have no ETag for the file (a fresh
+    /// link can lead to another host), and it answers a tag it can't
+    /// confirm with the whole file. For the same reason it is dropped when
+    /// a server answers it that way in mid-download ([`FetchError::Unconfirmed`]).
+    if_range: Option<String>,
 }
 
 const MAX_REFRESHES: u32 = 3;
@@ -463,8 +464,16 @@ enum SegmentEnd {
     Yield,
 }
 
+#[derive(Debug)]
 enum FetchError {
-    Expired { generation: u64 },
+    Expired {
+        generation: u64,
+    },
+    /// The server answered `If-Range` with the whole file, but named no
+    /// ETag and nothing else that differs from our file: it has no ETag for
+    /// it, so it couldn't confirm ours. Not a changed file; ask again
+    /// without `If-Range`.
+    Unconfirmed,
     Other(EngineError),
 }
 
@@ -541,16 +550,16 @@ async fn run_segmented(
             url: info.url.clone(),
             generation: 0,
             refreshes: 0,
+            if_range: info
+                .etag
+                .as_deref()
+                .and_then(strong_etag)
+                .map(str::to_owned),
         }),
         file: file.clone(),
         shared: shared.clone(),
         options: opts.clone(),
         meta,
-        if_range: info
-            .etag
-            .as_deref()
-            .and_then(strong_etag)
-            .map(str::to_owned),
     });
 
     let workers: Vec<_> = (0..opts.connections.max(1))
@@ -631,6 +640,12 @@ async fn drive_segment(ctx: &Ctx, idx: SegmentIdx) -> Result<SegmentEnd, EngineE
         match fetch_segment(ctx, idx).await {
             Ok(end) => return Ok(end),
             Err(FetchError::Expired { generation }) => refresh(ctx, generation).await?,
+            // Can't loop: the next request goes out without `If-Range`, and
+            // only an answer to that header ends here.
+            Err(FetchError::Unconfirmed) => {
+                info!("server has no ETag for the file; range requests go on without If-Range");
+                ctx.current.lock().await.if_range = None;
+            }
             // Like IDM: if the server caps connections per client, use fewer
             // instead of failing. Only when another connection is making
             // progress; otherwise this is the only way forward, so retry.
@@ -703,9 +718,14 @@ async fn fetch_segment(ctx: &Ctx, idx: SegmentIdx) -> Result<SegmentEnd, FetchEr
     if seg.is_done() {
         return Ok(SegmentEnd::Done);
     }
-    let (req, url, generation) = {
+    let (req, url, generation, if_range) = {
         let cur = ctx.current.lock().await;
-        (cur.req.clone(), cur.url.clone(), cur.generation)
+        (
+            cur.req.clone(),
+            cur.url.clone(),
+            cur.generation,
+            cur.if_range.clone(),
+        )
     };
 
     let net = &ctx.engine.net;
@@ -713,9 +733,8 @@ async fn fetch_segment(ctx: &Ctx, idx: SegmentIdx) -> Result<SegmentEnd, FetchEr
     // `If-Range` tells the server which version we hold pieces of. If it has
     // another one it answers 200 with the whole file instead of a range from
     // the wrong file.
-    let if_range = ctx.if_range.as_deref();
     let mut builder = probe::build(net, &req, &url, Some(&range));
-    if let Some(tag) = if_range {
+    if let Some(tag) = &if_range {
         builder = builder.header(header::IF_RANGE, tag);
     }
     // Connecting, TLS and the HTTP layer's own retries can take a while, so
@@ -732,7 +751,8 @@ async fn fetch_segment(ctx: &Ctx, idx: SegmentIdx) -> Result<SegmentEnd, FetchEr
         Err(e) => return Err(EngineError::Net(e).into()),
     };
     // Before a single byte of the body is read: is this still our file?
-    check_partial(&res, seg.cursor(), &ctx.meta, if_range.is_some())?;
+    let answer = Answer::of(&res);
+    check_partial(&answer, seg.cursor(), &ctx.meta, if_range.is_some())?;
     debug!(segment = idx, %range, "connection open");
 
     let _active = ActiveGuard::new(&ctx.shared.active);
@@ -800,49 +820,83 @@ async fn flush(ctx: &Ctx, idx: SegmentIdx, buf: &mut Vec<u8>) -> Result<bool, En
     Ok(len < want || ctx.shared.with_table(|t| t.segment(idx).is_done()))
 }
 
+/// What [`check_partial`] looks at in the answer to a range request.
+#[derive(Debug, Default, Clone, Copy)]
+struct Answer<'a> {
+    status: StatusCode,
+    content_range: Option<&'a str>,
+    /// The length of the body, when the server stated it.
+    content_length: Option<u64>,
+    etag: Option<&'a str>,
+    last_modified: Option<&'a str>,
+    date: Option<&'a str>,
+}
+
+impl<'a> Answer<'a> {
+    fn of(res: &'a NetResponse) -> Self {
+        let text = |name: header::HeaderName| res.headers().get(name).and_then(|v| v.to_str().ok());
+        Self {
+            status: res.status(),
+            content_range: text(header::CONTENT_RANGE),
+            content_length: text(header::CONTENT_LENGTH).and_then(|v| v.trim().parse().ok()),
+            etag: text(header::ETAG),
+            last_modified: text(header::LAST_MODIFIED),
+            date: text(header::DATE),
+        }
+    }
+
+    /// The validators of this answer; `total` is the size of the whole file
+    /// as this answer states it.
+    fn seen(&self, total: Option<u64>) -> Seen<'a> {
+        Seen {
+            total,
+            etag: self.etag,
+            last_modified: self.last_modified,
+            date: self.date,
+        }
+    }
+}
+
 /// A range response must be `206`, come from the file the download started
 /// with, and start exactly where we asked.
 fn check_partial(
-    res: &NetResponse,
+    answer: &Answer<'_>,
     expected_start: u64,
     meta: &FileMeta,
     sent_if_range: bool,
-) -> Result<(), EngineError> {
-    let text = |name: header::HeaderName| res.headers().get(name).and_then(|v| v.to_str().ok());
-    let content_range = text(header::CONTENT_RANGE);
-    let seen = Seen {
-        total: content_range.and_then(content_range_total),
-        etag: text(header::ETAG),
-        last_modified: text(header::LAST_MODIFIED),
-        date: text(header::DATE),
-    };
-
-    if res.status() != StatusCode::PARTIAL_CONTENT {
-        // A 200 to a request with `If-Range` is the server saying "that
-        // version is gone, here is the current file", unless it repeats our
-        // ETag: then it simply ignored the range.
-        let same_file = matches!(
-            (meta.etag.as_deref(), seen.etag),
-            (Some(ours), Some(theirs)) if same_etag(ours, theirs)
-        );
-        if sent_if_range && res.status() == StatusCode::OK && !same_file {
-            return Err(EngineError::file_changed(
-                "the server answered a range request with the whole of a newer file",
-            ));
+) -> Result<(), FetchError> {
+    if answer.status != StatusCode::PARTIAL_CONTENT {
+        if sent_if_range && answer.status == StatusCode::OK {
+            // A 200 to a request with `If-Range` is the server saying "I
+            // can't confirm that version, here is the file I have". The
+            // whole file is in the body, so its length is the file's size.
+            if let Some(what) = meta.difference(answer.seen(answer.content_length)) {
+                return Err(EngineError::file_changed(what).into());
+            }
+            // Nothing it sent differs from our file. With no ETag in the
+            // answer, the server has none for this file and could not have
+            // matched ours whatever it holds. (With our ETag in the answer
+            // it simply ignored the range: the error below.)
+            if answer.etag.is_none() {
+                return Err(FetchError::Unconfirmed);
+            }
         }
         return Err(EngineError::protocol(format!(
             "expected 206 Partial Content for a range request, got {}",
-            res.status()
-        )));
+            answer.status
+        ))
+        .into());
     }
-    if let Some(what) = meta.difference(seen) {
-        return Err(EngineError::file_changed(what));
+    let total = answer.content_range.and_then(content_range_total);
+    if let Some(what) = meta.difference(answer.seen(total)) {
+        return Err(EngineError::file_changed(what).into());
     }
-    let start = content_range.and_then(content_range_start);
+    let start = answer.content_range.and_then(content_range_start);
     if start != Some(expected_start) {
         return Err(EngineError::protocol(format!(
             "server sent range starting at {start:?}, asked for {expected_start}"
-        )));
+        ))
+        .into());
     }
     Ok(())
 }
