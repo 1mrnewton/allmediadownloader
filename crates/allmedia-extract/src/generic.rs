@@ -378,8 +378,9 @@ pub fn from_page(page_url: &Url, page: &str) -> Result<Extraction, ExtractError>
             get("og:video:duration")
                 .or_else(|| get("video:duration"))
                 .and_then(|s| s.parse::<u64>().ok())
-                .map(|secs| secs * 1000)
-        });
+                .and_then(|secs| secs.checked_mul(1000))
+        })
+        .and_then(manifest::real_duration);
     let thumbs = get("og:image")
         .or_else(|| get("twitter:image"))
         .map(str::to_owned)

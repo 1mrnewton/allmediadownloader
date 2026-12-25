@@ -81,6 +81,10 @@ pub const MAX_FORMATS: usize = 200;
 /// characters.
 const MAX_TEXT: usize = 64;
 
+/// The longest a recording may be, in milliseconds: 31 days. What claims to be
+/// longer is broken or hostile, and says nothing about its length.
+const MAX_DURATION_MS: u64 = 31 * 24 * 60 * 60 * 1000;
+
 /// What a manifest offers.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -88,7 +92,8 @@ pub struct Offer {
     /// Never empty. Their requests need the headers the manifest was read
     /// with; the caller puts those in `MediaInfo::http_headers`.
     pub formats: Vec<Format>,
-    /// How long the stream is. `None` for a live one.
+    /// How long the stream is. `None` for a live one, and for one that claims
+    /// a length no recording has.
     pub duration_ms: Option<u64>,
     /// The stream is still going on.
     pub is_live: bool,
@@ -214,14 +219,16 @@ fn media_offer(url: &Url, media: &MediaPlaylist) -> Result<Offer, ExtractError> 
         return Err(ExtractError::Drm);
     }
     let seconds = media.total_duration();
-    let known = !media.is_live() && seconds.is_finite() && seconds > 0.0;
+    let known = !media.is_live() && seconds.is_finite();
     Ok(Offer {
         formats: vec![Format {
             protocol: allmedia_types::Protocol::Hls,
             ..new_format("hls", url.clone(), "mp4")
         }],
-        // The cast stops at the largest number there is.
-        duration_ms: known.then(|| (seconds * 1000.0).round() as u64),
+        // The cast stops at zero and at the largest number there is.
+        duration_ms: known
+            .then(|| (seconds * 1000.0).round() as u64)
+            .and_then(real_duration),
         is_live: media.is_live(),
     })
 }
@@ -313,6 +320,11 @@ fn keep_best(candidates: &mut Vec<Candidate>, most: usize) {
     candidates.sort_by_key(|c| Reverse(c.rank()));
     candidates.truncate(most);
     candidates.reverse();
+}
+
+/// A stated duration, unless it is nothing or longer than any recording.
+pub(crate) fn real_duration(ms: u64) -> Option<u64> {
+    (1..=MAX_DURATION_MS).contains(&ms).then_some(ms)
 }
 
 fn borrowed(headers: &[(String, String)]) -> Vec<(&str, &str)> {
@@ -488,6 +500,10 @@ mod tests {
 
     #[test]
     fn numbers_that_say_nothing() {
+        assert_eq!(real_duration(0), None);
+        assert_eq!(real_duration(1), Some(1));
+        assert_eq!(real_duration(MAX_DURATION_MS), Some(MAX_DURATION_MS));
+        assert_eq!(real_duration(MAX_DURATION_MS + 1), None);
         assert_eq!(kbps(Some(2_499_600)), Some(2500));
         assert_eq!(kbps(Some(0)), None);
         assert_eq!(kbps(Some(u64::MAX)), None);

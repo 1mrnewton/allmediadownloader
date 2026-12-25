@@ -539,6 +539,57 @@ async fn a_page_with_streams() {
 }
 
 #[tokio::test]
+async fn absurd_durations_are_unknown() {
+    let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\nlong.m3u8\n";
+    let long = "#EXTM3U\n#EXTINF:99999999999999999999,\na.ts\n#EXT-X-ENDLIST\n";
+    let fast = set(
+        "video/mp4",
+        &representation("v", r#"bandwidth="4000000000""#),
+    );
+    let endless = mpd(&[fast]).replacen(
+        "<MPD ",
+        r#"<MPD mediaPresentationDuration="PT9000000000000000S" "#,
+        1,
+    );
+    let ld = r#"<script type="application/ld+json">{"@type":"VideoObject",
+        "duration":"PT99999999999999999999S"}</script>"#;
+    let og = r#"<meta property="og:video:duration" content="18446744073709551615">"#;
+    let ordinary = master.replace("long", "short");
+    for (hint, link, want) in [
+        ("", "/master.m3u8", None),
+        ("", "/endless.mpd", None),
+        (ld, "/ordinary.m3u8", Some(10_500)),
+        (og, "/ordinary.m3u8", Some(10_500)),
+        (ld, "/master.m3u8", None),
+    ] {
+        let server = serve_pages_logged(vec![
+            Page::new(
+                "/watch",
+                "text/html",
+                format!("{hint}<video src=\"{link}\"></video>"),
+            ),
+            Page::new("/master.m3u8", HLS, master),
+            Page::new("/ordinary.m3u8", HLS, ordinary.clone()),
+            Page::new("/long.m3u8", HLS, long),
+            Page::new("/short.m3u8", HLS, quality("") + "#EXT-X-ENDLIST\n"),
+            Page::new("/endless.mpd", DASH, endless.clone()),
+        ])
+        .await;
+        let info = page(&server).await.expect("media");
+        assert_eq!(info.duration_ms, want, "{hint}{link}");
+        let [f] = info.formats.as_slice() else {
+            panic!("{:?}", info.formats);
+        };
+        assert!(f.tbr_kbps.is_some(), "a bitrate to work a size out from");
+        assert_eq!(
+            f.estimated_size(info.duration_ms),
+            want.map(|_| 1_312_500),
+            "{hint}{link}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn live_is_said_only_when_everything_is() {
     for (markup, live) in [
         (r#"<video src="/live.m3u8"></video>"#, true),

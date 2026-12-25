@@ -9,7 +9,7 @@ use allmedia_dash::{AdaptationSet, ContentType, Manifest, Period, Representation
 use allmedia_types::{Format, FormatKind, Protocol};
 use url::Url;
 
-use super::{Candidate, Codecs, MAX_TEXT, clean_text, finish, fps, kbps, language};
+use super::{Candidate, Codecs, MAX_TEXT, clean_text, finish, fps, kbps, language, real_duration};
 use crate::util::new_format;
 
 /// The longest representation id taken, in bytes. It is kept as written,
@@ -91,8 +91,7 @@ pub(super) fn duration_ms(manifest: &Manifest) -> Option<u64> {
         let mut lengths = manifest.periods.iter().map(|period| period.duration);
         lengths.try_fold(Duration::ZERO, |sum, length| sum.checked_add(length?))
     });
-    let ms = u64::try_from(whole?.as_millis()).ok()?;
-    (ms > 0).then_some(ms)
+    real_duration(u64::try_from(whole?.as_millis()).ok()?)
 }
 
 fn representations(period: &Period) -> impl Iterator<Item = (&AdaptationSet, &Representation)> {
