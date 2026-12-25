@@ -537,36 +537,34 @@ fn text<'a>(
         .find(|text| !text.is_empty())
 }
 
-/// The links of a JSON-LD media object: its own, and those of the files that
-/// it lists as encodings of itself.
+/// The links of a JSON-LD media object: its own, and those of its [`PARTS`].
 fn object_links(page: &Url, object: &Map<String, Value>) -> Vec<Link> {
-    let encodings = object
+    let mime = object.get("encodingFormat").and_then(Value::as_str);
+    let link = |link: String, mime| Link::new(page, Source::JsonLd, &link, mime);
+    let files = strings(object.get("contentUrl")).into_iter();
+    let pages = strings(object.get("embedUrl")).into_iter();
+    let mut links: Vec<Link> = files
+        .filter_map(|file| link(file, mime))
+        .chain(pages.filter_map(|page| link(page, Some("text/html"))))
+        .collect();
+    let parts = object
         .iter()
-        .filter(|(key, _)| ENCODINGS.contains(&key.as_str()))
+        .filter(|(key, _)| PARTS.contains(&key.as_str()))
         .flat_map(|(_, value)| match value {
             Value::Array(items) => items.as_slice(),
             one => std::slice::from_ref(one),
         })
         .filter_map(Value::as_object)
-        .filter(|object| is_media_object(object));
-    std::iter::once(object)
-        .chain(encodings)
-        .flat_map(|object| {
-            let mime = object.get("encodingFormat").and_then(Value::as_str);
-            let files = strings(object.get("contentUrl"));
-            let pages = strings(object.get("embedUrl"));
-            files
-                .into_iter()
-                .filter_map(move |link| Link::new(page, Source::JsonLd, &link, mime))
-                .chain(pages.into_iter().filter_map(move |link| {
-                    Link::new(page, Source::JsonLd, &link, Some("text/html"))
-                }))
-        })
-        .collect()
+        .filter(|part| is_media_object(part));
+    for part in parts {
+        links.extend(object_links(page, part));
+    }
+    links
 }
 
-/// Properties of a media object that hold the same media in other files.
-const ENCODINGS: [&str; 3] = ["encoding", "encodings", "associatedMedia"];
+/// Properties of a media object that hold the same media in other files: its
+/// encodings, and its sound on its own.
+const PARTS: [&str; 4] = ["encoding", "encodings", "associatedMedia", "audio"];
 
 fn is_media_object(object: &Map<String, Value>) -> bool {
     has_type(object, &["VideoObject", "AudioObject", "MediaObject"])
@@ -580,8 +578,8 @@ fn has_type(object: &Map<String, Value>, types: &[&str]) -> bool {
 
 /// Every `VideoObject`, `AudioObject` or `MediaObject` in the page's JSON-LD,
 /// however deeply nested (`@graph`, `video`, `mainEntity`, ...), without
-/// those that are encodings of another, or that stand in another and have no
-/// link: they are part of what that says, like the `audio` of a video.
+/// those that are [`PARTS`] of another, or that stand in another and have no
+/// link: they are part of what that says, like the `caption` of a video.
 fn json_ld_media(page: &str) -> Vec<Map<String, Value>> {
     fn walk(value: &Value, depth: usize, in_media: bool, out: &mut Vec<Map<String, Value>>) {
         if depth > MAX_JSON_DEPTH {
@@ -599,7 +597,7 @@ fn json_ld_media(page: &str) -> Vec<Map<String, Value>> {
                     out.push(object.clone());
                 }
                 for (key, value) in object {
-                    if !(is_media && ENCODINGS.contains(&key.as_str())) {
+                    if !(is_media && PARTS.contains(&key.as_str())) {
                         walk(value, depth + 1, in_media || is_media, out);
                     }
                 }
@@ -1191,6 +1189,31 @@ mod tests {
                 "Rescue: /r.mp4 /r.webm"
             ]
         );
+    }
+
+    #[test]
+    fn the_sound_of_a_video_is_part_of_it() {
+        let og = r#"<meta property="og:title" content="Main">
+            <meta property="og:video" content="/main.mp4">"#;
+        let player = r#"<video src="/main-sd.mp4"></video>"#;
+        let video = |audio: &str| {
+            json_ld(&format!(
+                r#"{{"@type":"VideoObject","name":"Talk","duration":"PT9S",
+                    "contentUrl":"/main-hd.mp4","audio":{audio}}}"#
+            ))
+        };
+        let file = r#"{"@type":"AudioObject","name":"Sound","contentUrl":"/main.m4a"}"#;
+        let encoded = r#"[{"@type":"AudioObject","encoding":
+            {"@type":"AudioObject","contentUrl":"/main.m4a"}}]"#;
+        for audio in [file, encoded] {
+            let m = media_of(&[og, &video(audio), player].concat());
+            assert_eq!(m.title, "Main");
+            assert_eq!(paths(&m), "/main.mp4 /main-hd.mp4 /main.m4a /main-sd.mp4");
+            assert_eq!(m.formats[2].kind, FormatKind::AudioOnly);
+            assert_eq!(m.duration_ms, Some(9_000));
+        }
+        // On its own it is what there is.
+        assert_eq!(paths(&media_of(&json_ld(file))), "/main.m4a");
     }
 
     #[test]
