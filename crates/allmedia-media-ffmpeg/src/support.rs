@@ -137,7 +137,7 @@ fn tag(spec: &OpSpec) -> Option<String> {
 
 /// Containers that hold sound and no picture. This backend writes one track
 /// into them, which is what players expect.
-fn is_audio_only(container: Container) -> bool {
+pub(crate) fn is_audio_only(container: Container) -> bool {
     matches!(
         container,
         Container::M4a | Container::Mp3 | Container::Ogg | Container::Aac
@@ -204,7 +204,7 @@ fn what(codec: Codec) -> String {
 }
 
 /// What this backend writes into each container.
-fn holds(container: Container, codec: Codec) -> bool {
+pub(crate) fn holds(container: Container, codec: Codec) -> bool {
     use AudioCodec::{Aac, Flac, Mp3, Opus, Vorbis};
     use VideoCodec::{Av1, H264, Hevc, Vp9};
     match (container, codec) {
