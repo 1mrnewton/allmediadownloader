@@ -556,6 +556,72 @@ fn a_source_and_all_of_them_have_a_limit() {
     assert_eq!((result, inbox.len()), (Received::Taken(9), all));
 }
 
+/// A long session: peers come, tell us something, are tried and leave.
+#[test]
+fn what_was_tried_never_keeps_out_what_is_new() {
+    let all = Inbox::<usize>::MAX_ADDRESSES;
+    for (sources, each) in [(5_000, 1), (3_000, 10), (400, 50)] {
+        let mut inbox = Inbox::new();
+        for source in 0..sources {
+            let now = at(source as u64 * 20);
+            let first = source * each;
+            let message = added((first..first + each).map(public));
+            let result = inbox.received(source, ip(), &message, now);
+            assert_eq!(result, Received::Taken(each), "source {source}");
+            let next = std::iter::from_fn(|| inbox.candidate());
+            let next: Vec<_> = next.map(|next| next.address).collect();
+            assert_eq!(next, addresses(&message), "source {source}");
+            assert_eq!(inbox.len(), all.min(first + each));
+            if source >= 30 {
+                inbox.left(source - 30);
+            }
+        }
+        // The last ones are still known, and the first are forgotten.
+        let last = sources * each - 1;
+        let message = added([public(last), public(0)]);
+        let result = inbox.received(9_999, ip(), &message, NOW);
+        assert_eq!(result, Received::Taken(1));
+        assert_eq!(inbox.candidate().map(|next| next.address), Some(public(0)));
+    }
+}
+
+/// With no room left, first goes what was tried of those that have left, then
+/// what was tried of the others, and only then what nobody has tried.
+#[test]
+fn what_was_tried_goes_before_what_was_not() {
+    let all = Inbox::<usize>::MAX_ADDRESSES;
+    let mut inbox = Inbox::new();
+    // Two with one address each that is tried, of which the later one leaves.
+    for source in [1, 2] {
+        inbox.received(source, ip(), &added([public(source)]), NOW);
+        assert_eq!(inbox.candidate().map(|next| next.source), Some(source));
+    }
+    inbox.left(2);
+    // Others fill the rest, and nobody tries what they say.
+    let rest: Vec<_> = (0..all - 2).map(|number| public(1_000 + number)).collect();
+    for (number, some) in rest.chunks(50).enumerate() {
+        let message = added(some.iter().copied());
+        inbox.received(10 + number, ip(), &message, NOW);
+    }
+    assert_eq!(inbox.len(), all);
+    let tried = |inbox: &Inbox<usize>, number| {
+        let message = added([public(number)]);
+        inbox.clone().received(999, ip(), &message, NOW) == Received::Taken(0)
+    };
+    let untried = |inbox: &Inbox<usize>| {
+        let mut inbox = inbox.clone();
+        std::iter::from_fn(|| inbox.candidate()).count()
+    };
+    assert!(tried(&inbox, 1) && tried(&inbox, 2));
+    for (source, left, count) in [(100, true, all - 1), (101, false, all), (102, false, all)] {
+        let message = added([public(10_000 + source)]);
+        let result = inbox.received(source, ip(), &message, NOW);
+        assert_eq!(result, Received::Taken(1));
+        assert_eq!((tried(&inbox, 1), tried(&inbox, 2)), (left, false));
+        assert_eq!((untried(&inbox), inbox.len()), (count, all));
+    }
+}
+
 #[test]
 fn random_bytes_never_panic() {
     let mut random = Random::new(0xfe);

@@ -77,7 +77,9 @@
 //!   peer that names them is in the same one.
 //! - A source may name one port of a public IP address, not several.
 //! - At most 200 addresses are remembered for each source and 2000 in all.
-//!   When there is no more room, the source with the most gives way.
+//!   When there is no more room, those that were tried are forgotten, the
+//!   oldest first and before all those of peers that have left. After that
+//!   the source with the most gives way.
 //! - [`Inbox::candidate`] goes round the sources, so that none decides alone whom
 //!   we connect to, and [`Candidate::source`] names the one that an address
 //!   is from. If its addresses never answer, [`Inbox::ignore`] ends it.

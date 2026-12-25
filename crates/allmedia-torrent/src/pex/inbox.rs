@@ -48,6 +48,8 @@ pub struct Inbox<K> {
     sources: BTreeMap<K, Source>,
     /// Whose address was the last to be tried.
     last: Option<K>,
+    /// How many were given out.
+    tried: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -63,19 +65,9 @@ struct Source {
 #[derive(Debug, Clone, Copy)]
 struct Told {
     peer: PexPeer,
-    /// Was given out. It is kept so that it is not given out again.
-    tried: bool,
-}
-
-impl Source {
-    /// Makes room for one: forgets the oldest address that was tried.
-    fn forget_tried(&mut self) -> bool {
-        let tried = self.told.iter().position(|told| told.tried);
-        if let Some(at) = tried {
-            self.told.remove(at);
-        }
-        tried.is_some()
-    }
+    /// Which one it was of those that were given out. It is kept so that it is
+    /// not given out again.
+    tried: Option<u64>,
 }
 
 impl<K: Copy + Ord> Inbox<K> {
@@ -91,6 +83,7 @@ impl<K: Copy + Ord> Inbox<K> {
         Self {
             sources: BTreeMap::new(),
             last: None,
+            tried: 0,
         }
     }
 
@@ -126,19 +119,14 @@ impl<K: Copy + Ord> Inbox<K> {
     }
 
     /// Remembers an address if it is new and there is room, or room can be
-    /// made.
+    /// made. What was tried is of the least use, so sources compete only when
+    /// there is no more of that.
     fn add(&mut self, peer: K, address: SocketAddr, flags: PexFlags) -> bool {
         let mut all = self.sources.values().flat_map(|source| &source.told);
-        if all.any(|told| told.tried && told.peer.address == address) {
+        if all.any(|told| told.tried.is_some() && told.peer.address == address) {
             return false;
         }
-        let total: usize = self.sources.values().map(|source| source.told.len()).sum();
-        let largest = self
-            .sources
-            .iter()
-            .max_by_key(|(_, source)| source.told.len());
-        let largest = largest.map(|(key, source)| (*key, source.told.len()));
-        let Some(source) = self.sources.get_mut(&peer) else {
+        let Some(source) = self.sources.get(&peer) else {
             return false;
         };
         let public = is_public(address.ip());
@@ -147,34 +135,48 @@ impl<K: Copy + Ord> Inbox<K> {
         }) {
             return false;
         }
-        if source.told.len() >= Self::MAX_PER_SOURCE {
-            if !source.forget_tried() {
-                return false;
-            }
-        } else if total >= Self::MAX_ADDRESSES {
-            match largest {
-                Some((largest, count)) if count > source.told.len() + 1 => self.shrink(largest),
-                _ if source.forget_tried() => {}
-                _ => return false,
-            }
-        }
-        if let Some(source) = self.sources.get_mut(&peer) {
+        let count = source.told.len();
+        let has_room = if count >= Self::MAX_PER_SOURCE {
+            self.forget_tried(Some(peer))
+        } else {
+            self.len() < Self::MAX_ADDRESSES || self.forget_tried(None) || self.shrink(count + 1)
+        };
+        if has_room && let Some(source) = self.sources.get_mut(&peer) {
             source.told.push(Told {
                 peer: PexPeer { address, flags },
-                tried: false,
+                tried: None,
             });
+        }
+        self.tidy();
+        has_room
+    }
+
+    /// Makes room for one: forgets the address that was tried the longest ago,
+    /// of this source or of all. Those of peers that have left go first. False
+    /// if none was tried.
+    fn forget_tried(&mut self, of: Option<K>) -> bool {
+        let sources = self.sources.iter();
+        let sources = sources.filter(|(key, _)| of.is_none_or(|of| of == **key));
+        let tried = sources.flat_map(|(key, source)| {
+            let told = source.told.iter().enumerate();
+            told.filter_map(|(at, told)| Some((!source.left, told.tried?, *key, at)))
+        });
+        let Some((.., key, at)) = tried.min() else {
+            return false;
+        };
+        if let Some(source) = self.sources.get_mut(&key) {
+            source.told.remove(at);
         }
         true
     }
 
-    /// Takes one address from a source that has many.
-    fn shrink(&mut self, key: K) {
-        if let Some(source) = self.sources.get_mut(&key)
-            && !source.forget_tried()
-        {
-            source.told.pop();
-        }
-        self.tidy();
+    /// Makes room for one when nothing was tried: takes the last address of
+    /// the source with the most, if that has more than `count`.
+    fn shrink(&mut self, count: usize) -> bool {
+        let sources = self.sources.values_mut();
+        let largest = sources.max_by_key(|source| source.told.len());
+        let largest = largest.filter(|source| source.told.len() > count);
+        largest.and_then(|source| source.told.pop()).is_some()
     }
 
     /// The next address to connect to. Each source has its turn, and an
@@ -184,17 +186,20 @@ impl<K: Copy + Ord> Inbox<K> {
         let after = self.sources.range((after, Bound::Unbounded));
         let mut turns = after.chain(self.sources.iter());
         let (source, peer) = turns.find_map(|(key, source)| {
-            let told = source.told.iter().find(|told| !told.tried)?;
+            let told = source.told.iter().find(|told| told.tried.is_none())?;
             Some((*key, told.peer))
         })?;
         self.last = Some(source);
+        self.tried += 1;
         // Others may have told us the same.
         for told in self
             .sources
             .values_mut()
             .flat_map(|source| &mut source.told)
         {
-            told.tried |= told.peer.address == peer.address;
+            if told.peer.address == peer.address {
+                told.tried = Some(self.tried);
+            }
         }
         Some(Candidate {
             address: peer.address,
