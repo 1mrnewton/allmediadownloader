@@ -19,10 +19,23 @@ const NO_MEDIA: &str = "it is neither video nor sound";
 const KEY_FRAMES: &str = "it holds only the pictures for fast forward";
 const DEPENDS: &str = "it is of no use without another track";
 
-/// The codecs a track of sound names, by how their names start.
-const SOUND: [&str; 11] = [
-    "mp4a", "ac-3", "ec-3", "ac-4", "opus", "vorbis", "flac", "dts", "alac", "mha", "mhm",
+/// The codecs of pictures and of sound, by the first part of their names.
+const PICTURES: [&str; 19] = [
+    "avc1", "avc2", "avc3", "avc4", "hvc1", "hev1", "vvc1", "vvi1", "dvh1", "dvhe", "dva1", "dvav",
+    "dav1", "av01", "vp08", "vp09", "vp8", "vp9", "mp4v",
 ];
+const SOUND: [&str; 17] = [
+    "mp4a", "ac-3", "ec-3", "ac-4", "opus", "vorbis", "flac", "alac", "mp3", "dtsc", "dtse",
+    "dtsh", "dtsl", "dtsx", "mha1", "mhm1", "iamf",
+];
+
+/// Whether one of the codecs is in the list.
+fn names_one_of(codecs: &[String], known: &[&str]) -> bool {
+    codecs.iter().any(|codec| {
+        let name = codec.split('.').next().unwrap_or_default();
+        known.iter().any(|known| name.eq_ignore_ascii_case(known))
+    })
+}
 
 /// A representation and where it stands.
 #[derive(Debug, Clone, Copy)]
@@ -50,26 +63,22 @@ impl Part<'_> {
             return Err(DEPENDS);
         }
         let encoding = self.representation;
+        let has_pictures = names_one_of(&encoding.codecs, &PICTURES)
+            || encoding.width.is_some()
+            || encoding.height.is_some()
+            || encoding.frame_rate.is_some();
+        let has_sound =
+            names_one_of(&encoding.codecs, &SOUND) || encoding.audio_sampling_rate.is_some();
         match &encoding.content_type {
-            Some(ContentType::Video) => return Ok(TrackKind::Video),
-            Some(ContentType::Audio) => return Ok(TrackKind::Audio),
-            Some(ContentType::Text | ContentType::Image) => return Err(NO_MEDIA),
-            _ => {}
+            Some(ContentType::Audio) => Ok(TrackKind::Audio),
+            Some(ContentType::Text | ContentType::Image) => Err(NO_MEDIA),
+            // Sound alone in a file of the type `video/mp4` is still sound.
+            Some(ContentType::Video) if has_pictures || !has_sound => Ok(TrackKind::Video),
+            // Not said, or in words of its own.
+            _ if has_pictures => Ok(TrackKind::Video),
+            _ if has_sound => Ok(TrackKind::Audio),
+            _ => Err(NO_MEDIA),
         }
-        // Nothing says so outright. A size is that of a picture.
-        if encoding.width.is_some() || encoding.height.is_some() || encoding.frame_rate.is_some() {
-            return Ok(TrackKind::Video);
-        }
-        let is_sound = |codec: &String| {
-            let codec = codec.to_ascii_lowercase();
-            SOUND.iter().any(|known| codec.starts_with(known))
-        };
-        if encoding.audio_sampling_rate.is_some()
-            || (!encoding.codecs.is_empty() && encoding.codecs.iter().all(is_sound))
-        {
-            return Ok(TrackKind::Audio);
-        }
-        Err(NO_MEDIA)
     }
 }
 

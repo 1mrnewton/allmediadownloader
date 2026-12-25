@@ -951,6 +951,38 @@ async fn a_plan_lists_what_can_be_fetched_and_says_what_it_is() {
 }
 
 #[tokio::test]
+async fn pictures_and_sound_are_told_apart_by_what_the_manifest_does_say() {
+    for (set, encoding, kind) in [
+        ("", "codecs='avc1.64001f'", Some(TrackKind::Video)),
+        ("", "codecs='avc1.64001f,mp4a.40.2'", Some(TrackKind::Video)),
+        ("", "width='640'", Some(TrackKind::Video)),
+        ("", "codecs='mp4a.40.2'", Some(TrackKind::Audio)),
+        ("", "audioSamplingRate='48000'", Some(TrackKind::Audio)),
+        ("contentType='audio'", "", Some(TrackKind::Audio)),
+        ("mimeType='video/mp4'", "", Some(TrackKind::Video)),
+        (
+            "mimeType='video/mp4'",
+            "codecs='mp4a.40.2'",
+            Some(TrackKind::Audio),
+        ),
+        ("", "codecs='wvtt'", None),
+        ("", "", None),
+    ] {
+        let manifest = on_demand(
+            8,
+            &format!(
+                "<Period><AdaptationSet {set}><Representation id='v' {encoding}>\
+                 <BaseURL>v</BaseURL></Representation></AdaptationSet></Period>"
+            ),
+        );
+        let server = serve(&manifest, Files::new()).await;
+        let plan = plan(&server).await.unwrap();
+        let found = plan.tracks.first().map(|track| track.kind);
+        assert_eq!(found, kind, "{set} {encoding}");
+    }
+}
+
+#[tokio::test]
 async fn what_is_no_manifest_is_told_as_such() {
     let server = serve("<html><body>Not here</body></html>", Files::new()).await;
     let error = plan(&server).await.unwrap_err();
