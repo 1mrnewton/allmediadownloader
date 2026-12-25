@@ -1054,6 +1054,29 @@ fn the_last_pieces_are_asked_from_two_peers() {
     assert_eq!(count, [(0, 2), (1, 2), (2, 2), (3, 2)].into());
 }
 
+/// Forty peers take the last pieces upon them, two at a time, and send nothing.
+/// The honest one comes last by its number, but need not wait for them all.
+#[test]
+fn silent_peers_do_not_hold_the_last_pieces_one_after_the_other() {
+    let mut fetch = Fetch::new(InfoHash::of(b""));
+    let mut faults = Vec::new();
+    for peer in 1..=41 {
+        fetch.arrived(peer, 50_000);
+    }
+    let now = Duration::ZERO;
+    let first = asked(&mut fetch, now, &mut faults);
+    assert!(first.iter().all(|(peer, _)| *peer != 41));
+    let now = fetch.deadline().expect("it waits for them");
+    assert_eq!(now, Duration::from_secs(10));
+    let mut pieces: Vec<u32> = asked(&mut fetch, now, &mut faults)
+        .iter()
+        .filter(|(peer, _)| *peer == 41)
+        .map(|(_, piece)| *piece)
+        .collect();
+    pieces.sort_unstable();
+    assert_eq!(pieces, [0, 1, 2, 3]);
+}
+
 /// Peers that claim the most there can be, send a lot of it and stop short of
 /// the end. The honest one still gets through.
 #[test]
