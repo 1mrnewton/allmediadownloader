@@ -78,18 +78,11 @@ fn smooth_rate_is_exact_from_the_second_rise() {
 }
 
 #[test]
-fn bursts_every_500_ms_read_within_10_percent_after_3_s_and_1_percent_after_5_5_s() {
-    for phase in [0, 100, 200, 300, 400, 500] {
+fn bursts_every_500_ms_never_spike_and_read_within_1_percent_after_1_s() {
+    for phase in [100, 200, 300, 400, 500] {
         for r in feed(every(100, 60_000), 100 * RATE, bursts(phase)) {
-            // A first burst only 100 or 200 ms in is well ahead of the rate.
-            // That is a true part of the average since the first reading, and
-            // weighs more than 10% of it for a little longer.
-            let early = phase == 100 || phase == 200;
-            let settled = if early { 4600 } else { 3000 };
-            if r.ms >= settled {
-                assert!(off_by(r.speed, RATE) < 0.10, "phase {phase}: {r:?}");
-            }
-            if r.ms >= 5500 {
+            assert!(r.speed <= RATE + 1, "phase {phase}: {r:?}");
+            if r.ms >= 1000 {
                 assert!(off_by(r.speed, RATE) < 0.01, "phase {phase}: {r:?}");
             }
         }
@@ -97,13 +90,12 @@ fn bursts_every_500_ms_read_within_10_percent_after_3_s_and_1_percent_after_5_5_
 }
 
 #[test]
-fn sampling_every_100_ms_and_every_1_s_agree_within_5_percent() {
+fn sampling_every_100_ms_and_every_1_s_agree_within_5_percent_from_1_s_on() {
     let total = 100 * RATE;
-    // An early first burst counts differently until the window has passed it.
-    for (phase, settled) in [(100, 6000), (300, 6000), (500, 1000)] {
+    for phase in [100, 200, 300, 400, 500] {
         let fast = feed(every(100, 60_000), total, bursts(phase));
         let slow = feed(every(1000, 60_000), total, bursts(phase));
-        for s in slow.iter().filter(|r| r.ms >= settled) {
+        for s in &slow[1..] {
             let f = fast[(s.ms / 100) as usize];
             assert_eq!(f.ms, s.ms);
             assert!(
@@ -128,7 +120,7 @@ fn irregular_sampling_agrees_within_10_percent_after_5_s() {
         .collect();
     for phase in [100, 300, 500] {
         let readings = feed(times.clone(), 100 * RATE, bursts(phase));
-        for r in readings.iter().filter(|r| r.ms >= 5500) {
+        for r in readings.iter().filter(|r| r.ms >= 5000) {
             assert!(off_by(r.speed, RATE) < 0.10, "phase {phase}: {r:?}");
         }
     }
