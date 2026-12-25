@@ -17,6 +17,8 @@ const JSON_SUFFIX: &str = ".json?raw_json=1";
 const USER_AGENT: &str = "";
 const VIDEO_BASE: &str = "https://v.redd.it";
 const IMAGE_BASE: &str = "https://i.redd.it";
+/// On the page Reddit shows to networks it doesn't answer.
+const BLOCKED_TEXT: &str = "blocked by network security";
 
 /// Longest file name (without extension) made from a post title.
 const NAME_CHARS: usize = 80;
@@ -38,6 +40,16 @@ enum Link {
     Video(String),
     /// A share link: an HTTP redirect to the post.
     Share,
+    /// The front page, a community, a user, a search: many posts.
+    Listing,
+}
+
+/// Pages that sort or filter a listing.
+fn is_listing_tab(s: &str) -> bool {
+    matches!(
+        s,
+        "hot" | "new" | "top" | "best" | "rising" | "controversial" | "gilded" | "search"
+    )
 }
 
 fn classify(url: &Url) -> Option<Link> {
@@ -74,6 +86,20 @@ fn classify(url: &Url) -> Option<Link> {
         ["comments", id, ..] | ["gallery", id] => post(None, id),
         ["video", id] if is_id(id) => Some(Link::Video((*id).to_owned())),
         ["r" | "user" | "u", name, "s", code] if is_name(name) && is_id(code) => Some(Link::Share),
+
+        [] | ["r", "popular" | "all"] => Some(Link::Listing),
+        [tab] if is_listing_tab(tab) => Some(Link::Listing),
+        // Several communities can share a page: `r/aww+pics`.
+        ["r", names] if names.split('+').all(is_name) => Some(Link::Listing),
+        ["r", names, tab] if names.split('+').all(is_name) && is_listing_tab(tab) => {
+            Some(Link::Listing)
+        }
+        ["user" | "u", name] if is_name(name) => Some(Link::Listing),
+        ["user" | "u", name, "submitted" | "comments" | "overview"] if is_name(name) => {
+            Some(Link::Listing)
+        }
+        // A user's own collection of communities.
+        ["user" | "u", name, "m", list] if is_name(name) && is_name(list) => Some(Link::Listing),
         _ => None,
     }
 }
@@ -97,6 +123,7 @@ impl Extractor for Reddit {
                 Some(Link::Post { community, id }) => post(cx, community.as_deref(), &id).await,
                 Some(Link::Video(id)) => video(cx, &id, url).await,
                 Some(Link::Share) => share(cx, url).await,
+                Some(Link::Listing) => Err(ExtractError::NotSupported("Reddit listings")),
                 None => Err(ExtractError::Unsupported(url.clone())),
             }
         })
@@ -115,47 +142,56 @@ async fn post(
     let community = community.unwrap_or("r/reddit");
     let base = cx.patches().str(ID, "embed_base", EMBED_BASE);
     let embed = address(&format!("{base}/{community}/comments/{id}/"))?;
-    let reason = match fetch(cx, &embed).await {
-        Ok((_, page)) => match from_embed(&page, cx.patches()) {
+    // Without any reply, asking elsewhere would not help.
+    let reply = fetch(cx, &embed).await?;
+    let reason = match reply.refused {
+        None => match from_embed(&reply.body, cx.patches()) {
             Ok(found) => return Ok(found),
             Err(e) => e,
         },
-        // Asking elsewhere would not help, or not be polite.
-        Err(e @ ExtractError::RateLimited) => return Err(e),
-        Err(e @ ExtractError::Net(_)) if e.http_status().is_none() => return Err(e),
-        Err(e) => e,
+        // Nor would it be polite.
+        Some(e @ ExtractError::RateLimited) => return Err(e),
+        Some(e) => e,
     };
 
     let base = cx.patches().str(ID, "web_base", WEB_BASE);
     let suffix = cx.patches().str(ID, "json_suffix", JSON_SUFFIX);
     let json = address(&format!("{base}/comments/{id}/{suffix}"))?;
-    match fetch(cx, &json).await {
+    let reply = fetch(cx, &json).await?;
+    match reply.refused {
         // Sent to the sign-in page instead of an answer.
-        Ok((landed, _)) if landed.path().starts_with("/login") => Err(reason),
-        Ok((_, body)) => {
-            let json = serde_json::from_str(&body)
+        None if reply.url.path().starts_with("/login") => Err(reason),
+        None => {
+            let json = serde_json::from_str(&reply.body)
                 .map_err(|e| ExtractError::parse(ID, format!("post JSON: {e}")))?;
             from_json(&json, cx.patches())
         }
-        // Reddit refuses this form to whole networks, so a refusal says
-        // nothing about the post; what the embed page said does.
-        Err(ExtractError::LoginRequired) => Err(reason),
-        Err(e) => Err(e),
+        // Reddit refuses this form to whole networks, so a refusal without a
+        // reason says nothing about the post; what the embed page said does.
+        Some(e) => Err(match explained(&reply.body) {
+            Some(why) => why,
+            None if matches!(reply.status, 401 | 403) => reason,
+            None => e,
+        }),
     }
 }
 
-/// Fetches a hosted video by its own id. Reddit redirects it to its post; if
-/// that is refused, the video's manifests are still there, only without a
-/// title.
+/// Fetches a hosted video by its own id. Reddit redirects it to its post,
+/// which offers more: the files, the title, the author. If Reddit doesn't say
+/// which post it is, the video's manifests are still there.
 async fn video(cx: &ExtractCx, id: &str, link: &Url) -> Result<Extraction, ExtractError> {
     let base = cx.patches().str(ID, "web_base", WEB_BASE);
     match fetch(cx, &address(&format!("{base}/video/{id}"))?).await {
-        Ok((landed, _)) => {
-            if let Some(Link::Post { community, id }) = classify(&landed) {
+        Ok(Reply {
+            refused: Some(e @ ExtractError::RateLimited),
+            ..
+        }) => return Err(e),
+        // Where it leads is all we need, even if the page there is refused.
+        Ok(reply) => {
+            if let Some(Link::Post { community, id }) = landed(&reply.url, cx.patches()) {
                 return post(cx, community.as_deref(), &id).await;
             }
         }
-        Err(e @ ExtractError::RateLimited) => return Err(e),
         Err(_) => {}
     }
 
@@ -164,10 +200,12 @@ async fn video(cx: &ExtractCx, id: &str, link: &Url) -> Result<Extraction, Extra
         .first()
         .ok_or_else(|| ExtractError::parse(ID, "no link for the video"))?;
     // Answers 403 for a video that doesn't exist.
-    fetch(cx, &hls.url).await.map_err(|e| match e {
-        ExtractError::LoginRequired => ExtractError::NotFound,
-        e => e,
-    })?;
+    let reply = fetch(cx, &hls.url).await?;
+    match reply.refused {
+        None => {}
+        Some(_) if reply.status == 403 => return Err(ExtractError::NotFound),
+        Some(e) => return Err(e),
+    }
     let title = format!("Reddit video {id}");
     Ok(Extraction::Media(Box::new(new_media(
         ID,
@@ -180,44 +218,62 @@ async fn video(cx: &ExtractCx, id: &str, link: &Url) -> Result<Extraction, Extra
 
 /// Follows a share link to its post.
 async fn share(cx: &ExtractCx, url: &Url) -> Result<Extraction, ExtractError> {
-    let landed = match cx.get(url, &headers(cx)).await {
-        Ok(response) => response.url().clone(),
-        // The redirect works even where the post's page behind it is
-        // refused, and where it leads is all we need.
-        Err(e) => match (refused_at(&e), refusal(e)) {
-            (_, e @ ExtractError::RateLimited) => return Err(e),
-            (Some(landed), _) => landed,
-            (None, e) => return Err(e),
-        },
-    };
-    match classify(&landed) {
+    // The redirect works even where the post's page behind it is refused, and
+    // where it leads is all we need.
+    let reply = fetch(cx, url).await?;
+    if let Some(e @ ExtractError::RateLimited) = reply.refused {
+        return Err(e);
+    }
+    match landed(&reply.url, cx.patches()) {
         Some(Link::Post { community, id }) => post(cx, community.as_deref(), &id).await,
+        // An unknown code leads to the community's front page.
+        Some(Link::Listing) | None => Err(ExtractError::NotFound),
         Some(_) => Err(ExtractError::Refused(
             "it doesn't open this share link without signing in; \
              use the post's full link instead"
                 .into(),
         )),
-        // An unknown code leads to the community's front page.
-        None => Err(ExtractError::NotFound),
     }
 }
 
-/// The address, after redirects, that answered with an error status. The
-/// error carries it, but only its message can be read from here.
-fn refused_at(e: &ExtractError) -> Option<Url> {
-    e.http_status()?;
-    let message = e.to_string();
-    let (_, url) = message.rsplit_once(" for ")?;
-    Url::parse(url).ok()
+/// What the address a redirect led to stands for.
+fn landed(url: &Url, patches: &PatchSet) -> Option<Link> {
+    let base = patches.str(ID, "web_base", WEB_BASE);
+    match url.as_str().strip_prefix(base) {
+        // On Reddit's own pages, wherever the patch set says they are.
+        Some(path) if path.starts_with('/') => {
+            classify(&Url::parse(&format!("{WEB_BASE}{path}")).ok()?)
+        }
+        _ => classify(url),
+    }
 }
 
 fn address(url: &str) -> Result<Url, ExtractError> {
     Url::parse(url).map_err(|e| ExtractError::parse(ID, format!("{url}: {e}")))
 }
 
-/// GETs a page, with refusals turned into their own kinds.
-async fn fetch(cx: &ExtractCx, url: &Url) -> Result<(Url, String), ExtractError> {
-    cx.get_text(url, &headers(cx)).await.map_err(refusal)
+/// A page as it came, refused or not.
+struct Reply {
+    /// The address after redirects.
+    url: Url,
+    status: u16,
+    /// Set if the status is an error.
+    refused: Option<ExtractError>,
+    body: String,
+}
+
+/// GETs a page. An `Err` means there was no reply.
+async fn fetch(cx: &ExtractCx, url: &Url) -> Result<Reply, ExtractError> {
+    let response = cx.get_any(url, &headers(cx)).await?;
+    let status = response.status().as_u16();
+    let refused = response.status_error();
+    let (url, body) = cx.read_text(response).await?;
+    Ok(Reply {
+        url,
+        status,
+        refused: refused.map(|e| refusal(e.into(), &body, cx.patches())),
+        body,
+    })
 }
 
 fn headers(cx: &ExtractCx) -> Vec<(&str, &str)> {
@@ -227,13 +283,36 @@ fn headers(cx: &ExtractCx) -> Vec<(&str, &str)> {
     }
 }
 
-fn refusal(e: ExtractError) -> ExtractError {
+/// Turns an error status into its own kind.
+fn refusal(e: ExtractError, body: &str, patches: &PatchSet) -> ExtractError {
+    if let Some(why) = explained(body) {
+        return why;
+    }
     match e.http_status() {
+        Some(403) if body.contains(patches.str(ID, "blocked_text", BLOCKED_TEXT)) => {
+            ExtractError::Refused("Reddit doesn't answer requests from this network".into())
+        }
         Some(401 | 403) => ExtractError::LoginRequired,
         Some(404 | 410) => ExtractError::NotFound,
         Some(429) => ExtractError::RateLimited,
         _ => e,
     }
+}
+
+/// The reason in the body of a refused JSON request, e.g.
+/// `{"reason": "private", "message": "Forbidden", "error": 403}`. These are
+/// about the community the post is in.
+fn explained(body: &str) -> Option<ExtractError> {
+    let body: Value = serde_json::from_str(body).ok()?;
+    let why = match body["reason"].as_str()? {
+        "private" => "this community is private; only approved members can see its posts",
+        "quarantined" => {
+            "this community is quarantined; only signed-in users who agreed to see it can open its posts"
+        }
+        "banned" => "Reddit has banned this community",
+        _ => return None,
+    };
+    Some(ExtractError::Refused(why.into()))
 }
 
 /// What every kind of post has in common.
@@ -316,6 +395,7 @@ impl Post {
             Some(Link::Post { id, .. }) if id == self.id => {
                 Err(ExtractError::NoMedia(self.page.clone()))
             }
+            Some(Link::Listing) => Err(ExtractError::NoMedia(self.page.clone())),
             None if on_reddit => Err(ExtractError::NoMedia(self.page.clone())),
             _ => Ok(Extraction::Redirect(url)),
         }
@@ -744,6 +824,7 @@ mod tests {
             })
         };
         let video = || Some(Link::Video("vid0example1".into()));
+        let listing = || Some(Link::Listing);
         for (link, want) in [
             (
                 "https://www.reddit.com/r/aww/comments/1abc23/a_slug/",
@@ -779,13 +860,20 @@ mod tests {
                 "https://www.reddit.com/r/aww/s/AbCdEf1234",
                 Some(Link::Share),
             ),
-            // Listings.
-            ("https://www.reddit.com/", None),
-            ("https://www.reddit.com/r/aww", None),
-            ("https://www.reddit.com/r/aww/top/?t=all", None),
+            ("https://www.reddit.com/", listing()),
+            ("https://www.reddit.com/top/?t=all", listing()),
+            ("https://www.reddit.com/search/?q=otters", listing()),
+            ("https://www.reddit.com/r/popular/", listing()),
+            ("https://www.reddit.com/r/aww", listing()),
+            ("https://old.reddit.com/r/aww+pics/", listing()),
+            ("https://www.reddit.com/r/aww/top/?t=all", listing()),
+            ("https://www.reddit.com/user/some_one", listing()),
+            ("https://www.reddit.com/u/some-one/submitted/", listing()),
+            ("https://www.reddit.com/user/some_one/m/animals/", listing()),
+            // Pages that list no posts.
             ("https://www.reddit.com/r/aww/comments/", None),
-            ("https://www.reddit.com/user/some_one", None),
-            ("https://www.reddit.com/user/some_one/submitted/", None),
+            ("https://www.reddit.com/r/aww/wiki/index", None),
+            ("https://www.reddit.com/login/", None),
             // Files, which need no extractor.
             ("https://i.redd.it/abc123.jpg", None),
             ("https://preview.redd.it/abc123.jpg?width=640", None),
@@ -1073,14 +1161,50 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_redirect_still_says_where_it_led() {
-        let post = "https://www.reddit.com/r/aww/comments/1abc23/a_slug/?share_id=x";
-        let refused = ExtractError::from(allmedia_net::NetError::Status {
-            status: allmedia_net::StatusCode::FORBIDDEN,
-            url: url(post),
-        });
-        assert_eq!(refused_at(&refused), Some(url(post)));
-        assert!(matches!(refusal(refused), ExtractError::LoginRequired));
-        assert_eq!(refused_at(&ExtractError::NotFound), None);
+    fn refusals() {
+        let refused = |status, body: &str| {
+            let error = allmedia_net::NetError::Status {
+                status,
+                url: url("https://www.reddit.com/comments/1abc23/.json"),
+            };
+            refusal(error.into(), body, &PatchSet::new())
+        };
+        use allmedia_net::StatusCode as S;
+        assert!(matches!(
+            refused(S::FORBIDDEN, ""),
+            ExtractError::LoginRequired
+        ));
+        assert!(matches!(refused(S::GONE, ""), ExtractError::NotFound));
+        assert!(matches!(
+            refused(S::TOO_MANY_REQUESTS, ""),
+            ExtractError::RateLimited
+        ));
+        let got = refused(S::INTERNAL_SERVER_ERROR, "");
+        assert_eq!(got.http_status(), Some(500));
+
+        for (status, body, reason) in [
+            (
+                S::FORBIDDEN,
+                r#"{"reason":"private","message":"Forbidden","error":403}"#,
+                "private",
+            ),
+            (
+                S::FORBIDDEN,
+                r#"{"reason":"quarantined","error":403}"#,
+                "quarantined",
+            ),
+            (S::NOT_FOUND, r#"{"reason":"banned","error":404}"#, "banned"),
+            (
+                S::FORBIDDEN,
+                "<p>You've been blocked by network security.</p>",
+                "this network",
+            ),
+        ] {
+            let got = refused(status, body);
+            assert!(
+                matches!(&got, ExtractError::Refused(why) if why.contains(reason)),
+                "{body}: {got:?}"
+            );
+        }
     }
 }

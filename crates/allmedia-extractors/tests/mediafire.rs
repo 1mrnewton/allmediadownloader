@@ -49,3 +49,34 @@ async fn refusals() {
         "{got:?}"
     );
 }
+
+/// A refused file leads to an error page whose address holds the reason.
+#[tokio::test]
+async fn refusals_explained_by_the_error_page() {
+    for (number, reason) in [
+        (378, "removed this file for breaking its rules"),
+        (399, "MediaFire says \"File Held & Reviewed\""),
+    ] {
+        let to = format!("/error.php?errno={number}&origin=download");
+        let pages = vec![
+            Page::redirect("/file/abcde12345fghij", &to),
+            Page::new(
+                &to,
+                "text/html",
+                include_str!("fixtures/mediafire-blocked.html"),
+            )
+            .with_status(404),
+        ];
+        let mut patches = PatchSet::new();
+        patches.set("mediafire", "base", json!(serve_pages(pages).await));
+        let cx = ExtractCx::new(Net::new(&NetConfig::default()).expect("net"))
+            .with_patches(Arc::new(patches));
+        let got = allmedia_extractors::registry()
+            .extract(&cx, &Url::parse(LINK).expect("url"))
+            .await;
+        let Err(ExtractError::Refused(why)) = got else {
+            panic!("expected a refusal: {got:?}");
+        };
+        assert!(why.contains(reason), "{number}: {why}");
+    }
+}

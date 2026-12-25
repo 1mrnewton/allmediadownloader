@@ -62,6 +62,17 @@ impl ExtractError {
             _ => None,
         }
     }
+
+    /// The full link that answered with [`ExtractError::http_status`], after
+    /// redirects. Sites that explain a refusal in the address (`?errno=378`)
+    /// are read from here: messages leave the query out, because it can hold
+    /// secrets. Don't log it.
+    pub fn http_url(&self) -> Option<&Url> {
+        match self {
+            Self::Net(e) => e.url(),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for ExtractError {

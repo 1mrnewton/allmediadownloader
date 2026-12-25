@@ -2,11 +2,16 @@
 //! `cargo test -p allmedia-extractors --test reddit_live -- --ignored`.
 //! A handful of requests; don't run it in a loop.
 
-use allmedia_extract::{ExtractCx, Extraction, Selection, Selector, Url, types::PlaylistEntry};
+use allmedia_extract::{
+    ExtractCx, Extraction, Selection, Selector, Url,
+    types::{MediaInfo, PlaylistEntry},
+};
 use allmedia_net::{Net, NetConfig, StatusCode};
 
 /// A post by its community, with a hosted video that has sound.
 const VIDEO: &str = "https://www.reddit.com/r/videos/comments/6rrwyj/that_small_heart_attack/";
+/// The video of that post, by its own id.
+const VIDEO_FILE: &str = "https://v.redd.it/zv89llsvexdz";
 /// Reddit's own announcement of galleries, by its id alone.
 const GALLERY: &str = "https://www.reddit.com/gallery/hrrh23";
 
@@ -37,6 +42,27 @@ async fn public_video_and_gallery() {
         .await
         .expect("file");
     assert_eq!(file.status(), StatusCode::PARTIAL_CONTENT);
+
+    // The same video by its direct link. Reddit tells some networks which post
+    // it belongs to, and then both links offer the same formats. It refuses
+    // others, and then only the streams can be found.
+    let url = Url::parse(VIDEO_FILE).expect("url");
+    let Extraction::Media(direct) = registry.extract(&cx, &url).await.expect("direct link") else {
+        panic!("expected media");
+    };
+    let ids =
+        |info: &MediaInfo| -> Vec<String> { info.formats.iter().map(|f| f.id.clone()).collect() };
+    println!("post: {:?}, direct link: {:?}", ids(&info), ids(&direct));
+    if direct.id == info.id {
+        assert_eq!(ids(&direct), ids(&info));
+    } else {
+        assert_eq!(direct.id, "zv89llsvexdz");
+        assert_eq!(ids(&direct), ["hls", "dash"]);
+        // Streams of the same video.
+        for (a, b) in direct.formats.iter().zip(&info.formats) {
+            assert_eq!((&a.id, a.url.path()), (&b.id, b.url.path()));
+        }
+    }
 
     let url = Url::parse(GALLERY).expect("url");
     let Extraction::Playlist(list) = registry.extract(&cx, &url).await.expect("gallery") else {

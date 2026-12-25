@@ -97,3 +97,43 @@ async fn a_refusal_keeps_its_status() {
     assert_eq!(err.http_status(), Some(404));
     assert_eq!(ExtractError::NotFound.http_status(), None);
 }
+
+#[tokio::test]
+async fn get_any_returns_a_refusal_that_can_be_read() {
+    const REPLY: &str = r#"{"reason":"private"}"#;
+    let (mut url, _request) = serve_once("403 Forbidden", REPLY).await;
+    url.set_query(Some("errno=378&key=s3cr3t"));
+    let cx = cx();
+    let response = cx.get_any(&url, &[]).await.expect("a reply");
+    assert_eq!(response.status().as_u16(), 403);
+    assert_eq!(response.headers()["content-type"], "application/json");
+    let (landed, body) = cx.read_text(response).await.expect("body");
+    assert_eq!((landed, body.as_str()), (url, REPLY));
+
+    // The same reply through `get` is an error that knows its link.
+    let (mut url, _request) = serve_once("403 Forbidden", REPLY).await;
+    url.set_query(Some("errno=378&key=s3cr3t"));
+    let err = cx.get(&url, &[]).await.expect_err("403");
+    assert_eq!(err.http_status(), Some(403));
+    assert_eq!(err.http_url(), Some(&url));
+    assert!(!err.to_string().contains("s3cr3t"), "{err}");
+    assert_eq!(ExtractError::NotFound.http_url(), None);
+}
+
+#[tokio::test]
+async fn post_any_returns_a_refusal_that_can_be_read() {
+    let (url, request) = serve_once("400 Bad Request", r#"{"error":"bad id"}"#).await;
+    let cx = cx();
+    let response = cx
+        .post_any(&url, &[("X-Client", "web")], "id=7")
+        .await
+        .expect("a reply");
+    assert_eq!(response.status().as_u16(), 400);
+    let (_, body) = cx.read_text(response).await.expect("body");
+    assert_eq!(body, r#"{"error":"bad id"}"#);
+
+    let request = request.await.expect("request").to_ascii_lowercase();
+    assert!(request.starts_with("post /api "), "{request}");
+    assert!(request.contains("x-client: web"), "{request}");
+    assert!(request.ends_with("id=7"), "{request}");
+}

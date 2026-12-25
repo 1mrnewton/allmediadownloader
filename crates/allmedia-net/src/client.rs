@@ -1,9 +1,19 @@
+use std::{cell::Cell, time::Duration};
+
 use bytes::Bytes;
 use reqwest::{Method, Request, RequestBuilder, Response, StatusCode, header::HeaderMap, redirect};
 use tracing::{debug, warn};
 use url::Url;
 
-use crate::{HostLimiter, HostPermit, NetConfig, NetError, RetryPolicy};
+use crate::{
+    HostLimiter, HostPermit, NetConfig, NetError, RetryPolicy, error::ShortUrl, retry::retry_after,
+};
+
+tokio::task_local! {
+    /// Set when the request being sent in this task follows a redirect.
+    /// Neither a reply nor an error of `reqwest` says so.
+    static REDIRECTED: Cell<bool>;
+}
 
 /// The shared HTTP client. Cheap to clone; clones share connections and limits.
 #[derive(Debug, Clone)]
@@ -20,12 +30,22 @@ impl Net {
             .user_agent(&config.user_agent)
             .connect_timeout(config.connect_timeout)
             .read_timeout(config.read_timeout)
-            .redirect(redirect::Policy::limited(config.max_redirects))
+            .redirect(redirect_policy(config.max_redirects))
             // Per-host limits are enforced by `HostLimiter`; keep enough idle
             // connections around to reuse them all.
             .pool_max_idle_per_host(config.max_connections_per_host);
 
+        if config.http1_only {
+            builder = builder.http1_only();
+        }
         if let Some(proxy) = &config.proxy {
+            // reqwest accepts others here, then fails every request.
+            if !matches!(proxy.scheme(), "http" | "https") {
+                return Err(NetError::Config(format!(
+                    "{}:// proxies are not supported, only http:// and https://",
+                    proxy.scheme()
+                )));
+            }
             let proxy = reqwest::Proxy::all(proxy.as_str())
                 .map_err(|e| NetError::Config(format!("proxy {proxy}: {e}")))?;
             builder = builder.proxy(proxy);
@@ -66,9 +86,31 @@ impl Net {
     /// Sends a request through the host limiter, retrying transient failures.
     ///
     /// Returns only 2xx responses; anything else becomes [`NetError::Status`].
+    /// Use [`Net::send_any`] to read what the server says when it refuses.
     /// Requests with a streaming body can't be cloned and are sent once.
+    /// [`RetryPolicy`] says which failures are retried for which method.
     pub async fn send(&self, request: Request) -> Result<NetResponse, NetError> {
+        let response = self.send_any(request).await?;
+        match response.status_error() {
+            None => Ok(response),
+            Some(refused) => Err(refused),
+        }
+    }
+
+    /// Builds and sends a request. See [`Net::send_any`].
+    pub async fn send_builder_any(&self, builder: RequestBuilder) -> Result<NetResponse, NetError> {
+        self.send_any(builder.build()?).await
+    }
+
+    /// Like [`Net::send`], with the same host slot and the same retries, but
+    /// returns the last reply whatever its status, so the caller can read the
+    /// headers and body of a refusal. Check [`NetResponse::status`] first.
+    ///
+    /// An `Err` means no reply was reached: the connection failed, or there
+    /// were too many redirects.
+    pub async fn send_any(&self, request: Request) -> Result<NetResponse, NetError> {
         let url = request.url().clone();
+        let method = request.method().clone();
         let permit = self.limiter.acquire(&url).await?;
 
         let mut current = request;
@@ -82,29 +124,33 @@ impl Net {
                 None
             };
 
-            let wait_headers: Option<HeaderMap> = match self.client.execute(current).await {
-                Ok(response) if response.status().is_success() => {
-                    return Ok(NetResponse {
-                        response,
-                        _permit: permit,
-                    });
-                }
+            let (result, redirected) = REDIRECTED
+                .scope(Cell::new(false), async {
+                    let result = self.client.execute(current).await;
+                    (result, REDIRECTED.with(Cell::get))
+                })
+                .await;
+            let next = next.filter(|_| RetryPolicy::repeats_after_redirect(&method) || !redirected);
+
+            let wait_headers: Option<HeaderMap> = match result {
                 Ok(response) => {
                     let status = response.status();
-                    if next.is_none() || !RetryPolicy::is_retryable_status(status) {
-                        return Err(NetError::Status {
-                            status,
-                            url: response.url().clone(),
+                    if next.is_none() || !RetryPolicy::repeats_after_status(&method, status) {
+                        return Ok(NetResponse {
+                            response,
+                            _permit: permit,
                         });
                     }
-                    debug!(%url, %status, attempt, "retryable status");
+                    debug!(url = %ShortUrl(&url), %status, attempt, "retryable status");
                     Some(response.headers().clone())
                 }
                 Err(err) => {
-                    if next.is_none() || !RetryPolicy::is_retryable_error(&err) {
-                        return Err(NetError::Transport(err));
+                    if next.is_none() || !RetryPolicy::repeats_after_error(&method, &err) {
+                        return Err(err.into());
                     }
-                    warn!(%url, error = %err, attempt, "retryable transport error");
+                    // As `NetError`, the message leaves out the link's query.
+                    let err = NetError::from(err);
+                    warn!(url = %ShortUrl(&url), error = %err, attempt, "retryable transport error");
                     None
                 }
             };
@@ -119,6 +165,16 @@ impl Net {
     }
 }
 
+/// Follows up to `max` redirects and notes in [`REDIRECTED`] that it did.
+fn redirect_policy(max: usize) -> redirect::Policy {
+    let limited = redirect::Policy::limited(max);
+    redirect::Policy::custom(move |attempt| {
+        // Not set for requests sent through `Net::client` directly.
+        let _ = REDIRECTED.try_with(|redirected| redirected.set(true));
+        limited.redirect(attempt)
+    })
+}
+
 /// Makes `ring` the process-wide rustls crypto provider. Safe to call many
 /// times; if a provider is already installed (by us or by another crate), that
 /// one stays.
@@ -126,7 +182,17 @@ fn install_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
-/// A successful response. Holds its host slot until dropped.
+/// A failure while reading a body. `reqwest` doesn't always say of which link.
+fn body_error(e: reqwest::Error, url: &Url) -> NetError {
+    let e = match e.url() {
+        Some(_) => e,
+        None => e.with_url(url.clone()),
+    };
+    e.into()
+}
+
+/// A server's reply: always 2xx from [`Net::send`], any status from
+/// [`Net::send_any`]. Holds its host slot until dropped.
 #[derive(Debug)]
 pub struct NetResponse {
     response: Response,
@@ -147,6 +213,23 @@ impl NetResponse {
         self.response.url()
     }
 
+    /// The error [`Net::send`] gives for this reply, or `None` if it is a 2xx.
+    /// For callers of [`Net::send_any`] that found nothing better to report.
+    pub fn status_error(&self) -> Option<NetError> {
+        let status = self.status();
+        (!status.is_success()).then(|| NetError::Status {
+            status,
+            url: self.url().clone(),
+        })
+    }
+
+    /// How long the server asks to wait before the next request
+    /// (`Retry-After`, given in seconds or as a date). This is the server's
+    /// own figure, not capped by [`RetryPolicy::max_delay`].
+    pub fn retry_after(&self) -> Option<Duration> {
+        retry_after(self.headers())
+    }
+
     /// `Content-Length`, if the server sent one.
     pub fn content_length(&self) -> Option<u64> {
         self.response.content_length()
@@ -155,16 +238,22 @@ impl NetResponse {
     /// Next piece of the body, or `None` at the end. This is how the engine
     /// streams large files without holding them in memory.
     pub async fn chunk(&mut self) -> Result<Option<Bytes>, NetError> {
-        Ok(self.response.chunk().await?)
+        match self.response.chunk().await {
+            Ok(chunk) => Ok(chunk),
+            Err(e) => Err(body_error(e, self.url())),
+        }
     }
 
     /// Whole body. Only for small responses (pages, API JSON).
     pub async fn bytes(self) -> Result<Bytes, NetError> {
-        Ok(self.response.bytes().await?)
+        let url = self.url().clone();
+        self.response.bytes().await.map_err(|e| body_error(e, &url))
     }
 
-    /// Whole body as text, decoded using the response charset.
+    /// Whole body as text, read as UTF-8 whatever charset the server names.
+    /// Bytes that aren't valid UTF-8 become `U+FFFD`.
     pub async fn text(self) -> Result<String, NetError> {
-        Ok(self.response.text().await?)
+        let url = self.url().clone();
+        self.response.text().await.map_err(|e| body_error(e, &url))
     }
 }
