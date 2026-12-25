@@ -270,7 +270,7 @@ impl MainView {
                     cx.notify();
                 }
                 (Err(e @ CoreError::InvalidUrl(_)), typed) => {
-                    warn!("not added: {}", words::refused_text(&link, &e));
+                    warn!("{}", words::refused_line(&link, &e));
                     match typed {
                         // What was typed is wrong: the field says so, under
                         // itself, in its own words.

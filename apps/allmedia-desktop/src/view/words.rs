@@ -4,7 +4,6 @@
 use allmedia_core::CoreError;
 
 use super::model::{NOT_A_LINK, looks_like_link};
-use crate::log;
 
 /// Said in the list's place when the core can't give the list, in two parts:
 /// what happened, and what to do.
@@ -66,16 +65,40 @@ pub(super) fn error_text(error: &CoreError) -> String {
     }
 }
 
-/// What the log may hold of a text the core did not take for a link. Never
-/// the text as it is: a link can have a login in it, and a word pasted by
-/// mistake can be a password.
-pub(super) fn refused_text(text: &str, error: &CoreError) -> String {
-    if looks_like_link(text) {
-        let (link, why) = (allmedia_log::bare_link(text), log::refusal(text, error));
-        format!("{link}: {why}")
-    } else {
-        "a text that isn't a link".to_owned()
+/// The log's line for a text the core did not take. Nothing in it is the
+/// text's own: a password pasted by mistake can stand anywhere, and what the
+/// core says of the text can repeat its first word as a scheme. So the line
+/// is built from this file's words alone.
+pub(super) fn refused_line(text: &str, error: &CoreError) -> String {
+    let (kind, scheme) = (error_kind(error), known_scheme(text));
+    format!("the text was not added: {kind} (scheme: {scheme})")
+}
+
+/// The kind of an error, for the log.
+fn error_kind(error: &CoreError) -> &'static str {
+    match error {
+        CoreError::InvalidUrl(_) => "invalid link",
+        CoreError::Net(_) => "network error",
+        CoreError::Store(_) => "database error",
+        CoreError::Io(_) => "file error",
+        CoreError::InvalidFormat(_) => "invalid format",
+        CoreError::NoSuchJob(_) => "unknown download",
+        CoreError::NotAllowed(_) => "not allowed",
+        CoreError::SomeRefused { .. } => "partly refused",
+        CoreError::Failed(_) => "failed look",
+        CoreError::Shutdown => "stopped core",
+        _ => "unnamed error",
     }
+}
+
+/// What the text begins with, if that is a scheme from this list. The word
+/// returned is the list's.
+fn known_scheme(text: &str) -> &'static str {
+    let start = text.split_once(':').map_or("", |(start, _)| start.trim());
+    ["http", "https", "ftp", "magnet", "file"]
+        .into_iter()
+        .find(|scheme| start.eq_ignore_ascii_case(scheme))
+        .unwrap_or("other")
 }
 
 /// The error does not say which host it was, so the sentence can't either.
@@ -92,9 +115,10 @@ fn net_text(status: Option<u16>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use allmedia_core::{Core, CoreConfig, JobId};
+    use allmedia_core::{AddRequest, Core, CoreConfig, JobId};
 
     use super::*;
+    use crate::{quit::wait_for, testing::PATIENCE};
 
     /// The store's and the network's errors have no public way to be made,
     /// so the core is made to fail with them.
@@ -169,6 +193,18 @@ mod tests {
             text(CoreError::Shutdown),
             "The app is closing, so the list can’t be changed."
         );
+        // What Pause all and Resume all show when some would not.
+        for action in ["paused", "resumed"] {
+            let some = CoreError::SomeRefused {
+                action,
+                refused: 1,
+                of: 3,
+            };
+            assert_eq!(
+                text(some),
+                format!("1 of 3 downloads couldn’t be {action}.")
+            );
+        }
     }
 
     #[test]
@@ -179,24 +215,77 @@ mod tests {
         check(&format!("{what}. {then}"));
     }
 
+    /// The words of a text: its runs of letters and digits.
+    fn words_of(text: &str) -> Vec<String> {
+        let words = text.split(|c: char| !c.is_alphanumeric());
+        let words = words.filter(|word| !word.is_empty());
+        words.map(str::to_lowercase).collect()
+    }
+
     #[test]
     fn a_refused_text_brings_no_secret_into_the_log() {
-        let error = CoreError::InvalidUrl("ftp links aren't supported yet".to_owned());
-        let refused = |text| refused_text(text, &error);
-        assert_eq!(
-            refused("ftp://name:SECRET@h.test/v.mp4?token=SECRET"),
-            "ftp://h.test/v.mp4: invalid link: ftp links aren't supported yet"
-        );
-        for text in [
-            "SECRET",
-            "name:SECRET@h.test/v",
-            "magnet:?xt=urn:btih:SECRET",
-            "https://name:SECRET@h.test:port/v",
-            "https://name:SEC/SECRET@h.test/v",
-        ] {
-            let line = refused(text);
-            assert!(!line.contains("SEC") && !line.contains("name"), "{line}");
+        let texts = [
+            // Before a link, and around it.
+            (
+                "Username: bob Password: hunter2 https://site.test/login",
+                "other",
+            ),
+            ("hunter4 https://h.test", "other"),
+            ("bob hunter2 https://h.test/v tok3n", "other"),
+            // Inside it.
+            ("ftp://bob:hunter2@h.test/v.mp4?token=tok3n", "ftp"),
+            ("https://bob:hunter2@h.test:port/v", "https"),
+            ("https://bob:hun/ter2@h.test/v#tok3n", "https"),
+            ("magnet:?xt=urn:btih:tok3n&tr=hunter2", "magnet"),
+            ("FILE:///home/bob/hunter2.txt", "file"),
+            // After it.
+            ("https://h.test/v hunter2", "https"),
+            ("http://h.test/v bob:hunter2", "http"),
+            // On lines of their own.
+            ("bob\nhunter2\nhttps://h.test/v", "other"),
+            ("https://h.test/v\r\nbob\r\nhunter2", "https"),
+            ("\thttps://h.test/v\n\ntok3n", "https"),
+            // What the core would name as a scheme.
+            ("hunter2:rest", "other"),
+            ("hunter2://h.test/v", "other"),
+            ("bob:hunter2@h.test/v", "other"),
+            ("https.hunter2:rest", "other"),
+            // No link at all.
+            ("hunter2", "other"),
+            ("", "other"),
+        ];
+        let core = Core::start(CoreConfig::new(std::env::temp_dir())).expect("the core starts");
+        for (text, scheme) in texts {
+            // The core's real refusal, and one that repeats all of the text.
+            // It takes some of these for a link, so nothing may start.
+            let request = AddRequest {
+                paused: true,
+                ..AddRequest::new(text)
+            };
+            let refused = wait_for(core.add(request), PATIENCE).expect("an answer");
+            let repeated = CoreError::InvalidUrl(text.to_owned());
+            for error in refused.err().into_iter().chain([repeated]) {
+                let line = refused_line(text, &error);
+                assert_eq!(
+                    line,
+                    format!("the text was not added: invalid link (scheme: {scheme})")
+                );
+                let said = words_of(&line);
+                for word in words_of(text) {
+                    assert!(word == scheme || !said.contains(&word), "{word:?}: {line}");
+                }
+            }
         }
+    }
+
+    #[test]
+    fn the_log_names_every_error_by_a_kind_of_its_own() {
+        let errors = every_error();
+        let mut kinds: Vec<_> = errors.iter().map(error_kind).collect();
+        kinds.sort_unstable();
+        kinds.dedup();
+        assert_eq!(kinds.len(), errors.len());
+        assert!(!kinds.contains(&"unnamed error"));
     }
 
     #[test]
