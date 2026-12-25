@@ -99,13 +99,14 @@ fn shorten_links(text: &str) -> String {
             });
         out.push_str(&rest[..scheme]);
         let link = &rest[scheme..];
-        // None of these is ever part of a written link.
+        // A `Url` writes none of these as they are. It does write a backtick
+        // into a query, so that one ends no link.
         let end = link
-            .find(|c: char| c.is_whitespace() || "\"<>`".contains(c))
+            .find(|c: char| c.is_whitespace() || "\"<>".contains(c))
             .unwrap_or(link.len());
         // The punctuation of the sentence is not the link's.
         let end = link[..end]
-            .trim_end_matches([')', '\'', ',', '.', ';', ':'])
+            .trim_end_matches([')', '\'', '`', ',', '.', ';', ':'])
             .len()
             .max(colon - scheme + "://".len());
         out.push_str(&shorten_link(&link[..end]));
@@ -279,6 +280,14 @@ mod tests {
                 "said \"see https://b.example/x\" and left",
             ),
             (
+                "nothing on http://127.0.0.1:81/blog?k=a`t0psecret, sorry",
+                "nothing on http://127.0.0.1:81/blog, sorry",
+            ),
+            (
+                "open `https://b.example/x?k=1` first",
+                "open `https://b.example/x` first",
+            ),
+            (
                 "Zugriff auf\u{a0}…https://b.example/?k",
                 "Zugriff auf\u{a0}…https://b.example/",
             ),
@@ -288,6 +297,14 @@ mod tests {
         for (text, want) in cases {
             assert_eq!(Failure::new(FailureKind::Other, text).message, want);
         }
+
+        // Whatever a query holds, as a `Url` writes it.
+        let odd: String = (' '..='~').filter(|c| *c != '#').collect();
+        let url = Url::parse(&format!("https://b.example/x?{odd}secret")).unwrap();
+        assert_eq!(
+            Failure::new(FailureKind::Other, format!("no media on {url}")).message,
+            "no media on https://b.example/x"
+        );
 
         // Whichever way a link gets into an error.
         let link = || Url::parse("https://me:pw@site.example/watch/1?sig=abc").unwrap();
