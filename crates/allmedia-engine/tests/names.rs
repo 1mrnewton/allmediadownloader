@@ -120,3 +120,32 @@ async fn extended_name_that_cannot_be_read_leaves_the_plain_one() {
         assert_eq!(from_header(header).await, "from-link.bin", "{value}");
     }
 }
+
+#[tokio::test]
+async fn header_without_a_usable_name_leaves_the_one_in_the_link() {
+    for header in [
+        "attachment; filename=\"\"",
+        "attachment; filename=",
+        "attachment; filename=\" . .. \"",
+        "attachment; filename*=UTF-8''",
+        "attachment; filename=\"\"; filename*=UTF-8''%20",
+        "attachment",
+        "",
+    ] {
+        assert_eq!(from_header(header).await, "from-link.bin", "{header:?}");
+        // And only when that has none either.
+        for path in ["/", "/%20", "/.%2E."] {
+            let got = name(path, Some(header.as_bytes())).await;
+            assert_eq!(got, "download", "{path} {header:?}");
+        }
+    }
+    assert_eq!(from_link("/").await, "download");
+}
+
+#[tokio::test]
+async fn empty_extended_name_leaves_the_plain_one() {
+    let header = "attachment; filename=\"plain.zip\"; filename*=UTF-8''";
+    assert_eq!(from_header(header).await, "plain.zip");
+    let header = "attachment; filename*=UTF-8''..; filename=\"plain.zip\"";
+    assert_eq!(from_header(header).await, "plain.zip");
+}

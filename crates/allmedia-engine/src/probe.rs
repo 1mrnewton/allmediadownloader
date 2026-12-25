@@ -162,12 +162,18 @@ fn info_from_response(res: &NetResponse) -> ProbeInfo {
         (false, res.content_length())
     };
 
-    let filename = headers
+    let disposition = headers
         .get(header::CONTENT_DISPOSITION)
-        .and_then(|v| filename_from_disposition(&text_from_bytes(v.as_bytes())))
-        .or_else(|| filename_from_url(res.url()))
+        .map(|v| text_from_bytes(v.as_bytes()))
+        .unwrap_or_default();
+    let [extended, plain] = names_from_disposition(&disposition);
+    // The first with anything left once it is safe: a server may well send
+    // `filename=""`.
+    let filename = [extended, plain, filename_from_url(res.url())]
+        .into_iter()
+        .flatten()
         .map(|n| sanitize_filename(&n))
-        .filter(|n| !n.is_empty())
+        .find(|n| !n.is_empty())
         .unwrap_or_else(|| "download".to_owned());
 
     ProbeInfo {
@@ -206,26 +212,23 @@ fn latin1(bytes: &[u8]) -> String {
     bytes.iter().copied().map(char::from).collect()
 }
 
-/// Reads the filename from a `Content-Disposition` header. Prefers the
-/// RFC 6266 `filename*=UTF-8''...` form, which carries non-ASCII names, if it
-/// can be read.
-pub(crate) fn filename_from_disposition(value: &str) -> Option<String> {
-    let mut plain = None;
+/// The names in a `Content-Disposition` header, the better one first: that of
+/// `filename*` (RFC 6266), which says what charset it is in, then that of the
+/// plain `filename`.
+fn names_from_disposition(value: &str) -> [Option<String>; 2] {
+    let (mut extended, mut plain) = (None, None);
     for part in split_params(value) {
         let Some((key, val)) = part.split_once('=') else {
             continue;
         };
-        let key = key.trim().to_ascii_lowercase();
-        let val = val.trim();
-        if key == "filename*" {
-            if let Some(name) = extended_name(val) {
-                return Some(name);
-            }
-        } else if key == "filename" {
+        let (key, val) = (key.trim(), val.trim());
+        if key.eq_ignore_ascii_case("filename*") {
+            extended = extended.or_else(|| extended_name(val));
+        } else if key.eq_ignore_ascii_case("filename") {
             plain = Some(unquote(val));
         }
     }
-    plain
+    [extended, plain]
 }
 
 /// The name in the value of a `filename*`: a charset, a language and the
@@ -394,28 +397,33 @@ mod tests {
         assert_eq!(content_range_start("items 1-2/3"), None);
     }
 
+    /// The name taken from a header, before it is made safe.
+    fn disposition_name(value: &str) -> Option<String> {
+        names_from_disposition(value).into_iter().flatten().next()
+    }
+
     #[test]
     fn disposition_prefers_utf8_name() {
         let v = "attachment; filename=\"fallback.mp4\"; filename*=UTF-8''%E2%82%AC%20rates.mp4";
-        assert_eq!(filename_from_disposition(v).as_deref(), Some("€ rates.mp4"));
+        assert_eq!(disposition_name(v).as_deref(), Some("€ rates.mp4"));
     }
 
     #[test]
     fn disposition_plain_forms() {
         assert_eq!(
-            filename_from_disposition("attachment; filename=\"a; b.zip\"").as_deref(),
+            disposition_name("attachment; filename=\"a; b.zip\"").as_deref(),
             Some("a; b.zip"),
             "semicolon inside quotes is part of the name"
         );
         assert_eq!(
-            filename_from_disposition("attachment; filename=plain.bin").as_deref(),
+            disposition_name("attachment; filename=plain.bin").as_deref(),
             Some("plain.bin")
         );
         assert_eq!(
-            filename_from_disposition(r#"inline; filename="say \"hi\".txt""#).as_deref(),
+            disposition_name(r#"inline; filename="say \"hi\".txt""#).as_deref(),
             Some(r#"say "hi".txt"#)
         );
-        assert_eq!(filename_from_disposition("inline"), None);
+        assert_eq!(disposition_name("inline"), None);
     }
 
     #[test]
