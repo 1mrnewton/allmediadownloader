@@ -955,11 +955,14 @@ mod interrupted {
     async fn a_small_saved_part_that_is_gone_is_not_claimed_to_be_used() {
         // The new run is fast enough to pass the saved amount before the
         // first progress report.
-        let server = serve(ServerConfig::new(64 * MIB)).await;
+        // The old one gets its data bit by bit: all at once, it could lie in
+        // the sockets when the run is stopped, and then nothing is saved.
+        let server = slow_server(64 * MIB).await;
         let sandbox = Sandbox::new("small-start-over");
         let link = server.url();
         let slow = ["get", link.as_str(), "-c", "2", "-l", "300K"];
         stop_after(&sandbox, &server, &slow, 600 * KIB).await.ok();
+        server.state.chunk_delay_ms.store(0, Ordering::SeqCst);
         std::fs::remove_file(sandbox.path("out/file.bin.amdpart")).unwrap();
 
         let ran = sandbox.run(&slow[..4]).ok();
