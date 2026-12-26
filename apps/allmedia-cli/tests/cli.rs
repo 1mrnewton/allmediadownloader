@@ -2276,7 +2276,6 @@ mod interrupted {
             stop_after(&sandbox, &server, &args, served + 2 * MIB)
                 .await
                 .stopped();
-            let text = format!("no database {n}");
             let database = sandbox.path("data").join(
                 sandbox
                     .databases()
@@ -2284,7 +2283,13 @@ mod interrupted {
                     .find(|f| !f.contains("damaged"))
                     .unwrap(),
             );
-            std::fs::write(&database, &text).unwrap();
+            // Text in its place, or only its first page is good.
+            let mut damaged = std::fs::read(&database).unwrap();
+            match n {
+                0 => damaged = b"no database".into(),
+                _ => damaged[4096..].fill(b'x'),
+            }
+            std::fs::write(&database, &damaged).unwrap();
             let aside = database.with_extension(aside);
 
             let ran = sandbox.run(&args).ok();
@@ -2294,7 +2299,7 @@ mod interrupted {
                 aside.display()
             );
             assert!(ran.err.contains(&said), "{}", ran.err);
-            assert_eq!(std::fs::read_to_string(&aside).unwrap(), text);
+            assert!(std::fs::read(&aside).unwrap() == damaged);
             // Its notes went with it, and the new record is gone.
             let mut options = aside.into_os_string();
             options.push(".options");

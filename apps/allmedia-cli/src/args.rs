@@ -56,8 +56,7 @@ also goes for a run in which some items failed: only those are tried again.
 EXIT CODES:
     0      Done. For `get`: every file asked for is complete
     1      It failed. With --items: at least one item did
-    2      The command is wrong: an unknown option, say, no link, or an item
-           that the list doesn't have
+    2      The command is wrong: an unknown option or item, say, or no link
     130    Stopped with Ctrl-C, so not everything is complete
 
 What happened, and why a download failed, is in the log file. It holds no
