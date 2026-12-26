@@ -10,7 +10,7 @@ use std::{
 
 use allmedia_extract::{
     ExtractCx, ExtractError, Extraction, PatchSet, Preset, Url,
-    types::{FormatKind, MediaInfo, PlaylistEntry, Protocol},
+    types::{FormatKind, MediaInfo, Playlist, PlaylistEntry, Protocol},
 };
 use allmedia_net::{Net, NetConfig};
 use allmedia_testkit::{Page, PageServer, serve_pages_logged};
@@ -368,21 +368,92 @@ async fn a_stream_among_several_items() {
 
     // Without its only stream there is no video, but still the picture. The
     // title says what is missing.
-    for (name, want) in [
-        ("protected", "Paper boat (without 1 protected video)"),
-        ("refused", "Paper boat (without 1 video that doesn't open)"),
-    ] {
+    let case = |name: &str| {
         let case = UNREADABLE.iter().find(|case| case.name == name);
         let case = case.expect("case");
-        let page = playlist(CAROUSEL_PLAYLIST, case.body).with_status(case.status);
+        playlist(CAROUSEL_PLAYLIST, case.body).with_status(case.status)
+    };
+    let broken = || playlist(CAROUSEL_PLAYLIST, "").with_status(503);
+    let closed = "Paper boat (without 1 video that doesn't open)";
+    for (page, want) in [
+        (case("protected"), "Paper boat (without 1 protected video)"),
+        (case("refused"), closed),
+        (broken(), closed),
+    ] {
         let (title, rest) = read(page).await.expect("the picture");
         assert_eq!(title, want);
         assert!(matches!(rest.as_slice(), [PlaylistEntry::Url { .. }]));
     }
-    // It may be there later.
-    let busy = playlist(CAROUSEL_PLAYLIST, "").with_status(503);
-    let error = read(busy).await.expect_err("busy");
-    assert_eq!(error.http_status(), Some(503));
+    // Asked to wait, we do. All of it is there later.
+    let error = read(case("too many requests")).await.expect_err("busy");
+    assert!(matches!(error, ExtractError::RateLimited), "{error:?}");
+}
+
+/// A carousel of streams, each on a path of its own.
+fn streams(numbers: &[u32]) -> String {
+    let mut pin: serde_json::Value = serde_json::from_str(CAROUSEL).expect("json");
+    let slots = &mut pin["resource_response"]["data"]["carousel_data"]["carousel_slots"];
+    let example = slots[0].to_string();
+    let slot = |n: &u32| {
+        let slot = example.replace(CAROUSEL_PLAYLIST, &stream(*n));
+        serde_json::from_str::<serde_json::Value>(&slot).expect("json")
+    };
+    *slots = numbers.iter().map(slot).collect();
+    pin.to_string()
+}
+
+fn stream(n: u32) -> String {
+    format!("/videos/mc/hls/ff/00/{n}/ff00{n}.m3u8")
+}
+
+#[tokio::test]
+async fn one_broken_video_does_not_fail_the_others() {
+    let pin = streams(&[11, 12, 13, 14]);
+    let master = master("one");
+    let fine = (200, master.as_str());
+    let protected = UNREADABLE.iter().find(|case| case.name == "protected");
+    let protected = protected.map(|case| (200, case.body)).expect("case");
+    let read = async |answers: [(u16, &str); 4]| {
+        let pages = (11..).zip(answers);
+        let pages = pages.map(|(n, (status, body))| playlist(&stream(n), body).with_status(status));
+        let (cx, _, videos) = site(&[("1", &pin)], pages.collect()).await;
+        let found = extract(&cx, "https://www.pinterest.com/pin/1/").await;
+        let list = found.map(|found| match found {
+            Extraction::Playlist(list) => list,
+            other => panic!("expected a playlist, got {other:?}"),
+        });
+        (list, videos)
+    };
+    let known = |list: &Playlist| -> Vec<String> {
+        let videos = list.entries.iter().map(|entry| match entry {
+            PlaylistEntry::Media(info) => {
+                assert_eq!(default_choice(info), "hls-720p-1553+hls-audio-eng");
+                info.id.clone()
+            }
+            other => panic!("expected a video, got {other:?}"),
+        });
+        videos.collect()
+    };
+
+    let (all, _) = read([fine; 4]).await;
+    let all = all.expect("four");
+    let ids = known(&all);
+    assert_eq!(ids.len(), 4);
+    assert_eq!(all.title.as_deref(), Some("Paper boat"));
+    let (rest, _) = read([fine, (500, ""), fine, fine]).await;
+    let rest = rest.expect("three");
+    assert_eq!(known(&rest), [&ids[..1], &ids[2..]].concat());
+    let title = "Paper boat (without 1 video that doesn't open)";
+    assert_eq!(rest.title.as_deref(), Some(title));
+
+    // With none left, the reason that may be gone later is told.
+    let (none, _) = read([protected, (403, ""), (500, ""), (502, "")]).await;
+    assert_eq!(none.expect_err("none").http_status(), Some(500));
+    // Told to slow down, we ask for no more.
+    let (none, videos) = read([fine, (429, ""), fine, fine]).await;
+    assert!(matches!(none, Err(ExtractError::RateLimited)), "{none:?}");
+    let asked = |n: u32| videos.requests_to(&stream(n)).len();
+    assert_eq!([11, 12, 13, 14].map(asked), [1, 1, 0, 0]);
 }
 
 #[tokio::test]
