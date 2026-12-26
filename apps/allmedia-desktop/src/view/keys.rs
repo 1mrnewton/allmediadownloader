@@ -241,7 +241,11 @@ impl MainView {
             .on_action(|_: &MinimiseWindow, window, _| window.minimize_window())
             .on_action(|_: &ZoomWindow, window, _| window.zoom_window())
             .on_action(|_: &ToggleFullScreen, window, _| window.toggle_fullscreen());
-        if self.row_menu.is_some() || self.asking.is_some() || self.choosing.is_open() {
+        if self.row_menu.is_some()
+            || self.asking.is_some()
+            || self.crashed.is_some()
+            || self.choosing.is_open()
+        {
             return root;
         }
         let offers = self.offers();

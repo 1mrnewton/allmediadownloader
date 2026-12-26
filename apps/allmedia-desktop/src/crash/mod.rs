@@ -3,12 +3,19 @@
 //! around that: when it begins to watch, when a run has ended as it should,
 //! and which report is offered. Nothing is ever sent.
 
+mod rows;
+#[cfg(test)]
+pub(crate) mod tests;
+mod text_box;
+mod view;
+
 use std::path::{Path, PathBuf};
 
 use allmedia_log::crash::{self, About, Installed, LastRun, Report};
-use gpui::App;
+use gpui::{App, Entity, Window};
 use tracing::{info, warn};
 
+pub(crate) use self::view::{CrashDialog, CrashEvent, OpenLink};
 use crate::APP_NAME;
 
 /// Watches this run of the app for crashes.
@@ -76,6 +83,23 @@ fn to_offer(folder: &Path) -> Option<Report> {
         mark_seen(report);
     }
     newest
+}
+
+/// Opens the dialog about this report. From now on the report counts as seen:
+/// should the app crash again while the dialog is open, or be ended, the next
+/// start does not begin with the same. For that reason there is no dialog if
+/// the report can't be marked.
+pub(crate) fn offer(
+    mut report: Report,
+    open_link: OpenLink,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<Entity<CrashDialog>> {
+    if !mark_seen(&mut report) {
+        return None;
+    }
+    info!(file = %file_name(&report), "offering the report of the crash");
+    Some(CrashDialog::open(report, open_link, window, cx))
 }
 
 /// Has no later start offer this report. Says whether that worked.

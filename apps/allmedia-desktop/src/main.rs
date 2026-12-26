@@ -26,6 +26,7 @@ mod view;
 use std::{
     fs,
     path::PathBuf,
+    rc::Rc,
     sync::Arc,
     thread,
     time::{Duration, Instant},
@@ -217,8 +218,6 @@ fn open_main(
         links,
         report,
     } = started;
-    // Nothing shows it yet.
-    drop(report);
     let (reception, tasks) = claimed.map(|claimed| claimed.serve(core.clone())).unzip();
     let last_save = Arc::new(LastSave::new(core.clone(), QUIT_WAIT).closing(reception));
     save_on_every_way_out(&last_save, cx);
@@ -266,6 +265,13 @@ fn open_main(
         }
     };
     cx.activate(true);
+    if let Some(report) = report {
+        let in_browser = Rc::new(|link: &str, cx: &mut App| cx.open_url(link));
+        // It has just opened, and takes this.
+        let _ = window.update(cx, |view, window, cx| {
+            view.offer_report(report, in_browser, window, cx);
+        });
+    }
     if let Some(tasks) = tasks {
         do_for_others(window, tasks, cx);
     }
