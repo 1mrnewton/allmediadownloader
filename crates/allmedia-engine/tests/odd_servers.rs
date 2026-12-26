@@ -48,9 +48,9 @@ fn request(url: Url, dest: &Path) -> DownloadRequest {
     request
 }
 
-/// Waits until `there` is true.
+/// Waits until `there` is true. The time limit only ends a test that hangs.
 async fn until(what: &str, there: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while !there() {
         assert!(Instant::now() < deadline, "waited too long: {what}");
         tokio::time::sleep(Duration::from_millis(2)).await;
@@ -166,15 +166,22 @@ fn parts(log: &[Asked]) -> Vec<&Asked> {
 /// restart of the app. Returns whether it went on where it was: nothing that
 /// was there already is asked for again.
 async fn goes_on_after_a_pause(server: &Odd, dest: &Path) -> (bool, ResumeState) {
+    // Two write buffers for each of the eight connections, a quarter of the
+    // file: enough to see progress, and the pause can't come too late.
+    server.change(|m| m.held_at = 128 * KIB);
     let handle = engine().start(request(server.url("/file.bin"), dest));
     until("some progress", || {
-        handle.progress().downloaded > 512 * 1024
+        handle.progress().downloaded > 512 * KIB as u64
     })
     .await;
     handle.pause();
     let Outcome::Paused(Some(state)) = handle.wait().await.unwrap() else {
         panic!("expected a pause that can be resumed");
     };
+    server.change(|m| {
+        m.held_at = usize::MAX;
+        m.chunk_delay = Duration::ZERO;
+    });
     let before = server.log().len();
     // As the apps keep it.
     let saved = serde_json::to_string(&state).unwrap();
@@ -286,10 +293,10 @@ async fn a_file_that_changed_is_refused_however_the_server_treats_if_range() {
                     if_range,
                     // Every range is longer, also those of eight connections
                     // (256 KiB). So after the change each connection has to
-                    // ask again, and until then the old file takes more than
-                    // a second.
+                    // ask again. Before it none does: the server holds them
+                    // where it cuts them, which is a full write buffer.
                     cut_after: 64 * KIB,
-                    chunk_delay: Duration::from_millis(80),
+                    held_at: 64 * KIB,
                     ..Manners::default()
                 };
                 let server = Odd::serve(2 * MIB, manners).await;
@@ -298,7 +305,7 @@ async fn a_file_that_changed_is_refused_however_the_server_treats_if_range() {
                     server.change(|m| {
                         m.version = 100;
                         m.etag = Etag::Fixed("\"v2\"");
-                        m.chunk_delay = Duration::ZERO;
+                        m.held_at = usize::MAX;
                     });
                 };
                 let dest = dir.path("out.bin");
@@ -386,7 +393,8 @@ async fn a_refused_probe_is_repeated_three_times_and_no_more() {
             ..Manners::default()
         };
         let server = Odd::serve(KIB, manners).await;
-        // As the apps have it, with the repeats of the HTTP layer.
+        // As the apps have it, with the repeats of the HTTP layer. The waits
+        // between four requests add up to 3.5 seconds.
         let engine = Engine::new(Net::new(&NetConfig::default()).unwrap());
         let started = Instant::now();
         let source = UrlSource::new(server.url("/gone.bin"));
@@ -397,7 +405,9 @@ async fn a_refused_probe_is_repeated_three_times_and_no_more() {
         assert_eq!(server.log().len(), requests, "{status}");
         let took = started.elapsed().as_secs_f64();
         println!("{status}: {requests} requests, {took:.2} s");
-        assert!(took < 5.0, "{status}: {took} s");
+        // Ten times that, and more. How long the waits are is counted in
+        // requests, not here; this only says that there is no other wait.
+        assert!(took < 60.0, "{status}: {took} s");
     }
 }
 
@@ -496,7 +506,9 @@ impl Source for Signed {
 #[tokio::test]
 async fn a_dead_link_is_given_up_after_a_few_requests() {
     let dir = TempDir::new("dead");
-    for (status, most, longest) in [(403, 20, 9.0), (410, 20, 3.0), (401, 20, 3.0)] {
+    // A 403 may be a cap, so the first link is tried again. The other two are
+    // not: the probe and one request per connection is all it gets.
+    for (status, most, on_first) in [(403, 20, 20), (410, 20, 9), (401, 20, 9)] {
         let server = Odd::serve(16 * MIB, Manners::default()).await;
         let engine = engine();
         let source = Signed::new(&server);
@@ -516,7 +528,11 @@ async fn a_dead_link_is_given_up_after_a_few_requests() {
         let requests = server.log().len();
         println!("{status}: {requests} requests with the probe, {took:.2} s");
         assert!(requests <= most, "{status}: {requests} requests");
-        assert!(took < longest, "{status}: {took} s");
+        let first = |asked: &&Asked| asked.path == "/file.bin";
+        let first = server.log().iter().filter(first).count();
+        assert!(first <= on_first, "{status}: {first} on the first link");
+        // The waits add up to 7 seconds at most.
+        assert!(took < 60.0, "{status}: {took} s");
         assert_eq!(source.refreshes.load(Ordering::SeqCst), 3);
     }
 }

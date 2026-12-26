@@ -58,9 +58,28 @@ arrives eight times as fast as on one.
 | `add_stream(path, len)` | A file of unknown length on its own path: `200` without `Content-Length`, ETag or ranges, ended by closing the connection. Returns its content |
 | `require_basic_auth(path, user, password)` | `path` answers `401` unless the request carries `Authorization: Basic` with exactly these credentials. Checked before anything else the path does, a redirect included. Returns the URL without credentials |
 | `set_chunk_delay(path, delay)` | Throttles one path on its own, instead of `chunk_delay_ms` |
+| `hold(path, after)` | Holds every transfer on `path` after so many bytes, until the test opens the `Gate` it gets. See below |
+| `hold_first(path, after)` | The same for transfers that start at the first byte: one connection slower than the others |
 | `replace_file(len, etag)` | A new version of the main file on the same path: other length, ETag and bytes. Cuts the transfers in flight. Returns the new content |
 | `cut_connections()` | Cuts every transfer in flight at its next chunk, so the client reconnects and sees changed knobs |
 | `url()`, `url_for(path)` | The main file's URL; any path on this server |
+
+### Doing something in the middle of a download
+
+Not with a delay: on a busy machine the download is over before the test gets
+its turn. A gate holds the transfers until the test has done its part.
+
+```rust
+let gate = server.hold("/file.bin", 64 * 1024); // each connection stops there
+let handle = engine.start(request);
+gate.holds(4).await;                            // four connections are held
+*server.state.valid_path.lock().unwrap() = "/fresh.bin".into();
+gate.open();                                    // they are cut: the link expired
+```
+
+`gate.held()` is the number held right now. The bytes sent before may not have
+been read by the client yet; if that matters, wait for what the client says.
+A gate that is not opened holds its transfers until the test ends.
 
 ### What a test can read back (`server.state`)
 

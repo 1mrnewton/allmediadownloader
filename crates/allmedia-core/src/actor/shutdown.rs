@@ -107,6 +107,9 @@ impl Actor {
         for id in self.order.clone() {
             self.drop_work(id).await;
         }
+        // Before anybody hears that the core has stopped: the next one may
+        // be started on the same file right then.
+        self.store.close().await;
         let lost = lost.join("; ");
         if let Some(closing) = self.shutdown.take() {
             for r in closing.replies {
