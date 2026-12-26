@@ -246,8 +246,12 @@ impl Screen<'_> {
         });
         site.silence(&[""]);
         let link = |video: &&str| {
-            let link = self.server.url_for(&format!("/watch/{video}"));
-            Link::new(link.to_string())
+            // One with a dot is a file.
+            let path = match video.contains('.') {
+                true => format!("/{video}"),
+                false => format!("/watch/{video}"),
+            };
+            Link::new(self.server.url_for(&path).to_string())
         };
         let links: Vec<Link> = videos.iter().map(link).collect();
         let core = self.read_core();
@@ -642,6 +646,38 @@ fn links_opened_together_are_asked_about_together(cx: &mut TestAppContext) {
         view.list.rows().len() == 1 && view.choosing.is_open()
     });
     screen.until_sheet("second");
+}
+
+#[gpui::test]
+fn a_video_does_not_wait_in_secret_for_a_slow_file(cx: &mut TestAppContext) {
+    let ground = Ground::new("choose-stuck");
+    let site = Site::new(&ground.server);
+    let mut config = site.config(&ground);
+    config.max_active = 1;
+    let mut screen = open_on(ground, config, cx);
+    screen.server.add_file("/slow.bin", 200_000, "\"v1\"");
+    // It never gets past its beginning.
+    let hour = Duration::from_secs(3600);
+    screen.server.set_chunk_delay("/slow.bin", hour);
+
+    screen.add_together(&site, &["first", "slow.bin", "last"], &[]);
+    let first = screen.until_waits("first");
+    let [_, slow, last] = [0, 1, 2].map(|at| screen.read(|view| view.list.rows()[at].job.id));
+    screen.until_state(slow, "Downloading");
+    screen.a_while();
+    assert_eq!(screen.state(last), Some("Queued"));
+    assert_eq!(screen.counted(), Some(1));
+    // Not all of them have been read.
+    assert!(!screen.read(|view| view.choosing.is_open()));
+
+    let core = screen.read_core();
+    wait_for(core.pause(slow), PATIENCE).unwrap().unwrap();
+    screen.until_sheet("first");
+    screen.keys("enter");
+    screen.until("the next sheet", |view| {
+        !view.list.waits(first) && view.choosing.is_open()
+    });
+    screen.until_sheet("last");
 }
 
 #[gpui::test]

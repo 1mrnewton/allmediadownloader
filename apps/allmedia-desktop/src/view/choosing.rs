@@ -112,6 +112,7 @@ impl MainView {
             self.look_into(id, cx);
         }
         let due = self.choosing.questions.note(id, self.stage_of(id));
+        self.tell_of_stuck();
         self.look_after_sheets(due, cx);
     }
 
@@ -128,7 +129,16 @@ impl MainView {
         self.choosing
             .questions
             .catch_up(|id| stage(list.get(id).map(|row| row.state())));
+        self.tell_of_stuck();
         self.look_after_sheets(Vec::new(), cx);
+    }
+
+    /// What downloads can be in front of the queue for long.
+    fn tell_of_stuck(&mut self) {
+        let mut rows = self.list.rows().iter();
+        self.choosing.questions.tell_of_stuck(|| {
+            rows.any(|row| matches!(row.state(), State::Downloading | State::Finishing))
+        });
     }
 
     fn stage_of(&self, id: JobId) -> Stage {
@@ -551,7 +561,8 @@ impl MainView {
     // ---- the banner ---------------------------------------------------------
 
     /// What the banner says about the downloads that wait. Nothing while a
-    /// sheet asks about them, or is about to.
+    /// sheet asks about them, or is about to: the pages of the links that were
+    /// added with them are being read.
     pub(super) fn waiting_banner(&self) -> Option<Waiting> {
         let choosing = &self.choosing;
         if choosing.is_open() || choosing.is_by_itself() {
@@ -573,7 +584,8 @@ impl MainView {
 /// How far a download is, by the state of its row. `None`: it has none.
 fn stage(state: Option<State>) -> Stage {
     match state {
-        Some(State::Queued | State::FindingMedia) => Stage::Unread,
+        Some(State::Queued) => Stage::Queued,
+        Some(State::FindingMedia) => Stage::Reading,
         Some(State::ChooseQuality) => Stage::Waits,
         _ => Stage::Settled,
     }

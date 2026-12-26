@@ -18,8 +18,10 @@ const TOGETHER_MS: u64 = 250;
 /// How far a download is on its way to a question.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Stage {
-    /// It waits its turn, or its page is being read.
-    Unread,
+    /// Its page has not been read, and it waits its turn.
+    Queued,
+    /// Its page is being read.
+    Reading,
     /// It has been read and waits for its quality.
     Waits,
     /// There is nothing to ask about it: it downloads, has failed, was
@@ -95,6 +97,23 @@ struct Batch {
     /// When the last of them was added, in Unix milliseconds.
     last_at: i64,
     links: Vec<(JobId, Stage)>,
+    /// Those that wait are no secret any more: the rest will take long.
+    is_told: bool,
+}
+
+impl Batch {
+    fn has(&self, stage: Stage) -> bool {
+        self.links.iter().any(|link| link.1 == stage)
+    }
+
+    fn holds(&self, id: JobId) -> bool {
+        self.links.iter().any(|link| link.0 == id)
+    }
+
+    /// Whether some of it waits for the user, and the rest for its turn.
+    fn may_be_stuck(&self) -> bool {
+        !self.is_told && self.has(Stage::Waits) && !self.has(Stage::Reading)
+    }
 }
 
 /// The downloads that are asked about one after another.
@@ -115,7 +134,7 @@ impl Questions {
 
     /// A link was added, at this time in Unix milliseconds.
     pub(super) fn added(&mut self, id: JobId, at: i64) {
-        let link = (id, Stage::Unread);
+        let link = (id, Stage::Queued);
         match self.batches.last_mut() {
             Some(batch) if at.abs_diff(batch.last_at) <= self.together_ms => {
                 batch.last_at = batch.last_at.max(at);
@@ -124,6 +143,7 @@ impl Questions {
             _ => self.batches.push(Batch {
                 last_at: at,
                 links: vec![link],
+                is_told: false,
             }),
         }
     }
@@ -137,15 +157,14 @@ impl Questions {
         {
             round.next.retain(|other| *other != id);
         }
-        let holds = |batch: &Batch| batch.links.iter().any(|link| link.0 == id);
-        let Some(at) = self.batches.iter().position(holds) else {
+        let Some(at) = self.batches.iter().position(|batch| batch.holds(id)) else {
             return Vec::new();
         };
-        let links = &mut self.batches[at].links;
-        for link in links.iter_mut().filter(|link| link.0 == id) {
+        let batch = &mut self.batches[at];
+        for link in batch.links.iter_mut().filter(|link| link.0 == id) {
             link.1 = stage;
         }
-        if links.iter().any(|link| link.1 == Stage::Unread) {
+        if batch.has(Stage::Queued) || batch.has(Stage::Reading) {
             return Vec::new();
         }
         let read = self.batches.remove(at).links.into_iter();
@@ -167,11 +186,23 @@ impl Questions {
         }
     }
 
+    /// The rest of a batch can wait for its turn as long as a download takes,
+    /// and what of it waits for the user is not kept from them that long.
+    /// `is_blocked` tells whether something is in front of the queue that is
+    /// not just being read.
+    pub(super) fn tell_of_stuck(&mut self, is_blocked: impl FnOnce() -> bool) {
+        if self.batches.iter().any(Batch::may_be_stuck) && is_blocked() {
+            for batch in self.batches.iter_mut().filter(|batch| batch.may_be_stuck()) {
+                batch.is_told = true;
+            }
+        }
+    }
+
     /// Whether the download waits for others of its batch to be read, and may
-    /// be asked about without anybody's doing.
+    /// be asked about in a moment without anybody's doing.
     pub(super) fn is_held(&self, id: JobId) -> bool {
-        let mut links = self.batches.iter().flat_map(|batch| &batch.links);
-        links.any(|link| link.0 == id)
+        let mut held = self.batches.iter().filter(|batch| !batch.is_told);
+        held.any(|batch| batch.holds(id))
     }
 
     // ---- a round of sheets --------------------------------------------------
@@ -181,7 +212,17 @@ impl Questions {
     pub(super) fn begin(&mut self, ids: Vec<JobId>, opened: Opened) -> Option<JobId> {
         let mut next = VecDeque::from(ids);
         self.round = next.pop_front().map(|now| Round { now, next, opened });
-        self.now().map(|(id, _)| id)
+        let (id, _) = self.now()?;
+        self.is_asked(id);
+        Some(id)
+    }
+
+    /// Somebody has a sheet for it before the rest of its batch was read. So
+    /// none opens by itself for it any more.
+    fn is_asked(&mut self, id: JobId) {
+        for batch in &mut self.batches {
+            batch.links.retain(|link| link.0 != id);
+        }
     }
 
     /// The download that is being asked about.
@@ -197,6 +238,7 @@ impl Questions {
             if waits(id) {
                 round.now = id;
                 self.round = Some(round);
+                self.is_asked(id);
                 return self.now();
             }
         }
@@ -243,7 +285,7 @@ mod tests {
         let mut questions = Questions::default();
         let [id] = ids();
         questions.added(id, 5000);
-        assert_eq!(questions.note(id, Stage::Unread), []);
+        assert_eq!(questions.note(id, Stage::Reading), []);
         assert_eq!(questions.note(id, Stage::Waits), [id]);
         // Once: later news of it opens nothing.
         assert_eq!(questions.note(id, Stage::Waits), []);
@@ -263,6 +305,49 @@ mod tests {
         // In the order they were added, whichever was read first.
         assert_eq!(questions.note(broken, Stage::Settled), [first, second]);
         assert!(!questions.is_held(first));
+    }
+
+    #[test]
+    fn a_batch_that_waits_for_its_turn_is_no_secret() {
+        let mut questions = Questions::default();
+        let [video, file, late] = ids();
+        for id in [video, file, late] {
+            questions.added(id, 5000);
+        }
+        let tell = |questions: &mut Questions, is_blocked| {
+            questions.tell_of_stuck(|| is_blocked);
+            questions.is_held(video)
+        };
+        questions.note(video, Stage::Waits);
+        // The next in the queue is about to be read, or is.
+        assert!(tell(&mut questions, false));
+        questions.note(file, Stage::Reading);
+        assert!(tell(&mut questions, true));
+        // It downloads now, and the last one waits for that.
+        questions.note(file, Stage::Settled);
+        assert!(tell(&mut questions, false));
+        assert!(!tell(&mut questions, true));
+        // What was told is not taken back.
+        questions.note(late, Stage::Reading);
+        assert!(!tell(&mut questions, false));
+        // The sheet still comes when all of them have been read.
+        assert_eq!(questions.note(late, Stage::Waits), [video, late]);
+    }
+
+    #[test]
+    fn what_was_asked_about_by_hand_is_not_asked_about_by_itself() {
+        let mut questions = Questions::default();
+        let [first, second, late] = ids();
+        for id in [first, second, late] {
+            questions.added(id, 5000);
+        }
+        questions.note(first, Stage::Waits);
+        questions.note(second, Stage::Waits);
+        questions.begin(vec![first, second], Opened::ByHand);
+        questions.go_on(|_| true);
+        assert_eq!(questions.cancel(), Cancelled::KeepWaiting);
+        assert!(!questions.is_held(first) && !questions.is_held(second));
+        assert_eq!(questions.note(late, Stage::Waits), [late]);
     }
 
     #[test]
