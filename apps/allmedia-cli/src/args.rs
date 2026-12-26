@@ -5,7 +5,7 @@
 //! or token: not a header, and not an argument that stands where none belongs.
 //! A header without quotes falls apart into such arguments.
 
-use std::path::PathBuf;
+use std::{ffi::OsString, path::PathBuf};
 
 use allmedia_extract::Selector;
 
@@ -90,6 +90,19 @@ pub(crate) struct GetArgs {
     pub(crate) headers: Vec<(String, String)>,
     /// Copy the log to standard error, with more in it.
     pub(crate) verbose: bool,
+}
+
+/// The arguments as text. One that is none is refused, also when it is a path
+/// the system would take: the core saves paths as text, and would look for the
+/// file somewhere else next time.
+pub(crate) fn readable(args: impl IntoIterator<Item = OsString>) -> Result<Vec<String>, String> {
+    (1..)
+        .zip(args)
+        .map(|(n, arg)| {
+            arg.into_string()
+                .map_err(|_| format!("argument {n} isn't valid text (UTF-8)"))
+        })
+        .collect()
 }
 
 pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> {

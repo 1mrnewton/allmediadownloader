@@ -27,7 +27,7 @@ use stop::Stop;
 type Result<T> = std::result::Result<T, Stop>;
 
 fn main() -> ExitCode {
-    let command = match args::parse(std::env::args().skip(1)) {
+    let command = match args::readable(std::env::args_os().skip(1)).and_then(args::parse) {
         Ok(c) => c,
         Err(e) => {
             ui::message(format_args!("error: {e}\n\nRun `amd --help` for usage."));

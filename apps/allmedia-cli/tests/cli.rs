@@ -616,6 +616,32 @@ async fn help_and_refused_arguments() {
     assert!(sandbox.files("").is_empty());
 }
 
+#[cfg(unix)]
+#[test]
+fn an_argument_that_is_no_text_is_refused_and_not_repeated() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let sandbox = Sandbox::new("no-text");
+    let link = "http://127.0.0.1:9/a".as_bytes();
+    let header = b"Cookie: s=t0psecret\xe9";
+    for (args, wrong) in [
+        (&[b"get", link, b"-H", header][..], 4),
+        (&[b"info", b"-H", header, link], 3),
+        (&[b"get", link, b"-o", b"\xff\xfe.bin"], 4),
+        (&[b"get", b"http://a:t0psecret@127.0.0.1:9/\xe9"], 2),
+        (&[b"\xe9"], 1),
+    ] {
+        let args: Vec<&OsStr> = args.iter().map(|a| OsStr::from_bytes(a)).collect();
+        let ran = sandbox
+            .run(&args)
+            .refused_with(&format!("error: argument {wrong} isn't valid text"));
+        assert!(!ran.err.contains("t0psecret"), "{}", ran.err);
+        assert!(!ran.err.contains("panicked"), "{}", ran.err);
+    }
+    assert!(sandbox.files("").is_empty());
+    assert!(!sandbox.log().contains("t0psecret"));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn info_marks_only_what_can_be_downloaded() {
     let sandbox = Sandbox::new("info");
