@@ -133,6 +133,20 @@ pub(crate) fn is(state: JobState) -> impl Fn(&JobView) -> bool {
     move |j| j.state == state
 }
 
+/// Copies a folder with everything in it, over what is there.
+pub(crate) fn copy(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let to = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy(&entry.path(), &to);
+        } else {
+            std::fs::copy(entry.path(), to).unwrap();
+        }
+    }
+}
+
 /// Polls until `f` holds, or panics after 10 s.
 pub(crate) async fn wait_until(what: &str, f: impl Fn() -> bool) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);

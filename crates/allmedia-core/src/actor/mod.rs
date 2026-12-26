@@ -27,9 +27,15 @@
 //!    download has started it runs in tasks of its own; stop it through its
 //!    control.
 //! 6. Once `rec.dest` is set it stays, and no other job may take it. It
-//!    changes only when a file that is not the job's turns up there before
-//!    the job's own is complete (`other_dest`, and the engine's numbering).
-//!    The folder never changes, because the parts are in it.
+//!    changes only when something that is not the job's turns up there
+//!    before the job's own file is complete (`other_dest`, `reserve_place`
+//!    and the engine's numbering). The folder never changes, because the
+//!    parts are in it.
+//!    What keeps the name from other processes is the partial file: it is
+//!    there from the moment the name is chosen, also for a download made of
+//!    parts, and no run goes without it. A job that stops with nothing in
+//!    it gives the name back (`release`); its partial file is then not the
+//!    job's to touch until the name is reserved again.
 //! 7. A job with `removing` set is gone as far as the user knows: use
 //!    `visible_mut` for anything a user asks for.
 //! 8. What the core learns about a job lives in `entry.meta`; whoever
@@ -53,6 +59,7 @@ mod shutdown;
 
 use std::{
     collections::{HashMap, VecDeque},
+    path::Path,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -75,10 +82,12 @@ use crate::{
     Command, CoreConfig, CoreError, CoreEvent, Failure, FailureKind, Inspection, JobDetails,
     JobView, PlaylistPlace, Settings,
     choice::Offer,
+    failure::RunFailure,
     media::{Media, link_request},
     meta::JobMeta,
     naming::name_from_url,
     pick::Playlists,
+    saved::Saved,
     source::raised,
     task::{Internal, RunControl},
     tools::Tools,
@@ -100,6 +109,9 @@ struct Entry {
     offer: Offer,
     run: Option<Run>,
     meter: SpeedMeter,
+    /// A file at the place the user named is to be replaced
+    /// ([`crate::AddRequest::replace`]).
+    replace: bool,
     /// The user removed this job while it was downloading; the removal
     /// completes once the download has stopped. `true` = delete files too.
     /// Such jobs are already gone as far as UIs know.
@@ -118,6 +130,7 @@ impl Entry {
             offer: Offer::default(),
             run: None,
             meter: SpeedMeter::new(),
+            replace: false,
             removing: None,
             told_position: None,
             is_told: true,
@@ -137,6 +150,28 @@ impl Entry {
     /// Complete, and what it was made with is there still.
     fn has_leftovers(&self) -> bool {
         self.rec.state == JobState::Completed && self.rec.resume.is_some()
+    }
+
+    /// Whether a file at `part`, where the partial file of this job goes, is
+    /// the job's own. If not, it is another download's.
+    fn owns(&self, part: &Path) -> bool {
+        let saved = || Saved::read(self.rec.resume.as_deref()?).ok();
+        !self.meta.released && !saved().is_some_and(|saved| saved.is_not_at(part))
+    }
+
+    /// See [`JobDetails::out_of_reach`]. The record of what was saved is kept
+    /// without its number of bytes only when the folder was not there
+    /// (`finished`).
+    fn out_of_reach(&self) -> Option<u64> {
+        let has_begun = matches!(
+            self.rec.state,
+            JobState::Downloading | JobState::Finalizing | JobState::Completed
+        );
+        if has_begun || self.rec.downloaded > 0 {
+            return None;
+        }
+        let saved = Saved::read(self.rec.resume.as_deref()?).ok()?;
+        Some(saved.downloaded()).filter(|bytes| *bytes > 0)
     }
 
     /// Told to pause, and its download has not stopped yet.
@@ -641,9 +676,13 @@ impl Actor {
 
     /// Ends a job as failed: the kind goes into its details, the words into
     /// its state.
-    async fn fail(&mut self, id: JobId, failure: Failure) {
+    async fn fail(&mut self, id: JobId, failure: impl Into<RunFailure>) {
+        let RunFailure {
+            failure, disk_full, ..
+        } = failure.into();
         if let Some(entry) = self.jobs.get_mut(&id) {
             entry.meta.failure = Some(failure.kind);
+            entry.meta.disk_full = disk_full;
         }
         self.save_meta(id).await;
         let reason = failure.message;
@@ -707,6 +746,9 @@ impl Actor {
 
 fn view(entry: &Entry, queue_position: Option<usize>) -> JobView {
     let (rec, meta) = (&entry.rec, &entry.meta);
+    // A job that was under way when the app was killed can have the facts of
+    // an earlier failure saved with it.
+    let has_failed = matches!(rec.state, JobState::Failed { .. });
     JobView {
         id: rec.id,
         url: rec.url.clone(),
@@ -730,11 +772,9 @@ fn view(entry: &Entry, queue_position: Option<usize>) -> JobView {
                 .as_ref()
                 .map(|f| f.label.clone())
                 .filter(|label| !label.is_empty()),
-            // A job that was under way when the app was killed can have the
-            // kind of an earlier failure saved with it.
-            failure: meta
-                .failure
-                .filter(|_| matches!(rec.state, JobState::Failed { .. })),
+            failure: meta.failure.filter(|_| has_failed),
+            disk_full: meta.disk_full.filter(|_| has_failed),
+            out_of_reach: entry.out_of_reach(),
             queue_position,
             awaiting_choice: entry.awaits_choice(),
             playlist: meta.member.as_ref().map(|m| PlaylistPlace {

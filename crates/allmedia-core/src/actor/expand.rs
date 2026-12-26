@@ -88,14 +88,14 @@ impl Actor {
             // The places the user chose may be other items by now.
             self.ask_again(id);
             let failure = choose_again("the list has changed since you chose from it");
-            return self.finished(id, Err(failure)).await;
+            return self.finished(id, Err(failure.into())).await;
         }
         match self.expand(id, &list, chosen.as_deref()).await {
             Ok(()) => {
                 self.schedule().await;
                 self.check_shutdown().await;
             }
-            Err(failure) => self.finished(id, Err(failure)).await,
+            Err(failure) => self.finished(id, Err(failure.into())).await,
         }
     }
 

@@ -1,8 +1,11 @@
 //! Choosing where a download is saved.
 
-use std::path::{Path, PathBuf};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 
-use allmedia_engine::sanitize_filename;
+use allmedia_engine::{ReserveError, reserve, sanitize_filename};
 use allmedia_store::JobId;
 use percent_encoding::percent_decode_str;
 
@@ -20,40 +23,105 @@ pub(crate) fn work_path(dest: &Path, id: JobId) -> PathBuf {
     dest.with_file_name(format!(".amd-{id}"))
 }
 
-/// `dir/name`, or `dir/name (1).ext`, `(2)`, … if that's taken on disk or by
-/// another job (`taken`).
-pub(crate) fn unique_dest(dir: &Path, name: &str, taken: &[&Path]) -> PathBuf {
-    let free = |p: &Path| !is_taken(p) && !taken.contains(&p);
-    let first = dir.join(name);
-    if free(&first) {
-        return first;
-    }
-    let (stem, ext) = split(name);
-    (1..)
-        .map(|n| dir.join(format!("{stem} ({n}){ext}")))
-        .find(|p| free(p))
-        .unwrap_or(first)
+/// Where a download's file goes. The name is the download's own: its partial
+/// file is there, made for it with [`reserve`], also for a download that has
+/// its data in a work folder. So no other download gets the name, in this
+/// process or in another one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Place {
+    pub(crate) dest: PathBuf,
+    /// A file that is there is to be replaced once the new one is complete.
+    pub(crate) replace: bool,
 }
 
-/// Another name for a download whose place `old` has been taken since it was
-/// given one: `x (2).ext` for `x (1).ext`, when that has its number because
-/// `x.ext` is taken too.
-pub(crate) fn next_dest(old: &Path, taken: &[&Path]) -> PathBuf {
+/// Reserves `dir/name`, or `dir/name (1).ext`, `(2)`, … if that is taken: by
+/// a file, by a download that is under way, or by another job (`taken`).
+///
+/// With `replace` a file at `dir/name` does not take it. A numbered name is
+/// not the one that was asked for, so there a file always stays.
+pub(crate) fn reserve_dest(
+    dir: &Path,
+    name: &str,
+    taken: &[&Path],
+    replace: bool,
+) -> io::Result<Place> {
+    let first = dir.join(name);
+    if claim(&first, taken, replace)? {
+        return Ok(Place {
+            dest: first,
+            replace,
+        });
+    }
+    let (stem, ext) = split(name);
+    let mut n = 1u32;
+    loop {
+        let dest = dir.join(format!("{stem} ({n}){ext}"));
+        if claim(&dest, taken, false)? {
+            let replace = false;
+            return Ok(Place { dest, replace });
+        }
+        // Names have a longest length, so this ends in an error at last.
+        n += 1;
+    }
+}
+
+/// Reserves another name for a download whose place `old` has been taken
+/// since it was given one: `x (2).ext` for `x (1).ext`, when that has its
+/// number because `x.ext` is taken too.
+pub(crate) fn next_dest(old: &Path, taken: &[&Path]) -> io::Result<Place> {
     let dir = old.parent().unwrap_or(Path::new(""));
     let name = old.file_name().unwrap_or_default().to_string_lossy();
     let whole = without_number(&name).filter(|whole| {
         let whole = dir.join(whole);
-        is_taken(&whole) || taken.contains(&whole.as_path())
+        exists(&whole) || exists(&part_path(&whole)) || taken.contains(&whole.as_path())
     });
     // Whatever has the name now may be gone again in a moment. It was there.
     let taken: Vec<&Path> = taken.iter().copied().chain([old]).collect();
-    unique_dest(dir, whole.as_deref().unwrap_or(&name), &taken)
+    reserve_dest(dir, whole.as_deref().unwrap_or(&name), &taken, false)
 }
 
-/// Whether a file has this name, or a download that is under way will. A link
-/// that leads nowhere is something too.
-fn is_taken(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok() || part_path(path).exists()
+/// Reserves `dest` once more for the download that had it before and gave it
+/// back. `false`: another download has it now.
+pub(crate) fn reserve_again(dest: &Path) -> io::Result<bool> {
+    match reserve(part_path(dest)) {
+        Ok(part) => {
+            part.keep();
+            Ok(true)
+        }
+        Err(ReserveError::Taken) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Reserves `dest` if it is free.
+fn claim(dest: &Path, taken: &[&Path], replace: bool) -> io::Result<bool> {
+    // A folder is not replaced by a file.
+    let is_free = || !exists(dest) || (replace && !dest.is_dir());
+    if taken.contains(&dest) || !is_free() {
+        return Ok(false);
+    }
+    match reserve(part_path(dest)) {
+        // Looked at again, now that nobody else can finish a download here:
+        // one may have done so since the first look, and then its partial
+        // file was gone.
+        Ok(part) if is_free() => {
+            part.keep();
+            Ok(true)
+        }
+        Ok(_) | Err(ReserveError::Taken) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Whether anything has this name. A link that leads nowhere is something
+/// too.
+fn exists(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+/// Whether there is an empty file at `path`.
+pub(crate) fn is_empty_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == 0)
 }
 
 /// `x` and `.ext`.
@@ -95,46 +163,107 @@ pub(crate) fn name_from_url(url: &str) -> String {
 mod tests {
     use super::*;
 
+    /// An empty folder, deleted at the end, also when the test fails.
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("amd-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn is_reserved(&self, name: &str) -> bool {
+            is_empty_file(&part_path(&self.0.join(name)))
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn numbering_skips_files_and_other_jobs() {
-        /// Deleted at the end, also when the test fails.
-        struct Folder(PathBuf);
-        impl Drop for Folder {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let folder =
-            Folder(std::env::temp_dir().join(format!("amd-naming-{}", std::process::id())));
+        let folder = Folder::new("naming");
         let dir = folder.0.as_path();
-        std::fs::create_dir_all(dir).unwrap();
         std::fs::write(dir.join("a.zip"), b"").unwrap();
-        let reserved = dir.join("a (1).zip");
+        let of_a_job = dir.join("a (1).zip");
+        // Frees the name again, so that each case stands alone.
+        let name = |place: io::Result<Place>| {
+            let place = place.unwrap();
+            let name = place.dest.file_name().unwrap().to_str().unwrap().to_owned();
+            assert!(folder.is_reserved(&name), "{name}");
+            assert!(!place.replace);
+            std::fs::remove_file(part_path(&place.dest)).unwrap();
+            name
+        };
+        let first = |name: &str, taken: &[&Path]| reserve_dest(dir, name, taken, false);
 
-        let got = unique_dest(dir, "a.zip", &[reserved.as_path()]);
-        assert_eq!(got, dir.join("a (2).zip"));
-        assert_eq!(unique_dest(dir, "b.zip", &[]), dir.join("b.zip"));
-        assert_eq!(unique_dest(dir, "README", &[]), dir.join("README"));
+        assert_eq!(name(first("a.zip", &[&of_a_job])), "a (2).zip");
+        assert_eq!(name(first("b.zip", &[])), "b.zip");
+        assert_eq!(name(first("README", &[])), "README");
 
         // One that has a number gets the next, not a second one.
         let next = |old: &str, taken: &[&Path]| next_dest(&dir.join(old), taken);
-        assert_eq!(next("a (1).zip", &[]), dir.join("a (2).zip"));
-        assert_eq!(next("a.zip", &[&reserved]), dir.join("a (2).zip"));
-        assert_eq!(next("b.zip", &[]), dir.join("b (1).zip"));
+        assert_eq!(name(next("a (1).zip", &[])), "a (2).zip");
+        assert_eq!(name(next("a.zip", &[&of_a_job])), "a (2).zip");
+        assert_eq!(name(next("b.zip", &[])), "b (1).zip");
         // Unless the number is part of its name.
-        assert_eq!(next("Part (3).zip", &[]), dir.join("Part (3) (1).zip"));
-        assert_eq!(next("a (x).zip", &[]), dir.join("a (x) (1).zip"));
+        assert_eq!(name(next("Part (3).zip", &[])), "Part (3) (1).zip");
+        assert_eq!(name(next("a (x).zip", &[])), "a (x) (1).zip");
+    }
+
+    #[test]
+    fn a_name_is_given_out_once() {
+        let folder = Folder::new("once");
+        let dir = folder.0.as_path();
+        let place = || reserve_dest(dir, "a.zip", &[], false).unwrap().dest;
+        let mut got: Vec<PathBuf> = std::thread::scope(|scope| {
+            let all: Vec<_> = (0..8).map(|_| scope.spawn(place)).collect();
+            all.into_iter().map(|one| one.join().unwrap()).collect()
+        });
+        got.sort();
+        got.dedup();
+        assert_eq!(got.len(), 8);
+        assert!(got.contains(&dir.join("a.zip")) && got.contains(&dir.join("a (7).zip")));
+
+        assert!(!reserve_again(&dir.join("a.zip")).unwrap());
+        std::fs::remove_file(part_path(&dir.join("a.zip"))).unwrap();
+        assert!(reserve_again(&dir.join("a.zip")).unwrap());
+        assert!(folder.is_reserved("a.zip"));
+    }
+
+    #[test]
+    fn only_the_name_that_was_asked_for_is_replaced() {
+        let folder = Folder::new("replace");
+        let dir = folder.0.as_path();
+        for name in ["a.zip", "a (1).zip"] {
+            std::fs::write(dir.join(name), b"old").unwrap();
+        }
+        std::fs::create_dir(dir.join("b.zip")).unwrap();
+        let place = |name: &str| {
+            let place = reserve_dest(dir, name, &[], true).unwrap();
+            let name = place.dest.file_name().unwrap().to_str().unwrap();
+            (name.to_owned(), place.replace)
+        };
+        assert_eq!(place("a.zip"), ("a.zip".into(), true));
+        assert_eq!(std::fs::read(dir.join("a.zip")).unwrap(), b"old");
+        // Another download is about to put its file there.
+        assert_eq!(place("a.zip"), ("a (2).zip".into(), false));
+        assert_eq!(place("b.zip"), ("b (1).zip".into(), false), "a folder");
     }
 
     #[cfg(unix)]
     #[test]
     fn a_link_that_leads_nowhere_has_its_name() {
-        let dir = std::env::temp_dir().join(format!("amd-link-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let folder = Folder::new("link");
+        let dir = folder.0.as_path();
         std::os::unix::fs::symlink(dir.join("gone"), dir.join("a.zip")).unwrap();
-        let got = unique_dest(&dir, "a.zip", &[]);
-        std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(got, dir.join("a (1).zip"));
+        let got = reserve_dest(dir, "a.zip", &[], false).unwrap();
+        assert_eq!(got.dest, dir.join("a (1).zip"));
     }
 
     #[test]

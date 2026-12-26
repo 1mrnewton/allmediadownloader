@@ -301,14 +301,20 @@ async fn the_container_follows_what_the_parts_hold() {
     assert!(world.results().is_empty());
 
     // The name is taken, and stays with the file that has it.
+    // Leave to replace the one that was named is none for this one.
     let others = [M4A, MP3];
     let song = world.dest().with_file_name("Song no. 5.mp3");
     fs::write(&song, "another").unwrap();
-    let error = assembler.start(assembly(&others), Some(saved)).wait().await;
-    let Err(AssembleError::DestinationExists { path }) = error else {
-        panic!("{error:?}");
-    };
-    assert_eq!(path, song);
+    for overwrite in [false, true] {
+        let mut assembly = assembly(&others);
+        assembly.options.overwrite = overwrite;
+        let error = assembler.start(assembly, Some(saved.clone())).wait().await;
+        let Err(AssembleError::DestinationExists { path }) = error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(path, song);
+        assert_eq!(fs::read(&song).unwrap(), b"another");
+    }
     fs::remove_file(&song).unwrap();
 
     let handle = assembler.start(assembly(&others), None);

@@ -437,18 +437,19 @@ async fn finish(
 
     let written = files(&work, {
         let (run, work) = (Arc::clone(run), work.clone());
-        let (dest, overwrite) = (assembly.dest.clone(), assembly.options.overwrite);
+        let (named, overwrite) = (assembly.dest.clone(), assembly.options.overwrite);
         let (count, asked) = (assembly.parts.len(), assembly.finish.container());
         move || {
             let placed = ended.and_then(|made| {
-                let dest = named_after(dest, asked, made);
+                let dest = named_after(named.clone(), asked, made);
                 let bytes = folder::size_of(note.temporary()).ok_or_else(|| {
                     let none = std::io::ErrorKind::NotFound.into();
                     AssembleError::io(note.temporary(), none)
                 })?;
                 note.finished(bytes, &dest);
                 note.write(&work)?;
-                folder::place(note.temporary(), &dest, overwrite)?;
+                // Leave to replace a file is for the one that was named.
+                folder::place(note.temporary(), &dest, overwrite && dest == named)?;
                 Ok((dest, bytes))
             });
             if placed.is_err() {
