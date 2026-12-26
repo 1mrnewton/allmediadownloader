@@ -114,6 +114,8 @@ struct Entry {
     /// nobody has found it there. Never while it is being dialled: whoever
     /// answers will show who is there.
     is_claim: bool,
+    /// The IP address of the peer that named it, until it has been tried.
+    witness: Option<IpAddr>,
 }
 
 impl Entry {
@@ -200,6 +202,7 @@ impl Addresses {
             id: None,
             is_seed: false,
             is_claim: false,
+            witness: None,
         };
         self.entries.insert(address, entry);
         true
@@ -220,6 +223,28 @@ impl Addresses {
     pub(super) fn waiting(&self, source: PeerSource) -> usize {
         let is_waiting = |entry: &&Entry| entry.source == source && entry.state == State::Idle;
         self.entries.values().filter(is_waiting).count()
+    }
+
+    /// Remembers that a peer at this IP address has named an address.
+    pub(super) fn set_witness(&mut self, address: SocketAddr, witness: IpAddr) {
+        if let Some(entry) = self.entries.get_mut(&address) {
+            entry.witness = Some(witness);
+        }
+    }
+
+    /// Who has named an address that was just tried. It is told once.
+    pub(super) fn take_witness(&mut self, address: SocketAddr) -> Option<IpAddr> {
+        self.entries.get_mut(&address)?.witness.take()
+    }
+
+    /// Forgets the addresses that nobody but a peer at this IP address has
+    /// named and that were not tried yet.
+    pub(super) fn disown(&mut self, witness: IpAddr) {
+        self.entries.retain(|_, entry| {
+            entry.source != PeerSource::PeerExchange
+                || entry.witness != Some(witness)
+                || entry.state != State::Idle
+        });
     }
 
     /// Forgets one of the addresses that `may_go`: the one whose source
@@ -752,6 +777,28 @@ mod tests {
             }
             assert_eq!(addresses.count(), 0, "{source:?}");
         }
+    }
+
+    #[test]
+    fn what_a_liar_has_named_is_forgotten() {
+        let [liar, honest] = [1, 2].map(|last| IpAddr::from([10, 0, 9, last]));
+        let mut addresses = Addresses::new(PAUSE);
+        for port in 1..=5 {
+            assert!(addresses.add(address(port), PeerSource::PeerExchange));
+            addresses.set_witness(address(port), if port == 5 { honest } else { liar });
+        }
+        assert_eq!(addresses.next(2, at(0), all), [address(1), address(2)]);
+        assert_eq!(addresses.take_witness(address(1)), Some(liar));
+        assert_eq!(addresses.take_witness(address(1)), None);
+        // A tracker knows it as well.
+        addresses.add(address(3), PeerSource::Tracker);
+        addresses.disown(liar);
+        // The second is being dialled.
+        assert_eq!(addresses.count(), 4);
+        assert_eq!(addresses.source(address(4)), None);
+        // Whoever dials it later still knows whom to blame.
+        addresses.release_dialled(at(0));
+        assert_eq!(addresses.take_witness(address(2)), Some(liar));
     }
 
     #[test]

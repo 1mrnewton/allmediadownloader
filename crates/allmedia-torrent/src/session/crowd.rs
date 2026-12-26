@@ -436,11 +436,9 @@ impl Crowd {
         let Some(exchange) = self.exchange() else {
             return;
         };
-        for address in exchange.candidates(room) {
-            if !self.add_peer(PeerSource::PeerExchange, address)
-                && let Some(exchange) = self.exchange()
-            {
-                exchange.forget(address);
+        for (address, witness) in exchange.candidates(room) {
+            if self.add_peer(PeerSource::PeerExchange, address) {
+                self.addresses.set_witness(address, witness);
             }
         }
     }
@@ -518,9 +516,11 @@ impl Crowd {
         let now = self.now();
         self.is_dial_due = true;
         if self.is_open
+            && let Some(witness) = self.addresses.take_witness(address)
             && let Some(exchange) = self.exchange()
+            && !exchange.tried(witness, result.is_ok())
         {
-            exchange.tried(address, result.is_ok());
+            self.addresses.disown(witness);
         }
         let (socket, handshake) = match result {
             _ if !self.is_open => {

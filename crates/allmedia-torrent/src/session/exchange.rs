@@ -13,8 +13,13 @@
 //! for each peer that was really there. After that nobody is listened to
 //! from there. Honest peers name many as well that cannot be reached, because
 //! a router is in the way or they have just left; but some are there.
+//!
+//! The [`Records`] of that hold for the life of the torrent. Connections, and
+//! the swarm with them, come and go; the owner hands the records over to the
+//! next one. Nor does it help a liar to leave before its addresses are
+//! dialled.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
@@ -31,9 +36,6 @@ const FOR_EACH_PEER: u32 = 10;
 
 /// How many IP addresses are remembered with what their word was worth.
 const MOST_RECORDS: usize = 1_000;
-
-/// How many addresses are remembered with who named them.
-const MOST_NAMED: usize = 1_000;
 
 /// What we know of a connection.
 #[derive(Debug, Clone, Copy)]
@@ -56,16 +58,25 @@ impl Record {
     }
 }
 
+/// What the word of each IP address was worth.
+#[derive(Debug, Default)]
+pub(super) struct Records(BTreeMap<IpAddr, Record>);
+
+impl Records {
+    fn is_bad(&self, ip: IpAddr) -> bool {
+        self.0.get(&ip).is_some_and(|record| record.is_bad())
+    }
+}
+
 /// See the [module](self).
 #[derive(Debug, Default)]
 pub(super) struct Exchange {
     outbox: Outbox<PeerKey>,
-    inbox: Inbox<PeerKey>,
+    /// A peer is known here with its IP address, because what it has told
+    /// stays when it leaves.
+    inbox: Inbox<(PeerKey, IpAddr)>,
     partners: BTreeMap<PeerKey, Partner>,
-    /// Who named the addresses that were given out and of which nobody has
-    /// said yet what became of them.
-    named: HashMap<SocketAddr, IpAddr>,
-    records: BTreeMap<IpAddr, Record>,
+    pub(super) records: Records,
 }
 
 impl Exchange {
@@ -114,28 +125,25 @@ impl Exchange {
     }
 
     pub(super) fn left(&mut self, key: PeerKey) {
-        self.partners.remove(&key);
         self.outbox.disconnected(key);
-        self.inbox.left(key);
+        if let Some(partner) = self.partners.remove(&key) {
+            self.inbox.left((key, partner.ip));
+        }
     }
 
     /// A peer has sent a message. One that makes no sense is passed over:
     /// clients get this wrong in many ways, and there is nothing in it that
     /// we need.
     pub(super) fn received(&mut self, key: PeerKey, payload: &[u8], now: Duration) {
-        let Some(partner) = self.partners.get(&key) else {
+        let Some(&Partner { ip, .. }) = self.partners.get(&key) else {
             return;
         };
-        if self
-            .records
-            .get(&partner.ip)
-            .is_some_and(|record| record.is_bad())
-        {
+        if self.records.is_bad(ip) {
             return;
         }
         match PexMessage::from_bytes(payload) {
             Ok(message) => {
-                self.inbox.received(key, partner.ip, &message, now);
+                self.inbox.received((key, ip), ip, &message, now);
             }
             Err(error) => debug!(%error, "a peer exchange message without sense"),
         }
@@ -146,50 +154,41 @@ impl Exchange {
         self.outbox.next(now)
     }
 
-    /// Up to `how_many` addresses to dial. Those who named them have their
-    /// turns.
-    pub(super) fn candidates(&mut self, how_many: usize) -> Vec<SocketAddr> {
+    /// Up to `how_many` addresses to dial, each with the IP address of the
+    /// peer that named it. Those who named them have their turns.
+    pub(super) fn candidates(&mut self, how_many: usize) -> Vec<(SocketAddr, IpAddr)> {
         let mut candidates = Vec::new();
         while candidates.len() < how_many
             && let Some(candidate) = self.inbox.candidate()
         {
-            // Of one that has left it does not matter any more who it was.
-            if let Some(source) = self.partners.get(&candidate.source)
-                && self.named.len() < MOST_NAMED
-            {
-                self.named.insert(candidate.address, source.ip);
+            let (_, witness) = candidate.source;
+            if self.records.is_bad(witness) {
+                self.inbox.ignore(candidate.source);
+            } else {
+                candidates.push((candidate.address, witness));
             }
-            candidates.push(candidate.address);
         }
         candidates
     }
 
-    /// Nobody will dial an address that was given out: it was known already.
-    pub(super) fn forget(&mut self, address: SocketAddr) {
-        self.named.remove(&address);
-    }
-
-    /// Somebody was there under an address that was given out, or not.
-    pub(super) fn tried(&mut self, address: SocketAddr, is_there: bool) {
-        let Some(ip) = self.named.remove(&address) else {
-            return;
-        };
-        if self.records.len() >= MOST_RECORDS && !self.records.contains_key(&ip) {
-            self.records.pop_first();
+    /// Somebody was there under an address that `witness` had named, or not.
+    /// False if nothing that it says is worth a try any more.
+    pub(super) fn tried(&mut self, witness: IpAddr, is_there: bool) -> bool {
+        let records = &mut self.records.0;
+        if records.len() >= MOST_RECORDS && !records.contains_key(&witness) {
+            records.pop_first();
         }
-        let record = self.records.entry(ip).or_default();
+        let record = records.entry(witness).or_default();
         if is_there {
             record.peers = record.peers.saturating_add(1);
         } else {
             record.failures = record.failures.saturating_add(1);
         }
-        if record.is_bad() {
-            debug!(%ip, "names only addresses where nobody is");
-            let same = self.partners.iter().filter(|(_, partner)| partner.ip == ip);
-            for (key, _) in same {
-                self.inbox.ignore(*key);
-            }
+        let is_bad = record.is_bad();
+        if is_bad {
+            debug!(ip = %witness, "names only addresses where nobody is");
         }
+        !is_bad
     }
 }
 
@@ -225,28 +224,55 @@ mod tests {
         for round in 1..200_u8 {
             exchange.received(liar, &message(round, 50), now);
             now += Duration::from_secs(60);
-            for address in exchange.candidates(20) {
+            for (_, witness) in exchange.candidates(20) {
+                assert_eq!(witness, ip(1));
                 dialled += 1;
-                exchange.tried(address, false);
+                exchange.tried(witness, false);
             }
         }
         assert!((50..=70).contains(&dialled), "{dialled}");
-        // Also under another name.
+        // Also under another name, and in the next swarm.
         exchange.left(liar);
         exchange.joined(PeerKey(3), ip(1), Some(1));
         exchange.received(PeerKey(3), &message(201, 50), now);
         assert!(exchange.candidates(20).is_empty());
+        let mut next = Exchange {
+            records: std::mem::take(&mut exchange.records),
+            ..Exchange::default()
+        };
+        next.joined(PeerKey(4), ip(1), Some(1));
+        next.received(PeerKey(4), &message(202, 50), now);
+        assert!(next.candidates(20).is_empty());
 
         // One in ten is enough.
         for round in 1..100_u8 {
             exchange.received(honest, &message(round, 50), now);
             now += Duration::from_secs(60);
-            for (number, address) in exchange.candidates(50).into_iter().enumerate() {
-                exchange.tried(address, number % 10 == 0);
+            for (number, (_, witness)) in exchange.candidates(50).into_iter().enumerate() {
+                assert!(exchange.tried(witness, number % 10 == 0));
             }
         }
         exchange.received(honest, &message(202, 50), now);
         assert_eq!(exchange.candidates(50).len(), 50);
+    }
+
+    #[test]
+    fn it_does_not_help_a_liar_to_leave_early() {
+        let mut exchange = Exchange::default();
+        let mut dialled = 0;
+        for round in 1..200_u8 {
+            // A new connection each time, and gone before anybody is dialled.
+            let key = PeerKey(round.into());
+            exchange.joined(key, ip(1), None);
+            exchange.received(key, &message(round, 50), Duration::ZERO);
+            exchange.left(key);
+            for (_, witness) in exchange.candidates(20) {
+                dialled += 1;
+                exchange.tried(witness, false);
+            }
+        }
+        assert!((50..=70).contains(&dialled), "{dialled}");
+        assert!(exchange.inbox.is_empty());
     }
 
     #[test]

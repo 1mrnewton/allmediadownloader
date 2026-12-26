@@ -1702,7 +1702,8 @@ mod tests {
             assert!(sent[0].added.iter().any(|peer| peer.address == second));
             let exchange = table.swarm.exchange.as_mut().unwrap();
             let candidates = exchange.candidates(9);
-            assert_eq!(candidates, [SocketAddr::from(([10, 0, 0, 77], 5))]);
+            let named = SocketAddr::from(([10, 0, 0, 77], 5));
+            assert_eq!(candidates, [(named, IpAddr::from([10, 0, 0, 1]))]);
             // One node each.
             let nodes = [1, 2].map(|n| SocketAddrV4::new([10, 0, 0, n].into(), 9));
             assert_eq!(table.swarm.output.nodes, nodes);
