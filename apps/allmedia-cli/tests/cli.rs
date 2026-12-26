@@ -2268,6 +2268,15 @@ mod interrupted {
         assert_eq!(wrong(&ran), None, "{}", ran.err);
         assert_eq!(sandbox.databases().len(), 1);
 
+        // The next run can't know that it was deleted. What it says to do
+        // then works.
+        let ran = sandbox.run(&args).fails_with(&format!(
+            "\nerror: the folder {shown} isn't there\nWhat the last run finished is in it. "
+        ));
+        assert!(!ran.err.contains("Item "), "{}", ran.err);
+        assert!(!out.exists());
+        std::fs::create_dir(&out).unwrap();
+
         // It comes back, and what was complete is used.
         let asked = || media.state.requests_to("/clip-2.mp4").len();
         let hide = || std::fs::rename(&out, &away).unwrap();
@@ -2278,6 +2287,95 @@ mod interrupted {
         assert_saved(&ran.err, &bodies, &[2, 4, 5]);
         assert_eq!(asked(), before);
         assert!(sandbox.files("data").is_empty());
+    }
+
+    /// As with a disk that is unplugged and comes back: a run in between must
+    /// not take what is on it for deleted.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_while_the_folder_is_away_forgets_no_item() {
+        use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+
+        let (media, link, bodies) = five_clips(4 * MIB).await;
+        let sandbox = Sandbox::new("items-away");
+        let (disk, folder) = (sandbox.path("disk"), sandbox.path("disk/clips"));
+        std::fs::create_dir(&disk).unwrap();
+        let shown = folder.to_str().unwrap();
+        let args = ["get", &link, "--items", "all", "-c", "1", "-d", shown];
+        let ran = stop_at_clip(&sandbox, &media, &args, 4, || {}).await;
+        assert_saved(&ran.err, &bodies, &[1, 2, 3]);
+
+        let away = sandbox.path("away");
+        std::fs::rename(&folder, &away).unwrap();
+        let requests = || media.state.requests.load(Ordering::SeqCst);
+        let before = requests();
+        let other_format = [&args[..], &["-f", "b"]].concat();
+        let rights = |mode| std::fs::set_permissions(&disk, Permissions::from_mode(mode)).unwrap();
+        // Whether or not the folder could be made again.
+        for mode in [0o555, 0o755] {
+            rights(mode);
+            for args in [&args[..], &other_format] {
+                let ran = sandbox
+                    .run(args)
+                    .fails_with(&format!("error: the folder {shown} isn't there\n"));
+                assert!(ran.err.contains(" connect that first. "), "{}", ran.err);
+                assert_eq!(sandbox.databases().len(), 1);
+                assert!(!folder.exists());
+            }
+        }
+        assert_eq!(requests(), before, "nothing is asked for");
+
+        std::fs::rename(&away, &folder).unwrap();
+        let asked = |n| media.state.requests_to(&format!("/clip-{n}.mp4")).len();
+        let finished = [asked(1), asked(2), asked(3)];
+        let served = media.state.bytes_served_on("/clip-4.mp4");
+        let ran = sandbox.run(&args).ok();
+        assert!(ran.err.contains("has saved 3 of 5 items."), "{}", ran.err);
+        assert_saved(&ran.err, &bodies, &[1, 2, 3, 4, 5]);
+        assert_eq!([asked(1), asked(2), asked(3)], finished);
+        let rest = media.state.bytes_served_on("/clip-4.mp4") - served;
+        assert!(rest < 4 * MIB as u64, "{rest} is all of it again");
+        assert_eq!(sandbox.files("").len(), 5, "{:?}", sandbox.files(""));
+    }
+
+    /// The disk is unplugged in the middle of a run that goes on to its end.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn items_that_fail_as_the_folder_went_away_name_it() {
+        use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+
+        let (media, link, bodies) = five_clips(2 * MIB).await;
+        let sandbox = Sandbox::new("items-unplugged");
+        let (disk, folder) = (sandbox.path("disk"), sandbox.path("disk/clips"));
+        std::fs::create_dir(&disk).unwrap();
+        let rights = |mode| std::fs::set_permissions(&disk, Permissions::from_mode(mode)).unwrap();
+        rights(0o555);
+        let may_write_anywhere = std::fs::write(disk.join("probe"), "").is_ok();
+        rights(0o755);
+        if may_write_anywhere {
+            return; // As root the folder is made again.
+        }
+        let shown = folder.to_str().unwrap();
+        let args = ["get", &link, "--items", "1-3", "-c", "1", "-d", shown];
+        let gate = media.hold("/clip-2.mp4", MIB as u64);
+        let child = sandbox.command(&args).spawn().unwrap();
+        gate.holds(1).await;
+        let away = sandbox.path("away");
+        std::fs::rename(&folder, &away).unwrap();
+        rights(0o555);
+        gate.open();
+        let ran = finish(child).fails_with("error: 3 of 3 items failed: 1-3\n");
+        let end = format!(
+            "\nThe folder {shown} is gone. If it comes back, the same command goes on with \
+             what is in it.\n"
+        );
+        assert!(ran.err.ends_with(&end), "{}", ran.err);
+
+        rights(0o755);
+        std::fs::rename(&away, &folder).unwrap();
+        let asked = || media.state.requests_to("/clip-1.mp4").len();
+        let before = asked();
+        let ran = sandbox.run(&args).ok();
+        assert_saved(&ran.err, &bodies, &[1, 2, 3]);
+        assert_eq!(asked(), before);
     }
 
     /// For a moment the page has other things than the items that the last run

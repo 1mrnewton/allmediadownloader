@@ -12,7 +12,7 @@ use std::{
     path::Path,
 };
 
-use allmedia_core::{CoreError, FailureKind, JobView};
+use allmedia_core::{CoreError, FailureKind, JobState, JobView};
 
 use crate::{paths, stop::Stop, ui};
 
@@ -72,6 +72,21 @@ pub(crate) fn away(job: &JobView, unsaved: Option<&str>) -> String {
              The next run may start over."
         ),
     }
+}
+
+/// Why nothing can be done now, if there are finished ones among the `jobs` of
+/// the last run and `folder`, where their files are, isn't there. Only when it
+/// is does it show whether a file is gone and has to be downloaded again.
+pub(crate) fn finished_away(jobs: &[JobView], folder: &Path) -> Option<Stop> {
+    let is_finished = |job: &JobView| job.state == JobState::Completed;
+    if folder.is_dir() || !jobs.iter().any(is_finished) {
+        return None;
+    }
+    let why = format!("the folder {} isn't there", folder.display());
+    let next = "What the last run finished is in it. If the folder is on a disk that is not \
+                connected, connect that first. If it was deleted, make it again, and the same \
+                command starts over.";
+    Some(Stop::failed(why).with_next(next))
 }
 
 /// Explains why `job` failed. `reason` is what the core says, `had_data`
@@ -303,7 +318,7 @@ fn try_to_write(folder: &Path) -> Result<(), ErrorKind> {
 
 #[cfg(test)]
 mod tests {
-    use allmedia_core::{JobDetails, JobId, JobState};
+    use allmedia_core::{JobDetails, JobId};
 
     use super::*;
 

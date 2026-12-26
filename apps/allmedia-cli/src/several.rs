@@ -24,9 +24,7 @@ use tokio::time::{Instant, timeout_at};
 use crate::{
     dest::{Dest, options_key},
     failure::{self, Failed, Left},
-    get::{
-        Command, End, downloading, folder_is_gone, is_finished, no_sound, of_total, started_over,
-    },
+    get::{Command, End, downloading, folder_is_gone, no_sound, of_total, started_over},
     items::Items,
     log,
     session::{Answer, Next, Session},
@@ -113,7 +111,9 @@ impl<'a, 'f> Several<'a, 'f> {
         // 0 is written too: the database remembers the last run's limit.
         let limit = self.command.limit();
         self.session.core.set_speed_limit(limit).await?;
-        self.load().await?;
+        if let Some(end) = self.load().await? {
+            return Ok(end);
+        }
         let missing = self.missing();
         if missing.as_ref().is_none_or(|missing| !missing.is_empty())
             && let Some(end) = self.choose().await?
@@ -134,14 +134,20 @@ impl<'a, 'f> Several<'a, 'f> {
         self.follow().await
     }
 
-    /// Takes over what the last run of this command left.
-    async fn load(&mut self) -> Answer<()> {
+    /// Takes over what the last run of this command left. Returns how the
+    /// command ends if that is out of reach.
+    async fn load(&mut self) -> Answer<Option<End>> {
         let jobs = self.session.core.list().await?;
         let note = std::fs::read_to_string(self.command.record.note(NOTE));
         let note = note.ok().and_then(|note| Note::read(&note));
         let Some(note) = note else {
-            return self.forget(jobs.iter().map(|job| job.id)).await;
+            self.forget(jobs.iter().map(|job| job.id)).await?;
+            return Ok(None);
         };
+        // Before anything is forgotten.
+        if let Some(stop) = failure::finished_away(&jobs, self.command.dest.folder()) {
+            return Ok(Some(End::Kept(Err(stop))));
+        }
         let options = Options::of(self.command);
         let had_progress = jobs.iter().any(|job| failure::saved(job) > 0);
         if note.options.format != options.format {
@@ -151,7 +157,8 @@ impl<'a, 'f> Several<'a, 'f> {
                      Its finished files stay.",
                 );
             }
-            return self.forget(jobs.iter().map(|job| job.id)).await;
+            self.forget(jobs.iter().map(|job| job.id)).await?;
+            return Ok(None);
         }
         let same_headers = note.options.headers == options.headers;
         let items = items_of(&note.rows, &jobs);
@@ -160,7 +167,7 @@ impl<'a, 'f> Several<'a, 'f> {
         let mut gone = HashSet::new();
         for (job, item) in jobs.iter().zip(&items) {
             let is_good = match job.state {
-                JobState::Completed => is_finished(job),
+                JobState::Completed => job.dest.as_ref().is_some_and(|file| !is_gone(file)),
                 _ => same_headers && !job.details.awaiting_choice,
             };
             if !is_good {
@@ -195,7 +202,8 @@ impl<'a, 'f> Several<'a, 'f> {
                 items_in_words(self.items.numbers(self.count).map_or(0, |n| n.len()))
             ));
         }
-        self.forget(useless).await
+        self.forget(useless).await?;
+        Ok(None)
     }
 
     /// Takes jobs off the core's list, and the partial files with them.
@@ -559,10 +567,7 @@ impl<'a, 'f> Several<'a, 'f> {
                 };
                 format!("{gone}The progress couldn't be saved: {why}. The next run may start over.")
             }
-            None if is_folder_gone => format!(
-                "Stopped. The folder {shown} is gone. If it comes back, the same command goes \
-                 on with what is in it; if not, it starts over."
-            ),
+            None if is_folder_gone => format!("Stopped. {}", folder_may_come_back(folder)),
             None => "Paused. Run the same command again to go on from here.".to_owned(),
         };
         self.session.say(next);
@@ -612,7 +617,12 @@ impl<'a, 'f> Several<'a, 'f> {
                 "The progress couldn't be saved: {why}. The next run may start over."
             ));
         } else if !is_useless {
-            stop = stop.with_next("The same command tries again what failed, and only that.");
+            let folder = self.command.dest.folder();
+            let was_there = rows.iter().any(Row::has_begun);
+            stop = stop.with_next(match was_there && !folder.is_dir() {
+                true => folder_may_come_back(folder),
+                false => "The same command tries again what failed, and only that.".to_owned(),
+            });
         }
         End::new(!is_useless, Err(stop))
     }
@@ -726,6 +736,15 @@ fn is_running(state: &JobState) -> bool {
 fn is_gone(file: &Path) -> bool {
     let found = file.symlink_metadata();
     found.is_err_and(|e| e.kind() == ErrorKind::NotFound)
+}
+
+/// What to say when the folder went away, and files that are complete, or
+/// enough of one, with it.
+fn folder_may_come_back(folder: &Path) -> String {
+    format!(
+        "The folder {} is gone. If it comes back, the same command goes on with what is in it.",
+        folder.display()
+    )
 }
 
 fn items_in_words(n: usize) -> String {
