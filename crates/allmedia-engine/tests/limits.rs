@@ -23,10 +23,14 @@ use allmedia_testkit::{Gate, Server, ServerConfig, serve};
 const KIB: usize = 1024;
 const MIB: usize = 1024 * KIB;
 
+/// How often the HTTP layer sends a request that is turned away with a 429
+/// or a 503, before the engine hears of it. A 403 it doesn't repeat.
+const ATTEMPTS: usize = 2;
+
 fn engine() -> Engine {
     let config = NetConfig {
         retry: RetryPolicy {
-            max_attempts: 2,
+            max_attempts: ATTEMPTS as u32,
             base_delay: Duration::from_millis(10),
             max_delay: Duration::from_millis(50),
         },
@@ -61,11 +65,17 @@ async fn until(what: &str, there: impl Fn() -> bool) {
 }
 
 /// Waits until the server has let `cap` of the eight connections in, which
-/// `gate` holds, and refused the others.
+/// `gate` holds, and refused the others so often that the engine hears of
+/// it. With the gate open any earlier, a repeat of the HTTP layer could find
+/// a place, and the engine would never see a refusal.
 async fn cap_met(server: &Server, gate: &Gate, cap: usize) {
     soon("the cap is full", gate.holds(cap)).await;
-    until("the others are refused", || {
-        server.state.rejected.load(Ordering::SeqCst) >= 8 - cap
+    let attempts = match server.state.cap_status.load(Ordering::SeqCst) {
+        403 => 1,
+        _ => ATTEMPTS,
+    };
+    until("the others are refused for good", || {
+        server.state.rejected.load(Ordering::SeqCst) >= (8 - cap) * attempts
     })
     .await;
 }
@@ -138,12 +148,17 @@ impl Source for Link {
 
 /// Starts a download that asks for eight connections.
 fn start(link: &Arc<Link>, dir: &TempDir) -> DownloadHandle {
+    start_with(link, dir, Duration::from_millis(10))
+}
+
+/// The same with another wait before a connection that failed tries again.
+fn start_with(link: &Arc<Link>, dir: &TempDir, retry_delay: Duration) -> DownloadHandle {
     let mut request = DownloadRequest::new(link.clone(), dir.path("out.bin"));
     request.options = DownloadOptions {
         connections: 8,
         min_split: 128 * KIB as u64,
         write_buffer: 64 * KIB,
-        retry_delay: Duration::from_millis(10),
+        retry_delay,
         ..DownloadOptions::default()
     };
     let handle = engine().start(request);
@@ -168,7 +183,14 @@ async fn capped(status: u16, cap: usize) {
     let dir = TempDir::new(&format!("cap-{status}-{cap}"));
     let link = Link::new(&server, None);
 
-    let handle = start(&link, &dir);
+    // A 429 or 503 makes a connection step aside at once. If it came back
+    // after a wait instead, the download would never end. A 403 can also
+    // stand for an expired link, and is asked about again after a wait.
+    let retry_delay = match status {
+        403 => Duration::from_millis(10),
+        _ => Duration::from_secs(60 * 60),
+    };
+    let handle = start_with(&link, &dir, retry_delay);
     cap_met(&server, &gate, cap).await;
     gate.open();
     let result = soon("the download", handle.wait()).await;
