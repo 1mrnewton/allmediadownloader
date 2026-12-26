@@ -12,7 +12,7 @@ use gpui::{Image, SharedString};
 
 use super::{
     choice::{Choice, Row},
-    names::{Names, file_name},
+    names::{Names, has_file_name},
     words,
 };
 use crate::format;
@@ -540,9 +540,12 @@ fn told_apart(mut rows: Vec<FormatOffer>, formats: &[&Format]) -> Vec<FormatOffe
         if alike.len() < 2 {
             continue;
         }
-        let name = |at: &usize| Some((*at, file_name(formats[*at])?));
-        let (named, raw): (Vec<usize>, Vec<&str>) = alike.iter().filter_map(name).unzip();
-        let names = Rc::new(Names::new(&raw));
+        let named: Vec<usize> = alike
+            .into_iter()
+            .filter(|at| has_file_name(formats[*at]))
+            .collect();
+        let links: Vec<_> = named.iter().map(|at| &formats[*at].url).collect();
+        let names = Rc::new(Names::of(&links));
         for (at, name) in named.into_iter().zip(names.whole()) {
             rows[at].format = name.clone();
             rows[at].names = Some(names.clone());
@@ -816,6 +819,9 @@ mod tests {
         let mut told = high;
         told.tbr_kbps = Some(800);
         assert_eq!(shown(&[told, low]), [FACTS, FACTS]);
+        // The same file name in two folders.
+        let folders = ["hd/talk.mp4", "sd/talk.mp4"].map(bare);
+        assert_eq!(shown(&folders), ["hd/talk.mp4", "sd/talk.mp4"]);
         // And without a name there is nothing to go by.
         assert_eq!(shown(&["play", "watch"].map(bare)), [FACTS, FACTS]);
         let streams = ["a.m3u8", "b.m3u8"].map(|name| Format {

@@ -2,9 +2,9 @@
 //! They stand under each other in a narrow column (§5.10), so what tells one
 //! from the next has to be in sight.
 
-use std::cell::OnceCell;
+use std::{borrow::Cow, cell::OnceCell};
 
-use allmedia_core::{Format, Protocol};
+use allmedia_core::{Format, Protocol, Url};
 use gpui::SharedString;
 
 use super::offer::one_line;
@@ -31,8 +31,14 @@ impl PartialEq for Names {
 }
 
 impl Names {
+    /// Of the files at these links.
+    pub(super) fn of(links: &[&Url]) -> Self {
+        let names: Vec<Cow<str>> = (0..links.len()).map(|at| telling(links, at)).collect();
+        Self::new(&names)
+    }
+
     /// From the names as the links have them.
-    pub(super) fn new(raw: &[&str]) -> Self {
+    fn new(raw: &[Cow<str>]) -> Self {
         let read: Vec<SharedString> = raw.iter().map(|raw| readable(raw)).collect();
         // Two links that differ only in how they write a name.
         let is_blurred = |at: usize| {
@@ -41,7 +47,7 @@ impl Names {
         };
         let whole = read.iter().enumerate().map(|(at, name)| {
             if is_blurred(at) {
-                raw[at].to_owned().into()
+                raw[at].clone().into_owned().into()
             } else {
                 name.clone()
             }
@@ -70,11 +76,48 @@ impl Names {
     }
 }
 
-/// The name of the file in the link. The pieces of a stream have none that
-/// tells anything.
-pub(super) fn file_name(format: &Format) -> Option<&str> {
-    let name = format.url.path_segments()?.next_back()?;
-    (format.protocol == Protocol::Http && name.contains('.')).then_some(name)
+/// Whether the link ends in the name of a file. That of a stream's playlist
+/// tells nothing.
+pub(super) fn has_file_name(format: &Format) -> bool {
+    format.protocol == Protocol::Http && end(path(&format.url), 1).contains('.')
+}
+
+/// The name of the file at one of these links, behind as many of its folders
+/// as it takes to tell it from the others: "talk.mp4", or "hd/talk.mp4" beside
+/// "sd/talk.mp4". Where another server has the same path, all of it behind the
+/// server's name. What comes after a path is left out: it may be a key, and
+/// not for everybody's eyes.
+fn telling<'a>(links: &[&'a Url], at: usize) -> Cow<'a, str> {
+    let (link, own) = (links[at], path(links[at]));
+    let is_elsewhere = |other: &&Url| path(other) == own && other.host() != link.host();
+    if links.iter().any(is_elsewhere) {
+        return format!("{}/{own}", link.host_str().unwrap_or_default()).into();
+    }
+    let paths = links.iter().map(|link| path(link));
+    let others: Vec<&str> = paths.filter(|path| *path != own).collect();
+    let is_shared = |depth| {
+        others
+            .iter()
+            .any(|other| end(other, depth) == end(own, depth))
+    };
+    let mut depth = 1;
+    // Two paths that differ do so somewhere.
+    while is_shared(depth) {
+        depth += 1;
+    }
+    end(own, depth).into()
+}
+
+/// Without the `/` in front.
+fn path(link: &Url) -> &str {
+    let path = link.path();
+    path.strip_prefix('/').unwrap_or(path)
+}
+
+/// The last parts of a path, as many as `depth`, or all there are.
+fn end(path: &str, depth: usize) -> &str {
+    let before = path.rmatch_indices('/').nth(depth - 1);
+    before.map_or(path, |(at, _)| &path[at + 1..])
 }
 
 /// The name as people read it: "Talk one.mp4" for "Talk%20one.mp4". It stays
@@ -224,8 +267,66 @@ mod tests {
             assert_eq!(readable(raw), name, "{raw}");
         }
         // Two files, whatever a reader makes of their links.
-        let names = Names::new(&["a%2Db.mp4", "a-b.mp4", "c%20d.mp4"]);
+        let names = Names::new(&["a%2Db.mp4", "a-b.mp4", "c%20d.mp4"].map(Cow::from));
         assert_eq!(names.whole(), ["a%2Db.mp4", "a-b.mp4", "c d.mp4"]);
+    }
+
+    #[test]
+    fn files_of_one_name_are_told_apart_by_their_folders() {
+        let named = |links: &[&str]| -> Vec<String> {
+            let links: Vec<Url> = links.iter().map(|link| Url::parse(link).unwrap()).collect();
+            let names = Names::of(&links.iter().collect::<Vec<_>>());
+            names.whole().iter().map(ToString::to_string).collect()
+        };
+        for (links, names) in [
+            // As many folders as it takes, and none where the name is enough.
+            (
+                [
+                    "https://a.example/one/talk.mp4",
+                    "https://a.example/two/talk.mp4",
+                    "https://a.example/two/song.mp4",
+                ],
+                ["one/talk.mp4", "two/talk.mp4", "song.mp4"],
+            ),
+            (
+                [
+                    "https://a.example/hd/2026/talk.mp4",
+                    "https://a.example/sd/2026/talk.mp4",
+                    "https://a.example/talk.mp4",
+                ],
+                ["hd/2026/talk.mp4", "sd/2026/talk.mp4", "talk.mp4"],
+            ),
+            // Another server, and folders that read as they were meant.
+            (
+                [
+                    "https://a.example/v/talk.mp4",
+                    "https://b.example/v/talk.mp4",
+                    "https://b.example/full%20size/talk.mp4",
+                ],
+                [
+                    "a.example/v/talk.mp4",
+                    "b.example/v/talk.mp4",
+                    "full size/talk.mp4",
+                ],
+            ),
+            // What may be a key is not shown, and one file is one file.
+            (
+                [
+                    "https://a.example/v/talk.mp4?token=secret",
+                    "https://a.example/v/talk.mp4?token=hidden",
+                    "https://a.example/v/talk.mp4",
+                ],
+                ["talk.mp4"; 3],
+            ),
+        ] {
+            assert_eq!(named(&links), names);
+        }
+        // In a narrow column the folder stays in sight.
+        let folders = ["hd", "sd"].map(|folder| format!("{folder}/2026/a-talk-on-the-sea.mp4"));
+        assert_eq!(
+            shown(&folders.each_ref().map(String::as_str), 20),
+            ["hd/202…n-the-sea.mp4", "sd/202…n-the-sea.mp4"]
+        );
     }
 
     #[test]

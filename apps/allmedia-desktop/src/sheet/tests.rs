@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use allmedia_core::FormatKind;
+use allmedia_core::{FormatKind, Url};
 use gpui::{
     AppContext, Bounds, Context, Entity, FocusHandle, IntoElement, Modifiers, MouseButton, Pixels,
     Render, ScrollDelta, ScrollWheelEvent, SharedString, TestAppContext, VisualTestContext, Window,
@@ -372,8 +372,9 @@ fn names_that_are_too_long_stay_apart_and_have_a_tooltip(cx: &mut TestAppContext
         "talk-part-one-1080p-final.mp4",
         "talk-part-two-1080p-final.mp4",
         "Talk%20one.mp4",
-    ];
-    let names = Rc::new(Names::new(&links));
+    ]
+    .map(|name| Url::parse(&format!("https://a.example/{name}")).unwrap());
+    let names = Rc::new(Names::of(&links.each_ref()));
     let mut offer = one(&["a", "b", "c"]);
     for (format, name) in formats(&mut offer).iter_mut().zip(names.whole()) {
         (format.quality, format.bitrate_kbps) = (None, None);
