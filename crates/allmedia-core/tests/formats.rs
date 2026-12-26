@@ -6,10 +6,10 @@ mod support;
 
 use std::path::Path;
 
-use allmedia_core::{AddRequest, Core, CoreError, FailureKind, JobId, JobState};
+use allmedia_core::{AddRequest, Core, CoreError, CoreHandle, FailureKind, JobId, JobState};
 use allmedia_extract::Url;
 use allmedia_store::Store;
-use allmedia_testkit::{ServerConfig, serve};
+use allmedia_testkit::{Server, ServerConfig, serve};
 use support::*;
 
 #[tokio::test(flavor = "multi_thread")]
@@ -73,9 +73,12 @@ async fn a_job_downloads_the_format_its_own_selector_picks() {
 /// fits it too, and is better.
 const OWN: &str = "b[height<=1080]";
 
-/// A page with one 720p file, part of which a paused job has on disk when
-/// the core stops. Returns the job and what it had downloaded.
-async fn paused_part_way(core: &allmedia_core::CoreHandle, link: &str) -> (JobId, u64) {
+/// Adds a page with one 720p file, the server's own, and pauses the job when
+/// it has a part of it on disk. Returns the job and what it has downloaded.
+/// Until then the server sends no more than the first 1 MiB.
+async fn paused_part_way(core: &CoreHandle, server: &Server) -> (JobId, u64) {
+    let hold = server.hold(server.url().path(), 1024 * KIB as u64);
+    let link = format!("{}/watch/1", server.base);
     let id = core
         .add(AddRequest {
             format: Some(OWN.into()),
@@ -87,6 +90,8 @@ async fn paused_part_way(core: &allmedia_core::CoreHandle, link: &str) -> (JobId
     core.pause(id).await.unwrap();
     let paused = wait_for(core, id, "pause", is(JobState::Paused)).await;
     assert_eq!(paused.details.format.as_deref(), Some("720p mp4"));
+    server.cut_connections();
+    hold.open();
     (id, paused.downloaded)
 }
 
@@ -108,7 +113,6 @@ async fn saved(database: &Path, id: JobId) -> (String, String, serde_json::Value
 #[tokio::test(flavor = "multi_thread")]
 async fn a_resumed_job_takes_its_format_again_after_a_restart() {
     let server = serve(ServerConfig::new(2048 * KIB)).await;
-    hold_back(&server);
     let file = server.url();
     let site = Site::new({
         let file = file.clone();
@@ -119,10 +123,9 @@ async fn a_resumed_job_takes_its_format_again_after_a_restart() {
     cfg.database = Some(dir.join("amd.sqlite3"));
     cfg.connections = Some(1);
     cfg.extractors = site.registry();
-    let link = format!("{}/watch/1", server.base);
 
     let core = Core::spawn(cfg.clone()).await.unwrap();
-    let (id, had) = paused_part_way(&core, &link).await;
+    let (id, had) = paused_part_way(&core, &server).await;
     core.shutdown().await.unwrap();
     drop(core);
     let database = dir.join("amd.sqlite3");
@@ -143,7 +146,6 @@ async fn a_resumed_job_takes_its_format_again_after_a_restart() {
             ],
         )
     });
-    let_through(&server);
     let before = server.state.range_log.lock().unwrap().len();
     let core = Core::spawn(cfg).await.unwrap();
     assert_eq!(job(&core, id).await.state, JobState::Paused);
@@ -165,7 +167,6 @@ async fn a_resumed_job_takes_its_format_again_after_a_restart() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_job_whose_format_is_gone_fails_instead_of_switching() {
     let server = serve(ServerConfig::new(2048 * KIB)).await;
-    hold_back(&server);
     let file = server.url();
     let site = Site::new(move |url| page(url, "Clip", vec![mp4("720", 720, file.clone())]));
     let dir = temp_dir("format-gone");
@@ -173,17 +174,15 @@ async fn a_job_whose_format_is_gone_fails_instead_of_switching() {
     cfg.database = Some(dir.join("amd.sqlite3"));
     cfg.connections = Some(1);
     cfg.extractors = site.registry();
-    let link = format!("{}/watch/1", server.base);
 
     let core = Core::spawn(cfg.clone()).await.unwrap();
-    let (id, had) = paused_part_way(&core, &link).await;
+    let (id, had) = paused_part_way(&core, &server).await;
     core.shutdown().await.unwrap();
     drop(core);
 
     let other: Url = server.url_for("/1080.mp4");
     server.add_file("/1080.mp4", 3000 * KIB, "\"other\"");
     site.set(move |url| page(url, "Clip", vec![mp4("1080", 1080, other.clone())]));
-    let_through(&server);
     let requests = server
         .state
         .requests

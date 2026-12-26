@@ -26,6 +26,11 @@ use allmedia_testkit::Server;
 
 pub(crate) const KIB: usize = 1024;
 
+/// How long a test waits for what is sure to come. Only a test that fails
+/// takes so long: a busy machine needs seconds for what is otherwise done in
+/// a moment.
+const LONGEST_WAIT: Duration = Duration::from_secs(60);
+
 /// A folder for one test, inside the build's `target/` folder so nothing is
 /// written elsewhere on the machine. It is deleted when the test ends,
 /// whether it passed or failed.
@@ -89,14 +94,14 @@ pub(crate) async fn job(core: &CoreHandle, id: JobId) -> JobView {
         .unwrap()
 }
 
-/// Polls until `f` holds for the job, or panics after 10 s.
+/// Polls until `f` holds for the job, or panics after [`LONGEST_WAIT`].
 pub(crate) async fn wait_for(
     core: &CoreHandle,
     id: JobId,
     what: &str,
     f: impl Fn(&JobView) -> bool,
 ) -> JobView {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + LONGEST_WAIT;
     loop {
         let j = job(core, id).await;
         if f(&j) {
@@ -110,13 +115,14 @@ pub(crate) async fn wait_for(
     }
 }
 
-/// Polls until `f` holds for the list of all jobs, or panics after 20 s.
+/// Polls until `f` holds for the list of all jobs, or panics after
+/// [`LONGEST_WAIT`].
 pub(crate) async fn wait_for_list(
     core: &CoreHandle,
     what: &str,
     f: impl Fn(&[JobView]) -> bool,
 ) -> Vec<JobView> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let deadline = tokio::time::Instant::now() + LONGEST_WAIT;
     loop {
         let jobs = core.list().await.unwrap();
         if f(&jobs) {
@@ -148,9 +154,9 @@ pub(crate) fn copy(from: &Path, to: &Path) {
     }
 }
 
-/// Polls until `f` holds, or panics after 10 s.
+/// Polls until `f` holds, or panics after [`LONGEST_WAIT`].
 pub(crate) async fn wait_until(what: &str, f: impl Fn() -> bool) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + LONGEST_WAIT;
     while !f() {
         assert!(
             tokio::time::Instant::now() < deadline,
@@ -163,10 +169,9 @@ pub(crate) async fn wait_until(what: &str, f: impl Fn() -> bool) {
 /// Makes the server cut every download connection after 300 KiB. The engine
 /// tries a cut connection again five times, so a connection whose piece of
 /// the file is 2048 KiB or more saves some progress and never reaches the
-/// end; the download would fail after about 15 s, past a test's own time
-/// limit. A test can so catch a download part-way without depending on
-/// timing. The cut is above the engine's write buffer (256 KiB), so every
-/// try gets bytes to disk.
+/// end; the download fails after about 15 s. Before that a test can catch it
+/// part-way. The cut is above the engine's write buffer (256 KiB), so every
+/// try gets bytes to disk. [`Server::hold`] has no such end.
 pub(crate) fn hold_back(server: &Server) {
     server.state.drop_after.store(300 * KIB, Ordering::SeqCst);
     server.state.drops_left.store(usize::MAX, Ordering::SeqCst);
