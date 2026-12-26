@@ -28,33 +28,52 @@ pub(crate) enum Now {
 pub(super) fn read(slots: &[Slot], clock: &dyn Clock) -> (Now, Duration) {
     let now = clock.now();
     let moment = Moment::at(now, clock.offset(now));
-    let change = next_change(slots, moment).map(|wait| after(clock, now, wait));
     let what = match slot_at(slots, moment) {
         Some(slot) => Now::Open {
             limit: slot.limit.map(|kbs| u64::from(kbs) * 1024),
         },
-        None => Now::Closed { opens_at: change },
+        None => Now::Closed {
+            opens_at: next_start(slots, clock, now),
+        },
     };
     // At full minutes, because that is when clocks are put forward or back:
     // so a change to summer time is seen in the second in which it comes.
     let again = LOOK_AGAIN - now.rem_euclid(LOOK_AGAIN);
+    let change = next(slots, clock, now);
     let wait = change.map_or(again, |at| again.min(at - now)).max(1);
     (what, Duration::from_secs(wait.unsigned_abs()))
 }
 
-/// The time at which local clocks have gone on by `wait`, which is more or
-/// less than that if they are put forward or back in between.
-fn after(clock: &dyn Clock, now: i64, wait: Duration) -> i64 {
-    let plain = now.saturating_add(i64::try_from(wait.as_secs()).unwrap_or(i64::MAX));
-    let offset = clock.offset(plain);
-    let moved = plain + i64::from(clock.offset(now)) - i64::from(offset);
-    // Clocks that are put forward never show the times in between. Nothing
-    // can begin then, and a look finds out what counts afterwards.
-    if moved > now && clock.offset(moved) == offset {
-        moved
-    } else {
-        plain
+/// When another row counts than at `at`, or none, or when local clocks are put
+/// forward or back before that: what comes next is then to be found out from
+/// there. `None`: what counts at `at` always does.
+fn next(slots: &[Slot], clock: &dyn Clock, at: i64) -> Option<i64> {
+    let offset = clock.offset(at);
+    let wait = next_change(slots, Moment::at(at, offset))?;
+    let change = at.saturating_add(i64::try_from(wait.as_secs()).unwrap_or(i64::MAX));
+    if clock.offset(change) == offset {
+        return Some(change);
     }
+    // They are set somewhere in here.
+    let (mut before, mut after) = (at, change);
+    while after - before > 1 {
+        let middle = before + (after - before) / 2;
+        match clock.offset(middle) == offset {
+            true => before = middle,
+            false => after = middle,
+        }
+    }
+    Some(after)
+}
+
+/// When the next row begins, where none counts at `now`.
+fn next_start(slots: &[Slot], clock: &dyn Clock, now: i64) -> Option<i64> {
+    let is_open = |at: &i64| slot_at(slots, Moment::at(*at, clock.offset(*at))).is_some();
+    // From a time without a row, only the setting of clocks leads to another
+    // one. That is twice a year; the end is for a clock that makes no sense.
+    std::iter::successors(Some(now), |at| next(slots, clock, *at))
+        .take(10)
+        .find(is_open)
 }
 
 #[cfg(test)]
@@ -179,5 +198,50 @@ mod tests {
             opens(BACK + 3 * WEEK + 6 * HOUR),
             BACK + 3 * WEEK + DAY + 4 * HOUR
         );
+    }
+
+    #[test]
+    fn a_start_in_the_hour_that_is_lost_or_comes_twice_is_told_as_it_comes() {
+        let row = |start, stop| slot(Days::EVERY, start, stop, None);
+        for (name, slots, now, opens) in [
+            // At 02:00 it is 03:00, which is within this row.
+            (
+                "it begins in the lost hour",
+                vec![row("02:30", "05:00")],
+                FORWARD - 3 * HOUR,
+                FORWARD,
+            ),
+            // The day after it is there, an hour earlier by UTC.
+            (
+                "all of it is lost",
+                vec![row("02:20", "02:40")],
+                FORWARD - HOUR,
+                FORWARD + 23 * HOUR + 20 * 60,
+            ),
+            (
+                "another one comes first",
+                vec![row("02:20", "02:40"), row("03:10", "04:00")],
+                FORWARD - HOUR,
+                FORWARD + 10 * 60,
+            ),
+            // At 03:00 it is 02:00 again, which is within this row.
+            (
+                "it comes twice",
+                vec![row("01:30", "02:10")],
+                BACK - 40 * 60,
+                BACK,
+            ),
+            (
+                "it begins twice",
+                vec![row("02:20", "02:40")],
+                BACK - 10 * 60,
+                BACK + 20 * 60,
+            ),
+        ] {
+            let clock = Berlin(AtomicI64::new(now));
+            let (what, _) = read(&slots, &clock);
+            let opens_at = Some(opens);
+            assert_eq!(what, Now::Closed { opens_at }, "{name}");
+        }
     }
 }

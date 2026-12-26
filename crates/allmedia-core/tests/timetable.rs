@@ -79,16 +79,9 @@ fn waits_until(job: &JobView, at: Option<i64>) -> bool {
 
 /// Follows a job for the time of `over`, minute by minute. It is to run
 /// exactly while one of `open` lasts, and otherwise to wait for the next one,
-/// or for `after` them. `unsure` is when it can be told a later time than it
-/// is. Next to it is a job that the user has paused, which never runs.
-async fn follow(
-    name: &str,
-    slots: Vec<Slot>,
-    over: Range<i64>,
-    open: &[Range<i64>],
-    after: i64,
-    unsure: Range<i64>,
-) {
+/// or for `after` them. Next to it is a job that the user has paused, which
+/// never runs.
+async fn follow(name: &str, slots: Vec<Slot>, over: Range<i64>, open: &[Range<i64>], after: i64) {
     let dir = temp_dir(name);
     let clock = Fed::new(over.start, berlin);
     // A page that never answers, so the job runs until it is stopped.
@@ -118,7 +111,6 @@ async fn follow(
             .find(|start| *start > now);
         let is_right = match is_open {
             true => jobs[1].state == JobState::Probing && !jobs[1].details.scheduled,
-            false if unsure.contains(&now) => jobs[1].details.scheduled,
             false => waits_until(&jobs[1], Some(next.unwrap_or(after))),
         };
         let minute = (now - MONDAY) / MINUTE;
@@ -145,7 +137,7 @@ async fn downloads_run_exactly_within_the_times_of_a_week() {
     open.push(saturday + 10 * HOUR..saturday + 14 * HOUR + 30 * MINUTE);
     let next = MONDAY + 7 * DAY + 22 * HOUR;
     let week = MONDAY..MONDAY + 8 * DAY - 3 * HOUR;
-    follow("times-week", slots, week, &open, next, 0..0).await;
+    follow("times-week", slots, week, &open, next).await;
 }
 
 /// Three rows around the hour that is lost in spring and comes twice in
@@ -179,15 +171,7 @@ async fn when_clocks_are_put_forward_the_lost_hour_has_no_times() {
     ));
     let after = day + 2 * DAY - 30 * MINUTE;
     let over = day - DAY..day + DAY + 6 * HOUR;
-    follow(
-        "times-spring",
-        around_the_change(),
-        over,
-        &open,
-        after,
-        0..0,
-    )
-    .await;
+    follow("times-spring", around_the_change(), over, &open, after).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -211,18 +195,7 @@ async fn when_clocks_are_put_back_the_hour_that_comes_twice_has_its_times_twice(
     ));
     let after = day + 2 * DAY + 30 * MINUTE;
     let over = day - DAY..day + DAY + 6 * HOUR;
-    // By the clock on the wall the next time is at 03:10. That it is 02:00
-    // again before that shows when it comes.
-    let unsure = day + 40 * MINUTE..BACK;
-    follow(
-        "times-autumn",
-        around_the_change(),
-        over,
-        &open,
-        after,
-        unsure,
-    )
-    .await;
+    follow("times-autumn", around_the_change(), over, &open, after).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
