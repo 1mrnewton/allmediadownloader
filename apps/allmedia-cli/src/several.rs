@@ -63,6 +63,11 @@ impl Row {
             told: false,
         }
     }
+
+    /// Something was written for it, in this run or an earlier one.
+    fn has_begun(&self) -> bool {
+        self.told || self.had_data || self.job.state == JobState::Completed
+    }
 }
 
 pub(crate) struct Several<'a, 'f> {
@@ -500,35 +505,40 @@ impl<'a, 'f> Several<'a, 'f> {
         if self.rows.iter().all(|row| row.job.state.is_terminal()) {
             return Ok(self.finish().await);
         }
+        self.sort();
+        let rows = std::mem::take(&mut self.rows);
+        let has_begun = rows.iter().any(Row::has_begun);
         let mut waiting = Vec::new();
         let mut keep = false;
-        self.sort();
-        for row in std::mem::take(&mut self.rows) {
-            keep |= match &row.job.state {
-                JobState::Completed | JobState::Failed { .. } => self.say_end(&row).keep,
-                state => {
-                    // The core hasn't said what became of one that is still
-                    // running here. The record has it, for the next run.
-                    let left = Left::of(&row.job, self.command.dest.folder());
-                    if is_running(state) || left != Left::Nothing {
-                        let of_total = of_total(&row.job);
-                        self.session
-                            .say(format_args!("Item {}: stopped at {of_total}", row.item));
-                        true
-                    } else {
-                        waiting.push(row.item);
-                        false
-                    }
-                }
-            };
+        for row in &rows {
+            let item = row.item;
+            if row.job.state.is_terminal() {
+                keep |= self.say_end(row).keep;
+            // The core hasn't said what became of one that is still running
+            // here. The record has it, for the next run.
+            } else if is_running(&row.job.state)
+                || Left::of(&row.job, self.command.dest.folder()) != Left::Nothing
+            {
+                keep = true;
+                let of_total = of_total(&row.job);
+                self.session
+                    .say(format_args!("Item {item}: stopped at {of_total}"));
+            } else if row.has_begun() {
+                self.session.say(format_args!(
+                    "Item {item}: stopped; nothing could be kept, so it starts over"
+                ));
+            } else {
+                waiting.push(item);
+            }
         }
-        if !waiting.is_empty() && keep {
+        if !waiting.is_empty() && waiting.len() < rows.len() {
             let waiting = Items::from_numbers(waiting);
             self.session.say(format_args!("Not begun: {waiting}"));
         }
         let folder = self.command.dest.folder();
         let next = match self.session.unsaved() {
-            _ if !keep => "Cancelled before anything was downloaded.".to_owned(),
+            _ if !keep && !has_begun => "Cancelled before anything was downloaded.".to_owned(),
+            _ if !keep => "Stopped. Nothing could be kept, so the next run starts over.".to_owned(),
             Some(why) => {
                 format!("The progress couldn't be saved: {why}. The next run may start over.")
             }

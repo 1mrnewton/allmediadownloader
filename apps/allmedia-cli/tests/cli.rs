@@ -2159,6 +2159,61 @@ mod interrupted {
         assert!(sandbox.files("data").is_empty());
     }
 
+    /// Runs the command until the server holds one connection to this clip
+    /// back, does `then`, and presses Ctrl-C.
+    async fn stop_at_clip(
+        sandbox: &Sandbox,
+        media: &Server,
+        args: &[&str],
+        clip: usize,
+        then: impl FnOnce(),
+    ) -> Ran {
+        let path = format!("/clip-{clip}.mp4");
+        let gate = media.hold(&path, MIB as u64);
+        let child = sandbox.command(args).spawn().unwrap();
+        gate.holds(1).await;
+        then();
+        interrupt(&child);
+        let ran = finish(child).stopped();
+        gate.open();
+        until("the end of the transfer", || {
+            media.state.active_on(&path) == 0
+        })
+        .await;
+        ran
+    }
+
+    /// Without ranges a server can't go on in the middle of a file.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn items_that_have_to_start_over_are_told_so() {
+        let (media, link, bodies) = five_clips(4 * MIB).await;
+        media.state.ranges.store(false, Ordering::SeqCst);
+        let sandbox = Sandbox::new("items-no-ranges");
+        let line = "\nItem 2: stopped; nothing could be kept, so it starts over\n";
+        for (items, end) in [
+            (
+                "2",
+                "Stopped. Nothing could be kept, so the next run starts over.\n",
+            ),
+            (
+                "1-3",
+                "Not begun: 3\nPaused. Run the same command again to go on from here.\n",
+            ),
+        ] {
+            let args = ["get", &link, "--items", items];
+            let ran = stop_at_clip(&sandbox, &media, &args, 2, || {}).await;
+            assert!(ran.err.ends_with(&format!("{line}{end}")), "{}", ran.err);
+            assert!(!ran.err.contains("Cancelled"), "{}", ran.err);
+            // Only what the next run can use is left.
+            let left = if items == "2" { 0 } else { 1 };
+            assert_eq!(sandbox.databases().len(), left);
+            assert_eq!(sandbox.files("out").len(), left);
+        }
+        let ran = sandbox.run(&["get", &link, "--items", "1-3"]).ok();
+        assert_saved(&ran.err, &bodies, &[1, 2, 3]);
+        assert_eq!(sandbox.files("").len(), 3, "{:?}", sandbox.files(""));
+    }
+
     /// The second run has to look at the list again and is stopped while it
     /// does. The third must not take what that left for one of the items.
     #[tokio::test(flavor = "multi_thread")]
