@@ -238,14 +238,13 @@ impl Choosing {
         }
     }
 
-    /// A press on that box: all of them, or none when all are ticked. Those
-    /// that can't be ticked now stay as they were.
+    /// A press on that box: all of them, or none when all are ticked. It is a
+    /// word about every video, also about those that can't be had with this
+    /// quality: they come back with another one, and then as it was said here.
     pub(super) fn tick_all(&mut self, offer: &Offer) {
-        let (preset, on) = (self.preset(), self.all(offer) != Check::On);
+        let on = self.all(offer) != Check::On;
         for (video, ticked) in offer.videos().iter().zip(&mut self.ticked) {
-            if video.why_not(preset).is_none() {
-                *ticked = on;
-            }
+            *ticked = on && video.reason.is_none();
         }
     }
 

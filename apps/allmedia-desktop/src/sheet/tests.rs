@@ -753,6 +753,32 @@ fn what_a_preset_does_not_give_is_not_ticked_with_it(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_box_for_all_speaks_of_those_a_quality_greys_out_as_well(cx: &mut TestAppContext) {
+    let mut offer = several(3);
+    videos(&mut offer)[1].fits[3].reason = Some(Reason::not_offered());
+    let mut sheet = open(offer, cx);
+    let look = |sheet: &mut Harness| {
+        sheet.sheet.read_with(sheet.cx, |sheet, _| {
+            (sheet.selected(), sheet.primary_label())
+        })
+    };
+    let none = ("0 of 3 selected".to_owned(), "Download".to_owned());
+    // None of them, said while the second can't be had.
+    sheet.click("preset 3");
+    sheet.click("all");
+    assert_eq!(look(&mut sheet), none);
+    sheet.click("preset 0");
+    assert_eq!(look(&mut sheet), none, "it does not come back ticked");
+    assert_eq!(sheet.chosen(), None);
+    // And all of them.
+    sheet.click("preset 3");
+    sheet.click("all");
+    assert_eq!(look(&mut sheet).0, "2 of 3 selected");
+    sheet.click("preset 0");
+    assert_eq!(sheet.chosen(), items(&[0, 1, 2]));
+}
+
+#[gpui::test]
 fn each_quality_has_the_total_of_what_it_gives(cx: &mut TestAppContext) {
     let mut offer = several(3);
     // The second has no sound of its own.
