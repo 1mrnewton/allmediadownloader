@@ -1,0 +1,194 @@
+//! Pauses, ends and new beginnings.
+
+use std::fs;
+use std::time::Duration;
+
+use allmedia_torrent::session::{Error, PeerSource, TorrentState};
+use tokio::time::{Instant, sleep};
+
+use crate::storage_support::{Folder, Torrent};
+use crate::support::*;
+
+fn film() -> Torrent {
+    Torrent::single("film.mkv", 64 * KIB, 4 * 1024 * KIB + 7)
+}
+
+#[tokio::test]
+async fn nothing_verified_is_downloaded_again() {
+    let torrent = film();
+    let total = torrent.data.len() as u64;
+    let (giver, _, _folder) = seed(&torrent, |request| request.up = rate(3 * 1024 * KIB)).await;
+    let folder = Folder::new();
+
+    // With a pause,
+    let taker = session().await;
+    let mut asked = request(&torrent, &folder);
+    asked.peers.push(address(&giver));
+    let taken = taker.add(asked).unwrap();
+    until(&taken, "a quarter", |stats| stats.pieces_have > 16).await;
+    let start = Instant::now();
+    taken.pause().await.unwrap();
+    assert!(
+        start.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        start.elapsed()
+    );
+    let stats = taken.stats();
+    assert!(matches!(stats.state, TorrentState::Paused));
+    assert_eq!((stats.peers, stats.is_complete), (0, false));
+    sleep(Duration::from_millis(300)).await;
+    let paused = taken.stats();
+    assert_eq!((paused.downloaded, paused.peers), (stats.downloaded, 0));
+    taken.resume().await.unwrap();
+    until(&taken, "a half", |stats| stats.pieces_have > 32).await;
+    // a stop,
+    let state = taken.stop().await.unwrap();
+    let first = taken.stats();
+    let lost = |stats: &allmedia_torrent::session::TorrentStats, had: u64| {
+        stats.downloaded - (stats.bytes_have - had)
+    };
+    // Blocks of pieces that were not whole, twice at most.
+    assert!(lost(&first, 0) <= 40 * 64 * 1024, "{first:?}");
+
+    // a start with the state,
+    let mut asked = request(&torrent, &folder);
+    asked.peers.push(address(&giver));
+    asked.resume = state;
+    let taken = taker.add(asked).unwrap();
+    let again = until(&taken, "checked", |stats| stats.bytes_wanted > 0).await;
+    assert!(again.bytes_have >= first.bytes_have);
+    assert_eq!(again.total_downloaded, first.downloaded + again.downloaded);
+    until(&taken, "three quarters", |stats| stats.pieces_have > 48).await;
+    // an end without warning,
+    drop(taker);
+    let second = taken.stats();
+    assert_no_tasks_but(&giver).await;
+
+    // and a start without the state.
+    let taker = session().await;
+    let taken = taker.add(request(&torrent, &folder)).unwrap();
+    let third = until(&taken, "checked", |stats| stats.bytes_wanted > 0).await;
+    assert!(
+        third.bytes_have >= second.bytes_have,
+        "{third:?} {second:?}"
+    );
+    let peers = [address(&giver)];
+    taken.add_peers(PeerSource::Caller, peers).await.unwrap();
+    downloaded(&taken).await;
+    let stats = taken.stats();
+    assert_eq!(stats.downloaded - stats.wasted, total - third.bytes_have);
+    println!(
+        "{} bytes for a torrent of {total}",
+        first.downloaded + second.downloaded + stats.downloaded
+    );
+
+    // Complete, with the state and without it: not a byte.
+    let mut state = taken.stop().await.unwrap();
+    for _ in 0..2 {
+        let mut asked = request(&torrent, &folder);
+        asked.peers.push(address(&giver));
+        asked.resume = std::mem::take(&mut state);
+        let taken = taker.add(asked).unwrap();
+        downloaded(&taken).await;
+        assert_eq!(taken.stats().downloaded, 0);
+        taken.stop().await.unwrap();
+    }
+    stop([giver, taker]).await;
+    assert_same(&torrent, &folder);
+}
+
+/// The files of the session that was dropped are free: what ran for it on
+/// other threads is done.
+async fn assert_no_tasks_but(giver: &allmedia_torrent::session::Session) {
+    let handle = &giver.torrents()[0];
+    until(handle, "alone", |stats| stats.peers == 0).await;
+    sleep(Duration::from_millis(50)).await;
+}
+
+#[tokio::test]
+async fn paused_from_the_start() {
+    let torrent = film();
+    let (giver, _, _folder) = seed(&torrent, |_| {}).await;
+    let folder = Folder::new();
+    let taker = session().await;
+    let mut asked = request(&torrent, &folder);
+    asked.peers.push(address(&giver));
+    asked.paused = true;
+    // What was known stays known, though nobody has looked.
+    asked.resume = b"nonsense".to_vec();
+    let taken = taker.add(asked).unwrap();
+    sleep(Duration::from_millis(300)).await;
+    let stats = taken.stats();
+    assert!(matches!(stats.state, TorrentState::Paused), "{stats:?}");
+    assert_eq!((stats.downloaded, stats.is_complete), (0, false));
+    assert!(taken.pieces().await.unwrap().is_none());
+    taken.resume_state().await.unwrap();
+    taken.resume().await.unwrap();
+    downloaded(&taken).await;
+    stop([giver, taker]).await;
+    assert_same(&torrent, &folder);
+}
+
+#[tokio::test]
+async fn a_state_that_nobody_looked_at_stays_as_it_was() {
+    let torrent = film();
+    let (giver, given, folder) = seed(&torrent, |_| {}).await;
+    let state = given.stop().await.unwrap();
+    let mut asked = request(&torrent, &folder);
+    asked.resume = state.clone();
+    asked.paused = true;
+    let given = giver.add(asked).unwrap();
+    assert_eq!(given.resume_state().await.unwrap(), state);
+    assert_eq!(given.stop().await.unwrap(), state);
+    stop([giver]).await;
+}
+
+#[tokio::test]
+async fn a_check_can_be_broken_off() {
+    let torrent = Torrent::single("large", 64 * KIB, 40 * 1024 * KIB);
+    let folder = Folder::new();
+    torrent.save(&folder.root());
+    let session = session().await;
+    let handle = session.add(request(&torrent, &folder)).unwrap();
+    until(&handle, "checking", |stats| {
+        matches!(stats.state, TorrentState::Checking { .. })
+    })
+    .await;
+    for _ in 0..5 {
+        handle.pause().await.unwrap();
+        assert!(matches!(handle.stats().state, TorrentState::Paused));
+        handle.resume().await.unwrap();
+        sleep(Duration::from_millis(5)).await;
+    }
+    downloaded(&handle).await;
+    assert_eq!(
+        handle.stats().pieces_have,
+        torrent.info.piece_count() as u32
+    );
+    stop([session]).await;
+}
+
+#[tokio::test]
+async fn a_torrent_fails_with_its_disk_and_goes_on_when_that_is_better() {
+    let torrent = film();
+    let (giver, _, _folder) = seed(&torrent, |request| request.up = rate(4 * 1024 * KIB)).await;
+    let folder = Folder::new();
+    // A folder stands where the file has to be.
+    let path = folder.root().join("film.mkv");
+    let mut asked = request(&torrent, &folder);
+    fs::create_dir(&path).unwrap();
+    let taker = session().await;
+    asked.peers.push(address(&giver));
+    let taken = taker.add(asked).unwrap();
+    let error = taken.downloaded().await;
+    assert!(matches!(error, Err(Error::Storage(_))), "{error:?}");
+    assert!(matches!(taken.stats().state, TorrentState::Failed(_)));
+    assert_eq!(taken.stats().peers, 0);
+
+    fs::remove_dir(&path).unwrap();
+    taken.resume().await.unwrap();
+    until(&taken, "going on", |stats| stats.pieces_have > 9).await;
+    downloaded(&taken).await;
+    stop([giver, taker]).await;
+    assert_same(&torrent, &folder);
+}
