@@ -274,7 +274,7 @@ mod tests {
             ("hunter2", "other"),
             ("", "other"),
         ];
-        let core = Core::start(CoreConfig::new(std::env::temp_dir())).expect("the core starts");
+        let core = Core::start(CoreConfig::new(crate::testing::room())).expect("the core starts");
         for (text, scheme) in texts {
             // The core's real refusal, and one that repeats all of the text.
             // It takes some of these for a link, so nothing may start.

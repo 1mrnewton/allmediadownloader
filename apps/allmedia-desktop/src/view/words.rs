@@ -260,14 +260,14 @@ mod tests {
     /// The store's and the network's errors have no public way to be made,
     /// so the core is made to fail with them.
     fn failed_start(change: impl FnOnce(&mut CoreConfig)) -> CoreError {
-        let dir = std::env::temp_dir();
+        let dir = crate::testing::room();
         let mut config = CoreConfig::new(&dir);
         change(&mut config);
         Core::start(config).expect_err("the core can't start")
     }
 
     fn every_error() -> Vec<CoreError> {
-        let store = failed_start(|config| config.database = Some(std::env::temp_dir()));
+        let store = failed_start(|config| config.database = Some(crate::testing::room()));
         assert!(matches!(store, CoreError::Store(_)), "{store:?}");
         let net = failed_start(|config| config.net.user_agent = "\n".to_owned());
         assert!(matches!(net, CoreError::Net(_)), "{net:?}");

@@ -197,7 +197,6 @@ fn start_core(paths: &Paths) -> Result<CoreHandle, Failure> {
     loop {
         let mut config = CoreConfig::new(&paths.downloads);
         config.database = Some(paths.data.join("downloads.sqlite3"));
-        config.save_to = paths.is_given.then(|| paths.downloads.clone());
         match Core::start(config) {
             Err(e) if e.is_in_use() && Instant::now() < until => {
                 thread::sleep(Duration::from_millis(50));

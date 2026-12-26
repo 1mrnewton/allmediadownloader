@@ -1379,7 +1379,7 @@ fn wait<T>(future: impl Future<Output = T>) -> T {
 
 /// The core without a database: nothing is written.
 fn core() -> CoreHandle {
-    Core::start(CoreConfig::new(std::env::temp_dir())).expect("the core starts")
+    Core::start(CoreConfig::new(crate::testing::room())).expect("the core starts")
 }
 
 #[test]

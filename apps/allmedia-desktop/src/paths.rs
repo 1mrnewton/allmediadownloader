@@ -8,27 +8,30 @@ use std::{
 
 const APP_DIR: &str = "AllMediaDownloader";
 
+/// The browser's helper program, which looks for the app where this says that
+/// it is.
+#[cfg(test)]
+#[allow(dead_code, reason = "only its data folder is compared")]
+#[path = "../../allmedia-native-host/src/paths.rs"]
+mod native_host;
+
 #[derive(Debug)]
 pub(crate) struct Paths {
     /// Database and other app state.
     pub(crate) data: PathBuf,
-    /// Default folder for downloads.
+    /// The system's folder for downloads, which is the app's until the user
+    /// sets another one.
     pub(crate) downloads: PathBuf,
-    /// That folder is from the environment, so it counts for this run
-    /// whatever the settings say.
-    pub(crate) is_given: bool,
 }
 
 impl Paths {
     /// The OS defaults. `ALLMEDIA_DATA_DIR` and `ALLMEDIA_DOWNLOAD_DIR`
-    /// override them (development, portable installs).
+    /// stand in for them (development, portable installs).
     pub(crate) fn detect() -> Self {
         let home = home();
-        let given = var("ALLMEDIA_DOWNLOAD_DIR");
         Self {
             data: var("ALLMEDIA_DATA_DIR").unwrap_or_else(|| data_dir(&home).join(APP_DIR)),
-            is_given: given.is_some(),
-            downloads: given.unwrap_or_else(|| home.join("Downloads")),
+            downloads: var("ALLMEDIA_DOWNLOAD_DIR").unwrap_or_else(|| home.join("Downloads")),
         }
     }
 }
@@ -75,7 +78,54 @@ fn data_dir(home: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    use std::process::Command;
+
     use super::*;
+
+    const PASS_ON: &str = "ALLMEDIA_TEST_DATA_FOLDER";
+
+    /// A process reads its environment, so each one has a process.
+    #[test]
+    fn the_native_host_finds_the_same_data_folder() {
+        if env::var_os(PASS_ON).is_some() {
+            let found = Paths::detect().data;
+            assert_eq!(found, native_host::data());
+            println!("found {}", found.display());
+            return;
+        }
+        let vars = [
+            "ALLMEDIA_DATA_DIR",
+            "HOME",
+            "USERPROFILE",
+            "APPDATA",
+            "XDG_DATA_HOME",
+        ];
+        let mut found = Vec::new();
+        let of_home: &[(&str, &str)] = &[("HOME", "/h/ama"), ("USERPROFILE", "/h/ama")];
+        let elsewhere = [("APPDATA", "/h/roaming"), ("XDG_DATA_HOME", "/h/share")];
+        for set in [
+            &[][..],
+            of_home,
+            &[of_home, &elsewhere].concat(),
+            &[of_home, &[("ALLMEDIA_DATA_DIR", "")]].concat(),
+            &[of_home, &[("ALLMEDIA_DATA_DIR", "/h/given")]].concat(),
+        ] {
+            let mut test = Command::new(env::current_exe().unwrap());
+            test.args(["--exact", "--nocapture"])
+                .arg("paths::tests::the_native_host_finds_the_same_data_folder")
+                .env(PASS_ON, "1");
+            for var in vars {
+                test.env_remove(var);
+            }
+            let output = test.envs(set.iter().copied()).output().unwrap();
+            let said = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{set:?}: {said}");
+            let line = said.lines().find_map(|line| line.split_once("found "));
+            found.push(line.expect("it says what it found").1.to_owned());
+        }
+        assert_eq!(found[4], "/h/given");
+        assert_eq!(found[3], found[1], "an empty one is as none");
+    }
 
     #[test]
     fn a_folder_under_home_is_shown_with_a_tilde() {
