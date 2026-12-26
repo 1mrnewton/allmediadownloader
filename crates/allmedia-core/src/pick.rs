@@ -8,10 +8,10 @@ use allmedia_extract::{
 };
 use allmedia_media::Container;
 use allmedia_net::Url;
-use allmedia_stream::dash::DashManifest;
+use allmedia_stream::{StreamError, dash::DashManifest};
 
 use crate::{
-    CoreError, Failure, FailureKind, FormatPick,
+    CoreError, Failure, FailureKind, FormatOffer, FormatPick,
     tools::{Kit, PartShape},
 };
 
@@ -31,6 +31,10 @@ pub(crate) enum Pieces {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Playlists {
     read: Vec<Playlist>,
+    /// The formats whose playlist can't be read for now, by their ids, and
+    /// why. They can't be had until the next look, but nothing else is taken
+    /// in their place: that would be for good.
+    out_of_reach: Vec<(String, Failure)>,
     manifests: Vec<(Url, DashManifest)>,
 }
 
@@ -42,8 +46,9 @@ struct Playlist {
     pieces: Pieces,
 }
 
-/// After this many HLS playlists the rest are taken to be like the last one.
-const ENOUGH: usize = 3;
+/// After this many HLS playlists the rest are taken to be like the last one,
+/// and after this many failures a server is left alone.
+pub(crate) const ENOUGH: usize = 3;
 
 impl Playlists {
     pub(crate) fn add(&mut self, format: &Format, pieces: Pieces) {
@@ -75,7 +80,29 @@ impl Playlists {
 
     /// Whether this format is a stream whose playlist has not been read.
     pub(crate) fn lack(&self, format: &Format) -> bool {
-        format.protocol != Protocol::Http && !self.read.iter().any(|read| read.id == format.id)
+        format.protocol != Protocol::Http
+            && !self.read.iter().any(|read| read.id == format.id)
+            && self.why_out_of_reach(format).is_none()
+    }
+
+    /// Whether nothing is known of this stream, not even from others.
+    pub(crate) fn know_nothing_of(&self, format: &Format) -> bool {
+        self.lack(format) && self.pieces_of(format).is_none()
+    }
+
+    /// Notes that the playlist of `format` can't be read for now.
+    pub(crate) fn put_out_of_reach(&mut self, format: &Format, why: Failure) {
+        self.out_of_reach.push((format.id.clone(), why));
+    }
+
+    /// Forgets what could not be read, so that it is tried again.
+    pub(crate) fn reach_again(&mut self) {
+        self.out_of_reach.clear();
+    }
+
+    pub(crate) fn why_out_of_reach(&self, format: &Format) -> Option<&Failure> {
+        let mut noted = self.out_of_reach.iter();
+        noted.find(|(id, _)| *id == format.id).map(|(_, why)| why)
     }
 
     /// `format` as a part of a download, by what is known about it.
@@ -195,12 +222,37 @@ impl<'a, 'k> Offered<'a, 'k> {
 
     /// The download of these formats, first the picture and then the sound,
     /// or why it cannot be had.
+    fn take(&self, formats: Vec<&'a Format>) -> Result<Pick<'a>, Failure> {
+        self.is_over(&formats)?;
+        let pick = self.join(formats)?;
+        self.is_in_reach(&pick.formats)?;
+        Ok(pick)
+    }
+
+    /// Nothing can be had of a stream while it is live.
+    fn is_over(&self, formats: &[&Format]) -> Result<(), Failure> {
+        let has_stream = formats.iter().any(|f| f.protocol != Protocol::Http);
+        if self.info.is_live && has_stream {
+            return Err(StreamError::Live.into());
+        }
+        Ok(())
+    }
+
+    /// `Err` if the playlist of one of these could not be read just now.
+    fn is_in_reach(&self, formats: &[&Format]) -> Result<(), Failure> {
+        let mut whys = formats.iter().map(|f| self.playlists.why_out_of_reach(f));
+        whys.find_map(Option::<&Failure>::cloned)
+            .map_or(Ok(()), Err)
+    }
+
+    /// These formats as one download, if a backend can make it, whatever
+    /// stands in the way at the moment.
     ///
     /// A file is always one. A stream, and a picture with its sound, need a
     /// media backend that makes one file of them. As long as the playlist of
     /// a stream has not been read, its pieces are taken to be what a backend
     /// can use.
-    fn take(&self, formats: Vec<&'a Format>) -> Result<Pick<'a>, Failure> {
+    fn join(&self, formats: Vec<&'a Format>) -> Result<Pick<'a>, Failure> {
         let mut shapes = Vec::with_capacity(formats.len());
         let mut hopeful = Vec::with_capacity(formats.len());
         for format in &formats {
@@ -285,6 +337,47 @@ impl<'a, 'k> Offered<'a, 'k> {
             .map_err(CoreError::Failed)
     }
 
+    /// What there is to say about one of the formats before it is chosen.
+    /// [`Offered::chosen`] says the same of these ids.
+    pub(crate) fn offer(&self, format: &Format) -> FormatOffer {
+        let of = |ids: Vec<String>| {
+            let label = String::new();
+            self.same(&FormatPick { ids, label })
+                .map(|pick| pick.summary())
+        };
+        let with = |sound| of(vec![format.id.clone(), sound]);
+        FormatOffer {
+            alone: of(vec![format.id.clone()]),
+            with_sound: self.sound_for(format).map(|sound| sound.and_then(with)),
+        }
+    }
+
+    /// The best sound that `video` can be joined with, by its id, or why
+    /// there is none that goes with it. `None` for a format that is no silent
+    /// video, or if the media has no sound on its own.
+    fn sound_for(&self, video: &Format) -> Option<Result<String, Failure>> {
+        if video.kind != FormatKind::VideoOnly {
+            return None;
+        }
+        let best = Selector::parse("ba").ok()?;
+        let mut left: Vec<Format> = (self.info.formats.iter())
+            .filter(|f| f.kind == FormatKind::AudioOnly)
+            .cloned()
+            .collect();
+        let mut why = None;
+        while let Some(ids) = selected(&best, &left, self.info.duration_ms) {
+            let sound = ids.first()?;
+            match self.join(self.by_ids(&[video.id.clone(), sound.clone()])?) {
+                Ok(_) => return Some(Ok(sound.clone())),
+                Err(no) => {
+                    why.get_or_insert(no);
+                }
+            }
+            left.retain(|f| f.id != *sound);
+        }
+        why.map(Err)
+    }
+
     /// What `selector` downloads. The job path and [`crate::CoreHandle::inspect`]
     /// both choose here, so what a UI shows before a download is what the
     /// download takes.
@@ -314,6 +407,8 @@ impl<'a, 'k> Offered<'a, 'k> {
     ///   still gets it.
     /// - When nothing is left, the failure is why the first choice could not
     ///   be had: [`FailureKind::NeedsFfmpeg`] where ffmpeg would do it.
+    /// - What can't be had only for now, a live stream or one whose server
+    ///   doesn't answer, is a failure. Another format would be for good.
     pub(crate) fn pick(&self, selector: &Selector) -> Result<Pick<'a>, Failure> {
         self.can_choose()?;
         let offered = &self.info.formats;
@@ -341,7 +436,7 @@ impl<'a, 'k> Offered<'a, 'k> {
             let Some(formats) = ids.and_then(|ids| self.by_ids(&ids)) else {
                 break None;
             };
-            match self.take(formats.clone()) {
+            match self.join(formats.clone()) {
                 Ok(pick) => break Some(pick),
                 Err(no) => {
                     why.get_or_insert(no);
@@ -388,6 +483,8 @@ impl<'a, 'k> Offered<'a, 'k> {
                 return Err(out_of_reach());
             }
         }
+        self.is_over(&pick.formats)?;
+        self.is_in_reach(&pick.formats)?;
         Ok(pick)
     }
 
@@ -402,7 +499,7 @@ impl<'a, 'k> Offered<'a, 'k> {
         let goes_with = |sound: &Format| {
             let ids = [video.id.clone(), sound.id.clone()];
             self.by_ids(&ids)
-                .is_some_and(|formats| self.take(formats).is_ok())
+                .is_some_and(|formats| self.join(formats).is_ok())
         };
         let sounds = |f: &Format| f.kind == FormatKind::AudioOnly;
         if left.iter().any(|f| sounds(f) && goes_with(f)) {
@@ -446,7 +543,7 @@ fn is_one_download(formats: &[&Format]) -> bool {
 
 /// A DASH manifest as a format, with no word about which of its tracks is
 /// meant: the site's extractor did not take it apart, or could not read it.
-fn is_whole_manifest(format: &Format) -> bool {
+pub(crate) fn is_whole_manifest(format: &Format) -> bool {
     format.protocol == Protocol::Dash && format.track.is_none()
 }
 

@@ -16,7 +16,8 @@
 //! 1. Only the actor changes job state or calls the store. A job's task
 //!    sends [`Internal`] messages and never sees an [`Entry`].
 //! 2. Every `Internal` message carries the generation of its run; a message
-//!    from an earlier run is ignored. Only [`Internal::Tried`] is of no run.
+//!    from an earlier run is ignored. Only [`Internal::Tried`] and
+//!    [`Internal::CannotOffer`] are of no run.
 //! 3. State changes go through `set_state`, which updates memory, saves and
 //!    tells the UIs. What is written about a job after it was added goes
 //!    through `save`, which remembers what failed. Only `save` knows when
@@ -46,10 +47,11 @@
 //!    may have moved, and `announce_queue` tells the UIs which, a few on
 //!    each progress tick.
 //! 9. A job that waits for its user's choice is `Paused` with a mark in its
-//!    meta (`awaits_choice`) and has no run. Only `choose` ends the wait;
-//!    whatever resumes jobs leaves it alone.
-//! 10. Jobs that took the place of another, or came by the hundred, are told to the UIs little by
-//!     little (`announce_news`). Until its `Added` was sent (`is_told`), a job
+//!    meta (`awaits_choice`) and has no run. Only `choose` ends the wait, or
+//!    `cannot_offer` when its page can't be read again; whatever resumes
+//!    jobs leaves it alone.
+//! 10. Jobs that took the place of another, or came by the hundred, are
+//!     told to the UIs little by little (`announce_news`). Until its `Added` was sent (`is_told`), a job
 //!     sends no other event but `Removed`.
 
 mod expand;
@@ -68,10 +70,10 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use allmedia_engine::{Engine, SpeedMeter};
+use allmedia_engine::{Engine, SourceRequest, SpeedMeter};
 use allmedia_extract::ExtractCx;
 use allmedia_net::{Net, Url};
-use allmedia_settings::{Change, Field};
+use allmedia_settings::{Change, Field, Quality};
 use allmedia_store::{JobId, JobRecord, JobState, Store};
 use tokio::{
     sync::{broadcast, mpsc, oneshot, watch},
@@ -86,14 +88,13 @@ use shutdown::{Closing, SHUTDOWN_GRACE};
 
 use crate::{
     Command, CoreConfig, CoreError, CoreEvent, Failure, FailureFacts, FailureKind, Inspection,
-    JobDetails, JobRange, JobView, PlaylistPlace,
+    JobDetails, JobRange, JobView, Offers, PlaylistPlace,
     choice::Offer,
     failure::RunFailure,
-    media::{Media, link_request},
+    media::{Media, link_request, parse_selector},
     meta::JobMeta,
     naming::name_from_url,
-    pick::Playlists,
-    preferences::Preferences,
+    preferences::{Preferences, selector_for},
     ranges::{held, share},
     saved::Saved,
     source::raised,
@@ -470,6 +471,7 @@ impl Actor {
                 reply,
             } => self.inspect(&url, &headers, reply),
             Command::Choices(id, reply) => self.choices(id, reply),
+            Command::Offers(id, qualities, reply) => self.offers(id, &qualities, reply),
             Command::Choose(id, choice, reply) => {
                 let r = self.choose(id, choice).await;
                 self.schedule().await;
@@ -578,47 +580,86 @@ impl Actor {
         };
         let (media, engine) = (self.media.clone(), self.engine.clone());
         let selector = media.default_selector();
-        self.look(reply, async move {
-            let mut playlists = Playlists::default();
-            media
-                .inspect(&engine, link, &mut playlists, &selector)
-                .await
+        self.look(None, reply, async move {
+            media.inspect(&engine, link, &selector).await
         });
     }
 
     /// Answers with what a waiting job offers, from memory if it can.
-    fn choices(&self, id: JobId, reply: oneshot::Sender<Result<Inspection, CoreError>>) {
-        let waiting = match self.jobs.get(&id).filter(|e| e.removing.is_none()) {
-            None => Err(CoreError::NoSuchJob(id)),
-            Some(entry) if !entry.awaits_choice() => Err(jobs::NOT_WAITING),
-            Some(entry) => jobs::parse_link(&entry.rec.url).and_then(|url| {
-                let selector = self.selector_of(entry).map_err(CoreError::Failed)?;
-                Ok((link_request(url, &entry.rec.headers), selector, entry))
-            }),
-        };
-        let (link, selector, entry) = match waiting {
+    fn choices(&mut self, id: JobId, reply: oneshot::Sender<Result<Inspection, CoreError>>) {
+        let found = self.waiting(id).and_then(|(link, entry)| {
+            let selector = self.selector_of(entry).map_err(CoreError::Failed)?;
+            Ok((link, selector, entry.offer.clone()))
+        });
+        let (link, selector, offer) = match found {
             Ok(found) => found,
             Err(e) => {
                 let _ = reply.send(Err(e));
                 return;
             }
         };
-        let offer = entry.offer.clone();
-        let (media, engine) = (self.media.clone(), self.engine.clone());
-        self.look(reply, async move {
+        let (media, engine) = (self.media_to_choose_from(), self.engine.clone());
+        self.look(Some((id, offer.clone())), reply, async move {
             offer.inspect(&media, &engine, link, &selector).await
         });
     }
 
+    /// The same with a word about each of `qualities` and every format.
+    fn offers(
+        &mut self,
+        id: JobId,
+        qualities: &[Quality],
+        reply: oneshot::Sender<Result<Offers, CoreError>>,
+    ) {
+        let found = self.waiting(id).and_then(|(link, entry)| {
+            let selectors = qualities.iter().map(|q| parse_selector(&selector_for(q)));
+            let selectors = selectors.collect::<Result<Vec<_>, _>>()?;
+            Ok((link, selectors, entry.offer.clone()))
+        });
+        let (link, selectors, offer) = match found {
+            Ok(found) => found,
+            Err(e) => {
+                let _ = reply.send(Err(e));
+                return;
+            }
+        };
+        let (media, engine) = (self.media_to_choose_from(), self.engine.clone());
+        self.look(Some((id, offer.clone())), reply, async move {
+            offer.offers(&media, &engine, link, &selectors).await
+        });
+    }
+
+    /// A job that waits for a choice, and its link.
+    fn waiting(&self, id: JobId) -> Result<(SourceRequest, &Entry), CoreError> {
+        let entry = self.jobs.get(&id).filter(|e| e.removing.is_none());
+        let entry = entry.ok_or(CoreError::NoSuchJob(id))?;
+        if !entry.awaits_choice() {
+            return Err(jobs::NOT_WAITING);
+        }
+        let url = jobs::parse_link(&entry.rec.url)?;
+        Ok((link_request(url, &entry.rec.headers), entry))
+    }
+
+    /// With the ffmpeg that may have been installed since the last look: the
+    /// user is about to see what can't be had without one.
+    fn media_to_choose_from(&mut self) -> Media {
+        self.look_for_ffmpeg();
+        self.media.clone()
+    }
+
     /// Runs a look at a link in a task of its own and sends its answer: the
-    /// site may take seconds, and the actor has jobs to mind. A look changes
-    /// no job.
-    fn look(
+    /// site may take seconds, and the actor has jobs to mind.
+    ///
+    /// `of` is the job that waits for a choice, with what it had to offer. If
+    /// the look fails, so does the job, before the answer is sent.
+    fn look<T: Send + Sync + 'static>(
         &self,
-        mut reply: oneshot::Sender<Result<Inspection, CoreError>>,
-        look: impl Future<Output = Result<Inspection, Failure>> + Send + 'static,
+        of: Option<(JobId, Offer)>,
+        mut reply: oneshot::Sender<Result<T, CoreError>>,
+        look: impl Future<Output = Result<T, Failure>> + Send + 'static,
     ) {
         let mut closing = self.closing.subscribe();
+        let itx = self.itx.clone();
         tokio::spawn(async move {
             // A second task, so that an extractor's crash is an answer too.
             let look = tokio::spawn(look);
@@ -637,6 +678,16 @@ impl Actor {
                     "the app hit an internal error with this link; try again",
                 ))
             });
+            if let (Err(failure), Some((id, offer))) = (&result, of) {
+                let (done, has_failed) = oneshot::channel();
+                let _ = itx.send(Internal::CannotOffer {
+                    id,
+                    offer,
+                    failure: failure.clone(),
+                    done,
+                });
+                let _ = has_failed.await;
+            }
             let _ = reply.send(result.map_err(CoreError::Failed));
         });
     }
@@ -1029,6 +1080,26 @@ mod tests {
             "nothing starts by itself: {states:?}"
         );
         assert_eq!(states[0], JobState::Probing);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ffmpeg_is_looked_for_again_before_the_user_chooses() {
+        let name = format!("amd-choice-ffmpeg-{}", std::process::id());
+        let folder = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        let (mut actor, _) = actor_with_paused_jobs(1).await;
+        actor.media.set_tools(Tools::of_test(&folder));
+        assert!(actor.media.tools().kit().await.lacks_ffmpeg);
+
+        crate::tools::install_ffmpeg(&folder);
+        let media = actor.media_to_choose_from();
+        // Until it is found, a choice is judged by what there was.
+        assert!(media.tools().kit_now().unwrap().lacks_ffmpeg);
+        assert!(!media.tools().kit().await.lacks_ffmpeg);
+        // The choice is judged by the same as the answer.
+        assert!(!actor.media.tools().kit_now().unwrap().lacks_ffmpeg);
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

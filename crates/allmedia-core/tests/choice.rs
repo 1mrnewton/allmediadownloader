@@ -9,7 +9,7 @@ use std::sync::{Arc, atomic::Ordering};
 
 use allmedia_core::{
     AddRequest, Ask, AskQuality, Change, Choice, Core, CoreConfig, CoreError, CoreEvent,
-    CoreHandle, FailureKind, Inspection, JobId, JobState, JobView,
+    CoreHandle, FailureKind, Inspection, JobId, JobState, JobView, Offers, Quality,
 };
 use allmedia_extract::{
     ExtractError, Extraction,
@@ -443,6 +443,79 @@ async fn a_choice_outlives_a_page_that_cannot_be_read() {
     s.core.resume(id).await.unwrap();
     completes(&s.core, id, &s.small).await;
     s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_job_whose_page_cannot_be_read_any_more_fails() {
+    let s = setup("choice-page-gone").await;
+    let asked = [s.waiting().await, s.waiting().await];
+    s.core.shutdown().await.unwrap();
+
+    // Nothing is in memory now.
+    let core = Core::spawn(s.cfg.clone()).await.unwrap();
+    s.site.set(|_| Err(ExtractError::RateLimited));
+    for (id, with_offers) in asked.into_iter().zip([false, true]) {
+        assert!(waits(&job(&core, id).await));
+        let answer = if with_offers {
+            core.offers(id, vec![Quality::Best]).await.map(|_| ())
+        } else {
+            core.choices(id).await.map(|_| ())
+        };
+        let Err(CoreError::Failed(why)) = answer else {
+            panic!("{answer:?}");
+        };
+        // It has failed by the time this is known.
+        let j = job(&core, id).await;
+        assert_eq!(
+            j.state,
+            JobState::Failed {
+                reason: why.message
+            }
+        );
+        assert_eq!(j.details.failure, Some(why.kind));
+        assert!(!j.details.awaiting_choice);
+        let choice = core.choose(id, formats(&["360"])).await;
+        assert!(
+            matches!(choice, Err(CoreError::NotAllowed(_))),
+            "{choice:?}"
+        );
+    }
+
+    // The next try asks again.
+    let (low, high) = (s.server.url_for("/360.mp4"), s.server.url());
+    s.site.set(move |url| {
+        let both = vec![mp4("360", 360, low.clone()), mp4("720", 720, high.clone())];
+        page(url, "Two sizes", both)
+    });
+    for id in asked {
+        core.resume(id).await.unwrap();
+        wait_for(&core, id, "the question", waits).await;
+        core.choose(id, formats(&["360"])).await.unwrap();
+        completes(&core, id, &s.small).await;
+    }
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_job_whose_link_leads_to_something_else_by_now() {
+    let s = setup("choice-changed").await;
+    let empty = s.waiting().await;
+    let file = s.waiting().await;
+    s.core.shutdown().await.unwrap();
+
+    let core = Core::spawn(s.cfg.clone()).await.unwrap();
+    s.site.set(|url| list(url, None, Vec::new()));
+    let nothing = core.offers(empty, Vec::new()).await;
+    assert!(matches!(nothing, Err(CoreError::Failed(_))), "{nothing:?}");
+    expect_failure(&core, empty, FailureKind::NoMedia).await;
+
+    s.site.set(|url| Err(ExtractError::PlainFile(url.clone())));
+    s.server.add_body("/watch/1", s.small.to_vec(), "\"file\"");
+    let offers = core.offers(file, vec![Quality::Best]).await.unwrap();
+    assert_eq!(offers, Offers::File);
+    core.choose(file, selector("b")).await.unwrap();
+    completes(&core, file, &s.small).await;
+    core.shutdown().await.unwrap();
 }
 
 /// Makes every page of the site a list of links to these paths, but for the

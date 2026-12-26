@@ -301,6 +301,15 @@ impl Actor {
                     self.finished(id, result).await;
                 }
             }
+            Internal::CannotOffer {
+                id,
+                offer,
+                failure,
+                done,
+            } => {
+                self.cannot_offer(id, &offer, failure).await;
+                drop(done);
+            }
             Internal::Tried(tried) => self.tried(tried).await,
             Internal::Crashed { id, generation } => {
                 let Some(run) = self.run_mut(id, generation) else {
@@ -357,6 +366,21 @@ impl Actor {
         self.set_state(id, JobState::Paused).await;
         self.schedule().await;
         self.check_shutdown().await;
+    }
+
+    /// There is nothing to choose from any more, and the job fails like one
+    /// whose page can't be read the first time. The next try asks again.
+    async fn cannot_offer(&mut self, id: JobId, offer: &Offer, failure: Failure) {
+        let entry = self.jobs.get_mut(&id).filter(|e| e.removing.is_none());
+        // The user may have chosen in the meantime.
+        let Some(entry) = entry.filter(|e| e.awaits_choice() && e.offer.is(offer)) else {
+            return;
+        };
+        info!(%id, kind = ?failure.kind, "nothing to choose from any more: {failure}");
+        entry.offer = Offer::default();
+        entry.meta.awaiting_choice = false;
+        entry.meta.list_len = None;
+        self.fail(id, failure).await;
     }
 
     /// What the user chose cannot be had, and nothing was downloaded yet:

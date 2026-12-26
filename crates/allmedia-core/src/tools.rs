@@ -33,6 +33,8 @@ struct Inner {
     given: Option<MediaRouter>,
     /// Where ffmpeg is looked for.
     places: Discovery,
+    /// Those of before, until these have been found.
+    before: Option<Kit>,
     kit: OnceCell<Kit>,
 }
 
@@ -45,15 +47,22 @@ impl Tools {
         given: Option<MediaRouter>,
         ffmpeg: Option<PathBuf>,
     ) -> Self {
-        Self::looking_in(engine, net, given, places(ffmpeg))
+        Self::looking_in(engine, net, given, places(ffmpeg), None)
     }
 
-    fn looking_in(engine: Engine, net: Net, given: Option<MediaRouter>, places: Discovery) -> Self {
+    fn looking_in(
+        engine: Engine,
+        net: Net,
+        given: Option<MediaRouter>,
+        places: Discovery,
+        before: Option<Kit>,
+    ) -> Self {
         Self(Arc::new(Inner {
             engine,
             net,
             given,
             places,
+            before,
             kit: OnceCell::new(),
         }))
     }
@@ -68,7 +77,8 @@ impl Tools {
         let Inner {
             engine, net, given, ..
         } = &*self.0;
-        let tools = Self::looking_in(engine.clone(), net.clone(), given.clone(), places);
+        let before = self.kit_now().cloned();
+        let tools = Self::looking_in(engine.clone(), net.clone(), given.clone(), places, before);
         tools.look();
         tools
     }
@@ -76,7 +86,8 @@ impl Tools {
     /// The same, but ffmpeg is looked for again: it can have been installed
     /// since. `None` where that is no question.
     pub(crate) fn again(&self) -> Option<Self> {
-        let is_missing = self.kit_now().is_some_and(|kit| kit.lacks_ffmpeg);
+        // One that is being looked for right now isn't missing yet.
+        let is_missing = self.0.kit.get().is_some_and(|kit| kit.lacks_ffmpeg);
         (is_missing && self.0.given.is_none()).then(|| self.anew(self.0.places.clone()))
     }
 
@@ -91,9 +102,10 @@ impl Tools {
         self.0.kit.get_or_init(|| self.0.find()).await
     }
 
-    /// The same without waiting. There are some once a page has been read.
+    /// The same without waiting. There are some once a page has been read:
+    /// those of before, while others are being looked for.
     pub(crate) fn kit_now(&self) -> Option<&Kit> {
-        self.0.kit.get()
+        self.0.kit.get().or(self.0.before.as_ref())
     }
 }
 
@@ -150,6 +162,7 @@ async fn find_ffmpeg(places: Discovery) -> Option<FfmpegBackend> {
 }
 
 /// The media backends, ready to be asked.
+#[derive(Clone)]
 pub(crate) struct Kit {
     pub(crate) assembler: Assembler,
     pub(crate) net: Net,
@@ -350,7 +363,7 @@ impl Tools {
         let places = Discovery::new()
             .with_search_path(None)
             .with_folders(vec![folder.to_owned()]);
-        Self::looking_in(Engine::new(net.clone()), net, None, places)
+        Self::looking_in(Engine::new(net.clone()), net, None, places, None)
     }
 }
 

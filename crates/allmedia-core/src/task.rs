@@ -106,6 +106,17 @@ pub(crate) enum Internal {
     /// The task panicked, so no `Finished` will come. Sent by the watcher
     /// that [`JobTask::spawn`] starts.
     Crashed { id: JobId, generation: u64 },
+    /// From no run of a job: the page of a job that waits for a choice had to
+    /// be read again for somebody who wants to see it, and that failed.
+    CannotOffer {
+        id: JobId,
+        /// What the job had to offer then, to tell whether it still waits
+        /// for the same.
+        offer: Offer,
+        failure: Failure,
+        /// Dropped once the job has failed.
+        done: oneshot::Sender<()>,
+    },
     /// From no run of a job: what the database lacked has been written, or
     /// not.
     Tried(Tried),

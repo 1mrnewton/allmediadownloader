@@ -180,7 +180,7 @@ impl Actor {
         // The length of the list, if it is one.
         let list_len = match &seen {
             Some(Offering::List(list)) => Some(list.entries.len()),
-            Some(Offering::Media { .. }) => None,
+            Some(Offering::Media { .. } | Offering::File(_)) => None,
             None => entry.meta.list_len,
         };
         // Without either of these the choice is checked when the job runs.

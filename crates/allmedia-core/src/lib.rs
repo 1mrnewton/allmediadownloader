@@ -51,9 +51,14 @@
 //! ## Letting the user choose
 //!
 //! A job added with [`AddRequest::ask`] is read first and then, if the user
-//! is to be asked about such a link, waits, out of
-//! the queue, until [`CoreHandle::choose`] says which format to take, or
-//! which items of a list. The wait outlives a restart.
+//! is to be asked about such a link, waits, out of the queue, until
+//! [`CoreHandle::choose`] says which format to take, or which items of a
+//! list. The wait outlives a restart.
+//!
+//! Before that, [`CoreHandle::offers`] tells what each quality would take and
+//! which formats can be downloaded here, [`CoreHandle::set_folder`] changes
+//! where the file goes, and [`JobDetails::batch`] tells which links were
+//! added together ([`CoreHandle::add_many`]).
 //!
 //! ## Settings
 //!
@@ -132,7 +137,7 @@ pub use allmedia_settings::{AskQuality, Change, Invalid, Limit, Quality, Setting
 pub use allmedia_store::{JobId, JobState, local_offset};
 pub use error::CoreError;
 pub use failure::{DiskFull, DiskProblem, Failure, FailureFacts, FailureKind};
-pub use media::Inspection;
+pub use media::{FormatOffer, Inspection, Offers};
 pub use meta::FormatPick;
 pub use preferences::selector_for;
 pub use ranges::JobRange;
@@ -531,6 +536,11 @@ pub(crate) enum Command {
         reply: oneshot::Sender<Result<Inspection, CoreError>>,
     },
     Choices(JobId, oneshot::Sender<Result<Inspection, CoreError>>),
+    Offers(
+        JobId,
+        Vec<Quality>,
+        oneshot::Sender<Result<Offers, CoreError>>,
+    ),
     Choose(JobId, Choice, oneshot::Sender<Result<(), CoreError>>),
     SetFolder(JobId, PathBuf, oneshot::Sender<Result<(), CoreError>>),
     Settings(oneshot::Sender<Arc<Settings>>),
@@ -733,10 +743,40 @@ impl CoreHandle {
     ///
     /// This is what the job's page told when it was read. After a restart,
     /// or when that is more than 5 minutes ago, the page is read again,
-    /// which can take as long and fail as [`CoreHandle::inspect`] does; the
-    /// job goes on waiting then.
+    /// which can take as long and fail as [`CoreHandle::inspect`] does.
+    ///
+    /// If it fails, there is nothing to choose from, and the job fails like
+    /// every other whose page can't be read: when this answers with
+    /// [`CoreError::Failed`], the job is [`JobState::Failed`] for the same
+    /// reason. [`CoreHandle::resume`] has the page read again, and the job
+    /// asks again.
     pub async fn choices(&self, id: JobId) -> Result<Inspection, CoreError> {
         self.ask(|r| Command::Choices(id, r)).await?
+    }
+
+    /// The same as [`CoreHandle::choices`], with what a window needs to know
+    /// before the user chooses: what each of these qualities would take, and
+    /// of every format whether it can be downloaded here, and why not.
+    ///
+    /// [`CoreHandle::choose`] judges by the same: it takes what this says can
+    /// be had, and refuses with the same failure what this says can't. To
+    /// offer sound and nothing else, ask about [`Quality::Selector`] with
+    /// `ba`: [`Quality::Audio`] takes a whole video where no sound is offered
+    /// on its own.
+    ///
+    /// The playlists of streams are read for this, as far as needed: a few of
+    /// the HLS playlists tell for the rest, and a DASH manifest tells about
+    /// all of its tracks. So the first answer can take longer than that of
+    /// `choices`. A stream whose server doesn't answer is a failure for now,
+    /// and is tried again the next time this is called.
+    ///
+    /// If there was no ffmpeg, it is looked for again: it can have been
+    /// installed since.
+    ///
+    /// Fails as `choices` does, and with [`CoreError::InvalidFormat`] for a
+    /// [`Quality::Selector`] that doesn't parse.
+    pub async fn offers(&self, id: JobId, qualities: Vec<Quality>) -> Result<Offers, CoreError> {
+        self.ask(|r| Command::Offers(id, qualities, r)).await?
     }
 
     /// Takes the user's choice for a job that waits for one and puts the job
