@@ -62,7 +62,8 @@ impl Group {
 /// - A sound track is in the list when a variant plays with it. It has a
 ///   bitrate only where one is stated: by a variant that is this sound alone,
 ///   by its name, its link or its group's id. Its `note` is its name and its
-///   channels.
+///   channels, and the bitrate where that is no measure: beside a track that
+///   states none, or for a dub that has more bits than the main track.
 ///
 /// See the [module](super) for ids, order and limits.
 pub fn hls_formats(master: &MasterPlaylist) -> Vec<Format> {

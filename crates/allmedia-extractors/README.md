@@ -50,9 +50,11 @@ where a file has it in the same size and with its sound, because a file
 downloads better.
 
 A video without sound, or whose sound is a track of its own, has the note "no
-sound", on every site. Sound tracks often share one name: they show the bitrate, the codec or
-the channels that the manifest or its links state, and the name of their group
-where nothing else differs. Nothing is asked for that, and nothing is guessed.
+sound", on every site. Sound tracks often share one name: they show the bitrate,
+the codec or the channels that the manifest or its links state, and the name of
+their group where nothing else differs. Nothing is asked for that, and nothing
+is guessed. Where only some tracks of a language state a bitrate, it is in their
+notes: it must not make them look better than one that states none.
 
 Sites don't always say how big the picture in a file is. The best file is then
 asked itself: a small part of an MP4 tells. These looks take five seconds at
