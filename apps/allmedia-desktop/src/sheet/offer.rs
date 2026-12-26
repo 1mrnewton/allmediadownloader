@@ -14,6 +14,7 @@ use gpui::{Image, SharedString};
 
 use super::{
     choice::{Choice, Row},
+    links,
     names::{Names, has_file_name},
     words,
 };
@@ -213,6 +214,9 @@ pub(crate) struct VideoOffer {
     /// Finds the video again when the page has been read once more.
     pub(crate) key: String,
     pub(crate) title: SharedString,
+    /// The whole link, without its login and its query, when that is all that
+    /// is known of it. Its title is a part of it then.
+    pub(crate) link: Option<SharedString>,
     pub(crate) duration: Option<Duration>,
     /// The site, where not all of them are of one.
     pub(crate) host: Option<SharedString>,
@@ -322,25 +326,22 @@ impl Offer {
         let mut left_out: Vec<&LeftOut> = list.left_out.iter().collect();
         left_out.sort_by_key(|gone| gone.index);
         let mut left_out = left_out.into_iter().peekable();
+        let links = list.entries.iter().filter_map(|entry| match entry {
+            PlaylistEntry::Url { url } => Some(url),
+            PlaylistEntry::Media(_) => None,
+        });
+        let mut titles = links::titles(&links.collect::<Vec<_>>()).into_iter();
         for (item, entry) in list.entries.iter().enumerate() {
             while let Some(gone) = left_out.next_if(|gone| gone.index <= videos.len()) {
                 videos.push(missing(gone));
             }
+            let video = match entry {
+                PlaylistEntry::Media(info) => video_offer(info, answers),
+                PlaylistEntry::Url { url } => unread(url, titles.next()),
+            };
             videos.push(VideoOffer {
                 item: Some(item),
-                ..match entry {
-                    PlaylistEntry::Media(info) => video_offer(info, answers),
-                    // Not read yet: the link is all there is to show.
-                    PlaylistEntry::Url { url } => VideoOffer {
-                        item: None,
-                        key: url.to_string(),
-                        title: short_link(url),
-                        duration: None,
-                        host: None,
-                        fits: Vec::new(),
-                        reason: None,
-                    },
-                }
+                ..video
             });
         }
         videos.extend(left_out.map(missing));
@@ -387,6 +388,7 @@ impl Offer {
             item: Some(item),
             key,
             title: self.title.clone().unwrap_or_default(),
+            link: None,
             duration,
             host: self.host.clone(),
             fits: self
@@ -599,10 +601,26 @@ fn video_offer(info: &MediaInfo, answers: &Answers) -> VideoOffer {
         // The items of one post share its link.
         key: format!("{} {}", info.webpage_url, info.id),
         title: title(info),
+        link: None,
         duration: duration(info),
         host: None,
         fits: fits.collect(),
         reason,
+    }
+}
+
+/// An item of a list that was not read yet: its link is all there is to show.
+fn unread(url: &Url, title: Option<links::Title>) -> VideoOffer {
+    let (title, link) = title.map(|title| (title.short, title.whole)).unzip();
+    VideoOffer {
+        item: None,
+        key: url.to_string(),
+        title: title.unwrap_or_default(),
+        link,
+        duration: None,
+        host: None,
+        fits: Vec::new(),
+        reason: None,
     }
 }
 
@@ -613,6 +631,7 @@ fn missing(gone: &LeftOut) -> VideoOffer {
         item: None,
         key: gone.id.clone(),
         title: "Title unknown".into(),
+        link: None,
         duration: None,
         host: None,
         fits: Vec::new(),
@@ -1250,14 +1269,20 @@ mod tests {
                 "onedrive.live.com",
             ),
         ] {
-            // Of an item of a list, and of a page that has no title.
-            let entry = PlaylistEntry::Url { url: url(link) };
-            let offer = Offer::from_playlist(&playlist(vec![entry]), &first_format());
-            assert_eq!(offer.videos()[0].title, title);
             let mut page = media(Vec::new());
             (page.title, page.webpage_url) = (String::new(), url(link));
             let offer = Offer::from_media(&page, &first_format());
             assert_eq!(offer.title.unwrap(), title);
+            // An item of a list has a shorter title, and the rest of it in
+            // the tooltip.
+            let entry = PlaylistEntry::Url { url: url(link) };
+            let offer = Offer::from_playlist(&playlist(vec![entry]), &first_format());
+            let [item] = offer.videos() else {
+                panic!("one item");
+            };
+            let whole = item.link.as_ref().unwrap();
+            assert!(title.ends_with(item.title.as_ref()), "{}", item.title);
+            assert!(!whole.contains("hunter2"), "{whole}");
         }
     }
 

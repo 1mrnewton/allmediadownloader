@@ -259,6 +259,7 @@ fn several(n: usize) -> Offer {
         item: Some(ix),
         key: format!("https://example.com/{ix}"),
         title: SharedString::from(format!("Video {ix}")),
+        link: None,
         duration: Some(Duration::from_secs(60)),
         host: None,
         fits: vec![fit.clone(); 4],
@@ -800,6 +801,21 @@ fn each_quality_has_the_total_of_what_it_gives(cx: &mut TestAppContext) {
     sheet.click("preset 0");
     sheet.click("video 2");
     assert_eq!(totals(&mut sheet), ["1.00 MB", "1.00 MB", "1.00 MB", ""]);
+}
+
+#[gpui::test]
+fn a_link_has_all_that_may_be_seen_of_it_in_a_tooltip(cx: &mut TestAppContext) {
+    let mut offer = several(2);
+    let video = &mut videos(&mut offer)[0];
+    video.title = "talk.mp4".into();
+    video.link = Some("a.example/one/talk.mp4".into());
+    let mut sheet = open(offer, cx);
+    let row = sheet.bounds("video 0");
+    let at = point(row.center().x, row.center().y);
+    sheet.cx.simulate_mouse_move(at, None, Modifiers::default());
+    sheet.cx.executor().advance_clock(Duration::from_secs(1));
+    sheet.cx.run_until_parked();
+    sheet.bounds("tip a.example/one/talk.mp4");
 }
 
 #[gpui::test]

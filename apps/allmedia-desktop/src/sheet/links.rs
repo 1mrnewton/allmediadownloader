@@ -1,0 +1,292 @@
+//! What a list calls the links of which it knows nothing else (§5.10.2). In a
+//! shared folder they are all alike but for a part in the middle, so each
+//! shows what tells it from the others.
+
+use std::collections::HashMap;
+
+use allmedia_core::Url;
+use gpui::SharedString;
+
+use super::names::readable;
+use crate::format;
+
+/// What some sites put behind the part that says which file it is:
+/// ".../talk.mp4/file".
+const SAYS_NOTHING: [&str; 3] = ["file", "view", "download"];
+
+pub(super) struct Title {
+    pub(super) short: SharedString,
+    /// The link without its scheme, for the tooltip. Its login and what comes
+    /// after its `?` are not even in here: they may be a key.
+    pub(super) whole: SharedString,
+}
+
+/// The titles of these links, in their order. Two are the same only when the
+/// links differ in nothing that may be shown.
+pub(super) fn titles(links: &[&Url]) -> Vec<Title> {
+    /// Of two that look the same up to here, the whole links are shown.
+    const DEEPEST: usize = 8;
+    let links: Vec<Link> = links.iter().map(|link| Link::of(link)).collect();
+    let mut short: Vec<String> = links.iter().map(|link| link.short(1)).collect();
+    for depth in 2..=DEEPEST {
+        for at in alike(&links, &short) {
+            short[at] = links[at].short(depth);
+        }
+    }
+    for at in alike(&links, &short) {
+        short[at].clone_from(&links[at].whole);
+    }
+    let both = short.into_iter().zip(links);
+    let titles = both.map(|(short, link)| Title {
+        short: short.into(),
+        whole: link.whole.into(),
+    });
+    titles.collect()
+}
+
+/// The places of those that read like another one and lead elsewhere. A list
+/// can have thousands, so not each is compared with each.
+fn alike(links: &[Link], short: &[String]) -> Vec<usize> {
+    let mut seen: HashMap<&str, (&str, bool)> = HashMap::with_capacity(short.len());
+    for (link, short) in links.iter().zip(short) {
+        let (first, is_shared) = seen.entry(short).or_insert((&link.whole, false));
+        *is_shared |= *first != link.whole;
+    }
+    let places = 0..short.len();
+    places.filter(|at| seen[short[*at].as_str()].1).collect()
+}
+
+struct Link {
+    host: String,
+    /// The parts of its path, up to the one that says which file it is.
+    parts: Vec<String>,
+    /// Whether the last of them is the name of a file.
+    is_named: bool,
+    whole: String,
+}
+
+impl Link {
+    fn of(link: &Url) -> Self {
+        let bare = allmedia_log::bare_link(link.as_str());
+        let whole = bare.split_once("://").map_or(&*bare, |(_, rest)| rest);
+        let whole = whole.strip_prefix("www.").unwrap_or(whole);
+        let whole = whole.trim_end_matches('/').to_owned();
+        let mut parts = whole.split('/').filter(|part| !part.is_empty());
+        let first = parts.next().unwrap_or_default();
+        let host = format::host(&bare).unwrap_or_else(|| first.to_owned());
+        let mut parts: Vec<String> = parts.map(str::to_owned).collect();
+        if parts.len() > 1 && parts.last().is_some_and(|last| says_nothing(last)) {
+            parts.pop();
+        }
+        Self {
+            host,
+            is_named: parts.last().is_some_and(|last| is_file_name(last)),
+            parts,
+            whole,
+        }
+    }
+
+    /// The last parts of its path, as many as `depth`. The name of a file
+    /// says enough alone, and anything else stands behind its site.
+    fn short(&self, depth: usize) -> String {
+        let from = self.parts.len().saturating_sub(depth);
+        let end = readable(&self.parts[from..].join("/"));
+        let host = &self.host;
+        if self.is_named && depth <= self.parts.len() {
+            end.into()
+        } else if end.is_empty() {
+            host.clone()
+        } else if from == 0 {
+            format!("{host}/{end}")
+        } else {
+            format!("{host}/…/{end}")
+        }
+    }
+}
+
+fn says_nothing(part: &str) -> bool {
+    SAYS_NOTHING.contains(&part)
+}
+
+/// Whether this ends as the names of files do: ".mp4" and ".7z", but not the
+/// ".2" of a version.
+fn is_file_name(part: &str) -> bool {
+    part.rsplit_once('.').is_some_and(|(name, ext)| {
+        !name.is_empty()
+            && ext.len() <= 8
+            && ext.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            && ext.bytes().any(|byte| byte.is_ascii_alphabetic())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    /// The titles and the tooltips.
+    fn read(links: &[&str]) -> Vec<(String, String)> {
+        let links: Vec<Url> = links.iter().map(|link| Url::parse(link).unwrap()).collect();
+        let titles = titles(&links.iter().collect::<Vec<_>>());
+        let titles = titles.into_iter();
+        titles
+            .map(|title| (title.short.into(), title.whole.into()))
+            .collect()
+    }
+
+    fn short(links: &[&str]) -> Vec<String> {
+        read(links).into_iter().map(|(short, _)| short).collect()
+    }
+
+    #[test]
+    fn the_files_of_a_shared_folder_are_told_apart() {
+        let ids = ["1SampleOneSampleOneSampleOne00001", "1SampleTwo00002"];
+        let links = [
+            format!(
+                "https://drive.google.com/file/d/{}/view?usp=drive_web",
+                ids[0]
+            ),
+            format!(
+                "https://drive.google.com/file/d/{}/view?resourcekey=0-hunter2",
+                ids[1]
+            ),
+        ];
+        let titles = read(&links.each_ref().map(String::as_str));
+        for ((short, whole), id) in titles.iter().zip(ids) {
+            assert_eq!(*short, format!("drive.google.com/…/{id}"));
+            assert_eq!(*whole, format!("drive.google.com/file/d/{id}/view"));
+        }
+
+        // Here the link has the name of the file.
+        let titles = read(&[
+            "https://www.mediafire.com/file/abcdef12345ghij/Notes_%26_drafts_%28final%29.tar.gz/file",
+            "https://www.mediafire.com/file/bcdef12345fghij/locked.zip/file",
+            "https://www.mediafire.com/file/cdef12345efghij/7.txt/file",
+        ]);
+        let short: Vec<_> = titles.iter().map(|(short, _)| short.as_str()).collect();
+        assert_eq!(
+            short,
+            ["Notes_&_drafts_(final).tar.gz", "locked.zip", "7.txt"]
+        );
+        assert_eq!(
+            titles[1].1,
+            "mediafire.com/file/bcdef12345fghij/locked.zip/file"
+        );
+    }
+
+    #[test]
+    fn a_link_shows_as_much_as_it_takes() {
+        for (links, titles) in [
+            // A file by its name, a page behind its site.
+            (
+                [
+                    "https://a.example/one/Talk%20one.mp4",
+                    "https://www.b.example/watch/2",
+                ],
+                ["Talk one.mp4", "b.example/…/2"],
+            ),
+            (
+                [
+                    "https://player.vimeo.com/video/1",
+                    "https://youtube.com/embed/jNQXAC9IVRw",
+                ],
+                ["player.vimeo.com/…/1", "youtube.com/…/jNQXAC9IVRw"],
+            ),
+            (
+                ["https://a.example/", "https://a.example/2"],
+                ["a.example", "a.example/2"],
+            ),
+            // As many folders as it takes.
+            (
+                [
+                    "https://a.example/one/talk.mp4",
+                    "https://a.example/two/talk.mp4",
+                ],
+                ["one/talk.mp4", "two/talk.mp4"],
+            ),
+            (
+                ["https://a.example/v/1/clip", "https://a.example/v/2/clip"],
+                ["a.example/…/1/clip", "a.example/…/2/clip"],
+            ),
+            (
+                ["https://a.example/talk.mp4", "https://b.example/talk.mp4"],
+                ["a.example/talk.mp4", "b.example/talk.mp4"],
+            ),
+            (
+                [
+                    "https://a.example/talk.mp4",
+                    "https://a.example/hd/talk.mp4",
+                ],
+                ["a.example/talk.mp4", "hd/talk.mp4"],
+            ),
+            // What was left out, or reads the same, comes back.
+            (
+                ["https://a.example/7/view", "https://a.example/7/download"],
+                ["a.example/7/view", "a.example/7/download"],
+            ),
+            (
+                ["https://a.example/a%2Db.mp4", "https://a.example/a-b.mp4"],
+                ["a.example/a%2Db.mp4", "a.example/a-b.mp4"],
+            ),
+            (
+                [
+                    "https://a.example:81/talk.mp4",
+                    "https://a.example:82/talk.mp4",
+                ],
+                ["a.example:81/talk.mp4", "a.example:82/talk.mp4"],
+            ),
+            // Not a file, but a version.
+            (
+                [
+                    "https://a.example/tags/v1.2",
+                    "https://a.example/tags/.hidden",
+                ],
+                ["a.example/…/v1.2", "a.example/…/.hidden"],
+            ),
+        ] {
+            assert_eq!(short(&links), titles);
+        }
+        let deep = |last: &str| format!("https://a.example/{last}/1/2/3/4/5/6/7/8/9/talk.mp4");
+        let [one, two] = ["one", "two"].map(deep);
+        assert_eq!(
+            short(&[&one, &two]),
+            [&one, &two].map(|link| link.trim_start_matches("https://"))
+        );
+    }
+
+    #[test]
+    fn what_may_be_a_key_is_in_neither() {
+        let titles = read(&[
+            "https://bob:hunter2@cdn.example/f/one.mp4?token=hunter2",
+            "https://bob:hunter2@cdn.example/f/two.mp4#hunter2",
+            // They differ in nothing else. Their numbers tell them apart.
+            "https://onedrive.live.com/?cid=A1&id=A1%2142&authkey=hunter2",
+            "https://onedrive.live.com/?cid=A1&id=A1%2143&authkey=hunter2",
+        ]);
+        assert_eq!(
+            titles,
+            [
+                ("one.mp4", "cdn.example/f/one.mp4"),
+                ("two.mp4", "cdn.example/f/two.mp4"),
+                ("onedrive.live.com", "onedrive.live.com"),
+                ("onedrive.live.com", "onedrive.live.com"),
+            ]
+            .map(|(short, whole)| (short.to_owned(), whole.to_owned()))
+        );
+    }
+
+    #[test]
+    fn no_two_of_a_long_list_are_the_same() {
+        // All of one name, in folders of one name, on two sites.
+        let links = (0..10_000).map(|n| {
+            let (site, folder) = (n % 2, n / 2);
+            format!("https://{site}.example/{folder}/disc/audio/track.flac")
+        });
+        let links: Vec<String> = links.collect();
+        let titles = short(&links.iter().map(String::as_str).collect::<Vec<_>>());
+        let apart: HashSet<&String> = titles.iter().collect();
+        assert_eq!(apart.len(), links.len());
+        assert_eq!(titles[3], "1.example/1/disc/audio/track.flac");
+    }
+}

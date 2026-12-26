@@ -16,6 +16,7 @@ use gpui::{
 
 use super::{
     choice::{Choice, Choosing, Row},
+    names,
     offer::{Contents, FormatOffer, Offer, Preset, PresetOffer, Reason, Size, SubtitleOffer},
     parts, words,
 };
@@ -1201,11 +1202,14 @@ impl FormatSheet {
                 .child(place.to_string()),
         )
         .child(
-            cut_text("title", video.title.clone(), 1)
-                .flex_1()
-                .text(TEXT_MD)
-                .features(features_name())
-                .text_color(ink(t.text_primary)),
+            match &video.link {
+                None => cut_text("title", video.title.clone(), 1),
+                Some(link) => link_title(&video.title, link.clone()),
+            }
+            .flex_1()
+            .text(TEXT_MD)
+            .features(features_name())
+            .text_color(ink(t.text_primary)),
         )
         .child(match why_not {
             Some(reason) => parts::reason(reason, t),
@@ -1365,6 +1369,17 @@ const SUBTITLES_HELP: &str =
 /// Lays the cells of a table row side by side.
 fn columns<E: Styled>(row: E) -> E {
     row.flex().flex_none().items_center().gap(px(SP_12))
+}
+
+/// The title of a video of which only the link is known. Both ends of it can
+/// tell it from the next one, so it loses its middle where it is too long, and
+/// the whole link is in the tooltip.
+fn link_title(title: &SharedString, link: SharedString) -> Stateful<Div> {
+    let chars: Vec<char> = title.chars().collect();
+    let line = fitted_line("link", link, title.clone(), move |fits| {
+        names::cut("", &chars, fits)
+    });
+    div().id("title").min_w_0().child(line)
 }
 
 /// A cell of a fixed width. What it holds is never cut.

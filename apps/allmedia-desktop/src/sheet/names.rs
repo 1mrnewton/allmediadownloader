@@ -122,7 +122,7 @@ fn end(path: &str, depth: usize) -> &str {
 
 /// The name as people read it: "Talk one.mp4" for "Talk%20one.mp4". It stays
 /// as the link has it when it is no text, or would not show all that is in it.
-fn readable(raw: &str) -> SharedString {
+pub(super) fn readable(raw: &str) -> SharedString {
     let hides = |c: char| {
         c.is_control()
             || matches!(
@@ -207,7 +207,7 @@ fn word_start(before: &[char]) -> usize {
 
 /// All of `name` behind `lead` when that `fits`, else as much of its beginning
 /// and its end as does.
-fn cut(lead: &str, name: &[char], fits: Fits) -> String {
+pub(super) fn cut(lead: &str, name: &[char], fits: Fits) -> String {
     let text = |part: &[char]| part.iter().collect::<String>();
     let whole = format!("{lead}{}", text(name));
     if fits(&whole) {
