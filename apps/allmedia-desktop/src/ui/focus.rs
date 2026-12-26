@@ -288,7 +288,70 @@ pub(super) fn on_press<E: StatefulInteractiveElement + FluentBuilder>(
 
 #[cfg(test)]
 mod tests {
+    use gpui::{Context, Render, TestAppContext, div};
+
     use super::*;
+
+    /// A panel over a control that is outside of it.
+    struct Panel {
+        outside: FocusHandle,
+        panel: FocusHandle,
+        /// Two controls, and whether each can be used.
+        inside: [(FocusHandle, bool); 2],
+    }
+
+    impl Render for Panel {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let control = |focus: &FocusHandle, usable: bool| {
+                div().track_focus(&focus.clone().tab_stop(usable))
+            };
+            let inside = self.inside.iter();
+            div().child(control(&self.outside, true)).child(
+                div()
+                    .track_focus(&self.panel)
+                    .children(inside.map(|(focus, usable)| control(focus, *usable))),
+            )
+        }
+    }
+
+    /// Where the focus is after one Tab from the first control in the panel,
+    /// and one with Shift.
+    fn after_tab(usable: [bool; 2], cx: &mut TestAppContext) -> [&'static str; 2] {
+        let (view, cx) = cx.add_window_view(|_, cx| Panel {
+            outside: cx.focus_handle(),
+            panel: cx.focus_handle(),
+            inside: usable.map(|usable| (cx.focus_handle(), usable)),
+        });
+        [false, true].map(|back| {
+            let (panel, first) =
+                view.read_with(cx, |view, _| (view.panel.clone(), view.inside[0].0.clone()));
+            cx.update(|window, cx| {
+                window.focus(&first);
+                cycle_focus(&panel, back, window, cx);
+                let view = view.read(cx);
+                let [first, second] = view.inside.each_ref().map(|(focus, _)| focus);
+                let places = [
+                    ("outside", &view.outside),
+                    ("first", first),
+                    ("second", second),
+                ];
+                let place = places
+                    .into_iter()
+                    .find(|(_, focus)| focus.is_focused(window));
+                place.map_or("nowhere", |(name, _)| name)
+            })
+        })
+    }
+
+    #[gpui::test]
+    fn tab_never_leaves_the_panel(cx: &mut TestAppContext) {
+        assert_eq!(after_tab([true, true], cx), ["second", "second"]);
+        // One that is disabled is passed, also when it is where Tab begins.
+        assert_eq!(after_tab([true, false], cx), ["first", "first"]);
+        assert_eq!(after_tab([false, true], cx), ["second", "second"]);
+        // With no stop at all the focus stays where it was.
+        assert_eq!(after_tab([false, false], cx), ["first", "first"]);
+    }
 
     fn key(source: &str) -> Keystroke {
         Keystroke::parse(source).expect("a keystroke")
