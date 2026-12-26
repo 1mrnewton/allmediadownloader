@@ -4,8 +4,8 @@
 //!
 //! An item that can't act now is disabled, never left out, so a menu does
 //! not change under the hand. Only the first of the Download menu follows the
-//! selection: it is Pause, Resume or Retry. The system asks for each item whether its
-//! action has a handler.
+//! selection: it is Pause, Resume or Retry. The system asks for each item
+//! whether its action has a handler.
 
 use gpui::{App, Menu, MenuItem, OsAction};
 
@@ -40,7 +40,7 @@ fn menus(labels: Labels) -> Vec<Menu> {
     let pick = |now: bool, then: &'static str, otherwise: &'static str| {
         if now { then } else { otherwise }
     };
-    // The items of the row menu, with one about all downloads between them.
+    // All that a row menu can have, with one about all downloads between them.
     let mut download = Vec::new();
     for (at, group) in commands::groups(labels.toggle).into_iter().enumerate() {
         if at == 2 {
@@ -182,7 +182,7 @@ mod tests {
             ("View", "All · Active · Paused · Done · Needs attention"),
             (
                 "Download",
-                "Pause · Retry · Start now · Choose quality… · Open · Show in Finder · \
+                "Pause · Start now · Choose quality… · Open · Show in Finder · \
                  Copy details · Pause all · Remove from list · Delete file…",
             ),
             (
@@ -226,12 +226,13 @@ mod tests {
         });
         assert!(paused.contains(&"Resume".to_owned()));
         assert!(paused.contains(&"Resume all".to_owned()));
-        // For a failed one trying again is resuming, and said once.
+        // It is one item, whatever it says.
         let failed = download(Labels {
             toggle: Command::Retry,
             ..REST
         });
         assert_eq!(failed[..2], ["Retry", "Start now"]);
+        assert_eq!((rest.len(), paused.len()), (failed.len(), failed.len()));
     }
 
     /// Away from the list, then in it.

@@ -9,11 +9,9 @@
 //! `cargo run -p allmedia-desktop --example format_sheet` shows it.
 
 mod choice;
-mod list;
 mod names;
 mod offer;
 mod parts;
-mod scrollbar;
 #[cfg(test)]
 mod tests;
 mod view;

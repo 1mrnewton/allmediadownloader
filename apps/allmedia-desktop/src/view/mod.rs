@@ -8,7 +8,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use allmedia_core::{AddRequest, CoreError, CoreEvent, CoreHandle, JobId, JobView, Settings};
+use allmedia_core::{CoreError, CoreEvent, CoreHandle, JobId, JobView, Settings};
+use allmedia_ipc::Link;
 use allmedia_log::crash::Report;
 use gpui::{
     AnyView, AnyWindowHandle, AsyncApp, ClipboardItem, Context, DismissEvent, Div, Entity,
@@ -22,12 +23,14 @@ use crate::{
     crash::{self, CrashDialog, CrashEvent, OpenLink},
     format::Day,
     input::{Submit, TextInput},
+    instance::add_each,
     paths,
+    refused::Refused,
     theme::{
         self, FeaturesExt, KeyboardNav, MS_DONE_FADE, MS_DONE_HOLD, MS_SPEED_SAMPLE, SIDEBAR_W,
         SPEED_SAMPLES_METER, TEXT_MD, TextExt, Theme,
     },
-    ui::{Motion, Stage, Toasts, keyboard_root},
+    ui::{Motion, Scrollbar, Stage, Toasts, keyboard_root},
 };
 
 mod choosing;
@@ -54,6 +57,7 @@ mod words;
 
 use keys::TabPlace;
 use model::{Columns, Downloads, Filter, Selection, Toggle};
+pub(crate) use words::error_text;
 
 pub(crate) struct MainView {
     core: CoreHandle,
@@ -65,9 +69,9 @@ pub(crate) struct MainView {
     folder: PathBuf,
     folder_name: String,
     input: Entity<TextInput>,
-    /// The text the core refused as a link. The field is marked for as long
-    /// as it still holds exactly this.
-    not_a_link: Option<String>,
+    /// What the core refused of what was in the field, which is marked for as
+    /// long as it holds exactly this.
+    not_a_link: Option<NotALink>,
     /// The text of the field that the core is taking as a link. The field is
     /// as good as empty while it holds this.
     adding: Option<String>,
@@ -107,6 +111,7 @@ pub(crate) struct MainView {
     /// What the menu bar was last set with.
     menus: Option<menus::Labels>,
     scroll: UniformListScrollHandle,
+    scrollbar: Entity<Scrollbar>,
     /// Has the focus when nothing in the window does.
     root_focus: FocusHandle,
     nav_focus: FocusHandle,
@@ -119,6 +124,12 @@ pub(crate) struct MainView {
     /// front or leaving it, and the keyboard leaving the filters and arriving
     /// at the list; and any change of this view.
     _subscriptions: [Subscription; 6],
+}
+
+/// A text in the link field that the core did not take.
+struct NotALink {
+    text: String,
+    why: SharedString,
 }
 
 /// The dialog about a crash, and what waits until it is closed.
@@ -148,7 +159,7 @@ impl MainView {
             // and a refused link is forgiven as soon as the text changes.
             cx.observe(&input, |this, input, cx| {
                 let text = input.read(cx).text();
-                if this.not_a_link.as_deref().is_some_and(|was| was != text) {
+                if this.not_a_link.as_ref().is_some_and(|was| was.text != text) {
                     this.not_a_link = None;
                 }
                 cx.notify();
@@ -199,7 +210,7 @@ impl MainView {
             }
         });
 
-        let stage = Stage::default();
+        let (stage, scroll) = (Stage::default(), UniformListScrollHandle::new());
         let main = cx.entity();
         let mut view = Self {
             core,
@@ -232,7 +243,8 @@ impl MainView {
             motion: cx.new(|_| Motion::new(stage.clone())),
             stage,
             menus: None,
-            scroll: UniformListScrollHandle::new(),
+            scrollbar: cx.new(|_| Scrollbar::of_list(&scroll)),
+            scroll,
             root_focus: cx.focus_handle(),
             nav_focus,
             list_focus,
@@ -403,74 +415,83 @@ impl MainView {
 
     // ---- user actions -------------------------------------------------------
 
-    /// Adds what is in the link field.
+    /// Adds what is in the link field: one link or several.
     fn add(&mut self, cx: &mut Context<Self>) {
         let typed = self.input.read(cx).text().to_owned();
-        if !typed.trim().is_empty() {
-            self.add_link(typed.trim().to_owned(), Some(typed), cx);
-        }
+        self.add_links(&typed, true, cx);
     }
 
-    /// Adds the link on the clipboard. The field and what is being typed in
+    /// Adds the links on the clipboard. The field and what is being typed in
     /// it stay as they are.
     fn add_from_clipboard(&mut self, cx: &mut Context<Self>) {
         let copied = cx.read_from_clipboard().and_then(|item| item.text());
-        match words::copied_link(&copied.unwrap_or_default()) {
-            Ok(link) => self.add_link(link.to_owned(), None, cx),
-            Err(why) => self.complain(why, cx),
+        let copied = copied.unwrap_or_default();
+        // Whether a single word is a link is for the core to say.
+        if model::looks_like_link(&copied) || copied.split_whitespace().count() == 1 {
+            self.add_links(&copied, false, cx);
+        } else {
+            self.complain(words::NO_COPIED_LINK, cx);
         }
     }
 
-    /// `typed` is the text of the link field, if the link came from there.
-    fn add_link(&mut self, link: String, typed: Option<String>, cx: &mut Context<Self>) {
-        let core = self.core.clone();
+    /// Adds the links in `text`, which is that of the link field if it was
+    /// `typed`.
+    fn add_links(&mut self, text: &str, typed: bool, cx: &mut Context<Self>) {
+        let links: Vec<_> = model::links_in(text).into_iter().map(Link::new).collect();
+        if links.is_empty() {
+            return;
+        }
+        let typed = typed.then(|| text.to_owned());
         if typed.is_some() {
+            if self.adding == typed {
+                // Return, twice in a row.
+                return;
+            }
             self.adding.clone_from(&typed);
         }
+        let core = self.core.clone();
         cx.spawn(async move |this, cx| {
-            // One that leads to media waits for the user to pick the quality.
-            let request = AddRequest {
-                ask: true,
-                ..AddRequest::new(&link)
-            };
-            let result = core.add(request).await;
+            let refused = add_each(&core, links).await;
             let _ = this.update(cx, |this, cx| {
                 if this.adding == typed {
                     this.adding = None;
                 }
-                match (result, typed) {
-                    (Ok(_), typed) => {
-                        // What was typed since then is the next link.
-                        if typed.is_some_and(|typed| this.input.read(cx).text() == typed) {
-                            this.input.update(cx, |input, cx| input.reset(cx));
-                            this.not_a_link = None;
-                        }
-                        // Show the new download even if a filter hides it.
-                        if this.filter != Filter::All && this.filter != Filter::Active {
-                            this.filter = Filter::All;
-                        }
-                        cx.notify();
-                    }
-                    (
-                        Err(e @ (CoreError::InvalidUrl(_) | CoreError::UnsupportedLink { .. })),
-                        typed,
-                    ) => {
-                        warn!("{}", words::refused_line(&link, &e));
-                        match typed {
-                            // What was typed is wrong: the field says so, under
-                            // itself, in its own words.
-                            Some(typed) => {
-                                this.not_a_link = Some(typed);
-                                cx.notify();
-                            }
-                            None => this.complain(words::refused_link(&link), cx),
-                        }
-                    }
-                    (Err(e), _) => this.show_error(&e, cx),
+                // Show the new downloads even if a filter hides them.
+                if !refused.as_ref().is_some_and(Refused::is_all)
+                    && this.filter != Filter::All
+                    && this.filter != Filter::Active
+                {
+                    this.set_filter(Filter::All, cx);
                 }
+                // What was typed since then is the next link.
+                let is_there = typed.is_some_and(|typed| this.input.read(cx).text() == typed);
+                match refused {
+                    None if is_there => this.input.update(cx, |input, cx| input.reset("", cx)),
+                    None => {}
+                    Some(refused) if is_there => this.keep_refused(&refused, cx),
+                    Some(refused) => this.complain(refused.toast(), cx),
+                }
+                cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Leaves in the link field what was not added of its links, and says why.
+    fn keep_refused(&mut self, refused: &Refused, cx: &mut Context<Self>) {
+        if !refused.is_all() {
+            let left = refused.texts().join(" ");
+            self.input.update(cx, |input, cx| input.reset(left, cx));
+        }
+        match refused.in_field() {
+            Some(why) => {
+                let text = self.input.read(cx).text().to_owned();
+                let why = why.into();
+                self.not_a_link = Some(NotALink { text, why });
+            }
+            // Nothing is wrong with what was typed.
+            None => self.complain(refused.toast(), cx),
+        }
     }
 
     fn toggle(&mut self, id: JobId, cx: &mut Context<Self>) {
@@ -585,10 +606,12 @@ impl MainView {
         }
     }
 
+    /// Shows another filter. The keyboard goes there too, for the next time
+    /// it comes to the filters.
     fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
         self.filter = filter;
         self.nav_at = filter;
-        self.scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
+        self.scroll_to(0, gpui::ScrollStrategy::Top, cx);
         cx.notify();
     }
 }

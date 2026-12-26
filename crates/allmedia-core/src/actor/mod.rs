@@ -826,6 +826,8 @@ fn view(entry: &Entry, queue_position: Option<usize>) -> JobView {
                 title: m.title.clone(),
                 index: m.path.last().copied().unwrap_or_default(),
                 count: m.count,
+                root: Some(m.root),
+                path: m.path.clone(),
             }),
             completed_at: rec.completed_at,
         },

@@ -56,6 +56,36 @@ async fn the_app_can_say_no_and_why() {
     );
 }
 
+/// Its own sentence is no part of the request, whatever that holds.
+#[tokio::test]
+async fn a_sentence_of_the_app_arrives_whole() {
+    let folder = Folder::new();
+    let mut listener = primary(&folder.endpoint()).await;
+    let client = secondary(&folder.endpoint()).await;
+    let sentence = "This is no link: links start with http:// or https://";
+    for (is_fixed, expected) in [
+        (true, sentence),
+        (false, "This is no …: links start with http://…"),
+    ] {
+        let app = async {
+            let Some(Event::Request { answer, .. }) = listener.next().await else {
+                panic!("no request came");
+            };
+            assert!(match is_fixed {
+                true => answer.refuse_with(sentence),
+                false => answer.refuse(sentence),
+            });
+        };
+        let request = Request::add(["link"]);
+        let ((), reply) = tokio::join!(app, send(&client, &request));
+        let Reply::Refused(refusal) = reply else {
+            panic!("it was refused");
+        };
+        assert_eq!(refusal.reason, Reason::Declined);
+        assert_eq!(refusal.message, expected);
+    }
+}
+
 #[tokio::test]
 async fn a_request_the_app_drops_is_refused() {
     let folder = Folder::new();
