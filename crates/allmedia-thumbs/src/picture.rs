@@ -225,7 +225,7 @@ fn gif(file: &[u8]) -> Option<(Size, Frames)> {
 }
 
 fn webp(file: &[u8]) -> Option<(Size, Frames)> {
-    let mut chunks = Chunks(file.get(12..)?);
+    let mut chunks = Chunks::new(file.get(12..)?);
     let (name, data) = chunks.next()?;
     if &name != b"VP8X" {
         return webp_frame(&name, data).map(still);
@@ -239,14 +239,14 @@ fn webp(file: &[u8]) -> Option<(Size, Frames)> {
     let mut frames = Frames::default();
     if data[0] & ANIMATED == 0 {
         // A decoder makes room for the size in here before it compares.
-        for (name, data) in chunks.filter(is_frame) {
+        for (name, data) in chunks.by_ref().filter(is_frame) {
             if webp_frame(&name, data)? != canvas {
                 return None;
             }
             frames.add(canvas);
         }
     } else {
-        for (_, data) in chunks.filter(|(name, _)| name == b"ANMF") {
+        for (_, data) in chunks.by_ref().filter(|(name, _)| name == b"ANMF") {
             let place = (u24(data, 0)? * 2, u24(data, 3)? * 2);
             let frame = Size {
                 width: u24(data, 6)? + 1,
@@ -255,15 +255,20 @@ fn webp(file: &[u8]) -> Option<(Size, Frames)> {
             if place.0 + frame.width > canvas.width || place.1 + frame.height > canvas.height {
                 return None;
             }
-            for (name, data) in Chunks(data.get(16..)?).filter(is_frame) {
+            let mut parts = Chunks::new(data.get(16..)?);
+            for (name, data) in parts.by_ref().filter(is_frame) {
                 if webp_frame(&name, data)? != frame {
                     return None;
                 }
             }
+            if parts.cut {
+                return None;
+            }
             frames.add(canvas);
         }
     }
-    (frames.points > 0).then_some((canvas, frames))
+    // Decoders also show a last frame that says it reaches past the end.
+    (frames.points > 0 && !chunks.cut).then_some((canvas, frames))
 }
 
 /// Whether a chunk holds the points of a picture.
@@ -304,19 +309,32 @@ fn webp_frame(name: &[u8; 4], data: &[u8]) -> Option<Size> {
 
 type Chunk<'a> = ([u8; 4], &'a [u8]);
 
-/// The chunks of a WebP file. Ends at one that is cut off.
-struct Chunks<'a>(&'a [u8]);
+/// The chunks of a WebP file, up to the first that is cut off.
+struct Chunks<'a> {
+    rest: &'a [u8],
+    /// The last chunk says it is longer than what is left.
+    cut: bool,
+}
+
+impl<'a> Chunks<'a> {
+    fn new(rest: &'a [u8]) -> Self {
+        Self { rest, cut: false }
+    }
+}
 
 impl<'a> Iterator for Chunks<'a> {
     type Item = Chunk<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let name = array(self.0, 0)?;
-        let length = usize::try_from(u32::from_le_bytes(array(self.0, 4)?)).ok()?;
-        let rest = &self.0[8..];
-        let data = rest.get(..length)?;
+        let name = array(self.rest, 0)?;
+        let length = usize::try_from(u32::from_le_bytes(array(self.rest, 4)?)).ok()?;
+        let rest = &self.rest[8..];
+        let Some(data) = rest.get(..length) else {
+            self.cut = true;
+            return None;
+        };
         // An odd length is filled up, except by some programs at the end.
-        self.0 = rest.get(length + length % 2..).unwrap_or_default();
+        self.rest = rest.get(length + length % 2..).unwrap_or_default();
         Some((name, data))
     }
 }
@@ -502,6 +520,12 @@ mod tests {
         let frame = find(MOVING_WEBP, b"ANMF") + 8;
         assert_eq!(facts(&with(MOVING_WEBP, frame, &[1, 0, 0])), None);
         assert_eq!(facts(&with(MOVING_WEBP, frame + 6, &[7, 0, 0])), None);
+        // The last frame reaches past the end of the file. A decoder shows it.
+        let last = MOVING_WEBP
+            .windows(4)
+            .rposition(|name| name == b"ANMF")
+            .unwrap();
+        assert_eq!(facts(&with(MOVING_WEBP, last + 6, &[1])), None);
         // Said to be animated and has no frames.
         assert_eq!(facts(&with(EXTENDED, 20, &[0x12])), None);
         // A frame that needs another, a version that does not exist.
