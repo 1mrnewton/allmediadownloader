@@ -3,6 +3,11 @@
 
 use std::{fmt, time::Duration};
 
+use serde::{
+    Deserialize, Deserializer, Serialize, Serializer,
+    de::{Error, Unexpected},
+};
+
 const HOUR: u16 = 60;
 const DAY: u16 = 24 * HOUR;
 const WEEK: u16 = 7 * DAY;
@@ -12,6 +17,9 @@ const MINUTE: u32 = 60;
 
 /// The days as they are written, from Monday.
 pub const DAY_NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+/// The days as they are saved, whatever they are called in the app.
+const DAY_KEYS: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
 
 /// Days of the week, counted from Monday.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +81,25 @@ impl Days {
     }
 }
 
+/// `["mon", "fri"]`
+impl Serialize for Days {
+    fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        let days = DAY_KEYS.iter().enumerate();
+        to.collect_seq(days.filter(|(day, _)| self.has(*day)).map(|(_, key)| key))
+    }
+}
+
+impl<'de> Deserialize<'de> for Days {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        let day = |key: String| {
+            let found = DAY_KEYS.iter().position(|day| *day == key);
+            found.ok_or_else(|| D::Error::unknown_variant(&key, &DAY_KEYS))
+        };
+        let days = Vec::<String>::deserialize(from)?.into_iter().map(day);
+        Ok(Self::of(days.collect::<Result<Vec<_>, _>>()?))
+    }
+}
+
 /// A time of day, to the minute.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Time(u16);
@@ -112,6 +139,22 @@ impl Time {
 impl fmt::Display for Time {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:02}:{:02}", self.0 / HOUR, self.0 % HOUR)
+    }
+}
+
+/// `"22:00"`
+impl Serialize for Time {
+    fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        to.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Time {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(from)?;
+        Self::parse(&text).ok_or_else(|| {
+            D::Error::invalid_value(Unexpected::Str(&text), &"a time of day, such as \"22:00\"")
+        })
     }
 }
 
@@ -157,7 +200,7 @@ impl Moment {
 ///
 /// A stop that is not later than the start is on the next day. So the same
 /// time twice is a whole day, and no order of typing the two is ever wrong.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Slot {
     /// The days on which it begins.
     pub days: Days,

@@ -4,11 +4,16 @@
 
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
+use crate::check::shortened;
+
 /// The name of what is left over. No category can have it.
 pub const OTHER: &str = "Other";
 
 /// What is in a category, for the glyph beside its name.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[allow(missing_docs)] // The names say it.
 pub enum FileKind {
     Video,
@@ -24,17 +29,20 @@ pub enum FileKind {
 
 /// One rule. A download is in the category if its file type is one of the
 /// `types` or its site one of the `sites`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Category {
     /// As [`read_name`] returns it. No two have the same.
     pub name: String,
     /// Picks the glyph.
+    #[serde(default)]
     pub kind: FileKind,
     /// Extensions in lower case, without the dot, as [`read_types`] returns
     /// them.
+    #[serde(default)]
     pub types: Vec<String>,
     /// Hosts in lower case, without `www.`, as [`read_sites`] returns them.
     /// Their subdomains count as well.
+    #[serde(default)]
     pub sites: Vec<String>,
     /// A whole path, or one inside of the download folder. `None` is the
     /// download folder itself. [`Category::folder`] puts them together.
@@ -139,18 +147,11 @@ pub fn moved(categories: &[Category], from: usize, to: usize) -> Vec<Category> {
 // ---- what is typed ------------------------------------------------------------
 
 /// Of a longer word, a message says only the beginning.
+/// It may be a whole link, pasted by mistake.
 const QUOTED: usize = 24;
 
-/// What was typed, for a message about it. It may be a whole link, pasted by
-/// mistake.
-fn quoted(typed: &str) -> String {
-    match typed.char_indices().nth(QUOTED) {
-        Some((end, _)) => format!("{}…", typed[..end].trim_end()),
-        None => typed.to_owned(),
-    }
-}
-
-/// The name of a category as it is kept, or a message for the user. `others` are the names that are taken.
+/// The name of a category as it is kept. `others` are the names that are
+/// taken. The error is a message for the user.
 pub fn read_name<'a>(
     text: &str,
     mut others: impl Iterator<Item = &'a str>,
@@ -194,7 +195,7 @@ pub fn read_types(text: &str) -> Result<Vec<String>, String> {
         if is_one {
             Ok(add(list, ext))
         } else {
-            let word = quoted(word);
+            let word = shortened(word, QUOTED);
             Err(format!("“{word}” is not a file type. Write it like mp4."))
         }
     })
@@ -206,7 +207,7 @@ pub fn read_sites(text: &str) -> Result<Vec<String>, String> {
     words(text).try_fold(Vec::new(), |list, word| {
         let site = site(word);
         site.map(|site| add(list, site)).ok_or_else(|| {
-            let word = quoted(word);
+            let word = shortened(word, QUOTED);
             format!("“{word}” is not a site. Write it like youtube.com.")
         })
     })
