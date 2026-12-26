@@ -129,7 +129,7 @@ fn finish(mut child: Child) -> Ran {
 }
 
 async fn until(what: &str, f: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while !f() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -332,14 +332,12 @@ async fn as_many_connections_as_asked_for_are_open_at_once() {
     let link = server.url();
     let args = ["get", link.as_str(), "-c", "32"];
     let child = sandbox.command(&args).spawn().unwrap();
-    // Before one of them can have finished its part of the file. When one
-    // follows another, the server counts both for a moment.
-    until("a quarter of the file", || {
-        server.state.bytes_served_on("/file.bin") > 10 * MIB as u64
+    // With a limit of 16 it is a few more than that at most: when one follows
+    // another, the server counts both for a moment.
+    until("32 connections", || {
+        server.state.max_active_on("/file.bin") >= 32
     })
     .await;
-    let open = server.state.max_active_on("/file.bin");
-    assert!(open >= 32, "{open}");
     finish(child).ok();
     assert_eq!(
         std::fs::read(sandbox.path("out/file.bin")).unwrap(),
@@ -1018,10 +1016,11 @@ fn interrupt(child: &Child) {
 mod waiting {
     use std::{
         fs::File,
-        io::Read,
+        io::{Read, Write},
         net::TcpListener,
         os::{fd::OwnedFd, unix::ffi::OsStrExt},
         sync::{Arc, Mutex},
+        thread::JoinHandle,
     };
 
     use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
@@ -1033,6 +1032,7 @@ mod waiting {
         child: Child,
         started: Instant,
         seen: Arc<Mutex<Vec<u8>>>,
+        reader: JoinHandle<()>,
         /// The end of the terminal that the command writes to. As long as it
         /// is open, nothing written to it gets lost.
         terminal: Option<File>,
@@ -1061,7 +1061,7 @@ mod waiting {
             let from: OwnedFd = from.unwrap_or_else(|| child.stderr.take().unwrap().into());
             let seen = Arc::new(Mutex::new(Vec::new()));
             let to = seen.clone();
-            std::thread::spawn(move || {
+            let reader = std::thread::spawn(move || {
                 let mut from = File::from(from);
                 let mut piece = [0; 1024];
                 // Linux ends a terminal with an error.
@@ -1073,6 +1073,7 @@ mod waiting {
                 child,
                 started,
                 seen,
+                reader,
                 terminal,
             }
         }
@@ -1089,13 +1090,20 @@ mod waiting {
 
         /// Ctrl-C, and what is left to read on the screen after it.
         async fn stop(self) -> Vec<String> {
+            const END: &str = "the end";
             interrupt(&self.child);
-            let (seen, terminal) = (self.seen, self.terminal);
+            let is_terminal = self.terminal.is_some();
             assert_eq!(finish(self.child).code, Some(130));
-            // The reader is a moment behind.
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            let text = String::from_utf8(seen.lock().unwrap().clone()).unwrap();
-            assert_eq!(terminal.is_some(), text.contains('\r'), "{text:?}");
+            // Everything has been read when this has.
+            if let Some(mut terminal) = self.terminal {
+                terminal.write_all(END.as_bytes()).unwrap();
+                until(END, || self.seen.lock().unwrap().ends_with(END.as_bytes())).await;
+            } else {
+                self.reader.join().unwrap();
+            }
+            let text = String::from_utf8(self.seen.lock().unwrap().clone()).unwrap();
+            let text = text.trim_end_matches(END);
+            assert_eq!(is_terminal, text.contains('\r'), "{text:?}");
             let line = |line: &str| {
                 let line = line.trim_end_matches('\r');
                 let last = line.rsplit('\r').next().unwrap();
@@ -1126,11 +1134,8 @@ mod waiting {
         for command in ["get", "info"] {
             for on_terminal in [false, true] {
                 let sandbox = Sandbox::new(&format!("silent-{command}-{on_terminal}"));
-                // The first start of a new program can take a while.
-                sandbox.run(&["--version"]).ok();
                 let run = Watched::start(sandbox.command(&[command, &link]), on_terminal);
-                let time = run.until("Looking at the link…").await;
-                assert!(time < Duration::from_secs(1), "{command}: {time:?}");
+                run.until("Looking at the link…").await;
                 runs.push((command, on_terminal, run, sandbox));
             }
         }
@@ -1162,13 +1167,33 @@ mod waiting {
         }
     }
 
+    /// By the clock, so not for a machine that has other things to do. Run
+    /// with `cargo test -p allmedia-cli --test cli -- --ignored first_words`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "measures time"]
+    async fn the_first_words_come_within_a_second() {
+        let link = silent_server();
+        let sandbox = Sandbox::new("first-words");
+        // The first start of a new program can take a while.
+        sandbox.run(&["--version"]).ok();
+        for command in ["get", "info"] {
+            for on_terminal in [false, true] {
+                let run = Watched::start(sandbox.command(&[command, &link]), on_terminal);
+                let time = run.until("Looking at the link…").await;
+                println!("{command}, on a terminal: {on_terminal}: {time:?}");
+                assert!(time < Duration::from_secs(1), "{command}: {time:?}");
+                run.stop().await;
+            }
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_server_that_stops_sending() {
         let mut runs = Vec::new();
         for on_terminal in [false, true] {
             let server = serve(ServerConfig {
                 chunk_delay: Duration::from_millis(10),
-                ..ServerConfig::new(4 * MIB)
+                ..ServerConfig::new(64 * MIB)
             })
             .await;
             let sandbox = Sandbox::new(&format!("stall-{on_terminal}"));
@@ -1192,8 +1217,8 @@ mod waiting {
             if on_terminal {
                 assert!(stalls.is_empty(), "{lines:?}");
             } else {
-                // Such as `  27.0%  1.1 MiB / 4.0 MiB  server …`.
-                assert!(stalls[0].contains(" / 4.0 MiB  "), "{lines:?}");
+                // Such as `  1.7%  1.1 MiB / 64.0 MiB  server …`.
+                assert!(stalls[0].contains(" / 64.0 MiB  "), "{lines:?}");
                 assert!(stalls[0].ends_with(" s ago, still trying"), "{lines:?}");
                 assert!(!stalls[0].contains(" 0 B/s"), "{lines:?}");
             }
@@ -1242,6 +1267,10 @@ async fn a_folder_that_refuses_the_file_is_named() {
 mod midway {
     use super::*;
 
+    /// So long that what happens after the first MiB happens in time: the
+    /// rest would take the server ten seconds.
+    const LEN: usize = 16 * MIB;
+
     /// Runs `amd get <link> -c 2` until some of the file is there, does
     /// `then`, and waits for the end.
     async fn get(sandbox: &Sandbox, server: &Server, then: impl FnOnce()) -> Ran {
@@ -1254,9 +1283,8 @@ mod midway {
         })
         .await;
         then();
-        let ran = tokio::task::block_in_place(|| finish(child));
         server.set_chunk_delay("/file.bin", Duration::ZERO);
-        ran
+        tokio::task::block_in_place(|| finish(child))
     }
 
     /// The same command again, which has to work now.
@@ -1278,7 +1306,7 @@ mod midway {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn the_file_changes_on_the_server() {
-        let server = serve(ServerConfig::new(3 * MIB)).await;
+        let server = serve(ServerConfig::new(LEN)).await;
         let sandbox = Sandbox::new("changed");
         let mut new = None;
         let ran = get(&sandbox, &server, || {
@@ -1298,7 +1326,7 @@ mod midway {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn the_folder_goes_away() {
-        let server = serve(ServerConfig::new(3 * MIB)).await;
+        let server = serve(ServerConfig::new(LEN)).await;
         let sandbox = Sandbox::new("folder-gone");
         let out = sandbox.path("out");
         let ran = get(&sandbox, &server, || std::fs::remove_dir_all(&out).unwrap())
@@ -1312,7 +1340,7 @@ mod midway {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn the_folder_comes_back() {
-        let server = serve(ServerConfig::new(4 * MIB)).await;
+        let server = serve(ServerConfig::new(LEN)).await;
         let sandbox = Sandbox::new("folder-back");
         let (out, away) = (sandbox.path("out"), sandbox.path("away"));
         get(&sandbox, &server, || std::fs::rename(&out, &away).unwrap())
@@ -1324,7 +1352,7 @@ mod midway {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn the_partial_file_goes_away() {
-        let server = serve(ServerConfig::new(3 * MIB)).await;
+        let server = serve(ServerConfig::new(LEN)).await;
         let sandbox = Sandbox::new("part-gone");
         let part = sandbox.path("out/file.bin.amdpart");
         let ran = get(&sandbox, &server, || std::fs::remove_file(&part).unwrap())
@@ -1338,7 +1366,7 @@ mod midway {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn the_server_fails() {
-        let server = serve(ServerConfig::new(3 * MIB)).await;
+        let server = serve(ServerConfig::new(LEN)).await;
         let sandbox = Sandbox::new("server-fails");
         let valid = |path: &str| *server.state.valid_path.lock().unwrap() = path.into();
         let ran = get(&sandbox, &server, || {

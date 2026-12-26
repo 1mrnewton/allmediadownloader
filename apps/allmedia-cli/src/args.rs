@@ -14,7 +14,7 @@ amd: All Media Downloader
 
 USAGE:
     amd get <URL> [OPTIONS]     Download a file, or the video or audio on a page
-    amd info <URL>              Show the formats on a page, or a file's size and name
+    amd info <URL> [OPTIONS]    Show the formats on a page, or a file's size and name
     amd --help | --version
 
 GET OPTIONS:
@@ -23,8 +23,8 @@ GET OPTIONS:
     -d, --dir <DIR>             Save into this folder, named after the media's
                                 title or the server's filename
     -f, --format <SELECTOR>     Which format of a page's media to download
-                                (default b/ba: the best single file with video
-                                and sound, else the best audio)
+                                (default bv*+ba/b/ba: the best video and the best
+                                sound in one file, else the best audio)
     -c, --connections <N>       Connections per file, 1 to 32 (default 8). Many
                                 servers allow fewer; then fewer are used
     -l, --limit <RATE>          Speed limit, e.g. 500K, 2M, 1.5MB (per second)
@@ -336,6 +336,12 @@ mod tests {
         assert_eq!(e, "unknown option `--cookie`");
         assert_eq!(p(&["info", "-xé"]), Err("unknown option `-x`".into()));
         assert_eq!(p(&["info", "-é"]), Err("unknown option `-é`".into()));
+    }
+
+    #[test]
+    fn the_help_names_the_default_format() {
+        let default = format!("(default {}: ", allmedia_core::DEFAULT_FORMAT);
+        assert!(USAGE.contains(&default));
     }
 
     #[test]
