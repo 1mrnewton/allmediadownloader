@@ -23,7 +23,7 @@ use crate::{
         FILE_COL_SIZE, FeaturesExt, ICON, MS_PANEL_IN, MS_PANEL_OUT, NAME_MIN_W, OneLine,
         PANEL_RISE, R_LG, ReduceMotion, SHEET_TOP, SHEET_W, SHEET_WINDOW_MARGIN, SP_8, SP_12,
         SP_16, TABLE_ROW_H, TEXT_MD, TEXT_MD_STRONG, TEXT_SM, TREE_INDENT, TextExt, Theme,
-        features_data,
+        features_data, features_name,
     },
     ui::{
         Button, ButtonKind, ButtonSize, Checkbox, DIALOG, FocusBack, TooltipExt, check_box,
@@ -525,7 +525,8 @@ impl TorrentSheet {
             .child(
                 cut_text("title", self.title.clone(), TITLE_LINES)
                     .text(TEXT_MD_STRONG)
-                    .text_color(t.text_primary),
+                    .text_color(t.text_primary)
+                    .features(features_name()),
             )
             .child(
                 cut_text("facts", self.facts.clone(), 1)

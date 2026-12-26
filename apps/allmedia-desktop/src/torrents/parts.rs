@@ -10,7 +10,7 @@ use gpui::{
 
 use super::names;
 use crate::{
-    theme::{CONTROL_SM, MARK, R_MD, TEXT_MD, TextExt, Theme},
+    theme::{CONTROL_SM, FeaturesExt, MARK, R_MD, TEXT_MD, TextExt, Theme, features_name},
     ui::{fitted_line, mark},
 };
 
@@ -56,6 +56,7 @@ pub(super) fn name_line(name: SharedString, ink: Hsla) -> Div {
         .min_w_0()
         .text(TEXT_MD)
         .text_color(ink)
+        .features(features_name())
         .child(line)
 }
 
